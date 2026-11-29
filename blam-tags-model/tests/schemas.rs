@@ -82,7 +82,7 @@ fn the_plan_covers_every_struct() {
     let names: blam_tags_model::plan::BungieNames =
         serde_json::from_str(&std::fs::read_to_string(definitions().join("../blam-tags-definitions/names.json")).unwrap()).unwrap();
     let start = std::time::Instant::now();
-    let plan = blam_tags_model::plan::build(&schemas, &merged, &names);
+    let plan = blam_tags_model::plan::build(&schemas, &merged, &names, &Default::default());
     let elapsed = start.elapsed();
     let fields: usize = plan.structs.iter().map(|s| s.fields.len()).sum();
     let opaque = plan.structs.iter().flat_map(|s| &s.fields).filter(|f| f.ty == blam_tags_model::plan::PlanType::Opaque).count();
@@ -94,5 +94,23 @@ fn the_plan_covers_every_struct() {
     eprintln!("{} in {}: {} fields", w.type_name, w.module.join("/"), w.fields.len());
     for f in w.fields.iter().take(8) {
         eprintln!("  {}: {:?} {:?}", f.ident, f.ty, f.games.map(|g| g.describe()));
+    }
+}
+
+#[test]
+fn halo2_versions_derive() {
+    let schemas: Vec<GameSchema> = Game::ALL.iter().map(|&g| GameSchema::load(&definitions(), g).unwrap()).collect();
+    let merged = blam_tags_model::merge::Merged::build(&schemas);
+    let plan = blam_tags_model::plan::build(&schemas, &merged, &Default::default(), &Default::default());
+    let versions: Vec<_> = plan.structs.iter().flat_map(|s| s.versions.iter().map(move |v| (s, v))).collect();
+    let empty = versions.iter().filter(|(_, v)| v.empty).count();
+    let nothing = versions.iter().filter(|(_, v)| !v.empty && v.carried == 0).count();
+    let lossless = versions.iter().filter(|(_, v)| !v.empty && v.carried > 0 && v.dropped.is_empty()).count();
+    eprintln!("{} old versions: {empty} empty (struct added later), {lossless} carry everything by name, {} drop fields, {nothing} share nothing",
+        versions.len(), versions.len() - empty - lossless - nothing);
+    for (s, v) in &versions {
+        if ["MappingFunction", "SoundReferences", "BitmapData", "AnimationPool", "SoundDefinition"].iter().any(|n| s.type_name.starts_with(n)) {
+            eprintln!("  {} v{}: carried {}, dropped {:?}, added {}", s.type_name, v.number, v.carried, v.dropped, v.added.len());
+        }
     }
 }

@@ -14,5 +14,6 @@
 //! ```
 
 pub mod runtime;
+pub mod upgrades;
 
 include!(concat!(env!("OUT_DIR"), "/definitions.rs"));

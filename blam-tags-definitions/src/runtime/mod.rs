@@ -44,18 +44,36 @@ pub struct DecodeReport {
     /// A field the game has that the tag doesn't (saved before it was
     /// added): zero.
     pub missing: Vec<String>,
-    /// A field whose value had the wrong kind for its type: zero.
+    /// A field stored as its game's definitions say whose value the type
+    /// couldn't take: a generator bug. Zero.
     pub mismatched: Vec<String>,
+    /// A field the tag stores as a different type than its game's
+    /// definitions (saved by an older tool) that tool's conversions don't
+    /// cover: zero, as tool initializes it. `path (tag type)`.
+    pub retyped: Vec<String>,
     /// An option or bit no variant matches, as `path=name`.
     pub unknown_options: Vec<String>,
     /// A field the tag has that the type doesn't read for this game (removed
     /// since, or renamed without an `{old}` name).
     pub unbound: Vec<String>,
+    /// Halo 2: a struct saved at an old version, upgraded along the path
+    /// derived from the definitions (tool has a proc of its own for nearly
+    /// every version, so this is a warning): `path: vN by name, dropped …`.
+    pub upgrades: Vec<String>,
+    /// Halo 2: an old version that shares no field with the current one and
+    /// has no ported upgrade: zero.
+    pub upgrade_failures: Vec<String>,
 }
 
 impl DecodeReport {
     pub fn is_empty(&self) -> bool {
-        self.missing.is_empty() && self.mismatched.is_empty() && self.unknown_options.is_empty() && self.unbound.is_empty()
+        self.missing.is_empty()
+            && self.mismatched.is_empty()
+            && self.retyped.is_empty()
+            && self.unknown_options.is_empty()
+            && self.unbound.is_empty()
+            && self.upgrades.is_empty()
+            && self.upgrade_failures.is_empty()
     }
 }
 
@@ -64,6 +82,13 @@ impl DecodeReport {
 pub fn fold(name: &str) -> String {
     let end = name.find([':', '*', '#', '^', '|', '!', '{', '}', '&', '~', '\u{1}']).unwrap_or(name.len());
     name[..end].chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// A Halo 2 struct's version, from the name its layout gives an old version
+/// (`mapping_function__v0`); `None` for the current version.
+pub fn struct_version(name: &str) -> Option<u32> {
+    let (_, n) = name.rsplit_once("__v")?;
+    n.parse().ok()
 }
 
 /// `parent/child`.
@@ -135,10 +160,32 @@ pub trait TagStructDecode: Sized + Default {
 }
 
 /// Decode a field the game has, by its names: zero when the tag lacks it.
-pub fn decode_field<T: TagDecode>(map: &FieldMap<'_>, names: &[&str], member: u32, label: &str, path: &str, cx: &mut DecodeContext) -> T {
+/// `types` are the field's types in the game's definitions; a value of the
+/// wrong kind in a tag that stores another type is drift (`retyped`), not a
+/// bug.
+pub fn decode_field<T: TagDecode>(
+    map: &FieldMap<'_>,
+    names: &[&str],
+    types: &[&str],
+    member: u32,
+    label: &str,
+    path: &str,
+    cx: &mut DecodeContext,
+) -> T {
     let path = join_path(path, label);
     match map.find(names) {
-        Some(field) => T::decode(field, member, &path, cx),
+        Some(field) => {
+            let before = cx.report.mismatched.len();
+            let value = T::decode(field, member, &path, cx);
+            if cx.report.mismatched.len() > before && cx.report.mismatched.last() == Some(&path) {
+                let stored = field.type_name().replace(' ', "_");
+                if !types.iter().any(|t| *t == stored) {
+                    cx.report.mismatched.pop();
+                    cx.report.retyped.push(format!("{path} ({stored})"));
+                }
+            }
+            value
+        }
         None => {
             cx.report.missing.push(path);
             T::default()
@@ -151,10 +198,19 @@ pub(crate) fn mismatched<T: Default>(path: &str, cx: &mut DecodeContext) -> T {
     T::default()
 }
 
+/// A field the layout has but the tag's bytes don't reach (an element saved
+/// shorter, at an older size) or whose data isn't there: zero, as tool
+/// zero-pads a short element.
+pub(crate) fn absent<T: Default>(path: &str, cx: &mut DecodeContext) -> T {
+    cx.report.missing.push(path.to_owned());
+    T::default()
+}
+
 impl<T: TagStructDecode> TagDecode for T {
     fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
         match field.as_struct() {
             Some(s) => T::decode_struct(s, path, cx),
+            None if matches!(field.field_type(), TagFieldType::Struct | TagFieldType::Block | TagFieldType::Array) => absent(path, cx),
             None => mismatched(path, cx),
         }
     }
@@ -174,7 +230,10 @@ impl<T: TagStructDecode> TagDecode for Vec<T> {
         if let Some(array) = field.as_array() {
             return (0..array.len()).filter_map(|i| Some((i, array.element(i)?))).map(|(i, e)| T::decode_struct(e, &format!("{path}[{i}]"), cx)).collect();
         }
-        mismatched(path, cx)
+        match field.field_type() {
+            TagFieldType::Struct | TagFieldType::Block | TagFieldType::Array => absent(path, cx),
+            _ => mismatched(path, cx),
+        }
     }
 }
 
@@ -201,6 +260,9 @@ pub(crate) fn integer(data: &TagFieldData) -> Option<i64> {
         D::ByteBlockFlags(v) => v as i64,
         D::WordBlockFlags(v) => v as i64,
         D::LongBlockFlags(v) => v as u32 as i64,
+        // Tool converts between integers and reals (`tag_field_fixup.cpp`,
+        // numeric), losing precision.
+        D::Real(v) | D::Angle(v) | D::RealFraction(v) | D::RealSlider(v) => v as i64,
         _ => return None,
     })
 }
@@ -209,9 +271,12 @@ macro_rules! integer_decode {
     ($($t:ty),*) => {$(
         impl TagDecode for $t {
             fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
-                match field.value().as_ref().and_then(integer) {
-                    Some(v) => v as $t,
-                    None => mismatched(path, cx),
+                match field.value() {
+                    Some(v) => match integer(&v) {
+                        Some(v) => v as $t,
+                        None => mismatched(path, cx),
+                    },
+                    None => absent(path, cx),
                 }
             }
         }
@@ -228,7 +293,7 @@ impl TagDecode for f32 {
                 Some(v) => v as f32,
                 None => mismatched(path, cx),
             },
-            None => mismatched(path, cx),
+            None => absent(path, cx),
         }
     }
 }
@@ -239,7 +304,8 @@ impl TagDecode for String {
         match field.value() {
             Some(D::String(s) | D::LongString(s)) => s,
             Some(D::StringId(s) | D::OldStringId(s)) => s.string,
-            _ => mismatched(path, cx),
+            Some(_) => mismatched(path, cx),
+            None => absent(path, cx),
         }
     }
 }
@@ -250,13 +316,102 @@ macro_rules! math_decode {
             fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
                 match field.value() {
                     $(Some(TagFieldData::$variant(v)) => v,)+
-                    _ => mismatched(path, cx),
+                    Some(other) => match convert(&other) {
+                        Some(v) => v,
+                        None => mismatched(path, cx),
+                    },
+                    None => absent(path, cx),
                 }
             }
         }
     )*};
 }
 use blam_tags::math;
+
+/// Tool's conversions between same-base types: any color to any color, short
+/// bounds to real bounds.
+trait Convert: Sized {
+    fn from_data(data: &TagFieldData) -> Option<Self>;
+}
+
+fn convert<T: Convert>(data: &TagFieldData) -> Option<T> {
+    T::from_data(data)
+}
+
+/// A color as real ARGB, whatever its stored form.
+fn color(data: &TagFieldData) -> Option<math::RealArgbColor> {
+    use TagFieldData as D;
+    let unpack = |v: u32| math::RealArgbColor {
+        alpha: ((v >> 24) & 0xFF) as f32 / 255.0,
+        red: ((v >> 16) & 0xFF) as f32 / 255.0,
+        green: ((v >> 8) & 0xFF) as f32 / 255.0,
+        blue: (v & 0xFF) as f32 / 255.0,
+    };
+    Some(match data {
+        D::RealArgbColor(c) => *c,
+        D::RealRgbColor(c) => math::RealArgbColor { alpha: 1.0, red: c.red, green: c.green, blue: c.blue },
+        D::ArgbColor(c) => unpack(c.0),
+        D::RgbColor(c) => math::RealArgbColor { alpha: 1.0, ..unpack(c.0) },
+        _ => return None,
+    })
+}
+
+fn pack(c: &math::RealArgbColor, alpha: bool) -> u32 {
+    let b = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (if alpha { b(c.alpha) << 24 } else { 0 }) | (b(c.red) << 16) | (b(c.green) << 8) | b(c.blue)
+}
+
+impl Convert for math::RealArgbColor {
+    fn from_data(data: &TagFieldData) -> Option<Self> {
+        color(data)
+    }
+}
+impl Convert for math::RealRgbColor {
+    fn from_data(data: &TagFieldData) -> Option<Self> {
+        color(data).map(|c| math::RealRgbColor { red: c.red, green: c.green, blue: c.blue })
+    }
+}
+impl Convert for math::ArgbColor {
+    fn from_data(data: &TagFieldData) -> Option<Self> {
+        color(data).map(|c| math::ArgbColor(pack(&c, true)))
+    }
+}
+impl Convert for math::RgbColor {
+    fn from_data(data: &TagFieldData) -> Option<Self> {
+        color(data).map(|c| math::RgbColor(pack(&c, false)))
+    }
+}
+impl Convert for math::RealBounds {
+    fn from_data(data: &TagFieldData) -> Option<Self> {
+        match data {
+            TagFieldData::ShortIntegerBounds(b) => Some(math::RealBounds { lower: b.lower as f32, upper: b.upper as f32 }),
+            _ => None,
+        }
+    }
+}
+impl Convert for math::ShortBounds {
+    fn from_data(data: &TagFieldData) -> Option<Self> {
+        match data {
+            TagFieldData::RealBounds(b) | TagFieldData::AngleBounds(b) | TagFieldData::FractionBounds(b) => {
+                Some(math::ShortBounds { lower: b.lower as i16, upper: b.upper as i16 })
+            }
+            _ => None,
+        }
+    }
+}
+macro_rules! no_convert {
+    ($($t:ty),*) => {$(
+        impl Convert for $t {
+            fn from_data(_: &TagFieldData) -> Option<Self> { None }
+        }
+    )*};
+}
+no_convert!(
+    math::Point2d, math::Rectangle2d, math::RealPoint2d, math::RealPoint3d, math::RealVector2d, math::RealVector3d,
+    math::RealQuaternion, math::RealEulerAngles2d, math::RealEulerAngles3d, math::RealPlane2d, math::RealPlane3d,
+    math::RealHsvColor, math::RealAhsvColor
+);
+
 math_decode!(
     math::Point2d => Point2d,
     math::Rectangle2d => Rectangle2d,

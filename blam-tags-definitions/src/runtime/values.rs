@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use blam_tags::TagField;
 use blam_tags::fields::TagFieldData;
 
-use super::{DecodeContext, TagDecode, fold, integer, mismatched};
+use super::{DecodeContext, TagDecode, absent, fold, integer, mismatched};
 
 /// A string id, by its text (string id numbers differ between builds).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -18,7 +18,8 @@ impl TagDecode for StringId {
         match field.value() {
             Some(D::StringId(s) | D::OldStringId(s)) => StringId(s.string),
             Some(D::String(s)) => StringId(s),
-            _ => mismatched(path, cx),
+            Some(_) => mismatched(path, cx),
+            None => absent(path, cx),
         }
     }
 }
@@ -43,7 +44,8 @@ impl TagDecode for TagReference {
                 Some((group, p)) => TagReference { group: Some(group), path: p },
                 None => TagReference::default(),
             },
-            _ => mismatched(path, cx),
+            Some(_) => mismatched(path, cx),
+            None => absent(path, cx),
         }
     }
 }
@@ -56,7 +58,8 @@ impl TagDecode for TagData {
     fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
         match field.value() {
             Some(TagFieldData::Data(d) | TagFieldData::Custom(d)) => TagData(d),
-            _ => mismatched(path, cx),
+            Some(_) => mismatched(path, cx),
+            None => absent(path, cx),
         }
     }
 }
@@ -116,10 +119,13 @@ impl<T> fmt::Debug for TagBlockIndex<T> {
 
 impl<T> TagDecode for TagBlockIndex<T> {
     fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
-        match field.value().as_ref().and_then(integer) {
-            Some(v) if v >= 0 => Self::new(Some(v as u32)),
-            Some(_) => Self::new(None),
-            None => mismatched(path, cx),
+        match field.value() {
+            Some(v) => match integer(&v) {
+                Some(v) if v >= 0 => Self::new(Some(v as u32)),
+                Some(_) => Self::new(None),
+                None => mismatched(path, cx),
+            },
+            None => absent(path, cx),
         }
     }
 }
@@ -185,6 +191,11 @@ impl<E: TagOptionList, S: EnumStorage> TagEnum<E, S> {
     pub fn get(&self) -> Option<E> {
         usize::try_from(self.value.to_index()).ok().and_then(|i| E::VARIANTS.get(i)).copied()
     }
+
+    /// The option's display name, as the definitions spell it.
+    pub fn name(&self) -> Option<&'static str> {
+        usize::try_from(self.value.to_index()).ok().and_then(|i| E::NAMES.get(i)).copied()
+    }
 }
 
 impl<E, S: Default> Default for TagEnum<E, S> {
@@ -227,7 +238,7 @@ impl<E: TagOptionList, S: EnumStorage> TagDecode for TagEnum<E, S> {
                 Some(v) => (v, None),
                 None => return mismatched(path, cx),
             },
-            None => return mismatched(path, cx),
+            None => return absent(path, cx),
         };
         match E::resolve(member, name.as_deref(), value) {
             Some(v) => TagEnum { value: S::from_index(v as i64), options: PhantomData },
@@ -313,7 +324,7 @@ impl<E: TagOptionList, S: FlagStorage> TagDecode for TagFlags<E, S> {
                 Some(v) => (v as u64, Vec::new()),
                 None => return mismatched(path, cx),
             },
-            None => return mismatched(path, cx),
+            None => return absent(path, cx),
         };
         let mut out = Self::default();
         for bit in 0..64u32 {

@@ -159,21 +159,81 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         for b in &f.bindings {
             let pattern = games_pattern(b.games);
             let names = &b.names;
+            let types = &b.types;
             let member = b.list_member.unwrap_or(0);
-            let call = quote! { crate::runtime::decode_field(&map, &[#(#names),*], #member, #label, path, cx) };
+            let call = quote! { crate::runtime::decode_field(&map, &[#(#names),*], &[#(#types),*], #member, #label, path, cx) };
             let value = if f.games.is_some() { quote! { ::std::option::Option::Some(#call) } } else { call };
             arms.push(quote! { #pattern => #value, });
         }
         inits.push(quote! { #id: match cx.game { #(#arms)* _ => ::std::default::Default::default(), }, });
     }
+    // Halo 2: a tag saved at an old version upgrades on the way in.
+    let (upgrade, versioned) = if s.versions.is_empty() {
+        (quote! {}, quote! {})
+    } else {
+        let mut arms = Vec::new();
+        let mut variants = Vec::new();
+        let mut decodes = Vec::new();
+        for v in &s.versions {
+            let old = &plan.structs[v.old as usize];
+            let old_ty = type_path(&old.module, &old.type_name);
+            let n = v.number;
+            let variant = format_ident!("V{n}");
+            variants.push(quote! { #variant(#old_ty), });
+            decodes.push(quote! { ::std::option::Option::Some(#n) => Self::#variant(<#old_ty as crate::runtime::TagStructDecode>::decode_struct(s, path, cx)), });
+            let arm = if let Some(f) = &v.ported {
+                let f = ident(f);
+                quote! { #n => { let old = <#old_ty as crate::runtime::TagStructDecode>::decode_struct(s, path, cx); return crate::upgrades::#f(old, path, cx); } }
+            } else if v.empty {
+                quote! { #n => {} }
+            } else if v.carried == 0 {
+                quote! { #n => {
+                    cx.report.upgrade_failures.push(::std::format!("{}: v{} shares no field with the current version and has no ported upgrade", path, #n));
+                    return ::std::default::Default::default();
+                } }
+            } else {
+                let dropped = if v.dropped.is_empty() { String::new() } else { format!(", dropped {}", v.dropped.join(" ")) };
+                quote! { #n => cx.report.upgrades.push(::std::format!("{}: v{} by name{}", path, #n, #dropped)), }
+            };
+            arms.push(arm);
+        }
+        let versioned_name = format_ident!("{}Versioned", name);
+        let doc = format!("A Halo 2 `{name}` exactly as saved: at its current version or one of its old ones.");
+        (
+            quote! {
+                if ::std::matches!(cx.game, ::blam_tags::game::GameId::Halo2) {
+                    if let ::std::option::Option::Some(version) = crate::runtime::struct_version(s.name()) {
+                        match version { #(#arms)* _ => {} }
+                    }
+                }
+            },
+            quote! {
+                #[doc = #doc]
+                #[derive(::std::fmt::Debug, ::std::clone::Clone)]
+                #vis enum #versioned_name { #(#variants)* Current(#name), }
+
+                impl #versioned_name {
+                    pub fn decode(s: ::blam_tags::TagStruct<'_>, path: &str, cx: &mut crate::runtime::DecodeContext) -> Self {
+                        match crate::runtime::struct_version(s.name()) {
+                            #(#decodes)*
+                            _ => Self::Current(<#name as crate::runtime::TagStructDecode>::decode_struct(s, path, cx)),
+                        }
+                    }
+                }
+            },
+        )
+    };
     quote! {
         #(#attrs)*
         #[doc = #doc]
         #[derive(::std::fmt::Debug, ::std::clone::Clone, ::std::default::Default)]
         #vis struct #name { #(#fields)* }
 
+        #versioned
+
         impl crate::runtime::TagStructDecode for #name {
             fn decode_struct(s: ::blam_tags::TagStruct<'_>, path: &str, cx: &mut crate::runtime::DecodeContext) -> Self {
+                #upgrade
                 let map = crate::runtime::FieldMap::new(s);
                 let value = Self { #(#inits)* };
                 map.finish(path, cx);

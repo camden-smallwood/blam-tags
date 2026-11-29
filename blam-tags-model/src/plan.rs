@@ -44,6 +44,8 @@ pub struct BungieStruct {
 pub struct Plan {
     pub structs: Vec<PlanStruct>,
     pub lists: Vec<PlanList>,
+    /// Each tag group's root type, per game that has the group.
+    pub groups: Vec<(String, Vec<(Game, u32)>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +58,32 @@ pub struct PlanStruct {
     pub games: GameMask,
     pub doc: String,
     pub fields: Vec<PlanField>,
+    /// Halo 2: the struct's older versions, oldest first.
+    pub versions: Vec<PlanVersion>,
+}
+
+/// How a Halo 2 tag saved at an old struct version becomes the current type.
+/// Halo 2's tool converts each old version with a hand-written proc
+/// (`tag_group_loading.cpp`, `fix_old_tag_block_element`); a ported copy is
+/// used where one exists, else the path derived here from the definitions:
+/// fields by name and `{old}` name, children upgraded through their own
+/// versions first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanVersion {
+    pub number: u32,
+    /// The old version's own type (`MappingFunctionV0`), a plan struct.
+    pub old: u32,
+    /// `crate::upgrades::<name>` when a ported proc exists.
+    pub ported: Option<String>,
+    /// Current fields the old version has.
+    pub carried: u32,
+    /// The old version's fields no current field takes.
+    pub dropped: Vec<String>,
+    /// Current fields the old version lacks (left zero).
+    pub added: Vec<String>,
+    /// The old version took no bytes: the struct didn't exist yet, and zero is
+    /// the whole upgrade.
+    pub empty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +103,9 @@ pub struct PlanField {
 pub struct PlanBinding {
     pub games: GameMask,
     pub names: Vec<String>,
+    /// The field's type in these games' definitions (`real`, `word_flags`): a
+    /// tag storing it otherwise was saved by an older tool.
+    pub types: Vec<String>,
     /// For an enum or flags field: which member of the super list this game's
     /// field uses.
     pub list_member: Option<u32>,
@@ -202,7 +233,6 @@ fn plain_type(ty: FieldType) -> Option<&'static str> {
         F::RealAhsvColor => "::blam_tags::math::RealAhsvColor",
         F::ShortBounds => "::blam_tags::math::ShortBounds",
         F::RealBounds | F::AngleBounds | F::FractionBounds => "::blam_tags::math::RealBounds",
-        F::Pointer | F::NonCacheRuntimeValue => "u32",
         _ => return None,
     })
 }
@@ -253,7 +283,9 @@ fn camel(text: &str) -> String {
     type_name(&snake(text).trim_start_matches("r#").replace('-', "_"))
 }
 
-pub fn build(schemas: &[GameSchema], merged: &Merged, names: &BungieNames) -> Plan {
+/// `ported`: the names of the hand-written upgrade functions
+/// (`mapping_function_v0`) in the definitions crate's `src/upgrades`.
+pub fn build(schemas: &[GameSchema], merged: &Merged, names: &BungieNames, ported: &HashSet<String>) -> Plan {
     let schema = |g: Game| schemas.iter().find(|s| s.game == g).expect("schema");
     let keys = merged.stable_keys(schemas);
     let mut super_of: HashMap<(Game, StructId), u32> = HashMap::new();
@@ -296,7 +328,7 @@ pub fn build(schemas: &[GameSchema], merged: &Merged, names: &BungieNames) -> Pl
             }
         }
     }
-    let modules: Vec<Vec<String>> = module
+    let mut modules: Vec<Vec<String>> = module
         .iter()
         .map(|m| m.as_deref().unwrap_or("misc").split('/').filter(|x| !x.is_empty()).map(module_ident).collect())
         .collect();
@@ -346,15 +378,18 @@ pub fn build(schemas: &[GameSchema], merged: &Merged, names: &BungieNames) -> Pl
             games: all,
             doc: format!("{members}."),
             fields,
+            versions: Vec::new(),
         });
     }
+    plan_versions(schemas, merged, &super_of, &mut type_names, &mut modules, &mut structs, &mut lists, ported);
     // Lists no field reached through a plain enum/flags type still get a type.
     let lists = lists
         .into_iter()
         .enumerate()
         .map(|(i, l)| l.unwrap_or_else(|| plan_list(schemas, merged, i, format!("List{i}"), vec!["misc".into()])))
         .collect();
-    Plan { structs, lists }
+    let groups = merged.groups.iter().map(|(name, roots)| (name.clone(), roots.iter().map(|(g, r)| (*g, *r as u32)).collect())).collect();
+    Plan { structs, lists, groups }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -466,12 +501,18 @@ fn plan_field(
                 (FieldDef::List(id), Some(l)) => merged.lists[l].members.iter().position(|m| m.game == r.game && m.list == *id).map(|p| p as u32),
                 _ => None,
             };
+            let ty = field.ty.name().to_owned();
             match bindings.iter_mut().find(|b| b.names == names && b.list_member == list_member) {
-                Some(b) => b.games.insert(r.game),
+                Some(b) => {
+                    b.games.insert(r.game);
+                    if !b.types.contains(&ty) {
+                        b.types.push(ty);
+                    }
+                }
                 None => {
                     let mut games = GameMask::default();
                     games.insert(r.game);
-                    bindings.push(PlanBinding { games, names, list_member });
+                    bindings.push(PlanBinding { games, names, types: vec![ty], list_member });
                 }
             }
         }
@@ -530,4 +571,201 @@ fn plan_list(schemas: &[GameSchema], merged: &Merged, l: usize, type_name: Strin
         })
         .collect();
     PlanList { type_name, module, flags: list.flags, variants, members }
+}
+
+/// Halo 2's old struct versions: a type each (`{Current}V{n}`, Halo 2's fields
+/// for that version) and, on the current type, how each upgrades.
+#[allow(clippy::too_many_arguments)]
+fn plan_versions(
+    schemas: &[GameSchema],
+    merged: &Merged,
+    super_of: &HashMap<(Game, StructId), u32>,
+    type_names: &mut Vec<String>,
+    modules: &mut Vec<Vec<String>>,
+    structs: &mut Vec<PlanStruct>,
+    lists: &mut [Option<PlanList>],
+    ported: &HashSet<String>,
+) {
+    let Some(h2) = schemas.iter().find(|s| s.game == Game::Halo2) else { return };
+    // Every old version whose current struct has a type gets a plan index.
+    let mut old_index: HashMap<StructId, u32> = HashMap::new();
+    let mut olds: Vec<(StructId, u32, u32)> = Vec::new(); // (old struct, current plan index, version)
+    // One version number per current struct: where two group files define a
+    // version differently, the first file's stands.
+    let mut taken: HashSet<(u32, u32)> = HashSet::new();
+    let mut names_used: HashSet<(Vec<String>, String)> = HashSet::new();
+    for (i, name) in type_names.iter().enumerate() {
+        names_used.insert((modules[i].clone(), name.clone()));
+    }
+    for (sid, st) in h2.structs.iter().enumerate() {
+        let Some((base, number)) = st.version_of else { continue };
+        let Some(&current) = super_of.get(&(Game::Halo2, base)) else { continue };
+        if !taken.insert((current, number)) {
+            continue;
+        }
+        let index = (type_names.len()) as u32;
+        let base_name = format!("{}V{number}", type_names[current as usize]);
+        let mut name = base_name.clone();
+        let mut k = 2;
+        while !names_used.insert((modules[current as usize].clone(), name.clone())) {
+            name = format!("{base_name}_{k}");
+            k += 1;
+        }
+        type_names.push(name);
+        modules.push(modules[current as usize].clone());
+        old_index.insert(sid as StructId, index);
+        olds.push((sid as StructId, current, number));
+    }
+    // Structs only old versions reach (an old version's own blocks): a type
+    // each too, in the module of the version that reaches them.
+    let mut helpers: Vec<(StructId, u32)> = Vec::new(); // (struct, module source plan index)
+    let mut queue: Vec<(StructId, u32)> = olds.iter().map(|&(sid, _, _)| (sid, old_index[&sid])).collect();
+    while let Some((sid, from)) = queue.pop() {
+        for f in &h2.structs[sid as usize].fields {
+            let Some(e) = h2.element_struct(f).filter(|&e| e != u32::MAX) else { continue };
+            if super_of.contains_key(&(Game::Halo2, e)) || old_index.contains_key(&e) {
+                continue;
+            }
+            let index = type_names.len() as u32;
+            let base_name = type_name(&h2.structs[e as usize].name);
+            let module = modules[from as usize].clone();
+            let mut name = base_name.clone();
+            let mut k = 2;
+            while !names_used.insert((module.clone(), name.clone())) {
+                name = format!("{base_name}{k}");
+                k += 1;
+            }
+            type_names.push(name);
+            modules.push(module);
+            old_index.insert(e, index);
+            helpers.push((e, index));
+            queue.push((e, index));
+        }
+    }
+    let mut list_of: HashMap<u32, usize> = HashMap::new();
+    for (i, l) in merged.lists.iter().enumerate() {
+        for m in l.members.iter().filter(|m| m.game == Game::Halo2) {
+            list_of.entry(m.list).or_insert(i);
+        }
+    }
+    let mut h2_mask = GameMask::default();
+    h2_mask.insert(Game::Halo2);
+    let mut keys_seen: HashSet<String> = HashSet::new();
+    for &(sid, current, number) in &olds {
+        let st = &h2.structs[sid as usize];
+        let supers = one_game_fields(h2, sid, super_of, &old_index, &list_of, h2_mask);
+        let owner = old_index[&sid] as usize;
+        let mut used = HashSet::new();
+        let mut fields = Vec::new();
+        for f in &supers {
+            plan_field(schemas, merged, super_of, type_names, modules, owner, f, h2_mask, None, &mut used, &mut fields, lists);
+        }
+        let mut key = format!("halo2:{}", st.name);
+        if !keys_seen.insert(key.clone()) {
+            key = format!("{key}#{sid}");
+        }
+        structs.push(PlanStruct {
+            key,
+            type_name: type_names[owner].clone(),
+            module: modules[owner].clone(),
+            games: h2_mask,
+            doc: format!("halo2 `{}`: version {number} of `{}`.", st.name, structs[current as usize].type_name),
+            fields,
+            versions: Vec::new(),
+        });
+        // The derivation: which current fields the old version supplies.
+        let old_keys: HashSet<String> = supers.iter().map(|f| f.key.clone()).collect();
+        let current_h2: Vec<(&str, &Vec<String>)> = structs[current as usize]
+            .fields
+            .iter()
+            .filter_map(|f| {
+                let b = f.bindings.iter().find(|b| b.games.contains(Game::Halo2))?;
+                Some((f.ident.as_str(), &b.names))
+            })
+            .collect();
+        let carried = current_h2.iter().filter(|(_, names)| names.iter().any(|n| old_keys.contains(n))).count() as u32;
+        let added = current_h2.iter().filter(|(_, names)| !names.iter().any(|n| old_keys.contains(n))).map(|(i, _)| i.to_string()).collect();
+        let taken: HashSet<&String> = current_h2.iter().flat_map(|(_, names)| names.iter()).collect();
+        let dropped = supers.iter().filter(|f| !taken.contains(&f.key)).map(|f| f.key.clone()).collect();
+        let function = format!("{}_v{number}", snake(&structs[current as usize].type_name.chars().fold(String::new(), |mut acc, c| {
+            if c.is_ascii_uppercase() && !acc.is_empty() {
+                acc.push(' ');
+            }
+            acc.push(c);
+            acc
+        })));
+        let version = PlanVersion {
+            number,
+            old: owner as u32,
+            ported: ported.contains(&function).then_some(function),
+            carried,
+            dropped,
+            added,
+            empty: st.size == 0,
+        };
+        let versions = &mut structs[current as usize].versions;
+        versions.push(version);
+        versions.sort_by_key(|v| v.number);
+    }
+    for (sid, index) in helpers {
+        let st = &h2.structs[sid as usize];
+        let supers = one_game_fields(h2, sid, super_of, &old_index, &list_of, h2_mask);
+        let mut used = HashSet::new();
+        let mut fields = Vec::new();
+        for f in &supers {
+            plan_field(schemas, merged, super_of, type_names, modules, index as usize, f, h2_mask, None, &mut used, &mut fields, lists);
+        }
+        let mut key = format!("halo2:{}", st.name);
+        if !keys_seen.insert(key.clone()) {
+            key = format!("{key}#{sid}");
+        }
+        // Helpers are pushed after every old version, in order: their plan
+        // index is their position.
+        debug_assert_eq!(structs.len() as u32, index);
+        structs.push(PlanStruct {
+            key,
+            type_name: type_names[index as usize].clone(),
+            module: modules[index as usize].clone(),
+            games: h2_mask,
+            doc: format!("halo2 `{}`, reached only from old struct versions.", st.name),
+            fields,
+            versions: Vec::new(),
+        });
+    }
+}
+
+/// A Halo 2 struct's fields as one-game super fields, for types only Halo 2's
+/// old versions have.
+fn one_game_fields(
+    h2: &GameSchema,
+    sid: StructId,
+    super_of: &HashMap<(Game, StructId), u32>,
+    old_index: &HashMap<StructId, u32>,
+    list_of: &HashMap<u32, usize>,
+    h2_mask: GameMask,
+) -> Vec<SuperField> {
+    let mut repeats: HashMap<String, u32> = HashMap::new();
+    let mut out = Vec::new();
+    for (i, f) in h2.structs[sid as usize].fields.iter().enumerate() {
+        if f.ty.is_editor_only() || f.ty.is_padding() {
+            continue;
+        }
+        let base = fold(&f.name.base);
+        let n = repeats.entry(base.clone()).or_insert(0);
+        let key = if *n == 0 { base.clone() } else { format!("{base}#{n}") };
+        *n += 1;
+        let element = h2.element_struct(f).and_then(|e| super_of.get(&(Game::Halo2, e)).or_else(|| old_index.get(&e))).map(|e| *e as usize);
+        let list = match f.def {
+            FieldDef::List(l) => list_of.get(&l).copied(),
+            _ => None,
+        };
+        out.push(SuperField {
+            key,
+            games: h2_mask,
+            per_game: vec![crate::merge::GameFieldRef { game: Game::Halo2, structure: sid, field: i as u32 }],
+            element,
+            list,
+        });
+    }
+    out
 }
