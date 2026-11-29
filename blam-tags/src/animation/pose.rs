@@ -145,7 +145,8 @@ impl Pose {
     /// Apply object-space parent-node corrections to this pose's frames
     /// and the leading `reference` frame — Foundry's
     /// `_apply_object_space_base_corrections`, used for Reach/H4 3D pose
-    /// overlays. No-op when `targets` is empty (e.g. all H3 overlays).
+    /// overlays and for H2/H3/ODST replacements, so a `JMOX` / `JMRX`
+    /// reimports to the same entries. No-op when `targets` is empty.
     ///
     /// Each target pins a node's object-space orientation to a fixed
     /// `(translation, rotation, scale)`; the node **and all its
@@ -176,7 +177,7 @@ impl Pose {
             if t.node_index < 0 || (t.node_index as usize) >= n {
                 continue;
             }
-            let target_index = object_space_target_index(t.node_index as usize, skeleton);
+            let target_index = object_space_target_index(t, skeleton);
             let matrix = Matrix4::from_loc_rot_scale(t.translation, t.rotation, t.scale);
             corrections.push((target_index, matrix));
         }
@@ -245,10 +246,21 @@ fn orientation_inverse(a: NodeTransform) -> NodeTransform {
     NodeTransform { rotation, translation: RealPoint3d { x: -t.i, y: -t.j, z: -t.k }, scale }
 }
 
-/// The node an object-space parent entry actually re-orients: the
-/// targeted node's parent, or the node itself when it is a root. Mirrors
-/// Foundry's `_object_space_parent_target_index`.
-fn object_space_target_index(node_index: usize, skeleton: &Skeleton) -> usize {
+/// The node whose object-space orientation an object-space parent entry
+/// stores, which the export pins to it.
+///
+/// The two tool generations name different nodes. H2, H3 and ODST (the
+/// entries with `component flags`) store the **parent** itself: their
+/// importers record an animated node's parent and that parent's
+/// orientation from the file's leading frame. Reach and Halo 4 store the
+/// **child** and the orientation of its parent, which is Foundry's
+/// `_object_space_parent_target_index`: the node's parent, or the node
+/// itself when it is a root. `node_index` must be in range.
+fn object_space_target_index(entry: &ObjectSpaceParentNode, skeleton: &Skeleton) -> usize {
+    let node_index = entry.node_index as usize;
+    if entry.components.is_some() {
+        return node_index;
+    }
     let parent = skeleton.nodes[node_index].parent;
     if parent < 0 || (parent as usize) >= skeleton.len() {
         node_index
@@ -888,5 +900,52 @@ mod tests {
         let mut reference = base.clone();
         exported.apply_object_space_corrections(&mut reference, &skeleton, &base, &object_space);
         assert_rotation(exported.frames[0][0].rotation, RealQuaternion::IDENTITY, "export re-orients the root");
+    }
+
+    #[test]
+    fn the_export_pins_the_node_each_game_stores_the_orientation_of() {
+        // root ── spine ── arm; only arm is animated, in rotation.
+        let skeleton = Skeleton {
+            nodes: vec![node("root", 1, -1, -1), node("spine", 2, -1, 0), node("arm", -1, -1, 1)],
+        };
+        let base = vec![
+            at([0.0, 0.0, 1.0], about_z(90.0)),
+            at([0.5, 0.0, 0.0], RealQuaternion::IDENTITY),
+            at([0.25, 0.0, 0.0], RealQuaternion::IDENTITY),
+        ];
+        let clip = clip((0, Vec::new()), (0b100, vec![about_z(25.0)]), (0, Vec::new()));
+        let entry = |components| ObjectSpaceParentNode {
+            node_index: 1,
+            translation: RealPoint3d { x: 0.0, y: 0.0, z: 3.0 },
+            rotation: about_z(-40.0),
+            scale: 1.0,
+            components,
+        };
+        let export = |entry: ObjectSpaceParentNode| {
+            let mut pose = clip.replacement_pose(&skeleton, &base);
+            let mut reference = base.clone();
+            pose.apply_object_space_corrections(&mut reference, &skeleton, &base, &[entry]);
+            (pose, reference)
+        };
+
+        // H2/H3/ODST: tool stores the named node's own orientation, read
+        // from the leading frame, so that node lands on it in every frame.
+        let components = OrientationComponents { rotation: true, translation: false, scale: false };
+        let (pose, reference) = export(entry(Some(components)));
+        for (frame, what) in [(&reference, "leading frame"), (&pose.frames[0], "body frame")] {
+            let spine = object_orientation(frame, &skeleton, 1);
+            assert_rotation(spine.rotation, about_z(-40.0), what);
+            assert_translation(spine.translation, [0.0, 0.0, 3.0], what);
+            assert_rotation(frame[0].rotation, about_z(90.0), "the root above it is not moved");
+        }
+        assert_rotation(pose.frames[0][2].rotation, about_z(25.0), "the animated child keeps its raw value");
+
+        // Reach/H4: the entry names the child, and its parent is pinned.
+        let (pose, reference) = export(entry(None));
+        for (frame, what) in [(&reference, "leading frame"), (&pose.frames[0], "body frame")] {
+            let root = object_orientation(frame, &skeleton, 0);
+            assert_rotation(root.rotation, about_z(-40.0), what);
+            assert_translation(root.translation, [0.0, 0.0, 3.0], what);
+        }
     }
 }

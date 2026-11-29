@@ -136,8 +136,7 @@ pub fn animations_to_dir(
             continue;
         }
 
-        let kind = jma_kind_for(group);
-        let filename = anim_filename(group.name.as_deref(), group.index, kind.extension());
+        let filename = anim_filename(group.name.as_deref(), group.index, jma_extension_for(group));
         let dest = dir.join(&filename);
         if seen.insert(dest.clone(), ()).is_some() {
             summary.warnings.push(format!(
@@ -612,6 +611,13 @@ pub fn jma_kind_for(group: &AnimationGroup<'_>) -> JmaKind {
         group.frame_info_type.as_deref(),
         group.world_relative,
     )
+}
+
+/// The file extension to write a gen3 animation group under: its
+/// [`jma_kind_for`] kind, as `JMOX` / `JMRX` when the group has
+/// `object-space parent nodes` ([`JmaKind::file_extension`]).
+pub fn jma_extension_for(group: &AnimationGroup<'_>) -> &'static str {
+    jma_kind_for(group).file_extension(!group.object_space_parents.is_empty())
 }
 
 /// Compose and write one gen3 animation group as a JMA-family file at

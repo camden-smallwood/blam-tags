@@ -64,7 +64,7 @@ use serde_json::json;
 
 use blam_tags::animation::classic::{CeAnimation, CeAnimations};
 use blam_tags::extract::animation::{
-    additional_node_data_is_object_space, build_defaults, halo_bone_reorientation, jma_kind_for,
+    additional_node_data_is_object_space, build_defaults, halo_bone_reorientation, jma_extension_for,
     ce_skeleton, resolve_animation_inputs, resolve_ce_animation_graph, sanitize,
     write_ce_group_jma, write_group_jma, CE_NO_SKELETON,
 };
@@ -217,14 +217,13 @@ pub fn run(
                     &destinations[i],
                     blam_tags::game::Game::of(jmad_tag).jma_version(),
                 )?;
-                let kind = jma_kind_for(group);
                 println!(
                     "{}: {} frames ({}+1) × {} bones [{}]  movement={:?}",
                     destinations[i].display(),
                     clip.frame_count.saturating_add(1),
                     clip.frame_count,
                     skeleton.len(),
-                    kind.extension(),
+                    jma_extension_for(group),
                     clip.movement.kind,
                 );
             }
@@ -385,7 +384,7 @@ fn resolve_destination(
 ) -> PathBuf {
     let ext = match format {
         Format::Json => "json",
-        Format::Jma => jma_kind_for(group).extension(),
+        Format::Jma => jma_extension_for(group),
     };
     let nested_filename = default_filename(group, ext);
     // `--flat` prefixes the stem onto the filename (e.g. multiple

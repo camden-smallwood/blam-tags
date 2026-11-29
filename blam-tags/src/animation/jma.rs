@@ -5,7 +5,9 @@
 //! (dx/dy/dyaw), JMZ (dx/dy/dz/dyaw), JMO (overlay), JMR
 //! (replacement), or JMW (world-relative). [`JmaKind::from_metadata`]
 //! picks the right kind from the animation's `animation type` ×
-//! `frame info type` × `internal flags / world relative` schema fields.
+//! `frame info type` × `internal flags / world relative` schema fields;
+//! an overlay or replacement with `object-space parent nodes` is named
+//! JMOX / JMRX ([`JmaKind::file_extension`]) and written as JMO / JMR.
 //!
 //! Halo→JMA conventions applied here:
 //! - **Translation `× 100`** (Halo world-units → JMA centimeter).
@@ -106,6 +108,24 @@ impl JmaKind {
             // so the writer folds it into the root bone.
             "dx,dy,dz,dyaw" | "dx,dy,dz,dangle-axis" | "x,y,z - absolute" => Self::Jmz,
             _ => Self::Jmm,
+        }
+    }
+
+    /// The file extension tool needs to rebuild this animation as it is.
+    ///
+    /// An overlay or replacement that carries `object-space parent
+    /// nodes` is `JMOX` / `JMRX`, everything else
+    /// [`extension`](Self::extension). Tool only fills that block for
+    /// the `x` extensions: the H2, H3 and ODST importers record it for
+    /// `jmrx` alone (flag `0x10` in H2, `0x20` in H3/ODST, passed to the
+    /// shared importer that `jmr` also calls), and Reach's for `jmox`
+    /// and `jmrx` (flag `0x20`). A plain `JMR` reimports with the block
+    /// empty, and the animation then plays without its retargeting.
+    pub fn file_extension(self, has_object_space_parents: bool) -> &'static str {
+        match self {
+            Self::Jmo if has_object_space_parents => "JMOX",
+            Self::Jmr if has_object_space_parents => "JMRX",
+            _ => self.extension(),
         }
     }
 
@@ -475,6 +495,17 @@ mod tests {
     }
 
     /// Halo CE's layout is what every game got before 16394 existed here.
+    #[test]
+    fn only_an_overlay_or_replacement_with_object_space_parents_takes_the_x_extension() {
+        assert_eq!(JmaKind::Jmr.file_extension(true), "JMRX");
+        assert_eq!(JmaKind::Jmo.file_extension(true), "JMOX");
+        assert_eq!(JmaKind::Jmr.file_extension(false), "JMR");
+        assert_eq!(JmaKind::Jmo.file_extension(false), "JMO");
+        for kind in [JmaKind::Jmm, JmaKind::Jma, JmaKind::Jmt, JmaKind::Jmz, JmaKind::Jmw] {
+            assert_eq!(kind.file_extension(true), kind.extension(), "{kind:?}");
+        }
+    }
+
     #[test]
     fn version_16392_keeps_the_parent_relative_layout() {
         let text = write(16392);

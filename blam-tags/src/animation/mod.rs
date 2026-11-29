@@ -311,7 +311,9 @@ pub struct SharedStaticPool {
 /// `_object_space_parent_orientation_transform`.
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectSpaceParentNode {
-    /// Skeleton node index this entry targets.
+    /// Skeleton node index this entry targets: in H2/H3/ODST the node
+    /// whose orientation is stored (the parent of the animated nodes),
+    /// in Reach/H4 an animated node whose parent's orientation is stored.
     pub node_index: i16,
     pub translation: RealPoint3d,
     pub rotation: RealQuaternion,
