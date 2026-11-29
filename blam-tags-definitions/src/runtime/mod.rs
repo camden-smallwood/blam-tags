@@ -14,9 +14,11 @@
 
 mod convert;
 mod encode;
+mod units;
 mod values;
 
 pub use encode::*;
+pub use units::*;
 pub use values::*;
 
 pub(crate) use convert::integer;

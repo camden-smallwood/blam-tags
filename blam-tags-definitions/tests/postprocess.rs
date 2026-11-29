@@ -9,7 +9,7 @@ use blam_tags::TagFile;
 use blam_tags::game::GameId;
 use blam_tags_definitions::items::weapon_definitions::WeaponDefinition;
 use blam_tags_definitions::postprocess::PostprocessReport;
-use blam_tags_definitions::runtime::TagStructDecode;
+use blam_tags_definitions::runtime::{PerSecond, TagStructDecode};
 
 fn walk(root: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -26,25 +26,26 @@ fn rate(time: f32) -> f32 {
     if time <= 0.0001 { 30.0 } else { 1.0 / time }
 }
 
-/// Every barrel runtime rate with the time it comes from.
+/// Every barrel runtime rate (per second) with the time it comes from.
 fn rates(w: &WeaponDefinition) -> Vec<(&'static str, Option<f32>, f32)> {
     let mut out = Vec::new();
+    let r = |v: Option<PerSecond>| v.map(PerSecond::get);
     for b in w.barrels.iter().flatten() {
         if let Some(f) = &b.firing {
-            out.push(("rate of fire acceleration", b.runtime_rate_of_fire_acceleration_rate, f.rate_of_fire_acceleration_time));
-            out.push(("rate of fire deceleration", b.runtime_rate_of_fire_deceleration_rate, f.rate_of_fire_deceleration_time));
+            out.push(("rate of fire acceleration", r(b.runtime_rate_of_fire_acceleration_rate), f.rate_of_fire_acceleration_time.get()));
+            out.push(("rate of fire deceleration", r(b.runtime_rate_of_fire_deceleration_rate), f.rate_of_fire_deceleration_time.get()));
         }
         if let Some(e) = &b.firing_error {
-            out.push(("error acceleration", b.runtime_error_acceleration_rate, e.error_acceleration_time.unwrap_or(0.0)));
-            out.push(("error deceleration", b.runtime_error_deceleration_rate, e.error_deceleration_time));
+            out.push(("error acceleration", r(b.runtime_error_acceleration_rate), e.error_acceleration_time.unwrap_or_default().get()));
+            out.push(("error deceleration", r(b.runtime_error_deceleration_rate), e.error_deceleration_time.get()));
         }
         if let Some(d) = &b.dual_weapon_error {
-            out.push(("dual error acceleration", Some(d.runtime_dual_error_acceleration_rate), d.dual_error_acceleration_time));
-            out.push(("dual error deceleration", Some(d.runtime_dual_error_deceleration_rate), d.dual_error_deceleration_time));
+            out.push(("dual error acceleration", Some(d.runtime_dual_error_acceleration_rate.get()), d.dual_error_acceleration_time.get()));
+            out.push(("dual error deceleration", Some(d.runtime_dual_error_deceleration_rate.get()), d.dual_error_deceleration_time.get()));
         }
-        out.push(("angle change acceleration", b.runtime_angle_change_acceleration_rate, b.angle_change_acceleration_time.unwrap_or(0.0)));
-        out.push(("illumination recovery", b.runtime_illumination_recovery_rate, b.illumination_recovery_time));
-        out.push(("ejection port recovery", b.runtime_ejection_port_recovery_rate, b.ejection_port_recovery_time));
+        out.push(("angle change acceleration", r(b.runtime_angle_change_acceleration_rate), b.angle_change_acceleration_time.unwrap_or_default().get()));
+        out.push(("illumination recovery", r(b.runtime_illumination_recovery_rate), b.illumination_recovery_time.get()));
+        out.push(("ejection port recovery", r(b.runtime_ejection_port_recovery_rate), b.ejection_port_recovery_time.get()));
     }
     out
 }
@@ -67,7 +68,7 @@ fn halo1_weapon_postprocess_fills_the_trigger_rates() {
         let (mut w, _) = WeaponDefinition::decode_root(tag.root(), GameId::HaloCe);
         weapons += 1;
         for t in w.triggers.iter().flatten() {
-            nonzero_on_disk += [t.runtime_illumination_recovery_time, t.runtime_ejection_port_recovery_time, t.runtime_rate_of_fire_acceleration_time].iter().filter(|v| **v != 0.0).count();
+            nonzero_on_disk += [t.runtime_illumination_recovery_time, t.runtime_ejection_port_recovery_time, t.runtime_rate_of_fire_acceleration_time].iter().filter(|v| v.get() != 0.0).count();
         }
         let mut report = PostprocessReport::default();
         w.postprocess(GameId::HaloCe, &mut report);
@@ -82,6 +83,7 @@ fn halo1_weapon_postprocess_fills_the_trigger_rates() {
                 ("error deceleration", t.runtime_error_deceleration_time, t.deceleration_time_2),
             ] {
                 checked += 1;
+                let (runtime, time) = (runtime.get(), time.get());
                 if runtime != per_tick(time) {
                     failures.push(format!("{}: {name} {runtime} for time {time}", path.display()));
                 }

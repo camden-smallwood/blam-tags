@@ -16,6 +16,19 @@
 #[tag(field = "error_angle_2", halo2 = "errorangle#1")]
 #[tag(field = "angle_change_acceleration_time", halo2 = "accelerationtime#3")]
 #[tag(field = "angle_change_deceleration_time", halo2 = "decelerationtime#3")]
+// Times whose markup gives no unit (their help text says seconds), and the
+// runtime rates tool fills from times (per second from Halo 3 on).
+#[tag(field = "ejection_port_recovery_time", unit = "Seconds")]
+#[tag(field = "illumination_recovery_time", unit = "Seconds")]
+#[tag(field = "runtime_angle_change_acceleration_rate", unit = "PerSecond")]
+#[tag(field = "runtime_angle_change_deceleration_rate", unit = "PerSecond")]
+#[tag(field = "runtime_illumination_recovery_rate", unit = "PerSecond")]
+#[tag(field = "runtime_ejection_port_recovery_rate", unit = "PerSecond")]
+#[tag(field = "runtime_rate_of_fire_acceleration_rate", unit = "PerSecond")]
+#[tag(field = "runtime_rate_of_fire_deceleration_rate", unit = "PerSecond")]
+#[tag(field = "runtime_error_acceleration_rate", unit = "PerSecond")]
+#[tag(field = "runtime_error_deceleration_rate", unit = "PerSecond")]
+#[tag(field = "runtime_dual_wield_error_deceleration_rate", unit = "PerSecond")]
 pub struct WeaponBarrelDefinition {}
 
 /// Halo 2's error section: the second of its barrel's repeats.
@@ -29,12 +42,34 @@ pub struct WeaponBarrelFiringErrorStruct {}
 #[tag_definition(key = "8d5bb4284c45122a54508fada573ed8c")]
 #[tag(field = "dual_error_acceleration_time", halo2 = "accelerationtime#2")]
 #[tag(field = "dual_error_deceleration_time", halo2 = "decelerationtime#2")]
+#[tag(field = "runtime_dual_error_acceleration_rate", unit = "PerSecond")]
+#[tag(field = "runtime_dual_error_deceleration_rate", unit = "PerSecond")]
 pub struct WeaponBarrelDualWeaponErrorStruct {}
+
+/// The power on/off velocities tool fills from the power times.
+#[tag_definition(key = "66fbc6ffc84e908860918db9de7c0afa")]
+#[tag(field = "runtime_weapon_power_on_velocity", unit = "PerSecond")]
+#[tag(field = "runtime_weapon_power_off_velocity", unit = "PerSecond")]
+pub struct WeaponDefinition {}
+
+/// Halo CE's trigger: its recovery times (seconds, by their help text) and the
+/// runtime rates tool fills per tick — `runtime_*_time` in Bungie's
+/// `weapon_trigger_definition`, though they hold rates.
+#[tag_definition(key = "halo1:triggers_struct")]
+#[tag(field = "ejection_port_recovery_time", unit = "Seconds")]
+#[tag(field = "illumination_recovery_time", unit = "Seconds")]
+#[tag(field = "runtime_illumination_recovery_time", unit = "PerTick")]
+#[tag(field = "runtime_ejection_port_recovery_time", unit = "PerTick")]
+#[tag(field = "runtime_rate_of_fire_acceleration_time", unit = "PerTick")]
+#[tag(field = "runtime_rate_of_fire_deceleration_time", unit = "PerTick")]
+#[tag(field = "runtime_error_acceleration_time", unit = "PerTick")]
+#[tag(field = "runtime_error_deceleration_time", unit = "PerTick")]
+pub struct TriggersStruct {}
 
 /// A runtime rate from a time: `1/time`, or 30 per second for a time of
 /// (nearly) zero (Halo 3 tool `0x140DB9470`).
-fn rate(time: f32) -> f32 {
-    if time <= 0.0001 { 30.0 } else { 1.0 / time }
+fn rate(time: crate::runtime::Seconds) -> crate::runtime::PerSecond {
+    if time.get() <= 0.0001 { crate::runtime::PerSecond(30.0) } else { time.rate() }
 }
 
 impl WeaponDefinition {
@@ -73,7 +108,10 @@ impl WeaponDefinition {
             m.rounds_total_initial = m.rounds_total_initial.min(m.rounds_total_maximum);
         }
         self.zoom_level_count = self.zoom_level_count.clamp(0, 4);
-        let velocity = |time: Option<f32>| Some(match time.unwrap_or(0.0) { t if t == 0.0 => 1.0, t => 1.0 / t });
+        let velocity = |time: Option<crate::runtime::Seconds>| {
+            let t = time.unwrap_or_default();
+            Some(if t.get() == 0.0 { crate::runtime::PerSecond(1.0) } else { t.rate() })
+        };
         self.runtime_weapon_power_on_velocity = velocity(self.weapon_power_on_time);
         self.runtime_weapon_power_off_velocity = velocity(self.weapon_power_off_time);
         let magazines = self.magazines.len();
@@ -89,15 +127,15 @@ impl WeaponDefinition {
                 b.runtime_rate_of_fire_deceleration_rate = Some(rate(f.rate_of_fire_deceleration_time));
             }
             if let Some(e) = &b.firing_error {
-                b.runtime_error_acceleration_rate = Some(rate(e.error_acceleration_time.unwrap_or(0.0)));
+                b.runtime_error_acceleration_rate = Some(rate(e.error_acceleration_time.unwrap_or_default()));
                 b.runtime_error_deceleration_rate = Some(rate(e.error_deceleration_time));
             }
             if let Some(d) = &mut b.dual_weapon_error {
                 d.runtime_dual_error_acceleration_rate = rate(d.dual_error_acceleration_time);
                 d.runtime_dual_error_deceleration_rate = rate(d.dual_error_deceleration_time);
             }
-            b.runtime_angle_change_acceleration_rate = Some(rate(b.angle_change_acceleration_time.unwrap_or(0.0)));
-            b.runtime_angle_change_deceleration_rate = Some(rate(b.angle_change_deceleration_time.unwrap_or(0.0)));
+            b.runtime_angle_change_acceleration_rate = Some(rate(b.angle_change_acceleration_time.unwrap_or_default()));
+            b.runtime_angle_change_deceleration_rate = Some(rate(b.angle_change_deceleration_time.unwrap_or_default()));
             b.runtime_illumination_recovery_rate = Some(rate(b.illumination_recovery_time));
             b.runtime_ejection_port_recovery_rate = Some(rate(b.ejection_port_recovery_time));
         }
@@ -106,8 +144,9 @@ impl WeaponDefinition {
 
 /// A Halo CE runtime rate from a time: per tick, `(1/30)/time`, or 1 for a
 /// time of (nearly) zero (CE tool `sub_4A5930`). Unlike Halo 3's per second.
-fn rate_per_tick(time: f32) -> f32 {
-    if time <= 0.0001 { 1.0 } else { (1.0 / 30.0) / time }
+fn rate_per_tick(time: crate::runtime::Seconds) -> crate::runtime::PerTick {
+    // Tool's own expression; `(1/t)/30` differs in the last bit.
+    if time.get() <= 0.0001 { crate::runtime::PerTick(1.0) } else { crate::runtime::PerTick((1.0 / 30.0) / time.get()) }
 }
 
 impl WeaponDefinition {

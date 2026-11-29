@@ -243,6 +243,39 @@ fn plain_type(ty: FieldType) -> Option<&'static str> {
     })
 }
 
+/// A real field's unit, from each game's type and `:units`: an `angle` is
+/// stored in radians; a `real` takes its markup's unit. Games without a unit
+/// don't decide; games that disagree leave a plain `f32`.
+fn unit_type<'a>(fields: impl Iterator<Item = (FieldType, Option<&'a str>)>) -> &'static str {
+    let mut found: Option<&'static str> = None;
+    for (ty, units) in fields {
+        let units = units.map(|u| u.trim().trim_end_matches(['*', '!', '^']).trim().to_ascii_lowercase());
+        let unit = match (ty, units.as_deref()) {
+            (FieldType::Angle, Some("degrees per second")) => Some("crate::runtime::RadiansPerSecond"),
+            (FieldType::Angle, _) => Some("crate::runtime::Radians"),
+            (_, Some("seconds" | "second" | "s" | "secs" | "sec")) => Some("crate::runtime::Seconds"),
+            (_, Some("world units" | "world unit" | "wu" | "wus")) => Some("crate::runtime::WorldUnits"),
+            (_, Some("world units per second" | "wu/s" | "wu per second")) => Some("crate::runtime::WorldUnitsPerSecond"),
+            (_, Some("world units per second squared" | "wu/s/s" | "wu/s^2")) => Some("crate::runtime::WorldUnitsPerSecondSquared"),
+            (_, Some("wu/tick" | "world units per tick")) => Some("crate::runtime::WorldUnitsPerTick"),
+            // A real in degrees isn't an angle: its own unit, so it can't merge
+            // with a game that stores the field in radians.
+            (_, Some("degrees")) => Some("degrees"),
+            _ => None,
+        };
+        match (found, unit) {
+            (_, None) => {}
+            (None, Some(u)) => found = Some(u),
+            (Some(a), Some(b)) if a == b => {}
+            _ => return "f32",
+        }
+    }
+    match found {
+        Some(u) if u.starts_with("crate::") => u,
+        _ => "f32",
+    }
+}
+
 fn integer_type(types: &[FieldType]) -> &'static str {
     use FieldType as F;
     let width = types
@@ -456,7 +489,7 @@ fn plan_field(
         let types: Vec<FieldType> = refs.iter().map(|r| game_field(r).ty).collect();
         let ty = match *class {
             "integer" => PlanType::Plain(integer_type(&types).to_owned()),
-            "real" => PlanType::Plain("f32".to_owned()),
+            "real" => PlanType::Plain(unit_type(refs.iter().map(|r| game_field(r)).map(|f| (f.ty, f.name.units.as_deref()))).to_owned()),
             "aggregate" => match f.element {
                 Some(e) if types.iter().all(|t| *t == FieldType::Struct) => PlanType::Struct(e as u32),
                 Some(e) => PlanType::Vec(e as u32),

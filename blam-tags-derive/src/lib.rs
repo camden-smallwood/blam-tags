@@ -151,6 +151,9 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
     // game's names for the field, replacing or adding its binding (`.` binds the
     // enclosing struct, tool's `{.}`).
     let mut overrides: Vec<(String, Game, Vec<String>)> = Vec::new();
+    // `#[tag(field = "x", unit = "PerTick")]`: the unit of a real field the
+    // markup doesn't give one (runtime fields).
+    let mut units: Vec<(String, String)> = Vec::new();
     let mut attrs: Vec<&syn::Attribute> = Vec::new();
     for attr in item.attrs.iter() {
         if !attr.path().is_ident("tag") {
@@ -158,12 +161,21 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
             continue;
         }
         let mut field: Option<String> = None;
+        let mut unit: Option<String> = None;
         let mut per_game: Vec<(Game, Vec<String>)> = Vec::new();
         let result = attr.parse_nested_meta(|meta| {
             let key = meta.path.get_ident().map(|i| i.to_string()).unwrap_or_default();
             let value = meta.value()?.parse::<LitStr>()?.value();
             if key == "field" {
                 field = Some(value);
+                return Ok(());
+            }
+            if key == "unit" {
+                const UNITS: [&str; 9] = ["Seconds", "PerSecond", "PerTick", "WorldUnits", "WorldUnitsPerSecond", "WorldUnitsPerSecondSquared", "WorldUnitsPerTick", "Radians", "RadiansPerSecond"];
+                if !UNITS.contains(&value.as_str()) {
+                    return Err(meta.error(format!("unknown unit `{value}`; one of {}", UNITS.join(", "))));
+                }
+                unit = Some(value);
                 return Ok(());
             }
             match Game::ALL.iter().find(|g| g.short() == key) {
@@ -191,11 +203,24 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         for (g, names) in per_game {
             overrides.push((field.clone(), g, names));
         }
+        if let Some(unit) = unit {
+            let planned = s.fields.iter().find(|f| f.ident.trim_start_matches("r#") == field).map(|f| &f.ty);
+            if !matches!(planned, Some(PlanType::Plain(t)) if t == "f32") {
+                return error(attr.span(), format!("`{field}` isn't a plain real; its unit comes from the definitions"));
+            }
+            units.push((field.clone(), unit));
+        }
     }
     for f in &s.fields {
-        let ty = match field_type(plan, f) {
-            Ok(t) => t,
-            Err(e) => return error(name.span(), e),
+        let ty = match units.iter().find(|(field, _)| *field == f.ident.trim_start_matches("r#")) {
+            Some((_, unit)) => {
+                let unit = ident(unit);
+                if f.games.is_some() { quote! { ::std::option::Option<crate::runtime::#unit> } } else { quote! { crate::runtime::#unit } }
+            }
+            None => match field_type(plan, f) {
+                Ok(t) => t,
+                Err(e) => return error(name.span(), e),
+            },
         };
         let id = ident(&f.ident);
         let doc = &f.doc;
