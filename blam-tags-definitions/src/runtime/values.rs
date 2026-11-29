@@ -41,6 +41,10 @@ impl TagDecode for TagReference {
     fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
         match field.value() {
             Some(TagFieldData::TagReference(r)) => match r.group_tag_and_name {
+                // A reference with no path points at nothing, whatever group
+                // it was saved with (classic tags keep `phys` on an empty
+                // reference; written back it is NONE).
+                Some((_, p)) if p.is_empty() => TagReference::default(),
                 Some((group, p)) => TagReference { group: Some(group), path: p },
                 None => TagReference::default(),
             },

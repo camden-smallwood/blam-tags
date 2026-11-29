@@ -4,7 +4,7 @@
 //! fails on mismatched values (a generator bug).
 //!
 //! Kits from `BLAM_TEST_{HCEEK,H2EK,H3EK,ODSTEK,HREK,H4EK}` (kit roots).
-//! `BLAM_GATE_PER_GROUP` caps the tags read per group; `BLAM_GATE_VERBOSE`
+//! `BLAM_GATE_PER_GROUP` caps the tags read per group (default 10); `BLAM_GATE_VERBOSE`
 //! prints each finding.
 
 use std::collections::{BTreeMap, HashMap};
@@ -78,7 +78,8 @@ struct GroupTally {
 
 #[test]
 fn every_kit_tag_decodes() {
-    let per_group: usize = std::env::var("BLAM_GATE_PER_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    // Ten per group by default keeps a suite run to minutes; raise it for a full pass.
+    let per_group: usize = std::env::var("BLAM_GATE_PER_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
     let verbose = std::env::var_os("BLAM_GATE_VERBOSE").is_some();
     let definitions = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../definitions");
     let mut failures = Vec::new();

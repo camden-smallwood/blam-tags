@@ -199,6 +199,14 @@ impl<T: TagEncode> TagEncode for Option<T> {
             v.encode(field, member, path, cx);
         }
     }
+
+    fn encode_enclosing(&self, s: &mut TagStructMut<'_>, slots: &FieldSlots, path: &str, cx: &mut EncodeContext) -> bool {
+        match self {
+            Some(v) => v.encode_enclosing(s, slots, path, cx),
+            // Nothing to place: not a loss.
+            None => true,
+        }
+    }
 }
 
 /// An integer as the target field's own integer type.
@@ -409,5 +417,22 @@ impl TagEncode for math::RealBounds {
             _ => None,
         };
         set(&mut field, data, path, cx);
+    }
+}
+
+/// A decoded tag of some group, held without knowing its type
+/// (`decode_group`): it can show itself and write itself into a tag.
+pub trait TagGroupValue: std::any::Any + std::fmt::Debug {
+    fn encode_root(&self, root: TagStructMut<'_>, game: GameId) -> EncodeReport;
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+impl<T: TagStructEncode + std::fmt::Debug + 'static> TagGroupValue for T {
+    fn encode_root(&self, root: TagStructMut<'_>, game: GameId) -> EncodeReport {
+        TagStructEncode::encode_root(self, root, game)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }

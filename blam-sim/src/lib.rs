@@ -2,8 +2,8 @@
 //! Halo 3, ODST, Reach, Halo 4 and Halo 2 Anniversary.
 //!
 //! The crate starts as a single-object simulator for Baboon's model preview and
-//! grows into a world that holds many objects. It reads tags only through
-//! `blam-tags`' decoded definitions and never writes a tag.
+//! grows into a world that holds many objects. It reads tags only through the
+//! generated definitions (`blam-tags-definitions`) and never writes a tag.
 //!
 //! # Organization
 //!
@@ -25,6 +25,7 @@
 //!   states.
 //! - [`sound`]: the game side of the sound engine, which hands voices to a mixer.
 //! - [`camera`]: the director and its cameras.
+//! - [`tag_files`]: tags read and decoded on demand, kept for the world.
 //!
 //! Where games behave alike, one implementation serves them; where game code
 //! differs, the difference lives beside it, named by game, and cites the
@@ -47,4 +48,5 @@ pub mod motor;
 pub mod objects;
 pub mod physics;
 pub mod sound;
+pub mod tag_files;
 pub mod units;
