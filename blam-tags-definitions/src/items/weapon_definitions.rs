@@ -54,6 +54,10 @@ impl WeaponDefinition {
     /// at an offset the research mapped onto Ares' layout without confirming
     /// the field.
     pub fn postprocess(&mut self, game: ::blam_tags::game::GameId, report: &mut crate::postprocess::PostprocessReport) {
+        if game == ::blam_tags::game::GameId::HaloCe {
+            self.postprocess_halo1(report);
+            return;
+        }
         if !matches!(game, ::blam_tags::game::GameId::Halo3 | ::blam_tags::game::GameId::Halo3Odst) {
             report.not_ported.push(format!("weapon: {}", game.as_str()));
             return;
@@ -96,6 +100,49 @@ impl WeaponDefinition {
             b.runtime_angle_change_deceleration_rate = Some(rate(b.angle_change_deceleration_time.unwrap_or(0.0)));
             b.runtime_illumination_recovery_rate = Some(rate(b.illumination_recovery_time));
             b.runtime_ejection_port_recovery_rate = Some(rate(b.ejection_port_recovery_time));
+        }
+    }
+}
+
+/// A Halo CE runtime rate from a time: per tick, `(1/30)/time`, or 1 for a
+/// time of (nearly) zero (CE tool `sub_4A5930`). Unlike Halo 3's per second.
+fn rate_per_tick(time: f32) -> f32 {
+    if time <= 0.0001 { 1.0 } else { (1.0 / 30.0) / time }
+}
+
+impl WeaponDefinition {
+    /// Halo CE tool's weapon postprocess (`sub_4A5930`,
+    /// `docs/object-simulator-research/w2-ce-weapons.md`): each magazine's
+    /// `rounds reloaded` below 0 becomes its loaded maximum; each trigger's
+    /// invalid magazine index is NONE, 0 projectiles per shot is 1, and its
+    /// runtime rates — named `runtime_*_time` in Bungie's
+    /// `weapon_trigger_definition` (HCEX) though they hold rates — are
+    /// [`rate_per_tick`] of the illumination, ejection port, rate of fire and
+    /// error times.
+    fn postprocess_halo1(&mut self, report: &mut crate::postprocess::PostprocessReport) {
+        report.applied.push("weapon: haloce tool sub_4A5930".to_owned());
+        for m in &mut self.magazines {
+            if m.rounds_reloaded < 0 {
+                m.rounds_reloaded = m.rounds_loaded_maximum;
+            }
+        }
+        let magazines = self.magazines.len();
+        for t in self.triggers.iter_mut().flatten() {
+            if t.magazine.index.is_some_and(|i| i as usize >= magazines) {
+                t.magazine = crate::runtime::TagBlockIndex::new(None);
+            }
+            if t.projectiles_per_shot == 0 {
+                t.projectiles_per_shot = 1;
+            }
+            t.runtime_illumination_recovery_time = rate_per_tick(t.illumination_recovery_time);
+            t.runtime_ejection_port_recovery_time = rate_per_tick(t.ejection_port_recovery_time);
+            // The trigger's first acceleration/deceleration pair is its rate of
+            // fire's, the second its error's (`weapon_trigger_definition` +12,
+            // +16, +56, +60).
+            t.runtime_rate_of_fire_acceleration_time = rate_per_tick(t.acceleration_time);
+            t.runtime_rate_of_fire_deceleration_time = rate_per_tick(t.deceleration_time);
+            t.runtime_error_acceleration_time = rate_per_tick(t.acceleration_time_2);
+            t.runtime_error_deceleration_time = rate_per_tick(t.deceleration_time_2);
         }
     }
 }

@@ -50,6 +50,50 @@ fn rates(w: &WeaponDefinition) -> Vec<(&'static str, Option<f32>, f32)> {
 }
 
 #[test]
+fn halo1_weapon_postprocess_fills_the_trigger_rates() {
+    use blam_tags::classic::read_classic_tag_file;
+    use blam_tags::layout::TagLayout;
+    let Some(root) = std::env::var_os("BLAM_TEST_HCEEK").map(PathBuf::from) else {
+        eprintln!("skipped: no BLAM_TEST_HCEEK");
+        return;
+    };
+    let layout = TagLayout::from_json(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../definitions/haloce_mcc/weapon.json")).unwrap();
+    let per_tick = |t: f32| if t <= 0.0001 { 1.0 } else { (1.0 / 30.0) / t };
+    let mut files = Vec::new();
+    walk(&root.join("tags"), &mut files);
+    let (mut weapons, mut nonzero_on_disk, mut checked, mut failures) = (0, 0, 0, Vec::new());
+    for path in &files {
+        let Some(tag) = std::fs::read(path).ok().and_then(|b| read_classic_tag_file(&b, layout.clone()).ok()) else { continue };
+        let (mut w, _) = WeaponDefinition::decode_root(tag.root(), GameId::HaloCe);
+        weapons += 1;
+        for t in w.triggers.iter().flatten() {
+            nonzero_on_disk += [t.runtime_illumination_recovery_time, t.runtime_ejection_port_recovery_time, t.runtime_rate_of_fire_acceleration_time].iter().filter(|v| **v != 0.0).count();
+        }
+        let mut report = PostprocessReport::default();
+        w.postprocess(GameId::HaloCe, &mut report);
+        assert_eq!(report.applied, ["weapon: haloce tool sub_4A5930"]);
+        for t in w.triggers.iter().flatten() {
+            for (name, runtime, time) in [
+                ("illumination", t.runtime_illumination_recovery_time, t.illumination_recovery_time),
+                ("ejection port", t.runtime_ejection_port_recovery_time, t.ejection_port_recovery_time),
+                ("rate of fire acceleration", t.runtime_rate_of_fire_acceleration_time, t.acceleration_time),
+                ("rate of fire deceleration", t.runtime_rate_of_fire_deceleration_time, t.deceleration_time),
+                ("error acceleration", t.runtime_error_acceleration_time, t.acceleration_time_2),
+                ("error deceleration", t.runtime_error_deceleration_time, t.deceleration_time_2),
+            ] {
+                checked += 1;
+                if runtime != per_tick(time) {
+                    failures.push(format!("{}: {name} {runtime} for time {time}", path.display()));
+                }
+            }
+        }
+    }
+    eprintln!("BLAM_TEST_HCEEK: {weapons} weapons; {nonzero_on_disk} trigger runtime rates nonzero on disk; {checked} rates checked");
+    assert!(weapons > 0 && nonzero_on_disk == 0, "loose CE tags should hold no runtime rates");
+    assert!(failures.is_empty(), "{:#?}", &failures[..failures.len().min(10)]);
+}
+
+#[test]
 fn halo3_weapon_postprocess_fills_the_runtime_rates() {
     let mut failures = Vec::new();
     for (env, game) in [("BLAM_TEST_H3EK", GameId::Halo3), ("BLAM_TEST_ODSTEK", GameId::Halo3Odst), ("BLAM_TEST_HREK", GameId::HaloReach)] {
