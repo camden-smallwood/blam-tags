@@ -30,3 +30,72 @@ pub struct WeaponBarrelFiringErrorStruct {}
 #[tag(field = "dual_error_acceleration_time", halo2 = "accelerationtime#2")]
 #[tag(field = "dual_error_deceleration_time", halo2 = "decelerationtime#2")]
 pub struct WeaponBarrelDualWeaponErrorStruct {}
+
+/// A runtime rate from a time: `1/time`, or 30 per second for a time of
+/// (nearly) zero (Halo 3 tool `0x140DB9470`).
+fn rate(time: f32) -> f32 {
+    if time <= 0.0001 { 30.0 } else { 1.0 / time }
+}
+
+impl WeaponDefinition {
+    /// Tool's weapon postprocess. Ported for Halo 3 and ODST, from H3 MCC
+    /// tool `sub_140DB9470` (`docs/object-simulator-research/w2/h3/tool_weapon_postprocess.txt`):
+    ///
+    /// - each magazine: `rounds reloaded` below 0 becomes the loaded maximum;
+    ///   the loaded maximum is at least 0; the total maximum at least the loaded
+    ///   maximum; the inventory maximum is total − loaded; the initial total is
+    ///   at most the total maximum;
+    /// - the zoom level count is clamped to 0–4;
+    /// - power on/off velocity is `1/time` (1 for a time of 0);
+    /// - each barrel: an invalid magazine index is NONE, 0 projectiles per shot
+    ///   is 1, and every runtime rate is [`rate`] of its time.
+    ///
+    /// Not applied: tool also defaults the active camo ding to 0.1 when 0, but
+    /// at an offset the research mapped onto Ares' layout without confirming
+    /// the field.
+    pub fn postprocess(&mut self, game: ::blam_tags::game::GameId, report: &mut crate::postprocess::PostprocessReport) {
+        if !matches!(game, ::blam_tags::game::GameId::Halo3 | ::blam_tags::game::GameId::Halo3Odst) {
+            report.not_ported.push(format!("weapon: {}", game.as_str()));
+            return;
+        }
+        report.applied.push("weapon: halo3 tool 0x140DB9470".to_owned());
+        for m in &mut self.magazines {
+            if m.rounds_reloaded < 0 {
+                m.rounds_reloaded = m.rounds_loaded_maximum;
+            }
+            m.rounds_loaded_maximum = m.rounds_loaded_maximum.max(0);
+            m.rounds_total_maximum = m.rounds_total_maximum.max(m.rounds_loaded_maximum);
+            m.rounds_inventory_maximum = Some(m.rounds_total_maximum - m.rounds_loaded_maximum);
+            m.rounds_total_initial = m.rounds_total_initial.min(m.rounds_total_maximum);
+        }
+        self.zoom_level_count = self.zoom_level_count.clamp(0, 4);
+        let velocity = |time: Option<f32>| Some(match time.unwrap_or(0.0) { t if t == 0.0 => 1.0, t => 1.0 / t });
+        self.runtime_weapon_power_on_velocity = velocity(self.weapon_power_on_time);
+        self.runtime_weapon_power_off_velocity = velocity(self.weapon_power_off_time);
+        let magazines = self.magazines.len();
+        for b in self.barrels.iter_mut().flatten() {
+            if b.magazine_index.index.is_some_and(|i| i as usize >= magazines) {
+                b.magazine_index = crate::runtime::TagBlockIndex::new(None);
+            }
+            if b.projectiles_per_shot == 0 {
+                b.projectiles_per_shot = 1;
+            }
+            if let Some(f) = &b.firing {
+                b.runtime_rate_of_fire_acceleration_rate = Some(rate(f.rate_of_fire_acceleration_time));
+                b.runtime_rate_of_fire_deceleration_rate = Some(rate(f.rate_of_fire_deceleration_time));
+            }
+            if let Some(e) = &b.firing_error {
+                b.runtime_error_acceleration_rate = Some(rate(e.error_acceleration_time.unwrap_or(0.0)));
+                b.runtime_error_deceleration_rate = Some(rate(e.error_deceleration_time));
+            }
+            if let Some(d) = &mut b.dual_weapon_error {
+                d.runtime_dual_error_acceleration_rate = rate(d.dual_error_acceleration_time);
+                d.runtime_dual_error_deceleration_rate = rate(d.dual_error_deceleration_time);
+            }
+            b.runtime_angle_change_acceleration_rate = Some(rate(b.angle_change_acceleration_time.unwrap_or(0.0)));
+            b.runtime_angle_change_deceleration_rate = Some(rate(b.angle_change_deceleration_time.unwrap_or(0.0)));
+            b.runtime_illumination_recovery_rate = Some(rate(b.illumination_recovery_time));
+            b.runtime_ejection_port_recovery_rate = Some(rate(b.ejection_port_recovery_time));
+        }
+    }
+}

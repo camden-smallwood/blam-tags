@@ -1,5 +1,6 @@
 //! Tags for the simulation: read from a kit on demand, decoded once through
-//! their group's generated type (`blam_tags_definitions`), and kept. The
+//! their group's generated type (`blam_tags_definitions`), postprocessed as
+//! tool does on load, and kept. The
 //! simulation follows a definition's references through here and never parses
 //! a tag itself.
 //!
@@ -15,6 +16,7 @@ use blam_tags::classic::{ClassicEngine, read_classic_tag_file};
 use blam_tags::fields::format_group_tag;
 use blam_tags::game::GameId;
 use blam_tags::layout::TagLayout;
+use blam_tags_definitions::postprocess::{PostprocessReport, postprocess_group};
 use blam_tags_definitions::runtime::{DecodeReport, TagGroupValue, TagReference};
 
 /// A tag decoded through its group's type.
@@ -26,6 +28,9 @@ pub struct LoadedTag {
     pub value: Box<dyn TagGroupValue>,
     /// What decoding couldn't bind (layout drift, unknown options…).
     pub report: DecodeReport,
+    /// Tool's postprocess, run after decoding: what it filled in, and for
+    /// which groups this game has none ported yet.
+    pub postprocess: PostprocessReport,
 }
 
 impl LoadedTag {
@@ -134,9 +139,11 @@ impl TagCache {
             }
             None => TagFile::read_from_bytes(&bytes).map_err(|e| TagLoadError::Unreadable(file.clone(), e.to_string()))?,
         };
-        let (value, report) =
+        let (mut value, report) =
             blam_tags_definitions::decode_group(group, self.game, tag.root()).ok_or_else(|| TagLoadError::NoType(group.to_owned()))?;
-        Ok(LoadedTag { group: group.to_owned(), path: path.to_owned(), value, report })
+        let mut postprocess = PostprocessReport::default();
+        postprocess_group(group, self.game, &mut *value, &mut postprocess);
+        Ok(LoadedTag { group: group.to_owned(), path: path.to_owned(), value, report, postprocess })
     }
 }
 

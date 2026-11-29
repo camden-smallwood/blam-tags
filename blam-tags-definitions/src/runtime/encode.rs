@@ -425,6 +425,7 @@ impl TagEncode for math::RealBounds {
 pub trait TagGroupValue: std::any::Any + std::fmt::Debug {
     fn encode_root(&self, root: TagStructMut<'_>, game: GameId) -> EncodeReport;
     fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
 impl<T: TagStructEncode + std::fmt::Debug + 'static> TagGroupValue for T {
@@ -433,6 +434,10 @@ impl<T: TagStructEncode + std::fmt::Debug + 'static> TagGroupValue for T {
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
 }
