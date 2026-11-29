@@ -43,6 +43,7 @@ mod bake;
 mod cbuffer;
 mod choices;
 mod reference;
+pub use reference::LockedPart;
 mod types;
 mod version_update;
 mod walker;

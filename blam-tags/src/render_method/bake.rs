@@ -984,6 +984,8 @@ mod tests {
             version: 9,
             reference: None,
             is_template: false,
+locked_options: 0,
+locked_parameters: Vec::new(),
             options: options.to_vec(),
             parameters: Vec::new(),
             postprocess_definition: None,

@@ -804,6 +804,17 @@ pub struct RenderMethodPostprocessTexture {
 /// `_field_short_enum`, but the underlying values index the same enums
 /// the rmop declares — they are stored as the strong enum type here so
 /// downstream code can pattern-match without re-converting from i16.
+/// One `locked parameters` element of a template: the parameter, by name and
+/// type, that the shaders referencing it may not override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderMethodLockedParameter {
+    pub parameter_name: String,
+    pub parameter_type: Option<Enum<RenderMethodParameterType, i32>>,
+    /// `animated parameter flags`: bit `n` locks one part of the parameter, an
+    /// animated parameter type (`0..=8`) or a sampler field ([`LockedPart`]).
+    pub animated_parameter_flags: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RenderMethodParameter {
     pub parameter_name: String,
@@ -1045,6 +1056,13 @@ pub struct RenderMethod {
     pub reference: Option<(u32, String)>,
     /// Reach's `is template`: this shader is one others reference.
     pub is_template: bool,
+    /// A template's `locked options`: bit `n` locks category `n` against the
+    /// shaders that reference it. Foundation's rule only; tool never reads it
+    /// (see [`RenderMethod::option_locked`]).
+    pub locked_options: u32,
+    /// A template's `locked parameters`, read only inside locked categories
+    /// (see [`RenderMethod::parameter_locked`]).
+    pub locked_parameters: Vec<RenderMethodLockedParameter>,
     /// One option index per rmdf category (in category order). The
     /// schema stores these as `short_block` of `short`.
     pub options: Vec<i16>,
@@ -1201,6 +1219,11 @@ impl RenderMethod {
 
         let reference = s.read_tag_ref_with_group("reference");
         let is_template = s.read_int_any("is template").unwrap_or(0) != 0;
+        let locked_options = s.read_int_any("locked options").unwrap_or(0) as u32;
+        let locked_parameters = s.field("locked parameters")
+            .and_then(|f| f.as_block())
+            .map(|b| read_block_vec(&b, RenderMethodLockedParameter::from_struct))
+            .unwrap_or_default();
         let version = s.read_int_any("version").unwrap_or(0) as u8;
 
         Ok(Self {
@@ -1208,6 +1231,8 @@ impl RenderMethod {
             version,
             reference,
             is_template,
+            locked_options,
+            locked_parameters,
             options,
             parameters,
             postprocess_definition,
@@ -1578,6 +1603,16 @@ impl RenderMethodPostprocessTexture {
 }
 
 // ---- RenderMethodParameter / animated ----
+
+impl RenderMethodLockedParameter {
+    fn from_struct(s: &TagStruct<'_>) -> Result<Self, RenderMethodError> {
+        Ok(Self {
+            parameter_name: s.read_string_id("parameter name").unwrap_or_default(),
+            parameter_type: s.try_read_enum("parameter type"),
+            animated_parameter_flags: s.read_int_any("animated parameter flags").unwrap_or(0) as u32,
+        })
+    }
+}
 
 impl RenderMethodParameter {
     fn from_struct(s: &TagStruct<'_>) -> Result<Self, RenderMethodError> {
