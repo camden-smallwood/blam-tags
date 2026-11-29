@@ -1,0 +1,8 @@
+[package]
+name = "blam-sim"
+version = "0.1.0"
+edition = "2024"
+description = "Deterministic simulation of Halo objects for every MCC game, organized after the games' own source (Ares)."
+
+[dependencies]
+# blam-tags joins when the first module reads decoded definitions.
