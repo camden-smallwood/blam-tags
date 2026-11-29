@@ -228,6 +228,22 @@ impl<'a> TagStruct<'a> {
             .map(move |i| TagField { layout, struct_data, struct_raw, field_index: i, endian })
     }
 
+    /// What identifies this struct's layout for as long as the tag lives: the
+    /// layout it was read with and the struct's index in it. Every instance of
+    /// one struct in one tag shares it, so per-layout work (binding field
+    /// names, say) can be done once and reused.
+    pub fn layout_key(&self) -> (usize, u32) {
+        (self.layout as *const TagLayout as usize, self.struct_data.struct_index)
+    }
+
+    /// The field at `field_index` in the layout's field table: an index
+    /// taken from a field of this struct's layout ([`TagField::field_index`]),
+    /// as a binder that resolved it once reuses it for every instance.
+    pub fn field_by_index(&self, field_index: usize) -> Option<TagField<'a>> {
+        let TagStruct { layout, struct_data, struct_raw, endian } = *self;
+        (field_index < layout.fields.len()).then_some(TagField { layout, struct_data, struct_raw, field_index, endian })
+    }
+
     /// Walk every field, including padding / skip / explanation /
     /// unknown fields. Intended for layout investigation tooling
     /// (e.g. `inspect --all`). Normal consumers should use
@@ -692,6 +708,18 @@ pub struct TagField<'a> {
 }
 
 impl<'a> TagField<'a> {
+    /// This field's index in its layout's field table: stable for every
+    /// instance of its struct, for [`TagStruct::field_by_index`].
+    pub fn field_index(&self) -> usize {
+        self.field_index
+    }
+
+    /// What identifies this field's definition for as long as the tag lives:
+    /// its layout and its index there, shared by every instance of its struct.
+    pub fn layout_key(&self) -> (usize, usize) {
+        (self.layout as *const TagLayout as usize, self.field_index)
+    }
+
     /// The schema side of this field — its definition in the layout.
     /// Bridges to the [`crate::definition`] facade.
     pub fn definition(&self) -> crate::TagFieldDefinition<'a> {

@@ -13,7 +13,7 @@ use blam_tags::classic::read_classic_tag_file;
 use blam_tags::game::GameId;
 use blam_tags::layout::TagLayout;
 use blam_tags_definitions::math::function_definitions::MappingFunctionV0;
-use blam_tags_definitions::runtime::{DecodeContext, TagStructDecode};
+use blam_tags_definitions::runtime::{DecodeContext, Path as FieldPath, TagStructDecode};
 
 const CONSTANTS: [u8; 11] = [0, 1, 2, 4, 6, 20, 32, 12, 4, 3, 12];
 
@@ -86,7 +86,7 @@ fn mapping_function_v0_matches_the_kits_current_blobs() {
             name if name.starts_with("mapping_function__v0") => {
                 old += 1;
                 let mut cx = DecodeContext::new(GameId::Halo2);
-                let v0 = MappingFunctionV0::decode_struct(s, "", &mut cx);
+                let v0 = MappingFunctionV0::decode_struct(s, &FieldPath::ROOT, &mut cx);
                 let need = CONSTANTS.get(v0.function_type as u8 as usize).map(|c| 2 * *c as usize).unwrap_or(usize::MAX);
                 if v0.values.len() < need {
                     old_short.push(format!("{}: type {}, {} values for {need}", path.display(), v0.function_type, v0.values.len()));
@@ -131,7 +131,7 @@ fn sound_permutation_info_upgrades_match_the_kit() {
             let name = s.name();
             if name == "sound_permutation_raw_info_block_struct" {
                 let mut cx = DecodeContext::new(GameId::Halo2);
-                let r = SoundPermutationRawInfoBlockStruct::decode_struct(s, "", &mut cx);
+                let r = SoundPermutationRawInfoBlockStruct::decode_struct(s, &FieldPath::ROOT, &mut cx);
                 if r.compression.name() == Some("opus") {
                     opus += 1;
                     return;
@@ -142,7 +142,7 @@ fn sound_permutation_info_upgrades_match_the_kit() {
                 }
             } else if name.starts_with("sound_definition_language_permutation_info_block_struct__v") {
                 let mut cx = DecodeContext::new(GameId::Halo2);
-                let info = SoundDefinitionLanguagePermutationInfoBlockStruct::decode_struct(s, "", &mut cx);
+                let info = SoundDefinitionLanguagePermutationInfoBlockStruct::decode_struct(s, &FieldPath::ROOT, &mut cx);
                 upgraded += 1;
                 if !cx.report.upgrade_failures.is_empty() || info.raw_info_block_v3.is_empty() {
                     failed.push(format!("{}: {name} {:?}", path.display(), cx.report.upgrade_failures));

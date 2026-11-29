@@ -149,10 +149,10 @@ fn port(from: Kit, to: Kit, limit: usize, verbose: bool) -> Vec<String> {
                 let end = |s: &str| (at + 120).min(s.len());
                 tally.differ.push(format!("{}\n      before: …{}\n      after:  …{}", path.display(), &a[start..end(&a)], &b[start.min(b.len())..end(&b)]));
             }
-            for p in decoded.unbound.iter().chain(&encoded.unplaced) {
+            for p in decoded.unbound.keys().chain(&encoded.unplaced) {
                 *tally.lost.entry(shape(p)).or_default() += 1;
             }
-            for p in encoded.refused.iter().chain(&decoded.mismatched) {
+            for p in encoded.refused.iter().chain(decoded.mismatched.keys()) {
                 *tally.refused.entry(shape(p)).or_default() += 1;
             }
         }

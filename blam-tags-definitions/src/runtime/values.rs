@@ -6,20 +6,21 @@ use std::marker::PhantomData;
 use blam_tags::TagField;
 use blam_tags::fields::TagFieldData;
 
-use super::{DecodeContext, TagDecode, absent, fold, integer, mismatched};
+use super::{DecodeContext, Path, TagDecode, absent, integer, mismatched, unknown_option};
+use super::fold;
 
 /// A string id, by its text (string id numbers differ between builds).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct StringId(pub String);
 
 impl TagDecode for StringId {
-    fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
+    fn decode(field: TagField<'_>, _member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
         use TagFieldData as D;
         match field.value() {
             Some(D::StringId(s) | D::OldStringId(s)) => StringId(s.string),
             Some(D::String(s)) => StringId(s),
-            Some(_) => mismatched(path, cx),
-            None => absent(path, cx),
+            Some(_) => mismatched(&field, path, cx),
+            None => absent(&field, path, cx),
         }
     }
 }
@@ -38,7 +39,7 @@ impl TagReference {
 }
 
 impl TagDecode for TagReference {
-    fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
+    fn decode(field: TagField<'_>, _member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
         match field.value() {
             Some(TagFieldData::TagReference(r)) => match r.group_tag_and_name {
                 // A reference with no path points at nothing, whatever group
@@ -48,8 +49,8 @@ impl TagDecode for TagReference {
                 Some((group, p)) => TagReference { group: Some(group), path: p },
                 None => TagReference::default(),
             },
-            Some(_) => mismatched(path, cx),
-            None => absent(path, cx),
+            Some(_) => mismatched(&field, path, cx),
+            None => absent(&field, path, cx),
         }
     }
 }
@@ -59,7 +60,7 @@ impl TagDecode for TagReference {
 pub struct TagData(pub Vec<u8>);
 
 impl TagDecode for TagData {
-    fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
+    fn decode(field: TagField<'_>, _member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
         // Halo 2 keeps blobs as a block of one-byte elements.
         if let Some(block) = field.as_block() {
             let byte = |e: blam_tags::TagStruct<'_>| e.fields().next().and_then(|f| f.value()).as_ref().and_then(integer).map(|v| v as u8);
@@ -67,8 +68,8 @@ impl TagDecode for TagData {
         }
         match field.value() {
             Some(TagFieldData::Data(d) | TagFieldData::Custom(d)) => TagData(d),
-            Some(_) => mismatched(path, cx),
-            None => absent(path, cx),
+            Some(_) => mismatched(&field, path, cx),
+            None => absent(&field, path, cx),
         }
     }
 }
@@ -78,7 +79,7 @@ impl TagDecode for TagData {
 pub struct Opaque;
 
 impl TagDecode for Opaque {
-    fn decode(_: TagField<'_>, _member: u32, _: &str, _: &mut DecodeContext) -> Self {
+    fn decode(_: TagField<'_>, _member: u32, _: &Path<'_>, _: &mut DecodeContext) -> Self {
         Opaque
     }
 }
@@ -127,14 +128,14 @@ impl<T> fmt::Debug for TagBlockIndex<T> {
 }
 
 impl<T> TagDecode for TagBlockIndex<T> {
-    fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
+    fn decode(field: TagField<'_>, _member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
         match field.value() {
             Some(v) => match integer(&v) {
                 Some(v) if v >= 0 => Self::new(Some(v as u32)),
                 Some(_) => Self::new(None),
-                None => mismatched(path, cx),
+                None => mismatched(&field, path, cx),
             },
-            None => absent(path, cx),
+            None => absent(&field, path, cx),
         }
     }
 }
@@ -237,7 +238,7 @@ impl<E: TagOptionList + fmt::Debug, S: EnumStorage> fmt::Debug for TagEnum<E, S>
 }
 
 impl<E: TagOptionList, S: EnumStorage> TagDecode for TagEnum<E, S> {
-    fn decode(field: TagField<'_>, member: u32, path: &str, cx: &mut DecodeContext) -> Self {
+    fn decode(field: TagField<'_>, member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
         use TagFieldData as D;
         let (value, name) = match field.value() {
             Some(D::CharEnum { value, name }) => (value as i64, name),
@@ -245,16 +246,16 @@ impl<E: TagOptionList, S: EnumStorage> TagDecode for TagEnum<E, S> {
             Some(D::LongEnum { value, name }) => (value as i64, name),
             Some(other) => match integer(&other) {
                 Some(v) => (v, None),
-                None => return mismatched(path, cx),
+                None => return mismatched(&field, path, cx),
             },
-            None => return absent(path, cx),
+            None => return absent(&field, path, cx),
         };
         match E::resolve(member, name.as_deref(), value) {
             Some(v) => TagEnum { value: S::from_index(v as i64), options: PhantomData },
             None => {
                 // Tool sets an enum whose option the list lacks to 0
                 // (`tag_field_fixup.cpp`): the variant that is this game's 0.
-                cx.report.unknown_options.push(format!("{path}={}", name.unwrap_or_else(|| value.to_string())));
+                unknown_option(&field, &name.unwrap_or_else(|| value.to_string()), path, cx);
                 let zero = E::MEMBER_VALUES.get(member as usize).and_then(|v| v.first()).map(|v| *v as i64).unwrap_or(-1);
                 TagEnum { value: S::from_index(zero), options: PhantomData }
             }
@@ -326,7 +327,7 @@ impl<E: TagOptionList + fmt::Debug, S: FlagStorage> fmt::Debug for TagFlags<E, S
 }
 
 impl<E: TagOptionList, S: FlagStorage> TagDecode for TagFlags<E, S> {
-    fn decode(field: TagField<'_>, member: u32, path: &str, cx: &mut DecodeContext) -> Self {
+    fn decode(field: TagField<'_>, member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
         use TagFieldData as D;
         let (value, names): (u64, Vec<(u32, String)>) = match field.value() {
             Some(D::ByteFlags { value, names }) => (value as u64, names),
@@ -334,9 +335,9 @@ impl<E: TagOptionList, S: FlagStorage> TagDecode for TagFlags<E, S> {
             Some(D::LongFlags { value, names }) => (value as u32 as u64, names),
             Some(other) => match integer(&other) {
                 Some(v) => (v as u64, Vec::new()),
-                None => return mismatched(path, cx),
+                None => return mismatched(&field, path, cx),
             },
-            None => return absent(path, cx),
+            None => return absent(&field, path, cx),
         };
         let mut out = Self::default();
         for bit in 0..64u32 {
@@ -347,7 +348,7 @@ impl<E: TagOptionList, S: FlagStorage> TagDecode for TagFlags<E, S> {
             match E::resolve(member, name, bit as i64) {
                 Some(v) => out.bits.set(v),
                 // Tool drops a bit the current list has no option for.
-                None => cx.report.unknown_options.push(format!("{path}={}", name.map(str::to_owned).unwrap_or_else(|| format!("bit {bit}")))),
+                None => unknown_option(&field, &name.map(str::to_owned).unwrap_or_else(|| format!("bit {bit}")), path, cx),
             }
         }
         out

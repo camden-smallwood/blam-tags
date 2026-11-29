@@ -249,11 +249,11 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         let present_pattern = games_pattern(present);
         let decode = quote! {
             {
-                let names: &[&str] = match cx.source {
+                let names: &'static [&'static str] = match cx.source {
                     #(#source_arms)*
                     _ => match cx.game { #(#game_arms)* _ => &[#(#fallback_names),*] },
                 };
-                let (types, member): (&[&str], u32) = match cx.game { #(#type_arms)* _ => (&[#(#fallback_types),*], #fallback_member) };
+                let (types, member): (&'static [&'static str], u32) = match cx.game { #(#type_arms)* _ => (&[#(#fallback_types),*], #fallback_member) };
                 crate::runtime::decode_field(map, names, types, member, #label, path, cx)
             }
         };
@@ -272,11 +272,13 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
                 quote! { ::blam_tags::game::GameId::#g => #member, }
             })
             .collect();
-        // Only what the target game's shape has: its own fields, and any an
-        // override adds.
+        // Only what the target game's shape has: a field only some games have
+        // is written for those (and any an override adds); every other field
+        // belongs to every game its struct is reached in.
+        let gate = if f.games.is_some() { quote! { ::std::matches!(cx.game, #present_pattern) } } else { quote! { true } };
         encodes.push(quote! {
-            if ::std::matches!(cx.game, #present_pattern) {
-                let names: &[&str] = match cx.game { #(#encode_names)* _ => &[#(#fallback_names),*] };
+            if #gate {
+                let names: &'static [&'static str] = match cx.game { #(#encode_names)* _ => &[#(#fallback_names),*] };
                 let member: u32 = match cx.game { #(#member_arms)* _ => #fallback_member };
                 crate::runtime::encode_field(s, slots, names, member, &self.#id, #label, path, cx);
             }
@@ -298,17 +300,17 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
             decodes.push(quote! { ::std::option::Option::Some(#n) => Self::#variant(<#old_ty as crate::runtime::TagStructDecode>::decode_struct(s, path, cx)), });
             let arm = if let Some(f) = &v.ported {
                 let f = ident(f);
-                quote! { #n => { let old = <#old_ty as crate::runtime::TagStructDecode>::decode_struct(s, path, cx); return crate::upgrades::#f(old, path, cx); } }
+                quote! { #n => { let old = <#old_ty as crate::runtime::TagStructDecode>::decode_struct(s, path, cx); return crate::upgrades::#f(old, &path.render(), cx); } }
             } else if v.empty {
                 quote! { #n => {} }
             } else if v.carried == 0 {
                 quote! { #n => {
-                    cx.report.upgrade_failures.push(::std::format!("{}: v{} shares no field with the current version and has no ported upgrade", path, #n));
+                    cx.report_upgrade(true, ::std::format!("{}: v{} shares no field with the current version and has no ported upgrade", path.render(), #n));
                     return ::std::default::Default::default();
                 } }
             } else {
                 let dropped = if v.dropped.is_empty() { String::new() } else { format!(", dropped {}", v.dropped.join(" ")) };
-                quote! { #n => cx.report.upgrades.push(::std::format!("{}: v{} by name{}", path, #n, #dropped)), }
+                quote! { #n => cx.report_upgrade(false, ::std::format!("{}: v{} by name{}", path.render(), #n, #dropped)), }
             };
             arms.push(arm);
         }
@@ -328,7 +330,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #vis enum #versioned_name { #(#variants)* Current(#name), }
 
                 impl #versioned_name {
-                    pub fn decode(s: ::blam_tags::TagStruct<'_>, path: &str, cx: &mut crate::runtime::DecodeContext) -> Self {
+                    pub fn decode(s: ::blam_tags::TagStruct<'_>, path: &crate::runtime::Path<'_>, cx: &mut crate::runtime::DecodeContext) -> Self {
                         match crate::runtime::struct_version(s.name()) {
                             #(#decodes)*
                             _ => Self::Current(<#name as crate::runtime::TagStructDecode>::decode_struct(s, path, cx)),
@@ -347,15 +349,15 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         #versioned
 
         impl crate::runtime::TagStructDecode for #name {
-            fn decode_struct(s: ::blam_tags::TagStruct<'_>, path: &str, cx: &mut crate::runtime::DecodeContext) -> Self {
+            fn decode_struct(s: ::blam_tags::TagStruct<'_>, path: &crate::runtime::Path<'_>, cx: &mut crate::runtime::DecodeContext) -> Self {
                 #upgrade
-                let map = crate::runtime::FieldMap::new(s);
+                let map = crate::runtime::FieldMap::new::<Self>(s, cx);
                 let value = <Self as crate::runtime::TagStructDecode>::decode_fields(&map, path, cx);
                 map.finish(path, cx);
                 value
             }
 
-            fn decode_fields(map: &crate::runtime::FieldMap<'_>, path: &str, cx: &mut crate::runtime::DecodeContext) -> Self {
+            fn decode_fields(map: &crate::runtime::FieldMap<'_>, path: &crate::runtime::Path<'_>, cx: &mut crate::runtime::DecodeContext) -> Self {
                 Self { #(#inits)* }
             }
         }

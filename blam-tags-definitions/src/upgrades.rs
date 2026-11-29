@@ -37,7 +37,7 @@ const CONSTANT_COUNT_BY_FUNCTION_TYPE: [u8; 11] = [0, 1, 2, 4, 6, 20, 32, 12, 4,
 pub fn mapping_function_v0(old: MappingFunctionV0, path: &str, cx: &mut DecodeContext) -> MappingFunction {
     let function_type = old.function_type as u8;
     let Some(&constants) = CONSTANT_COUNT_BY_FUNCTION_TYPE.get(function_type as usize) else {
-        cx.report.upgrade_failures.push(format!("{path}: v0 function type {function_type} is out of range"));
+        cx.report_upgrade(true, format!("{path}: v0 function type {function_type} is out of range"));
         return MappingFunction::default();
     };
     let size = 20 + 8 * constants as usize;
@@ -51,7 +51,7 @@ pub fn mapping_function_v0(old: MappingFunctionV0, path: &str, cx: &mut DecodeCo
     }
     let wanted = 2 * constants as usize;
     if old.values.len() < wanted {
-        cx.report.upgrades.push(format!("{path}: v0 has {} values for {wanted} constants; the rest are zero", old.values.len()));
+        cx.report_upgrade(false, format!("{path}: v0 has {} values for {wanted} constants; the rest are zero", old.values.len()));
     }
     for i in 0..wanted {
         let value = old.values.get(i).map(|v| v.value).unwrap_or(0.0);
@@ -70,12 +70,12 @@ fn decoded_size(compression: Option<&str>, size: usize, path: &str, cx: &mut Dec
         Some("none (big endian)" | "none (little endian)" | "wma") => size as i32,
         Some("xbox adpcm") => {
             if size % 36 != 0 {
-                cx.report.upgrades.push(format!("{path}: xbox adpcm samples of {size} bytes aren't whole 36-byte blocks"));
+                cx.report_upgrade(false, format!("{path}: xbox adpcm samples of {size} bytes aren't whole 36-byte blocks"));
             }
             ((size / 36) << 7) as i32
         }
         other => {
-            cx.report.upgrade_failures.push(format!("{path}: no decoded size for {other:?} compression"));
+            cx.report_upgrade(true, format!("{path}: no decoded size for {other:?} compression"));
             0
         }
     }

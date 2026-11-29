@@ -90,8 +90,8 @@ fn every_kit_weapon_decodes_without_mismatches() {
             let (weapon, report) = WeaponDefinition::decode_root(tag.root(), game);
             decoded += 1;
             for (label, list) in [("missing", &report.missing), ("mismatched", &report.mismatched), ("unknown option", &report.unknown_options), ("unbound", &report.unbound)] {
-                for p in list {
-                    *reports.entry((label, shape(p))).or_default() += 1;
+                for (p, n) in list {
+                    *reports.entry((label, shape(p))).or_default() += n;
                 }
             }
             let magazines = tag.root().field("magazines").and_then(|f| f.as_block()).map(|b| b.len()).unwrap_or(0);

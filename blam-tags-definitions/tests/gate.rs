@@ -137,23 +137,23 @@ fn every_kit_tag_decodes() {
                 continue;
             };
             tally.tags += 1;
-            for p in &report.mismatched {
-                *tally.mismatched.entry(shape(p)).or_default() += 1;
+            for (p, n) in &report.mismatched {
+                *tally.mismatched.entry(shape(p)).or_default() += n;
             }
-            for p in &report.retyped {
-                *tally.retyped.entry(shape(p)).or_default() += 1;
+            for (p, n) in &report.retyped {
+                *tally.retyped.entry(shape(p)).or_default() += n;
             }
-            for p in &report.upgrade_failures {
-                *tally.upgrade_failures.entry(shape(p.split(':').next().unwrap_or(p))).or_default() += 1;
+            for (p, n) in &report.upgrade_failures {
+                *tally.upgrade_failures.entry(shape(p.split(':').next().unwrap_or(p))).or_default() += n;
             }
-            for p in &report.upgrades {
-                *tally.upgrades.entry(shape(p.split(':').next().unwrap_or(p))).or_default() += 1;
+            for (p, n) in &report.upgrades {
+                *tally.upgrades.entry(shape(p.split(':').next().unwrap_or(p))).or_default() += n;
             }
-            for p in &report.unknown_options {
-                *tally.unknown.entry(shape(p)).or_default() += 1;
+            for (p, n) in &report.unknown_options {
+                *tally.unknown.entry(shape(p)).or_default() += n;
             }
-            tally.missing += report.missing.len();
-            tally.unbound += report.unbound.len();
+            tally.missing += report.missing.values().sum::<usize>();
+            tally.unbound += report.unbound.values().sum::<usize>();
         }
         let tags: usize = groups.values().map(|t| t.tags).sum();
         let unreadable: usize = groups.values().map(|t| t.unreadable).sum();

@@ -93,13 +93,13 @@ fn port(from: Kit, to: Kit) -> Option<(usize, Vec<String>)> {
             let end = |s: &str| (at + 160).min(s.len());
             differ.push(format!("{}\n      before: …{}\n      after:  …{}", path.display(), &a[start..end(&a)], &b[start.min(b.len())..end(&b)]));
         }
-        for p in &decoded.missing {
-            *missing.entry(shape(p)).or_default() += 1;
+        for (p, n) in &decoded.missing {
+            *missing.entry(shape(p)).or_default() += n;
         }
-        for p in decoded.unbound.iter().chain(&encoded.unplaced) {
+        for p in decoded.unbound.keys().chain(&encoded.unplaced) {
             *lost.entry(shape(p)).or_default() += 1;
         }
-        for p in encoded.refused.iter().chain(&encoded.unknown_options).chain(&decoded.unknown_options).chain(&decoded.retyped) {
+        for p in encoded.refused.iter().chain(&encoded.unknown_options).chain(decoded.unknown_options.keys()).chain(decoded.retyped.keys()) {
             *refused.entry(shape(p)).or_default() += 1;
         }
     }
