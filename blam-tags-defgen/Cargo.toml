@@ -1,0 +1,13 @@
+[package]
+name = "blam-tags-defgen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Offline generator for blam-tags' compiled tag definitions: reads every game's
+# definitions JSON plus Bungie's own struct declarations (Ares for Halo 3,
+# reach-tool_faux for Reach) and builds the cross-game super types. Developer
+# tooling only; nothing depends on it at build time.
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
