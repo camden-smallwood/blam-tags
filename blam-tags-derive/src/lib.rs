@@ -1,277 +1,253 @@
-//! Derive macros for blam-tags' compiled definitions
-//! (`blam_tags::definitions`). Each binds a tag's values to a cross-game type
-//! **by name**: a field by its folded display name, an enum or flags option by
-//! its folded option name, with per-game names where a game renamed one.
+//! Attribute macros for `blam-tags-definitions`. Each expands an item from the
+//! plan the crate's build script wrote to `$OUT_DIR/plan.json`
+//! (`blam_tags_model::plan`):
 //!
 //! ```ignore
-//! #[derive(Debug, Clone, Default, TagStruct)]
-//! pub struct WeaponBarrelDefinition {
-//!     #[tag(key = "roundspershot")]
-//!     pub rounds_per_shot: i16,
-//!     // Only in these games: `None` elsewhere.
-//!     #[tag(key = "firstpersonoffset", games = "halo3+halo3odst+haloreach+halo4+halo2amp")]
-//!     pub first_person_offset: Option<Vec<WeaponBarrelFirstPersonOffset>>,
-//!     // Named differently in one game.
-//!     #[tag(key = "barrelspinscale", halo1 = "spinscale")]
-//!     pub barrel_spin_scale: f32,
-//! }
+//! #[tag_definition(key = "66fbc6ff…")]   // a super struct, by stable key
+//! pub struct WeaponDefinition {}
 //!
-//! #[derive(Debug, Clone, Copy, PartialEq, Eq, TagEnum)]
-//! pub enum BarrelPredictionType {
-//!     #[tag(option = "none")]
-//!     None,
-//!     #[tag(option = "continuous")]
-//!     Continuous,
-//!     #[tag(unknown)]
-//!     Unknown,
-//! }
-//!
-//! #[derive(Debug, Clone, Default, TagFlags)]
-//! pub struct WeaponDefinitionFlags {
-//!     #[tag(option = "mustbereadied")]
-//!     pub must_be_readied: bool,
-//!     #[tag(unknown)]
-//!     pub unknown: Vec<String>,
-//! }
+//! #[tag_flags(list = 898)]              // a super list
+//! pub enum WeaponDefinitionFlags {}
 //! ```
 //!
-//! Game names in attributes: `halo1`, `halo2`, `halo3`, `halo3odst`,
-//! `haloreach`, `halo4`, `halo2amp`.
+//! The struct gets every field of every game that has it (an `Option` where
+//! only some do) and a `TagStructDecode` impl binding each field by its names
+//! in the decoding game; the enum gets its variants in definition order and a
+//! `TagOptionList` impl with each game's names and values.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use blam_tags_model::games::{Game, GameMask};
+use blam_tags_model::plan::{Plan, PlanField, PlanType};
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as Tokens;
-use quote::quote;
-use syn::{Data, DeriveInput, Fields, LitStr, parse_macro_input, spanned::Spanned};
+use proc_macro2::{Span, TokenStream as Tokens};
+use quote::{format_ident, quote};
+use syn::{Ident, ItemEnum, ItemStruct, LitInt, LitStr, parse_macro_input};
 
-const GAMES: [(&str, &str); 7] = [
-    ("halo1", "HaloCe"),
-    ("halo2", "Halo2"),
-    ("halo3", "Halo3"),
-    ("halo3odst", "Halo3Odst"),
-    ("haloreach", "HaloReach"),
-    ("halo4", "Halo4"),
-    ("halo2amp", "Halo2Amp"),
-];
-
-fn game_variant(short: &str, span: proc_macro2::Span) -> syn::Result<syn::Ident> {
-    GAMES
-        .iter()
-        .find(|(s, _)| *s == short)
-        .map(|(_, v)| syn::Ident::new(v, span))
-        .ok_or_else(|| syn::Error::new(span, format!("unknown game `{short}`")))
+struct Loaded {
+    plan: Plan,
+    by_key: HashMap<String, usize>,
 }
 
-/// The parsed `#[tag(…)]` of a field or variant.
-#[derive(Default)]
-struct TagAttr {
-    key: Option<String>,
-    games: Option<Vec<String>>,
-    per_game: Vec<(String, String)>,
-    unknown: bool,
+/// The plan of the crate being compiled, read once per compiler process.
+fn plan() -> Result<&'static Loaded, String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static Loaded>>> = OnceLock::new();
+    let dir = std::env::var_os("OUT_DIR").ok_or("no OUT_DIR: these macros run inside blam-tags-definitions")?;
+    let path = PathBuf::from(dir).join("plan.json");
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    if let Some(l) = cache.get(&path) {
+        return Ok(l);
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let plan: Plan = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let by_key = plan.structs.iter().enumerate().map(|(i, s)| (s.key.clone(), i)).collect();
+    let loaded: &'static Loaded = Box::leak(Box::new(Loaded { plan, by_key }));
+    cache.insert(path, loaded);
+    Ok(loaded)
 }
 
-fn tag_attr(attrs: &[syn::Attribute]) -> syn::Result<TagAttr> {
-    let mut out = TagAttr::default();
-    for attr in attrs.iter().filter(|a| a.path().is_ident("tag")) {
-        attr.parse_nested_meta(|meta| {
-            let name = meta.path.get_ident().map(|i| i.to_string()).unwrap_or_default();
-            match name.as_str() {
-                "unknown" => out.unknown = true,
-                "key" | "option" => out.key = Some(meta.value()?.parse::<LitStr>()?.value()),
-                "games" => {
-                    let list = meta.value()?.parse::<LitStr>()?.value();
-                    out.games = Some(list.split('+').map(str::to_owned).collect());
-                }
-                other if GAMES.iter().any(|(g, _)| *g == other) => {
-                    let key = meta.value()?.parse::<LitStr>()?.value();
-                    out.per_game.push((other.to_owned(), key));
-                }
-                other => return Err(meta.error(format!("unknown `tag` argument `{other}`"))),
-            }
+fn error(span: Span, message: impl std::fmt::Display) -> TokenStream {
+    syn::Error::new(span, message.to_string()).into_compile_error().into()
+}
+
+fn ident(name: &str) -> Ident {
+    match name.strip_prefix("r#") {
+        Some(raw) => Ident::new_raw(raw, Span::call_site()),
+        None => Ident::new(name, Span::call_site()),
+    }
+}
+
+fn game_variant(g: Game) -> Ident {
+    format_ident!(
+        "{}",
+        match g {
+            Game::Halo1 => "HaloCe",
+            Game::Halo2 => "Halo2",
+            Game::Halo3 => "Halo3",
+            Game::Halo3Odst => "Halo3Odst",
+            Game::HaloReach => "HaloReach",
+            Game::Halo4 => "Halo4",
+            Game::Halo2Amp => "Halo2Amp",
+        }
+    )
+}
+
+fn games_pattern(mask: GameMask) -> Tokens {
+    let games = mask.games().map(game_variant);
+    quote! { #(::blam_tags::game::GameId::#games)|* }
+}
+
+fn type_path(module: &[String], name: &str) -> Tokens {
+    let segments = module.iter().map(|m| ident(m));
+    let name = ident(name);
+    quote! { crate:: #(#segments::)* #name }
+}
+
+fn field_type(plan: &Plan, f: &PlanField) -> Result<Tokens, String> {
+    let inner = match &f.ty {
+        PlanType::Plain(t) => syn::parse_str::<syn::Type>(t).map(|t| quote! { #t }).map_err(|e| format!("{t}: {e}"))?,
+        PlanType::Struct(s) => {
+            let s = &plan.structs[*s as usize];
+            type_path(&s.module, &s.type_name)
+        }
+        PlanType::Vec(s) => {
+            let s = &plan.structs[*s as usize];
+            let t = type_path(&s.module, &s.type_name);
+            quote! { ::std::vec::Vec<#t> }
+        }
+        PlanType::Enum { list, storage } | PlanType::Flags { list, storage } => {
+            let l = &plan.lists[*list as usize];
+            let t = type_path(&l.module, &l.type_name);
+            let storage = ident(storage);
+            if matches!(f.ty, PlanType::Enum { .. }) { quote! { crate::runtime::TagEnum<#t, #storage> } } else { quote! { crate::runtime::TagFlags<#t, #storage> } }
+        }
+        PlanType::BlockIndex { target: Some(s) } => {
+            let s = &plan.structs[*s as usize];
+            let t = type_path(&s.module, &s.type_name);
+            quote! { crate::runtime::TagBlockIndex<#t> }
+        }
+        PlanType::BlockIndex { target: None } => quote! { crate::runtime::TagBlockIndex<()> },
+        PlanType::Opaque => quote! { crate::runtime::Opaque },
+    };
+    Ok(if f.games.is_some() { quote! { ::std::option::Option<#inner> } } else { inner })
+}
+
+/// `#[tag_definition(key = "…")]` on an empty struct: the super struct with
+/// that key.
+#[proc_macro_attribute]
+pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut key: Option<String> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("key") {
+            key = Some(meta.value()?.parse::<LitStr>()?.value());
             Ok(())
-        })?;
+        } else {
+            Err(meta.error("expected `key = \"…\"`"))
+        }
+    });
+    parse_macro_input!(attr with parser);
+    let item = parse_macro_input!(item as ItemStruct);
+    let Some(key) = key else { return error(item.ident.span(), "missing `key`") };
+    if !item.fields.is_empty() {
+        return error(item.ident.span(), "hand-declared fields aren't supported yet");
     }
-    Ok(out)
-}
-
-/// `match cx.game { Game::X => "alt", _ => "key" }` for a field's or
-/// option's name in the decoding game.
-fn key_for_game(attr: &TagAttr, default: &str, span: proc_macro2::Span) -> syn::Result<Tokens> {
-    let mut arms = Vec::new();
-    for (game, key) in &attr.per_game {
-        let v = game_variant(game, span)?;
-        arms.push(quote! { ::blam_tags::game::GameId::#v => #key, });
-    }
-    Ok(quote! { match cx.game { #(#arms)* _ => #default } })
-}
-
-fn games_pattern(games: &[String], span: proc_macro2::Span) -> syn::Result<Tokens> {
-    let variants = games.iter().map(|g| game_variant(g, span)).collect::<syn::Result<Vec<_>>>()?;
-    Ok(quote! { #(::blam_tags::game::GameId::#variants)|* })
-}
-
-/// Decode a struct field by field, each bound by name (see the crate docs).
-#[proc_macro_derive(TagStruct, attributes(tag))]
-pub fn derive_tag_struct(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    struct_impl(&input).unwrap_or_else(syn::Error::into_compile_error).into()
-}
-
-fn struct_impl(input: &DeriveInput) -> syn::Result<Tokens> {
-    let name = &input.ident;
-    let Data::Struct(data) = &input.data else {
-        return Err(syn::Error::new(input.span(), "TagStruct is for structs"));
+    let loaded = match plan() {
+        Ok(l) => l,
+        Err(e) => return error(item.ident.span(), e),
     };
-    let Fields::Named(fields) = &data.fields else {
-        return Err(syn::Error::new(input.span(), "TagStruct needs named fields"));
-    };
+    let Some(&index) = loaded.by_key.get(&key) else { return error(item.ident.span(), format!("no struct with key {key:?}")) };
+    let plan = &loaded.plan;
+    let s = &plan.structs[index];
+    let name = &item.ident;
+    let vis = &item.vis;
+    let attrs = &item.attrs;
+    let doc = format!("{} Games: {}.", s.doc, s.games.describe());
+    let mut fields = Vec::new();
     let mut inits = Vec::new();
-    for field in &fields.named {
-        let ident = field.ident.as_ref().expect("named");
-        let attr = tag_attr(&field.attrs)?;
-        let span = field.span();
-        let default_key = attr.key.clone().unwrap_or_else(|| ident.to_string().replace('_', ""));
-        let key = key_for_game(&attr, &default_key, span)?;
-        let label = ident.to_string();
-        let path = quote! { &if path.is_empty() { #label.to_owned() } else { format!("{}/{}", path, #label) } };
-        let init = match &attr.games {
-            None => quote! { ::blam_tags::definitions::decode_field(&map, #key, #path, cx) },
-            Some(games) => {
-                let pattern = games_pattern(games, span)?;
-                quote! {
-                    match cx.game {
-                        #pattern => Some(::blam_tags::definitions::decode_field(&map, #key, #path, cx)),
-                        _ => None,
-                    }
-                }
-            }
+    for f in &s.fields {
+        let ty = match field_type(plan, f) {
+            Ok(t) => t,
+            Err(e) => return error(name.span(), e),
         };
-        inits.push(quote! { #ident: #init, });
+        let id = ident(&f.ident);
+        let doc = &f.doc;
+        fields.push(quote! { #[doc = #doc] pub #id: #ty, });
+        let label = f.ident.trim_start_matches("r#");
+        let mut arms = Vec::new();
+        for b in &f.bindings {
+            let pattern = games_pattern(b.games);
+            let names = &b.names;
+            let member = b.list_member.unwrap_or(0);
+            let call = quote! { crate::runtime::decode_field(&map, &[#(#names),*], #member, #label, path, cx) };
+            let value = if f.games.is_some() { quote! { ::std::option::Option::Some(#call) } } else { call };
+            arms.push(quote! { #pattern => #value, });
+        }
+        inits.push(quote! { #id: match cx.game { #(#arms)* _ => ::std::default::Default::default(), }, });
     }
-    Ok(quote! {
-        impl ::blam_tags::definitions::TagStructDecode for #name {
-            fn decode_struct(
-                s: ::blam_tags::TagStruct<'_>,
-                path: &str,
-                cx: &mut ::blam_tags::definitions::DecodeContext,
-            ) -> Self {
-                let map = ::blam_tags::definitions::FieldMap::new(s);
+    quote! {
+        #(#attrs)*
+        #[doc = #doc]
+        #[derive(::std::fmt::Debug, ::std::clone::Clone, ::std::default::Default)]
+        #vis struct #name { #(#fields)* }
+
+        impl crate::runtime::TagStructDecode for #name {
+            fn decode_struct(s: ::blam_tags::TagStruct<'_>, path: &str, cx: &mut crate::runtime::DecodeContext) -> Self {
+                let map = crate::runtime::FieldMap::new(s);
                 let value = Self { #(#inits)* };
                 map.finish(path, cx);
                 value
             }
         }
-    })
-}
-
-/// Decode an enum field by its option name; an option no variant names
-/// decodes as the `#[tag(unknown)]` variant and is reported.
-#[proc_macro_derive(TagEnum, attributes(tag))]
-pub fn derive_tag_enum(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    enum_impl(&input).unwrap_or_else(syn::Error::into_compile_error).into()
-}
-
-fn enum_impl(input: &DeriveInput) -> syn::Result<Tokens> {
-    let name = &input.ident;
-    let Data::Enum(data) = &input.data else {
-        return Err(syn::Error::new(input.span(), "TagEnum is for enums"));
-    };
-    let mut arms = Vec::new();
-    let mut unknown = None;
-    let mut first = None;
-    for variant in &data.variants {
-        let attr = tag_attr(&variant.attrs)?;
-        let ident = &variant.ident;
-        if !matches!(variant.fields, Fields::Unit) {
-            return Err(syn::Error::new(variant.span(), "TagEnum variants carry no data"));
-        }
-        if attr.unknown {
-            unknown = Some(ident.clone());
-            continue;
-        }
-        first.get_or_insert_with(|| ident.clone());
-        let default_key = attr.key.clone().unwrap_or_else(|| ident.to_string().to_ascii_lowercase());
-        let key = key_for_game(&attr, &default_key, variant.span())?;
-        arms.push(quote! { if option == #key { return Self::#ident; } });
     }
-    let unknown = unknown.ok_or_else(|| syn::Error::new(input.span(), "TagEnum needs a `#[tag(unknown)]` variant"))?;
-    let first = first.unwrap_or_else(|| unknown.clone());
-    Ok(quote! {
-        impl ::core::default::Default for #name {
-            fn default() -> Self { Self::#first }
-        }
-        impl ::blam_tags::definitions::TagDecode for #name {
-            fn decode(
-                field: ::blam_tags::TagField<'_>,
-                path: &str,
-                cx: &mut ::blam_tags::definitions::DecodeContext,
-            ) -> Self {
-                let Some(name) = ::blam_tags::definitions::option_name(field) else {
-                    cx.report.unknown_options.push(path.to_owned());
-                    return Self::#unknown;
-                };
-                let option = ::blam_tags::definitions::fold(&name);
-                let option = option.as_str();
-                #(#arms)*
-                cx.report.unknown_options.push(format!("{}={}", path, name));
-                Self::#unknown
-            }
-        }
-    })
+    .into()
 }
 
-/// Decode a flags field into one `bool` per named bit; set bits no field
-/// names go into the `#[tag(unknown)] Vec<String>` and are reported.
-#[proc_macro_derive(TagFlags, attributes(tag))]
-pub fn derive_tag_flags(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    flags_impl(&input).unwrap_or_else(syn::Error::into_compile_error).into()
-}
-
-fn flags_impl(input: &DeriveInput) -> syn::Result<Tokens> {
-    let name = &input.ident;
-    let Data::Struct(data) = &input.data else {
-        return Err(syn::Error::new(input.span(), "TagFlags is for structs"));
-    };
-    let Fields::Named(fields) = &data.fields else {
-        return Err(syn::Error::new(input.span(), "TagFlags needs named fields"));
-    };
-    let mut arms = Vec::new();
-    let mut unknown = None;
-    for field in &fields.named {
-        let ident = field.ident.as_ref().expect("named");
-        let attr = tag_attr(&field.attrs)?;
-        if attr.unknown {
-            unknown = Some(ident.clone());
-            continue;
+fn list_item(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut list: Option<usize> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("list") {
+            list = Some(meta.value()?.parse::<LitInt>()?.base10_parse()?);
+            Ok(())
+        } else {
+            Err(meta.error("expected `list = N`"))
         }
-        let default_key = attr.key.clone().unwrap_or_else(|| ident.to_string().replace('_', ""));
-        let key = key_for_game(&attr, &default_key, field.span())?;
-        arms.push(quote! { if bit == #key { out.#ident = true; continue; } });
+    });
+    parse_macro_input!(attr with parser);
+    let item = parse_macro_input!(item as ItemEnum);
+    let Some(list) = list else { return error(item.ident.span(), "missing `list`") };
+    if !item.variants.is_empty() {
+        return error(item.ident.span(), "hand-declared variants aren't supported yet");
     }
-    let unknown = unknown.ok_or_else(|| syn::Error::new(input.span(), "TagFlags needs a `#[tag(unknown)] Vec<String>` field"))?;
-    Ok(quote! {
-        impl ::blam_tags::definitions::TagDecode for #name {
-            fn decode(
-                field: ::blam_tags::TagField<'_>,
-                path: &str,
-                cx: &mut ::blam_tags::definitions::DecodeContext,
-            ) -> Self {
-                let mut out = Self::default();
-                let Some(names) = ::blam_tags::definitions::flag_names(field) else {
-                    cx.report.mismatched.push(path.to_owned());
-                    return out;
-                };
-                for name in names {
-                    let folded = ::blam_tags::definitions::fold(&name);
-                    let bit = folded.as_str();
-                    #(#arms)*
-                    cx.report.unknown_options.push(format!("{}={}", path, name));
-                    out.#unknown.push(name);
-                }
-                out
-            }
+    let loaded = match plan() {
+        Ok(l) => l,
+        Err(e) => return error(item.ident.span(), e),
+    };
+    let Some(l) = loaded.plan.lists.get(list) else { return error(item.ident.span(), format!("no list {list}")) };
+    let name = &item.ident;
+    let vis = &item.vis;
+    let attrs = &item.attrs;
+    let idents: Vec<Ident> = l.variants.iter().map(|v| ident(&v.ident)).collect();
+    let docs: Vec<String> = l.variants.iter().map(|v| format!("`{}` ({}).", v.name, v.games.describe())).collect();
+    let names: Vec<&str> = l.variants.iter().map(|v| v.name.as_str()).collect();
+    let member_names = l.members.iter().map(|m| {
+        let pairs = m.names.iter().map(|(n, v)| quote! { (#n, #v) });
+        quote! { &[#(#pairs),*] }
+    });
+    let member_values = l.members.iter().map(|m| {
+        let values = &m.values;
+        quote! { &[#(#values),*] }
+    });
+    let kind = if l.flags { "Flags: one variant per bit" } else { "An enum: one variant per option" };
+    let games: std::collections::BTreeSet<&str> = l.members.iter().map(|m| m.game.short()).collect();
+    let doc = format!("{kind}, in definition order. Games: {}.", games.into_iter().collect::<Vec<_>>().join(", "));
+    let index = if idents.is_empty() { quote! { match self {} } } else { quote! { self as u32 } };
+    quote! {
+        #(#attrs)*
+        #[doc = #doc]
+        #[derive(::std::fmt::Debug, ::std::clone::Clone, ::std::marker::Copy, ::std::cmp::PartialEq, ::std::cmp::Eq, ::std::hash::Hash)]
+        #vis enum #name { #(#[doc = #docs] #idents,)* }
+
+        impl crate::runtime::TagOptionList for #name {
+            const VARIANTS: &'static [Self] = &[#(Self::#idents),*];
+            const NAMES: &'static [&'static str] = &[#(#names),*];
+            const MEMBER_NAMES: &'static [&'static [(&'static str, u32)]] = &[#(#member_names),*];
+            const MEMBER_VALUES: &'static [&'static [u32]] = &[#(#member_values),*];
+            fn index(self) -> u32 { #index }
         }
-    })
+    }
+    .into()
+}
+
+/// `#[tag_enum(list = N)]` on an empty enum: super list `N`'s options.
+#[proc_macro_attribute]
+pub fn tag_enum(attr: TokenStream, item: TokenStream) -> TokenStream {
+    list_item(attr, item)
+}
+
+/// `#[tag_flags(list = N)]` on an empty enum: super list `N`'s bits.
+#[proc_macro_attribute]
+pub fn tag_flags(attr: TokenStream, item: TokenStream) -> TokenStream {
+    list_item(attr, item)
 }

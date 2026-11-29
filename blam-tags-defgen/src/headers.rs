@@ -29,8 +29,6 @@ impl Member {
 #[derive(Debug, Clone)]
 pub struct CStruct {
     pub name: String,
-    /// The header, relative to the source root (`items/weapon_definitions.h`).
-    pub header: PathBuf,
     pub size: Option<u32>,
     /// Members in offset order.
     pub members: Vec<Member>,
@@ -51,7 +49,6 @@ impl CStruct {
 
 /// Every struct declared under one source root, by header.
 pub struct HeaderIndex {
-    pub root: PathBuf,
     pub by_header: HashMap<PathBuf, Vec<CStruct>>,
 }
 
@@ -70,7 +67,7 @@ impl HeaderIndex {
                     if let Ok(text) = std::fs::read(&path) {
                         let text = String::from_utf8_lossy(&text);
                         let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-                        let structs = parse(&text, &relative);
+                        let structs = parse(&text);
                         if !structs.is_empty() {
                             by_header.insert(relative, structs);
                         }
@@ -78,7 +75,7 @@ impl HeaderIndex {
                 }
             }
         }
-        HeaderIndex { root: root.to_path_buf(), by_header }
+        HeaderIndex { by_header }
     }
 
     /// The structs of the header matching a definition's `source_file`
@@ -107,13 +104,13 @@ pub fn header_for_source(source_file: &str) -> PathBuf {
     PathBuf::from(after.trim_end_matches(".cpp").to_owned() + ".h")
 }
 
-fn parse(text: &str, header: &Path) -> Vec<CStruct> {
+fn parse(text: &str) -> Vec<CStruct> {
     let mut done: Vec<CStruct> = Vec::new();
     let mut open: Vec<CStruct> = Vec::new();
     for line in text.lines() {
         let t = line.trim();
         if let Some(name) = struct_opening(t) {
-            open.push(CStruct { name, header: header.to_path_buf(), size: None, members: Vec::new() });
+            open.push(CStruct { name, size: None, members: Vec::new() });
             continue;
         }
         if t.starts_with("};") {
@@ -178,7 +175,7 @@ mod tests {
     #[test]
     fn a_header_struct_reads_its_members_offsets_and_size() {
         let text = "struct _weapon_definition\n{\n    c_flags<long> flags; // 0x0\n    float ready_time; // 0x4\n    s_tag_reference ready_effect[2]; // 0x8\n};\nstatic_assert64(sizeof(_weapon_definition) == 40);\n";
-        let s = parse(text, Path::new("items/weapon_definitions.h"));
+        let s = parse(text);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].size, Some(40));
         let names: Vec<_> = s[0].members.iter().map(|m| (m.offset, m.name.as_str())).collect();

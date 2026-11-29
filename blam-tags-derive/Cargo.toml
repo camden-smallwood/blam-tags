@@ -4,13 +4,15 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Derive macros for blam-tags' compiled definitions: decode a tag struct, enum
-# or flags field into a generated cross-game type, binding by name per game.
+# Attribute macros for blam-tags-definitions: expand a type from the plan its
+# build script wrote (`$OUT_DIR/plan.json`).
 
 [lib]
 proc-macro = true
 
 [dependencies]
+blam-tags-model = { path = "../blam-tags-model" }
 proc-macro2 = "1"
 quote = "1"
+serde_json = "1"
 syn = { version = "2", features = ["full"] }

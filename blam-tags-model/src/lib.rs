@@ -8,5 +8,7 @@
 
 pub mod games;
 pub mod merge;
+pub mod naming;
+pub mod plan;
 pub mod markup;
 pub mod schema;

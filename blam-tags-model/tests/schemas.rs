@@ -74,3 +74,25 @@ fn renumbered_lists_sample() {
     }
     eprintln!("{by_game:?}");
 }
+
+#[test]
+fn the_plan_covers_every_struct() {
+    let schemas: Vec<GameSchema> = Game::ALL.iter().map(|&g| GameSchema::load(&definitions(), g).unwrap()).collect();
+    let merged = blam_tags_model::merge::Merged::build(&schemas);
+    let names: blam_tags_model::plan::BungieNames =
+        serde_json::from_str(&std::fs::read_to_string(definitions().join("../blam-tags-definitions/names.json")).unwrap()).unwrap();
+    let start = std::time::Instant::now();
+    let plan = blam_tags_model::plan::build(&schemas, &merged, &names);
+    let elapsed = start.elapsed();
+    let fields: usize = plan.structs.iter().map(|s| s.fields.len()).sum();
+    let opaque = plan.structs.iter().flat_map(|s| &s.fields).filter(|f| f.ty == blam_tags_model::plan::PlanType::Opaque).count();
+    let modules: std::collections::BTreeSet<_> = plan.structs.iter().map(|s| s.module.join("/")).collect();
+    let json = serde_json::to_vec(&plan).unwrap();
+    eprintln!("{} types in {} modules, {fields} fields ({opaque} opaque), {} enums; {elapsed:?}; {} MB as JSON",
+        plan.structs.len(), modules.len(), plan.lists.len(), json.len() / 1_000_000);
+    let w = plan.structs.iter().find(|s| s.type_name == "WeaponDefinition").expect("WeaponDefinition");
+    eprintln!("{} in {}: {} fields", w.type_name, w.module.join("/"), w.fields.len());
+    for f in w.fields.iter().take(8) {
+        eprintln!("  {}: {:?} {:?}", f.ident, f.ty, f.games.map(|g| g.describe()));
+    }
+}

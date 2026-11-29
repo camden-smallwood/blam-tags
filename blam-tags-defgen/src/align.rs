@@ -3,60 +3,56 @@
 //! The decompiled headers come from builds close to, but not always the same
 //! as, the kits' (Ares' `_weapon_definition` is 852 bytes, the H3 kit's 848),
 //! so fields are matched to members by **sequence**, not by offset: the
-//! best-scoring common subsequence where a pair needs the member's size
-//! (the gap to the next member) to equal the field's and both to be float or
-//! both not, and scores higher the more their names share; a pair whose names
-//! share nothing is kept only between two that do. Ares sometimes flattens a struct the definitions nest
-//! (a barrel's firing parameters), so each struct is also tried with its
-//! inline structs expanded, and the better alignment wins.
+//! best-scoring common subsequence where a pair needs the member's size (the
+//! gap to the next member) to equal the field's and both to be float or both
+//! not, and scores higher the more their names share; a pair whose names share
+//! nothing is kept only between two that do. Ares sometimes flattens a struct
+//! the definitions nest (a barrel's firing parameters), so each struct is also
+//! tried with its inline structs expanded, and the better alignment wins.
 
-use crate::definitions::{Field, Group, Struct};
+use blam_tags_model::schema::{FieldDef, FieldType, GameSchema, GameStruct, StructId};
+
 use crate::headers::{CStruct, HeaderIndex};
-use crate::sizes::Sizes;
 
-/// A field reached while expanding a struct: which struct it belongs to,
-/// its index there, and its size.
+/// A field reached while expanding a struct: the struct it belongs to, its
+/// index there, its size, type and base name.
 #[derive(Debug, Clone)]
 struct Slot<'a> {
-    owner: &'a str,
+    owner: StructId,
     index: usize,
-    field: &'a Field,
     size: u32,
+    ty: FieldType,
+    base: &'a str,
 }
 
-/// Kinds that hold no data.
-pub fn is_layout_only(kind: &str) -> bool {
-    matches!(kind, "explanation" | "custom" | "terminator" | "pad" | "skip" | "useless_pad")
-}
-
-fn is_float_kind(kind: &str) -> bool {
-    kind.starts_with("real") || kind == "angle" || kind == "angle_bounds" || kind == "fraction_bounds"
+fn is_float(ty: FieldType) -> bool {
+    ty.name().starts_with("real") || matches!(ty, FieldType::Angle | FieldType::AngleBounds | FieldType::FractionBounds)
 }
 
 /// Whether a struct's first field is its parent group's struct inlined
 /// (`object`, `item`, `unit`, `device`), which Bungie declares separately.
-pub fn inherits_parent(s: &Struct) -> bool {
+fn inherits_parent(s: &GameStruct) -> bool {
     s.fields
         .first()
-        .is_some_and(|f| f.kind == "struct" && matches!(f.name.as_deref(), Some("object" | "item" | "unit" | "device")))
+        .is_some_and(|f| f.ty == FieldType::Struct && matches!(f.name.base.as_str(), "object" | "item" | "unit" | "device"))
 }
 
-fn expand<'a>(group: &'a Group, sizes: &mut Sizes, s: &'a Struct, flatten: bool, out: &mut Vec<Slot<'a>>, depth: u32) {
+fn expand<'a>(schema: &'a GameSchema, id: StructId, flatten: bool, out: &mut Vec<Slot<'a>>, depth: u32) {
+    let s = &schema.structs[id as usize];
     for (index, field) in s.fields.iter().enumerate() {
-        if is_layout_only(&field.kind) {
+        if field.ty.is_editor_only() || field.ty.is_padding() {
             continue;
         }
         if depth == 0 && index == 0 && inherits_parent(s) {
             continue;
         }
-        let size = sizes.field(field).unwrap_or(0);
-        if flatten && field.kind == "struct" && depth < 4 {
-            if let Some(inner) = group.element_struct(field) {
-                expand(group, sizes, inner, true, out, depth + 1);
+        if flatten && depth < 4 {
+            if let FieldDef::Struct(inner) = field.def {
+                expand(schema, inner, true, out, depth + 1);
                 continue;
             }
         }
-        out.push(Slot { owner: &s.name, index, field, size });
+        out.push(Slot { owner: id, index, size: field.size, ty: field.ty, base: &field.name.base });
     }
 }
 
@@ -64,7 +60,7 @@ fn matches(slot: &Slot, member_size: Option<u32>, member_float: bool) -> bool {
     if member_size.is_some_and(|m| m != slot.size) {
         return false;
     }
-    is_float_kind(&slot.field.kind) == member_float
+    is_float(slot.ty) == member_float
 }
 
 /// How alike a field's display name and a member's name are, 0..1: shared
@@ -72,10 +68,7 @@ fn matches(slot: &Slot, member_size: Option<u32>, member_float: bool) -> bool {
 /// other (`msg`/`message`) or they are equal.
 fn field_similarity(display: &str, member: &str) -> f32 {
     let split = |s: &str| -> Vec<String> {
-        s.split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(|w| w.to_ascii_lowercase())
-            .collect()
+        s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.to_ascii_lowercase()).collect()
     };
     let (a, b) = (split(display), split(member));
     if a.is_empty() || b.is_empty() {
@@ -86,20 +79,12 @@ fn field_similarity(display: &str, member: &str) -> f32 {
     shared as f32 / a.len().max(b.len()) as f32
 }
 
-fn display_base(field: &Field) -> String {
-    crate::names::parse(field.name.as_deref().unwrap_or("")).base
-}
-
-/// The best alignment of fields to members: a pair needs equal size and
-/// float-ness, and scores 1 plus twice its name similarity, so a field Bungie
-/// added after the decompiled build doesn't shift every name after it.
-/// Returns `(slot, member, similarity)`.
+/// The best alignment of fields to members, `(slot, member, similarity)`.
 fn align(slots: &[Slot], c: &CStruct) -> Vec<(usize, usize, f32)> {
     let sizes = c.member_sizes();
     let (n, m) = (slots.len(), c.members.len());
-    let bases: Vec<String> = slots.iter().map(|s| display_base(s.field)).collect();
     let pair = |i: usize, j: usize| -> Option<f32> {
-        matches(&slots[i], sizes[j], c.members[j].is_float()).then(|| field_similarity(&bases[i], &c.members[j].name))
+        matches(&slots[i], sizes[j], c.members[j].is_float()).then(|| field_similarity(slots[i].base, &c.members[j].name))
     };
     let mut dp = vec![vec![0f32; m + 1]; n + 1];
     for i in (0..n).rev() {
@@ -130,9 +115,8 @@ fn align(slots: &[Slot], c: &CStruct) -> Vec<(usize, usize, f32)> {
     pairs
 }
 
-/// Whether a pair whose names share nothing is still trusted: only when it
-/// sits between two pairs that are adjacent to it on both sides and do share
-/// words (Bungie's name and the display name simply differ there).
+/// A pair whose names share nothing is trusted only between two adjacent
+/// pairs that do share words.
 fn trusted(pairs: &[(usize, usize, f32)], k: usize) -> bool {
     let (i, j, sim) = pairs[k];
     if sim > 0.0 {
@@ -143,20 +127,8 @@ fn trusted(pairs: &[(usize, usize, f32)], k: usize) -> bool {
     before && after
 }
 
-/// The member names found for one definition struct.
-#[derive(Debug, Default)]
-pub struct Naming {
-    /// The C struct the fields were aligned to.
-    pub c_struct: Option<String>,
-    /// How much of the larger side matched, 0..1.
-    pub score: f32,
-    /// `(owner struct, field index) → member name`. With flattening, fields
-    /// of inline structs are named here too, under their own struct.
-    pub names: Vec<(String, usize, String)>,
-}
-
-/// The C struct names a `size_string` like `sizeof(struct aim_assist_parameters)` mentions.
-fn size_string_name(s: &Struct) -> Option<String> {
+/// The C struct a `size_string` like `sizeof(struct aim_assist_parameters)` names.
+fn size_string_name(s: &GameStruct) -> Option<String> {
     let text = s.size_string.as_deref()?;
     let inner = text.split_once("sizeof(")?.1.split(')').next()?;
     Some(inner.trim().trim_start_matches("struct ").trim().to_owned())
@@ -169,10 +141,8 @@ fn words(name: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut prev_lower = false;
     for c in name.chars() {
-        if c == '_' || (c.is_ascii_uppercase() && prev_lower) {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
+        if (c == '_' || (c.is_ascii_uppercase() && prev_lower)) && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
         }
         if c != '_' {
             cur.push(c.to_ascii_lowercase());
@@ -186,7 +156,6 @@ fn words(name: &str) -> Vec<String> {
     out
 }
 
-/// Shared words over all words, 0..1.
 fn name_similarity(a: &str, b: &str) -> f32 {
     let (wa, wb) = (words(a), words(b));
     if wa.is_empty() || wb.is_empty() {
@@ -196,11 +165,21 @@ fn name_similarity(a: &str, b: &str) -> f32 {
     shared as f32 / wa.len().max(wb.len()) as f32
 }
 
+/// The member names found for one definition struct.
+#[derive(Debug, Default)]
+pub struct Naming {
+    /// The C struct the fields were aligned to.
+    pub c_struct: Option<String>,
+    /// `(owner struct, field index, member name)`; with flattening, fields of
+    /// inline structs are named under their own struct.
+    pub names: Vec<(StructId, usize, String)>,
+}
+
 /// Align a definition struct to the best-matching declaration in `index`:
 /// the structs of the header its `source_file` names, plus any struct its
 /// `size_string` names. Below half a match, no names are taken.
-pub fn name_struct(group: &Group, index: &HeaderIndex, s: &Struct) -> Naming {
-    let mut sizes = Sizes::new(group);
+pub fn name_struct(schema: &GameSchema, index: &HeaderIndex, id: StructId) -> Naming {
+    let s = &schema.structs[id as usize];
     let mut candidates: Vec<&CStruct> = s.source_file.as_deref().map(|f| index.for_source_file(f).iter().collect()).unwrap_or_default();
     if let Some(name) = size_string_name(s) {
         candidates.extend(index.all().filter(|c| c.name == name));
@@ -208,7 +187,7 @@ pub fn name_struct(group: &Group, index: &HeaderIndex, s: &Struct) -> Naming {
     let mut best: Option<(f32, &CStruct, Vec<Slot>, Vec<(usize, usize, f32)>)> = None;
     for flatten in [false, true] {
         let mut slots = Vec::new();
-        expand(group, &mut sizes, s, flatten, &mut slots, 0);
+        expand(schema, id, flatten, &mut slots, 0);
         if slots.is_empty() {
             continue;
         }
@@ -230,17 +209,15 @@ pub fn name_struct(group: &Group, index: &HeaderIndex, s: &Struct) -> Naming {
         }
     }
     let Some((score, c, slots, pairs)) = best else { return Naming::default() };
-    let score = score.min(1.0);
-    let names = if score >= 0.5 {
-        (0..pairs.len())
-            .filter(|&k| trusted(&pairs, k))
-            .map(|k| {
-                let (i, j, _) = pairs[k];
-                (slots[i].owner.to_owned(), slots[i].index, c.members[j].name.clone())
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Naming { c_struct: (score >= 0.5).then(|| c.name.clone()), score, names }
+    if score.min(1.0) < 0.5 {
+        return Naming::default();
+    }
+    let names = (0..pairs.len())
+        .filter(|&k| trusted(&pairs, k))
+        .map(|k| {
+            let (i, j, _) = pairs[k];
+            (slots[i].owner, slots[i].index, c.members[j].name.clone())
+        })
+        .collect();
+    Naming { c_struct: Some(c.name.clone()), names }
 }

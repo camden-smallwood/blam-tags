@@ -261,3 +261,44 @@ impl Merged {
         self.report.extend(lines);
     }
 }
+
+impl Merged {
+    /// A key for each super struct that survives edits to the definitions:
+    /// the guid, or `game:struct name` for a struct without one (with
+    /// `@path` added where a game reuses the name).
+    pub fn stable_keys(&self, schemas: &[GameSchema]) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .structs
+            .iter()
+            .map(|s| match &s.key {
+                SuperKey::Guid(g) => g.clone(),
+                SuperKey::Local(game, id) => {
+                    let schema = schemas.iter().find(|x| x.game == *game).unwrap();
+                    format!("{}:{}", game.short(), schema.structs[*id as usize].name)
+                }
+            })
+            .collect();
+        let mut count: HashMap<String, usize> = HashMap::new();
+        for k in &keys {
+            *count.entry(k.clone()).or_default() += 1;
+        }
+        for (k, s) in keys.iter_mut().zip(&self.structs) {
+            if count[k.as_str()] > 1 {
+                k.push('@');
+                k.push_str(&s.path);
+            }
+        }
+        keys
+    }
+}
+
+/// The module a struct's types belong in, from the `.cpp` it was compiled in:
+/// `…\source\items\weapon_definitions.cpp` → `items/weapon_definitions`
+/// (Halo 4's `blofeld\` and Reach's `omaha\` roots dropped).
+pub fn module_for_source(source_file: &str) -> Option<String> {
+    let path = source_file.replace('\\', "/").to_ascii_lowercase();
+    let after = path.rsplit_once("/source/")?.1;
+    let after = after.strip_prefix("omaha/").or_else(|| after.strip_prefix("blofeld/")).unwrap_or(after);
+    let stem = after.strip_suffix(".cpp").or_else(|| after.strip_suffix(".h")).unwrap_or(after);
+    Some(stem.to_owned())
+}
