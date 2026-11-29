@@ -111,17 +111,30 @@ impl Builder<'_> {
         SuperKey::Local(game, s)
     }
 
-    fn walk(&mut self, game: Game, s: StructId, path: String) -> usize {
+    /// `hint`: the super struct the same super field already holds in
+    /// another game. A struct whose key differs from it — Bungie gave Reach's
+    /// melee damage parameters a new guid — still joins it: one field, one
+    /// lineage.
+    fn walk(&mut self, game: Game, s: StructId, path: String, hint: Option<usize>) -> usize {
         if let Some(&at) = self.placed.get(&(game, s)) {
             return at;
         }
         let key = self.key_for(game, s, &path);
-        let at = match self.index.get(&key) {
-            Some(&at) if !self.structs[at].members.iter().any(|(g, _)| *g == game) => at,
-            // Already holds another of this game's structs (a classic path
-            // collision): this one stands alone.
-            Some(_) => self.new_struct(SuperKey::Local(game, s), &path),
-            None => self.new_struct(key, &path),
+        let lacks = |b: &Self, at: usize| !b.structs[at].members.iter().any(|(g, _)| *g == game);
+        let at = match self.index.get(&key).copied() {
+            Some(at) if lacks(self, at) => at,
+            found => match hint {
+                Some(h) if lacks(self, h) => {
+                    if found.is_none() {
+                        self.index.insert(key.clone(), h);
+                    }
+                    h
+                }
+                // Already holds another of this game's structs (a classic path
+                // collision): this one stands alone.
+                _ if found.is_some() => self.new_struct(SuperKey::Local(game, s), &path),
+                _ => self.new_struct(key, &path),
+            },
         };
         self.placed.insert((game, s), at);
         self.structs[at].members.push((game, s));
@@ -162,9 +175,10 @@ impl Builder<'_> {
                 self.aliases[at].entry(o).or_insert(pos);
             }
             let element = self.schema(game).element_struct(f).filter(|&e| e != u32::MAX);
+            let hint = self.structs[at].fields[pos].element;
             let inner = element.map(|e| {
                 let p = if path.ends_with(':') { format!("{path}{base}") } else { format!("{path}/{base}") };
-                self.walk(game, e, p)
+                self.walk(game, e, p, hint)
             });
             let field = &mut self.structs[at].fields[pos];
             field.games.insert(game);
@@ -205,7 +219,7 @@ impl Merged {
             let schema = b.schema(game);
             let roots: Vec<(String, StructId)> = schema.groups.iter().map(|g| (g.name.clone(), schema.root_struct(g))).collect();
             for (name, root) in roots {
-                let at = b.walk(game, root, format!("{name}:"));
+                let at = b.walk(game, root, format!("{name}:"), None);
                 match groups.iter_mut().find(|(n, _)| *n == name) {
                     Some((_, v)) => v.push((game, at)),
                     None => groups.push((name, vec![(game, at)])),

@@ -56,6 +56,11 @@ pub struct TagData(pub Vec<u8>);
 
 impl TagDecode for TagData {
     fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
+        // Halo 2 keeps blobs as a block of one-byte elements.
+        if let Some(block) = field.as_block() {
+            let byte = |e: blam_tags::TagStruct<'_>| e.fields().next().and_then(|f| f.value()).as_ref().and_then(integer).map(|v| v as u8);
+            return TagData((0..block.len()).filter_map(|i| block.element(i)).map(|e| byte(e).unwrap_or(0)).collect());
+        }
         match field.value() {
             Some(TagFieldData::Data(d) | TagFieldData::Custom(d)) => TagData(d),
             Some(_) => mismatched(path, cx),
@@ -243,8 +248,11 @@ impl<E: TagOptionList, S: EnumStorage> TagDecode for TagEnum<E, S> {
         match E::resolve(member, name.as_deref(), value) {
             Some(v) => TagEnum { value: S::from_index(v as i64), options: PhantomData },
             None => {
+                // Tool sets an enum whose option the list lacks to 0
+                // (`tag_field_fixup.cpp`): the variant that is this game's 0.
                 cx.report.unknown_options.push(format!("{path}={}", name.unwrap_or_else(|| value.to_string())));
-                TagEnum { value: S::from_index(-1), options: PhantomData }
+                let zero = E::MEMBER_VALUES.get(member as usize).and_then(|v| v.first()).map(|v| *v as i64).unwrap_or(-1);
+                TagEnum { value: S::from_index(zero), options: PhantomData }
             }
         }
     }

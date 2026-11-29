@@ -7,7 +7,8 @@
 //! version's type, the field path and the decode context, replaces the
 //! derived upgrade for that version; the build script finds it by name.
 
-use crate::objects::damage_effect_definitions::{ByteBlockStruct, MappingFunction2, MappingFunction2V0};
+use crate::math::function_definitions::{MappingFunction, MappingFunctionV0};
+use crate::runtime::TagData;
 use crate::runtime::DecodeContext;
 use crate::sound::sound_definitions::{
     SoundDefinitionLanguagePermutationInfoBlockStruct as LanguagePermutationInfo,
@@ -33,11 +34,11 @@ const CONSTANT_COUNT_BY_FUNCTION_TYPE: [u8; 11] = [0, 1, 2, 4, 6, 20, 32, 12, 4,
 ///
 /// Tool asserts the old values fill the blob; a shorter list is zero-padded
 /// here and reported.
-pub fn mapping_function2_v0(old: MappingFunction2V0, path: &str, cx: &mut DecodeContext) -> MappingFunction2 {
+pub fn mapping_function_v0(old: MappingFunctionV0, path: &str, cx: &mut DecodeContext) -> MappingFunction {
     let function_type = old.function_type as u8;
     let Some(&constants) = CONSTANT_COUNT_BY_FUNCTION_TYPE.get(function_type as usize) else {
         cx.report.upgrade_failures.push(format!("{path}: v0 function type {function_type} is out of range"));
-        return MappingFunction2::default();
+        return MappingFunction::default();
     };
     let size = 20 + 8 * constants as usize;
     let mut blob = Vec::with_capacity(size);
@@ -57,7 +58,7 @@ pub fn mapping_function2_v0(old: MappingFunction2V0, path: &str, cx: &mut Decode
         blob.extend_from_slice(&value.to_le_bytes());
     }
     debug_assert_eq!(blob.len(), size);
-    MappingFunction2 { data: blob.into_iter().map(|b| ByteBlockStruct { value: b as i8 }).collect() }
+    MappingFunction { data: TagData(blob) }
 }
 
 /// The samples' decoded size, for the field the current raw info adds after

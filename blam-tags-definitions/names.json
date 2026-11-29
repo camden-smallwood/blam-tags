@@ -161,9 +161,11 @@
       "c_name": "s_scenario_cutscene_title",
       "fields": {
         "name": "name",
+        "textboundsy": "text_bounds_y",
         "textboundsonscreen": "bounds",
         "justification": "justification",
         "verticaljustification": "vertical_justification",
+        "font": "font_type",
         "textcolor": "foreground_color",
         "shadowcolor": "shadow_color",
         "fadeintimeseconds": "fade_in_time",
@@ -178,7 +180,6 @@
         "blendtime": "m_blend_time",
         "curveseditor": "m_curves_editor",
         "brightnesscontrast": "m_brightness_contrast",
-        "huesaturationlightnessvibrance": "m_hslv",
         "colorizeeffect": "m_colorize_effect",
         "selectivecolor": "m_selective_color",
         "colorbalance": "m_color_balance"
@@ -537,6 +538,9 @@
         "positionmaxradius": "position_max_radius"
       }
     },
+    "08400c6be7425c2beb154d85f2fd0126": {
+      "c_name": "s_chud_widget_state_data"
+    },
     "08635740dd47c74f5293d9ae029522be": {
       "c_name": "s_decorator_scenario_set_placements",
       "fields": {
@@ -663,7 +667,7 @@
         "speedacceleration": "magic_turning_acceleration",
         "speeddeceleration": "speed_deceleration",
         "maximumleftslide": "magic_turning_maximum_velocity",
-        "maximumrightslide": "magic_turning_exponent",
+        "maximumrightslide": "maximum_right_slide",
         "slideacceleration": "bank_slide_ratio",
         "slidedeceleration": "bank_slide_ratio_exponent",
         "maximumuprise": "maximum_up_rise",
@@ -1040,7 +1044,6 @@
         "maximumcount": "maximum_count",
         "droppercentage": "drop_percentage",
         "throwingeffect": "throwing_effect",
-        "equipment": "unused",
         "projectile": "projectile"
       }
     },
@@ -1091,7 +1094,8 @@
         "widgetorigin": "widget_origin",
         "originoffset": "origin_offset",
         "widgetscale": "widget_scale",
-        "windowstate": "window_state"
+        "placementdatatemplate": "placement_data_template",
+        "placementdata": "placement_data"
       }
     },
     "12629a2ef64946c2728073b5f37b5269": {
@@ -1127,7 +1131,6 @@
         "template": "effect_template",
         "components": "component_sounds",
         "templateoverrides": "effect_template_overrides",
-        "hardwareformat": "unused_tag_data",
         "platformeffect": "platform_effect"
       }
     },
@@ -1398,7 +1401,6 @@
         "runtimecount": "count",
         "clusteroccupancy": "cluster_occupancy_bitvector",
         "manualreferenceframe": "manual_reference_frame",
-        "bspindex": "area_type",
         "flighthints": "flight_hint_references",
         "points": "points",
         "preset": "preset",
@@ -1491,12 +1493,6 @@
         "animation": "animation"
       }
     },
-    "174c1951624547fb62d33392b34dc68d": {
-      "c_name": "s_equipment_type_health_pack",
-      "fields": {
-        "healthgivenoverenergyused": "health_given_over_energy_used"
-      }
-    },
     "175ecae68246636414ded79703467241": {
       "c_name": "s_scene_shot_clip",
       "fields": {
@@ -1577,13 +1573,6 @@
         "indexa": "index_a",
         "indexb": "index_b",
         "indexc": "index_c"
-      }
-    },
-    "17c89f9df34fd583ef1a33a47f6788d9": {
-      "c_name": "scenario_weather_palette_entry",
-      "fields": {
-        "name": "name",
-        "rain": "rain"
       }
     },
     "17f81532984a4e26a1bf65816f3ecaaa": {
@@ -1768,7 +1757,6 @@
       "fields": {
         "integrationtype": "integration_type",
         "numberiterations": "number_iterations",
-        "weight": "gravity_multiplier",
         "drag": "drag",
         "windscale": "wind_scale",
         "windflappinessscale": "wind_flappiness_scale",
@@ -1909,7 +1897,6 @@
         "navigationtabfastwaitmsec": "navigation_tab_fast_wait",
         "navigationtabfastdelaymsec": "navigation_tab_fast_delay",
         "spinnertabspeedfunction": "spinner_tab_speed_function",
-        "maxinputtimexonthegraphmsec": "navigation_tab_fast_delay",
         "delay": "attract_mode_delay_seconds",
         "pgcrperplayertrackedincidents": "pgcr_per_player_tracked_incidents"
       }
@@ -1942,6 +1929,14 @@
         "samplerate": "sample_rate",
         "encoding": "encoding",
         "compression": "compression"
+      }
+    },
+    "1c571662bc46ba230b48f3920cd04318": {
+      "c_name": "c_weapon_type_v0",
+      "fields": {
+        "label": "label",
+        "overlaygroup": "overlay_group",
+        "ikset": "ik_set"
       }
     },
     "1c678dd98549e6b705ef633d4ee8eafa": {
@@ -2418,9 +2413,6 @@
         "singleprobe": "single_probe"
       }
     },
-    "21f70155fc413d23509dbf8c73f9b677": {
-      "c_name": "s_scenario_cluster_property"
-    },
     "21fcd8b5e7488eff521f6192a371733e": {
       "c_name": "bsp3d_node"
     },
@@ -2466,7 +2458,6 @@
       "fields": {
         "flags": "flags",
         "fixedrandomseed": "user_random",
-        "restartifwithin": "overlap_threshold",
         "continueifwithin": "continue_threshold",
         "deathdelay": "death_delay",
         "priority": "priority",
@@ -2520,7 +2511,6 @@
         "flags": "flags",
         "markerattachmentname": "marker_attach_name",
         "secondaryaxisattachmentname": "secondary_axis_attach_name",
-        "shader": "render_method",
         "gridxdimension": "grid_x_dimension",
         "gridydimension": "grid_y_dimension",
         "gridspacingy": "grid_spacing_y",
@@ -2589,7 +2579,12 @@
       }
     },
     "245524d5194d9048f4915895d57c3aed": {
-      "c_name": "s_chud_widget_base"
+      "c_name": "s_chud_widget_base",
+      "fields": {
+        "flags": "flags",
+        "fonttype": "font_type",
+        "inputstring": "input_string"
+      }
     },
     "24570029d54382f8cf0d78aa482ccbe5": {
       "c_name": "s_scene_shot_cortana_effect",
@@ -3124,9 +3119,7 @@
       "c_name": "s_physics_model_damped_spring_motor",
       "fields": {
         "havokwfourvectorsx": "havok_w_center_of_mass",
-        "fourvectorsy": "inertia_tensor_i",
         "havokwfourvectorsy": "havok_w_inertia_tensor_i",
-        "fourvectorsz": "inertia_tensor_j",
         "havokwfourvectorsz": "havok_w_inertia_tensor_j"
       }
     },
@@ -3271,7 +3264,6 @@
         "structurebsps": "structure_bsp_references",
         "structuredesigns": "structure_designs",
         "structureseams": "structure_seams_reference",
-        "skies": "sky_references",
         "zonesetpvs": "zone_set_pvs",
         "zonesetaudibility": "zone_set_audibility",
         "zonesets": "zone_sets",
@@ -3410,7 +3402,7 @@
         "cameraeffects": "camera_effects",
         "globalscreeneffect": "global_screen_effect",
         "globalssao": "global_ssao",
-        "atmospheric": "global_atmosphere_settings",
+        "atmospheric": "old_atmosphere",
         "atmosphereglobals": "atmosphere_globals",
         "chocalatemountain": "chocalate_mountain_settings",
         "newlightmaps": "new_lightmaps",
@@ -3454,27 +3446,6 @@
         "seamsidentifier": "seam_identifier",
         "edgemapping": "edge_mappings",
         "clustermapping": "cluster_mappings"
-      }
-    },
-    "2ea0ebb96ca795e874ea8baba5c19c40": {
-      "c_name": "s_melee_damage_parameters",
-      "fields": {
-        "damagepyramidangles": "damage_pyramid_angles",
-        "damagepyramiddepth": "damage_pyramid_depth",
-        "maximumlungerange": "maximum_lunge_range",
-        "damagelungeexplosivedepth": "damage_lunge_explosive_depth",
-        "runtimedamagelungeexplosivefraction": "runtime_damage_lunge_explosive_fraction",
-        "meleedamage": "melee_damage",
-        "meleeresponse": "melee_response",
-        "lungemeleedamage": "lunge_melee_damage",
-        "lungemeleeresponse": "lunge_melee_response",
-        "emptymeleedamage": "empty_melee_damage",
-        "emptymeleeresponse": "empty_melee_response",
-        "clangmeleedamage": "clang_melee_damage",
-        "clangmeleeresponse": "clang_melee_response",
-        "clangmeleeagainstmeleeweapondamage": "clang_melee_against_melee_weapon_damage",
-        "clangmeleeagainstmeleeweapondamageresponse": "clang_melee_against_melee_weapon_damage_response",
-        "lungemeleeexplosivedamage": "lunge_melee_explosive_damage"
       }
     },
     "2ed53f7fc2437595bd8b1ba4ceda943c": {
@@ -3664,6 +3635,12 @@
         "remaptable": "remap_table"
       }
     },
+    "30c0811942406ff2eac7488153f314c8": {
+      "c_name": "animation_aiming_screen_bounds",
+      "fields": {
+        "loopframeindex": "negative_yaw_frame_count"
+      }
+    },
     "30c5d523f348a50553841680f1f3f580": {
       "c_name": "unit_seat",
       "fields": {
@@ -3738,7 +3715,6 @@
       "fields": {
         "flags": "flags",
         "markername": "marker_name",
-        "size": "radius_or_width",
         "coneangle": "cone_angle",
         "damagesection": "damage_section_index",
         "variant": "variant_index",
@@ -3926,7 +3902,6 @@
     "3390ca3c4a4a9c07174273b94c2560f9": {
       "c_name": "chud_sound_element_definition",
       "fields": {
-        "latchedto": "type_flags",
         "scale": "scale",
         "sound": "chief_sound"
       }
@@ -3950,7 +3925,6 @@
         "codecindex": "codec_index",
         "firstpitchrangeindex": "first_pitch_range_index",
         "firstlanguagedurationpitchrangeindex": "first_language_duration_pitch_range_index",
-        "runtimegestaltindexstorage": "alignment_pad",
         "subpriority": "sub_priority",
         "playbackindex": "playback_index",
         "scaleindex": "scale_index",
@@ -4049,18 +4023,6 @@
         "position": "position"
       }
     },
-    "3519b87a884b0a0180de12ab3991cd85": {
-      "c_name": "collision_surface",
-      "fields": {
-        "planeindex": "plane_index",
-        "firstedge": "first_edge_index",
-        "material": "material_index",
-        "breakablesurfaceset": "breakable_surface_index",
-        "breakablesurface": "breakable_surface_set_index",
-        "flags": "flags",
-        "bestplanecalculationvertexindex": "best_plane_calculation_vertex_index"
-      }
-    },
     "3519b87c884b390180de32bf399158d8": {
       "c_name": "collision_surface",
       "fields": {
@@ -4070,7 +4032,8 @@
         "breakablesurfaceset": "breakable_surface_index",
         "breakablesurface": "breakable_surface_set_index",
         "flags": "flags",
-        "bestplanecalculationvertexindex": "best_plane_calculation_vertex_index"
+        "bestplanecalculationvertexindex": "best_plane_calculation_vertex_index",
+        "planeindex": "plane_index"
       }
     },
     "351cb60270497e4550a011bb8ea1f82d": {
@@ -4112,7 +4075,6 @@
       "fields": {
         "aiflags": "flags",
         "aitypename": "type_name",
-        "interactionname": "pad0",
         "aisize": "ai_size",
         "leapjumpspeed": "leap_jump_speed"
       }
@@ -4130,7 +4092,6 @@
       "c_name": "collision_surface",
       "fields": {
         "forwardedge": "first_edge_index",
-        "reverseedge": "material_index",
         "leftsurface": "breakable_surface_index",
         "rightsurface": "breakable_surface_set_index"
       }
@@ -4291,13 +4252,6 @@
         "rightfiltergain": "right_filter_gain_db"
       }
     },
-    "37c7194aa24a94db04cf7b9b3483f764": {
-      "c_name": "s_platform_sound_playback_definition",
-      "fields": {
-        "flags": "flags",
-        "radioeffect": "radio_effect"
-      }
-    },
     "37cd88480f41eff2c9c0bbb02e58f1d9": {
       "c_name": "s_cui_property_binding_definition",
       "fields": {
@@ -4333,7 +4287,6 @@
         "rootoffsetdampening": "root_offset_dampening",
         "followingcamscale": "root_offset_camera_scale",
         "rootleaningscale": "root_leaning_scale",
-        "stancewidthscale": "max_foot_roll_adjustment",
         "footrollmax": "max_foot_roll_adjustment",
         "footpitchmax": "max_foot_pitch_adjustment",
         "footnormaldampening": "foot_normal_dampening",
@@ -4430,7 +4383,6 @@
       "c_name": "antenna_definition",
       "fields": {
         "attachmentmarkername": "attachment_marker_id",
-        "bitmaps": "texture",
         "physics": "physics",
         "springstrengthcoefficient": "spring_coefficient",
         "texeltoworldwidthscale": "texel_to_world_width_scale",
@@ -4447,7 +4399,6 @@
       "c_name": "character_activity_objects",
       "fields": {
         "activityname": "activity_name",
-        "crate": "object",
         "cratemarkername": "object_marker_name",
         "unitmarkername": "unit_marker_name"
       }
@@ -4476,13 +4427,6 @@
       "c_name": "s_hs_source_reference",
       "fields": {
         "reference": "reference"
-      }
-    },
-    "3a7b8e5b984439c89f24aeb63ff8004c": {
-      "c_name": "s_collision_bsp_base_physics_definition",
-      "fields": {
-        "collisionbspshape": "collision_geometry_shape",
-        "moppbvtreeshap": "mopp_bv_tree_shape"
       }
     },
     "3ae2354fd143cbfa26d7c690b796c449": {
@@ -4781,45 +4725,6 @@
         "animationseditoronly": "animations_editor_only"
       }
     },
-    "4015cede9c496f80bcd3fc8804062596": {
-      "c_name": "sound_class_definition",
-      "fields": {
-        "maxsoundspertag116": "maximum_number_per_definition",
-        "maxsoundsperobjectpertag116": "maximum_number_per_object",
-        "maxsoundsperclass016": "max_sounds_per_class_0_16",
-        "maxsoundsperobjectperclass016": "max_sounds_per_object_per_class_0_16",
-        "preemptiontime": "preemption_time",
-        "internalflags": "internal_flags",
-        "flags": "external_flags",
-        "priority": "priority",
-        "cachemissmode": "cache_miss_mode",
-        "bindtoacoustics": "bind_to_acoustics",
-        "suppressspatialization": "suppress_spatialization",
-        "overridespeakergain": "override_speaker_gain",
-        "distanceparameters": "distance_parameters",
-        "gainbounds": "gain_bounds",
-        "equipmentlowpass": "equipment_lowpass",
-        "environmentforcedlowpass": "environment_forced_lowpass",
-        "effectlowpass": "effect_lowpass",
-        "cutsceneducking": "cutscene_ducking",
-        "cutsceneduckingfadeintime": "cutscene_ducking_fade_in_time",
-        "cutsceneduckingsustaintime": "cutscene_ducking_sustain_time",
-        "cutsceneduckingfadeouttime": "cutscene_ducking_fade_out_time",
-        "scripteddialogducking": "scripted_dialog_ducking",
-        "scripteddialogduckingfadeintime": "scripted_dialog_ducking_fade_in_time",
-        "scripteddialogduckingsustaintime": "scripted_dialog_ducking_sustain_time",
-        "scripteddialogduckingfadeouttime": "scripted_dialog_ducking_fade_out_time",
-        "dopplerfactor": "doppler_factor",
-        "stereoplaybacktype": "stereo_playback_type",
-        "transmissionmultiplier": "transmission_multiplier",
-        "transmissioninterpolationtime": "obstruction_maximum_bend",
-        "xmacompressionlevel": "xma_compression_level",
-        "sendtolfegain": "send_to_lfe_gain",
-        "minimumfacialanimationdelay": "minimum_facial_animation_delay",
-        "maximumfacialanimationdelay": "maximum_facial_animation_delay",
-        "maximumfacialanimationblend": "maximum_facial_animation_blend"
-      }
-    },
     "405392191c41d72cbad8ae846d5bf722": {
       "c_name": "s_squad_patrol_point_definition",
       "fields": {
@@ -4969,14 +4874,6 @@
         "mapoverrideoptions": "map_override_options",
         "teamoptions": "team_options",
         "loadoutoptions": "loadout_options"
-      }
-    },
-    "41aeca4e204e3dd265cef8aabbd161f2": {
-      "c_name": "c_weapon_type_v0",
-      "fields": {
-        "label": "label",
-        "overlaygroup": "overlay_group",
-        "ikset": "ik_set"
       }
     },
     "41b0c01f0944b9cf0693b2bed14c8905": {
@@ -5700,7 +5597,6 @@
       "fields": {
         "flags": "flags",
         "fixedrandomseed": "user_random",
-        "restartifwithin": "overlap_threshold",
         "continueifwithin": "continue_threshold",
         "deathdelay": "death_delay",
         "loopstartevent": "loop_start_event",
@@ -5764,13 +5660,6 @@
         "skies": "skies",
         "objectnames": "object_names",
         "structurereferences": "structure_references"
-      }
-    },
-    "4c2f6011de45f99d1cf4569fb1ab8a29": {
-      "c_name": "s_chud_animation",
-      "fields": {
-        "keyframes": "keyframe_block",
-        "colorfunction": "default_transition_function"
       }
     },
     "4c4aa6b3b344c56bf44aacaa81586ea1": {
@@ -6176,7 +6065,6 @@
       "fields": {
         "bitmapreference": "bitmap_reference",
         "bitmapindex": "bitmap_index",
-        "addressmode": "4",
         "filtermode": "filter_mode",
         "externtexturemode": "extern_texture_mode",
         "texturetransformconstantindex": "texture_transform_constant_index",
@@ -6286,7 +6174,7 @@
       "fields": {
         "name": "material_name",
         "parentname": "parent_name",
-        "runtimematerialindex": "parent_type",
+        "runtimematerialindex": "runtime_material_index",
         "flags": "flags",
         "generalarmor": "general_armor",
         "specificarmor": "specific_armor",
@@ -6491,9 +6379,11 @@
       "c_name": "s_damage_effect_sound_effect_definition",
       "fields": {
         "effectname": "effect_id",
-        "duration": "effect_time",
         "effectscalefunction": "scale_function"
       }
+    },
+    "56439e05114c9a7342b81881489f18e5": {
+      "c_name": "s_foot_tracking_data"
     },
     "56510e7702480c64cd08cbae148c5804": {
       "c_name": "s_chud_keyframe_texture",
@@ -6558,7 +6448,6 @@
         "goingaway": "going_away",
         "structurereferences": "structure_references",
         "equipmentpalette": "weapon_palette",
-        "equipments": "weapons",
         "nextobjectidsalt": "next_object_id_salt",
         "editorfolders": "editor_folders"
       }
@@ -6953,7 +6842,10 @@
       }
     },
     "5dbb513a3a4f2a76b28649a94dc7ca90": {
-      "c_name": "s_task_info"
+      "c_name": "s_task_info",
+      "fields": {
+        "points": "points"
+      }
     },
     "5de4a4ff2f4f0210227198b465983e21": {
       "c_name": "character_engage_properties",
@@ -6996,7 +6888,11 @@
       }
     },
     "5e71ca14b54b26bbca1fec96c66be916": {
-      "c_name": "s_chud_widget_state_data"
+      "c_name": "s_chud_widget_state_data",
+      "fields": {
+        "animationdatatemplate": "animation_data_template",
+        "animationdata": "animation_data"
+      }
     },
     "5ea07ccdac4ff9a1342e8ab2fe5d81a3": {
       "c_name": "s_camera_frame_constant",
@@ -7054,7 +6950,6 @@
         "flags": "flags",
         "boundingspherecenter": "bounding_sphere_center",
         "boundingsphereradius": "bounding_sphere_radius",
-        "collisioninfo": "bsp",
         "poopiecuttercollision": "poopie_cutter_collision",
         "renderbsp": "render_bsp",
         "moppcodes": "mopp_codes",
@@ -7139,7 +7034,6 @@
         "naturalpitch": "natural_pitch",
         "pad": "pad",
         "bendbounds": "bend",
-        "maxgainpitchbounds": "runtime_bend",
         "playbackpitchbounds": "playback_bend"
       }
     },
@@ -7223,7 +7117,7 @@
       "fields": {
         "sourceflags": "flags",
         "position": "position",
-        "startingyawpitch": "angles",
+        "startingyawpitch": "starting_yaw_pitch",
         "radius": "radius",
         "weight": "weight",
         "bspindex": "bsp_index",
@@ -7301,7 +7195,6 @@
         "activationwhiledisabledbyplayertraitssound": "activate_sound",
         "activatesound": "activate_sound",
         "activateeffect": "activate_effect",
-        "loopingeffect": "deactivate_sound",
         "deactivateeffect": "deactivate_effect",
         "energychargedeffect": "energy_charged_effect",
         "activationanimation": "activation_animation",
@@ -7497,7 +7390,6 @@
         "exhaustionscriptindex": "exhaustion_script_index",
         "squadgroupfilter": "filter_squad_group_index",
         "dialoguetype": "dialogue_type",
-        "runtimeflags": "pad0",
         "pureformdistribution": "pureform_distribution",
         "kungfucount": "kungfu_count",
         "name": "name",
@@ -7512,7 +7404,6 @@
         "filter": "filter_type",
         "capacity": "capacity",
         "maxbodycount": "max_body_count",
-        "attitude": "style_index",
         "style": "style_index",
         "minstrength": "min_strength",
         "areas": "areas",
@@ -8122,7 +8013,9 @@
       "fields": {
         "volumetype": "volume_type",
         "height": "height",
-        "overrideouterconegain": "override_outer_cone_gain_db"
+        "overrideconeanglebounds": "override_cone_angle_bounds",
+        "overrideouterconegain": "override_outer_cone_gain_db",
+        "overridedistanceparameters": "override_distance_parameters"
       }
     },
     "6d7d6ca9514ab5d80cfa99bfce1b0713": {
@@ -8354,40 +8247,6 @@
         "primitives": "primitives"
       }
     },
-    "707295d7c746f11c064e03a0b96ad82b": {
-      "c_name": "c_character_perception_properties_internal",
-      "fields": {
-        "perceptionmode": "perception_mode",
-        "flags": "flags",
-        "maximumvisiondistance": "maximum_vision_distance",
-        "reliablevisiondistance": "reliable_vision_distance",
-        "maximumperipheralvisiondistance": "maximum_peripheral_vision_distance",
-        "reliableperipheralvisiondistance": "reliable_peripheral_vision_distance",
-        "minimumperipheralvisiondistance": "minimum_peripheral_vision_distance",
-        "minimumreliableperipheralvisiondistance": "minimum_reliable_peripheral_vision_distance",
-        "surprisedistance": "surprise_distance",
-        "focusinteriorangle": "focus_interior_angle",
-        "focusexteriorangle": "focus_exterior_angle",
-        "peripheralvisionangle": "peripheral_vision_angle",
-        "hearingdistance": "hearing_distance",
-        "noticeprojectilechance": "notice_projectile_chance",
-        "noticevehiclechance": "notice_vehicle_chance",
-        "perceptiontime": "perception_time",
-        "awarenessglancelevel01": "awareness_glance_level_0_1",
-        "awarenessglancedelta": "awareness_glance_delta",
-        "identifyhologramchance": "identify_hologram_chance",
-        "hologramignoretimer": "hologram_ignore_timer",
-        "hologramignoretimershotpenalty": "hologram_ignore_timer_shot_penalty",
-        "camouflagedenemyvisibledistancenormal": "camouflaged_enemy_visible_distance_normal",
-        "camouflagedenemyvisibledistancelegendary": "camouflaged_enemy_visible_distance_legendary",
-        "mapping": "mapping",
-        "normalactivecamoperception": "normal_active_camo_perception",
-        "legendaryactivecamoperception": "legendary_active_camo_perception"
-      }
-    },
-    "70b899c33645ced8efe22b8b8f65cd63": {
-      "c_name": "s_chud_widget_state_data"
-    },
     "70c30163fd46483f6fcdf58a3c36c579": {
       "c_name": "s_model_occlusion_sphere",
       "fields": {
@@ -8576,26 +8435,6 @@
         "traceyawangle": "trace_yaw_angle",
         "tracepitchangle": "trace_pitch_angle",
         "particleoffset": "particle_offset"
-      }
-    },
-    "72b80e65b747c86ccada1bb1029251ac": {
-      "c_name": "s_squad_definition",
-      "fields": {
-        "name": "name",
-        "flags": "flags",
-        "team": "team",
-        "parent": "parent",
-        "initialzone": "initial_zone",
-        "initialobjective": "initial_objective",
-        "initialtask": "initial_task",
-        "editorfolder": "editor_folder",
-        "spawnformations": "spawn_formations",
-        "spawnpoints": "spawn_points",
-        "waveplacementfilter": "wave_placement_filter",
-        "template": "template_",
-        "squadtemplateindex": "squad_template_index",
-        "designer": "designer",
-        "templated": "templated"
       }
     },
     "730832f2ff408b2bcdf05fbc727ccaf5": {
@@ -8829,12 +8668,6 @@
         "diveretreatchance": "dive_retreat_chance"
       }
     },
-    "76687ffddc4d8258674ce69ee451d3c4": {
-      "c_name": "s_task_direction_v2",
-      "fields": {
-        "points": "points"
-      }
-    },
     "767b86429b43082cfb1a999bfdfbbf03": {
       "c_name": "s_player_trait_shield_vitality"
     },
@@ -8903,7 +8736,6 @@
         "version": "version",
         "bitmapindex": "bitmap_index",
         "rotationoffset": "rotation_offset",
-        "axisoffset": "radius_lower_bounds",
         "radius": "radius",
         "brightness": "brightness",
         "radiuscurve": "radius_curve",
@@ -8931,7 +8763,6 @@
         "camerafieldofview": "camera_field_of_view",
         "unitcamera": "unit_camera",
         "syncactioncamera": "sync_action_camera",
-        "assasinationstartdamageresponse": "integrated_light_toggle_effect",
         "assassinationweapon": "assassination_weapon",
         "assassinationweaponanchormarker": "assassination_weapon_anchor_marker",
         "seatacceleration": "seat_acceleration",
@@ -9041,7 +8872,6 @@
         "collisionradius": "collision_radius",
         "armingtime": "arming_time",
         "dangerradius": "danger_radius",
-        "dangerstimuliradius": "detonation_minimum_time",
         "dangergroupburstcount": "danger_group_burst_count",
         "dangergroupburstmaxcount": "danger_group_burst_max_count",
         "timer": "timer",
@@ -9058,14 +8888,12 @@
         "detonationdamage": "detonation_damage",
         "attacheddetonationdamage": "attached_detonation_damage",
         "superdetonation": "super_detonation_effect",
-        "yourmomma": "super_detonation_damage",
         "detonationsound": "detonation_sound",
         "damagereportingtype": "damage_reporting_type",
         "superdetonationobjecttypes": "super_detonation_object_types",
         "superattacheddetonationdamage": "super_attached_detonation_damage",
         "materialeffectradius": "material_effect_radius",
         "flybysound": "flyby_sound",
-        "flybydamageresponse": "stationary_impact_effect",
         "flybydamageresponsemaxdistance": "flyby_damage_response_max_distance",
         "impacteffect": "stationary_impact_effect",
         "objectimpacteffect": "object_impact_effect",
@@ -9461,7 +9289,6 @@
       "fields": {
         "materialname": "material_name",
         "runtimematerialindex": "material_type",
-        "responseflags": "alignment_pad",
         "chancefraction": "chance_fraction",
         "between": "between",
         "and": "and",
@@ -9470,7 +9297,6 @@
         "angularnoise": "angle_noise",
         "velocitynoise": "velocity_noise",
         "initialfriction": "penetration_initial_friction",
-        "parallelfriction": "penetration_maximum_distance",
         "perpendicularfriction": "reflection_parallel_friction"
       }
     },
@@ -9645,12 +9471,6 @@
         "returntype": "return_type",
         "rootexpressionindex": "root_expression_index",
         "parameters": "parameters"
-      }
-    },
-    "82434523e84ca1a8fdc1d2a13e20417f": {
-      "c_name": "animation_aiming_screen_bounds",
-      "fields": {
-        "loopframeindex": "negative_yaw_frame_count"
       }
     },
     "82532f809f43da9ffb385a84270a06a6": {
@@ -10253,7 +10073,6 @@
         "minimumflippingangularvelocity": "flipping_angular_velocity_min",
         "maximumflippingangularvelocity": "flipping_angular_velocity_max",
         "crouchtransitiontime": "crouch_transition_time",
-        "hoojytsu": "runtime_crouch_transition_velocity",
         "seatenteranceaccelerationscale": "seat_enterance_acceleration_scale",
         "seatexitaccelersationscale": "seat_exit_acceleration_scale",
         "blurspeed": "blur_speed",
@@ -10472,7 +10291,7 @@
       "c_name": "s_model_target",
       "fields": {
         "markername": "marker_name",
-        "size": "radius_or_width",
+        "size": "size",
         "coneangle": "cone_angle",
         "damagesection": "damage_section_index",
         "variant": "variant_index",
@@ -10546,7 +10365,6 @@
       "c_name": "s_scene_shot_lighting",
       "fields": {
         "lighting": "lighting",
-        "subject": "shot_object_index",
         "marker": "marker_id",
         "flags": "flags"
       }
@@ -10689,8 +10507,14 @@
       "c_name": "s_scenario_lightmap_instance_data",
       "fields": {
         "pervertexblockindex": "probe_index",
-        "probeblockindex": "pad",
         "analyticallightindex": "analytical_light_index"
+      }
+    },
+    "8ca49034ac4048db00ac37a3369a66f8": {
+      "c_name": "scenario_weather_palette_entry",
+      "fields": {
+        "name": "name",
+        "rain": "rain"
       }
     },
     "8caf50052f4492284c503dbfc7f0cb25": {
@@ -11094,7 +10918,6 @@
         "flags": "flags",
         "martysmusictime": "marty_s_music_time",
         "runtimedistancebounds": "runtime_distance_bounds",
-        "maximumflybyrangedistance": "music_play_time",
         "runtimesoundclass": "runtime_sound_class",
         "mastermarkertrack": "master_marker_track",
         "tracks": "tracks",
@@ -11126,7 +10949,6 @@
         "radiosurroundcentermix": "radio_surround_center_mix",
         "radiostereocentermix": "radio_stereo_center_mix",
         "stereounspatializedgain": "stereo_unspatialized_attenuation_db",
-        "quadroutetolfegain": "game_fade_delay",
         "soloplayerfadeoutdelay": "game_fade_delay",
         "soloplayerfadeouttime": "game_fade_out_time",
         "soloplayerfadeintime": "game_fade_in_time",
@@ -11152,7 +10974,6 @@
       "c_name": "s_cortana_background_effect_params",
       "fields": {
         "fovanimation": "fov_effect",
-        "hscanimation": "hsv_effect",
         "coloranimation": "color_scale_effect",
         "rumbleanimation": "rumble_effect",
         "chudalphaanimation": "chud_alpha_effect",
@@ -11497,19 +11318,16 @@
       "fields": {
         "effullweightradius": "ef_full_weight_radius",
         "effalloffradius": "ef_fall_off_radius",
-        "effallofffunction": "weapon_spawn_influencers",
         "efupperheight": "ef_upper_height",
         "eflowerheight": "ef_lower_height",
         "efweight": "ef_weight",
         "ebfullweightradius": "eb_full_weight_radius",
         "ebfalloffradius": "eb_fall_off_radius",
-        "ebfallofffunction": "vehicle_spawn_influencers",
         "ebupperheight": "eb_upper_height",
         "eblowerheight": "eb_lower_height",
         "ebweight": "eb_weight",
         "abfullweightradius": "ab_full_weight_radius",
         "abfalloffradius": "ab_fall_off_radius",
-        "abfallofffunction": "projectile_spawn_influencers",
         "abupperheight": "ab_upper_height",
         "sabfullweightradius": "grenade_danger_weight",
         "sabfalloffradius": "grenade_danger_inner_radius",
@@ -11628,26 +11446,16 @@
         "runtimemflags": "runtime_m_flags"
       }
     },
-    "980bf8ab5b4c16003d56ceba8945a104": {
-      "c_name": "large_collision_surface",
+    "980bf8e45b4c760d3d564ebd89454150": {
+      "c_name": "collision_surface",
       "fields": {
-        "planeindex": "plane_index",
         "firstedge": "first_edge_index",
         "material": "material_index",
         "breakablesurfaceset": "breakable_surface_index",
         "breakablesurface": "breakable_surface_set_index",
         "flags": "flags",
-        "bestplanecalculationvertexindex": "best_plane_calculation_vertex_index"
-      }
-    },
-    "980bf8e45b4c760d3d564ebd89454150": {
-      "c_name": "collision_surface",
-      "fields": {
-        "material": "material_index",
-        "breakablesurfaceset": "breakable_surface_index",
-        "breakablesurface": "breakable_surface_set_index",
-        "flags": "flags",
-        "bestplanecalculationvertexindex": "best_plane_calculation_vertex_index"
+        "bestplanecalculationvertexindex": "best_plane_calculation_vertex_index",
+        "planeindex": "plane_index"
       }
     },
     "98346f79aa4d05653da32d884e7b67b1": {
@@ -11698,8 +11506,11 @@
       "fields": {
         "artistname": "artist_name",
         "scriptingclass": "scripting_class",
+        "postprocessedintermediatelistindex": "postprocessed_intermediate_list_index",
         "baseflags": "base_flags",
         "sortlayer": "sort_layer",
+        "externalinputa": "external_input_a",
+        "externalinputb": "external_input_b",
         "statedata": "state_data",
         "placementdata": "placement_data",
         "animationdata": "animation_data",
@@ -11875,21 +11686,42 @@
       "fields": {
         "maxsoundspertag116": "maximum_number_per_definition",
         "maxsoundsperobject116": "maximum_number_per_object",
+        "maxsoundsperclass016": "max_sounds_per_class_0_16",
+        "maxsoundsperobjectperclass016": "max_sounds_per_object_per_class_0_16",
         "preemptiontime": "preemption_time",
         "internalflags": "internal_flags",
         "flags": "external_flags",
         "priority": "priority",
         "cachemissmode": "cache_miss_mode",
+        "bindtoacoustics": "bind_to_acoustics",
+        "suppressspatialization": "suppress_spatialization",
         "airreverbgain": "speaker_gain_db",
         "underwaterdirectpathgain": "gain_lower_bound_db",
         "overridespeakergain": "gain_upper_bound_db",
+        "distanceparameters": "distance_parameters",
+        "gainbounds": "gain_bounds",
+        "equipmentlowpass": "equipment_lowpass",
+        "environmentforcedlowpass": "environment_forced_lowpass",
+        "effectlowpass": "effect_lowpass",
+        "cutsceneducking": "cutscene_ducking",
+        "cutsceneduckingfadeintime": "cutscene_ducking_fade_in_time",
+        "cutsceneduckingsustaintime": "cutscene_ducking_sustain_time",
+        "cutsceneduckingfadeouttime": "cutscene_ducking_fade_out_time",
+        "scripteddialogducking": "scripted_dialog_ducking",
+        "scripteddialogduckingfadeintime": "scripted_dialog_ducking_fade_in_time",
+        "scripteddialogduckingsustaintime": "scripted_dialog_ducking_sustain_time",
+        "scripteddialogduckingfadeouttime": "scripted_dialog_ducking_fade_out_time",
         "cortanachannelocclusionfactor": "cortana_gravemind_occlusion_factor",
         "dopplerfactor": "doppler_factor",
         "stereoplaybacktype": "stereo_playback_type",
         "transmissionmultiplier": "transmission_multiplier",
         "obstructionmaxbend": "obstruction_maximum_bend",
         "occlusionmaxbend": "occlusion_maximum_bend",
-        "xmacompressionlevel": "xma_compression_level"
+        "xmacompressionlevel": "xma_compression_level",
+        "sendtolfegain": "send_to_lfe_gain",
+        "minimumfacialanimationdelay": "minimum_facial_animation_delay",
+        "maximumfacialanimationdelay": "maximum_facial_animation_delay",
+        "maximumfacialanimationblend": "maximum_facial_animation_blend"
       }
     },
     "9ad019c1a3445f7fe0e803978769fd3e": {
@@ -11989,7 +11821,6 @@
         "angularvelocitybounds": "angular_velocity_bounds",
         "radiusmodifierbounds": "radius_modifier_bounds",
         "relativeoffset": "offset",
-        "relativeorientationyawpitch": "euler_angles",
         "ascalesvalues": "a_scales",
         "bscalesvalues": "b_scales"
       }
@@ -12131,7 +11962,6 @@
       "fields": {
         "name": "name",
         "version": "version",
-        "rawanimationdata": "flags",
         "unitcontroldataversion": "unit_control_data_version",
         "recordedanimationeventstream": "animation_data"
       }
@@ -12808,13 +12638,6 @@
         "bspclustertoroomindices": "cluster_reference_to_room_index_storage"
       }
     },
-    "a6c39e25274882d1fc1caf8ea6a4d4c2": {
-      "c_name": "s_chud_widget_placement_data",
-      "fields": {
-        "placementdatatemplate": "placement_data_template",
-        "placementdata": "placement_data"
-      }
-    },
     "a72b12b24144683eb365bbafd945e77e": {
       "c_name": "scenario_objects_resource_definition",
       "fields": {
@@ -12822,16 +12645,9 @@
         "goingaway": "going_away",
         "structurereferences": "structure_references",
         "vehiclepalette": "weapon_palette",
-        "vehicles": "weapons",
         "nextobjectidsalt": "next_object_id_salt",
         "editorfolders": "editor_folders"
       }
-    },
-    "a7811d8ec34611acc7da6e12072b5eb6": {
-      "c_name": "structure_surface_to_triangle_mapping"
-    },
-    "a7811d8ec34611acc7da6e88072b5eb6": {
-      "c_name": "s_chud_widget_state_data"
     },
     "a78cbca4ae4fe1f0622229983a9c80f2": {
       "c_name": "s_ai_equipement_traits",
@@ -12851,13 +12667,6 @@
         "decaytime": "decay_time",
         "trackingsound": "tracking_sound",
         "lockedsound": "locked_sound"
-      }
-    },
-    "a81c878f3646ee88aca43793c48b2262": {
-      "c_name": "s_chud_widget_animation_data",
-      "fields": {
-        "animationdatatemplate": "animation_data_template",
-        "animationdata": "animation_data"
       }
     },
     "a827436a13404223bf0e108217e15b90": {
@@ -13180,6 +12989,13 @@
         "shieldrechargingeffect": "shield_recharging_effect"
       }
     },
+    "ac91dadfbb40c21da34d8a8f398af916": {
+      "c_name": "s_collision_bsp_base_physics_definition",
+      "fields": {
+        "collisionbspshape": "collision_geometry_shape",
+        "moppbvtreeshap": "mopp_bv_tree_shape"
+      }
+    },
     "acaa231c494423138310abae8a0d17d9": {
       "c_name": "s_spring_acceleration_linear_definition",
       "fields": {
@@ -13331,7 +13147,6 @@
         "goingaway": "going_away",
         "structurereferences": "structure_references",
         "creaturepalette": "weapon_palette",
-        "creatures": "weapons",
         "nextobjectidsalt": "next_object_id_salt",
         "editorfolders": "editor_folders"
       }
@@ -13450,7 +13265,6 @@
         "sourcescaleto0radius": "scale_to_zero_source_radius",
         "sinkscaleto0radius": "scale_to_zero_sink_radius",
         "boidcreature": "creature_index",
-        "bigbattlecreature": "boid_count_min",
         "boidcount": "boid_count",
         "enemyflock": "enemy_flock",
         "enemyflockmaxtargetdistance": "enemy_flock_max_target_distance"
@@ -13469,6 +13283,7 @@
       "c_name": "s_chud_animation",
       "fields": {
         "keyframes": "keyframe_block",
+        "colorfunction": "default_transition_function",
         "defaultfunction": "default_transition_function"
       }
     },
@@ -13500,7 +13315,6 @@
         "roundsbetweentracers": "rounds_between_tracers",
         "optionalbarrelmarkername": "barrel_marker_name",
         "predictiontype": "barrel_prediction_type",
-        "eventsynchronizedprojectilespersecond": "error_acceleration_time",
         "maximumbarrelerrorforeventsynchronization": "error_deceleration_time",
         "firingnoise": "firing_noise",
         "firingerror": "firing_error",
@@ -13514,7 +13328,6 @@
         "damageeffectreportingtype": "damage_effect_reporting_type",
         "projectile": "projectile",
         "optionalsecondaryprojectile": "optional_secondary_projectile",
-        "eh": "damage_effect",
         "crateprojectile": "crate_projectile",
         "crateprojectilespeed": "crate_projectile_speed",
         "ejectionportrecoverytime": "ejection_port_recovery_time",
@@ -13565,6 +13378,7 @@
       "fields": {
         "overridemixbins": "override_mixbins",
         "flags": "flags",
+        "radioeffect": "radio_effect",
         "filter": "filter",
         "pitchlfo": "pitch_lfo",
         "filterlfo": "filter_lfo",
@@ -13710,7 +13524,6 @@
         "goingaway": "going_away",
         "structurereferences": "structure_references",
         "bipedpalette": "weapon_palette",
-        "bipeds": "weapons",
         "nextobjectidsalt": "next_object_id_salt",
         "editorfolders": "editor_folders"
       }
@@ -14344,7 +14157,6 @@
         "maximumupacceleration": "maximum_acceleration_k",
         "maximumturnacceleration": "maximum_turn_acceleration",
         "turnaccelerationgain": "turn_acceleration_gain",
-        "interpolationspeeddomain": "rotor_damping",
         "speedtrottleceiling": "speed_trottle_ceiling",
         "interpolationacc": "interpolation_acc",
         "abinterpolationinterpolationmapping": "a_b_interpolation_interpolation_mapping",
@@ -14652,7 +14464,28 @@
         "noticeprojectilechance": "notice_projectile_chance",
         "noticevehiclechance": "notice_vehicle_chance",
         "perceptiontime": "awareness_time",
-        "firstacksurprisedistance": "first_acknowledgement_surprise_distance"
+        "awarenessglancelevel01": "awareness_glance_level_0_1",
+        "awarenessglancedelta": "awareness_glance_delta",
+        "identifyhologramchance": "identify_hologram_chance",
+        "hologramignoretimer": "hologram_ignore_timer",
+        "hologramignoretimershotpenalty": "hologram_ignore_timer_shot_penalty",
+        "camouflagedenemyvisibledistancenormal": "camouflaged_enemy_visible_distance_normal",
+        "camouflagedenemyvisibledistancelegendary": "camouflaged_enemy_visible_distance_legendary",
+        "mapping": "mapping",
+        "normalactivecamoperception": "normal_active_camo_perception",
+        "legendaryactivecamoperception": "legendary_active_camo_perception",
+        "firstacksurprisedistance": "first_acknowledgement_surprise_distance",
+        "perceptionmode": "perception_mode",
+        "flags": "flags",
+        "maximumvisiondistance": "maximum_vision_distance",
+        "reliablevisiondistance": "reliable_vision_distance",
+        "maximumperipheralvisiondistance": "maximum_peripheral_vision_distance",
+        "reliableperipheralvisiondistance": "reliable_peripheral_vision_distance",
+        "minimumperipheralvisiondistance": "minimum_peripheral_vision_distance",
+        "minimumreliableperipheralvisiondistance": "minimum_reliable_peripheral_vision_distance",
+        "surprisedistance": "surprise_distance",
+        "focusinteriorangle": "focus_interior_angle",
+        "focusexteriorangle": "focus_exterior_angle"
       }
     },
     "c098c4f94b4e045f0fc6cea6beff758f": {
@@ -14921,6 +14754,27 @@
       "fields": {
         "level": "level",
         "eventtext": "event_text"
+      }
+    },
+    "c5af2bfbc44fabca5ea1f1a9c9e9f524": {
+      "c_name": "s_melee_damage_parameters",
+      "fields": {
+        "damagepyramidangles": "damage_pyramid_angles",
+        "damagepyramiddepth": "damage_pyramid_depth",
+        "maximumlungerange": "maximum_lunge_range",
+        "damagelungeexplosivedepth": "damage_lunge_explosive_depth",
+        "runtimedamagelungeexplosivefraction": "runtime_damage_lunge_explosive_fraction",
+        "meleedamage": "melee_damage",
+        "meleeresponse": "melee_response",
+        "lungemeleedamage": "lunge_melee_damage",
+        "lungemeleeresponse": "lunge_melee_response",
+        "emptymeleedamage": "empty_melee_damage",
+        "emptymeleeresponse": "empty_melee_response",
+        "clangmeleedamage": "clang_melee_damage",
+        "clangmeleeresponse": "clang_melee_response",
+        "clangmeleeagainstmeleeweapondamage": "clang_melee_against_melee_weapon_damage",
+        "clangmeleeagainstmeleeweapondamageresponse": "clang_melee_against_melee_weapon_damage_response",
+        "lungemeleeexplosivedamage": "lunge_melee_explosive_damage"
       }
     },
     "c5bc19c327423375c7a6e7932a75f0cf": {
@@ -15259,11 +15113,9 @@
         "camera": "camera",
         "controllerinput": "controller_input",
         "playercontrol": "player_control",
-        "defaultplayertraits": "difficulty_information",
         "difficulty": "difficulty_information",
         "coopdifficulty": "co_op_difficulty",
         "grenades": "grenades",
-        "softceilings": "unused2",
         "interfacetags": "interface_tag_references",
         "playerinformation": "player_information",
         "playerrepresentation": "player_representation",
@@ -15281,14 +15133,12 @@
         "globalwatermaterial": "global_water_material_name",
         "globalairmaterial": "global_air_material",
         "globalwatermaterialtype": "global_water_material_type",
-        "globalairmaterialtype": "pad",
         "multiplayerglobals": "multiplayer_globals",
         "survivalmodeglobals": "survival_mode_globals",
         "globalmultiplayerobjecttypelist": "global_multiplayer_object_type_list",
         "rasterizerglobalsref": "rasterizer_globals_ref",
         "defaultcamerafxsettings": "default_camera_fx_settings",
         "defaultwindsettings": "default_wind_settings",
-        "weatherglobals": "collision_damage_effect_reference",
         "collisiondamageeffect": "collision_damage_effect_reference",
         "collisiondamage": "collision_damage_reference",
         "effectglobals": "effect_globals",
@@ -15369,16 +15219,6 @@
         "instancekdhierarchy": "instance_kd_hierarchy"
       }
     },
-    "cda392f03a462b3922ee23aae255c82b": {
-      "c_name": "s_scenario_sound_scenery_datum",
-      "fields": {
-        "volumetype": "volume_type",
-        "height": "height",
-        "overrideconeanglebounds": "override_cone_angle_bounds",
-        "overrideouterconegain": "override_minimum_distance",
-        "overridedistanceparameters": "override_distance_parameters"
-      }
-    },
     "cdc34a4efc4e8d595dda44adf0a83dea": {
       "c_name": "s_debug_tag_cache_file_zone_manifest",
       "fields": {
@@ -15405,6 +15245,7 @@
       "c_name": "s_sound_permutation_raw_info",
       "fields": {
         "skipfractionname": "play_fraction_name",
+        "flags": "flags",
         "samples": "samples",
         "mouthdata": "mouth_data",
         "lipsyncdata": "DEPRECATED_lipsync_data",
@@ -15416,18 +15257,8 @@
         "samplecount": "uncompressed_sample_count",
         "resourcesampleoffset": "resource_sample_offset",
         "resourcesamplesize": "resource_sample_size",
+        "rawdata": "raw_data",
         "facialanimation": "facial_animation_block"
-      }
-    },
-    "cefa6bdc4e41e554613cb0b0a207d52e": {
-      "c_name": "s_sound_permutation_raw_info",
-      "fields": {
-        "skipfractionname": "play_fraction_name",
-        "flags": "flags",
-        "language": "language",
-        "resourcesampleoffset": "resource_sample_offset",
-        "resourcesamplesize": "resource_sample_size",
-        "rawdata": "raw_data"
       }
     },
     "cefa6bdc4e41e554613cb0b0b107d52e": {
@@ -15485,7 +15316,6 @@
         "goingaway": "going_away",
         "structurereferences": "structure_references",
         "lightpalette": "weapon_palette",
-        "lights": "weapons",
         "nextobjectidsalt": "next_object_id_salt",
         "editorfolders": "editor_folders"
       }
@@ -16398,22 +16228,6 @@
         "locationname": "location_name"
       }
     },
-    "deaa9fc45947935acd9118a1b3098f92": {
-      "c_name": "s_chud_widget_base",
-      "fields": {
-        "artistname": "artist_name",
-        "scriptingclass": "scripting_class",
-        "postprocessedintermediatelistindex": "postprocessed_intermediate_list_index",
-        "baseflags": "base_flags",
-        "sortlayer": "sort_layer",
-        "externalinputa": "external_input_a",
-        "externalinputb": "external_input_b",
-        "statedata": "state_data_00ff00",
-        "placementdata": "placement_data_0000ff",
-        "animationdata": "animation_data_0000ff",
-        "renderdata": "render_data"
-      }
-    },
     "deb759acc844564508f0689254cd748b": {
       "c_name": "style_definition",
       "fields": {
@@ -16458,7 +16272,6 @@
       "fields": {
         "bkgndeffectparams": "hsv_effect",
         "texcameffectparams": "color_scale_effect",
-        "widgets": "rumble_effect",
         "compositeeffectparams": "chud_alpha_effect"
       }
     },
@@ -16522,7 +16335,10 @@
       "c_name": "error_report_point"
     },
     "e02d873fa54d0f322fffb8ba4b5037b7": {
-      "c_name": "s_equipment_type_invisibility_mode"
+      "c_name": "s_equipment_type_invisibility_mode",
+      "fields": {
+        "healthgivenoverenergyused": "health_given_over_energy_used"
+      }
     },
     "e047b14947483c86aa4813be7e2dc96b": {
       "c_name": "s_garbage_collection_globals",
@@ -16986,26 +16802,11 @@
         "importname": "import_name",
         "exportname": "export_name",
         "turnoffwith": "turn_off_with_function_name",
-        "minvalue": "lower_bound",
+        "minvalue": "min_value",
         "defaultfunction": "function_value",
         "scaleby": "scale_by",
         "interpolation": "interpolation",
         "runtimeinterpolatorindex": "runtime_interpolator_index"
-      }
-    },
-    "e70306110a41b874bc3b268c41250ddc": {
-      "c_name": "s_scenario_cutscene_title",
-      "fields": {
-        "name": "name",
-        "textboundsy": "text_bounds_y",
-        "justification": "justification",
-        "verticaljustification": "vertical_justification",
-        "font": "font_type",
-        "textcolor": "foreground_color",
-        "shadowcolor": "shadow_color",
-        "fadeintimeseconds": "fade_in_time",
-        "uptimeseconds": "up_time",
-        "fadeouttimeseconds": "fade_out_time"
       }
     },
     "e7489b3707414e6603244cbb3f6903c8": {
@@ -17456,7 +17257,7 @@
         "flighthints": "flight_hints",
         "volumeavoidancehints": "volumes",
         "splinehints": "spline_hints",
-        "cookiecutters": "volumes",
+        "cookiecutters": "cookie_cutters",
         "gianthints": "giant_hints",
         "floodhints": "flood_hints"
       }
@@ -18107,9 +17908,6 @@
         "showmeradius": "show_radius"
       }
     },
-    "f4c43882fd4d9657249f37954a5a2749": {
-      "c_name": "s_foot_tracking_data"
-    },
     "f4eb393a2041faa1acc0a78c26aedc54": {
       "c_name": "s_structure_debug_info"
     },
@@ -18151,7 +17949,14 @@
         "initialobjective": "initial_objective_index",
         "initialtask": "initial_task_index",
         "fireteams": "fire_teams",
-        "editorfolder": "editor_folder_index"
+        "editorfolder": "editor_folder_index",
+        "spawnformations": "spawn_formations",
+        "spawnpoints": "spawn_points",
+        "waveplacementfilter": "wave_placement_filter",
+        "template": "template_",
+        "squadtemplateindex": "squad_template_index",
+        "designer": "designer",
+        "templated": "templated"
       }
     },
     "f5f01f2c114a73451e161b89ef7041c2": {
@@ -18292,7 +18097,6 @@
         "material": "material_index",
         "materialflags": "material_flags",
         "runtimematerialtype": "material_index",
-        "flags": "material_type",
         "relativemassscale": "relative_mass_scale",
         "friction": "friction",
         "restitution": "restitution",
@@ -18342,7 +18146,6 @@
         "speedmultiplier": "speed_setting",
         "gravitymultiplier": "gravity_setting",
         "vehicleusage": "vehicle_usage_setting",
-        "doublejump": "pad",
         "jumpmultiplier": "jump_multiplier"
       }
     },
@@ -18464,14 +18267,6 @@
       "c_name": "s_scenario_zone_debugger_definition",
       "fields": {
         "activedesignerzones": "active_designer_zones"
-      }
-    },
-    "fbbc8c352247b88a9a9eff97c4b7add1": {
-      "c_name": "s_chud_widget_text",
-      "fields": {
-        "flags": "flags",
-        "fonttype": "font_type",
-        "inputstring": "input_string"
       }
     },
     "fbd6b983b845f8e0963f5a94ee8af3d4": {
@@ -18780,6 +18575,17 @@
     },
     "ffffd17aff48aaaad47736cb3b0ee7ff": {
       "c_name": "s_object_function_interpolation_definition"
+    },
+    "haloreach:chud_widget_placement_data_base_block": {
+      "c_name": "s_chud_widget_placement_data_base",
+      "fields": {
+        "windowstate": "window_state",
+        "anchortype": "anchor_type",
+        "anchorflags": "anchor_flags",
+        "widgetorigin": "widget_origin",
+        "originoffset": "origin_offset",
+        "widgetscale": "widget_scale"
+      }
     }
   }
 }

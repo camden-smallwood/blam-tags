@@ -7,8 +7,10 @@
 //! block index — not the definition's default. Whatever doesn't bind lands in
 //! a [`DecodeReport`], never a panic.
 
+mod encode;
 mod values;
 
+pub use encode::*;
 pub use values::*;
 
 use std::collections::HashMap;
@@ -27,14 +29,23 @@ pub mod prelude {
 /// What decoding needs to know, and what it found wrong.
 #[derive(Debug)]
 pub struct DecodeContext {
-    /// The game the tag belongs to: it picks each field's names.
+    /// The game whose shape the value takes: its fields are decoded, its
+    /// option lists resolve enums.
     pub game: GameId,
+    /// The game the tag was saved by: where it has a field, its names find
+    /// it in the tag. The same as `game` except when porting.
+    pub source: GameId,
     pub report: DecodeReport,
 }
 
 impl DecodeContext {
     pub fn new(game: GameId) -> Self {
-        DecodeContext { game, report: DecodeReport::default() }
+        DecodeContext { game, source: game, report: DecodeReport::default() }
+    }
+
+    /// Decoding a tag saved by `source` into `game`'s shape.
+    pub fn port(source: GameId, game: GameId) -> Self {
+        DecodeContext { game, source, report: DecodeReport::default() }
     }
 }
 
@@ -118,6 +129,12 @@ impl<'a> FieldMap<'a> {
         FieldMap { fields, used: Default::default() }
     }
 
+    /// A struct with no fields: decoding from it gives the game's zero value
+    /// (its own fields present and zero, other games' `None`).
+    pub fn empty() -> Self {
+        FieldMap { fields: HashMap::new(), used: Default::default() }
+    }
+
     /// The first of `names` the tag has.
     pub fn find(&self, names: &[&str]) -> Option<TagField<'a>> {
         names.iter().find_map(|n| {
@@ -145,15 +162,42 @@ pub trait TagDecode: Sized + Default {
     /// `member` is which member of a super list the game's field uses, for
     /// enums and flags; other types ignore it.
     fn decode(field: TagField<'_>, member: u32, path: &str, cx: &mut DecodeContext) -> Self;
+
+    /// An inline struct the tag doesn't have: its fields are looked up in the
+    /// enclosing struct instead, as tool "versions from nothing" a struct with
+    /// no saved counterpart (`tag_group_fixup.cpp`) — how Halo 2's barrel
+    /// fields reach Halo 3's `firing error`. `None` for every other type.
+    fn decode_enclosing(_map: &FieldMap<'_>, _path: &str, _cx: &mut DecodeContext) -> Option<Self> {
+        None
+    }
+
+    /// Shape a decoded value to what the decoding game's field holds: a
+    /// block decoded where the game has one inline struct becomes exactly one
+    /// element (zero if the block was empty, as tool initializes a struct it
+    /// can't convert). Identity for everything else.
+    fn fit(self, _types: &[&str], _path: &str, _cx: &mut DecodeContext) -> Self {
+        self
+    }
 }
 
 /// A struct decoded from a tag struct: what `#[tag_definition]` implements.
 pub trait TagStructDecode: Sized + Default {
     fn decode_struct(s: TagStruct<'_>, path: &str, cx: &mut DecodeContext) -> Self;
 
+    /// The fields alone, from a struct's field map (shared with an enclosing
+    /// struct's when versioned from nothing).
+    fn decode_fields(map: &FieldMap<'_>, path: &str, cx: &mut DecodeContext) -> Self;
+
     /// Decode a tag's root struct.
     fn decode_root(root: TagStruct<'_>, game: GameId) -> (Self, DecodeReport) {
-        let mut cx = DecodeContext::new(game);
+        Self::decode_port(root, game, game)
+    }
+
+    /// Decode a tag saved by `source` as `target` would hold it: the first half
+    /// of a port. Fields bind by the source game's names where it has the
+    /// field, else the target's, through tool's conversions.
+    fn decode_port(root: TagStruct<'_>, source: GameId, target: GameId) -> (Self, DecodeReport) {
+        let mut cx = DecodeContext::port(source, target);
         let value = Self::decode_struct(root, "", &mut cx);
         (value, cx.report)
     }
@@ -173,10 +217,17 @@ pub fn decode_field<T: TagDecode>(
     cx: &mut DecodeContext,
 ) -> T {
     let path = join_path(path, label);
+    // `.`: the field's struct is the enclosing one (tool's `{.}`).
+    if names == ["."] {
+        if let Some(value) = T::decode_enclosing(map, &path, cx) {
+            return value;
+        }
+    }
     match map.find(names) {
+        None if let Some(value) = T::decode_enclosing(map, &path, cx) => value,
         Some(field) => {
             let before = cx.report.mismatched.len();
-            let value = T::decode(field, member, &path, cx);
+            let value = T::decode(field, member, &path, cx).fit(types, &path, cx);
             if cx.report.mismatched.len() > before && cx.report.mismatched.last() == Some(&path) {
                 let stored = field.type_name().replace(' ', "_");
                 if !types.iter().any(|t| *t == stored) {
@@ -214,12 +265,31 @@ impl<T: TagStructDecode> TagDecode for T {
             None => mismatched(path, cx),
         }
     }
+
+    fn decode_enclosing(map: &FieldMap<'_>, path: &str, cx: &mut DecodeContext) -> Option<Self> {
+        Some(T::decode_fields(map, path, cx))
+    }
 }
 
 /// A block's or array's elements; a game that stores the same thing as one
 /// inline struct (Halo 3's melee damage parameters, a block from Reach on)
 /// decodes as one element.
 impl<T: TagStructDecode> TagDecode for Vec<T> {
+    fn fit(mut self, types: &[&str], path: &str, cx: &mut DecodeContext) -> Self {
+        if !types.is_empty() && types.iter().all(|t| *t == "struct") && self.len() != 1 {
+            if self.len() > 1 {
+                cx.report.unbound.push(format!("{path}[1..{}]", self.len()));
+                self.truncate(1);
+            } else {
+                // The game's zero, not `Default` (which leaves every
+                // `Option` field `None`).
+                let mut scratch = DecodeContext::new(cx.game);
+                self.push(T::decode_fields(&FieldMap::empty(), path, &mut scratch));
+            }
+        }
+        self
+    }
+
     fn decode(field: TagField<'_>, _member: u32, path: &str, cx: &mut DecodeContext) -> Self {
         if let Some(s) = field.as_struct() {
             return vec![T::decode_struct(s, path, cx)];

@@ -207,6 +207,12 @@ fn class(ty: FieldType) -> &'static str {
     }
 }
 
+/// A struct of exactly one one-byte integer: an element of a byte block.
+fn is_byte_block(schema: &GameSchema, s: StructId) -> bool {
+    let mut fields = schema.structs[s as usize].fields.iter().filter(|f| !f.ty.is_editor_only() && !f.ty.is_padding());
+    matches!((fields.next(), fields.next()), (Some(f), None) if matches!(f.ty, FieldType::CharInteger | FieldType::ByteInteger))
+}
+
 fn plain_type(ty: FieldType) -> Option<&'static str> {
     use FieldType as F;
     Some(match ty {
@@ -409,10 +415,20 @@ fn plan_field(
 ) {
     let schema = |g: Game| schemas.iter().find(|s| s.game == g).expect("schema");
     let game_field = |r: &crate::merge::GameFieldRef| &schema(r.game).structs[r.structure as usize].fields[r.field as usize];
-    // Split by class; the class most games use keeps the name.
+    // Split by class; the class most games use keeps the name. A block of
+    // one-byte elements is Halo 2's way to hold a blob, so it is data (the
+    // same bytes Halo 3 on keep in a `data` field).
+    let class_of = |r: &crate::merge::GameFieldRef| -> &'static str {
+        let field = game_field(r);
+        let s = schema(r.game);
+        if field.ty == FieldType::Block && s.element_struct(field).is_some_and(|e| is_byte_block(s, e)) {
+            return "data";
+        }
+        class(field.ty)
+    };
     let mut by_class: BTreeMap<&'static str, Vec<&crate::merge::GameFieldRef>> = BTreeMap::new();
     for r in &f.per_game {
-        by_class.entry(class(game_field(r).ty)).or_default().push(r);
+        by_class.entry(class_of(r)).or_default().push(r);
     }
     let mut classes: Vec<_> = by_class.into_iter().collect();
     classes.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
@@ -456,12 +472,21 @@ fn plan_field(
                         let storage = lists[l].as_ref().unwrap().flags_storage().to_owned();
                         PlanType::Flags { list: l as u32, storage }
                     } else {
-                        PlanType::Enum { list: l as u32, storage: enum_storage(&types).to_owned() }
+                        // Wide enough for every game's field and for every
+                        // variant of the merged list.
+                        let count = lists[l].as_ref().unwrap().variants.len();
+                        let storage = match (enum_storage(&types), count) {
+                            (_, c) if c > 32767 => "i32",
+                            ("i8", c) if c > 127 => "i16",
+                            (s, _) => s,
+                        };
+                        PlanType::Enum { list: l as u32, storage: storage.to_owned() }
                     }
                 }
                 None => PlanType::Plain(integer_type(&types).to_owned()),
             },
             "block flags" => PlanType::Plain("u32".to_owned()),
+            "data" => PlanType::Plain("crate::runtime::TagData".to_owned()),
             "block index" => {
                 let mut targets = refs.iter().map(|r| {
                     let s = schema(r.game);
@@ -502,13 +527,10 @@ fn plan_field(
                 _ => None,
             };
             let ty = field.ty.name().to_owned();
-            match bindings.iter_mut().find(|b| b.names == names && b.list_member == list_member) {
-                Some(b) => {
-                    b.games.insert(r.game);
-                    if !b.types.contains(&ty) {
-                        b.types.push(ty);
-                    }
-                }
+            // One binding per name list, list member and type: the type
+            // decides how a value is shaped for the game (`Vec::fit`).
+            match bindings.iter_mut().find(|b| b.names == names && b.list_member == list_member && b.types == [ty.clone()]) {
+                Some(b) => b.games.insert(r.game),
                 None => {
                     let mut games = GameMask::default();
                     games.insert(r.game);

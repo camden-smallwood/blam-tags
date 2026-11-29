@@ -24,6 +24,7 @@ use blam_tags_model::plan::{Plan, PlanField, PlanType};
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
+use syn::spanned::Spanned;
 use syn::{Ident, ItemEnum, ItemStruct, LitInt, LitStr, parse_macro_input};
 
 struct Loaded {
@@ -142,10 +143,55 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
     let s = &plan.structs[index];
     let name = &item.ident;
     let vis = &item.vis;
-    let attrs = &item.attrs;
     let doc = format!("{} Games: {}.", s.doc, s.games.describe());
     let mut fields = Vec::new();
     let mut inits = Vec::new();
+    let mut encodes = Vec::new();
+    // `#[tag(field = "ident", <game> = "name|name2")]` on the struct: that
+    // game's names for the field, replacing or adding its binding (`.` binds the
+    // enclosing struct, tool's `{.}`).
+    let mut overrides: Vec<(String, Game, Vec<String>)> = Vec::new();
+    let mut attrs: Vec<&syn::Attribute> = Vec::new();
+    for attr in item.attrs.iter() {
+        if !attr.path().is_ident("tag") {
+            attrs.push(attr);
+            continue;
+        }
+        let mut field: Option<String> = None;
+        let mut per_game: Vec<(Game, Vec<String>)> = Vec::new();
+        let result = attr.parse_nested_meta(|meta| {
+            let key = meta.path.get_ident().map(|i| i.to_string()).unwrap_or_default();
+            let value = meta.value()?.parse::<LitStr>()?.value();
+            if key == "field" {
+                field = Some(value);
+                return Ok(());
+            }
+            match Game::ALL.iter().find(|g| g.short() == key) {
+                Some(g) => {
+                    // `name` or `name#n` (its n-th repeat), folded as the
+                    // runtime keys fields; `.` as is.
+                    let key = |n: &str| match n.split_once('#') {
+                        _ if n == "." => n.to_owned(),
+                        Some((base, repeat)) => format!("{}#{}", blam_tags_model::markup::fold(base), repeat.trim()),
+                        None => blam_tags_model::markup::fold(n),
+                    };
+                    per_game.push((*g, value.split('|').map(key).collect()));
+                    Ok(())
+                }
+                None => Err(meta.error(format!("expected `field` or a game (`halo2`, `halo3`…), not `{key}`"))),
+            }
+        });
+        if let Err(e) = result {
+            return e.into_compile_error().into();
+        }
+        let Some(field) = field else { return error(attr.span(), "missing `field = \"…\"`") };
+        if !s.fields.iter().any(|f| f.ident.trim_start_matches("r#") == field) {
+            return error(attr.span(), format!("`{}` has no field `{field}`", s.type_name));
+        }
+        for (g, names) in per_game {
+            overrides.push((field.clone(), g, names));
+        }
+    }
     for f in &s.fields {
         let ty = match field_type(plan, f) {
             Ok(t) => t,
@@ -155,17 +201,86 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         let doc = &f.doc;
         fields.push(quote! { #[doc = #doc] pub #id: #ty, });
         let label = f.ident.trim_start_matches("r#");
-        let mut arms = Vec::new();
+        // Per game: (names, types, list member).
+        let mut bindings: Vec<(Game, Vec<String>, Vec<String>, u32)> = Vec::new();
         for b in &f.bindings {
-            let pattern = games_pattern(b.games);
-            let names = &b.names;
-            let types = &b.types;
-            let member = b.list_member.unwrap_or(0);
-            let call = quote! { crate::runtime::decode_field(&map, &[#(#names),*], &[#(#types),*], #member, #label, path, cx) };
-            let value = if f.games.is_some() { quote! { ::std::option::Option::Some(#call) } } else { call };
-            arms.push(quote! { #pattern => #value, });
+            for g in b.games.games() {
+                bindings.push((g, b.names.clone(), b.types.clone(), b.list_member.unwrap_or(0)));
+            }
         }
-        inits.push(quote! { #id: match cx.game { #(#arms)* _ => ::std::default::Default::default(), }, });
+        for (field, g, names) in overrides.iter().filter(|(field, _, _)| field == label) {
+            let _ = field;
+            match bindings.iter_mut().find(|b| b.0 == *g) {
+                Some(b) => b.1 = names.clone(),
+                None => {
+                    let (types, member) = bindings.first().map(|b| (b.2.clone(), b.3)).unwrap_or_default();
+                    bindings.push((*g, names.clone(), types, member));
+                }
+            }
+        }
+        let fallback = bindings.first().cloned();
+        let names_arm = |b: &(Game, Vec<String>, Vec<String>, u32)| {
+            let g = game_variant(b.0);
+            let names = &b.1;
+            quote! { ::blam_tags::game::GameId::#g => &[#(#names),*], }
+        };
+        let source_arms: Vec<Tokens> = bindings.iter().map(names_arm).collect();
+        let game_arms: Vec<Tokens> = bindings.iter().map(names_arm).collect();
+        let type_arms: Vec<Tokens> = bindings
+            .iter()
+            .map(|b| {
+                let g = game_variant(b.0);
+                let types = &b.2;
+                let member = b.3;
+                quote! { ::blam_tags::game::GameId::#g => (&[#(#types),*], #member), }
+            })
+            .collect();
+        let (fallback_names, fallback_types, fallback_member) = match &fallback {
+            Some(b) => (b.1.clone(), b.2.clone(), b.3),
+            None => (Vec::new(), Vec::new(), 0),
+        };
+        // The games whose shape has the field: its own, and any an override adds.
+        let mut present = f.games.unwrap_or(s.games);
+        for (field, g, _) in &overrides {
+            if field == label {
+                present.insert(*g);
+            }
+        }
+        let present_pattern = games_pattern(present);
+        let decode = quote! {
+            {
+                let names: &[&str] = match cx.source {
+                    #(#source_arms)*
+                    _ => match cx.game { #(#game_arms)* _ => &[#(#fallback_names),*] },
+                };
+                let (types, member): (&[&str], u32) = match cx.game { #(#type_arms)* _ => (&[#(#fallback_types),*], #fallback_member) };
+                crate::runtime::decode_field(map, names, types, member, #label, path, cx)
+            }
+        };
+        let value = if f.games.is_some() {
+            quote! { match cx.game { #present_pattern => ::std::option::Option::Some(#decode), _ => ::std::option::Option::None } }
+        } else {
+            decode
+        };
+        inits.push(quote! { #id: #value, });
+        let encode_names: Vec<Tokens> = bindings.iter().map(names_arm).collect();
+        let member_arms: Vec<Tokens> = bindings
+            .iter()
+            .map(|b| {
+                let g = game_variant(b.0);
+                let member = b.3;
+                quote! { ::blam_tags::game::GameId::#g => #member, }
+            })
+            .collect();
+        // Only what the target game's shape has: its own fields, and any an
+        // override adds.
+        encodes.push(quote! {
+            if ::std::matches!(cx.game, #present_pattern) {
+                let names: &[&str] = match cx.game { #(#encode_names)* _ => &[#(#fallback_names),*] };
+                let member: u32 = match cx.game { #(#member_arms)* _ => #fallback_member };
+                crate::runtime::encode_field(s, slots, names, member, &self.#id, #label, path, cx);
+            }
+        });
     }
     // Halo 2: a tag saved at an old version upgrades on the way in.
     let (upgrade, versioned) = if s.versions.is_empty() {
@@ -235,9 +350,19 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
             fn decode_struct(s: ::blam_tags::TagStruct<'_>, path: &str, cx: &mut crate::runtime::DecodeContext) -> Self {
                 #upgrade
                 let map = crate::runtime::FieldMap::new(s);
-                let value = Self { #(#inits)* };
+                let value = <Self as crate::runtime::TagStructDecode>::decode_fields(&map, path, cx);
                 map.finish(path, cx);
                 value
+            }
+
+            fn decode_fields(map: &crate::runtime::FieldMap<'_>, path: &str, cx: &mut crate::runtime::DecodeContext) -> Self {
+                Self { #(#inits)* }
+            }
+        }
+
+        impl crate::runtime::TagStructEncode for #name {
+            fn encode_fields(&self, s: &mut ::blam_tags::TagStructMut<'_>, slots: &crate::runtime::FieldSlots, path: &str, cx: &mut crate::runtime::EncodeContext) {
+                #(#encodes)*
             }
         }
     }

@@ -12,7 +12,7 @@ use blam_tags::TagStruct;
 use blam_tags::classic::read_classic_tag_file;
 use blam_tags::game::GameId;
 use blam_tags::layout::TagLayout;
-use blam_tags_definitions::objects::damage_effect_definitions::MappingFunction2V0;
+use blam_tags_definitions::math::function_definitions::MappingFunctionV0;
 use blam_tags_definitions::runtime::{DecodeContext, TagStructDecode};
 
 const CONSTANTS: [u8; 11] = [0, 1, 2, 4, 6, 20, 32, 12, 4, 3, 12];
@@ -86,7 +86,7 @@ fn mapping_function_v0_matches_the_kits_current_blobs() {
             name if name.starts_with("mapping_function__v0") => {
                 old += 1;
                 let mut cx = DecodeContext::new(GameId::Halo2);
-                let v0 = MappingFunction2V0::decode_struct(s, "", &mut cx);
+                let v0 = MappingFunctionV0::decode_struct(s, "", &mut cx);
                 let need = CONSTANTS.get(v0.function_type as u8 as usize).map(|c| 2 * *c as usize).unwrap_or(usize::MAX);
                 if v0.values.len() < need {
                     old_short.push(format!("{}: type {}, {} values for {need}", path.display(), v0.function_type, v0.values.len()));

@@ -6,7 +6,7 @@
 //! best-scoring common subsequence where a pair needs the member's size (the
 //! gap to the next member) to equal the field's and both to be float or both
 //! not, and scores higher the more their names share; a pair whose names share
-//! nothing is kept only between two that do. Ares sometimes flattens a struct
+//! nothing aligns the rest but lends no name. Ares sometimes flattens a struct
 //! the definitions nest (a barrel's firing parameters), so each struct is also
 //! tried with its inline structs expanded, and the better alignment wins.
 
@@ -115,16 +115,11 @@ fn align(slots: &[Slot], c: &CStruct) -> Vec<(usize, usize, f32)> {
     pairs
 }
 
-/// A pair whose names share nothing is trusted only between two adjacent
-/// pairs that do share words.
+/// A pair is trusted only when the names share a word: a positional match
+/// alone named Reach's `event synchronized projectiles per second` after the
+/// `error_acceleration_time` beside it.
 fn trusted(pairs: &[(usize, usize, f32)], k: usize) -> bool {
-    let (i, j, sim) = pairs[k];
-    if sim > 0.0 {
-        return true;
-    }
-    let before = k.checked_sub(1).map(|p| pairs[p]).is_some_and(|(pi, pj, ps)| pi + 1 == i && pj + 1 == j && ps > 0.0);
-    let after = pairs.get(k + 1).is_some_and(|&(ni, nj, ns)| ni == i + 1 && nj == j + 1 && ns > 0.0);
-    before && after
+    pairs[k].2 > 0.0
 }
 
 /// The C struct a `size_string` like `sizeof(struct aim_assist_parameters)` names.
