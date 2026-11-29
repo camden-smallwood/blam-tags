@@ -48,7 +48,15 @@ pub fn snake(base: &str) -> String {
     }
     let out = out.trim_end_matches('_').to_owned();
     let out = if out.starts_with(|c: char| c.is_ascii_digit()) { format!("_{out}") } else { out };
-    if matches!(out.as_str(), "type" | "move" | "loop" | "ref" | "match" | "use" | "mod" | "self" | "struct" | "fn" | "impl" | "in" | "box" | "where") {
+    if matches!(out.as_str(), "self" | "super" | "crate") {
+        format!("{out}_")
+    } else if matches!(
+        out.as_str(),
+        "as" | "async" | "await" | "box" | "break" | "const" | "continue" | "do" | "dyn" | "else" | "enum" | "extern"
+            | "false" | "final" | "fn" | "for" | "gen" | "if" | "impl" | "in" | "let" | "loop" | "macro" | "match"
+            | "mod" | "move" | "mut" | "override" | "priv" | "pub" | "ref" | "return" | "static" | "struct" | "trait"
+            | "true" | "try" | "type" | "typeof" | "unsafe" | "use" | "virtual" | "where" | "while" | "yield"
+    ) {
         format!("r#{out}")
     } else if out.is_empty() {
         "unnamed".to_owned()

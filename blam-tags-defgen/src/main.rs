@@ -18,10 +18,12 @@
 
 mod align;
 mod definitions;
+mod emit;
 mod games;
 mod headers;
 mod merge;
 mod names;
+mod plan;
 mod sizes;
 
 use std::collections::HashMap;
@@ -63,7 +65,29 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: blam-tags-defgen sizes | report <group>…".to_owned()),
+        Some("emit") if args.len() > 2 => {
+            let mode = match args[1].as_str() {
+                "derive" => emit::Mode::Derive,
+                "direct" => emit::Mode::Direct,
+                other => return Err(format!("unknown mode {other}")),
+            };
+            let ares = HeaderIndex::load(&source_root("ARES_SOURCE", "Source/MonkeyNuts/Ares/source"));
+            let faux = HeaderIndex::load(&source_root("FAUX_SOURCE", "Source/reach-tool_faux/source"));
+            let mut groups = Vec::new();
+            for game in Game::ALL {
+                if let Some(g) = Group::load(&definitions, game, &args[2])? {
+                    groups.push(g);
+                }
+            }
+            let merged = Merged::build(&groups);
+            let plan = plan::build(&plan::Inputs { groups: &groups, merged: &merged, ares: &ares, faux: &faux });
+            let root = workspace().join("blam-tags/src/definitions");
+            for file in emit::write(&plan, &root, mode)? {
+                println!("{file}");
+            }
+            Ok(())
+        }
+        _ => Err("usage: blam-tags-defgen sizes | report <group>… | emit derive|direct <group>".to_owned()),
     }
 }
 

@@ -62,6 +62,10 @@
 //! - [`io`] — primitive readers/writers + 12-byte chunk header helpers.
 //! - [`math`] — bounds, colors, vectors, points, euler angles.
 
+// The derive macros name this crate `::blam_tags`, inside it too.
+extern crate self as blam_tags;
+
+pub mod definitions;
 pub mod math;
 pub mod io;
 pub mod error;

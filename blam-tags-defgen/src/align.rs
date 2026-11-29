@@ -3,9 +3,10 @@
 //! The decompiled headers come from builds close to, but not always the same
 //! as, the kits' (Ares' `_weapon_definition` is 852 bytes, the H3 kit's 848),
 //! so fields are matched to members by **sequence**, not by offset: the
-//! longest common subsequence where a pair matches when the member's size
-//! (the gap to the next member) equals the field's and both are float or
-//! both are not. Ares sometimes flattens a struct the definitions nest
+//! best-scoring common subsequence where a pair needs the member's size
+//! (the gap to the next member) to equal the field's and both to be float or
+//! both not, and scores higher the more their names share; a pair whose names
+//! share nothing is kept only between two that do. Ares sometimes flattens a struct the definitions nest
 //! (a barrel's firing parameters), so each struct is also tried with its
 //! inline structs expanded, and the better alignment wins.
 
@@ -66,32 +67,80 @@ fn matches(slot: &Slot, member_size: Option<u32>, member_float: bool) -> bool {
     is_float_kind(&slot.field.kind) == member_float
 }
 
-fn lcs(slots: &[Slot], c: &CStruct) -> Vec<(usize, usize)> {
+/// How alike a field's display name and a member's name are, 0..1: shared
+/// words over the longer list, a word matching when one is a prefix of the
+/// other (`msg`/`message`) or they are equal.
+fn field_similarity(display: &str, member: &str) -> f32 {
+    let split = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect()
+    };
+    let (a, b) = (split(display), split(member));
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let alike = |x: &str, y: &str| x == y || (x.len().min(y.len()) >= 3 && (x.starts_with(y) || y.starts_with(x)));
+    let shared = a.iter().filter(|x| b.iter().any(|y| alike(x, y))).count();
+    shared as f32 / a.len().max(b.len()) as f32
+}
+
+fn display_base(field: &Field) -> String {
+    crate::names::parse(field.name.as_deref().unwrap_or("")).base
+}
+
+/// The best alignment of fields to members: a pair needs equal size and
+/// float-ness, and scores 1 plus twice its name similarity, so a field Bungie
+/// added after the decompiled build doesn't shift every name after it.
+/// Returns `(slot, member, similarity)`.
+fn align(slots: &[Slot], c: &CStruct) -> Vec<(usize, usize, f32)> {
     let sizes = c.member_sizes();
     let (n, m) = (slots.len(), c.members.len());
-    let mut dp = vec![vec![0u16; m + 1]; n + 1];
+    let bases: Vec<String> = slots.iter().map(|s| display_base(s.field)).collect();
+    let pair = |i: usize, j: usize| -> Option<f32> {
+        matches(&slots[i], sizes[j], c.members[j].is_float()).then(|| field_similarity(&bases[i], &c.members[j].name))
+    };
+    let mut dp = vec![vec![0f32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if matches(&slots[i], sizes[j], c.members[j].is_float()) {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+            let skip = dp[i + 1][j].max(dp[i][j + 1]);
+            dp[i][j] = match pair(i, j) {
+                Some(sim) => skip.max(dp[i + 1][j + 1] + 1.0 + 2.0 * sim),
+                None => skip,
             };
         }
     }
     let (mut i, mut j, mut pairs) = (0, 0, Vec::new());
     while i < n && j < m {
-        if matches(&slots[i], sizes[j], c.members[j].is_float()) && dp[i][j] == dp[i + 1][j + 1] + 1 {
-            pairs.push((i, j));
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
+        if let Some(sim) = pair(i, j) {
+            if (dp[i][j] - (dp[i + 1][j + 1] + 1.0 + 2.0 * sim)).abs() < 1e-4 {
+                pairs.push((i, j, sim));
+                i += 1;
+                j += 1;
+                continue;
+            }
+        }
+        if dp[i + 1][j] >= dp[i][j + 1] {
             i += 1;
         } else {
             j += 1;
         }
     }
     pairs
+}
+
+/// Whether a pair whose names share nothing is still trusted: only when it
+/// sits between two pairs that are adjacent to it on both sides and do share
+/// words (Bungie's name and the display name simply differ there).
+fn trusted(pairs: &[(usize, usize, f32)], k: usize) -> bool {
+    let (i, j, sim) = pairs[k];
+    if sim > 0.0 {
+        return true;
+    }
+    let before = k.checked_sub(1).map(|p| pairs[p]).is_some_and(|(pi, pj, ps)| pi + 1 == i && pj + 1 == j && ps > 0.0);
+    let after = pairs.get(k + 1).is_some_and(|&(ni, nj, ns)| ni == i + 1 && nj == j + 1 && ns > 0.0);
+    before && after
 }
 
 /// The member names found for one definition struct.
@@ -156,7 +205,7 @@ pub fn name_struct(group: &Group, index: &HeaderIndex, s: &Struct) -> Naming {
     if let Some(name) = size_string_name(s) {
         candidates.extend(index.all().filter(|c| c.name == name));
     }
-    let mut best: Option<(f32, &CStruct, Vec<Slot>, Vec<(usize, usize)>)> = None;
+    let mut best: Option<(f32, &CStruct, Vec<Slot>, Vec<(usize, usize, f32)>)> = None;
     for flatten in [false, true] {
         let mut slots = Vec::new();
         expand(group, &mut sizes, s, flatten, &mut slots, 0);
@@ -167,7 +216,7 @@ pub fn name_struct(group: &Group, index: &HeaderIndex, s: &Struct) -> Naming {
             if c.members.is_empty() {
                 continue;
             }
-            let pairs = lcs(&slots, c);
+            let pairs = align(&slots, c);
             // A struct of one or two fields matches nearly anything of the same
             // shape, so the name decides there; elsewhere it only breaks ties.
             let similarity = name_similarity(&s.name, &c.name);
@@ -183,9 +232,12 @@ pub fn name_struct(group: &Group, index: &HeaderIndex, s: &Struct) -> Naming {
     let Some((score, c, slots, pairs)) = best else { return Naming::default() };
     let score = score.min(1.0);
     let names = if score >= 0.5 {
-        pairs
-            .iter()
-            .map(|&(i, j)| (slots[i].owner.to_owned(), slots[i].index, c.members[j].name.clone()))
+        (0..pairs.len())
+            .filter(|&k| trusted(&pairs, k))
+            .map(|k| {
+                let (i, j, _) = pairs[k];
+                (slots[i].owner.to_owned(), slots[i].index, c.members[j].name.clone())
+            })
             .collect()
     } else {
         Vec::new()
