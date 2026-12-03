@@ -40,10 +40,14 @@ pub(super) fn read_value(
         // A `FByteProperty` that names an enum goes out by name inside a
         // container; a plain byte is always one byte.
         PropertyType::Byte { enum_name: Some(_) } if in_container => PropValue::Name(r.fname()?),
-        PropertyType::Byte { .. } | PropertyType::Int8 => PropValue::Int(r.u8()? as i64),
+        // A `byte` really is unsigned; `int8` is the same width with a sign, and
+        // widening `u8` for both turned -1 into 255 on the way in.
+        PropertyType::Byte { .. } => PropValue::Int(r.u8()? as i64),
+        PropertyType::Int8 => PropValue::Int(r.u8()? as i8 as i64),
         PropertyType::Int => PropValue::Int(r.i32()? as i64),
         PropertyType::UInt32 => PropValue::Int(r.u32()? as i64),
-        PropertyType::Int16 | PropertyType::UInt16 => PropValue::Int(r.u16()? as i64),
+        PropertyType::UInt16 => PropValue::Int(r.u16()? as i64),
+        PropertyType::Int16 => PropValue::Int(r.u16()? as i16 as i64),
         PropertyType::Int64 | PropertyType::UInt64 => PropValue::Int(r.u64()? as i64),
         PropertyType::Float => PropValue::Float(r.f32()? as f64),
         PropertyType::Double => PropValue::Float(r.f64()?),
@@ -534,6 +538,38 @@ mod tests {
         let mut w2 = Writer::new();
         write_value(&mut w2, ty, &back, in_container, &usmap).expect("re-write");
         assert_eq!(first, w2.into_bytes(), "value did not survive a round trip: {ty:?} = {v:?}");
+    }
+
+    /// The signed property types keep their sign.
+    ///
+    /// `Int8` and `Int16` were read with the unsigned readers and widened, so -1
+    /// came back as 255 and -32768 as 32768. A byte-level round trip cannot see
+    /// this at all — the writer truncates on the way out, so the same bytes come
+    /// back — which is why the assertion is on the decoded value. Whatever reads a
+    /// negative number next (an editor row, a comparison, a clamp) gets the number
+    /// the file holds, not its two's-complement pattern.
+    #[test]
+    fn a_signed_byte_or_short_keeps_its_sign() {
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        let names: Vec<String> = vec!["None".into()];
+        for (ty, bytes, expected) in [
+            (PropertyType::Int8, vec![0xFFu8], -1i64),
+            (PropertyType::Int8, vec![0x7F], 127),
+            (PropertyType::Int8, vec![0x80], -128),
+            (PropertyType::Int16, vec![0xFF, 0xFF], -1),
+            (PropertyType::Int16, vec![0x00, 0x80], -32768),
+            (PropertyType::Int16, vec![0xFF, 0x7F], 32767),
+            // The unsigned siblings, unchanged.
+            (PropertyType::Byte { enum_name: None }, vec![0xFF], 255),
+            (PropertyType::UInt16, vec![0xFF, 0xFF], 65535),
+        ] {
+            let mut r = Reader::new(&bytes, &names);
+            let got = read_value(&mut r, &ty, &usmap, 0, false).expect("read");
+            let PropValue::Int(n) = got else {
+                panic!("{ty:?} did not read as an integer: {got:?}");
+            };
+            assert_eq!(n, expected, "{ty:?} of {bytes:?}");
+        }
     }
 
     #[test]
