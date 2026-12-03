@@ -253,8 +253,12 @@ impl Fsb5 {
         let mut subsounds = Vec::with_capacity(num_subsounds);
         for i in 0..raws.len() {
             let start = raws[i].rel_offset;
+            // A neighbour's offset bounds this subsound, but only as far as the
+            // file actually goes: the offsets are 27-bit values read out of the
+            // bank header, and taking one at its word here is what let a corrupt
+            // bank claim gigabytes of payload.
             let end = if i + 1 < raws.len() {
-                raws[i + 1].rel_offset
+                raws[i + 1].rel_offset.min(total_data)
             } else {
                 total_data
             };
@@ -354,6 +358,20 @@ impl Fsb5 {
         let mut file = File::open(&self.path).map_err(|e| format!("reopen bank: {e}"))?;
         file.seek(SeekFrom::Start(ss.data_offset))
             .map_err(|e| format!("seek data: {e}"))?;
+        // The allocation comes before the read, so the length has to be checked
+        // against the file first: asking for 4 GiB of zeros ends the process, and
+        // an end-of-file error never gets the chance to say so.
+        let available = file
+            .metadata()
+            .map_err(|e| format!("bank size: {e}"))?
+            .len()
+            .saturating_sub(ss.data_offset);
+        if ss.data_len > available {
+            return Err(format!(
+                "subsound {index} claims {} bytes at {:#x}, but the bank has {available} left",
+                ss.data_len, ss.data_offset,
+            ));
+        }
         let mut buf = vec![0u8; ss.data_len as usize];
         file.read_exact(&mut buf)
             .map_err(|e| format!("read data: {e}"))?;
@@ -472,6 +490,7 @@ pub fn fmod_pitch_range_folder(pitch_range: &str, multiple_ranges: bool) -> Opti
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use super::fmod_bank_subsound_id_hash as h;
 
     // Vectors reverse-engineered from reach_tag_test.exe (sub_140256B00) and
@@ -499,4 +518,55 @@ mod tests {
             0x0a77_3133
         );
     }
+
+    /// A bank header can claim any 27-bit offset, and `read_subsound_data`
+    /// allocates before it reads — so a claim of gigabytes ended the process
+    /// instead of reporting. The length is now checked against the file.
+    #[test]
+    fn a_subsounding_claiming_more_than_the_bank_holds_is_reported() {
+        let path = std::env::temp_dir().join(format!(
+            "blamtags_fsb5_bound-{}.fsb",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![0x5Au8; 64]).unwrap();
+        let bank = Fsb5 {
+            path: path.clone(),
+            data_format: 15,
+            subsounds: vec![
+                SubSound {
+                    name: String::new(),
+                    channels: 1,
+                    frequency: 48000,
+                    data_offset: 32,
+                    data_len: 4 << 30,
+                    num_samples: 0,
+                    setup_hash: 0,
+                },
+                SubSound {
+                    name: String::new(),
+                    channels: 1,
+                    frequency: 48000,
+                    data_offset: 32,
+                    data_len: 16,
+                    num_samples: 0,
+                    setup_hash: 0,
+                },
+            ],
+            name_index: HashMap::new(),
+            path_index: HashMap::new(),
+            id_index: HashMap::new(),
+        };
+
+        let reason = bank
+            .read_subsound_data(0)
+            .err()
+            .unwrap_or_else(|| "a 4 GiB claim was honoured".to_owned());
+        assert!(reason.contains("claims"), "wrong failure: {reason}");
+        // A subsound that names what is really there still reads.
+        assert_eq!(bank.read_subsound_data(1).unwrap(), vec![0x5Au8; 16]);
+
+        std::fs::remove_file(&path).ok();
+    }
+
 }
+

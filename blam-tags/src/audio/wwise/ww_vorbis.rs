@@ -680,6 +680,22 @@ impl WwiseVorbis<'_> {
         Ok(())
     }
 
+    /// Whether the audio packet's mode number names a long window.
+    ///
+    /// A packet carries `mode_bits` bits for this, and that is the smallest count
+    /// able to name every mode the setup header defined — so with three modes the
+    /// field can also spell a fourth. The byte is audio data, from a bank shipped
+    /// or hand-edited by someone else, so the reference is answered with an error
+    /// rather than an index.
+    fn mode_flag(flags: &[bool], number: u32) -> Result<bool, String> {
+        flags.get(number as usize).copied().ok_or_else(|| {
+            format!(
+                "Wwise Vorbis: a packet names mode {number}, but the setup header defines {}",
+                flags.len()
+            )
+        })
+    }
+
     fn write_audio(
         &self,
         os: &mut OggWriter,
@@ -703,10 +719,11 @@ impl WwiseVorbis<'_> {
                 os.write(0, 1);
                 // N-bit mode number from the low bits of the first byte
                 let mode_number = (first_byte as u32) & ((1 << mode_bits) - 1);
+                let blockflag = Self::mode_flag(mode_blockflag, mode_number)?;
                 os.write(mode_number, mode_bits);
                 let remainder = (first_byte as u32) >> mode_bits;
 
-                if mode_blockflag[mode_number as usize] {
+                if blockflag {
                     // long window: emit prev/next window-type bits
                     let mut next_blockflag = false;
                     if next_offset < end
@@ -715,12 +732,12 @@ impl WwiseVorbis<'_> {
                     {
                         let nb = *npayload.first().ok_or("Wwise Vorbis: empty next packet")?;
                         let next_mode = (nb as u32) & ((1 << mode_bits) - 1);
-                        next_blockflag = mode_blockflag[next_mode as usize];
+                        next_blockflag = Self::mode_flag(mode_blockflag, next_mode)?;
                     }
                     os.write(prev_blockflag as u32, 1);
                     os.write(next_blockflag as u32, 1);
                 }
-                prev_blockflag = mode_blockflag[mode_number as usize];
+                prev_blockflag = blockflag;
                 // remaining bits of the first byte
                 os.write(remainder, 8 - mode_bits);
                 // rest of the packet bytes verbatim
@@ -1010,5 +1027,25 @@ mod encode_feasibility {
         }
         // Not an assertion on the outcome — this test PRINTS the feasibility signal.
         assert!(!encoder_books.is_empty());
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::WwiseVorbis;
+
+    /// The mode field is the smallest number of bits that can name every mode the
+    /// setup header defined, so a packet can spell one more than exists. The byte
+    /// comes out of a shipped bank, and indexing a `Vec<bool>` with it aborted the
+    /// decode: three modes and a `3` in the packet was an index past the end.
+    #[test]
+    fn a_packet_naming_an_undefined_mode_is_reported() {
+        let flags = [false, true, false];
+        assert!(!WwiseVorbis::mode_flag(&flags, 0).unwrap());
+        assert!(WwiseVorbis::mode_flag(&flags, 1).unwrap());
+
+        let outcome = WwiseVorbis::mode_flag(&flags, 3);
+
+        assert!(outcome.is_err(), "mode 3 of 3 resolved to {outcome:?}");
+        assert!(outcome.unwrap_err().contains("defines 3"));
     }
 }

@@ -57,6 +57,16 @@ pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
     let (fmt_start, fmt_end) = chunks.fmt;
     let fmt = &wem[fmt_start..fmt_end];
     let fmt_size = fmt.len();
+    // Everything read next is a `WAVEFORMATEX` field, and the smallest one that
+    // exists is 16 bytes: codec, channels, rate, bytes-per-second, block align,
+    // bits. `find_chunks` clamps a chunk's end to the file it came from, so a
+    // `.wem` with a truncated `fmt ` — or one whose declared size lies — reached
+    // those reads with fewer bytes than that and indexed past the end.
+    if fmt_size < 16 {
+        return Err(format!(
+            "truncated fmt chunk: {fmt_size} bytes, a WAVEFORMATEX header needs at least 16"
+        ));
+    }
     let codec = rd_u16(fmt, 0);
     let channels = rd_u16(fmt, 2) as u32;
     let sample_rate = rd_u32(fmt, 4);
@@ -234,4 +244,71 @@ mod tests {
         let frame = channels * (bits / 8).max(1);
         if frame == 0 { 0 } else { data_len / frame }
     }
+
+    /// A RIFF/WAVE from the given chunks, where a chunk's declared size is allowed
+    /// to disagree with the bytes that follow it — which is the interesting case,
+    /// because `find_chunks` trusts it to walk.
+    fn riff(chunks: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let mut out = b"RIFF\x00\x00\x00\x00WAVE".to_vec();
+        for (id, declared, body) in chunks {
+            out.extend_from_slice(id.as_bytes());
+            out.extend_from_slice(&declared.to_le_bytes());
+            out.extend_from_slice(body);
+            if (*declared as usize) % 2 == 1 {
+                out.push(0); // chunks are word-aligned
+            }
+        }
+        let len = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&len.to_le_bytes());
+        out
+    }
+
+    /// `decode_wem` reads the codec, the channel count and the sample rate out of
+    /// `fmt ` before it knows anything else, and `find_chunks` clamps a chunk to
+    /// the file it came from. A bank whose `fmt ` is cut short therefore used to
+    /// index past the end of the buffer; the reads need a 16-byte WAVEFORMATEX, so
+    /// that is what is asked for.
+    #[test]
+    fn a_truncated_fmt_chunk_is_reported_rather_than_panicking() {
+        for (what, declared, body) in [
+            ("cut off mid-header", 16u32, &[0xFEu8, 0xFF, 0x01, 0x00][..]),
+            ("declared smaller than a header", 4, &[0u8; 4]),
+            ("declared empty", 0, &[]),
+        ] {
+            // `data` comes first so it is still found: with a lying `fmt ` length
+            // the walk would otherwise step past whatever follows it.
+            let wem = riff(&[("data", 8, &[0u8; 8]), ("fmt ", declared, body)]);
+
+            let outcome = decode_wem(&wem);
+
+            let reason = outcome.err().unwrap_or_else(|| format!("a fmt chunk {what} decoded"));
+            assert!(reason.contains("fmt"), "the failure said something else: {reason}");
+        }
+    }
+
+    /// The 16-byte floor must not reject the files it exists for: a complete
+    /// WAVEFORMATEXTENSIBLE header, decoded from synthetic bytes so no install is
+    /// needed to check it.
+    #[test]
+    fn a_pcm_wem_still_decodes_from_synthetic_bytes() {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&0xFFFEu16.to_le_bytes()); // codec: WAVEFORMATEXTENSIBLE
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // channels
+        fmt.extend_from_slice(&44100u32.to_le_bytes()); // sample rate
+        fmt.extend_from_slice(&88200u32.to_le_bytes()); // bytes per second
+        fmt.extend_from_slice(&2u16.to_le_bytes()); // block align
+        fmt.extend_from_slice(&16u16.to_le_bytes()); // bits
+        let wem = riff(&[
+            ("data", 4, &[0x2c, 0x01, 0xd4, 0xfe]),
+            ("fmt ", 16, &fmt),
+        ]);
+
+        let pcm = decode_wem(&wem).expect("a complete header decodes");
+
+        assert_eq!(pcm.samples, vec![300i16, -300]);
+        assert_eq!(pcm.channels, 1);
+        assert_eq!(pcm.sample_rate, 44100);
+    }
+
 }
+
