@@ -426,10 +426,13 @@ impl<'a> TagStruct<'a> {
     }
 
     /// Read a single-choice enum field, resolved by schema NAME into the
-    /// canonical typed variant. Panics if the field is absent or its
-    /// value can't be resolved to a `T` — a required enum that won't
-    /// resolve is a real decode error we want surfaced, not buried under
-    /// a silent default. Use [`Self::try_read_enum`] for optional fields.
+    /// canonical typed variant, panicking if it will not resolve.
+    ///
+    /// That is the right answer for a field the caller has already proved exists
+    /// and maps, and the wrong one for a tag: an out-of-range index or a schema
+    /// option this build never mapped is data, and a panic in a read path is
+    /// indistinguishable from the aborts around it. Nothing in this crate's own
+    /// readers uses it; use [`Self::try_read_enum`].
     pub fn read_enum<T, U>(&self, name: &str) -> crate::typed_enums::Enum<T, U>
     where
         T: crate::typed_enums::SchemaEnum,
@@ -441,20 +444,25 @@ impl<'a> TagStruct<'a> {
         crate::typed_enums::Enum::resolve(name, U::from_i128(raw), embedded.as_deref())
     }
 
-    /// Like [`Self::read_enum`] but returns `None` if the field is
-    /// absent. Still panics if the field is present but its value can't
-    /// be resolved to a `T`.
+    /// The field's enum, resolved by name — and `None` whenever it cannot be
+    /// resolved, whether the field is absent, holds a value past the end of the
+    /// tag's option list, or names an option `T` has no variant for.
+    ///
+    /// It used to panic in the last two cases (the audit's E01c-02): every caller
+    /// in this crate reads through here and defaults what it cannot resolve, and
+    /// 14 of them had written `.unwrap_or_default()` against an accessor that never
+    /// returned `None` for data. Those defaults are live now.
+    ///
+    /// A degraded read is a fact worth reporting, so callers that can should say
+    /// which field defaulted — the converter's issue counters (ENGINE-16) are where
+    /// that belongs, rather than a panic on the way past it.
     pub fn try_read_enum<T, U>(&self, name: &str) -> Option<crate::typed_enums::Enum<T, U>>
     where
         T: crate::typed_enums::SchemaEnum,
         U: crate::typed_enums::TagInt,
     {
         let (raw, embedded) = self.enum_raw_and_name(name)?;
-        Some(crate::typed_enums::Enum::resolve(
-            name,
-            U::from_i128(raw),
-            embedded.as_deref(),
-        ))
+        crate::typed_enums::Enum::try_resolve(name, U::from_i128(raw), embedded.as_deref())
     }
 
     /// Read a flags field, resolving each set bit by schema NAME into the
@@ -2674,5 +2682,138 @@ mod set_type_tests {
         assert_eq!(error.to_string(), "expected a short integer value, got a long integer");
         let error: &dyn std::error::Error = &super::TagIndexError::OutOfRange { index: 3, len: 2 };
         assert_eq!(error.to_string(), "index 3 is out of range for 2 elements");
+    }
+}
+
+#[cfg(test)]
+mod enum_reads {
+    use crate::Enum;
+    use crate::fields::TagFieldData;
+    use crate::TagFile;
+
+    /// The typed half of a `beam_system`'s `profile shape`, whose layout options are
+    /// exactly these three. `typed_enums`' own tests use the same mapping, and the
+    /// derive list is what the blanket `SchemaEnum` impl needs.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug,
+             num_derive::FromPrimitive, num_derive::ToPrimitive,
+             strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+    #[strum(ascii_case_insensitive)]
+    #[repr(i8)]
+    enum BeamProfileShape {
+        #[strum(serialize = "aligned ribbon")] AlignedRibbon = 0,
+        #[strum(serialize = "cross")]          Cross = 1,
+        #[strum(serialize = "n-gon")]          NGon = 2,
+    }
+
+    /// A `beam_system` with one beam, which is the shape the audit's case needs:
+    /// three options in the layout, and a value we choose in the tag.
+    fn one_beam() -> TagFile {
+        let mut tag =
+            TagFile::new("../definitions/halo3_mcc/beam_system.json").expect("a beam_system");
+        let mut root = tag.root_mut();
+        let mut block_field = root.field_path_mut("beams").expect("the beams block");
+        let mut beams = block_field.as_block_mut().expect("beams is a block");
+        assert_eq!(beams.add_element(), 0, "a fresh beam_system starts empty");
+        drop(root);
+        tag
+    }
+
+    fn set_profile_shape(tag: &mut TagFile, value: i8, name: Option<&str>) {
+        let mut root = tag.root_mut();
+        let mut block_field = root.field_path_mut("beams").expect("the beams block");
+        let mut beams = block_field.as_block_mut().expect("beams is a block");
+        let mut beam = beams.element_mut(0).expect("the beam");
+        let stored = match name {
+            Some(n) => TagFieldData::CharEnum { value, name: Some(n.to_owned()) },
+            None => TagFieldData::CharEnum { value, name: None },
+        };
+        beam.field_mut("profile shape")
+            .expect("a profile shape field")
+            .set(stored)
+            .expect("the value is storable");
+    }
+
+    /// An enum value past the end of the tag's option list degrades; it does not end
+    /// the process.
+    ///
+    /// This is the case the audit measured against the H3 corpus: three
+    /// `profile shape` options in the layout and a fourth value in the tag. Every
+    /// reader here goes through `try_read_enum`, and the call sites that wrote
+    /// `.unwrap_or_default()` were written for a degraded read that could never
+    /// happen — the accessor panicked on the way to `None`, taking the tag read and
+    /// anything walking a folder of them with it. On b4e48a9 this test aborts in
+    /// `Enum::resolve` rather than reaching the assertion.
+    #[test]
+    fn an_out_of_range_enum_value_degrades_instead_of_taking_the_process_down() {
+        let mut tag = one_beam();
+        set_profile_shape(&mut tag, 3, None);
+
+        let read: Option<Enum<BeamProfileShape, i8>> = {
+            let root = tag.root();
+            root.field("beams")
+                .and_then(|beams| beams.as_block())
+                .and_then(|beams| beams.element(0))
+                .expect("the beam")
+                .try_read_enum("profile shape")
+        };
+
+        assert!(read.is_none(), "an out-of-range value resolved to {read:?}");
+    }
+
+    /// A name the layout knows and this build has no variant for is the other half
+    /// of the same report, and the case the render-method readers actually met: a
+    /// three-option H3 list where the Rust enum had not caught up.
+    ///
+    /// `PartialProfileShape` is that build — the same field, the same valid value,
+    /// one option short. Value 2 is in range for the layout, so the tag keeps its
+    /// name for it ("n-gon"), and the resolution is what fails. Before, that was a
+    /// panic; on b4e48a9 this test aborts in `Enum::resolve` before reaching the
+    /// assertion.
+    #[test]
+    fn an_option_this_build_never_mapped_degrades_too() {
+        /// The layout's three options, minus the one this build never mapped.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug,
+                 num_derive::FromPrimitive, num_derive::ToPrimitive,
+                 strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+        #[strum(ascii_case_insensitive)]
+        #[repr(i8)]
+        enum PartialProfileShape {
+            #[strum(serialize = "aligned ribbon")] AlignedRibbon = 0,
+            #[strum(serialize = "cross")]          Cross = 1,
+        }
+
+        let mut tag = one_beam();
+        // In range for the layout: the value keeps its embedded name.
+        set_profile_shape(&mut tag, 2, Some("n-gon"));
+
+        let read: Option<Enum<PartialProfileShape, i8>> = {
+            let root = tag.root();
+            root.field("beams")
+                .and_then(|beams| beams.as_block())
+                .and_then(|beams| beams.element(0))
+                .expect("the beam")
+                .try_read_enum("profile shape")
+        };
+
+        assert!(read.is_none(), "an unmapped option name resolved to {read:?}");
+    }
+
+    /// And a value that is in range still resolves, so this cannot quietly become
+    /// "nothing reads as an enum any more".
+    #[test]
+    fn an_in_range_enum_value_still_resolves() {
+        let mut tag = one_beam();
+        set_profile_shape(&mut tag, 2, Some("n-gon"));
+
+        let read = {
+            let root = tag.root();
+            root.field("beams")
+                .and_then(|beams| beams.as_block())
+                .and_then(|beams| beams.element(0))
+                .expect("the beam")
+                .try_read_enum::<BeamProfileShape, i8>("profile shape")
+        };
+
+        assert_eq!(read.expect("a known option resolves").get(), BeamProfileShape::NGon);
     }
 }

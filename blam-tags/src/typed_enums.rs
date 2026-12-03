@@ -237,34 +237,57 @@ impl<T: SchemaEnum, U: TagInt> Enum<T, U> {
         self.get().schema_name()
     }
 
-    /// Resolve a raw value + its embedded name into a typed `Enum`.
-    /// `name` is the embedded schema option name (`None` if the decoder
-    /// couldn't resolve it). Panics on an unresolved value — a tag whose
-    /// enum value has no embedded name, or a name with no matching `T`
-    /// variant, is a real decode error we want surfaced, not buried. The
-    /// resolved variant's CANONICAL discriminant is stored (not the wire
-    /// value), folding away bit-order drift.
-    pub(crate) fn resolve(field: &str, raw: U, name: Option<&str>) -> Self {
-        let variant = match name {
-            Some(n) => T::from_schema_name(n).unwrap_or_else(|| {
-                panic!(
-                    "enum field {field:?}: schema name {n:?} (raw {raw:?}) \
-                     has no matching {} variant; known: {:?}",
-                    std::any::type_name::<T>(),
-                    T::variants()
-                        .iter()
-                        .map(|v| v.schema_name())
-                        .collect::<Vec<_>>(),
-                )
-            }),
-            None => panic!(
+    /// Resolve a raw value + its embedded name into a typed `Enum`, or `None`
+    /// when they name no variant: the value is out of range for the tag's option
+    /// list (no embedded name), or the name is one `T` has no variant for.
+    ///
+    /// This is the shape a reader needs. Both halves are facts about a file — a
+    /// corpus this old has an option nobody mapped, and a hand-edited or corrupt
+    /// tag has an index past the end of the list — and `try_read_enum` is the
+    /// accessor callers reach for precisely because a value may not resolve. Until
+    /// now it called `resolve`, so the accessor named "try" was the one that ended
+    /// the process (the audit's E01c-02), and every `.unwrap_or_default()` written
+    /// against it was unreachable.
+    ///
+    /// As in [`Self::resolve`], the resolved variant's CANONICAL discriminant is
+    /// stored rather than the wire value, which folds away bit-order drift.
+    pub(crate) fn try_resolve(_field: &str, _raw: U, name: Option<&str>) -> Option<Self> {
+        let variant = name.and_then(T::from_schema_name)?;
+        Some(Enum::from_variant(variant))
+    }
+
+    /// Why [`Self::try_resolve`] said no, in the words [`Self::resolve`] panics
+    /// with: the schema names `T` does know, so a mapping gap is readable from the
+    /// message alone.
+    fn unresolved_reason(field: &str, raw: U, name: Option<&str>) -> String {
+        match name {
+            Some(n) => format!(
+                "enum field {field:?}: schema name {n:?} (raw {raw:?}) \
+                 has no matching {} variant; known: {:?}",
+                std::any::type_name::<T>(),
+                T::variants()
+                    .iter()
+                    .map(|v| v.schema_name())
+                    .collect::<Vec<_>>(),
+            ),
+            None => format!(
                 "enum field {field:?}: raw value {raw:?} has no embedded \
                  schema name (out of range for the tag's option list); \
                  cannot resolve to {}",
                 std::any::type_name::<T>()
             ),
-        };
-        Enum::from_variant(variant)
+        }
+    }
+
+    /// [`Self::try_resolve`], for a required enum.
+    ///
+    /// Panics, so it belongs on a path that has already proved the value resolves —
+    /// a value this crate wrote itself, say. Nothing that reads a shipped tag should
+    /// call it: use `TagStruct::try_read_enum`. `TagStruct::read_enum` is the strict
+    /// accessor and reaches it deliberately, for callers that want the panic.
+    pub(crate) fn resolve(field: &str, raw: U, name: Option<&str>) -> Self {
+        Self::try_resolve(field, raw, name)
+            .unwrap_or_else(|| panic!("{}", Self::unresolved_reason(field, raw, name)))
     }
 }
 
@@ -577,6 +600,41 @@ mod tests {
     #[should_panic(expected = "no matching")]
     fn enum_panics_on_unknown_name() {
         let _: Enum<BeamProfileShape, i8> = Enum::resolve("profile shape", 9, Some("zorp"));
+    }
+
+    /// `try_resolve` says no where `resolve` panics.
+    ///
+    /// Both ways a value can fail to resolve are here: an out-of-range index (the
+    /// decoder hands back no name at all) and a name the Rust enum has no variant
+    /// for. The second is the case that used to abort a `render_model` read on a
+    /// three-option H3 list with a fourth entry, and `try_read_enum` — the accessor
+    /// every one of those 14 call sites uses — took the process down with it.
+    #[test]
+    fn try_resolve_reports_a_name_that_maps_to_no_variant() {
+        let good: Option<Enum<BeamProfileShape, i8>> =
+            Enum::try_resolve("profile shape", 2, Some("n-gon"));
+        assert_eq!(good.expect("a known name resolves").get(), BeamProfileShape::NGon);
+
+        let unknown: Option<Enum<BeamProfileShape, i8>> =
+            Enum::try_resolve("profile shape", 9, Some("zorp"));
+        assert!(unknown.is_none(), "a name with no variant resolved anyway");
+
+        let out_of_range: Option<Enum<BeamProfileShape, i8>> =
+            Enum::try_resolve("profile shape", 9, None);
+        assert!(out_of_range.is_none(), "an index past the option list resolved anyway");
+    }
+
+    /// The strict path still says why, in the same words: a mapping gap has to be
+    /// readable from the message, and this is the only place those names are worth
+    /// listing.
+    #[test]
+    #[should_panic(expected = "has no matching")]
+    fn resolve_still_names_the_variants_it_did_not_find() {
+        let reason = Enum::<BeamProfileShape, i8>::unresolved_reason(
+            "profile shape", 9i8, Some("zorp"),
+        );
+        assert!(reason.contains("known:"), "{reason}");
+        panic!("{reason}");
     }
 
     #[test]
