@@ -1091,6 +1091,9 @@ fn plan_toc_append(
     let mut metas = toc.metas.clone();
     let mut blocks = toc.blocks.clone();
     let mut overflow = toc_overflow_indices(&toc.chunks_without_perfect_hash)?;
+    // Whether the chunk-id array itself changes shape. Captured here because
+    // `additions` is consumed by the loop below.
+    let layout_changes = !additions.is_empty() || !tombstones.is_empty();
     let mut items = Vec::with_capacity(additions.len() + replacements.len());
     let mut new_chunk_indices = Vec::with_capacity(additions.len());
 
@@ -1214,16 +1217,18 @@ fn plan_toc_append(
     let block_count = u32::try_from(blocks.len())
         .map_err(|_| IoStoreError::Truncated("TOC block count overflow"))?;
 
-    // A perfect-hash table cannot survive an in-place edit. It maps a chunk id
-    // to a *slot in the chunk-id array* — `slot = Hash(seed, id) % entry_count`,
-    // verified against `ChunkIds[slot]` — so appending entries changes the
-    // modulo base for every chunk in the container, and retiring an id makes its
-    // own slot stop verifying. There is no seed generator here to rebuild the
-    // table with, so drop it: with no seeds the runtime indexes every chunk id
-    // directly, which is exactly how the override containers this module has
-    // always written are laid out. The overflow list only catches perfect-hash
-    // misses, so it goes with the table.
-    let drops_perfect_hash = !toc.perfect_hash_seeds.is_empty();
+    // A perfect-hash table maps a chunk id to a *slot in the chunk-id array* —
+    // `slot = Hash(seed, id) % entry_count`, verified against `ChunkIds[slot]` —
+    // so it survives a plan that only rewrites existing slots: `entry_count` and
+    // every position stay put, and the replacement's id is the slot's own.
+    // Appending moves the modulo base for every chunk in the container, and
+    // retiring an id makes its own slot stop verifying, so those plans cannot
+    // keep it. There is no seed generator here to rebuild the table with, so it
+    // is dropped: with no seeds the runtime indexes every chunk id directly,
+    // which is exactly how the override containers this module has always
+    // written are laid out. The overflow list only catches perfect-hash misses,
+    // so it goes with the table.
+    let drops_perfect_hash = layout_changes && !toc.perfect_hash_seeds.is_empty();
     let perfect_hash_seeds: &[u8] = if drops_perfect_hash {
         &[]
     } else {
@@ -1239,7 +1244,14 @@ fn plan_toc_append(
     let overflow_count = u32::try_from(overflow_bytes.len() / 4)
         .map_err(|_| IoStoreError::Truncated("TOC overflow count overflow"))?;
 
-    let directory_index = if toc.directory_index_size != 0 {
+    // The index is rebuilt whenever the caller handed over the entry set the
+    // result should carry: an append adds paths to it, and a retirement hands
+    // back only the survivors. A caller with no entry set to hand over — an
+    // in-place overwrite of slots that keep their indices — carries the original
+    // bytes instead, so it cannot silently empty the index by passing nothing.
+    let names_new_paths = items.iter().any(|item| item.path.is_some());
+    let carries_entry_set = !entries.is_empty() || names_new_paths;
+    let directory_index = if toc.directory_index_size != 0 && carries_entry_set {
         let mut entries = entries.to_vec();
         for item in &items {
             if let Some(path) = &item.path {
@@ -1251,7 +1263,7 @@ fn plan_toc_append(
         }
         serialize_directory_index(toc.directory_index.as_slice(), &entries)?
     } else {
-        Vec::new()
+        toc.directory_index.clone()
     };
     let directory_size = u32::try_from(directory_index.len())
         .map_err(|_| IoStoreError::Package("directory index is too large"))?;
@@ -4066,94 +4078,43 @@ pub fn plan_tag_overwrite_with(
 /// Core in-place surgery: append each `(chunk_index, new_bytes)` to the `.ucas`
 /// and rewrite the `.utoc` to repoint those chunks at the appended data. Every
 /// other section (chunk ids, perfect-hash seeds, method names, directory index)
-/// is preserved verbatim. The `.utoc` is written atomically (temp + rename).
+/// is preserved verbatim, because a plan that only rewrites existing slots moves
+/// nothing. The `.utoc` goes through the same atomic replace the other in-place
+/// edits use, and the `.ucas` is flushed and synced before it.
+///
+/// The TOC is parsed by [`parse_toc`], like every other edit in this module. That
+/// matters most here, because this rewrites a game's own container, and the
+/// hand-rolled walk it replaces read three things wrong:
+///
+/// - a signed TOC's hash-table size was read as a *signed* integer, so a large
+///   one wrapped and the walk landed back inside the file: the edit was accepted
+///   and wrote a container the runtime then refused to open;
+/// - a signed TOC's compression-method length was sliced before any bounds check,
+///   which aborted the process on a container that merely lied about it;
+/// - the append loop advanced by the compression block size, so a zero there
+///   never ended — it wrote an endless run of empty blocks to the `.ucas`.
+///
+/// Its one guard, on the meta section, did catch an inflated entry, block, seed
+/// or overflow count — by accident, with a message about truncation, and after
+/// the slices above had already been taken.
 pub fn overwrite_chunks_in_place(
     utoc_path: &std::path::Path,
     updates: &[(u32, Vec<u8>)],
 ) -> Result<()> {
-    let mut toc = std::fs::read(utoc_path)?;
-    if toc.len() < HEADER_SIZE || &toc[..16] != b"-==--==--==--==-" {
-        return Err(IoStoreError::BadMagic);
-    }
-    let rd = |t: &[u8], o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap());
-    let entry_count = rd(&toc, 24);
-    let cblock_count = rd(&toc, 28);
-    let cmeth_count = rd(&toc, 36);
-    let cmeth_len = rd(&toc, 40);
-    let cbs = rd(&toc, 44) as u64;
-    let diridx_size = rd(&toc, 48) as usize;
-    let flags = rd(&toc, 80);
-    let seeds = rd(&toc, 84);
-    let without_hash = rd(&toc, 96);
-
-    let offlen_off = HEADER_SIZE + entry_count as usize * 12;
-    let cblock_off =
-        offlen_off + entry_count as usize * 10 + seeds as usize * 4 + without_hash as usize * 4;
-    let cblocks_end = cblock_off + cblock_count as usize * 12;
-    let mut p = cblocks_end + cmeth_count as usize * cmeth_len as usize;
-    if flags & 0x04 != 0 {
-        let hash_size = i32::from_le_bytes(toc[p..p + 4].try_into().unwrap()) as usize;
-        p += 4 + hash_size * 2 + cblock_count as usize * 20;
-    }
-    let meta_off = p + diridx_size;
-    if meta_off + entry_count as usize * 24 > toc.len() {
-        return Err(IoStoreError::Truncated("meta section past end of .utoc"));
-    }
-
-    // Append the new chunk data to the .ucas and plan the new block entries.
+    let original = std::fs::read(utoc_path)?;
+    let toc = parse_toc(&original)?;
     let ucas_path = utoc_path.with_extension("ucas");
-    let mut ucas = std::fs::OpenOptions::new().append(true).open(&ucas_path)?;
-    let mut phys = ucas.metadata()?.len();
-    let mut appended: Vec<[u8; 12]> = Vec::new();
-    for (chunk_index, bytes) in updates {
-        if *chunk_index >= entry_count {
-            return Err(IoStoreError::Truncated("chunk index out of range"));
-        }
-        let start_block = cblock_count as usize + appended.len();
-        let mut off = 0usize;
-        while off < bytes.len() {
-            let end = (off + cbs as usize).min(bytes.len());
-            let block = &bytes[off..end];
-            ucas.write_all(block)?;
-            appended.push(encode_block(
-                phys,
-                block.len() as u32,
-                block.len() as u32,
-                0,
-            ));
-            phys += block.len() as u64;
-            off = end;
-        }
-        // Repoint offset/length (logical, block-aligned) + refresh the meta hash.
-        let ol = offlen_off + *chunk_index as usize * 10;
-        toc[ol..ol + 10].copy_from_slice(&encode_offset_length(
-            start_block as u64 * cbs,
-            bytes.len() as u64,
-        ));
-        let m = meta_off + *chunk_index as usize * 24;
-        let hash = blake3::hash(bytes);
-        toc[m..m + 20].copy_from_slice(&hash.as_bytes()[..20]);
-        toc[m + 20] = 0;
-        toc[m + 21..m + 24].copy_from_slice(&[0u8; 3]);
-    }
-    ucas.flush()?;
-    drop(ucas);
-
-    // Bump the block count and splice the appended blocks in after the originals.
-    let new_block_count = cblock_count + appended.len() as u32;
-    toc[28..32].copy_from_slice(&new_block_count.to_le_bytes());
-    let mut new_toc = Vec::with_capacity(toc.len() + appended.len() * 12);
-    new_toc.extend_from_slice(&toc[..cblocks_end]);
-    for b in &appended {
-        new_toc.extend_from_slice(b);
-    }
-    new_toc.extend_from_slice(&toc[cblocks_end..]);
-
-    // Atomic .utoc replace.
-    let tmp = utoc_path.with_extension("utoc.tmp");
-    std::fs::write(&tmp, &new_toc)?;
-    std::fs::rename(&tmp, utoc_path)?;
-    Ok(())
+    let old_ucas_len = std::fs::metadata(&ucas_path)?.len();
+    let replacements = updates
+        .iter()
+        .map(|(chunk_index, bytes)| ExistingTocReplacement {
+            chunk_index: *chunk_index,
+            bytes: bytes.clone(),
+        })
+        .collect();
+    let plan = plan_toc_append(&toc, old_ucas_len, Vec::new(), replacements, &[], &[])?;
+    append_ucas_items(&ucas_path, &plan.items)?;
+    atomic_replace_file(utoc_path, &plan.new_toc)
 }
 
 /// `FIoContainerId::from_name`: CityHash64 of the lowercased container name
@@ -4920,6 +4881,7 @@ mod tests {
         let _ = std::fs::remove_file(utoc.with_extension("ucas"));
     }
 
+
     /// A mounted container's `.ucas` is memory-mapped, and Windows will not let a
     /// mapped file be truncated (`ERROR_USER_MAPPED_FILE`, os error 1224) — so a
     /// container this process has open cannot be rewritten until the mapping is
@@ -5446,6 +5408,213 @@ mod tests {
 
         let _ = std::fs::remove_file(&utoc);
         let _ = std::fs::remove_file(utoc.with_extension("ucas"));
+    }
+
+    /// Write a two-chunk override container and hand back its `.utoc` path. Each
+    /// caller gets its own file name so a test can corrupt one without touching
+    /// another's.
+    fn two_chunk_container(label: &str) -> std::path::PathBuf {
+        let utoc = std::env::temp_dir().join(format!(
+            "blamtags_inplace_{label}-{}.utoc",
+            std::process::id()
+        ));
+        let id0 = make_chunk_id(0x2222, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA);
+        let id1 = make_chunk_id(0x2222, 0, CHUNK_TYPE_BULK_DATA);
+        let mut w = OverrideContainerWriter::new("../../../");
+        w.add_chunk(id0, vec![0xAA; 100]);
+        w.add_chunk(id1, vec![0xBB; 200]);
+        w.write(&utoc).unwrap();
+        utoc
+    }
+
+    /// Lay one field of a written TOC's header wrong and say what the edit makes
+    /// of it.
+    fn corrupt_toc_header(utoc: &std::path::Path, offset: usize, value: u32) {
+        let mut bytes = std::fs::read(utoc).unwrap();
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        std::fs::write(utoc, &bytes).unwrap();
+    }
+
+    /// Every count and size a TOC header carries is untrusted, and an in-place
+    /// edit now refuses a container whose sections do not fit inside it, whatever
+    /// the field is called. A header lying like this was refused before as well —
+    /// by one guard on the meta section, reporting truncation — so what this pins
+    /// is that the check is one function covering all of them, on every path that
+    /// rewrites a container, rather than a lucky field ordering.
+    ///
+    /// The compression-method *name length* is deliberately absent: it is the
+    /// element size of a section whose element count is zero on every container
+    /// this module writes, and `count * length` is what bounds the section, so a
+    /// lone length there is inert. Put a method count beside it and the length
+    /// does matter — which is what the signed case below covers, and why the walk
+    /// this replaces could not be trusted to slice it.
+    #[test]
+    fn an_in_place_overwrite_refuses_a_toc_whose_sections_do_not_fit_inside_it() {
+        for (what, offset, value) in [
+            ("the chunk count", 24usize, u32::MAX),
+            ("the compressed-block count", 28, u32::MAX),
+            ("the compressed-block entry size", 32, 8),
+            ("the directory index size", 48, 1 << 28),
+            ("the partition count", 52, 2),
+            ("the perfect-hash seed count", 84, 1 << 24),
+            ("the overflow-list count", 96, 1 << 24),
+        ] {
+            let utoc = two_chunk_container("lie");
+            corrupt_toc_header(&utoc, offset, value);
+
+            let outcome = overwrite_chunks_in_place(&utoc, &[(1, vec![0xCC; 8])]);
+
+            assert!(outcome.is_err(), "{what} at {offset} = {value} was accepted");
+            let _ = std::fs::remove_file(&utoc);
+            let _ = std::fs::remove_file(utoc.with_extension("ucas"));
+        }
+    }
+
+    /// The append loop advances by the compression block size. With a zero there
+    /// it never reached the end of the payload: the old code pushed empty block
+    /// entries into the TOC and appended nothing to the `.ucas` for as long as
+    /// the process lived. A block size of zero is not a container, so it is
+    /// refused where every other header field is.
+    #[test]
+    fn an_in_place_overwrite_refuses_a_zero_compression_block_size() {
+        let utoc = two_chunk_container("zero-block");
+        corrupt_toc_header(&utoc, 44, 0);
+
+        assert!(overwrite_chunks_in_place(&utoc, &[(1, vec![0xCC; 8])]).is_err());
+
+        let _ = std::fs::remove_file(&utoc);
+        let _ = std::fs::remove_file(utoc.with_extension("ucas"));
+    }
+
+    /// A signed TOC keeps its hash table and two signatures between the method
+    /// names and the directory index, so splicing blocks in and bumping the counts
+    /// cannot leave them true — the runtime then rejects the container it used to
+    /// open. Refusing is what the other in-place edits already do, and here it is
+    /// also the only thing between a lying length field and a broken process: the
+    /// walk this replaces read the signed sections before any bounds check, so an
+    /// inflated compression-method length indexed past the end of the buffer
+    /// (measured: `range start index 4294967507 out of range for slice of length
+    /// 4240`), and a hash-table size of 0xFFFFFFFF was read as a signed integer,
+    /// wrapped, and put the walk back *inside* the file — past the one guard and
+    /// into a container that would no longer open.
+    #[test]
+    fn an_in_place_overwrite_refuses_a_signed_or_encrypted_container() {
+        for (what, flag, lengthen_methods) in [
+            ("signed", FLAG_TOC_SIGNED, false),
+            (
+                "signed with an inflated method length",
+                FLAG_TOC_SIGNED,
+                true,
+            ),
+            ("encrypted", FLAG_TOC_ENCRYPTED, false),
+        ] {
+            let utoc = two_chunk_container("signed");
+            let mut bytes = std::fs::read(&utoc).unwrap();
+            let flags = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
+            bytes[80..84].copy_from_slice(&(flags | flag).to_le_bytes());
+            if lengthen_methods {
+                bytes[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+            }
+            std::fs::write(&utoc, &bytes).unwrap();
+
+            let outcome = overwrite_chunks_in_place(&utoc, &[(1, vec![0xCC; 8])]);
+
+            assert!(outcome.is_err(), "a {what} container was overwritten in place");
+            let _ = std::fs::remove_file(&utoc);
+            let _ = std::fs::remove_file(utoc.with_extension("ucas"));
+        }
+    }
+
+    /// A TOC carrying a perfect-hash table and an overflow list — the shape a
+    /// game container has and an override container never does. Built directly,
+    /// because nothing in this module writes one.
+    fn synthetic_toc_with_seeds() -> ParsedToc {
+        let mut original = vec![0u8; TOC_HEADER_SIZE];
+        original[..16].copy_from_slice(TOC_MAGIC_BYTES);
+        original[16] = 8;
+        for (offset, value) in [
+            (20usize, TOC_HEADER_SIZE as u32),
+            (24, 2),
+            (28, 2),
+            (32, 12),
+            (44, 65536),
+            (52, 1),
+            (84, 1),
+            (96, 1),
+        ] {
+            original[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        ParsedToc {
+            original,
+            entry_count: 2,
+            block_count: 2,
+            block_size: 65536,
+            directory_index_size: 0,
+            container_id: 0x2222,
+            partition_size: u64::MAX,
+            chunk_ids: vec![
+                make_chunk_id(0x2222, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
+                make_chunk_id(0x2222, 0, CHUNK_TYPE_BULK_DATA),
+            ],
+            offset_lengths: vec![[0u8; 10], [0u8; 10]],
+            perfect_hash_seeds: vec![9, 8, 7, 6],
+            chunks_without_perfect_hash: 1i32.to_le_bytes().to_vec(),
+            blocks: vec![[1u8; 12], [2u8; 12]],
+            compression_methods: Vec::new(),
+            directory_index: Vec::new(),
+            metas: vec![[0u8; TOC_META_SIZE], [0u8; TOC_META_SIZE]],
+            trailing: Vec::new(),
+        }
+    }
+
+    /// A plan that only rewrites existing slots keeps `entry_count` and every
+    /// slot's position, so the seeds still resolve and must survive. Dropping
+    /// them there would cost a game container its fast index on every tag save;
+    /// a plan that adds or retires a slot genuinely does break the table, and
+    /// still has to drop it.
+    #[test]
+    fn only_a_plan_that_moves_a_slot_gives_up_the_perfect_hash() {
+        let toc = synthetic_toc_with_seeds();
+
+        let replaced = plan_toc_append(
+            &toc,
+            0,
+            Vec::new(),
+            vec![ExistingTocReplacement { chunk_index: 1, bytes: vec![0xCC; 40] }],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(!replaced.dropped_perfect_hash, "a replacement moved nothing");
+        assert!(
+            replaced.new_toc.windows(4).any(|window| window == [9, 8, 7, 6]),
+            "the seeds are gone from the rebuilt TOC"
+        );
+        assert_eq!(
+            u32::from_le_bytes(replaced.new_toc[84..88].try_into().unwrap()),
+            1,
+            "the header no longer counts the seeds it still carries"
+        );
+
+        let appended = plan_toc_append(
+            &toc,
+            0,
+            vec![NewTocChunk {
+                id: make_chunk_id(0x2222, 1, CHUNK_TYPE_BULK_DATA),
+                bytes: vec![0xDD; 40],
+                path: None,
+            }],
+            Vec::new(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(appended.dropped_perfect_hash, "a new slot moves the modulo base");
+        assert_eq!(
+            u32::from_le_bytes(appended.new_toc[84..88].try_into().unwrap()),
+            0,
+            "the header still advertises a table the plan threw away"
+        );
     }
 
     /// Native create/rename: mutate a template `.uasset`'s identity, write a
