@@ -50,6 +50,19 @@ pub enum HydrateError {
     /// layout of an undecoded format has to be worked out from, and going back
     /// for it means finding the tag again.
     UnknownVertexType { name: String, stride: u16 },
+    /// A known format whose buffers do not add up — a count and stride that
+    /// reach past the bytes the resource names.
+    ///
+    /// Also was a panic, for the same reason as [`Self::UnknownVertexType`]: a
+    /// mesh whose buffers lie is a fact about that tag, and the caller is the
+    /// one that knows whether a geometry it cannot read is worth failing over.
+    VertexDecodeFailed {
+        vertex_type: MeshVertexType,
+        stride: u16,
+        count: u32,
+        available: usize,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for HydrateError {
@@ -67,6 +80,13 @@ impl std::fmt::Display for HydrateError {
                 "unsupported mesh vertex type {name:?} at {stride} bytes a vertex; \
                  register it in MeshVertexType and give it a decoder",
             ),
+            Self::VertexDecodeFailed { vertex_type, stride, count, available, reason } => {
+                write!(
+                    f,
+                    "{vertex_type:?} decode failed: {reason} (stride {stride}, count {count}, \
+                     {available} bytes of buffer)",
+                )
+            }
         }
     }
 }
@@ -326,10 +346,13 @@ fn decode_mesh(
             available: primary.len(),
         })?;
     let mut vertices = decode_vertex_buffer(vertex_type, vb.vertex_count, vb.stride, vbytes)
-        .unwrap_or_else(|e| panic!(
-            "vertex decode failed for {vertex_type:?} (stride={}, count={}): {e}",
-            vb.stride, vb.vertex_count,
-        ));
+        .map_err(|e| HydrateError::VertexDecodeFailed {
+            vertex_type,
+            stride: vb.stride,
+            count: vb.vertex_count,
+            available: vbytes.len(),
+            reason: e.to_string(),
+        })?;
 
     // For skinned formats: remap mesh-LOCAL blend_indices to global
     // skeleton indices via per_mesh_node_map. JMS / MCC PC tags carry
@@ -431,6 +454,8 @@ fn apply_plan(tag: &mut TagFile, plan: &GeometryPlan) -> Result<usize, HydrateEr
         while pmt.len() <= i {
             pmt.add_element();
         }
+        // The index is this block's own: it was just added, or `len` was grown to it.
+        // data-invariant: the index came from `pmt` itself, a line above
         let mut pmt_elem = pmt.element_mut(i).unwrap();
         write_raw_vertices(&mut pmt_elem, &item.vertices);
         write_raw_indices(&mut pmt_elem, &item.indices, item.is_index32);
@@ -449,6 +474,7 @@ fn write_raw_vertices(pmt_elem: &mut TagStructMut<'_>, vertices: &[AuthorVertex]
     rv.clear();
     for v in vertices {
         let i = rv.add_element();
+        // data-invariant: `i` is the index `rv.add_element()` just returned
         let mut elem = rv.element_mut(i).unwrap();
         write_vertex(&mut elem, v);
     }
@@ -465,6 +491,7 @@ fn write_raw_indices(pmt_elem: &mut TagStructMut<'_>, indices: &[u32], is_index3
     ri.clear();
     for &idx in indices {
         let i = ri.add_element();
+        // data-invariant: `i` is the index `ri.add_element()` just returned
         let mut elem = ri.element_mut(i).unwrap();
         let Some(mut f) = elem.field_mut(field_name) else { continue; };
         let value = if is_index32 {

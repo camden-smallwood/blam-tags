@@ -579,4 +579,60 @@ mod tests {
         assert_eq!(v[0].node_sets[0].0, 5);
         assert!((v[0].node_sets[0].1 - 1.0).abs() < 1e-3);
     }
+
+    /// Decoding a shipped cache is not allowed to end the process.
+    ///
+    /// A `catch_unwind` on the far side covers a panic and nothing else: a slice
+    /// past the end of a buffer aborts, and in a release build the same arithmetic
+    /// wraps into a wrong offset instead of a wrong answer. So this module's rule
+    /// is that a malformed buffer is *reported* — as a `VertexDecodeError` here, a
+    /// `HydrateError` next door — and this scan is what keeps the rule from
+    /// rotting. The vertex decode path in `hydrate` carried a `panic!` until it
+    /// was written out into an error.
+    ///
+    /// A site that data cannot reach says so with a `data-invariant:` comment
+    /// naming where the value it trusts came from. Everything else has to report.
+    /// The count is asserted too: a scan that silently stops finding files would
+    /// otherwise pass by forgetting what it was for.
+    #[test]
+    fn nothing_in_this_module_panics_on_buffer_data() {
+        const FORBIDDEN: [&str; 4] = ["panic!(", ".unwrap()", ".expect(", "unreachable!("];
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/render_geometry");
+        let mut unmarked: Vec<String> = Vec::new();
+        let mut marked = 0usize;
+
+        for entry in std::fs::read_dir(dir).expect("the module directory is readable") {
+            let path = entry.expect("a directory entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("the source is readable");
+            // Product code only: tests are allowed to panic, that is how they say no.
+            let body = source.split("\n#[cfg(test)]").next().unwrap_or("");
+            let lines: Vec<&str> = body.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                let Some(pattern) = FORBIDDEN.iter().find(|p| line.contains(**p)) else {
+                    continue;
+                };
+                let previous = if index == 0 { "" } else { lines[index - 1] };
+                if line.contains("data-invariant") || previous.contains("data-invariant") {
+                    marked += 1;
+                } else {
+                    unmarked.push(format!(
+                        "{}:{}: {pattern}  {}",
+                        path.file_name().unwrap().to_string_lossy(),
+                        index + 1,
+                        line.trim(),
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            unmarked.is_empty(),
+            "these sites end the process on data instead of reporting it:\n{}",
+            unmarked.join("\n"),
+        );
+        assert!(marked >= 3, "the scan found {marked} marked sites; it is probably reading nothing");
+    }
 }

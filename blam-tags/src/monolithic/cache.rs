@@ -250,6 +250,15 @@ impl MonolithicCache {
         // hydrated GPU resource so downstream JMS/ASS exporters see
         // the same shape as MCC-native tags. No-op when the tag has
         // no geometry struct or its api resource is MCC-native.
+        //
+        // A geometry that will not decode comes back as an error and is
+        // deliberately dropped here. The tag itself read fine — one mesh
+        // whose buffers lie should not hide it from every viewer that does
+        // not need that mesh — and because `hydrate` plans every struct
+        // before it writes any, a refusal leaves the tag exactly as it was:
+        // the same empty author blocks any un-hydrated 360 tag has, which the
+        // exporters already report. `HydrateError` names the mesh and the
+        // stride, so the failure is recoverable by whoever asks why.
         let _ = crate::render_geometry::hydrate(tag, &cache_bytes);
         Ok(())
     }
