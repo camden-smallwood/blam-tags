@@ -330,25 +330,70 @@ fn frame_object_space_matrices(frame: &[NodeTransform], skeleton: &Skeleton) -> 
     os.into_iter().map(|o| o.unwrap_or(Matrix4::IDENTITY)).collect()
 }
 
+/// The object-space transform of node `i`, memoised into `os`.
+///
+/// Iterative on purpose, and bounded by the node count: a skeleton read out of a
+/// file can name a parent cycle (`a -> b -> a`), and the recursion this replaces
+/// memoised only on the way back down, so a two-node cycle recursed until the
+/// stack gave out. A stack overflow aborts the process — it is not the kind of
+/// failure a `catch_unwind` around a decode can catch. `jma::object_space_frame`
+/// resolves the same tree this way, for the same reason.
+///
+/// A node inside a cycle resolves from its own local transform, the answer a node
+/// with an out-of-range parent already gets: no root reaches a cycle, so there is
+/// nothing above it to compose.
 fn resolve_os(
     i: usize,
     frame: &[NodeTransform],
     skeleton: &Skeleton,
-    os: &mut Vec<Option<Matrix4>>,
+    os: &mut [Option<Matrix4>],
 ) -> Matrix4 {
-    if let Some(m) = os[i] {
+    let n = skeleton.len();
+    if let Some(m) = os.get(i).copied().flatten() {
         return m;
     }
-    let t = frame.get(i).copied().unwrap_or(NodeTransform::IDENTITY);
-    let local = Matrix4::from_loc_rot_scale(t.translation, t.rotation, t.scale);
-    let parent = skeleton.nodes[i].parent;
-    let m = if parent >= 0 && (parent as usize) < skeleton.len() && parent as usize != i {
-        resolve_os(parent as usize, frame, skeleton, os) * local
-    } else {
-        local
+    if i >= n {
+        return Matrix4::IDENTITY;
+    }
+
+    // Up to the nearest resolved ancestor, a root, or the bound.
+    let mut chain: Vec<usize> = vec![i];
+    while chain.len() <= n {
+        let node = match chain.last() {
+            Some(&node) => node,
+            None => break,
+        };
+        let parent = skeleton.nodes.get(node).map_or(-1, |x| x.parent);
+        if parent < 0 || parent as usize >= n || parent as usize == node {
+            break;
+        }
+        if os[parent as usize].is_some() {
+            break;
+        }
+        chain.push(parent as usize);
+    }
+
+    // Then back down, composing. A parent the chain stopped on without resolving
+    // (only possible on a cycle) contributes nothing above it.
+    let top = match chain.last() {
+        Some(&top) => top,
+        None => return Matrix4::IDENTITY,
     };
-    os[i] = Some(m);
-    m
+    let above = match skeleton.nodes.get(top).map_or(-1, |x| x.parent) {
+        p if p >= 0 && (p as usize) < n => os[p as usize].unwrap_or(Matrix4::IDENTITY),
+        _ => Matrix4::IDENTITY,
+    };
+    let mut object_space = above;
+    for &node in chain.iter().rev() {
+        if os[node].is_some() {
+            continue;
+        }
+        let t = frame.get(node).copied().unwrap_or(NodeTransform::IDENTITY);
+        let local = Matrix4::from_loc_rot_scale(t.translation, t.rotation, t.scale);
+        object_space = object_space * local;
+        os[node] = Some(object_space);
+    }
+    os[i].unwrap_or(Matrix4::IDENTITY)
 }
 
 /// Apply `delta` (an object-space transform) to `node_indices` and write
@@ -948,4 +993,37 @@ mod tests {
             assert_translation(root.translation, [0.0, 0.0, 3.0], what);
         }
     }
+    /// Two bones that are each other's parent. A skeleton is read out of a `.jmad`
+    /// or built from definitions, so this is a fact about somebody's file, and the
+    /// recursion it defeats memoised only on the way back down: the cycle ran
+    /// until the stack overflowed, which aborts the process rather than failing the
+    /// decode. Each bone now resolves from what it can actually reach.
+    #[test]
+    fn a_skeleton_whose_parents_cycle_resolves_instead_of_running_the_stack_out() {
+        let skeleton = Skeleton {
+            nodes: vec![
+                SkeletonNode { name: "a".into(), first_child: -1, next_sibling: -1, parent: 1 },
+                SkeletonNode { name: "b".into(), first_child: -1, next_sibling: -1, parent: 0 },
+            ],
+        };
+        let a = NodeTransform {
+            translation: RealPoint3d { x: 1.0, y: 0.0, z: 0.0 },
+            ..NodeTransform::IDENTITY
+        };
+        let b = NodeTransform {
+            translation: RealPoint3d { x: 0.0, y: 2.0, z: 0.0 },
+            ..NodeTransform::IDENTITY
+        };
+
+        let os = frame_object_space_matrices(&[a, b], &skeleton);
+
+        let local = |t: NodeTransform| {
+            Matrix4::from_loc_rot_scale(t.translation, t.rotation, t.scale)
+        };
+        assert_eq!(os.len(), 2);
+        assert_eq!(os[0], local(a), "a bone in a cycle resolves from its own local");
+        assert_eq!(os[1], local(a) * local(b), "and the bone below it composes normally");
+    }
+
 }
+

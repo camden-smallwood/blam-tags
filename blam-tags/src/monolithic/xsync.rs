@@ -24,6 +24,7 @@
 //! completeness, even though our corpus is exclusively v3.
 
 use crate::error::TagReadError;
+use super::heap::MAX_CHUNK_NESTING;
 
 /// 8-byte fixup record from the `ctrl` chunk: patches a 4-byte
 /// address in the control data so that what was a stub becomes a
@@ -212,7 +213,7 @@ impl XSyncState {
         // Skip the 8-byte v3-only unknown prefix.
         let header = read_header_at(&payload[8..])?;
         let body = payload[44..].to_vec();
-        let parsed = parse_body(&body, &header);
+        let parsed = parse_body(&body, &header)?;
         Ok(Self {
             header,
             version: 3,
@@ -236,7 +237,7 @@ impl XSyncState {
         }
         let header = read_header_at(payload)?;
         let body = payload[36..].to_vec();
-        let parsed = parse_body(&body, &header);
+        let parsed = parse_body(&body, &header)?;
         Ok(Self {
             header,
             version: 0,
@@ -286,13 +287,28 @@ struct ParsedBody {
 /// chunks (`xsrc`, `inrc`) recurse; leaves populate the output.
 /// Unknown chunks are skipped silently to leave room for future
 /// platforms.
-fn parse_body(body: &[u8], header: &XSyncStateHeader) -> ParsedBody {
+fn parse_body(body: &[u8], header: &XSyncStateHeader) -> Result<ParsedBody, TagReadError> {
     let mut out = ParsedBody::default();
-    walk_body(body, header, &mut out);
-    out
+    walk_body(body, header, &mut out, 0)?;
+    Ok(out)
 }
 
-fn walk_body(body: &[u8], header: &XSyncStateHeader, out: &mut ParsedBody) {
+/// `depth` counts the containers this walk has descended through. A nested
+/// `xsrc` costs 12 bytes, so a `tgxc` of a little over a megabyte can be made of
+/// nothing but container headers, and the recursion runs as deep as they are
+/// stacked. That is a stack overflow, which aborts: `catch_unwind` around a
+/// decode does not catch it, and a worker thread's 2 MiB stack gives out long
+/// before a megabyte of payload does. The limit is the one the neighbouring
+/// monolithic readers already use for the same shape of file.
+fn walk_body(
+    body: &[u8],
+    header: &XSyncStateHeader,
+    out: &mut ParsedBody,
+    depth: u32,
+) -> Result<(), TagReadError> {
+    if depth > MAX_CHUNK_NESTING {
+        return Err(TagReadError::NestingTooDeep { limit: MAX_CHUNK_NESTING });
+    }
     let mut cursor = 0usize;
     while cursor + 12 <= body.len() {
         let sig = [body[cursor], body[cursor + 1], body[cursor + 2], body[cursor + 3]];
@@ -307,7 +323,7 @@ fn walk_body(body: &[u8], header: &XSyncStateHeader, out: &mut ParsedBody) {
 
         match &sig {
             // Container chunks — walk their inner content recursively.
-            b"xsrc" | b"inrc" => walk_body(content, header, out),
+            b"xsrc" | b"inrc" => walk_body(content, header, out, depth + 1)?,
 
             b"inus" => {
                 let n = header.interop_usage_count.max(0) as usize;
@@ -345,6 +361,7 @@ fn walk_body(body: &[u8], header: &XSyncStateHeader, out: &mut ParsedBody) {
 
         cursor = content_end;
     }
+    Ok(())
 }
 
 fn read_fixups(bytes: &[u8], count: usize) -> Vec<ControlFixup> {
@@ -390,4 +407,71 @@ fn read_header_at(bytes: &[u8]) -> Result<XSyncStateHeader, TagReadError> {
 #[inline]
 fn be_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `tgxc` body of one hundred thousand `xsrc` headers, twelve bytes apiece:
+    /// each names the rest as its content, so the walk descends once per header.
+    /// That is a stack overflow, and a stack overflow aborts — the `catch_unwind`
+    /// a caller wraps a decode in does not see it, and a worker thread's stack
+    /// gives out at a few thousand levels. A payload of 1.2 MB should be refused,
+    /// the same way the monolithic cache refuses nested `mtag`s.
+    #[test]
+    fn containers_nested_past_any_real_resource_are_refused() {
+        const DEPTH: usize = 100_000;
+        let mut body = Vec::with_capacity(DEPTH * 12);
+        for level in 0..DEPTH {
+            body.extend_from_slice(b"xsrc");
+            body.extend_from_slice(&0u32.to_be_bytes()); // chunk version
+            let inner = ((DEPTH - level - 1) * 12) as u32;
+            body.extend_from_slice(&inner.to_be_bytes());
+        }
+
+        let mut payload = vec![0u8; 8]; // the v3-only prefix
+        payload.extend_from_slice(&[0u8; 36]); // header: every count and size zero
+        payload.extend_from_slice(&body);
+
+        let outcome = XSyncState::parse(&payload, 3);
+
+        assert!(
+            matches!(outcome, Err(TagReadError::NestingTooDeep { .. })),
+            "nested containers were walked to a depth of {DEPTH}: {outcome:?}"
+        );
+    }
+
+    /// The same shape at a depth any real resource uses still parses, and still
+    /// finds the leaf inside the nesting — so the guard cannot become a refusal of
+    /// the files it is meant to protect.
+    #[test]
+    fn containers_nested_as_deep_as_they_ever_are_still_parse() {
+        let mut leaf = Vec::new();
+        leaf.extend_from_slice(b"data");
+        leaf.extend_from_slice(&0u32.to_be_bytes());
+        leaf.extend_from_slice(&3u32.to_be_bytes());
+        leaf.extend_from_slice(&[7u8; 3]);
+
+        // Six levels, each naming everything inside it: real `tgxc` bodies nest a
+        // couple deep, and 6 is well under MAX_CHUNK_NESTING.
+        let mut nested = leaf.clone();
+        for _ in 0..6 {
+            let mut level = Vec::with_capacity(nested.len() + 12);
+            level.extend_from_slice(b"xsrc");
+            level.extend_from_slice(&0u32.to_be_bytes());
+            level.extend_from_slice(&(nested.len() as u32).to_be_bytes());
+            level.extend_from_slice(&nested);
+            nested = level;
+        }
+
+        let mut payload = vec![0u8; 8]; // the v3-only unknown prefix
+        payload.extend_from_slice(&[0u8; 36]); // header body
+        payload[28..32].copy_from_slice(&3i32.to_be_bytes()); // control_data_size
+        payload.extend_from_slice(&nested);
+
+        let parsed = XSyncState::parse(&payload, 3).expect("a shallow nest parses");
+
+        assert_eq!(parsed.control_data, vec![7u8; 3]);
+    }
 }
