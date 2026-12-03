@@ -272,10 +272,14 @@ pub enum RenderMethodExtern {
     // predates the lightprobe/dominant-light externs and binds lightmaps and
     // irradiance maps instead, and its change-color set has animated variants.
     //
-    // Appended, like the block above, because the decode matches by name. Missing
-    // one is not a degraded read but a panic in `Enum::resolve`: three H3 option
-    // tags select `bounding sphere` / `change color primary anim` / `change color
-    // secondary anim`, and reading any of them took the caller down.
+    // Appended, like the block above, because the decode matches by name. Three
+    // H3 option tags select `bounding sphere` / `change color primary anim` /
+    // `change color secondary anim`, and reading any of them used to panic in
+    // `Enum::resolve` and take the caller down (the audit's E01c-02). It reports
+    // now — which is the right thing for a reader and the wrong thing for
+    // correctness, because an unmapped name reads as nothing rather than as a
+    // failure. The list still has to be complete; `every_h3_source_extern_name_
+    // resolves` below is what keeps it so.
     #[strum(serialize = "unused 0")]                         TextureUnused0                       = 69,
     #[strum(serialize = "lightmap")]                         TextureLightmap                      = 70,
     #[strum(serialize = "irradiance map red")]               TextureIrradianceMapRed              = 71,
@@ -1848,10 +1852,13 @@ mod render_method_extern_tests {
     /// Every `source extern` name the shipped H3 editing kit's option tags offer.
     ///
     /// Collected from the option lists embedded in all 176 `render_method_option`
-    /// and `render_method_definition` tags in the H3 kit. This is not decoration:
-    /// `Enum::resolve` panics on a name with no variant, so a missing one takes
-    /// down whatever was reading the tag. Three of these are selected by shipped
-    /// tags today; the rest are one user edit away from being selected.
+    /// and `render_method_definition` tags in the H3 kit. This is not decoration,
+    /// and it matters for a different reason than it used to. A name with no
+    /// variant used to panic in `Enum::resolve`, so a missing one was a crash and
+    /// impossible to miss; the reader reports an unresolved value now (E01c-02), so
+    /// a missing one means the parameter silently reads as something else — wrong
+    /// output instead of a stack unwind. Three of these are selected by shipped tags
+    /// today; the rest are one user edit away from being selected.
     #[test]
     fn every_h3_source_extern_name_resolves() {
         use std::str::FromStr;
