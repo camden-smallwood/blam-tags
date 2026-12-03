@@ -916,15 +916,20 @@ impl Document {
                         ));
                     }
 
+                    // glTF puts the texture origin at the top left and Halo's
+                    // source formats at the bottom left, so V flips on the way in.
+                    // Every other importer here does it (`ass.rs`, `jms.rs`,
+                    // `sbsp_import.rs`); this one copied the coordinate straight
+                    // through, which made every texture import upside down.
                     let mut uvs = Vec::new();
                     if let Some(u) = &uv0 {
-                        uvs.push(RealPoint2d { x: u[i][0], y: u[i][1] });
+                        uvs.push(RealPoint2d { x: u[i][0], y: 1.0 - u[i][1] });
                     }
                     if let Some(u) = &uv1 {
                         if uvs.is_empty() {
                             uvs.push(RealPoint2d::default());
                         }
-                        uvs.push(RealPoint2d { x: u[i][0], y: u[i][1] });
+                        uvs.push(RealPoint2d { x: u[i][0], y: 1.0 - u[i][1] });
                     }
 
                     jms.vertices.push(JmsVertex {
@@ -1098,6 +1103,70 @@ mod tests {
             "buffers": [{"byteLength": bin.len(), "uri": format!("data:application/octet-stream;base64,{b64}")}]
         });
         serde_json::to_vec(&doc).unwrap()
+    }
+
+    /// The same triangle with a `TEXCOORD_0` per corner.
+    fn one_triangle_with_uvs(uvs: [[f32; 2]; 3]) -> Vec<u8> {
+        let mut positions = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                positions.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut texcoords = Vec::new();
+        for uv in uvs {
+            for c in uv {
+                texcoords.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let bin = [positions.as_slice(), texcoords.as_slice()].concat();
+        let b64 = encode_base64(&bin);
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0, "name": "mesh_node"}],
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "TEXCOORD_0": 1},
+                "mode": 4,
+            }]}],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2" },
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": positions.len() },
+                { "buffer": 0, "byteOffset": positions.len(), "byteLength": texcoords.len() },
+            ],
+            "buffers": [{"byteLength": bin.len(), "uri": format!("data:application/octet-stream;base64,{b64}")}]
+        });
+        serde_json::to_vec(&doc).unwrap()
+    }
+
+    /// Every other importer in this crate flips V coming in, because glTF puts
+    /// the texture origin at the top left and Halo's source formats at the bottom
+    /// left. The glTF path did not, so a mesh imported with its textures upside
+    /// down — and the JMS written back out carried the unflipped pair, so the two
+    /// conventions had also started to disagree inside one file.
+    #[test]
+    fn a_glTF_texture_coordinate_comes_in_with_v_flipped() {
+        let jms = jms_from_gltf(
+            &one_triangle_with_uvs([[0.25, 0.0], [0.5, 0.25], [0.75, 1.0]]),
+            None,
+            &GltfOptions::default(),
+        )
+        .expect("convert");
+
+        assert_eq!(jms.vertices.len(), 3);
+        for (index, (x, y)) in [(0usize, (0.25, 1.0)), (1, (0.5, 0.75)), (2, (0.75, 0.0))] {
+            let uv = &jms.vertices[index].uvs[0];
+            assert!(
+                (uv.x - x).abs() < 1e-6 && (uv.y - y).abs() < 1e-6,
+                "vertex {index}: expected ({x}, {y}), got ({}, {})",
+                uv.x,
+                uv.y,
+            );
+        }
     }
 
     fn encode_base64(data: &[u8]) -> String {
