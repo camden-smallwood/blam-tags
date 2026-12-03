@@ -252,6 +252,27 @@ fn swap_words(bytes: &mut [u8]) {
     }
 }
 
+/// Whether this type's struct begins with a byte and three padding bytes, rather
+/// than with a word that has an order to swap.
+///
+/// `c_transition_function_compact` and `c_periodic_function_compact` both open
+/// with the `long function_index` stored as one byte (`...Compact::parse` reads
+/// `data[0]` and ignores 1..4), and the editor trailer mirrors the compact.
+/// Reversing that first word moves the index to the fourth byte and brings the
+/// padding to the front: for a blob out of the 2011 build, whose over-allocated
+/// editor buffer is tail-filled with 0xcd, the converted function then reads its
+/// index as 0xcd — a different function, with no error anywhere to say so.
+fn index_then_pad(ftype: FunctionType) -> bool {
+    matches!(ftype, FunctionType::Transition | FunctionType::Periodic)
+}
+
+/// `swap_words`, with a leading index-and-padding word left where it is.
+/// Reversing whole words is its own inverse, and so is this.
+fn swap_function_words(bytes: &mut [u8], skip_first_word: bool) {
+    let start = if skip_first_word && bytes.len() >= 4 { 4 } else { 0 };
+    swap_words(&mut bytes[start..]);
+}
+
 /// Rewrite a big-endian `mapping_function` blob as a little-endian one.
 ///
 /// `None` when `data` is not a function definition, and the test is the
@@ -292,7 +313,7 @@ pub fn swap_function_definition(data: &[u8]) -> Option<Vec<u8>> {
     if ftype == FunctionType::MultiSpline {
         swap_multipart_compacts(&mut out, compact_end)?;
     } else {
-        swap_words(&mut out[32..compact_end]);
+        swap_function_words(&mut out[32..compact_end], index_then_pad(ftype));
     }
 
     // What follows the compact is the editor trailer: one fixed-size struct per
@@ -325,7 +346,7 @@ pub fn swap_function_definition(data: &[u8]) -> Option<Vec<u8>> {
             if ftype == FunctionType::MultiSpline {
                 swap_multipart_editor(chunk)?;
             } else {
-                swap_words(chunk);
+                swap_function_words(chunk, index_then_pad(ftype));
             }
         }
     }
@@ -2789,6 +2810,84 @@ mod byte_order_tests {
         assert_eq!(header.function_type, FunctionType::MultiSpline);
         assert_eq!(header.compact_size, 20);
         assert_eq!(header.clamp_range_max, 1.0);
+    }
+
+    /// A periodic function in the byte order a 360 build wrote it: one index byte
+    /// and three padding, then four reals — in the compact and again in the editor
+    /// trailer.
+    fn big_endian_periodic_blob(index: u8) -> Vec<u8> {
+        let mut blob = vec![0u8; 32];
+        blob[0] = FunctionType::Periodic as u8;
+        blob[4..8].copy_from_slice(&0.0f32.to_be_bytes());
+        blob[8..12].copy_from_slice(&1.0f32.to_be_bytes());
+        blob[28..32].copy_from_slice(&20i32.to_be_bytes()); // compact size
+        for _ in 0..2 {
+            blob.push(index); // function_index
+            blob.extend_from_slice(&[0, 0, 0]); // padding beside it
+            blob.extend_from_slice(&2.0f32.to_be_bytes()); // frequency
+            blob.extend_from_slice(&0.5f32.to_be_bytes()); // phase
+            blob.extend_from_slice(&0.0f32.to_be_bytes()); // amplitude min
+            blob.extend_from_slice(&1.0f32.to_be_bytes()); // amplitude max
+        }
+        blob
+    }
+
+    /// The index byte is not a word, so it must not be reversed with one. Before,
+    /// `[3, 0, 0, 0]` became `[0, 0, 0, 3]`: the reader took the padding for the
+    /// index, and the four reals beside it stayed in the right place, so nothing
+    /// looked wrong until the curve itself did.
+    #[test]
+    fn a_swapped_periodic_function_keeps_its_index_byte() {
+        let swapped =
+            swap_function_definition(&big_endian_periodic_blob(3)).expect("a real function swaps");
+
+        let parsed = BlobFunction::parse(&swapped).expect("and then reads");
+        let &FunctionKind::Periodic { compact, .. } = parsed.kind() else {
+            panic!("a periodic function did not parse as one: {:?}", parsed.kind());
+        };
+        assert_eq!(compact.function_index, 3, "the index byte was swapped away");
+        assert_eq!(compact.frequency, 2.0);
+        assert_eq!(compact.phase, 0.5);
+        assert_eq!(compact.amplitude_max, 1.0);
+    }
+
+    /// The trailer mirrors the compact, so its index byte has to survive too. A
+    /// converted function whose trailer index is wrong re-derives a different
+    /// compact on the next dirty save, which is how a one-time conversion turns
+    /// into a change every time the tag is written.
+    #[test]
+    fn a_swapped_periodic_function_keeps_its_trailer_index_too() {
+        let swapped =
+            swap_function_definition(&big_endian_periodic_blob(3)).expect("a real function swaps");
+
+        // 32-byte header, a 20-byte compact at 32..52, a 20-byte trailer at 52..72.
+        assert_eq!(swapped[32], 3, "the compact lost its index byte");
+        assert_eq!(swapped[52], 3, "the editor trailer lost its index byte");
+        assert_eq!(&swapped[33..36], &[0, 0, 0], "padding moved into the index");
+        assert_eq!(&swapped[53..56], &[0, 0, 0], "padding moved into the trailer index");
+        assert_eq!(
+            f32::from_le_bytes(swapped[36..40].try_into().unwrap()),
+            2.0,
+            "the reals beside the index did not get swapped",
+        );
+    }
+
+    /// Every other function type opens with a word that does have an order, so the
+    /// rule must not reach them.
+    #[test]
+    fn a_type_with_no_index_byte_still_swaps_its_first_word() {
+        assert!(!index_then_pad(FunctionType::Linear));
+        assert!(!index_then_pad(FunctionType::MultiSpline));
+        assert!(index_then_pad(FunctionType::Periodic));
+        assert!(index_then_pad(FunctionType::Transition));
+
+        let mut bytes = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        swap_function_words(&mut bytes, false);
+        assert_eq!(bytes, vec![4, 3, 2, 1, 8, 7, 6, 5]);
+
+        let mut with_index = vec![9u8, 0, 0, 0, 5, 6, 7, 8];
+        swap_function_words(&mut with_index, true);
+        assert_eq!(with_index, vec![9, 0, 0, 0, 8, 7, 6, 5]);
     }
 
     /// The per-part type byte survives, and the floats really do move.
