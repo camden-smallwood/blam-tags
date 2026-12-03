@@ -108,13 +108,24 @@ pub fn read_import_slots(header: &FZenPackageHeader) -> Result<Vec<ImportSlot>> 
 }
 
 /// Rebuild `import_map`, `imported_packages`, `imported_package_names` and
-/// `imported_public_export_hashes` from `slots`.
+/// `imported_public_export_hashes` from `slots`, and retarget every export that
+/// names one of them.
 ///
 /// The rules are the cook's own, and were measured over every shipped tag
 /// package: `imported_packages` ascends by `FPackageId`, each
 /// `imported_package_names[i]` is the name hashing to `imported_packages[i]`,
 /// and `imported_public_export_hashes` holds one entry per unique
 /// `(package index, hash)` pair in import-map first-use order.
+///
+/// Those two arrays are what an export's `class`, `super`, `template` and `outer`
+/// index into when the reference is a package import: the payload is the pair
+/// `(imported_package_index, imported_public_export_hash_index)`, not a slot number.
+/// So rebuilding them has to rewrite the export map with them. Appending a package
+/// that sorts before an existing one moves every later package's index underneath
+/// the exports that name it, and a retarget can drop a hash entry, leaving a
+/// Blueprint-class export describing another class -- or an index past the end, which
+/// is no class at all. `header.import_map` was already rebuilt here, so the slots
+/// stayed consistent; it was the export map that was left behind.
 ///
 /// Deduping the hashes by hash alone is wrong — two packages can export objects
 /// whose names collide, and merging them costs eight bytes and points one
@@ -168,6 +179,66 @@ pub fn write_import_slots(header: &mut FZenPackageHeader, slots: &[ImportSlot]) 
         });
     }
 
+    // The export map, against the numbering this is about to install. Done before
+    // anything is assigned, so a refused retarget leaves the header exactly as it
+    // was rather than half-rebuilt.
+    let old_names = std::mem::take(&mut header.imported_package_names);
+    let old_hashes = std::mem::take(&mut header.imported_public_export_hashes);
+    let resolve = |name: &str, hash: u64| -> Option<(u32, u32)> {
+        let id = FPackageId::from_name(name);
+        let package_index = packages.iter().position(|(existing, _)| *existing == id)? as u32;
+        pairs
+            .iter()
+            .position(|(existing, existing_hash)| {
+                *existing == package_index && *existing_hash == hash
+            })
+            .map(|index| (package_index, index as u32))
+    };
+    let named_pair = |reference: &FPackageImportReference| -> Option<(String, u64)> {
+        let name = old_names.get(reference.imported_package_index as usize)?.clone();
+        let hash = *old_hashes.get(reference.imported_public_export_hash_index as usize)?;
+        Some((name, hash))
+    };
+    let mut exports = header.export_map.clone();
+    for (number, export) in exports.iter_mut().enumerate() {
+        for (what, index) in [
+            ("outer", &mut export.outer_index),
+            ("class", &mut export.class_index),
+            ("super", &mut export.super_index),
+            ("template", &mut export.template_index),
+        ] {
+            let Some(reference) = index.package_import() else {
+                continue;
+            };
+            // A reference that cannot be read against the arrays it was written
+            // with was already broken before this call, and rewriting it here would
+            // only hide that. Leave it for the reader to report.
+            let Some((name, hash)) = named_pair(&reference) else {
+                continue;
+            };
+            match resolve(&name, hash) {
+                Some((package_index, hash_index)) => {
+                    *index = FPackageObjectIndex::create_package_import(FPackageImportReference {
+                        imported_package_index: package_index,
+                        imported_public_export_hash_index: hash_index,
+                    });
+                }
+                // The slot that carried it is gone -- retargeted to Null, or to
+                // another package. An export naming a pair the file no longer lists
+                // would not fail until somebody reopened it and found the class had
+                // changed or vanished, so the edit is refused here instead.
+                None => {
+                    header.imported_package_names = old_names;
+                    header.imported_public_export_hashes = old_hashes;
+                    return Err(anyhow::anyhow!(
+                        "export {number} names {what} {name}, which the new import list                          no longer imports"
+                    ));
+                }
+            }
+        }
+    }
+    header.export_map = exports;
+
     header.import_map = import_map;
     header.imported_packages = packages.iter().map(|(id, _)| *id).collect();
     header.imported_package_names = packages.into_iter().map(|(_, name)| name).collect();
@@ -201,6 +272,124 @@ mod tests {
         assert_eq!(import_slot_of(0), None);
         assert_eq!(import_slot_of(3), None);
     }
+
+    /// Rebuilding the import arrays moves what the export map's references mean, so
+    /// it has to move the references too: a `PackageImport` payload is a
+    /// `(package index, hash index)` pair into the very arrays being rewritten, and
+    /// an export's class, super, template or outer is how a Blueprint class is named
+    /// at all (the audit's WP12a-S2-01).
+    #[test]
+    fn rebuilding_the_imports_retargets_the_exports_that_name_them() {
+        use crate::iostore::package::zen::{
+            EExportFilterFlags, FExportMapEntry,
+        };
+
+        /// What an import index actually names, resolved through the header's own
+        /// arrays -- order-independent, which is the point: the rebuild is allowed to
+        /// sort the packages however the cook sorts them.
+        fn named(
+            header: &FZenPackageHeader,
+            index: crate::iostore::package::ue_types::FPackageObjectIndex,
+        ) -> Option<(String, u64)> {
+            let reference = index.package_import()?;
+            let package = header
+                .imported_package_names
+                .get(reference.imported_package_index as usize)?
+                .clone();
+            let hash = *header
+                .imported_public_export_hashes
+                .get(reference.imported_public_export_hash_index as usize)?;
+            Some((package, hash))
+        }
+
+        let alpha = public_export_hash("/Game/Tags/Alpha/Thing-weapon");
+        let zulu = public_export_hash("/Game/Tags/Zulu/Thing-weapon");
+        let target = |package: &str, hash: u64| {
+            ImportSlot::Package(ImportTarget {
+                package: package.to_owned(),
+                object_hash: hash,
+            })
+        };
+        let mut header = FZenPackageHeader::default();
+        write_import_slots(
+            &mut header,
+            &[target("/Game/Tags/Zulu", zulu), target("/Game/Tags/Alpha", alpha)],
+        )
+        .unwrap();
+
+        let mut export = FExportMapEntry {
+            cooked_serial_offset: 0,
+            cooked_serial_size: 8,
+            object_name: Default::default(),
+            outer_index: FPackageObjectIndex::create_null(),
+            class_index: FPackageObjectIndex::create_null(),
+            super_index: FPackageObjectIndex::create_null(),
+            template_index: FPackageObjectIndex::create_null(),
+            public_export_hash: 0,
+            object_flags: 0,
+            filter_flags: EExportFilterFlags::None,
+            padding: [0; 3],
+        };
+        // The export names Alpha's wrapper class, held as whatever slot index the
+        // first rebuild produced.
+        export.class_index = *header
+            .import_map
+            .iter()
+            .find(|index| {
+                named(&header, **index).as_ref() == Some(&("/Game/Tags/Alpha".to_owned(), alpha))
+            })
+            .unwrap();
+        export.outer_index = export.class_index;
+        header.export_map.push(export);
+        let class = named(&header, header.export_map[0].class_index).unwrap();
+        assert_eq!(class.0, "/Game/Tags/Alpha", "the fixture names Alpha");
+
+        // Append a package that sorts before the two already there. Every later
+        // package index moves by one; the hash array can move too.
+        let bravo = public_export_hash("/Game/Tags/Bravo/Thing-weapon");
+        write_import_slots(
+            &mut header,
+            &[
+                target("/Game/Tags/Bravo", bravo),
+                target("/Game/Tags/Zulu", zulu),
+                target("/Game/Tags/Alpha", alpha),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            named(&header, header.export_map[0].class_index),
+            Some(class.clone()),
+            "the export still names {} as its class, and its outer with it",
+            class.0
+        );
+        assert_eq!(
+            named(&header, header.export_map[0].outer_index),
+            Some(class.clone()),
+            "outer is the same kind of reference and moved the same way"
+        );
+
+        // Retargeting the slot the export names away from it is refused: the file
+        // would go out naming a pair it no longer imports, and the damage only shows
+        // when somebody reopens it.
+        let refused = write_import_slots(
+            &mut header,
+            &[
+                target("/Game/Tags/Bravo", bravo),
+                target("/Game/Tags/Zulu", zulu),
+                ImportSlot::Null,
+            ],
+        );
+        assert!(
+            refused.is_err(),
+            "dropping the import an export names as its class was accepted: {refused:?}"
+        );
+        assert_eq!(
+            named(&header, header.export_map[0].class_index),
+            Some(class),
+            "and the refused rebuild left the header as it was"
+        );
+    }
+
 
     /// The hash is over the *object* name, and a package path is a different
     /// namespace that happens to hash the same way. Pinned to values read out
