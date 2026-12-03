@@ -63,7 +63,7 @@ use std::path::Path;
 
 use crate::jms::JmsFile;
 use crate::jms_split::MaterialLabel;
-use crate::math::{RealPlane3d, RealPoint3d};
+use crate::math::{RealPlane3d, RealPoint3d, RealQuaternion, RealVector3d};
 use crate::tag_writer::{node_links, string_id, try_set};
 use crate::weld::{weld, WeldTolerances, WeldVertex};
 use crate::{TagFieldData, TagFile};
@@ -374,7 +374,7 @@ pub fn collision_model_from_jms(
     let mut built: Vec<((String, String), Bsp)> = Vec::new();
     for key in &order {
         let tris = &groups[key];
-        let mut bsp = build_geometry(jms, &welded, tris, key.2)?;
+        let mut bsp = build_geometry(jms, &welded, tris, key.2, s)?;
         build_tree(&mut bsp, MAX_DEPTH)?;
         report.surfaces += bsp.surfaces.len();
         report.edges += bsp.edges.len();
@@ -404,13 +404,67 @@ pub fn collision_model_from_jms(
     Ok((tag, report))
 }
 
+/// The transform that takes a JMS position into the space a BSP naming
+/// `node_index` is read in, and the reason it is not the identity.
+///
+/// A `collision_model` BSP belongs to its node: the engine moves every query into
+/// node space before descending (`matrix4x3_inverse_transform_point` over
+/// `instance->matrices[node_index]`, `physics/collision_models.cpp:289, 315, 355`),
+/// and this crate's own exporter says the same thing from the other side — it reads
+/// a stored point as BSP-local and composes the bone's placement onto it
+/// (`jms.rs`: `world = trans + rot · local`).
+///
+/// Until now the importer did neither half: it grouped triangles by their vertices'
+/// node, wrote that node's index, and copied the welded JMS positions — model space —
+/// straight through. So every BSP bound to a node other than an identity root came
+/// out displaced by that node's entire transform: per-bone biped collision (the
+/// guardian case this module already cites, 38 node-keyed BSPs), vehicle doors,
+/// turrets. Worse, the exporter undid the displacement on read, so the shipped JMS
+/// disagreed with itself depending on whether a skeleton was supplied.
+///
+/// Returns the node's rotation conjugate and translation — the exact inverse of the
+/// expression above — and the identity for a node the JMS does not carry, which is
+/// what a structure BSP wants in any case (one root node, no transform).
+fn node_bind_inverse(jms: &JmsFile, node_index: i16, scale: f32) -> (RealQuaternion, RealPoint3d) {
+    let identity = (RealQuaternion::IDENTITY, RealPoint3d::ZERO);
+    match jms.nodes.get(usize::try_from(node_index).unwrap_or(usize::MAX)) {
+        // The same unit conversion the vertices get a few lines above: the node's
+        // translation is authored in JMS centimetres, the tag holds world units.
+        Some(node) => (
+            node.rotation.conjugate(),
+            RealPoint3d {
+                x: node.translation.x * scale,
+                y: node.translation.y * scale,
+                z: node.translation.z * scale,
+            },
+        ),
+        None => identity,
+    }
+}
+
+/// `world → BSP-local`, which is `local → world` run backwards.
+fn to_node_space(
+    world: RealPoint3d,
+    rotation_inverse: RealQuaternion,
+    translation: RealPoint3d,
+) -> RealPoint3d {
+    let offset = RealVector3d {
+        i: world.x - translation.x,
+        j: world.y - translation.y,
+        k: world.z - translation.z,
+    };
+    (rotation_inverse * offset).as_point()
+}
+
 /// Surfaces, edges and vertices for one group of triangles.
 fn build_geometry(
     jms: &JmsFile,
     welded: &crate::weld::Welded,
     tris: &[usize],
     node_index: i16,
+    scale: f32,
 ) -> R<Bsp> {
+    let (rotation_inverse, translation) = node_bind_inverse(jms, node_index, scale);
     // Resolve the JMS's corners through the welder into local vertex
     // numbering, in first-use order. Everything past this point is
     // geometry rather than JMS, which is what lets a structure BSP reuse
@@ -425,7 +479,14 @@ fn build_geometry(
             let g = welded.remap[tri.v[k] as usize];
             let next = positions.len() as u32;
             let idx = *local.entry(g).or_insert_with(|| {
-                positions.push(welded.vertices[g as usize].position);
+                // JMS positions are model space; this BSP is read in its node's
+                // space. Transform on the way in, after the weld, so the welder's
+                // identity decisions are still made on the authored coordinates.
+                positions.push(to_node_space(
+                    welded.vertices[g as usize].position,
+                    rotation_inverse,
+                    translation,
+                ));
                 next
             });
             r[k] = idx;
@@ -2959,7 +3020,7 @@ mod real_geometry_tests {
 
         let (mut surfaces, mut dropped) = (0usize, 0usize);
         for (key, tris) in &groups {
-            let mut bsp = build_geometry(&jms, &welded, tris, key.2)
+            let mut bsp = build_geometry(&jms, &welded, tris, key.2, opts.scale)
                 .unwrap_or_else(|e| panic!("{}: geometry: {e}", path.display()));
             surfaces += bsp.surfaces.len();
             build_tree(&mut bsp, MAX_DEPTH)
@@ -3008,7 +3069,7 @@ mod real_geometry_tests {
 
         let mut rows: Vec<(usize, String)> = Vec::new();
         for (key, tris) in &groups {
-            let mut bsp = build_geometry(&jms, &welded, tris, key.2).expect("geometry");
+            let mut bsp = build_geometry(&jms, &welded, tris, key.2, opts.scale).expect("geometry");
             let (surfaces, planes) = (bsp.surfaces.len(), bsp.planes.len());
             build_tree(&mut bsp, 100_000).expect("tree");
             let d = depth_of(&bsp, 0);
@@ -3029,6 +3090,209 @@ mod real_geometry_tests {
         println!("deepest groups:");
         for (_, line) in rows.iter().take(8) {
             println!("  {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod node_space_tests {
+    use super::CollisionOptions;
+    use crate::collision_import::collision_model_from_jms;
+    use crate::jms::{JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex};
+    use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
+    use std::path::Path;
+
+    /// A cube of `size` centred on `centre`, every corner bound to `node`, in JMS
+    /// units (centimetres), outward CCW winding.
+    fn cube(node: i16, centre: [f32; 3], size: f32) -> (Vec<JmsVertex>, Vec<JmsTriangle>) {
+        let h = size / 2.0;
+        let corners = [
+            [-h, -h, -h],
+            [h, -h, -h],
+            [h, h, -h],
+            [-h, h, -h],
+            [-h, -h, h],
+            [h, -h, h],
+            [h, h, h],
+            [-h, h, h],
+        ];
+        let vertices = corners
+            .iter()
+            .map(|c| JmsVertex {
+                position: RealPoint3d {
+                    x: centre[0] + c[0],
+                    y: centre[1] + c[1],
+                    z: centre[2] + c[2],
+                },
+                normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+                tangent: None,
+                binormal: None,
+                node_sets: vec![(node, 1.0)],
+                uvs: Vec::new(),
+                color: None,
+            })
+            .collect();
+        const FACES: [[u32; 4]; 6] = [
+            [4, 5, 6, 7],
+            [1, 0, 3, 2],
+            [0, 1, 2, 3],
+            [5, 4, 7, 6],
+            [4, 0, 2, 6],
+            [1, 5, 7, 3],
+        ];
+        let mut triangles = Vec::new();
+        for f in FACES {
+            for t in [[f[0], f[1], f[2]], [f[0], f[2], f[3]]] {
+                triangles.push(JmsTriangle { material: 0, v: [t[0], t[1], t[2]], region: 0 });
+            }
+        }
+        (vertices, triangles)
+    }
+
+    /// Two bones — the root at the origin, a child offset a metre along +X, 20cm in
+    /// +Y and turned a quarter turn about Z — each carrying its own cube. This is a
+    /// turret on a tank, or a door on a vehicle: the shape the audit says came out
+    /// displaced.
+    fn two_bone_jms() -> JmsFile {
+        let nodes = vec![
+            JmsNode {
+                name: "root".to_owned(),
+                parent: -1,
+                rotation: RealQuaternion::IDENTITY,
+                translation: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+            },
+            JmsNode {
+                name: "turret".to_owned(),
+                parent: 0,
+                rotation: RealQuaternion { i: 0.0, j: 0.0, k: 0.70710678, w: 0.70710678 },
+                translation: RealPoint3d { x: 100.0, y: 20.0, z: 0.0 },
+            },
+        ];
+        let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
+        for (node, centre) in [(0i16, [0.0f32, 0.0, 0.0]), (1, [120.0, 20.0, 30.0])] {
+            let (v, t) = cube(node, centre, 20.0);
+            let base = vertices.len() as u32;
+            for tri in t {
+                triangles.push(JmsTriangle {
+                    material: tri.material,
+                    v: [tri.v[0] + base, tri.v[1] + base, tri.v[2] + base],
+                    region: 0,
+                });
+            }
+            vertices.extend(v);
+        }
+        JmsFile {
+            nodes,
+            materials: vec![JmsMaterial {
+                name: "hull".to_owned(),
+                material_name: "default default".to_owned(),
+            }],
+            vertices,
+            triangles,
+            ..Default::default()
+        }
+    }
+
+    /// A BSP naming a moved bone stores its vertices in that bone's space.
+    ///
+    /// The engine reads a `collision_model` BSP in its node's space — it moves every
+    /// query through `matrix4x3_inverse_transform_point(instance->matrices[node_index])`
+    /// before descending — and this crate's exporter composes the bone transform back
+    /// on when it reads one (`world = translation + rotation · stored`). The
+    /// importer used to group triangles by node, write the node index, and copy the
+    /// welded JMS positions straight through, which is model space: every BSP bound
+    /// to a node other than an identity root was displaced by that bone's entire
+    /// transform, and reading it back with a skeleton displaced it a *second* time.
+    ///
+    /// So this asserts the round trip, which is what a modder actually sees.
+    #[test]
+    fn a_bsp_naming_a_moved_bone_stores_vertices_in_that_bone_space() {
+        let jms = two_bone_jms();
+        let schema = Path::new("../definitions/halo3_mcc/collision_model.json");
+        let (tag, report) = collision_model_from_jms(&jms, schema, &CollisionOptions::default())
+            .expect("the two-cube JMS imports");
+        assert_eq!(report.bsps, 2, "one BSP per bone: {report:?}");
+
+        let back = JmsFile::from_collision_model_with_skeleton(&tag, &jms.nodes)
+            .expect("the tag re-exports");
+        assert!(!back.vertices.is_empty(), "the re-export lost the collision geometry");
+
+        let nearest = |want: &RealPoint3d| {
+            back.vertices
+                .iter()
+                .map(|v| {
+                    let dx = v.position.x - want.x;
+                    let dy = v.position.y - want.y;
+                    let dz = v.position.z - want.z;
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                })
+                .min_by(|a, b| a.total_cmp(b))
+                .expect("a vertex to compare against")
+        };
+        let mut worst = (0.0f32, String::new());
+        for (index, v) in jms.vertices.iter().enumerate() {
+            let error = nearest(&v.position);
+            if error > worst.0 {
+                let bound = v.node_sets.first().map(|(n, _)| *n).unwrap_or(-1);
+                worst = (
+                    error,
+                    format!("vertex {index} (bone {bound}) authored at {:?}", v.position),
+                );
+            }
+        }
+        assert!(
+            worst.0 < 0.02,
+            "the round trip moved {worst:?} JMS units — that is the bone's own \
+             transform applied twice: {} cm",
+            worst.0,
+        );
+    }
+
+    /// The identity case that already worked keeps working, and most of the corpus
+    /// is exactly this: a single root node with no transform. The fix must not be a
+    /// blanket transform that moves that geometry as well.
+    #[test]
+    fn a_bsp_on_an_identity_bone_is_untouched() {
+        let mut jms = two_bone_jms();
+        jms.nodes[1].rotation = RealQuaternion::IDENTITY;
+        jms.nodes[1].translation = RealPoint3d { x: 0.0, y: 0.0, z: 0.0 };
+
+        let schema = Path::new("../definitions/halo3_mcc/collision_model.json");
+        let (tag, _) = collision_model_from_jms(&jms, schema, &CollisionOptions::default())
+            .expect("both cubes import");
+        let back = JmsFile::from_collision_model_with_skeleton(&tag, &jms.nodes)
+            .expect("the tag re-exports");
+
+        // The export is unindexed — one vertex per triangle corner — so the counts
+        // differ by construction. What has to hold is that every authored corner is
+        // present where it was authored, and that nothing arrived from elsewhere.
+        for v in &jms.vertices {
+            let error = back
+                .vertices
+                .iter()
+                .map(|b| {
+                    let dx = b.position.x - v.position.x;
+                    let dy = b.position.y - v.position.y;
+                    let dz = b.position.z - v.position.z;
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                })
+                .min_by(|a, b| a.total_cmp(b))
+                .expect("a vertex");
+            assert!(error < 0.02, "an identity bone moved a corner {error} cm");
+        }
+        for b in &back.vertices {
+            let error = jms
+                .vertices
+                .iter()
+                .map(|v| {
+                    let dx = b.position.x - v.position.x;
+                    let dy = b.position.y - v.position.y;
+                    let dz = b.position.z - v.position.z;
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                })
+                .min_by(|a, b| a.total_cmp(b))
+                .expect("a vertex");
+            assert!(error < 0.02, "the re-export invented geometry at {b:?}");
         }
     }
 }
