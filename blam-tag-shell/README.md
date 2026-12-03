@@ -809,7 +809,7 @@ Error: field 'definitions/animations' is block (not a `tag_data` field)
 | `--output <DIR>` | Output directory. Default: `./<tag_stem>/import_info/`. |
 | `--list` | Print the manifest only — don't decompress or write. |
 
-The `info` stream's `files[]` block carries one entry per source file Bungie's importer consumed when the tag was built — original on-disk path, modification date, CRC32, byte size, plus the source file's bytes zlib-compressed (`tag_import_file_zipped_data_definition`, capped at 160 MiB / file). This command walks `files[]` and writes each entry's decompressed payload to disk under a sanitized form of its original path (drive letter stripped, backslashes normalized).
+The `info` stream's `files[]` block carries one entry per source file Bungie's importer consumed when the tag was built — original on-disk path, modification date, CRC32, byte size, plus the source file's bytes zlib-compressed (`tag_import_file_zipped_data_definition`, capped at 160 MiB / file). This command walks `files[]` and writes each entry's decompressed payload to disk under a sanitized form of its original path (drive letter stripped, separators normalized), so it lands inside `--output`. A path that would still climb out of `--output` — a `..` segment, a stray drive letter, a character Windows refuses — is reported and skipped, and the command exits non-zero after writing the rest.
 
 Useful for verifying which artist source actually fed a runtime tag, recovering source-of-truth fidelity that runtime-tag extractors can't reach (e.g. comparing `extract-geometry` output to the original `.ass` the render_model was built from), or pulling the importer log out of `events[]`.
 

@@ -8,10 +8,11 @@
 //!
 //! Layout: each `files[i]` row carries the on-disk path the tool saw
 //! (`c:\mcc\release\h3\source\…\foo.JMS`) plus that file's bytes
-//! compressed with zlib. We strip the drive letter, normalize
-//! separators, and write the decompressed bytes to
-//! `<output>/<sanitized_path>`. Default `<output>` is
-//! `./<tag_stem>/import_info/`.
+//! compressed with zlib. The path goes through the engine's
+//! [`blam_tags::paths::contained_path`] — drive letter stripped, separators
+//! normalized, anything that would climb out of `<output>` refused — and the
+//! decompressed bytes are written to `<output>/<that path>`. Default
+//! `<output>` is `./<tag_stem>/import_info/`.
 //!
 //! `--list` prints the manifest (path, original size, compressed size,
 //! crc32) without writing anything — useful for verifying which source
@@ -38,7 +39,7 @@ use anyhow::{anyhow, Context, Result};
 use flate2::read::ZlibDecoder;
 
 use crate::context::CliContext;
-use blam_tags::paths::tag_stem;
+use blam_tags::paths::{contained_path, tag_stem};
 
 pub fn run(
     ctx: &mut CliContext,
@@ -105,6 +106,7 @@ pub fn run(
     let mut total_decompressed = 0u64;
     let mut written = 0usize;
     let mut failed = 0usize;
+    let mut refused = 0usize;
 
     for (idx, file) in files.iter().enumerate() {
         let path = read_string(&file, "path").unwrap_or_else(|| format!("file_{idx}"));
@@ -141,10 +143,17 @@ pub fn run(
             continue;
         }
 
-        // Sanitize Windows-style absolute path: strip drive letter
-        // (`c:\`), convert `\` to `/`, drop leading separators so
-        // joining onto `dest_root` doesn't escape it.
-        let rel = sanitize_path(&path);
+        // The tag names where its own bytes go, so the path is untrusted
+        // data: `contained_path` makes it relative to `dest_root` or refuses
+        // it. A refusal is reported and the other entries still extract.
+        let rel = match contained_path(&path) {
+            Ok(rel) => rel,
+            Err(why) => {
+                refused += 1;
+                eprintln!("  [{idx:>3}] {path}: refused — {why}");
+                continue;
+            }
+        };
         let target = dest_root.as_ref().unwrap().join(&rel);
 
         if let Some(parent) = target.parent() {
@@ -171,16 +180,26 @@ pub fn run(
     }
 
     println!(
-        "{} files: {} written, {} failed; {} bytes compressed → {} bytes decompressed",
+        "{} files: {} written, {} failed, {} refused; {} bytes compressed → {} bytes decompressed",
         files.len(),
         written,
         failed,
+        refused,
         total_compressed,
         total_decompressed,
     );
 
     if failed > 0 {
         anyhow::bail!("{failed} of {} files failed to decompress", files.len());
+    }
+    // A refused path means the tag asked to write outside the output folder.
+    // Exiting non-zero keeps a scripted extraction from reporting success on a
+    // partial tree.
+    if refused > 0 {
+        anyhow::bail!(
+            "{refused} of {} files named a path outside the output folder",
+            files.len()
+        );
     }
     Ok(())
 }
@@ -190,23 +209,6 @@ fn read_string(s: &blam_tags::TagStruct<'_>, name: &str) -> Option<String> {
         blam_tags::TagFieldData::String(s) | blam_tags::TagFieldData::LongString(s) => Some(s),
         _ => None,
     })
-}
-
-/// Strip drive letter + leading separators, normalize backslashes to
-/// forward slashes. Output is always relative.
-fn sanitize_path(input: &str) -> PathBuf {
-    let mut s = input.replace('\\', "/");
-    // Strip windows drive letter ("c:/foo" → "foo")
-    if s.len() >= 2 {
-        let bytes = s.as_bytes();
-        if bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-            s = s[2..].to_string();
-        }
-    }
-    while s.starts_with('/') {
-        s = s[1..].to_string();
-    }
-    PathBuf::from(s)
 }
 
 fn decompress_to(zipped: &[u8], target: &Path) -> Result<u64> {

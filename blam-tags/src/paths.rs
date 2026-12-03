@@ -74,6 +74,101 @@ pub fn relative_tag_path(rel: &Path) -> String {
         .join("\\")
 }
 
+/// Why a path read out of tag or package data cannot become a file inside an
+/// output folder. Callers that report a refusal should name the input they were
+/// given; the reason says what is wrong with it, not where it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsafePath {
+    /// A segment is `..`, which points above the folder the result is joined
+    /// onto.
+    ParentDirectory,
+    /// A segment holds a character Windows refuses (`:`, `*`, `?`, `"`, `<`,
+    /// `>`, `|`) or a control character. All of these are legal on macOS and
+    /// Linux, which is the argument for refusing them everywhere: a tag that
+    /// extracts to one tree on a Mac and to another — or nowhere — on Windows is
+    /// the bug. `:` also covers NTFS alternate data streams (`name.txt::$DATA`),
+    /// and it matters to [`PathBuf::push`] itself, which on Windows throws away
+    /// everything before a `c:` segment.
+    InvalidCharacter,
+    /// Nothing was left to write: the input was empty, or only a drive prefix,
+    /// separators and `.` segments. An empty result joins to the output folder
+    /// itself, which is a directory, not a file to create.
+    Empty,
+}
+
+impl std::fmt::Display for UnsafePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ParentDirectory => write!(f, "it climbs out of the folder with a .. segment"),
+            Self::InvalidCharacter => write!(f, "it holds a character no file system accepts"),
+            Self::Empty => write!(f, "it names no file"),
+        }
+    }
+}
+
+impl std::error::Error for UnsafePath {}
+
+/// Turn a path that came from tag or package data into a relative [`PathBuf`]
+/// that cannot escape the folder it is joined onto. Both separators count as
+/// separators on every host, one leading drive prefix (`c:\mcc\…`) is dropped,
+/// empty and `.` segments are dropped, and every other way out is refused.
+///
+/// Refused, not rewritten: dropping a `..` quietly merges
+/// `source\..\model\foo.JMS` with `model\foo.JMS`, so one hostile tag overwrites
+/// another entry's bytes. A caller that reports the refusal instead keeps the
+/// rest of its extraction.
+///
+/// Everything that writes a file where a tag says to should come through here.
+/// The copies this replaces were each wrong in its own way. The shell's stripped
+/// the drive and leading separators but kept `..`, so a recorded path escaped on
+/// every host. Baboon's import-info extractor dropped only the
+/// `Component::ParentDir` that `Path` parses out, which misses `" .."`: a padded
+/// segment parses as an ordinary name, and Windows trims the trailing space when
+/// the file is created, putting the `..` back. Baboon's shader source exporter
+/// filters `".."` and trims afterwards, in the opposite order, so it has the same
+/// padded hole — it still needs to come here.
+pub fn contained_path(input: &str) -> Result<PathBuf, UnsafePath> {
+    let mut out = PathBuf::new();
+    for segment in strip_drive_prefix(input).split(['/', '\\']) {
+        // Trim before the `..` test — `" .."` is `..` once trimmed, and a
+        // filter on the untrimmed text waves it through.
+        let segment = segment.trim();
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(UnsafePath::ParentDirectory);
+        }
+        if segment.chars().any(is_unwritable_char) {
+            return Err(UnsafePath::InvalidCharacter);
+        }
+        out.push(segment);
+    }
+    if out.as_os_str().is_empty() {
+        return Err(UnsafePath::Empty);
+    }
+    Ok(out)
+}
+
+/// Drop a leading Windows drive prefix (`c:`) — the one absolute form these
+/// paths carry, since Bungie's importer recorded its authoring machine's path.
+/// Only the first is a prefix: a `c:` anywhere else is a segment, and the `:`
+/// rule refuses it. A drive letter is one ASCII byte followed by one ASCII `:`,
+/// so slicing at 2 lands on a UTF-8 boundary whatever follows it.
+fn strip_drive_prefix(input: &str) -> &str {
+    match input.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &input[2..],
+        _ => input,
+    }
+}
+
+/// Whether `ch` cannot appear in a file name. The set is Windows's — the strict
+/// host we know about — with control characters, which every host takes
+/// literally and no user can then open.
+fn is_unwritable_char(ch: char) -> bool {
+    matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control()
+}
+
 /// Map a tag group FOURCC (big-endian u32 such as `rmtr`) to the
 /// matching on-disk file extension. Returns `None` for unknown
 /// groups — caller falls back to a sensible default (typically
@@ -514,5 +609,122 @@ mod tests {
         assert_eq!(relative_tag_path(&rel), "objects\\props\\crate");
         // A dot in a name is part of it.
         assert_eq!(relative_tag_path(Path::new("bitmaps/probe. multipurpose")), "bitmaps\\probe. multipurpose");
+    }
+
+    /// The escape this exists for: a tag-supplied path that climbs out of the
+    /// folder it is extracted into.
+    #[test]
+    fn a_tag_path_cannot_climb_out_of_the_output_folder() {
+        for escape in [
+            r"..\..\evil.txt",
+            "source/../../evil.txt",
+            r"c:\mcc\source\..\..\evil.JMS",
+            r"a\b\..\c",
+        ] {
+            assert_eq!(contained_path(escape), Err(UnsafePath::ParentDirectory), "{escape:?}");
+        }
+    }
+
+    /// A `..` padded with spaces is still `..`. Both copies this replaces were
+    /// fooled by it: one filtered the text `".."` before trimming, so a padded
+    /// segment survived to be trimmed into one; the other dropped only what
+    /// `Path` lexically parses as a parent directory, which a padded segment is
+    /// not. It then climbs out on Windows at the moment it hits the disk, where
+    /// a trailing space or dot is trimmed from each component.
+    #[test]
+    fn a_padded_parent_directory_is_refused_too() {
+        for padded in [" ..", ".. ", "\t..", "a/ ../ b", r"data\ ..\ ..\evil"] {
+            assert_eq!(contained_path(padded), Err(UnsafePath::ParentDirectory), "{padded:?}");
+        }
+    }
+
+    /// The shape these paths actually carry is the authoring tool's absolute
+    /// Windows path, which becomes relative to the output folder.
+    #[test]
+    fn a_leading_drive_is_dropped_and_a_drive_further_in_is_refused() {
+        assert_eq!(
+            contained_path(r"C:\mcc\release\h3\source\objects\brute\brute.JMS"),
+            Ok(Path::new("mcc")
+                .join("release")
+                .join("h3")
+                .join("source")
+                .join("objects")
+                .join("brute")
+                .join("brute.JMS"))
+        );
+        assert_eq!(contained_path(r"source\C:\evil.JMS"), Err(UnsafePath::InvalidCharacter));
+        assert_eq!(contained_path("foo.txt::$DATA"), Err(UnsafePath::InvalidCharacter));
+    }
+
+    /// A verbatim (`\\?\`) path must not come back as a folder named `?`, which
+    /// is a legal macOS name and a Windows failure.
+    #[test]
+    fn a_rooted_path_comes_back_relative_or_refused() {
+        assert_eq!(contained_path("/etc/passwd"), Ok(Path::new("etc").join("passwd")));
+        assert_eq!(contained_path(r"\\server\share\foo.JMS"), Ok(Path::new("server").join("share").join("foo.JMS")));
+        assert_eq!(contained_path(r"\\?\C:\Windows\foo"), Err(UnsafePath::InvalidCharacter));
+    }
+
+    #[test]
+    fn both_separators_split_on_every_host() {
+        let expected = Path::new("a").join("b").join("c.JMS");
+        assert_eq!(contained_path("a/b/c.JMS"), Ok(expected.clone()));
+        assert_eq!(contained_path(r"a\b\c.JMS"), Ok(expected));
+        // A dot in a name is part of the name, as in `resolve_tag_path`.
+        assert_eq!(contained_path("probe. multipurpose"), Ok(PathBuf::from("probe. multipurpose")));
+    }
+
+    /// Names arrive in every language. The byte-slicing bug class this avoids —
+    /// `stem[len - 2..]` panicking mid-character — must not come back here.
+    #[test]
+    fn a_multibyte_name_is_kept_whole() {
+        assert_eq!(contained_path(r"武器\kǎn.wav"), Ok(Path::new("武器").join("kǎn.wav")));
+    }
+
+    /// An empty result joins to the output folder itself, so a path that names
+    /// no file is a refusal rather than a path.
+    #[test]
+    fn a_path_that_names_no_file_is_refused() {
+        for empty in ["", "   ", "c:", "\\", "///", ".", "./.", r"\\\\\\"] {
+            assert_eq!(contained_path(empty), Err(UnsafePath::Empty), "{empty:?}");
+        }
+    }
+
+    /// What every caller depends on, stated over everything rather than over the
+    /// inputs the rule happens to like: for any path a tag could supply, the
+    /// result is either a refusal or a path that resolves inside the folder it is
+    /// joined onto. This is the one test that catches a re-introduced copy of the
+    /// shell's old behaviour on its own.
+    #[test]
+    fn no_input_resolves_outside_the_folder_it_joins() {
+        let base = Path::new("/out/base");
+        for input in [
+            // Ordinary.
+            r"c:\mcc\source\foo.JMS",
+            "a/b/c",
+            r"武器\kǎn.wav",
+            "/etc/passwd",
+            "a\\ b.JMS",
+            r"server\share\deep\nested\name.tag",
+            "probe. multipurpose",
+            // Hostile.
+            r"..\..\evil.txt",
+            "source/../../evil.txt",
+            r"data\ ..\ ..\evil",
+            r"C:\..\..\evil",
+            "foo.txt::$DATA",
+            r"\\?\C:\Windows\foo",
+            "",
+            "   ",
+            ".",
+        ] {
+            match contained_path(input) {
+                Ok(relative) => {
+                    let joined = base.join(relative);
+                    assert!(joined.starts_with(base) && joined != base, "{input:?} -> {joined:?}");
+                }
+                Err(_) => {}
+            }
+        }
     }
 }
