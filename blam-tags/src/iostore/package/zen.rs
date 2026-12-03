@@ -888,7 +888,14 @@ impl FZenPackageHeader {
             let names_buffer: Vec<u8> = s.de_ctx(summary.name_map_names_size as usize)?;
             FNameMap::create_from_names(EMappedNameType::Package, read_name_batch_parts(&names_buffer)?)
         };
-        Ok(name_map.get(summary.name).to_string())
+        name_map
+            .try_get(summary.name)
+            .map(|name| name.to_string())
+            .ok_or_else(|| anyhow!(
+                "package name {:?} does not resolve in this package's {}-entry name map",
+                summary.name,
+                name_map.len(),
+            ))
     }
 
     pub fn deserialize<S: Read + Seek>(s: &mut S, optional_store_entry: Option<StoreEntry>, container_version: EIoStoreTocVersion, header_version: EIoContainerHeaderVersion, package_version_override: Option<FPackageFileVersion>) -> Result<Self> {
@@ -1102,6 +1109,32 @@ impl FZenPackageHeader {
         // Package store entry is required to parse this package otherwise
         } else {
             bail!("Zen package versions before ImportedPackageNames cannot be parsed without their associated package store entry");
+        }
+
+        // Every name the header itself exposes is resolved out of this table by
+        // `FNameMap::get`, which used to assert the kind and index the vector
+        // straight — so a summary pointing past its own package's names aborted
+        // the process reading it, on the path from `World::open` where a mod is
+        // not a file the user chose to trust. Report it here instead, where
+        // there is still an error to return. Only the names this version of the
+        // format actually reads are checked: `source_name` is absent from later
+        // headers, and export object names belong to the object table, not this
+        // one.
+        if name_map.try_get(summary.name).is_none() {
+            bail!(
+                "package name {:?} does not resolve in this package's {}-entry name map",
+                summary.name,
+                name_map.len(),
+            );
+        }
+        if header_version <= EIoContainerHeaderVersion::Initial
+            && name_map.try_get(summary.source_name).is_none()
+        {
+            bail!(
+                "source package name {:?} does not resolve in this package's {}-entry name map",
+                summary.source_name,
+                name_map.len(),
+            );
         }
 
         Ok(Self {

@@ -169,10 +169,21 @@ impl FNameMap {
         }
         Self { kind, names, name_lookup }
     }
+    /// [`Self::try_get`] with an unresolvable name flattened to the empty string.
+    ///
+    /// This used to `assert_eq!` the kind and index the table directly, so a
+    /// package whose summary pointed past its own names ended whatever was
+    /// reading it — and the read path is `World::open`, where a mod's `.uasset`
+    /// is not a file the user chose to trust.
+    ///
+    /// It is total rather than an error because most callers only want a label,
+    /// and the empty string cannot be mistaken for one: a package path starts
+    /// `/Game/`, so anything comparing, hashing or writing the result fails
+    /// closed. The place that could report it properly does —
+    /// `FZenPackageHeader::deserialize` refuses a header whose names do not
+    /// resolve, so a package that reaches `get` came through that check.
     pub fn get(&self, name: FMappedName) -> Cow<'_, str> {
-        assert_eq!(name.kind(), self.kind, "Attempt to map name of the different kind in this name map Name Kind is {}, but name map kind is {}", name.kind(), self.kind);
-        let n = &self.names[name.index() as usize];
-        if name.number != 0 { format!("{n}_{}", name.number - 1).into() } else { n.into() }
+        self.try_get(name).unwrap_or_default()
     }
 
     pub fn store(&mut self, name: &str) -> FMappedName {
@@ -219,10 +230,14 @@ impl FNameMap {
 
     /// [`get`](Self::get) that reports a bad reference instead of panicking.
     ///
-    /// `get` indexes the slice directly and asserts on the name kind, which is
-    /// correct for a header this crate deserialized but not for one an editor is
-    /// mutating: an out-of-range `FMappedName` there would take the host process
-    /// down rather than surface as a validation failure.
+    /// `get` asserted on the name kind and indexed the slice directly, which is
+    /// correct for a header this crate built itself and wrong for one it was
+    /// handed: an out-of-range `FMappedName` takes the host process down instead
+    /// of surfacing as a validation failure. That is not hypothetical — the read
+    /// path runs through `World::open`, where a mod's `.uasset` is a file nobody
+    /// chose to trust, and `catch_unwind` around it would not have helped: an
+    /// assertion is a panic, but the same class of bug as a bad slice bound is an
+    /// abort.
     pub fn try_get(&self, name: FMappedName) -> Option<Cow<'_, str>> {
         if name.kind() != self.kind {
             return None;
@@ -602,5 +617,17 @@ mod rename_tests {
         assert_eq!(names.try_get(FMappedName::create(0, EMappedNameType::Package, 0)).as_deref(), Some("Warthog"));
         assert!(names.try_get(FMappedName::create(7, EMappedNameType::Package, 0)).is_none());
         assert!(names.try_get(FMappedName::create(0, EMappedNameType::Container, 0)).is_none());
+    }
+
+    /// And `get`, which is what the label-hungry callers use, no longer ends the
+    /// process to say the same thing. The empty string is not a package path —
+    /// those start `/Game/` — so a caller comparing or writing one fails closed,
+    /// and the caller that can report properly is the parser, which now does.
+    #[test]
+    fn an_unresolvable_reference_comes_back_empty_rather_than_taking_the_process_down() {
+        let names = FNameMap::create_from_names(EMappedNameType::Package, vec!["Warthog".to_owned()]);
+        assert_eq!(names.get(FMappedName::create(0, EMappedNameType::Package, 0)), "Warthog");
+        assert_eq!(names.get(FMappedName::create(7, EMappedNameType::Package, 0)), "");
+        assert_eq!(names.get(FMappedName::create(0, EMappedNameType::Container, 0)), "");
     }
 }

@@ -111,7 +111,7 @@ mod tests {
         FExportMapEntry,
     };
     use crate::iostore::package::ue_types::FPackageObjectIndex;
-    use crate::iostore::package::name_map::FMappedName;
+    use crate::iostore::package::name_map::{EMappedNameType, FMappedName, FNameMap};
 
     fn entry(offset: u64, size: u64) -> FExportMapEntry {
         FExportMapEntry {
@@ -130,7 +130,18 @@ mod tests {
     }
 
     fn header(sizes: &[u64]) -> FZenPackageHeader {
-        let mut h = FZenPackageHeader::default();
+        // A package names itself out of its own name map, and the reader now
+        // insists that reference resolves — a summary pointing past its names is
+        // the shape that used to abort the process reading it. So even a fixture
+        // has to carry the name it points at, the way a written package does.
+        let mut h = FZenPackageHeader {
+            name_map: FNameMap::create_from_names(
+                EMappedNameType::Package,
+                vec!["/Game/Tags/Fixture/three-exports".to_owned()],
+            ),
+            ..Default::default()
+        };
+        h.summary.name = FMappedName::create(0, EMappedNameType::Package, 0);
         let mut off = 0;
         for (i, &s) in sizes.iter().enumerate() {
             h.export_map.push(entry(off, s));
@@ -145,6 +156,38 @@ mod tests {
             h.dependency_bundle_headers.push(FDependencyBundleHeader::default());
         }
         h
+    }
+
+    /// Where the dangling reference can still be answered with an error: the read.
+    /// A summary naming itself outside its own map used to parse cleanly and then
+    /// abort the first call that asked the package its name, which is a step in
+    /// opening a container — so one bad `.uasset` in someone's `~mods` took the
+    /// whole mount with it.
+    #[test]
+    fn a_package_naming_itself_outside_its_own_name_map_is_refused() {
+        for (what, dangling) in [
+            ("index past the end", FMappedName::create(4, EMappedNameType::Package, 0)),
+            ("another map's kind", FMappedName::create(0, EMappedNameType::Container, 0)),
+        ] {
+            let mut h = header(&[10]);
+            h.summary.name = dangling;
+            let (bytes, _) = write_package(
+                &h,
+                &[vec![0xAA; 10]],
+                EIoContainerHeaderVersion::SoftPackageReferences,
+            )
+            .expect("build");
+
+            let outcome = FZenPackageHeader::deserialize(
+                &mut Cursor::new(&bytes),
+                None,
+                crate::iostore::package::ue_types::EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash,
+                EIoContainerHeaderVersion::SoftPackageReferences,
+                None,
+            );
+
+            assert!(outcome.is_err(), "a package with an {what} parsed");
+        }
     }
 
     /// The reason offsets are recomputed rather than trusted: an export that
