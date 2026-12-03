@@ -357,13 +357,55 @@ pub(crate) struct EdgeRow {
     pub(crate) right_surface: i32,
 }
 
+/// One of Halo's winged-edge index fields, read at the width the tag stores.
+///
+/// In a small BSP `start vertex`, `forward edge`, `left surface` and `first edge`
+/// are `short_integer` — an unsigned word the decoder sign-extends — so NONE
+/// (`0xFFFF`) arrives as `-1`, and *so does every real reference from 32,768 up*.
+/// Read signed, the ring walk stops at `current < 0` on its first edge, a surface
+/// past 32,767 never matches the one being walked, and a vertex past 32,767 reads
+/// as missing and exports at the origin. A large BSP keeps the same fields as
+/// `long_integer`, where NONE is `0xFFFF_FFFF`, so the width cannot be assumed —
+/// it comes from the field.
+///
+/// A structure BSP really does need the range: armory alone has 46,707 edges.
+///
+/// `collision_verify` had already worked this out for its own reader, twice, in two
+/// spellings, while the exporters read the same fields signed. That rule lives here
+/// now and every walker calls it, because the exporter and the verifier disagreeing
+/// about what an index means is worse than either being wrong alone — the verifier
+/// agrees with itself, reports the tree sound, and the export is missing collision.
+pub(crate) fn index_field(tag: &crate::api::TagStruct<'_>, name: &str) -> i32 {
+    let Some(value) = tag.field(name).and_then(|field| field.value()) else {
+        return -1;
+    };
+    // The field's own width decides what NONE is, and how many bits are an index.
+    let (bits, none): (u64, u64) = match value {
+        TagFieldData::ByteInteger(v) => (v as u64, u8::MAX as u64),
+        TagFieldData::CharInteger(v) => (v as u8 as u64, u8::MAX as u64),
+        TagFieldData::WordInteger(v) => (v as u64, u16::MAX as u64),
+        TagFieldData::ShortInteger(v) => (v as u16 as u64, u16::MAX as u64),
+        TagFieldData::DwordInteger(v) => (v as u64, u32::MAX as u64),
+        TagFieldData::LongInteger(v) => (v as u32 as u64, u32::MAX as u64),
+        TagFieldData::QwordInteger(v) => (v, u64::MAX),
+        TagFieldData::Int64Integer(v) => (v as u64, u64::MAX),
+        // Not an integer field: absent, as the readers treated it.
+        _ => return -1,
+    };
+    if bits == none || bits > i32::MAX as u64 {
+        return -1;
+    }
+    bits as i32
+}
+
 /// A BSP's `edges` block as [`EdgeRow`]s, read once so the edge-ring walk
-/// doesn't go through the field API per step. Missing fields read as `-1`.
+/// doesn't go through the field API per step. Missing fields read as `-1`, and
+/// every index goes through [`index_field`] — these are unsigned words.
 pub(crate) fn read_edge_rows(edges: &crate::api::TagBlock<'_>) -> Vec<EdgeRow> {
     (0..edges.len())
         .map(|k| {
             let e = edges.element(k).unwrap();
-            let int = |name: &str| e.read_int_any(name).unwrap_or(-1) as i32;
+            let int = |name: &str| index_field(&e, name);
             EdgeRow {
                 start_vertex: int("start vertex"),
                 end_vertex: int("end vertex"),
@@ -512,5 +554,155 @@ mod tests {
         assert_eq!(index_start(40_000), 40_000);
         assert_eq!(index_start(-32768), 32768);
         assert_eq!(index_start(-1), 65535);
+    }
+}
+
+#[cfg(test)]
+mod edge_index_tests {
+    use super::read_edge_rows;
+    use crate::fields::TagFieldData;
+    use crate::TagFile;
+
+    const BSP: &str = "regions[0]/permutations[0]/bsps[0]/bsp";
+
+    /// A `collision_model` with one small-BSP edge row, written exactly the way
+    /// `collision_import` writes it: `short_integer` fields carrying the bits of an
+    /// unsigned word, so anything from 32,768 up arrives here with its sign bit set.
+    fn one_edge_row() -> TagFile {
+        let mut tag = TagFile::new("../definitions/halo3_mcc/collision_model.json")
+            .expect("a collision_model");
+        for path in ["regions", "permutations", "bsps"] {
+            let full = match path {
+                "regions" => path.to_owned(),
+                "permutations" => format!("regions[0]/{path}"),
+                _ => format!("regions[0]/permutations[0]/{path}"),
+            };
+            let mut root = tag.root_mut();
+            let mut field = root.field_path_mut(&full).unwrap_or_else(|| panic!("{full}"));
+            field.as_block_mut().expect("a block").add_element();
+        }
+        let mut root = tag.root_mut();
+        let mut field = root
+            .field_path_mut(&format!("{BSP}/edges"))
+            .expect("the edges block");
+        let mut edges = field.as_block_mut().expect("edges is a block");
+        let row = edges.add_element();
+        let mut e = edges.element_mut(row).expect("the row");
+        for (name, value) in [
+            ("start vertex", 40_000i32),
+            ("end vertex", 33_000),
+            ("forward edge", 50_000),
+            ("reverse edge", -1),
+            ("left surface", 32_768),
+            ("right surface", 7),
+        ] {
+            e.field_mut(name)
+                .unwrap_or_else(|| panic!("no {name} field"))
+                .set(TagFieldData::ShortInteger(value as i16))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+        drop(root);
+        tag
+    }
+
+    /// Winged-edge indices are unsigned words, and a reference past 32,767 is a
+    /// real surface, not NONE.
+    ///
+    /// Read as the decoder's signed `short_integer`, `40,000` comes back as
+    /// `-25,536`: the ring walk stops at its first `current < 0`, a surface past
+    /// 32,767 never matches the one being walked, and a vertex past 32,767 reads as
+    /// missing and exports at the origin. On a big level that silently loses
+    /// collision; on the shipped corpus the collision edge rows run past 32,767 on
+    /// exactly the structures whose collision was already suspect.
+    #[test]
+    fn a_small_bsp_edge_reference_above_the_signed_boundary_stays_an_index() {
+        let tag = one_edge_row();
+        let root = tag.root();
+        let edges = root
+            .field_path(&format!("{BSP}/edges"))
+            .expect("the edges block")
+            .as_block()
+            .expect("edges is a block");
+
+        let rows = read_edge_rows(&edges);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].start_vertex, 40_000, "start vertex read as a negative");
+        assert_eq!(rows[0].end_vertex, 33_000, "end vertex read as a negative");
+        assert_eq!(rows[0].forward_edge, 50_000, "forward edge read as a negative");
+        assert_eq!(rows[0].left_surface, 32_768, "left surface read as a negative");
+        assert_eq!(rows[0].right_surface, 7, "an ordinary index has to survive too");
+        assert_eq!(rows[0].reverse_edge, -1, "NONE (0xFFFF) still means none");
+    }
+
+    /// The other half of reading the width from the field: a `long_integer` index
+    /// keeps all 32 bits, and its NONE is the long all-ones pattern. Masking
+    /// everything to a word — the obvious "fix" for the case above — would truncate
+    /// exactly the large BSPs that need the width.
+    #[test]
+    fn a_long_index_field_keeps_its_full_width_and_its_own_none() {
+        let mut tag = TagFile::new("../definitions/halo3_mcc/collision_model.json")
+            .expect("a collision_model");
+        for full in [
+            "regions".to_owned(),
+            "regions[0]/permutations".to_owned(),
+            "regions[0]/permutations[0]/bsps".to_owned(),
+        ] {
+            let mut root = tag.root_mut();
+            let mut field = root
+                .field_path_mut(&full)
+                .unwrap_or_else(|| panic!("{full} is not a block"));
+            field.as_block_mut().expect("a block").add_element();
+        }
+        let mut root = tag.root_mut();
+        let mut field = root
+            .field_path_mut(&format!("{BSP}/leaves"))
+            .expect("the leaves block");
+        let mut leaves = field.as_block_mut().expect("leaves is a block");
+        let row = leaves.add_element();
+        let mut leaf = leaves.element_mut(row).expect("the leaf");
+        leaf.field_mut("first bsp2d reference")
+            .expect("first bsp2d reference")
+            .set(TagFieldData::LongInteger(70_000))
+            .expect("a long index is settable");
+        drop(root);
+
+        let root = tag.root();
+        let leaves = root
+            .field_path(&format!("{BSP}/leaves"))
+            .expect("the leaves block")
+            .as_block()
+            .expect("leaves is a block");
+        let leaf = leaves.element(0).expect("the leaf");
+
+        assert_eq!(
+            super::index_field(&leaf, "first bsp2d reference"),
+            70_000,
+            "a long index was truncated to a word",
+        );
+        // And NONE at this width.
+        let mut root = tag.root_mut();
+        let mut field = root
+            .field_path_mut(&format!("{BSP}/leaves"))
+            .expect("the leaves block");
+        let mut leaves = field.as_block_mut().expect("leaves is a block");
+        let mut leaf = leaves.element_mut(0).expect("the leaf");
+        leaf.field_mut("first bsp2d reference")
+            .expect("first bsp2d reference")
+            .set(TagFieldData::LongInteger(-1))
+            .expect("NONE is settable");
+        drop(root);
+
+        let root = tag.root();
+        let leaves = root
+            .field_path(&format!("{BSP}/leaves"))
+            .expect("the leaves block")
+            .as_block()
+            .expect("leaves is a block");
+        assert_eq!(
+            super::index_field(&leaves.element(0).expect("the leaf"), "first bsp2d reference"),
+            -1,
+            "NONE at long width did not read as none",
+        );
     }
 }

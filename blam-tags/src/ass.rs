@@ -1694,7 +1694,7 @@ fn build_collision_mesh(
         }).collect();
         for si in 0..surfaces.len() {
             let surface = surfaces.element(si).unwrap();
-            let first_edge = surface.read_int_any("first edge").unwrap_or(-1) as i32;
+            let first_edge = crate::geometry::index_field(&surface, "first edge");
             if first_edge < 0 { continue; }
             let polygon = crate::geometry::walk_surface_ring(si as i32, first_edge, &edge_cache);
             if polygon.len() < 3 { continue; }
@@ -2013,7 +2013,7 @@ fn append_collision_surfaces(
 
     for si in 0..surfaces.len() {
         let surface = surfaces.element(si).unwrap();
-        let first_edge = surface.read_int_any("first edge").unwrap_or(-1) as i32;
+        let first_edge = crate::geometry::index_field(&surface, "first edge");
         if first_edge < 0 {
             continue;
         }

@@ -433,18 +433,10 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
 
     let mut edges = Vec::new();
     for e in blk("edges")?.iter() {
-        // These are `short_integer`, and a structure BSP needs more than
-        // 32,767 of them — armory alone has 46,707 edges. The index is
-        // the low sixteen bits, so it has to be read back unsigned; read
-        // as signed, every reference past 32,767 comes out negative and
-        // the ring walk stops on its first edge. That is the same
-        // convention `index start` uses on the render side. NONE is
-        // 0xFFFF, which stays -1.
-        let g = |n: &str| {
-            let raw = e.read_int_any(n).unwrap_or(-1) as i32;
-            let bits = raw as u16;
-            if bits == 0xFFFF { -1 } else { bits as i32 }
-        };
+        // Unsigned words, read through the one rule that knows it — see
+        // `geometry::index_field`. This used to be spelled out here, and the
+        // exporter had the opposite reading.
+        let g = |n: &str| crate::geometry::index_field(&e, n);
         edges.push((
             g("start vertex"),
             g("end vertex"),
@@ -495,7 +487,7 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
         // structure BSP has more than 32,767 edges, and read as
         // signed this walk stops before it starts.
         let first = {
-            let bits = sf.read_int_any("first edge").unwrap_or(-1) as i32 as u16;
+            let bits = crate::geometry::index_field(&sf, "first edge") as u16;
             if bits == 0xFFFF { -1 } else { bits as i32 }
         };
         let mut ring = Vec::new();

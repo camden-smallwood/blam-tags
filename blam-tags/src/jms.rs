@@ -1393,7 +1393,7 @@ impl JmsFile {
 
         for si in 0..surfaces.len() {
             let surface = surfaces.element(si).unwrap();
-            let first_edge = surface.read_int_any("first edge").unwrap_or(-1) as i32;
+            let first_edge = crate::geometry::index_field(&surface, "first edge");
             if first_edge < 0 { continue; }
             let surface_material = surface.read_int_any("material").unwrap_or(-1) as i32;
 
