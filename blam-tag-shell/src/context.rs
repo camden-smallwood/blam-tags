@@ -256,8 +256,13 @@ impl LoadedTag {
     /// `None`). Clears the dirty flag on success.
     pub fn save(&mut self, dest: Option<&Path>) -> Result<PathBuf> {
         let target = dest.map(Path::to_path_buf).unwrap_or_else(|| self.path.clone());
+        // `TagFile::write` truncates the destination first: a save that fails
+        // partway through the encode — a value the writer refuses, an I/O error,
+        // a full disk — leaves a 0-byte tag where the user's file was. The atomic
+        // path writes a temp, reads it back to be sure it parses, and only then
+        // replaces, so a bad save costs nothing.
         self.tag
-            .write(&target)
+            .write_atomic(&target)
             .map_err(|e| anyhow::anyhow!("failed to save tag file: {e}"))?;
         self.dirty = false;
         Ok(target)

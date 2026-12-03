@@ -529,10 +529,28 @@ impl TagFile {
         result
     }
 
+    /// The MCC writer emits little-endian chunk headers and copies field bytes as
+    /// they are held, so a big-endian tag would come out as a file whose header
+    /// says little-endian around big-endian values — it reads back as garbage.
+    /// Both write paths have to say so: `write_atomic_bytes` builds the MCC
+    /// container itself rather than going through `write_to_bytes`, and skipping
+    /// the check there meant the atomic save wrote the exact file the refusal
+    /// exists to stop.
+    fn refuse_big_endian(&self) -> std::io::Result<()> {
+        if self.endian == Endian::Be {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a big-endian (Xbox 360) MCC tag cannot be written: the writer emits little-endian tags only",
+            ));
+        }
+        Ok(())
+    }
+
     fn write_atomic_bytes(&self) -> std::io::Result<Vec<u8>> {
         if !matches!(self.container, TagContainer::Mcc) {
             return self.write_to_bytes();
         }
+        self.refuse_big_endian()?;
         // Same bytes as `write_to_bytes`, with the checksum taken over the
         // `tag!` stream where it lands rather than over a second serialization.
         let mut bytes = Vec::new();
@@ -574,16 +592,7 @@ impl TagFile {
         if let TagContainer::Classic { engine, header } = &self.container {
             return Ok(crate::classic::write_classic_tag(self, *engine, header));
         }
-        // The MCC writer emits little-endian chunk headers and copies field
-        // bytes as they are held. A big-endian tag's field bytes are big-endian,
-        // so writing one would produce a file whose header says little-endian
-        // around big-endian values: it would read back as garbage. Refuse it.
-        if self.endian == Endian::Be {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "a big-endian (Xbox 360) MCC tag cannot be written: the writer emits little-endian tags only",
-            ));
-        }
+        self.refuse_big_endian()?;
         let mut bytes = Vec::new();
         self.write_mcc_into(&mut bytes)?;
         Ok(bytes)
@@ -994,5 +1003,46 @@ mod big_endian_write {
         tag.endian = Endian::Be;
         let error = tag.write_to_bytes().expect_err("a big-endian MCC tag is refused");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// The refusal has to cover the atomic path too, because that is the one the
+    /// editors save through: `write_atomic_bytes` builds the MCC container
+    /// directly, so the check in `write_to_bytes` never ran, and a big-endian tag
+    /// was written as a mixed-order file that read back as garbage. Nothing is
+    /// written at all now — not even a temp — and a file already at the
+    /// destination is left alone.
+    #[test]
+    fn a_big_endian_mcc_tag_is_refused_before_the_atomic_save_too() {
+        let mut tag = TagFile::new("../definitions/halo3_mcc/collision_model.json")
+            .expect("a new Halo 3 tag");
+        tag.endian = Endian::Be;
+
+        // Its own directory: the point of the last assertion is that nothing was
+        // left behind, and that can only be said about a folder this test made.
+        let dir = std::env::temp_dir().join(format!(
+            "blam-tags-big-endian-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.subsec_nanos())
+                .unwrap_or(0),
+        ));
+        std::fs::create_dir_all(&dir).expect("a directory to save into");
+        let path = dir.join("collision.model");
+        let original = b"what was already on disk".to_vec();
+        std::fs::write(&path, &original).expect("seed the destination");
+
+        let error = tag.write_atomic(&path).expect_err("the atomic save is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).unwrap(), original, "the save changed the file");
+        let left_behind: Vec<String> = std::fs::read_dir(&dir)
+            .expect("the folder is still there")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "collision.model")
+            .collect();
+        assert!(left_behind.is_empty(), "a temp file was written before the refusal: {left_behind:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
