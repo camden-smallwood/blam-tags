@@ -1149,7 +1149,7 @@ mod tests {
     /// down — and the JMS written back out carried the unflipped pair, so the two
     /// conventions had also started to disagree inside one file.
     #[test]
-    fn a_glTF_texture_coordinate_comes_in_with_v_flipped() {
+    fn a_gl_tf_texture_coordinate_comes_in_with_v_flipped() {
         let jms = jms_from_gltf(
             &one_triangle_with_uvs([[0.25, 0.0], [0.5, 0.25], [0.75, 1.0]]),
             None,

@@ -290,8 +290,9 @@ pub fn structure_bsp_from_ass_with(
     // once is written as a cluster too. Ignoring it left 209 of armory's
     // placements at the origin instead of where they belong.
     let placements = instance_placements(ass);
+    let authored: Vec<usize> = meshes.iter().map(|(object, _, _)| *object).collect();
     let instanced_pre = if opts.instanced_geometry {
-        instanced_objects(ass, &meshes, &placements)
+        instanced_objects(ass, &authored, &placements)
     } else {
         Default::default()
     };
@@ -335,6 +336,8 @@ pub fn structure_bsp_from_ass_with(
                 pieces.iter().map(|(pv, pt)| (*object, pv, pt)).collect()
             }
         })
+        .enumerate()
+        .map(|(position, (object, verts, tris))| MeshRef { object, mesh: position, verts, tris })
         .collect();
     report.split_objects = split.iter().filter(|p| !p.is_empty()).count();
     report.meshes_from_splits = split.iter().map(|p| p.len()).sum();
@@ -348,13 +351,14 @@ pub fn structure_bsp_from_ass_with(
     // cluster — an instanced definition placed once is indistinguishable
     // from one, which is an ambiguity in the format rather than a choice
     // made here.
+    let piece_objects: Vec<usize> = meshes.iter().map(|m| m.object).collect();
     let instanced = if opts.instanced_geometry {
-        instanced_objects(ass, &meshes, &placements)
+        instanced_objects(ass, &piece_objects, &placements)
     } else {
         Default::default()
     };
     let (clusters, definitions): (Vec<_>, Vec<_>) =
-        meshes.iter().cloned().partition(|(i, _, _)| !instanced.contains(i));
+        meshes.iter().cloned().partition(|m| !instanced.contains(&m.object));
     if clusters.is_empty() {
         return Err(SbspError::Empty);
     }
@@ -366,9 +370,6 @@ pub fn structure_bsp_from_ass_with(
     // that comes back out. On a symmetric level that reads as geometry
     // mirrored through the origin, which is a far more alarming symptom
     // than the cause deserves.
-    let mesh_index_of: std::collections::BTreeMap<usize, usize> =
-        meshes.iter().enumerate().map(|(k, (i, _, _))| (*i, k)).collect();
-
     // Two definitions with identical geometry are one definition placed
     // twice — that is what instancing is for, and the exporter collapses
     // them on the way out, so leaving them separate here makes a scene
@@ -377,7 +378,8 @@ pub fn structure_bsp_from_ass_with(
     let mut seen: std::collections::BTreeMap<Vec<u8>, usize> = Default::default();
     let mut definitions: Vec<MeshRef<'_>> = definitions;
     let mut alias: std::collections::BTreeMap<usize, usize> = Default::default();
-    definitions.retain(|(object, verts, tris)| {
+    definitions.retain(|m| {
+        let (object, verts, tris) = (&m.object, m.verts, m.tris);
         let mut key: Vec<u8> = Vec::with_capacity(verts.len() * 12 + tris.len() * 16);
         for v in verts.iter() {
             for c in [v.position.x, v.position.y, v.position.z] {
@@ -412,7 +414,7 @@ pub fn structure_bsp_from_ass_with(
     write_materials(&mut tag, ass, &mut report)?;
     write_world_bounds(&mut tag, &clusters)?;
     write_render_geometry(&mut tag, &meshes, &mut report)?;
-    write_clusters(&mut tag, &clusters, &mesh_index_of, &mut report)?;
+    write_clusters(&mut tag, &clusters, &mut report)?;
     // A sealed world, from whatever the scene offers.
     //
     // A scene exported from a tag marks its collision with
@@ -424,7 +426,7 @@ pub fn structure_bsp_from_ass_with(
     // derives it from too — without this they imported with no collision
     // at all, and so no partition either.
     let from_render: Vec<(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
-        clusters.iter().map(|(_, v, t)| (*v, *t)).collect();
+        clusters.iter().map(|m| (m.verts, m.tris)).collect();
     let collision_source = if collision.is_empty() { &from_render } else { &collision };
     if collision.is_empty() {
         report.collision_from_render = true;
@@ -449,7 +451,7 @@ pub fn structure_bsp_from_ass_with(
     if !portal_rings.is_empty() {
         write_portal_block(&mut tag, &portal_rings, &mut report)?;
     }
-    write_instanced_geometry(&mut tag, ass, &definitions, &mesh_index_of, &placements, &mut report)?;
+    write_instanced_geometry(&mut tag, ass, &definitions, &placements, &mut report)?;
 
     // The partition needs both: the tree supplies the leaves, and the
     // portals are what divides the clusters they are filed under.
@@ -795,23 +797,27 @@ fn moves_it(ass: &AssFile, list: &[usize]) -> bool {
 /// refused all fourteen source levels in the kit. So it is used only
 /// when it leaves some clusters behind, and otherwise the plain rule
 /// stands.
+/// Which of `objects` must become instanced geometry rather than a cluster.
+///
+/// It takes the object indices rather than a mesh list because it is asked twice:
+/// once over the authored objects, and once over the pieces a split turns them
+/// into. The multiplicities matter — the second call sees one entry per piece.
 fn instanced_objects(
     ass: &AssFile,
-    meshes: &[MeshRef<'_>],
+    objects: &[usize],
     placements: &std::collections::BTreeMap<usize, Vec<usize>>,
 ) -> std::collections::BTreeSet<usize> {
     let pick = |use_transform: bool| -> std::collections::BTreeSet<usize> {
-        meshes
+        objects
             .iter()
-            .filter_map(|(object, _, _)| {
+            .filter_map(|object| {
                 let list = placements.get(object)?;
                 let yes = list.len() > 1 || (use_transform && moves_it(ass, list));
                 yes.then_some(*object)
             })
             .collect()
     };
-    let distinct: std::collections::BTreeSet<usize> =
-        meshes.iter().map(|(o, _, _)| *o).collect();
+    let distinct: std::collections::BTreeSet<usize> = objects.iter().copied().collect();
     let with_transform = pick(true);
     if with_transform.len() < distinct.len() {
         with_transform
@@ -824,7 +830,7 @@ fn instanced_objects(
 /// Write instanced geometry definitions and their placements.
 ///
 /// A definition names its geometry by an index into the mesh list, which
-/// `mesh_index_of` supplies — the meshes keep their authored order, so a
+/// each `MeshRef` carries — the meshes keep their authored order, so a
 /// definition's index is simply where its object already sits. The
 /// placement carries the transform as three basis vectors and a
 /// position, which is what the exporter reads back.
@@ -837,7 +843,6 @@ fn write_instanced_geometry(
     tag: &mut TagFile,
     ass: &AssFile,
     definitions: &[MeshRef<'_>],
-    mesh_index_of: &std::collections::BTreeMap<usize, usize>,
     placements: &std::collections::BTreeMap<usize, Vec<usize>>,
     report: &mut SbspReport,
 ) -> R<()> {
@@ -869,7 +874,8 @@ fn write_instanced_geometry(
                 over_definition_limit = Some(limit);
                 return Ok(());
             }
-            for (object, verts, _) in definitions.iter() {
+            for definition in definitions.iter() {
+                let verts = definition.verts;
                 let di = defs.add_element();
                 let mut el = defs
                     .element_mut(di)
@@ -877,7 +883,7 @@ fn write_instanced_geometry(
                 let (c, radius) = bounding_sphere(verts);
                 try_set(&mut el, "bounding sphere center", TagFieldData::RealPoint3d(c));
                 try_set(&mut el, "bounding sphere radius", TagFieldData::Real(radius));
-                let mi = mesh_index_of.get(object).copied().unwrap_or(0);
+                let mi = definition.mesh;
                 try_set(&mut el, "mesh index", TagFieldData::ShortInteger(mi as i16));
                 try_set(&mut el, "compression index", TagFieldData::ShortInteger(0));
             }
@@ -896,7 +902,8 @@ fn write_instanced_geometry(
     let mut root = tag.root_mut();
     let written = with_block(&mut root, "instanced geometry instances", |block| {
         let mut written = 0usize;
-        for (k, (object, _, _)) in definitions.iter().enumerate() {
+        for (k, definition) in definitions.iter().enumerate() {
+            let object = &definition.object;
             let Some(list) = placements.get(object) else { continue };
             for &pi in list {
                 if written >= placement_limit {
@@ -929,7 +936,7 @@ fn write_instanced_geometry(
     })?;
     let placed: usize = definitions
         .iter()
-        .filter_map(|(object, _, _)| placements.get(object))
+        .filter_map(|m| placements.get(&m.object))
         .map(Vec::len)
         .sum();
     if written < placed {
@@ -1024,8 +1031,8 @@ fn write_partition(
 
     let points: Vec<Vec<[f32; 3]>> = clusters
         .iter()
-        .map(|(_, verts, _)| {
-            verts
+        .map(|m| {
+            m.verts
                 .iter()
                 .map(|v| {
                     [
@@ -1089,7 +1096,8 @@ fn write_partition(
     // vertex sits on the surface itself and descends to whichever side
     // rounding picks.
     let mut votes: std::collections::HashMap<(u32, i16), usize> = Default::default();
-    for (ci, (_, verts, tris)) in clusters.iter().enumerate() {
+    for (ci, cluster) in clusters.iter().enumerate() {
+        let (verts, tris) = (cluster.verts, cluster.tris);
         for t in tris.iter() {
             let p: Vec<[f32; 3]> = t
                 .v
@@ -1718,7 +1726,24 @@ fn write_materials(tag: &mut TagFile, ass: &AssFile, report: &mut SbspReport) ->
     Ok(())
 }
 
-type MeshRef<'a> = (usize, &'a Vec<crate::ass::AssVertex>, &'a Vec<crate::ass::AssTriangle>);
+/// One render mesh, as the pipeline carries it: the ASS object it came from,
+/// its position in the mesh list (which is the tag's `mesh index`), and its
+/// geometry.
+///
+/// The position is a field rather than a lookup, because an oversized object is
+/// split into pieces and every piece comes from the same object. Keying a
+/// `mesh_index_of` map by the object index gave all the pieces the same entry —
+/// the last one written — so on a level with a mesh over the 21,845-triangle
+/// limit every cluster and definition of that object pointed at one piece: the
+/// rest of its geometry was never written, and that one mesh was drawn once per
+/// piece. The test below is that case.
+#[derive(Clone, Copy)]
+struct MeshRef<'a> {
+    object: usize,
+    mesh: usize,
+    verts: &'a Vec<crate::ass::AssVertex>,
+    tris: &'a Vec<crate::ass::AssTriangle>,
+}
 
 /// The most a single mesh can address.
 ///
@@ -1783,7 +1808,8 @@ fn split_object(
 /// centre sitting exactly on it.
 fn world_box(meshes: &[MeshRef<'_>], portals: &[Vec<RealPoint3d>]) -> [[f32; 2]; 3] {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for (_, verts, _) in meshes {
+    for m in meshes {
+        let verts = m.verts;
         for v in verts.iter() {
             for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
                 lo[a] = lo[a].min(c * ASS_TO_WORLD);
@@ -1816,7 +1842,8 @@ fn world_box(meshes: &[MeshRef<'_>], portals: &[Vec<RealPoint3d>]) -> [[f32; 2];
 
 fn write_world_bounds(tag: &mut TagFile, meshes: &[MeshRef<'_>]) -> R<()> {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for (_, verts, _) in meshes {
+    for m in meshes {
+        let verts = m.verts;
         for v in verts.iter() {
             let p = [v.position.x, v.position.y, v.position.z];
             for a in 0..3 {
@@ -1839,7 +1866,8 @@ fn write_render_geometry(
     meshes: &[MeshRef<'_>],
     report: &mut SbspReport,
 ) -> R<()> {
-    for (object, verts, tris) in meshes {
+    for m in meshes {
+        let (object, verts, tris) = (m.object, m.verts, m.tris);
         // Triangles are grouped by material into parts, in first-use
         // order, so each part owns one contiguous index run.
         let mut order: Vec<i32> = Vec::new();
@@ -1873,10 +1901,10 @@ fn write_render_geometry(
         // the wrong vertices. Refuse rather than emit something whose
         // correctness depends on how the reader widens a word.
         if verts.len() > 32_767 {
-            return Err(SbspError::TooManyVertices { object: *object, vertices: verts.len() });
+            return Err(SbspError::TooManyVertices { object, vertices: verts.len() });
         }
         if indices.len() > 65_535 {
-            return Err(SbspError::TooManyIndices { object: *object, indices: indices.len() });
+            return Err(SbspError::TooManyIndices { object, indices: indices.len() });
         }
 
         let mut root = tag.root_mut();
@@ -1992,13 +2020,13 @@ fn write_render_geometry(
 fn write_clusters(
     tag: &mut TagFile,
     meshes: &[MeshRef<'_>],
-    mesh_index_of: &std::collections::BTreeMap<usize, usize>,
     report: &mut SbspReport,
 ) -> R<()> {
     let mut root = tag.root_mut();
     with_block(&mut root, "clusters", |block| {
-        for (object, verts, _) in meshes.iter() {
-            let k = mesh_index_of.get(object).copied().unwrap_or(0);
+        for m in meshes.iter() {
+            let verts = m.verts;
+            let k = m.mesh;
             let i = block.add_element();
             let mut c = block.element_mut(i).expect("just added");
             try_set(&mut c, "mesh index", TagFieldData::ShortBlockIndex(k as i16));
@@ -2023,3 +2051,154 @@ fn write_clusters(
     report.clusters = meshes.len();
     Ok(())
 }
+
+#[cfg(test)]
+mod split_tests {
+    use super::{structure_bsp_from_ass, MAX_TRIANGLES_PER_MESH};
+    use crate::ass::{AssFile, AssMaterial, AssObject, AssObjectPayload, AssTriangle, AssVertex};
+    use crate::math::{RealPoint3d, RealRgbColor, RealVector3d};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    /// A flat `n × n` grid mesh: enough triangles to blow past one mesh's index
+    /// limit while staying under the vertex limit, so the only thing forcing a
+    /// split is the triangle count.
+    fn one_oversized_object() -> AssFile {
+        const N: usize = 150;
+        let mut vertices = Vec::with_capacity(N * N);
+        for y in 0..N {
+            for x in 0..N {
+                vertices.push(AssVertex {
+                    position: RealPoint3d {
+                        x: (x as f32) * 10.0,
+                        y: (y as f32) * 10.0,
+                        z: 0.0,
+                    },
+                    normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+                    color: RealRgbColor { red: 1.0, green: 1.0, blue: 1.0 },
+                    node_set: Vec::new(),
+                    uvs: Vec::new(),
+                });
+            }
+        }
+        let mut triangles = Vec::with_capacity(2 * (N - 1) * (N - 1));
+        for y in 0..N - 1 {
+            for x in 0..N - 1 {
+                let a = (y * N + x) as u32;
+                let cell = [a, a + 1, a + N as u32, a + N as u32 + 1];
+                triangles.push(AssTriangle { material: 0, v: [cell[0], cell[1], cell[2]] });
+                triangles.push(AssTriangle { material: 0, v: [cell[1], cell[3], cell[2]] });
+            }
+        }
+        assert!(
+            triangles.len() > MAX_TRIANGLES_PER_MESH,
+            "the fixture has to exceed one mesh's triangle count: {} vs {MAX_TRIANGLES_PER_MESH}",
+            triangles.len(),
+        );
+        AssFile {
+            header_tool: "test".into(),
+            header_tool_version: "1".into(),
+            header_user: "test".into(),
+            header_machine: "test".into(),
+            materials: vec![AssMaterial {
+                name: "default".into(),
+                lightmap_variant: String::new(),
+                bm_strings: Vec::new(),
+            }],
+            objects: vec![AssObject {
+                xref_filepath: String::new(),
+                xref_objectname: "grid".into(),
+                payload: AssObjectPayload::Mesh { vertices, triangles },
+            }],
+            instances: Vec::new(),
+        }
+    }
+
+    /// Every piece of a split object is its own mesh, and each cluster names the
+    /// one it holds.
+    ///
+    /// An object too big for a single mesh is cut into pieces *in place*, so all
+    /// the pieces carry their original object index. The clusters and definitions
+    /// used to resolve their `mesh index` through a map keyed by that object index
+    /// — one entry per object, left holding whichever piece was written last. So a
+    /// level with a single oversized structure wrote every cluster against one
+    /// piece: that piece was drawn once per cluster, and the rest of the geometry
+    /// was never written at all. Nothing in a small test scene shows this, because
+    /// nothing splits; this fixture is the shape of armory-sized geometry.
+    #[test]
+    fn a_split_object_gives_every_cluster_its_own_mesh_index() {
+        let ass = one_oversized_object();
+        let (tag, report) = super::structure_bsp_from_ass(
+            &ass,
+            Path::new("../definitions/halo3_mcc/scenario_structure_bsp.json"),
+        )
+        .expect("the grid imports");
+
+        assert!(
+            report.split_objects >= 1 && report.meshes_from_splits > 1,
+            "the object did not split: {report:?}"
+        );
+
+        let block = tag
+            .root()
+            .field_path("clusters")
+            .and_then(|field| field.as_block())
+            .expect("a clusters block");
+        let written: Vec<i128> = (0..block.len())
+            .filter_map(|i| {
+                block
+                    .element(i)
+                    .and_then(|c| c.read_int_any("mesh index"))
+            })
+            .collect();
+
+        assert_eq!(
+            written.len(),
+            block.len(),
+            "a cluster did not record its mesh index"
+        );
+        let distinct: BTreeSet<i128> = written.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            written.len(),
+            "{written:?} names only {} of the {} meshes the split produced",
+            distinct.len(),
+            report.meshes_from_splits,
+        );
+    }
+
+    /// The pieces have to be written, not merely numbered: every triangle and
+    /// vertex of the oversized object has to reach the tag. Naming each cluster a
+    /// distinct mesh is worth nothing if the mesh list itself only carries the last
+    /// piece's geometry.
+    #[test]
+    fn a_split_object_writes_every_piece_not_just_the_last_one() {
+        let ass = one_oversized_object();
+        let (object_vertices, object_triangles) = match &ass.objects[0].payload {
+            AssObjectPayload::Mesh { vertices, triangles } => (vertices.len(), triangles.len()),
+            _ => panic!("the fixture is a mesh"),
+        };
+
+        let (_tag, report) = structure_bsp_from_ass(
+            &ass,
+            Path::new("../definitions/halo3_mcc/scenario_structure_bsp.json"),
+        )
+        .expect("the grid imports");
+
+        assert_eq!(
+            report.triangles, object_triangles,
+            "{} of the object's {object_triangles} triangles were written",
+            report.triangles,
+        );
+        // Vertices, not so exact: a cut piece keeps the seam, so the two sides of
+        // a split share the vertices along it. The count that matters is that no
+        // piece came up short — a dropped piece would show as missing triangles,
+        // which the assertion above already catches.
+        assert!(
+            report.vertices >= object_vertices,
+            "{} vertices written for an object with {object_vertices}: a piece is short",
+            report.vertices,
+        );
+    }
+}
+
