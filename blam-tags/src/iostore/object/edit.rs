@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 
 use super::block::{flattened_schema, zero_value};
+use super::structs::{CustomStruct, custom_struct};
 use super::hand_written::{HandWritten, TextHistory, TextValue};
 use super::usmap::{PropertyType, Usmap};
 use super::value::{
@@ -97,6 +98,21 @@ pub fn editable_schema_slots(
 /// empty string/container/reference when the user adds an element.  Unknown
 /// property kinds are refused rather than represented by invented bytes.
 pub fn default_value_for_type(ty: &PropertyType, usmap: &Usmap) -> Result<PropValue> {
+    default_value_for_type_in(ty, usmap, false)
+}
+
+/// [`default_value_for_type`] with the reader's `in_container` flag.
+///
+/// Not decoration: an `EnumProperty`, or a `ByteProperty` naming an enum, is a raw
+/// integer at the top of a property block and an `FName` inside an array, set, map
+/// or struct. Defaulting either of them at container depth to `Int(0)` handed the
+/// writer a shape it refuses outright ("expected an enum name in a container"), so
+/// adding an element to an array of enums failed before it wrote anything.
+pub fn default_value_for_type_in(
+    ty: &PropertyType,
+    usmap: &Usmap,
+    in_container: bool,
+) -> Result<PropValue> {
     Ok(match ty {
         PropertyType::Bool
         | PropertyType::Int
@@ -112,10 +128,19 @@ pub fn default_value_for_type(ty: &PropertyType, usmap: &Usmap) -> Result<PropVa
         | PropertyType::Interface
         | PropertyType::WeakObject
         | PropertyType::LazyObject
-        | PropertyType::Name
-        | PropertyType::Byte { .. }
-        | PropertyType::Enum { .. } => zero_value(ty),
-        PropertyType::AssetObject => PropValue::Object(0),
+        | PropertyType::Name => zero_value(ty),
+        PropertyType::Byte { .. } | PropertyType::Enum { .. } => {
+            if in_container && names_an_enum(ty) {
+                PropValue::Name(FName::none())
+            } else {
+                zero_value(ty)
+            }
+        }
+        // `FAssetObjectProperty` serializes exactly like a soft object reference —
+        // the reader and writer here share one arm for the two — so defaulting it
+        // to `Object(0)` asked the writer for an arm it does not have. The new
+        // element did not merely differ from the shipped value: it failed to write.
+        PropertyType::AssetObject => PropValue::SoftObject(SoftObjectPath::default()),
         PropertyType::Str | PropertyType::Utf8Str | PropertyType::AnsiStr => {
             PropValue::Str(Default::default())
         }
@@ -139,21 +164,36 @@ pub fn default_value_for_type(ty: &PropertyType, usmap: &Usmap) -> Result<PropVa
                 culture_invariant: None,
             },
         })),
-        PropertyType::Struct(name) => match zero_value(ty) {
-            PropValue::Struct(_) => {
-                let schema_len = usmap
-                    .flattened_slots(name)
-                    .with_context(|| format!("USMAP has no struct {name}"))?
-                    .len() as u32;
+        // A struct with its own serializer is not a reflected block. Building one
+        // anyway is worse than refusing: `write_value` emits an unversioned header
+        // against the `.usmap` schema where the custom serializer belongs, so the
+        // bytes parse as something else entirely and the validator, which agreed,
+        // said nothing.
+        PropertyType::Struct(name) => match custom_struct(name) {
+            Some(CustomStruct::SoftPath) => PropValue::SoftObject(SoftObjectPath::default()),
+            Some(CustomStruct::TagContainer) => PropValue::Array(Vec::new()),
+            Some(CustomStruct::Modelled) => {
+                bail!(
+                    "{name} has its own serializer; Chimp preserves it read-only rather \
+                     than inventing a default for it"
+                );
+            }
+            Some(CustomStruct::Fixed(_)) => zero_value(ty),
+            None => {
+                let slots = usmap.flattened_slots(name).with_context(|| {
+                    format!(
+                        "no schema for struct {name}: it is neither in the .usmap nor \
+                         authorable as a default"
+                    )
+                })?;
                 PropValue::Struct(PropertyBlock {
                     entries: Vec::new(),
                     layout: BlockLayout::Unversioned {
-                        schema_len,
+                        schema_len: slots.len() as u32,
                         leading_empty: 0,
                     },
                 })
             }
-            value => value,
         },
         PropertyType::Unknown(kind) => {
             bail!("USMAP property kind {kind} is unknown; Chimp will preserve it read-only")
@@ -161,10 +201,39 @@ pub fn default_value_for_type(ty: &PropertyType, usmap: &Usmap) -> Result<PropVa
     })
 }
 
+/// Whether this type's representation depends on how deep it sits: a
+/// `ByteProperty`/`EnumProperty` naming an enum is an `FName` in a container and a
+/// raw integer at the top of a block.
+fn names_an_enum(ty: &PropertyType) -> bool {
+    matches!(
+        ty,
+        PropertyType::Byte {
+            enum_name: Some(_)
+        } | PropertyType::Enum { .. }
+    )
+}
+
 /// Check that an edited value still has the representation required by its
 /// declared type.  Writers perform the final byte-level validation; this gives
 /// UI callers a cheap, deterministic error before they mark a document dirty.
+///
+/// Top level: an enum property in a property block is a raw integer. Use
+/// [`validate_value_for_type_in`] for anything nested, where the representation
+/// changes — this is the check Chimp runs over every reflected block before it
+/// writes, and it used to reject shapes the reader produces as a matter of course,
+/// so an *unedited* package could refuse to save.
 pub fn validate_value_for_type(ty: &PropertyType, value: &PropValue) -> Result<()> {
+    validate_value_for_type_in(ty, value, false)
+}
+
+/// [`validate_value_for_type`] with the reader's `in_container` flag, so a value
+/// nested in an array, set or map is checked against the representation the reader
+/// produced *at that depth*.
+pub fn validate_value_for_type_in(
+    ty: &PropertyType,
+    value: &PropValue,
+    in_container: bool,
+) -> Result<()> {
     use PropertyType as T;
     let valid = match (ty, value) {
         (T::Bool, PropValue::Bool(_)) => true,
@@ -179,40 +248,52 @@ pub fn validate_value_for_type(ty: &PropertyType, value: &PropValue) -> Result<(
             | T::Int8,
             PropValue::Int(_),
         ) => true,
-        (T::Enum { inner, .. }, value) => return validate_value_for_type(inner, value),
+        // A byte or enum property inside a container goes out *by name*; the
+        // reader produces `Name` there (property.rs), and the validator used to
+        // demand the integer, so an untouched `TArray<enum>` failed to save.
+        (T::Byte { enum_name: Some(_), .. }, PropValue::Name(_)) if in_container => true,
+        (T::Enum { inner, .. }, PropValue::Name(_)) if in_container => true,
+        (T::Enum { inner, .. }, value) => {
+            if in_container {
+                false
+            } else {
+                return validate_value_for_type_in(inner, value, false);
+            }
+        }
         (T::Float | T::Double, PropValue::Float(_)) => true,
         (T::Name, PropValue::Name(_)) => true,
         (T::Str | T::Utf8Str | T::AnsiStr, PropValue::Str(_)) => true,
-        (
-            T::Object | T::Interface | T::WeakObject | T::LazyObject | T::AssetObject,
-            PropValue::Object(_),
-        ) => true,
+        (T::Object | T::Interface | T::WeakObject | T::LazyObject, PropValue::Object(_)) => true,
+        // `FAssetObjectProperty` is read and written as a soft reference, so that
+        // is the shape it holds; `Object` is accepted too because the editor offers
+        // it and the writer takes it for the other object flavours.
+        (T::AssetObject, PropValue::Object(_) | PropValue::SoftObject(_)) => true,
         (T::SoftObject, PropValue::SoftObject(_)) => true,
         (T::Array(inner), PropValue::Array(values)) | (T::Set(inner), PropValue::Set(values)) => {
             for item in values {
-                validate_value_for_type(inner, item)?;
+                validate_value_for_type_in(inner, item, true)?;
             }
             true
         }
         (T::Map(key, item), PropValue::Map(values)) => {
             for (k, v) in values {
-                validate_value_for_type(key, k)?;
-                validate_value_for_type(item, v)?;
+                validate_value_for_type_in(key, k, true)?;
+                validate_value_for_type_in(item, v, true)?;
             }
             true
         }
         (T::Array(_) | T::Set(_) | T::Map(_, _), PropValue::WithRemovals { inner, .. }) => {
-            return validate_value_for_type(ty, inner);
+            return validate_value_for_type_in(ty, inner, in_container);
         }
-        (T::Struct(_), PropValue::Struct(_) | PropValue::Native(_) | PropValue::HandWritten(_)) => {
-            true
-        }
+        (T::Struct(name), value) => struct_value_matches(name, value),
         (T::Text, PropValue::HandWritten(HandWritten::Text(_))) => true,
         (T::Delegate, PropValue::Delegate { .. }) => true,
         (T::MulticastDelegate, PropValue::MulticastDelegate(_)) => true,
         (T::FieldPath, PropValue::FieldPath { .. }) => true,
         (T::Optional(_), PropValue::Unset) => true,
-        (T::Optional(inner), value) => return validate_value_for_type(inner, value),
+        (T::Optional(inner), value) => {
+            return validate_value_for_type_in(inner, value, in_container);
+        }
         (T::Unknown(_), PropValue::Raw(_)) => true,
         _ => false,
     };
@@ -220,6 +301,30 @@ pub fn validate_value_for_type(ty: &PropertyType, value: &PropValue) -> Result<(
         Ok(())
     } else {
         bail!("value {value:?} does not match declared property type {ty:?}")
+    }
+}
+
+/// Whether `value` is a representation this crate reads or writes for a
+/// `StructProperty` of `name`.
+///
+/// The old rule was "`Struct`, `Native` or `HandWritten`", which disagreed with the
+/// reader in four places it could not see: `SoftObjectPath` and `SoftClassPath`
+/// decode as a soft reference, `GameplayTagContainer` as an array of names, a
+/// `hand_written` type as whatever its own model produces, and an undecodable
+/// block as `Raw` — the shape `block.rs` falls back to and the writer preserves
+/// verbatim. Chimp validates every reflected block before writing, so a package
+/// holding any of them refused to save untouched.
+fn struct_value_matches(name: &str, value: &PropValue) -> bool {
+    match value {
+        // Preserving bytes is always valid: the writer emits them unchanged, and
+        // the reader falls back to `Raw` for a block it cannot decode.
+        PropValue::Raw(_) => true,
+        PropValue::Struct(_) | PropValue::Native(_) | PropValue::HandWritten(_) => true,
+        PropValue::SoftObject(_) => matches!(custom_struct(name), Some(CustomStruct::SoftPath)),
+        PropValue::Array(_) => {
+            matches!(custom_struct(name), Some(CustomStruct::TagContainer))
+        }
+        _ => false,
     }
 }
 
@@ -756,4 +861,232 @@ pub fn count_object_references(block: &PropertyBlock, package_index: i32) -> usi
         .iter()
         .map(|e| count_value(&e.value, package_index))
         .sum()
+}
+#[cfg(test)]
+mod agreement_tests {
+    use super::{default_value_for_type_in, validate_value_for_type_in};
+    use crate::iostore::object::archive::{Reader, Writer};
+    use crate::iostore::object::property::{read_value, write_value};
+    use crate::iostore::object::usmap::{PropertyType, Usmap};
+    use crate::iostore::object::value::{FName, PropValue, SoftObjectPath};
+    use std::collections::BTreeSet;
+
+    fn names() -> Vec<String> {
+        vec!["None".to_owned(), "Rocket".to_owned()]
+    }
+
+    /// Every distinct property type the bundled Campaign Evolved mappings declare.
+    fn every_declared_type(usmap: &Usmap) -> Vec<PropertyType> {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut out = Vec::new();
+        for schema in &usmap.structs {
+            for property in &schema.properties {
+                if seen.insert(format!("{:?}", property.ty)) {
+                    out.push(property.ty.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The four shapes the reader produces for a struct property that the validator
+    /// used to reject, and the defaults that used to build the wrong one.
+    ///
+    /// Chimp validates every reflected block before writing (Baboon
+    /// `chimp/package.rs`), so each of these made an *unedited* package refuse to
+    /// save: the reader's own output failed the check. The writer accepts all four,
+    /// which is the point — validate was the odd one out, and the only one in the
+    /// user's way.
+    #[test]
+    fn the_validator_accepts_every_shape_the_reader_produces() {
+        for (label, ty, value, container) in [
+            (
+                "an enum inside a container is a name",
+                PropertyType::Array(Box::new(PropertyType::Enum {
+                    inner: Box::new(PropertyType::Byte { enum_name: None }),
+                    enum_name: "ELocationBoneSocket".to_owned(),
+                })),
+                PropValue::Array(vec![PropValue::Name(FName::none())]),
+                false,
+            ),
+            (
+                "a byte property naming an enum, in a container, is a name",
+                PropertyType::Set(Box::new(PropertyType::Byte {
+                    enum_name: Some("EBlendMode".to_owned()),
+                })),
+                PropValue::Set(vec![PropValue::Name(FName::none())]),
+                false,
+            ),
+            (
+                "an asset object reference is soft, not a plain object index",
+                PropertyType::AssetObject,
+                PropValue::SoftObject(SoftObjectPath::default()),
+                false,
+            ),
+            (
+                "SoftObjectPath is a struct that reads as a soft reference",
+                PropertyType::Struct("SoftObjectPath".to_owned()),
+                PropValue::SoftObject(SoftObjectPath::default()),
+                false,
+            ),
+            (
+                "GameplayTagContainer reads as an array of tag names",
+                PropertyType::Struct("GameplayTagContainer".to_owned()),
+                PropValue::Array(vec![PropValue::Name(FName::none())]),
+                false,
+            ),
+            (
+                "an undecodable block is preserved as raw bytes",
+                PropertyType::Struct("SomeReflectedStruct".to_owned()),
+                PropValue::Raw(vec![0, 1, 2, 3]),
+                false,
+            ),
+        ] {
+            validate_value_for_type_in(&ty, &value, container)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// A default that cannot be written, or that comes back as something the
+    /// validator then rejects, is a bug in this module — not in the caller.
+    ///
+    /// `default_value_for_type` used to answer `Object(0)` for `AssetObject` (the
+    /// writer has no such arm, so the new element failed to write), and for a
+    /// `Struct(name)` it built an empty reflected block whatever the name was —
+    /// including `SoftObjectPath`, `GameplayTagContainer` and every modelled
+    /// hand-written type, all of which have their own serializers. The validator
+    /// agreed with the *default*, not with the reader, so the corrupt write went
+    /// through unchallenged.
+    ///
+    /// This sweeps every type the shipped mappings declare, at both depths, and
+    /// requires the round trip to agree end to end.
+    #[test]
+    fn a_default_writes_reads_and_validates_for_every_declared_type() {
+        let usmap = Usmap::meteorite().expect("bundled mappings");
+        let names = names();
+        let types = every_declared_type(&usmap);
+        let (mut checked, mut refused) = (0usize, Vec::new());
+
+        for ty in &types {
+            for container in [false, true] {
+                let depth = if container { "in a container" } else { "at block level" };
+                let default = match default_value_for_type_in(ty, &usmap, container) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        refused.push(format!("{ty:?} {depth}: {error}"));
+                        continue;
+                    }
+                };
+
+                let mut w = Writer::new();
+                write_value(&mut w, ty, &default, container, &usmap).unwrap_or_else(|error| {
+                    panic!("the default for {ty:?} ({depth}) cannot be written: {error}")
+                });
+                let bytes = w.into_bytes();
+
+                let mut r = Reader::new(&bytes, &names);
+                let back = read_value(&mut r, ty, &usmap, 0, container).unwrap_or_else(|error| {
+                    panic!("the default for {ty:?} ({depth}) did not read back: {error}")
+                });
+
+                validate_value_for_type_in(ty, &back, container).unwrap_or_else(|error| {
+                    panic!("the validator rejects what the reader produced for {ty:?} ({depth}): {error}")
+                });
+                checked += 1;
+            }
+        }
+
+        assert!(
+            checked > 100,
+            "only {checked} of {} declared types were exercised — the sweep is not \
+             doing its job",
+            types.len(),
+        );
+        // Refusals are allowed, but only the deliberate kind: a type this crate
+        // preserves read-only, or one with no schema anywhere. Never a shape it
+        // could have authored and got wrong.
+        for reason in &refused {
+            assert!(
+                reason.contains("own serializer")
+                    || reason.contains("is unknown")
+                    || reason.contains("no schema"),
+                "unexpected failure to author a default: {reason}"
+            );
+        }
+    }
+
+    /// The two defaults whose old answer was a write the writer refused outright.
+    #[test]
+    fn an_asset_object_and_a_container_enum_default_to_shapes_the_writer_takes() {
+        let usmap = Usmap::meteorite().expect("bundled mappings");
+        let names = names();
+
+        let asset = default_value_for_type_in(&PropertyType::AssetObject, &usmap, false)
+            .expect("an asset object is authorable");
+        assert!(
+            matches!(asset, PropValue::SoftObject(_)),
+            "an asset object defaulted to {asset:?}, which `write_value` has no arm for"
+        );
+        let mut w = Writer::new();
+        write_value(&mut w, &PropertyType::AssetObject, &asset, false, &usmap)
+            .expect("the default writes");
+
+        let element = PropertyType::Enum {
+            inner: Box::new(PropertyType::Byte { enum_name: None }),
+            enum_name: "EBlendMode".to_owned(),
+        };
+        let default = default_value_for_type_in(&element, &usmap, true).expect("a default");
+        assert!(
+            matches!(default, PropValue::Name(_)),
+            "an enum at container depth defaulted to {default:?}; the writer wants a name there"
+        );
+        let array = PropertyType::Array(Box::new(element.clone()));
+        let mut w = Writer::new();
+        write_value(
+            &mut w,
+            &array,
+            &PropValue::Array(vec![default]),
+            false,
+            &usmap,
+        )
+        .expect("one enum element writes");
+        let bytes = w.into_bytes();
+        let mut r = Reader::new(&bytes, &names);
+        let back = read_value(&mut r, &array, &usmap, 0, false).expect("and reads back");
+        validate_value_for_type_in(&array, &back, false)
+            .expect("and the validator agrees with the reader");
+    }
+
+    /// A modelled struct is preserved, not invented. Authoring an empty reflected
+    /// block for one used to write bytes that parsed as something else entirely.
+    #[test]
+    fn a_modelled_struct_refuses_a_default_rather_than_inventing_bytes() {
+        let usmap = Usmap::meteorite().expect("bundled mappings");
+        for name in ["PCGPoint", "MovieSceneFloatChannel", "NiagaraVariable"] {
+            let ty = PropertyType::Struct(name.to_owned());
+            let error = default_value_for_type_in(&ty, &usmap, false)
+                .expect_err(&format!("{name} has its own serializer and should not be authored"));
+            assert!(
+                error.to_string().contains("own serializer"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    /// `validate` must not be a superset either: an integer where a name belongs is
+    /// the writer's "expected an enum name in a container" error, and catching it
+    /// before the document goes dirty is the whole point of the check.
+    #[test]
+    fn the_validator_still_refuses_a_shape_the_writer_would_reject() {
+        let container_enum = PropertyType::Enum {
+            inner: Box::new(PropertyType::Byte { enum_name: None }),
+            enum_name: "EBlendMode".to_owned(),
+        };
+        let error = validate_value_for_type_in(&container_enum, &PropValue::Int(0), true)
+            .expect_err("an integer at container depth is not a name");
+        assert!(error.to_string().contains("does not match"), "{error}");
+        // The same type at block level *is* an integer.
+        validate_value_for_type_in(&container_enum, &PropValue::Int(0), false)
+            .expect("at block level an enum property is its raw integer");
+    }
 }

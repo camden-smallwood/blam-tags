@@ -199,6 +199,54 @@ pub fn native_struct_size(name: &str) -> Option<usize> {
 /// Everything else that used to live here is now in [`super::hand_written`],
 /// read into typed fields and written back from them. The retained-span wrapper
 /// that used to surround this function is gone with them.
+/// The struct names whose value the reader does **not** produce as a reflected
+/// block, and what it produces instead.
+///
+/// `read_value`'s `Struct` arm consults [`native_struct_size`], then
+/// [`read_native_variable_struct`] (which asks `hand_written` first), and only
+/// then decodes a reflected block. The editor's default and validate helpers have
+/// to make the same distinction or they hand the writer a shape it refuses:
+/// `default_value_for_type` and `validate_value_for_type` both assumed every
+/// `Struct(name)` was reflected, which is what made an untouched package fail to
+/// save and a new element write the wrong bytes.
+///
+/// One source, so the three cannot drift again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CustomStruct {
+    /// Occupies a fixed number of bytes and round-trips as `Native` (which may
+    /// legitimately be zero).
+    Fixed(usize),
+    /// `FSoftObjectPath` / `FSoftClassPath`: read and written as a soft reference.
+    SoftPath,
+    /// `FGameplayTagContainer`: a plain array of tag `FName`s.
+    TagContainer,
+    /// A type with a modelled serializer (`hand_written::MODELED`): written by its
+    /// own code, and not authorable from a default.
+    Modelled,
+}
+
+pub(crate) fn custom_struct(name: &str) -> Option<CustomStruct> {
+    if let Some(size) = native_struct_size(name) {
+        return Some(CustomStruct::Fixed(size));
+    }
+    // `FTopLevelAssetPath` is deliberately absent: only `SoftObjectPath`'s own
+    // serializer writes its fields natively — see `read_native_variable_struct`,
+    // where treating it as native broke all 72 of them.
+    if matches!(name, "SoftObjectPath" | "SoftClassPath") {
+        return Some(CustomStruct::SoftPath);
+    }
+    if name == "GameplayTagContainer" {
+        return Some(CustomStruct::TagContainer);
+    }
+    if super::hand_written::MODELED.contains(&name) {
+        return Some(CustomStruct::Modelled);
+    }
+    None
+}
+
+/// `USMAP` struct names whose members are written by a native serializer, so the
+/// property stream carries their fields rather than a property block. `Some` means
+/// "handled here"; `None` means fall through to ordinary reflected serialization.
 pub(super) fn read_native_variable_struct(
     r: &mut Reader,
     name: &str,
