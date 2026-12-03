@@ -14,8 +14,9 @@ use std::sync::Arc;
 
 use super::block::{flattened_schema, zero_value};
 use super::structs::{CustomStruct, custom_struct};
+use crate::iostore::object::archive::PackageResolver;
 use super::hand_written::{HandWritten, TextHistory, TextValue};
-use super::usmap::{PropertyType, Usmap};
+use super::usmap::{PropertyType, Usmap, UsmapProperty};
 use super::value::{
     BlockLayout, FName, PropValue, PropertyBlock, PropertyEntry, SchemaSlot, SoftObjectPath,
 };
@@ -39,6 +40,35 @@ pub fn intern_name(name_map: &mut FNameMap, text: &str) -> FName {
     FName::new(mapped.index(), mapped.number, text)
 }
 
+/// The flattened schema for `class`, from whichever source can supply it.
+///
+/// `read_struct` and `write_value` both fall back to a layout recovered from the
+/// package that *defines* a `UUserDefinedStruct`, because such a struct is in no
+/// `.usmap` under any name. The edit helpers consulted only the `.usmap`, so Chimp
+/// could read and write a UDS-typed property but not type, list, or default it — and
+/// its save path validates every reflected block before writing, which is how an
+/// **unedited** package holding one failed to save (the audit's E03c-S1-01).
+///
+/// Owned rather than borrowed: the resolver hands back a `Vec<UsmapProperty>` that no
+/// `.usmap` borrow may point into, and every caller here wants an owned name and
+/// type anyway.
+pub fn schema_slots(
+    class: &str,
+    usmap: &Usmap,
+    resolver: Option<&dyn PackageResolver>,
+) -> Result<Vec<(UsmapProperty, u8)>> {
+    if let Ok(flat) = flattened_schema(class, usmap) {
+        return Ok(flat.into_iter().map(|(p, i, _)| (p.clone(), i)).collect());
+    }
+    let fields = resolver
+        .and_then(|package| package.struct_layout(class))
+        .with_context(|| format!("no .usmap schema for struct {class}"))?;
+    Ok(fields
+        .iter()
+        .flat_map(|f| (0..f.array_dim.max(1)).map(move |i| (f.clone(), i)))
+        .collect())
+}
+
 /// Resolve the declared type for an entry in a decoded property block.
 ///
 /// The value alone is deliberately insufficient: every integer width and enum
@@ -51,8 +81,19 @@ pub fn property_type_for_slot(
     slot: SchemaSlot,
     usmap: &Usmap,
 ) -> Result<PropertyType> {
-    let flat = flattened_schema(class, usmap)?;
-    let (property, array_index, _) = flat
+    property_type_for_slot_with(class, slot, usmap, None)
+}
+
+/// [`property_type_for_slot`] with the package resolver that supplies a
+/// user-defined struct's layout.
+pub fn property_type_for_slot_with(
+    class: &str,
+    slot: SchemaSlot,
+    usmap: &Usmap,
+    resolver: Option<&dyn PackageResolver>,
+) -> Result<PropertyType> {
+    let flat = schema_slots(class, usmap, resolver)?;
+    let (property, array_index) = flat
         .get(slot.index as usize)
         .ok_or_else(|| anyhow::anyhow!("class {class} has no schema slot {}", slot.index))?;
     if *array_index != slot.array_index {
@@ -73,11 +114,22 @@ pub fn editable_schema_slots(
     class: &str,
     usmap: &Usmap,
 ) -> Result<Vec<(String, SchemaSlot, PropertyType)>> {
-    let flat = flattened_schema(class, usmap)?;
+    editable_schema_slots_with(class, usmap, None)
+}
+
+/// [`editable_schema_slots`] with the package resolver that supplies a
+/// user-defined struct's layout. Without it, an editor offered no slots at all for
+/// a UDS-typed property, so nothing in it was editable.
+pub fn editable_schema_slots_with(
+    class: &str,
+    usmap: &Usmap,
+    resolver: Option<&dyn PackageResolver>,
+) -> Result<Vec<(String, SchemaSlot, PropertyType)>> {
+    let flat = schema_slots(class, usmap, resolver)?;
     Ok(flat
         .iter()
         .enumerate()
-        .map(|(index, (property, array_index, _))| {
+        .map(|(index, (property, array_index))| {
             (
                 property.name.clone(),
                 SchemaSlot {
@@ -112,6 +164,18 @@ pub fn default_value_for_type_in(
     ty: &PropertyType,
     usmap: &Usmap,
     in_container: bool,
+) -> Result<PropValue> {
+    default_value_for_type_in_with(ty, usmap, in_container, None)
+}
+
+/// As [`default_value_for_type_in`], with the package resolver that supplies a
+/// user-defined struct's layout — without it, an editor cannot add an element to an
+/// array of them, because there is no schema to size the empty block from.
+pub fn default_value_for_type_in_with(
+    ty: &PropertyType,
+    usmap: &Usmap,
+    in_container: bool,
+    resolver: Option<&dyn PackageResolver>,
 ) -> Result<PropValue> {
     Ok(match ty {
         PropertyType::Bool
@@ -180,12 +244,11 @@ pub fn default_value_for_type_in(
             }
             Some(CustomStruct::Fixed(_)) => zero_value(ty),
             None => {
-                let slots = usmap.flattened_slots(name).with_context(|| {
-                    format!(
-                        "no schema for struct {name}: it is neither in the .usmap nor \
-                         authorable as a default"
-                    )
-                })?;
+                // The `.usmap`, the `Blam…TagDataAsset` base, or the package that
+                // defines a user-defined struct — the same three sources the reader
+                // and writer use, so a default can be authored for anything they can
+                // read.
+                let slots = schema_slots(name, usmap, resolver)?;
                 PropValue::Struct(PropertyBlock {
                     entries: Vec::new(),
                     layout: BlockLayout::Unversioned {
@@ -365,10 +428,24 @@ pub fn set_property_slot(
     value: PropValue,
     usmap: &Usmap,
 ) -> Result<()> {
-    let flat = flattened_schema(class, usmap)?;
+    set_property_slot_with(block, class, property, array_index, value, usmap, None)
+}
+
+/// [`set_property_slot`] with the package resolver that supplies a user-defined
+/// struct's layout.
+pub fn set_property_slot_with(
+    block: &mut PropertyBlock,
+    class: &str,
+    property: &str,
+    array_index: u8,
+    value: PropValue,
+    usmap: &Usmap,
+    resolver: Option<&dyn PackageResolver>,
+) -> Result<()> {
+    let flat = schema_slots(class, usmap, resolver)?;
     let schema_index = flat
         .iter()
-        .position(|(p, slot, _)| p.name == property && *slot == array_index)
+        .position(|(p, slot)| p.name == property && *slot == array_index)
         .with_context(|| {
             if array_index == 0 {
                 format!("class {class} has no property {property}")
@@ -1088,5 +1165,133 @@ mod agreement_tests {
         // The same type at block level *is* an integer.
         validate_value_for_type_in(&container_enum, &PropValue::Int(0), false)
             .expect("at block level an enum property is its raw integer");
+    }
+}
+#[cfg(test)]
+mod user_defined_struct_tests {
+    use super::{
+        default_value_for_type_in_with, editable_schema_slots_with, property_type_for_slot,
+        property_type_for_slot_with, schema_slots, set_property_slot_with,
+    };
+    use crate::iostore::object::archive::PackageResolver;
+    use crate::iostore::object::usmap::{PropertyType, Usmap, UsmapProperty};
+    use crate::iostore::object::value::{FName, PropValue, SchemaSlot};
+
+    const UDS: &str = "ChimpTestVector2D";
+
+    fn field(index: u16, name: &str, ty: PropertyType) -> UsmapProperty {
+        UsmapProperty {
+            schema_index: index,
+            array_dim: 1,
+            name: name.to_owned(),
+            ty,
+        }
+    }
+
+    /// The package that defines a Blueprint's `UUserDefinedStruct`: in no `.usmap`
+    /// under any name, so its layout has to come back out of the package itself.
+    struct UdsPackage;
+
+    impl PackageResolver for UdsPackage {
+        fn struct_name(&self, _package_index: i32) -> Option<String> {
+            Some(UDS.to_owned())
+        }
+
+        fn struct_layout(&self, name: &str) -> Option<Vec<UsmapProperty>> {
+            (name == UDS).then(|| {
+                vec![
+                    field(0, "X", PropertyType::Float),
+                    field(1, "Y", PropertyType::Float),
+                ]
+            })
+        }
+    }
+
+    /// A user-defined struct is typeable, listable, settable and defaultable once
+    /// the edit helpers can reach the schema the reader and writer already use.
+    ///
+    /// They used to resolve schemas through `flattened_schema`, which knows only the
+    /// `.usmap` — so every one of these four failed with "no .usmap schema for
+    /// struct X" on a property Chimp had just read and could write back. Chimp
+    /// validates each reflected block before saving, which made an *unedited*
+    /// package carrying any UDS-typed property unsaveable (the audit's
+    /// E03c-S1-01, and the reason CE mesh-sync data was listed as unexportable).
+    #[test]
+    fn a_user_defined_struct_resolves_through_the_package_that_defines_it() {
+        let usmap = Usmap::meteorite().expect("bundled mappings");
+        let resolver = UdsPackage;
+
+        assert_eq!(
+            schema_slots(UDS, &usmap, Some(&resolver))
+                .expect("the defining package supplies the layout")
+                .iter()
+                .map(|(p, _)| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["X", "Y"],
+        );
+
+        let slot0 = SchemaSlot { index: 0, array_index: 0, zero_masked: false };
+        assert_eq!(
+            property_type_for_slot_with(UDS, slot0, &usmap, Some(&resolver)).ok(),
+            Some(PropertyType::Float),
+        );
+        assert_eq!(
+            editable_schema_slots_with(UDS, &usmap, Some(&resolver))
+                .expect("the slots are listed")
+                .into_iter()
+                .map(|(name, _, _)| name)
+                .collect::<Vec<_>>(),
+            vec!["X".to_owned(), "Y".to_owned()],
+        );
+
+        // An empty UDS block, sized from the recovered layout — the thing an
+        // "add element to an array of these" needs — and then a field set in it by
+        // name, which is the edit that used to be unreachable.
+        let default = default_value_for_type_in_with(
+            &PropertyType::Struct(UDS.to_owned()),
+            &usmap,
+            false,
+            Some(&resolver),
+        )
+        .expect("an empty UDS block is authorable");
+        let PropValue::Struct(mut block) = default else {
+            panic!("a struct default came back as {default:?}");
+        };
+        assert_eq!(
+            block.entries.len(),
+            0,
+            "a fresh struct block carries no properties yet"
+        );
+
+        set_property_slot_with(
+            &mut block,
+            UDS,
+            "Y",
+            0,
+            PropValue::Float(2.5),
+            &usmap,
+            Some(&resolver),
+        )
+        .expect("a UDS field is settable by name");
+        assert_eq!(block.entries.len(), 1, "the field was not inserted");
+        assert_eq!(&*block.entries[0].name, "Y");
+    }
+
+    /// Without the resolver there is still no schema to consult, and the helpers say
+    /// so rather than inventing one: this is the failure mode a caller sees when it
+    /// forgets to pass the handle it already has.
+    #[test]
+    fn the_usmap_alone_still_cannot_type_a_user_defined_struct() {
+        let usmap = Usmap::meteorite().expect("bundled mappings");
+        let slot0 = SchemaSlot { index: 0, array_index: 0, zero_masked: false };
+
+        let error = property_type_for_slot(UDS, slot0, &usmap)
+            .expect_err("no resolver means no layout for a UDS");
+        assert!(error.to_string().contains("no .usmap schema"), "{error}");
+        assert!(
+            property_type_for_slot_with(UDS, slot0, &usmap, None).is_err(),
+            "a resolver-less `*_with` call must not succeed by accident",
+        );
+        let _ = FName::none();
     }
 }
