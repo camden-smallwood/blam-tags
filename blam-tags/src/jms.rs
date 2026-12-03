@@ -2519,16 +2519,39 @@ fn read_phmo_spheres(root: &TagStruct<'_>, parents: &std::collections::HashMap<(
     for i in 0..block.len() {
         let s = block.element(i).unwrap();
         let base = match s.field("base").and_then(|f| f.as_struct()) { Some(b) => b, None => continue };
-        // Sphere has no per-shape rotation/translation — TagTool
-        // outputs identity. Radius lives at `sphere/radius` (sibling
-        // to `base`).
+        // Neither the radius nor the centre is on the sphere element itself.
+        // `spheres_block_struct` is `base`, then `sphere shape` (a
+        // `havok_convex_shape_struct`, which holds `radius`), then `translate
+        // shape`, which holds `translation`. `TagStruct::field` does not descend
+        // into a sub-struct, so reading `radius` off the element found nothing and
+        // defaulted: every gen3 physics sphere exported with radius 0 at the node
+        // origin, and a tag with a hundred spheres exported a hundred points. The
+        // comment here used to name a path that does not exist (`sphere/radius`).
+        // Pills (`capsule shape/radius`) and boxes (`box shape/radius`) already
+        // reach through their own sub-structs; the H2 reader is correct because H2
+        // stores its spheres flat.
+        //
+        // There is still no per-shape rotation: `translate shape` carries a
+        // translation and nothing else, so identity is the right answer, not a
+        // placeholder.
+        let radius = s
+            .field("sphere shape")
+            .and_then(|shape| shape.as_struct())
+            .and_then(|shape| shape.read_real("radius"))
+            .unwrap_or(0.0)
+            * SCALE;
+        let translation = s
+            .field("translate shape")
+            .and_then(|shape| shape.as_struct())
+            .map(|shape| shape.read_vec3("translation").as_point() * SCALE)
+            .unwrap_or(RealPoint3d::ZERO);
         out.push(JmsSphere {
             name: base.read_string_id("name").unwrap_or_default(),
             parent: parent_for(parents, SHAPE_TYPE_SPHERE, i),
             material: base.read_int_any("material").map(|v| v as i32).unwrap_or(0),
             rotation: RealQuaternion::IDENTITY,
-            translation: RealPoint3d::ZERO,
-            radius: s.read_real("radius").unwrap_or(0.0) * SCALE,
+            translation,
+            radius,
         });
     }
     out
@@ -3945,4 +3968,60 @@ mod campaign_evolved_physics_tests {
         };
         assert!(spread(&posed) > spread(&plain) + 100.0, "composing should spread the hulls out");
     }
+    /// Every gen3 physics sphere used to export as a point: radius 0 at the node
+    /// origin. The reader asked the sphere element for `radius`, but the struct
+    /// keeps it in `sphere shape` and the centre in `translate shape`, and `field`
+    /// does not descend — so both reads fell through to their defaults, and a tag
+    /// with a hundred spheres produced a hundred zero-radius points stacked on the
+    /// same vertex. H3, ODST, Reach, H4 and CE all use this layout; only H2, whose
+    /// spheres are flat, was right.
+    ///
+    /// Built from the definitions rather than a shipped tag, so it runs anywhere.
+    #[test]
+    fn a_gen3_physics_sphere_exports_its_radius_and_its_centre() {
+        use super::read_phmo_spheres;
+        use crate::fields::TagFieldData;
+        use crate::math::RealVector3d;
+        use crate::TagFile;
+        use std::collections::HashMap;
+
+        let mut tag = TagFile::new("../definitions/halo3_mcc/physics_model.json")
+            .expect("a Reach/H3 physics_model");
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_path_mut("spheres").expect("the spheres block");
+            field.as_block_mut().expect("spheres is a block").add_element();
+        }
+        {
+            let mut root = tag.root_mut();
+            root.field_path_mut("spheres[0]/sphere shape/radius")
+                .expect("a radius inside `sphere shape`")
+                .set(TagFieldData::Real(1.64))
+                .expect("set the radius");
+            root.field_path_mut("spheres[0]/translate shape/translation")
+                .expect("a translation inside `translate shape`")
+                .set(TagFieldData::RealVector3d(RealVector3d { i: 0.5, j: 0.25, k: 0.0 }))
+                .expect("set the translation");
+        }
+
+        let spheres = read_phmo_spheres(&tag.root(), &HashMap::new());
+
+        assert_eq!(spheres.len(), 1);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(
+            near(spheres[0].radius, 1.64 * super::SCALE),
+            "sphere radius read as {}, not the {} in `sphere shape/radius`",
+            spheres[0].radius,
+            1.64 * super::SCALE,
+        );
+        assert!(
+            near(spheres[0].translation.x, 0.5 * super::SCALE)
+                && near(spheres[0].translation.y, 0.25 * super::SCALE),
+            "sphere centre read as {:?}, not the {} in `translate shape/translation`",
+            spheres[0].translation,
+            "0.5, 0.25",
+        );
+    }
+
 }
+
