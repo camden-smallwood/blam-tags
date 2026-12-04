@@ -133,7 +133,7 @@ impl Mapped {
     }
 
     /// Wrap a native Rust value so it can be returned to Python.
-    pub fn from_native(&self, expr: &str) -> String {
+    pub fn wrap_native(&self, expr: &str) -> String {
         match self {
             Mapped::Prim(_) => expr.into(),
             Mapped::Str(_) => format!("{expr}.to_string()"),
@@ -147,13 +147,13 @@ impl Mapped {
                     Mapped::Prim(_) => base,
                     _ => format!(
                         "{base}.into_iter().map(|v| {}).collect()",
-                        inner.from_native("v")
+                        inner.wrap_native("v")
                     ),
                 }
             }
             Mapped::Opt(inner) => match **inner {
                 Mapped::Prim(_) => expr.into(),
-                _ => format!("{expr}.map(|v| {})", inner.from_native("v")),
+                _ => format!("{expr}.map(|v| {})", inner.wrap_native("v")),
             },
             // `()` is a zero-element tuple. Rebuilding it from its parts
             // would drop `expr` — and when the expression *is* the call
@@ -166,7 +166,7 @@ impl Mapped {
                 let fields = parts
                     .iter()
                     .enumerate()
-                    .map(|(i, p)| p.from_native(&format!("__t.{i}")))
+                    .map(|(i, p)| p.wrap_native(&format!("__t.{i}")))
                     .collect::<Vec<_>>();
                 format!("{{ let __t = {expr}; ({}) }}", fields.join(", "))
             }
@@ -175,7 +175,7 @@ impl Mapped {
             // outlive the call.
             Mapped::Ref(inner) => match **inner {
                 Mapped::Seq(_, _) => format!("{expr}.to_vec()"),
-                _ => inner.from_native(expr),
+                _ => inner.wrap_native(expr),
             },
         }
     }
@@ -818,7 +818,7 @@ impl<'a> Emitter<'a> {
         };
         let body = match &mapped_out {
             None => call_expr,
-            Some(m) => m.from_native(&call_expr),
+            Some(m) => m.wrap_native(&call_expr),
         };
         let fallible = exception.is_some()
             || inputs
@@ -992,7 +992,7 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(
                 rs,
                 "    fn get_{py_field}(&self) -> {sig} {{ {} }}",
-                mapped.from_native(&access)
+                mapped.wrap_native(&access)
             );
 
             // A setter needs to accept the value from Python, which requires
@@ -1277,7 +1277,7 @@ impl<'a> Emitter<'a> {
         };
         let body = match &mapped_out {
             None => call_expr,
-            Some(m) => m.from_native(&call_expr),
+            Some(m) => m.wrap_native(&call_expr),
         };
 
         let mut rs = String::new();
@@ -1394,7 +1394,7 @@ impl<'a> Emitter<'a> {
                     rs,
                     "    fn __neg__(&self) -> {} {{ {} }}",
                     ret.rust_sig(),
-                    ret.from_native("-self.0")
+                    ret.wrap_native("-self.0")
                 );
                 let _ = writeln!(pyi, "    def __neg__(self) -> {}: ...", ret.py_type());
                 continue;
@@ -1413,7 +1413,7 @@ impl<'a> Emitter<'a> {
                     "    fn {dunder}(&self, rhs: {}) -> {} {{ {} }}",
                     rhs.rust_sig(),
                     ret.rust_sig(),
-                    ret.from_native(&format!("self.0 {sym} {}", rhs.to_native("rhs")))
+                    ret.wrap_native(&format!("self.0 {sym} {}", rhs.to_native("rhs")))
                 );
                 let _ = writeln!(
                     pyi,
@@ -1438,7 +1438,7 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(
                         rs,
                         "            return Ok({}.into_pyobject(rhs.py())?.into_any());",
-                        ret.from_native(&format!("self.0 {sym} {}", rhs.to_native("v")))
+                        ret.wrap_native(&format!("self.0 {sym} {}", rhs.to_native("v")))
                     );
                     let _ = writeln!(rs, "        }}");
                 }

@@ -158,7 +158,7 @@ pub fn group_tags() {
     let _ = blam_tags::format_group_tag;
 }
 
-#[cfg(all(feature = "iostore"))]
+#[cfg(feature = "iostore")]
 pub fn iostore_containers() {
     let _ = blam_tags::iostore::IoStoreArchive::open as fn(&'static str) -> _;
     let _ = blam_tags::iostore::IoStoreArchive::entries;
@@ -167,7 +167,7 @@ pub fn iostore_containers() {
     let _ = blam_tags::iostore::parse_ublock_stem;
 }
 
-#[cfg(all(feature = "iostore"))]
+#[cfg(feature = "iostore")]
 pub fn iostore_world() {
     let _ = blam_tags::iostore::world::World::open as fn(&'static str, _) -> _;
     let _ = blam_tags::iostore::world::World::packages;
@@ -263,7 +263,7 @@ pub fn schema_compat() {
     use blam_tags::schema_compat::GroupComparison as _;
 }
 
-#[cfg(all(feature = "audio"))]
+#[cfg(feature = "audio")]
 pub fn sound_banks() {
     let _ = blam_tags::audio::SoundBanks::open_pc;
     let _ = blam_tags::audio::SoundBanks::resolve;
@@ -274,7 +274,7 @@ pub fn sound_banks() {
     let _ = blam_tags::audio::WwiseBanks::open_pc_language;
 }
 
-#[cfg(all(feature = "audio"))]
+#[cfg(feature = "audio")]
 pub fn sound_decode() {
     let _ = blam_tags::audio::vorbis::decode_subsound;
     let _ = blam_tags::audio::vorbis::decode_ogg_vorbis;
@@ -283,7 +283,7 @@ pub fn sound_decode() {
     let _ = blam_tags::audio::classic::decode_pcm;
 }
 
-#[cfg(all(feature = "audio"))]
+#[cfg(feature = "audio")]
 pub fn sound_encode() {
     let _ = blam_tags::audio::vorbis::encode_ogg_vorbis;
     let _ = blam_tags::audio::classic::encode_opus;
@@ -331,7 +331,7 @@ pub fn tag_paths() {
     let _ = blam_tags::paths::group_tag_to_extension;
 }
 
-#[cfg(all(feature = "iostore"))]
+#[cfg(feature = "iostore")]
 pub fn unreal_meshes() {
     let _ = blam_tags::JmsFile::from_ue_skeletal_mesh;
     let _ = blam_tags::JmsFile::from_ue_meshes;

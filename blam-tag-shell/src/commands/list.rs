@@ -114,7 +114,7 @@ pub fn run(ctx: &CliContext, dir: &str, filters: ListFilters, mode: OutputMode) 
             }
             let mut rows: Vec<_> = counts.into_iter().collect();
             if sort_by_count {
-                rows.sort_by(|a, b| b.1.cmp(&a.1));
+                rows.sort_by_key(|row| std::cmp::Reverse(row.1));
             }
             println!("{:<32} {:>8}", "GROUP", "COUNT");
             println!("{}", "-".repeat(44));

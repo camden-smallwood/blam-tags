@@ -74,7 +74,12 @@ fn render(parity: &str) -> Result<String, String> {
         out.push('\n');
         if !features.is_empty() {
             let cfgs: Vec<String> = features.iter().map(|f| format!("feature = \"{f}\"")).collect();
-            out.push_str(&format!("#[cfg(all({}))]\n", cfgs.join(", ")));
+            // `all(..)` of one condition is that condition (clippy::non_minimal_cfg).
+            if let [only] = cfgs.as_slice() {
+                out.push_str(&format!("#[cfg({only})]\n"));
+            } else {
+                out.push_str(&format!("#[cfg(all({}))]\n", cfgs.join(", ")));
+            }
         }
         out.push_str(&format!("pub fn {}() {{\n", area.replace('-', "_")));
         for s in symbols {

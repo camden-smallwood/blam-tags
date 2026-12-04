@@ -68,7 +68,7 @@ fn blobs(tag: &TagFile) -> BTreeMap<String, usize> {
 /// opaque copy path pairs on when struct GUIDs are useless (every classic GUID
 /// is all-zero).
 fn data_definition_names(tag: &TagFile) -> BTreeMap<String, String> {
-    fn walk(tag: &TagFile, value: TagStruct<'_>, prefix: &str, out: &mut BTreeMap<String, String>) {
+    fn walk(value: TagStruct<'_>, prefix: &str, out: &mut BTreeMap<String, String>) {
         for field in value.fields() {
             let name = field.name().to_owned();
             let path = if prefix.is_empty() {
@@ -84,19 +84,19 @@ fn data_definition_names(tag: &TagFile) -> BTreeMap<String, String> {
                 out.insert(path.clone(), declared);
             }
             if let Some(nested) = field.as_struct() {
-                walk(tag, nested, &path, out);
+                walk(nested, &path, out);
             }
             if let Some(block) = field.as_block() {
                 for index in 0..block.len() {
                     if let Some(element) = block.element(index) {
-                        walk(tag, element, &format!("{path}[{index}]"), out);
+                        walk(element, &format!("{path}[{index}]"), out);
                     }
                 }
             }
         }
     }
     let mut out = BTreeMap::new();
-    walk(tag, tag.root(), "", &mut out);
+    walk(tag.root(), "", &mut out);
     out
 }
 

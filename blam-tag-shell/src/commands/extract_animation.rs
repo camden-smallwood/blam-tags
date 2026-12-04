@@ -11,7 +11,7 @@
 //!   .JMZ/.JMO/.JMR/.JMW`) re-importable by Halo content tooling.
 //!   The kind is picked from the animation's `animation type` ×
 //!   `frame info type` × `internal flags / world relative` (JMW = base
-//!   + the world-relative bit). Movement deltas are folded into the
+//!   plus the world-relative bit). Movement deltas are folded into the
 //!   root bone — H3 JMA has no separate movement section. See
 //!   [`blam_tags::animation::jma`] for the full layout convention.
 //!

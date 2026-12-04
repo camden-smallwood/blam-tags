@@ -364,8 +364,8 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
                         if cnt == 0.0 {
                             continue;
                         }
-                        for k in 0..3 {
-                            c[k] /= cnt;
+                        for component in &mut c[..3] {
+                            *component /= cnt;
                         }
                         let dir = if *plane < 0 { 1.0f32 } else { -1.0 };
                         let probe =

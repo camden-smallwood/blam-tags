@@ -30,7 +30,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use blam_tags::{TagFieldType, TagFile};
 
@@ -45,8 +45,8 @@ fn definitions() -> PathBuf {
 
 /// First tag with `extension` anywhere under `tags`, searched depth-first so the
 /// same kit always yields the same tag.
-fn find_one(tags: &PathBuf, extension: &str) -> Option<PathBuf> {
-    let mut stack = vec![tags.clone()];
+fn find_one(tags: &Path, extension: &str) -> Option<PathBuf> {
+    let mut stack = vec![tags.to_path_buf()];
     let mut best: Option<PathBuf> = None;
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -101,9 +101,9 @@ fn a_shipped_reach_particle_keeps_its_render_method_in_an_unnamed_slot() {
 }
 
 /// Every `.particle` under `tags`, depth-first.
-fn find_all(tags: &PathBuf, extension: &str) -> Vec<PathBuf> {
+fn find_all(tags: &Path, extension: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut stack = vec![tags.clone()];
+    let mut stack = vec![tags.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for path in entries.flatten().map(|e| e.path()) {

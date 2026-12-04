@@ -68,17 +68,20 @@ impl Kind {
     }
 }
 
+/// What `import` was asked to do: the source file, where the tag goes, the
+/// importer to use, and its options.
+pub struct ImportRequest<'a> {
+    pub source: &'a str,
+    pub output: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub prt_samples: Option<usize>,
+    pub prt_threads: usize,
+    pub instanced_geometry: bool,
+    pub force: bool,
+}
 
-pub fn run(
-    ctx: &CliContext,
-    source: &str,
-    output: Option<&str>,
-    kind: Option<&str>,
-    prt_samples: Option<usize>,
-    prt_threads: usize,
-    instanced_geometry: bool,
-    force: bool,
-) -> Result<()> {
+pub fn run(ctx: &CliContext, request: ImportRequest<'_>) -> Result<()> {
+    let ImportRequest { source, output, kind, prt_samples, prt_threads, instanced_geometry, force } = request;
     let game = ctx.require_game("import")?;
     let src = PathBuf::from(source);
     if !src.exists() {

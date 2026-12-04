@@ -167,7 +167,7 @@ fn read_render_jms(tag: &TagFile, game: blam_tags::game::Game) -> Result<JmsFile
 /// Build the physics_model JMS using the engine-correct reader. Halo 2
 /// stores each Havok shape FLAT (name/material/radius/transform on the
 /// shape block, parented by name) whereas Halo 3 uses nested substructs
-/// + a rigid-body shape reference. Halo CE has no `physics_model` (it
+/// and a rigid-body shape reference. Halo CE has no `physics_model` (it
 /// uses the older `physics` tag), so it never reaches here.
 fn read_physics_jms(tag: &TagFile, skeleton: &[blam_tags::JmsNode], game: blam_tags::game::Game) -> Result<JmsFile> {
     use blam_tags::game::Game;

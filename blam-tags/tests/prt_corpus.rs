@@ -225,6 +225,8 @@ fn what_prt_do_shipped_render_models_carry() {
     }
 
     println!("bytes of pca data per vertex, by PRT type:");
+    // `t` is the PRT type the ratios are filtered by, and names it.
+    #[allow(clippy::needless_range_loop)]
     for t in 1..4usize {
         let mut v: Vec<f64> = ratios.iter().filter(|r| r.0 == t).map(|r| r.1).collect();
         if v.is_empty() {
@@ -411,8 +413,8 @@ fn what_frame_are_the_linear_coefficients_in() {
                 };
                 // First channel only: the ambient case showed all three
                 // carry the same numbers.
-                for c in 0..4 {
-                    slots[c].push(f(c));
+                for (c, slot) in slots.iter_mut().enumerate().take(4) {
+                    slot.push(f(c));
                 }
                 if shown < 5 {
                     println!(

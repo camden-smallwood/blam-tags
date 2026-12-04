@@ -838,13 +838,15 @@ pub(crate) fn dispatch(ctx: &mut CliContext, cmd: Commands, reload_tag: bool) ->
             force,
         } => commands::import::run(
             ctx,
-            &source,
-            output.as_deref(),
-            kind.as_deref(),
-            prt_samples,
-            prt_threads.unwrap_or(1),
-            !no_instanced_geometry,
-            force,
+            commands::import::ImportRequest {
+                source: &source,
+                output: output.as_deref(),
+                kind: kind.as_deref(),
+                prt_samples,
+                prt_threads: prt_threads.unwrap_or(1),
+                instanced_geometry: !no_instanced_geometry,
+                force,
+            },
         ),
 
         Commands::Inspect { file, path, all, full, json, filter, filter_not, filter_value } => {
@@ -885,7 +887,16 @@ pub(crate) fn dispatch(ctx: &mut CliContext, cmd: Commands, reload_tag: bool) ->
 
         Commands::Block { file, path, action, index, index2, output, dry_run, json } => {
             ensure_loaded(ctx, &file, reload_tag)?;
-            commands::block::run(ctx, &path, action, index, index2, output.as_deref(), dry_run, json)
+            let request = commands::block::BlockRequest {
+                path: &path,
+                action,
+                index,
+                index2,
+                output: output.as_deref(),
+                dry_run,
+                json_output: json,
+            };
+            commands::block::run(ctx, request)
         }
 
         Commands::Deps { file, unique, json } => {

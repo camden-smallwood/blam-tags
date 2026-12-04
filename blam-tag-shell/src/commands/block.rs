@@ -43,16 +43,20 @@ pub enum BlockAction {
     Move,
 }
 
-pub fn run(
-    ctx: &mut CliContext,
-    path: &str,
-    action: BlockAction,
-    index: Option<usize>,
-    index2: Option<usize>,
-    output: Option<&str>,
-    dry_run: bool,
-    json_output: bool,
-) -> Result<()> {
+/// What `block` was asked to do: the block at `path`, the action, the
+/// element indices it names, and how to write and report the result.
+pub struct BlockRequest<'a> {
+    pub path: &'a str,
+    pub action: BlockAction,
+    pub index: Option<usize>,
+    pub index2: Option<usize>,
+    pub output: Option<&'a str>,
+    pub dry_run: bool,
+    pub json_output: bool,
+}
+
+pub fn run(ctx: &mut CliContext, request: BlockRequest<'_>) -> Result<()> {
+    let BlockRequest { path, action, index, index2, output, dry_run, json_output } = request;
     let resolved = ctx.resolve_path(path);
 
     // Validate + compute the preview message via the immutable

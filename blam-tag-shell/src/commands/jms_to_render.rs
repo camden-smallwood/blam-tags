@@ -78,10 +78,12 @@ pub fn run(
     let text = std::fs::read_to_string(input).with_context(|| format!("read {input}"))?;
     let (mut jms, version) = JmsFile::parse(&text).map_err(|e| anyhow!("{input}: {e}"))?;
 
-    let mut opts = RenderOptions::default();
-    opts.prt_samples = prt_samples;
-    opts.prt_order = prt_order.min(2);
-    opts.prt_threads = prt_threads;
+    let mut opts = RenderOptions {
+        prt_samples,
+        prt_order: prt_order.min(2),
+        prt_threads,
+        ..Default::default()
+    };
     if let Some(s) = scale {
         if !(s.is_finite() && s > 0.0) {
             bail!("--scale must be a positive finite number, got {s}");

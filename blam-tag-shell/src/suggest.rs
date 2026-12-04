@@ -30,7 +30,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let (m, n) = (a.len(), b.len());
     let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    // A DP table: the indices are the edit distance's coordinates.
+    #[allow(clippy::needless_range_loop)]
     for i in 0..=m { dp[i][0] = i; }
+    // A DP table: the indices are the edit distance's coordinates.
+    #[allow(clippy::needless_range_loop)]
     for j in 0..=n { dp[0][j] = j; }
     for i in 1..=m {
         for j in 1..=n {
