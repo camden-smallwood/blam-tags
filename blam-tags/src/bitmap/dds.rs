@@ -57,9 +57,11 @@ fn pf_fourcc(value: u32) -> PixelFormat {
     }
 }
 
-fn pixel_format(format: BitmapFormat) -> PixelFormat {
+/// The legacy (pre-DXT10) pixelformat a format's bytes are written under
+/// verbatim, or `None` for one that has to be decoded first.
+fn pixel_format(format: BitmapFormat) -> Option<PixelFormat> {
     use BitmapFormat::*;
-    match format {
+    Some(match format {
         Dxt1 => pf_fourcc(fourcc(b"DXT1")),
         Dxt3 => pf_fourcc(fourcc(b"DXT3")),
         Dxt5 => pf_fourcc(fourcc(b"DXT5")),
@@ -123,33 +125,28 @@ fn pixel_format(format: BitmapFormat) -> PixelFormat {
             r_mask: 0xFF00, g_mask: 0x00FF, b_mask: 0, a_mask: 0,
         },
 
-        // Every other format reaches this writer only after being
-        // decoded to RGBA8 (see [`needs_decode_for_dds`] and the
-        // dispatch in `BitmapImage::write_dds`). Reaching this arm
-        // for one of those means the dispatch missed it.
-        other => unreachable!(
-            "`{other:?}` does not have a legacy DDS pixelformat — caller should have decoded to A8R8G8B8 first"
-        ),
+        _ => return None,
+    })
+}
+
+/// Whether the format must be CPU-decoded to RGBA8 before reaching the DDS
+/// writer that `dx10` names. Answered from the writers' own tables
+/// ([`pixel_format`], [`dxgi_format`]), so a format is written verbatim exactly
+/// when that writer can name it: `A2r10g10b10` has a legacy mask but no DXGI
+/// format (DXGI's `R10G10B10A2` keeps red in the low bits), so an array of it is
+/// decoded.
+pub(crate) fn needs_decode_for_dds(format: BitmapFormat, dx10: bool) -> bool {
+    if dx10 {
+        dxgi_format(format).is_none()
+    } else {
+        pixel_format(format).is_none()
     }
 }
 
-/// Whether the format must be CPU-decoded to RGBA8 before reaching
-/// the DDS writer. Mirrors TagTool's split: formats with a clean
-/// legacy DDS pixelformat (`R5g6b5`, `A4r4g4b4`, `Dxt1`, etc.) write
-/// bytes verbatim, everything else (Halo-specific BC variants,
-/// float-mono, packed normalmaps without a DDS expression, ...) gets
-/// decoded to A8R8G8B8 first.
-pub(crate) fn needs_decode_for_dds(format: BitmapFormat) -> bool {
-    use BitmapFormat::*;
-    !matches!(
-        format,
-        A8 | Y8 | R8 | Ay8 | A8y8
-        | R5g6b5 | A1r5g5b5 | A4r4g4b4 | A4r4g4b4Font
-        | X8r8g8b8 | A8r8g8b8 | A2r10g10b10
-        | V8u8 | Q8w8v8u8 | A16b16g16r16
-        | Abgrfp16 | Abgrfp32
-        | Dxt1 | Dxt3 | Dxt5 | Dxt5a | Dxn | DxnSnorm | Bc7
-        | Signedr16g16b16a16
+fn unwritable(format: BitmapFormat, header: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("`{format:?}` has no {header} DDS format; decode it to A8R8G8B8 first"),
     )
 }
 
@@ -168,7 +165,7 @@ pub fn write_dds(
     is_cube: bool,
     pixel_bytes: &[u8],
 ) -> std::io::Result<()> {
-    let pf = pixel_format(format);
+    let pf = pixel_format(format).ok_or_else(|| unwritable(format, "legacy"))?;
 
     let mut flags = DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT;
     if mipmap_levels > 1 {
@@ -262,11 +259,17 @@ const DXGI_FORMAT_B4G4R4A4_UNORM: u32 = 115;
 
 const D3D10_RESOURCE_DIMENSION_TEXTURE2D: u32 = 3;
 
-fn dxgi_format(format: BitmapFormat) -> u32 {
+/// The DXGI format a format's bytes are written under verbatim in a DXT10
+/// header, or `None` for one that has to be decoded first.
+fn dxgi_format(format: BitmapFormat) -> Option<u32> {
     use BitmapFormat::*;
-    match format {
-        A8 => DXGI_FORMAT_A8_UNORM,
-        Y8 | R8 | Ay8 => DXGI_FORMAT_R8_UNORM,
+    Some(match format {
+        // `Ay8` is alpha-only here as in the legacy header (`DDPF_ALPHA`), so
+        // the two headers read it alike.
+        A8 | Ay8 => DXGI_FORMAT_A8_UNORM,
+        Y8 | R8 => DXGI_FORMAT_R8_UNORM,
+        R5g6b5 => DXGI_FORMAT_B5G6R5_UNORM,
+        A1r5g5b5 => DXGI_FORMAT_B5G5R5A1_UNORM,
         A8y8 => DXGI_FORMAT_R8G8_UNORM,
         A4r4g4b4 | A4r4g4b4Font => DXGI_FORMAT_B4G4R4A4_UNORM,
         X8r8g8b8 => DXGI_FORMAT_B8G8R8X8_UNORM,
@@ -284,13 +287,8 @@ fn dxgi_format(format: BitmapFormat) -> u32 {
         A16b16g16r16 => DXGI_FORMAT_R16G16B16A16_UNORM,
         Signedr16g16b16a16 => DXGI_FORMAT_R16G16B16A16_SNORM,
         Bc7 => DXGI_FORMAT_BC7_UNORM,
-        // Every other format is pre-decoded to RGBA8 before reaching
-        // the DXT10 writer (see `needs_decode_for_dds`). Reaching
-        // this arm for one of them indicates a missed dispatch.
-        other => unreachable!(
-            "`{other:?}` has no DXGI mapping — caller should have decoded to A8R8G8B8 first"
-        ),
-    }
+        _ => return None,
+    })
 }
 
 /// Write a DDS file with the DXT10 extension header. Used for
@@ -312,7 +310,7 @@ pub fn write_dds_dx10(
         .then(|| (4, 4, format.level_bytes(4, 4) as u32));
     write_dds_dxgi(
         out,
-        dxgi_format(format),
+        dxgi_format(format).ok_or_else(|| unwritable(format, "DXGI"))?,
         width,
         height,
         mipmap_levels,
@@ -408,6 +406,7 @@ const DXGI_FORMAT_R16_UNORM: u32 = 56;
 const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
 const DXGI_FORMAT_R16G16_UNORM: u32 = 35;
 const DXGI_FORMAT_B5G6R5_UNORM: u32 = 85;
+const DXGI_FORMAT_B5G5R5A1_UNORM: u32 = 86;
 const DXGI_FORMAT_BC6H_UF16: u32 = 95;
 const DXGI_FORMAT_BC7_UNORM: u32 = 98;
 const DXGI_FORMAT_BC4_SNORM: u32 = 81;
@@ -445,4 +444,39 @@ pub fn ue_dxgi_format(format: &str) -> Option<u32> {
         "PF_A32B32G32R32F" => DXGI_FORMAT_R32G32B32A32_FLOAT,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A format the dispatch writes verbatim is one its header can name: every
+    /// uncompressed format, through either header, writes or is sent to be
+    /// decoded -- none reaches a writer that refuses it. `R5g6b5` and
+    /// `A1r5g5b5` in an array used to pass the decode check and panic in the
+    /// DXGI table.
+    #[test]
+    fn every_format_written_verbatim_is_one_its_header_names() {
+        use BitmapFormat::*;
+        let formats = [
+            A8, Y8, R8, Ay8, A8y8, R5g6b5, A1r5g5b5, A4r4g4b4, A4r4g4b4Font,
+            X8r8g8b8, A8r8g8b8, A2r10g10b10, V8u8, Q8w8v8u8, A16b16g16r16,
+            Abgrfp16, Abgrfp32, Signedr16g16b16a16,
+        ];
+        for format in formats {
+            let bytes = vec![0u8; format.level_bytes(4, 4) as usize * 2];
+            if !needs_decode_for_dds(format, false) {
+                write_dds(&mut Vec::new(), format, 4, 4, 1, false, &bytes[..bytes.len() / 2])
+                    .unwrap_or_else(|e| panic!("{format:?} legacy: {e}"));
+            }
+            if !needs_decode_for_dds(format, true) {
+                write_dds_dx10(&mut Vec::new(), format, 4, 4, 1, 2, &bytes)
+                    .unwrap_or_else(|e| panic!("{format:?} DXT10: {e}"));
+            }
+        }
+        assert!(!needs_decode_for_dds(R5g6b5, true), "R5g6b5 has a DXGI format");
+        assert!(!needs_decode_for_dds(A1r5g5b5, true), "A1r5g5b5 has a DXGI format");
+        assert!(needs_decode_for_dds(A2r10g10b10, true), "no DXGI format keeps red high");
+        assert_eq!(dxgi_format(Ay8), Some(DXGI_FORMAT_A8_UNORM), "both headers read Ay8 as alpha");
+    }
 }
