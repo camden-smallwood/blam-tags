@@ -327,7 +327,10 @@ impl TagFunctionEditor {
             f.set_function_type(target.function_type());
             return Ok(());
         }
-        let ranged = self.is_ranged() && target != FoundationMasterType::Basic;
+        // A ranged Basic (constant) is just the RANGE flag with no compacts,
+        // as shipped particle properties use it (a value, a range variable
+        // and a second value), so the ranged state survives every target.
+        let ranged = self.is_ranged();
         self.rebuild(target, ranged)
     }
 
@@ -945,6 +948,31 @@ mod tests {
         assert!(!e.is_ranged());
         assert_eq!(e.graph_count(), 1);
         assert_eq!(e.to_bytes().len(), 72);
+    }
+
+    #[test]
+    fn switching_to_basic_and_back_keeps_range() {
+        let mut e = constant_0_1();
+        e.set_ranged(true).unwrap();
+        e.set_clamp_range(0.35, 0.5).unwrap();
+
+        e.set_master_type(FoundationMasterType::Curve).unwrap();
+        assert!(e.is_ranged());
+        assert_eq!(e.graph_count(), 2);
+
+        e.set_master_type(FoundationMasterType::Basic).unwrap();
+        assert_eq!(e.function_type(), FunctionType::Constant);
+        assert!(e.is_ranged());
+        // A ranged constant is the header alone; the two values are its range.
+        assert_eq!(e.to_bytes().len(), 32);
+        assert_eq!(e.clamp_range(), Some((0.35, 0.5)));
+        let parsed = TagFunctionEditor::parse(&e.to_bytes()).unwrap();
+        assert!(parsed.is_ranged());
+
+        e.set_ranged(false).unwrap();
+        e.set_master_type(FoundationMasterType::Curve).unwrap();
+        e.set_master_type(FoundationMasterType::Basic).unwrap();
+        assert!(!e.is_ranged());
     }
 
     #[test]
