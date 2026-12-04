@@ -6,6 +6,15 @@ members = ["blam-tags", "blam-tag-shell", "blam-tags-py", "blam-tags-bindgen"]
 exclude = ["fuzz"]
 resolver = "3"
 
+# The audit's agreed lints (2026-12-04), beyond clippy's defaults; each crate inherits
+# them with `[lints] workspace = true`.
+[workspace.lints.clippy]
+redundant_clone = "warn"
+assigning_clones = "warn"
+format_push_string = "warn"
+trivially_copy_pass_by_ref = "warn"
+needless_pass_by_value = "warn"
+
 # Dev and test builds. File-and-line debug info keeps backtraces readable while
 # writing far less of it; set `CARGO_PROFILE_DEV_DEBUG=true` for a session that
 # needs local variables in lldb.

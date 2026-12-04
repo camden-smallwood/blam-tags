@@ -74,10 +74,9 @@ impl Target {
 pub enum Mapped {
     /// A scalar that PyO3 converts natively.
     Prim(String),
-    /// A string. The flag records whether the Rust side wants a borrow
-    /// (`&str`) or an owned `String` — Python always hands over an owned
-    /// `String`, so a borrowed target needs `.as_str()` on the way in.
-    Str(bool),
+    /// A string, and which kind the Rust side has: Python always hands over and
+    /// takes back an owned `String`, so the kind decides the conversion each way.
+    Str(StrKind),
     /// A generated newtype wrapper class.
     Wrapper(String),
     /// A generated mirror enum. Unlike a newtype wrapper it holds no Rust
@@ -104,6 +103,17 @@ pub enum Mapped {
     /// does not compile, and a non-`Clone` wrapper cannot be passed any
     /// other way.
     Ref(Box<Mapped>),
+}
+
+/// Which kind of string the Rust side holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrKind {
+    /// `&str`: borrowed in, copied out.
+    Borrowed,
+    /// `String`: moved both ways.
+    Owned,
+    /// `Cow<str>`: copied out; taken in as an owned `String`.
+    Cow,
 }
 
 impl Mapped {
@@ -136,7 +146,9 @@ impl Mapped {
     pub fn wrap_native(&self, expr: &str) -> String {
         match self {
             Mapped::Prim(_) => expr.into(),
-            Mapped::Str(_) => format!("{expr}.to_string()"),
+            // An owned `String` goes over as it is; a borrow or a `Cow` is copied out.
+            Mapped::Str(StrKind::Owned) => expr.into(),
+            Mapped::Str(StrKind::Borrowed | StrKind::Cow) => format!("{expr}.to_string()"),
             Mapped::Wrapper(w) => format!("{w}({expr})"),
             Mapped::EnumWrapper { wrapper, .. } => format!("{wrapper}::from({expr})"),
             // `[T; N]` needs `.to_vec()`; `Vec<T>` is already owned.
@@ -202,9 +214,10 @@ impl Mapped {
     pub fn to_native(&self, expr: &str) -> String {
         match self {
             Mapped::Prim(_) => expr.into(),
-            Mapped::Str(borrowed) => {
-                if *borrowed { format!("{expr}.as_str()") } else { expr.into() }
-            }
+            Mapped::Str(kind) => match kind {
+                StrKind::Borrowed => format!("{expr}.as_str()"),
+                StrKind::Owned | StrKind::Cow => expr.into(),
+            },
             Mapped::Wrapper(_) => format!("{expr}.0"),
             Mapped::EnumWrapper { rust_path, .. } => format!("{rust_path}::from({expr})"),
             Mapped::Seq(inner, len) => {
@@ -344,7 +357,7 @@ impl<'a> Emitter<'a> {
                         .filter_map(Value::as_str)
                         .map(str::to_string)
                         .collect();
-                    parts[0] = policy.options.krate.clone();
+                    parts[0].clone_from(&policy.options.krate);
                     parts.join("::")
                 })
                 .unwrap_or_default();
@@ -468,8 +481,10 @@ impl<'a> Emitter<'a> {
     /// property at all.
     fn field_access(&self, mapped: &Mapped, access: &str) -> Option<String> {
         match mapped {
-            // Scalars are `Copy`; strings and fixed arrays already copy as
-            // part of their own conversion.
+            // Scalars are `Copy`; borrowed strings and fixed arrays copy as part
+            // of their own conversion. An owned `String` moves out, so the field
+            // is cloned here: the one copy a getter needs.
+            Mapped::Str(StrKind::Owned) => Some(format!("{access}.clone()")),
             Mapped::Prim(_) | Mapped::Str(_) => Some(access.to_string()),
             Mapped::Seq(_, Some(_)) => Some(access.to_string()),
             Mapped::Wrapper(w) | Mapped::EnumWrapper { wrapper: w, .. } => {
@@ -502,7 +517,7 @@ impl<'a> Emitter<'a> {
             // to `String` — so it needs handling here or every `&str`
             // parameter silently drops its method.
             if p == "str" {
-                return Some(Mapped::Str(true));
+                return Some(Mapped::Str(StrKind::Borrowed));
             }
             return PRIMS.contains(&p).then(|| Mapped::Prim(p.to_string()));
         }
@@ -525,7 +540,7 @@ impl<'a> Emitter<'a> {
             // `&str` / `&mut T` both reduce to their pointee here; the
             // wrapper owns its data, so borrows never escape.
             return match self.map_type_in(r.get("type")?, self_ty, locals)? {
-                Mapped::Str(_) => Some(Mapped::Str(true)),
+                Mapped::Str(_) => Some(Mapped::Str(StrKind::Borrowed)),
                 other => Some(Mapped::Ref(Box::new(other))),
             };
         }
@@ -549,7 +564,9 @@ impl<'a> Emitter<'a> {
             let path = rp.get("path")?.as_str()?;
             let last = path.rsplit("::").next()?;
             match last {
-                "String" | "str" | "Cow" => return Some(Mapped::Str(false)),
+                "String" => return Some(Mapped::Str(StrKind::Owned)),
+                "str" => return Some(Mapped::Str(StrKind::Borrowed)),
+                "Cow" => return Some(Mapped::Str(StrKind::Cow)),
                 "Option" | "Vec" => {
                     let arg = first_type_arg(rp)?;
                     let inner = self.map_type_in(&arg, self_ty, locals)?;
@@ -732,7 +749,7 @@ impl<'a> Emitter<'a> {
                     .map(str::to_string)
                     .collect();
                 if !parts.is_empty() {
-                    parts[0] = self.policy.options.krate.clone();
+                    parts[0].clone_from(&self.policy.options.krate);
                 }
                 parts.join("::")
             })
@@ -1632,6 +1649,9 @@ fn header(rs: &mut String, pyi: &mut String, module: &str) {
                   // Regenerate with `cargo run -p blam-tags-bindgen`.\n";
     rs.push_str(banner);
     rs.push_str("#![allow(clippy::all)]\n");
+    // PyO3 fixes these shapes: a `#[pymethods]` receiver is `&self` whatever the
+    // class's size, and an argument extracted from Python arrives owned.
+    rs.push_str("#![allow(clippy::trivially_copy_pass_by_ref, clippy::needless_pass_by_value)]\n");
     rs.push_str("use pyo3::prelude::*;\n");
     rs.push_str("use pyo3::types::PyAny;\n");
     rs.push_str("#[allow(unused_imports)]\nuse crate::manual::*;\n\n");

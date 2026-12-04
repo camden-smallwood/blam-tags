@@ -32,3 +32,6 @@ flate2 = "1"
 [dev-dependencies]
 # Reads `parity.toml` in the shell-parity test.
 toml = "1"
+
+[lints]
+workspace = true

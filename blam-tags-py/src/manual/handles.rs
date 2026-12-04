@@ -34,6 +34,10 @@
 //! not a sibling field, and not the `seats` block handle itself. Editing a
 //! field's value is not structural and invalidates nothing.
 
+// PyO3 hands methods their receiver (`slf: Bound<Self>`) and extracted arguments
+// (`PyBackedBytes`) owned; the shape is the binding layer's, not a choice here.
+#![allow(clippy::needless_pass_by_value)]
+
 use blam_tags::api::{TagArray, TagBlock, TagBlockElement, TagResource, TagStruct, TagStructMut};
 use blam_tags::{TagFieldPath, TagFile};
 use pyo3::prelude::*;

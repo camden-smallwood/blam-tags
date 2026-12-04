@@ -77,3 +77,6 @@ required-features = ["iostore"]
 [[example]]
 name = "ce_synth_bytes"
 required-features = ["iostore"]
+
+[lints]
+workspace = true
