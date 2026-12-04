@@ -943,8 +943,8 @@ fn toc_overflow_indices(bytes: &[u8]) -> Result<Vec<i32>> {
         ));
     }
     Ok(bytes
-        .chunks_exact(4)
-        .map(|raw| i32::from_le_bytes(raw.try_into().unwrap()))
+        .as_chunks::<4>().0.iter()
+        .map(|raw| i32::from_le_bytes(*raw))
         .collect())
 }
 
@@ -1023,7 +1023,7 @@ fn parse_toc(bytes: &[u8]) -> Result<ParsedToc> {
     }
 
     let chunk_ids = bytes[chunkid_off..offlen_off]
-        .chunks_exact(12)
+        .as_chunks::<12>().0.iter()
         .map(|raw| {
             let mut id = [0u8; 12];
             id.copy_from_slice(raw);
@@ -1031,7 +1031,7 @@ fn parse_toc(bytes: &[u8]) -> Result<ParsedToc> {
         })
         .collect();
     let offset_lengths = bytes[offlen_off..seeds_off]
-        .chunks_exact(10)
+        .as_chunks::<10>().0.iter()
         .map(|raw| {
             let mut value = [0u8; 10];
             value.copy_from_slice(raw);
@@ -1039,7 +1039,7 @@ fn parse_toc(bytes: &[u8]) -> Result<ParsedToc> {
         })
         .collect();
     let blocks = bytes[block_off..methods_off]
-        .chunks_exact(12)
+        .as_chunks::<12>().0.iter()
         .map(|raw| {
             let mut value = [0u8; 12];
             value.copy_from_slice(raw);
@@ -1047,7 +1047,7 @@ fn parse_toc(bytes: &[u8]) -> Result<ParsedToc> {
         })
         .collect();
     let metas = bytes[directory_end..meta_end]
-        .chunks_exact(TOC_META_SIZE)
+        .as_chunks::<TOC_META_SIZE>().0.iter()
         .map(|raw| {
             let mut value = [0u8; TOC_META_SIZE];
             value.copy_from_slice(raw);
@@ -1544,7 +1544,7 @@ fn read_directory_fstring(bytes: &[u8], cursor: &mut usize) -> Result<String> {
         .ok_or(IoStoreError::Truncated("directory UTF-16 FString bytes"))?;
     *cursor += byte_count;
     let units: Vec<u16> = raw
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     Ok(String::from_utf16_lossy(&units)
@@ -3073,8 +3073,8 @@ fn validate_perfect_hash_result(
 
 fn toc_overflow_contains(bytes: &[u8], chunk_index: u32) -> bool {
     bytes
-        .chunks_exact(4)
-        .any(|raw| i32::from_le_bytes(raw.try_into().unwrap()) == chunk_index as i32)
+        .as_chunks::<4>().0.iter()
+        .any(|raw| i32::from_le_bytes(*raw) == chunk_index as i32)
 }
 
 fn validate_cloned_package(
@@ -4945,7 +4945,6 @@ mod tests {
     }
 
     /// Campaign Evolved's `pakchunk0-WinGDK.utoc`, named by `BLAM_TEST_CE_PAK0`.
-
     fn pak0() -> Option<std::path::PathBuf> {
 
         std::env::var_os("BLAM_TEST_CE_PAK0").map(std::path::PathBuf::from)

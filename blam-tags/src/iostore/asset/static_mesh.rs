@@ -179,7 +179,7 @@ impl StaticMesh {
             .collect();
         repair_nanite_triangular_holes(&vertices, &mut indices);
         split_nanite_negative_uv_wraps(&mut vertices, &mut indices);
-        for triangle in indices.chunks_exact_mut(3) {
+        for triangle in indices.as_chunks_mut::<3>().0.iter_mut() {
             let oriented = orient_nanite_triangle(
                 &vertices,
                 [triangle[0], triangle[1], triangle[2]],
@@ -204,7 +204,7 @@ impl StaticMesh {
         // that are there rather than reserved for.
         let positions: Vec<[f32; 3]> = r
             .take_n(pos_count, 12)?
-            .chunks_exact(12)
+            .as_chunks::<12>().0.iter()
             .map(|p| [0, 4, 8].map(|o| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]])))
             .collect();
 
@@ -412,7 +412,7 @@ fn split_nanite_negative_uv_wraps(
     indices.reserve(original_indices.len());
     let mut split_triangles = 0usize;
 
-    for triangle in original_indices.chunks_exact(3) {
+    for triangle in original_indices.as_chunks::<3>().0.iter() {
         let source =
             [triangle[0], triangle[1], triangle[2]].map(|index| vertices[index as usize].clone());
         if nanite_triangle_area_squared(vertices, triangle) <= 1.0e-12 {
@@ -588,7 +588,7 @@ fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u
     }
 
     let mut edges = Vec::<BoundaryEdge>::with_capacity(indices.len());
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0.iter() {
         let ids = [
             canonical_vertices[triangle[0] as usize],
             canonical_vertices[triangle[1] as usize],
@@ -668,7 +668,7 @@ fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u
         hole_by_edge.insert(nanite_edge_key(c, a), hole_index);
     }
     let mut repaired = vec![false; holes.len()];
-    for triangle in indices.chunks_exact_mut(3) {
+    for triangle in indices.as_chunks_mut::<3>().0.iter_mut() {
         if nanite_triangle_area_squared(vertices, triangle) > 1.0e-12 {
             continue;
         }
@@ -955,7 +955,7 @@ mod tests {
             1
         );
         assert!(indices.len() > 3);
-        for triangle in indices.chunks_exact(3) {
+        for triangle in indices.as_chunks::<3>().0.iter() {
             let u =
                 [triangle[0], triangle[1], triangle[2]].map(|index| vertices[index as usize].uv[0]);
             let minimum = u.iter().copied().fold(f32::INFINITY, f32::min);

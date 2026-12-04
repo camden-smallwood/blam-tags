@@ -176,7 +176,7 @@ impl<'a> Reader<'a> {
             let chars = n.checked_neg().with_context(|| format!("FString length {n} (@ {})", self.o - 4))? as usize;
             let bytes = self.take(chars * 2)?;
             let units: Vec<u16> =
-                bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
             let mut s = FStr::with_terminator(
                 String::from_utf16_lossy(&units[..end]),

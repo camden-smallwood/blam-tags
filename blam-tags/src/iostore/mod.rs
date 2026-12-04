@@ -961,7 +961,7 @@ impl Cursor<'_> {
                 return Err(IoStoreError::Truncated("fstring utf16"));
             }
             let units: Vec<u16> = self.d[self.p..self.p + bytes]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             self.p += bytes;

@@ -2391,9 +2391,9 @@ pub(super) fn read_class_native_tail(
                 }
                 Ok(())
             })();
-            if ok.is_err() {
+            if let Err(error) = ok {
                 if tail_why() {
-                    eprintln!("  GeometryCollection bailed @ {}: {:#}", r.o, ok.unwrap_err());
+                    eprintln!("  GeometryCollection bailed @ {}: {:#}", r.o, error);
                 }
                 r.o = at;
                 return Ok(false);

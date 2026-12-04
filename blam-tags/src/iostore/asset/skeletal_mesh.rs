@@ -270,7 +270,7 @@ impl SkeletalMesh {
             let bonemap_n = r.count("bone map count")?;
             let bone_map: Vec<u16> = r
                 .take_n(bonemap_n, 2)?
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|b| u16::from_le_bytes([b[0], b[1]]))
                 .collect();
             let num_vertices = r.u32()?;
@@ -328,7 +328,7 @@ impl SkeletalMesh {
         }
         let positions: Vec<[f32; 3]> = r
             .take_n(pos_count, 12)?
-            .chunks_exact(12)
+            .as_chunks::<12>().0.iter()
             .map(|p| [0, 4, 8].map(|o| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]])))
             .collect();
 
@@ -363,6 +363,8 @@ impl SkeletalMesh {
         let wt_bytes = if use16_wt { 2 } else { 1 };
         let stride = sw_maxinfl.saturating_mul(idx_bytes + wt_bytes);
         let mut vertices = Vec::with_capacity(nverts);
+        // `v` addresses three vertex buffers in step.
+        #[allow(clippy::needless_range_loop)]
         for v in 0..nverts {
             // Normal from tangent Z (second FPackedNormal / FPackedRGBA16N),
             // and UV from the first set: both bounds-checked by the shared

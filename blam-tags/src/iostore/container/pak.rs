@@ -85,7 +85,7 @@ impl<'a> Cur<'a> {
             let n = n.unsigned_abs() as usize;
             let raw = self.take(n * 2)?;
             let u: Vec<u16> =
-                raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             Ok(String::from_utf16_lossy(&u).trim_end_matches('\0').to_string())
         } else {
             let raw = self.take(n as usize)?;

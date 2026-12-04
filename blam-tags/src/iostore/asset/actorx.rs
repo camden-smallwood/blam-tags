@@ -226,7 +226,7 @@ pub fn skeletal_mesh_to_jms(mesh: &SkeletalMesh, material_names: &[String]) -> J
         let end = start
             .saturating_add(section.num_triangles as usize * 3)
             .min(mesh.indices.len());
-        for triangle in mesh.indices[start.min(mesh.indices.len())..end].chunks_exact(3) {
+        for triangle in mesh.indices[start.min(mesh.indices.len())..end].as_chunks::<3>().0.iter() {
             if triangle[0] != triangle[1]
                 && triangle[1] != triangle[2]
                 && triangle[0] != triangle[2]
@@ -299,7 +299,7 @@ pub fn static_mesh_to_jms(mesh: &StaticMesh, material_names: &[String]) -> JmsFi
         .collect();
     let triangles = mesh
         .indices
-        .chunks_exact(3)
+        .as_chunks::<3>().0.iter()
         .filter(|triangle| {
             triangle[0] != triangle[1]
                 && triangle[1] != triangle[2]
@@ -383,7 +383,7 @@ fn write_common<W: Write>(
                 .saturating_add(section.index_count)
                 .min(indices.len());
             indices[section.first_index.min(indices.len())..end]
-                .chunks_exact(3)
+                .as_chunks::<3>().0.iter()
                 .filter(move |face| {
                     face.iter().all(|&index| (index as usize) < positions.len())
                         && face[0] != face[1]

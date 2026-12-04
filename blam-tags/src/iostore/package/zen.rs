@@ -939,10 +939,9 @@ impl FZenPackageHeader {
 
         // This is enough information to determine the package file version for unversioned zen packages
         let is_unversioned: bool = optional_versioning_info.is_none();
-        let versioning_info: FZenPackageVersioningInfo = if optional_versioning_info.is_some() {
-            optional_versioning_info.unwrap()
-        } else {
-            heuristic_zen_package_version(optional_package_version, container_version, header_version, has_bulk_data)?
+        let versioning_info: FZenPackageVersioningInfo = match optional_versioning_info {
+            Some(info) => info,
+            None => heuristic_zen_package_version(optional_package_version, container_version, header_version, has_bulk_data)?,
         };
 
         let bulk_data: Vec<FBulkDataMapEntry> = if has_bulk_data {

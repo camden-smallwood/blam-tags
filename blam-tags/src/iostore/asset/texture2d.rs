@@ -312,7 +312,7 @@ fn virtual_texture_surfaces(
     // lands in them. Mip 0 of a large texture is tens of megabytes, and the
     // per-tile loop would otherwise re-decompress the same chunk thousands of
     // times.
-    let mut chunk_cache: Vec<Option<std::rc::Rc<Result<Vec<u8>, String>>>> =
+    let mut chunk_cache: Vec<CachedChunk> =
         vec![None; texture.chunks.len()];
 
     let layers = (0..texture.num_layers as usize)
@@ -502,6 +502,13 @@ fn virtual_tile_location(
     Ok(Some((chunk_index, usize::try_from(offset)?)))
 }
 
+/// A virtual texture chunk's payload once fetched, shared by every tile in it, or why
+/// it could not be read.
+type CachedChunk = Option<std::rc::Rc<Result<Vec<u8>, String>>>;
+
+/// A reassembled mip: its pixel format, its bytes, and the tiles that were missing.
+type ReassembledMip = (String, Vec<u8>, Vec<(u32, u32)>);
+
 /// Reassemble one mip of one layer, keeping the stored pixel format when the
 /// tile geometry allows it.
 #[allow(clippy::too_many_arguments)]
@@ -512,9 +519,9 @@ fn virtual_texture_mip(
     width: u32,
     height: u32,
     pixel_format: &str,
-    chunk_cache: &mut [Option<std::rc::Rc<Result<Vec<u8>, String>>>],
+    chunk_cache: &mut [CachedChunk],
     external_payload: &mut impl FnMut(i32) -> Result<Vec<u8>>,
-) -> Result<(String, Vec<u8>, Vec<(u32, u32)>)> {
+) -> Result<ReassembledMip> {
     let grid = virtual_mip_grid(texture, level)?;
     let physical = texture
         .tile_size
@@ -705,7 +712,7 @@ fn constant_codec_colour(codec: u8) -> Option<[u8; 4]> {
 fn virtual_chunk_payload(
     texture: &VirtualTextureBuiltData,
     chunk_index: usize,
-    chunk_cache: &mut [Option<std::rc::Rc<Result<Vec<u8>, String>>>],
+    chunk_cache: &mut [CachedChunk],
     external_payload: &mut impl FnMut(i32) -> Result<Vec<u8>>,
 ) -> Result<std::rc::Rc<Result<Vec<u8>, String>>> {
     if let Some(cached) = chunk_cache.get(chunk_index).and_then(Clone::clone) {

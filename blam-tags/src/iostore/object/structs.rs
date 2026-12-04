@@ -10,17 +10,6 @@ use super::limits::PREALLOC_CAP;
 use super::usmap::Usmap;
 use super::value::{PropValue, SoftObjectPath};
 
-/// Fixed serialized byte sizes for engine structs that serialize *natively*
-/// (a `SerializeNative`/`Serialize` override), so unversioned serialization
-/// emits their raw bytes with no inner property header. The math primitives
-/// use UE5 large-world-coordinate `double`s.
-///
-/// Note `FTransform` is deliberately *absent*: in this build it has no native
-/// serializer and instead serializes as an unversioned struct
-/// (`Rotation`/`Translation`/`Scale3D`), with zero-value components masked out
-/// — so it is parsed via the schema like any other reflected struct, and its
-/// `FQuat`/`FVector` members fall through to the native sizes below.
-
 /// Every struct name [`native_struct_size`] knows, so the table can be
 /// enumerated — by the test below, and by `ce_native_struct_census`, which
 /// reports which of these the shipped corpus actually exercises.
@@ -99,6 +88,16 @@ pub const NATIVE_STRUCT_NAMES: &[&str] = &[
     "Vector4",
 ];
 
+/// Fixed serialized byte sizes for engine structs that serialize *natively*
+/// (a `SerializeNative`/`Serialize` override), so unversioned serialization
+/// emits their raw bytes with no inner property header. The math primitives
+/// use UE5 large-world-coordinate `double`s.
+///
+/// Note `FTransform` is deliberately *absent*: in this build it has no native
+/// serializer and instead serializes as an unversioned struct
+/// (`Rotation`/`Translation`/`Scale3D`), with zero-value components masked out
+/// — so it is parsed via the schema like any other reflected struct, and its
+/// `FQuat`/`FVector` members fall through to the native sizes below.
 pub fn native_struct_size(name: &str) -> Option<usize> {
     Some(match name {
         // `FKeyHandleMap::Serialize` and `FKeyHandleLookupTable::Serialize`

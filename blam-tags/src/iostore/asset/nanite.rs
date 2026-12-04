@@ -150,9 +150,9 @@ fn read_u32_at(data: &[u8], offset: i64) -> u32 {
 #[inline]
 pub fn read_u32(data: &[u8], offset: usize) -> u32 {
     let mut b = [0u8; 4];
-    for i in 0..4 {
+    for (i, byte) in b.iter_mut().enumerate() {
         if let Some(&x) = data.get(offset + i) {
-            b[i] = x;
+            *byte = x;
         }
     }
     u32::from_le_bytes(b)
@@ -189,18 +189,18 @@ impl<'a> LmhStreamReader<'a> {
         let mut packed = [0u32; 4];
 
         if components >= 3 {
-            for i in 0..count {
-                packed[i] |= (*self.data.get(pos[2] as usize + i).unwrap_or(&0) as u32) << 16;
+            for (i, word) in packed.iter_mut().enumerate().take(count) {
+                *word |= (*self.data.get(pos[2] as usize + i).unwrap_or(&0) as u32) << 16;
             }
         }
         if components >= 2 {
-            for i in 0..count {
-                packed[i] |= (*self.data.get(pos[1] as usize + i).unwrap_or(&0) as u32) << 8;
+            for (i, word) in packed.iter_mut().enumerate().take(count) {
+                *word |= (*self.data.get(pos[1] as usize + i).unwrap_or(&0) as u32) << 8;
             }
         }
         if components >= 1 {
-            for i in 0..count {
-                packed[i] |= *self.data.get(pos[0] as usize + i).unwrap_or(&0) as u32;
+            for (i, word) in packed.iter_mut().enumerate().take(count) {
+                *word |= *self.data.get(pos[0] as usize + i).unwrap_or(&0) as u32;
             }
         }
 
@@ -209,9 +209,7 @@ impl<'a> LmhStreamReader<'a> {
             value[i] = decode_zigzag(packed[i]) + prev[i];
         }
         // Components beyond `count` carry the previous value forward unchanged.
-        for i in count..4 {
-            value[i] = prev[i];
-        }
+        value[count..4].copy_from_slice(&prev[count..4]);
         *prev = value;
         value
     }
@@ -885,8 +883,8 @@ impl Cluster {
         // --- UV ranges (from the GPU-page-relative DecodeInfoOffset) ---
         let decode_info = page.gpu_header_offset + self.decode_info_offset as usize;
         let mut uv_ranges = [UvRange::default(); MAX_UVS];
-        for i in 0..self.num_uvs.min(MAX_UVS as u32) as usize {
-            uv_ranges[i] = parse_uv_range(data, decode_info + i * 8);
+        for (i, range) in uv_ranges.iter_mut().enumerate().take(self.num_uvs.min(MAX_UVS as u32) as usize) {
+            *range = parse_uv_range(data, decode_info + i * 8);
         }
 
         // --- non-ref vertices via the low/mid/high SOA reader ---
@@ -1077,6 +1075,8 @@ impl Page {
         let count = (cdh.num_vertex_refs as usize).min(group_ref_to_vertex.len());
         let mut out = Vec::with_capacity(count);
         let mut prev_ref = 0i32;
+        // `r` offsets into the page data as well.
+        #[allow(clippy::needless_range_loop)]
         for r in 0..count {
             let page_cluster_index = *data.get(base + r).unwrap_or(&0) as usize;
             let page_cluster_data = read_u32(
