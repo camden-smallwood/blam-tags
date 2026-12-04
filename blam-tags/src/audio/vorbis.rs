@@ -617,10 +617,10 @@ mod fmod_feasibility {
             let packets = ogg_packets(&ogg);
             let setup = &packets[2];
             let body = &setup[7..]; // after 0x05"vorbis"
-            let exact = map.values().any(|s| s.as_ref() == setup.as_slice());
+            let exact = map.values().any(|s| &s[..] == setup.as_slice());
             let body_match = map
                 .values()
-                .any(|s| s.as_ref() == body || (s.len() >= 7 && &s[7..] == body));
+                .any(|s| &s[..] == body || (s.len() >= 7 && &s[7..] == body));
             any_match |= exact || body_match;
             eprintln!(
                 "cfg {ch}ch {rate}Hz: our setup {} bytes | exact_match={exact} body_match={body_match}",
