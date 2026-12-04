@@ -47,6 +47,11 @@ pub struct CliContext {
     /// is set. Reads of tag-file arguments resolve through this
     /// instead of opening files on disk.
     pub cache: Option<MonolithicCache>,
+    /// Leave a mutation pending until an explicit `save`, rather than writing
+    /// the tag after every command. The REPL sets it: one load, N edits, one
+    /// save, and `revert` can discard. One-shot mode leaves it off, and each
+    /// mutating invocation saves.
+    pub defer_saves: bool,
 }
 
 /// A parsed tag plus the path it came from, with a dirty flag for
@@ -58,6 +63,8 @@ pub struct LoadedTag {
     pub tag: TagFile,
     /// `true` once a command has mutated the tag without persisting.
     pub dirty: bool,
+    /// [`CliContext::defer_saves`] when the tag was loaded.
+    pub defer: bool,
 }
 
 impl CliContext {
@@ -80,7 +87,7 @@ impl CliContext {
             ),
             None => None,
         };
-        Ok(Self { loaded: None, nav: Vec::new(), game, tag_index, cache })
+        Ok(Self { loaded: None, nav: Vec::new(), game, tag_index, cache, defer_saves: false })
     }
 
     /// Return the game identifier, or an error referencing the
@@ -112,7 +119,7 @@ impl CliContext {
             let tag = self.read_tag_file(path)?;
             (tag, path.to_path_buf())
         };
-        self.loaded = Some(LoadedTag { path: source_path, tag, dirty: false });
+        self.loaded = Some(LoadedTag { path: source_path, tag, dirty: false, defer: self.defer_saves });
         self.nav.clear();
         Ok(())
     }
@@ -268,10 +275,23 @@ impl LoadedTag {
         Ok(target)
     }
 
-    /// Save and report where it went. Convenience for mutating
-    /// commands — returns `(target_path, was_redirected)` so callers
-    /// can print a `"saved to <path>"` line only when output differs
-    /// from the source.
+    /// What every mutating command calls once it has changed the tag. The tag
+    /// is dirty; in one-shot mode, or when `dest` names an explicit output, it is
+    /// saved now, and the [`Commit`] says where. In the REPL the edit stays
+    /// pending (`None`) until `save`, so the dirty marker, the discard prompts
+    /// and `revert` mean what they say -- before, every command saved at once and
+    /// none of them could.
+    pub fn persist(&mut self, dest: Option<&Path>) -> Result<Option<Commit>> {
+        self.dirty = true;
+        if self.defer && dest.is_none() {
+            return Ok(None);
+        }
+        self.commit(dest).map(Some)
+    }
+
+    /// Save and report where it went: the target, and whether it differs
+    /// from the source, so callers print a "saved to <path>" line only when
+    /// output went elsewhere.
     pub fn commit(&mut self, dest: Option<&Path>) -> Result<Commit> {
         let source = self.path.clone();
         let target = self.save(dest)?;
@@ -313,5 +333,50 @@ impl blam_tags::extract::TagResolver for CtxResolver<'_> {
         self.ctx
             .load_referenced_tag(reference, group_ext)
             .map_err(|e| blam_tags::extract::ExtractError::resolve(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+
+    /// The REPL defers: a mutation leaves the tag dirty and the file as it was,
+    /// until `save` (or an explicit `--output`). One-shot mode saves at once.
+    /// Before, every command saved immediately and `revert` had nothing to
+    /// discard.
+    #[test]
+    fn a_deferred_session_saves_only_when_asked() {
+        let dir = std::env::temp_dir().join(format!("blam-tag-shell-persist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tag.collision_model");
+        let tag = || TagFile::new("../definitions/halo3_mcc/collision_model.json").expect("a new tag");
+        tag().write_atomic(&path).unwrap();
+        let on_disk = std::fs::read(&path).unwrap();
+        // A visible change, so a write would show.
+        let mut changed = tag();
+        changed
+            .root_mut()
+            .field_path_mut("materials")
+            .and_then(|mut field| field.as_block_mut().map(|mut block| block.add_element()))
+            .expect("a materials block to add to");
+        let before = changed.write_to_bytes().unwrap();
+        assert!(before != on_disk, "the change does not change the bytes, so this tests nothing");
+
+        let mut deferred = LoadedTag { path: path.clone(), tag: changed, dirty: false, defer: true };
+        assert!(deferred.persist(None).unwrap().is_none(), "a deferred edit was saved");
+        assert!(deferred.dirty, "the deferred edit is not marked pending");
+        assert!(std::fs::read(&path).unwrap() == on_disk, "the file changed before save");
+
+        let elsewhere = dir.join("out.collision_model");
+        let commit = deferred.persist(Some(&elsewhere)).unwrap().expect("an explicit output saves");
+        assert!(commit.redirected && elsewhere.exists());
+
+        let mut immediate = LoadedTag { path: path.clone(), tag: deferred.tag, dirty: false, defer: false };
+        assert!(immediate.persist(None).unwrap().is_some(), "one-shot mode did not save");
+        assert!(!immediate.dirty);
+        // The saved file carries the live-reload checksum `write_to_bytes` leaves
+        // out, so it is compared with what was there before, not with `before`.
+        assert!(std::fs::read(&path).unwrap() != on_disk, "one-shot mode did not write the change");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,6 +27,9 @@ use crate::{dispatch, Cli};
 const BINARY_NAME: &str = "blam-tag-shell";
 
 pub fn run(ctx: &mut CliContext, initial_tag: Option<&str>) -> Result<()> {
+    // Edits wait for `save`: set before anything is loaded, so every tag the
+    // session opens carries it.
+    ctx.defer_saves = true;
     if let Some(path) = initial_tag {
         ctx.load(path)?;
     }

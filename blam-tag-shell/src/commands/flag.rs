@@ -70,11 +70,9 @@ pub fn run(
         .flag_mut(flag_name)
         .with_context(|| format!("flag '{}' not found on field '{}'", flag_name, resolved))?
         .set(new_value);
-    loaded.dirty = true;
-
-    let commit = loaded.commit(output.map(Path::new))?;
+    let commit = loaded.persist(output.map(Path::new))?;
     println!("{core}");
-    if commit.redirected {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
 

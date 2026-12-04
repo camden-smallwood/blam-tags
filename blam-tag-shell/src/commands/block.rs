@@ -160,11 +160,9 @@ pub fn run(
             BlockAction::Move => { block.move_element(index.unwrap(), index2.unwrap()).map_err(out_of_range)?; }
         }
     }
-    loaded.dirty = true;
-
-    let commit = loaded.commit(output.map(Path::new))?;
+    let commit = loaded.persist(output.map(Path::new))?;
     println!("{preview}");
-    if commit.redirected {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
 

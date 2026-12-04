@@ -38,10 +38,9 @@ pub fn add_dependency_list(ctx: &mut CliContext, output: Option<&str>) -> Result
     loaded.tag
         .add_dependency_list(&schema)
         .map_err(|e| anyhow!("add-dependency-list failed: {e}"))?;
-    loaded.dirty = true;
-    let commit = loaded.commit(output.map(Path::new))?;
+    let commit = loaded.persist(output.map(Path::new))?;
     println!("attached empty dependency-list stream");
-    if commit.redirected {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
     Ok(())
@@ -51,10 +50,9 @@ pub fn add_dependency_list(ctx: &mut CliContext, output: Option<&str>) -> Result
 pub fn remove_dependency_list(ctx: &mut CliContext, output: Option<&str>) -> Result<()> {
     let loaded = ctx.loaded_mut("remove-dependency-list")?;
     loaded.tag.remove_dependency_list();
-    loaded.dirty = true;
-    let commit = loaded.commit(output.map(Path::new))?;
+    let commit = loaded.persist(output.map(Path::new))?;
     println!("removed dependency-list stream");
-    if commit.redirected {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
     Ok(())
@@ -70,16 +68,15 @@ pub fn rebuild_dependency_list(ctx: &mut CliContext, output: Option<&str>) -> Re
     loaded.tag
         .rebuild_dependency_list(&schema)
         .map_err(|e| anyhow!("rebuild-dependency-list failed: {e}"))?;
-    loaded.dirty = true;
     let count = loaded
         .tag
         .dependency_list()
         .and_then(|r| r.field_path("dependencies"))
         .and_then(|f| f.as_block().map(|b| b.len()))
         .unwrap_or(0);
-    let commit = loaded.commit(output.map(Path::new))?;
+    let commit = loaded.persist(output.map(Path::new))?;
     println!("rebuilt dependency-list ({} entries)", count);
-    if commit.redirected {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
     Ok(())
@@ -95,10 +92,9 @@ pub fn add_import_info(ctx: &mut CliContext, output: Option<&str>) -> Result<()>
     loaded.tag
         .add_import_info(&schema)
         .map_err(|e| anyhow!("add-import-info failed: {e}"))?;
-    loaded.dirty = true;
-    let commit = loaded.commit(output.map(Path::new))?;
+    let commit = loaded.persist(output.map(Path::new))?;
     println!("attached empty import-info stream");
-    if commit.redirected {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
     Ok(())
@@ -108,10 +104,9 @@ pub fn add_import_info(ctx: &mut CliContext, output: Option<&str>) -> Result<()>
 pub fn remove_import_info(ctx: &mut CliContext, output: Option<&str>) -> Result<()> {
     let loaded = ctx.loaded_mut("remove-import-info")?;
     loaded.tag.remove_import_info();
-    loaded.dirty = true;
-    let commit = loaded.commit(output.map(Path::new))?;
+    let commit = loaded.persist(output.map(Path::new))?;
     println!("removed import-info stream");
-    if commit.redirected {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
     Ok(())
@@ -127,10 +122,9 @@ pub fn add_asset_depot_storage(ctx: &mut CliContext, output: Option<&str>) -> Re
     loaded.tag
         .add_asset_depot_storage(&schema)
         .map_err(|e| anyhow!("add-asset-depot-storage failed: {e}"))?;
-    loaded.dirty = true;
-    let commit = loaded.commit(output.map(Path::new))?;
+    let commit = loaded.persist(output.map(Path::new))?;
     println!("attached empty asset-depot-storage stream");
-    if commit.redirected {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
     Ok(())
@@ -140,10 +134,9 @@ pub fn add_asset_depot_storage(ctx: &mut CliContext, output: Option<&str>) -> Re
 pub fn remove_asset_depot_storage(ctx: &mut CliContext, output: Option<&str>) -> Result<()> {
     let loaded = ctx.loaded_mut("remove-asset-depot-storage")?;
     loaded.tag.remove_asset_depot_storage();
-    loaded.dirty = true;
-    let commit = loaded.commit(output.map(Path::new))?;
+    let commit = loaded.persist(output.map(Path::new))?;
     println!("removed asset-depot-storage stream");
-    if commit.redirected {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
     Ok(())

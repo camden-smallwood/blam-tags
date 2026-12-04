@@ -60,11 +60,9 @@ pub fn run(
             .with_context(|| format!("field '{}' not found", resolved))?;
         field.set(parsed).map_err(set_error_to_anyhow)?;
     }
-    loaded.dirty = true;
-
-    let commit = loaded.commit(output.map(Path::new))?;
+    let commit = loaded.persist(output.map(Path::new))?;
     println!("{core}");
-    if commit.redirected {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
 
