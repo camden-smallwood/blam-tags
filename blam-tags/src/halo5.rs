@@ -26,6 +26,20 @@ enum BindingKind {
     Reference(Option<(u32, String)>),
     StringId(String),
 }
+/// One read of a native tag against its layout: the layout, and which native blocks a
+/// layout block has taken so far (each may be taken once).
+struct Walk<'l> {
+    layout: &'l TagLayout,
+    claimed: Vec<bool>,
+}
+
+/// Where a block or struct sits: its field path, and how deep in blocks.
+#[derive(Clone, Copy)]
+struct Place<'p> {
+    path: &'p str,
+    depth: u32,
+}
+
 #[derive(Clone, Debug)]
 struct Binding {
     offset: usize,
@@ -275,14 +289,14 @@ impl NativeTag {
 
     fn block(
         &mut self,
-        layout: &TagLayout,
+        walk: &mut Walk<'_>,
         index: u32,
         target: Option<usize>,
         count: usize,
-        prefix: &str,
-        depth: u32,
-        claimed: &mut [bool],
+        place: Place<'_>,
     ) -> Result<TagBlockData> {
+        let layout = walk.layout;
+        let Place { path: prefix, depth } = place;
         ensure!(
             depth <= MAX_BLOCK_NESTING,
             "blocks nest more than {MAX_BLOCK_NESTING} deep"
@@ -310,7 +324,7 @@ impl NativeTag {
             // bytes are its own in an MCC tag; a second claim is a cycle or
             // a shared target that would decode the same elements again.
             ensure!(
-                !std::mem::replace(&mut claimed[target], true),
+                !std::mem::replace(&mut walk.claimed[target], true),
                 "native data block {target} is read by more than one tag block"
             );
             (b.address, target)
@@ -329,14 +343,12 @@ impl NativeTag {
                 format!("{prefix}[{i}]")
             };
             elements.push(self.structure(
-                layout,
+                walk,
                 si,
                 native_index,
                 i * size,
                 &mut raw[i * size..(i + 1) * size],
-                &path,
-                depth,
-                claimed,
+                Place { path: &path, depth },
             )?);
         }
         Ok(TagBlockData {
@@ -352,15 +364,15 @@ impl NativeTag {
     }
     fn structure(
         &mut self,
-        layout: &TagLayout,
+        walk: &mut Walk<'_>,
         si: u32,
         native_index: usize,
         base: usize,
         raw: &mut [u8],
-        prefix: &str,
-        depth: u32,
-        claimed: &mut [bool],
+        place: Place<'_>,
     ) -> Result<TagStructData> {
+        let layout = walk.layout;
+        let Place { path: prefix, depth } = place;
         let first = layout.struct_layouts[si as usize].first_field_index as usize;
         let mut sub_chunks = Vec::new();
         for (ordinal, f) in layout.fields[first..]
@@ -397,14 +409,12 @@ impl NativeTag {
                     let len = layout.struct_layouts[f.definition as usize].size;
                     let region = range(off, len, raw.len())?;
                     Some(TagSubChunkContent::Struct(self.structure(
-                        layout,
+                        walk,
                         f.definition,
                         native_index,
                         base + off,
                         &mut raw[region],
-                        &path,
-                        depth,
-                        claimed,
+                        Place { path: &path, depth },
                     )?))
                 }
                 TagFieldType::Array => {
@@ -415,14 +425,12 @@ impl NativeTag {
                         let start = off + i * size;
                         let region = range(start, size, raw.len())?;
                         elements.push(self.structure(
-                            layout,
+                            walk,
                             array.struct_index,
                             native_index,
                             base + start,
                             &mut raw[region],
-                            &format!("{path}[{i}]"),
-                            depth,
-                            claimed,
+                            Place { path: &format!("{path}[{i}]"), depth },
                         )?);
                     }
                     Some(TagSubChunkContent::Array(elements))
@@ -435,13 +443,11 @@ impl NativeTag {
                         .copied();
                     binding.kind = BindingKind::Block(n);
                     Some(TagSubChunkContent::Block(self.block(
-                        layout,
+                        walk,
                         f.definition,
                         target,
                         n,
-                        &path,
-                        depth + 1,
-                        claimed,
+                        Place { path: &path, depth: depth + 1 },
                     )?))
                 }
                 TagFieldType::Data => {
@@ -458,7 +464,7 @@ impl NativeTag {
                         // sharing one would have the later write undo an edit
                         // to the earlier one. Claim it, as a tag block does.
                         ensure!(
-                            !std::mem::replace(&mut claimed[target], true),
+                            !std::mem::replace(&mut walk.claimed[target], true),
                             "native data block {target} is read by more than one field"
                         );
                         let b = &self.blocks[target];
@@ -627,15 +633,8 @@ pub fn read_halo5_tag_file(bytes: &[u8], layout: TagLayout, group_tag: u32) -> R
         native_guid == root_guid,
         "Halo 5 root GUID does not match the supplied definitions"
     );
-    let data = native.block(
-        &layout,
-        root,
-        Some(native.root_block),
-        1,
-        "",
-        0,
-        &mut vec![false; native.blocks.len()],
-    )?;
+    let mut walk = Walk { layout: &layout, claimed: vec![false; native.blocks.len()] };
+    let data = native.block(&mut walk, root, Some(native.root_block), 1, Place { path: "", depth: 0 })?;
     Ok(TagFile::from_parts(
         TagFileHeader {
             pad: [0; 36],

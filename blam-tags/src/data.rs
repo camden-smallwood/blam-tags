@@ -1296,11 +1296,14 @@ fn read_sub_chunks<R: Seek + Read>(
 
 /// Serialize a vec of sub-chunk entries in stored order. Mirrors
 /// `read_sub_chunks`.
+/// A leaf sub-chunk's signature, its name in read errors, and the variant holding it.
+type LeafChunk = ([u8; 4], &'static str, fn(Vec<u8>) -> TagSubChunkContent);
+
 /// The leaf sub-chunks — a payload carried verbatim — by field type: their
 /// signature, the name read errors give them, and the variant that holds them.
 /// [`TagSubChunkContent::leaf_signature`] is the write side's view of the same
 /// table.
-fn leaf_chunk(field_type: TagFieldType) -> Option<([u8; 4], &'static str, fn(Vec<u8>) -> TagSubChunkContent)> {
+fn leaf_chunk(field_type: TagFieldType) -> Option<LeafChunk> {
     Some(match field_type {
         TagFieldType::TagReference => (*b"tgrf", "tgrf", TagSubChunkContent::TagReference),
         TagFieldType::StringId => (*b"tgsi", "tgsi (string_id)", TagSubChunkContent::StringId),
@@ -1741,8 +1744,6 @@ mod new_function_default_tests {
             .expect("hologram field resolves");
         let mut hologram = field.as_block_mut().expect("hologram is a block");
         hologram.add_element();
-        drop(field);
-        drop(root);
         tag
     }
 

@@ -383,22 +383,22 @@ impl CurveGraph {
         let mut out = Vec::new();
         out.extend_from_slice(&(n as i32).to_le_bytes());
         let mut running_x = 0.0f32;
-        for i in 0..n {
-            let seg_type = self.segments[i].seg_type;
+        for (i, segment) in self.segments.iter_mut().enumerate().take(n) {
+            let seg_type = segment.seg_type;
             let last_pt = seg_type.point_count() - 1;
             // Bump start / end x to keep the segment strictly increasing.
-            if self.segments[i].points[0].0 < running_x {
-                self.segments[i].points[0].0 = running_x;
+            if segment.points[0].0 < running_x {
+                segment.points[0].0 = running_x;
             }
-            if self.segments[i].points[last_pt].0 < running_x {
-                self.segments[i].points[last_pt].0 = running_x + 0.001;
+            if segment.points[last_pt].0 < running_x {
+                segment.points[last_pt].0 = running_x + 0.001;
             }
             let body = match seg_type {
-                CurveSegmentType::Linear => linear_compact(self.segments[i].points),
-                CurveSegmentType::Spline => spline_compact(self.segments[i].points),
-                CurveSegmentType::Spline2 => spline2_compact(self.segments[i].points),
+                CurveSegmentType::Linear => linear_compact(segment.points),
+                CurveSegmentType::Spline => spline_compact(segment.points),
+                CurveSegmentType::Spline2 => spline2_compact(segment.points),
             };
-            running_x = self.segments[i].points[last_pt].0;
+            running_x = segment.points[last_pt].0;
             let ending_x = if i == n - 1 { f32::MAX } else { running_x };
             out.push(seg_type.type_byte());
             out.extend_from_slice(&[0, 0, 0]);

@@ -136,7 +136,7 @@ pub fn read_guid<R: Read>(
 ) -> io::Result<[u8; 16]> {
     let mut guid: [u8; 16] = read_u8_array(reader)?;
     if endian == crate::Endian::Be {
-        for word in guid.chunks_exact_mut(4) {
+        for word in guid.as_chunks_mut::<4>().0.iter_mut() {
             word.reverse();
         }
     }

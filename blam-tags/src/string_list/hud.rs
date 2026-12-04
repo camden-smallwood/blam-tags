@@ -152,7 +152,7 @@ pub(super) fn read(tag: &TagFile) -> Result<StringList, String> {
                     let end = text_at + usize::from(data);
                     let bytes = blob.get(text_at * 2..end * 2).ok_or("HUD text span is out of range")?;
                     let units: Vec<_> =
-                        bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+                        bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
                     if units.last() != Some(&0) || units[..units.len() - 1].contains(&0) {
                         return Err("Invalid HUD text terminator".into());
                     }

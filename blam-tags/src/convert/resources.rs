@@ -329,7 +329,7 @@ fn swap_user_data_in(value: &mut TagStructMut<'_>, swapped: &mut usize) {
             if let Some(mut bytes) = payload
                 && bytes.len() % 4 == 0
             {
-                for word in bytes.chunks_exact_mut(4) {
+                for word in bytes.as_chunks_mut::<4>().0.iter_mut() {
                     word.reverse();
                 }
                 let _ = field.set(TagFieldData::Data(bytes));
@@ -613,8 +613,6 @@ pub(super) fn carry_animation_resources(
         let mismatch = (target_groups.len() != carried.len())
             .then(|| (target_groups.len(), carried.len()));
         if let Some((theirs, ours)) = mismatch {
-            drop(target_groups);
-            drop(groups_field);
             record_unsupported(
                 context,
                 "tag resource groups".to_owned(),
@@ -996,7 +994,6 @@ pub(super) fn convert_x360_bitmap_pixels(
     };
     if bitmaps.len() != images {
         let carried = bitmaps.len();
-        drop(bitmaps_field);
         record_unsupported(
             context,
             "bitmaps".to_owned(),
@@ -1029,7 +1026,6 @@ pub(super) fn convert_x360_bitmap_pixels(
         set_int_field(&mut elem, "hardware format", 0);
         set_int_field(&mut elem, "runtime tag base address", 0);
     }
-    drop(bitmaps_field);
 
     if let Some(mut field) = target_root.field_mut("processed pixel data") {
         let _ = field.set(TagFieldData::Data(blob));
@@ -1421,15 +1417,6 @@ fn clear_flags_by_name(elem: &mut TagStructMut<'_>, field_name: &str, bits: &[&s
     let _ = field.set(cleared);
 }
 
-/// Set an integer-shaped field at whatever width and shape the schema declares.
-///
-/// The same field is a `char_integer` in one profile and a `short_integer` in
-/// the next, and `TagFieldMut::set` takes the variant rather than a number, so
-/// guessing the wrong one writes nothing at all. Enums, flags and block indices
-/// are integer-shaped too -- [`TagStruct::read_int_any`] reads all of them --
-/// and a setter that handled only the plain widths would silently drop half of
-/// what a caller copying a struct by name hands it.
-
 /// Point an enum field at the option with this format's name.
 ///
 /// By name rather than by number: the option list is the schema's business
@@ -1458,6 +1445,14 @@ fn set_enum_option(
     set_int_field(elem, field, wanted);
 }
 
+/// Set an integer-shaped field at whatever width and shape the schema declares.
+///
+/// The same field is a `char_integer` in one profile and a `short_integer` in
+/// the next, and `TagFieldMut::set` takes the variant rather than a number, so
+/// guessing the wrong one writes nothing at all. Enums, flags and block indices
+/// are integer-shaped too -- [`TagStruct::read_int_any`] reads all of them --
+/// and a setter that handled only the plain widths would silently drop half of
+/// what a caller copying a struct by name hands it.
 fn set_int_field(elem: &mut TagStructMut<'_>, name: &str, value: i64) {
     let Some(mut field) = elem.field_mut(name) else {
         return;

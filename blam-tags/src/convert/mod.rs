@@ -349,9 +349,6 @@ pub fn conversion_mapping_catalog() -> &'static str {
     CONVERSION_MAPPING_CATALOG
 }
 
-
-#[cfg(test)]
-
 /// Whether this target needs a tag from its editing kit to start from.
 ///
 /// Derived rather than listed, by asking the same question
@@ -519,13 +516,16 @@ pub struct GameTagIndex {
     pub by_name: HashMap<String, u32>,
 }
 
+/// A template tag's bytes, and where it was read from.
+type TemplateBytes = (Vec<u8>, PathBuf);
+
 #[derive(Default)]
 pub struct NativeTemplateIndex {
     /// The kit `tags` folder the index was built from; tag paths resolve
     /// against it.
     tags_root: PathBuf,
     by_group: HashMap<u32, Vec<PathBuf>>,
-    cached: RefCell<HashMap<u32, Option<(Vec<u8>, PathBuf)>>>,
+    cached: RefCell<HashMap<u32, Option<TemplateBytes>>>,
     /// What each `.material_shader` in the kit declares its inputs to be, keyed
     /// by the tag path a material names. A folder run converts hundreds of
     /// particles that between them name a handful of shaders.
@@ -1029,25 +1029,20 @@ impl ConversionMappingCatalog {
             if !rule.group.eq_ignore_ascii_case(request.group) {
                 return false;
             }
-            mapping_rule_direction_matches(
-                &rule.source_games,
-                &rule.target_games,
-                request.source_game,
-                request.target_game,
-                &rule.source,
-                &rule.target,
-                request.source_name,
-                request.target_name,
-            ) && guid_rule_matches(
-                rule.source_struct_guid.as_deref(),
-                rule.target_struct_guid.as_deref(),
-                request.source_guid,
-                request.target_guid,
-                request.source_game,
-                request.target_game,
-                &rule.source_games,
-                &rule.target_games,
-            )
+            let games = RuleGames {
+                source_games: &rule.source_games,
+                target_games: &rule.target_games,
+                source_game: request.source_game,
+                target_game: request.target_game,
+            };
+            mapping_rule_direction_matches(games, &rule.source, &rule.target, request.source_name, request.target_name)
+                && guid_rule_matches(
+                    games,
+                    rule.source_struct_guid.as_deref(),
+                    rule.target_struct_guid.as_deref(),
+                    request.source_guid,
+                    request.target_guid,
+                )
         })
     }
 
@@ -1071,10 +1066,12 @@ impl ConversionMappingCatalog {
             rule.group.eq_ignore_ascii_case(group)
                 && normalize_option_name(&rule.field) == normalize_option_name(field)
                 && mapping_rule_direction_matches(
-                    &rule.source_games,
-                    &rule.target_games,
-                    source_game,
-                    target_game,
+                    RuleGames {
+                        source_games: &rule.source_games,
+                        target_games: &rule.target_games,
+                        source_game,
+                        target_game,
+                    },
                     &rule.source,
                     &rule.target,
                     source_name,
@@ -1315,22 +1312,40 @@ struct FieldMappingRequest<'a> {
     target_name: &'a str,
 }
 
+/// A rule's game scopes beside the conversion's games. Every mapping rule reads both
+/// ways: forward when its source and target scopes hold the conversion's source and
+/// target games, in reverse when they hold them the other way round.
+#[derive(Clone, Copy)]
+struct RuleGames<'a> {
+    source_games: &'a [String],
+    target_games: &'a [String],
+    source_game: &'a str,
+    target_game: &'a str,
+}
+
+impl RuleGames<'_> {
+    fn forward(self) -> bool {
+        game_scope_matches(self.source_games, self.source_game)
+            && game_scope_matches(self.target_games, self.target_game)
+    }
+
+    fn reverse(self) -> bool {
+        game_scope_matches(self.source_games, self.target_game)
+            && game_scope_matches(self.target_games, self.source_game)
+    }
+}
+
 fn mapping_rule_direction_matches(
-    source_games: &[String],
-    target_games: &[String],
-    source_game: &str,
-    target_game: &str,
+    games: RuleGames<'_>,
     rule_source: &str,
     rule_target: &str,
     source_name: &str,
     target_name: &str,
 ) -> bool {
-    let forward = game_scope_matches(source_games, source_game)
-        && game_scope_matches(target_games, target_game)
+    let forward = games.forward()
         && normalized_names_equal(rule_source, source_name)
         && normalized_names_equal(rule_target, target_name);
-    let reverse = game_scope_matches(source_games, target_game)
-        && game_scope_matches(target_games, source_game)
+    let reverse = games.reverse()
         && normalized_names_equal(rule_source, target_name)
         && normalized_names_equal(rule_target, source_name);
     forward || reverse
@@ -1345,23 +1360,18 @@ fn normalized_names_equal(left: &str, right: &str) -> bool {
 }
 
 fn guid_rule_matches(
+    games: RuleGames<'_>,
     source_rule: Option<&str>,
     target_rule: Option<&str>,
     source_guid: [u8; 16],
     target_guid: [u8; 16],
-    source_game: &str,
-    target_game: &str,
-    source_games: &[String],
-    target_games: &[String],
 ) -> bool {
     let source_rule = source_rule.and_then(parse_schema_guid);
     let target_rule = target_rule.and_then(parse_schema_guid);
-    let forward = game_scope_matches(source_games, source_game)
-        && game_scope_matches(target_games, target_game)
+    let forward = games.forward()
         && source_rule.is_none_or(|guid| guid == source_guid)
         && target_rule.is_none_or(|guid| guid == target_guid);
-    let reverse = game_scope_matches(source_games, target_game)
-        && game_scope_matches(target_games, source_game)
+    let reverse = games.reverse()
         && source_rule.is_none_or(|guid| guid == target_guid)
         && target_rule.is_none_or(|guid| guid == source_guid);
     forward || reverse
@@ -2472,13 +2482,9 @@ fn analyze_conversion_inner(
     }
 
     validate_reference_fidelity(
-        source,
-        &target,
-        &source_groups,
-        &target_groups,
+        ReferenceSide { tag: source, game: source_game, groups: &source_groups },
+        ReferenceSide { tag: &target, game: target_game, groups: &target_groups },
         source_group_name,
-        source_game,
-        target_game,
         mapping_catalog,
         &mut context.report,
     )?;
@@ -3246,16 +3252,23 @@ fn seed_material_parameters(
     let mut by_path: HashMap<String, Vec<ParameterFields>> = HashMap::new();
     collect_render_parameters(source.root(), String::new(), &mut by_path);
 
+    /// What every material in the walk is seeded against.
+    #[derive(Clone, Copy)]
+    struct Seeding<'a> {
+        templates: Option<&'a NativeTemplateIndex>,
+        target_game: &'a str,
+        definitions_root: &'a Path,
+        group: &'a str,
+    }
+
     fn walk(
         mut value: TagStructMut<'_>,
         path: &str,
         by_path: &mut HashMap<String, Vec<ParameterFields>>,
-        templates: Option<&NativeTemplateIndex>,
-        target_game: &str,
-        definitions_root: &Path,
-        group: &str,
+        seeding: Seeding<'_>,
         seeded: &mut Vec<String>,
     ) {
+        let Seeding { templates, target_game, definitions_root, group } = seeding;
         // Found by shape rather than by field name, because the slot is at the
         // root of a particle and inside a block element of a tracer, and named
         // for its own group either way.
@@ -3390,16 +3403,7 @@ fn seed_material_parameters(
                         && let Some(nested) = field.as_struct_mut()
                     {
                         // A struct does not move the path; only a block does.
-                        walk(
-                            nested,
-                            path,
-                            by_path,
-                            templates,
-                            target_game,
-                            definitions_root,
-                            group,
-                            seeded,
-                        );
+                        walk(nested, path, by_path, seeding, seeded);
                     }
                 }
                 TagFieldType::Block => {
@@ -3409,16 +3413,7 @@ fn seed_material_parameters(
                         for index in 0..block.len() {
                             if let Some(element) = block.element_mut(index) {
                                 let child = format!("{path}/{name}[{index}]");
-                                walk(
-                                    element,
-                                    &child,
-                                    by_path,
-                                    templates,
-                                    target_game,
-                                    definitions_root,
-                                    group,
-                                    seeded,
-                                );
+                                walk(element, &child, by_path, seeding, seeded);
                             }
                         }
                     }
@@ -3429,19 +3424,13 @@ fn seed_material_parameters(
     }
 
     let mut seeded = Vec::new();
-    let target_game = context.target_game;
-    let definitions_root = context.definitions_root;
-    let group = context.group_name;
-    walk(
-        target.root_mut(),
-        "",
-        &mut by_path,
+    let seeding = Seeding {
         templates,
-        target_game,
-        definitions_root,
-        group,
-        &mut seeded,
-    );
+        target_game: context.target_game,
+        definitions_root: context.definitions_root,
+        group: context.group_name,
+    };
+    walk(target.root_mut(), "", &mut by_path, seeding, &mut seeded);
     if seeded.is_empty() {
         return;
     }
@@ -4266,17 +4255,24 @@ pub fn collect_reference_values(
     }
 }
 
+/// One side of a conversion as the reference check reads it: the tag, its game, and
+/// that game's tag groups.
+#[derive(Clone, Copy)]
+struct ReferenceSide<'a> {
+    tag: &'a TagFile,
+    game: &'a str,
+    groups: &'a GameTagIndex,
+}
+
 fn validate_reference_fidelity(
-    source: &TagFile,
-    target: &TagFile,
-    source_groups: &GameTagIndex,
-    target_groups: &GameTagIndex,
+    source: ReferenceSide<'_>,
+    target: ReferenceSide<'_>,
     group_name: &str,
-    source_game: &str,
-    target_game: &str,
     mapping_catalog: &ConversionMappingCatalog,
     report: &mut TagConversionReport,
 ) -> Result<(), String> {
+    let ReferenceSide { tag: source, game: source_game, groups: source_groups } = source;
+    let ReferenceSide { tag: target, game: target_game, groups: target_groups } = target;
     let mut source_values = Vec::new();
     collect_reference_values(source.root(), "", &mut source_values);
     // In the order the source walk found them, deduplicated: iterating a hash
@@ -9359,12 +9355,6 @@ mod tests {
             .unwrap()
             .set(TagFieldData::CharInteger(7))
             .unwrap();
-        drop(animation);
-        drop(animations);
-        drop(animations_field);
-        drop(definitions_struct);
-        drop(definitions_field);
-        drop(root);
         assert_eq!(
             struct_at_path(source.root(), "definitions")
                 .unwrap()
@@ -9546,10 +9536,6 @@ mod tests {
                 )),
             }))
             .unwrap();
-        drop(attachment);
-        drop(attachments_block);
-        drop(attachments_field);
-        drop(root);
         let draft = analyze_conversion(
             &source,
             "halo3_mcc",
@@ -9640,9 +9626,6 @@ mod tests {
                 )),
             }))
             .unwrap();
-        drop(material);
-        drop(material_field);
-        drop(root);
 
         let draft = analyze_conversion(
             &source,
@@ -9719,13 +9702,9 @@ mod tests {
         let catalog = ConversionMappingCatalog::load().unwrap();
         let mut report = TagConversionReport::default();
         let error = validate_reference_fidelity(
-            &source,
-            &target,
-            &source_groups,
-            &target_groups,
+            ReferenceSide { tag: &source, game: "halo3_mcc", groups: &source_groups },
+            ReferenceSide { tag: &target, game: "haloreach_mcc", groups: &target_groups },
             "weapon",
-            "halo3_mcc",
-            "haloreach_mcc",
             catalog,
             &mut report,
         )
@@ -9776,9 +9755,6 @@ mod tests {
                 "globals\\trigger_melee",
             );
         }
-        drop(melee);
-        drop(melee_field);
-        drop(root);
 
         let draft =
             analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
@@ -9823,7 +9799,6 @@ mod tests {
                 .set(TagFieldData::CharBlockIndex(value))
                 .unwrap();
         }
-        drop(root);
 
         let draft =
             analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
@@ -9862,7 +9837,6 @@ mod tests {
                 name: Some("1/8".to_owned()),
             })
             .unwrap();
-        drop(root);
 
         let draft =
             analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
@@ -9883,7 +9857,6 @@ mod tests {
             .unwrap()
             .set(TagFieldData::Real(0.75))
             .unwrap();
-        drop(root);
 
         let error = analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None)
             .err()
@@ -9924,14 +9897,6 @@ mod tests {
             .unwrap()
             .set(TagFieldData::Real(0.4))
             .unwrap();
-        drop(low);
-        drop(low_field);
-        drop(rumble);
-        drop(rumble_field);
-        drop(response);
-        drop(responses);
-        drop(responses_field);
-        drop(root);
 
         let mut draft =
             analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
@@ -15594,8 +15559,9 @@ mod x360_cache_conversion {
                             *byte = true;
                         }
                         for (offset, width) in &words {
-                            for byte in *offset..(*offset + *width as usize).min(size) {
-                                painted[byte] = true;
+                            let end = (*offset + *width as usize).min(size);
+                            for flag in painted.iter_mut().take(end).skip(*offset) {
+                                *flag = true;
                             }
                         }
                         let missed = (0..size)
@@ -15716,10 +15682,11 @@ mod x360_cache_conversion {
         );
     }
 
+    /// A blob, its section sizes and its frame count.
+    type SizedBlob = (Vec<u8>, [i32; 17], u16);
+
     /// `(group, member)` -> the 360 blob, its section sizes and frame count.
-    fn build_animation_blobs(
-        tag: &TagFile,
-    ) -> Vec<((usize, usize), (Vec<u8>, [i32; 17], u16))> {
+    fn build_animation_blobs(tag: &TagFile) -> Vec<((usize, usize), SizedBlob)> {
         let mut out = Vec::new();
         let Some(groups) = tag
             .root()
@@ -18369,7 +18336,9 @@ mod x360_cache_conversion {
             let Ok(draft) = analyze_conversion_with_templates(
                 &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
             ) else { continue };
-            let read = |tag: &TagFile| -> Vec<(usize, usize, Vec<u32>, Vec<[f32; 3]>)> {
+            // Each part's mesh and part index, its indices and its positions.
+    type Parts = Vec<(usize, usize, Vec<u32>, Vec<[f32; 3]>)>;
+    let read = |tag: &TagFile| -> Parts {
                 let mut out = Vec::new();
                 let Some(pmt) = tag
                     .root()
@@ -19100,7 +19069,7 @@ mod x360_cache_conversion {
                 bad.push((shown, found, high));
             }
         }
-        bad.sort_by(|a, b| b.1.cmp(&a.1));
+        bad.sort_by_key(|row| std::cmp::Reverse(row.1));
         eprintln!("looked at {looked} tag(s), {unreadable} unreadable, {} still dangling", bad.len());
         for (path, found, high) in bad.iter().take(60) {
             eprintln!("   {found:>7} ref(s) high #{high}  {path}");
@@ -19864,7 +19833,9 @@ mod x360_cache_conversion {
         let want = std::env::var("WHY_NAME").unwrap_or_default();
         let group = u32::from_be_bytes(*b"jmad");
         let (mut looked, mut streams, mut clean, mut gappy) = (0usize, 0usize, 0usize, 0usize);
-        let mut worst: Vec<(String, usize, usize, Vec<(usize, usize, Vec<u8>)>)> = Vec::new();
+        // Each tag's path, counts, and its worst sections with their bytes.
+        type Worst = (String, usize, usize, Vec<(usize, usize, Vec<u8>)>);
+        let mut worst: Vec<Worst> = Vec::new();
         for entry in cache.iter_tags().filter(|entry| entry.group_tag == group) {
             if looked >= limit {
                 break;
@@ -19942,10 +19913,9 @@ mod x360_cache_conversion {
                         };
                         let mut painted = vec![false; size];
                         for (offset, width) in &words {
-                            for byte in *offset..(*offset + *width as usize).min(size) {
-                                if byte < size {
-                                    painted[byte] = true;
-                                }
+                            let end = (*offset + *width as usize).min(size);
+                            for flag in painted.iter_mut().take(end).skip(*offset) {
+                                *flag = true;
                             }
                         }
                         // The first four bytes are the codec byte and node
@@ -20282,7 +20252,7 @@ mod x360_cache_conversion {
 
     fn curve_streams_from_360(
         tag: &TagFile,
-    ) -> Vec<(CurveKey, (Vec<u8>, [i32; 17], u16))> {
+    ) -> Vec<(CurveKey, SizedBlob)> {
         let mut out = Vec::new();
         let Some(groups) = tag
             .root()
@@ -20577,7 +20547,7 @@ mod x360_cache_conversion {
             slot[2] += 1;
             if ours == theirs {
                 slot[3] += 1;
-            } else if {
+            } else {
                 let worst = ours
                     .iter()
                     .zip(theirs.iter())
@@ -20593,28 +20563,28 @@ mod x360_cache_conversion {
                     _ => "201-255",
                 })
                 .or_insert(0usize) += 1;
-                worst <= 4
-            } {
-                slot[4] += 1;
-            } else if refusals.entry(format!("{kind} (differs)")).or_default().len() < 3 {
-                let at = ours
-                    .iter()
-                    .zip(theirs.iter())
-                    .position(|(a, b)| a != b)
-                    .unwrap_or(0);
-                refusals.entry(format!("{kind} (differs)")).or_default().push(format!(
-                    "{}: {:?}, {} of {} byte(s) differ, worst by {}, first at {}{}   ours {:?}{}   kit  {:?}",
-                    entry.name,
-                    bitmap_image_shape(&draft.tag),
-                    ours.iter().zip(theirs.iter()).filter(|(a, b)| a != b).count(),
-                    ours.len(),
-                    ours.iter().zip(theirs.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0),
-                    at,
-                    NL,
-                    &ours[at..(at + 16).min(ours.len())],
-                    NL,
-                    &theirs[at..(at + 16).min(theirs.len())],
-                ));
+                if worst <= 4 {
+                    slot[4] += 1;
+                } else if refusals.entry(format!("{kind} (differs)")).or_default().len() < 3 {
+                    let at = ours
+                        .iter()
+                        .zip(theirs.iter())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    refusals.entry(format!("{kind} (differs)")).or_default().push(format!(
+                        "{}: {:?}, {} of {} byte(s) differ, worst by {}, first at {}{}   ours {:?}{}   kit  {:?}",
+                        entry.name,
+                        bitmap_image_shape(&draft.tag),
+                        ours.iter().zip(theirs.iter()).filter(|(a, b)| a != b).count(),
+                        ours.len(),
+                        ours.iter().zip(theirs.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0),
+                        at,
+                        NL,
+                        &ours[at..(at + 16).min(ours.len())],
+                        NL,
+                        &theirs[at..(at + 16).min(theirs.len())],
+                    ));
+                }
             }
         }
         eprintln!("{looked} bitmap(s) read");

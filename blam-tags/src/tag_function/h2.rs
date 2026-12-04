@@ -411,7 +411,8 @@ impl H2Function {
         let p = |i: usize| (self.graph_value(graph, 2 * i), self.graph_value(graph, 2 * i + 1));
         let (p0, p1, p2, p3) = (p(0), p(1), p(2), p(3));
         let far = (p2.0 - p3.0) * (p2.0 - p3.0) + (p2.1 - p3.1) * (p2.1 - p3.1);
-        if !(far > EPSILON) {
+        // NaN falls back too, as the negated comparison did.
+        if far.is_nan() || far <= EPSILON {
             return fallback;
         }
         let near = (p0.0 - p1.0) * (p0.0 - p1.0) + (p0.1 - p1.1) * (p0.1 - p1.1);
@@ -821,19 +822,12 @@ fn saturate(v: f32) -> f32 {
 
 /// The SSE tail `0 > v ? 0 : minss(1, v)` — NaN passes through.
 fn clamp_tail(v: f32) -> f32 {
-    if 0.0 > v {
-        0.0
-    } else if 1.0 < v {
-        1.0
-    } else {
-        v
-    }
+    v.clamp(0.0, 1.0)
 }
-
-#[inline]
 
 /// MCC `transition_function_evaluate` (0x80CC70). The table rows match the
 /// H3+ ones byte for byte; the index arithmetic differs (it truncates).
+#[inline]
 pub fn transition_evaluate(index: u8, value: f32) -> f32 {
     let x = saturate(value);
     if index == 0 {

@@ -228,11 +228,6 @@ pub mod editor;
 pub mod h2;
 pub use h2::{H2Function, H2FunctionError};
 
-/// Build the `(compact, editor)` byte pair for an identity `MultiSpline`:
-/// a single Linear segment `(0,0)→(1,1)` (`f(x) = x`). The compact is the
-/// derived on-disk form (20 bytes); the editor is the 148-byte rich form
-/// (control points + corner flags), matching
-/// `c_multi_part_function_editor::convert_old_function_identity @0x82e9c3b8`.
 // ---------------------------------------------------------------------------
 // Byte order
 // ---------------------------------------------------------------------------
@@ -247,7 +242,7 @@ const LARGEST_PLAUSIBLE_FUNCTION: usize = 4096;
 
 /// Reverse every 4-byte word in `bytes`. Length must be a multiple of four.
 fn swap_words(bytes: &mut [u8]) {
-    for word in bytes.chunks_exact_mut(4) {
+    for word in bytes.as_chunks_mut::<4>().0.iter_mut() {
         word.reverse();
     }
 }
@@ -424,6 +419,11 @@ fn swap_multipart_editor(chunk: &mut [u8]) -> Option<()> {
     Some(())
 }
 
+/// Build the `(compact, editor)` byte pair for an identity `MultiSpline`:
+/// a single Linear segment `(0,0)→(1,1)` (`f(x) = x`). The compact is the
+/// derived on-disk form (20 bytes); the editor is the 148-byte rich form
+/// (control points + corner flags), matching
+/// `c_multi_part_function_editor::convert_old_function_identity @0x82e9c3b8`.
 pub(crate) fn build_identity_multipart_bytes() -> (Vec<u8>, Vec<u8>) {
     // Compact: count=1, one Linear part (type 4), ending_x = FLT_MAX,
     // slope=1, offset=0.
@@ -627,9 +627,9 @@ impl LinearKeyCompact {
     fn parse(data: &[u8]) -> Option<Self> {
         if data.len() < 80 { return None; }
         let mut graph_points = [(0.0f32, 0.0f32); 4];
-        for i in 0..4 {
+        for (i, point) in graph_points.iter_mut().enumerate() {
             let off = i * 8;
-            graph_points[i] = (
+            *point = (
                 f32::from_le_bytes(data[off..off + 4].try_into().unwrap()),
                 f32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()),
             );
@@ -809,7 +809,7 @@ impl TagFunctionHeader {
 }
 
 impl LinearCompact {
-    fn to_bytes(&self) -> [u8; 8] {
+    fn to_bytes(self) -> [u8; 8] {
         let mut out = [0u8; 8];
         out[0..4].copy_from_slice(&self.slope.to_le_bytes());
         out[4..8].copy_from_slice(&self.offset.to_le_bytes());
@@ -818,7 +818,7 @@ impl LinearCompact {
 }
 
 impl SplineCompact {
-    fn to_bytes(&self) -> [u8; 16] {
+    fn to_bytes(self) -> [u8; 16] {
         let mut out = [0u8; 16];
         out[0..4].copy_from_slice(&self.i.to_le_bytes());
         out[4..8].copy_from_slice(&self.j.to_le_bytes());
@@ -829,7 +829,7 @@ impl SplineCompact {
 }
 
 impl Spline2Compact {
-    fn to_bytes(&self) -> [u8; 28] {
+    fn to_bytes(self) -> [u8; 28] {
         let mut out = [0u8; 28];
         out[0..16].copy_from_slice(&self.spline.to_bytes());
         out[16..20].copy_from_slice(&self.left_x.to_le_bytes());
@@ -840,7 +840,7 @@ impl Spline2Compact {
 }
 
 impl TransitionCompact {
-    fn to_bytes(&self) -> [u8; 12] {
+    fn to_bytes(self) -> [u8; 12] {
         let mut out = [0u8; 12];
         out[0] = self.function_index;
         out[4..8].copy_from_slice(&self.amplitude_min.to_le_bytes());
@@ -850,7 +850,7 @@ impl TransitionCompact {
 }
 
 impl PeriodicCompact {
-    fn to_bytes(&self) -> [u8; 20] {
+    fn to_bytes(self) -> [u8; 20] {
         let mut out = [0u8; 20];
         out[0] = self.function_index;
         out[4..8].copy_from_slice(&self.frequency.to_le_bytes());
@@ -892,7 +892,7 @@ impl LinearKeyCompact {
         self.y_delta_vector = [y0, y1 - y0, y2 - y1, y3 - y2];
     }
 
-    fn to_bytes(&self) -> [u8; 80] {
+    fn to_bytes(self) -> [u8; 80] {
         let mut out = [0u8; 80];
         for (i, (x, y)) in self.graph_points.iter().enumerate() {
             let off = i * 8;
@@ -929,7 +929,7 @@ impl MultiPartCompact {
 }
 
 impl ExponentCompact {
-    fn to_bytes(&self) -> [u8; 12] {
+    fn to_bytes(self) -> [u8; 12] {
         let mut out = [0u8; 12];
         out[0..4].copy_from_slice(&self.amplitude_min.to_le_bytes());
         out[4..8].copy_from_slice(&self.amplitude_max.to_le_bytes());
@@ -1727,8 +1727,8 @@ impl BlobFunction {
         }
         compact.graph_points[idx] = (x, y);
         let new_last = compact.graph_points[n];
-        for j in (n + 1)..4 {
-            compact.graph_points[j] = new_last;
+        for point in compact.graph_points.iter_mut().skip(n + 1) {
+            *point = new_last;
         }
         compact.recompute_vectors();
         self.dirty = true;
@@ -1752,8 +1752,8 @@ impl BlobFunction {
             compact.graph_points[j] = compact.graph_points[j + 1];
         }
         let last = compact.graph_points[n - 2];
-        for j in (n - 1)..4 {
-            compact.graph_points[j] = last;
+        for point in compact.graph_points.iter_mut().skip(n - 1) {
+            *point = last;
         }
         compact.recompute_vectors();
         self.dirty = true;

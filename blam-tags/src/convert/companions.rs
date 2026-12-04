@@ -246,9 +246,6 @@ pub(super) fn convert_h3_player_responses_to_reach_companions(
             ),
         });
     }
-    drop(classes);
-    drop(classes_field);
-    drop(response_root);
     record_companion_layout(&response, context);
 
     set_companion_reference(target, "damage response", "response", context)?;

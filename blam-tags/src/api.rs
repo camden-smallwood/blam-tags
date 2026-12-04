@@ -2805,7 +2805,6 @@ mod enum_reads {
         let mut block_field = root.field_path_mut("beams").expect("the beams block");
         let mut beams = block_field.as_block_mut().expect("beams is a block");
         assert_eq!(beams.add_element(), 0, "a fresh beam_system starts empty");
-        drop(root);
         tag
     }
 

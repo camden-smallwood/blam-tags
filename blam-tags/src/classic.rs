@@ -357,6 +357,7 @@ fn h2_classic_block_signature() -> [u8; 4] {
 ///     (version 0 → `resolve_version_variant(base, 0)`): omitting the
 ///     header is exactly how that variant reads back, and writing one
 ///     would diverge from a byte-exact headerless round-trip.
+///
 /// Otherwise it stamps the `4cc + version + count(1) + size` header (16
 /// bytes, or the legacy 12-byte `4s2hi` form) whose `version` selects
 /// `child`'s variant via [`infer_struct_version`]. The 4cc is the base
@@ -738,8 +739,8 @@ pub(crate) fn write_classic_tag(file: &TagFile, engine: ClassicEngine, header: &
 
 /// Read a Halo 2 block header, little-endian. The modern (V2/V3/V4) form
 /// is 16 bytes — `4cc name + version(i32) + count(i32) + size(i32)`. The
-/// legacy V1 (`ambl`) form is 12 bytes — `4cc + version(i16) + count(i16)
-/// + size(i32)`. The `size` is the element struct size (H2 blocks are
+/// legacy V1 (`ambl`) form is 12 bytes — `4cc + version(i16) + count(i16) +
+/// size(i32)`. The `size` is the element struct size (H2 blocks are
 /// self-describing). Returns the raw header bytes (preserved for write)
 /// plus the count + element size.
 fn read_h2_block_header(
@@ -1407,7 +1408,7 @@ fn encode_block(layout: &TagLayout, block: &TagBlockData, engine: ClassicEngine,
     // Use the on-disk element size (raw_data is preserved verbatim) so
     // the Halo 2 header's authoritative size is honoured even when the
     // synthesized layout size disagrees.
-    let sz = if elem_count > 0 { block.raw_data.len() / elem_count } else { 0 };
+    let sz = block.raw_data.len().checked_div(elem_count).unwrap_or(0);
     let mut raw = block.raw_data.clone();
     if sz > 0 {
         for (i, elem) in block.elements.iter().enumerate() {

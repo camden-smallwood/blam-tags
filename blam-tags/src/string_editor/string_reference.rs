@@ -44,9 +44,7 @@ impl StringReferenceList {
     /// Compare exact stored IDs. Blank is the unset value. A failed lookup is
     /// never evidence that a nonempty ID is missing; a known empty list is.
     pub fn validate(&self, id: &str) -> StringReferenceValidation {
-        if id.is_empty() {
-            StringReferenceValidation::Valid
-        } else if self.entries.iter().any(|entry| entry.id == id) {
+        if id.is_empty() || self.entries.iter().any(|entry| entry.id == id) {
             StringReferenceValidation::Valid
         } else if self.unavailable.is_some() {
             StringReferenceValidation::Unavailable

@@ -290,7 +290,7 @@ fn encode_tool_utf8(text: &str, out: &mut Vec<u8>) {
 
 fn decode_utf16_text(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .take_while(|&unit| unit != 0)
         .collect();

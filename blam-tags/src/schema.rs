@@ -1471,19 +1471,6 @@ fn new_layout_guid() -> [u8; 16] {
     guid
 }
 
-/// Translate a field schema's `definition` value into the `u32` that
-/// goes into the corresponding `TagFieldLayout`. The interpretation
-/// depends on the field type:
-///
-/// - named-registry types (struct/block/array/flags/enum/data/
-///   resource/interop): string → index into the matching table.
-/// - `pad`/`useless_pad`/`skip`: integer → byte count (stored in the
-///   `definition` slot verbatim).
-/// - `tag_reference`: object → would normally store flags+allowed,
-///   but blay only stores flags here (just flags slot).
-/// - `explanation`: string → stored as a string offset into
-///   string_data.
-/// - primitives / `terminator`: 0.
 /// Reduce a schema field name to the bare display name shipped tags store in
 /// their embedded layout: cut at the first `:` (units) or `#` (help/tooltip),
 /// drop `{alias}` annotations (keeping the base name, as shipped tags do), and
@@ -1501,6 +1488,19 @@ fn clean_blay_field_name(name: &str) -> String {
     s.trim_end_matches(['*', '!', '^', ' ']).trim().to_string()
 }
 
+/// Translate a field schema's `definition` value into the `u32` that
+/// goes into the corresponding `TagFieldLayout`. The interpretation
+/// depends on the field type:
+///
+/// - named-registry types (struct/block/array/flags/enum/data/
+///   resource/interop): string → index into the matching table.
+/// - `pad`/`useless_pad`/`skip`: integer → byte count (stored in the
+///   `definition` slot verbatim).
+/// - `tag_reference`: object → would normally store flags+allowed,
+///   but blay only stores flags here (just flags slot).
+/// - `explanation`: string → stored as a string offset into
+///   string_data.
+/// - primitives / `terminator`: 0.
 fn resolve_field_definition(
     field: &TagFieldSchema,
     ty: TagFieldType,
