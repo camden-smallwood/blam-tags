@@ -466,13 +466,17 @@ impl TagFile {
 
     /// Write this tag file to `path`. Mirrors `TagFile::read`: file
     /// header, then `tag!` stream, then any attached `want`, `info`,
-    /// `assd` streams in that fixed order. IMPORTANT: never write to
-    /// the source tag path — write to a temp file, then read it back
-    /// for byte-exact roundtrip verification.
+    /// `assd` streams in that fixed order.
+    ///
+    /// The whole file is encoded before `path` is opened, so an encode that
+    /// fails (a big-endian tag, a value that will not serialize) leaves what was
+    /// there alone. Opening first truncated it: the failure left a 0-byte tag.
+    /// A failure *while writing* (a full disk) can still leave a partial file;
+    /// to replace a tag that matters, use [`Self::write_atomic`], which writes
+    /// a temp file, reads it back, and only then replaces `path`.
     pub fn write<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
-        let file = std::fs::File::create(path)?;
-        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-        self.write_to(&mut writer)
+        let bytes = self.write_to_bytes()?;
+        std::fs::write(path, bytes)
     }
 
     /// Write to a temporary file, verify it can be parsed again, then replace
@@ -596,10 +600,6 @@ impl TagFile {
         let mut bytes = Vec::new();
         self.write_mcc_into(&mut bytes)?;
         Ok(bytes)
-    }
-
-    fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        writer.write_all(&self.write_to_bytes()?)
     }
 
     /// The MCC file: header, `tag!`, then the `want`, `info` and `assd`
@@ -1011,6 +1011,33 @@ mod big_endian_write {
     /// was written as a mixed-order file that read back as garbage. Nothing is
     /// written at all now — not even a temp — and a file already at the
     /// destination is left alone.
+    /// A plain `write` encodes before it opens the file, so a refused encode
+    /// leaves what was there. It used to create (truncate) first: the same
+    /// refusal left a 0-byte file where the tag had been.
+    #[test]
+    fn a_refused_encode_leaves_the_file_a_plain_write_was_given() {
+        let mut tag = TagFile::new("../definitions/halo3_mcc/collision_model.json")
+            .expect("a new Halo 3 tag");
+        tag.endian = Endian::Be;
+        let dir = std::env::temp_dir().join(format!(
+            "blam-tags-big-endian-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.subsec_nanos())
+                .unwrap_or(0),
+        ));
+        std::fs::create_dir_all(&dir).expect("a directory to write into");
+        let path = dir.join("collision.model");
+        let original = b"what was already on disk".to_vec();
+        std::fs::write(&path, &original).expect("seed the destination");
+
+        let error = tag.write(&path).expect_err("the write is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).unwrap(), original, "the refused write changed the file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_big_endian_mcc_tag_is_refused_before_the_atomic_save_too() {
         let mut tag = TagFile::new("../definitions/halo3_mcc/collision_model.json")

@@ -112,7 +112,9 @@ pub fn run(
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    tag.write(&out).with_context(|| format!("write {}", out.display()))?;
+    // Over a previous output, if there is one: written beside it, read back,
+    // and only then put in its place.
+    tag.write_atomic(&out).with_context(|| format!("write {}", out.display()))?;
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     println!("  wrote {} ({size} bytes)", out.display());
     println!(
