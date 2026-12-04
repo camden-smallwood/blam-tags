@@ -1112,10 +1112,16 @@ impl<'a> Emitter<'a> {
                 } else {
                     format!("Self({expr_path}::{cname})")
                 };
+                // A class attribute is computed once and shared, and these
+                // classes are mutable (every field has a setter), so a script
+                // that did `v = RealVector3d.ZERO; v.i += 1` changed `ZERO` for
+                // the whole process. The attribute is a descriptor instead,
+                // which builds a fresh value on every access.
                 let _ = writeln!(rs, "    #[classattr]");
                 let _ = writeln!(
                     rs,
-                    "    #[allow(non_snake_case)]\n    fn {cname}() -> Self {{ {wrap} }}"
+                    "    #[allow(non_snake_case)]\n    fn {cname}() -> crate::manual::FreshConstant {{ \
+                     crate::manual::FreshConstant::new(|py| Ok(Py::new(py, {wrap})?.into_any())) }}"
                 );
                 let _ = writeln!(pyi, "    {cname}: {}", target.py_name);
             }

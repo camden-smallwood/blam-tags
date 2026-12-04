@@ -574,9 +574,7 @@ fn check_kit(var: &str, game: GameId) {
         }
         let mut rewritten = read_kit_tag(path, game.as_str());
         write_string_list(&mut rewritten, &list).unwrap();
-        if game == GameId::HaloReach {
-            rebuild_substitution_pairs(&mut rewritten, &list).unwrap();
-        }
+        rebuild_substitution_pairs(&mut rewritten, &list).unwrap();
         assert!(
             rewritten.write_to_bytes().unwrap() == original,
             "{} changed when written back unchanged",
@@ -681,10 +679,6 @@ fn reach_edits_rebuild_the_substitution_pairs() {
         at: 0,
         entries: vec![entry("a", "{cui:listing.prop_item_count} of {cui:listing.prop_item_name}"), japanese],
     }];
-    // Another game's edit leaves the block alone.
-    let mut untouched = new_tag("haloreach_mcc", "multilingual_unicode_string_list");
-    apply_string_list_edits(&mut untouched, Some(GameId::Halo4), &edits).unwrap();
-    assert!(read_string_list(&untouched).unwrap().pairs.is_empty());
     apply_string_list_edits(&mut tag, Some(GameId::HaloReach), &edits).unwrap();
     let list = read_string_list(&tag).unwrap();
     let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
@@ -697,6 +691,102 @@ fn reach_edits_rebuild_the_substitution_pairs() {
     apply_string_list_edits(&mut tag, Some(GameId::HaloReach), &[StringListEdit::Remove { indices: vec![0] }]).unwrap();
     let list = read_string_list(&tag).unwrap();
     assert_eq!(list.pairs, [pair("listing", "prop_item_count"), pair("map_data", "prop_item_name")], "removed with their text");
+}
+
+/// A pair's (first, second, associated value), as stored.
+fn stored_pairs(tag: &TagFile) -> Vec<(String, String, i32)> {
+    let root = tag.root();
+    let Some(block) = root.field_path(SUBSTITUTION_PAIRS).and_then(|field| field.as_block()) else {
+        return Vec::new();
+    };
+    block
+        .iter()
+        .map(|pair| {
+            let value = match pair.field_path(ASSOCIATED_VALUE).map(|field| field.value()) {
+                Some(Some(crate::TagFieldData::LongInteger(value))) => value,
+                _ => 0,
+            };
+            (
+                pair.read_string_id(FIRST_STRING_ID).unwrap_or_default(),
+                pair.read_string_id(SECOND_STRING_ID).unwrap_or_default(),
+                value,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn halo4_bindings_may_carry_an_offset_and_reachs_may_not() {
+    let binding = |component: &str, property: &str, offset: i32| CuiBinding {
+        component: component.to_owned(),
+        property: property.to_owned(),
+        offset,
+    };
+    let text = "{cui:a.b} {cui:profile_reader.prop_player_grade+1} {cui:c.d-12} {cui:e.f+} {cui:g.h}";
+    assert_eq!(
+        scan_cui_bindings(text, true),
+        [
+            binding("a", "b", 0),
+            binding("profile_reader", "prop_player_grade", 1),
+            binding("c", "d", -12),
+            binding("e", "f", 0),
+            binding("g", "h", 0),
+        ]
+    );
+    // Reach's scanner has no offset token, so its scan stops there.
+    assert_eq!(scan_cui_bindings(text, false), [binding("a", "b", 0)]);
+    // A binding still has to close right after its offset.
+    assert_eq!(scan_cui_bindings("{cui:a.b+1x} {cui:c.d}", true), []);
+}
+
+#[test]
+fn halo4_edits_rebuild_the_substitution_pairs_with_their_offsets() {
+    let mut tag = new_tag("halo4_mcc", "multilingual_unicode_string_list");
+    let edits = [StringListEdit::Insert {
+        at: 0,
+        entries: vec![entry("a", "Rank {cui:Player_Grade_Info.prop_player_spartan_rank+1} of {cui:url_locations.prop_router_url}")],
+    }];
+    apply_string_list_edits(&mut tag, Some(GameId::Halo4), &edits).unwrap();
+    let pair = |a: &str, b: &str, value: i32| (a.to_owned(), b.to_owned(), value);
+    assert_eq!(
+        stored_pairs(&tag),
+        [pair("player_grade_info", "prop_player_spartan_rank", 1), pair("url_locations", "prop_router_url", 0)]
+    );
+    // Rewriting the text drops the old pair and resets the kept element's value.
+    apply_string_list_edits(
+        &mut tag,
+        Some(GameId::Halo4),
+        &[StringListEdit::SetText { index: 0, language: 0, text: "{cui:listing.prop_item_count}".to_owned() }],
+    )
+    .unwrap();
+    assert_eq!(stored_pairs(&tag), [pair("listing", "prop_item_count", 0)]);
+}
+
+/// Halo 4's shipped pairs are exactly the bindings of their text, offsets
+/// included: rebuilding them changes nothing. Reads the kit's tags folder
+/// (or a kit root holding one) from `BLAM_TEST_H4EK`.
+#[test]
+fn halo4_kit_substitution_pairs_rebuild_unchanged() {
+    let Some(kit) = std::env::var_os("BLAM_TEST_H4EK").map(PathBuf::from) else {
+        eprintln!("skipped: no BLAM_TEST_H4EK");
+        return;
+    };
+    let tags = if kit.join("tags").is_dir() { kit.join("tags") } else { kit };
+    let mut paths = Vec::new();
+    string_lists_under(&tags, &mut paths);
+    assert!(!paths.is_empty(), "no string lists under {}", tags.display());
+    let mut with_values = 0;
+    for path in &paths {
+        let original = read_kit_tag(path, "halo4_mcc");
+        let list = read_string_list(&original).unwrap();
+        let mut rebuilt = read_kit_tag(path, "halo4_mcc");
+        rebuild_substitution_pairs(&mut rebuilt, &list).unwrap();
+        let stored = stored_pairs(&original);
+        with_values += stored.iter().filter(|(_, _, value)| *value != 0).count();
+        assert_eq!(stored_pairs(&rebuilt), stored, "{}", path.display());
+    }
+    eprintln!("{} string lists checked, {with_values} pairs with an offset", paths.len());
+    assert!(with_values > 0);
 }
 
 #[test]

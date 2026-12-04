@@ -852,24 +852,11 @@ pub(super) fn convert_x360_bitmap_pixels(
     // through cannot leave the tag describing pixels it does not have.
     // What the destination says each image is, read before anything is built:
     // a 360 tag carries both mirrors, and the PC one is the statement of what
-    // a PC pixel blob should hold.
-    let target_formats: Vec<Option<crate::bitmap::BitmapFormat>> = target
-        .root()
-        .field_path("bitmaps")
-        .and_then(|field| field.as_block())
-        .map(|block| {
-            (0..block.len())
-                .map(|index| {
-                    block
-                        .element(index)
-                        .and_then(|elem| elem.read_enum_name("format"))
-                        .and_then(|name| {
-                            crate::bitmap::BitmapFormat::from_schema_name(&name)
-                        })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // a PC pixel blob should hold. A tag with the 360 mirror alone is given
+    // that block from the mirror further down, so its formats are read as that
+    // block will hold them; read from the still-empty block, every image would
+    // skip the promotion below and land in whatever the 360 stored.
+    let target_formats = image_formats_after_describing(source, target);
 
     let mut blob: Vec<u8> = Vec::new();
     let mut slices: Vec<(i32, i32)> = Vec::with_capacity(bitmap.len());
@@ -953,6 +940,7 @@ pub(super) fn convert_x360_bitmap_pixels(
                 image.height(),
                 image.mipmap_levels(),
                 image.layer_count(),
+                image.subresource_order(),
                 &carried,
                 crate::bitmap::P8Palette::Halo2,
             ) {
@@ -1286,6 +1274,47 @@ fn for_each_struct_mut(
     });
 }
 
+/// What the target's `bitmaps` block says each image is, once
+/// [`describe_images_from_mirror`] has run: the block's own formats, or, where
+/// it is empty, the 360 mirror's format values as the target's own enum names
+/// them. That is what the copy by value writes, read without writing it, so a
+/// conversion that fails later leaves the target untouched.
+fn image_formats_after_describing(
+    source: &TagFile,
+    target: &TagFile,
+) -> Vec<Option<crate::bitmap::BitmapFormat>> {
+    let root = target.root();
+    let Some(images) = root.field_path("bitmaps").and_then(|field| field.as_block()) else {
+        return Vec::new();
+    };
+    if !images.is_empty() {
+        return images
+            .iter()
+            .map(|elem| {
+                elem.read_enum_name("format")
+                    .and_then(|name| crate::bitmap::BitmapFormat::from_schema_name(&name))
+            })
+            .collect();
+    }
+    let source_root = source.root();
+    let Some(mirror) = source_root.field_path("xenon bitmaps").and_then(|field| field.as_block()) else {
+        return Vec::new();
+    };
+    let format_field = images
+        .definition()
+        .struct_definition()
+        .fields()
+        .find(|field| crate::clean_field_name(field.name()) == "format");
+    mirror
+        .iter()
+        .map(|elem| {
+            let ordinal = usize::try_from(elem.read_int_any("format")?).ok()?;
+            let name = format_field.as_ref()?.option_names().nth(ordinal)?;
+            crate::bitmap::BitmapFormat::from_schema_name(name)
+        })
+        .collect()
+}
+
 /// Give a mirror-only bitmap the PC image block it never had.
 ///
 /// A Reach tag describes each image twice: `bitmaps` for the PC build and
@@ -1606,6 +1635,42 @@ mod tests {
             clean_path_key("tag resource groups[3]/tag_resource"),
             clean_path_key("tag resource groups/tag_resource")
         );
+    }
+
+    /// A Reach bitmap schema tag with one image described in `block`.
+    fn bitmap_with_image(block: &str, format: crate::bitmap::BitmapFormat) -> TagFile {
+        let schema = locate_definitions_root().join("haloreach_mcc").join("bitmap.json");
+        let mut tag = TagFile::new(&schema).expect("Reach bitmap schema");
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut(block).expect("image block");
+            let mut images = field.as_block_mut().expect("a block");
+            let at = images.add_element();
+            let mut image = images.element_mut(at).expect("the new image");
+            set_int_field(&mut image, "width", 4);
+            set_int_field(&mut image, "height", 4);
+            set_enum_option(&mut image, "format", format);
+        }
+        tag
+    }
+
+    /// A tag that carries only the 360 mirror is given its PC block from that
+    /// mirror, so the formats the pixel pass promotes from are the mirror's,
+    /// not the nothing an empty PC block holds. `dxt5a` is one the pass has to
+    /// promote, and with no format it would have been packed as the 360 stored it.
+    #[test]
+    fn a_mirror_only_bitmap_is_promoted_from_the_formats_its_mirror_describes() {
+        use crate::bitmap::BitmapFormat;
+        let source = bitmap_with_image("xenon bitmaps", BitmapFormat::Dxt5a);
+        let schema = locate_definitions_root().join("haloreach_mcc").join("bitmap.json");
+        let target = TagFile::new(&schema).expect("Reach bitmap schema");
+        let formats = image_formats_after_describing(&source, &target);
+        assert_eq!(formats, [Some(BitmapFormat::Dxt5a)]);
+        assert_eq!(promote_unshipped_format(BitmapFormat::Dxt5a), BitmapFormat::A8r8g8b8);
+
+        // Where the target has its own PC block, that block is believed.
+        let target = bitmap_with_image("bitmaps", BitmapFormat::A8y8);
+        assert_eq!(image_formats_after_describing(&source, &target), [Some(BitmapFormat::A8y8)]);
     }
 
     /// A blob that happens to look like a curve -- a transition type byte,

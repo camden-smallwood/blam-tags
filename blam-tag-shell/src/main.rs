@@ -48,8 +48,8 @@ struct Cli {
     /// containing `blob_index.dat`). When set, tag-file arguments to
     /// `inspect` / `get` / etc. are interpreted as cache-relative
     /// paths with extension (`objects/elite/elite.biped`) instead of
-    /// filesystem paths. Mutually exclusive with operations that
-    /// write tags — the cache is read-only.
+    /// filesystem paths. The cache is read-only: a command that would
+    /// save a tag read out of it is refused.
     #[arg(long, short = 'c', global = true)]
     cache: Option<String>,
 

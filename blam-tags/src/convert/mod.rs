@@ -16128,6 +16128,7 @@ mod x360_cache_conversion {
                             image.height(),
                             image.mipmap_levels(),
                             image.layer_count(),
+                            image.subresource_order(),
                             raw,
                             crate::bitmap::P8Palette::Halo2,
                         ) {

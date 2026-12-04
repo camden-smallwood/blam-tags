@@ -84,7 +84,8 @@ pub struct StringList {
     /// (`scenarios\descriptions\anchor_point`, whose text was cut to its
     /// first string).
     pub damaged_offsets: usize,
-    /// The `substitution pairs` block (Reach on): the (component, property)
+    /// The `substitution pairs` block (Reach, Halo 4, H2A, Halo 5 and Campaign
+    /// Evolved layouts): the (component, property)
     /// names `{cui:…}` bindings are looked up by. Empty where there is none.
     pub pairs: Vec<(String, String)>,
 }
@@ -379,10 +380,11 @@ pub enum StringListEdit {
 }
 
 /// Apply `edits` to `tag`'s string list, in order, and write it back once.
-/// Returns what changed, for the status line.
+/// Returns what changed, for the status line. The game is not consulted:
+/// the tag's own layout says whether it has substitution pairs to rebuild.
 pub fn apply_string_list_edits(
     tag: &mut TagFile,
-    game: Option<GameId>,
+    _game: Option<GameId>,
     edits: &[StringListEdit],
 ) -> Result<String, String> {
     let mut list = read_string_list(tag).ok_or("the tag is not a string list")?;
@@ -391,15 +393,18 @@ pub fn apply_string_list_edits(
         summary = edit_list(&mut list, edit)?;
     }
     write_string_list(tag, &list)?;
-    if game == Some(GameId::HaloReach) {
-        rebuild_substitution_pairs(tag, &list)?;
-    }
+    // Every tool whose layout has the block rebuilds it from the text on
+    // import (Reach's, and Halo 4's and H2A's, whose shipped pairs are
+    // exactly the bindings of their text), so the block decides, not the game.
+    rebuild_substitution_pairs(tag, &list)?;
     Ok(summary)
 }
 
 const SUBSTITUTION_PAIRS: &str = "substitution pairs";
 const FIRST_STRING_ID: &str = "first string id";
 const SECOND_STRING_ID: &str = "second string id";
+/// Halo 4 on: the `+N`/`-N` offset written after a binding's property.
+const ASSOCIATED_VALUE: &str = "associated value";
 /// The most pairs a list holds (Reach's block definition).
 const MAXIMUM_PAIRS: usize = 2048;
 
@@ -434,6 +439,23 @@ pub fn fold_binding_name(name: &str) -> String {
 /// Reach's tool finds them (`cui_string_parse.cpp`): the scan stops at the
 /// first binding it can't read.
 pub fn cui_bindings(text: &str) -> Vec<(String, String)> {
+    scan_cui_bindings(text, false).into_iter().map(|binding| (binding.component, binding.property)).collect()
+}
+
+/// One `{cui:…}` binding of a string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CuiBinding {
+    pub component: String,
+    pub property: String,
+    /// The `+N`/`-N` written after the property (`{cui:a.b+1}`); 0 without one.
+    pub offset: i32,
+}
+
+/// The bindings of `text`, left to right. With `offsets`, a binding may end
+/// in a sign and digits before its `}`, as Halo 4's and H2A's scanner reads
+/// it (`c_cui_string_scanner::get_next_token`, which Reach's lacks); the
+/// sign alone reads as 0. The scan stops at the first binding it can't read.
+pub fn scan_cui_bindings(text: &str, offsets: bool) -> Vec<CuiBinding> {
     let ident = |text: &str| {
         let mut chars = text.char_indices();
         match chars.next() {
@@ -449,27 +471,51 @@ pub fn cui_bindings(text: &str) -> Vec<(String, String)> {
         let component = ident(body);
         let Some(after) = body[component..].strip_prefix('.') else { break };
         let property = ident(after);
-        let Some(tail) = after[property..].strip_prefix('}') else { break };
+        let mut close = &after[property..];
+        let mut offset = 0;
+        if offsets && close.starts_with(['+', '-']) {
+            let digits = close[1..].find(|c: char| !c.is_ascii_digit()).map_or(close.len(), |at| at + 1);
+            offset = close[..digits].parse().unwrap_or(0);
+            close = &close[digits..];
+        }
+        let Some(tail) = close.strip_prefix('}') else { break };
         if component == 0 || property == 0 {
             break;
         }
-        bindings.push((body[..component].to_owned(), after[..property].to_owned()));
+        bindings.push(CuiBinding {
+            component: body[..component].to_owned(),
+            property: after[..property].to_owned(),
+            offset,
+        });
         rest = tail;
     }
     bindings
 }
 
-/// Rebuild Reach's `substitution pairs` block as its tool does on import
-/// (`import_text.cpp`, 0x14034DAC0): cleared, then every `{cui:…}` binding
+/// Rebuild the `substitution pairs` block as the tools do on import (Reach's
+/// `import_text.cpp`, 0x14034DAC0): cleared, then every `{cui:…}` binding
 /// of every string's every language, in that order, each (component,
-/// property) once, at most 2048.
+/// property) once, at most 2048. Where the pair has an `associated value`
+/// (Halo 4 on), bindings are read with their offsets and the pair keeps the
+/// offset of its first binding; the game looks pairs up by (component,
+/// property) alone (`string_list_find_substitution_pair`). A layout without
+/// the block is left alone.
 pub fn rebuild_substitution_pairs(tag: &mut TagFile, list: &StringList) -> Result<(), String> {
-    let mut pairs: Vec<(String, String)> = Vec::new();
+    let has_values = {
+        let root = tag.root();
+        let Some(block) = root.field_path(SUBSTITUTION_PAIRS).and_then(|field| field.as_block()) else {
+            return Ok(());
+        };
+        let definition = block.definition().struct_definition();
+        let found = definition.fields().any(|field| crate::clean_field_name(field.name()) == ASSOCIATED_VALUE);
+        found
+    };
+    let mut pairs: Vec<(String, String, i32)> = Vec::new();
     for text in list.entries.iter().flat_map(|entry| entry.texts.iter().flatten()) {
-        for (component, property) in cui_bindings(text) {
-            let pair = (fold_binding_name(&component), fold_binding_name(&property));
-            if pairs.len() < MAXIMUM_PAIRS && !pairs.contains(&pair) {
-                pairs.push(pair);
+        for binding in scan_cui_bindings(text, has_values) {
+            let (first, second) = (fold_binding_name(&binding.component), fold_binding_name(&binding.property));
+            if pairs.len() < MAXIMUM_PAIRS && !pairs.iter().any(|(a, b, _)| *a == first && *b == second) {
+                pairs.push((first, second, binding.offset));
             }
         }
     }
@@ -484,10 +530,14 @@ pub fn rebuild_substitution_pairs(tag: &mut TagFile, list: &StringList) -> Resul
     while block.len() < pairs.len() {
         block.add_element();
     }
-    for (index, (first, second)) in pairs.into_iter().enumerate() {
+    for (index, (first, second, value)) in pairs.into_iter().enumerate() {
         let mut element = block.element_mut(index).ok_or("substitution pair out of range")?;
         set(&mut element, FIRST_STRING_ID, TagFieldData::StringId(StringIdData { string: first }))?;
         set(&mut element, SECOND_STRING_ID, TagFieldData::StringId(StringIdData { string: second }))?;
+        // Set on every element, so a kept element can't carry an old value.
+        if has_values {
+            set(&mut element, ASSOCIATED_VALUE, TagFieldData::LongInteger(value))?;
+        }
     }
     Ok(())
 }

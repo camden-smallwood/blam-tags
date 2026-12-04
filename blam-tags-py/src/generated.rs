@@ -277,7 +277,7 @@ impl PyMatrix4 {
     fn new(m: Vec<Vec<f32>>) -> PyResult<Self> { Ok(Self(blam_tags::math::Matrix4 { m: __seq_to_array::<_, 4>(m.into_iter().map(|v| Ok(__seq_to_array::<_, 4>(v)?)).collect::<PyResult<Vec<_>>>()?)? })) }
     #[classattr]
     #[allow(non_snake_case)]
-    fn IDENTITY() -> Self { Self(blam_tags::math::Matrix4::IDENTITY) }
+    fn IDENTITY() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::Matrix4::IDENTITY))?.into_any())) }
     /// The translation column (`m[*][3]`).
     fn translation(&self) -> Vec<f32> { self.0.translation().to_vec() }
     /// Build `T * R * S` from a translation, rotation quaternion and a
@@ -546,7 +546,7 @@ impl PyRealOrientation {
     fn new(rotation: PyRealQuaternion, translation: PyRealPoint3d, scale: f32) -> Self { Self(blam_tags::math::RealOrientation { rotation: rotation.0, translation: translation.0, scale: scale }) }
     #[classattr]
     #[allow(non_snake_case)]
-    fn IDENTITY() -> Self { Self(blam_tags::math::RealOrientation::IDENTITY) }
+    fn IDENTITY() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::RealOrientation::IDENTITY))?.into_any())) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
 }
@@ -638,7 +638,7 @@ impl PyRealPoint2d {
     fn new(x: f32, y: f32) -> Self { Self(blam_tags::math::RealPoint2d { x: x, y: y }) }
     #[classattr]
     #[allow(non_snake_case)]
-    fn ZERO() -> Self { Self(blam_tags::math::RealPoint2d::ZERO) }
+    fn ZERO() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::RealPoint2d::ZERO))?.into_any())) }
     /// Treat this point's coordinates as a free vector. Useful when
     /// you need vector arithmetic on a coordinate triple that the
     /// schema modeled as a point.
@@ -689,7 +689,7 @@ impl PyRealPoint3d {
     fn new(x: f32, y: f32, z: f32) -> Self { Self(blam_tags::math::RealPoint3d { x: x, y: y, z: z }) }
     #[classattr]
     #[allow(non_snake_case)]
-    fn ZERO() -> Self { Self(blam_tags::math::RealPoint3d::ZERO) }
+    fn ZERO() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::RealPoint3d::ZERO))?.into_any())) }
     /// Treat this point's coordinates as a free vector. Useful when
     /// you need vector arithmetic on a coordinate triple that the
     /// schema modeled as a point — and for converting an offset that
@@ -748,7 +748,7 @@ impl PyRealQuaternion {
     fn new(i: f32, j: f32, k: f32, w: f32) -> Self { Self(blam_tags::math::RealQuaternion { i: i, j: j, k: k, w: w }) }
     #[classattr]
     #[allow(non_snake_case)]
-    fn IDENTITY() -> Self { Self(blam_tags::math::RealQuaternion::IDENTITY) }
+    fn IDENTITY() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::RealQuaternion::IDENTITY))?.into_any())) }
     /// Component-wise dot product. Used by `nlerp` for short-arc
     /// detection (negative dot → flip one quat to take the shorter
     /// rotational path).
@@ -926,7 +926,7 @@ impl PyRealVector2d {
     fn new(i: f32, j: f32) -> Self { Self(blam_tags::math::RealVector2d { i: i, j: j }) }
     #[classattr]
     #[allow(non_snake_case)]
-    fn ZERO() -> Self { Self(blam_tags::math::RealVector2d::ZERO) }
+    fn ZERO() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::RealVector2d::ZERO))?.into_any())) }
     /// Dot product.
     fn dot(&self, other: PyRealVector2d) -> f32 { self.0.dot(other.0) }
     /// Squared Euclidean length.
@@ -971,7 +971,7 @@ impl PyRealVector3d {
     fn new(i: f32, j: f32, k: f32) -> Self { Self(blam_tags::math::RealVector3d { i: i, j: j, k: k }) }
     #[classattr]
     #[allow(non_snake_case)]
-    fn ZERO() -> Self { Self(blam_tags::math::RealVector3d::ZERO) }
+    fn ZERO() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::RealVector3d::ZERO))?.into_any())) }
     /// Dot product.
     fn dot(&self, other: PyRealVector3d) -> f32 { self.0.dot(other.0) }
     /// Cross product `self × other`.

@@ -57,7 +57,7 @@ pub fn run(
 
     // Validate + compute the preview message via the immutable
     // handle. This also bounds-checks indices before any mutation.
-    let preview = {
+    let (preview, len) = {
         let loaded = ctx.loaded("block")?;
         let block = loaded
             .tag
@@ -89,7 +89,7 @@ pub fn run(
             }
             BlockAction::Add => {
                 refuse_growth()?;
-                format!("add element at [{len}] to {resolved}")
+                (format!("add element at [{len}] to {resolved}"), len)
             }
             BlockAction::Insert => {
                 refuse_growth()?;
@@ -97,7 +97,7 @@ pub fn run(
                 if idx > len {
                     anyhow::bail!("index {} out of range (block has {} elements)", idx, len);
                 }
-                format!("insert element at {resolved}[{idx}]")
+                (format!("insert element at {resolved}[{idx}]"), len)
             }
             BlockAction::Duplicate => {
                 refuse_growth()?;
@@ -105,16 +105,16 @@ pub fn run(
                 if idx >= len {
                     anyhow::bail!("index {} out of range (block has {} elements)", idx, len);
                 }
-                format!("duplicate {resolved}[{idx}] -> [{}]", idx + 1)
+                (format!("duplicate {resolved}[{idx}] -> [{}]", idx + 1), len)
             }
             BlockAction::Delete => {
                 let idx = index.context("delete requires an index argument")?;
                 if idx >= len {
                     anyhow::bail!("index {} out of range (block has {} elements)", idx, len);
                 }
-                format!("delete {resolved}[{idx}]")
+                (format!("delete {resolved}[{idx}]"), len)
             }
-            BlockAction::Clear => format!("clear {resolved} ({len} elements)"),
+            BlockAction::Clear => (format!("clear {resolved} ({len} elements)"), len),
             BlockAction::Swap => {
                 let i = index.context("swap requires two index arguments")?;
                 let j = index2.context("swap requires two index arguments")?;
@@ -124,7 +124,7 @@ pub fn run(
                 if j >= len {
                     anyhow::bail!("index {} out of range (block has {} elements)", j, len);
                 }
-                format!("swap {resolved}[{i}] <-> [{j}]")
+                (format!("swap {resolved}[{i}] <-> [{j}]"), len)
             }
             BlockAction::Move => {
                 let from = index.context("move requires from and to indices")?;
@@ -135,7 +135,7 @@ pub fn run(
                 if to >= len {
                     anyhow::bail!("index {} out of range (block has {} elements)", to, len);
                 }
-                format!("move {resolved}[{from}] -> [{to}]")
+                (format!("move {resolved}[{from}] -> [{to}]"), len)
             }
         }
     };
@@ -175,13 +175,54 @@ pub fn run(
             BlockAction::Move => { block.move_element(index.unwrap(), index2.unwrap()).map_err(out_of_range)?; }
         }
     }
+    // The element operations only move element data: block indices and
+    // block flags that name this block's elements (elsewhere in the tag, or
+    // inside the moved elements) still hold their old numbers. Rewrite them
+    // as the editor does, or they name another element, or none. Without a
+    // game's definitions only each field's declared target is known.
+    let rewritten = match element_remap(action, index, index2, len) {
+        Some(remap) => blam_tags::block_remap::remap_block_index_references(
+            &mut loaded.tag,
+            &resolved,
+            &remap,
+            &blam_tags::index_targets::IndexTargets::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("could not update block references: {error}"))?,
+        None => 0,
+    };
     let commit = loaded.persist(output.map(Path::new))?;
     println!("{preview}");
+    if rewritten > 0 {
+        println!("updated {rewritten} block reference(s) to match");
+    }
     if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
 
     Ok(())
+}
+
+/// How `action` moves the elements of a block of `len`, for repairing the
+/// fields that index it; `None` when no old element moves (an append).
+fn element_remap(
+    action: BlockAction,
+    index: Option<usize>,
+    index2: Option<usize>,
+    len: usize,
+) -> Option<blam_tags::block_remap::BlockElementRemap> {
+    use blam_tags::block_remap::BlockElementRemap as Remap;
+    Some(match action {
+        BlockAction::Count | BlockAction::Add => return None,
+        BlockAction::Insert => {
+            let at = index?;
+            Remap::inserted(len, at, 1).excluding_new_elements(at..at + 1)
+        }
+        BlockAction::Duplicate => Remap::inserted(len, index? + 1, 1),
+        BlockAction::Delete => Remap::deleted(len, index?),
+        BlockAction::Clear => Remap::removed_all(len),
+        BlockAction::Swap => Remap::swapped(len, index?, index2?),
+        BlockAction::Move => Remap::moved(len, index?, index2?),
+    })
 }
 
 /// Whether a block of `len` elements may take one more under a schema cap of
@@ -192,7 +233,19 @@ fn can_grow(len: usize, max_count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::can_grow;
+    use super::{BlockAction, can_grow, element_remap};
+
+    /// A delete moves the elements after it down one, so an index that named
+    /// element 1 must come to name element 0.
+    #[test]
+    fn the_shell_remaps_indices_the_way_its_action_moved_the_elements() {
+        let remap = element_remap(BlockAction::Delete, Some(0), None, 2).unwrap();
+        assert_eq!(remap.map(1), Some(Some(0)));
+        assert_eq!(remap.map(0), Some(None));
+        let remap = element_remap(BlockAction::Move, Some(0), Some(2), 3).unwrap();
+        assert_eq!(remap.map(0), Some(Some(2)));
+        assert!(element_remap(BlockAction::Add, None, None, 3).is_none());
+    }
 
     #[test]
     fn a_block_at_its_schema_maximum_cannot_grow() {

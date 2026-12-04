@@ -24,6 +24,15 @@ def test_associated_constants_are_class_attributes():
     assert (q.i, q.j, q.k, q.w) == (0.0, 0.0, 0.0, 1.0)
 
 
+def test_changing_a_constant_does_not_change_the_constant():
+    q = bt.RealQuaternion.IDENTITY
+    q.w = 0.5
+    assert bt.RealQuaternion.IDENTITY.w == 1.0
+    acc = bt.RealVector3d.ZERO
+    acc.i += 2.0
+    assert bt.RealVector3d.ZERO.i == 0.0
+
+
 def test_methods_round_trip_through_rust():
     a = bt.RealVector3d(1.0, 0.0, 0.0)
     b = bt.RealVector3d(0.0, 1.0, 0.0)

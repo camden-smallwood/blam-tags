@@ -262,6 +262,14 @@ impl LoadedTag {
     /// Write the tag to `dest` (or back to [`Self::path`] if `dest` is
     /// `None`). Clears the dirty flag on success.
     pub fn save(&mut self, dest: Option<&Path>) -> Result<PathBuf> {
+        // A tag out of a monolithic build (`--cache`) carries a cache-relative
+        // path, so a plain save would write a stray file under the working
+        // directory; a big-endian MCC tag has no little-endian round-trip. The
+        // engine owns the list, so the shell refuses exactly what the editor
+        // refuses.
+        if let Some(reason) = self.tag.unsaveable_reason() {
+            anyhow::bail!("cannot save this tag: {reason}");
+        }
         let target = dest.map(Path::to_path_buf).unwrap_or_else(|| self.path.clone());
         // `TagFile::write` truncates the destination first: a save that fails
         // partway through the encode — a value the writer refuses, an I/O error,
@@ -386,6 +394,31 @@ mod persist_tests {
         // out, so it is compared with what was there before, not with `before`.
         assert!(std::fs::read(&path).unwrap() != on_disk, "one-shot mode did not write the change");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod save_refusal_tests {
+    use super::*;
+
+    /// A tag the engine calls unsaveable is refused by `save` and nothing is
+    /// written, rather than written with little-endian chunks around
+    /// big-endian field bytes (or, for a `--cache` tag, to a stray path
+    /// relative to the working directory).
+    #[test]
+    fn an_unsaveable_tag_is_refused_and_nothing_is_written() {
+        let dir = std::env::temp_dir().join(format!("blam-shell-refuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tag.collision_model");
+        let mut tag = TagFile::new("../definitions/halo3_mcc/collision_model.json").expect("a new tag");
+        tag.endian = blam_tags::Endian::Be;
+        let mut loaded = LoadedTag { path: path.clone(), tag, dirty: true, defer: false };
+        let error = loaded.save(None).expect_err("a big-endian MCC tag must be refused");
+        let written = path.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(error.to_string().contains("big-endian"), "{error}");
+        assert!(!written, "a refused save still wrote the file");
+        assert!(loaded.dirty, "a refused save cleared the dirty flag");
     }
 }
 
