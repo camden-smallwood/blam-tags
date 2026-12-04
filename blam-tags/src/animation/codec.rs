@@ -175,6 +175,14 @@ impl<'a> AnimationGroup<'a> {
     pub fn decode(&self) -> Result<AnimationClip, AnimationError> {
         let codec_byte = self.codec_byte.ok_or(AnimationError::NoCodecPayload)?;
         let codec = Codec::from_byte(codec_byte).ok_or(AnimationError::UnknownCodec(codec_byte))?;
+        // Every size below is cast to `usize` and summed into an offset, so a
+        // negative one (the field is editable) would wrap into a huge slice
+        // bound. Refuse it here, once, and add the offsets saturating.
+        if let Some((field, value)) = self.data_sizes.as_ref()
+            .and_then(|d| d.fields.iter().find(|(_, v)| *v < 0))
+        {
+            return Err(AnimationError::NegativeDataSize { field: field.clone(), value: *value });
+        }
         // Some Reach animations have no static rest pose at all —
         // the blob starts directly with an animated codec. Detect via
         // either codec ≠ UncompressedStatic OR (Reach AND data_sizes[0] == 0).
@@ -248,7 +256,7 @@ impl<'a> AnimationGroup<'a> {
         let (animated_tracks, animated_status, animated_codec_size) = if animated_offset >= self.blob.len() || animated_blob_len == 0 {
             (None, AnimatedStreamStatus::NoAnimatedStream, None)
         } else {
-            let anim_end = (animated_offset + animated_blob_len).min(self.blob.len());
+            let anim_end = animated_offset.saturating_add(animated_blob_len).min(self.blob.len());
             let anim_blob = &self.blob[animated_offset..anim_end];
             let anim_byte = anim_blob[0];
             let (tracks, status) = match Codec::from_byte(anim_byte) {
@@ -289,13 +297,13 @@ impl<'a> AnimationGroup<'a> {
             // codec with sizes carried by the named fields.
             let (off, static_total, animated_total) = match layout {
                 SizeLayout::Reach | SizeLayout::Halo2 => {
-                    let cumsum = d.fields.iter().take(2).map(|(_, v)| *v as usize).sum::<usize>();
+                    let cumsum = d.fields.iter().take(2).fold(0usize, |sum, (_, v)| sum.saturating_add(*v as usize));
                     let s = d.fields.get(2).map(|(_, v)| *v as usize).unwrap_or(0);
                     let a = d.fields.get(3).map(|(_, v)| *v as usize).unwrap_or(0);
                     (cumsum, s, a)
                 }
                 SizeLayout::H3 => (
-                    static_size + animated_codec_size?,
+                    static_size.saturating_add(animated_codec_size?),
                     d.get("static_node_flags") as usize,
                     d.get("animated_node_flags") as usize,
                 ),
@@ -312,7 +320,7 @@ impl<'a> AnimationGroup<'a> {
         let movement = self.data_sizes.as_ref().map(|d| {
             let (off, size) = match layout {
                 SizeLayout::Reach | SizeLayout::Halo2 => (
-                    d.fields.iter().take(4).map(|(_, v)| *v as usize).sum::<usize>(),
+                    d.fields.iter().take(4).fold(0usize, |sum, (_, v)| sum.saturating_add(*v as usize)),
                     d.fields.get(4).map(|(_, v)| *v as usize).unwrap_or(0),
                 ),
                 SizeLayout::H3 => {
@@ -320,9 +328,9 @@ impl<'a> AnimationGroup<'a> {
                     let static_total = d.get("static_node_flags") as usize;
                     let animated_total = d.get("animated_node_flags") as usize;
                     let off = static_size
-                        + animated_codec_size.unwrap_or(0)
-                        + static_total
-                        + animated_total;
+                        .saturating_add(animated_codec_size.unwrap_or(0))
+                        .saturating_add(static_total)
+                        .saturating_add(animated_total);
                     (off, m)
                 }
             };
@@ -1526,6 +1534,47 @@ fn f32_at(blob: &[u8], off: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A negative `data sizes` field is refused before any offset is built
+    /// from it. Cast to `usize` it wrapped into a huge section length, and
+    /// summed after a valid static size it made a slice end before its start.
+    #[test]
+    fn a_negative_data_size_is_refused_rather_than_sliced() {
+        let blob = [3u8; 64];
+        let group = AnimationGroup {
+            index: 0,
+            name: None,
+            animation_type: None,
+            frame_info_type: None,
+            frame_count: 1,
+            loop_frame_index: 0,
+            node_count: 1,
+            node_list_checksum: 0,
+            resource_group: 0,
+            resource_group_member: 0,
+            checksum: None,
+            codec_frame_count: None,
+            movement_type: None,
+            data_sizes: Some(super::super::PackedDataSizes {
+                fields: vec![
+                    ("static_node_flags".into(), 0),
+                    ("animated_node_flags".into(), -1),
+                    ("blend_screen_data".into(), 0),
+                ],
+            }),
+            codec_byte: Some(blob[0]),
+            blob: &blob,
+            world_relative: false,
+            object_space_parents: Vec::new(),
+            shared_static: None,
+        };
+        match group.decode() {
+            Err(AnimationError::NegativeDataSize { field, value }) => {
+                assert_eq!((field.as_str(), value), ("animated_node_flags", -1));
+            }
+            other => panic!("a negative size was decoded through: {:?}", other.map(|_| ())),
+        }
+    }
 
     #[test]
     fn angle_axis_quat_identity_for_zero() {

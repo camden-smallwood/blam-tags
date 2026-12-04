@@ -65,6 +65,9 @@ pub enum AnimationError {
     UnsupportedExtendedCodec(u8),
     /// An extended block entry whose stream tag is none of `R`, `T`, `S`.
     UnknownExtendedChannel(u8),
+    /// A `data sizes` field holds a negative byte count. The sizes place
+    /// every section in the blob, so none can be trusted.
+    NegativeDataSize { field: String, value: i64 },
 }
 
 impl std::fmt::Display for AnimationError {
@@ -72,6 +75,7 @@ impl std::fmt::Display for AnimationError {
         match self {
             Self::NotAnAnimationGraph => write!(f, "tag is not a recognizable model_animation_graph (missing `definitions/animations`)"),
             Self::NoCodecPayload => write!(f, "animation has no codec payload (empty blob)"),
+            Self::NegativeDataSize { field, value } => write!(f, "`data sizes` field `{field}` is negative ({value})"),
             Self::UnknownCodec(b) => write!(f, "unknown codec byte 0x{b:02x} (expected 0..=11)"),
             Self::UnsupportedCodec(c) => write!(f, "codec {c:?} not yet supported"),
             Self::TruncatedHeader { codec, want, have } =>
