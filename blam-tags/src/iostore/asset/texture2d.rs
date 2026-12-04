@@ -1139,7 +1139,7 @@ mod tests {
                 cooked: true,
                 serialize_mip_data: Some(true),
                 formats: vec![TexturePlatformData {
-                    format_name: FName::none(),
+                    format_name: FName::none_placeholder(),
                     using_derived_data: false,
                     size_x: width,
                     size_y: height,
@@ -1157,7 +1157,7 @@ mod tests {
                     }],
                     virtual_data: None,
                 }],
-                terminator: FName::none(),
+                terminator: FName::none_placeholder(),
             },
         }
     }

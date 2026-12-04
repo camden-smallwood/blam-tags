@@ -40,6 +40,11 @@ pub trait Ar {
     fn fstring(&mut self, v: &mut FStr) -> Result<()>;
     /// Exactly `n` bytes, uninterpreted.
     fn raw(&mut self, v: &mut Vec<u8>, n: usize) -> Result<()>;
+    /// Exactly `n` bytes from a borrowed slice: what a writer wants, since
+    /// [`Self::raw`]'s `&mut Vec` made every payload write (mips, Nanite root
+    /// data, shader bytecode, physics) clone the whole payload first. A
+    /// reader consumes `n` bytes and refuses them unless they are `v`.
+    fn put_bytes(&mut self, v: &[u8], n: usize) -> Result<()>;
 
     /// How to find a struct layout that is in no `.usmap`.
     ///
@@ -361,6 +366,9 @@ impl Ar for Writer<'_> {
         Ok(())
     }
     fn raw(&mut self, v: &mut Vec<u8>, n: usize) -> Result<()> {
+        self.put_bytes(v, n)
+    }
+    fn put_bytes(&mut self, v: &[u8], n: usize) -> Result<()> {
         if v.len() != n {
             bail!("writer given {} bytes for a {n}-byte field", v.len());
         }
@@ -412,6 +420,14 @@ impl Ar for Reader<'_> {
     }
     fn raw(&mut self, v: &mut Vec<u8>, n: usize) -> Result<()> {
         *v = Reader::take(self, n)?.to_vec();
+        Ok(())
+    }
+    fn put_bytes(&mut self, v: &[u8], n: usize) -> Result<()> {
+        let at = self.o;
+        let read = Reader::take(self, n)?;
+        if read != v {
+            bail!("{n} bytes at {at} are not the bytes expected there");
+        }
         Ok(())
     }
 }
@@ -555,5 +571,22 @@ mod tests {
         let mut w = Writer::new();
         assert!(w.raw(&mut vec![1, 2, 3], 4).is_err());
         assert!(w.raw(&mut vec![1, 2, 3, 4], 4).is_ok());
+    }
+
+    /// A borrowed payload writes the same bytes `raw` did, with the same
+    /// length check, and a reader holds it to them.
+    #[test]
+    fn put_bytes_writes_a_borrowed_payload_with_the_length_check() {
+        let payload = [9u8, 8, 7, 6];
+        let mut w = Writer::new();
+        assert!(w.put_bytes(&payload, 3).is_err());
+        w.put_bytes(&payload, 4).unwrap();
+        let bytes = w.into_bytes();
+        assert_eq!(bytes, payload);
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(&bytes, &names);
+        assert!(r.put_bytes(&[9, 8, 7, 5], 4).is_err(), "a reader refuses other bytes");
+        let mut r = Reader::new(&bytes, &names);
+        r.put_bytes(&payload, 4).unwrap();
     }
 }

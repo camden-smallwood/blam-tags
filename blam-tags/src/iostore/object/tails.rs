@@ -2984,8 +2984,10 @@ pub(super) fn read_static_mesh_buffers(r: &mut Reader, sections: usize) -> Resul
 /// bulk(12 × 148)`.
 ///
 /// **Verified end to end** since `tail_models::StaticMeshTail`: all 15,231
-/// `UStaticMesh` exports decode to values and re-encode byte-identically, which
-/// a drifting reader cannot do. The warning that used to sit here — that
+/// `UStaticMesh` exports decoded to values and re-encoded byte-identically, which
+/// a drifting reader cannot do. (A historical measurement: the corpus example
+/// that made it has been removed; the fixture gate in
+/// `tests/ce_iostore_roundtrip.rs` is what runs now.) The warning that used to sit here — that
 /// something inside `read_static_mesh_buffers` still drifted, on the evidence of
 /// one mesh finishing mid-float — predated the strip-flag conditions being
 /// right, and no longer holds.

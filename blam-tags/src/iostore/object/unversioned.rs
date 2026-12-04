@@ -59,5 +59,5 @@ pub use super::value::{
     SoftObjectPath,
 };
 pub use crate::iostore::asset::mesh_sync::{
-    read_material_slots, MaterialSlot, MeshRef, MeshSyncRegions, Permutation, Region,
+    material_slots_of, read_material_slots, MaterialSlot, MeshRef, MeshSyncRegions, Permutation, Region,
 };

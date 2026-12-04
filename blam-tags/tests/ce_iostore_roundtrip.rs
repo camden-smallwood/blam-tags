@@ -140,6 +140,39 @@ fn every_fixture_export_round_trips() {
     }
 }
 
+/// Every modeled class tail in the fixtures decodes to values and writes the
+/// same bytes back. This is `roundtrip_tail`'s gate: the corpus example that
+/// ran it over every export is gone, and without this nothing called the
+/// models' writers at all, so a writer could drift from its reader unseen.
+#[test]
+fn every_fixture_modeled_tail_round_trips() {
+    use blam_tags::iostore::object::unversioned::{roundtrip_tail, TailContext};
+    let (usmap, classes) = (usmap(), classes());
+    let mut modeled = 0;
+    for name in FIXTURES {
+        let pkg = load(name);
+        for_each_export(&pkg, &usmap, &classes, |i, class, payload, flags, names| {
+            let Ok(parts) = read_export(payload, names, &usmap, class, flags) else { return };
+            let Some(block) = parts.properties() else { return };
+            if parts.tail.is_empty() {
+                return;
+            }
+            let ctx = TailContext {
+                bulk_data: &[],
+                origin: payload.len() - parts.tail.len(),
+                usmap: &usmap,
+                resolver: None,
+                object_flags: flags,
+            };
+            let Some(result) = roundtrip_tail(class, &parts.tail, names, block, ctx) else { return };
+            let out = result.unwrap_or_else(|e| panic!("{name}[{i}] {class}: tail model: {e:#}"));
+            assert_eq!(out, parts.tail, "{name}[{i}] {class}: modeled tail did not re-emit its bytes");
+            modeled += 1;
+        });
+    }
+    assert!(modeled > 0, "no fixture export has a modeled tail, so this gate checks nothing");
+}
+
 /// A package rebuilt from its own re-encoded exports must be byte-identical,
 /// including the four-byte `PACKAGE_FILE_TAG` that sits outside every export's
 /// serial range and is therefore the easiest thing in the format to drop.

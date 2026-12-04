@@ -3806,6 +3806,24 @@ pub fn write_package_mod_container(
     write_combined_mod_container(&[], overrides, &[], out_utoc)
 }
 
+/// The package-store entries `archive`'s own container header holds for the
+/// packages at `uasset_paths`, in order; `None` for one the header does not
+/// list. For carrying packages already in an override container forward,
+/// unchanged, into the container that replaces it.
+pub fn package_store_entries(
+    archive: &IoStoreArchive,
+    uasset_paths: &[&str],
+) -> Result<Vec<Option<StoreEntry>>> {
+    let (_, header) = read_store_header(archive)?;
+    uasset_paths
+        .iter()
+        .map(|path| {
+            let id = archive.chunk_id_for(path)?;
+            Ok(header.get_store_entry(FPackageId(u64::from_le_bytes(id.package_id()))))
+        })
+        .collect()
+}
+
 /// One rebuilt package to install into its existing source container.
 pub struct PackageReplacement<'a> {
     pub uasset_path: &'a str,

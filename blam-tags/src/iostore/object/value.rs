@@ -40,8 +40,15 @@ impl FName {
     pub fn as_str(&self) -> &str {
         &self.text
     }
-    /// `NAME_None` — what a zero-masked or default-constructed name resolves to.
-    pub fn none() -> Self {
+    /// A name that reads as "None" with index 0 and number 0, for display and
+    /// for read-side placeholders that the reader overwrites or that are never
+    /// written (a zero-masked property's value).
+    ///
+    /// It is **not** `NAME_None` as a package spells it: an `FName` is an index
+    /// into the package's name map, and slot 0 is whatever the package put
+    /// first. Anything that will be written takes its `None` from
+    /// [`crate::iostore::object::edit::none_name`], which interns it.
+    pub fn none_placeholder() -> Self {
         FName {
             index: 0,
             number: 0,
@@ -997,7 +1004,7 @@ mod tests {
 
     #[test]
     fn none_is_index_zero() {
-        let n = FName::none();
+        let n = FName::none_placeholder();
         assert_eq!((n.index, n.number), (0, 0));
         assert_eq!(n.as_str(), "None");
     }

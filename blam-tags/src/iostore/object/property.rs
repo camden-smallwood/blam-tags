@@ -405,7 +405,7 @@ pub(super) fn write_value(
         // Anything the reader declined to interpret goes back as it came.
         (_, PropValue::Raw(b)) => {
             let n = b.len();
-            ar.raw(&mut b.clone(), n)
+            ar.put_bytes(&b, n)
         }
         // `FGameplayTagContainer` writes a plain `int32` count then that many
         // `FGameplayTag`s, each just its `FName` — no property header, so like
@@ -844,7 +844,7 @@ mod tests {
         assert!(format!("{refused}").contains("enum name"), "{refused}");
         // At the top level the same property is a plain byte.
         round_trip(&ty, &PropValue::Int(3), false, &[]);
-        round_trip(&ty, &PropValue::Name(FName::none()), true, &["None".to_owned()]);
+        round_trip(&ty, &PropValue::Name(FName::none_placeholder()), true, &["None".to_owned()]);
     }
 
     /// A lazy object pointer is a 16-byte GUID; an `int32` after it must still

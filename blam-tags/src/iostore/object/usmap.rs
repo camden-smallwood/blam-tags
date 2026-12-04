@@ -104,7 +104,17 @@ pub struct Usmap {
     pub enums: Vec<UsmapEnum>,
     pub structs: Vec<UsmapStruct>,
     by_name: HashMap<String, usize>,
+    /// Each flattened schema asked for so far, as `(struct, property,
+    /// array index)` positions, so a struct-typed value or an array of N
+    /// structs does not walk the super chain and sort every struct's
+    /// properties again on every read. Cleared by [`Self::register_struct`],
+    /// the one way a schema changes.
+    flattened: std::sync::RwLock<HashMap<String, Option<FlatPlan>>>,
 }
+
+/// A flattened schema as positions into [`Usmap::structs`]: the struct, the
+/// property within it, and the slot within a static array.
+type FlatPlan = std::sync::Arc<[(u32, u32, u8)]>;
 
 // EUsmapVersion
 const V_PACKAGE_VERSIONING: u8 = 1;
@@ -159,6 +169,8 @@ impl Usmap {
             self.by_name.insert(name.to_string(), self.structs.len());
             self.structs.push(st);
         }
+        // Any cached flattening may run through this struct.
+        self.flattened.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     }
 
     /// Flatten a class's full property schema across the super chain, in
@@ -207,19 +219,46 @@ impl Usmap {
     /// forced this, since a flattened name alone is ambiguous: 133 bool property
     /// names in the engine headers are declared both ways by different structs.
     pub fn flattened_owned_slots(&self, name: &str) -> Option<Vec<(&UsmapProperty, u8, &str)>> {
+        let plan = self.flattened_plan(name)?;
+        Some(
+            plan.iter()
+                .map(|&(structure, property, slot)| {
+                    let owner = &self.structs[structure as usize];
+                    (&owner.properties[property as usize], slot, owner.name.as_str())
+                })
+                .collect(),
+        )
+    }
+
+    /// [`Self::flattened_owned_slots`]' positions for `name`, from the cache
+    /// or walked and cached now.
+    fn flattened_plan(&self, name: &str) -> Option<FlatPlan> {
+        if let Ok(cache) = self.flattened.read()
+            && let Some(plan) = cache.get(name)
+        {
+            return plan.clone();
+        }
+        let plan = self.walk_flattened(name);
+        if let Ok(mut cache) = self.flattened.write() {
+            cache.insert(name.to_owned(), plan.clone());
+        }
+        plan
+    }
+
+    fn walk_flattened(&self, name: &str) -> Option<FlatPlan> {
         // Walk from the most-derived class up to the root, emitting each
         // struct's own properties as we go (derived→base).
-        let mut out: Vec<(&UsmapProperty, u8, &str)> = Vec::new();
-        let mut cur = self.get(name)?;
+        let mut out: Vec<(u32, u32, u8)> = Vec::new();
+        let mut cur = *self.by_name.get(name)?;
         loop {
-            let owner: &str = &cur.name;
+            let structure = &self.structs[cur];
             // Each struct's own properties, in schema-index order, each
             // occupying `array_dim` slots.
-            let mut own: Vec<&UsmapProperty> = cur.properties.iter().collect();
-            own.sort_by_key(|p| p.schema_index);
+            let mut own: Vec<usize> = (0..structure.properties.len()).collect();
+            own.sort_by_key(|&p| structure.properties[p].schema_index);
             for p in own {
-                for i in 0..p.array_dim.max(1) {
-                    out.push((p, i, owner));
+                for i in 0..structure.properties[p].array_dim.max(1) {
+                    out.push((cur as u32, p as u32, i));
                 }
             }
             // A named-but-absent super is NOT the end of the chain. Treating
@@ -229,12 +268,12 @@ impl Usmap {
             // exports — Blueprint classes deriving from the unreflected
             // `XGTGPerformanceOverlayTool` natives — and each read as
             // "present schema index 28 beyond 4 props".
-            match cur.super_name.as_deref() {
-                Some(name) => cur = self.get(name)?,
+            match structure.super_name.as_deref() {
+                Some(name) => cur = *self.by_name.get(name)?,
                 None => break,
             }
         }
-        Some(out)
+        Some(out.into())
     }
 
     /// Parse a `.usmap` from its raw (still-compressed) file bytes.
@@ -341,7 +380,7 @@ impl Usmap {
         if consumed != body.len() {
             bail!("usmap body under/over-read: consumed {consumed} of {}", body.len());
         }
-        Ok(Self { names, enums, structs, by_name })
+        Ok(Self { names, enums, structs, by_name, flattened: Default::default() })
     }
 }
 
@@ -445,6 +484,34 @@ fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String]) -> Result<Propert
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flattened schema is cached, and re-registering a struct the chain
+    /// runs through is seen by the next flattening rather than served stale.
+    #[test]
+    fn a_reregistered_struct_is_seen_by_the_next_flattening() {
+        let mut usmap = Usmap::meteorite().expect("bundled usmap");
+        let prop = |index: u16, name: &str| UsmapProperty {
+            schema_index: index,
+            array_dim: 1,
+            name: name.into(),
+            ty: PropertyType::Int,
+        };
+        usmap.register_struct("CacheProbeBase", None, vec![prop(0, "Base")]);
+        usmap.register_struct("CacheProbe", Some("CacheProbeBase".into()), vec![prop(1, "B"), prop(0, "A")]);
+        let names = |usmap: &Usmap| -> Vec<String> {
+            usmap
+                .flattened_owned_slots("CacheProbe")
+                .unwrap()
+                .into_iter()
+                .map(|(p, _, owner)| format!("{owner}.{}", p.name))
+                .collect()
+        };
+        let first = names(&usmap);
+        assert_eq!(first, ["CacheProbe.A", "CacheProbe.B", "CacheProbeBase.Base"]);
+        assert_eq!(names(&usmap), first, "served from the cache unchanged");
+        usmap.register_struct("CacheProbeBase", None, vec![prop(0, "Other")]);
+        assert_eq!(names(&usmap), ["CacheProbe.A", "CacheProbe.B", "CacheProbeBase.Other"]);
+    }
 
     #[test]
     fn the_shared_meteorite_mappings_are_parsed_once_and_reused() {

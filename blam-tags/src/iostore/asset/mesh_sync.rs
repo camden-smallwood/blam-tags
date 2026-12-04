@@ -4,7 +4,7 @@
 use anyhow::{bail, Context, Result};
 
 use crate::iostore::object::unversioned::{
-    read_export_struct, read_export_struct_len, MeshTransform, PropValue,
+    read_export_struct, read_export_struct_len, MeshTransform, PropValue, PropertyBlock,
 };
 use crate::iostore::object::usmap::Usmap;
 
@@ -61,6 +61,12 @@ pub fn read_material_slots(
     let class = if is_skeletal { "SkeletalMesh" } else { "StaticMesh" };
     let s = read_export_struct(export, names, usmap, class)
         .with_context(|| format!("decoding {class} material slots"))?;
+    Ok(material_slots_of(&s, is_skeletal))
+}
+
+/// [`read_material_slots`] for a mesh export whose property block is already
+/// decoded. Empty when the block has no material array.
+pub fn material_slots_of(s: &PropertyBlock, is_skeletal: bool) -> Vec<MaterialSlot> {
     // `UStaticMesh` names the array `StaticMaterials`; `USkeletalMesh` names it
     // plain `Materials` in this engine version (`SkeletalMaterials` is the older
     // spelling). Missing the live name silently yields zero slots, which reads as
@@ -68,7 +74,7 @@ pub fn read_material_slots(
     let arr_names: &[&str] =
         if is_skeletal { &["Materials", "SkeletalMaterials"] } else { &["StaticMaterials", "Materials"] };
     let Some(arr) = arr_names.iter().find_map(|n| s.get(*n)).and_then(PropValue::as_array) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let mut out = Vec::with_capacity(arr.len());
     for el in arr {
@@ -89,7 +95,7 @@ pub fn read_material_slots(
             .unwrap_or(0);
         out.push(MaterialSlot { slot_name, material_object });
     }
-    Ok(out)
+    out
 }
 
 /// A permutation and the meshes it activates.

@@ -41,6 +41,13 @@ pub fn intern_name(name_map: &mut FNameMap, text: &str) -> FName {
     FName::new(mapped.index(), mapped.number, text)
 }
 
+/// `None` as a name this package can write: interned into its name map, which
+/// appends it if the package does not have it yet. Every default that is going
+/// to be written takes its `None` from here.
+pub fn none_name(name_map: &mut FNameMap) -> FName {
+    intern_name(name_map, "None")
+}
+
 /// The flattened schema for `class`, from whichever source can supply it.
 ///
 /// `read_struct` and `write_value` both fall back to a layout recovered from the
@@ -150,8 +157,17 @@ pub fn editable_schema_slots_with(
 /// values: those can never be zero-masked, but an editor still needs a valid
 /// empty string/container/reference when the user adds an element.  Unknown
 /// property kinds are refused rather than represented by invented bytes.
-pub fn default_value_for_type(ty: &PropertyType, usmap: &Usmap) -> Result<PropValue> {
-    default_value_for_type_in(ty, usmap, false)
+///
+/// A default that holds a name (an `FName` property, an enum inside a container,
+/// a delegate's function) holds `None` interned into `names`: an `FName` is an
+/// index into the package's name map, and index 0 is whatever the package put
+/// there, not `NAME_None`.
+pub fn default_value_for_type(
+    ty: &PropertyType,
+    usmap: &Usmap,
+    names: &mut FNameMap,
+) -> Result<PropValue> {
+    default_value_for_type_in(ty, usmap, false, names)
 }
 
 /// [`default_value_for_type`] with the reader's `in_container` flag.
@@ -165,8 +181,9 @@ pub fn default_value_for_type_in(
     ty: &PropertyType,
     usmap: &Usmap,
     in_container: bool,
+    names: &mut FNameMap,
 ) -> Result<PropValue> {
-    default_value_for_type_in_with(ty, usmap, in_container, None)
+    default_value_for_type_in_with(ty, usmap, in_container, None, names)
 }
 
 /// As [`default_value_for_type_in`], with the package resolver that supplies a
@@ -177,6 +194,7 @@ pub fn default_value_for_type_in_with(
     usmap: &Usmap,
     in_container: bool,
     resolver: Option<&dyn PackageResolver>,
+    names: &mut FNameMap,
 ) -> Result<PropValue> {
     Ok(match ty {
         PropertyType::Bool
@@ -192,11 +210,11 @@ pub fn default_value_for_type_in_with(
         | PropertyType::Object
         | PropertyType::Interface
         | PropertyType::WeakObject
-        | PropertyType::LazyObject
-        | PropertyType::Name => zero_value(ty),
+        | PropertyType::LazyObject => zero_value(ty),
+        PropertyType::Name => PropValue::Name(none_name(names)),
         PropertyType::Byte { .. } | PropertyType::Enum { .. } => {
             if in_container && names_an_enum(ty) {
-                PropValue::Name(FName::none())
+                PropValue::Name(none_name(names))
             } else {
                 zero_value(ty)
             }
@@ -215,7 +233,7 @@ pub fn default_value_for_type_in_with(
         PropertyType::Map(_, _) => PropValue::Map(Vec::new()),
         PropertyType::Delegate => PropValue::Delegate {
             object: 0,
-            function: FName::none(),
+            function: none_name(names),
         },
         PropertyType::MulticastDelegate => PropValue::MulticastDelegate(Vec::new()),
         PropertyType::FieldPath => PropValue::FieldPath {
@@ -789,6 +807,37 @@ mod tests {
         );
     }
 
+    fn test_name_map() -> FNameMap {
+        FNameMap::create_from_names(EMappedNameType::Package, vec!["None".into()])
+    }
+
+    /// A default name is `None` as this package spells it. Index 0 is whatever
+    /// the package put first; writing it as `NAME_None` wrote the right length
+    /// with the wrong bytes.
+    #[test]
+    fn a_default_name_is_the_packages_none_not_index_zero() {
+        let usmap = probe();
+        let mut map = FNameMap::create_from_names(
+            EMappedNameType::Package,
+            vec!["Rocket".into(), "Comet".into(), "None".into()],
+        );
+        let delegate = default_value_for_type(&PropertyType::Delegate, &usmap, &mut map).unwrap();
+        let PropValue::Delegate { function, .. } = delegate else {
+            panic!("a delegate defaulted to {delegate:?}");
+        };
+        assert_eq!((function.index, function.number), (2, 0));
+        let name = default_value_for_type(&PropertyType::Name, &usmap, &mut map).unwrap();
+        assert!(matches!(&name, PropValue::Name(n) if n.index == 2), "{name:?}");
+        assert_eq!(map.len(), 3, "an existing None is reused, not appended");
+
+        // A package without "None" gets it appended, never index 0.
+        let mut map =
+            FNameMap::create_from_names(EMappedNameType::Package, vec!["Rocket".into()]);
+        let name = default_value_for_type(&PropertyType::Name, &usmap, &mut map).unwrap();
+        assert!(matches!(&name, PropValue::Name(n) if n.index == 1 && n == "None"), "{name:?}");
+        assert_eq!(map.names()[1], "None");
+    }
+
     #[test]
     fn editor_defaults_keep_container_element_types() {
         let usmap = probe();
@@ -798,14 +847,14 @@ mod tests {
             Box::new(PropertyType::SoftObject),
         );
         assert!(matches!(
-            default_value_for_type(&array, &usmap).unwrap(),
+            default_value_for_type(&array, &usmap, &mut test_name_map()).unwrap(),
             PropValue::Array(values) if values.is_empty()
         ));
         assert!(matches!(
-            default_value_for_type(&map, &usmap).unwrap(),
+            default_value_for_type(&map, &usmap, &mut test_name_map()).unwrap(),
             PropValue::Map(values) if values.is_empty()
         ));
-        assert!(default_value_for_type(&PropertyType::Unknown(222), &usmap).is_err());
+        assert!(default_value_for_type(&PropertyType::Unknown(222), &usmap, &mut test_name_map()).is_err());
     }
 
     #[test]
@@ -815,7 +864,7 @@ mod tests {
             Box::new(PropertyType::Array(Box::new(PropertyType::Float))),
         );
         let good = PropValue::Map(vec![(
-            PropValue::Name(FName::none()),
+            PropValue::Name(FName::none_placeholder()),
             PropValue::Array(vec![PropValue::Float(1.25)]),
         )]);
         let bad = PropValue::Map(vec![(
@@ -975,10 +1024,15 @@ mod agreement_tests {
     use crate::iostore::object::property::{read_value, write_value};
     use crate::iostore::object::usmap::{PropertyType, Usmap};
     use crate::iostore::object::value::{FName, PropValue, SoftObjectPath};
+    use crate::iostore::package::name_map::{EMappedNameType, FNameMap};
     use std::collections::BTreeSet;
 
     fn names() -> Vec<String> {
         vec!["None".to_owned(), "Rocket".to_owned()]
+    }
+
+    fn name_map(names: &[String]) -> FNameMap {
+        FNameMap::create_from_names(EMappedNameType::Package, names.to_vec())
     }
 
     /// Every distinct property type the bundled Campaign Evolved mappings declare.
@@ -1012,7 +1066,7 @@ mod agreement_tests {
                     inner: Box::new(PropertyType::Byte { enum_name: None }),
                     enum_name: "ELocationBoneSocket".to_owned(),
                 })),
-                PropValue::Array(vec![PropValue::Name(FName::none())]),
+                PropValue::Array(vec![PropValue::Name(FName::none_placeholder())]),
                 false,
             ),
             (
@@ -1020,7 +1074,7 @@ mod agreement_tests {
                 PropertyType::Set(Box::new(PropertyType::Byte {
                     enum_name: Some("EBlendMode".to_owned()),
                 })),
-                PropValue::Set(vec![PropValue::Name(FName::none())]),
+                PropValue::Set(vec![PropValue::Name(FName::none_placeholder())]),
                 false,
             ),
             (
@@ -1038,7 +1092,7 @@ mod agreement_tests {
             (
                 "GameplayTagContainer reads as an array of tag names",
                 PropertyType::Struct("GameplayTagContainer".to_owned()),
-                PropValue::Array(vec![PropValue::Name(FName::none())]),
+                PropValue::Array(vec![PropValue::Name(FName::none_placeholder())]),
                 false,
             ),
             (
@@ -1076,7 +1130,7 @@ mod agreement_tests {
         for ty in &types {
             for container in [false, true] {
                 let depth = if container { "in a container" } else { "at block level" };
-                let default = match default_value_for_type_in(ty, &usmap, container) {
+                let default = match default_value_for_type_in(ty, &usmap, container, &mut name_map(&names)) {
                     Ok(value) => value,
                     Err(error) => {
                         refused.push(format!("{ty:?} {depth}: {error}"));
@@ -1127,7 +1181,7 @@ mod agreement_tests {
         let usmap = Usmap::meteorite().expect("bundled mappings");
         let names = names();
 
-        let asset = default_value_for_type_in(&PropertyType::AssetObject, &usmap, false)
+        let asset = default_value_for_type_in(&PropertyType::AssetObject, &usmap, false, &mut name_map(&names))
             .expect("an asset object is authorable");
         assert!(
             matches!(asset, PropValue::SoftObject(_)),
@@ -1141,7 +1195,7 @@ mod agreement_tests {
             inner: Box::new(PropertyType::Byte { enum_name: None }),
             enum_name: "EBlendMode".to_owned(),
         };
-        let default = default_value_for_type_in(&element, &usmap, true).expect("a default");
+        let default = default_value_for_type_in(&element, &usmap, true, &mut name_map(&names)).expect("a default");
         assert!(
             matches!(default, PropValue::Name(_)),
             "an enum at container depth defaulted to {default:?}; the writer wants a name there"
@@ -1170,7 +1224,7 @@ mod agreement_tests {
         let usmap = Usmap::meteorite().expect("bundled mappings");
         for name in ["PCGPoint", "MovieSceneFloatChannel", "NiagaraVariable"] {
             let ty = PropertyType::Struct(name.to_owned());
-            let error = default_value_for_type_in(&ty, &usmap, false)
+            let error = default_value_for_type_in(&ty, &usmap, false, &mut name_map(&names()))
                 .expect_err(&format!("{name} has its own serializer and should not be authored"));
             assert!(
                 error.to_string().contains("own serializer"),
@@ -1281,6 +1335,10 @@ mod user_defined_struct_tests {
             &usmap,
             false,
             Some(&resolver),
+            &mut crate::iostore::package::name_map::FNameMap::create_from_names(
+                crate::iostore::package::name_map::EMappedNameType::Package,
+                vec!["None".into()],
+            ),
         )
         .expect("an empty UDS block is authorable");
         let PropValue::Struct(mut block) = default else {
@@ -1321,6 +1379,6 @@ mod user_defined_struct_tests {
             property_type_for_slot_with(UDS, slot0, &usmap, None).is_err(),
             "a resolver-less `*_with` call must not succeed by accident",
         );
-        let _ = FName::none();
+        let _ = FName::none_placeholder();
     }
 }

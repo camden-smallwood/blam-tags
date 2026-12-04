@@ -279,7 +279,7 @@ pub(super) fn write_block(
     }
     let header = write_header_inner(&Header { present, leading_empty }, schema_len as usize);
     let n = header.len();
-    ar.raw(&mut header.clone(), n)?;
+    ar.put_bytes(&header, n)?;
 
     for (e, ty, _, is_zero) in plan {
         if is_zero {
@@ -675,9 +675,10 @@ pub(super) fn zero_value(ty: &PropertyType) -> PropValue {
         | PropertyType::WeakObject => PropValue::Object(0),
         // A lazy pointer's zero is the null object GUID.
         PropertyType::LazyObject => PropValue::Native(NativeStruct::Guid([0; 4])),
-        // An `FName` of index 0 is `NAME_None`, whatever the package name map
-        // holds at that slot — the zero is the engine's, not the package's.
-        PropertyType::Name => PropValue::Name(FName::none()),
+        // A zero-masked name is all-zero bytes the file never stores, so this
+        // value is only shown, never written back as index 0. A default that
+        // will be written interns "None" instead (`edit::none_name`).
+        PropertyType::Name => PropValue::Name(FName::none_placeholder()),
         // A zero enum is its underlying integer's zero. A `TEnumAsByte` naming
         // an enum lands here too, via `FByteProperty`.
         PropertyType::Enum { inner, .. } => zero_value(inner),

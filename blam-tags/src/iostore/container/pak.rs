@@ -447,23 +447,39 @@ fn decompress_block(
     Err(IoStoreError::Truncated("unsupported pak compression method"))
 }
 
-/// Open every `.pak` in `dir` and index them by mounted path, so a lookup can
+/// Open every `.pak` under `dir` and index them by mounted path, so a lookup can
 /// span the whole set (a build splits its staged files across many chunks).
+///
+/// Which container wins a file several of them stage is the same answer
+/// [`crate::iostore::world::World`] gives: containers are mounted in Unreal's
+/// priority order ([`crate::iostore::world::compare_mount_paths`], patch `_P`
+/// paks above base paks), the last provider is the active one, subfolders
+/// such as `~mods` are searched, and paths match case-insensitively. A mod
+/// that overrides media is heard, not the base game's copy.
 pub struct PakSet {
     paks: Vec<PakArchive>,
-    /// mounted path -> index into `paks`
-    owner: BTreeMap<String, usize>,
+    /// Lowercased mounted path -> (index into `paks`, the path as cooked).
+    owner: BTreeMap<String, (usize, String)>,
+}
+
+/// A mounted path as [`PakSet`] keys it: forward slashes, lowercased.
+fn pak_set_key(mounted_path: &str) -> String {
+    mounted_path.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// Record that container `index` provides `mounted_path`. Called in mount
+/// order, so a later (higher-priority) container replaces an earlier one.
+fn claim(owner: &mut BTreeMap<String, (usize, String)>, index: usize, mounted_path: &str) {
+    owner.insert(pak_set_key(mounted_path), (index, mounted_path.to_owned()));
 }
 
 impl PakSet {
-    /// Open all `.pak` files directly inside `dir`. Containers that fail to
-    /// open (stub paks with no directory index, for instance) are skipped.
+    /// Open all `.pak` files under `dir`, in mount order. Containers that fail
+    /// to open (stub paks with no directory index, for instance) are skipped.
     pub fn open_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        let mut paths: Vec<_> = std::fs::read_dir(dir.as_ref())?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pak")))
-            .collect();
-        paths.sort();
+        let mut paths = Vec::new();
+        crate::iostore::world::collect_paks(dir.as_ref(), &mut paths)?;
+        paths.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
 
         let mut paks = Vec::new();
         let mut owner = BTreeMap::new();
@@ -471,7 +487,7 @@ impl PakSet {
             let Ok(pak) = PakArchive::open(&p) else { continue };
             let i = paks.len();
             for f in pak.files() {
-                owner.entry(f.mounted_path.clone()).or_insert(i);
+                claim(&mut owner, i, &f.mounted_path);
             }
             paks.push(pak);
         }
@@ -488,29 +504,53 @@ impl PakSet {
         self.paks.is_empty()
     }
 
-    /// Every distinct mounted path across the set.
+    /// Every distinct mounted path across the set, as the winning container
+    /// spells it.
     pub fn paths(&self) -> impl Iterator<Item = &String> {
-        self.owner.keys()
+        self.owner.values().map(|(_, path)| path)
     }
 
-    /// Whether any container provides `mounted_path`.
+    /// Whether any container provides `mounted_path` (case-insensitive).
     pub fn contains(&self, mounted_path: &str) -> bool {
-        self.owner.contains_key(mounted_path)
+        self.owner.contains_key(&pak_set_key(mounted_path))
     }
 
-    /// Read a file by mounted path from whichever container holds it.
+    /// Read a file by mounted path (case-insensitive) from the container that
+    /// wins it.
     pub fn read(&mut self, mounted_path: &str) -> Result<Vec<u8>> {
-        let i = *self
+        let (i, cooked) = self
             .owner
-            .get(mounted_path)
+            .get(&pak_set_key(mounted_path))
+            .cloned()
             .ok_or_else(|| IoStoreError::NotFound(mounted_path.to_string()))?;
-        self.paks[i].read(mounted_path)
+        self.paks[i].read(&cooked)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A patch pak mounts above the base pak whatever their names sort to, and
+    /// the later claim on a file wins, matched case-insensitively. Before, the
+    /// set kept the first provider in lexical order, so a `_P` override of a
+    /// media file played the base game's copy.
+    #[test]
+    fn a_patch_pak_wins_a_file_the_base_pak_also_stages() {
+        let mut paths = vec![
+            std::path::PathBuf::from("Paks/~mods/zzz_P.pak"),
+            std::path::PathBuf::from("Paks/pakchunk0-Windows.pak"),
+        ];
+        paths.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
+        assert!(paths[0].ends_with("pakchunk0-Windows.pak"), "{paths:?}");
+
+        let mut owner = BTreeMap::new();
+        claim(&mut owner, 0, "Meteorite/Content/WwiseAudio/Media/1.wem");
+        claim(&mut owner, 1, "meteorite/content/wwiseaudio/media/1.WEM");
+        let (index, cooked) = &owner[&pak_set_key("Meteorite\\Content\\WwiseAudio\\Media\\1.wem")];
+        assert_eq!(*index, 1, "the higher-priority container wins");
+        assert_eq!(cooked, "meteorite/content/wwiseaudio/media/1.WEM");
+    }
 
     #[test]
     fn mount_normalization_collapses_dot_dot() {

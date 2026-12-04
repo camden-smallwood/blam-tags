@@ -9,8 +9,12 @@
 //! It is the same transformation Phase 1 applied to property values, and it is
 //! done **one class at a time, on demand**. Each conversion is verifiable in a
 //! way a new format model normally is not: the bytes it must reproduce are
-//! already there, so `ce_tail_model_roundtrip` checks the model against the span
-//! it would replace rather than against anyone's reading of the engine.
+//! already there, so a model is checked against the span it would replace
+//! rather than against anyone's reading of the engine. The corpus counts quoted
+//! in this module come from the `ce_tail_model_roundtrip` example, which has
+//! since been removed: they are a historical measurement, not a gate that still
+//! runs. What runs is `every_fixture_modeled_tail_round_trips` in
+//! `tests/ce_iostore_roundtrip.rs`, over the committed fixtures.
 //!
 //! `ce_tail_census` says where the bytes are, and two orderings fall out of it:
 //! a few classes hold most of the 4.77 GiB, while `StaticMeshComponent` and
@@ -150,7 +154,7 @@ impl BulkArray {
         };
         ar.i32(&mut count.to_owned())?;
         let n = self.data.len();
-        ar.raw(&mut self.data.clone(), n)
+        ar.put_bytes(&self.data, n)
     }
 }
 
@@ -848,7 +852,7 @@ pub struct TextureCookedData {
     /// The `NAME_None` that ends the format list, kept as the name it actually
     /// was rather than rebuilt.
     ///
-    /// Its *text* is "None" but its identity is not `FName::none()` — this
+    /// Its *text* is "None" but its identity is not `FName::none_placeholder()` — this
     /// package's name map puts "None" at index 3444, and writing index 0
     /// produced the right length with the wrong four bytes on 8,937 textures.
     /// An `FName` is an index and a number, not a string.
@@ -869,7 +873,7 @@ impl TextureCookedData {
                 cooked,
                 serialize_mip_data: None,
                 formats: Vec::new(),
-                terminator: FName::none(),
+                terminator: FName::none_placeholder(),
             });
         }
         let serialize_mip_data = has_mip_data_flag
@@ -929,7 +933,7 @@ impl TextureCookedData {
             let body = body.into_bytes();
             ar.u64(&mut ((body.len() + 8) as u64))?;
             let n = body.len();
-            ar.raw(&mut body.clone(), n)?;
+            ar.put_bytes(&body, n)?;
         }
         ar.fname(&mut self.terminator.clone())?;
         Ok(())
@@ -940,7 +944,7 @@ impl TexturePlatformData {
     /// The caller owns the format name — it is read before the skip offset that
     /// bounds this block — and assigns it after.
     fn read(r: &mut Reader, ctx: TailContext, mip_data: bool, end: usize) -> Result<Self> {
-        let format_name = FName::none();
+        let format_name = FName::none_placeholder();
         let using_derived_data = r.u8()? != 0;
         if using_derived_data {
             bail!("texture cooked to a derived-data reference, which is not modeled");
@@ -1035,7 +1039,7 @@ impl TexturePlatformData {
                 ar.u8(&mut c.gamma_space.to_owned())?;
                 ar.u64(&mut (c.raw_data.len() as u64))?;
                 let n = c.raw_data.len();
-                ar.raw(&mut c.raw_data.clone(), n)?;
+                ar.put_bytes(&c.raw_data, n)?;
             }
             (None, false) => {}
             _ => bail!("CPU copy presence disagrees with the packed-data bit"),
@@ -1083,7 +1087,7 @@ impl TextureMip {
             ar.i32(&mut self.bulk_index.to_owned())?;
             if let Some(p) = &self.payload {
                 let n = p.len();
-                ar.raw(&mut p.clone(), n)?;
+                ar.put_bytes(&p, n)?;
             }
         }
         ar.i32(&mut self.size_x.to_owned())?;
@@ -1316,7 +1320,7 @@ impl VirtualTextureBuiltData {
             ar.i32(&mut c.bulk_index.to_owned())?;
             if let Some(p) = &c.payload {
                 let n = p.len();
-                ar.raw(&mut p.clone(), n)?;
+                ar.put_bytes(&p, n)?;
             }
         }
         Ok(())
@@ -1806,7 +1810,7 @@ impl NaniteResources {
         ar.i32(&mut self.streamable_pages_index.to_owned())?;
         ar.i32(&mut (self.root_data.len() as i32))?;
         let n = self.root_data.len();
-        ar.raw(&mut self.root_data.clone(), n)?;
+        ar.put_bytes(&self.root_data, n)?;
         write_vec(ar, &self.page_streaming_states)?;
         write_vec(ar, &self.hierarchy_nodes)?;
         write_u32_array(ar, &self.hierarchy_root_offsets)?;
@@ -2134,7 +2138,7 @@ impl StaticMeshTail {
                     ar.i32(&mut l.bulk_index.to_owned())?;
                     if let Some(p) = &l.payload {
                         let n = p.len();
-                        ar.raw(&mut p.clone(), n)?;
+                        ar.put_bytes(&p, n)?;
                     }
                 }
             }
@@ -2190,7 +2194,7 @@ impl StaticMeshTail {
                             }
                             ar.i32(&mut (d.always_loaded_mip.len() as i32))?;
                             let n = d.always_loaded_mip.len();
-                            ar.raw(&mut d.always_loaded_mip.clone(), n)?;
+                            ar.put_bytes(&d.always_loaded_mip, n)?;
                             ar.i32(&mut d.streamable_mips_index.to_owned())?;
                         }
                         None => ar.u32(&mut 0)?,
@@ -2602,11 +2606,11 @@ impl StructTail {
         ar.i32(&mut self.super_struct.to_owned())?;
         write_i32_array(ar, &self.children)?;
         let n = self.field_chain.len();
-        ar.raw(&mut self.field_chain.clone(), n)?;
+        ar.put_bytes(&self.field_chain, n)?;
         ar.i32(&mut self.bytecode_size.to_owned())?;
         ar.i32(&mut (self.script.len() as i32))?;
         let n = self.script.len();
-        ar.raw(&mut self.script.clone(), n)
+        ar.put_bytes(&self.script, n)
     }
 }
 
@@ -3034,7 +3038,7 @@ fn write_pieces(
                 if b.len() != n {
                     bail!("{} bytes for a {n}-byte piece", b.len());
                 }
-                ar.raw(&mut b.clone(), n)?;
+                ar.put_bytes(&b, n)?;
             }
             (TailValue::Guid(g), TailPiece::Guid) => g.clone().serialize(ar)?,
             (TailValue::I32(x), TailPiece::I32) => ar.i32(&mut x.to_owned())?,
@@ -3146,7 +3150,7 @@ impl ChaosPtr {
         ar.i32(&mut tag.to_owned())?;
         if let Some(p) = &self.payload {
             let n = p.len();
-            ar.raw(&mut p.clone(), n)?;
+            ar.put_bytes(&p, n)?;
         }
         Ok(())
     }
@@ -3904,7 +3908,7 @@ impl ShaderMap {
         self.layout_params.clone().serialize(ar)?;
         ar.i32(&mut (self.frozen_image.len() as i32))?;
         let n = self.frozen_image.len();
-        ar.raw(&mut self.frozen_image.clone(), n)?;
+        ar.put_bytes(&self.frozen_image, n)?;
         write_vec(ar, &self.type_dependencies)?;
         ar.i32(&mut (self.shader_types.len() as i32))?;
         ar.i32(&mut (self.vertex_factory_types.len() as i32))?;
@@ -3952,7 +3956,7 @@ impl ShaderMap {
                     for buf in [a, b] {
                         ar.u64(&mut (buf.len() as u64))?;
                         let n = buf.len();
-                        ar.raw(&mut buf.clone(), n)?;
+                        ar.put_bytes(&buf, n)?;
                     }
                 }
             }
@@ -4022,7 +4026,7 @@ impl NiagaraScriptTail {
             ar.i32(&mut res.num_permutations.to_owned())?;
             ar.i32(&mut (res.base_compile_hash.len() as i32))?;
             let n = res.base_compile_hash.len();
-            ar.raw(&mut res.base_compile_hash.clone(), n)?;
+            ar.put_bytes(&res.base_compile_hash, n)?;
             match (&res.shader_map, res.cooked) {
                 (Some(m), true) => match m {
                     Some(map) => {
@@ -4090,7 +4094,7 @@ impl InlineBulkPayload {
         ar.i32(&mut self.bulk_index.to_owned())?;
         if let Some(p) = &self.payload {
             let n = p.len();
-            ar.raw(&mut p.clone(), n)?;
+            ar.put_bytes(&p, n)?;
         }
         Ok(())
     }
@@ -4605,7 +4609,7 @@ impl LevelTail {
                 ar.i32(&mut c.uncompressed_size.to_owned())?;
                 ar.i32(&mut (c.data.len() as i32))?;
                 let n = c.data.len();
-                ar.raw(&mut c.data.clone(), n)?;
+                ar.put_bytes(&c.data, n)?;
             }
         }
         ar.f32(&mut self.volume_distance_field_scale.to_owned())?;
@@ -4799,7 +4803,7 @@ impl AnimSequenceTail {
                     );
                 }
                 let n = s.len();
-                ar.raw(&mut s.clone(), n)?;
+                ar.put_bytes(&s, n)?;
             }
             (None, true) => {}
             _ => bail!("compressed stream presence disagrees with the bulk flag"),
@@ -4876,9 +4880,9 @@ impl DnaAssetTail {
 
     pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
         let n = self.behavior.len();
-        ar.raw(&mut self.behavior.clone(), n)?;
+        ar.put_bytes(&self.behavior, n)?;
         let n = self.geometry.len();
-        ar.raw(&mut self.geometry.clone(), n)
+        ar.put_bytes(&self.geometry, n)
     }
 }
 
@@ -5899,7 +5903,7 @@ impl BodySetupTail {
             ar.fname(&mut f.format.clone())?;
             ar.i32(&mut f.bulk_index.to_owned())?;
             let n = f.payload.len();
-            ar.raw(&mut f.payload.clone(), n)?;
+            ar.put_bytes(&f.payload, n)?;
         }
         Ok(())
     }
@@ -5998,7 +6002,7 @@ impl InlineShaderMaps {
         }
         ar.u32(&mut (self.data.len() as u32))?;
         let n = self.data.len();
-        ar.raw(&mut self.data.clone(), n)
+        ar.put_bytes(&self.data, n)
     }
 }
 
@@ -6462,7 +6466,7 @@ fn roundtrip_tail_exact(
                 write_vec(&mut w, &own.grass_weight_offsets)?;
                 w.i32(&mut (own.height_weight_data.len() as i32))?;
                 let n = own.height_weight_data.len();
-                w.raw(&mut own.height_weight_data.clone(), n)?;
+                w.put_bytes(&own.height_weight_data, n)?;
                 w.u32(&mut own.cooked.to_owned())?;
                 Ok(w.into_bytes())
             })()),
@@ -6579,7 +6583,7 @@ fn roundtrip_tail_exact(
                     w.i32(&mut (*count as i32))?;
                     for v in values {
                         let n = v.len();
-                        w.raw(&mut v.clone(), n)?;
+                        w.put_bytes(&v, n)?;
                     }
                 }
                 w.i32(&mut (parent_keys.len() as i32))?;
@@ -6796,7 +6800,7 @@ fn roundtrip_tail_exact(
                 w.u32(&mut version.to_owned())?;
                 w.u32(&mut ((data.len() + 4) as u32))?;
                 let n = data.len();
-                w.raw(&mut data.clone(), n)?;
+                w.put_bytes(&data, n)?;
                 Ok(w.into_bytes())
             })()),
             "PCGLandscapeCache" => Some((|| {
@@ -6822,8 +6826,8 @@ fn roundtrip_tail_exact(
                 let mut w = super::archive::Writer::with_resolver(ctx.resolver);
                 w.i32(&mut (entries.len() as i32))?;
                 for (key, half, stride, layers, bulk) in &entries {
-                    w.raw(&mut key.clone(), 24)?;
-                    w.raw(&mut half.clone(), 24)?;
+                    w.put_bytes(&key, 24)?;
+                    w.put_bytes(&half, 24)?;
                     w.i32(&mut stride.to_owned())?;
                     w.i32(&mut (layers.len() as i32))?;
                     for n in layers {
@@ -7005,7 +7009,7 @@ fn roundtrip_tail_exact(
                     cls.write(&mut w)?;
                     bp.write(&mut w)?;
                     let n = rigvm.len();
-                    w.raw(&mut rigvm.clone(), n)?;
+                    w.put_bytes(&rigvm, n)?;
                     w.i32(&mut public_functions.to_owned())?;
                     Ok(w.into_bytes())
                 })())

@@ -1286,7 +1286,7 @@ impl TextValue {
                     (Some(c), true) => {
                         ar.i32(&mut (c.len() as i32))?;
                         let n = c.len();
-                        ar.raw(&mut c.clone(), n)?;
+                        ar.put_bytes(&c, n)?;
                     }
                     (None, false) => {}
                     _ => anyhow::bail!("generator contents do not match the generator type"),
@@ -1453,7 +1453,7 @@ impl BulkArray {
         };
         ar.i32(&mut n.to_owned())?;
         let len = self.data.len();
-        ar.raw(&mut self.data.clone(), len)
+        ar.put_bytes(&self.data, len)
     }
 }
 
@@ -1824,7 +1824,7 @@ impl HandWritten {
                     NiagaraPayload::VarData(bytes) => {
                         ar.i32(&mut (bytes.len() as i32))?;
                         let n = bytes.len();
-                        ar.raw(&mut bytes.clone(), n)?;
+                        ar.put_bytes(&bytes, n)?;
                     }
                 }
                 // The payload shape is decided by the struct's *name*, so a
@@ -2285,6 +2285,84 @@ mod tests {
         assert_eq!(r.o, bytes.len(), "{:?} left bytes unread", text.history);
         assert!(text.semantic_eq(&back), "{:?} changed to {:?}", text.history, back.history);
         assert_eq!(write_text(&back), bytes, "{:?} re-wrote differently", text.history);
+    }
+
+    /// Read `bytes` as the hand-written struct `name`, write it back, and
+    /// require every byte consumed and the same bytes out.
+    fn assert_hand_written_round_trips(name: &str, bytes: &[u8]) {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(bytes, &names);
+        let value = HandWritten::read(&mut r, name, usmap, 0)
+            .unwrap_or_else(|e| panic!("{name}: {e:#}"))
+            .unwrap_or_else(|| panic!("{name} is not modeled"));
+        assert_eq!(r.o, bytes.len(), "{name} left bytes unread");
+        let mut w = Writer::new();
+        value.write(&mut w, name, usmap).unwrap_or_else(|e| panic!("{name}: write: {e:#}"));
+        assert_eq!(w.into_bytes(), bytes, "{name} re-wrote differently");
+    }
+
+    fn le(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    #[test]
+    fn a_per_quality_level_round_trips_with_its_overrides() {
+        let bytes = le(&[
+            &1u32.to_le_bytes(),
+            &7i32.to_le_bytes(),
+            &2i32.to_le_bytes(),
+            &1i32.to_le_bytes(),
+            &10i32.to_le_bytes(),
+            &2i32.to_le_bytes(),
+            &20i32.to_le_bytes(),
+        ]);
+        assert_hand_written_round_trips("PerQualityLevelInt", &bytes);
+        assert_hand_written_round_trips("PerQualityLevelFloat", &bytes);
+    }
+
+    /// The mask byte says which fields follow; a partial mask and a full one
+    /// both come back with the same mask and fields.
+    #[test]
+    fn a_pcg_point_round_trips_under_a_partial_and_a_full_mask() {
+        let transform: Vec<u8> = (0..10).flat_map(|i| (i as f64 * 0.5).to_le_bytes()).collect();
+        let three: Vec<u8> = (0..3).flat_map(|i| (i as f64 + 1.0).to_le_bytes()).collect();
+        let four: Vec<u8> = (0..4).flat_map(|i| (i as f64 + 2.0).to_le_bytes()).collect();
+        // Density, bounds max and seed.
+        let partial = le(&[&[0b0010_0101], &transform, &0.25f32.to_le_bytes(), &three, &9i32.to_le_bytes()]);
+        assert_hand_written_round_trips("PCGPoint", &partial);
+        let full = le(&[
+            &[0x7F],
+            &transform,
+            &0.25f32.to_le_bytes(),
+            &three,
+            &three,
+            &four,
+            &0.5f32.to_le_bytes(),
+            &9i32.to_le_bytes(),
+            &77u64.to_le_bytes(),
+        ]);
+        assert_hand_written_round_trips("PCGPoint", &full);
+    }
+
+    #[test]
+    fn font_data_round_trips_with_an_asset_and_with_an_inline_face() {
+        let asset = le(&[&1u32.to_le_bytes(), &5i32.to_le_bytes(), &2i32.to_le_bytes()]);
+        assert_hand_written_round_trips("FontData", &asset);
+        let mut file = Vec::new();
+        fstr_bytes(&mut file, "a.ttf");
+        let inline = le(&[&1u32.to_le_bytes(), &0i32.to_le_bytes(), &file, &[1, 2], &0i32.to_le_bytes()]);
+        assert_hand_written_round_trips("FontData", &inline);
+    }
+
+    #[test]
+    fn a_time_warp_variant_round_trips_as_a_literal_and_as_each_payloadless_type() {
+        let literal = le(&[&1u32.to_le_bytes(), &1.5f64.to_bits().to_le_bytes()]);
+        assert_hand_written_round_trips("MovieSceneTimeWarpVariant", &literal);
+        let fixed_play_rate = le(&[&0u32.to_le_bytes(), &[0]]);
+        assert_hand_written_round_trips("MovieSceneTimeWarpVariant", &fixed_play_rate);
+        let custom = le(&[&0u32.to_le_bytes(), &[1], &9i32.to_le_bytes()]);
+        assert_hand_written_round_trips("MovieSceneTimeWarpVariant", &custom);
     }
 
     #[test]
