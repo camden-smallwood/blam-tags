@@ -108,6 +108,8 @@ fn main() {
                 c = parents_from_links[c as usize].1;
             }
         }
+        // `i` addresses the tag block and the derived parents in step.
+        #[allow(clippy::needless_range_loop)]
         for i in 0..nodes.len() {
             let tag_parent = nodes.element(i).unwrap().read_int_any("parent node index").unwrap_or(-2) as i32;
             if derived[i] != tag_parent {

@@ -472,7 +472,7 @@ impl JmsFile {
         let mut triangles = Vec::with_capacity(mesh.indices.len() / 3);
         for sec in &mesh.sections {
             let slot = mat_slot.get(&sec.material_index).copied().unwrap_or(0);
-            for t in section_indices(&mesh.indices, sec.base_index, sec.num_triangles).chunks_exact(3) {
+            for t in section_indices(&mesh.indices, sec.base_index, sec.num_triangles).as_chunks::<3>().0.iter() {
                 triangles.push(JmsTriangle { material: slot, v: [t[0], t[1], t[2]], region });
             }
         }
@@ -632,7 +632,7 @@ impl JmsFile {
                         });
                         (materials.len() - 1) as i32
                     });
-                for t in section_indices(&part.mesh.indices, sec.base_index, sec.num_triangles).chunks_exact(3) {
+                for t in section_indices(&part.mesh.indices, sec.base_index, sec.num_triangles).as_chunks::<3>().0.iter() {
                     // UE index buffers carry occasional degenerate (collapsed)
                     // triangles; emitting them corrupts Blender's custom-normal
                     // encoder (a zero-area face sharing verts with real faces →
@@ -716,7 +716,7 @@ impl JmsFile {
                     });
                     (materials.len() - 1) as i32
                 });
-            for t in part.mesh.indices.chunks_exact(3) {
+            for t in part.mesh.indices.as_chunks::<3>().0.iter() {
                 if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
                     continue; // drop degenerate UE triangles (see skeletal loop)
                 }
@@ -775,7 +775,7 @@ impl JmsFile {
                         });
                         (materials.len() - 1) as i32
                     });
-                for t in section_indices(&part.mesh.indices, sec.base_index, sec.num_triangles).chunks_exact(3) {
+                for t in section_indices(&part.mesh.indices, sec.base_index, sec.num_triangles).as_chunks::<3>().0.iter() {
                     if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
                         continue;
                     }
@@ -962,7 +962,7 @@ impl JmsFile {
     /// permutation by a LOD geometry index (`super high` down to `super
     /// low`; we export the highest available). Each part carries an
     /// `uncompressed vertices` block — full float position/normal/texcoord
-    /// + two node indices and weights — so no dequantization is needed
+    /// plus two node indices and weights — so no dequantization is needed
     /// (the parallel `compressed vertices` block is the 32-bit-packed
     /// alternate). `triangles` is a triangle strip stored as 3-index
     /// chunks with `-1` (`0xFFFF`) restart/padding. Node indices are
@@ -2125,6 +2125,8 @@ fn derive_child_sibling(nodes: &[JmsNode]) -> (Vec<i32>, Vec<i32>) {
     let mut sibling = vec![-1i32; n];
     for i in 0..n {
         // First child: the first node whose parent is `i`.
+        // `j` is the child recorded, not just an element.
+        #[allow(clippy::needless_range_loop)]
         for j in 0..n {
             if nodes[j].parent as i32 == i as i32 {
                 child[i] = j as i32;
@@ -2133,6 +2135,8 @@ fn derive_child_sibling(nodes: &[JmsNode]) -> (Vec<i32>, Vec<i32>) {
         }
         // Next sibling: the next node after `i` sharing its parent.
         let p = nodes[i].parent;
+        // `j` is the sibling recorded, not just an element.
+        #[allow(clippy::needless_range_loop)]
         for j in (i + 1)..n {
             if nodes[j].parent == p {
                 sibling[i] = j as i32;
@@ -3118,13 +3122,14 @@ fn marker_display_name(
     }
 }
 
+/// The JMS materials, each mesh part's material, and the meshes in emit order.
+type BuiltMaterials = (Vec<JmsMaterial>, HashMap<(usize, usize), i32>, Vec<usize>);
+
 /// Region × permutation walker that builds:
 /// - the JMS material list (one per unique `(shader, perm-region)` cell)
 /// - a `(mesh_index, part_index) → jms_material_index` lookup
 /// - the mesh-emit order (only meshes referenced by some `(region, perm)`)
-fn build_materials(root: &TagStruct<'_>)
-    -> Result<(Vec<JmsMaterial>, HashMap<(usize, usize), i32>, Vec<usize>), JmsError>
-{
+fn build_materials(root: &TagStruct<'_>) -> Result<BuiltMaterials, JmsError> {
     let mats_block = root.field_path("materials").and_then(|f| f.as_block())
         .ok_or(JmsError::MissingField("materials"))?;
     let regions_block = root.field_path("regions").and_then(|f| f.as_block())
@@ -3256,7 +3261,7 @@ fn build_geometry(
             let tris: Vec<(u32, u32, u32)> = if is_strip {
                 strip_to_list_u32(part_indices)
             } else {
-                part_indices.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
+                part_indices.as_chunks::<3>().0.iter().map(|c| (c[0], c[1], c[2])).collect()
             };
 
             for (a, b, c) in tris {
@@ -3394,7 +3399,7 @@ fn append_instance_geometry(
         let tris: Vec<(u32, u32, u32)> = if is_strip {
             strip_to_list_u32(part_indices)
         } else {
-            part_indices.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
+            part_indices.as_chunks::<3>().0.iter().map(|c| (c[0], c[1], c[2])).collect()
         };
 
         for (a, b, c) in tris {
@@ -4024,7 +4029,6 @@ mod campaign_evolved_physics_tests {
     use crate::iostore::IoStoreArchive;
 
     /// Campaign Evolved's `pakchunk0-WinGDK.utoc`, named by `BLAM_TEST_CE_PAK0`.
-
     fn pak0() -> Option<std::path::PathBuf> {
 
         std::env::var_os("BLAM_TEST_CE_PAK0").map(std::path::PathBuf::from)

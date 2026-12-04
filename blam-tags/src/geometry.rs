@@ -269,7 +269,7 @@ pub(crate) fn h2_part_triangles(part: &TagStruct<'_>, indices: &[u16]) -> Vec<(u
         .and_then(|f| f.flag("override triangle list"))
         .is_some_and(|flag| flag.is_set());
     if is_list {
-        range.chunks_exact(3).map(|t| (t[0], t[1], t[2])).collect()
+        range.as_chunks::<3>().0.iter().map(|t| (t[0], t[1], t[2])).collect()
     } else {
         strip_to_list(range)
     }
@@ -660,7 +660,6 @@ mod edge_index_tests {
                 .set(TagFieldData::ShortInteger(value as i16))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
         }
-        drop(root);
         tag
     }
 
@@ -724,7 +723,6 @@ mod edge_index_tests {
             .expect("first bsp2d reference")
             .set(TagFieldData::LongInteger(70_000))
             .expect("a long index is settable");
-        drop(root);
 
         let root = tag.root();
         let leaves = root
@@ -750,7 +748,6 @@ mod edge_index_tests {
             .expect("first bsp2d reference")
             .set(TagFieldData::LongInteger(-1))
             .expect("NONE is settable");
-        drop(root);
 
         let root = tag.root();
         let leaves = root

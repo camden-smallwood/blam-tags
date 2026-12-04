@@ -100,12 +100,12 @@ impl RenderGeometryResource {
         let xn_v_block = read_tag_block(control_data, root + 24)?;
         let xn_i_block = read_tag_block(control_data, root + 36)?;
 
-        let mut me = Self::default();
-        me.pc_vertex_buffers = read_vertex_buffers(control_data, pc_v_block)?;
-        me.pc_index_buffers = read_index_buffers(control_data, pc_i_block)?;
-        me.xenon_vertex_buffers = read_xenon_vertex_buffers(control_data, xn_v_block)?;
-        me.xenon_index_buffers = read_xenon_index_buffers(control_data, xn_i_block)?;
-        Some(me)
+        Some(Self {
+            pc_vertex_buffers: read_vertex_buffers(control_data, pc_v_block)?,
+            pc_index_buffers: read_index_buffers(control_data, pc_i_block)?,
+            xenon_vertex_buffers: read_xenon_vertex_buffers(control_data, xn_v_block)?,
+            xenon_index_buffers: read_xenon_index_buffers(control_data, xn_i_block)?,
+        })
     }
 
     /// Convenience: pick the best vertex-buffer list for this

@@ -1044,7 +1044,7 @@ impl Document {
                     });
                 }
 
-                for tri in indices.chunks_exact(3) {
+                for tri in indices.as_chunks::<3>().0.iter() {
                     jms.triangles.push(JmsTriangle {
                         material,
                         v: [base + tri[0], base + tri[1], base + tri[2]],
@@ -1066,7 +1066,7 @@ impl Document {
     fn read_mat4s(&self, accessor: usize) -> R<Vec<Mat4>> {
         let rows = self.read_floats_wide(accessor, 16)?;
         Ok(rows
-            .chunks_exact(16)
+            .as_chunks::<16>().0.iter()
             .map(|c| {
                 let mut m = IDENTITY;
                 m.copy_from_slice(c);

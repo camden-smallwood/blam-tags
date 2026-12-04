@@ -1312,8 +1312,8 @@ fn chop_fragments<'a>(
 fn quantisation_eps(poly: &[V3]) -> f64 {
     let mut m = 0.0f64;
     for v in poly {
-        for k in 0..3 {
-            m = m.max(v[k].abs());
+        for component in &v[..3] {
+            m = m.max(component.abs());
         }
     }
     m * 4.0 * f32::EPSILON as f64
@@ -1714,10 +1714,6 @@ fn project(p: V3, axis: usize, sign: bool) -> [f64; 2] {
     [p[t[0]], p[t[1]]]
 }
 
-/// A 2D BSP over the surfaces coplanar with one plane in one leaf.
-/// Returns an encoded child: `>= 0` node index, `< 0` surface as
-/// `!surface`.
-
 /// Which side of a 2D line a surface goes.
 ///
 /// Per side, not exclusive: a surface with area on the negative side goes
@@ -1768,6 +1764,9 @@ fn classify2d(
     }
 }
 
+/// A 2D BSP over the surfaces coplanar with one plane in one leaf.
+/// Returns an encoded child: `>= 0` node index, `< 0` surface as
+/// `!surface`.
 fn build_bsp2d(
     bsp: &mut Bsp,
     axis: usize,
@@ -2352,7 +2351,8 @@ fn write_regions(
     report: &mut CollisionReport,
 ) -> R<()> {
     // region -> permutation -> the BSPs under it
-    let mut regions: Vec<(String, Vec<(String, Vec<usize>)>)> = Vec::new();
+    type Permutations = Vec<(String, Vec<usize>)>;
+    let mut regions: Vec<(String, Permutations)> = Vec::new();
     for (i, ((region, perm), _)) in built.iter().enumerate() {
         let r = match regions.iter_mut().find(|(n, _)| n == region) {
             Some(r) => r,
@@ -3406,6 +3406,9 @@ mod real_geometry_tests {
         None
     }
 
+    /// The welded triangles' indices by region, permutation and node.
+    type WeldedGroups = BTreeMap<(String, String, i16), Vec<usize>>;
+
     /// Weld a JMS the way the importer does, then group its triangles
     /// into BSPs on (region, permutation, node).
     ///
@@ -3414,7 +3417,7 @@ mod real_geometry_tests {
     fn welded_groups(
         jms: &JmsFile,
         opts: &CollisionOptions,
-    ) -> (crate::weld::Welded, BTreeMap<(String, String, i16), Vec<usize>>) {
+    ) -> (crate::weld::Welded, WeldedGroups) {
         let s = opts.scale;
         let source: Vec<WeldVertex> = jms
             .vertices
@@ -3546,7 +3549,7 @@ mod real_geometry_tests {
                 ),
             ));
         }
-        rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
         println!("deepest groups:");
         for (_, line) in rows.iter().take(8) {
             println!("  {line}");
@@ -3624,7 +3627,7 @@ mod node_space_tests {
             JmsNode {
                 name: "turret".to_owned(),
                 parent: 0,
-                rotation: RealQuaternion { i: 0.0, j: 0.0, k: 0.70710678, w: 0.70710678 },
+                rotation: RealQuaternion { i: 0.0, j: 0.0, k: std::f32::consts::FRAC_1_SQRT_2, w: std::f32::consts::FRAC_1_SQRT_2 },
                 translation: RealPoint3d { x: 100.0, y: 20.0, z: 0.0 },
             },
         ];

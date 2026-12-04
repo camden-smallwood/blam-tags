@@ -931,6 +931,8 @@ mod tests {
         let q = (RealQuaternion { i: 0.2, j: -0.4, k: 0.1, w: 0.8 }).normalized();
         let m = Matrix4::from_loc_rot_scale(t, q, 2.0);
         let id = m * m.inverse();
+        // Matrix coordinates: `r == c` is the point of the check.
+        #[allow(clippy::needless_range_loop)]
         for r in 0..4 {
             for c in 0..4 {
                 let want = if r == c { 1.0 } else { 0.0 };

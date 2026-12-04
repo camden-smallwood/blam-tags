@@ -452,13 +452,13 @@ pub fn structure_bsp_from_ass_with(
     // a collision mesh under a moved frame moves with it. One copy per
     // placement; an object nothing places is taken as authored.
     let placed_portals = placed_copies(ass, &portal_objects, &placements, &instance_world);
-    let portals: Vec<(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
+    let portals: Vec<(&[crate::ass::AssVertex], &Vec<crate::ass::AssTriangle>)> =
         placed_portals.iter().map(|(v, t)| (&**v, *t)).collect();
     let placed_collision = placed_copies(ass, &collision_objects, &placements, &instance_world);
-    let collision: Vec<(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
+    let collision: Vec<(&[crate::ass::AssVertex], &Vec<crate::ass::AssTriangle>)> =
         placed_collision.iter().map(|(v, t)| (&**v, *t)).collect();
-    let from_render: Vec<(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
-        clusters.iter().map(|m| (m.verts, m.tris)).collect();
+    let from_render: Vec<(&[crate::ass::AssVertex], &Vec<crate::ass::AssTriangle>)> =
+        clusters.iter().map(|m| (m.verts.as_slice(), m.tris)).collect();
     let collision_source = if collision.is_empty() { &from_render } else { &collision };
     if collision.is_empty() {
         report.collision_from_render = true;
@@ -578,7 +578,7 @@ fn weld_collision_soup(
 /// check — no second implementation to keep honest.
 fn write_structure_collision(
     tag: &mut TagFile,
-    meshes: &[(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)],
+    meshes: &[(&[crate::ass::AssVertex], &Vec<crate::ass::AssTriangle>)],
     portals: &[Vec<RealPoint3d>],
     world: [[f32; 2]; 3],
     report: &mut SbspReport,
@@ -686,7 +686,7 @@ const MAX_PORTAL_VERTICES: usize = 128;
 
 /// The ring of each `+portal` mesh, in world units.
 fn portal_rings(
-    portals: &[(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)],
+    portals: &[(&[crate::ass::AssVertex], &Vec<crate::ass::AssTriangle>)],
     report: &mut SbspReport,
 ) -> Vec<Vec<RealPoint3d>> {
     let mut rings: Vec<Vec<RealPoint3d>> = Vec::new();
@@ -951,7 +951,7 @@ fn placed_copies<'a>(
     objects: &[usize],
     placements: &std::collections::BTreeMap<usize, Vec<usize>>,
     world: &[RealOrientation],
-) -> Vec<(std::borrow::Cow<'a, Vec<crate::ass::AssVertex>>, &'a Vec<crate::ass::AssTriangle>)> {
+) -> Vec<(std::borrow::Cow<'a, [crate::ass::AssVertex]>, &'a Vec<crate::ass::AssTriangle>)> {
     use std::borrow::Cow;
     let mut out = Vec::new();
     for &object in objects {
@@ -961,12 +961,12 @@ fn placed_copies<'a>(
             continue;
         };
         match placements.get(&object) {
-            None => out.push((Cow::Borrowed(vertices), triangles)),
+            None => out.push((Cow::Borrowed(vertices.as_slice()), triangles)),
             Some(list) => {
                 for &i in list {
                     let copy = match world.get(i).and_then(Placement::of) {
                         Some(place) => Cow::Owned(vertices.iter().map(|v| place.apply(v)).collect()),
-                        None => Cow::Borrowed(vertices),
+                        None => Cow::Borrowed(vertices.as_slice()),
                     };
                     out.push((copy, triangles));
                 }

@@ -379,14 +379,14 @@ fn read_vbi_slot(mesh: &TagStruct<'_>, slot: usize) -> i64 {
 
 fn decode_u16_be(bytes: &[u8]) -> Vec<u32> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
         .collect()
 }
 
 fn decode_u32_be(bytes: &[u8]) -> Vec<u32> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }

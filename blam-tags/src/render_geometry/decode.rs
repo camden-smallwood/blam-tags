@@ -65,8 +65,8 @@
 //!
 //! Tangent is decoded as `DEC3N` for every format that carries one;
 //! binormal is *never* stored in the buffer — the engine reconstructs
-//! it at render time via `binormal = normalize(cross(normal, tangent))
-//! * sign`, where the sign bit lives in the W slot of UDec4N
+//! it at render time via `binormal = normalize(cross(normal, tangent)) * sign`,
+//! where the sign bit lives in the W slot of UDec4N
 //! positions (`pos.W * 2/3 - 1` ≈ `[-1, +1]`) or UShort4N positions
 //! (`pos.W * 2 - 1`). We synthesize binormal via the same cross product
 //! using `+1` as the sign (no info loss for the JMS export path —

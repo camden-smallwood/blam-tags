@@ -476,6 +476,8 @@ impl AssFile {
             } else {
                 -1
             };
+            // `di` addresses the definition block and its object index in step.
+            #[allow(clippy::needless_range_loop)]
             for di in 0..defs.len() {
                 let def = defs.element(di).unwrap();
                 let object = if collision_only {
@@ -741,6 +743,8 @@ impl AssFile {
         if let (Some(defs), Some(inst_block)) = (defs, inst_block) {
             let mut def_object_index: Vec<Option<i32>> = vec![None; defs.len()];
             let mut content_to_object_index: HashMap<Vec<u8>, i32> = HashMap::new();
+            // `di` addresses the definition block and its object index in step.
+            #[allow(clippy::needless_range_loop)]
             for di in 0..defs.len() {
                 let def = defs.element(di).unwrap();
                 let Some(section) = def.field_path("render info/render data[0]/section").and_then(|f| f.as_struct())
@@ -1324,6 +1328,8 @@ impl AssFile {
 
         // Definition_index → object_index in self.objects[].
         let mut def_object_index: Vec<Option<i32>> = vec![None; defs.len()];
+        // `di` addresses the definition block and its object index in step.
+        #[allow(clippy::needless_range_loop)]
         for di in 0..defs.len() {
             let d = defs.element(di).unwrap();
             let kind = match d.read_int_any("type").unwrap_or(0) {
@@ -1505,7 +1511,7 @@ fn build_cluster_object(
             if count == 0 || start >= indices.len() { return; }
             let end = start.saturating_add(count).min(indices.len());
             let slice = &indices[start..end];
-            for chunk in slice.chunks_exact(3) {
+            for chunk in slice.as_chunks::<3>().0.iter() {
                 tri_pool.push((material_index, chunk[0], chunk[1], chunk[2]));
             }
         };
@@ -1660,7 +1666,7 @@ fn build_h2_section_object(section: &TagStruct<'_>, materials_count: usize) -> A
         let len = index_count(part.read_int_any("strip length").unwrap_or(0));
         if start >= strip_idx.len() { continue; }
         let end = start.saturating_add(len).min(strip_idx.len());
-        for tri in strip_idx[start..end].chunks_exact(3) {
+        for tri in strip_idx[start..end].as_chunks::<3>().0.iter() {
             let (a, b, c) = (tri[0], tri[1], tri[2]);
             let base = verts.len() as u32;
             let mut ok = true;
@@ -1820,6 +1826,8 @@ fn push_environment_objects(root: &TagStruct<'_>, objects: &mut Vec<AssObject>, 
     let env_palette = root.field_path("environment object palette").and_then(|f| f.as_block());
     let (Some(eo), Some(ep)) = (env_objects, env_palette) else { return };
     let mut palette_object_index: Vec<Option<i32>> = vec![None; ep.len()];
+    // `pi` addresses the palette block and its object index in step.
+    #[allow(clippy::needless_range_loop)]
     for pi in 0..ep.len() {
         let pal = ep.element(pi).unwrap();
         let xref = pal.read_tag_ref_path("definition")
@@ -2315,7 +2323,7 @@ fn build_render_model_object(
             let tris: Vec<(u32, u32, u32)> = if is_strip {
                 strip_to_list_u32(slice)
             } else {
-                slice.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
+                slice.as_chunks::<3>().0.iter().map(|c| (c[0], c[1], c[2])).collect()
             };
             for (a, b, c) in tris {
                 if let Some(v) = remap_triangle(vertex_remap, vertices, &raw_v, [a, b, c], bounds) {

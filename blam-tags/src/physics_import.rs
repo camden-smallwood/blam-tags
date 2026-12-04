@@ -302,6 +302,8 @@ impl Shape {
             for (j, out) in out_row.iter_mut().enumerate() {
                 // (R I Rᵀ)_ij
                 let mut sum = 0.0;
+                // Tensor coordinates, shared with the rotation `r(i, a)`.
+                #[allow(clippy::needless_range_loop)]
                 for a in 0..3 {
                     for b in 0..3 {
                         sum += r(i, a) * local.inertia[a][b] * r(j, b);
@@ -1354,6 +1356,8 @@ mod tests {
         ] {
             let p = k.mass_props();
             assert!(p.volume > 0.0);
+            // Tensor coordinates: `a == b` is the point of the check.
+            #[allow(clippy::needless_range_loop)]
             for a in 0..3 {
                 assert!(p.inertia[a][a] > 0.0, "diagonal {a} must be positive");
                 for b in 0..3 {

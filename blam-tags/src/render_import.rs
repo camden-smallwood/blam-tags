@@ -780,7 +780,9 @@ fn write_markers(
     // its region and permutation indices, not into the group's name — the
     // exporter writes scoped names, so keeping the prefix renamed every
     // scoped marker on a round trip.
-    let mut groups: Vec<(String, Vec<(usize, (i8, i8))>)> = Vec::new();
+    // Each marker's index, and its region and permutation scope.
+    type Members = Vec<(usize, (i8, i8))>;
+    let mut groups: Vec<(String, Members)> = Vec::new();
     for (i, m) in jms.markers.iter().enumerate() {
         let (_, _, bare) = crate::jms_generation::marker_scope_tokens(&m.name);
         let name = bare.to_ascii_lowercase();

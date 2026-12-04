@@ -2430,7 +2430,6 @@ pub(crate) fn read_geometry(root: &TagStruct<'_>) -> Result<Geometry, RenderMode
 /// by `structure_bsp`, whose `render geometry` and `decorator instance
 /// buffer` fields both carry this schema.
 pub(crate) fn read_geometry_from(geo: &TagStruct<'_>) -> Geometry {
-    let geo = geo;
     Geometry {
         flags: geo.try_read_flags("runtime flags").unwrap_or_default(),
         meshes: read_meshes_schema(geo),
@@ -2735,9 +2734,9 @@ fn read_default_lightprobe(root: &TagStruct<'_>) -> Option<DefaultLightprobe> {
     fn read_channel(root: &TagStruct<'_>, name: &str) -> Option<[f32; 16]> {
         let arr = root.field(name)?.as_array()?;
         let mut out = [0.0f32; 16];
-        for i in 0..arr.len().min(16) {
+        for (i, coefficient) in out.iter_mut().enumerate().take(arr.len().min(16)) {
             let e = arr.element(i)?;
-            out[i] = e.read_real("coefficient").unwrap_or(0.0);
+            *coefficient = e.read_real("coefficient").unwrap_or(0.0);
         }
         Some(out)
     }
@@ -3371,9 +3370,9 @@ fn read_raw_water_data(
         let triangle_start = triangles.len() as u32;
         for tri in 0..triangles_in_part {
             let mut control_points = [RawWaterControlPoint::default(); 3];
-            for j in 0..3 {
+            for (j, point) in control_points.iter_mut().enumerate() {
                 let off = tri * 3 + j;
-                control_points[j] = RawWaterControlPoint {
+                *point = RawWaterControlPoint {
                     // Water meshes are 16-bit; a widened restart narrows back.
                     regular_idx: raw_index_list[regular_base + off] as u16,
                     water_idx: raw_water_indices[water_base + off],

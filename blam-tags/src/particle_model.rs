@@ -427,7 +427,7 @@ fn read_halo2(tag: &TagFile) -> Result<Vec<ParticleObjectMesh>, JmsError> {
         // `index count` divides by 3, and list decoding scores a 0.966
         // mean face-normal correlation across all 40 tags.
         let tris: Vec<(u32, u32, u32)> = indices[start..end]
-            .chunks_exact(3)
+            .as_chunks::<3>().0.iter()
             .map(|c| (c[0], c[1], c[2]))
             .collect();
 
@@ -530,7 +530,7 @@ fn mesh_to_jms(mesh: &ParticleObjectMesh) -> JmsFile {
 
     let mut vertices: Vec<JmsVertex> = Vec::with_capacity(mesh.indices.len());
     let mut triangles: Vec<JmsTriangle> = Vec::with_capacity(mesh.triangle_count());
-    for corners in mesh.indices.chunks_exact(3) {
+    for corners in mesh.indices.as_chunks::<3>().0.iter() {
         let base = vertices.len() as u32;
         for &i in corners {
             // `compact` guarantees every index is in range.

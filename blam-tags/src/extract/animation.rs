@@ -545,6 +545,8 @@ pub fn halo_bone_reorientation(
     let world_up = RealVector3d { i: 0.0, j: 0.0, k: 1.0 };
     let alt_up = RealVector3d { i: 0.0, j: 1.0, k: 0.0 };
     let mut corr = Vec::with_capacity(n);
+    // `i` is the bone: it feeds `down_dir` and the parent lookups too.
+    #[allow(clippy::needless_range_loop)]
     for i in 0..n {
         // Target world orientation: local +X along the bone, +Z toward world up
         // (falling back to +Y when the bone is near-vertical so the roll stays
