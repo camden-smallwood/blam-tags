@@ -599,7 +599,14 @@ impl TagFile {
     /// Whether this tag retains an extracted Halo 5 container.
     pub fn is_halo5(&self) -> bool {
         #[cfg(feature = "halo5")]
-        matches!(self.container, TagContainer::Halo5(_))
+        {
+            matches!(self.container, TagContainer::Halo5(_))
+        }
+        // Without the feature there is no Halo 5 container to hold.
+        #[cfg(not(feature = "halo5"))]
+        {
+            false
+        }
     }
 
     /// The classic engine (Halo CE / Halo 2) this tag was read as, or
