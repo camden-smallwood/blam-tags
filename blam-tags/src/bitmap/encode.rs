@@ -22,14 +22,17 @@ pub fn pack_from_rgba8(format: BitmapFormat, rgba: &[u8]) -> Option<Vec<u8>> {
         let o = i * 4;
         [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
     };
-    // Rec. 601 luma, matching what the decoders use going the other way.
+    // Rec. 601 luma, for an RGB colour going into one luminance channel. The
+    // weights sum to 256, so a decoded grey (`y, y, y`) packs back to `y`.
     let luma = |p: [u8; 4]| -> u8 {
         ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8
     };
     let mut out = Vec::with_capacity(pixels * 4);
     match format {
         A8 => out.extend((0..pixels).map(|i| px(i)[3])),
-        Y8 | R8 => out.extend((0..pixels).map(|i| luma(px(i)))),
+        Y8 => out.extend((0..pixels).map(|i| luma(px(i)))),
+        // The decoder puts the byte in red alone.
+        R8 => out.extend((0..pixels).map(|i| px(i)[0])),
         // One channel read as both luminance and alpha; the decoder writes it
         // to all four, so any one of them recovers it.
         Ay8 => out.extend((0..pixels).map(|i| px(i)[3])),
@@ -40,20 +43,22 @@ pub fn pack_from_rgba8(format: BitmapFormat, rgba: &[u8]) -> Option<Vec<u8>> {
                 out.push(p[3]);
             }
         }
-        // A signed two-channel normal map. The decoder maps -128..127 onto
-        // 0..255, so this is the same shift back.
+        // A signed two-channel normal map, memory `[U, V]`. The decoder maps
+        // -128..127 onto 0..255 and puts V in red, U in green, so this is the
+        // same shift back in memory order.
         V8u8 => {
             for i in 0..pixels {
                 let p = px(i);
-                out.push(p[0].wrapping_sub(128));
                 out.push(p[1].wrapping_sub(128));
+                out.push(p[0].wrapping_sub(128));
             }
         }
+        // Unsigned, memory `[G, B]`; the decoder copies both unbiased.
         G8b8 => {
             for i in 0..pixels {
                 let p = px(i);
-                out.push(p[1].wrapping_sub(128));
-                out.push(p[2].wrapping_sub(128));
+                out.push(p[1]);
+                out.push(p[2]);
             }
         }
         A8r8g8b8 => {
@@ -117,4 +122,33 @@ pub fn transcode_levels(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitmap::decode::decode_to_rgba8;
+    use crate::bitmap::p8::P8Palette;
+
+    /// Every format this packs is the inverse of its decoder: stored bytes,
+    /// decoded and packed again, come back unchanged. Bytes the decoder cannot
+    /// carry are left out (X8R8G8B8's ignored fourth byte).
+    #[test]
+    fn packing_a_decoded_image_gives_back_its_bytes() {
+        use BitmapFormat::*;
+        let (width, height) = (4u32, 2u32);
+        // A fixed, uneven pattern; every byte value distinct per position.
+        let pattern = |len: usize| -> Vec<u8> {
+            (0..len).map(|i| (i as u32).wrapping_mul(97).wrapping_add(13) as u8).collect()
+        };
+        for format in [A8, Y8, R8, Ay8, A8y8, V8u8, G8b8, A8r8g8b8, X8r8g8b8] {
+            let mut stored = pattern(format.level_bytes(width, height) as usize);
+            if format == X8r8g8b8 {
+                stored.chunks_exact_mut(4).for_each(|p| p[3] = 0xFF);
+            }
+            let rgba = decode_to_rgba8(format, width, height, &stored, P8Palette::Halo2).unwrap();
+            let packed = pack_from_rgba8(format, &rgba).unwrap_or_else(|| panic!("{format:?} packs"));
+            assert_eq!(packed, stored, "{format:?} did not round-trip");
+        }
+    }
 }
