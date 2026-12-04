@@ -73,6 +73,7 @@
 //! downstream exporters recompute face normals anyway).
 
 use super::MeshVertexType;
+use crate::typed_enums::SchemaEnum;
 use crate::math::half_to_f32;
 
 /// Decoded author-format vertex. Layout matches the fields the JMS
@@ -148,7 +149,7 @@ pub fn decode_vertex_buffer(
         MeshVertexType::Skinned => decode_skinned(vertex_count, stride, bytes),
         MeshVertexType::World => decode_world(vertex_count, stride, bytes),
         MeshVertexType::Decorator => decode_decorator(vertex_count, stride, bytes),
-        MeshVertexType::PositionOnly | MeshVertexType::PositionOnlyAlt => {
+        MeshVertexType::PositionOnly | MeshVertexType::PositionOnlyUnderscore => {
             decode_position_only(vertex_count, stride, bytes)
         }
         other => Err(VertexDecodeError::Unsupported(other)),

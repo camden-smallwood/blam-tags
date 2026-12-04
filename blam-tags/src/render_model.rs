@@ -202,8 +202,11 @@ pub enum PerMeshRawDataFlags {
     #[strum(serialize = "indices are quad lists")] IndicesAreQuadLists = 2,
 }
 
-/// `mesh_vertex_type_definition` (char_enum) — full 22-option list.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default,
+/// `mesh_vertex_type_definition` (char_enum): the union of every game's
+/// options. The one vertex-type enum in the crate: the GPU buffer decoder
+/// ([`crate::render_geometry::decode_vertex_buffer`]) dispatches on it too, and
+/// [`crate::render_geometry::MeshVertexType`] is this type.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default,
          num_derive::FromPrimitive, num_derive::ToPrimitive,
          strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(ascii_case_insensitive)]
@@ -244,7 +247,7 @@ pub enum MeshVertexType {
     #[strum(serialize = "structure_instance_imposter")] StructureInstanceImposter = 26,
     #[strum(serialize = "object_instance_imposter")] ObjectInstanceImposter = 27,
     #[strum(serialize = "rigid compressed")] RigidCompressed = 28,
-    #[strum(serialize = "skinned uncompressed", serialize = "skinned compressed")] SkinnedUncompressed = 29,
+    #[strum(serialize = "skinned uncompressed")] SkinnedUncompressed = 29,
     #[strum(serialize = "light volume precompiled", serialize = "light_volume_precompiled")] LightVolumePrecompiled = 30,
     #[strum(serialize = "blendshape_rigid")] BlendshapeRigid = 31,
     #[strum(serialize = "blendshape_rigid_blendshaped")] BlendshapeRigidBlendshaped = 32,
@@ -273,12 +276,17 @@ pub enum MeshVertexType {
     #[strum(serialize = "unused1")] Unused1 = 55,
     // Reach, Halo 4 and H2A end the list with `bink` (on-disk 54 in Halo 4).
     #[strum(serialize = "bink")] Bink = 56,
+    // A `RigidCompressed` vertex with four bone indices and four weights
+    // appended, 24 bytes: Reach's vehicles and bipeds use it where MCC's own
+    // tags use `skinned`. Its own format, not an alias of `skinned
+    // uncompressed`; the buffer decoder depends on telling them apart.
+    #[strum(serialize = "skinned compressed")] SkinnedCompressed = 57,
 }
 
 /// `mesh_transfer_vertex_type_definition` (char_enum). Selects which
 /// PRT entry point the engine remaps to at `render_mesh_part_default @
 /// 0x18069EBC0` via `entry_point_remapping_0[transfer_vector_vertex_type]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default,
          num_derive::FromPrimitive, num_derive::ToPrimitive,
          strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(ascii_case_insensitive)]
@@ -293,6 +301,16 @@ pub enum PrtVertexType {
 
 impl PrtVertexType {
     pub fn is_some(self) -> bool { !matches!(self, Self::None) }
+
+    /// Per-vertex stride in bytes of the PRT data buffer; 0 for no PRT (no
+    /// buffer slot is used).
+    pub fn stride(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Ambient | Self::Linear => 4,
+            Self::Quadratic => 36,
+        }
+    }
 }
 
 /// `mesh_index_buffer_type_definition` (char_enum).
@@ -375,6 +393,8 @@ pub struct RenderModel {
     pub nodes: Vec<Node>,
     pub marker_groups: Vec<MarkerGroup>,
     pub materials: Vec<Material>,
+    /// The raw `render geometry` tree. Empty from [`Self::from_tag`], which
+    /// does not decode it; see [`Self::read_raw_geometry`].
     pub render_geometry: Geometry,
     pub sky_lights: Vec<SkyLight>,
     pub default_lightprobe: Option<DefaultLightprobe>,
@@ -847,6 +867,9 @@ impl RenderModel {
     /// Walk a parsed `render_model` (mode) tag into the schema-faithful
     /// type tree. Use [`Self::derive_render_meshes`] for renderer-ready
     /// (decompressed, strip-decoded) geometry.
+    ///
+    /// [`Self::render_geometry`] is left empty; [`Self::read_raw_geometry`]
+    /// decodes the raw tree for a caller that wants it.
     pub fn from_tag(tag: &TagFile) -> Result<Self, RenderModelError> {
         // Halo CE is a `gbxmodel` (mod2) — a different layout (geometries/parts,
         // a `shaders` block, LOD geometry indices). Synthesize the super-type.
@@ -870,18 +893,27 @@ impl RenderModel {
             nodes: read_nodes(&root)?,
             marker_groups: read_marker_groups(&root),
             materials: read_materials(&root)?,
-            // H2 has no `render geometry` block — its meshes live in `sections`
-            // and are decoded by `derive_render_meshes`. Leave it empty.
-            render_geometry: if matches!(game, Game::Halo2) {
-                Geometry::default()
-            } else {
-                read_geometry(&root)?
-            },
+            // Left empty: decoding it walks every raw vertex, index, PRT blob
+            // and lightmap texcoord, and every reader goes through
+            // `derive_render_meshes` instead, so each vertex was walked twice
+            // for nothing. `read_raw_geometry` decodes it on request.
+            render_geometry: Geometry::default(),
             sky_lights: read_sky_lights(&root),
             default_lightprobe: read_default_lightprobe(&root),
             volume_samples: read_volume_samples(&root),
             default_node_orientations: read_default_node_orientations(&root),
         })
+    }
+
+    /// The raw `render geometry` tree (every mesh, raw vertex, index, PRT
+    /// blob and lightmap texcoord), schema-faithful. [`Self::from_tag`] does
+    /// not decode it, because nothing renders from it; this is the opt-in.
+    /// Halo 2 and Halo CE keep their geometry elsewhere and give an empty one.
+    pub fn read_raw_geometry(tag: &TagFile) -> Result<Geometry, RenderModelError> {
+        if matches!(Game::of(tag), Game::Halo1 | Game::Halo2) {
+            return Ok(Geometry::default());
+        }
+        read_geometry(&tag.root())
     }
 
     /// Decode every mesh into the renderer-facing [`RenderMesh`] layer
@@ -2532,16 +2564,8 @@ fn read_sorting_positions(geo: &TagStruct<'_>) -> Vec<SortingPosition> {
 }
 
 fn read_raw_vertex(v: &TagStruct<'_>) -> RawVertex {
-    let idx_vec = read_array_with(v, "node indices", |e| elem_scalar_i128(e) as u8);
-    let mut node_indices = [0u8; 4];
-    for (k, x) in idx_vec.iter().take(4).enumerate() {
-        node_indices[k] = *x;
-    }
-    let wt_vec = read_array_with(v, "node weights", elem_scalar_f32);
-    let mut node_weights = [0f32; 4];
-    for (k, x) in wt_vec.iter().take(4).enumerate() {
-        node_weights[k] = *x;
-    }
+    let node_indices = read_fixed_array(v, "node indices", |e| elem_scalar_i128(e) as u8);
+    let node_weights = read_fixed_array(v, "node weights", elem_scalar_f32);
     RawVertex {
         position: v.read_point3d("position"),
         texcoord: v.read_point2d("texcoord"),
@@ -2553,6 +2577,23 @@ fn read_raw_vertex(v: &TagStruct<'_>) -> RawVertex {
         node_weights,
         vertex_color: v.read_point3d("vertex color").as_vector(),
     }
+}
+
+/// The first four elements of an inline array straight into a fixed array,
+/// the rest zero, without collecting them into a `Vec` first.
+fn read_fixed_array<T: Copy + Default>(
+    v: &TagStruct<'_>,
+    name: &str,
+    elem: impl Fn(&TagStruct<'_>) -> T,
+) -> [T; 4] {
+    let mut out = [T::default(); 4];
+    if let Some(array) = v.field(name).and_then(|f| f.as_array()) {
+        let elements = (0..array.len()).filter_map(|k| array.element(k));
+        for (slot, element) in out.iter_mut().zip(elements) {
+            *slot = elem(&element);
+        }
+    }
+    out
 }
 
 fn read_per_mesh_temporary(geo: &TagStruct<'_>) -> Vec<PerMeshTemporary> {
@@ -3426,6 +3467,22 @@ fn decode_render_vertex(
 mod tests {
     use super::*;
     use crate::math::{RealOrientation, RealPoint3d, RealQuaternion};
+
+    /// `from_tag` no longer decodes the raw geometry tree nobody reads; it is
+    /// there on request.
+    #[test]
+    fn the_raw_geometry_tree_is_decoded_only_on_request() {
+        let mut tag = TagFile::new("../definitions/halo3_mcc/render_model.json")
+            .expect("a new Halo 3 render_model");
+        tag.root_mut()
+            .field_path_mut("render geometry/meshes")
+            .and_then(|mut field| field.as_block_mut().map(|mut block| block.add_element()))
+            .expect("a meshes block to add to");
+        let model = RenderModel::from_tag(&tag).expect("the tag reads");
+        assert!(model.render_geometry.meshes.is_empty(), "from_tag decoded the raw tree");
+        let raw = RenderModel::read_raw_geometry(&tag).expect("the raw tree reads");
+        assert_eq!(raw.meshes.len(), 1);
+    }
 
     /// Reach's and Halo 4's last vertex and index buffer options resolve to a
     /// variant instead of falling back to the default.

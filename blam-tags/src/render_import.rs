@@ -558,9 +558,10 @@ pub fn render_model_from_jms(
 
     write_nodes(&mut tag, jms)?;
     report.nodes = jms.nodes.len();
-    report.markers = write_markers(&mut tag, jms)?;
+    let regions = region_table(&meshes);
+    report.markers = write_markers(&mut tag, jms, &regions, &mut report.skipped)?;
     report.materials = write_materials(&mut tag, names.len())?;
-    write_regions(&mut tag, &meshes, &mut report)?;
+    write_regions(&mut tag, &regions, &mut report)?;
     write_compression(&mut tag, lo, hi, ulo, uhi)?;
 
     // Ambient transfer, solved once over the whole model rather than
@@ -710,18 +711,83 @@ fn local_transform(jms: &JmsFile, i: usize) -> (RealPoint3d, crate::math::RealQu
     (inv.rotate_point(d), inv * node.rotation)
 }
 
-fn write_markers(tag: &mut TagFile, jms: &JmsFile) -> R<usize> {
+/// Each region and its permutations, with the mesh each permutation draws, in
+/// first-use order: the order `write_regions` writes them in, so a position
+/// here is the region (or permutation) index the tag ends up with.
+type RegionTable = Vec<(String, Vec<(String, usize)>)>;
+
+fn region_table(meshes: &[Mesh]) -> RegionTable {
+    let mut regions: RegionTable = Vec::new();
+    for (mi, m) in meshes.iter().enumerate() {
+        match regions.iter_mut().find(|(n, _)| *n == m.region) {
+            Some((_, perms)) => perms.push((m.permutation.clone(), mi)),
+            None => regions.push((m.region.clone(), vec![(m.permutation.clone(), mi)])),
+        }
+    }
+    regions
+}
+
+/// A marker's `(permutation region)` scope as the region and permutation
+/// indices `regions` assigns, case-folded as section keys are. -1 is "every":
+/// no scope, or a `(region)` scope's permutation. A token that names nothing
+/// in the model also leaves -1, and says so in `skipped`.
+fn marker_scope_indices(
+    marker: &str,
+    regions: &RegionTable,
+    skipped: &mut Vec<String>,
+) -> (i8, i8) {
+    let (permutation, region, _) = crate::jms_generation::marker_scope_tokens(marker);
+    let Some(region) = region else {
+        return (-1, -1);
+    };
+    let Some(region_index) = regions.iter().position(|(name, _)| name.eq_ignore_ascii_case(region))
+    else {
+        skipped.push(format!(
+            "marker '{marker}' names region '{region}', which the model does not have; it is \
+             left on every region"
+        ));
+        return (-1, -1);
+    };
+    let region_index = i8::try_from(region_index).unwrap_or(-1);
+    let Some(permutation) = permutation else {
+        return (region_index, -1);
+    };
+    let permutations = &regions[region_index.max(0) as usize].1;
+    match permutations.iter().position(|(name, _)| name.eq_ignore_ascii_case(permutation)) {
+        Some(index) => (region_index, i8::try_from(index).unwrap_or(-1)),
+        None => {
+            skipped.push(format!(
+                "marker '{marker}' names permutation '{permutation}', which region '{region}' \
+                 does not have; it is left on every permutation"
+            ));
+            (region_index, -1)
+        }
+    }
+}
+
+fn write_markers(
+    tag: &mut TagFile,
+    jms: &JmsFile,
+    regions: &RegionTable,
+    skipped: &mut Vec<String>,
+) -> R<usize> {
     if jms.markers.is_empty() {
         return Ok(0);
     }
     // One group per distinct marker name; Halo's markers are named and a
-    // group collects the instances of one name.
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    // group collects the instances of one name. The name is the bare one: a
+    // `(permutation region)` prefix is the marker's scope, which goes into
+    // its region and permutation indices, not into the group's name — the
+    // exporter writes scoped names, so keeping the prefix renamed every
+    // scoped marker on a round trip.
+    let mut groups: Vec<(String, Vec<(usize, (i8, i8))>)> = Vec::new();
     for (i, m) in jms.markers.iter().enumerate() {
-        let name = m.name.to_ascii_lowercase();
+        let (_, _, bare) = crate::jms_generation::marker_scope_tokens(&m.name);
+        let name = bare.to_ascii_lowercase();
+        let scope = marker_scope_indices(&m.name, regions, skipped);
         match groups.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, v)) => v.push(i),
-            None => groups.push((name, vec![i])),
+            Some((_, v)) => v.push((i, scope)),
+            None => groups.push((name, vec![(i, scope)])),
         }
     }
     let count = jms.markers.len();
@@ -737,12 +803,12 @@ fn write_markers(tag: &mut TagFile, jms: &JmsFile) -> R<usize> {
             let mut mb = fld
                 .as_block_mut()
                 .ok_or_else(|| RenderError::MissingField("markers".into()))?;
-            for &mi in members {
+            for &(mi, (region_index, permutation_index)) in members {
                 let m = &jms.markers[mi];
                 let i = mb.add_element();
                 let mut el = mb.element_mut(i).expect("just added");
-                try_set(&mut el, "region index", TagFieldData::CharInteger(-1));
-                try_set(&mut el, "permutation index", TagFieldData::CharInteger(-1));
+                try_set(&mut el, "region index", TagFieldData::CharInteger(region_index));
+                try_set(&mut el, "permutation index", TagFieldData::CharInteger(permutation_index));
                 try_set(
                     &mut el,
                     "node index",
@@ -784,15 +850,7 @@ fn write_materials(tag: &mut TagFile, count: usize) -> R<usize> {
     })
 }
 
-fn write_regions(tag: &mut TagFile, meshes: &[Mesh], report: &mut RenderReport) -> R<()> {
-    // Region -> its permutations, in first-use order.
-    let mut regions: Vec<(String, Vec<(String, usize)>)> = Vec::new();
-    for (mi, m) in meshes.iter().enumerate() {
-        match regions.iter_mut().find(|(n, _)| *n == m.region) {
-            Some((_, perms)) => perms.push((m.permutation.clone(), mi)),
-            None => regions.push((m.region.clone(), vec![(m.permutation.clone(), mi)])),
-        }
-    }
+fn write_regions(tag: &mut TagFile, regions: &RegionTable, report: &mut RenderReport) -> R<()> {
     if regions.len() > 16 {
         return Err(RenderError::TooManyRegions(regions.len()));
     }
@@ -801,7 +859,7 @@ fn write_regions(tag: &mut TagFile, meshes: &[Mesh], report: &mut RenderReport) 
 
     let mut root = tag.root_mut();
     with_block(&mut root, "regions", |block| {
-        for (name, perms) in &regions {
+        for (name, perms) in regions {
             let ri = block.add_element();
             let mut r = block.element_mut(ri).expect("just added");
             try_set(&mut r, "name", string_id(name));
@@ -1123,5 +1181,43 @@ fn write_skin(el: &mut crate::TagStructMut<'_>, influences: &[(i16, f32)]) {
                 try_set(&mut slot, "node weight", TagFieldData::Real(w));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod marker_scope_tests {
+    use super::{RegionTable, marker_scope_indices};
+
+    fn regions() -> RegionTable {
+        vec![
+            ("base".to_owned(), vec![("default".to_owned(), 0)]),
+            ("l_pod".to_owned(), vec![("default".to_owned(), 1), ("base".to_owned(), 2)]),
+        ]
+    }
+
+    /// A scoped marker comes out on the region and permutation its prefix
+    /// names, case-folded, instead of on every region with the prefix left in
+    /// its name.
+    #[test]
+    fn a_scoped_marker_resolves_to_the_regions_and_permutations_indices() {
+        let mut skipped = Vec::new();
+        assert_eq!(marker_scope_indices("(BASE l_pod)fx_boost", &regions(), &mut skipped), (1, 1));
+        assert_eq!(marker_scope_indices("(l_pod)fx_boost", &regions(), &mut skipped), (1, -1));
+        assert_eq!(marker_scope_indices("fx_boost", &regions(), &mut skipped), (-1, -1));
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn a_scope_naming_nothing_in_the_model_stays_global_and_is_reported() {
+        let mut skipped = Vec::new();
+        assert_eq!(marker_scope_indices("(nowhere)fx", &regions(), &mut skipped), (-1, -1));
+        assert_eq!(marker_scope_indices("(ghost base)fx", &regions(), &mut skipped), (0, -1));
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+    }
+
+    #[test]
+    fn the_group_name_is_the_bare_marker_name() {
+        let (_, _, bare) = crate::jms_generation::marker_scope_tokens("(base l_pod)fx_boost");
+        assert_eq!(bare, "fx_boost");
     }
 }

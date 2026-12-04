@@ -258,6 +258,26 @@ impl RealOrientation {
         translation: RealPoint3d::ZERO,
         scale: 1.0,
     };
+
+    /// `self` applied after `child`: the orientation of something placed
+    /// at `child` relative to a frame that sits at `self`. Rotations
+    /// multiply with `self` on the left, scales multiply, and the child's
+    /// translation is turned and scaled by `self` before `self`'s own is
+    /// added. This is the engine's orientation product as tool uses it to
+    /// chain an ASS instance onto its parent and its pivot onto it.
+    pub fn multiply(self, child: Self) -> Self {
+        let t = child.translation;
+        let turned = self.rotation.rotate(RealVector3d { i: t.x, j: t.y, k: t.z });
+        RealOrientation {
+            rotation: self.rotation * child.rotation,
+            translation: RealPoint3d {
+                x: self.translation.x + self.scale * turned.i,
+                y: self.translation.y + self.scale * turned.j,
+                z: self.translation.z + self.scale * turned.k,
+            },
+            scale: self.scale * child.scale,
+        }
+    }
 }
 
 impl Default for RealOrientation {

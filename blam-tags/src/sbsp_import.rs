@@ -40,7 +40,7 @@
 use std::path::Path;
 
 use crate::ass::{AssFile, AssObjectPayload};
-use crate::math::{RealPoint2d, RealPoint3d, RealVector3d};
+use crate::math::{RealOrientation, RealPoint2d, RealPoint3d, RealVector3d};
 use crate::tag_writer::try_set;
 use crate::{TagFieldData, TagFile};
 
@@ -252,10 +252,10 @@ pub fn structure_bsp_from_ass_with(
     let mut meshes: Vec<(usize, &Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
         Vec::new();
     let mut with_geometry = 0usize;
-    let mut collision: Vec<(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
-        Vec::new();
-    let mut portals: Vec<(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
-        Vec::new();
+    // Portal and collision objects, by index: they are placed below,
+    // once the instance transforms are known.
+    let mut collision_objects: Vec<usize> = Vec::new();
+    let mut portal_objects: Vec<usize> = Vec::new();
     for (i, o) in ass.objects.iter().enumerate() {
         let AssObjectPayload::Mesh { vertices, triangles } = &o.payload else { continue };
         if vertices.is_empty() || triangles.is_empty() {
@@ -280,12 +280,12 @@ pub fn structure_bsp_from_ass_with(
             MeshRole::Render => meshes.push((i, vertices, triangles)),
             MeshRole::Portal => {
                 report.portals += 1;
-                portals.push((vertices, triangles));
+                portal_objects.push(i);
             }
             MeshRole::Weather => report.weather += 1,
             MeshRole::Collision => {
                 report.collision_meshes += 1;
-                collision.push((vertices, triangles));
+                collision_objects.push(i);
             }
         }
     }
@@ -305,9 +305,10 @@ pub fn structure_bsp_from_ass_with(
     // once is written as a cluster too. Ignoring it left 209 of armory's
     // placements at the origin instead of where they belong.
     let placements = instance_placements(ass);
+    let instance_world = instance_world_orientations(ass);
     let authored: Vec<usize> = meshes.iter().map(|(object, _, _)| *object).collect();
     let instanced_pre = if opts.instanced_geometry {
-        instanced_objects(ass, &authored, &placements)
+        instanced_objects(&instance_world, &authored, &placements)
     } else {
         Default::default()
     };
@@ -323,7 +324,7 @@ pub fn structure_bsp_from_ass_with(
             if opts.instanced_geometry && instanced_pre.contains(object) {
                 return None; // the placement block carries it instead
             }
-            list.first().and_then(|&i| ass.instances.get(i)).and_then(Placement::of)
+            list.first().and_then(|&i| instance_world.get(i)).and_then(Placement::of)
         })
         .collect();
     let split: Vec<Vec<(Vec<crate::ass::AssVertex>, Vec<crate::ass::AssTriangle>)>> = meshes
@@ -373,7 +374,7 @@ pub fn structure_bsp_from_ass_with(
     // made here.
     let piece_objects: Vec<usize> = meshes.iter().map(|m| m.object).collect();
     let instanced = if opts.instanced_geometry {
-        instanced_objects(ass, &piece_objects, &placements)
+        instanced_objects(&instance_world, &piece_objects, &placements)
     } else {
         Default::default()
     };
@@ -445,6 +446,18 @@ pub fn structure_bsp_from_ass_with(
     // sealed world is the level's own surfaces, which is what tool
     // derives it from too — without this they imported with no collision
     // at all, and so no partition either.
+    //
+    // Portals and collision sit where their instances put them, as the
+    // render geometry does: tool bakes every mesh instance's world
+    // orientation into its vertices whatever its material, so a portal or
+    // a collision mesh under a moved frame moves with it. One copy per
+    // placement; an object nothing places is taken as authored.
+    let placed_portals = placed_copies(ass, &portal_objects, &placements, &instance_world);
+    let portals: Vec<(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
+        placed_portals.iter().map(|(v, t)| (&**v, *t)).collect();
+    let placed_collision = placed_copies(ass, &collision_objects, &placements, &instance_world);
+    let collision: Vec<(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
+        placed_collision.iter().map(|(v, t)| (&**v, *t)).collect();
     let from_render: Vec<(&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
         clusters.iter().map(|m| (m.verts, m.tris)).collect();
     let collision_source = if collision.is_empty() { &from_render } else { &collision };
@@ -471,7 +484,7 @@ pub fn structure_bsp_from_ass_with(
     if !portal_rings.is_empty() {
         write_portal_block(&mut tag, &portal_rings, &mut report)?;
     }
-    write_instanced_geometry(&mut tag, ass, &definitions, &placements, &mut report)?;
+    write_instanced_geometry(&mut tag, &instance_world, &definitions, &placements, &mut report)?;
 
     // The partition needs both: the tree supplies the leaves, and the
     // portals are what divides the clusters they are filed under.
@@ -777,22 +790,14 @@ struct Placement {
 }
 
 impl Placement {
-    /// `None` when the instance does not move anything, so the common
+    /// `None` when the orientation does not move anything, so the common
     /// case copies no vertices.
-    fn of(inst: &crate::ass::AssInstance) -> Option<Self> {
-        let q = &inst.local_rotation;
-        let t = &inst.local_translation;
-        let still = (inst.local_scale - 1.0).abs() <= 1e-6
-            && t.x.abs() <= 1e-6
-            && t.y.abs() <= 1e-6
-            && t.z.abs() <= 1e-6
-            && q.i.abs() <= 1e-6
-            && q.j.abs() <= 1e-6
-            && q.k.abs() <= 1e-6
-            && (q.w.abs() - 1.0).abs() <= 1e-6;
-        if still {
+    fn of(o: &RealOrientation) -> Option<Self> {
+        if !moves(o, 1e-6) {
             return None;
         }
+        let q = &o.rotation;
+        let t = &o.translation;
         let (x, y, z, w) = (q.i, q.j, q.k, q.w);
         let (xx, yy, zz) = (x * x, y * y, z * z);
         let (xy, xz, yz) = (x * y, x * z, y * z);
@@ -804,7 +809,7 @@ impl Placement {
                 [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
             ],
             translation: [t.x, t.y, t.z],
-            scale: inst.local_scale,
+            scale: o.scale,
         })
     }
 
@@ -848,22 +853,128 @@ fn instance_placements(ass: &AssFile) -> std::collections::BTreeMap<usize, Vec<u
     out
 }
 
-/// Does this placement move its object?
-fn moves_it(ass: &AssFile, list: &[usize]) -> bool {
-    list.iter().any(|&i| {
-        ass.instances.get(i).is_some_and(|inst| {
-            let q = &inst.local_rotation;
-            let t = &inst.local_translation;
-            (inst.local_scale - 1.0).abs() > 1e-5
-                || t.x.abs() > 1e-5
-                || t.y.abs() > 1e-5
-                || t.z.abs() > 1e-5
-                || q.i.abs() > 1e-5
-                || q.j.abs() > 1e-5
-                || q.k.abs() > 1e-5
-                || (q.w.abs() - 1.0).abs() > 1e-5
+/// Where each instance puts its geometry, in ASS units: tool's
+/// geometry-to-world orientation.
+///
+/// An instance's `parent_id` is the *index* of its parent in the
+/// instance list (tool range-checks it against the instance count and
+/// indexes the list with it; the unique id plays no part), or -1 for a
+/// root. Tool chains the object orientations down from the roots, each
+/// one the parent's times the instance's own local orientation, and
+/// then places the geometry at that times the pivot. The pivot moves
+/// only the instance's own geometry: children chain from the object
+/// orientation, not from the pivoted one.
+///
+/// A parent index out of range, or a loop, is taken as a root. Tool
+/// refuses the first when it reads the file and never reaches an
+/// instance in the second.
+fn instance_world_orientations(ass: &AssFile) -> Vec<RealOrientation> {
+    let local = |inst: &crate::ass::AssInstance| RealOrientation {
+        rotation: inst.local_rotation,
+        translation: inst.local_translation,
+        scale: inst.local_scale,
+    };
+    let count = ass.instances.len();
+    let mut object: Vec<Option<RealOrientation>> = vec![None; count];
+    for start in 0..count {
+        if object[start].is_some() {
+            continue;
+        }
+        // Walk up to the first resolved ancestor (or a root), then come
+        // back down composing.
+        let mut chain: Vec<usize> = vec![start];
+        loop {
+            let at = chain[chain.len() - 1];
+            let parent = ass.instances[at].parent_id;
+            if parent < 0 || parent as usize >= count || chain.contains(&(parent as usize)) {
+                break;
+            }
+            if object[parent as usize].is_some() {
+                chain.push(parent as usize);
+                break;
+            }
+            chain.push(parent as usize);
+        }
+        let mut above: Option<RealOrientation> = None;
+        for &i in chain.iter().rev() {
+            if let Some(done) = object[i] {
+                above = Some(done);
+                continue;
+            }
+            let own = local(&ass.instances[i]);
+            let placed = match above {
+                Some(parent) => parent.multiply(own),
+                None => own,
+            };
+            object[i] = Some(placed);
+            above = Some(placed);
+        }
+    }
+    ass.instances
+        .iter()
+        .zip(object)
+        .map(|(inst, o)| {
+            let pivot = RealOrientation {
+                rotation: inst.pivot_rotation,
+                translation: inst.pivot_translation,
+                scale: inst.pivot_scale,
+            };
+            o.unwrap_or(RealOrientation::IDENTITY).multiply(pivot)
         })
-    })
+        .collect()
+}
+
+/// Does this orientation move what it places, past `tolerance`?
+fn moves(o: &RealOrientation, tolerance: f32) -> bool {
+    let q = &o.rotation;
+    let t = &o.translation;
+    (o.scale - 1.0).abs() > tolerance
+        || t.x.abs() > tolerance
+        || t.y.abs() > tolerance
+        || t.z.abs() > tolerance
+        || q.i.abs() > tolerance
+        || q.j.abs() > tolerance
+        || q.k.abs() > tolerance
+        || (q.w.abs() - 1.0).abs() > tolerance
+}
+
+/// Does any of these placements move its object?
+fn moves_it(world: &[RealOrientation], list: &[usize]) -> bool {
+    list.iter().any(|&i| world.get(i).is_some_and(|o| moves(o, 1e-5)))
+}
+
+/// Each of `objects` where its instances put it: one copy per placement,
+/// with the placement baked into the vertices. An object no instance
+/// places is kept as authored, and a placement that moves nothing keeps
+/// the authored vertices without copying them.
+fn placed_copies<'a>(
+    ass: &'a AssFile,
+    objects: &[usize],
+    placements: &std::collections::BTreeMap<usize, Vec<usize>>,
+    world: &[RealOrientation],
+) -> Vec<(std::borrow::Cow<'a, Vec<crate::ass::AssVertex>>, &'a Vec<crate::ass::AssTriangle>)> {
+    use std::borrow::Cow;
+    let mut out = Vec::new();
+    for &object in objects {
+        let Some(crate::ass::AssObjectPayload::Mesh { vertices, triangles }) =
+            ass.objects.get(object).map(|o| &o.payload)
+        else {
+            continue;
+        };
+        match placements.get(&object) {
+            None => out.push((Cow::Borrowed(vertices), triangles)),
+            Some(list) => {
+                for &i in list {
+                    let copy = match world.get(i).and_then(Placement::of) {
+                        Some(place) => Cow::Owned(vertices.iter().map(|v| place.apply(v)).collect()),
+                        None => Cow::Borrowed(vertices),
+                    };
+                    out.push((copy, triangles));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Which objects are instanced geometry rather than clusters.
@@ -872,8 +983,8 @@ fn moves_it(ass: &AssFile, list: &[usize]) -> bool {
 /// A single placement counts too when it moves the object, because a
 /// scene exported from a tag writes its clusters at identity and its
 /// instances with a real transform — and that reading matters. Without
-/// it armory keeps 247 clusters where tool has 38, and a leaf names its
-/// cluster in a signed byte, so everything past 127 wraps negative.
+/// it armory keeps 247 clusters where tool has 38, far more than the
+/// structure needs and close to the most a leaf's cluster byte can name.
 ///
 /// But that is a habit of the exporter, not a rule of the format. An
 /// artist scene places its structure wherever it sits, so the same test
@@ -887,7 +998,7 @@ fn moves_it(ass: &AssFile, list: &[usize]) -> bool {
 /// once over the authored objects, and once over the pieces a split turns them
 /// into. The multiplicities matter — the second call sees one entry per piece.
 fn instanced_objects(
-    ass: &AssFile,
+    world: &[RealOrientation],
     objects: &[usize],
     placements: &std::collections::BTreeMap<usize, Vec<usize>>,
 ) -> std::collections::BTreeSet<usize> {
@@ -896,7 +1007,7 @@ fn instanced_objects(
             .iter()
             .filter_map(|object| {
                 let list = placements.get(object)?;
-                let yes = list.len() > 1 || (use_transform && moves_it(ass, list));
+                let yes = list.len() > 1 || (use_transform && moves_it(world, list));
                 yes.then_some(*object)
             })
             .collect()
@@ -925,7 +1036,7 @@ fn instanced_objects(
 /// placements, which were dropped whole before.
 fn write_instanced_geometry(
     tag: &mut TagFile,
-    ass: &AssFile,
+    world: &[RealOrientation],
     definitions: &[MeshRef<'_>],
     placements: &std::collections::BTreeMap<usize, Vec<usize>>,
     report: &mut SbspReport,
@@ -993,13 +1104,15 @@ fn write_instanced_geometry(
                 if written >= placement_limit {
                     break;
                 }
-                let Some(inst) = ass.instances.get(pi) else { continue };
+                // Where tool puts it: the parent chain and the pivot,
+                // not the instance's own local orientation alone.
+                let Some(place) = world.get(pi) else { continue };
                 let i = block.add_element();
                 let mut el = block
                     .element_mut(i)
                     .ok_or_else(|| SbspError::MissingField("instance element".into()))?;
-                let (f, l, u) = basis_of(&inst.local_rotation);
-                try_set(&mut el, "scale", TagFieldData::Real(inst.local_scale));
+                let (f, l, u) = basis_of(&place.rotation);
+                try_set(&mut el, "scale", TagFieldData::Real(place.scale));
                 try_set(&mut el, "forward", TagFieldData::RealVector3d(f));
                 try_set(&mut el, "left", TagFieldData::RealVector3d(l));
                 try_set(&mut el, "up", TagFieldData::RealVector3d(u));
@@ -1007,9 +1120,9 @@ fn write_instanced_geometry(
                     &mut el,
                     "position",
                     TagFieldData::RealPoint3d(RealPoint3d {
-                        x: inst.local_translation.x * ASS_TO_WORLD,
-                        y: inst.local_translation.y * ASS_TO_WORLD,
-                        z: inst.local_translation.z * ASS_TO_WORLD,
+                        x: place.translation.x * ASS_TO_WORLD,
+                        y: place.translation.y * ASS_TO_WORLD,
+                        z: place.translation.z * ASS_TO_WORLD,
                     }),
                 );
                 try_set(&mut el, "instance definition", TagFieldData::ShortBlockIndex(k as i16));
@@ -1071,7 +1184,19 @@ fn basis_of(q: &crate::math::RealQuaternion) -> (RealVector3d, RealVector3d, Rea
 /// The most clusters a structure may hold, per the schema. A leaf names
 /// its cluster in a single `char_integer`, so the index also has to stay
 /// inside a byte.
+///
+/// The game reads that byte unsigned, so clusters 128 and up are written
+/// as the negative `char_integer` with the same bits, as tool writes
+/// them: ODST's `l200_040` has 144 clusters and its leaves store
+/// clusters 128-143 as -128 to -113.
 const MAX_CLUSTERS: usize = 255;
+
+/// A leaf's cluster index as the `char_integer` that stores it: the game
+/// reads the byte unsigned, so 128 and up go in as their negative
+/// two's-complement bit pattern.
+fn leaf_cluster_byte(cluster: i16) -> i8 {
+    cluster as u8 as i8
+}
 
 /// Assign every leaf of the sealed world to a cluster, and link the
 /// portals to the clusters they divide.
@@ -1281,7 +1406,8 @@ fn write_partition(
             let mut el = block
                 .element_mut(i)
                 .ok_or_else(|| SbspError::MissingField("leaf element".into()))?;
-            try_set(&mut el, "cluster", TagFieldData::CharInteger(*c as i8));
+            // The same bits as the unsigned index the game reads.
+            try_set(&mut el, "cluster", TagFieldData::CharInteger(leaf_cluster_byte(*c)));
         }
         Ok(())
     })?;
@@ -2288,7 +2414,9 @@ mod split_tests {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::dropped_placements_note;
+    use super::{dropped_placements_note, instance_placements, instance_world_orientations, leaf_cluster_byte, placed_copies};
+    use crate::ass::{AssFile, AssInstance, AssObject, AssObjectPayload, AssTriangle, AssVertex};
+    use crate::math::{RealPoint3d, RealQuaternion, RealRgbColor, RealVector3d};
     use std::collections::BTreeMap;
 
     /// With instancing off, an object placed three times loses two of its
@@ -2302,5 +2430,150 @@ mod placement_tests {
         assert!(note.starts_with("2 placements of 1 objects"), "{note}");
         placements.insert(0, vec![1]);
         assert_eq!(dropped_placements_note(&[0, 1], &placements), None);
+    }
+
+    /// A quarter turn about +Z.
+    fn quarter_turn() -> RealQuaternion {
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        RealQuaternion { i: 0.0, j: 0.0, k: h, w: h }
+    }
+
+    fn close(a: RealPoint3d, b: [f32; 3]) -> bool {
+        (a.x - b[0]).abs() < 1e-3 && (a.y - b[1]).abs() < 1e-3 && (a.z - b[2]).abs() < 1e-3
+    }
+
+    /// Scene Root, a turned and moved frame, and a mesh under the frame
+    /// with a pivot of its own. The unique ids deliberately differ from the
+    /// list positions: a parent is named by its position.
+    fn nested_scene() -> AssFile {
+        let vertex = |x: f32, y: f32| AssVertex {
+            position: RealPoint3d { x, y, z: 0.0 },
+            normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            color: RealRgbColor { red: 1.0, green: 1.0, blue: 1.0 },
+            node_set: Vec::new(),
+            uvs: Vec::new(),
+        };
+        AssFile {
+            header_tool: "test".into(),
+            header_tool_version: "1".into(),
+            header_user: "test".into(),
+            header_machine: "test".into(),
+            materials: Vec::new(),
+            objects: vec![AssObject {
+                xref_filepath: String::new(),
+                xref_objectname: String::new(),
+                payload: AssObjectPayload::Mesh {
+                    vertices: vec![vertex(0.0, 0.0), vertex(1.0, 0.0), vertex(0.0, 1.0)],
+                    triangles: vec![AssTriangle { material: 0, v: [0, 1, 2] }],
+                },
+            }],
+            instances: vec![
+                AssInstance {
+                    object_index: -1,
+                    name: "Scene Root".into(),
+                    unique_id: -1,
+                    parent_id: -1,
+                    ..Default::default()
+                },
+                AssInstance {
+                    object_index: -1,
+                    name: "frame".into(),
+                    unique_id: 70,
+                    parent_id: 0,
+                    local_rotation: quarter_turn(),
+                    local_translation: RealPoint3d { x: 100.0, y: 0.0, z: 0.0 },
+                    ..Default::default()
+                },
+                AssInstance {
+                    object_index: 0,
+                    name: "piece".into(),
+                    unique_id: 0,
+                    parent_id: 1,
+                    local_translation: RealPoint3d { x: 10.0, y: 0.0, z: 0.0 },
+                    pivot_translation: RealPoint3d { x: 0.0, y: 5.0, z: 0.0 },
+                    ..Default::default()
+                },
+            ],
+        }
+    }
+
+    /// A nested instance lands where tool puts it: the frame's orientation,
+    /// then the instance's own, then its pivot.
+    #[test]
+    fn a_nested_instance_is_placed_through_its_parent_and_its_pivot() {
+        let world = instance_world_orientations(&nested_scene());
+        // (10, 0, 0) turned a quarter and moved by the frame is (100, 10, 0);
+        // the pivot's (0, 5, 0), turned the same way, adds (-5, 0, 0).
+        assert!(close(world[2].translation, [95.0, 10.0, 0.0]), "{:?}", world[2].translation);
+        let q = world[2].rotation;
+        assert!((q.k - quarter_turn().k).abs() < 1e-5 && (q.w - quarter_turn().w).abs() < 1e-5, "{q:?}");
+    }
+
+    /// A pivot moves only its own instance's geometry; children chain from
+    /// the unpivoted orientation.
+    #[test]
+    fn a_pivot_does_not_carry_on_to_the_children() {
+        let mut ass = nested_scene();
+        ass.instances[1].pivot_translation = RealPoint3d { x: 0.0, y: 0.0, z: 1000.0 };
+        let world = instance_world_orientations(&ass);
+        assert!(close(world[1].translation, [100.0, 0.0, 1000.0]), "{:?}", world[1].translation);
+        assert!(close(world[2].translation, [95.0, 10.0, 0.0]), "{:?}", world[2].translation);
+    }
+
+    /// A loop of parents still resolves, each loop taken as rooted where
+    /// the walk met it, rather than recursing forever.
+    #[test]
+    fn a_loop_of_parents_does_not_hang() {
+        let mut ass = nested_scene();
+        ass.instances[1].parent_id = 2;
+        assert_eq!(instance_world_orientations(&ass).len(), 3);
+    }
+
+    /// A portal or collision mesh is moved by its instance chain, as a
+    /// render mesh is, rather than used where it was authored.
+    #[test]
+    fn portal_and_collision_meshes_are_placed_by_their_instances() {
+        let ass = nested_scene();
+        let world = instance_world_orientations(&ass);
+        let placements = instance_placements(&ass);
+        let copies = placed_copies(&ass, &[0], &placements, &world);
+        assert_eq!(copies.len(), 1);
+        // The authored origin corner lands on the instance's world position.
+        assert!(close(copies[0].0[0].position, [95.0, 10.0, 0.0]), "{:?}", copies[0].0[0].position);
+        // (1, 0, 0) turns a quarter onto +Y.
+        assert!(close(copies[0].0[1].position, [95.0, 11.0, 0.0]), "{:?}", copies[0].0[1].position);
+    }
+
+    /// The game reads a leaf's cluster byte unsigned, so cluster 143 is
+    /// stored as -113 and reads back as 143.
+    #[test]
+    fn a_leaf_names_a_cluster_past_127_by_its_unsigned_bits() {
+        assert_eq!(leaf_cluster_byte(143), -113);
+        assert_eq!(leaf_cluster_byte(143) as u8, 143);
+        assert_eq!(leaf_cluster_byte(5), 5);
+    }
+
+    /// A shipped level with more than 128 clusters: read unsigned, its
+    /// leaves name every cluster and nothing past the last.
+    #[test]
+    fn shipped_leaves_name_clusters_past_127_as_unsigned_bytes() {
+        let Some(root) = std::env::var_os("BLAM_TEST_H3ODSTEK").map(std::path::PathBuf::from) else {
+            eprintln!("skipping shipped_leaves_name_clusters_past_127_as_unsigned_bytes: set BLAM_TEST_H3ODSTEK");
+            return;
+        };
+        let tags = if root.join("tags").is_dir() { root.join("tags") } else { root };
+        let path = tags.join("levels/atlas/l200/l200_040.scenario_structure_bsp");
+        let tag = crate::TagFile::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let root = tag.root();
+        let clusters = root.field("clusters").and_then(|f| f.as_block()).expect("clusters").len();
+        assert!(clusters > 128, "l200_040 has {clusters} clusters");
+        let leaves = root.field("leaves").and_then(|f| f.as_block()).expect("leaves");
+        let mut named = std::collections::BTreeSet::new();
+        for i in 0..leaves.len() {
+            let byte = leaves.element(i).and_then(|l| l.read_int_any("cluster")).expect("leaf cluster");
+            named.insert(byte as i8 as u8 as usize);
+        }
+        assert_eq!(named.len(), clusters);
+        assert_eq!(named.last().copied(), Some(clusters - 1));
     }
 }

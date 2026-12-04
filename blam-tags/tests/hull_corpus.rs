@@ -119,12 +119,15 @@ fn our_hull_agrees_with_havoks_on_shipped_physics_models() {
 
     let mut degenerate = 0usize;
     let mut compared = 0usize;
+    let mut matched = 0usize;
     let mut planes_match = 0usize;
     let mut vecs_match = 0usize;
     let mut poly_match = 0usize;
     let mut examples: Vec<String> = Vec::new();
 
-    for tag_path in tags.iter().take(120) {
+    // The same 200 tags `fit_hull_tolerances_against_havok` fits on, so the
+    // floors below are the counts recorded on `HullOptions::default`.
+    for tag_path in tags.iter().take(200) {
         let Ok(tag) = TagFile::read(tag_path) else { continue };
         let root = tag.root();
         let count = |name: &str| root.field_path(name).and_then(|f| f.as_block()).map(|b| b.len());
@@ -171,6 +174,10 @@ fn our_hull_agrees_with_havoks_on_shipped_physics_models() {
         if live.is_empty() {
             continue;
         }
+        // Only a model whose shapes pair one-to-one with Havok's polyhedra
+        // can have its hull counts compared; the calibration uses the same
+        // subset.
+        let shapes_pair = live.len() == tag_polys;
 
         let mut our_planes = 0usize;
         let mut our_vecs = 0usize;
@@ -192,7 +199,9 @@ fn our_hull_agrees_with_havoks_on_shipped_physics_models() {
                 // failed to build it, on input Tool managed. Counted
                 // separately so it cannot hide in the skip pile.
                 Err(HullError::Degenerate { .. }) => {
-                    degenerate += 1;
+                    if shapes_pair {
+                        degenerate += 1;
+                    }
                     ok = false;
                     break;
                 }
@@ -203,14 +212,15 @@ fn our_hull_agrees_with_havoks_on_shipped_physics_models() {
         }
 
         compared += 1;
-        if live.len() == tag_polys {
+        if shapes_pair {
             poly_match += 1;
-        }
-        if our_planes == tag_planes {
-            planes_match += 1;
-        }
-        if our_vecs == tag_vecs {
-            vecs_match += 1;
+            matched += 1;
+            if our_planes == tag_planes {
+                planes_match += 1;
+            }
+            if our_vecs == tag_vecs {
+                vecs_match += 1;
+            }
         }
         if examples.len() < 12 {
             examples.push(format!(
@@ -234,13 +244,15 @@ fn our_hull_agrees_with_havoks_on_shipped_physics_models() {
             "  polyhedron count matches: {poly_match}/{compared} ({:.0}%)",
             100.0 * poly_match as f64 / compared as f64
         );
+    }
+    if matched > 0 {
         eprintln!(
-            "  four-vector count matches: {vecs_match}/{compared} ({:.0}%)",
-            100.0 * vecs_match as f64 / compared as f64
+            "  four-vector count matches: {vecs_match}/{matched} ({:.0}%)",
+            100.0 * vecs_match as f64 / matched as f64
         );
         eprintln!(
-            "  plane count matches:       {planes_match}/{compared} ({:.0}%)",
-            100.0 * planes_match as f64 / compared as f64
+            "  plane count matches:       {planes_match}/{matched} ({:.0}%)",
+            100.0 * planes_match as f64 / matched as f64
         );
     }
     for e in &examples {
@@ -253,6 +265,21 @@ fn our_hull_agrees_with_havoks_on_shipped_physics_models() {
     assert!(
         poly_match * 10 >= compared * 9,
         "polyhedron count should match on almost every model: {poly_match}/{compared}"
+    );
+    // The hull itself. Tool closed every one of these shapes, so a shape we
+    // cannot close is a regression, not a skip.
+    assert_eq!(degenerate, 0, "the hull builder failed shapes Havok built");
+    // Floors from the calibration recorded on `HullOptions::default`
+    // (41 of 89 four-vector counts, 25 of 89 plane counts on this subset).
+    // Floors, not equalities: an improvement should not fail the test, but
+    // a hull change that loses agreement with Havok must.
+    assert!(
+        vecs_match >= 41,
+        "four-vector counts agree with Havok on fewer models than calibrated: {vecs_match}/{matched}"
+    );
+    assert!(
+        planes_match >= 25,
+        "plane counts agree with Havok on fewer models than calibrated: {planes_match}/{matched}"
     );
 }
 

@@ -39,9 +39,12 @@
 //!
 //! Implements the modern layout, **8205–8213**, which is every version
 //! `tool.exe` treats as current and the only one that ships (all 254
-//! H3EK source files are 8213). Version gates within that range:
-//! vertex colour at ≥8211, the CAR WHEEL / POINT TO POINT / PRISMATIC
-//! trio at ≥8210, SKYLIGHT at ≥8212.
+//! H3EK source files are 8213). Version gates within that range come
+//! from [`JmsLayout::for_version`], the table the writer uses too:
+//! the physics sections at ≥8206, a material on each primitive at ≥8207,
+//! BOUNDING SPHERE at ≥8209, the CAR WHEEL / POINT TO POINT / PRISMATIC
+//! trio at ≥8210, vertex colour at ≥8211, SKYLIGHT at ≥8212 and the
+//! ragdoll friction limit at 8213.
 //!
 //! Versions 8197–8204 are a structurally different format — child /
 //! sibling node links, a dedicated REGIONS section, two-influence
@@ -60,8 +63,8 @@
 //! input, matching the rest of the read path.
 
 use crate::jms::{
-    JmsBox, JmsCapsule, JmsConvex, JmsFile, JmsHinge, JmsMarker, JmsMaterial, JmsNode, JmsRagdoll,
-    JmsSphere, JmsTriangle, JmsVertex,
+    JmsBox, JmsCapsule, JmsConvex, JmsFile, JmsHinge, JmsLayout, JmsMarker, JmsMaterial, JmsNode,
+    JmsRagdoll, JmsSphere, JmsTriangle, JmsVertex,
 };
 use crate::math::{RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
 
@@ -395,9 +398,8 @@ impl JmsFile {
             return Err(JmsParseError::UnsupportedVersion(version));
         }
         let version = version as u16;
-        let has_vertex_color = version >= 8211;
-        let has_extra_constraints = version >= 8210;
-        let has_skylight = version >= 8212;
+        let layout = JmsLayout::for_version(version);
+        let has_vertex_color = layout.vertex_color;
 
         let mut out = Self::default();
 
@@ -497,121 +499,129 @@ impl JmsFile {
             out.triangles.push(JmsTriangle { material, v, region: 0 });
         }
 
-        // ### SPHERES ###
-        let n = r.count("SPHERES")?;
-        out.spheres.reserve(r.hint(n, 11));
-        for _ in 0..n {
-            let name = r.string("SPHERES", "name")?;
-            let parent = r.i32("SPHERES", "parent")?;
-            let material = r.i32("SPHERES", "material")?;
-            let (rotation, translation) = r.transform("SPHERES", "transform")?;
-            let radius = r.f32("SPHERES", "radius")?;
-            out.spheres.push(JmsSphere { name, parent, material, rotation, translation, radius });
-        }
-
-        // ### BOXES ###  extents are FULL, not half.
-        let n = r.count("BOXES")?;
-        out.boxes.reserve(r.hint(n, 13));
-        for _ in 0..n {
-            let name = r.string("BOXES", "name")?;
-            let parent = r.i32("BOXES", "parent")?;
-            let material = r.i32("BOXES", "material")?;
-            let (rotation, translation) = r.transform("BOXES", "transform")?;
-            let width = r.f32("BOXES", "width")?;
-            let length = r.f32("BOXES", "length")?;
-            let height = r.f32("BOXES", "height")?;
-            out.boxes.push(JmsBox {
-                name, parent, material, rotation, translation, width, length, height,
-            });
-        }
-
-        // ### CAPSULES ###  Halo calls these pills.
-        let n = r.count("CAPSULES")?;
-        out.capsules.reserve(r.hint(n, 12));
-        for _ in 0..n {
-            let name = r.string("CAPSULES", "name")?;
-            let parent = r.i32("CAPSULES", "parent")?;
-            let material = r.i32("CAPSULES", "material")?;
-            let (rotation, translation) = r.transform("CAPSULES", "transform")?;
-            let height = r.f32("CAPSULES", "height")?;
-            let radius = r.f32("CAPSULES", "radius")?;
-            out.capsules.push(JmsCapsule {
-                name, parent, material, rotation, translation, height, radius,
-            });
-        }
-
-        // ### CONVEX SHAPES ###
-        let n = r.count("CONVEX SHAPES")?;
-        out.convex_shapes.reserve(r.hint(n, 10));
-        for _ in 0..n {
-            let name = r.string("CONVEX SHAPES", "name")?;
-            let parent = r.i32("CONVEX SHAPES", "parent")?;
-            let material = r.i32("CONVEX SHAPES", "material")?;
-            let (rotation, translation) = r.transform("CONVEX SHAPES", "transform")?;
-            let vc = r.count("CONVEX SHAPES")?;
-            let mut vertices = Vec::with_capacity(r.hint(vc, 3));
-            for _ in 0..vc {
-                vertices.push(r.point3("CONVEX SHAPES", "vertex")?);
+        // The primitive and constraint sections start at 8206; an 8205
+        // file ends after TRIANGLES.
+        if layout.physics {
+            // ### SPHERES ###
+            let n = r.count("SPHERES")?;
+            out.spheres.reserve(r.hint(n, 11));
+            for _ in 0..n {
+                let name = r.string("SPHERES", "name")?;
+                let parent = r.i32("SPHERES", "parent")?;
+                let material = if layout.shape_material { r.i32("SPHERES", "material")? } else { -1 };
+                let (rotation, translation) = r.transform("SPHERES", "transform")?;
+                let radius = r.f32("SPHERES", "radius")?;
+                out.spheres.push(JmsSphere { name, parent, material, rotation, translation, radius });
             }
-            out.convex_shapes.push(JmsConvex {
-                name, parent, material, rotation, translation, vertices,
-            });
+
+            // ### BOXES ###  extents are FULL, not half.
+            let n = r.count("BOXES")?;
+            out.boxes.reserve(r.hint(n, 13));
+            for _ in 0..n {
+                let name = r.string("BOXES", "name")?;
+                let parent = r.i32("BOXES", "parent")?;
+                let material = if layout.shape_material { r.i32("BOXES", "material")? } else { -1 };
+                let (rotation, translation) = r.transform("BOXES", "transform")?;
+                let width = r.f32("BOXES", "width")?;
+                let length = r.f32("BOXES", "length")?;
+                let height = r.f32("BOXES", "height")?;
+                out.boxes.push(JmsBox {
+                    name, parent, material, rotation, translation, width, length, height,
+                });
+            }
+
+            // ### CAPSULES ###  Halo calls these pills.
+            let n = r.count("CAPSULES")?;
+            out.capsules.reserve(r.hint(n, 12));
+            for _ in 0..n {
+                let name = r.string("CAPSULES", "name")?;
+                let parent = r.i32("CAPSULES", "parent")?;
+                let material = if layout.shape_material { r.i32("CAPSULES", "material")? } else { -1 };
+                let (rotation, translation) = r.transform("CAPSULES", "transform")?;
+                let height = r.f32("CAPSULES", "height")?;
+                let radius = r.f32("CAPSULES", "radius")?;
+                out.capsules.push(JmsCapsule {
+                    name, parent, material, rotation, translation, height, radius,
+                });
+            }
+
+            // ### CONVEX SHAPES ###
+            let n = r.count("CONVEX SHAPES")?;
+            out.convex_shapes.reserve(r.hint(n, 10));
+            for _ in 0..n {
+                let name = r.string("CONVEX SHAPES", "name")?;
+                let parent = r.i32("CONVEX SHAPES", "parent")?;
+                let material = if layout.shape_material { r.i32("CONVEX SHAPES", "material")? } else { -1 };
+                let (rotation, translation) = r.transform("CONVEX SHAPES", "transform")?;
+                let vc = r.count("CONVEX SHAPES")?;
+                let mut vertices = Vec::with_capacity(r.hint(vc, 3));
+                for _ in 0..vc {
+                    vertices.push(r.point3("CONVEX SHAPES", "vertex")?);
+                }
+                out.convex_shapes.push(JmsConvex {
+                    name, parent, material, rotation, translation, vertices,
+                });
+            }
+
+            // ### RAGDOLLS ###
+            let n = r.count("RAGDOLLS")?;
+            out.ragdolls.reserve(r.hint(n, 24));
+            for _ in 0..n {
+                let name = r.string("RAGDOLLS", "name")?;
+                let attached = r.i32("RAGDOLLS", "attached index")?;
+                let referenced = r.i32("RAGDOLLS", "referenced index")?;
+                let (attached_rotation, attached_translation) =
+                    r.transform("RAGDOLLS", "attached transform")?;
+                let (referenced_rotation, referenced_translation) =
+                    r.transform("RAGDOLLS", "reference transform")?;
+                out.ragdolls.push(JmsRagdoll {
+                    name,
+                    attached,
+                    referenced,
+                    attached_rotation,
+                    attached_translation,
+                    referenced_rotation,
+                    referenced_translation,
+                    min_twist: r.f32("RAGDOLLS", "min twist")?,
+                    max_twist: r.f32("RAGDOLLS", "max twist")?,
+                    min_cone: r.f32("RAGDOLLS", "min cone")?,
+                    max_cone: r.f32("RAGDOLLS", "max cone")?,
+                    min_plane: r.f32("RAGDOLLS", "min plane")?,
+                    max_plane: r.f32("RAGDOLLS", "max plane")?,
+                    friction_limit: if layout.ragdoll_friction {
+                        r.f32("RAGDOLLS", "friction limit")?
+                    } else {
+                        0.0
+                    },
+                });
+            }
+
+            // ### HINGES ###
+            let n = r.count("HINGES")?;
+            out.hinges.reserve(r.hint(n, 21));
+            for _ in 0..n {
+                let name = r.string("HINGES", "name")?;
+                let body_a = r.i32("HINGES", "body A index")?;
+                let body_b = r.i32("HINGES", "body B index")?;
+                let (a_rotation, a_translation) = r.transform("HINGES", "body A transform")?;
+                let (b_rotation, b_translation) = r.transform("HINGES", "body B transform")?;
+                out.hinges.push(JmsHinge {
+                    name,
+                    body_a,
+                    body_b,
+                    a_rotation,
+                    a_translation,
+                    b_rotation,
+                    b_translation,
+                    is_limited: r.i32("HINGES", "is limited")?,
+                    friction_limit: r.f32("HINGES", "friction limit")?,
+                    min_angle: r.f32("HINGES", "min angle")?,
+                    max_angle: r.f32("HINGES", "max angle")?,
+                });
+            }
         }
 
-        // ### RAGDOLLS ###
-        let n = r.count("RAGDOLLS")?;
-        out.ragdolls.reserve(r.hint(n, 24));
-        for _ in 0..n {
-            let name = r.string("RAGDOLLS", "name")?;
-            let attached = r.i32("RAGDOLLS", "attached index")?;
-            let referenced = r.i32("RAGDOLLS", "referenced index")?;
-            let (attached_rotation, attached_translation) =
-                r.transform("RAGDOLLS", "attached transform")?;
-            let (referenced_rotation, referenced_translation) =
-                r.transform("RAGDOLLS", "reference transform")?;
-            out.ragdolls.push(JmsRagdoll {
-                name,
-                attached,
-                referenced,
-                attached_rotation,
-                attached_translation,
-                referenced_rotation,
-                referenced_translation,
-                min_twist: r.f32("RAGDOLLS", "min twist")?,
-                max_twist: r.f32("RAGDOLLS", "max twist")?,
-                min_cone: r.f32("RAGDOLLS", "min cone")?,
-                max_cone: r.f32("RAGDOLLS", "max cone")?,
-                min_plane: r.f32("RAGDOLLS", "min plane")?,
-                max_plane: r.f32("RAGDOLLS", "max plane")?,
-                friction_limit: r.f32("RAGDOLLS", "friction limit")?,
-            });
-        }
-
-        // ### HINGES ###
-        let n = r.count("HINGES")?;
-        out.hinges.reserve(r.hint(n, 21));
-        for _ in 0..n {
-            let name = r.string("HINGES", "name")?;
-            let body_a = r.i32("HINGES", "body A index")?;
-            let body_b = r.i32("HINGES", "body B index")?;
-            let (a_rotation, a_translation) = r.transform("HINGES", "body A transform")?;
-            let (b_rotation, b_translation) = r.transform("HINGES", "body B transform")?;
-            out.hinges.push(JmsHinge {
-                name,
-                body_a,
-                body_b,
-                a_rotation,
-                a_translation,
-                b_rotation,
-                b_translation,
-                is_limited: r.i32("HINGES", "is limited")?,
-                friction_limit: r.f32("HINGES", "friction limit")?,
-                min_angle: r.f32("HINGES", "min angle")?,
-                max_angle: r.f32("HINGES", "max angle")?,
-            });
-        }
-
-        if has_extra_constraints {
+        if layout.extra_constraints {
             // The slot 181 of 254 shipped files mislabel as a second
             // HINGES header. Position is what counts.
             r.skip_unrepresentable("CAR WHEEL")?;
@@ -619,9 +629,11 @@ impl JmsFile {
             r.skip_unrepresentable("PRISMATIC")?;
         }
 
-        r.skip_unrepresentable("BOUNDING SPHERE")?;
+        if layout.bounding_sphere {
+            r.skip_unrepresentable("BOUNDING SPHERE")?;
+        }
 
-        if has_skylight {
+        if layout.skylight {
             r.skip_unrepresentable("SKYLIGHT")?;
         }
 
@@ -841,5 +853,135 @@ mod tests {
         assert_eq!(back.vertices[0].position, jms.vertices[0].position);
         assert_eq!(back.vertices[0].uvs, jms.vertices[0].uvs);
         assert_eq!(back.triangles[0].v, jms.triangles[0].v);
+    }
+
+    /// A scene with every section the struct models populated, using
+    /// values that print exactly at ten decimals.
+    fn every_section() -> JmsFile {
+        let q = RealQuaternion { i: 0.0, j: 0.0, k: 0.5, w: 0.75 };
+        let p = RealPoint3d { x: 1.5, y: -2.25, z: 4.0 };
+        let mut jms = JmsFile::default();
+        jms.nodes.push(JmsNode { name: "b_pelvis".into(), parent: -1, rotation: q, translation: p });
+        jms.materials.push(JmsMaterial { name: "hull".into(), material_name: "(1) default hull".into() });
+        jms.markers.push(JmsMarker {
+            name: "seat".into(), node_index: 0, rotation: q, translation: p, radius: 2.0,
+        });
+        jms.vertices.push(JmsVertex {
+            position: p,
+            normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            tangent: None,
+            binormal: None,
+            node_sets: vec![(0, 1.0)],
+            uvs: vec![RealPoint2d { x: 0.5, y: 0.25 }],
+            color: Some(RealPoint3d { x: 0.5, y: 0.25, z: 0.125 }),
+        });
+        jms.triangles.push(JmsTriangle { material: 0, v: [0, 0, 0], region: 0 });
+        jms.spheres.push(JmsSphere {
+            name: "ball".into(), parent: 0, material: 0, rotation: q, translation: p, radius: 3.5,
+        });
+        jms.boxes.push(JmsBox {
+            name: "crate".into(), parent: 0, material: 0, rotation: q, translation: p,
+            width: 10.0, length: 20.0, height: 30.0,
+        });
+        jms.capsules.push(JmsCapsule {
+            name: "pill".into(), parent: 0, material: 0, rotation: q, translation: p,
+            height: 12.0, radius: 2.5,
+        });
+        jms.convex_shapes.push(JmsConvex {
+            name: "hull".into(), parent: 0, material: 0, rotation: q, translation: p,
+            vertices: vec![p, RealPoint3d { x: 0.0, y: 1.0, z: 0.0 }],
+        });
+        jms.ragdolls.push(JmsRagdoll {
+            name: "neck".into(),
+            attached: 0,
+            referenced: 0,
+            attached_rotation: q,
+            attached_translation: p,
+            referenced_rotation: q,
+            referenced_translation: p,
+            min_twist: -0.5, max_twist: 0.5,
+            min_cone: -0.25, max_cone: 0.25,
+            min_plane: -0.125, max_plane: 0.125,
+            friction_limit: 1.75,
+        });
+        jms.hinges.push(JmsHinge {
+            name: "door".into(),
+            body_a: 0,
+            body_b: 0,
+            a_rotation: q,
+            a_translation: p,
+            b_rotation: q,
+            b_translation: p,
+            is_limited: 1,
+            friction_limit: 0.5,
+            min_angle: -1.5,
+            max_angle: 1.5,
+        });
+        jms
+    }
+
+    #[test]
+    fn every_version_reads_back_what_it_wrote() {
+        // Each modern version, written with every section populated, has
+        // to parse back with nothing left over and every field the version
+        // carries intact. The writer and reader take their gates from the
+        // same table, which is what keeps an 8210 (Halo 2) file with
+        // ragdolls readable: the parser used to read a ragdoll friction
+        // limit the 8210 writer never wrote, and fail on the misalignment.
+        let jms = every_section();
+        for version in MIN_VERSION..=MAX_VERSION {
+            let layout = JmsLayout::for_version(version);
+            let mut buf = Vec::new();
+            jms.write(&mut buf, version).unwrap();
+            let text = String::from_utf8(buf).unwrap();
+            let (back, v) = JmsFile::parse(&text)
+                .unwrap_or_else(|e| panic!("{version}: our own output must parse: {e}"));
+            assert_eq!(v, version);
+
+            assert_eq!(back.nodes.len(), 1, "{version}");
+            assert_eq!(back.nodes[0].rotation, jms.nodes[0].rotation, "{version}");
+            assert_eq!(back.markers[0].translation, jms.markers[0].translation, "{version}");
+            assert_eq!(back.markers[0].radius, jms.markers[0].radius, "{version}");
+            assert_eq!(back.vertices[0].uvs, jms.vertices[0].uvs, "{version}");
+            let colour = if layout.vertex_color { jms.vertices[0].color } else { None };
+            assert_eq!(back.vertices[0].color, colour, "{version}");
+            assert_eq!(back.triangles.len(), 1, "{version}");
+
+            if !layout.physics {
+                assert!(back.spheres.is_empty() && back.boxes.is_empty(), "{version}");
+                assert!(back.ragdolls.is_empty() && back.hinges.is_empty(), "{version}");
+                continue;
+            }
+            let material = if layout.shape_material { 0 } else { -1 };
+            assert_eq!(back.spheres[0].radius, 3.5, "{version}");
+            assert_eq!(back.spheres[0].material, material, "{version}");
+            let b = &back.boxes[0];
+            assert_eq!((b.width, b.length, b.height), (10.0, 20.0, 30.0), "{version}");
+            assert_eq!(b.rotation, jms.boxes[0].rotation, "{version}");
+            assert_eq!(b.material, material, "{version}");
+            assert_eq!((back.capsules[0].height, back.capsules[0].radius), (12.0, 2.5), "{version}");
+            assert_eq!(back.convex_shapes[0].vertices, jms.convex_shapes[0].vertices, "{version}");
+            assert_eq!(back.convex_shapes[0].material, material, "{version}");
+            let r = &back.ragdolls[0];
+            assert_eq!((r.min_plane, r.max_plane), (-0.125, 0.125), "{version}");
+            let friction = if layout.ragdoll_friction { 1.75 } else { 0.0 };
+            assert_eq!(r.friction_limit, friction, "{version}");
+            let h = &back.hinges[0];
+            assert_eq!((h.is_limited, h.min_angle, h.max_angle), (1, -1.5, 1.5), "{version}");
+        }
+    }
+
+    #[test]
+    fn the_layout_gates_match_tools_reader() {
+        // H3 tool.exe `sub_1400E5200` and its section readers; H2's
+        // `sub_46925A` agrees on every gate up to its 8210.
+        let at = JmsLayout::for_version;
+        assert!(!at(8205).physics && at(8206).physics);
+        assert!(!at(8206).shape_material && at(8207).shape_material);
+        assert!(!at(8208).bounding_sphere && at(8209).bounding_sphere);
+        assert!(!at(8209).extra_constraints && at(8210).extra_constraints);
+        assert!(!at(8210).vertex_color && at(8211).vertex_color);
+        assert!(!at(8211).skylight && at(8212).skylight);
+        assert!(!at(8212).ragdoll_friction && at(8213).ragdoll_friction);
     }
 }

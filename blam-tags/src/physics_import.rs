@@ -530,7 +530,7 @@ pub fn physics_model_from_jms(
             report.dropped_null += 1;
             continue;
         }
-        shapes.push(box_shape(bx, s));
+        shapes.push(box_shape(bx, s, opts.convex_radius));
     }
     for cv in &jms.convex_shapes {
         if is_null(&cv.name) {
@@ -745,17 +745,22 @@ fn capsule_shape(cp: &JmsCapsule, s: f32) -> Shape {
     }
 }
 
-fn box_shape(bx: &JmsBox, s: f32) -> Shape {
+fn box_shape(bx: &JmsBox, s: f32, convex_radius: f32) -> Shape {
+    // JMS stores full extents; Havok stores half. Havok also wraps every
+    // convex shape in a shell `convex_radius` thick, so Tool takes the
+    // radius off each half first, keeping the collision surface on the
+    // authored faces, and never lets a half fall below the radius itself
+    // (H3 `tool.exe` `sub_1400CEA40`, which warns "box primitive %s has a
+    // dimension less than %.4f" when it has to). Mass and volume come from
+    // these stored halves, as the shipped volumes show.
+    let half = |full: f32| (full * s * 0.5 - convex_radius).max(convex_radius);
     Shape {
         name: bx.name.clone(),
         node: bx.parent,
         material: bx.material,
         rotation: bx.rotation,
         translation: bx.translation.scaled(s),
-        // JMS stores full extents; Havok stores half.
-        kind: Kind::Box {
-            half: [bx.width * s * 0.5, bx.length * s * 0.5, bx.height * s * 0.5],
-        },
+        kind: Kind::Box { half: [half(bx.width), half(bx.length), half(bx.height)] },
     }
 }
 
@@ -1063,7 +1068,12 @@ fn write_shape(
                 let mut el = block.element_mut(i).expect("just added");
                 set_shape_base(&mut el, &sh.name, material, mass_index, props.volume)?;
                 try_set(&mut el, "half extents", vec3(half));
-                try_set(&mut el, "havok w half extents", TagFieldData::Real(cr));
+                // `hkBoxShape` keeps its smallest half extent in the vector's
+                // w (H2 `sub_546DF0` does it in the open), and shipped tags
+                // carry it: scarab's `rf_kneecap` stores 0.17301787 there,
+                // its z half extent, not the 0.0164 radius.
+                let smallest = half[0].min(half[1]).min(half[2]);
+                try_set(&mut el, "havok w half extents", TagFieldData::Real(smallest));
                 with_struct(&mut el, "box shape", |bs| {
                     try_set(bs, "radius", TagFieldData::Real(cr));
                     with_struct(bs, "base", |b| {
@@ -1446,5 +1456,85 @@ mod tests {
         // The axial moment moves from Z to Y.
         assert!((body.inertia[1][1] - local.inertia[2][2]).abs() < 1e-5, "{:?}", body.inertia);
         assert!((body.inertia[2][2] - local.inertia[0][0]).abs() < 1e-5, "{:?}", body.inertia);
+    }
+
+    fn h3_schema() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../definitions/halo3_mcc/physics_model.json")
+    }
+
+    /// One node, one material, one box: 30 degrees of yaw, 40 × 60 × 80.
+    fn yawed_box_jms(width: f32, length: f32, height: f32) -> JmsFile {
+        use crate::jms::{JmsMaterial, JmsNode};
+        let mut jms = JmsFile::default();
+        jms.nodes.push(JmsNode {
+            name: "frame".into(),
+            parent: -1,
+            rotation: RealQuaternion::IDENTITY,
+            translation: RealPoint3d::default(),
+        });
+        jms.materials.push(JmsMaterial {
+            name: "hard_metal_thin".into(),
+            material_name: "(1) default default".into(),
+        });
+        jms.boxes.push(JmsBox {
+            name: "crate".into(),
+            parent: 0,
+            material: 0,
+            rotation: RealQuaternion::from_yaw(30f32.to_radians()),
+            translation: RealPoint3d { x: 10.0, y: -20.0, z: 5.0 },
+            width,
+            length,
+            height,
+        });
+        jms
+    }
+
+    #[test]
+    fn a_yawed_box_comes_back_with_the_same_rotation_and_size() {
+        let schema = h3_schema();
+        let jms = yawed_box_jms(40.0, 60.0, 80.0);
+        let (tag, _) = physics_model_from_jms(&jms, &schema, &PhysicsOptions::default())
+            .expect("a one-box physics_model");
+        let back = JmsFile::from_physics_model(&tag).expect("reads back");
+        assert_eq!(back.boxes.len(), 1);
+        let (want, got) = (&jms.boxes[0], &back.boxes[0]);
+
+        // q and -q are one rotation; compare through the dot product.
+        let (a, b) = (want.rotation, got.rotation);
+        let dot = a.i * b.i + a.j * b.j + a.k * b.k + a.w * b.w;
+        assert!(dot.abs() > 1.0 - 1e-5, "rotation {b:?} is not the authored {a:?}");
+
+        // The tag's half extents leave room for the convex radius; adding
+        // it back on the way out gives the authored box, not one a radius
+        // fatter on every face.
+        let near = |x: f32, y: f32| (x - y).abs() < 1e-3;
+        assert!(near(got.width, 40.0) && near(got.length, 60.0) && near(got.height, 80.0),
+            "box came back {} × {} × {}", got.width, got.length, got.height);
+        assert!(near(got.translation.x, 10.0) && near(got.translation.y, -20.0) && near(got.translation.z, 5.0));
+    }
+
+    #[test]
+    fn a_box_stores_its_halves_less_the_convex_radius_as_tool_does() {
+        // Scarab's `rf_kneecap`: the source JMS box is 206.542 × 195.835 ×
+        // 37.8836 and Tool stored half extents 1.0163102, 0.9627771,
+        // 0.17301787, each half less 0.0164, with volume 1.3543565 from
+        // those stored halves.
+        let jms = yawed_box_jms(206.5420532227, 195.8354187012, 37.8835754395);
+        let shape = box_shape(&jms.boxes[0], JMS_TO_WORLD, 0.0164);
+        let Kind::Box { half } = &shape.kind else { panic!("a box") };
+        let half = *half;
+        let near = |x: f32, y: f32| (x - y).abs() < 1e-5;
+        assert!(near(half[0], 1.0163102) && near(half[1], 0.9627771) && near(half[2], 0.17301787),
+            "halves {half:?}");
+        assert!((shape.kind.mass_props().volume - 1.3543565).abs() < 1e-4);
+
+        // A side thinner than two radii keeps the radius as its half,
+        // rather than going to zero or negative.
+        let thin = yawed_box_jms(40.0, 60.0, 1.0);
+        let Kind::Box { half } = box_shape(&thin.boxes[0], JMS_TO_WORLD, 0.0164).kind else {
+            panic!("a box")
+        };
+        assert!(near(half[2], 0.0164), "thin half {}", half[2]);
     }
 }

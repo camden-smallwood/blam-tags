@@ -22,6 +22,7 @@ use crate::render_geometry::{
 };
 use crate::TagFile;
 use crate::TagOptions;
+use crate::typed_enums::SchemaEnum;
 
 /// Failure modes when populating author-format blocks from a GPU
 /// resource. The hydration step never panics — every recoverable

@@ -844,9 +844,10 @@ impl AssFile {
     ///   — same content-grouping the JMS path uses, but each cell is
     ///   its own OBJECT here (vs JMS where everything lives in a
     ///   global vertex/triangle pool keyed by material).
-    /// - one MESH for the instance mesh (`meshes[instance mesh index]`)
-    ///   when `instance mesh index >= 0` — geometry is the union of
-    ///   all subparts, vertices in mesh-local space.
+    /// - one MESH per `instance placements[i]`, holding only
+    ///   `subparts[i]` of the instance mesh (`meshes[instance mesh
+    ///   index]`), vertices in mesh-local space. Placements whose
+    ///   subparts are identical share one MESH.
     /// - one SPHERE per `marker_groups[].markers[]` entry. SPHERE
     ///   class with `# <group>` instance name parented to the marker's
     ///   `node_index` bone. Mirrors the H3 source-tree convention.
@@ -860,7 +861,7 @@ impl AssFile {
     /// - one INSTANCE per region-permutation MESH parented to its
     ///   rigid-fallback bone (or Scene Root if none).
     /// - one INSTANCE per `instance placements[]` entry — each
-    ///   placement spawns the instance-mesh OBJECT at the placement's
+    ///   placement spawns its own subpart's OBJECT at the placement's
     ///   `(forward, left, up, position) × scale` matrix, parented to
     ///   `node_index`. **This is the round-trip-critical bit Tool
     ///   re-extracts back into `instance placements[]` on recompile.**
@@ -959,6 +960,7 @@ impl AssFile {
                     let cell_label = format!("{} {}", perm_name, region_name);
                     let object = build_render_model_object(
                         &mesh, &mesh_pmt, &mats_block, &bounds.for_mesh(&mesh), &mut materials, &cell_label,
+                        None,
                     )?;
                     if object.vertices_len() == 0 { continue; }
                     let object_index = objects.len() as i32;
@@ -986,71 +988,71 @@ impl AssFile {
 
         // Instance placements — the round-trip-critical bit.
         // `instance mesh index` points at one mesh whose subparts hold
-        // the modular geometry; each `instance placements[i]` is paired
-        // with `subparts[i]` and spawns the whole instance mesh at its
-        // placement matrix, parented to `node_index`.
+        // the modular geometry, and `instance placements[i]` draws
+        // `subparts[i]` and nothing else: the game walks the two blocks
+        // in step, one visibility bit per placement selecting the subpart
+        // of the same index. So each placement places an OBJECT holding
+        // only its own subpart, parented to its `node_index`. Placing the
+        // whole mesh at every placement drew every piece N times over.
+        // Placements whose subparts carry the same geometry share one
+        // OBJECT, which is what an instanced definition is.
         let instance_mesh_index = root.read_int_any("instance mesh index").unwrap_or(-1);
         if instance_mesh_index >= 0 {
             let imi = instance_mesh_index as usize;
             if imi < meshes.len() && imi < pmt.len() {
                 let placements = root.field("instance placements").and_then(|f| f.as_block());
                 if let Some(placements) = placements {
-                    if !placements.is_empty() {
-                        // One MESH OBJECT for the whole instance mesh,
-                        // covering all subparts. Per-placement subpart
-                        // selection lives on the INSTANCE side (we can't
-                        // express subpart filtering in ASS directly —
-                        // Tool's compiler will re-derive subparts on
-                        // recompile by walking placements).
-                        let mesh = meshes.element(imi).unwrap();
-                        let mesh_pmt = pmt.element(imi).unwrap();
+                    let mesh = meshes.element(imi).unwrap();
+                    let mesh_pmt = pmt.element(imi).unwrap();
+                    let mut by_content: HashMap<Vec<u8>, i32> = HashMap::new();
+                    for ii in 0..placements.len() {
                         let object = build_render_model_object(
                             &mesh, &mesh_pmt, &mats_block, &bounds.for_mesh(&mesh), &mut materials,
-                            "instance_mesh",
+                            "instance_mesh", Some(ii),
                         )?;
-                        let imi_object_index = if object.vertices_len() > 0 {
-                            let idx = objects.len() as i32;
-                            objects.push(object);
-                            Some(idx)
-                        } else {
-                            None
-                        };
-
-                        if let Some(object_index) = imi_object_index {
-                            for ii in 0..placements.len() {
-                                let placement = placements.element(ii).unwrap();
-                                let name = placement.read_string_id("name")
-                                    .unwrap_or_else(|| format!("instance_{ii}"));
-                                let node_idx = placement.read_int_any("node_index")
-                                    .map(|v| v as i32).unwrap_or(-1);
-                                let scale = placement.read_real("scale").unwrap_or(1.0);
-                                let f = placement.read_vec3("forward");
-                                let l = placement.read_vec3("left");
-                                let u = placement.read_vec3("up");
-                                let p = placement.read_point3d("position");
-                                let (rot, scale) = rotation_and_signed_scale(f, l, u, scale);
-                                let parent_inst = if node_idx >= 0 {
-                                    node_to_instance.get(node_idx as usize).copied()
-                                        .filter(|&v| v >= 0).unwrap_or(0)
-                                } else {
-                                    0
-                                };
-                                instances.push(AssInstance {
-                                    object_index,
-                                    name,
-                                    unique_id: instances.len() as i32,
-                                    parent_id: parent_inst,
-                                    inheritance_flag: 0,
-                                    local_rotation: rot,
-                                    local_translation: p * SCALE,
-                                    local_scale: scale,
-                                    pivot_rotation: RealQuaternion::IDENTITY,
-                                    pivot_translation: RealPoint3d::ZERO,
-                                    pivot_scale: 1.0,
-                                    bone_groups: Vec::new(),
-                                });
-                            }
+                        // A placement whose subpart holds nothing draws
+                        // nothing, so it has nothing to place.
+                        if object.vertices_len() == 0 {
+                            continue;
                         }
+                        let object_index = *by_content
+                            .entry(object_content_key(&object))
+                            .or_insert_with(|| {
+                                objects.push(object);
+                                (objects.len() - 1) as i32
+                            });
+
+                        let placement = placements.element(ii).unwrap();
+                        let name = placement.read_string_id("name")
+                            .unwrap_or_else(|| format!("instance_{ii}"));
+                        let node_idx = placement.read_int_any("node_index")
+                            .map(|v| v as i32).unwrap_or(-1);
+                        let scale = placement.read_real("scale").unwrap_or(1.0);
+                        let f = placement.read_vec3("forward");
+                        let l = placement.read_vec3("left");
+                        let u = placement.read_vec3("up");
+                        let p = placement.read_point3d("position");
+                        let (rot, scale) = rotation_and_signed_scale(f, l, u, scale);
+                        let parent_inst = if node_idx >= 0 {
+                            node_to_instance.get(node_idx as usize).copied()
+                                .filter(|&v| v >= 0).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        instances.push(AssInstance {
+                            object_index,
+                            name,
+                            unique_id: instances.len() as i32,
+                            parent_id: parent_inst,
+                            inheritance_flag: 0,
+                            local_rotation: rot,
+                            local_translation: p * SCALE,
+                            local_scale: scale,
+                            pivot_rotation: RealQuaternion::IDENTITY,
+                            pivot_translation: RealPoint3d::ZERO,
+                            pivot_scale: 1.0,
+                            bone_groups: Vec::new(),
+                        });
                     }
                 }
             }
@@ -2223,6 +2225,11 @@ fn read_rm_nodes_local(root: &TagStruct<'_>) -> Result<Vec<RmNode>, AssError> {
 /// `cell_label` becomes the "(slot) <label>" material_name suffix —
 /// for region/permutation cells we pass `"<perm> <region>"`; for the
 /// instance mesh we pass a placement-derived label.
+///
+/// `only_subpart` narrows the object to one subpart of the mesh. The
+/// instance mesh needs it: the game draws `subparts[i]` at
+/// `instance placements[i]` and nothing else there, so each placement's
+/// object holds only its own piece.
 fn build_render_model_object(
     mesh: &TagStruct<'_>,
     mesh_pmt: &TagStruct<'_>,
@@ -2230,6 +2237,7 @@ fn build_render_model_object(
     bounds: &CompressionBounds,
     materials: &mut Vec<AssMaterial>,
     cell_label: &str,
+    only_subpart: Option<usize>,
 ) -> Result<AssObject, AssError> {
     let raw_v = mesh_pmt.field("raw vertices").and_then(|f| f.as_block());
     let parts = mesh.field("parts").and_then(|f| f.as_block());
@@ -2253,6 +2261,15 @@ fn build_render_model_object(
 
     for pi in 0..parts.len() {
         let part = parts.element(pi).unwrap();
+        // A single subpart belongs to exactly one part; every other part
+        // contributes nothing and must not add a material slot either.
+        let sub_start = index_count(part.read_int_any("subpart start").unwrap_or(0));
+        let sub_count = index_count(part.read_int_any("subpart count").unwrap_or(0));
+        if let Some(only) = only_subpart
+            && !(sub_start..sub_start.saturating_add(sub_count)).contains(&only)
+        {
+            continue;
+        }
         let shader_idx = part.read_int_any("render method index").unwrap_or(0);
         let shader_name = if shader_idx >= 0 && (shader_idx as usize) < mats_block.len() {
             let m = mats_block.element(shader_idx as usize).unwrap();
@@ -2284,8 +2301,6 @@ fn build_render_model_object(
         // part has no subpart range.
         let part_start_i = part.read_int_any("index start").unwrap_or(0);
         let part_count_i = part.read_int_any("index count").unwrap_or(0);
-        let sub_start = index_count(part.read_int_any("subpart start").unwrap_or(0));
-        let sub_count = index_count(part.read_int_any("subpart count").unwrap_or(0));
         let subparts = mesh.field("subparts").and_then(|f| f.as_block());
 
         let emit_range = |start_i: i128, count_i: i128,
@@ -2314,6 +2329,9 @@ fn build_render_model_object(
         if let Some(sps) = subparts.as_ref() {
             if sub_count > 0 {
                 for si in sub_start..sub_start.saturating_add(sub_count) {
+                    if only_subpart.is_some_and(|only| only != si) {
+                        continue;
+                    }
                     let Some(sp) = sps.element(si) else { break };
                     let s = sp.read_int_any("index start").unwrap_or(0);
                     let c = sp.read_int_any("index count").unwrap_or(0);
@@ -2371,5 +2389,50 @@ mod tests {
         let u = RealVector3d { i: 0.0, j: 0.0, k: -1.0 };
         let (_, scale) = rotation_and_signed_scale(f, l, u, 2.0);
         assert_eq!(scale, -2.0);
+    }
+
+    /// Each instance placement places only the subpart it is paired with:
+    /// across all placements the instance mesh is drawn exactly once, not
+    /// once per placement.
+    #[test]
+    fn each_instance_placement_places_only_its_own_subpart() {
+        let Some(tags) = std::env::var_os("BLAM_TEST_HREK").map(std::path::PathBuf::from) else {
+            eprintln!("skipping each_instance_placement_places_only_its_own_subpart: set BLAM_TEST_HREK");
+            return;
+        };
+        let tags = if tags.join("tags").is_dir() { tags.join("tags") } else { tags };
+        let path = tags.join("objects/cinematics/damaged_helmet/damaged_helmet.render_model");
+        let tag = TagFile::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let ass = AssFile::from_render_model(&tag).expect("ass");
+
+        let root = tag.root();
+        let placement_names: Vec<String> = {
+            let block = root.field("instance placements").and_then(|f| f.as_block()).expect("placements");
+            (0..block.len())
+                .map(|i| block.element(i).and_then(|p| p.read_string_id("name")).unwrap_or_default())
+                .collect()
+        };
+        assert!(placement_names.len() > 1, "the helmet places more than one piece");
+
+        // The whole instance mesh, every subpart once.
+        let imi = root.read_int_any("instance mesh index").expect("instance mesh index") as usize;
+        let meshes = root.field_path("render geometry/meshes").and_then(|f| f.as_block()).unwrap();
+        let pmt = root.field_path("render geometry/per mesh temporary").and_then(|f| f.as_block()).unwrap();
+        let mats = root.field_path("materials").and_then(|f| f.as_block()).unwrap();
+        let mesh = meshes.element(imi).unwrap();
+        let bounds = crate::geometry::read_compression_bounds(&root);
+        let whole = build_render_model_object(
+            &mesh, &pmt.element(imi).unwrap(), &mats, &bounds.for_mesh(&mesh), &mut Vec::new(), "x", None,
+        )
+        .unwrap()
+        .triangles_len();
+
+        let placed: usize = ass
+            .instances
+            .iter()
+            .filter(|inst| inst.object_index >= 0 && placement_names.contains(&inst.name))
+            .map(|inst| ass.objects[inst.object_index as usize].triangles_len())
+            .sum();
+        assert_eq!(placed, whole);
     }
 }

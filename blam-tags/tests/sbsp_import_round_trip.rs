@@ -85,7 +85,20 @@ fn portal_rings(ass: &AssFile) -> Vec<Vec<[f32; 3]>> {
 /// is unchanged — only the object count moved. Comparing placed geometry
 /// sees through that and still catches a prop that went missing or
 /// landed somewhere else.
-fn placed_scene(ass: &AssFile) -> Vec<(usize, usize, Vec<[f32; 3]>)> {
+///
+/// Each placement also carries its texture coordinates and its triangles as
+/// `(corners, material name)`, the corners rotated to start at the smallest
+/// index so the order of a triangle's corners — its winding — survives the
+/// comparison while where its listing starts does not.
+struct Placed {
+    vertex_count: usize,
+    triangle_count: usize,
+    points: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    triangles: Vec<([u32; 3], String)>,
+}
+
+fn placed_scene(ass: &AssFile) -> Vec<Placed> {
     use blam_tags::sbsp_import::{role_of_material, MeshRole};
     let mut out = Vec::new();
     for inst in &ass.instances {
@@ -125,7 +138,31 @@ fn placed_scene(ass: &AssFile) -> Vec<(usize, usize, Vec<[f32; 3]>)> {
             }
             pts.push(c);
         }
-        out.push((vertices.len(), triangles.len(), pts));
+        let uvs = vertices
+            .iter()
+            .map(|v| v.uvs.first().map_or([0.0, 0.0], |uv| [uv.x, uv.y]))
+            .collect();
+        let mut tris: Vec<([u32; 3], String)> = triangles
+            .iter()
+            .map(|t| {
+                let at = (0..3).min_by_key(|&k| t.v[k]).unwrap_or(0);
+                let corners = [t.v[at], t.v[(at + 1) % 3], t.v[(at + 2) % 3]];
+                let material = ass
+                    .materials
+                    .get(t.material.max(0) as usize)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default();
+                (corners, material)
+            })
+            .collect();
+        tris.sort();
+        out.push(Placed {
+            vertex_count: vertices.len(),
+            triangle_count: triangles.len(),
+            points: pts,
+            uvs,
+            triangles: tris,
+        });
     }
     out
 }
@@ -245,13 +282,14 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
         let mut taken = vec![false; pb.len()];
         let mut unplaced = 0usize;
         let mut worst = 0.0f32;
-        for (vc, tc, a_pts) in &ps {
+        let (mut uv_moved, mut tris_changed) = (0usize, 0usize);
+        for a in &ps {
             let mut best: Option<(usize, f32)> = None;
-            for (j, (vc2, tc2, b_pts)) in pb.iter().enumerate() {
-                if taken[j] || vc2 != vc || tc2 != tc {
+            for (j, b) in pb.iter().enumerate() {
+                if taken[j] || b.vertex_count != a.vertex_count || b.triangle_count != a.triangle_count {
                     continue;
                 }
-                let d = a_pts.iter().zip(b_pts.iter()).fold(0.0f32, |acc, (p, q)| {
+                let d = a.points.iter().zip(b.points.iter()).fold(0.0f32, |acc, (p, q)| {
                     acc.max((p[0] - q[0]).abs()).max((p[1] - q[1]).abs()).max((p[2] - q[2]).abs())
                 });
                 if best.is_none_or(|(_, bd)| d < bd) {
@@ -264,6 +302,21 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                 Some((j, d)) if d <= 0.05 => {
                     taken[j] = true;
                     worst = worst.max(d);
+                    // Matched vertex for vertex, so the same index is the same
+                    // vertex on both sides: its texture coordinate has to agree
+                    // (a lost V flip moves nearly every one), and each triangle
+                    // has to name the same corners in the same order, on the
+                    // same material.
+                    let b = &pb[j];
+                    let uv_off = a.uvs.iter().zip(&b.uvs).any(|(p, q)| {
+                        (p[0] - q[0]).abs() > 1e-3 || (p[1] - q[1]).abs() > 1e-3
+                    });
+                    if uv_off {
+                        uv_moved += 1;
+                    }
+                    if a.triangles != b.triangles {
+                        tris_changed += 1;
+                    }
                 }
                 _ => unplaced += 1,
             }
@@ -272,6 +325,15 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
             bad.push(format!(
                 "{name}: {unplaced} of {} placements did not come back (worst match {worst:.4} cm)",
                 ps.len()
+            ));
+        }
+        if uv_moved > 0 {
+            bad.push(format!("{name}: {uv_moved} placements came back with different texture coordinates"));
+        }
+        if tris_changed > 0 {
+            bad.push(format!(
+                "{name}: {tris_changed} placements came back with triangles of a different winding or \
+                 material"
             ));
         }
         placements_checked += ps.len();
@@ -458,8 +520,8 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
         if let Some(t) = tag.root().field_path("clusters").and_then(|f| f.as_block()) {
             tool_clusters += t.len();
         }
-        // Every leaf has to name a cluster that exists, and
-        // every portal has to divide two of them.
+        // Every leaf has to name a cluster that exists. (Whether each
+        // portal divides two clusters is not checked here.)
         if let Some(lv) = reread.root().field_path("leaves").and_then(|f| f.as_block()) {
             let n_clusters = reread
                 .root()

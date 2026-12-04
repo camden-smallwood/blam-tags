@@ -1525,7 +1525,9 @@ impl JmsFile {
                         binormal: Some(RealVector3d { i: f(6), j: f(7), k: f(8) }),
                         tangent: Some(RealVector3d { i: f(9), j: f(10), k: f(11) }),
                         node_sets: vec![(0, 1.0)],
-                        uvs: vec![crate::math::RealPoint2d { x: f(12), y: f(13) }],
+                        // Stored V-down like a gbxmodel's vertices; the
+                        // level's source JMS holds `1 - v` for every one.
+                        uvs: vec![crate::math::RealPoint2d { x: f(12), y: 1.0 - f(13) }],
                         color: None,
                     });
                 }
@@ -1716,18 +1718,16 @@ impl JmsFile {
         })
     }
 
-    /// Write the JMS as version 8213 text format (the H3 source
-    /// convention) into `w`. Layout matches the embedded-source
-    /// section ordering exactly so byte-diffs against artist
-    /// originals stay focused on the data, not boilerplate.
     /// Serialize as JMS text at the given format `version`. Use
     /// [`crate::game::Game::jms_version`] to pick it per engine: 8200
     /// (Halo CE), 8210 (Halo 2), 8213 (Halo 3+). The in-memory section
     /// data is version-neutral; this method emits the version-correct
-    /// field layout. Currently the 8210/8213 deltas (vertex color,
-    /// trailing SKYLIGHT section) are handled; the older 8200 layout
-    /// (region section, child/sibling nodes, 2-node vertices) is a
-    /// separate path added with the Halo CE reader.
+    /// field layout, with every 8205–8213 difference taken from
+    /// [`JmsLayout::for_version`], the same table the parser reads with.
+    /// Section ordering and helper comments match the embedded source
+    /// files so byte-diffs against artist originals stay focused on the
+    /// data. The older 8200 layout (region section, child/sibling nodes,
+    /// 2-node vertices) is a separate path added with the Halo CE reader.
     pub fn write<W: Write>(&self, w: &mut W, version: u16) -> Result<(), JmsError> {
         // The old (Halo CE, <= 8200) format is structurally different — a
         // bare numeric layout with child/sibling node links, a separate
@@ -1736,15 +1736,12 @@ impl JmsFile {
         if version <= 8200 {
             return self.write_jms_old(w, version);
         }
-        // 8211+ (Halo 3) appends a per-vertex color triple; 8205 (Halo 2)
-        // does not.
-        let has_vertex_color = version >= 8211;
         writeln!(w, ";### VERSION ###")?;
         writeln!(w, "{version}")?;
         writeln!(w)?;
 
         // (modern format continues below)
-        self.write_modern_after_version(w, version, has_vertex_color)
+        self.write_modern_after_version(w, JmsLayout::for_version(version))
     }
 
     /// Old (Halo CE, <= 8200) bare JMS: no comment scaffolding, child/
@@ -1822,7 +1819,7 @@ impl JmsFile {
     }
 
     fn write_modern_after_version<W: Write>(
-        &self, w: &mut W, version: u16, has_vertex_color: bool,
+        &self, w: &mut W, layout: JmsLayout,
     ) -> Result<(), JmsError> {
         writeln!(w, ";### NODES ###")?;
         writeln!(w, "{}", self.nodes.len())?;
@@ -1895,7 +1892,7 @@ impl JmsFile {
         writeln!(w, ";\t<texture coordinate count>")?;
         writeln!(w, ";\t\t<texture coordinates <u,v>>")?;
         writeln!(w, ";\t\t<...>")?;
-        if has_vertex_color {
+        if layout.vertex_color {
             writeln!(w, ";\t\t<vertex color <r,g,b>>")?;
             writeln!(w, ";\t\t<...>")?;
         }
@@ -1913,7 +1910,7 @@ impl JmsFile {
             for uv in &v.uvs {
                 write_floats(w, &uv.to_array())?;
             }
-            if has_vertex_color {
+            if layout.vertex_color {
                 let c = v.color.unwrap_or_default();
                 write_floats(w, &[c.x, c.y, c.z])?;
             }
@@ -1936,11 +1933,36 @@ impl JmsFile {
         // comment lines mirror the embedded source JMS layout
         // exactly so byte diffs stay focused on data. Sections that
         // we don't currently populate (CAR_WHEEL, POINT_TO_POINT,
-        // PRISMATIC, BOUNDING SPHERE, SKYLIGHT) emit empty.
+        // PRISMATIC, BOUNDING SPHERE, SKYLIGHT) emit empty, and only in
+        // the versions whose reader expects them.
+        if layout.physics {
+            self.write_physics_sections(w, layout)?;
+        }
 
+        for (name, helps) in EMPTY_SECTIONS_TRAILING {
+            let present = match *name {
+                "CAR_WHEEL" | "POINT_TO_POINT" | "PRISMATIC" => layout.extra_constraints,
+                "BOUNDING SPHERE" => layout.bounding_sphere,
+                "SKYLIGHT" => layout.skylight,
+                _ => true,
+            };
+            if !present {
+                continue;
+            }
+            writeln!(w, ";### {name} ###")?;
+            writeln!(w, "0")?;
+            for h in *helps { writeln!(w, ";\t{h}")?; }
+            writeln!(w)?;
+        }
+        writeln!(w)?;
+        Ok(())
+    }
+
+    /// SPHERES through HINGES, the sections a JMS carries from 8206 on.
+    fn write_physics_sections<W: Write>(&self, w: &mut W, layout: JmsLayout) -> Result<(), JmsError> {
         writeln!(w, ";### SPHERES ###")?;
         writeln!(w, "{}", self.spheres.len())?;
-        for h in ["<name>", "<parent>", "<material>", "<rotation <i,j,k,w>>", "<translation <x,y,z>>", "<radius>"] {
+        for h in shape_headers(layout, &["<rotation <i,j,k,w>>", "<translation <x,y,z>>", "<radius>"]) {
             writeln!(w, ";\t{h}")?;
         }
         writeln!(w)?;
@@ -1948,7 +1970,9 @@ impl JmsFile {
             writeln!(w, ";SPHERE {i}")?;
             writeln!(w, "{}", s.name)?;
             writeln!(w, "{}", s.parent)?;
-            writeln!(w, "{}", s.material)?;
+            if layout.shape_material {
+                writeln!(w, "{}", s.material)?;
+            }
             write_floats(w, &s.rotation.to_array())?;
             write_floats(w, &s.translation.to_array())?;
             write_floats(w, &[s.radius])?;
@@ -1957,7 +1981,7 @@ impl JmsFile {
 
         writeln!(w, ";### BOXES ###")?;
         writeln!(w, "{}", self.boxes.len())?;
-        for h in ["<name>", "<parent>", "<material>", "<rotation <i,j,k,w>>", "<translation <x,y,z>>", "<width (x)>", "<length (y)>", "<height (z)>"] {
+        for h in shape_headers(layout, &["<rotation <i,j,k,w>>", "<translation <x,y,z>>", "<width (x)>", "<length (y)>", "<height (z)>"]) {
             writeln!(w, ";\t{h}")?;
         }
         writeln!(w)?;
@@ -1965,7 +1989,9 @@ impl JmsFile {
             writeln!(w, ";BOX {i}")?;
             writeln!(w, "{}", b.name)?;
             writeln!(w, "{}", b.parent)?;
-            writeln!(w, "{}", b.material)?;
+            if layout.shape_material {
+                writeln!(w, "{}", b.material)?;
+            }
             write_floats(w, &b.rotation.to_array())?;
             write_floats(w, &b.translation.to_array())?;
             write_floats(w, &[b.width])?;
@@ -1976,7 +2002,7 @@ impl JmsFile {
 
         writeln!(w, ";### CAPSULES ###")?;
         writeln!(w, "{}", self.capsules.len())?;
-        for h in ["<name>", "<parent>", "<material>", "<rotation <i,j,k,w>>", "<translation <x,y,z>>", "<height>", "<radius>"] {
+        for h in shape_headers(layout, &["<rotation <i,j,k,w>>", "<translation <x,y,z>>", "<height>", "<radius>"]) {
             writeln!(w, ";\t{h}")?;
         }
         writeln!(w)?;
@@ -1984,7 +2010,9 @@ impl JmsFile {
             writeln!(w, ";CAPSULE {i}")?;
             writeln!(w, "{}", c.name)?;
             writeln!(w, "{}", c.parent)?;
-            writeln!(w, "{}", c.material)?;
+            if layout.shape_material {
+                writeln!(w, "{}", c.material)?;
+            }
             write_floats(w, &c.rotation.to_array())?;
             write_floats(w, &c.translation.to_array())?;
             write_floats(w, &[c.height])?;
@@ -1998,7 +2026,7 @@ impl JmsFile {
         // omits the "height" field that 8207 carried — emit
         // name/parent/material/rotation/translation/vertex_count then
         // the vertex list directly.
-        for h in ["<name>", "<parent>", "<material>", "<rotation <i,j,k,w>>", "<translation <x,y,z>>", "<vertex count>", "<...vertices>"] {
+        for h in shape_headers(layout, &["<rotation <i,j,k,w>>", "<translation <x,y,z>>", "<vertex count>", "<...vertices>"]) {
             writeln!(w, ";\t{h}")?;
         }
         writeln!(w)?;
@@ -2006,7 +2034,9 @@ impl JmsFile {
             writeln!(w, ";CONVEX SHAPE {i}")?;
             writeln!(w, "{}", c.name)?;
             writeln!(w, "{}", c.parent)?;
-            writeln!(w, "{}", c.material)?;
+            if layout.shape_material {
+                writeln!(w, "{}", c.material)?;
+            }
             write_floats(w, &c.rotation.to_array())?;
             write_floats(w, &c.translation.to_array())?;
             writeln!(w, "{}", c.vertices.len())?;
@@ -2016,14 +2046,11 @@ impl JmsFile {
             writeln!(w)?;
         }
 
-        // The ragdoll `<friction limit>` (max friction torque) is an 8213
-        // (Halo 3) addition — the 8210 (Halo 2) ragdoll format omits it.
-        let ragdoll_has_friction = version >= 8213;
         writeln!(w, ";### RAGDOLLS ###")?;
         writeln!(w, "{}", self.ragdolls.len())?;
         {
             let mut headers: Vec<&str> = vec!["<name>", "<attached index>", "<referenced index>", "<attached transform>", "<reference transform>", "<min twist>", "<max twist>", "<min cone>", "<max cone>", "<min plane>", "<max plane>"];
-            if ragdoll_has_friction { headers.push("<friction limit>"); }
+            if layout.ragdoll_friction { headers.push("<friction limit>"); }
             for h in headers { writeln!(w, ";\t{h}")?; }
         }
         writeln!(w)?;
@@ -2042,7 +2069,7 @@ impl JmsFile {
             write_floats(w, &[r.max_cone])?;
             write_floats(w, &[r.min_plane])?;
             write_floats(w, &[r.max_plane])?;
-            if ragdoll_has_friction {
+            if layout.ragdoll_friction {
                 write_floats(w, &[r.friction_limit])?;
             }
             writeln!(w)?;
@@ -2070,18 +2097,6 @@ impl JmsFile {
             writeln!(w)?;
         }
 
-        // Sections we don't currently populate stay empty. SKYLIGHT is
-        // a Halo 3 (8213) addition — omit it for older versions.
-        for (name, helps) in EMPTY_SECTIONS_TRAILING {
-            if *name == "SKYLIGHT" && version < 8213 {
-                continue;
-            }
-            writeln!(w, ";### {name} ###")?;
-            writeln!(w, "0")?;
-            for h in *helps { writeln!(w, ";\t{h}")?; }
-            writeln!(w)?;
-        }
-        writeln!(w)?;
         Ok(())
     }
 }
@@ -2572,10 +2587,12 @@ fn read_phmo_boxes(root: &TagStruct<'_>, parents: &std::collections::HashMap<(i6
         // The box-specific half_extents lives at top-level on the
         // box block (sibling to `box shape`), as `half extents` —
         // 3-vec3 in world units. The Havok convex skin-width radius
-        // is at `box shape/radius` and the source JMS adds it to
-        // every half-extent before doubling: each face of the box
-        // grows by one radius (typically 0.0164 wu = 1.64cm = the
-        // standard Halo convex radius). JMS dimension formula:
+        // is at `box shape/radius`. H3's Tool takes that radius off each
+        // half of the JMS box before storing it, so the shell Havok adds
+        // back lands on the authored faces (`tool.exe` `sub_1400CEA40`:
+        // `half = max(half − radius, radius)`), and the side is recovered
+        // by adding it again (typically 0.0164 wu = 1.64cm, the standard
+        // Halo convex radius). JMS dimension formula:
         //   side = (half_extent + radius) × 2 × 100
         let half = b.read_vec3("half extents");
         let convex_radius = b.field("box shape").and_then(|f| f.as_struct())
@@ -2796,18 +2813,23 @@ fn read_phmo_h2_boxes(root: &TagStruct<'_>, parent_map: &std::collections::HashM
         let (name, parent) = h2_shape_parent(&b, SHAPE_TYPE_BOX, i, parent_map, name_to_node, default_node);
         // Flat layout: `half extents` + convex skin `radius` + the
         // `rotation i/j/k` + `translation` are all on the box block.
-        // Same dimension formula as H3: side = (half + radius) × 2 × 100.
+        //
+        // Unlike H3, H2's Tool does not take the convex radius off the
+        // box: its box import (`halo2_mcc_tool.exe` `sub_45E271`) builds
+        // the `hkBoxShape` straight from half the JMS dimensions. So the
+        // side is the stored half extent doubled, with no radius added
+        // back. The shipped elevator_lockout box is 120 × 160 × 20 in its
+        // source JMS and stores half extents 0.6, 0.8, 0.1.
         let half = b.read_vec3("half extents");
-        let convex_radius = b.read_real("radius").unwrap_or(0.0);
         out.push(JmsBox {
             name,
             parent,
             material: b.read_int_any("material").map(|v| v as i32).unwrap_or(0),
             rotation: rotation_from_basis(&b),
             translation: b.read_vec3("translation").as_point() * SCALE,
-            width:  (half.i + convex_radius) * 2.0 * SCALE,
-            length: (half.j + convex_radius) * 2.0 * SCALE,
-            height: (half.k + convex_radius) * 2.0 * SCALE,
+            width:  half.i * 2.0 * SCALE,
+            length: half.j * 2.0 * SCALE,
+            height: half.k * 2.0 * SCALE,
         });
     }
     out
@@ -2969,17 +2991,22 @@ fn constraint_frame(bodies: &TagStruct<'_>, side: &str) -> (RealQuaternion, Real
     (rot, p * SCALE)
 }
 
-/// Build a quaternion from a `convex transform shape` struct's
-/// rotation_i/j/k row vectors (Havok stores rotation as 3 vec3 rows).
+/// Build a quaternion from a shape's `rotation i/j/k`, which are the
+/// rotation matrix's three *columns*: forward, left and up.
+///
+/// That is what Tool stores. Its box import turns the JMS quaternion into
+/// a `real_matrix4x3` whose forward is column 0 of the quaternion's
+/// matrix (H3 `tool.exe` `sub_14090F760`), then copies forward, left and
+/// up into the `hkTransform`'s three rotation vectors in that order
+/// (`sub_14091AEB0`, H2 `sub_6ED270` likewise); Havok's `hkRotation` is
+/// column-major. The importer writes the same columns
+/// (`RealQuaternion::to_basis_columns`). Reading them as rows, as this
+/// once did, handed back every rotated box with its rotation inverted.
 fn rotation_from_basis(cts: &TagStruct<'_>) -> RealQuaternion {
-    let row_i = cts.read_vec3("rotation i");
-    let row_j = cts.read_vec3("rotation j");
-    let row_k = cts.read_vec3("rotation k");
-    // Rows form the rotation matrix; columns are forward/left/up.
     RealQuaternion::from_basis_columns(
-        RealVector3d { i: row_i.i, j: row_j.i, k: row_k.i },
-        RealVector3d { i: row_i.j, j: row_j.j, k: row_k.j },
-        RealVector3d { i: row_i.k, j: row_j.k, k: row_k.k },
+        cts.read_vec3("rotation i"),
+        cts.read_vec3("rotation j"),
+        cts.read_vec3("rotation k"),
     )
 }
 
@@ -3587,6 +3614,65 @@ const EMPTY_SECTIONS_TRAILING: &[(&str, &[&str])] = &[
     ("SKYLIGHT", &["<direction <x,y,z>>", "<radiant intensity <x,y,z>>", "<solid angle>"]),
 ];
 
+/// Which optional parts a modern (8205–8213) JMS carries.
+///
+/// One table for the writer and [`JmsFile::parse`], so the two cannot
+/// disagree about a version. Each gate is the comparison the MCC tools'
+/// own JMS reader makes (`intermediate_geometry_jms.cpp`; H3 `tool.exe`
+/// `sub_1400E5200` and its section readers, and H2 `halo2_mcc_tool.exe`
+/// `sub_46925A`, which accepts 8197–8210 and agrees on every gate it has).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JmsLayout {
+    /// A `<vertex color <r,g,b>>` after each vertex's texture
+    /// coordinates. Read when the version is above 8210.
+    pub vertex_color: bool,
+    /// SPHERES, BOXES, CAPSULES, CONVEX SHAPES, RAGDOLLS and HINGES.
+    /// Read when the version is above 8205; an 8205 file ends after
+    /// TRIANGLES.
+    pub physics: bool,
+    /// A `<material>` index on each sphere, box, capsule and convex shape,
+    /// after `<parent>`. Read when the version is above 8206; below that
+    /// Tool sets the material to -1.
+    pub shape_material: bool,
+    /// The BOUNDING SPHERE section. Read when the version is above 8208.
+    pub bounding_sphere: bool,
+    /// The CAR WHEEL, POINT TO POINT and PRISMATIC sections, after HINGES.
+    /// Read when the version is above 8209.
+    pub extra_constraints: bool,
+    /// The SKYLIGHT section, last in the file. Read when the version is
+    /// above 8211.
+    pub skylight: bool,
+    /// A `<friction limit>` closing each ragdoll. Read when the version is
+    /// above 8212; H2's reader, which tops out at 8210, never reads one.
+    pub ragdoll_friction: bool,
+}
+
+impl JmsLayout {
+    /// The layout of JMS `version`, for 8205 and above.
+    pub const fn for_version(version: u16) -> Self {
+        Self {
+            vertex_color: version > 8210,
+            physics: version > 8205,
+            shape_material: version > 8206,
+            bounding_sphere: version > 8208,
+            extra_constraints: version > 8209,
+            skylight: version > 8211,
+            ragdoll_friction: version > 8212,
+        }
+    }
+}
+
+/// A primitive section's helper comments: name, parent, the material when
+/// the version has one, then the section's own fields.
+fn shape_headers<'a>(layout: JmsLayout, rest: &[&'a str]) -> Vec<&'a str> {
+    let mut out = vec!["<name>", "<parent>"];
+    if layout.shape_material {
+        out.push("<material>");
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{four_vector_run, section_indices};
@@ -3864,6 +3950,69 @@ mod tests {
         assert!(bones.len() > 50, "skinned across the skeleton: {} bones", bones.len());
         assert!(bones.iter().all(|&n| n >= 0 && (n as usize) < jms.nodes.len()));
     }
+
+    /// A Halo CE level's rendered vertices store V downward, as a gbxmodel's
+    /// do, so the structure JMS flips it back: each vertex carries the UV the
+    /// level's source JMS gave it. Reads the kit (its `tags` and `data`) from
+    /// `BLAM_TEST_HCEEK`.
+    #[test]
+    fn a_halo_ce_level_jms_carries_its_source_texture_coordinates() {
+        let Some(kit) = std::env::var_os("BLAM_TEST_HCEEK").map(std::path::PathBuf::from) else {
+            eprintln!("skipping: set BLAM_TEST_HCEEK");
+            return;
+        };
+        // The kit root, or its tags folder.
+        let kit = if kit.join("tags").is_dir() { kit } else { kit.parent().map(std::path::Path::to_path_buf).unwrap_or(kit) };
+        let bsp = kit.join("tags/levels/test/tutorial/tutorial.scenario_structure_bsp");
+        let source = kit.join("data/levels/test/tutorial/models/tutorial.JMS");
+        if !bsp.is_file() || !source.is_file() {
+            eprintln!("skipping: the kit has no tutorial level tag and source");
+            return;
+        }
+        let layout = crate::TagLayout::from_json(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../definitions/haloce_mcc/scenario_structure_bsp.json"),
+        )
+        .expect("layout");
+        let tag = crate::classic::read_classic_tag_file(&std::fs::read(&bsp).unwrap(), layout).unwrap();
+        let jms = JmsFile::from_scenario_structure_bsp_ce(&tag).unwrap();
+
+        // The source is JMS 8200, older than the parser reads: walk its
+        // counted sections to the vertices (eight lines each: node, position,
+        // normal, node, weight, u, v, w).
+        let text = String::from_utf8_lossy(&std::fs::read(&source).unwrap()).into_owned();
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let count = |at: usize| lines[at].parse::<usize>().unwrap();
+        let mut at = 2;
+        at += 1 + count(at) * 5;
+        at += 1 + count(at) * 2;
+        at += 1 + count(at) * 6;
+        at += 1 + count(at);
+        let vertices = count(at);
+        at += 1;
+        let key = |x: f32, y: f32, z: f32| ((x * 10.0).round() as i64, (y * 10.0).round() as i64, (z * 10.0).round() as i64);
+        let mut source_uvs: std::collections::HashMap<(i64, i64, i64), Vec<(f32, f32)>> = Default::default();
+        for _ in 0..vertices {
+            let position: Vec<f32> = lines[at + 1].split_whitespace().filter_map(|n| n.parse().ok()).collect();
+            // Some authored UVs are NaN (`-1.#QNAN0`), which match nothing.
+            if let ([x, y, z], Ok(u), Ok(v)) = (position.as_slice(), lines[at + 5].parse::<f32>(), lines[at + 6].parse::<f32>()) {
+                source_uvs.entry(key(*x, *y, *z)).or_default().push((u, v));
+            }
+            at += 8;
+        }
+        let (mut agree, mut disagree) = (0usize, 0usize);
+        for vertex in &jms.vertices {
+            let Some(uvs) = source_uvs.get(&key(vertex.position.x, vertex.position.y, vertex.position.z)) else { continue };
+            let uv = vertex.uvs[0];
+            if uvs.iter().any(|&(u, v)| (u - uv.x).abs() < 2e-3 && (v - uv.y).abs() < 2e-3) {
+                agree += 1;
+            } else {
+                disagree += 1;
+            }
+        }
+        assert!(agree > 1000, "only {agree} vertices matched a source vertex");
+        assert_eq!(disagree, 0, "{disagree} vertices disagree with their source UV ({agree} agree)");
+    }
 }
 
 /// Campaign Evolved keeps geometry in Unreal and the rig in a `skeleton_model`,
@@ -4085,6 +4234,54 @@ mod campaign_evolved_physics_tests {
             spheres[0].translation,
             "0.5, 0.25",
         );
+    }
+
+    /// H2's Tool builds a box from half the JMS dimensions and takes no
+    /// convex radius off, so nothing is added back on export: the shipped
+    /// elevator_lockout box, 120 × 160 × 20 in its source JMS, stores half
+    /// extents 0.6, 0.8, 0.1. The rotation columns read straight through.
+    #[test]
+    fn an_h2_box_exports_its_stored_size_without_a_radius() {
+        use super::read_phmo_h2_boxes;
+        use crate::fields::TagFieldData;
+        use crate::math::{RealQuaternion, RealVector3d};
+        use crate::TagFile;
+        use std::collections::HashMap;
+
+        let mut tag = TagFile::new("../definitions/halo2_mcc/physics_model.json")
+            .expect("an H2 physics_model");
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_path_mut("boxes").expect("the boxes block");
+            field.as_block_mut().expect("boxes is a block").add_element();
+        }
+        let yaw = RealQuaternion::from_yaw(30f32.to_radians());
+        let cols = yaw.to_basis_columns();
+        let v = |c: [f32; 3]| TagFieldData::RealVector3d(RealVector3d { i: c[0], j: c[1], k: c[2] });
+        {
+            let mut root = tag.root_mut();
+            for (path, value) in [
+                ("boxes[0]/half extents", v([0.6, 0.8, 0.1])),
+                ("boxes[0]/radius", TagFieldData::Real(0.05)),
+                ("boxes[0]/rotation i", v(cols[0])),
+                ("boxes[0]/rotation j", v(cols[1])),
+                ("boxes[0]/rotation k", v(cols[2])),
+            ] {
+                root.field_path_mut(path)
+                    .unwrap_or_else(|| panic!("{path}"))
+                    .set(value)
+                    .unwrap_or_else(|_| panic!("set {path}"));
+            }
+        }
+
+        let boxes = read_phmo_h2_boxes(&tag.root(), &HashMap::new(), &HashMap::new(), -1);
+        assert_eq!(boxes.len(), 1);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let b = &boxes[0];
+        assert!(near(b.width, 120.0) && near(b.length, 160.0) && near(b.height, 20.0),
+            "box read as {} × {} × {}", b.width, b.length, b.height);
+        let dot = yaw.i * b.rotation.i + yaw.j * b.rotation.j + yaw.k * b.rotation.k + yaw.w * b.rotation.w;
+        assert!(dot.abs() > 1.0 - 1e-5, "rotation {:?} is not the stored {yaw:?}", b.rotation);
     }
 
 }

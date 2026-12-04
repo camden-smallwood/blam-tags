@@ -316,20 +316,35 @@ impl MarkerScope<'_> {
 /// reading it as a permutation kept the marker only in a file whose
 /// permutation happened to share the region's name, which is usually none.
 fn split_marker_scope(name: &str) -> (MarkerScope<'_>, &str) {
+    let (permutation, region, bare) = marker_scope_tokens(name);
+    let scope = match (permutation, region) {
+        (Some(permutation), Some(_)) => MarkerScope::Permutation(permutation),
+        (None, Some(_)) => MarkerScope::RegionOnly,
+        _ => MarkerScope::Unscoped,
+    };
+    (scope, bare)
+}
+
+/// A marker name's scope tokens and bare name: `(permutation region)name`
+/// gives `(Some(permutation), Some(region), name)`, `(region)name` gives
+/// `(None, Some(region), name)`, and anything else `(None, None, name)` with
+/// the name whole. The grammar is H3 tool.exe's (`sub_14010BAF0`); the
+/// render importer resolves the tokens to region and permutation indices,
+/// and the JMS splitter to which permutation's file a marker goes in.
+pub(crate) fn marker_scope_tokens(name: &str) -> (Option<&str>, Option<&str>, &str) {
     let trimmed = name.trim_start();
     let Some(rest) = trimmed.strip_prefix('(') else {
-        return (MarkerScope::Unscoped, name);
+        return (None, None, name);
     };
     let Some((inside, after)) = rest.split_once(')') else {
-        return (MarkerScope::Unscoped, name);
+        return (None, None, name);
     };
     let mut tokens = inside.split_whitespace();
-    let scope = match (tokens.next(), tokens.next()) {
-        (Some(permutation), Some(_region)) => MarkerScope::Permutation(permutation),
-        (Some(_region), None) => MarkerScope::RegionOnly,
-        (None, _) => MarkerScope::Unscoped,
-    };
-    (scope, after.trim())
+    match (tokens.next(), tokens.next()) {
+        (Some(permutation), Some(region)) => (Some(permutation), Some(region), after.trim()),
+        (Some(region), None) => (None, Some(region), after.trim()),
+        (None, _) => (None, None, after.trim()),
+    }
 }
 
 #[cfg(test)]
