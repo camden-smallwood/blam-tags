@@ -382,7 +382,7 @@ fn riverworld_water_rough_bake_matches_tagtool() {
     // water_diffuse (idx 21): Color, alpha forced to 1.0.
     let wd = pp.real_constants[21];
     assert!((wd[0] - 0.0666_6667).abs() < 1e-5, "water_diffuse R");
-    assert!((wd[1] - 0.1137_2550).abs() < 1e-5, "water_diffuse G");
+    assert!((wd[1] - 0.113_725_5).abs() < 1e-5, "water_diffuse G");
     assert!((wd[2] - 0.1372_5491).abs() < 1e-5, "water_diffuse B");
     assert_eq!(wd[3], 1.0,                       "water_diffuse alpha forced to 1");
     // slope_range_x: real broadcast.
@@ -441,8 +441,8 @@ fn guardian_light_volume_a_bake_matches_tagtool() {
 
     // albedo_color (idx 2) — ArgbColor preserves authored alpha=0.2.
     let ac = pp.real_constants[2];
-    assert!((ac[0] - 0.5137_2550).abs() < 1e-5, "albedo R");
-    assert!((ac[1] - 0.8313_7260).abs() < 1e-5, "albedo G");
+    assert!((ac[0] - 0.513_725_5).abs() < 1e-5, "albedo R");
+    assert!((ac[1] - 0.831_372_6).abs() < 1e-5, "albedo G");
     assert_eq!(ac[2], 1.0,                       "albedo B");
     assert_eq!(ac[3], 0.2,                       "albedo alpha = 0.2 (ArgbColor)");
 
@@ -567,8 +567,8 @@ fn assault_rifle_bake_matches_tagtool() {
     assert_eq!(pp.real_constants[2], [1.0, 1.0, 1.0, 1.0]);
     // specular_tint = (0.537, 0.541, 0.494, 1) — Color forces alpha=1.
     let st = pp.real_constants[8];
-    assert!((st[0] - 0.5372_5490).abs() < 1e-5, "specular_tint R");
-    assert!((st[1] - 0.5411_7650).abs() < 1e-5, "specular_tint G");
+    assert!((st[0] - 0.537_254_9).abs() < 1e-5, "specular_tint R");
+    assert!((st[1] - 0.541_176_5).abs() < 1e-5, "specular_tint G");
     assert!((st[2] - 0.4941_1768).abs() < 1e-5, "specular_tint B");
     assert_eq!(st[3], 1.0,                       "specular_tint alpha=1 (Color)");
     // self_illum_color = (0, 1, 0, 1) — green.

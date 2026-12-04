@@ -1176,7 +1176,7 @@ impl AssFile {
                 AssObjectPayload::Mesh { vertices, triangles } => {
                     write!(w, "{}", vertices.len())?;
                     for v in vertices {
-                        write!(w, "\n")?;
+                        writeln!(w)?;
                         write_floats(w, &v.position.to_array())?;
                         write_floats(w, &v.normal.to_array())?;
                         if version >= 6 {
@@ -1420,11 +1420,10 @@ fn read_materials(root: &TagStruct<'_>) -> Result<Vec<AssMaterial>, AssError> {
             for p in 0..props.len() {
                 let prop = props.element(p).unwrap();
                 let prop_type = prop.read_int_any("type").unwrap_or(-1);
-                if prop_type == 0 {
-                    if let Some(v) = prop.read_real("real-value") {
+                if prop_type == 0
+                    && let Some(v) = prop.read_real("real-value") {
                         lightmap_res = v;
                     }
-                }
             }
         }
         out.push(AssMaterial {
@@ -1511,8 +1510,8 @@ fn build_cluster_object(
             }
         };
 
-        if let Some(sps) = subparts.as_ref() {
-            if sub_count > 0 {
+        if let Some(sps) = subparts.as_ref()
+            && sub_count > 0 {
                 for si in sub_start..sub_start.saturating_add(sub_count) {
                     let Some(sp) = sps.element(si) else { break };
                     let s = sp.read_int_any("index start").unwrap_or(0);
@@ -1521,7 +1520,6 @@ fn build_cluster_object(
                 }
                 continue;
             }
-        }
         // No subparts → fall back to the part's own range.
         emit_range(part_start_i, part_count_i);
     }
@@ -2326,8 +2324,8 @@ fn build_render_model_object(
             }
         };
 
-        if let Some(sps) = subparts.as_ref() {
-            if sub_count > 0 {
+        if let Some(sps) = subparts.as_ref()
+            && sub_count > 0 {
                 for si in sub_start..sub_start.saturating_add(sub_count) {
                     if only_subpart.is_some_and(|only| only != si) {
                         continue;
@@ -2339,7 +2337,6 @@ fn build_render_model_object(
                 }
                 continue;
             }
-        }
         emit_range(part_start_i, part_count_i, &mut vertices, &mut triangles, &mut vertex_remap);
     }
 

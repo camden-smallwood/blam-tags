@@ -118,7 +118,7 @@ fn halo_ce_sprite_sheet_reads_every_sequence() {
             right: 0.738_281_25,
             top: 0.0,
             bottom: 0.324_218_75,
-            registration_point: [0.369_140_625, 0.212_890_625],
+            registration_point: [0.369_140_63, 0.212_890_63],
         }]
     );
     assert_eq!(seventh.frame_bitmap(0), 1);
@@ -169,7 +169,7 @@ fn halo_3_manual_sequences_stay_apart() {
     let small = &definition.manual_sequences[0];
     assert_eq!(small.display_name(), Some("small"));
     assert_eq!(small.sprites.len(), 4);
-    assert_eq!(small.sprites[1].rect(), [6.145_025_730_133_057, 5.795_025_825_500_488, 6.239_089_965_820_312_5, 5.889_090_061_187_744]);
+    assert_eq!(small.sprites[1].rect(), [6.145_025_7, 5.795_026, 6.239_09, 5.889_09]);
     assert_eq!(definition.gpu_frame_sequence(0), Some(small));
     assert!(Bitmap::new(&tag).unwrap().sequences().is_empty());
 }

@@ -1563,7 +1563,7 @@ pub(crate) fn default_new_element_fields(mut element: TagStructMut<'_>) {
         }
         TagFieldType::Array => {
             if let Some(mut array) = field.as_array_mut() {
-                array.for_each_element_mut(|element| default_new_element_fields(element));
+                array.for_each_element_mut(default_new_element_fields);
             }
         }
         _ => {}
@@ -2021,7 +2021,7 @@ impl<'a> TagFieldMut<'a> {
             .get(field.definition as usize)
             .ok_or(TagResourceCopyError::NotAResourceField)?
             .struct_index as usize;
-        let struct_size = self.layout.struct_layouts[struct_index].size as usize;
+        let struct_size = self.layout.struct_layouts[struct_index].size;
         let struct_data =
             crate::data::TagStructData::new_default(self.layout, struct_index, Endian::Le);
         self.set_sub_chunk(TagSubChunkContent::Resource(TagResourceChunk::Exploded {

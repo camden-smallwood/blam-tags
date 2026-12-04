@@ -1466,7 +1466,7 @@ impl SchemaFieldAliases {
         // the engine's `merge_parent_schemas` does, tolerating a missing
         // `_meta.json` or parent file as "no parent".
         for value in std::iter::once(value)
-            .chain(ancestor_schemas(path).into_iter())
+            .chain(ancestor_schemas(path))
             .collect::<Vec<_>>()
         {
             result.absorb(&value);
@@ -1785,7 +1785,7 @@ pub fn converted_group(
         for hop in route.windows(2) {
             let groups = game_groups(&hop[1], definitions_root, &mut cache)?;
             let Some((group_tag, hop_name)) =
-                resolve_target_group(&name, groups, &catalog, &hop[0], &hop[1])
+                resolve_target_group(&name, groups, catalog, &hop[0], &hop[1])
             else {
                 // This route has no answer for the class, so it is not the route
                 // the tag would take either. Try the next.
@@ -2128,7 +2128,7 @@ fn analyze_conversion_inner(
     let (target_group_tag, target_group_name) = resolve_target_group(
         source_group_name,
         &target_groups,
-        &mapping_catalog,
+        mapping_catalog,
         source_game,
         target_game,
     )
@@ -2317,7 +2317,7 @@ fn analyze_conversion_inner(
         target_groups: &target_groups,
         source_field_aliases: &source_field_aliases,
         target_field_aliases: &target_field_aliases,
-        mapping_catalog: &mapping_catalog,
+        mapping_catalog,
         definitions_root,
         native_templates,
         source_game,
@@ -2479,7 +2479,7 @@ fn analyze_conversion_inner(
         source_group_name,
         source_game,
         target_game,
-        &mapping_catalog,
+        mapping_catalog,
         &mut context.report,
     )?;
     strip_cross_engine_scripts(&mut target, &mut context);
@@ -2558,15 +2558,14 @@ fn analyze_conversion_inner(
 /// destination's rmdf declares leaves the target short.
 fn render_method_option_counts(tag: &TagFile) -> HashMap<String, usize> {
     fn walk(value: TagStruct<'_>, prefix: &str, out: &mut HashMap<String, usize>) {
-        if is_render_method_struct(value) {
-            if let Some(options) = value
+        if is_render_method_struct(value)
+            && let Some(options) = value
                 .fields()
                 .find(|field| clean_field_key(field.name()) == "options")
                 .and_then(|field| field.as_block())
             {
                 out.insert(prefix.to_owned(), options.len());
             }
-        }
         for field in value.fields() {
             if let Some(nested) = field.as_struct() {
                 let path = if prefix.is_empty() {
@@ -2625,34 +2624,30 @@ fn restore_render_method_option_slots(
         counts: &HashMap<String, usize>,
         padded: &mut Vec<(String, usize, usize)>,
     ) {
-        if is_render_method_struct(value.as_ref()) {
-            if let Some(&wanted) = counts.get(prefix) {
+        if is_render_method_struct(value.as_ref())
+            && let Some(&wanted) = counts.get(prefix) {
                 let ordinal = value
                     .as_ref()
                     .fields()
                     .position(|field| clean_field_key(field.name()) == "options");
-                if let Some(ordinal) = ordinal {
-                    if let Some(mut field) = value.field_at_mut(ordinal) {
-                        if let Some(mut options) = field.as_block_mut() {
+                if let Some(ordinal) = ordinal
+                    && let Some(mut field) = value.field_at_mut(ordinal)
+                        && let Some(mut options) = field.as_block_mut() {
                             let had = options.len();
                             while options.len() < wanted {
                                 let index = options.add_element();
-                                if let Some(mut element) = options.element_mut(index) {
-                                    if let Some(mut slot) = element.field_at_mut(0) {
+                                if let Some(mut element) = options.element_mut(index)
+                                    && let Some(mut slot) = element.field_at_mut(0) {
                                         let _ = slot.set(TagFieldData::ShortInteger(
                                             UNSET_RENDER_METHOD_OPTION,
                                         ));
                                     }
-                                }
                             }
                             if options.len() != had {
                                 padded.push((prefix.to_owned(), had, options.len()));
                             }
                         }
-                    }
-                }
             }
-        }
         let field_count = value.as_ref().fields().count();
         for ordinal in 0..field_count {
             let name = match value.as_ref().fields().nth(ordinal) {
@@ -2664,11 +2659,10 @@ fn restore_render_method_option_slots(
             } else {
                 format!("{prefix}/{name}")
             };
-            if let Some(mut field) = value.field_at_mut(ordinal) {
-                if let Some(nested) = field.as_struct_mut() {
+            if let Some(mut field) = value.field_at_mut(ordinal)
+                && let Some(nested) = field.as_struct_mut() {
                     walk(nested, &path, counts, padded);
                 }
-            }
         }
     }
     walk(target.root_mut(), "", template_counts, &mut padded);
@@ -2793,8 +2787,8 @@ fn apply_default_material(target: &mut TagFile, context: &mut ConversionContext<
                 .as_ref()
                 .fields()
                 .position(|field| clean_field_key(field.name()) == "material shader");
-            if let Some(ordinal) = shader_ordinal {
-                if let Some(mut shader) = value.field_at_mut(ordinal) {
+            if let Some(ordinal) = shader_ordinal
+                && let Some(mut shader) = value.field_at_mut(ordinal) {
                     let empty = match shader.as_ref().value() {
                         Some(TagFieldData::TagReference(reference)) => reference
                             .group_tag_and_name
@@ -2812,7 +2806,6 @@ fn apply_default_material(target: &mut TagFile, context: &mut ConversionContext<
                         *applied += 1;
                     }
                 }
-            }
         }
         let field_count = value.as_ref().fields().count();
         for ordinal in 0..field_count {
@@ -2822,22 +2815,20 @@ fn apply_default_material(target: &mut TagFile, context: &mut ConversionContext<
             };
             match kind {
                 TagFieldType::Struct => {
-                    if let Some(mut field) = value.field_at_mut(ordinal) {
-                        if let Some(nested) = field.as_struct_mut() {
+                    if let Some(mut field) = value.field_at_mut(ordinal)
+                        && let Some(nested) = field.as_struct_mut() {
                             walk(nested, default_path, group, applied);
                         }
-                    }
                 }
                 TagFieldType::Block => {
-                    if let Some(mut field) = value.field_at_mut(ordinal) {
-                        if let Some(mut block) = field.as_block_mut() {
+                    if let Some(mut field) = value.field_at_mut(ordinal)
+                        && let Some(mut block) = field.as_block_mut() {
                             for index in 0..block.len() {
                                 if let Some(element) = block.element_mut(index) {
                                     walk(element, default_path, group, applied);
                                 }
                             }
                         }
-                    }
                 }
                 _ => {}
             }
@@ -3579,7 +3570,7 @@ fn strip_cross_engine_scripts(target: &mut TagFile, context: &mut ConversionCont
                 continue;
             };
             if let Some(mut block) = field.as_block_mut() {
-                if block.len() > 0 {
+                if !block.is_empty() {
                     block.clear();
                     emptied.push(name);
                 }
@@ -6808,7 +6799,7 @@ fn convert_flags(
             .map(|option| (option, false))
             .or_else(|| {
                 target_options.iter().find_map(|option| {
-                    if option_names_match(&option.name, &source_name) {
+                    if option_names_match(option.name, &source_name) {
                         Some((option, false))
                     } else if context.mapping_catalog.option_names_match(
                         context.group_name,
@@ -6816,7 +6807,7 @@ fn convert_flags(
                         context.source_game,
                         context.target_game,
                         &source_name,
-                        &option.name,
+                        option.name,
                     ) {
                         Some((option, true))
                     } else {
@@ -9067,15 +9058,14 @@ mod tests {
                         failures.push(format!(
                             "{group}: {source_game} -> {target_game}: conversion panicked"
                         ));
-                    } else if let Ok(Err(error)) = analysis {
-                        if catalog
+                    } else if let Ok(Err(error)) = analysis
+                        && catalog
                             .incompatibility_reason(group, source_game, target_game)
                             .is_none()
                         {
                             failures
                                 .push(format!("{group}: {source_game} -> {target_game}: {error}"));
                         }
-                    }
                 }
             }
         }
@@ -9137,15 +9127,13 @@ mod tests {
                     }
                     if let Err(error) =
                         analyze_conversion(&source, source_game, target_game, &root, None)
-                    {
-                        if catalog
+                        && catalog
                             .incompatibility_reason(group, source_game, target_game)
                             .is_none()
                         {
                             failures
                                 .push(format!("{group}: {source_game} -> {target_game}: {error}"));
                         }
-                    }
                 }
             }
         }
@@ -9272,7 +9260,8 @@ mod tests {
     #[test]
     fn a_group_the_definitions_cannot_build_uses_a_native_layout_template() {
         let definitions = locate_definitions_root();
-        for group in ["particle"] {
+        {
+            let group = "particle";
             let tags_root = std::env::temp_dir().join(format!(
                 "baboon_{group}_template_{}_{}",
                 std::process::id(),
@@ -9737,7 +9726,7 @@ mod tests {
             "weapon",
             "halo3_mcc",
             "haloreach_mcc",
-            &catalog,
+            catalog,
             &mut report,
         )
         .unwrap_err();
@@ -12792,10 +12781,7 @@ mod tests {
     pub fn blob_bytes(tag: &TagFile) -> usize {
         fn walk(value: TagStruct<'_>, total: &mut usize) {
             for field in value.fields() {
-                match field.value() {
-                    Some(TagFieldData::Data(bytes)) => *total += bytes.len(),
-                    _ => {}
-                }
+                if let Some(TagFieldData::Data(bytes)) = field.value() { *total += bytes.len() }
                 if let Some(nested) = field.as_struct() {
                     walk(nested, total);
                 }
@@ -14937,7 +14923,7 @@ mod x360_cache_conversion {
                 let mut sizes = Vec::new();
                 if let Some(declared) = member.field_path("data sizes").and_then(|f| f.as_struct()) {
                     for name in declared.field_names() {
-                        sizes.push((name.to_owned(), declared.read_int_any(&name).unwrap_or(0) as i64));
+                        sizes.push((name.to_owned(), declared.read_int_any(name).unwrap_or(0) as i64));
                     }
                 }
                 let group = crate::animation::AnimationGroup::for_blob(
@@ -15288,7 +15274,7 @@ mod x360_cache_conversion {
                 }
             }
             for name in value.field_names() {
-                if let Some(nested) = value.field(&name).and_then(|f| f.as_struct()) {
+                if let Some(nested) = value.field(name).and_then(|f| f.as_struct()) {
                     pending.push(nested);
                 }
             }
@@ -15439,7 +15425,7 @@ mod x360_cache_conversion {
             };
             let Some(state) = resource.xsync_state() else { continue };
             let primary = resource.exploded_payload().unwrap_or(&[]);
-            let Some(members) = crate::animation::resource::read_members(&state, primary) else {
+            let Some(members) = crate::animation::resource::read_members(state, primary) else {
                 continue;
             };
             for member in &members {
@@ -15472,7 +15458,7 @@ mod x360_cache_conversion {
             };
             let Some(state) = resource.xsync_state() else { continue };
             let primary = resource.exploded_payload().unwrap_or(&[]);
-            if let Some(members) = crate::animation::resource::read_members(&state, primary) {
+            if let Some(members) = crate::animation::resource::read_members(state, primary) {
                 total += members.len();
             }
         }
@@ -15571,7 +15557,7 @@ mod x360_cache_conversion {
                 };
                 let Some(state) = resource.xsync_state() else { continue };
                 let primary = resource.exploded_payload().unwrap_or(&[]);
-                let Some(members) = crate::animation::resource::read_members(&state, primary)
+                let Some(members) = crate::animation::resource::read_members(state, primary)
                 else {
                     continue;
                 };
@@ -15752,7 +15738,7 @@ mod x360_cache_conversion {
             };
             let Some(state) = resource.xsync_state() else { continue };
             let primary = resource.exploded_payload().unwrap_or(&[]);
-            let Some(members) = crate::animation::resource::read_members(&state, primary) else {
+            let Some(members) = crate::animation::resource::read_members(state, primary) else {
                 continue;
             };
             for (member, held) in members.iter().enumerate() {
@@ -15928,16 +15914,16 @@ mod x360_cache_conversion {
                 return;
             }
             for name in value.field_names() {
-                let Some(field) = value.field(&name) else { continue };
+                let Some(field) = value.field(name) else { continue };
                 if name.eq_ignore_ascii_case("vertex buffer index")
-                    && let Some(index) = value.read_int_any(&name)
+                    && let Some(index) = value.read_int_any(name)
                     && index != 0
                 {
                     *found += 1;
                     *high = (*high).max(index);
                 }
                 if let Some(block) = field.as_block() {
-                    if COMPILED_BUFFER_BLOCK_NAMES.contains(&name.as_ref()) {
+                    if COMPILED_BUFFER_BLOCK_NAMES.contains(&name) {
                         *found += block.len();
                     }
                     for index in 0..block.len() {
@@ -16035,7 +16021,7 @@ mod x360_cache_conversion {
             eprintln!("skipping: {} has no meshes", entry.name);
             return;
         };
-        assert!(meshes.len() > 0, "{}: no meshes to check", entry.name);
+        assert!(!meshes.is_empty(), "{}: no meshes to check", entry.name);
         for index in 0..meshes.len() {
             let Some(mesh) = meshes.element(index) else { continue };
             assert_eq!(
@@ -16651,7 +16637,7 @@ mod x360_cache_conversion {
         if depth > 12 || out.len() > ceiling { return; }
         for name in theirs.field_names() {
             let here = if path.is_empty() { name.to_string() } else { format!("{path}/{name}") };
-            let (Some(a), Some(b)) = (ours.field(&name), theirs.field(&name)) else {
+            let (Some(a), Some(b)) = (ours.field(name), theirs.field(name)) else {
                 out.push(format!("{here}: missing on one side"));
                 continue;
             };
@@ -16843,7 +16829,7 @@ mod x360_cache_conversion {
         let (mut both, mut mirror_only, mut neither) = (0usize, 0usize, 0usize);
         let mut examples: Vec<String> = Vec::new();
         for entry in cache.iter_tags().filter(|e| e.group_tag == group) {
-            let Ok(tag) = cache.read_tag_bytes(entry).and_then(|b| Ok(TagFile::read_from_bytes(&b)?))
+            let Ok(tag) = cache.read_tag_bytes(entry).and_then(|b| TagFile::read_from_bytes(&b))
             else { continue };
             let root = tag.root();
             let count = |name: &str| {
@@ -16868,7 +16854,7 @@ mod x360_cache_conversion {
         if let Some(name) = examples.first()
             && let Ok(tag) = cache
                 .read_tag_bytes(cache.find_tag(group, name).unwrap())
-                .and_then(|b| Ok(TagFile::read_from_bytes(&b)?))
+                .and_then(|b| TagFile::read_from_bytes(&b))
         {
             let root = tag.root();
             eprintln!("MIRROR {name}");
@@ -16878,7 +16864,7 @@ mod x360_cache_conversion {
                 .and_then(|b| b.element(0))
             {
                 for field in elem.field_names() {
-                    let value = elem.field(&field).and_then(|f| f.value());
+                    let value = elem.field(field).and_then(|f| f.value());
                     let text = format!("{value:?}");
                     eprintln!("    {field}: {}", text.chars().take(110).collect::<String>());
                 }
@@ -16888,7 +16874,7 @@ mod x360_cache_conversion {
         // And what the kit writes for one of these.
         let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else { return };
         let Ok(relative) = std::env::var("STOCK_BITMAP") else { return };
-        let Ok(stock) = TagFile::read(&reach.join(&relative)) else {
+        let Ok(stock) = TagFile::read(reach.join(&relative)) else {
             eprintln!("could not read {relative}");
             return;
         };
@@ -16906,7 +16892,7 @@ mod x360_cache_conversion {
         }
         if let Some(elem) = root.field_path("bitmaps").and_then(|f| f.as_block()).and_then(|b| b.element(0)) {
             for name in elem.field_names() {
-                let value = elem.field(&name).and_then(|f| f.value());
+                let value = elem.field(name).and_then(|f| f.value());
                 let text = format!("{value:?}");
                 eprintln!("    {name}: {}", text.chars().take(110).collect::<String>());
             }
@@ -16945,7 +16931,7 @@ mod x360_cache_conversion {
                     .and_then(|m| m.modified())
                     .map(|m| m < cutoff)
                     .unwrap_or(false);
-                stock.then(|| (e, path))
+                stock.then_some((e, path))
             })
             .collect();
         eprintln!("{} tag(s) the build and an untouched kit share", shared.len());
@@ -17055,7 +17041,7 @@ mod x360_cache_conversion {
                     .and_then(|m| m.modified())
                     .map(|m| m < cutoff)
                     .unwrap_or(false)
-                    .then(|| (e, path))
+                    .then_some((e, path))
             })
             .collect();
         let step = (shared.len() / cap.max(1)).max(1);
@@ -17234,7 +17220,7 @@ mod x360_cache_conversion {
         if let Some(kit) = &kit {
             for relative in std::env::var("KIT_BITMAPS").unwrap_or_default().split(';') {
                 if relative.is_empty() { continue }
-                if let Ok(tag) = TagFile::read(&kit.join(relative)) {
+                if let Ok(tag) = TagFile::read(kit.join(relative)) {
                     sources.push((format!("KIT   {relative}"), tag));
                 }
             }
@@ -17323,7 +17309,7 @@ mod x360_cache_conversion {
         let name = std::env::var("DIFF_NAME").unwrap_or_default();
         let Some(entry) = cache.find_tag(u32::from_be_bytes(*b"bitm"), &name) else { return };
         let Ok(source) = cache.read_tag(entry) else { return };
-        let Ok(stock) = TagFile::read(&crate::paths::resolve_tag_path(&reach, &name, "bitmap"))
+        let Ok(stock) = TagFile::read(crate::paths::resolve_tag_path(&reach, &name, "bitmap"))
         else { return };
         let root = source.root();
         let Some(elem) = root
@@ -17588,7 +17574,7 @@ mod x360_cache_conversion {
                     else { continue };
                     let Some(state) = resource.xsync_state() else { continue };
                     let primary = resource.exploded_payload().unwrap_or(&[]);
-                    let Some(members) = crate::animation::resource::read_members(&state, primary)
+                    let Some(members) = crate::animation::resource::read_members(state, primary)
                     else { continue };
                     for member in members {
                         if let Some(first) = member.animation_data.first() {
@@ -17637,7 +17623,7 @@ mod x360_cache_conversion {
                 else { continue };
                 let Some(state) = resource.xsync_state() else { continue };
                 let primary = resource.exploded_payload().unwrap_or(&[]);
-                let Some(members) = crate::animation::resource::read_members(&state, primary)
+                let Some(members) = crate::animation::resource::read_members(state, primary)
                 else { continue };
                 for member in members {
                     total += 1;
@@ -17696,7 +17682,7 @@ mod x360_cache_conversion {
                 else { continue };
                 let Some(state) = resource.xsync_state() else { continue };
                 let primary = resource.exploded_payload().unwrap_or(&[]);
-                let Some(members) = crate::animation::resource::read_members(&state, primary)
+                let Some(members) = crate::animation::resource::read_members(state, primary)
                 else { continue };
                 for member in members {
                     total += 1;
@@ -17824,7 +17810,7 @@ mod x360_cache_conversion {
             else { continue };
             let Some(state) = resource.xsync_state() else { continue };
             let primary = resource.exploded_payload().unwrap_or(&[]);
-            let Some(members) = crate::animation::resource::read_members(&state, primary) else {
+            let Some(members) = crate::animation::resource::read_members(state, primary) else {
                 continue;
             };
             for member in members {
@@ -17873,7 +17859,7 @@ mod x360_cache_conversion {
                 let mut fields = Vec::new();
                 if let Some(sizes) = member.field_path("data sizes").and_then(|f| f.as_struct()) {
                     for name in sizes.field_names() {
-                        let value = sizes.read_int_any(&name).unwrap_or(0) as i64;
+                        let value = sizes.read_int_any(name).unwrap_or(0) as i64;
                         fields.push((name.to_string(), value));
                     }
                 }
@@ -17987,7 +17973,7 @@ mod x360_cache_conversion {
                 else { continue };
                 let Some(state) = resource.xsync_state() else { continue };
                 let primary = resource.exploded_payload().unwrap_or(&[]);
-                let Some(members) = crate::animation::resource::read_members(&state, primary)
+                let Some(members) = crate::animation::resource::read_members(state, primary)
                 else { continue };
                 for member in members {
                     let sizes = crate::animation::PackedDataSizes {
@@ -18306,7 +18292,7 @@ mod x360_cache_conversion {
                     else { continue };
                     let Some(state) = resource.xsync_state() else { continue };
                     let primary = resource.exploded_payload().unwrap_or(&[]);
-                    if let Some(members) = crate::animation::resource::read_members(&state, primary) {
+                    if let Some(members) = crate::animation::resource::read_members(state, primary) {
                         for m in members {
                             out.push((m.animation_checksum, m.frame_count, m.node_count));
                         }
@@ -18399,7 +18385,7 @@ mod x360_cache_conversion {
                             let value = item
                                 .field_names()
                                 .next()
-                                .and_then(|name| item.read_int_any(&name))
+                                .and_then(|name| item.read_int_any(name))
                                 .unwrap_or(-1);
                             indices.push(value as u32);
                         }
@@ -18699,7 +18685,7 @@ mod x360_cache_conversion {
             );
             if let Some(field) = interface.as_ref().and_then(|f| f.as_struct()) {
                 for n in field.field_names() {
-                    let f = field.field(&n);
+                    let f = field.field(n);
                     let extra = f.as_ref().and_then(|f| f.as_block()).map(|b| b.len());
                     let res = f.as_ref().and_then(|f| f.as_resource()).map(|r| {
                         let state = r.xsync_state();
@@ -18824,7 +18810,7 @@ mod x360_cache_conversion {
                                 .element(i)
                                 .and_then(|e| e.field("raw indices"))
                                 .and_then(|f| f.as_block())
-                                .map(|b| b.len() == 0)
+                                .map(|b| b.is_empty())
                                 .unwrap_or(true);
                             if !flagged && !empty {
                                 unflagged += 1;
@@ -19006,11 +18992,11 @@ mod x360_cache_conversion {
         if depth > 8 { return }
         for name in value.field_names() {
             let here = if at.is_empty() { name.to_string() } else { format!("{at}/{name}") };
-            let Some(field) = value.field(&name) else { continue };
-            if let Some((group, target)) = value.read_tag_ref_with_group(&name) {
+            let Some(field) = value.field(name) else { continue };
+            if let Some((group, target)) = value.read_tag_ref_with_group(name) {
                 if target.is_empty() { continue }
                 let extension = crate::paths::group_tag_to_extension(group).unwrap_or("");
-                let file = crate::paths::resolve_tag_path(&reach, &target, extension);
+                let file = crate::paths::resolve_tag_path(reach, &target, extension);
                 out.push((here, format!("{target}.{extension}"), file.is_file()));
                 continue;
             }
@@ -19186,15 +19172,14 @@ mod x360_cache_conversion {
     ) {
         if depth > 24 { return }
         for name in value.field_names() {
-            let Some(field) = value.field(&name) else { continue };
+            let Some(field) = value.field(name) else { continue };
             let lower = name.to_ascii_lowercase();
-            if lower.contains("buffer") {
-                if let Some(found) = value.read_int_any(&name) {
+            if lower.contains("buffer")
+                && let Some(found) = value.read_int_any(name) {
                     let slot = tally.entry(name.to_string()).or_insert((0, i128::MIN));
                     slot.0 += 1;
                     slot.1 = slot.1.max(found);
                 }
-            }
             if let Some(block) = field.as_block() {
                 if lower.contains("buffer") {
                     *blocks.entry(name.to_string()).or_insert(0) += block.len();
@@ -19212,11 +19197,10 @@ mod x360_cache_conversion {
                 }
             } else if let Some(nested) = field.as_struct() {
                 gather_buffer_indices(&nested, tally, blocks, depth + 1);
-            } else if let Some(resource) = field.as_resource() {
-                if let Some(nested) = resource.as_struct() {
+            } else if let Some(resource) = field.as_resource()
+                && let Some(nested) = resource.as_struct() {
                     gather_buffer_indices(&nested, tally, blocks, depth + 1);
                 }
-            }
         }
     }
 
@@ -19276,7 +19260,7 @@ mod x360_cache_conversion {
         }
         for name in value.field_names() {
             let here = if at.is_empty() { name.to_string() } else { format!("{at}/{name}") };
-            let Some(field) = value.field(&name) else { continue };
+            let Some(field) = value.field(name) else { continue };
             if let Some(nested) = field.as_struct() {
                 walk_geometry(&nested, &here, found, depth + 1);
             } else if let Some(block) = field.as_block() {
@@ -19364,7 +19348,7 @@ mod x360_cache_conversion {
             }
         }
         for name in value.field_names() {
-            let Some(field) = value.field(&name) else { continue };
+            let Some(field) = value.field(name) else { continue };
             if let Some(nested) = field.as_struct() {
                 scan_geometry(&nested, worst, buffers, depth + 1);
             } else if let Some(block) = field.as_block() {
@@ -19384,7 +19368,7 @@ mod x360_cache_conversion {
         let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else { return };
         for relative in std::env::var("INSPECT").unwrap_or_default().split(';') {
             if relative.is_empty() { continue }
-            let Ok(tag) = TagFile::read(&reach.join(relative)) else {
+            let Ok(tag) = TagFile::read(reach.join(relative)) else {
                 eprintln!("{relative}: unreadable");
                 continue;
             };
@@ -19467,7 +19451,7 @@ mod x360_cache_conversion {
                         out.push((at.clone(), block.len(), high));
                     }
                     for name in value.field_names() {
-                        let Some(field) = value.field(&name) else { continue };
+                        let Some(field) = value.field(name) else { continue };
                         if let Some(nested) = field.as_struct() {
                             pending.push((format!("{at}/{name}"), nested));
                         }
@@ -19584,7 +19568,7 @@ mod x360_cache_conversion {
                         .map(|sizes| {
                             sizes
                                 .field_names()
-                                .filter_map(|name| sizes.read_int_any(&name))
+                                .filter_map(|name| sizes.read_int_any(name))
                                 .map(|v| v as i64)
                                 .sum()
                         })
@@ -19732,7 +19716,7 @@ mod x360_cache_conversion {
                         }
                     }
                     for name in value.field_names() {
-                        if let Some(nested) = value.field(&name).and_then(|f| f.as_struct()) {
+                        if let Some(nested) = value.field(name).and_then(|f| f.as_struct()) {
                             pending.push(nested);
                         }
                     }
@@ -19783,7 +19767,7 @@ mod x360_cache_conversion {
                     }
                 }
                 for name in value.field_names() {
-                    if let Some(nested) = value.field(&name).and_then(|f| f.as_struct()) {
+                    if let Some(nested) = value.field(name).and_then(|f| f.as_struct()) {
                         pending.push(nested);
                     }
                 }
@@ -19837,7 +19821,7 @@ mod x360_cache_conversion {
                     }
                 }
                 for name in value.field_names() {
-                    let Some(field) = value.field(&name) else { continue };
+                    let Some(field) = value.field(name) else { continue };
                     if let Some(nested) = field.as_struct() {
                         pending.push(nested);
                     } else if let Some(block) = field.as_block() {
@@ -19910,7 +19894,7 @@ mod x360_cache_conversion {
                 };
                 let Some(state) = resource.xsync_state() else { continue };
                 let primary = resource.exploded_payload().unwrap_or(&[]);
-                let Some(members) = crate::animation::resource::read_members(&state, primary)
+                let Some(members) = crate::animation::resource::read_members(state, primary)
                 else {
                     continue;
                 };
@@ -20114,7 +20098,7 @@ mod x360_cache_conversion {
                         .map(|sizes| {
                             sizes
                                 .field_names()
-                                .filter_map(|name| sizes.read_int_any(&name))
+                                .filter_map(|name| sizes.read_int_any(name))
                                 .map(|value| value as i64)
                                 .collect()
                         })
@@ -20317,7 +20301,7 @@ mod x360_cache_conversion {
             };
             let Some(state) = resource.xsync_state() else { continue };
             let primary = resource.exploded_payload().unwrap_or(&[]);
-            let Some(members) = crate::animation::resource::read_members(&state, primary) else {
+            let Some(members) = crate::animation::resource::read_members(state, primary) else {
                 continue;
             };
             for (member_index, member) in members.iter().enumerate() {
@@ -20411,7 +20395,7 @@ mod x360_cache_conversion {
                 };
                 let Some(state) = resource.xsync_state() else { continue };
                 let primary = resource.exploded_payload().unwrap_or(&[]);
-                let Some(members) = crate::animation::resource::read_members(&state, primary)
+                let Some(members) = crate::animation::resource::read_members(state, primary)
                 else {
                     continue;
                 };
@@ -20491,7 +20475,7 @@ mod x360_cache_conversion {
                 };
                 let Some(state) = resource.xsync_state() else { continue };
                 let primary = resource.exploded_payload().unwrap_or(&[]);
-                let Some(held) = crate::animation::resource::read_members(&state, primary) else {
+                let Some(held) = crate::animation::resource::read_members(state, primary) else {
                     continue;
                 };
                 for member in &held {
@@ -20655,7 +20639,7 @@ mod x360_cache_conversion {
             let Some(block) = tag.root().field(block_name).and_then(|f| f.as_block()) else {
                 continue;
             };
-            if block.len() == 0 {
+            if block.is_empty() {
                 continue;
             }
             if let Some(kind) = block
@@ -21140,12 +21124,11 @@ mod x360_cache_conversion {
         else {
             return;
         };
-        for (label, tag) in [
-            ("SOURCE-BSP", cache.read_tag_by_name(
+        {
+            let (label, tag) = ("SOURCE-BSP", cache.read_tag_by_name(
                 u32::from_be_bytes(*b"sbsp"),
                 r"levels\multi\archive\70_boneyard_v2\70_boneyard_v2_000",
-            ).ok()),
-        ] {
+            ).ok());
             if let Some(tag) = tag {
                 coverage(label, &tag);
             }
@@ -21184,7 +21167,7 @@ mod x360_cache_conversion {
                     .element(i)
                     .and_then(|e| e.field("raw vertices"))
                     .and_then(|f| f.as_block())
-                    .is_some_and(|rv| rv.len() > 0)
+                    .is_some_and(|rv| !rv.is_empty())
                 {
                     with += 1;
                 }
@@ -21279,7 +21262,7 @@ mod per_game_group_names {
         let layout = TagLayout::from_json(&definition).expect("CE collision layout");
         let root_block = layout.header.tag_group_block_index as usize;
         let root_struct = layout.block_layouts[root_block].struct_index as usize;
-        let size = layout.struct_layouts[root_struct].size as usize;
+        let size = layout.struct_layouts[root_struct].size;
         let mut bytes = vec![0u8; 64 + size];
         bytes[36..40].copy_from_slice(b"coll");
         bytes[56..58].copy_from_slice(&1u16.to_be_bytes());

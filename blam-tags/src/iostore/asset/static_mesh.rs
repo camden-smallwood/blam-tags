@@ -88,9 +88,9 @@ fn i32_at(b: &[u8], o: usize) -> Option<i32> {
 fn find_position_buffer(b: &[u8], from: usize) -> Option<usize> {
     let mut o = from;
     while o + 16 < b.len() {
-        if i32_at(b, o) == Some(12) && i32_at(b, o + 8) == Some(12) {
-            if let (Some(n1), Some(n2)) = (i32_at(b, o + 4), i32_at(b, o + 12)) {
-                if n1 == n2 && (1..=4_000_000).contains(&n1) {
+        if i32_at(b, o) == Some(12) && i32_at(b, o + 8) == Some(12)
+            && let (Some(n1), Some(n2)) = (i32_at(b, o + 4), i32_at(b, o + 12))
+                && n1 == n2 && (1..=4_000_000).contains(&n1) {
                     let n = n1 as usize;
                     // Need N*12 bytes of data after the 16-byte header.
                     if o + 16 + n * 12 <= b.len() {
@@ -106,8 +106,6 @@ fn find_position_buffer(b: &[u8], from: usize) -> Option<usize> {
                         }
                     }
                 }
-            }
-        }
         o += 1;
     }
     None
@@ -150,14 +148,13 @@ impl StaticMesh {
         header_size: usize,
         ubulk: Option<&[u8]>,
     ) -> Result<Self> {
-        if let Some(ubulk) = ubulk {
-            if let Some(res) = super::nanite::NaniteResources::parse(package_bytes, header_size) {
+        if let Some(ubulk) = ubulk
+            && let Some(res) = super::nanite::NaniteResources::parse(package_bytes, header_size) {
                 let mesh = super::nanite::decode_nanite(package_bytes, ubulk, &res);
                 if !mesh.triangles.is_empty() && mesh.unresolved_vertices == 0 {
                     return Ok(Self::from_nanite(&mesh));
                 }
             }
-        }
         Self::from_package(package_bytes, header_size)
     }
 

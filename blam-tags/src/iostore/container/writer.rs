@@ -937,7 +937,7 @@ fn retire_chunk_id(id: FIoChunkId) -> FIoChunkId {
 
 /// Read the chunks-without-perfect-hash section as the index list it is.
 fn toc_overflow_indices(bytes: &[u8]) -> Result<Vec<i32>> {
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(IoStoreError::Truncated(
             "chunks-without-perfect-hash section is not aligned",
         ));
@@ -1709,7 +1709,7 @@ fn duplicate_tag_in_place_impl(
             }),
         )
     } else {
-        if toc.chunk_ids.iter().any(|id| *id == new_header_id) {
+        if toc.chunk_ids.contains(&new_header_id) {
             return Err(IoStoreError::Package(
                 "ContainerHeader chunk id already exists",
             ));
@@ -3156,7 +3156,7 @@ fn validate_cloned_package(
         return Err(IoStoreError::Package("cloned name map changed"));
     }
     let header_size = parsed.summary.header_size as usize;
-    if header_size > package_bytes.len() || &package_bytes[header_size..] != cloned.export_payload {
+    if header_size > package_bytes.len() || package_bytes[header_size..] != cloned.export_payload {
         return Err(IoStoreError::Package("cloned export payload changed"));
     }
     let source_payloads = crate::iostore::package::builder::read_payloads(
@@ -3640,14 +3640,14 @@ fn sanitize_donated_export(
         })?;
     }
 
-    let mut out = write_export(&class, &export, &usmap)
+    let mut out = write_export(&class, &export, usmap)
         .map_err(|_| SanitizeSkip::Failed(IoStoreError::Package("re-encode donated wrapper")))?;
     hdr.export_map[0].cooked_serial_size = out.len() as u64;
     out.extend_from_slice(&trailing);
     // Any object property still pointing into the import map would now be
     // dangling, since every package slot was dropped.
-    if let Some(block) = export.properties() {
-        if block
+    if let Some(block) = export.properties()
+        && block
             .entries
             .iter()
             .any(|e| matches!(e.value.unwrapped(), PropValue::Object(i) if *i < 0))
@@ -3657,7 +3657,6 @@ fn sanitize_donated_export(
                 "a donated wrapper kept an import reference after sanitizing",
             )));
         }
-    }
     Ok(out)
 }
 

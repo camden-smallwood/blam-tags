@@ -53,11 +53,10 @@ impl WwiseBanks {
                                 .any(|e| e.path().extension().is_some_and(|x| x == "pck"))
                         })
                         .unwrap_or(false);
-                if has_pck {
-                    if let Some(name) = p.file_name() {
+                if has_pck
+                    && let Some(name) = p.file_name() {
                         langs.push(name.to_string_lossy().into_owned());
                     }
-                }
             }
         }
         langs.sort();
@@ -94,8 +93,8 @@ impl WwiseBanks {
                 }
             }
         }
-        if let Some(lang) = pick_language_dir(&base, language) {
-            if let Ok(rd) = std::fs::read_dir(&lang) {
+        if let Some(lang) = pick_language_dir(&base, language)
+            && let Ok(rd) = std::fs::read_dir(&lang) {
                 for entry in rd.flatten() {
                     let p = entry.path();
                     if p.extension().is_some_and(|e| e == "pck") {
@@ -103,7 +102,6 @@ impl WwiseBanks {
                     }
                 }
             }
-        }
         paths.sort(); // deterministic order across platforms
 
         let mut banks = WwiseBanks {

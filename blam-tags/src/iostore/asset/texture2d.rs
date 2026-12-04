@@ -472,7 +472,7 @@ fn virtual_tile_location(
         .get(level + 1)
         .context("virtual texture mip has no end tile index")?;
     let tile_index = (start as u64)
-        .checked_add((address as u64).checked_mul(num_layers as u64).unwrap_or(u64::MAX))
+        .checked_add((address as u64).saturating_mul(num_layers as u64))
         .context("virtual texture tile index overflows")?;
     if tile_index >= end as u64 {
         return Ok(None);
@@ -543,10 +543,10 @@ fn virtual_texture_mip(
             .is_some_and(|(codec, _)| constant_codec_colour(*codec).is_some())
     });
     let block_aligned = !constant_codec_present
-        && texture.tile_border_size % block_x == 0
-        && texture.tile_border_size % block_y == 0
-        && texture.tile_size % block_x == 0
-        && texture.tile_size % block_y == 0;
+        && texture.tile_border_size.is_multiple_of(block_x)
+        && texture.tile_border_size.is_multiple_of(block_y)
+        && texture.tile_size.is_multiple_of(block_x)
+        && texture.tile_size.is_multiple_of(block_y);
 
     // The surface grid: blocks when compressed, pixels when not. Both paths
     // scatter tiles with the same arithmetic once the units agree.

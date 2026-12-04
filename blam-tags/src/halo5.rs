@@ -1037,11 +1037,10 @@ mod tests {
                     assert!(f.as_function().is_some(), "{path}");
                     *functions += 1;
                 }
-                if let Some(TagFieldData::TagReference(r)) = f.value() {
-                    if r.group_tag_and_name.is_some() {
+                if let Some(TagFieldData::TagReference(r)) = f.value()
+                    && r.group_tag_and_name.is_some() {
                         *references += 1;
                     }
-                }
                 if path.contains("[0]") && f.type_name() == "real" && !path.contains("up/down") {
                     *candidate = Some((path.clone(), native.bindings[&key].offset));
                 }

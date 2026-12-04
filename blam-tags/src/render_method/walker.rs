@@ -232,15 +232,14 @@ fn resolve_one(rm: &RenderMethod, op_param: &RenderMethodOptionParameter) -> Res
     let parameter_type = op_param.parameter_type.map(|e| e.get()).unwrap_or(RenderMethodParameterType::Real);
 
     // 1. Extern wins.
-    if let Some(ext) = op_param.source_extern.map(|e| e.get()) {
-        if ext != RenderMethodExtern::None {
+    if let Some(ext) = op_param.source_extern.map(|e| e.get())
+        && ext != RenderMethodExtern::None {
             return ResolvedParameter {
                 name: op_param.parameter_name.clone(),
                 parameter_type,
                 source: ParameterSource::Extern(ext),
             };
         }
-    }
 
     // 2. rmsh override. Curves evaluate at (0, 0), as the bake's do.
     let rm_param = find_rmsh_override(rm, op_param);

@@ -37,11 +37,10 @@ impl SoundBanks {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if let Some(stem) = name.strip_suffix(".fsb") {
-                if !name.eq_ignore_ascii_case(SFX_BANK) {
+            if let Some(stem) = name.strip_suffix(".fsb")
+                && !name.eq_ignore_ascii_case(SFX_BANK) {
                     langs.push(stem.to_owned());
                 }
-            }
         }
         langs.sort();
         langs

@@ -481,6 +481,51 @@ fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String]) -> Result<Propert
     })
 }
 
+/// Schemas for classes the shipped game references but that no `.usmap` dumped
+/// from it can contain.
+///
+/// A `.usmap` is a snapshot of a *running* process's reflection data. Campaign
+/// Evolved's cooked packages carry exports of editor-plugin classes
+/// (`WorldPartitionHLODUtilities`, `PerformanceOverlayTool`) because the cooker
+/// ran in the editor with those plugins loaded — their names are even in the
+/// shipped `global.utoc` script-object table. But the shipped executable does
+/// not contain those modules at all (their class names do not appear in it), so
+/// the reflection data is not there to dump and the runtime could not construct
+/// them either.
+///
+/// These are stock Unreal plugins, so their layouts are recovered from the
+/// engine's own definitions and registered here. Each is corpus-checked: the
+/// export must decode *and* account for every byte.
+pub fn register_editor_plugin_classes(usmap: &mut Usmap) {
+    let obj = |index: u16, name: &str, ty: PropertyType| UsmapProperty {
+        schema_index: index,
+        array_dim: 1,
+        name: name.to_string(),
+        ty,
+    };
+
+    // `UHLODBuilderMeshMergeSettings : UHLODBuilderSettings` — the merge
+    // settings struct then an optional override material. Confirmed against
+    // `HLODLayer_Merged`, whose 45-byte export is a 2-byte header (properties 0
+    // and 1 present), a 35-byte `FMeshMergingSettings` block, the material as
+    // `fa ff ff ff` (import -6), and the four-byte object trailer.
+    usmap.register_struct(
+        "HLODBuilderMeshMergeSettings",
+        Some("HLODBuilderSettings".to_string()),
+        vec![
+            obj(0, "MeshMergeSettings", PropertyType::Struct("MeshMergingSettings".to_string())),
+            obj(1, "HLODMaterial", PropertyType::Object),
+        ],
+    );
+
+    // `UHLODBuilderInstancingSettings : UHLODBuilderSettings`.
+    usmap.register_struct(
+        "HLODBuilderInstancingSettings",
+        Some("HLODBuilderSettings".to_string()),
+        vec![obj(0, "bDisallowNanite", PropertyType::Bool)],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,49 +653,4 @@ mod tests {
         skip_extensions(&mut cursor).expect("extension container");
         assert_eq!(cursor.position() as usize, bytes.len());
     }
-}
-
-/// Schemas for classes the shipped game references but that no `.usmap` dumped
-/// from it can contain.
-///
-/// A `.usmap` is a snapshot of a *running* process's reflection data. Campaign
-/// Evolved's cooked packages carry exports of editor-plugin classes
-/// (`WorldPartitionHLODUtilities`, `PerformanceOverlayTool`) because the cooker
-/// ran in the editor with those plugins loaded — their names are even in the
-/// shipped `global.utoc` script-object table. But the shipped executable does
-/// not contain those modules at all (their class names do not appear in it), so
-/// the reflection data is not there to dump and the runtime could not construct
-/// them either.
-///
-/// These are stock Unreal plugins, so their layouts are recovered from the
-/// engine's own definitions and registered here. Each is corpus-checked: the
-/// export must decode *and* account for every byte.
-pub fn register_editor_plugin_classes(usmap: &mut Usmap) {
-    let obj = |index: u16, name: &str, ty: PropertyType| UsmapProperty {
-        schema_index: index,
-        array_dim: 1,
-        name: name.to_string(),
-        ty,
-    };
-
-    // `UHLODBuilderMeshMergeSettings : UHLODBuilderSettings` — the merge
-    // settings struct then an optional override material. Confirmed against
-    // `HLODLayer_Merged`, whose 45-byte export is a 2-byte header (properties 0
-    // and 1 present), a 35-byte `FMeshMergingSettings` block, the material as
-    // `fa ff ff ff` (import -6), and the four-byte object trailer.
-    usmap.register_struct(
-        "HLODBuilderMeshMergeSettings",
-        Some("HLODBuilderSettings".to_string()),
-        vec![
-            obj(0, "MeshMergeSettings", PropertyType::Struct("MeshMergingSettings".to_string())),
-            obj(1, "HLODMaterial", PropertyType::Object),
-        ],
-    );
-
-    // `UHLODBuilderInstancingSettings : UHLODBuilderSettings`.
-    usmap.register_struct(
-        "HLODBuilderInstancingSettings",
-        Some("HLODBuilderSettings".to_string()),
-        vec![obj(0, "bDisallowNanite", PropertyType::Bool)],
-    );
 }

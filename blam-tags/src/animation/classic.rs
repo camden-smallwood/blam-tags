@@ -40,7 +40,7 @@ use super::{
 
 /// Engine dequantization factor for the 16-bit rotation components, taken
 /// verbatim from the CE engine (`× 0.000030518509`, ≈ 1/32767).
-const ROT_SCALE: f32 = 0.000030518509;
+const ROT_SCALE: f32 = 0.000_030_518_51;
 
 /// One Halo CE animation: per-animation header metadata plus borrowed
 /// references to its `default data` / `frame data` / `frame info` blobs.
@@ -223,7 +223,7 @@ impl<'a> CeAnimation<'a> {
                 codec: Codec::UncompressedStatic, frame_count: 1,
                 rotations: vec_of(s_rot), translations: vec_of(s_trn), scales: vec_of(s_scl),
             },
-            animated_tracks: has_animated.then(|| AnimationTracks {
+            animated_tracks: has_animated.then_some(AnimationTracks {
                 codec: Codec::UncompressedAnimated, frame_count: frames as u16,
                 rotations: a_rot, translations: a_trn, scales: a_scl,
             }),

@@ -95,7 +95,7 @@ impl RenderGeometryResource {
         }
         let root = root_address.offset() as usize;
         // 48-byte root struct = 4 × tag_block (12 bytes each).
-        let pc_v_block = read_tag_block(control_data, root + 0)?;
+        let pc_v_block = read_tag_block(control_data, root)?;
         let pc_i_block = read_tag_block(control_data, root + 12)?;
         let xn_v_block = read_tag_block(control_data, root + 24)?;
         let xn_i_block = read_tag_block(control_data, root + 36)?;

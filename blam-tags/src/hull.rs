@@ -457,12 +457,11 @@ fn build_faces(
             patch.push(fi);
             let v = faces[fi].v;
             for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
-                if let Some(&nb) = owner.get(&(b, a)) {
-                    if !inside[nb] && faces[nb].distance(point) > eps {
+                if let Some(&nb) = owner.get(&(b, a))
+                    && !inside[nb] && faces[nb].distance(point) > eps {
                         inside[nb] = true;
                         stack.push(nb);
                     }
-                }
             }
         }
 

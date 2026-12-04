@@ -146,7 +146,7 @@ fn read_ffield_tail_at(r: &mut Reader, type_name: &str, depth: usize) -> Result<
             let enum_name = (idx != 0)
                 .then(|| r.resolver.and_then(|p| p.struct_name(idx)))
                 .flatten()
-                .or_else(|| (idx != 0).then(|| String::new()));
+                .or_else(|| (idx != 0).then(String::new));
             PropertyType::Byte { enum_name }
         }
         // `FEnumProperty::Serialize` writes `Enum` **before** the underlying

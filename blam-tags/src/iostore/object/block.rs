@@ -404,8 +404,8 @@ pub(super) fn read_struct(r: &mut Reader, class: &str, usmap: &Usmap, depth: usi
     }
     // A `UUserDefinedStruct` used as a property type is in no `.usmap` under
     // any name; its layout has to come back out of the package that defines it.
-    if usmap.get(class).is_none() {
-        if let Some(fields) = r.resolver.and_then(|p| p.struct_layout(class)) {
+    if usmap.get(class).is_none()
+        && let Some(fields) = r.resolver.and_then(|p| p.struct_layout(class)) {
             // A recovered `FField` chain occupies `array_dim` slots too, the
             // same as a `.usmap` one.
             // A user-defined struct declares every field itself, so it is its
@@ -416,7 +416,6 @@ pub(super) fn read_struct(r: &mut Reader, class: &str, usmap: &Usmap, depth: usi
                 .collect();
             return read_struct_with_schema(r, class, &schema, usmap, depth);
         }
-    }
     let flat = flattened_schema(class, usmap)?;
     read_struct_with_schema(r, class, &flat, usmap, depth)
 }

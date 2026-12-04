@@ -1391,12 +1391,11 @@ pub(super) fn read_class_native_tail(
         // `USceneComponent` writes its baked bounds only when the component
         // asked for them to be computed once for game.
         "SceneComponent" => {
-            if flag("bComputeBoundsOnceForGame") || flag("bComputedBoundsOnceForGame") {
-                if r.u32()? != 0 {
+            if (flag("bComputeBoundsOnceForGame") || flag("bComputedBoundsOnceForGame"))
+                && r.u32()? != 0 {
                     // `FBoxSphereBounds`: origin, extent, radius.
                     r.take(56)?;
                 }
-            }
         }
         // `UStaticMeshComponent`: per-LOD info, then the cooked mesh-paint
         // texture reference.
@@ -2576,11 +2575,10 @@ pub(super) fn read_class_native_tail(
                         // StreamableData: an `FByteBulkData` index; its payload
                         // is inline only when the map's offset is right here.
                         let index = r.i32()?;
-                        if let Some(&(offset, size)) = bulk_data.get(index.max(0) as usize) {
-                            if offset as usize == r.o {
+                        if let Some(&(offset, size)) = bulk_data.get(index.max(0) as usize)
+                            && offset as usize == r.o {
                                 r.take(size.max(0) as usize)?;
                             }
-                        }
                     }
                 }
                 // SerializeInlineDataRepresentations: strip flags, then per LOD

@@ -200,7 +200,7 @@ pub fn align_texture_dimensions(
     // An untiled surface is packed to a 256-byte row instead, so a narrow
     // format aligns to more texels rather than fewer.
     if !tiled {
-        let texel_pitch = block_height * block_width * bits_per_pixel >> 3;
+        let texel_pitch = (block_height * block_width * bits_per_pixel) >> 3;
         if texel_pitch > 0 && tile_width <= 0x100 / texel_pitch {
             tile_width = 0x100 / texel_pitch;
         }
@@ -282,7 +282,7 @@ impl SurfaceDef {
 
     /// Total levels including the base.
     pub fn level_count(&self) -> u32 {
-        self.mipmap_count.max(0) + 1
+        self.mipmap_count + 1
     }
 
     /// Whether the small end of the chain is packed into one shared tile.
@@ -352,7 +352,7 @@ pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res
             );
             (w, h, d)
         };
-        let layer_size = def.bits_per_pixel * aligned_width * aligned_height >> 3;
+        let layer_size = (def.bits_per_pixel * aligned_width * aligned_height) >> 3;
         return next_multiple_of(layer_size, 0x1000) * array_index;
     }
 
@@ -371,7 +371,7 @@ pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res
         if (level_width <= 16 || level_height <= 16) && packed {
             break;
         }
-        let layer_size = def.bits_per_pixel * aligned_width * aligned_height >> 3;
+        let layer_size = (def.bits_per_pixel * aligned_width * aligned_height) >> 3;
         let level_size = if def.texture_type == TextureType::Volume {
             next_multiple_of(aligned_depth * layer_size, 0x1000)
         } else {
@@ -529,7 +529,7 @@ pub fn level_data(
 /// on that.
 #[inline]
 fn next_multiple_of_any(value: u32, multiple: u32) -> u32 {
-    if multiple == 0 || value % multiple == 0 {
+    if multiple == 0 || value.is_multiple_of(multiple) {
         value
     } else {
         value + multiple - value % multiple

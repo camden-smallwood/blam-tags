@@ -78,7 +78,7 @@ impl OodleCodec for OozextractCodec {
                 .map_err(|e| OodleError::Decode(e.to_string()))
         };
         EXTRACTOR.with(|cell| match cell.try_borrow_mut() {
-            Ok(mut extractor) => decode(&mut *extractor),
+            Ok(mut extractor) => decode(&mut extractor),
             // Only reachable if a decode re-entered this one on the same
             // thread; a private extractor keeps that correct.
             Err(_) => decode(&mut oozextract::Extractor::new()),

@@ -312,11 +312,10 @@ pub fn structure_bsp_from_ass_with(
     } else {
         Default::default()
     };
-    if !opts.instanced_geometry {
-        if let Some(line) = dropped_placements_note(&authored, &placements) {
+    if !opts.instanced_geometry
+        && let Some(line) = dropped_placements_note(&authored, &placements) {
             report.not_written.push(line);
         }
-    }
     let bake: Vec<Option<Placement>> = meshes
         .iter()
         .map(|(object, _, _)| {
@@ -652,7 +651,7 @@ fn write_structure_collision(
 
     let mut root = tag.root_mut();
     with_block(&mut root, "resource interface/raw_resources", |raw| {
-        let ri = if raw.len() > 0 { 0 } else { raw.add_element() };
+        let ri = if !raw.is_empty() { 0 } else { raw.add_element() };
         let mut res = raw.element_mut(ri).ok_or_else(|| {
             SbspError::MissingField("resource interface/raw_resources element".into())
         })?;
@@ -1052,7 +1051,7 @@ fn write_instanced_geometry(
 
     let mut root = tag.root_mut();
     with_block(&mut root, "resource interface/raw_resources", |raw| {
-        let ri = if raw.len() > 0 { 0 } else { raw.add_element() };
+        let ri = if !raw.is_empty() { 0 } else { raw.add_element() };
         let mut res = raw.element_mut(ri).ok_or_else(|| {
             SbspError::MissingField("resource interface/raw_resources element".into())
         })?;
@@ -1692,11 +1691,9 @@ fn leaf_regions(
         // doorway. That left one region holding 23,402 of 53,079 cells.
         if let (Some(ca), Some(cb)) =
             (centres.get(*a as usize).copied().flatten(), centres.get(*b as usize).copied().flatten())
-        {
-            if portals.iter().any(|(ring, pn)| segment_crosses_ring(ca, cb, ring, *pn)) {
+            && portals.iter().any(|(ring, pn)| segment_crosses_ring(ca, cb, ring, *pn)) {
                 continue;
             }
-        }
         let mut open = false;
         let mut probe = vec![c];
         for q in frag.iter() {
@@ -2131,8 +2128,8 @@ fn write_render_geometry(
             try_set(&mut mesh, "index buffer type", TagFieldData::CharEnum { value: 0, name: None });
 
             for (k, (material, start, count)) in ranges.iter().enumerate() {
-                if let Some(mut pf) = mesh.field_mut("parts") {
-                    if let Some(mut parts) = pf.as_block_mut() {
+                if let Some(mut pf) = mesh.field_mut("parts")
+                    && let Some(mut parts) = pf.as_block_mut() {
                         let pi = parts.add_element();
                         let mut part = parts.element_mut(pi).expect("just added");
                         try_set(
@@ -2145,16 +2142,14 @@ fn write_render_geometry(
                         try_set(&mut part, "subpart start", TagFieldData::ShortInteger(k as i16));
                         try_set(&mut part, "subpart count", TagFieldData::ShortInteger(1));
                     }
-                }
-                if let Some(mut sf) = mesh.field_mut("subparts") {
-                    if let Some(mut subs) = sf.as_block_mut() {
+                if let Some(mut sf) = mesh.field_mut("subparts")
+                    && let Some(mut subs) = sf.as_block_mut() {
                         let si = subs.add_element();
                         let mut sub = subs.element_mut(si).expect("just added");
                         try_set(&mut sub, "index start", TagFieldData::ShortInteger(*start as i16));
                         try_set(&mut sub, "index count", TagFieldData::ShortInteger(*count as i16));
                         try_set(&mut sub, "part index", TagFieldData::ShortBlockIndex(k as i16));
                     }
-                }
             }
             Ok(())
         })?;
@@ -2163,8 +2158,8 @@ fn write_render_geometry(
         with_block(&mut root, "render geometry/per mesh temporary", |block| {
             let i = block.add_element();
             let mut pmt = block.element_mut(i).expect("just added");
-            if let Some(mut vf) = pmt.field_mut("raw vertices") {
-                if let Some(mut vb) = vf.as_block_mut() {
+            if let Some(mut vf) = pmt.field_mut("raw vertices")
+                && let Some(mut vb) = vf.as_block_mut() {
                     for v in verts.iter() {
                         let k = vb.add_element();
                         let mut e = vb.element_mut(k).expect("just added");
@@ -2199,16 +2194,14 @@ fn write_render_geometry(
                         );
                     }
                 }
-            }
-            if let Some(mut inf) = pmt.field_mut("raw indices") {
-                if let Some(mut ib) = inf.as_block_mut() {
+            if let Some(mut inf) = pmt.field_mut("raw indices")
+                && let Some(mut ib) = inf.as_block_mut() {
                     for idx in &indices {
                         let k = ib.add_element();
                         let mut e = ib.element_mut(k).expect("just added");
                         try_set(&mut e, "word", TagFieldData::ShortInteger(*idx as i16));
                     }
                 }
-            }
             Ok(())
         })?;
 

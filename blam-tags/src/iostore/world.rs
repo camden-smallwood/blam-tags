@@ -672,7 +672,7 @@ impl World {
                     continue;
                 };
                 let names = h.name_map.names();
-                let resolver = self.resolver(&h, &b, &names);
+                let resolver = self.resolver(&h, &b, names);
                 let bulk: Vec<(i64, i64)> = h
                     .bulk_data
                     .iter()
@@ -706,7 +706,7 @@ impl World {
                     };
                     match read_ustruct_layout(
                         &b[off..end],
-                        &names,
+                        names,
                         &self.usmap,
                         class,
                         ex.object_flags,
@@ -878,7 +878,7 @@ impl PackageResolver for PkgResolver<'_> {
                 layouts: Rc::clone(&self.layouts),
                 header: &h,
                 bytes: &bytes,
-                names: &names,
+                names,
             };
             inner.layout_of_export(ex)
         })();
@@ -914,12 +914,10 @@ mod tests {
 
     #[test]
     fn mount_order_puts_chunks_before_priority_patches() {
-        let mut paths = vec![
-            PathBuf::from("Paks/~mods/MyMod_2_P.utoc"),
+        let mut paths = [PathBuf::from("Paks/~mods/MyMod_2_P.utoc"),
             PathBuf::from("Paks/pakchunk10-WinGDK.utoc"),
             PathBuf::from("Paks/pakchunk2-WinGDK.utoc"),
-            PathBuf::from("Paks/~mods/MyMod_P.utoc"),
-        ];
+            PathBuf::from("Paks/~mods/MyMod_P.utoc")];
         paths.sort_by(|a, b| compare_mount_paths(a, b));
         let names: Vec<&str> = paths
             .iter()

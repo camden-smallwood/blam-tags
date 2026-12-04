@@ -507,8 +507,8 @@ pub fn rebuild_substitution_pairs(tag: &mut TagFile, list: &StringList) -> Resul
             return Ok(());
         };
         let definition = block.definition().struct_definition();
-        let found = definition.fields().any(|field| crate::clean_field_name(field.name()) == ASSOCIATED_VALUE);
-        found
+        
+        definition.fields().any(|field| crate::clean_field_name(field.name()) == ASSOCIATED_VALUE)
     };
     let mut pairs: Vec<(String, String, i32)> = Vec::new();
     for text in list.entries.iter().flat_map(|entry| entry.texts.iter().flatten()) {

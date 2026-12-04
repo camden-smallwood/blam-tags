@@ -193,7 +193,7 @@ fn bc_decode_pixel(
 ) -> Option<[u8; 4]> {
     let bx = (x / 4) as usize;
     let by = (y / 4) as usize;
-    let blocks_w = ((mip_width + 3) / 4).max(1) as usize;
+    let blocks_w = mip_width.div_ceil(4).max(1) as usize;
     let block_idx = by * blocks_w + bx;
     let block_off = block_idx * block_bytes;
     if block_off + block_bytes > mip.len() {
@@ -472,8 +472,8 @@ fn decode_blocks<S>(
     mut prepare: impl FnMut(&[u8]) -> S,
     mut texel: impl FnMut(&S, usize) -> [u8; 4],
 ) {
-    let blocks_w = ((width + 3) / 4).max(1);
-    let blocks_h = ((height + 3) / 4).max(1);
+    let blocks_w = width.div_ceil(4).max(1);
+    let blocks_h = height.div_ceil(4).max(1);
     let w = width as usize;
     for by in 0..blocks_h {
         for bx in 0..blocks_w {

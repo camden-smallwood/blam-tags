@@ -717,7 +717,7 @@ fn the_verifier_catches_leaves_that_index_nothing() {
         let mut root = tag.root_mut();
         let mut f = root.field_path_mut("regions[0]/permutations[0]/bsps[0]/bsp/leaves").expect("leaves");
         let mut leaves = f.as_block_mut().expect("a block");
-        assert!(leaves.len() > 0);
+        assert!(!leaves.is_empty());
         for i in 0..leaves.len() {
             set_int(&mut leaves.element_mut(i).unwrap(), "bsp2d reference count", 0);
         }

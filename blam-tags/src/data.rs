@@ -693,7 +693,7 @@ impl TagStructData {
 
     /// A field with `offset` where it really lies in this struct's bytes.
     fn placed_field(&self, layout: &TagLayout, field_index: usize) -> TagFieldLayout {
-        TagFieldLayout { offset: self.field_offset(layout, field_index) as u32, ..layout.fields[field_index].clone() }
+        TagFieldLayout { offset: self.field_offset(layout, field_index) as u32, ..layout.fields[field_index] }
     }
 
     /// Where a field lies in this struct's bytes. The layout's offsets assume

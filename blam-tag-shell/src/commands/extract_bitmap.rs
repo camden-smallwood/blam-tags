@@ -73,13 +73,12 @@ pub fn run(ctx: &mut CliContext, output: Option<&str>, format: &str) -> Result<(
     // derivative): the source recovers every format including P8/p8-bump.
     // gen3+ MCC tags have no color plate and use the processed pixels;
     // a source-stripped classic tag also falls through to them.
-    if loaded.tag.classic_engine().is_some() {
-        if let Some(cp) =
+    if loaded.tag.classic_engine().is_some()
+        && let Some(cp) =
             blam_tags::bitmap::color_plate(&loaded.tag).context("decode color plate")?
         {
             return write_color_plate(output, &stem, &cp, cli_format);
         }
-    }
 
     let bitmap = Bitmap::new(&loaded.tag)
         .context("tag does not look like a .bitmap (no `bitmaps` block / `processed pixel data`)")?;
@@ -121,11 +120,10 @@ fn write_color_plate(
         None => (PathBuf::from(format!("{stem}.{}", cli_format.ext())), cli_format),
     };
 
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
-    }
     let file = File::create(&target).with_context(|| format!("create {}", target.display()))?;
     let mut writer = BufWriter::new(file);
     match format {
@@ -144,12 +142,11 @@ fn run_to_file(target: &Path, bitmap: &Bitmap<'_>, count: usize, format: OutForm
             ext = format.ext(),
         );
     }
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
         }
-    }
     let image = bitmap.image(0).expect("count >= 1");
     let summary = write_one(target, image, format)?;
     println!("{}: {summary}", target.display());

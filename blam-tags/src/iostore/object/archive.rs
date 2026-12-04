@@ -91,7 +91,7 @@ impl<'a> Reader<'a> {
     pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let s = self
             .b
-            .get(self.o..self.o.checked_add(n).unwrap_or(usize::MAX))
+            .get(self.o..self.o.saturating_add(n))
             .with_context(|| format!("unversioned read past end (+{n} @ {})", self.o))?;
         self.o += n;
         Ok(s)
@@ -352,7 +352,7 @@ impl Ar for Writer<'_> {
             self.b.extend_from_slice(&v.trailing);
         } else {
             let chars: Vec<u16> = v.encode_utf16().collect();
-            if v.trailing.len() % 2 != 0 {
+            if !v.trailing.len().is_multiple_of(2) {
                 bail!("a wide string's trailing bytes are not whole code units");
             }
             let extra = (v.trailing.len() / 2) as i32;

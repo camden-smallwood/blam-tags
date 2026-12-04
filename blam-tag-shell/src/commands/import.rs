@@ -194,12 +194,11 @@ pub fn run(
     blam_tags::TagFile::read_from_bytes(&bytes)
         .map_err(|e| anyhow!("the built tag would not parse back: {e}"))?;
 
-    if let Some(parent) = out.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-    }
     std::fs::write(&out, &bytes)
         .with_context(|| format!("failed to write {}", out.display()))?;
     println!("wrote {} ({} bytes)", out.display(), bytes.len());

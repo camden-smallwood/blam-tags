@@ -156,8 +156,8 @@ fn how_tool_assigns_leaves_to_clusters() {
         let mut cluster_points: Vec<Vec<[f32; 3]>> = Vec::new();
         for &mi in &section_of_cluster {
             let mut pts = Vec::new();
-            if mi >= 0 {
-                if let Some(pmt) = root
+            if mi >= 0
+                && let Some(pmt) = root
                     .field_path("render geometry/per mesh temporary")
                     .and_then(|f| f.as_block())
                     .and_then(|b| b.element(mi as usize))
@@ -174,7 +174,6 @@ fn how_tool_assigns_leaves_to_clusters() {
                         }
                     }
                 }
-            }
             cluster_points.push(pts);
         }
 

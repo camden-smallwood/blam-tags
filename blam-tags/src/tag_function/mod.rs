@@ -290,7 +290,7 @@ fn swap_function_words(bytes: &mut [u8], skip_first_word: bool) {
 /// number and walks off the end of the tag, which is an access violation
 /// inside `tag_load` rather than anything it can report.
 pub fn swap_function_definition(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 32 || data.len() > LARGEST_PLAUSIBLE_FUNCTION || data.len() % 4 != 0 {
+    if data.len() < 32 || data.len() > LARGEST_PLAUSIBLE_FUNCTION || !data.len().is_multiple_of(4) {
         return None;
     }
     let mut out = data.to_vec();
@@ -306,7 +306,7 @@ pub fn swap_function_definition(data: &[u8]) -> Option<Vec<u8>> {
     }
     let compact_total = compact_total as usize;
     let compact_end = 32usize.checked_add(compact_total)?;
-    if compact_end > out.len() || compact_total % 4 != 0 {
+    if compact_end > out.len() || !compact_total.is_multiple_of(4) {
         return None;
     }
 
@@ -774,7 +774,7 @@ impl ExponentCompact {
         })
     }
     fn evaluate(&self, input: f32) -> f32 {
-        const EPSILON: f32 = 0.000_099_999_997;
+        const EPSILON: f32 = 0.000_1;
         if self.exponent.abs() < EPSILON
             || (self.exponent < 0.0 && input.abs() < EPSILON)
         {

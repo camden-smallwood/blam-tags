@@ -74,7 +74,7 @@ fn render_object_indices(ass: &AssFile) -> Vec<usize> {
 /// a prop that genuinely went missing or landed somewhere else.
 fn placed_scene(ass: &AssFile) -> Vec<(usize, usize, Vec<[f32; 3]>, usize)> {
     let mut out = Vec::new();
-    for (_ii, inst) in ass.instances.iter().enumerate() {
+    for inst in ass.instances.iter() {
         if inst.object_index < 0 {
             continue;
         }
@@ -196,11 +196,10 @@ fn what_differs_about_instanced_geometry() {
                 {
                     return false;
                 }
-                if let (Some(u1), Some(u2)) = (p.uvs.first(), q.uvs.first()) {
-                    if (u1.x - u2.x).abs() > 1e-4 || (u1.y - u2.y).abs() > 1e-4 {
+                if let (Some(u1), Some(u2)) = (p.uvs.first(), q.uvs.first())
+                    && ((u1.x - u2.x).abs() > 1e-4 || (u1.y - u2.y).abs() > 1e-4) {
                         return false;
                     }
-                }
             }
             x.1.iter().zip(y.1.iter()).all(|(p, q)| p.v == q.v && p.material == q.material)
         };

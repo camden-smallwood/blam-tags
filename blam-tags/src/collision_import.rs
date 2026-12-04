@@ -1101,8 +1101,8 @@ fn recurse(
     // A forced plane that crosses this cell goes first, whether or not
     // any geometry is here: the point of it is to divide *space*, so
     // that the two sides of a portal are never the same cell.
-    if depth <= max_depth {
-        if let Some(&fp) = forced
+    if depth <= max_depth
+        && let Some(&fp) = forced
             .iter()
             .find(|p| !used.contains(p) && plane_crosses_box(bsp, **p, box_))
         {
@@ -1117,7 +1117,6 @@ fn recurse(
             bsp.nodes3d[index] = Node3d { plane: fp, back, front };
             return Ok(index as i32);
         }
-    }
     if frags.is_empty() || depth > max_depth {
         return Ok(make_leaf(bsp, &frags));
     }
@@ -1188,12 +1187,11 @@ fn recurse(
     // peels one face per node — guardian's 180-triangle shield built a
     // list 180 deep. Cut it with a plane of our own instead.
     let mut synthetic = false;
-    if larger >= frags.len() {
-        if let Some(cut) = median_split_plane(bsp, &frags) {
+    if larger >= frags.len()
+        && let Some(cut) = median_split_plane(bsp, &frags) {
             plane = cut;
             synthetic = true;
         }
-    }
     // Nothing lies on a plane we invented, so it consumes nothing and
     // never becomes unavailable further down. Its only claim on a node is
     // that it actually divided the cell; without that the recursion would
@@ -2583,11 +2581,10 @@ impl CollisionBsp {
             }
             if at < 0 {
                 let leaf = ref_index(at);
-                if let Some(slot) = out.get_mut(leaf) {
-                    if slot.is_none() {
+                if let Some(slot) = out.get_mut(leaf)
+                    && slot.is_none() {
                         *slot = Some(box_);
                     }
-                }
                 continue;
             }
             let Some(node) = self.0.nodes3d.get(at as usize) else { continue };

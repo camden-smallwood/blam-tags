@@ -153,14 +153,13 @@ fn sweep_kit_values() {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if let Some(ext) = path.extension().map(|e| e.to_string_lossy().into_owned()) {
-                if groups.contains(&ext) {
+            } else if let Some(ext) = path.extension().map(|e| e.to_string_lossy().into_owned())
+                && groups.contains(&ext) {
                     let list = by_group.entry(ext).or_default();
                     if list.len() < limit {
                         list.push(path);
                     }
                 }
-            }
         }
     }
     #[derive(Default)]

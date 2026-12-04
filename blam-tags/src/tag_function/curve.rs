@@ -272,11 +272,10 @@ impl CurveGraph {
         if seg < self.segments.len() {
             self.segments[seg].smooth_left = smooth;
         }
-        if seg > 0 {
-            if let Some(prev) = self.segments.get_mut(seg - 1) {
+        if seg > 0
+            && let Some(prev) = self.segments.get_mut(seg - 1) {
                 prev.smooth_right = smooth;
             }
-        }
     }
 
     /// Insert a graph point at `x`, splitting the segment that contains it

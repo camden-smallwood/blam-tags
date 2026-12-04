@@ -178,7 +178,7 @@ pub fn write_dds(
     let (pitch_or_linear_size, size_flag) = if format.is_compressed() {
         (format.level_bytes(width, height) as u32, DDSD_LINEARSIZE)
     } else {
-        let pitch = (width * pf.rgb_bit_count + 7) / 8;
+        let pitch = (width * pf.rgb_bit_count).div_ceil(8);
         (pitch, DDSD_PITCH)
     };
     flags |= size_flag;
@@ -354,7 +354,7 @@ pub fn write_dds_dxgi(
         }
         None => {
             flags |= DDSD_PITCH;
-            (width * bits_per_pixel.unwrap_or(32) + 7) / 8
+            (width * bits_per_pixel.unwrap_or(32)).div_ceil(8)
         }
     };
 

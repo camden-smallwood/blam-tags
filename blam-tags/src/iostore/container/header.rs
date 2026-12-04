@@ -41,20 +41,20 @@ impl FIoContainerHeader {
     pub fn deserialize<S: Read>(s: &mut S, version_override: Option<EIoContainerHeaderVersion>) -> Result<Self> {
         let signature: u32 = s.de()?;
         let version: EIoContainerHeaderVersion;
-        let container_id;
+        
         // if first 4 bytes are not MAGIC then header version must be Initial or earlier
         // if version override >= Initial, then first 4 bytes must be MAGIC, and version must be known
-        if version_override.is_some_and(|v| v <= EIoContainerHeaderVersion::Initial) || signature != Self::MAGIC {
+        let container_id = if version_override.is_some_and(|v| v <= EIoContainerHeaderVersion::Initial) || signature != Self::MAGIC {
             version = version_override.unwrap_or(EIoContainerHeaderVersion::Initial);
             let mut id = [0; 8];
             id[0..4].copy_from_slice(&signature.to_le_bytes());
             id[4..8].copy_from_slice(&s.de::<[u8; 4]>()?);
-            container_id = FIoContainerId(u64::from_le_bytes(id));
+            FIoContainerId(u64::from_le_bytes(id))
         } else {
             version = s.de()?;
             version_override.inspect(|v| assert_eq!(*v, version));
-            container_id = s.de()?;
-        }
+            s.de()?
+        };
 
         if version < EIoContainerHeaderVersion::OptionalSegmentPackages {
             let _package_count: u32 = s.de()?;
@@ -620,7 +620,7 @@ impl StoreEntries {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(Self(BTreeMap::from_iter(package_ids.into_iter().zip(entries.into_iter()))))
+        Ok(Self(BTreeMap::from_iter(package_ids.into_iter().zip(entries))))
     }
     fn serialize<S: Write>(&self, s: &mut S, version: EIoContainerHeaderVersion) -> Result<()> {
         s.ser(&(self.0.len() as u32))?;
@@ -894,7 +894,7 @@ mod corpus {
                 continue;
             };
             let mut found = false;
-            for index in 0..archive.chunk_count() as u32 {
+            for index in 0..archive.chunk_count() {
                 let Ok(id) = archive.chunk_id(index) else { continue };
                 if id.chunk_type() != CHUNK_TYPE_CONTAINER_HEADER {
                     continue;

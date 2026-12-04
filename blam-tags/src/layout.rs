@@ -459,7 +459,7 @@ impl TagLayout {
             return Err(TagReadError::UnsupportedLayoutVersion(block_layout_version));
         }
 
-        let string_data;
+        
         let mut string_offsets;
         let mut string_lists;
         let mut custom_block_index_search_names_offsets;
@@ -528,7 +528,7 @@ impl TagLayout {
             }
         }
 
-        string_data = read_bounded_bytes(reader, header.string_data_size as u64, blay_end, "str*")?;
+        let string_data = read_bounded_bytes(reader, header.string_data_size as u64, blay_end, "str*")?;
 
         //================================================================================
         // Read the string offsets

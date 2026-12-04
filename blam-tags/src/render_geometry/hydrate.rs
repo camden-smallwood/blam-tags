@@ -189,7 +189,7 @@ pub fn author_geometry_populated(tag: &TagFile) -> Option<bool> {
                 (0..pmt.len()).filter_map(|i| pmt.element(i)).any(|elem| {
                     elem.field("raw vertices")
                         .and_then(|f| f.as_block())
-                        .is_some_and(|rv| rv.len() > 0)
+                        .is_some_and(|rv| !rv.is_empty())
                 })
             });
         all &= populated;
@@ -509,24 +509,22 @@ fn write_vertex(elem: &mut TagStructMut<'_>, v: &AuthorVertex) {
     // array (4 × real). Use field_type to pick the right TagFieldData
     // variant; H3 declares the index as `char_integer` while H4
     // switched it to `byte_integer`.
-    if let Some(mut idx_arr_field) = elem.field_mut("node indices") {
-        if let Some(mut idx_arr) = idx_arr_field.as_array_mut() {
+    if let Some(mut idx_arr_field) = elem.field_mut("node indices")
+        && let Some(mut idx_arr) = idx_arr_field.as_array_mut() {
             for k in 0..idx_arr.len() {
                 let idx_value = v.node_sets.get(k).map(|p| p.0).unwrap_or(0);
                 let Some(mut row) = idx_arr.element_mut(k) else { continue; };
                 set_int_first_field(&mut row, idx_value as i128);
             }
         }
-    }
-    if let Some(mut wt_arr_field) = elem.field_mut("node weights") {
-        if let Some(mut wt_arr) = wt_arr_field.as_array_mut() {
+    if let Some(mut wt_arr_field) = elem.field_mut("node weights")
+        && let Some(mut wt_arr) = wt_arr_field.as_array_mut() {
             for k in 0..wt_arr.len() {
                 let w = v.node_sets.get(k).map(|p| p.1).unwrap_or(0.0);
                 let Some(mut row) = wt_arr.element_mut(k) else { continue; };
                 set_real_first_field(&mut row, w);
             }
         }
-    }
 }
 
 fn set_point3d(elem: &mut TagStructMut<'_>, name: &str, v: [f32; 3]) {

@@ -1382,7 +1382,7 @@ impl JmsFile {
         // Build a (start_vertex, end_vertex, forward, reverse,
         // left_surface, right_surface) cache to avoid hammering the
         // as_struct API in the hot edge-walk loop.
-        let edge_cache = crate::geometry::read_edge_rows(&edges);
+        let edge_cache = crate::geometry::read_edge_rows(edges);
 
         // CE stores `point` as real_vector_3d, H2/H3 as real_point_3d
         // — read_point_or_vec accepts either.

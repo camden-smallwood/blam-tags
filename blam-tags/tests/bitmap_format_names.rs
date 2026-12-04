@@ -40,11 +40,10 @@ fn format_enums(schema: &Value) -> Vec<String> {
                         if !is_enum || field_name(field) != Some("format") {
                             continue;
                         }
-                        if let Some(definition) = field.get("definition").and_then(Value::as_str) {
-                            if !out.iter().any(|d| d == definition) {
+                        if let Some(definition) = field.get("definition").and_then(Value::as_str)
+                            && !out.iter().any(|d| d == definition) {
                                 out.push(definition.to_owned());
                             }
-                        }
                     }
                 }
                 fields.iter().for_each(|v| walk(v, out));

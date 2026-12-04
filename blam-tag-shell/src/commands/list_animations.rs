@@ -70,8 +70,8 @@ pub fn run(ctx: &mut CliContext, json_output: bool) -> Result<()> {
     }
 
     println!(
-        "{:>5}  {:>3}  {:>5} {:>4}  {:<10}  {:<14}  {:>9}  {}",
-        "idx", "cdc", "frame", "node", "type", "movement", "blob", "name",
+        "{:>5}  {:>3}  {:>5} {:>4}  {:<10}  {:<14}  {:>9}  name",
+        "idx", "cdc", "frame", "node", "type", "movement", "blob",
     );
     for g in animation.iter() {
         let codec = g.codec_byte.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
@@ -129,8 +129,8 @@ fn run_ce(animations: &CeAnimations<'_>, json_output: bool) -> Result<()> {
     }
 
     println!(
-        "{:>5}  {:>5} {:>4}  {:<12}  {:<14}  {}",
-        "idx", "frame", "node", "type", "movement", "name",
+        "{:>5}  {:>5} {:>4}  {:<12}  {:<14}  name",
+        "idx", "frame", "node", "type", "movement",
     );
     for g in animations.iter() {
         println!(

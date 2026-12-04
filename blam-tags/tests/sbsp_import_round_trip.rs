@@ -218,8 +218,7 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
             .field_path("resource interface/raw_resources[0]/raw_items/collision bsp")
             .and_then(|f| f.as_block())
             .and_then(|b| b.element(0))
-        {
-            if let Ok(r) = blam_tags::collision_verify::test_collision_bsp(&el, 24) {
+            && let Ok(r) = blam_tags::collision_verify::test_collision_bsp(&el, 24) {
                 ctl_rays += r.rays;
                 ctl_agreed += r.agreed;
                 ctl_graze += r.wrong_surface_grazing + r.missed_grazing;
@@ -233,7 +232,6 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                     );
                 }
             }
-        }
 
         // A cluster mesh over 65,535 indices cannot be addressed by one
         // mesh's index block, and splitting it is the importer's job for
@@ -390,13 +388,12 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                         if dangling.is_none() {
                             bad.push(format!("{name}: the collision leaves could not be read"));
                         }
-                        if let Some((dang, _, have)) = dangling {
-                            if dang > 0 {
+                        if let Some((dang, _, have)) = dangling
+                            && dang > 0 {
                                 bad.push(format!(
                                     "{name}: {dang} leaf refs point past the {have} leaves that exist"
                                 ));
                             }
-                        }
                         coll_rays += r.rays;
                         coll_agreed += r.agreed;
                         my_graze += r.wrong_surface_grazing + r.missed_grazing;

@@ -523,7 +523,7 @@ pub(super) fn carry_animation_resources(
             continue;
         };
         let primary = resource.exploded_payload().unwrap_or(&[]);
-        let Some(mut members) = crate::animation::resource::read_members(&state, primary) else {
+        let Some(mut members) = crate::animation::resource::read_members(state, primary) else {
             record_unsupported(
                 context,
                 format!("tag resource groups[{index}]/tag_resource"),
@@ -1379,14 +1379,14 @@ fn describe_images_from_mirror(source: &TagFile, target: &mut TagStructMut<'_>) 
 /// whatever width the destination declares, is the part that always holds.
 fn copy_fields_by_name(source: &TagStruct<'_>, target: &mut TagStructMut<'_>) {
     for name in source.field_names() {
-        let Some(value) = source.field(&name).and_then(|f| f.value()) else {
+        let Some(value) = source.field(name).and_then(|f| f.value()) else {
             continue;
         };
-        if let Some(number) = source.read_int_any(&name) {
-            set_int_field(target, &name, number as i64);
+        if let Some(number) = source.read_int_any(name) {
+            set_int_field(target, name, number as i64);
             continue;
         }
-        if let Some(mut field) = target.field_mut(&name)
+        if let Some(mut field) = target.field_mut(name)
             && std::mem::discriminant(&value)
                 == field.as_ref().value().map(|v| std::mem::discriminant(&v)).unwrap_or_else(
                     || std::mem::discriminant(&value),

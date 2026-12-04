@@ -314,15 +314,14 @@ pub fn leaf_centres(
         if at < 0 {
             if at != i32::MIN {
                 let leaf = !at as usize;
-                if let Some(slot) = out.get_mut(leaf) {
-                    if slot.is_none() {
+                if let Some(slot) = out.get_mut(leaf)
+                    && slot.is_none() {
                         *slot = Some([
                             0.5 * (box_[0][0] + box_[0][1]),
                             0.5 * (box_[1][0] + box_[1][1]),
                             0.5 * (box_[2][0] + box_[2][1]),
                         ]);
                     }
-                }
             }
             continue;
         }
@@ -926,11 +925,10 @@ fn same_answer(truth: Hit, tree: Hit) -> bool {
 fn brute_force(d: &Decoded, o: [f32; 3], dir: [f32; 3]) -> Option<Hit> {
     let mut best: Option<Hit> = None;
     for si in 0..d.rings.len() {
-        if let Some(t) = ray_polygon(d, si, o, dir) {
-            if best.is_none_or(|h| t < h.t) {
+        if let Some(t) = ray_polygon(d, si, o, dir)
+            && best.is_none_or(|h| t < h.t) {
                 best = Some(Hit { t, surface: si as u32 });
             }
-        }
     }
     best
 }
@@ -983,11 +981,10 @@ fn through_tree(d: &Decoded, o: [f32; 3], dir: [f32; 3], reach: f32) -> TreeHit 
 
     let mut best: Option<Hit> = None;
     for &si in &candidates {
-        if let Some(t) = ray_polygon(d, si as usize, o, dir) {
-            if t <= reach && best.is_none_or(|h| t < h.t) {
+        if let Some(t) = ray_polygon(d, si as usize, o, dir)
+            && t <= reach && best.is_none_or(|h| t < h.t) {
                 best = Some(Hit { t, surface: si });
             }
-        }
     }
     TreeHit { hit: best, candidates }
 }

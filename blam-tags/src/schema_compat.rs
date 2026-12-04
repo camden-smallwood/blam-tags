@@ -1198,11 +1198,10 @@ impl Builder {
                 return FieldVerdict::Renamed { alias: alias.to_owned() };
             }
         }
-        if a.definition.type_name() != b.definition.type_name() {
-            if let Some(reason) = type_equivalence(a.class) {
+        if a.definition.type_name() != b.definition.type_name()
+            && let Some(reason) = type_equivalence(a.class) {
                 return FieldVerdict::TypeEquivalent { reason };
             }
-        }
         FieldVerdict::Identical
     }
 }

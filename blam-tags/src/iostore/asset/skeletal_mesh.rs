@@ -147,8 +147,8 @@ fn find_ref_skeleton(body: &[u8], names_len: usize) -> Option<usize> {
     let i32_at = |o: usize| body.get(o..o + 4).map(|s| i32::from_le_bytes(s.try_into().unwrap()));
     let mut o = 0;
     while o + 8 < body.len() {
-        if let Some(n) = i32_at(o) {
-            if (8..=4096).contains(&n) {
+        if let Some(n) = i32_at(o)
+            && (8..=4096).contains(&n) {
                 let n = n as usize;
                 let ok = (0..n).all(|i| {
                     let e = o + 4 + i * 12;
@@ -165,7 +165,6 @@ fn find_ref_skeleton(body: &[u8], names_len: usize) -> Option<usize> {
                     return Some(o);
                 }
             }
-        }
         o += 1;
     }
     None

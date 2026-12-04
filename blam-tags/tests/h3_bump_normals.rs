@@ -24,7 +24,7 @@ use blam_tags::{Bitmap, BitmapFormat, TagFile};
 /// unit normal they are meant to be two thirds of.
 fn fraction_within_unit_circle(rgba: &[u8]) -> f32 {
     let mut inside = 0usize;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let x = px[0] as f32 / 127.5 - 1.0;
         let y = px[1] as f32 / 127.5 - 1.0;
         // The 1.02 slack absorbs the quantization of an exactly-flat
@@ -83,7 +83,7 @@ fn shipped_h3_bump_bitmaps_decode_to_unit_normals() {
 
         // Z is derived, so a flat blue plane means it was never derived
         // (the old behavior) or was clamped away everywhere.
-        let blues: Vec<u8> = rgba.chunks_exact(4).map(|px| px[2]).collect();
+        let blues: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|px| px[2]).collect();
         assert!(
             blues.iter().any(|&b| b != blues[0]),
             "{rel}: blue channel is a constant {} — Z was not reconstructed",

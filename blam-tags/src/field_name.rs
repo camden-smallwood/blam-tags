@@ -383,7 +383,7 @@ mod tests {
         // The reported bug's canonical shape.
         let info = parse_field_name("ambient color:[0,255]");
         assert_eq!(info.clean_name, "ambient color");
-        assert_eq!(info.range.as_deref(), Some("[0,255]"));
+        assert_eq!(info.range, Some("[0,255]"));
         // units section is "[0,255]" text before the next marker '[' → empty,
         // so units stays None; the range carries it.
         assert!(info.units.is_none());
@@ -393,8 +393,8 @@ mod tests {
     fn units_then_range_then_description() {
         let info = parse_field_name("acceleration scale:[0,+inf]#marine 1.0, grunt 1.4");
         assert_eq!(info.clean_name, "acceleration scale");
-        assert_eq!(info.range.as_deref(), Some("[0,+inf]"));
-        assert_eq!(info.description.as_deref(), Some("marine 1.0, grunt 1.4"));
+        assert_eq!(info.range, Some("[0,+inf]"));
+        assert_eq!(info.description, Some("marine 1.0, grunt 1.4"));
     }
 
     #[test]
@@ -402,9 +402,9 @@ mod tests {
         // `:[range]units` — the unit sits after the bracket; capture both.
         let info = parse_field_name("auto-exposure delay:[0.1-1]seconds#how long");
         assert_eq!(info.clean_name, "auto-exposure delay");
-        assert_eq!(info.units.as_deref(), Some("seconds"));
-        assert_eq!(info.range.as_deref(), Some("[0.1-1]"));
-        assert_eq!(info.description.as_deref(), Some("how long"));
+        assert_eq!(info.units, Some("seconds"));
+        assert_eq!(info.range, Some("[0.1-1]"));
+        assert_eq!(info.description, Some("how long"));
     }
 
     #[test]
@@ -414,7 +414,7 @@ mod tests {
         let info = parse_field_name("full name^#name of the mode & state");
         assert_eq!(info.clean_name, "full name");
         assert!(info.is_block_label);
-        assert_eq!(info.description.as_deref(), Some("name of the mode & state"));
+        assert_eq!(info.description, Some("name of the mode & state"));
         assert!(info.display_name.is_none());
     }
 
@@ -422,8 +422,8 @@ mod tests {
     fn real_units_string() {
         let info = parse_field_name("air reverb gain{reverb gain}:dB#how much reverb");
         assert_eq!(info.clean_name, "air reverb gain");
-        assert_eq!(info.units.as_deref(), Some("dB"));
-        assert_eq!(info.description.as_deref(), Some("how much reverb"));
+        assert_eq!(info.units, Some("dB"));
+        assert_eq!(info.description, Some("how much reverb"));
     }
 
     #[test]
@@ -431,7 +431,7 @@ mod tests {
         // Survives clean_blay compilation with brackets intact → the worst case.
         let info = parse_field_name("max sounds [1,16]");
         assert_eq!(info.clean_name, "max sounds");
-        assert_eq!(info.range.as_deref(), Some("[1,16]"));
+        assert_eq!(info.range, Some("[1,16]"));
     }
 
     #[test]
@@ -468,7 +468,7 @@ mod tests {
     fn display_name_override() {
         let info = parse_field_name("bounds 480i&bounds 4x3 (640x480)");
         assert_eq!(info.clean_name, "bounds 480i");
-        assert_eq!(info.display_name.as_deref(), Some("bounds 4x3 (640x480)"));
+        assert_eq!(info.display_name, Some("bounds 4x3 (640x480)"));
         assert_eq!(info.display(), "bounds 4x3 (640x480)");
     }
 
@@ -520,7 +520,7 @@ mod tests {
         let info = parse_field_name("air reverb gain{reverb gain}:dB#how much reverb");
         assert_eq!(info.clean_name, "air reverb gain");
         assert_eq!(info.alias, Some("reverb gain"));
-        assert_eq!(info.units.as_deref(), Some("dB"));
+        assert_eq!(info.units, Some("dB"));
     }
 
     #[test]

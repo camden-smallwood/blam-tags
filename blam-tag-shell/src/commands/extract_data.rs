@@ -34,12 +34,11 @@ pub fn run(ctx: &mut CliContext, path: &str, output: Option<&str>) -> Result<()>
         None => default_output_path(&loaded.path, field.name()),
     };
 
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
         }
-    }
 
     let file = File::create(&target)
         .with_context(|| format!("create {}", target.display()))?;

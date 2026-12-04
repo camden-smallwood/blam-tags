@@ -737,12 +737,9 @@ mod tests {
             "   ",
             ".",
         ] {
-            match contained_path(input) {
-                Ok(relative) => {
-                    let joined = base.join(relative);
-                    assert!(joined.starts_with(base) && joined != base, "{input:?} -> {joined:?}");
-                }
-                Err(_) => {}
+            if let Ok(relative) = contained_path(input) {
+                let joined = base.join(relative);
+                assert!(joined.starts_with(base) && joined != base, "{input:?} -> {joined:?}");
             }
         }
     }

@@ -137,11 +137,10 @@ pub fn read_unaligned_dword(data: &[u8], base_addr: usize, bit_offset: i64) -> u
 fn read_u32_at(data: &[u8], offset: i64) -> u32 {
     let mut b = [0u8; 4];
     for (i, byte) in b.iter_mut().enumerate() {
-        if let Ok(at) = usize::try_from(offset + i as i64) {
-            if let Some(&x) = data.get(at) {
+        if let Ok(at) = usize::try_from(offset + i as i64)
+            && let Some(&x) = data.get(at) {
                 *byte = x;
             }
-        }
     }
     u32::from_le_bytes(b)
 }
@@ -615,7 +614,7 @@ fn parse_uv_range(data: &[u8], off: usize) -> UvRange {
         min: [p0 >> 5, p1 >> 5],
         num_bits: nb,
         num_mantissa_bits: UV_FLOAT_NUM_MANTISSA_BITS,
-        bytes_per_value: (nb[0].max(nb[1]) + 7) / 8,
+        bytes_per_value: nb[0].max(nb[1]).div_ceil(8),
     }
 }
 
@@ -908,7 +907,7 @@ impl Cluster {
         };
 
         let position_off = base(0);
-        let position_bytes = (self.pos_bits[0].max(self.pos_bits[1]).max(self.pos_bits[2]) + 7) / 8;
+        let position_bytes = self.pos_bits[0].max(self.pos_bits[1]).max(self.pos_bits[2]).div_ceil(8);
         let position_mask = [
             (1i64 << self.pos_bits[0]) as i32 - 1,
             (1i64 << self.pos_bits[1]) as i32 - 1,
@@ -928,7 +927,7 @@ impl Cluster {
             position_off[1] + acc[1],
             position_off[2] + acc[2],
         ];
-        let normal_bytes = (self.normal_precision + 7) / 8;
+        let normal_bytes = self.normal_precision.div_ceil(8);
         let normal_mask = [(1i64 << self.normal_precision) as i32 - 1; 4];
         let mut prev_normal = [0i32; 4];
         add(&mut acc, low_mid_high_increment(normal_bytes, 2 * num_non_ref));
@@ -936,7 +935,7 @@ impl Cluster {
         // Tangents / color streams are skipped for extraction, but their offset
         // contribution must still advance `acc` so UV offsets land correctly.
         if self.has_tangents {
-            let tangent_bytes = (self.tangent_precision + 1 + 7) / 8;
+            let tangent_bytes = (self.tangent_precision + 1).div_ceil(8);
             add(&mut acc, low_mid_high_increment(tangent_bytes, num_non_ref));
         }
         let color_offsets = [

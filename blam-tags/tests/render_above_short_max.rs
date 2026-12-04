@@ -109,7 +109,7 @@ fn a_mesh_may_hold_more_vertices_than_a_signed_word_counts() {
         .field_path("render geometry/meshes[0]/parts")
         .and_then(|f| f.as_block())
         .expect("parts");
-    assert!(parts.len() > 0, "no parts");
+    assert!(!parts.is_empty(), "no parts");
     let mut total = 0usize;
     let mut highest = 0usize;
     for i in 0..parts.len() {

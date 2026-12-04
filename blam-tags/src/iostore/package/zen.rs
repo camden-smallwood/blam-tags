@@ -519,7 +519,7 @@ pub struct VerseScriptCell {
 }
 impl Display for VerseScriptCell {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}!{}", &self.associated_package_name, &self.verse_path)
+        write!(f, "{}!{}", self.associated_package_name, self.verse_path)
     }
 }
 impl FromStr for VerseScriptCell {

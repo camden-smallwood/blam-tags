@@ -73,7 +73,7 @@ pub fn material_slots_of(s: &PropertyBlock, is_skeletal: bool) -> Vec<MaterialSl
     // "this mesh has no materials" rather than as a decode failure.
     let arr_names: &[&str] =
         if is_skeletal { &["Materials", "SkeletalMaterials"] } else { &["StaticMaterials", "Materials"] };
-    let Some(arr) = arr_names.iter().find_map(|n| s.get(*n)).and_then(PropValue::as_array) else {
+    let Some(arr) = arr_names.iter().find_map(|n| s.get(n)).and_then(PropValue::as_array) else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(arr.len());
@@ -144,15 +144,14 @@ impl MeshSyncRegions {
             .context("decoding BlamMeshSynchronizationComponent properties")?;
         // Anything left after the property block must be zero padding; a
         // non-zero trailing byte means the schema-driven walk desynced.
-        if let Some(tail) = export.get(used..) {
-            if let Some(off) = tail.iter().position(|&b| b != 0) {
+        if let Some(tail) = export.get(used..)
+            && let Some(off) = tail.iter().position(|&b| b != 0) {
                 bail!(
                     "unversioned parse desynced: {} non-zero trailing bytes from offset {}",
                     tail.len() - off,
                     used + off
                 );
             }
-        }
         let synchronized_actor_type = comp.get("SynchronizedActorType").and_then(|v| match v {
             PropValue::Int(n) => Some(*n),
             _ => None,
@@ -176,11 +175,11 @@ impl MeshSyncRegions {
                     let perm_struct = perm_val.as_struct();
                     let skeletal_meshes = perm_struct
                         .and_then(|s| s.get("SkeletalMeshes"))
-                        .map(|v| collect_meshes(v))
+                        .map(collect_meshes)
                         .unwrap_or_default();
                     let static_meshes = perm_struct
                         .and_then(|s| s.get("StaticMeshes"))
-                        .map(|v| collect_meshes(v))
+                        .map(collect_meshes)
                         .unwrap_or_default();
                     permutations.push(Permutation { name: perm_name, skeletal_meshes, static_meshes });
                 }

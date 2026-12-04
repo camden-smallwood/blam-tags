@@ -282,7 +282,7 @@ fn swap_extended_block(
         1 => {
             // `byte_swap_entries<real_orientation>` asserts the entries come
             // in threes.
-            if element == Element::Orientation && count % 3 != 0 {
+            if element == Element::Orientation && !count.is_multiple_of(3) {
                 return Err(SwapRefusal::UnreadableSection { index });
             }
             for (entry, (offset, _)) in entries.into_iter().enumerate() {

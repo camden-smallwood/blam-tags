@@ -1337,7 +1337,7 @@ mod tests {
             boxx.mass_props().volume
         );
 
-        let pill = Kind::Pill { radius: 0.07728458, height: 0.66043079 };
+        let pill = Kind::Pill { radius: 0.07728458, height: 0.660_430_8 };
         assert!(
             (pill.mass_props().volume - 0.014326217).abs() < 1e-6,
             "pill volume {}",
@@ -1520,7 +1520,7 @@ mod tests {
         // 37.8836 and Tool stored half extents 1.0163102, 0.9627771,
         // 0.17301787, each half less 0.0164, with volume 1.3543565 from
         // those stored halves.
-        let jms = yawed_box_jms(206.5420532227, 195.8354187012, 37.8835754395);
+        let jms = yawed_box_jms(206.542_05, 195.835_42, 37.883_575);
         let shape = box_shape(&jms.boxes[0], JMS_TO_WORLD, 0.0164);
         let Kind::Box { half } = &shape.kind else { panic!("a box") };
         let half = *half;

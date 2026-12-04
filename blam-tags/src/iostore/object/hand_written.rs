@@ -1097,7 +1097,7 @@ impl TextValue {
                 }
                 TextHistory::NamedFormat { kind, source_fmt, arguments }
             }
-            4 | 5 | 6 => {
+            4..=6 => {
                 let currency_code = if kind == 6 { Some(r.fstring()?) } else { None };
                 let source_value = TextFormatArgument::read(r, depth + 1)?;
                 let options = if r.u32()? != 0 {
@@ -1122,7 +1122,7 @@ impl TextValue {
                 }
             }
             // `EDateTimeStyle::Custom` is 5 (Text.h:133).
-            7 | 8 | 9 => {
+            7..=9 => {
                 let source_date_time = r.u64()? as i64;
                 let date_style = (kind != 8).then(|| r.u8().map(|v| v as i8)).transpose()?;
                 let time_style = (kind != 7).then(|| r.u8().map(|v| v as i8)).transpose()?;
@@ -1286,7 +1286,7 @@ impl TextValue {
                     (Some(c), true) => {
                         ar.i32(&mut (c.len() as i32))?;
                         let n = c.len();
-                        ar.put_bytes(&c, n)?;
+                        ar.put_bytes(c, n)?;
                     }
                     (None, false) => {}
                     _ => anyhow::bail!("generator contents do not match the generator type"),
@@ -1442,7 +1442,7 @@ impl BulkArray {
         Ok(BulkArray { element_size, data: r.take(bytes)?.to_vec() })
     }
     fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        if self.element_size > 0 && self.data.len() % self.element_size as usize != 0 {
+        if self.element_size > 0 && !self.data.len().is_multiple_of(self.element_size as usize) {
             anyhow::bail!("bulk array data is not a whole number of elements");
         }
         ar.i32(&mut self.element_size.to_owned())?;
@@ -1824,7 +1824,7 @@ impl HandWritten {
                     NiagaraPayload::VarData(bytes) => {
                         ar.i32(&mut (bytes.len() as i32))?;
                         let n = bytes.len();
-                        ar.put_bytes(&bytes, n)?;
+                        ar.put_bytes(bytes, n)?;
                     }
                 }
                 // The payload shape is decided by the struct's *name*, so a
@@ -1868,10 +1868,8 @@ impl HandWritten {
                 if let Some(v) = p.density {
                     ar.f32(&mut v.to_owned())?;
                 }
-                for v in [&p.bounds_min, &p.bounds_max] {
-                    if let Some(v) = v {
-                        write_f64s(ar, v)?;
-                    }
+                for v in [&p.bounds_min, &p.bounds_max].into_iter().flatten() {
+                    write_f64s(ar, v)?;
                 }
                 if let Some(v) = &p.color {
                     write_f64s(ar, v)?;

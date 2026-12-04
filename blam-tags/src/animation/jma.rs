@@ -262,8 +262,8 @@ impl Pose {
 
             // Advance AFTER writing so the next frame reflects this
             // frame's delta (Foundry's frame-0-is-rest convention).
-            if kind.folds_movement() {
-                if let Some(local) = movement.and_then(|m| m.frames.get(frame_idx)) {
+            if kind.folds_movement()
+                && let Some(local) = movement.and_then(|m| m.frames.get(frame_idx)) {
                     advance_movement(
                         &mut accumulated_translation,
                         &mut accumulated_rotation,
@@ -271,7 +271,6 @@ impl Pose {
                         movement_absolute,
                     );
                 }
-            }
         }
 
         // Trailing held frame — duplicate of the last codec frame's

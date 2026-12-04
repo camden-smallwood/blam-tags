@@ -1241,11 +1241,10 @@ fn build_layout_from_schema(
                 .unwrap_or(0);
             let mut v = vec![base_idx; max_ver + 1];
             for (ver_str, variant) in vmap {
-                if let (Ok(ver), Some(idx)) = (ver_str.parse::<usize>(), schema.struct_index(variant)) {
-                    if ver < v.len() {
+                if let (Ok(ver), Some(idx)) = (ver_str.parse::<usize>(), schema.struct_index(variant))
+                    && ver < v.len() {
                         v[ver] = idx;
                     }
-                }
             }
             Some(v)
         })
@@ -1297,7 +1296,7 @@ fn build_layout_from_schema(
     let tmpl_expansions: Vec<(usize, u32)> = {
         let mut out = Vec::new();
         let mut global_field_idx = 0usize;
-        for (_, struct_schema) in schema.structs.iter() {
+        for struct_schema in schema.structs.values() {
             for field in &struct_schema.fields {
                 if field.ty == "custom"
                     && field.group_tag.as_deref() == Some("tmpl")

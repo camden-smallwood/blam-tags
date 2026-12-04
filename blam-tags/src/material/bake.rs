@@ -214,11 +214,10 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
                                 *slot = value;
                             }
                         }
-                        if shader_parameter.register_count >= 4 {
-                            if let Some(slot) = lanes.get_mut(offset + 3) {
+                        if shader_parameter.register_count >= 4
+                            && let Some(slot) = lanes.get_mut(offset + 3) {
                                 *slot = alpha;
                             }
-                        }
                         pixel = is_pixel;
                         storage = Storage::Real;
                     }
@@ -357,11 +356,10 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
                             write_static(function.kind, curve.evaluate(0.0, 0.0), &mut write);
                         }
                         // MCC only: these two stay inside their display range.
-                        if source.register_count == 1 && matches!(shader_parameter.name.as_str(), "fresnelpower" | "fresnel_inv") {
-                            if let Some(slot) = lanes.get_mut(offset) {
+                        if source.register_count == 1 && matches!(shader_parameter.name.as_str(), "fresnelpower" | "fresnel_inv")
+                            && let Some(slot) = lanes.get_mut(offset) {
                                 *slot = slot.max(source.display_minimum).min(source.display_maximum);
                             }
-                        }
                     }
                     Storage::Transform { slot, texture } => {
                         if function.kind == MaterialFunctionType::FrameIndex {

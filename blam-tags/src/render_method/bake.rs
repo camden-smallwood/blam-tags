@@ -444,12 +444,11 @@ fn populate_queryable_properties(
             &rmt2.textures
         };
         for name in *candidates {
-            if let Some(idx) = pool.iter().position(|n| n == *name) {
-                if let Ok(idx_i16) = i16::try_from(idx) {
+            if let Some(idx) = pool.iter().position(|n| n == *name)
+                && let Ok(idx_i16) = i16::try_from(idx) {
                     pp.runtime_queryable_properties[slot] = idx_i16;
                     break;
                 }
-            }
         }
     }
 }
@@ -818,11 +817,10 @@ impl RenderMethod {
         // Idempotency: bail if the rmsh already carries baked data. Skips
         // both the cache-baked case (textures/real_constants pre-filled)
         // and the "already baked once this session" case.
-        if let Some(pp) = self.postprocess_definition.as_ref() {
-            if !pp.textures.is_empty() || !pp.real_constants.is_empty() {
+        if let Some(pp) = self.postprocess_definition.as_ref()
+            && (!pp.textures.is_empty() || !pp.real_constants.is_empty()) {
                 return Ok(());
             }
-        }
 
         if rmt2.bool_constants.len() > 32 {
             return Err(BakeError::TooManyBooleanConstants);
@@ -904,7 +902,7 @@ impl RenderMethod {
         let mut pp = self
             .postprocess_definition
             .take()
-            .unwrap_or_else(RenderMethodPostprocessDefinition::default);
+            .unwrap_or_default();
         pp.template_path = canonical_path;
         pp.textures = textures;
         pp.real_constants = real_constants;

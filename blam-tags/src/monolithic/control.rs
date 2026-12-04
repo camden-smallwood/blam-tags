@@ -175,7 +175,7 @@ fn read_struct_at(
                 }
                 let elements = buffer_for(address, control, primary)?;
                 let base = address.offset() as usize;
-                let Some(mut field) = target.field_mut(&name) else { continue };
+                let Some(mut field) = target.field_mut(name) else { continue };
                 let Some(mut block) = field.as_block_mut() else { continue };
                 block.clear();
                 for element in 0..count as usize {

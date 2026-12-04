@@ -405,7 +405,7 @@ pub(super) fn write_value(
         // Anything the reader declined to interpret goes back as it came.
         (_, PropValue::Raw(b)) => {
             let n = b.len();
-            ar.put_bytes(&b, n)
+            ar.put_bytes(b, n)
         }
         // `FGameplayTagContainer` writes a plain `int32` count then that many
         // `FGameplayTag`s, each just its `FName` — no property header, so like

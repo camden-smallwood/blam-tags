@@ -404,11 +404,10 @@ impl Level {
         let wanted = self.matching.as_ref().map(|matching| edited.and_then(|edited| edited.field(&matching.holder_field)?.text()).unwrap_or_default());
         let mut items = Vec::new();
         for element in block.iter() {
-            if let (Some(matching), Some(wanted)) = (&self.matching, &wanted) {
-                if element.field(&matching.field).and_then(|field| field.text()).as_deref() != Some(wanted.as_str()) {
+            if let (Some(matching), Some(wanted)) = (&self.matching, &wanted)
+                && element.field(&matching.field).and_then(|field| field.text()).as_deref() != Some(wanted.as_str()) {
                     continue;
                 }
-            }
             let children = self.children(element, source, sort_by);
             if self.flatten {
                 items.extend(children);
@@ -1069,11 +1068,10 @@ impl ObjectFunctionPanel {
         let mut names: Vec<String> = Vec::new();
         if let Some(block) = ctx.tag.root().field_path(&self.graph_block).and_then(|field| field.as_block()) {
             for element in block.iter() {
-                if let Some(name) = element.field(&self.graph_label).and_then(|field| field.text()) {
-                    if !names.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+                if let Some(name) = element.field(&self.graph_label).and_then(|field| field.text())
+                    && !names.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
                         names.push(name);
                     }
-                }
             }
         }
         names.sort_by_key(|name| name.to_lowercase());
@@ -1204,11 +1202,11 @@ impl MarkerNames {
                                 Some(block) => block.clone(),
                                 None => {
                                     let palettes = if palettes.is_empty() { &editors.placement_palettes } else { palettes };
-                                    let placement = at.iter().rev().find_map(|segment| {
+                                    
+                                    at.iter().rev().find_map(|segment| {
                                         let name = crate::field_name::clean_field_name(segment.split(['[', '#']).next().unwrap_or(segment)).into_owned();
                                         palettes.iter().find(|(placement, _)| crate::field_name::clean_field_name(placement) == name).map(|(_, palette)| palette.clone())
-                                    })?;
-                                    placement
+                                    })?
                                 }
                             };
                             element = Some(format!("{block}[{i}]"));
@@ -1264,11 +1262,10 @@ impl MarkerNames {
         let Some(block) = inherited(model.root(ctx), &self.markers).and_then(|field| field.as_block()) else { return empty() };
         let mut names: Vec<String> = Vec::new();
         for element in block.iter() {
-            if let Some(name) = element.field(&self.marker_label).and_then(|field| field.text()) {
-                if !names.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+            if let Some(name) = element.field(&self.marker_label).and_then(|field| field.text())
+                && !names.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
                     names.push(name);
                 }
-            }
         }
         names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| b.cmp(a)));
         let split: Vec<Vec<String>> = names.iter().map(|name| name.split('_').map(str::to_owned).collect()).collect();

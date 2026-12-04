@@ -58,7 +58,7 @@ fn walk(root: &Path, ext: &str) -> (Vec<PathBuf>, Vec<String>) {
                     // with no stem, and a leading dot makes `extension()`
                     // return None — so they were quietly not imported.
                     let x = x.to_ascii_lowercase();
-                    x.len() > ext.len() + 0 && x.ends_with(&format!(".{}", ext.to_ascii_lowercase()))
+                    x.len() > ext.len() && x.ends_with(&format!(".{}", ext.to_ascii_lowercase()))
                 })
             {
                 out.push(p);
@@ -118,7 +118,7 @@ fn prt_is_well_formed(tag: &TagFile) -> Result<usize, String> {
         if bytes.len() % 12 != 0 {
             return Err(format!("mesh {i}: {} bytes of PRT, not a whole number of triples", bytes.len()));
         }
-        for c in bytes.chunks_exact(4) {
+        for c in bytes.as_chunks::<4>().0 {
             let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             if !v.is_finite() || !(-1e-4..=Y00 + 1e-4).contains(&v) {
                 return Err(format!("mesh {i}: a PRT coefficient of {v}, outside 0..={Y00}"));
@@ -214,7 +214,7 @@ fn every_source_file_in_the_kit_imports() {
             _ => unreachable!(),
         };
 
-        match built.and_then(|t| survives_a_round_trip(&t).map_err(|e| e)) {
+        match built.and_then(|t| survives_a_round_trip(&t)) {
             Ok(()) => match role {
                 "render" => render += 1,
                 "collision" => collision += 1,

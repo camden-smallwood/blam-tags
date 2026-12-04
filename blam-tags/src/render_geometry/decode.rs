@@ -391,7 +391,7 @@ fn expect_stride(expected: u16, actual: u16) -> Result<(), VertexDecodeError> {
 fn read_udec4n(bytes: &[u8]) -> [f32; 4] {
     let v = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     [
-        ((v >> 0)  & 0x3FF) as f32 / 1023.0,
+        (v  & 0x3FF) as f32 / 1023.0,
         ((v >> 10) & 0x3FF) as f32 / 1023.0,
         ((v >> 20) & 0x3FF) as f32 / 1023.0,
         ((v >> 30) & 0x3)   as f32 / 3.0,

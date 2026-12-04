@@ -214,19 +214,18 @@ impl ClassicHeader {
         // read rules: ambl=V1, LAMB=V2, MLAB=V3, BLM!=V4 (latest/MCC).
         let (engine, group_tag, eng_le) = if be == u32::from_be_bytes(*b"blam") {
             (ClassicEngine::HaloCe, raw_group, false)
-        } else if let Some(h2) = match &le.to_be_bytes() {
+        } else {
+            let h2 = match &le.to_be_bytes() {
             b"ambl" => Some(ClassicEngine::Halo2V1),
             b"LAMB" => Some(ClassicEngine::Halo2V2),
             b"MLAB" => Some(ClassicEngine::Halo2V3),
             b"BLM!" => Some(ClassicEngine::Halo2V4),
             _ => None,
-        } {
+        }?;
             // Reverse the on-disk (little-endian) bytes to get logical order.
             let mut g = raw_group;
             g.reverse();
             (h2, g, true)
-        } else {
-            return None;
         };
 
         let engine_logical = if eng_le {
@@ -973,17 +972,15 @@ fn decode_struct_trailing(
         // partly past the end; like HABT's clamp, treat such a field as
         // absent (no sub-chunk, no trailing) and advance past its nominal
         // fixed bytes. Plain fields carry no sub-chunk and need no guard.
-        if matches!(
+        if (matches!(
             field.field_type,
             TagFieldType::Block | TagFieldType::Data | TagFieldType::TagReference | TagFieldType::StringId
-        ) || (field.field_type == TagFieldType::OldStringId && !engine.legacy_strings())
-        {
-            if *off + 4 > raw.len() {
+        ) || (field.field_type == TagFieldType::OldStringId && !engine.legacy_strings()))
+            && *off + 4 > raw.len() {
                 *off += fsize;
                 fi += 1;
                 continue;
             }
-        }
         match field.field_type {
             TagFieldType::Block => {
                 let count = rd_u32(raw, *off, endian) as usize;
@@ -1405,6 +1402,101 @@ fn encode_struct_trailing(
     }
 }
 
+fn encode_block(layout: &TagLayout, block: &TagBlockData, engine: ClassicEngine, out: &mut Vec<u8>) {
+    let elem_count = block.elements.len();
+    // Use the on-disk element size (raw_data is preserved verbatim) so
+    // the Halo 2 header's authoritative size is honoured even when the
+    // synthesized layout size disagrees.
+    let sz = if elem_count > 0 { block.raw_data.len() / elem_count } else { 0 };
+    let mut raw = block.raw_data.clone();
+    if sz > 0 {
+        for (i, elem) in block.elements.iter().enumerate() {
+            sync_fixed_counts_element(layout, &mut raw[i * sz..(i + 1) * sz], elem, engine, block.endian);
+        }
+    }
+    // Halo 2: re-emit the block header, re-syncing the count from the live
+    // element count. The modern 16-byte header stores count as an LE i32
+    // at offset 8; the legacy 12-byte (`ambl`) header stores it as an LE
+    // i16 at offset 6. An empty H2 block carries no trailing header/data,
+    // even if a now-deleted edit left a synthesized header behind.
+    if engine.is_halo2() && elem_count == 0 {
+        // Empty H2 blocks carry no trailing header/data.
+    } else if let Some(hdr) = canonical_h2_block_header(layout, block, elem_count, sz, engine) {
+        out.extend_from_slice(&hdr);
+    }
+    out.extend_from_slice(&raw);
+    for elem in &block.elements {
+        encode_struct_trailing(layout, elem, engine, out);
+    }
+}
+
+/// Produce the on-disk block header bytes for `block`. For unmodified
+/// blocks (or any non-H2 engine) the original header is preserved and only
+/// the count word re-synced. For a structurally edited H2 block the 16-byte
+/// header is rebuilt from scratch (`dfbt` + inferred version + count +
+/// on-disk element size) so it matches the body we emit; the legacy 12-byte
+/// form only carries a count, so it is just re-synced. A non-empty H2 block
+/// with no header gets a fresh one. Returns `None` when the block has no
+/// header (Halo CE, or an empty H2 block).
+fn canonical_h2_block_header(
+    layout: &TagLayout,
+    block: &TagBlockData,
+    elem_count: usize,
+    sz: usize,
+    engine: ClassicEngine,
+) -> Option<Vec<u8>> {
+    let Some(hdr) = block.classic_block_header.as_ref() else {
+        // A Halo 2 block that has elements but no header gained them after it
+        // was read (or was never read). The editors make no header -- they
+        // do not know the engine, and an `ambl` (V1) header is 12 bytes where
+        // the later forms are 16 -- so the encoder, which does, writes it.
+        if !engine.is_halo2() || elem_count == 0 {
+            return None;
+        }
+        let base_struct_index = layout.block_layouts[block.block_index as usize].struct_index;
+        let resolved_struct_index = block.elements[0].struct_index;
+        let version = infer_struct_version(layout, base_struct_index, resolved_struct_index);
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(&h2_classic_block_signature());
+        if engine.legacy_header() {
+            out.extend_from_slice(&(version as i16).to_le_bytes());
+            out.extend_from_slice(&(elem_count as i16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&version.to_le_bytes());
+            out.extend_from_slice(&(elem_count as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&(sz as u32).to_le_bytes());
+        return Some(out);
+    };
+    let mut out = hdr.clone();
+    if !engine.is_halo2() || !block.classic_structural_dirty {
+        if out.len() == 12 {
+            out[6..8].copy_from_slice(&(elem_count as u16).to_le_bytes());
+        } else {
+            out[8..12].copy_from_slice(&(elem_count as u32).to_le_bytes());
+        }
+        return Some(out);
+    }
+
+    if out.len() == 12 {
+        out[6..8].copy_from_slice(&(elem_count as u16).to_le_bytes());
+        return Some(out);
+    }
+
+    let base_struct_index = layout.block_layouts[block.block_index as usize].struct_index;
+    let resolved_struct_index = block
+        .elements
+        .first()
+        .map(|element| element.struct_index)
+        .unwrap_or(base_struct_index);
+    let version = infer_struct_version(layout, base_struct_index, resolved_struct_index);
+    out[0..4].copy_from_slice(&h2_classic_block_signature());
+    out[4..8].copy_from_slice(&version.to_le_bytes());
+    out[8..12].copy_from_slice(&(elem_count as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&(sz as u32).to_le_bytes());
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::classic_checksum;
@@ -1821,99 +1913,4 @@ mod tests {
         // Empty input returns the init value (no bytes processed).
         assert_eq!(classic_checksum(b""), 0xFFFF_FFFF);
     }
-}
-
-fn encode_block(layout: &TagLayout, block: &TagBlockData, engine: ClassicEngine, out: &mut Vec<u8>) {
-    let elem_count = block.elements.len();
-    // Use the on-disk element size (raw_data is preserved verbatim) so
-    // the Halo 2 header's authoritative size is honoured even when the
-    // synthesized layout size disagrees.
-    let sz = if elem_count > 0 { block.raw_data.len() / elem_count } else { 0 };
-    let mut raw = block.raw_data.clone();
-    if sz > 0 {
-        for (i, elem) in block.elements.iter().enumerate() {
-            sync_fixed_counts_element(layout, &mut raw[i * sz..(i + 1) * sz], elem, engine, block.endian);
-        }
-    }
-    // Halo 2: re-emit the block header, re-syncing the count from the live
-    // element count. The modern 16-byte header stores count as an LE i32
-    // at offset 8; the legacy 12-byte (`ambl`) header stores it as an LE
-    // i16 at offset 6. An empty H2 block carries no trailing header/data,
-    // even if a now-deleted edit left a synthesized header behind.
-    if engine.is_halo2() && elem_count == 0 {
-        // Empty H2 blocks carry no trailing header/data.
-    } else if let Some(hdr) = canonical_h2_block_header(layout, block, elem_count, sz, engine) {
-        out.extend_from_slice(&hdr);
-    }
-    out.extend_from_slice(&raw);
-    for elem in &block.elements {
-        encode_struct_trailing(layout, elem, engine, out);
-    }
-}
-
-/// Produce the on-disk block header bytes for `block`. For unmodified
-/// blocks (or any non-H2 engine) the original header is preserved and only
-/// the count word re-synced. For a structurally edited H2 block the 16-byte
-/// header is rebuilt from scratch (`dfbt` + inferred version + count +
-/// on-disk element size) so it matches the body we emit; the legacy 12-byte
-/// form only carries a count, so it is just re-synced. A non-empty H2 block
-/// with no header gets a fresh one. Returns `None` when the block has no
-/// header (Halo CE, or an empty H2 block).
-fn canonical_h2_block_header(
-    layout: &TagLayout,
-    block: &TagBlockData,
-    elem_count: usize,
-    sz: usize,
-    engine: ClassicEngine,
-) -> Option<Vec<u8>> {
-    let Some(hdr) = block.classic_block_header.as_ref() else {
-        // A Halo 2 block that has elements but no header gained them after it
-        // was read (or was never read). The editors make no header -- they
-        // do not know the engine, and an `ambl` (V1) header is 12 bytes where
-        // the later forms are 16 -- so the encoder, which does, writes it.
-        if !engine.is_halo2() || elem_count == 0 {
-            return None;
-        }
-        let base_struct_index = layout.block_layouts[block.block_index as usize].struct_index;
-        let resolved_struct_index = block.elements[0].struct_index;
-        let version = infer_struct_version(layout, base_struct_index, resolved_struct_index);
-        let mut out = Vec::with_capacity(16);
-        out.extend_from_slice(&h2_classic_block_signature());
-        if engine.legacy_header() {
-            out.extend_from_slice(&(version as i16).to_le_bytes());
-            out.extend_from_slice(&(elem_count as i16).to_le_bytes());
-        } else {
-            out.extend_from_slice(&version.to_le_bytes());
-            out.extend_from_slice(&(elem_count as u32).to_le_bytes());
-        }
-        out.extend_from_slice(&(sz as u32).to_le_bytes());
-        return Some(out);
-    };
-    let mut out = hdr.clone();
-    if !engine.is_halo2() || !block.classic_structural_dirty {
-        if out.len() == 12 {
-            out[6..8].copy_from_slice(&(elem_count as u16).to_le_bytes());
-        } else {
-            out[8..12].copy_from_slice(&(elem_count as u32).to_le_bytes());
-        }
-        return Some(out);
-    }
-
-    if out.len() == 12 {
-        out[6..8].copy_from_slice(&(elem_count as u16).to_le_bytes());
-        return Some(out);
-    }
-
-    let base_struct_index = layout.block_layouts[block.block_index as usize].struct_index;
-    let resolved_struct_index = block
-        .elements
-        .first()
-        .map(|element| element.struct_index)
-        .unwrap_or(base_struct_index);
-    let version = infer_struct_version(layout, base_struct_index, resolved_struct_index);
-    out[0..4].copy_from_slice(&h2_classic_block_signature());
-    out[4..8].copy_from_slice(&version.to_le_bytes());
-    out[8..12].copy_from_slice(&(elem_count as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&(sz as u32).to_le_bytes());
-    Some(out)
 }

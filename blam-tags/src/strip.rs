@@ -167,7 +167,7 @@ fn build_strips(triangles: &[[u32; 3]]) -> Vec<Vec<u32>> {
             let (a, b) = (strip[l - 2], strip[l - 1]);
             // Triangle index this extension would create.
             let k = l - 2;
-            let want = if k % 2 == 0 { (a, b) } else { (b, a) };
+            let want = if k.is_multiple_of(2) { (a, b) } else { (b, a) };
             let Some(list) = directed.get(&want) else { break };
             let mut next = None;
             for &j in list {
@@ -281,7 +281,7 @@ fn stitch(strips: &[Vec<u32>]) -> Vec<u32> {
         out.push(strip[0]);
         // After the bridge, the next strip's first real triangle sits at
         // index `out.len()`. It must be even.
-        if out.len() % 2 != 0 {
+        if !out.len().is_multiple_of(2) {
             out.push(strip[0]);
         }
         out.extend_from_slice(strip);

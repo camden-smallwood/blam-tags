@@ -351,8 +351,7 @@ fn report_whether_compiled_script_datums_cross() {
                 .root()
                 .fields()
                 .find(|field| field.name().eq_ignore_ascii_case(name))
-            {
-                if let Some(block) = field.as_block() {
+                && let Some(block) = field.as_block() {
                     let element_fields = block
                         .element(0)
                         .map(|e| e.fields().count())
@@ -362,7 +361,6 @@ fn report_whether_compiled_script_datums_cross() {
                         block.len(),
                     );
                 }
-            }
         }
     }
 
@@ -523,11 +521,10 @@ fn walk_reals(value: TagStruct<'_>, prefix: &str, out: &mut Vec<String>) {
         } else {
             format!("{prefix}/{}", field.name())
         };
-        if let Some(TagFieldData::Real(v)) = field.value() {
-            if !v.is_finite() {
+        if let Some(TagFieldData::Real(v)) = field.value()
+            && !v.is_finite() {
                 out.push(path.clone());
             }
-        }
         if let Some(nested) = field.as_struct() {
             walk_reals(nested, &path, out);
         }
@@ -843,16 +840,13 @@ fn report_what_halo_4_particles_put_in_their_material_and_shader() {
         let get = |name: &str| tag.root().fields().find(|f| f.name().eq_ignore_ascii_case(name));
         if let Some(value) = get("actual material?").and_then(|f| f.as_struct()) {
             for inner in value.fields() {
-                match (inner.name(), inner.value()) {
-                    ("material shader", Some(TagFieldData::TagReference(r))) => {
-                        match &r.group_tag_and_name {
-                            Some((_, n)) if !n.is_empty() => {
-                                *shaders.entry(n.clone()).or_default() += 1;
-                            }
-                            _ => null_shader += 1,
+                if let ("material shader", Some(TagFieldData::TagReference(r))) = (inner.name(), inner.value()) {
+                    match &r.group_tag_and_name {
+                        Some((_, n)) if !n.is_empty() => {
+                            *shaders.entry(n.clone()).or_default() += 1;
                         }
+                        _ => null_shader += 1,
                     }
-                    _ => {}
                 }
             }
         }
@@ -861,13 +855,11 @@ fn report_what_halo_4_particles_put_in_their_material_and_shader() {
             let mut options = 0usize;
             let mut params = 0usize;
             for inner in value.fields() {
-                if inner.name() == "definition" {
-                    if let Some(TagFieldData::TagReference(r)) = inner.value() {
-                        if let Some((_, n)) = &r.group_tag_and_name {
+                if inner.name() == "definition"
+                    && let Some(TagFieldData::TagReference(r)) = inner.value()
+                        && let Some((_, n)) = &r.group_tag_and_name {
                             rmdf = n.clone();
                         }
-                    }
-                }
                 if inner.name() == "options" {
                     options = inner.as_block().map(|b| b.len()).unwrap_or(0);
                 }
@@ -1090,8 +1082,8 @@ fn report_the_tenth_particle_option_category() {
         .unwrap();
     let element = block.element(9).unwrap();
     for inner in element.fields() {
-        if inner.name().eq_ignore_ascii_case("options") {
-            if let Some(options) = inner.as_block() {
+        if inner.name().eq_ignore_ascii_case("options")
+            && let Some(options) = inner.as_block() {
                 for index in 0..options.len() {
                     let name = options
                         .element(index)
@@ -1106,7 +1098,6 @@ fn report_the_tenth_particle_option_category() {
                     eprintln!("  self_illumination option [{index}] = {name:?}");
                 }
             }
-        }
     }
     // What the shipped tags actually select in each slot.
     let mut slot9: BTreeMap<i64, usize> = BTreeMap::new();
@@ -1126,17 +1117,16 @@ fn report_the_tenth_particle_option_category() {
         else {
             continue;
         };
-        if shape.is_empty() {
-            if let Some(first) = options.element(0) {
+        if shape.is_empty()
+            && let Some(first) = options.element(0) {
                 shape = first
                     .fields()
                     .map(|f| format!("{} {:?}", f.name(), f.field_type()))
                     .collect::<Vec<_>>()
                     .join(", ");
             }
-        }
-        if let Some(element) = options.element(9) {
-            if let Some(value) = element.fields().next().and_then(|f| f.value()) {
+        if let Some(element) = options.element(9)
+            && let Some(value) = element.fields().next().and_then(|f| f.value()) {
                 let n = match value {
                     TagFieldData::ShortInteger(v) => v as i64,
                     TagFieldData::ShortEnum { value, .. } => value as i64,
@@ -1148,7 +1138,6 @@ fn report_the_tenth_particle_option_category() {
                 };
                 *slot9.entry(n).or_default() += 1;
             }
-        }
     }
     eprintln!("  option element shape: {shape}");
     eprintln!("  slot 9 values across shipped H4 particles: {slot9:?}");
@@ -1334,11 +1323,10 @@ fn report_blocks_halo_4_fixes_that_conversion_gets_wrong() {
             &source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates)) else { continue };
         checked += 1;
         for (name, len) in block_lengths(&draft.tag) {
-            if let Some(&wanted) = fixed.get(&name) {
-                if len != wanted {
+            if let Some(&wanted) = fixed.get(&name)
+                && len != wanted {
                     *violations.entry(format!("{name} (want {wanted}, got {len})")).or_default() += 1;
                 }
-            }
         }
     }
     eprintln!("

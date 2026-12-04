@@ -2433,13 +2433,13 @@ pub(crate) fn read_geometry_from(geo: &TagStruct<'_>) -> Geometry {
     let geo = geo;
     Geometry {
         flags: geo.try_read_flags("runtime flags").unwrap_or_default(),
-        meshes: read_meshes_schema(&geo),
-        compression_info: read_compression_info(&geo),
-        part_sorting_position: read_sorting_positions(&geo),
-        per_mesh_temporary: read_per_mesh_temporary(&geo),
-        per_mesh_node_map: read_per_mesh_node_map(&geo),
-        per_mesh_prt_data: read_per_mesh_prt_data(&geo),
-        per_instance_lightmap_texcoords: read_per_instance_lightmap_texcoords(&geo),
+        meshes: read_meshes_schema(geo),
+        compression_info: read_compression_info(geo),
+        part_sorting_position: read_sorting_positions(geo),
+        per_mesh_temporary: read_per_mesh_temporary(geo),
+        per_mesh_node_map: read_per_mesh_node_map(geo),
+        per_mesh_prt_data: read_per_mesh_prt_data(geo),
+        per_instance_lightmap_texcoords: read_per_instance_lightmap_texcoords(geo),
     }
 }
 
@@ -3062,8 +3062,8 @@ where
                 let sub_count = part.read_int_any("subpart count").unwrap_or(0);
                 let (mut index_start, mut index_count) = (0u32, 0u32);
                 let mut from_subparts = false;
-                if let Some(sps) = subparts_block.as_ref() {
-                    if sub_count > 0 {
+                if let Some(sps) = subparts_block.as_ref()
+                    && sub_count > 0 {
                         let mut start = usize::MAX;
                         let mut total = 0usize;
                         for off in 0..sub_count as usize {
@@ -3085,7 +3085,6 @@ where
                             from_subparts = true;
                         }
                     }
-                }
                 if !from_subparts {
                     index_start = crate::geometry::index_start(part.read_int_any("index start").unwrap_or(0)) as u32;
                     index_count = part.read_int_any("index count").unwrap_or(0).max(0) as u32;
@@ -3123,8 +3122,8 @@ where
                 let sub_start = part.read_int_any("subpart start").unwrap_or(0);
                 let sub_count = part.read_int_any("subpart count").unwrap_or(0);
                 let mut used_subparts = false;
-                if let Some(sps) = subparts_block.as_ref() {
-                    if sub_count > 0 {
+                if let Some(sps) = subparts_block.as_ref()
+                    && sub_count > 0 {
                         for off in 0..sub_count as usize {
                             let Some(sp) = sps.element(sub_start as usize + off) else { break };
                             let s = sp.read_int_any("index start").unwrap_or(0);
@@ -3140,7 +3139,6 @@ where
                         // Tags from before subparts were filled leave them zeroed.
                         used_subparts = indices.len() as u32 > part_index_start;
                     }
-                }
                 if !used_subparts {
                     let start_i = part.read_int_any("index start").unwrap_or(0);
                     let count_i = part.read_int_any("index count").unwrap_or(0);
@@ -3303,7 +3301,7 @@ fn water_part_in_range(
     water_len: usize,
 ) -> bool {
     count != 0
-        && count % 3 == 0
+        && count.is_multiple_of(3)
         && water_base.checked_add(count).is_some_and(|end| end <= water_len)
         && regular_base.checked_add(count).is_some_and(|end| end <= regular_len)
 }

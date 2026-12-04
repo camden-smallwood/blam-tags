@@ -166,9 +166,7 @@ impl NativeStruct {
     /// removed as unreachable (see the module docs). Kept because it is what
     /// the decode-coverage sweep reports.
     pub fn untyped_bytes(&self) -> usize {
-        match self {
-            _ => 0,
-        }
+        0
     }
 
     /// Decode the bytes of a fixed-size native struct named `name`.
@@ -324,11 +322,10 @@ impl NativeStruct {
             }
             NativeStruct::Ints(v) => encode_ints(name, v, &mut out)?,
         }
-        if let Some(want) = native_struct_size(name) {
-            if out.len() != want {
+        if let Some(want) = native_struct_size(name)
+            && out.len() != want {
                 bail!("{name} encoded to {} bytes, expected {want}", out.len());
             }
-        }
         Ok(out)
     }
 }

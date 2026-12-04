@@ -32,7 +32,7 @@ fn main() {
     let mut worst = (0.0f32, String::new());
     for path in &files {
         let bytes = std::fs::read(path).unwrap();
-        let layout = TagLayout::from_json(&defs.join("gbxmodel.json")).unwrap();
+        let layout = TagLayout::from_json(defs.join("gbxmodel.json")).unwrap();
         let tag = match ClassicHeader::parse(&bytes).map(|_| read_classic_tag_file(&bytes, layout)) {
             Some(Ok(tag)) => tag,
             _ => {

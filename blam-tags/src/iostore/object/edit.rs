@@ -628,7 +628,7 @@ mod tests {
         let usmap = probe();
         // First and Last present, Middle absent: skip 0/value 1, skip 1/value 1.
         let mut export = Vec::new();
-        export.extend_from_slice(&((1u16 << 9) | 0).to_le_bytes());
+        export.extend_from_slice(&(1u16 << 9).to_le_bytes());
         export.extend_from_slice(&(((1u16) << 9) | 0x0100 | 1).to_le_bytes());
         export.extend_from_slice(&11i32.to_le_bytes());
         export.extend_from_slice(&33i32.to_le_bytes());

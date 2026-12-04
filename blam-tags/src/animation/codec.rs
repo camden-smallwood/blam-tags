@@ -417,8 +417,8 @@ fn read_movement_at(
     let kind = frame_info_type.map(MovementKind::from_schema_name).unwrap_or(MovementKind::None);
     if kind == MovementKind::None || movement_bytes == 0 { return MovementData::default(); }
     let bpf = kind.bytes_per_frame();
-    if bpf == 0 || movement_bytes % bpf != 0 { return MovementData::default(); }
-    if offset.checked_add(movement_bytes).map_or(true, |end| end > blob.len()) {
+    if bpf == 0 || !movement_bytes.is_multiple_of(bpf) { return MovementData::default(); }
+    if offset.checked_add(movement_bytes).is_none_or(|end| end > blob.len()) {
         return MovementData::default();
     }
     let read_count = (movement_bytes / bpf).min(frame_count);
@@ -482,7 +482,7 @@ fn read_node_flags(
     animated_total: usize,
 ) -> Option<NodeFlags> {
     if static_total == 0 && animated_total == 0 { return None; }
-    if static_total % 3 != 0 || animated_total % 3 != 0 { return None; }
+    if !static_total.is_multiple_of(3) || !animated_total.is_multiple_of(3) { return None; }
     let static_end = static_off.checked_add(static_total)?;
     let animated_end = static_end.checked_add(animated_total)?;
     if animated_end > blob.len() { return None; }
@@ -651,7 +651,7 @@ fn decode_fullframe(
     // from its start, so a shorter stride (an edited frame count, or a blob
     // decoded against the wrong member) read the last node past the end.
     let stride_or = |stored: u32, elem_size: usize| -> Result<usize, AnimationError> {
-        let needed = elem_size.checked_mul(frames).unwrap_or(usize::MAX);
+        let needed = elem_size.saturating_mul(frames);
         if stored == 0 {
             Ok(needed)
         } else if (stored as usize) < needed {
@@ -666,7 +666,7 @@ fn decode_fullframe(
 
     let rot_start = FullframeCodecHeader::SIZE;
     let rot_end = rot_start
-        .checked_add(n_rot.checked_mul(rot_stride).unwrap_or(usize::MAX))
+        .checked_add(n_rot.saturating_mul(rot_stride))
         .ok_or(AnimationError::TruncatedPayload { codec, want_end: usize::MAX, blob_size: blob.len() })?;
     if rot_end > blob.len() {
         return Err(AnimationError::TruncatedPayload { codec, want_end: rot_end, blob_size: blob.len() });
@@ -674,7 +674,7 @@ fn decode_fullframe(
 
     let trans_start = header.base.translation_offset as usize;
     let trans_end = trans_start
-        .checked_add(n_trans.checked_mul(trans_stride).unwrap_or(usize::MAX))
+        .checked_add(n_trans.saturating_mul(trans_stride))
         .ok_or(AnimationError::TruncatedPayload { codec, want_end: usize::MAX, blob_size: blob.len() })?;
     if trans_end > blob.len() {
         return Err(AnimationError::TruncatedPayload { codec, want_end: trans_end, blob_size: blob.len() });
@@ -682,7 +682,7 @@ fn decode_fullframe(
 
     let scale_start = header.base.scale_offset as usize;
     let scale_end = scale_start
-        .checked_add(n_scale.checked_mul(scale_stride).unwrap_or(usize::MAX))
+        .checked_add(n_scale.saturating_mul(scale_stride))
         .ok_or(AnimationError::TruncatedPayload { codec, want_end: usize::MAX, blob_size: blob.len() })?;
     if scale_end > blob.len() {
         return Err(AnimationError::TruncatedPayload { codec, want_end: scale_end, blob_size: blob.len() });
@@ -793,7 +793,7 @@ fn decode_keyframe(
     let packed_start = KeyframeCodecHeader::SIZE;
     let packed_total = n_rot + n_trans + n_scale;
     let packed_end = packed_start
-        .checked_add(packed_total.checked_mul(4).unwrap_or(usize::MAX))
+        .checked_add(packed_total.saturating_mul(4))
         .ok_or(AnimationError::TruncatedPayload { codec, want_end: usize::MAX, blob_size: blob.len() })?;
     if packed_end > blob.len() {
         return Err(AnimationError::TruncatedPayload { codec, want_end: packed_end, blob_size: blob.len() });
@@ -929,7 +929,7 @@ fn decode_keyframe(
         /*element_size=*/4,
         scale_packs.into_iter(),
         1.0f32,
-        |b, off| f32_at(b, off),
+        f32_at,
         |a, b, t| a + (b - a) * t,
     )?;
 
@@ -1471,7 +1471,7 @@ fn decompress_revised_quat(v3: i16, v4: i16, v5: i16) -> RealQuaternion {
 /// tangent used in `curve_position_scalar`.
 fn curve_tangent_scalar(tangent_signed: i32, p1: f32, p2: f32) -> f32 {
     let t = tangent_signed as f32 / 7.0;
-    t.abs() * (t * 0.300_000_011_920_929) + (p2 - p1)
+    t.abs() * (t * 0.3) + (p2 - p1)
 }
 
 fn curve_tangent_quat(it: i32, jt: i32, kt: i32, wt: i32, p1: RealQuaternion, p2: RealQuaternion) -> RealQuaternion {

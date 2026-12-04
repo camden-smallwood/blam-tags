@@ -155,11 +155,10 @@ impl RenderMethod {
         let Some(index) = definition.categories.iter().position(|c| c.category_name == category) else {
             return;
         };
-        if let Some(wanted) = definition.categories[index].options.iter().position(|o| o.option_name == option) {
-            if let Some(slot) = self.options.get_mut(index) {
+        if let Some(wanted) = definition.categories[index].options.iter().position(|o| o.option_name == option)
+            && let Some(slot) = self.options.get_mut(index) {
                 *slot = wanted as i16;
             }
-        }
     }
 
     /// Bring a Reach `shader` tag's options and parameters up to
@@ -183,11 +182,10 @@ impl RenderMethod {
                     let by = roughness * roughness * roughness * roughness * 9.869_605;
                     let parameter = &mut self.parameters[at];
                     parameter.real_parameter *= by;
-                    if let Some(function) = parameter.animated_parameters.first_mut().and_then(|a| a.function.as_mut()) {
-                        if let Some(scaled) = rescaled(function, by) {
+                    if let Some(function) = parameter.animated_parameters.first_mut().and_then(|a| a.function.as_mut())
+                        && let Some(scaled) = rescaled(function, by) {
                             *function = scaled;
                         }
-                    }
                 }
             }
             version = 1;
@@ -214,15 +212,14 @@ impl RenderMethod {
             version = 3;
         }
         if version == 3 {
-            if self.find("analytical_roughness", Real).is_none() {
-                if let Some(roughness) = self.find("roughness", Real) {
+            if self.find("analytical_roughness", Real).is_none()
+                && let Some(roughness) = self.find("roughness", Real) {
                     let value = self.parameter_value(roughness);
                     let at = self.find_or_add("analytical_roughness", Real);
                     self.parameters[at].real_parameter = value;
                     self.parameters[at].animated_parameters =
                         vec![animated(RenderMethodAnimatedParameterType::Value, constant(value))];
                 }
-            }
             version = 4;
         }
         if version == 4 {
@@ -253,27 +250,25 @@ impl RenderMethod {
         if version == 6 || version == 7 {
             // `misc`: the old option 3 is now 1; any other set option is the
             // default, so old `rotating_bitmaps_super_slow` (1) turns off.
-            if let Some(index) = definition.categories.iter().position(|c| c.category_name == "misc") {
-                if let Some(option) = self.options.get_mut(index) {
+            if let Some(index) = definition.categories.iter().position(|c| c.category_name == "misc")
+                && let Some(option) = self.options.get_mut(index) {
                     if *option == 3 {
                         *option = 1;
                     } else if *option != -1 {
                         *option = 0;
                     }
                 }
-            }
             version = 8;
         }
         if version == 8 {
             // `fix_real_paramter_animation_block`.
             for name in ["analytical_roughness", "env_roughness_offset"] {
-                if let Some(at) = self.find(name, Real) {
-                    if self.parameters[at].animated_parameters.is_empty() {
+                if let Some(at) = self.find(name, Real)
+                    && self.parameters[at].animated_parameters.is_empty() {
                         let value = self.parameters[at].real_parameter;
                         self.parameters[at].animated_parameters =
                             vec![animated(RenderMethodAnimatedParameterType::Value, constant(value))];
                     }
-                }
             }
             version = SHADER_VERSION;
         }
@@ -322,11 +317,10 @@ impl RenderMethod {
                     at
                 }
             };
-            if let Some(function) = self.parameters[at].animated_parameters.first_mut().and_then(|a| a.function.as_mut()) {
-                if let Some(scaled) = rescaled(function, scale) {
+            if let Some(function) = self.parameters[at].animated_parameters.first_mut().and_then(|a| a.function.as_mut())
+                && let Some(scaled) = rescaled(function, scale) {
                     *function = scaled;
                 }
-            }
         }
         if let Some(first) = self.parameters[coefficient].animated_parameters.first_mut() {
             first.function = constant(1.0);

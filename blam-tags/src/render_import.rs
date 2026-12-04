@@ -943,7 +943,7 @@ fn write_mesh(
         let run = stripify(tris);
         // A part must begin on an even triangle boundary or its winding
         // inverts, same rule as stitching two strips.
-        if start % 2 != 0 && !indices.is_empty() {
+        if !start.is_multiple_of(2) && !indices.is_empty() {
             let last = *indices.last().expect("non-empty");
             indices.push(last);
         }
@@ -952,7 +952,7 @@ fn write_mesh(
             let last = *indices.last().expect("non-empty");
             indices.push(last);
             indices.push(run[0]);
-            if indices.len() % 2 != 0 {
+            if !indices.len().is_multiple_of(2) {
                 indices.push(run[0]);
             }
         }
@@ -973,7 +973,7 @@ fn write_mesh(
                 break;
             }
             at += take - 2;
-            if at % 2 != 0 {
+            if !at.is_multiple_of(2) {
                 at -= 1;
             }
         }
@@ -1164,24 +1164,22 @@ fn write_mesh(
 /// Node indices are four `char`s with `-1` for none; weights are four
 /// floats. Both are arrays, so they are written element by element.
 fn write_skin(el: &mut crate::TagStructMut<'_>, influences: &[(i16, f32)]) {
-    if let Some(mut fld) = el.field_mut("node indices") {
-        if let Some(mut arr) = fld.as_array_mut() {
+    if let Some(mut fld) = el.field_mut("node indices")
+        && let Some(mut arr) = fld.as_array_mut() {
             for k in 0..4 {
                 let Some(mut slot) = arr.element_mut(k) else { continue };
                 let v = influences.get(k).map(|(n, _)| *n as i8).unwrap_or(-1);
                 try_set(&mut slot, "node index", TagFieldData::CharInteger(v));
             }
         }
-    }
-    if let Some(mut fld) = el.field_mut("node weights") {
-        if let Some(mut arr) = fld.as_array_mut() {
+    if let Some(mut fld) = el.field_mut("node weights")
+        && let Some(mut arr) = fld.as_array_mut() {
             for k in 0..4 {
                 let Some(mut slot) = arr.element_mut(k) else { continue };
                 let w = influences.get(k).map(|(_, w)| *w).unwrap_or(0.0);
                 try_set(&mut slot, "node weight", TagFieldData::Real(w));
             }
         }
-    }
 }
 
 #[cfg(test)]

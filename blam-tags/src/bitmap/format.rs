@@ -403,8 +403,8 @@ impl BitmapFormat {
     /// with a 1-block minimum so 1×1 / 2×2 mips cost one block.
     pub fn level_bytes(self, width: u32, height: u32) -> u64 {
         if self.is_compressed() {
-            let blocks_w = ((width + 3) / 4).max(1);
-            let blocks_h = ((height + 3) / 4).max(1);
+            let blocks_w = width.div_ceil(4).max(1);
+            let blocks_h = height.div_ceil(4).max(1);
             blocks_w as u64 * blocks_h as u64 * self.block_bytes() as u64
         } else {
             width as u64 * height as u64 * self.bytes_per_pixel() as u64

@@ -45,13 +45,9 @@ impl Guid {
 /// value, not a struct, so this is a named byte array rather than a
 /// decomposition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub struct ShaHash(pub [u8; 20]);
 
-impl Default for ShaHash {
-    fn default() -> Self {
-        ShaHash([0; 20])
-    }
-}
 
 impl ShaHash {
     pub const SIZE: usize = 20;

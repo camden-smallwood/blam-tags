@@ -139,7 +139,7 @@ impl BulkArray {
     }
 
     fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        if self.element_size > 0 && self.data.len() % self.element_size as usize != 0 {
+        if self.element_size > 0 && !self.data.len().is_multiple_of(self.element_size as usize) {
             bail!(
                 "bulk array of {}-byte elements has {} bytes, not a whole number of elements",
                 self.element_size,
@@ -917,10 +917,7 @@ impl TextureCookedData {
         if !self.cooked {
             return Ok(());
         }
-        match self.serialize_mip_data {
-            Some(v) => ar.u32(&mut u32::from(v))?,
-            None => {}
-        }
+        if let Some(v) = self.serialize_mip_data { ar.u32(&mut u32::from(v))? }
         let mip_data = self.serialize_mip_data.unwrap_or(true);
         for f in &self.formats {
             ar.fname(&mut f.format_name.clone())?;
@@ -1087,7 +1084,7 @@ impl TextureMip {
             ar.i32(&mut self.bulk_index.to_owned())?;
             if let Some(p) = &self.payload {
                 let n = p.len();
-                ar.put_bytes(&p, n)?;
+                ar.put_bytes(p, n)?;
             }
         }
         ar.i32(&mut self.size_x.to_owned())?;
@@ -1320,7 +1317,7 @@ impl VirtualTextureBuiltData {
             ar.i32(&mut c.bulk_index.to_owned())?;
             if let Some(p) = &c.payload {
                 let n = p.len();
-                ar.put_bytes(&p, n)?;
+                ar.put_bytes(p, n)?;
             }
         }
         Ok(())
@@ -2138,7 +2135,7 @@ impl StaticMeshTail {
                     ar.i32(&mut l.bulk_index.to_owned())?;
                     if let Some(p) = &l.payload {
                         let n = p.len();
-                        ar.put_bytes(&p, n)?;
+                        ar.put_bytes(p, n)?;
                     }
                 }
             }
@@ -3038,7 +3035,7 @@ fn write_pieces(
                 if b.len() != n {
                     bail!("{} bytes for a {n}-byte piece", b.len());
                 }
-                ar.put_bytes(&b, n)?;
+                ar.put_bytes(b, n)?;
             }
             (TailValue::Guid(g), TailPiece::Guid) => g.clone().serialize(ar)?,
             (TailValue::I32(x), TailPiece::I32) => ar.i32(&mut x.to_owned())?,
@@ -3150,7 +3147,7 @@ impl ChaosPtr {
         ar.i32(&mut tag.to_owned())?;
         if let Some(p) = &self.payload {
             let n = p.len();
-            ar.put_bytes(&p, n)?;
+            ar.put_bytes(p, n)?;
         }
         Ok(())
     }
@@ -3956,7 +3953,7 @@ impl ShaderMap {
                     for buf in [a, b] {
                         ar.u64(&mut (buf.len() as u64))?;
                         let n = buf.len();
-                        ar.put_bytes(&buf, n)?;
+                        ar.put_bytes(buf, n)?;
                     }
                 }
             }
@@ -4004,9 +4001,9 @@ impl NiagaraScriptTail {
             let base_compile_hash = r.take(h)?.to_vec();
             let shader_map = cooked
                 .then(|| -> Result<Option<Box<ShaderMap>>> {
-                    Ok((r.u32()? != 0)
+                    (r.u32()? != 0)
                         .then(|| ShaderMap::read(r, true).map(Box::new))
-                        .transpose()?)
+                        .transpose()
                 })
                 .transpose()?;
             resources.push(NiagaraShaderResource {
@@ -4094,7 +4091,7 @@ impl InlineBulkPayload {
         ar.i32(&mut self.bulk_index.to_owned())?;
         if let Some(p) = &self.payload {
             let n = p.len();
-            ar.put_bytes(&p, n)?;
+            ar.put_bytes(p, n)?;
         }
         Ok(())
     }
@@ -4803,7 +4800,7 @@ impl AnimSequenceTail {
                     );
                 }
                 let n = s.len();
-                ar.put_bytes(&s, n)?;
+                ar.put_bytes(s, n)?;
             }
             (None, true) => {}
             _ => bail!("compressed stream presence disagrees with the bulk flag"),
@@ -6583,7 +6580,7 @@ fn roundtrip_tail_exact(
                     w.i32(&mut (*count as i32))?;
                     for v in values {
                         let n = v.len();
-                        w.put_bytes(&v, n)?;
+                        w.put_bytes(v, n)?;
                     }
                 }
                 w.i32(&mut (parent_keys.len() as i32))?;
@@ -6826,8 +6823,8 @@ fn roundtrip_tail_exact(
                 let mut w = super::archive::Writer::with_resolver(ctx.resolver);
                 w.i32(&mut (entries.len() as i32))?;
                 for (key, half, stride, layers, bulk) in &entries {
-                    w.put_bytes(&key, 24)?;
-                    w.put_bytes(&half, 24)?;
+                    w.put_bytes(key, 24)?;
+                    w.put_bytes(half, 24)?;
                     w.i32(&mut stride.to_owned())?;
                     w.i32(&mut (layers.len() as i32))?;
                     for n in layers {
@@ -6887,9 +6884,9 @@ fn roundtrip_tail_exact(
                         let cooked = r.u32()? != 0;
                         let map = cooked
                             .then(|| -> Result<Option<Box<ShaderMap>>> {
-                                Ok((r.u32()? != 0)
+                                (r.u32()? != 0)
                                     .then(|| ShaderMap::read(&mut r, false).map(Box::new))
-                                    .transpose()?)
+                                    .transpose()
                             })
                             .transpose()?;
                         res.push((cooked, map));
