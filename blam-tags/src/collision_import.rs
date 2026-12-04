@@ -302,7 +302,10 @@ struct Leaf {
 
 #[derive(Debug, Clone, Copy)]
 struct Node2d {
-    plane: [f32; 3], // i, j, d
+    /// `[i, j, d]` in the tag's form: the line `n·q − d = 0`, a point going
+    /// right when `n·q − d >= 0`. The builder classifies with `n·q + d`, so
+    /// this holds its constant negated.
+    plane: [f32; 3],
     left: i32,       // >= 0 node, < 0 surface as !surface
     right: i32,
 }
@@ -1598,7 +1601,7 @@ fn assign_surfaces_to_leaves(bsp: &mut Bsp) -> R<()> {
     Ok(())
 }
 
-fn dominant_axis(n: V3) -> usize {
+pub(crate) fn dominant_axis(n: V3) -> usize {
     let a = [n[0].abs(), n[1].abs(), n[2].abs()];
     if a[0] >= a[1] && a[0] >= a[2] {
         0
@@ -1612,7 +1615,7 @@ fn dominant_axis(n: V3) -> usize {
 /// The projection table: `(u, v, discarded)` per (axis, sign). The swap
 /// between the two sign rows keeps the 2D winding consistent when the
 /// plane faces the negative direction.
-const PROJECTION: [[usize; 3]; 6] = [
+pub(crate) const PROJECTION: [[usize; 3]; 6] = [
     [2, 1, 0], // axis 0, sign 0
     [1, 2, 0], // axis 0, sign 1
     [0, 2, 1], // axis 1, sign 0
@@ -1897,8 +1900,17 @@ fn build_bsp2d(
     bsp.bsp2d_nodes.push(Node2d { plane: [0.0; 3], left: 0, right: 0 });
     let l = build_bsp2d(bsp, axis, sign, &left, leftover);
     let r = build_bsp2d(bsp, axis, sign, &right, leftover);
+    // The builder's lines are `n·q + d = 0`; the game reads a 2D plane as
+    // `n·q − d` (`plane2d_distance_to_point`) and goes right when that is
+    // `>= 0`. Storing the builder's `d` unchanged mirrored every line through
+    // the 2D origin, so a point in one coplanar surface descended to another --
+    // wrong material, wrong breakable surface, and sphere and pill tests in the
+    // wrong subtree. Measured on 400 shipped H3 collision models (20,124
+    // surfaces under bsp2d trees): `n·q − d`, right when `>= 0`, with this
+    // projection lands on the surface it started from 20,122 times; no other
+    // combination of sign, child order and projection gets past 9,699.
     bsp.bsp2d_nodes[index] = Node2d {
-        plane: [plane[0] as f32, plane[1] as f32, plane[2] as f32],
+        plane: [plane[0] as f32, plane[1] as f32, -plane[2] as f32],
         left: l,
         right: r,
     };
@@ -3246,6 +3258,58 @@ mod node_space_tests {
              transform applied twice: {} cm",
             worst.0,
         );
+    }
+
+    /// A built collision model's bsp2d trees route each surface home by the
+    /// game's rule. Each cube face is two coplanar triangles, so every face has a
+    /// tree with a real node. Writing the builder's `d` unchanged mirrored those
+    /// lines, and the game sent a point in one triangle to the other.
+    #[test]
+    fn a_built_models_bsp2d_trees_route_each_surface_home() {
+        // One cube whose triangles alternate between two materials: a face's two
+        // triangles are coplanar but cannot merge into one surface, so every face
+        // needs a bsp2d tree with a node that decides between them.
+        // Off the origin: a cube centred there splits each face along a line
+        // through the projected origin, where `d` is 0 and its sign cannot matter.
+        let (vertices, cube_triangles) = cube(0, [37.0, -11.0, 23.0], 20.0);
+        let triangles = cube_triangles
+            .iter()
+            .enumerate()
+            .map(|(index, tri)| JmsTriangle { material: (index % 2) as i32, v: tri.v, region: 0 })
+            .collect();
+        let jms = JmsFile {
+            nodes: vec![JmsNode {
+                name: "root".to_owned(),
+                parent: -1,
+                rotation: RealQuaternion::IDENTITY,
+                translation: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+            }],
+            materials: vec![
+                JmsMaterial { name: "hull".to_owned(), material_name: "default default".to_owned() },
+                JmsMaterial { name: "trim".to_owned(), material_name: "default default".to_owned() },
+            ],
+            vertices,
+            triangles,
+            ..Default::default()
+        };
+        let schema = Path::new("../definitions/halo3_mcc/collision_model.json");
+        let (tag, report) = collision_model_from_jms(&jms, schema, &CollisionOptions::default())
+            .expect("the two-material cube imports");
+        assert!(report.bsp2d_nodes > 0, "no bsp2d nodes were built, so nothing below is tested: {report:?}");
+        let (mut misrouted, mut tested) = (0usize, 0usize);
+        let root = tag.root();
+        for region in root.field("regions").and_then(|f| f.as_block()).iter().flat_map(|b| b.iter()) {
+            for perm in region.field("permutations").and_then(|f| f.as_block()).iter().flat_map(|b| b.iter()) {
+                for el in perm.field("bsps").and_then(|f| f.as_block()).iter().flat_map(|b| b.iter()) {
+                    let bsp = el.descend("bsp").expect("a bsp struct");
+                    let (m, t) = crate::collision_verify::bsp2d_misroutes(&bsp).expect("decodes");
+                    misrouted += m;
+                    tested += t;
+                }
+            }
+        }
+        assert!(tested >= 12, "only {tested} surfaces under bsp2d trees, so this tests little");
+        assert_eq!(misrouted, 0, "{misrouted} of {tested} surfaces route to another surface");
     }
 
     /// The identity case that already worked keeps working, and most of the corpus

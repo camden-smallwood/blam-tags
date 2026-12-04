@@ -420,6 +420,90 @@ fn check_one_bsp(
     Ok(())
 }
 
+/// How many surfaces under a bsp2d tree its own planes send somewhere else:
+/// `(misrouted, tested)`.
+///
+/// For every surface under every bsp2d reference, a point inside it (its
+/// centroid -- collision surfaces are convex) is projected as the reference
+/// projects and descended by the game's rule: a 2D plane is `n·q − d`, and a
+/// point goes right when that is `>= 0`. A correct tree lands each surface's
+/// point on that surface. Collecting the surfaces under a tree -- all the
+/// other checks do -- cannot see a mirrored plane; this can. Measured on 400
+/// shipped H3 collision models: 2 of 20,124 surfaces misroute (degenerate
+/// slivers), and no other sign, child order or projection gets past 9,699.
+pub fn bsp2d_misroutes(bsp: &crate::TagStruct<'_>) -> Option<(usize, usize)> {
+    use crate::collision_import::{dominant_axis, PROJECTION};
+    let d = decode(bsp)?;
+    let blk = |n: &str| bsp.field(n).and_then(|f| f.as_block());
+    let s15 = |v: i128| -> i32 {
+        let u = v as i64 as u16;
+        if u == 0xFFFF {
+            return i32::MIN;
+        }
+        let i = (u & 0x7FFF) as i32;
+        if u & 0x8000 != 0 { !i } else { i }
+    };
+    let mut nodes: Vec<([f32; 3], i32, i32)> = Vec::new();
+    if let Some(b) = blk("bsp2d nodes") {
+        for e in b.iter() {
+            let plane = match e.field("plane").and_then(|f| f.value()) {
+                Some(crate::TagFieldData::RealPlane2d(p)) => [p.i, p.j, p.d],
+                _ => [0.0; 3],
+            };
+            nodes.push((
+                plane,
+                e.read_int_any("left child").map(s15).unwrap_or(i32::MIN),
+                e.read_int_any("right child").map(s15).unwrap_or(i32::MIN),
+            ));
+        }
+    }
+    let children: Vec<(i32, i32)> = nodes.iter().map(|n| (n.1, n.2)).collect();
+    let (mut misrouted, mut tested) = (0usize, 0usize);
+    for e in blk("bsp2d references")?.iter() {
+        let plane = e.read_int_any("plane").map(s15).unwrap_or(i32::MIN);
+        let node = e.read_int_any("bsp2d node").map(s15).unwrap_or(i32::MIN);
+        if node < 0 || plane == i32::MIN {
+            continue;
+        }
+        let (index, flipped) = if plane < 0 { (!plane, true) } else { (plane, false) };
+        let Some(pl) = d.planes.get(index as usize) else { continue };
+        let n = [f64::from(pl[0]), f64::from(pl[1]), f64::from(pl[2])];
+        let axis = dominant_axis(n);
+        let sign = (n[axis] > 0.0) != flipped;
+        let t = PROJECTION[2 * axis + usize::from(sign)];
+        let mut under = Vec::new();
+        let mut budget = 4096;
+        collect_2d(&children, node, &mut under, &mut budget);
+        for surface in under {
+            let Some(ring) = d.rings.get(surface as usize).filter(|ring| ring.len() >= 3) else { continue };
+            let mut c = [0.0f32; 3];
+            for &v in ring {
+                let p = d.vertices[v as usize];
+                for k in 0..3 {
+                    c[k] += p[k] / ring.len() as f32;
+                }
+            }
+            let q = [c[t[0]], c[t[1]]];
+            let mut at = node;
+            for _ in 0..256 {
+                if at < 0 {
+                    break;
+                }
+                let Some((p, left, right)) = nodes.get(at as usize) else {
+                    at = i32::MIN;
+                    break;
+                };
+                at = if p[0] * q[0] + p[1] * q[1] - p[2] >= 0.0 { *right } else { *left };
+            }
+            tested += 1;
+            if at >= 0 || at == i32::MIN || (!at) as u32 != surface {
+                misrouted += 1;
+            }
+        }
+    }
+    Some((misrouted, tested))
+}
+
 // ------------------------------------------------------------- decoding
 
 fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
@@ -1224,4 +1308,54 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
         }
     }
     let _ = &d.edges;
+}
+
+#[cfg(test)]
+mod bsp2d_routing_tests {
+    use super::*;
+
+    /// The rule `bsp2d_misroutes` descends by is the game's: on the kit's own
+    /// collision models nearly every surface routes home. This is what makes it
+    /// a check rather than a restatement of the builder.
+    #[test]
+    fn shipped_bsp2d_trees_route_their_surfaces_home() {
+        let Some(kit) = std::env::var_os("BLAM_TEST_H3EK").map(std::path::PathBuf::from) else {
+            eprintln!("skipped: no BLAM_TEST_H3EK");
+            return;
+        };
+        let mut files = Vec::new();
+        let mut stack = vec![kit.join("tags").join("objects")];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "collision_model") {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        files.truncate(100);
+        let (mut misrouted, mut tested) = (0usize, 0usize);
+        for file in &files {
+            let Ok(tag) = crate::TagFile::read(file) else { continue };
+            let root = tag.root();
+            let Some(regions) = root.field("regions").and_then(|f| f.as_block()) else { continue };
+            for region in regions.iter() {
+                for perm in region.field("permutations").and_then(|f| f.as_block()).iter().flat_map(|b| b.iter()) {
+                    for el in perm.field("bsps").and_then(|f| f.as_block()).iter().flat_map(|b| b.iter()) {
+                        let Some(bsp) = el.descend("bsp") else { continue };
+                        if let Some((m, t)) = bsp2d_misroutes(&bsp) {
+                            misrouted += m;
+                            tested += t;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(tested > 1000, "only {tested} surfaces under trees in the kit's first models");
+        assert!(misrouted * 1000 <= tested, "{misrouted} of {tested} shipped surfaces misroute");
+    }
 }
