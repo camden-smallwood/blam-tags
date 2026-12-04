@@ -354,15 +354,6 @@ fn first_byte_may_match(stored_first: Option<u8>, clean_query: &str) -> bool {
     }
 }
 
-/// Heuristic: does this layout describe a Halo 2 classic tag? H2 classic
-/// definitions carry per-struct tag signatures and/or a struct-version
-/// table; MCC and Halo CE layouts have neither. Used to gate H2-only
-/// block-header synthesis.
-fn looks_like_h2_classic_layout(layout: &TagLayout) -> bool {
-    layout.struct_tags.iter().any(|tag| *tag != 0)
-        || layout.struct_version_table.iter().any(Option::is_some)
-}
-
 #[cfg(test)]
 mod field_name_match_tests {
     use super::field_name_matches;
@@ -497,7 +488,7 @@ mod dirty_tests {
     }
 
     #[test]
-    fn empty_to_nonempty_and_back_marks_dirty_and_synthesizes_header() {
+    fn empty_to_nonempty_and_back_marks_dirty_and_leaves_the_header_to_the_encoder() {
         let layout = TagLayout::from_json("../definitions/halo2_mcc/model.json").unwrap();
         let block_index = layout
             .block_layouts
@@ -522,12 +513,13 @@ mod dirty_tests {
             classic_trailing: None,
         };
 
-        // Empty -> non-empty: a dfbt header is synthesized and the block is
-        // marked dirty so the encoder rewrites the inline count word.
+        // Empty -> non-empty: the block is marked dirty so the encoder
+        // rewrites the inline count word. No header is made here: only the
+        // encoder knows the engine, and so the header's width
+        // (`a_block_that_gains_elements_gets_its_engine_s_header`).
         block.add_element(&layout);
         assert!(block.classic_structural_dirty);
-        let header = block.classic_block_header.as_deref().expect("header synthesized");
-        assert_eq!(&header[0..4], b"dfbt");
+        assert!(block.classic_block_header.is_none());
 
         // Non-empty -> empty: clearing also marks dirty so the now-empty
         // block emits no trailing header/data on the next encode.
@@ -1563,32 +1555,6 @@ impl TagBlockData {
             .unwrap_or_else(|| layout.block_layouts[self.block_index as usize].struct_index as usize)
     }
 
-    /// Synthesize the 16-byte H2 classic block header (`dfbt` + version 0
-    /// + count 0 + element_size) for a block that is about to gain its
-    /// first element. An empty H2 block carries no header on disk; once it
-    /// becomes non-empty the encoder needs a header to emit the
-    /// authoritative count/size, so create one if the layout looks like H2
-    /// classic and the block has none yet. No-op for MCC/CE.
-    pub(crate) fn ensure_h2_classic_header_for_nonempty(
-        &mut self,
-        layout: &TagLayout,
-        element_size: usize,
-    ) {
-        if self.classic_block_header.is_some()
-            || !self.elements.is_empty()
-            || !looks_like_h2_classic_layout(layout)
-        {
-            return;
-        }
-
-        let mut header = Vec::with_capacity(16);
-        header.extend_from_slice(b"dfbt");
-        header.extend_from_slice(&0u32.to_le_bytes());
-        header.extend_from_slice(&0u32.to_le_bytes());
-        header.extend_from_slice(&(element_size as u32).to_le_bytes());
-        self.classic_block_header = Some(header);
-    }
-
     /// Mark this block as structurally edited (element count/order changed)
     /// so the H2 classic encoder rewrites the inline count word and block
     /// header to match the emitted body instead of preserving the original
@@ -1603,7 +1569,6 @@ impl TagBlockData {
     pub(crate) fn add_element(&mut self, layout: &TagLayout) -> &mut TagStructData {
         let struct_index = self.element_struct_index(layout);
         let element_size = self.element_size(layout);
-        self.ensure_h2_classic_header_for_nonempty(layout, element_size);
         self.mark_classic_structural_dirty();
         let old_len = self.raw_data.len();
         self.raw_data.resize(old_len + element_size, 0);
@@ -1616,7 +1581,6 @@ impl TagBlockData {
     pub(crate) fn insert_element(&mut self, layout: &TagLayout, index: usize) -> &mut TagStructData {
         let struct_index = self.element_struct_index(layout);
         let element_size = self.element_size(layout);
-        self.ensure_h2_classic_header_for_nonempty(layout, element_size);
         self.mark_classic_structural_dirty();
         let insert_offset = index * element_size;
         self.raw_data.splice(

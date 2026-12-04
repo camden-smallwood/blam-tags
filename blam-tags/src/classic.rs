@@ -1733,6 +1733,41 @@ mod tests {
         assert_eq!(tag.write_to_bytes().unwrap()[64..], bytes[64..]);
     }
 
+    /// A block that gains its first element is saved with a header in its
+    /// engine's width. The editors used to make a 16-byte one for any layout
+    /// with tagged or versioned structs, which an `ambl` (V1) reader takes 12
+    /// bytes of, reading the count from the version's high half.
+    #[test]
+    fn a_block_that_gains_elements_gets_its_engine_s_header() {
+        use super::{ClassicEngine, Cursor, Endian, TagBlockData, encode_block, read_h2_block_header};
+        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/model.json").unwrap();
+        let block_index = layout
+            .block_layouts
+            .iter()
+            .position(|block| layout.get_string(block.name_offset).is_some_and(|name| name == "model_variant_block"))
+            .unwrap();
+        let mut block = TagBlockData {
+            block_index: block_index as u32,
+            flags: 0,
+            raw_data: Vec::new(),
+            endian: Endian::Le,
+            elements: Vec::new(),
+            classic_block_header: None,
+            classic_structural_dirty: false,
+            classic_trailing: None,
+        };
+        block.add_element(&layout);
+        for (engine, width) in [(ClassicEngine::Halo2V1, 12), (ClassicEngine::Halo2V4, 16)] {
+            let mut out = Vec::new();
+            encode_block(&layout, &block, engine, &mut out);
+            assert_eq!(&out[..4], b"dfbt", "{engine:?}");
+            let (header, count, size) = read_h2_block_header(&mut Cursor::new(&out), engine).unwrap();
+            assert_eq!(header.len(), width, "{engine:?}");
+            assert_eq!((count, size), (1, block.raw_data.len()), "{engine:?} header read back");
+            assert_eq!(out.len() - width, block.raw_data.len(), "{engine:?}: the element follows the header");
+        }
+    }
+
     /// Only the forms tools write today can be created.
     #[test]
     fn a_legacy_halo_2_form_is_refused() {
@@ -1798,13 +1833,9 @@ fn canonical_h2_block_header(
 ) -> Option<Vec<u8>> {
     let Some(hdr) = block.classic_block_header.as_ref() else {
         // A Halo 2 block that has elements but no header gained them after it
-        // was read (or was never read). The editors synthesize one when a
-        // block gains its first element, but only for layouts that look like
-        // Halo 2 (tagged or versioned structs), and a group with neither —
-        // `color_table`, `item_collection`, `style` and about thirty more —
-        // got none: its elements were written without the header the reader
-        // needs, which then read the first element as a header. The encoder
-        // knows the engine, so it writes the header itself.
+        // was read (or was never read). The editors make no header -- they
+        // do not know the engine, and an `ambl` (V1) header is 12 bytes where
+        // the later forms are 16 -- so the encoder, which does, writes it.
         if !engine.is_halo2() || elem_count == 0 {
             return None;
         }
