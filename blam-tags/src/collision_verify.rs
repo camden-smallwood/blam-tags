@@ -52,6 +52,11 @@ const GRAZE: f32 = 1e-3;
 
 const SURFACE_SAMPLE: usize = 250;
 
+/// The deepest any walk of a tree goes before giving up on the branch. A
+/// well-formed tree is far shallower (the importer caps its own at 128); a
+/// node that names itself as a descendant would otherwise loop forever.
+const MAX_WALK_DEPTH: usize = 512;
+
 /// A surface, ready to intersect.
 #[derive(Clone, Copy)]
 struct Poly {
@@ -101,11 +106,18 @@ pub enum VerifyError {
     /// The tag has surfaces and a node array, but the tree in it does not
     /// reach a single leaf — so nothing can collide with any of it.
     ///
-    /// This is a finding about the *tag*, not a limit of the check.
-    /// `baboon_converted/halo2_mcc/bird_quadwing` is one: six surfaces,
-    /// six leaves, and a `bsp3d nodes` array that is entirely zero, so
-    /// every node claims plane 0 with both children pointing at node 0.
+    /// This is a finding about the *tag*, not a limit of the check: a
+    /// node array that is entirely zero, say, where every node claims
+    /// plane 0 with both children pointing at node 0. A layout whose nodes
+    /// this check cannot decode at all (Halo 2's, where the node is an
+    /// opaque `skip`) is reported as [`Self::UndecodedLayout`] instead, not
+    /// as this.
     NoUsableTree { nodes: usize, surfaces: usize },
+    /// The tag's nodes are in a layout this check does not decode (Halo 2's
+    /// node is an opaque `skip` with no `node data designator`). A limit of
+    /// the check, not a finding about the tag: there is nothing to verify it
+    /// against, rather than a tree that reaches no leaf.
+    UndecodedLayout(String),
 }
 
 impl std::fmt::Display for VerifyError {
@@ -113,6 +125,7 @@ impl std::fmt::Display for VerifyError {
         match self {
             Self::Empty => write!(f, "no collision geometry in this tag"),
             Self::Malformed(m) => write!(f, "cannot read the collision structures: {m}"),
+            Self::UndecodedLayout(m) => write!(f, "this check cannot decode the collision structures: {m}"),
             Self::NoUsableTree { nodes, surfaces } => write!(
                 f,
                 "the bsp3d tree reaches no leaf: {nodes} nodes over {surfaces} surfaces, so none of this collision can be hit"
@@ -389,12 +402,25 @@ pub fn test_collision_bsp(
     Ok(report)
 }
 
+/// Whether the bsp's nodes carry the packed `node data designator` this
+/// check decodes. An empty node block has nothing to read, so it passes.
+fn node_designators_readable(bsp: &crate::TagStruct<'_>) -> bool {
+    let Some(nodes) = bsp.field("bsp3d nodes").and_then(|f| f.as_block()) else { return true };
+    nodes.element(0).is_none_or(|e| e.read_int_any("node data designator").is_some())
+}
+
 fn check_one_bsp(
     bsp: &crate::TagStruct<'_>,
     rays: usize,
     report: &mut VerifyReport,
 ) -> Result<(), VerifyError> {
     let Some(d) = decode(bsp) else {
+        if !node_designators_readable(bsp) {
+            return Err(VerifyError::UndecodedLayout(
+                "bsp3d nodes without a `node data designator` (this game's node layout is not decoded)"
+                    .into(),
+            ));
+        }
         return Err(VerifyError::Malformed("a bsp block".into()));
     };
     if d.rings.is_empty() || d.nodes.is_empty() {
@@ -537,9 +563,13 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
         planes.push([p.i, p.j, p.k, p.d]);
     }
 
+    // A layout without `node data designator` (Halo 2's node is an opaque
+    // `skip`) cannot be decoded here. Reading it as 0 made every node claim
+    // plane 0 with both children node 0, and the tag was then blamed for a
+    // tree that reaches no leaf.
     let mut nodes = Vec::new();
     for e in blk("bsp3d nodes")?.iter() {
-        nodes.push(e.read_int_any("node data designator").unwrap_or(0) as i64);
+        nodes.push(e.read_int_any("node data designator")? as i64);
     }
 
     // The rings, walked through the winged edge: an edge's `forward`
@@ -841,10 +871,15 @@ fn ray_polygon(d: &Decoded, si: usize, o: [f32; 3], dir: [f32; 3]) -> Option<f32
     }
     let x = [o[0] + dir[0] * t, o[1] + dir[1] * t, o[2] + dir[2] * t];
     // Cheap reject before the edge walk. The slack absorbs the float
-    // error in landing exactly on a boundary vertex.
+    // error in landing exactly on a boundary vertex, and has to grow with
+    // the coordinates: on an axis-aligned floor `lo == hi` on its normal
+    // axis, and at level scale a flat 1e-5 is below the f32 spacing there,
+    // so the hit point would have to land on the plane exactly or the
+    // floor vanished from both sides of the check at once.
     for a in 0..3 {
-        let slack = (poly.hi[a] - poly.lo[a]).abs() * 1e-4 + 1e-5;
-        if x[a] < poly.lo[a] - slack || x[a] > poly.hi[a] + slack {
+        if x[a] < poly.lo[a] - box_slack(poly.lo[a], poly.hi[a], x[a])
+            || x[a] > poly.hi[a] + box_slack(poly.lo[a], poly.hi[a], x[a])
+        {
             return None;
         }
     }
@@ -868,6 +903,25 @@ fn ray_polygon(d: &Decoded, si: usize, o: [f32; 3], dir: [f32; 3]) -> Option<f32
     Some(t)
 }
 
+/// How far outside a polygon's bounds, on one axis, a hit still counts as
+/// on it: a share of the polygon's span plus a few f32 steps at the size of
+/// the coordinates involved, the same shape as the importer's
+/// quantisation epsilon.
+fn box_slack(lo: f32, hi: f32, x: f32) -> f32 {
+    let magnitude = lo.abs().max(hi.abs()).max(x.abs());
+    (hi - lo).abs() * 1e-4 + magnitude * 4.0 * f32::EPSILON + 1e-5
+}
+
+/// Whether the tree's answer is the surfaces' answer. The same surface is
+/// always agreement (both sides run the one polygon test, so its `t` is
+/// identical). A different surface agrees only at the same distance within
+/// float error, which happens where two coplanar surfaces share an edge. A
+/// tolerance relative to the model's size used to wave through a tree that
+/// skipped a floor for a ledge a third of a unit behind it on a level.
+fn same_answer(truth: Hit, tree: Hit) -> bool {
+    truth.surface == tree.surface || (truth.t - tree.t).abs() <= GRAZE.max(1e-5 * truth.t)
+}
+
 /// The nearest surface the ray meets, over every surface — no tree.
 fn brute_force(d: &Decoded, o: [f32; 3], dir: [f32; 3]) -> Option<Hit> {
     let mut best: Option<Hit> = None;
@@ -881,13 +935,18 @@ fn brute_force(d: &Decoded, o: [f32; 3], dir: [f32; 3]) -> Option<Hit> {
     best
 }
 
-thread_local! {
+/// What [`through_tree`] found: the nearest hit among the candidates, and
+/// the candidate set itself, sorted, so a disagreement can say whether the
+/// tree offered the surface at all.
+struct TreeHit {
+    hit: Option<Hit>,
+    candidates: Vec<u32>,
+}
 
-    /// The candidate set from the last `through_tree`, so a
-    /// disagreement can report whether the tree offered the surface at
-    /// all. Diagnostic only.
-    static LAST_CANDIDATES: std::cell::RefCell<Vec<u32>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+impl TreeHit {
+    fn offered(&self, surface: u32) -> bool {
+        self.candidates.binary_search(&surface).is_ok()
+    }
 }
 
 /// The nearest surface the ray meets, out of the candidates the tree
@@ -907,14 +966,14 @@ thread_local! {
 /// The candidate set is the thing under test. If the tree routes a ray
 /// past the surface it is about to hit, that surface never enters the set
 /// and the answer differs from a scan of every surface.
-fn through_tree(d: &Decoded, o: [f32; 3], dir: [f32; 3], reach: f32) -> Option<Hit> {
+fn through_tree(d: &Decoded, o: [f32; 3], dir: [f32; 3], reach: f32) -> TreeHit {
     // Resolution has to beat the thinnest cell, and cells get thinner
     // with depth: every extra level can halve one. A fixed 1024 stepped
     // straight over cells in the 51-deep material-sample models and lost
     // 34 rays in 188; scaling with depth is what makes the check
     // resolution-independent rather than tuned to one corpus.
     let mut candidates: Vec<u32> = Vec::new();
-    visit_cells(d, 0, o, dir, 0.0, reach, &mut |leaf| {
+    visit_cells(d, 0, o, dir, 0.0, reach, 0, &mut |leaf| {
         if let Some(list) = d.leaf_surfaces.get(leaf) {
             candidates.extend_from_slice(list);
         }
@@ -923,14 +982,14 @@ fn through_tree(d: &Decoded, o: [f32; 3], dir: [f32; 3], reach: f32) -> Option<H
     candidates.dedup();
 
     let mut best: Option<Hit> = None;
-    for si in candidates {
+    for &si in &candidates {
         if let Some(t) = ray_polygon(d, si as usize, o, dir) {
             if t <= reach && best.is_none_or(|h| t < h.t) {
                 best = Some(Hit { t, surface: si });
             }
         }
     }
-    best
+    TreeHit { hit: best, candidates }
 }
 
 /// The leaf a point lands in, walking the same tree the ray does.
@@ -952,6 +1011,13 @@ fn through_tree(d: &Decoded, o: [f32; 3], dir: [f32; 3], reach: f32) -> Option<H
 /// So this splits the segment at the exact parameter where it crosses
 /// each node's plane and recurses into the near half then the far half,
 /// which visits every cell however thin, and is what the runtime does.
+///
+/// `depth` is how many nodes deep the walk is. A malformed tree can name a
+/// node as its own descendant, and when the crossing falls outside the
+/// segment that recursion would repeat on the same interval until the stack
+/// overflowed; past [`MAX_WALK_DEPTH`] the branch is abandoned, as
+/// [`descend_point`] abandons a point.
+#[allow(clippy::too_many_arguments)]
 fn visit_cells(
     d: &Decoded,
     at: i32,
@@ -959,9 +1025,10 @@ fn visit_cells(
     dir: [f32; 3],
     tmin: f32,
     tmax: f32,
+    depth: usize,
     out: &mut impl FnMut(usize),
 ) {
-    if tmin > tmax {
+    if tmin > tmax || depth > MAX_WALK_DEPTH {
         return;
     }
     if at < 0 {
@@ -989,22 +1056,22 @@ fn visit_cells(
     let (near, far) = if side { (front, back) } else { (back, front) };
 
     if denom == 0.0 {
-        visit_cells(d, near, o, dir, tmin, tmax, out);
+        visit_cells(d, near, o, dir, tmin, tmax, depth + 1, out);
         return;
     }
     let t = -dist / denom;
     if t <= tmin || t >= tmax {
         // The crossing is outside the segment: one side only.
-        visit_cells(d, near, o, dir, tmin, tmax, out);
+        visit_cells(d, near, o, dir, tmin, tmax, depth + 1, out);
     } else {
-        visit_cells(d, near, o, dir, tmin, t, out);
-        visit_cells(d, far, o, dir, t, tmax, out);
+        visit_cells(d, near, o, dir, tmin, t, depth + 1, out);
+        visit_cells(d, far, o, dir, t, tmax, depth + 1, out);
     }
 }
 
 fn descend_point(d: &Decoded, x: [f32; 3]) -> i32 {
     let mut at = 0i32;
-    for _ in 0..512 {
+    for _ in 0..MAX_WALK_DEPTH {
         if at < 0 {
             return at;
         }
@@ -1096,16 +1163,22 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
         if dot(n, n) <= 0.0 {
             continue;
         }
-        let back = extent * 2.0;
+        // Fired from just in front of the surface, not from outside the
+        // model: from outside, any surface facing the same way in front of
+        // it (a roof over a floor, an outer shell over an inner face)
+        // answers for both sides and the target itself is never tested.
+        // Ten graze widths is clear of float error at level scale and
+        // close enough that little else fits in between.
+        let back = GRAZE * 10.0;
         let o = [c[0] + n[0] * back, c[1] + n[1] * back, c[2] + n[2] * back];
         let dir = [-n[0], -n[1], -n[2]];
 
         report.rays += 1;
         let truth = brute_force(d, o, dir);
-        let tree = through_tree(d, o, dir, reach);
-        match (truth, tree) {
+        let walk = through_tree(d, o, dir, reach);
+        match (truth, walk.hit) {
             (Some(a), Some(b)) => {
-                if (a.t - b.t).abs() <= 1e-3 * extent.max(1.0) {
+                if same_answer(a, b) {
                     report.agreed += 1;
                 } else {
                     report.wrong_surface += 1;
@@ -1138,8 +1211,7 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                             .iter()
                             .filter(|l| l.contains(&a.surface))
                             .count();
-                        let offered =
-                            LAST_CANDIDATES.with(|c| c.borrow().contains(&a.surface));
+                        let offered = walk.offered(a.surface);
                         let step = 1e-4f32;
                         let probe = |m: f32| {
                             let q = [
@@ -1182,7 +1254,11 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
             }
             (Some(a), None) => {
                 report.missed += 1;
-                report.unreachable_surfaces += 1;
+                // Unreachable means the surface aimed at; a miss of some
+                // other surface in the way is a miss, not this.
+                if a.surface as usize == si {
+                    report.unreachable_surfaces += 1;
+                }
                 let x = [o[0] + dir[0] * a.t, o[1] + dir[1] * a.t, o[2] + dir[2] * a.t];
                 if edge_margin(d, a.surface as usize, x, extent) < 1e-3 {
                     report.missed_grazing += 1;
@@ -1204,9 +1280,8 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                     } else {
                         false
                     };
-                    let offered = LAST_CANDIDATES
-                        .with(|c| c.borrow().contains(&a.surface));
-                    let n_cand = LAST_CANDIDATES.with(|c| c.borrow().len());
+                    let offered = walk.offered(a.surface);
+                    let n_cand = walk.candidates.len();
 
                     // The discriminator: is the surface in *any* leaf?
                     // "no leaf has it" is the builder losing it; "some
@@ -1261,10 +1336,10 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
         ];
         report.rays += 1;
         let truth = brute_force(d, o, dir);
-        let tree = through_tree(d, o, dir, reach);
+        let tree = through_tree(d, o, dir, reach).hit;
         match (truth, tree) {
             (Some(a), Some(b)) => {
-                if (a.t - b.t).abs() <= 1e-3 * extent.max(1.0) {
+                if same_answer(a, b) {
                     report.agreed += 1;
                 } else {
                     report.wrong_surface += 1;
@@ -1357,5 +1432,103 @@ mod bsp2d_routing_tests {
         }
         assert!(tested > 1000, "only {tested} surfaces under trees in the kit's first models");
         assert!(misrouted * 1000 <= tested, "{misrouted} of {tested} shipped surfaces misroute");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Square floors over x, y in `[290, 310]`, one per height, facing +z,
+    /// under a one-node tree whose leaf 0 indexes `leaf`.
+    fn floors(zs: &[f32], leaf: Vec<u32>, packed_root: i64) -> Decoded {
+        let mut vertices = Vec::new();
+        let mut rings = Vec::new();
+        let mut flat = Vec::new();
+        let mut polys = Vec::new();
+        let mut planes = Vec::new();
+        for &z in zs {
+            let base = vertices.len() as u32;
+            let corners = [[290.0, 290.0, z], [310.0, 290.0, z], [310.0, 310.0, z], [290.0, 310.0, z]];
+            vertices.extend_from_slice(&corners);
+            rings.push((base..base + 4).collect());
+            polys.push(Poly {
+                first: flat.len() as u32,
+                count: 4,
+                normal: [0.0, 0.0, 1.0],
+                d: z,
+                lo: [290.0, 290.0, z],
+                hi: [310.0, 310.0, z],
+            });
+            flat.extend_from_slice(&corners);
+            planes.push([0.0, 0.0, 1.0, z]);
+        }
+        Decoded {
+            vertices,
+            edges: Vec::new(),
+            rings,
+            flat,
+            polys,
+            planes,
+            nodes: vec![packed_root],
+            leaf_surfaces: vec![leaf],
+            max_depth: 1,
+        }
+    }
+
+    /// Node 0 on plane 0 with both children leaf 0.
+    const BOTH_LEAF_0: i64 = (0x80_0000i64 << 16) | (0x80_0000i64 << 40);
+
+    /// At level scale the box reject still lets through a hit one f32 step
+    /// off an axis-aligned floor's plane. A flat 1e-5 slack rounded away.
+    #[test]
+    fn a_hit_one_float_step_off_a_level_scale_floor_is_not_rejected() {
+        let z = 300.0f32;
+        let above = f32::from_bits(z.to_bits() + 1);
+        assert!(above <= z + box_slack(z, z, above));
+        assert!(f32::from_bits(z.to_bits() - 1) >= z - box_slack(z, z, z));
+    }
+
+    /// A tree whose root names itself as both children, with the crossing
+    /// outside the segment, ends the walk instead of overflowing the stack.
+    #[test]
+    fn a_node_that_is_its_own_child_ends_the_walk() {
+        let d = floors(&[300.0], vec![0], 0);
+        let walk = through_tree(&d, [300.0, 300.0, 900.0], [0.0, 0.0, -1.0], 10.0);
+        assert!(walk.hit.is_none());
+        assert!(walk.candidates.is_empty());
+    }
+
+    /// The walk hands back the candidates it gathered, so a disagreement
+    /// can say whether the surface was offered.
+    #[test]
+    fn the_walk_reports_the_candidates_it_offered() {
+        let d = floors(&[300.0], vec![0], BOTH_LEAF_0);
+        let walk = through_tree(&d, [300.0, 300.0, 310.0], [0.0, 0.0, -1.0], 100.0);
+        assert_eq!(walk.candidates, vec![0]);
+        assert!(walk.offered(0));
+        assert_eq!(walk.hit.map(|h| h.surface), Some(0));
+    }
+
+    /// A different surface a fifth of a unit behind is a wrong answer, even
+    /// on a model hundreds of units across.
+    #[test]
+    fn a_surface_behind_the_nearest_one_is_not_agreement() {
+        let truth = Hit { t: 10.0, surface: 0 };
+        assert!(!same_answer(truth, Hit { t: 10.2, surface: 1 }));
+        assert!(same_answer(truth, Hit { t: 10.0, surface: 0 }));
+        assert!(same_answer(truth, Hit { t: 10.0 + 1e-5, surface: 1 }));
+    }
+
+    /// A floor under a roof that faces the same way is still tested: the
+    /// tree's leaf indexes only the roof, so the floor is unreachable, and
+    /// the per-surface ray has to say so rather than agree on the roof.
+    #[test]
+    fn an_occluded_surface_the_tree_cannot_reach_is_counted_unreachable() {
+        let mut d = floors(&[300.0, 301.0], vec![1], BOTH_LEAF_0);
+        d.max_depth = depth_of(&d);
+        let mut report = VerifyReport::default();
+        check(&d, 0, &mut report);
+        assert_eq!(report.unreachable_surfaces, 1, "{report:#?}");
     }
 }

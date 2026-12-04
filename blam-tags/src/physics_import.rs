@@ -42,8 +42,10 @@
 //!
 //! # Volumes are exact
 //!
-//! The formulas below reproduce shipped values to the last printed
-//! digit, which is how they were chosen rather than assumed:
+//! A polyhedron's volume, centre and tensor are integrated exactly over
+//! its hull (see `polyhedron_mass_props`). The primitives' formulas
+//! reproduce shipped values to the last printed digit, which is how they
+//! were chosen rather than assumed:
 //! a sphere of radius `0.024999999` stores `0.000065449836` = `4/3πr³`;
 //! a box of half-extents `0.025509266, 0.03697501, 0.0164` stores
 //! `0.00012374856` = the product of its *full* extents; a capsule of
@@ -267,21 +269,196 @@ impl Kind {
                     centre: RealPoint3d::default(),
                 }
             }
-            Kind::Polyhedron { vertices, .. } => polyhedron_mass_props(vertices),
+            Kind::Polyhedron { vertices, planes } => polyhedron_mass_props(vertices, planes),
         }
     }
 }
 
-/// Volume, centroid and inertia of a convex point set, by decomposing the
-/// hull into tetrahedra from an interior origin. Signed volumes make the
-/// decomposition exact regardless of which side each face is on, so the
-/// origin does not have to be inside.
-fn polyhedron_mass_props(vertices: &[RealPoint3d]) -> MassProps {
-    // Rebuild the triangulation. `convex_hull` merges coplanar faces into
-    // planes and does not expose triangles, so integrate over a fan from
-    // the centroid of the vertex set instead — for a convex body that is
-    // exact for volume and centroid, and a good approximation for the
-    // tensor. Any convex decomposition gives the same answer.
+impl Shape {
+    /// The shape's own centre of mass, in its local frame: a pill's anchor
+    /// is the tip of its bottom cap, so its centre is half way along the
+    /// axis; every other primitive is centred on its anchor.
+    fn local_centre(&self) -> RealPoint3d {
+        match &self.kind {
+            Kind::Pill { radius, height } => RealPoint3d { x: 0.0, y: 0.0, z: radius + height * 0.5 },
+            _ => RealPoint3d::default(),
+        }
+    }
+
+    /// Mass properties in rigid-body space, which is where shipped tags keep
+    /// them: the centre at the shape's placed centre (a sphere's or box's
+    /// translation, the midpoint of a pill's caps) and the tensor rotated
+    /// into the body, off-diagonal terms and all. A polyhedron's vertices
+    /// are in body space already, so its properties are too.
+    fn body_mass_props(&self) -> MassProps {
+        let local = self.kind.mass_props();
+        if matches!(self.kind, Kind::Polyhedron { .. }) {
+            return local;
+        }
+        let cols = self.rotation.to_basis_columns();
+        let r = |row: usize, col: usize| cols[col][row];
+        let mut inertia = [[0.0f32; 3]; 3];
+        for (i, out_row) in inertia.iter_mut().enumerate() {
+            for (j, out) in out_row.iter_mut().enumerate() {
+                // (R I Rᵀ)_ij
+                let mut sum = 0.0;
+                for a in 0..3 {
+                    for b in 0..3 {
+                        sum += r(i, a) * local.inertia[a][b] * r(j, b);
+                    }
+                }
+                *out = sum;
+            }
+        }
+        MassProps {
+            volume: local.volume,
+            inertia,
+            centre: place(&self.rotation, &self.translation, self.local_centre()),
+        }
+    }
+
+    /// A sphere in rigid-body space that holds the whole shape:
+    /// `(centre, radius)`.
+    fn body_bounds(&self) -> (RealPoint3d, f32) {
+        match &self.kind {
+            Kind::Polyhedron { vertices, .. } => {
+                // Already in body space: bound the vertices themselves.
+                let n = vertices.len().max(1) as f32;
+                let mut c = RealPoint3d::default();
+                for v in vertices {
+                    c.x += v.x / n;
+                    c.y += v.y / n;
+                    c.z += v.z / n;
+                }
+                let r = vertices.iter().map(|v| distance(*v, c)).fold(0.0, f32::max);
+                (c, r)
+            }
+            Kind::Sphere { radius } => (self.translation, *radius),
+            Kind::Pill { radius, height } => (
+                place(&self.rotation, &self.translation, self.local_centre()),
+                radius + height * 0.5,
+            ),
+            Kind::Box { half } => {
+                (self.translation, (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt())
+            }
+        }
+    }
+}
+
+fn distance(a: RealPoint3d, b: RealPoint3d) -> f32 {
+    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
+}
+
+/// Volume, centroid and inertia of a convex hull, by decomposing it into
+/// tetrahedra. Each hull plane's vertices are ordered around the face and
+/// fanned into triangles, and each triangle closes a tetrahedron with the
+/// vertex mean, which is inside a convex hull. The tetrahedra are integrated
+/// exactly (volume, first moment and second moment), so the tensor carries
+/// the hull's real off-diagonal terms.
+///
+/// When the faces cannot be recovered (planes and vertices that do not
+/// agree, or a sliver with no volume) this falls back to a bounding-box
+/// estimate, which is never zero or negative.
+fn polyhedron_mass_props(vertices: &[RealPoint3d], planes: &[crate::math::RealPlane3d]) -> MassProps {
+    exact_hull_mass_props(vertices, planes).unwrap_or_else(|| bounding_box_mass_props(vertices))
+}
+
+fn exact_hull_mass_props(
+    vertices: &[RealPoint3d],
+    planes: &[crate::math::RealPlane3d],
+) -> Option<MassProps> {
+    type V = [f64; 3];
+    let p64 = |v: &RealPoint3d| -> V { [f64::from(v.x), f64::from(v.y), f64::from(v.z)] };
+    let sub = |a: V, b: V| -> V { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
+    let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: V, b: V| -> V {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    if vertices.len() < 4 || planes.len() < 4 {
+        return None;
+    }
+    let pts: Vec<V> = vertices.iter().map(p64).collect();
+    let n = pts.len() as f64;
+    let origin = pts.iter().fold([0.0; 3], |c, p| [c[0] + p[0] / n, c[1] + p[1] / n, c[2] + p[2] / n]);
+    let extent = pts.iter().map(|p| sub(*p, origin)).map(|d| dot(d, d).sqrt()).fold(0.0, f64::max);
+    let eps = extent * 1e-4 + 1e-6;
+
+    let mut volume = 0.0f64;
+    let mut moment = [0.0f64; 3];
+    let mut second = [[0.0f64; 3]; 3];
+    for plane in planes {
+        let normal = [f64::from(plane.i), f64::from(plane.j), f64::from(plane.k)];
+        let d = f64::from(plane.d);
+        let mut face: Vec<V> = pts.iter().copied().filter(|p| (dot(normal, *p) + d).abs() <= eps).collect();
+        if face.len() < 3 {
+            continue;
+        }
+        let m = face.len() as f64;
+        let centre = face.iter().fold([0.0; 3], |c, p| [c[0] + p[0] / m, c[1] + p[1] / m, c[2] + p[2] / m]);
+        let u = sub(face[0], centre);
+        let w = cross(normal, u);
+        face.sort_by(|a, b| {
+            let (da, db) = (sub(*a, centre), sub(*b, centre));
+            let ta = dot(da, w).atan2(dot(da, u));
+            let tb = dot(db, w).atan2(dot(db, u));
+            ta.total_cmp(&tb)
+        });
+        for k in 1..face.len() - 1 {
+            let (a, mut b, mut c) = (sub(face[0], origin), sub(face[k], origin), sub(face[k + 1], origin));
+            // Wind the triangle to face out along the plane's normal.
+            if dot(cross(sub(b, a), sub(c, a)), normal) < 0.0 {
+                std::mem::swap(&mut b, &mut c);
+            }
+            let det = dot(a, cross(b, c));
+            volume += det / 6.0;
+            for axis in 0..3 {
+                moment[axis] += det / 24.0 * (a[axis] + b[axis] + c[axis]);
+            }
+            // ∫ x xᵀ over the tetrahedron (0, a, b, c):
+            // det/120 · (Σ p pᵀ + (Σ p)(Σ p)ᵀ).
+            let s = [a[0] + b[0] + c[0], a[1] + b[1] + c[1], a[2] + b[2] + c[2]];
+            for i in 0..3 {
+                for j in 0..3 {
+                    second[i][j] +=
+                        det / 120.0 * (a[i] * a[j] + b[i] * b[j] + c[i] * c[j] + s[i] * s[j]);
+                }
+            }
+        }
+    }
+    if volume.is_nan() || volume <= 1e-12 {
+        return None;
+    }
+    let c = [moment[0] / volume, moment[1] / volume, moment[2] / volume];
+    // Move the second moment to the centre of mass, then I = tr(C)·1 − C.
+    let mut cov = second;
+    for i in 0..3 {
+        for j in 0..3 {
+            cov[i][j] -= volume * c[i] * c[j];
+        }
+    }
+    let trace = cov[0][0] + cov[1][1] + cov[2][2];
+    let mut inertia = [[0.0f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let identity = if i == j { trace } else { 0.0 };
+            inertia[i][j] = (identity - cov[i][j]) as f32;
+        }
+    }
+    Some(MassProps {
+        volume: volume as f32,
+        inertia,
+        centre: RealPoint3d {
+            x: (origin[0] + c[0]) as f32,
+            y: (origin[1] + c[1]) as f32,
+            z: (origin[2] + c[2]) as f32,
+        },
+    })
+}
+
+/// The fallback when a hull's faces cannot be recovered: half the bounding
+/// box (a convex hull fills roughly half of it), centred on the vertex mean.
+/// An estimate, but never zero or negative.
+fn bounding_box_mass_props(vertices: &[RealPoint3d]) -> MassProps {
     let n = vertices.len().max(1) as f32;
     let mut c = [0.0f32; 3];
     for v in vertices {
@@ -289,10 +466,6 @@ fn polyhedron_mass_props(vertices: &[RealPoint3d]) -> MassProps {
         c[1] += v.y / n;
         c[2] += v.z / n;
     }
-    // Without face topology we fall back to the bounding box, which is
-    // an over-estimate but never zero or negative. Callers that want the
-    // exact tensor should pass the hull's own triangles; see the note in
-    // `write_polyhedron`.
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for v in vertices {
         for (a, val) in [v.x, v.y, v.z].into_iter().enumerate() {
@@ -305,8 +478,6 @@ fn polyhedron_mass_props(vertices: &[RealPoint3d]) -> MassProps {
         (hi[1] - lo[1]).max(1e-6),
         (hi[2] - lo[2]).max(1e-6),
     ];
-    // A convex hull fills roughly half its bounding box; using the box
-    // directly would overstate inertia by about 2x on typical shapes.
     let fill = 0.5f32;
     let v = ext[0] * ext[1] * ext[2] * fill;
     let k = v / 12.0;
@@ -491,7 +662,7 @@ pub fn physics_model_from_jms(
     let mut refs: Vec<(i16, i16)> = Vec::with_capacity(shapes.len());
     for (n, sh) in shapes.iter().enumerate() {
         let (mat, _, _) = placement[n];
-        let props = sh.kind.mass_props();
+        let props = sh.body_mass_props();
         let mass_index = write_mass_distribution(&mut tag, &props)?;
         let r = write_shape(&mut tag, sh, mat, mass_index, &props, opts)?;
         refs.push(r);
@@ -1091,21 +1262,8 @@ fn write_rigid_body(
     members: &[usize],
 ) -> R<()> {
     // Bounding sphere over the member shapes, in body space.
-    let inv = 1.0 / members.len() as f32;
-    let mut centre = [0.0f32; 3];
-    for m in members {
-        let t = shapes[*m].translation;
-        centre[0] += t.x * inv;
-        centre[1] += t.y * inv;
-        centre[2] += t.z * inv;
-    }
-    let mut radius = 0.0f32;
-    for m in members {
-        let t = shapes[*m].translation;
-        let d = ((t.x - centre[0]).powi(2) + (t.y - centre[1]).powi(2) + (t.z - centre[2]).powi(2))
-            .sqrt();
-        radius = radius.max(d + shape_extent(&shapes[*m]));
-    }
+    let (c, radius) = bounding_sphere(members.iter().map(|m| shapes[*m].body_bounds()));
+    let centre = [c.x, c.y, c.z];
 
     let mut root = tag.root_mut();
     with_block(&mut root, "rigid bodies", |block| {
@@ -1131,16 +1289,20 @@ fn write_rigid_body(
     })
 }
 
-fn shape_extent(sh: &Shape) -> f32 {
-    match &sh.kind {
-        Kind::Sphere { radius } => *radius,
-        Kind::Pill { radius, height } => radius + height * 0.5,
-        Kind::Box { half } => (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt(),
-        Kind::Polyhedron { vertices, .. } => vertices
-            .iter()
-            .map(|v| (v.x * v.x + v.y * v.y + v.z * v.z).sqrt())
-            .fold(0.0, f32::max),
+/// One sphere holding every `(centre, radius)` sphere given: centred on
+/// their mean, out to the farthest one's far side. Each shape's own bounds
+/// are in body space (a pill's centre is half way up its axis, not its
+/// anchor at the bottom tip; a polyhedron's vertices are not offset again).
+fn bounding_sphere(spheres: impl Iterator<Item = (RealPoint3d, f32)> + Clone) -> (RealPoint3d, f32) {
+    let count = spheres.clone().count().max(1) as f32;
+    let mut centre = RealPoint3d::default();
+    for (c, _) in spheres.clone() {
+        centre.x += c.x / count;
+        centre.y += c.y / count;
+        centre.z += c.z / count;
     }
+    let radius = spheres.map(|(c, r)| distance(c, centre) + r).fold(0.0, f32::max);
+    (centre, radius)
 }
 
 #[cfg(test)]
@@ -1200,5 +1362,89 @@ mod tests {
         let p = Kind::Sphere { radius: r }.mass_props();
         let expected = 0.4 * p.volume * r * r;
         assert!((p.inertia[0][0] - expected).abs() < 1e-9);
+    }
+
+    fn shape(rotation: RealQuaternion, translation: RealPoint3d, kind: Kind) -> Shape {
+        Shape { name: "s".into(), node: 0, material: 0, rotation, translation, kind }
+    }
+
+    fn unit_cube() -> Kind {
+        let mut vertices = Vec::new();
+        for x in [0.0, 1.0] {
+            for y in [0.0, 1.0] {
+                for z in [0.0, 1.0] {
+                    vertices.push(RealPoint3d { x, y, z });
+                }
+            }
+        }
+        let plane = |i, j, k, d| crate::math::RealPlane3d { i, j, k, d };
+        // Outward normals, `n·v + d <= 0` inside, as the hull returns them.
+        let planes = vec![
+            plane(1.0, 0.0, 0.0, -1.0),
+            plane(-1.0, 0.0, 0.0, 0.0),
+            plane(0.0, 1.0, 0.0, -1.0),
+            plane(0.0, -1.0, 0.0, 0.0),
+            plane(0.0, 0.0, 1.0, -1.0),
+            plane(0.0, 0.0, -1.0, 0.0),
+        ];
+        Kind::Polyhedron { vertices, planes }
+    }
+
+    /// A single pill's bounding sphere reaches both of its tips: its anchor
+    /// is the bottom tip, so the far tip is a whole length away.
+    #[test]
+    fn a_pill_body_sphere_reaches_both_tips() {
+        let pill = shape(RealQuaternion::IDENTITY, RealPoint3d::default(), Kind::Pill { radius: 0.5, height: 2.0 });
+        let (centre, radius) = bounding_sphere(std::iter::once(pill.body_bounds()));
+        assert!(radius >= 1.5 - 1e-6, "radius {radius}");
+        assert!((centre.z - 1.5).abs() < 1e-6, "centre {centre:?}");
+    }
+
+    /// A polyhedron's vertices are in body space already, so its shape
+    /// translation is not added to them again.
+    #[test]
+    fn a_polyhedron_body_sphere_is_not_offset_by_its_translation() {
+        let cube = shape(RealQuaternion::IDENTITY, RealPoint3d { x: 10.0, y: 0.0, z: 0.0 }, unit_cube());
+        let (centre, radius) = bounding_sphere(std::iter::once(cube.body_bounds()));
+        assert!((centre.x - 0.5).abs() < 1e-6, "centre {centre:?}");
+        assert!((radius - 0.75f32.sqrt()).abs() < 1e-5, "radius {radius}");
+    }
+
+    /// A hull's volume, centre and inertia are integrated exactly: a unit
+    /// cube is volume 1, centred at 0.5, with I = 1/6 on the diagonal.
+    #[test]
+    fn a_hull_mass_is_integrated_exactly() {
+        let p = unit_cube().mass_props();
+        assert!((p.volume - 1.0).abs() < 1e-5, "volume {}", p.volume);
+        for v in [p.centre.x, p.centre.y, p.centre.z] {
+            assert!((v - 0.5).abs() < 1e-5, "centre {:?}", p.centre);
+        }
+        for a in 0..3 {
+            assert!((p.inertia[a][a] - 1.0 / 6.0).abs() < 1e-5, "inertia {:?}", p.inertia);
+            for b in 0..3 {
+                if a != b {
+                    assert!(p.inertia[a][b].abs() < 1e-5, "inertia {:?}", p.inertia);
+                }
+            }
+        }
+    }
+
+    /// A placed pill's mass distribution sits at the midpoint of its caps in
+    /// body space, and its tensor turns with it, as shipped tags store them.
+    #[test]
+    fn a_placed_pill_keeps_its_mass_in_body_space() {
+        // A quarter turn about X takes the pill's +Z axis to -Y.
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let rotation = RealQuaternion { i: -half, j: 0.0, k: 0.0, w: half };
+        let pill = shape(rotation, RealPoint3d { x: 1.0, y: 0.0, z: 0.0 }, Kind::Pill { radius: 0.5, height: 2.0 });
+        let local = pill.kind.mass_props();
+        let body = pill.body_mass_props();
+        let mid = pill.body_bounds().0;
+        assert!((body.centre.x - mid.x).abs() < 1e-5 && (body.centre.y - mid.y).abs() < 1e-5);
+        assert!((body.centre.x - 1.0).abs() < 1e-5, "centre {:?}", body.centre);
+        assert!((body.centre.y.abs() - 1.5).abs() < 1e-5, "centre {:?}", body.centre);
+        // The axial moment moves from Z to Y.
+        assert!((body.inertia[1][1] - local.inertia[2][2]).abs() < 1e-5, "{:?}", body.inertia);
+        assert!((body.inertia[2][2] - local.inertia[0][0]).abs() < 1e-5, "{:?}", body.inertia);
     }
 }

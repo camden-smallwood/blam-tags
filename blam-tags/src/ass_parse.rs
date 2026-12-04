@@ -326,10 +326,20 @@ fn parse_mesh(lx: &mut Lexer, version: u32) -> R<AssObjectPayload> {
     let mut triangles = Vec::with_capacity(lx.hint(n, 4));
     for _ in 0..n {
         let material = lx.i32("a triangle material")?;
-        let a = lx.i32("a triangle vertex")? as u32;
-        let b = lx.i32("a triangle vertex")? as u32;
-        let c = lx.i32("a triangle vertex")? as u32;
-        triangles.push(AssTriangle { material, v: [a, b, c] });
+        // Checked here, once, so no builder downstream indexes an object's
+        // vertices past their end.
+        let mut v = [0u32; 3];
+        for slot in &mut v {
+            let index = lx.i32("a triangle vertex")?;
+            *slot = u32::try_from(index)
+                .ok()
+                .filter(|&i| (i as usize) < vertices.len())
+                .ok_or_else(|| AssParseError::Bad {
+                    what: "a triangle vertex inside the object's vertex list",
+                    got: index.to_string(),
+                })?;
+        }
+        triangles.push(AssTriangle { material, v });
     }
 
     Ok(AssObjectPayload::Mesh { vertices, triangles })
@@ -464,6 +474,31 @@ mod tests {
         let (ass, _) = parse(src).expect("parse");
         assert_eq!(ass.materials.len(), 1);
         assert_eq!(ass.materials[0].name, "mat");
+    }
+
+    /// A mesh triangle naming a vertex past the object's list is refused at
+    /// the parse, so no builder downstream indexes past the end.
+    #[test]
+    fn a_triangle_past_the_object_vertices_is_refused() {
+        let src = "7
+\"t\" \"v\" \"u\" \"m\"
+0
+1
+\"MESH\" \"\" \"\"
+1
+0 0 0  0 0 1  1 1 1
+0
+0
+1
+0  0 0 3
+0
+";
+        let err = parse(src).unwrap_err();
+        assert!(
+            matches!(&err, AssParseError::Bad { got, .. } if got == "3"),
+            "expected the bad index, got {err:?}"
+        );
+        assert!(parse(&src.replace("0  0 0 3", "0  0 0 0")).is_ok());
     }
 
     /// A truncated file says what it wanted, not just that it failed.

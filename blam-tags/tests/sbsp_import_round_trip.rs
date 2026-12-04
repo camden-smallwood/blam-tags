@@ -282,7 +282,21 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
         // at the surfaces directly and through the tree, and require the
         // same answer. Building collision that cannot be hit would
         // otherwise look identical to building collision that can.
-        if report.collision_surfaces > 0 {
+        //
+        // Every scene has render geometry, and render geometry seals the
+        // world when nothing is marked collision, so every scene should
+        // come back with collision. The importer does not fail when its
+        // collision builder refuses; it says so in `not_written`, and that
+        // has to fail here rather than read as "no collision to check".
+        if report.collision_surfaces == 0 {
+            let why = report
+                .not_written
+                .iter()
+                .find(|line| line.contains("structure collision BSP"))
+                .cloned()
+                .unwrap_or_else(|| "nothing said why".into());
+            bad.push(format!("{name}: no structure collision was built: {why}"));
+        } else {
             let coll = reread
                 .root()
                 .field_path("resource interface/raw_resources[0]/raw_items/collision bsp")
@@ -295,9 +309,11 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                         // collision that is simply absent while the tag still
                         // looks well formed, so it is worth its own check
                         // rather than being left to show up as missed rays.
-                        if let Some((w, nbad, tot)) =
-                            blam_tags::collision_verify::ring_planarity(&el)
-                        {
+                        let planarity = blam_tags::collision_verify::ring_planarity(&el);
+                        if planarity.is_none() {
+                            bad.push(format!("{name}: the collision rings could not be read for planarity"));
+                        }
+                        if let Some((w, nbad, tot)) = planarity {
                             // A surface has to lie on the plane the tree
                             // routes by. It used to be able to miss it by
                             // two centimetres, which is collision absent
@@ -308,9 +324,11 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                                 ));
                             }
                         }
-                        if let Some((dang, _, have)) =
-                            blam_tags::collision_verify::dangling_leaf_refs(&el)
-                        {
+                        let dangling = blam_tags::collision_verify::dangling_leaf_refs(&el);
+                        if dangling.is_none() {
+                            bad.push(format!("{name}: the collision leaves could not be read"));
+                        }
+                        if let Some((dang, _, have)) = dangling {
                             if dang > 0 {
                                 bad.push(format!(
                                     "{name}: {dang} leaf refs point past the {have} leaves that exist"
@@ -329,7 +347,11 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                         // Does the checker see the polygons that were
                         // built? If not, every ray result above is about
                         // geometry the tree was never given.
-                        if let Some(got) = blam_tags::collision_verify::decoded_rings(&el) {
+                        let decoded = blam_tags::collision_verify::decoded_rings(&el);
+                        if decoded.is_none() {
+                            bad.push(format!("{name}: the collision rings could not be decoded"));
+                        }
+                        if let Some(got) = decoded {
                             let want = &report.collision_rings;
                             let mut diff_count = 0usize;
                             let mut diff_shape = 0usize;
@@ -376,7 +398,10 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                             ));
                         }
                     }
-                    Err(e) => coll_bad.push(format!("{name}: unusable — {e}")),
+                    // A collision BSP the check cannot test at all (no tree
+                    // that reaches a leaf, a malformed block) is not a ray
+                    // disagreement to report; it fails the round trip.
+                    Err(e) => bad.push(format!("{name}: the collision bsp is unusable — {e}")),
                 },
                 None => bad.push(format!("{name}: the collision bsp was not written back")),
             }

@@ -161,6 +161,8 @@ pub enum RenderError {
     TooManyNodes(usize),
     BadMaterial(i32),
     Empty,
+    /// A triangle names a vertex past the end of the vertex list.
+    BadVertexIndex { triangle: usize, index: u32, vertices: usize },
 }
 
 impl From<crate::tag_writer::MissingField> for RenderError {
@@ -190,6 +192,10 @@ impl std::fmt::Display for RenderError {
             Self::TooManyNodes(n) => write!(f, "{n} nodes, but node maps are u8 and allow 255"),
             Self::BadMaterial(i) => write!(f, "material index {i} does not exist"),
             Self::Empty => write!(f, "no triangles to import"),
+            Self::BadVertexIndex { triangle, index, vertices } => write!(
+                f,
+                "triangle {triangle} names vertex {index}, but there are only {vertices} vertices"
+            ),
         }
     }
 }
@@ -250,6 +256,9 @@ pub fn render_model_from_jms(
     }
     if jms.nodes.len() > 255 {
         return Err(RenderError::TooManyNodes(jms.nodes.len()));
+    }
+    if let Some((triangle, index)) = jms.first_bad_triangle() {
+        return Err(RenderError::BadVertexIndex { triangle, index, vertices: jms.vertices.len() });
     }
     let mut report = RenderReport {
         source_vertices: jms.vertices.len(),

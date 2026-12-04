@@ -153,6 +153,23 @@ struct Document {
     buffers: Vec<Vec<u8>>,
 }
 
+/// Where an accessor's rows sit: its view's bytes, the stride between rows
+/// and the first row's offset.
+struct Rows<'a> {
+    data: &'a [u8],
+    stride: usize,
+    base: usize,
+}
+
+/// The most rows an accessor without a buffer view (all zeros, by spec) may
+/// claim. It has no bytes to bound its count by, so this does.
+const MAX_UNVIEWED_ROWS: usize = 1 << 20;
+
+/// Extensions this reader can honor when a file says it requires them.
+/// `KHR_mesh_quantization` only widens the component types, which
+/// `decode_component` already reads.
+const SUPPORTED_REQUIRED_EXTENSIONS: &[&str] = &["KHR_mesh_quantization"];
+
 impl Document {
     fn load(bytes: &[u8], base_dir: Option<&Path>) -> R<Self> {
         // GLB: 'glTF', version, total length, then length-tagged chunks.
@@ -188,6 +205,14 @@ impl Document {
             .map_err(|e| GltfError::NotGltf(e.to_string()))?;
         if !json.is_object() {
             return Err(GltfError::NotGltf("top level is not an object".into()));
+        }
+        // A required extension changes what the accessors mean. Draco, the
+        // common one, leaves each accessor's count but no buffer view, which
+        // would otherwise read as every vertex at the origin.
+        for name in arr(&json, "extensionsRequired").iter().filter_map(Value::as_str) {
+            if !SUPPORTED_REQUIRED_EXTENSIONS.contains(&name) {
+                return Err(GltfError::Unsupported(format!("required extension {name}")));
+            }
         }
 
         // Resolve every buffer up front — a dangling one is a hard error,
@@ -246,7 +271,6 @@ impl Document {
         if acc.get("sparse").is_some() {
             return Err(GltfError::Unsupported("sparse accessors".into()));
         }
-        let count = acc.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
         let comps = type_components(acc)?;
         let ctype = acc
             .get("componentType")
@@ -255,13 +279,12 @@ impl Document {
         let normalized = acc.get("normalized").and_then(Value::as_bool).unwrap_or(false);
         let size = component_size(ctype)?;
 
-        let mut out = vec![[0.0f32; 4]; count];
         // An accessor with no bufferView reads as zeros, by spec.
-        let Some(view_index) = acc.get("bufferView").and_then(Value::as_u64) else {
+        let (count, rows) = self.rows(index, acc, size * comps)?;
+        let mut out = vec![[0.0f32; 4]; count];
+        let Some(Rows { data, stride, base }) = rows else {
             return Ok(out);
         };
-        let (data, stride) = self.view(view_index as usize, size * comps)?;
-        let base = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
 
         for (i, row) in out.iter_mut().enumerate() {
             let at = base + i * stride;
@@ -282,7 +305,6 @@ impl Document {
         if acc.get("sparse").is_some() {
             return Err(GltfError::Unsupported("sparse accessors".into()));
         }
-        let count = acc.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
         let comps = type_components(acc)?;
         let ctype = acc
             .get("componentType")
@@ -290,12 +312,11 @@ impl Document {
             .ok_or_else(|| bad("accessor has no componentType"))? as u32;
         let size = component_size(ctype)?;
 
+        let (count, rows) = self.rows(index, acc, size * comps)?;
         let mut out = vec![0u32; count * comps];
-        let Some(view_index) = acc.get("bufferView").and_then(Value::as_u64) else {
+        let Some(Rows { data, stride, base }) = rows else {
             return Ok(out);
         };
-        let (data, stride) = self.view(view_index as usize, size * comps)?;
-        let base = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
 
         for i in 0..count {
             let at = base + i * stride;
@@ -315,6 +336,41 @@ impl Document {
             }
         }
         Ok(out)
+    }
+
+    /// An accessor's row count and, when it has a buffer view, where its
+    /// rows are. The count comes from the JSON, so it is checked against the
+    /// bytes before anything is sized by it: every row of `element` bytes
+    /// must lie inside the view. An accessor with no view reads as zeros and
+    /// has no bytes to check against, so its count is capped instead; without
+    /// either, a 200-byte file claiming a trillion rows aborted the process.
+    fn rows(&self, index: usize, acc: &Value, element: usize) -> R<(usize, Option<Rows<'_>>)> {
+        let count = acc.get("count").and_then(Value::as_u64).unwrap_or(0);
+        let count = usize::try_from(count)
+            .map_err(|_| bad(format!("accessor {index} has an impossible count {count}")))?;
+        let Some(view_index) = acc.get("bufferView").and_then(Value::as_u64) else {
+            if count > MAX_UNVIEWED_ROWS {
+                return Err(GltfError::Unsupported(format!(
+                    "accessor {index} has {count} rows and no buffer view (over {MAX_UNVIEWED_ROWS})"
+                )));
+            }
+            return Ok((count, None));
+        };
+        let (data, stride) = self.view(view_index as usize, element)?;
+        let base = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if count > 0 {
+            let fits = (count - 1)
+                .checked_mul(stride)
+                .and_then(|last| last.checked_add(base))
+                .and_then(|last| last.checked_add(element))
+                .is_some_and(|end| end <= data.len());
+            if !fits {
+                return Err(bad(format!(
+                    "accessor {index} has {count} rows, which run past its buffer view"
+                )));
+            }
+        }
+        Ok((count, Some(Rows { data, stride, base })))
     }
 
     /// A buffer view's bytes, and the stride to walk it with.
@@ -747,14 +803,27 @@ impl Document {
             if !is_marker(i) {
                 continue;
             }
-            let converted = convert(&world[i]);
             let mut p = parent[i];
             while p >= 0 && jms_index[p as usize] == usize::MAX {
                 p = parent[p as usize];
             }
+            let node_index = if p < 0 { 0 } else { jms_index[p as usize] };
+            // A JMS marker is local to the node it is attached to; the
+            // importer composes it with that node's bind pose. So the
+            // marker's world transform is taken back through the same bind
+            // pose the node was written with.
+            let local = match skeleton.get(node_index) {
+                Some(&n) => {
+                    let anchor = bind.get(&n).copied().unwrap_or(world[n]);
+                    mat_mul(&mat_invert_affine(&anchor), &world[i])
+                }
+                // No skeleton: the synthetic root is at the origin.
+                None => world[i],
+            };
+            let converted = convert(&local);
             jms.markers.push(JmsMarker {
                 name: node_name(node, i).trim_start_matches('#').to_owned(),
-                node_index: if p < 0 { 0 } else { jms_index[p as usize] as i16 },
+                node_index: node_index as i16,
                 rotation: mat_to_quat(&converted),
                 translation: RealPoint3d {
                     x: converted[12] * opts.scale,
@@ -836,6 +905,31 @@ impl Document {
                 if indices.len() % 3 != 0 {
                     return Err(bad("index count is not a multiple of three"));
                 }
+                // Every attribute is read per vertex by the POSITION index,
+                // and every index names a vertex, so all of it has to agree
+                // with POSITION's count before anything is indexed.
+                let vertex_count = positions.len();
+                for (name, len) in [
+                    ("NORMAL", normals.as_ref().map(Vec::len)),
+                    ("TEXCOORD_0", uv0.as_ref().map(Vec::len)),
+                    ("TEXCOORD_1", uv1.as_ref().map(Vec::len)),
+                    ("COLOR_0", color.as_ref().map(Vec::len)),
+                    ("WEIGHTS_0", weights.as_ref().map(Vec::len)),
+                ] {
+                    if len.is_some_and(|len| len < vertex_count) {
+                        return Err(bad(format!(
+                            "{name} has fewer entries than POSITION's {vertex_count}"
+                        )));
+                    }
+                }
+                if joints.as_ref().is_some_and(|j| j.len() < vertex_count.saturating_mul(4)) {
+                    return Err(bad(format!("JOINTS_0 has fewer entries than POSITION's {vertex_count}")));
+                }
+                if let Some(&index) = indices.iter().find(|&&i| i as usize >= vertex_count) {
+                    return Err(bad(format!(
+                        "index {index} names a vertex past POSITION's {vertex_count}"
+                    )));
+                }
 
                 // Material: one JMS entry per distinct glTF material.
                 let mat_id = prim.get("material").and_then(Value::as_i64).unwrap_or(-1);
@@ -861,7 +955,10 @@ impl Document {
                     slot as i32
                 });
 
-                let base = jms.vertices.len() as u32;
+                let base = u32::try_from(jms.vertices.len())
+                    .ok()
+                    .filter(|base| u32::try_from(vertex_count).ok().and_then(|n| base.checked_add(n)).is_some())
+                    .ok_or_else(|| GltfError::TooLarge("more vertices than a JMS can index".into()))?;
                 for i in 0..positions.len() {
                     let p = convert_point(mat_point(&place, [
                         positions[i][0],
@@ -981,18 +1078,16 @@ impl Document {
     /// Like [`Document::read_floats`] but for wide types (MAT4), returned flat.
     fn read_floats_wide(&self, index: usize, comps: usize) -> R<Vec<f32>> {
         let acc = self.accessor(index)?;
-        let count = acc.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
         let ctype = acc
             .get("componentType")
             .and_then(Value::as_u64)
             .ok_or_else(|| bad("accessor has no componentType"))? as u32;
         let size = component_size(ctype)?;
+        let (count, rows) = self.rows(index, acc, size * comps)?;
         let mut out = vec![0.0f32; count * comps];
-        let Some(view_index) = acc.get("bufferView").and_then(Value::as_u64) else {
+        let Some(Rows { data, stride, base }) = rows else {
             return Ok(out);
         };
-        let (data, stride) = self.view(view_index as usize, size * comps)?;
-        let base = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
         for i in 0..count {
             let at = base + i * stride;
             for c in 0..comps {
@@ -1279,6 +1374,104 @@ mod tests {
         assert_eq!(jms.markers[0].node_index, 0, "parented to the nearest real node");
         // +Y in glTF becomes +Z in Halo.
         assert!((jms.markers[0].translation.z - 1.0).abs() < 1e-6);
+    }
+
+    /// A marker under a moved and turned node keeps its place relative to
+    /// that node: JMS markers are node-local, so its world transform is not
+    /// written as if it were.
+    #[test]
+    fn a_marker_under_a_moved_node_is_written_local_to_it() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [
+                // Moved 5 along glTF X and turned a quarter about glTF Y.
+                {"name": "root", "children": [1], "translation": [5.0, 0.0, 0.0],
+                 "rotation": [0.0, half, 0.0, half]},
+                {"name": "#tip", "translation": [0.0, 1.0, 0.0]}
+            ],
+            "meshes": [], "accessors": [], "bufferViews": [], "buffers": []
+        });
+        let jms = jms_from_gltf(&serde_json::to_vec(&doc).unwrap(), None, &GltfOptions::default())
+            .unwrap();
+        let marker = &jms.markers[0];
+        assert_eq!(marker.node_index, 0);
+        // Local +Y in glTF is local +Z in Halo, untouched by the node's
+        // own translation and rotation.
+        assert!((marker.translation.x).abs() < 1e-5, "{:?}", marker.translation);
+        assert!((marker.translation.y).abs() < 1e-5, "{:?}", marker.translation);
+        assert!((marker.translation.z - 1.0).abs() < 1e-5, "{:?}", marker.translation);
+    }
+
+    /// An index past POSITION's count is refused rather than written into
+    /// the JMS for a builder to index past the end.
+    #[test]
+    fn an_index_past_the_positions_is_refused() {
+        let mut doc: Value = serde_json::from_slice(&one_triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])).unwrap();
+        // Three u32 indices, the last naming vertex 9, after the positions.
+        let mut bin = Vec::new();
+        for p in [[0.0f32; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let positions_len = bin.len();
+        for i in [0u32, 1, 9] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        doc["buffers"][0] = json!({"byteLength": bin.len(), "uri": format!("data:application/octet-stream;base64,{}", encode_base64(&bin))});
+        doc["bufferViews"] = json!([
+            {"buffer": 0, "byteOffset": 0, "byteLength": positions_len},
+            {"buffer": 0, "byteOffset": positions_len, "byteLength": 12}
+        ]);
+        doc["accessors"].as_array_mut().unwrap().push(json!({
+            "bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"
+        }));
+        doc["meshes"][0]["primitives"][0]["indices"] = json!(1);
+        let err = jms_from_gltf(&serde_json::to_vec(&doc).unwrap(), None, &GltfOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, GltfError::Malformed(_)), "{err:?}");
+    }
+
+    /// An attribute with fewer entries than POSITION is refused, not read
+    /// past its end.
+    #[test]
+    fn an_attribute_shorter_than_position_is_refused() {
+        let mut doc: Value = serde_json::from_slice(&one_triangle_with_uvs([[0.0; 2]; 3])).unwrap();
+        doc["accessors"][1]["count"] = json!(2);
+        let err = jms_from_gltf(&serde_json::to_vec(&doc).unwrap(), None, &GltfOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, GltfError::Malformed(_)), "{err:?}");
+    }
+
+    /// A count larger than the buffer view can hold is refused before
+    /// anything is sized by it, and so is a huge count with no view at all.
+    #[test]
+    fn an_absurd_accessor_count_is_refused_before_allocating() {
+        let mut doc: Value = serde_json::from_slice(&one_triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])).unwrap();
+        doc["accessors"][0]["count"] = json!(1_000_000_000_000u64);
+        let err = jms_from_gltf(&serde_json::to_vec(&doc).unwrap(), None, &GltfOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, GltfError::Malformed(_)), "{err:?}");
+        doc["accessors"][0].as_object_mut().unwrap().remove("bufferView");
+        let err = jms_from_gltf(&serde_json::to_vec(&doc).unwrap(), None, &GltfOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, GltfError::Unsupported(_)), "{err:?}");
+    }
+
+    /// A file that requires Draco is refused by name instead of read as
+    /// zero-filled accessors.
+    #[test]
+    fn a_required_extension_this_reader_lacks_is_refused() {
+        let mut doc: Value = serde_json::from_slice(&one_triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])).unwrap();
+        doc["extensionsRequired"] = json!(["KHR_draco_mesh_compression"]);
+        let err = jms_from_gltf(&serde_json::to_vec(&doc).unwrap(), None, &GltfOptions::default())
+            .unwrap_err();
+        assert_eq!(err, GltfError::Unsupported("required extension KHR_draco_mesh_compression".into()));
+        doc["extensionsRequired"] = json!(["KHR_mesh_quantization"]);
+        assert!(jms_from_gltf(&serde_json::to_vec(&doc).unwrap(), None, &GltfOptions::default()).is_ok());
     }
 
     #[test]

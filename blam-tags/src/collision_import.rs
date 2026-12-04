@@ -64,7 +64,7 @@ use std::path::Path;
 use crate::jms::JmsFile;
 use crate::jms_split::MaterialLabel;
 use crate::math::{RealPlane3d, RealPoint3d, RealQuaternion, RealVector3d};
-use crate::tag_writer::{node_links, string_id, try_set};
+use crate::tag_writer::{node_links, set_required, string_id, try_set};
 use crate::weld::{weld, WeldTolerances, WeldVertex};
 use crate::{TagFieldData, TagFile};
 
@@ -161,6 +161,8 @@ pub enum CollisionError {
     Unreachable(usize),
     TooManyRegions(usize),
     Empty,
+    /// A triangle names a vertex past the end of the vertex list.
+    BadVertexIndex { triangle: usize, index: u32, vertices: usize },
 }
 
 impl From<crate::tag_writer::MissingField> for CollisionError {
@@ -193,6 +195,10 @@ impl std::fmt::Display for CollisionError {
             ),
             Self::TooManyRegions(n) => write!(f, "{n} regions, but the engine allows 16"),
             Self::Empty => write!(f, "no collision triangles to import"),
+            Self::BadVertexIndex { triangle, index, vertices } => write!(
+                f,
+                "triangle {triangle} names vertex {index}, but there are only {vertices} vertices"
+            ),
         }
     }
 }
@@ -297,7 +303,7 @@ struct Node3d {
 struct Leaf {
     flags: u8,
     first_ref: i32,
-    ref_count: u16,
+    ref_count: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -325,6 +331,9 @@ pub fn collision_model_from_jms(
 ) -> R<(TagFile, CollisionReport)> {
     if jms.triangles.is_empty() {
         return Err(CollisionError::Empty);
+    }
+    if let Some((triangle, index)) = jms.first_bad_triangle() {
+        return Err(CollisionError::BadVertexIndex { triangle, index, vertices: jms.vertices.len() });
     }
     let mut report = CollisionReport::default();
 
@@ -519,7 +528,12 @@ fn build_geometry_from_with(
 
     let mut ring_of: Vec<[u32; 3]> = Vec::new();
     let mut material_of: Vec<i16> = Vec::new();
-    for (r, material) in tris {
+    for (triangle, (r, material)) in tris.iter().enumerate() {
+        // The public builders take caller-made triangle lists, so a corner
+        // past the vertex list is refused here rather than indexed.
+        if let Some(&index) = r.iter().find(|&&i| i as usize >= positions.len()) {
+            return Err(CollisionError::BadVertexIndex { triangle, index, vertices: positions.len() });
+        }
         // Degenerate triangles carry no surface.
         if r[0] == r[1] || r[1] == r[2] || r[0] == r[2] {
             continue;
@@ -1018,6 +1032,7 @@ fn build_tree_with(
     }
 
     assign_surfaces_to_leaves(bsp)?;
+    check_bsp2d_limits(bsp)?;
     let d = depth_of(bsp, 0);
     if d > max_depth {
         return Err(CollisionError::TooDeep(d));
@@ -1551,7 +1566,7 @@ fn assign_surfaces_to_leaves(bsp: &mut Bsp) -> R<()> {
             by_plane.entry((sf.plane, sf.flipped)).or_default().push(s);
         }
         let first = bsp.bsp2d_refs.len() as i32;
-        let mut count = 0u16;
+        let mut count = 0u32;
         for ((plane, flipped), list) in by_plane {
             let (n, _) = plane_of(bsp, plane);
             let axis = dominant_axis(n);
@@ -1917,6 +1932,28 @@ fn build_bsp2d(
     index as i32
 }
 
+/// The 2D trees' share of the small format's limits, checked once they are
+/// built. A bsp2d node index travels in [`pack_s15`]'s fifteen bits, so node
+/// 32,768 would be written as node 0 and a silently wrong tree would result;
+/// a leaf's reference count is a signed word.
+fn check_bsp2d_limits(bsp: &Bsp) -> R<()> {
+    if bsp.bsp2d_nodes.len() > 0x7FFF {
+        return Err(CollisionError::TooLarge {
+            what: "bsp2d nodes",
+            count: bsp.bsp2d_nodes.len(),
+            max: 0x7FFF,
+        });
+    }
+    if let Some(leaf) = bsp.leaves.iter().find(|l| l.ref_count > i16::MAX as u32) {
+        return Err(CollisionError::TooLarge {
+            what: "bsp2d references in one leaf",
+            count: leaf.ref_count as usize,
+            max: i16::MAX as usize,
+        });
+    }
+    Ok(())
+}
+
 fn depth_of(bsp: &Bsp, node: i32) -> usize {
     if node < 0 || bsp.nodes3d.is_empty() {
         return 0;
@@ -1933,6 +1970,10 @@ fn pack_s15(v: i32) -> i16 {
     if v == -1 {
         return -1i16; // 0xFFFF
     }
+    // Past fifteen bits the mask would alias another index (or, flagged,
+    // the 0xFFFF sentinel); the builders refuse such BSPs before writing.
+    debug_assert!((v as u32 & 0x7FFF_FFFF) <= 0x7FFF, "{v:#x} does not fit fifteen bits");
+    debug_assert!(v != flag_ref(0x7FFF), "a flagged 0x7FFF is the 0xFFFF sentinel");
     let u = (v as u32) & 0x7FFF;
     let flag = if v < 0 { 0x8000u32 } else { 0 };
     (u | flag) as u16 as i16
@@ -2522,13 +2563,20 @@ fn write_bsp(el: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
     write_bsp_fields(&mut st, bsp)
 }
 
+/// Every structural field is written with [`set_required`]: a field the
+/// schema lacks (Halo 2's bsp3d node is an opaque `skip` with no `node data
+/// designator`) or will not take used to leave the element zero, which reads
+/// as a tree whose every node is plane 0 pointing at node 0 — collision that
+/// is not there, with nothing said. Only the breakable-surface links and the
+/// leaf flags, which differ between revisions and carry no structure, are
+/// optional.
 fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
 
     sub_block(st, "bsp3d nodes", |b| {
         for n in &bsp.nodes3d {
             let i = b.add_element();
             let mut e = b.element_mut(i).expect("just added");
-            try_set(&mut e, "node data designator", TagFieldData::Int64Integer(pack_node3d(n)));
+            set_required(&mut e, "node data designator", TagFieldData::Int64Integer(pack_node3d(n)))?;
         }
         Ok(())
     })?;
@@ -2536,7 +2584,7 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
         for p in &bsp.planes {
             let i = b.add_element();
             let mut e = b.element_mut(i).expect("just added");
-            try_set(&mut e, "plane", TagFieldData::RealPlane3d(*p));
+            set_required(&mut e, "plane", TagFieldData::RealPlane3d(*p))?;
         }
         Ok(())
     })?;
@@ -2545,8 +2593,8 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
             let i = b.add_element();
             let mut e = b.element_mut(i).expect("just added");
             try_set(&mut e, "flags", TagFieldData::ByteFlags { value: l.flags, names: Vec::new() });
-            try_set(&mut e, "bsp2d reference count", TagFieldData::ShortInteger(l.ref_count as i16));
-            try_set(&mut e, "first bsp2d reference", TagFieldData::LongInteger(l.first_ref));
+            set_required(&mut e, "bsp2d reference count", TagFieldData::ShortInteger(l.ref_count as i16))?;
+            set_required(&mut e, "first bsp2d reference", TagFieldData::LongInteger(l.first_ref))?;
         }
         Ok(())
     })?;
@@ -2557,8 +2605,8 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
             // `flipped` is a flag bit, not a complement.
             let plane =
                 if r.flipped { flag_ref(r.plane as usize) } else { r.plane as i32 };
-            try_set(&mut e, "plane", TagFieldData::ShortInteger(pack_s15(plane)));
-            try_set(&mut e, "bsp2d node", TagFieldData::ShortInteger(pack_s15(r.node)));
+            set_required(&mut e, "plane", TagFieldData::ShortInteger(pack_s15(plane)))?;
+            set_required(&mut e, "bsp2d node", TagFieldData::ShortInteger(pack_s15(r.node)))?;
         }
         Ok(())
     })?;
@@ -2566,7 +2614,7 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
         for n in &bsp.bsp2d_nodes {
             let i = b.add_element();
             let mut e = b.element_mut(i).expect("just added");
-            try_set(
+            set_required(
                 &mut e,
                 "plane",
                 TagFieldData::RealPlane2d(crate::math::RealPlane2d {
@@ -2574,9 +2622,9 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
                     j: n.plane[1],
                     d: n.plane[2],
                 }),
-            );
-            try_set(&mut e, "left child", TagFieldData::ShortInteger(pack_s15(n.left)));
-            try_set(&mut e, "right child", TagFieldData::ShortInteger(pack_s15(n.right)));
+            )?;
+            set_required(&mut e, "left child", TagFieldData::ShortInteger(pack_s15(n.left)))?;
+            set_required(&mut e, "right child", TagFieldData::ShortInteger(pack_s15(n.right)))?;
         }
         Ok(())
     })?;
@@ -2586,9 +2634,9 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
             let mut e = b.element_mut(i).expect("just added");
             let plane =
                 if s.flipped { flag_ref(s.plane as usize) } else { s.plane as i32 };
-            try_set(&mut e, "plane", TagFieldData::ShortInteger(pack_s15(plane)));
-            try_set(&mut e, "first edge", TagFieldData::ShortInteger(s.first_edge as i16));
-            try_set(&mut e, "material", TagFieldData::ShortInteger(s.material));
+            set_required(&mut e, "plane", TagFieldData::ShortInteger(pack_s15(plane)))?;
+            set_required(&mut e, "first edge", TagFieldData::ShortInteger(s.first_edge as i16))?;
+            set_required(&mut e, "material", TagFieldData::ShortInteger(s.material))?;
             try_set(&mut e, "breakable surface set", TagFieldData::ShortInteger(-1));
             try_set(&mut e, "breakable surface", TagFieldData::ShortInteger(-1));
         }
@@ -2598,30 +2646,46 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
         for ed in &bsp.edges {
             let i = b.add_element();
             let mut e = b.element_mut(i).expect("just added");
-            try_set(&mut e, "start vertex", TagFieldData::ShortInteger(ed.start as i16));
-            try_set(&mut e, "end vertex", TagFieldData::ShortInteger(ed.end as i16));
-            try_set(&mut e, "forward edge", TagFieldData::ShortInteger(ed.forward as i16));
-            try_set(&mut e, "reverse edge", TagFieldData::ShortInteger(ed.reverse as i16));
-            try_set(&mut e, "left surface", TagFieldData::ShortInteger(ed.left as i16));
-            try_set(&mut e, "right surface", TagFieldData::ShortInteger(ed.right as i16));
+            set_required(&mut e, "start vertex", TagFieldData::ShortInteger(ed.start as i16))?;
+            set_required(&mut e, "end vertex", TagFieldData::ShortInteger(ed.end as i16))?;
+            set_required(&mut e, "forward edge", TagFieldData::ShortInteger(ed.forward as i16))?;
+            set_required(&mut e, "reverse edge", TagFieldData::ShortInteger(ed.reverse as i16))?;
+            set_required(&mut e, "left surface", TagFieldData::ShortInteger(ed.left as i16))?;
+            set_required(&mut e, "right surface", TagFieldData::ShortInteger(ed.right as i16))?;
         }
         Ok(())
     })?;
+    let first_edges = first_edge_of_each_vertex(bsp.vertices.len(), &bsp.edges);
     sub_block(st, "vertices", |b| {
-        for (vi, v) in bsp.vertices.iter().enumerate() {
+        for (v, &first) in bsp.vertices.iter().zip(&first_edges) {
             let i = b.add_element();
             let mut e = b.element_mut(i).expect("just added");
-            try_set(&mut e, "point", TagFieldData::RealPoint3d(*v));
-            let first = bsp
-                .edges
-                .iter()
-                .position(|ed| ed.start == vi as u32 || ed.end == vi as u32)
-                .unwrap_or(0);
-            try_set(&mut e, "first edge", TagFieldData::ShortInteger(first as i16));
+            set_required(&mut e, "point", TagFieldData::RealPoint3d(*v))?;
+            set_required(&mut e, "first edge", TagFieldData::ShortInteger(first as i16))?;
         }
         Ok(())
     })?;
     Ok(())
+}
+
+/// The lowest-numbered edge that starts or ends at each vertex (0 for a
+/// vertex no edge touches), found in one pass over the edges rather than a
+/// search of them per vertex.
+fn first_edge_of_each_vertex(vertex_count: usize, edges: &[Edge]) -> Vec<usize> {
+    let mut first = vec![usize::MAX; vertex_count];
+    for (i, ed) in edges.iter().enumerate() {
+        for v in [ed.start as usize, ed.end as usize] {
+            if let Some(slot) = first.get_mut(v) {
+                *slot = (*slot).min(i);
+            }
+        }
+    }
+    for slot in &mut first {
+        if *slot == usize::MAX {
+            *slot = 0;
+        }
+    }
+    first
 }
 
 fn sub_block<T>(
@@ -2719,6 +2783,47 @@ mod tests {
                 assert_eq!(seen, [0, 1, 2], "a permutation of the three axes");
             }
         }
+    }
+
+    /// A caller-made triangle naming a vertex past the list is refused,
+    /// not indexed.
+    #[test]
+    fn a_triangle_past_the_vertex_list_is_refused_not_indexed() {
+        let positions = [
+            RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+            RealPoint3d { x: 1.0, y: 0.0, z: 0.0 },
+            RealPoint3d { x: 0.0, y: 1.0, z: 0.0 },
+        ];
+        let err = collision_bsp_from_triangles_with(&positions, &[([0, 1, 2], 0), ([0, 1, 7], 0)], true)
+            .err();
+        assert_eq!(err, Some(CollisionError::BadVertexIndex { triangle: 1, index: 7, vertices: 3 }));
+    }
+
+    /// Each vertex's first edge is the lowest-numbered edge touching it,
+    /// and a vertex no edge touches gets 0.
+    #[test]
+    fn each_vertex_names_the_first_edge_that_touches_it() {
+        let edge = |start, end| Edge { start, end, forward: 0, reverse: 0, left: -1, right: -1 };
+        let edges = [edge(1, 2), edge(2, 0), edge(0, 1)];
+        assert_eq!(first_edge_of_each_vertex(4, &edges), vec![1, 0, 0, 0]);
+    }
+
+    /// A 2D tree with more nodes than fifteen bits can name is refused
+    /// rather than written with node 32,768 aliased onto node 0.
+    #[test]
+    fn more_bsp2d_nodes_than_fifteen_bits_is_too_large() {
+        let mut bsp = Bsp::default();
+        let node = Node2d { plane: [1.0, 0.0, 0.0], left: -1, right: -1 };
+        bsp.bsp2d_nodes = vec![node; 0x7FFF];
+        assert!(check_bsp2d_limits(&bsp).is_ok());
+        bsp.bsp2d_nodes.push(node);
+        assert!(matches!(
+            check_bsp2d_limits(&bsp),
+            Err(CollisionError::TooLarge { what: "bsp2d nodes", count: 0x8000, .. })
+        ));
+        bsp.bsp2d_nodes.clear();
+        bsp.leaves.push(Leaf { flags: 0, first_ref: 0, ref_count: 0x8000 });
+        assert!(matches!(check_bsp2d_limits(&bsp), Err(CollisionError::TooLarge { .. })));
     }
 
     #[test]

@@ -145,7 +145,7 @@ impl JmsFile {
             }
             for marker in &self.markers {
                 let (scope, name) = split_marker_scope(&marker.name);
-                if scope.is_some_and(|(permutation, _)| !permutation.eq_ignore_ascii_case(perm_name)) {
+                if !scope.applies_to(perm_name) {
                     continue;
                 }
                 jms.markers.push(JmsMarker { name: name.to_owned(), ..marker.clone() });
@@ -286,21 +286,50 @@ fn two_influences(vertex: &mut JmsVertex) -> bool {
     lossy
 }
 
-/// `(permutation region)name` → `(Some((permutation, region)), name)`; an
-/// unscoped name comes back whole. The grammar is H3 tool.exe's
-/// (`sub_14010BAF0`).
-fn split_marker_scope(name: &str) -> (Option<(&str, &str)>, &str) {
+/// Which permutations a marker belongs to, from the scope prefix on its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerScope<'a> {
+    /// No prefix: every permutation.
+    Unscoped,
+    /// `(permutation region)name`: that permutation only.
+    Permutation(&'a str),
+    /// `(region)name`: a region, but every permutation in it. This is what
+    /// the render_model reader writes for a marker with a region and
+    /// permutation index -1.
+    RegionOnly,
+}
+
+impl MarkerScope<'_> {
+    /// Whether a marker with this scope goes in the file for `permutation`.
+    fn applies_to(&self, permutation: &str) -> bool {
+        match self {
+            Self::Permutation(own) => own.eq_ignore_ascii_case(permutation),
+            Self::Unscoped | Self::RegionOnly => true,
+        }
+    }
+}
+
+/// `(permutation region)name`, `(region)name` or a bare name, split into its
+/// scope and name; an unscoped name comes back whole. The two-token grammar
+/// is H3 tool.exe's (`sub_14010BAF0`). A single token is a region, the form
+/// [`crate::jms`]'s marker reader writes for a marker on every permutation:
+/// reading it as a permutation kept the marker only in a file whose
+/// permutation happened to share the region's name, which is usually none.
+fn split_marker_scope(name: &str) -> (MarkerScope<'_>, &str) {
     let trimmed = name.trim_start();
     let Some(rest) = trimmed.strip_prefix('(') else {
-        return (None, name);
+        return (MarkerScope::Unscoped, name);
     };
     let Some((inside, after)) = rest.split_once(')') else {
-        return (None, name);
+        return (MarkerScope::Unscoped, name);
     };
     let mut tokens = inside.split_whitespace();
-    let permutation = tokens.next().unwrap_or("");
-    let region = tokens.next().unwrap_or("");
-    (Some((permutation, region)), after.trim())
+    let scope = match (tokens.next(), tokens.next()) {
+        (Some(permutation), Some(_region)) => MarkerScope::Permutation(permutation),
+        (Some(_region), None) => MarkerScope::RegionOnly,
+        (None, _) => MarkerScope::Unscoped,
+    };
+    (scope, after.trim())
 }
 
 #[cfg(test)]
@@ -423,8 +452,25 @@ mod tests {
 
     #[test]
     fn marker_scope_follows_the_tool_grammar() {
-        assert_eq!(split_marker_scope("(damaged body)smoke"), (Some(("damaged", "body")), "smoke"));
-        assert_eq!(split_marker_scope("primary"), (None, "primary"));
-        assert_eq!(split_marker_scope("(broken"), (None, "(broken"));
+        assert_eq!(
+            split_marker_scope("(damaged body)smoke"),
+            (MarkerScope::Permutation("damaged"), "smoke")
+        );
+        assert_eq!(split_marker_scope("primary"), (MarkerScope::Unscoped, "primary"));
+        assert_eq!(split_marker_scope("(broken"), (MarkerScope::Unscoped, "(broken"));
+    }
+
+    /// A marker on a region and every permutation in it (`(region)name`, as
+    /// the render_model reader names it) belongs in every permutation's file,
+    /// not only one whose name happens to match the region.
+    #[test]
+    fn a_region_only_marker_is_kept_in_every_permutation() {
+        let (scope, name) = split_marker_scope("(l_pod)thruster");
+        assert_eq!((scope, name), (MarkerScope::RegionOnly, "thruster"));
+        assert!(scope.applies_to("base"));
+        assert!(scope.applies_to("damaged"));
+        let (scope, _) = split_marker_scope("(damaged body)smoke");
+        assert!(scope.applies_to("Damaged"));
+        assert!(!scope.applies_to("base"));
     }
 }

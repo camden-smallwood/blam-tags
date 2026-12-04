@@ -257,9 +257,11 @@ pub fn strip_to_list_u32(strip: &[u32]) -> Vec<(u32, u32, u32)> {
 /// grow ~2.7x the triangles, most of them bridging unrelated vertices.
 /// Structure geometry always draws as a list and does not come through here.
 pub(crate) fn h2_part_triangles(part: &TagStruct<'_>, indices: &[u16]) -> Vec<(u16, u16, u16)> {
-    let start = part.read_int_any("strip start index").unwrap_or(0).max(0) as usize;
-    let len = part.read_int_any("strip length").unwrap_or(0).max(0) as usize;
-    let Some(range) = indices.get(start..(start + len).min(indices.len())) else {
+    // Both are `short_integer`, so a start or length past 32,767 reads back
+    // negative; unwrap them the way part index starts are.
+    let start = index_start(part.read_int_any("strip start index").unwrap_or(0));
+    let len = index_count(part.read_int_any("strip length").unwrap_or(0));
+    let Some(range) = indices.get(start..start.saturating_add(len).min(indices.len())) else {
         return Vec::new();
     };
     let is_list = part
@@ -327,6 +329,23 @@ pub(crate) fn read_mesh_strip_indices(pmt: &TagStruct<'_>) -> Option<Vec<u32>> {
 /// the Halo 3 wrap.
 pub(crate) fn index_start(start: i128) -> usize {
     if start < 0 { (start as i16 as u16) as usize } else { start as usize }
+}
+
+/// A part's or subpart's index count (or a subpart start or count), unwrapped
+/// the way [`index_start`] unwraps a start. Halo 3 and ODST declare these
+/// `short_integer`, so a part with more than 32,767 indices reads back
+/// negative; Reach and Halo 4 widened them. A negative value can only be the
+/// 16-bit wrap, never "no indices".
+pub(crate) fn index_count(count: i128) -> usize {
+    index_start(count)
+}
+
+/// A mesh's index buffer read for the way it draws: [`read_mesh_strip_indices`]
+/// for a strip, so a 16-bit restart splits the strip in
+/// [`strip_to_list_u32`] instead of naming vertex 65,535, and
+/// [`read_mesh_indices`] for a list.
+pub(crate) fn read_mesh_indices_for(pmt: &TagStruct<'_>, is_strip: bool) -> Option<Vec<u32>> {
+    if is_strip { read_mesh_strip_indices(pmt) } else { read_mesh_indices(pmt) }
 }
 
 /// Whether a render mesh's indices are a triangle strip, per its `index
@@ -475,6 +494,16 @@ mod tests {
     use super::*;
     use crate::{TagFieldData, TagFile};
 
+    /// A Halo 3 part with more than 32,767 indices stores a negative
+    /// `short_integer` count; it is the 16-bit wrap, not an empty part.
+    #[test]
+    fn a_short_index_count_past_32767_is_unwrapped_not_dropped() {
+        assert_eq!(index_count(40_000i128 - 65_536), 40_000);
+        assert_eq!(index_count(-1), 65_535);
+        assert_eq!(index_count(0), 0);
+        assert_eq!(index_count(70_000), 70_000);
+    }
+
     /// `raw indices` stores `word` as a signed short, so the upper half of the
     /// 16-bit range reads back negative and has to come out as the index it is.
     #[test]
@@ -535,6 +564,36 @@ mod tests {
         let pmt = wide.root().field_path("render geometry/per mesh temporary").unwrap();
         let pmt = pmt.as_block().unwrap().element(0).unwrap();
         assert_eq!(read_mesh_strip_indices(&pmt), Some(vec![0, 70_000, 65535, 2]));
+    }
+
+    /// The exporters read a strip through the restart-aware reader, so a
+    /// 16-bit restart splits the strip instead of naming vertex 65,535 and
+    /// shifting the winding of every later segment.
+    #[test]
+    fn a_strip_read_for_drawing_splits_at_its_16_bit_restart() {
+        let schema = "../definitions/haloreach_mcc/render_model.json";
+        if !std::path::Path::new(schema).exists() {
+            return;
+        }
+        let mut tag = TagFile::new(schema).unwrap();
+        let mut root = tag.root_mut();
+        let mut pmt = root.field_path_mut("render geometry/per mesh temporary").unwrap();
+        let mut pmt = pmt.as_block_mut().unwrap();
+        let element = pmt.add_element();
+        let mut element = pmt.element_mut(element).unwrap();
+        let mut holder = element.field_path_mut("raw indices").unwrap();
+        let mut indices = holder.as_block_mut().unwrap();
+        for value in [0i16, 1, 2, -1, 3, 4, 5] {
+            let index = indices.add_element();
+            let mut entry = indices.element_mut(index).unwrap();
+            entry.field_path_mut("word").unwrap().set(TagFieldData::ShortInteger(value)).unwrap();
+        }
+        let pmt = tag.root().field_path("render geometry/per mesh temporary").unwrap();
+        let pmt = pmt.as_block().unwrap().element(0).unwrap();
+        let strip = read_mesh_indices_for(&pmt, true).unwrap();
+        // Two segments, each drawn with its own even-first winding.
+        assert_eq!(strip_to_list_u32(&strip), vec![(0, 1, 2), (3, 4, 5)]);
+        assert_eq!(read_mesh_indices_for(&pmt, false), Some(vec![0, 1, 2, 65535, 3, 4, 5]));
     }
 
     #[test]

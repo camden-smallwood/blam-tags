@@ -164,12 +164,34 @@ fn decode(bsp: &blam_tags::TagStruct<'_>) -> Option<Decoded> {
     Some(d)
 }
 
-fn depth(d: &Decoded, node: i32, seen: usize) -> usize {
-    if node < 0 || node == NO_CHILD || seen > 200 {
-        return seen;
+/// Deepest root-to-leaf path, walked iteratively with each node's depth
+/// memoised. A written tree with a cycle in it is exactly what this oracle
+/// is for, and a recursive walk of both children made such a cycle cost
+/// 2^depth calls: a hang rather than a failure. A node revisited while in
+/// progress counts as a leaf, so a cycle ends the walk.
+fn depth(d: &Decoded) -> usize {
+    let mut memo: Vec<u32> = vec![u32::MAX; d.nodes.len()];
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    let child = |c: i32| (c >= 0 && c != NO_CHILD && (c as usize) < d.nodes.len()).then_some(c as usize);
+    while let Some((at, expanded)) = stack.pop() {
+        let Some(&(_, back, front)) = d.nodes.get(at) else { continue };
+        if !expanded {
+            if memo[at] != u32::MAX {
+                continue;
+            }
+            memo[at] = 0;
+            stack.push((at, true));
+            for c in [back, front].into_iter().filter_map(child) {
+                if memo[c] == u32::MAX {
+                    stack.push((c, false));
+                }
+            }
+        } else {
+            let at_depth = |c: i32| child(c).map_or(0, |c| memo[c]);
+            memo[at] = 1 + at_depth(back).max(at_depth(front));
+        }
     }
-    let (_, b, f) = d.nodes[node as usize];
-    depth(d, b, seen + 1).max(depth(d, f, seen + 1))
+    memo.first().copied().unwrap_or(0) as usize
 }
 
 fn descend(d: &Decoded, p: [f32; 3]) -> Option<usize> {
@@ -184,8 +206,10 @@ fn descend(d: &Decoded, p: [f32; 3]) -> Option<usize> {
         if cur < 0 {
             return Some((cur as u32 & 0x7FFF_FFFF) as usize);
         }
-        let (pl, b, f) = d.nodes[cur as usize];
-        let pd = d.planes[pl as usize];
+        // A written node or plane index past its block is a writer bug, and
+        // reads as "descends to nothing" so the caller names the tag.
+        let &(pl, b, f) = d.nodes.get(cur as usize)?;
+        let pd = *d.planes.get(pl as usize)?;
         let s = pd[0] * p[0] + pd[1] * p[1] + pd[2] * p[2] - pd[3];
         cur = if s >= 0.0 { f } else { b };
     }
@@ -269,13 +293,16 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
                     if d.nodes.is_empty() {
                         continue;
                     }
-                    let dep = depth(&d, 0, 0);
+                    let dep = depth(&d);
                     assert!(dep <= 128, "{name}: BSP is {dep} deep, over the 128 the game allows");
 
                     for (si, (plane, first_edge)) in d.surfaces.iter().enumerate() {
                         // The ring must close in at most 8 steps.
+                        // An edge index past the block is a broken ring, not
+                        // a closed one.
                         let mut e = *first_edge as usize;
                         let mut n = 0usize;
+                        let mut closed = false;
                         loop {
                             n += 1;
                             if n > 8 || e >= d.edges.len() {
@@ -285,11 +312,12 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
                             let next =
                                 if ed.4 == si as i16 { ed.2 as usize } else { ed.3 as usize };
                             if next == *first_edge as usize {
+                                closed = true;
                                 break;
                             }
                             e = next;
                         }
-                        if n > 8 {
+                        if !closed {
                             bad_rings.push(format!("{name}: surface {si} ring does not close"));
                             continue;
                         }
@@ -313,10 +341,14 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
                             // LEFT surface and end->start for its right,
                             // so which vertex this step contributes
                             // depends on which side we are walking.
-                            let v = if ed.4 == si as i16 {
-                                d.vertices[ed.0 as usize]
-                            } else {
-                                d.vertices[ed.1 as usize]
+                            let vi = if ed.4 == si as i16 { ed.0 } else { ed.1 };
+                            let Some(&v) = d.vertices.get(vi as usize) else {
+                                bad_rings.push(format!(
+                                    "{name}: surface {si} names vertex {vi}, past the {} written",
+                                    d.vertices.len()
+                                ));
+                                cnt = 0.0;
+                                break;
                             };
                             for k in 0..3 {
                                 c[k] += v[k];

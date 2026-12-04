@@ -95,6 +95,10 @@ pub enum JmsParseError {
     /// Tokens remained after the last section. Almost always means an
     /// earlier count was misread and the whole parse is off.
     TrailingTokens { remaining: usize, line: usize },
+    /// A triangle names a vertex the VERTICES section does not have.
+    /// `tool.exe` would discard the triangle; every builder here indexes
+    /// by it, so it is refused instead.
+    BadVertexIndex { triangle: usize, index: i64, vertices: usize },
 }
 
 impl std::fmt::Display for JmsParseError {
@@ -127,6 +131,10 @@ impl std::fmt::Display for JmsParseError {
                 f,
                 "line {line}: {remaining} tokens left over after the last section - an earlier \
                  count was probably misread"
+            ),
+            Self::BadVertexIndex { triangle, index, vertices } => write!(
+                f,
+                "TRIANGLES {triangle} names vertex {index}, but the file has {vertices} vertices"
             ),
         }
     }
@@ -472,13 +480,20 @@ impl JmsFile {
         // convention the writer uses.
         let n = r.count("TRIANGLES")?;
         out.triangles.reserve(r.hint(n, 4));
-        for _ in 0..n {
+        for triangle in 0..n {
             let material = r.i32("TRIANGLES", "material index")?;
-            let v = [
-                r.i32("TRIANGLES", "vertex index")? as u32,
-                r.i32("TRIANGLES", "vertex index")? as u32,
-                r.i32("TRIANGLES", "vertex index")? as u32,
-            ];
+            let mut v = [0u32; 3];
+            for slot in &mut v {
+                let index = r.i32("TRIANGLES", "vertex index")?;
+                *slot = u32::try_from(index)
+                    .ok()
+                    .filter(|&i| (i as usize) < out.vertices.len())
+                    .ok_or(JmsParseError::BadVertexIndex {
+                        triangle,
+                        index: i64::from(index),
+                        vertices: out.vertices.len(),
+                    })?;
+            }
             out.triangles.push(JmsTriangle { material, v, region: 0 });
         }
 
@@ -690,6 +705,26 @@ mod tests {
         assert_eq!(jms.nodes.len(), 1);
         assert_eq!(jms.nodes[0].name, "b_pelvis");
         assert_eq!(jms.nodes[0].parent, -1);
+    }
+
+    /// A triangle naming a vertex the file does not have is refused with
+    /// the triangle and index, not stored for a builder to index past the end.
+    #[test]
+    fn a_triangle_past_the_vertex_list_is_refused() {
+        let src = empty_8213().replace(
+            ";### TRIANGLES ###\n0\n",
+            ";### TRIANGLES ###\n1\n0\n0\t1\t2\n",
+        );
+        let err = JmsFile::parse(&src).unwrap_err();
+        assert_eq!(err, JmsParseError::BadVertexIndex { triangle: 0, index: 0, vertices: 0 });
+        let negative = empty_8213().replace(
+            ";### TRIANGLES ###\n0\n",
+            ";### TRIANGLES ###\n1\n0\n-1\t0\t0\n",
+        );
+        assert!(matches!(
+            JmsFile::parse(&negative).unwrap_err(),
+            JmsParseError::BadVertexIndex { index: -1, .. }
+        ));
     }
 
     #[test]

@@ -42,8 +42,8 @@ use crate::api::TagStruct;
 use crate::fields::TagFieldData;
 use crate::file::TagFile;
 use crate::geometry::{
-    h2_part_triangles, index_start, mesh_is_triangle_strip, read_compression_bounds, read_mesh_indices,
-    strip_to_list, strip_to_list_u32, walk_surface_ring, write_floats, CompressionBounds, SCALE,
+    h2_part_triangles, index_count, index_start, mesh_is_triangle_strip, read_compression_bounds,
+    read_mesh_indices_for, strip_to_list, strip_to_list_u32, walk_surface_ring, write_floats, CompressionBounds, SCALE,
 };
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 // Only the UE-mesh fusion paths below use a 4x4, and they are all `iostore`.
@@ -340,6 +340,16 @@ pub struct JmsFile {
 }
 
 impl JmsFile {
+    /// The first triangle corner that names a vertex this file does not have,
+    /// as `(triangle, vertex index)`. The text parser refuses such a file, but
+    /// a `JmsFile` can also be built in code; every importer checks this before
+    /// indexing its vertices by triangle.
+    pub fn first_bad_triangle(&self) -> Option<(usize, u32)> {
+        self.triangles.iter().enumerate().find_map(|(i, t)| {
+            t.v.iter().find(|&&v| v as usize >= self.vertices.len()).map(|&v| (i, v))
+        })
+    }
+
     /// Walk a parsed `render_model` tag and reconstruct the JMS
     /// scene from its inline geometry (`per mesh temporary[*]`),
     /// nodes, marker_groups, and region/permutation/material walk.
@@ -462,9 +472,7 @@ impl JmsFile {
         let mut triangles = Vec::with_capacity(mesh.indices.len() / 3);
         for sec in &mesh.sections {
             let slot = mat_slot.get(&sec.material_index).copied().unwrap_or(0);
-            let start = sec.base_index as usize;
-            let end = (start + sec.num_triangles as usize * 3).min(mesh.indices.len());
-            for t in mesh.indices[start..end].chunks_exact(3) {
+            for t in section_indices(&mesh.indices, sec.base_index, sec.num_triangles).chunks_exact(3) {
                 triangles.push(JmsTriangle { material: slot, v: [t[0], t[1], t[2]], region });
             }
         }
@@ -624,9 +632,7 @@ impl JmsFile {
                         });
                         (materials.len() - 1) as i32
                     });
-                let start = sec.base_index as usize;
-                let end = (start + sec.num_triangles as usize * 3).min(part.mesh.indices.len());
-                for t in part.mesh.indices[start..end].chunks_exact(3) {
+                for t in section_indices(&part.mesh.indices, sec.base_index, sec.num_triangles).chunks_exact(3) {
                     // UE index buffers carry occasional degenerate (collapsed)
                     // triangles; emitting them corrupts Blender's custom-normal
                     // encoder (a zero-area face sharing verts with real faces →
@@ -769,9 +775,7 @@ impl JmsFile {
                         });
                         (materials.len() - 1) as i32
                     });
-                let start = sec.base_index as usize;
-                let end = (start + sec.num_triangles as usize * 3).min(part.mesh.indices.len());
-                for t in part.mesh.indices[start..end].chunks_exact(3) {
+                for t in section_indices(&part.mesh.indices, sec.base_index, sec.num_triangles).chunks_exact(3) {
                     if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
                         continue;
                     }
@@ -1203,13 +1207,14 @@ impl JmsFile {
                 cap.translation = RealPoint3d::ZERO + c * cap.translation.as_vector();
             }
         }
+        // A hull's rotation and translation are applied to its vertices
+        // (`R·v + t`, as the physics importer places them), so correcting
+        // the transform is enough. Rotating the vertices as well counter-
+        // rotated every hull twice about its bone.
         for hull in self.convex_shapes.iter_mut() {
             if let Some(c) = undo(hull.parent) {
                 hull.rotation = (c * hull.rotation).normalized();
                 hull.translation = RealPoint3d::ZERO + c * hull.translation.as_vector();
-                for v in hull.vertices.iter_mut() {
-                    *v = RealPoint3d::ZERO + c * v.as_vector();
-                }
             }
         }
     }
@@ -2638,6 +2643,28 @@ fn read_phmo_pills(root: &TagStruct<'_>, parents: &std::collections::HashMap<(i6
     out
 }
 
+/// The index-buffer run a UE mesh section draws. `base_index` and the
+/// triangle count come from the package unchecked, so a section that
+/// starts past the buffer draws nothing (slicing it would panic) and one
+/// that runs past the end stops there.
+#[cfg_attr(not(feature = "iostore"), allow(dead_code))]
+fn section_indices(indices: &[u32], base_index: u32, num_triangles: u32) -> &[u32] {
+    let start = base_index as usize;
+    let end = start.saturating_add((num_triangles as usize).saturating_mul(3)).min(indices.len());
+    indices.get(start..end).unwrap_or(&[])
+}
+
+/// How many `polyhedron four vectors` elements a polyhedron owns,
+/// starting at `offset` in a block of `available` elements. The size is
+/// read from the tag, so a negative one counts as none and one running
+/// past the block stops at its end: either would otherwise loop for
+/// close to `usize::MAX` iterations or overflow the running offset.
+fn four_vector_run(size: Option<i128>, offset: usize, available: usize) -> usize {
+    let size = size.unwrap_or(0).max(0);
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    size.min(available.saturating_sub(offset))
+}
+
 fn read_phmo_polyhedra(root: &TagStruct<'_>, parents: &std::collections::HashMap<(i64, i64), i32>) -> Vec<JmsConvex> {
     let Some(block) = root.field_path("polyhedra").and_then(|f| f.as_block()) else { return Vec::new(); };
     let four_vectors = root.field_path("polyhedron four vectors").and_then(|f| f.as_block());
@@ -2648,7 +2675,11 @@ fn read_phmo_polyhedra(root: &TagStruct<'_>, parents: &std::collections::HashMap
         let base = match p.field("base").and_then(|f| f.as_struct()) { Some(s) => s, None => continue };
         // `four vectors size` is at the polyhedron top level, not
         // inside `polyhedron shape` (which only carries base + radius).
-        let fv_size = p.read_int_any("four vectors size").unwrap_or(0) as usize;
+        let fv_size = four_vector_run(
+            p.read_int_any("four vectors size"),
+            fv_offset,
+            four_vectors.as_ref().map_or(0, |b| b.len()),
+        );
         let mut verts: Vec<RealPoint3d> = Vec::new();
         if let Some(fvb) = &four_vectors {
             for k in 0..fv_size {
@@ -2829,7 +2860,11 @@ fn read_phmo_h2_polyhedra(root: &TagStruct<'_>, parent_map: &std::collections::H
     for i in 0..block.len() {
         let p = block.element(i).unwrap();
         let (name, parent) = h2_shape_parent(&p, SHAPE_TYPE_POLYHEDRON, i, parent_map, name_to_node, default_node);
-        let fv_size = p.read_int_any("four vectors size").unwrap_or(0).max(0) as usize;
+        let fv_size = four_vector_run(
+            p.read_int_any("four vectors size"),
+            fv_offset,
+            four_vectors.as_ref().map_or(0, |b| b.len()),
+        );
         let mut verts: Vec<RealPoint3d> = Vec::new();
         if let Some(fvb) = &four_vectors {
             for k in 0..fv_size {
@@ -3161,12 +3196,15 @@ fn build_geometry(
         // 16-bit indices, or 32-bit for meshes too big to address with 16
         // (e.g. bigmuthafucka with 103k unique vertices), widened to u32 —
         // `JmsTriangle.v` is u32 already.
-        let indices = read_mesh_indices(&pmt)
-            .ok_or(JmsError::MissingField("per mesh temporary[i]/raw indices"))?;
-
+        //
         // Default to "triangle strip" — what every MCC render mesh
-        // observed uses. The schema enum value 5 = triangle strip.
+        // observed uses. The schema enum value 5 = triangle strip. A strip
+        // is read so its 16-bit restarts split it: left as 0xFFFF they only
+        // dropped the bridging windows, and every segment after an odd-length
+        // one came out with its winding reversed.
         let is_strip = mesh_is_triangle_strip(&mesh);
+        let indices = read_mesh_indices_for(&pmt, is_strip)
+            .ok_or(JmsError::MissingField("per mesh temporary[i]/raw indices"))?;
 
         let parts = mesh.field("parts").and_then(|f| f.as_block())
             .ok_or(JmsError::MissingField("meshes[i]/parts"))?;
@@ -3180,13 +3218,12 @@ fn build_geometry(
             // If the raw value is negative, fall back to the H3 u16
             // wrap; otherwise use it directly. This handles both
             // builds without per-engine branching.
-            let start_i = part.read_int_any("index start").unwrap_or(0);
-            let count_i = part.read_int_any("index count").unwrap_or(0);
-            if count_i <= 0 { continue; }
-            let start = index_start(start_i);
-            let count = count_i as usize;
-            if start >= indices.len() { continue; }
-            let end = (start + count).min(indices.len());
+            // The count wraps the same way, so a negative one is a part of
+            // more than 32,767 indices, not an empty part.
+            let start = index_start(part.read_int_any("index start").unwrap_or(0));
+            let count = index_count(part.read_int_any("index count").unwrap_or(0));
+            if count == 0 || start >= indices.len() { continue; }
+            let end = start.saturating_add(count).min(indices.len());
             let part_indices = &indices[start..end];
 
             let tris: Vec<(u32, u32, u32)> = if is_strip {
@@ -3275,9 +3312,9 @@ fn append_instance_geometry(
     let raw_v = pmt.field("raw vertices").and_then(|f| f.as_block())
         .ok_or(JmsError::MissingField("per mesh temporary[i]/raw vertices"))?;
     let mut decoded = DecodedVertices::new(raw_v, &bounds);
-    let indices = read_mesh_indices(&pmt)
-        .ok_or(JmsError::MissingField("per mesh temporary[i]/raw indices"))?;
     let is_strip = mesh_is_triangle_strip(&mesh);
+    let indices = read_mesh_indices_for(&pmt, is_strip)
+        .ok_or(JmsError::MissingField("per mesh temporary[i]/raw indices"))?;
 
     let parts = mesh.field("parts").and_then(|f| f.as_block())
         .ok_or(JmsError::MissingField("meshes[i]/parts"))?;
@@ -3299,15 +3336,12 @@ fn append_instance_geometry(
         // never happen in practice).
         let subpart = match subparts.element(ii) { Some(s) => s, None => continue };
         let part_index = subpart.read_int_any("part index").unwrap_or(-1);
-        let start_i = subpart.read_int_any("index start").unwrap_or(0);
-        let count_i = subpart.read_int_any("index count").unwrap_or(0);
-        if count_i <= 0 { continue; }
         // H3: short_integer (i16, may wrap negative); H4: long_integer
         // (i32, no wrap < 2^31). See `build_geometry` for the same fix.
-        let start = index_start(start_i);
-        let count = count_i as usize;
-        if start >= indices.len() { continue; }
-        let end = (start + count).min(indices.len());
+        let start = index_start(subpart.read_int_any("index start").unwrap_or(0));
+        let count = index_count(subpart.read_int_any("index count").unwrap_or(0));
+        if count == 0 || start >= indices.len() { continue; }
+        let end = start.saturating_add(count).min(indices.len());
         let part_indices = &indices[start..end];
 
         // Resolve the shader name via parts[part_index].render method
@@ -3555,10 +3589,34 @@ const EMPTY_SECTIONS_TRAILING: &[(&str, &[&str])] = &[
 
 #[cfg(test)]
 mod tests {
+    use super::{four_vector_run, section_indices};
     use super::marker_display_name;
     use super::material_slot;
     use super::{overlay_skeleton, JmsFile, JmsNode};
     use crate::math::{RealPoint3d, RealQuaternion};
+
+    /// A section whose base index is past the index buffer draws nothing
+    /// instead of slicing backwards, and one running off the end stops there.
+    #[test]
+    fn a_section_past_the_index_buffer_draws_nothing_rather_than_panicking() {
+        let indices = [0u32, 1, 2, 3, 4, 5];
+        assert!(section_indices(&indices, 9, 1).is_empty());
+        assert_eq!(section_indices(&indices, 3, 5), &[3, 4, 5]);
+        assert_eq!(section_indices(&indices, 0, 1), &[0, 1, 2]);
+        assert!(section_indices(&indices, u32::MAX, u32::MAX).is_empty());
+    }
+
+    /// A negative `four vectors size` owns no elements, and a size running
+    /// past the block is clamped to what is left of it.
+    #[test]
+    fn a_negative_or_oversized_four_vector_count_is_clamped_to_the_block() {
+        assert_eq!(four_vector_run(Some(-1), 0, 10), 0);
+        assert_eq!(four_vector_run(Some(i128::MIN), 0, 10), 0);
+        assert_eq!(four_vector_run(Some(4), 8, 10), 2);
+        assert_eq!(four_vector_run(Some(4), 12, 10), 0);
+        assert_eq!(four_vector_run(Some(3), 2, 10), 3);
+        assert_eq!(four_vector_run(None, 0, 10), 0);
+    }
 
     /// A cell reuses only its own slot, not one whose label ends the same way
     /// (`active shield` vs `inactive shield`, from instantcover).
@@ -3904,9 +3962,15 @@ mod campaign_evolved_physics_tests {
             let drift = (wa.x - wb.x).abs() + (wa.y - wb.y).abs() + (wa.z - wb.z).abs();
             assert!(drift < 0.01, "box {} moved by {drift}", a.name);
         }
+        // A hull point is placed by the hull's own transform first, as the
+        // physics importer places it, then by its bone.
+        let in_node = |hull: &super::JmsConvex, v: crate::math::RealPoint3d| {
+            hull.translation + hull.rotation * v.as_vector()
+        };
         for (a, b) in before.convex_shapes.iter().zip(after.convex_shapes.iter()) {
             for (va, vb) in a.vertices.iter().zip(b.vertices.iter()) {
-                let (wa, wb) = (world(&before, a.parent, *va), world(&after, b.parent, *vb));
+                let (wa, wb) =
+                    (world(&before, a.parent, in_node(a, *va)), world(&after, b.parent, in_node(b, *vb)));
                 let drift = (wa.x - wb.x).abs() + (wa.y - wb.y).abs() + (wa.z - wb.z).abs();
                 assert!(drift < 0.05, "hull point of {} moved by {drift}", a.name);
             }

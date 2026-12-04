@@ -12,7 +12,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use blam_tags::collision_import::{collision_model_from_jms, CollisionOptions};
+use blam_tags::collision_import::{collision_model_from_jms, CollisionError, CollisionOptions};
 use blam_tags::collision_verify::{test_collision_model, VerifyError};
 use blam_tags::jms::JmsFile;
 use blam_tags::TagFile;
@@ -69,6 +69,8 @@ fn the_verifier_passes_tools_own_collision_models() {
     let (mut rays, mut agreed, mut grazing) = (0usize, 0usize, 0usize);
 
     let mut unusable: Vec<String> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    let mut undecoded = 0usize;
     let mut too_big = 0usize;
     for path in common::walk(&kit.tags(), "collision_model").iter().take(SAMPLE) {
         // The ground-truth side scans every surface for every ray, so the
@@ -110,12 +112,18 @@ fn the_verifier_passes_tools_own_collision_models() {
             Err(e @ VerifyError::NoUsableTree { .. }) => {
                 unusable.push(format!("{name}: {e}"));
             }
-            Err(e) => bad.push(format!("{name}: {e}")),
+            // A shipped tag the check cannot read is the check's failure,
+            // and it contributes no rays, so the ray floor below cannot see
+            // it: it is asserted on its own.
+            // A node layout the check cannot decode (Halo 2's) is a limit of
+            // the check: nothing to verify, rather than an unreadable tag.
+            Err(VerifyError::UndecodedLayout(_)) => undecoded += 1,
+            Err(e) => unreadable.push(format!("{name}: {e}")),
         }
     }
 
     eprintln!(
-        "checked {checked} shipped collision_models ({empty} with no geometry, \n         {too_big} skipped as too large for a quadratic check)"
+        "checked {checked} shipped collision_models ({empty} with no geometry, \n         {too_big} skipped as too large for a quadratic check, \n         {undecoded} in a node layout the check does not decode)"
     );
     eprintln!("  {clean} clean, {} with disagreements", bad.len());
     eprintln!("  {} tags have no usable tree at all:", unusable.len());
@@ -129,6 +137,12 @@ fn the_verifier_passes_tools_own_collision_models() {
     }
 
     assert!(checked > 0, "no shipped collision_models were checked");
+    assert!(
+        unreadable.is_empty(),
+        "the verifier could not read {} shipped collision_models:\n{}",
+        unreadable.len(),
+        unreadable.join("\n")
+    );
     // Tool's collision works in the game, so a ray that disagrees is the
     // verifier's fault, not a finding.
     //
@@ -169,6 +183,8 @@ fn what_this_importer_builds_passes_the_same_check() {
     let (mut built, mut clean) = (0usize, 0usize);
     let (mut rays, mut agreed, mut grazing) = (0usize, 0usize, 0usize);
     let mut bad: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut refused = 0usize;
 
     let mut too_big = 0usize;
     for path in common::walk(&kit.tags(), "collision_model").iter().take(SAMPLE) {
@@ -179,9 +195,30 @@ fn what_this_importer_builds_passes_the_same_check() {
         let Ok(tag) = TagFile::read(path) else { continue };
         let Some(jms) = source_jms(&tag) else { continue };
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let Ok((out, _)) = collision_model_from_jms(&jms, &schema, &opts) else { continue };
-        let Ok(bytes) = out.write_to_bytes() else { continue };
-        let Ok(back) = TagFile::read_from_bytes(&bytes) else { continue };
+        // A source the format cannot hold is a refusal, which is the
+        // importer working. Anything else that stops the build, the write
+        // or the re-read is a failure, and it contributes no rays, so it is
+        // collected and asserted rather than skipped.
+        let out = match collision_model_from_jms(&jms, &schema, &opts) {
+            Ok((out, _)) => out,
+            Err(CollisionError::TooLarge { .. } | CollisionError::TooDeep(_)) => {
+                refused += 1;
+                continue;
+            }
+            Err(e) => {
+                failed.push(format!("{name}: build: {e}"));
+                continue;
+            }
+        };
+        let back = match out.write_to_bytes().map_err(|e| e.to_string()).and_then(|bytes| {
+            TagFile::read_from_bytes(&bytes).map_err(|e| e.to_string())
+        }) {
+            Ok(back) => back,
+            Err(e) => {
+                failed.push(format!("{name}: write and re-read: {e}"));
+                continue;
+            }
+        };
 
         match test_collision_model(&back, RAYS) {
             Ok(r) => {
@@ -203,7 +240,10 @@ fn what_this_importer_builds_passes_the_same_check() {
                 }
             }
             Err(VerifyError::Empty) => {}
-            Err(e) => bad.push(format!("{name}: {e}")),
+            // A model this importer built that cannot be tested at all (no
+            // tree that reaches a leaf, a malformed block) has no rays to
+            // disagree with, so it fails outright.
+            Err(e) => failed.push(format!("{name}: verify: {e}")),
         }
     }
 
@@ -217,6 +257,13 @@ fn what_this_importer_builds_passes_the_same_check() {
     }
 
     assert!(built > 0, "nothing was built to check");
+    eprintln!("  {refused} sources refused as too large or too deep");
+    assert!(
+        failed.is_empty(),
+        "{} collision_models could not be built, written, re-read or verified:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
     // Same floor as the control, doubled: this side also carries whatever
     // the builder gets wrong, and the point is to catch that rather than
     // the sampling residual.

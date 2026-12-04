@@ -582,6 +582,15 @@ fn same_vertex(a: &WeldVertex, b: &WeldVertex, tol: &WeldTolerances, cos_limit: 
     // and two `addss` with no `sqrtss` and no division, so tool does not
     // normalise here either — it relies on the vectors already being
     // unit, which [`weld`] guarantees on the way in.
+    //
+    // Except at the bottom of the range: a limit of -1 (180 degrees, which
+    // is how the collision importer says "never split on normals") would
+    // still refuse exactly opposite normals under the strict `>`, leaving
+    // the two back-to-back faces of a two-sided plane on separate vertices
+    // whose edges never pair. At -1 every pair of normals is compatible.
+    if cos_limit <= -1.0 {
+        return true;
+    }
     let d = a.normal.i * b.normal.i + a.normal.j * b.normal.j + a.normal.k * b.normal.k;
     d.clamp(-1.0, 1.0) > cos_limit
 }
@@ -589,6 +598,20 @@ fn same_vertex(a: &WeldVertex, b: &WeldVertex, tol: &WeldTolerances, cos_limit: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under a 180-degree normal tolerance, two vertices at one point with
+    /// exactly opposite normals are one vertex: nothing splits on normals.
+    #[test]
+    fn exactly_opposite_normals_weld_under_a_180_degree_tolerance() {
+        let tol = WeldTolerances { normal_degrees: 180.0, ..WeldTolerances::precise() };
+        let mut up = v([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]);
+        let mut down = v([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0]);
+        up.texcoords.clear();
+        down.texcoords.clear();
+        let welded = weld(&[up, down], &tol);
+        assert_eq!(welded.vertices.len(), 1);
+        assert_eq!(welded.remap, vec![0, 0]);
+    }
 
     fn v(p: [f32; 3], n: [f32; 3], uv: [f32; 2]) -> WeldVertex {
         WeldVertex {

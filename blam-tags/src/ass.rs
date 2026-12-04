@@ -38,8 +38,9 @@ use std::io::{self, Write};
 use crate::api::TagStruct;
 use crate::file::TagFile;
 use crate::geometry::{
-    index_start, mesh_is_triangle_strip, read_compression_bounds_at, read_mesh_indices,
-    strip_to_list_u32, write_floats, CompressionBounds, SCALE,
+    index_count, index_start, mesh_is_triangle_strip, read_compression_bounds_at,
+    read_mesh_indices, read_mesh_indices_for, strip_to_list_u32, write_floats, CompressionBounds,
+    SCALE,
 };
 use crate::math::{RealPlane3d, RealPoint3d, RealQuaternion, RealRgbColor, RealVector3d};
 
@@ -766,7 +767,9 @@ impl AssFile {
                 let l = inst.read_vec3("left");
                 let u = inst.read_vec3("up");
                 let p = inst.read_point3d("position");
-                let rot = RealQuaternion::from_basis_columns(f, l, u);
+                // A mirrored placement has an improper basis; its mirror
+                // rides in the sign of the scale, as on the Halo 3 path.
+                let (rot, scale) = rotation_and_signed_scale(f, l, u, scale);
                 let name = inst.read_string_id("name").unwrap_or_else(|| format!("instance_{ii}"));
                 instances.push(AssInstance {
                     object_index,
@@ -1025,7 +1028,7 @@ impl AssFile {
                                 let l = placement.read_vec3("left");
                                 let u = placement.read_vec3("up");
                                 let p = placement.read_point3d("position");
-                                let rot = RealQuaternion::from_basis_columns(f, l, u);
+                                let (rot, scale) = rotation_and_signed_scale(f, l, u, scale);
                                 let parent_inst = if node_idx >= 0 {
                                     node_to_instance.get(node_idx as usize).copied()
                                         .filter(|&v| v >= 0).unwrap_or(0)
@@ -1483,21 +1486,23 @@ fn build_cluster_object(
     for pi in 0..parts.len() {
         let part = parts.element(pi).unwrap();
         let material_index = part.read_int_any("render method index").unwrap_or(0) as i32;
-        let sub_start = part.read_int_any("subpart start").unwrap_or(0);
-        let sub_count = part.read_int_any("subpart count").unwrap_or(0);
+        // H3 and ODST declare these `short_integer`, so past 32,767 they
+        // read back negative; unwrapped, as the index starts are.
+        let sub_start = index_count(part.read_int_any("subpart start").unwrap_or(0));
+        let sub_count = index_count(part.read_int_any("subpart count").unwrap_or(0));
         // Read the part's own (start, count) too as a fallback when
         // subparts isn't present or is empty for this part.
         let part_start_i = part.read_int_any("index start").unwrap_or(0);
         let part_count_i = part.read_int_any("index count").unwrap_or(0);
 
         let mut emit_range = |start_i: i128, count_i: i128| {
-            if count_i <= 0 { return; }
             // H3: short_integer (i16, may wrap negative); H4:
-            // long_integer (i32, no wrap < 2^31).
+            // long_integer (i32, no wrap < 2^31). A negative count is the
+            // same wrap, not an empty part.
             let start = index_start(start_i);
-            let count = count_i as usize;
-            if start >= indices.len() { return; }
-            let end = (start + count).min(indices.len());
+            let count = index_count(count_i);
+            if count == 0 || start >= indices.len() { return; }
+            let end = start.saturating_add(count).min(indices.len());
             let slice = &indices[start..end];
             for chunk in slice.chunks_exact(3) {
                 tri_pool.push((material_index, chunk[0], chunk[1], chunk[2]));
@@ -1506,10 +1511,8 @@ fn build_cluster_object(
 
         if let Some(sps) = subparts.as_ref() {
             if sub_count > 0 {
-                for sub_off in 0..sub_count as usize {
-                    let si = sub_start as usize + sub_off;
-                    if si >= sps.len() { break; }
-                    let sp = sps.element(si).unwrap();
+                for si in sub_start..sub_start.saturating_add(sub_count) {
+                    let Some(sp) = sps.element(si) else { break };
                     let s = sp.read_int_any("index start").unwrap_or(0);
                     let c = sp.read_int_any("index count").unwrap_or(0);
                     emit_range(s, c);
@@ -1535,10 +1538,9 @@ fn build_cluster_object(
     let mut vertices: Vec<AssVertex> = Vec::new();
     let mut triangles: Vec<AssTriangle> = Vec::with_capacity(tri_pool.len());
     for (mat, a, b, c) in tri_pool {
-        let va = remap_vertex(&mut vertex_remap, &mut vertices, &raw_v, a, bounds);
-        let vb = remap_vertex(&mut vertex_remap, &mut vertices, &raw_v, b, bounds);
-        let vc = remap_vertex(&mut vertex_remap, &mut vertices, &raw_v, c, bounds);
-        triangles.push(AssTriangle { material: mat, v: [va, vb, vc] });
+        if let Some(v) = remap_triangle(&mut vertex_remap, &mut vertices, &raw_v, [a, b, c], bounds) {
+            triangles.push(AssTriangle { material: mat, v });
+        }
     }
 
     Ok(AssObject {
@@ -1548,21 +1550,34 @@ fn build_cluster_object(
     })
 }
 
-fn remap_vertex(
+/// A triangle's three source corners as indices into `out`, adding each
+/// vertex the first time it is seen. `None` when any corner is past the raw
+/// vertices: a restart that survived as an index, or a corrupt one. The
+/// triangle is dropped then, as the JMS path drops it, rather than given a
+/// made-up vertex at the origin that draws as a spike.
+fn remap_triangle(
     map: &mut HashMap<u32, u32>,
     out: &mut Vec<AssVertex>,
     raw_v: &crate::api::TagBlock<'_>,
-    src_idx: u32,
+    corners: [u32; 3],
     bounds: &CompressionBounds,
-) -> u32 {
-    if let Some(&existing) = map.get(&src_idx) { return existing; }
-    let new_idx = out.len() as u32;
-    let v = raw_v.element(src_idx as usize)
-        .map(|e| read_vertex(&e, bounds))
-        .unwrap_or_else(default_vertex);
-    out.push(v);
-    map.insert(src_idx, new_idx);
-    new_idx
+) -> Option<[u32; 3]> {
+    if corners.iter().any(|&c| c as usize >= raw_v.len()) {
+        return None;
+    }
+    let mut v = [0u32; 3];
+    for (slot, &src_idx) in v.iter_mut().zip(&corners) {
+        *slot = match map.get(&src_idx) {
+            Some(&existing) => existing,
+            None => {
+                let new_idx = out.len() as u32;
+                out.push(read_vertex(&raw_v.element(src_idx as usize)?, bounds));
+                map.insert(src_idx, new_idx);
+                new_idx
+            }
+        };
+    }
+    Some(v)
 }
 
 fn read_vertex(v: &TagStruct<'_>, bounds: &CompressionBounds) -> AssVertex {
@@ -1628,7 +1643,9 @@ fn build_h2_section_object(section: &TagStruct<'_>, materials_count: usize) -> A
     // "strip" field name.) So read each part's range as index triples.
     let strip_idx: Vec<u32> = (0..strip.len())
         .filter_map(|k| strip.element(k))
-        .map(|e| e.read_int_any("index").unwrap_or(0) as u32)
+        // `index` is a `short_integer`: vertex 32,768 and up reads back
+        // negative and is masked back to its sixteen bits.
+        .map(|e| e.read_int_any("index").unwrap_or(0) as u16 as u32)
         .collect();
     let mut verts: Vec<AssVertex> = Vec::new();
     let mut tris: Vec<AssTriangle> = Vec::new();
@@ -1638,10 +1655,11 @@ fn build_h2_section_object(section: &TagStruct<'_>, materials_count: usize) -> A
         if material_index < 0 || (material_index as usize) >= materials_count {
             material_index = 0;
         }
-        let start = part.read_int_any("strip start index").unwrap_or(0).max(0) as usize;
-        let len = part.read_int_any("strip length").unwrap_or(0).max(0) as usize;
+        // Both `short_integer`; past 32,767 they wrap negative.
+        let start = index_start(part.read_int_any("strip start index").unwrap_or(0));
+        let len = index_count(part.read_int_any("strip length").unwrap_or(0));
         if start >= strip_idx.len() { continue; }
-        let end = (start + len).min(strip_idx.len());
+        let end = start.saturating_add(len).min(strip_idx.len());
         for tri in strip_idx[start..end].chunks_exact(3) {
             let (a, b, c) = (tri[0], tri[1], tri[2]);
             let base = verts.len() as u32;
@@ -1720,16 +1738,6 @@ fn build_collision_mesh(
         }
     }
     (verts, tris)
-}
-
-fn default_vertex() -> AssVertex {
-    AssVertex {
-        position: RealPoint3d::ZERO,
-        normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
-        color: RealRgbColor::default(),
-        node_set: Vec::new(),
-        uvs: vec![RealPoint3d::ZERO],
-    }
 }
 
 
@@ -2089,11 +2097,6 @@ fn ensure_special_material(materials: &mut Vec<AssMaterial>, marker: &str) -> us
     materials.len() - 1
 }
 
-/// Build a content-comparison key for an AssObject's MESH payload.
-/// Two definitions whose decompressed vertices+triangles are
-/// byte-identical produce the same key, so we collapse them to one
-/// shared OBJECT. Non-MESH payloads return an empty key (no
-/// dedup — lights/spheres are all kept distinct).
 /// A basis and scale as a rotation and a possibly negative scale.
 ///
 /// `from_basis_columns` assumes a proper rotation. A mirrored placement
@@ -2116,14 +2119,43 @@ fn rotation_and_signed_scale(
     }
 }
 
+/// Build a content-comparison key for an AssObject's MESH payload.
+/// Two definitions whose decompressed vertices+triangles are
+/// byte-identical produce the same key, so we collapse them to one
+/// shared OBJECT. Every vertex attribute is in the key, not only the
+/// position: two definitions with the same shape but different normals,
+/// UVs, colors or skinning are different objects, and collapsing them
+/// would give the second one's placements the first one's mapping.
+/// Non-MESH payloads return an empty key (no dedup — lights/spheres are
+/// all kept distinct).
 fn object_content_key(obj: &AssObject) -> Vec<u8> {
     match &obj.payload {
         AssObjectPayload::Mesh { vertices, triangles } => {
-            let mut key = Vec::with_capacity(vertices.len() * 12 + triangles.len() * 16);
+            let mut key = Vec::with_capacity(vertices.len() * 48 + triangles.len() * 16);
+            fn put(key: &mut Vec<u8>, x: f32) {
+                key.extend_from_slice(&x.to_le_bytes());
+            }
             for v in vertices {
-                key.extend_from_slice(&v.position.x.to_le_bytes());
-                key.extend_from_slice(&v.position.y.to_le_bytes());
-                key.extend_from_slice(&v.position.z.to_le_bytes());
+                for x in [v.position.x, v.position.y, v.position.z, v.normal.i, v.normal.j, v.normal.k]
+                {
+                    put(&mut key, x);
+                }
+                for x in [v.color.red, v.color.green, v.color.blue] {
+                    put(&mut key, x);
+                }
+                // Counts first, so attribute lists of different lengths
+                // cannot run together into the same bytes.
+                key.extend_from_slice(&(v.node_set.len() as u32).to_le_bytes());
+                for &(node, weight) in &v.node_set {
+                    key.extend_from_slice(&node.to_le_bytes());
+                    put(&mut key, weight);
+                }
+                key.extend_from_slice(&(v.uvs.len() as u32).to_le_bytes());
+                for uv in &v.uvs {
+                    for x in [uv.x, uv.y, uv.z] {
+                        put(&mut key, x);
+                    }
+                }
             }
             for t in triangles {
                 key.extend_from_slice(&t.material.to_le_bytes());
@@ -2206,14 +2238,14 @@ fn build_render_model_object(
         _ => return Ok(empty_mesh()),
     };
 
-    // u16 `raw indices` first; fall back to u32 `raw indices32` for
-    // meshes with >65k unique vertices (mirror JMS path).
-    let Some(indices) = read_mesh_indices(mesh_pmt) else { return Ok(empty_mesh()) };
-
     // render_model meshes are TRIANGLE STRIPS (default for H3 MCC),
     // unlike sbsp which is always lists. The schema enum is
     // `index buffer type` — value 5 = strip.
     let is_strip = mesh_is_triangle_strip(mesh);
+    // u16 `raw indices` first; fall back to u32 `raw indices32` for
+    // meshes with >65k unique vertices (mirror JMS path). A strip is read
+    // so its 16-bit restarts split it rather than name vertex 65,535.
+    let Some(indices) = read_mesh_indices_for(mesh_pmt, is_strip) else { return Ok(empty_mesh()) };
 
     let mut vertex_remap: HashMap<u32, u32> = HashMap::new();
     let mut vertices: Vec<AssVertex> = Vec::new();
@@ -2252,20 +2284,20 @@ fn build_render_model_object(
         // part has no subpart range.
         let part_start_i = part.read_int_any("index start").unwrap_or(0);
         let part_count_i = part.read_int_any("index count").unwrap_or(0);
-        let sub_start = part.read_int_any("subpart start").unwrap_or(0);
-        let sub_count = part.read_int_any("subpart count").unwrap_or(0);
+        let sub_start = index_count(part.read_int_any("subpart start").unwrap_or(0));
+        let sub_count = index_count(part.read_int_any("subpart count").unwrap_or(0));
         let subparts = mesh.field("subparts").and_then(|f| f.as_block());
 
         let emit_range = |start_i: i128, count_i: i128,
                            vertices: &mut Vec<AssVertex>,
                            triangles: &mut Vec<AssTriangle>,
                            vertex_remap: &mut HashMap<u32, u32>| {
-            if count_i <= 0 { return; }
             // H3: short_integer (i16, wraps negative); H4: long_integer.
+            // The count wraps the same way, so negative is not empty.
             let start = index_start(start_i);
-            let count = count_i as usize;
-            if start >= indices.len() { return; }
-            let end = (start + count).min(indices.len());
+            let count = index_count(count_i);
+            if count == 0 || start >= indices.len() { return; }
+            let end = start.saturating_add(count).min(indices.len());
             let slice = &indices[start..end];
             let tris: Vec<(u32, u32, u32)> = if is_strip {
                 strip_to_list_u32(slice)
@@ -2273,19 +2305,16 @@ fn build_render_model_object(
                 slice.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
             };
             for (a, b, c) in tris {
-                let va = remap_vertex(vertex_remap, vertices, &raw_v, a, bounds);
-                let vb = remap_vertex(vertex_remap, vertices, &raw_v, b, bounds);
-                let vc = remap_vertex(vertex_remap, vertices, &raw_v, c, bounds);
-                triangles.push(AssTriangle { material: material_index, v: [va, vb, vc] });
+                if let Some(v) = remap_triangle(vertex_remap, vertices, &raw_v, [a, b, c], bounds) {
+                    triangles.push(AssTriangle { material: material_index, v });
+                }
             }
         };
 
         if let Some(sps) = subparts.as_ref() {
             if sub_count > 0 {
-                for sub_off in 0..sub_count as usize {
-                    let si = sub_start as usize + sub_off;
-                    if si >= sps.len() { break; }
-                    let sp = sps.element(si).unwrap();
+                for si in sub_start..sub_start.saturating_add(sub_count) {
+                    let Some(sp) = sps.element(si) else { break };
                     let s = sp.read_int_any("index start").unwrap_or(0);
                     let c = sp.read_int_any("index count").unwrap_or(0);
                     emit_range(s, c, &mut vertices, &mut triangles, &mut vertex_remap);
@@ -2301,4 +2330,46 @@ fn build_render_model_object(
         xref_objectname: String::new(),
         payload: AssObjectPayload::Mesh { vertices, triangles },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one_triangle(uv_u: f32) -> AssObject {
+        let vertex = |x: f32| AssVertex {
+            position: RealPoint3d { x, y: 0.0, z: 0.0 },
+            normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            color: RealRgbColor::default(),
+            node_set: Vec::new(),
+            uvs: vec![RealPoint3d { x: uv_u, y: 0.0, z: 0.0 }],
+        };
+        AssObject {
+            xref_filepath: String::new(),
+            xref_objectname: String::new(),
+            payload: AssObjectPayload::Mesh {
+                vertices: vec![vertex(0.0), vertex(1.0), vertex(2.0)],
+                triangles: vec![AssTriangle { material: 0, v: [0, 1, 2] }],
+            },
+        }
+    }
+
+    /// Two definitions with the same positions and triangles but different
+    /// texture mapping are two objects, not one.
+    #[test]
+    fn meshes_that_differ_only_in_uvs_do_not_share_a_content_key() {
+        assert_eq!(object_content_key(&one_triangle(0.25)), object_content_key(&one_triangle(0.25)));
+        assert_ne!(object_content_key(&one_triangle(0.25)), object_content_key(&one_triangle(0.75)));
+    }
+
+    /// A mirrored basis comes out as a proper rotation with the mirror in a
+    /// negative scale.
+    #[test]
+    fn a_mirrored_basis_keeps_its_mirror_in_the_scale() {
+        let f = RealVector3d { i: -1.0, j: 0.0, k: 0.0 };
+        let l = RealVector3d { i: 0.0, j: -1.0, k: 0.0 };
+        let u = RealVector3d { i: 0.0, j: 0.0, k: -1.0 };
+        let (_, scale) = rotation_and_signed_scale(f, l, u, 2.0);
+        assert_eq!(scale, -2.0);
+    }
 }

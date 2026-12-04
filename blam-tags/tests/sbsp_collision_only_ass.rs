@@ -47,8 +47,24 @@ fn reach_sbsp() -> Option<PathBuf> {
     Some(path)
 }
 
-fn has_collision_material(ass: &AssFile) -> bool {
-    ass.materials.iter().any(|m| m.name == "@collision_only")
+/// Mesh objects whose every triangle is on the `@collision_only` marker
+/// material. The structure collision hull is always one of them; any other
+/// is a definition the collision fallback produced. Whether the marker
+/// material merely exists says nothing, because the structure hull adds it
+/// on every BSP that has collision.
+fn all_collision_objects(ass: &AssFile) -> usize {
+    let Some(coll) = ass.materials.iter().position(|m| m.name == "@collision_only") else {
+        return 0;
+    };
+    ass.objects
+        .iter()
+        .filter(|o| match &o.payload {
+            AssObjectPayload::Mesh { triangles, .. } => {
+                !triangles.is_empty() && triangles.iter().all(|t| t.material == coll as i32)
+            }
+            _ => false,
+        })
+        .count()
 }
 
 /// A BSP with no render geometry sources its definition meshes from
@@ -104,9 +120,11 @@ fn campaign_evolved_bsp_exports_instanced_collision() {
         ass.instances.len(),
         ass.objects.len()
     );
+    let from_collision = all_collision_objects(&ass);
     assert!(
-        has_collision_material(&ass),
-        "collision-sourced meshes must carry the @collision_only marker material"
+        from_collision > 1,
+        "only {from_collision} all-collision object(s): the definitions did not come from the \
+         collision fallback with the @collision_only marker material"
     );
 }
 
@@ -150,5 +168,14 @@ fn reach_bsp_still_exports_render_geometry() {
     assert!(
         render_tris > 1000,
         "expected render-sourced triangles on a Reach BSP, found {render_tris}"
+    );
+    // The render triangles above would be there whether or not the
+    // fallback also ran, since its meshes are all on the marker material.
+    // What it would add is objects made only of collision: only the
+    // structure hull may be one.
+    let from_collision = all_collision_objects(&ass);
+    assert!(
+        from_collision <= 1,
+        "{from_collision} all-collision objects: the collision fallback engaged on a BSP with render geometry"
     );
 }

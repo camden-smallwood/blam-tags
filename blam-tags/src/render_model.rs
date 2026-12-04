@@ -271,6 +271,8 @@ pub enum MeshVertexType {
     #[strum(serialize = "blendshape_skinned_uncompressed_blendshaped")] BlendshapeSkinnedUncompressedBlendshaped = 53,
     #[strum(serialize = "unused0")] Unused0 = 54,
     #[strum(serialize = "unused1")] Unused1 = 55,
+    // Reach, Halo 4 and H2A end the list with `bink` (on-disk 54 in Halo 4).
+    #[strum(serialize = "bink")] Bink = 56,
 }
 
 /// `mesh_transfer_vertex_type_definition` (char_enum). Selects which
@@ -308,6 +310,8 @@ pub enum MeshIndexBufferType {
     #[strum(serialize = "triangle fan")] TriangleFan = 4,
     #[strum(serialize = "triangle strip")] TriangleStrip = 5,
     #[strum(serialize = "quad list")] QuadList = 6,
+    // Reach, Halo 4 and H2A add `rect list` after `quad list`.
+    #[strum(serialize = "rect list")] RectList = 7,
 }
 
 /// `geometry_material_property_type` (short_enum) — 9 options.
@@ -2871,9 +2875,10 @@ where
     // transform, so global indices never appear in the vertex data. Halo 3
     // loose tags ship the block empty (their raw vertices are global);
     // Reach/H4 kits populate it on skinned meshes whenever the skeleton
-    // outgrows one hardware palette. Remapping here mirrors what
-    // `hydrate.rs` already does for the X360 packed buffers, so JMS/ASS
-    // export and previews stay unaware of the indirection.
+    // outgrows one hardware palette. This is the one place the palette is
+    // applied for the preview (`hydrate.rs` leaves the X360 packed buffers'
+    // indices palette-local too, in the same form), so the meshes come out
+    // with skeleton indices.
     let node_maps: Vec<Vec<u8>> = root
         .field_path(path_prefix)
         .and_then(|f| f.as_struct())
@@ -3189,16 +3194,16 @@ pub fn extract_decorator_subparts(tag: &TagFile) -> Option<DecoratorSubpartGeome
     if let Some(subparts) = mesh.field("subparts").and_then(|f| f.as_block()) {
         for k in 0..subparts.len() {
             let Some(sp) = subparts.element(k) else { continue };
-            let start = sp.read_int_any("index start").unwrap_or(0) as i32;
-            let count = sp.read_int_any("index count").unwrap_or(0) as i32;
-            let start = (start as i16 as u16) as usize;
-            let count = count.max(0) as usize;
-            if count == 0 {
+            let start = crate::geometry::index_start(sp.read_int_any("index start").unwrap_or(0));
+            let count = crate::geometry::index_count(sp.read_int_any("index count").unwrap_or(0));
+            // A subpart starting past the index buffer draws nothing rather
+            // than slicing backwards.
+            let end = start.saturating_add(count).min(raw_index_list.len());
+            let Some(range) = raw_index_list.get(start..end).filter(|r| !r.is_empty()) else {
                 subpart_indices.push(Vec::new());
                 continue;
-            }
-            let end = (start + count).min(raw_index_list.len());
-            let tris = strip_to_list_u32(&raw_index_list[start..end]);
+            };
+            let tris = strip_to_list_u32(range);
             subpart_indices.push(tris.into_iter().flat_map(|(a, b, c)| [a, b, c]).collect());
         }
     } else {
@@ -3244,6 +3249,22 @@ pub fn extract_per_instance_lightmap_uvs(root: &TagStruct<'_>) -> Vec<PerInstanc
         out.push(PerInstanceLightmapUvs { block_index: i, uvs });
     }
     out
+}
+
+/// Whether a water part's `count` indices fit both buffers from their bases.
+/// The count is a whole number of triangles; the sums are checked so a huge
+/// count cannot wrap past the length tests.
+fn water_part_in_range(
+    regular_base: usize,
+    water_base: usize,
+    count: usize,
+    regular_len: usize,
+    water_len: usize,
+) -> bool {
+    count != 0
+        && count % 3 == 0
+        && water_base.checked_add(count).is_some_and(|end| end <= water_len)
+        && regular_base.checked_add(count).is_some_and(|end| end <= regular_len)
 }
 
 /// Walk water-flagged parts and produce already-resolved per-triangle
@@ -3300,20 +3321,13 @@ fn read_raw_water_data(
         if !part_flags.contains(PartFlags::IsWaterSurface) {
             continue;
         }
-        let regular_base = part.read_int_any("index start").unwrap_or(0);
-        let regular_base = (regular_base as i16 as u16) as usize;
-        let count = part.read_int_any("index count").unwrap_or(0) as usize;
-        if count == 0 || count % 3 != 0 {
-            continue;
-        }
+        let regular_base = crate::geometry::index_start(part.read_int_any("index start").unwrap_or(0));
+        let count = crate::geometry::index_count(part.read_int_any("index count").unwrap_or(0));
         let Some(&water_base) = water_indices_start.get(p) else { continue };
+        if !water_part_in_range(regular_base, water_base as usize, count, raw_index_list.len(), raw_water_indices.len()) {
+            continue;
+        }
         let water_base = water_base as usize;
-        if water_base + count > raw_water_indices.len() {
-            continue;
-        }
-        if regular_base + count > raw_index_list.len() {
-            continue;
-        }
         let triangles_in_part = count / 3;
         let triangle_start = triangles.len() as u32;
         for tri in 0..triangles_in_part {
@@ -3412,6 +3426,28 @@ fn decode_render_vertex(
 mod tests {
     use super::*;
     use crate::math::{RealOrientation, RealPoint3d, RealQuaternion};
+
+    /// Reach's and Halo 4's last vertex and index buffer options resolve to a
+    /// variant instead of falling back to the default.
+    #[test]
+    fn the_reach_and_halo4_only_buffer_options_resolve_by_name() {
+        use crate::typed_enums::SchemaEnum;
+        assert_eq!(MeshVertexType::from_schema_name("bink"), Some(MeshVertexType::Bink));
+        assert_eq!(MeshIndexBufferType::from_schema_name("rect list"), Some(MeshIndexBufferType::RectList));
+    }
+
+    /// A water part whose count would run past either buffer, or whose sum
+    /// would wrap, is skipped rather than indexed.
+    #[test]
+    fn a_water_part_running_past_its_buffers_is_skipped() {
+        assert!(water_part_in_range(0, 0, 6, 6, 6));
+        assert!(!water_part_in_range(3, 0, 6, 6, 6));
+        assert!(!water_part_in_range(0, 3, 6, 6, 6));
+        assert!(!water_part_in_range(0, 0, usize::MAX - 2, 6, 6));
+        assert!(!water_part_in_range(usize::MAX, 0, 3, 6, 6));
+        assert!(!water_part_in_range(0, 0, 4, 6, 6));
+        assert!(!water_part_in_range(0, 0, 0, 6, 6));
+    }
 
 
     fn node(tx: RealPoint3d, rot: RealQuaternion) -> Node {

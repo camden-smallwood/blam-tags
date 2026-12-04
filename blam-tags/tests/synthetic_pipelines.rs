@@ -447,6 +447,55 @@ fn a_twice_placed_object_is_instanced_geometry() {
 }
 
 /// A scene with nothing to render is refused rather than written empty.
+/// What the importer reports it could not write keeps every entry it made
+/// along the way: a refused portal stays in the list beside the standing
+/// notes about what a level still lacks, rather than being replaced by them.
+#[test]
+fn a_refused_portal_stays_in_the_not_written_report() {
+    let mut ass = box_ass();
+    ass.materials.push(AssMaterial {
+        name: "+portal".into(),
+        lightmap_variant: String::new(),
+        bm_strings: Vec::new(),
+    });
+    let corner = |x: f32| AssVertex {
+        position: RealPoint3d { x, y: 0.0, z: 0.0 },
+        normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+        color: RealRgbColor { red: 1.0, green: 1.0, blue: 1.0 },
+        node_set: Vec::new(),
+        uvs: vec![RealPoint3d::default()],
+    };
+    // Two distinct corners: too few for a portal ring.
+    ass.objects.push(AssObject {
+        xref_filepath: String::new(),
+        xref_objectname: String::new(),
+        payload: AssObjectPayload::Mesh {
+            vertices: vec![corner(0.0), corner(1.0)],
+            triangles: vec![AssTriangle { material: 1, v: [0, 0, 1] }],
+        },
+    });
+    ass.instances.push(AssInstance {
+        object_index: 1,
+        name: "portal".into(),
+        unique_id: 1,
+        parent_id: -1,
+        ..Default::default()
+    });
+    let (_tag, report) = sbsp_from(&ass);
+    assert_eq!(report.portals, 1);
+    assert!(
+        report.not_written.iter().any(|line| line.starts_with("a cluster portal with 2 vertices")),
+        "{:#?}",
+        report.not_written
+    );
+    assert!(report.not_written.iter().any(|line| line == "pathfinding data"), "{:#?}", report.not_written);
+    assert!(
+        report.not_written.iter().all(|line| !line.contains('\n')),
+        "a report line carries a raw newline: {:#?}",
+        report.not_written
+    );
+}
+
 #[test]
 fn a_scene_without_render_geometry_is_refused() {
     use blam_tags::sbsp_import::{structure_bsp_from_ass, SbspError};

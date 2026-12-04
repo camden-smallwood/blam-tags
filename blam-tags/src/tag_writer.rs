@@ -34,6 +34,17 @@ pub(crate) fn try_set(element: &mut TagStructMut<'_>, field: &str, value: TagFie
     }
 }
 
+/// Set a field the output cannot do without, failing when the schema lacks
+/// it or refuses the value, rather than leaving the element zeroed.
+pub(crate) fn set_required(
+    element: &mut TagStructMut<'_>,
+    field: &str,
+    value: TagFieldData,
+) -> Result<(), MissingField> {
+    let mut f = element.field_mut(field).ok_or_else(|| MissingField(field.into()))?;
+    f.set(value).map_err(|_| MissingField(format!("{field} (does not take this value)")))
+}
+
 pub(crate) fn string_id(value: &str) -> TagFieldData {
     TagFieldData::StringId(StringIdData { string: value.to_owned() })
 }

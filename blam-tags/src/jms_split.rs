@@ -473,7 +473,16 @@ pub fn split_oversized_sections(
         if chunks > 1 {
             let region = &key.2;
             for n in 2..=chunks {
-                projected.insert(format!("{region}{n:02}"));
+                let candidate = format!("{region}{n:02}");
+                // A generated name that is already a region of its own would
+                // merge this section's overflow into that region's section
+                // (and could push it back over budget). Checked as each name
+                // is made: once inserted into the projected set it is
+                // indistinguishable from the existing one.
+                if existing_regions.contains(&candidate.to_ascii_lowercase()) {
+                    return Err(SplitError::NameCollision { name: candidate });
+                }
+                projected.insert(candidate);
             }
             plan.push((key.clone(), chunks));
         }
@@ -490,11 +499,6 @@ pub fn split_oversized_sections(
             needed: projected.len(),
             limit: budget.max_regions,
         });
-    }
-    for name in projected.difference(&existing_regions) {
-        if existing_regions.contains(name) {
-            return Err(SplitError::NameCollision { name: name.clone() });
-        }
     }
 
     // Apply. For each over-budget section, order its triangles for
@@ -870,6 +874,25 @@ mod tests {
         let total: f32 = spans.values().map(|(lo, hi)| hi - lo).sum();
         let whole = 80_000.0f32;
         assert!(total < whole * 1.5, "regions overlap heavily: {total} vs {whole}");
+    }
+
+    /// A generated region name that already exists is refused, not merged
+    /// into the existing region.
+    #[test]
+    fn a_generated_region_name_that_already_exists_is_a_collision() {
+        let budget = SplitBudget {
+            vertices_per_triangle: 1.0,
+            indices_per_triangle: 1.0,
+            ..Default::default()
+        };
+        let mut jms = model(40_000, "(0) default hull");
+        jms.materials.push(JmsMaterial { name: "other".into(), material_name: "(0) default hull02".into() });
+        let b = jms.vertices.len() as u32;
+        jms.vertices.extend(jms.vertices[..3].to_vec());
+        jms.triangles.push(JmsTriangle { material: 1, v: [b, b + 1, b + 2], region: 0 });
+        let err = split_oversized_sections(&mut jms, &budget).unwrap_err();
+        assert!(matches!(&err, SplitError::NameCollision { name } if name == "hull02"), "got {err:?}");
+        assert_eq!(jms.materials.len(), 2, "nothing was modified on the way to failing");
     }
 
     #[test]

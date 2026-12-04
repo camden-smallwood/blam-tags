@@ -27,12 +27,18 @@
 //!   `max(|duv1|, |duv2|) * 1e-6 > |det|` — a relative guard on top of
 //!   the absolute one, which catches a large triangle with a nearly
 //!   degenerate UV mapping;
-//! * accumulation across a vertex's triangles is **completely
-//!   unweighted** — no area or angle term;
+//! * accumulation across a vertex's triangles sums each triangle's raw
+//!   `dP/du` and `dP/dv` — no area or angle factor, though the vectors are
+//!   not normalised first, so a triangle stretched in UV space counts by
+//!   its `|dP/du|`;
 //! * Gram-Schmidt against the normal: `T = normalize(S − n·dot(n, S))`;
-//! * the binormal is **stored, not reconstructed** from `cross(n, t) * w`,
-//!   and handedness is applied by **swapping the two vectors** rather
-//!   than by a sign.
+//! * the bitangent is **reconstructed** as `cross(n, t)`, negated when the
+//!   accumulated `dP/dv` points the other way: the accumulated vector
+//!   supplies only the handedness sign.
+//!
+//! These describe what this code does. Whether `tool.exe` stores its
+//! bitangent rather than reconstructing it has not been re-checked against
+//! the binary here.
 
 use crate::math::{RealPoint2d, RealPoint3d, RealVector3d};
 
@@ -115,8 +121,8 @@ pub fn build(
             (duv1[0] * e2[2] - duv2[0] * e1[2]) * r,
         ];
 
-        // Unweighted: no area or angle term. A large triangle counts the
-        // same as a small one.
+        // No area or angle term, but `t` and `b` are not normalised either:
+        // each triangle contributes its own `dP/du`, `dP/dv` lengths.
         for &i in &[i0, i1, i2] {
             for k in 0..3 {
                 acc_t[i][k] += t[k];
@@ -133,8 +139,9 @@ pub fn build(
         .collect()
 }
 
-/// Gram-Schmidt the accumulated vectors against the normal, and apply
-/// handedness by swapping rather than by a sign.
+/// Gram-Schmidt the accumulated tangent against the normal, then rebuild
+/// the bitangent as `cross(n, t)`, negated when the accumulated bitangent
+/// disagrees with it (a mirrored UV mapping).
 fn orthonormalise(n: RealVector3d, t: [f32; 3], b: [f32; 3]) -> TangentBasis {
     let dot = n.i * t[0] + n.j * t[1] + n.k * t[2];
     let proj = [t[0] - n.i * dot, t[1] - n.j * dot, t[2] - n.k * dot];
@@ -163,7 +170,7 @@ fn orthonormalise(n: RealVector3d, t: [f32; 3], b: [f32; 3]) -> TangentBasis {
 
     // The bitangent that is consistent with the surface, then handedness:
     // if the accumulated dP/dv disagrees with cross(n, t), the basis is
-    // mirrored and the two vectors swap.
+    // mirrored and the bitangent is negated.
     let cross_nt = RealVector3d {
         i: n.j * tangent.k - n.k * tangent.j,
         j: n.k * tangent.i - n.i * tangent.k,
@@ -225,7 +232,7 @@ mod tests {
                 (bt.i * bt.i + bt.j * bt.j + bt.k * bt.k - 1.0).abs() < 1e-5,
                 "bitangent not unit"
             );
-            assert!(t.i * n.i + t.j * n.j + t.k * n.k < 1e-5, "tangent not perpendicular to n");
+            assert!((t.i * n.i + t.j * n.j + t.k * n.k).abs() < 1e-5, "tangent not perpendicular to n");
             // cross(t, bt) should be the normal for a right-handed basis.
             let c = [
                 t.j * bt.k - t.k * bt.j,
@@ -283,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn accumulation_is_unweighted() {
+    fn accumulation_has_no_area_term() {
         // Two triangles of very different area meeting at a vertex, with
         // opposing U directions. Unweighted accumulation cancels them;
         // an area-weighted one would be dominated by the big triangle.
@@ -299,8 +306,10 @@ mod tests {
         let tri = vec![[0u32, 1, 2], [0, 3, 4]];
         let b = build(&pos, &nrm, &tex, &tri);
         // Vertex 0 sees both; the small triangle's +U and the large
-        // triangle's -U cancel, so the result must not simply follow the
-        // large one.
-        assert!(b[0].tangent.i.is_finite());
+        // triangle's -U are both unit `dP/du` and cancel, leaving the
+        // fallback basis (-Y for a +Z normal). Area weighting would follow
+        // the large triangle to -X instead.
+        let t = b[0].tangent;
+        assert!(t.i.abs() < 1e-5 && (t.j + 1.0).abs() < 1e-5, "followed a triangle by its area: {t:?}");
     }
 }

@@ -66,6 +66,8 @@ pub enum SbspError {
     TooManyIndices { object: usize, indices: usize },
     /// A mesh has more vertices than a signed-word index can name.
     TooManyVertices { object: usize, vertices: usize },
+    /// A mesh triangle names a vertex past the end of its object's list.
+    BadVertexIndex { object: usize, index: u32, vertices: usize },
 }
 
 impl From<crate::tag_writer::MissingField> for SbspError {
@@ -87,6 +89,10 @@ impl std::fmt::Display for SbspError {
             Self::TooManyVertices { object, vertices } => write!(
                 f,
                 "object {object} has {vertices} vertices, over the 32,767 an index can name without going negative in a signed word"
+            ),
+            Self::BadVertexIndex { object, index, vertices } => write!(
+                f,
+                "object {object} has a triangle naming vertex {index}, but only {vertices} vertices"
             ),
         }
     }
@@ -201,8 +207,10 @@ pub struct SbspOptions {
     ///
     /// On. A prop placed a hundred times is one definition and a hundred
     /// placements, which is what instancing is for and what the tag
-    /// expects; turning this off treats every authored mesh as its own
-    /// cluster, which is still a correct scene but a much larger one.
+    /// expects. Turning this off treats every authored mesh as its own
+    /// cluster baked at its *first* placement: an object placed more than
+    /// once keeps only that one copy, and the report's `not_written` says
+    /// how many placements were dropped.
     ///
     /// Verified by placing the scene rather than by matching objects one
     /// to one. Those are not the same claim: the trip through world
@@ -253,6 +261,13 @@ pub fn structure_bsp_from_ass_with(
         if vertices.is_empty() || triangles.is_empty() {
             continue;
         }
+        // The text parser refuses these, but an `AssFile` can be built in
+        // code, and everything below indexes the object's vertices by them.
+        if let Some(&index) =
+            triangles.iter().flat_map(|t| t.v.iter()).find(|&&v| v as usize >= vertices.len())
+        {
+            return Err(SbspError::BadVertexIndex { object: i, index, vertices: vertices.len() });
+        }
         with_geometry += 1;
         // A mesh's role is its material's, and a marker material means
         // the geometry belongs somewhere other than the render path.
@@ -296,6 +311,11 @@ pub fn structure_bsp_from_ass_with(
     } else {
         Default::default()
     };
+    if !opts.instanced_geometry {
+        if let Some(line) = dropped_placements_note(&authored, &placements) {
+            report.not_written.push(line);
+        }
+    }
     let bake: Vec<Option<Placement>> = meshes
         .iter()
         .map(|(object, _, _)| {
@@ -464,23 +484,79 @@ pub fn structure_bsp_from_ass_with(
     // What a level still needs that this does not author. Kept honest
     // as each piece lands: portals are written now, so only the
     // partition they divide is missing.
-    report.not_written = [
-        "a leaf partition that follows the portals (leaves are filed by
-\n         nearest cluster geometry instead, which agrees with tool on
-\n         91-98% of leaves and leaves about half the portals dividing
-\n         one cluster from itself)",
-        "pathfinding data",
-        "lightmap-facing data (per-vertex lighting, PRT, lightmap texcoords)",
-        "weather, atmosphere, sound and camera FX palettes",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
+    // Extended, not assigned: everything pushed above (a refused collision
+    // BSP, dropped meshes, a missing partition) has to reach the caller too.
+    report.not_written.extend(
+        [
+            "a leaf partition that follows the portals (leaves are filed by \
+             nearest cluster geometry instead, which agrees with tool on \
+             91-98% of leaves and leaves about half the portals dividing \
+             one cluster from itself)",
+            "pathfinding data",
+            "lightmap-facing data (per-vertex lighting, PRT, lightmap texcoords)",
+            "weather, atmosphere, sound and camera FX palettes",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned()),
+    );
     if !opts.instanced_geometry {
         report.not_written.push("instanced geometry (turned off for this build)".into());
     }
 
     Ok((tag, report))
+}
+
+/// With instancing off, each render mesh becomes one cluster baked at its
+/// first placement, so every further placement of the same object is not
+/// written. Says how many, or `None` when every object is placed once.
+fn dropped_placements_note<V>(
+    authored: &[usize],
+    placements: &std::collections::BTreeMap<usize, Vec<V>>,
+) -> Option<String> {
+    let mut objects = 0usize;
+    let mut dropped = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    for object in authored {
+        if !seen.insert(*object) {
+            continue;
+        }
+        if let Some(list) = placements.get(object).filter(|list| list.len() > 1) {
+            objects += 1;
+            dropped += list.len() - 1;
+        }
+    }
+    (dropped > 0).then(|| {
+        format!(
+            "{dropped} placements of {objects} objects placed more than once (instanced geometry \
+             is off, so each such object is baked once, at its first placement)"
+        )
+    })
+}
+
+/// One point per position, at the collision path's own tolerances (positions
+/// only; collision does not split on normals), with the triangles renumbered
+/// onto them.
+fn weld_collision_soup(
+    positions: &[RealPoint3d],
+    tris: &[([u32; 3], i16)],
+) -> (Vec<RealPoint3d>, Vec<([u32; 3], i16)>) {
+    let source: Vec<crate::weld::WeldVertex> = positions
+        .iter()
+        .map(|&position| crate::weld::WeldVertex {
+            position,
+            normal: Default::default(),
+            texcoords: Vec::new(),
+            influences: Vec::new(),
+            color: None,
+        })
+        .collect();
+    let welded = crate::weld::weld(&source, &crate::collision_import::CollisionOptions::default().weld);
+    let positions = welded.vertices.iter().map(|vertex| vertex.position).collect();
+    let tris = tris
+        .iter()
+        .map(|(corners, material)| (corners.map(|corner| welded.remap[corner as usize]), *material))
+        .collect();
+    (positions, tris)
 }
 
 /// Build and write the sealed world from the collision-marked meshes.
@@ -520,6 +596,14 @@ fn write_structure_collision(
             ));
         }
     }
+
+    // Welded first, as the collision_model path is. An ASS vertex is split by
+    // normal and texcoord, and every mesh brings its own copy of a corner it
+    // shares with the next, so the soup as gathered shares no edge at all:
+    // nothing could merge into a polygon, every triangle stayed a surface
+    // with three edges of its own, and a level Tool fits in the small format
+    // (bunkerworld: 41,710 edges) came out at 89,721 and was refused.
+    let (positions, tris) = weld_collision_soup(&positions, &tris);
 
     let planes: Vec<([f32; 3], f32)> = portals
         .iter()
@@ -2202,3 +2286,21 @@ mod split_tests {
     }
 }
 
+#[cfg(test)]
+mod placement_tests {
+    use super::dropped_placements_note;
+    use std::collections::BTreeMap;
+
+    /// With instancing off, an object placed three times loses two of its
+    /// placements, and the report has to say so.
+    #[test]
+    fn placements_dropped_with_instancing_off_are_reported() {
+        let mut placements: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        placements.insert(0, vec![1, 2, 3]);
+        placements.insert(1, vec![4]);
+        let note = dropped_placements_note(&[0, 0, 1], &placements).expect("a note");
+        assert!(note.starts_with("2 placements of 1 objects"), "{note}");
+        placements.insert(0, vec![1]);
+        assert_eq!(dropped_placements_note(&[0, 1], &placements), None);
+    }
+}

@@ -97,7 +97,7 @@ impl std::error::Error for HydrateError {}
 /// table used by the vertex-type survey, but stored as
 /// struct-paths (where `api resource` and `meshes` siblings live)
 /// rather than mesh-block paths.
-fn geometry_struct_paths(group_tag: u32) -> &'static [&'static str] {
+pub(crate) fn geometry_struct_paths(group_tag: u32) -> &'static [&'static str] {
     match &group_tag.to_be_bytes() {
         b"mode" | b"sbsp" | b"pmdf" | b"iimz" => &["render geometry"],
         b"impo" => &["geometry"],
@@ -254,50 +254,23 @@ fn build_plan(
         return Ok(Some(GeometryPlan { path, meshes: Vec::new() }));
     };
 
-    // Pre-read per-mesh node maps in parallel with the mesh block.
-    // Skinned vertex buffers store mesh-LOCAL node indices (0..local_max);
-    // author-format JMS / MCC PC tags expect global skeleton indices.
-    // We remap here so downstream JMS export Just Works.
-    let node_maps = read_per_mesh_node_maps(&rg, meshes.len());
-
+    // Skinned vertex buffers store mesh-LOCAL node indices, and they are
+    // written to `raw vertices` as they are, with `per mesh node map` left
+    // in place. That is the MCC PC form, and every reader (the JMS, ASS and
+    // preview paths) applies the node map itself. Remapping here as well
+    // sent each influence through the map twice, onto the wrong bone.
     let mut items = Vec::with_capacity(meshes.len());
-    for (i, mesh) in meshes.iter().enumerate() {
-        let node_map = node_maps.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
-        items.push(decode_mesh(&mesh, &resource, primary, node_map)?);
+    for mesh in meshes.iter() {
+        items.push(decode_mesh(&mesh, &resource, primary)?);
     }
 
     Ok(Some(GeometryPlan { path, meshes: items }))
-}
-
-/// Walk `render_geometry/per mesh node map[*]/node map[*]/node index`
-/// into a `Vec<Vec<i16>>`. Outer index = mesh index; inner index =
-/// the mesh-local node index from a skinned vertex's blend_indices
-/// byte; value = the global skeleton node index. Returns an empty
-/// vec if the block is absent (non-skinned tags).
-fn read_per_mesh_node_maps(rg: &TagStruct<'_>, mesh_count: usize) -> Vec<Vec<i16>> {
-    let mut out = vec![Vec::new(); mesh_count];
-    let Some(pmnm) = rg.field("per mesh node map").and_then(|f| f.as_block()) else {
-        return out;
-    };
-    for i in 0..pmnm.len().min(mesh_count) {
-        let Some(elem) = pmnm.element(i) else { continue; };
-        let Some(map) = elem.field("node map").and_then(|f| f.as_block()) else { continue; };
-        let mut row = Vec::with_capacity(map.len());
-        for j in 0..map.len() {
-            let Some(e) = map.element(j) else { row.push(-1); continue; };
-            let v = e.read_int_any("node index").unwrap_or(-1) as i64;
-            row.push(v as i16);
-        }
-        out[i] = row;
-    }
-    out
 }
 
 fn decode_mesh(
     mesh: &TagStruct<'_>,
     resource: &RenderGeometryResource,
     primary: &[u8],
-    node_map: &[i16],
 ) -> Result<MeshPlanItem, HydrateError> {
     let vbi0 = read_vbi_slot(mesh, 0);
     let ibi: i64 = mesh.read_int_any("index buffer index").unwrap_or(-1) as i64;
@@ -345,7 +318,7 @@ fn decode_mesh(
             size: vbsz,
             available: primary.len(),
         })?;
-    let mut vertices = decode_vertex_buffer(vertex_type, vb.vertex_count, vb.stride, vbytes)
+    let vertices = decode_vertex_buffer(vertex_type, vb.vertex_count, vb.stride, vbytes)
         .map_err(|e| HydrateError::VertexDecodeFailed {
             vertex_type,
             stride: vb.stride,
@@ -353,23 +326,6 @@ fn decode_mesh(
             available: vbytes.len(),
             reason: e.to_string(),
         })?;
-
-    // For skinned formats: remap mesh-LOCAL blend_indices to global
-    // skeleton indices via per_mesh_node_map. JMS / MCC PC tags carry
-    // global indices in raw_vertices; doing the remap here keeps
-    // downstream consumers unaware of the X360 indirection.
-    if matches!(
-        vertex_type,
-        MeshVertexType::Skinned | MeshVertexType::SkinnedCompressed
-    ) && !node_map.is_empty()
-    {
-        for v in vertices.iter_mut() {
-            for (local, _) in v.node_sets.iter_mut() {
-                let li = *local as usize;
-                *local = node_map.get(li).copied().unwrap_or(-1);
-            }
-        }
-    }
 
     let (indices, is_index32) = if ibi < 0 {
         (Vec::new(), false)

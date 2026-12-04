@@ -146,24 +146,33 @@ fn shipped_structure_bsps_survive_a_write_and_read() {
     let (mut objects, mut vertices, mut triangles) = (0usize, 0usize, 0usize);
 
     for path in common::walk(&kit.tags(), "scenario_structure_bsp").iter().take(limit) {
+        // Only a tag that cannot be read is out of scope. The export, the
+        // write and the text are the code under test, so their failures are
+        // failures, not skips.
         let Ok(tag) = TagFile::read(path) else {
             skipped += 1;
             continue;
         };
-        let Ok(original) = AssFile::from_scenario_structure_bsp(&tag) else {
-            skipped += 1;
-            continue;
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let original = match AssFile::from_scenario_structure_bsp(&tag) {
+            Ok(original) => original,
+            Err(e) => {
+                bad.push(format!("{name}: export failed: {e}"));
+                continue;
+            }
         };
         let mut text: Vec<u8> = Vec::new();
-        if original.write(&mut text).is_err() {
-            skipped += 1;
+        if let Err(e) = original.write(&mut text) {
+            bad.push(format!("{name}: write failed: {e}"));
             continue;
         }
-        let Ok(src) = String::from_utf8(text) else {
-            skipped += 1;
-            continue;
+        let src = match String::from_utf8(text) {
+            Ok(src) => src,
+            Err(e) => {
+                bad.push(format!("{name}: the writer emitted non-UTF-8: {e}"));
+                continue;
+            }
         };
-        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
 
         match blam_tags::ass_parse::parse(&src) {
             Ok((back, version)) => {
