@@ -241,6 +241,91 @@ def test_non_block_field_is_not_a_block():
     assert _tag().root().field("jump velocity").as_block() is None
 
 
+
+def _assert_stale(label, thunk):
+    try:
+        thunk()
+    except bt.StaleHandleError:
+        pass
+    else:
+        raise AssertionError(f"{label} handle should have gone stale")
+
+
+def test_a_descended_handle_goes_stale_when_its_block_is_edited():
+    """`descend` builds its path from the typed text, which carries no field
+    ordinals; the staleness check compares ordinals, so the typed path has to
+    be rebuilt in the resolved form or an edit made through `field()` handles
+    never reaches it."""
+    tag = _tag()
+    block = _seats(tag)
+    block.add()
+    block.add()
+    element = tag.root().descend("unit/seats[1]")
+
+    block.insert(0)
+
+    _assert_stale("descended element", lambda: element.name)
+
+
+def test_a_descended_block_with_no_index_names_element_zero():
+    """The resolver steps into element 0 of a block named with no `[n]`, so the
+    handle is inside that element and must go stale when the block changes."""
+    tag = _tag()
+    block = _seats(tag)
+    block.add()
+    element = tag.root().descend("unit/seats")
+
+    block.insert(0)
+
+    _assert_stale("defaulted element", lambda: element.name)
+
+
+def test_a_field_path_handle_starts_at_the_current_edit_count():
+    """A child handle is resolved against current data, so an edit that
+    happened before it was made must not make it stale."""
+    tag = _tag()
+    root = tag.root()
+    block = _seats(tag)
+    block.add()
+    block.insert(0)
+
+    label = root.field_path(block.path + "[0]/label")
+
+    assert label is not None
+    label.value  # must not raise
+
+
+def _first_array(struct, depth=0):
+    if depth > 4:
+        return None
+    for field in struct.fields():
+        array = field.as_array()
+        if array is not None and len(array) >= 2:
+            return array
+        nested = field.as_struct()
+        if nested is not None:
+            found = _first_array(nested, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def test_swapping_array_elements_invalidates_handles_into_them():
+    """An array swap leaves the length alone, but a handle into one element
+    would otherwise silently read whatever moved there."""
+    tag = _tag()
+    array = _first_array(tag.root())
+    if array is None:
+        print("  skip: the biped schema has no array of two or more elements")
+        return
+    element = array[0]
+
+    array.swap(0, 1)
+
+    _assert_stale("array element", lambda: element.name)
+    len(array)  # the array handle itself stays valid
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

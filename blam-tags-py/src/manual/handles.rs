@@ -24,7 +24,9 @@
 //! hold a handle to element 5, delete element 2, and the path now addresses a
 //! *different* element rather than failing.
 //!
-//! [`TagFile`] therefore records the path of every structural edit. A handle
+//! [`TagFile`] therefore records the anchor and path of every structural edit,
+//! and attaching or dropping a whole anchor stream counts as an edit at that
+//! anchor's root. A handle
 //! captures how many edits had happened when it was made, and refuses to
 //! resolve if any later edit landed on a block that *contains* it. The
 //! containment test is what keeps this usable: adding an element to
@@ -88,17 +90,33 @@ fn base_struct_mut(file: &mut PyTagFile, anchor: Anchor) -> PyResult<TagStructMu
     })
 }
 
+/// One structural edit: where it landed, as an anchor and a path from it.
+/// Paths from different anchors name different structs even when they read
+/// the same, so the anchor is part of the edit's identity.
+pub struct Edit {
+    anchor: Anchor,
+    path: TagFieldPath,
+}
+
 /// A parsed Halo tag file.
 ///
 /// Hand-written rather than generated because it carries the generation
 /// counter the facade handles validate against.
 #[pyclass(name = "TagFile", module = "blam_tags")]
-pub struct PyTagFile(pub TagFile, pub Vec<TagFieldPath>);
+pub struct PyTagFile(pub TagFile, pub Vec<Edit>);
 
 impl PyTagFile {
-    /// Record a structural edit at `path`, invalidating handles inside it.
-    fn record_edit(&mut self, path: TagFieldPath) {
-        self.1.push(path);
+    /// Record a structural edit at `path` under `anchor`, invalidating
+    /// handles inside it.
+    fn record_edit(&mut self, anchor: Anchor, path: TagFieldPath) {
+        self.1.push(Edit { anchor, path });
+    }
+
+    /// Record that `anchor`'s whole stream was attached or dropped. Every
+    /// handle into it, the anchor's own root included, now names a struct
+    /// that is gone or a different one.
+    fn record_anchor_replaced(&mut self, anchor: Anchor) {
+        self.record_edit(anchor, TagFieldPath::new());
     }
 
     /// Build a struct handle rooted at `anchor` if that struct exists.
@@ -140,8 +158,11 @@ impl PyTagFile {
     }
 
     /// Parse a complete tag file already held in memory.
+    ///
+    /// Takes the `bytes` (or `bytearray`) buffer as it is: extracting a
+    /// `Vec<u8>` would convert a multi-megabyte tag one Python int at a time.
     #[staticmethod]
-    fn read_from_bytes(bytes: Vec<u8>) -> PyResult<Self> {
+    fn read_from_bytes(bytes: pyo3::pybacked::PyBackedBytes) -> PyResult<Self> {
         let tag =
             TagFile::read_from_bytes(&bytes).map_err(|e| TagReadError::new_err(e.to_string()))?;
         Ok(Self(tag, Vec::new()))
@@ -179,36 +200,45 @@ impl PyTagFile {
     fn add_dependency_list(&mut self, schema_path: std::path::PathBuf) -> PyResult<()> {
         self.0
             .add_dependency_list(schema_path)
-            .map_err(|e| BlamTagsError::new_err(e.to_string()))
+            .map_err(|e| BlamTagsError::new_err(e.to_string()))?;
+        self.record_anchor_replaced(Anchor::DependencyList);
+        Ok(())
     }
 
     /// Drop the dependency-list stream, if present.
     fn remove_dependency_list(&mut self) {
         self.0.remove_dependency_list();
+        self.record_anchor_replaced(Anchor::DependencyList);
     }
 
     /// Attach an import-info stream built from a JSON schema.
     fn add_import_info(&mut self, schema_path: std::path::PathBuf) -> PyResult<()> {
         self.0
             .add_import_info(schema_path)
-            .map_err(|e| BlamTagsError::new_err(e.to_string()))
+            .map_err(|e| BlamTagsError::new_err(e.to_string()))?;
+        self.record_anchor_replaced(Anchor::ImportInfo);
+        Ok(())
     }
 
     /// Drop the import-info stream, if present.
     fn remove_import_info(&mut self) {
         self.0.remove_import_info();
+        self.record_anchor_replaced(Anchor::ImportInfo);
     }
 
     /// Attach an asset-depot-storage stream built from a JSON schema.
     fn add_asset_depot_storage(&mut self, schema_path: std::path::PathBuf) -> PyResult<()> {
         self.0
             .add_asset_depot_storage(schema_path)
-            .map_err(|e| BlamTagsError::new_err(e.to_string()))
+            .map_err(|e| BlamTagsError::new_err(e.to_string()))?;
+        self.record_anchor_replaced(Anchor::AssetDepotStorage);
+        Ok(())
     }
 
     /// Drop the asset-depot-storage stream, if present.
     fn remove_asset_depot_storage(&mut self) {
         self.0.remove_asset_depot_storage();
+        self.record_anchor_replaced(Anchor::AssetDepotStorage);
     }
 
     /// The tag's root struct — the entry point for all field access.
@@ -271,10 +301,24 @@ impl PyTagFile {
 /// Only edits landing on a *containing* block matter. The block handle itself
 /// stays valid — its contents shifted, not its identity — but anything
 /// addressing a particular element of it does not.
-fn check_generation(file: &PyTagFile, captured: usize, path: &TagFieldPath) -> PyResult<()> {
-    for edit in file.1.iter().skip(captured) {
-        if !edit.is_ancestor_of(path) {
+fn check_generation(
+    file: &PyTagFile,
+    captured: usize,
+    anchor: Anchor,
+    path: &TagFieldPath,
+) -> PyResult<()> {
+    for Edit { anchor: edited, path: edit } in file.1.iter().skip(captured) {
+        if *edited != anchor || !edit.is_ancestor_of(path) {
             continue;
+        }
+        // An edit at the anchor's root replaced the whole stream.
+        if edit.segments.is_empty() {
+            return Err(StaleHandleError::new_err(format!(
+                "handle {:?} was created before the {} stream was attached or \
+                 dropped; re-resolve it from the tag",
+                path.to_string(),
+                anchor.label()
+            )));
         }
         // `with_index` marks an element by subscripting the block's own last
         // segment rather than adding one, so `seats` and `seats[0]` have the
@@ -296,6 +340,49 @@ fn check_generation(file: &PyTagFile, captured: usize, path: &TagFieldPath) -> P
         }
     }
     Ok(())
+}
+
+/// Rebuild a typed path, relative to `start`, in the form every other handle
+/// constructor uses: each segment names the field the resolver actually
+/// reached by clean name and ordinal, and each block or array stepped into
+/// carries the element it stepped into, element 0 when none was typed.
+///
+/// The staleness check compares paths segment by segment, ordinals and
+/// element indices included, so a handle built from the typed text (no
+/// ordinal, no index where the resolver defaulted one) would not be seen as
+/// inside a block that a handle built from `field()` edits, nor the other way
+/// round. With `descend` the last segment is stepped into as well; otherwise
+/// it names the field and keeps no index. `None` when the path does not
+/// resolve.
+fn canonical_path(start: TagStruct<'_>, path: &str, descend: bool) -> Option<TagFieldPath> {
+    // Descending nowhere stays put, as the engine's `descend` does.
+    if path.split('/').all(str::is_empty) {
+        return descend.then(TagFieldPath::new);
+    }
+    let typed = TagFieldPath::parse(path);
+    let count = typed.segments.len();
+    if count == 0 {
+        return descend.then(TagFieldPath::new);
+    }
+    let mut out = TagFieldPath::new();
+    let mut current = start;
+    for (i, segment) in typed.segments.into_iter().enumerate() {
+        let last = i + 1 == count;
+        let one = TagFieldPath { segments: vec![segment.clone()] };
+        let field = current.field_path_at(&one)?;
+        out.push_field(&field);
+        if last && !descend {
+            break;
+        }
+        let steps_into_element = field.as_block().is_some() || field.as_array().is_some();
+        let index = steps_into_element.then(|| segment.index.unwrap_or(0));
+        if let Some(seg) = out.segments.last_mut() {
+            seg.index = index;
+        }
+        let step = TagFieldPath { segments: out.segments.last().cloned().into_iter().collect() };
+        current = current.descend_path(&step)?;
+    }
+    Some(out)
 }
 
 /// Resolve a struct handle's path against its anchor.
@@ -328,7 +415,7 @@ impl PyTagStruct {
     #[getter]
     fn name(&self, py: Python<'_>) -> PyResult<String> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(resolve_struct(&file, self.anchor, &self.path)?.name().to_string())
     }
 
@@ -336,7 +423,7 @@ impl PyTagStruct {
     #[getter]
     fn size(&self, py: Python<'_>) -> PyResult<usize> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(resolve_struct(&file, self.anchor, &self.path)?.size())
     }
 
@@ -350,14 +437,14 @@ impl PyTagStruct {
     #[getter]
     fn raw<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(PyBytes::new(py, resolve_struct(&file, self.anchor, &self.path)?.raw()))
     }
 
     /// The names of this struct's fields, in declaration order.
     fn field_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(resolve_struct(&file, self.anchor, &self.path)?
             .field_names()
             .map(str::to_string)
@@ -370,7 +457,7 @@ impl PyTagStruct {
     /// struct's: this handle just validated, so its children start fresh.
     fn fields(&self, py: Python<'_>) -> PyResult<Vec<PyTagField>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let s = resolve_struct(&file, self.anchor, &self.path)?;
         Ok(s.fields()
             .map(|f| PyTagField {
@@ -386,7 +473,7 @@ impl PyTagStruct {
     /// [`fields`] omits. Useful for byte-level layout investigation.
     fn fields_all(&self, py: Python<'_>) -> PyResult<Vec<PyTagField>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let s = resolve_struct(&file, self.anchor, &self.path)?;
         Ok(s.fields_all()
             .map(|f| PyTagField {
@@ -401,7 +488,7 @@ impl PyTagStruct {
     /// Resolve one field by name. Returns `None` if there is no such field.
     fn field(&self, py: Python<'_>, name: &str) -> PyResult<Option<PyTagField>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let s = resolve_struct(&file, self.anchor, &self.path)?;
         Ok(s.field(name).map(|f| PyTagField {
             tag: self.tag.clone_ref(py),
@@ -414,46 +501,36 @@ impl PyTagStruct {
     /// Resolve a `/`-separated field path relative to this struct.
     fn field_path(&self, py: Python<'_>, path: &str) -> PyResult<Option<PyTagField>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let s = resolve_struct(&file, self.anchor, &self.path)?;
-        let Some(f) = s.field_path(path) else {
+        let Some(relative) = canonical_path(s, path, false) else {
             return Ok(None);
         };
-        // Re-render rather than concatenating strings: the resolver's own
-        // ordinal-qualified form is what stays valid amongst same-named
-        // siblings.
-        let parsed = TagFieldPath::parse(path);
         let mut full = self.path.clone();
-        for seg in parsed.segments.iter().take(parsed.segments.len().saturating_sub(1)) {
-            full.segments.push(seg.clone());
-        }
-        full.push_field(&f);
+        full.segments.extend(relative.segments);
         Ok(Some(PyTagField {
             tag: self.tag.clone_ref(py),
             path: full,
             anchor: self.anchor,
-            generation: self.generation,
+            generation: file.1.len(),
         }))
     }
 
     /// Descend a `/`-separated path to a nested struct (not a field).
     fn descend(&self, py: Python<'_>, path: &str) -> PyResult<Option<PyTagStruct>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let s = resolve_struct(&file, self.anchor, &self.path)?;
-        let Some(_) = s.descend(path) else {
+        let Some(relative) = canonical_path(s, path, true) else {
             return Ok(None);
         };
-        let parsed = TagFieldPath::parse(path);
         let mut full = self.path.clone();
-        for seg in parsed.segments.iter() {
-            full.segments.push(seg.clone());
-        }
+        full.segments.extend(relative.segments);
         Ok(Some(PyTagStruct {
             tag: self.tag.clone_ref(py),
             path: full,
             anchor: self.anchor,
-            generation: self.generation,
+            generation: file.1.len(),
         }))
     }
 
@@ -493,7 +570,7 @@ impl PyTagField {
     #[getter]
     fn name(&self, py: Python<'_>) -> PyResult<String> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(field_of!(file, self).name().to_string())
     }
 
@@ -501,7 +578,7 @@ impl PyTagField {
     #[getter]
     fn clean_name(&self, py: Python<'_>) -> PyResult<String> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(field_of!(file, self).clean_name().into_owned())
     }
 
@@ -509,7 +586,7 @@ impl PyTagField {
     #[getter]
     fn display_name(&self, py: Python<'_>) -> PyResult<String> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(field_of!(file, self).display_name().into_owned())
     }
 
@@ -517,7 +594,7 @@ impl PyTagField {
     #[getter]
     fn explanation(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(field_of!(file, self).explanation().map(str::to_string))
     }
 
@@ -525,7 +602,7 @@ impl PyTagField {
     #[getter]
     fn ordinal(&self, py: Python<'_>) -> PyResult<usize> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(field_of!(file, self).ordinal())
     }
 
@@ -533,7 +610,7 @@ impl PyTagField {
     #[getter]
     fn type_name(&self, py: Python<'_>) -> PyResult<String> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(field_of!(file, self).type_name().to_string())
     }
 
@@ -541,7 +618,7 @@ impl PyTagField {
     #[getter]
     fn field_type(&self, py: Python<'_>) -> PyResult<crate::generated::PyTagFieldType> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(field_of!(file, self).field_type().into())
     }
 
@@ -550,7 +627,7 @@ impl PyTagField {
     #[getter]
     fn data_definition_name(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(field_of!(file, self).data_definition_name().map(str::to_string))
     }
 
@@ -565,7 +642,7 @@ impl PyTagField {
     #[getter]
     fn value(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         match field_of!(file, self).value() {
             None => Ok(py.None()),
             Some(data) => value::to_py(py, &data),
@@ -576,12 +653,12 @@ impl PyTagField {
     /// Python value substitutes the payload, never the variant.
     fn set(&self, py: Python<'_>, new_value: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut file = self.tag.borrow_mut(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
 
         // Read the current value first: it is what tells us the field's shape.
         // Enum fields also need the schema's full option list to resolve a
         // name the current value does not already carry.
-        let (mut data, options) = {
+        let (mut data, options, index) = {
             let base = base_struct(&file, self.anchor)?;
             let field = base.field_path_at(&self.path).ok_or_else(|| {
                 pyo3::exceptions::PyLookupError::new_err(format!(
@@ -590,15 +667,33 @@ impl PyTagField {
                 ))
             })?;
             let options = enum_name_table(&field);
+            // Option names carry markup and can repeat, so an enum name goes
+            // through the engine's matcher, the one `set_flag` uses, rather
+            // than a comparison against the raw names.
+            let index = match (&options, new_value.extract::<String>()) {
+                (Some(names), Ok(wanted)) => Some(field.option_index(&wanted).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "unknown enum name {wanted:?}; valid options: {}",
+                        names.join(", ")
+                    ))
+                })?),
+                _ => None,
+            };
             let data = field.value().ok_or_else(|| {
                 pyo3::exceptions::PyLookupError::new_err(format!(
                     "field has no assignable value: {}",
                     self.path
                 ))
             })?;
-            (data, options)
+            (data, options, index)
         };
-        value::apply_with_enum_names(&mut data, new_value, options.as_deref())?;
+        match index {
+            Some(index) => {
+                let index = i64::from(index).into_pyobject(py)?;
+                value::apply_with_enum_names(&mut data, index.as_any(), options.as_deref())?;
+            }
+            None => value::apply_with_enum_names(&mut data, new_value, options.as_deref())?,
+        }
 
         let anchor = self.anchor;
         let path = self.path.clone();
@@ -616,7 +711,7 @@ impl PyTagField {
     /// use [`options`] to enumerate every defined bit.
     fn flag_names(&self, py: Python<'_>) -> PyResult<Option<Vec<(u32, String)>>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
         Ok(field.value().and_then(|v| match v {
             blam_tags::fields::TagFieldData::ByteFlags { names, .. }
@@ -630,7 +725,7 @@ impl PyTagField {
     /// variant / bit, not only the current one). `None` for other fields.
     fn options(&self, py: Python<'_>) -> PyResult<Option<PyTagOptions>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
         Ok(field.options().map(|o| match o {
             blam_tags::api::TagOptions::Enum { names, current } => PyTagOptions {
@@ -654,7 +749,7 @@ impl PyTagField {
     /// Read one named flag bit.
     fn get_flag(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
         field
             .flag(name)
@@ -665,7 +760,7 @@ impl PyTagField {
     /// Set or clear one named flag bit.
     fn set_flag(&self, py: Python<'_>, name: &str, on: bool) -> PyResult<()> {
         let mut file = self.tag.borrow_mut(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let anchor = self.anchor;
         let path = self.path.clone();
         let mut base = base_struct_mut(&mut file, anchor)?;
@@ -682,7 +777,7 @@ impl PyTagField {
     /// This field as a nested struct, or `None` if it is not one.
     fn as_struct(&self, py: Python<'_>) -> PyResult<Option<PyTagStruct>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
         Ok(field.as_struct().map(|_| PyTagStruct {
             tag: self.tag.clone_ref(py),
@@ -695,7 +790,7 @@ impl PyTagField {
     /// This field as a block, or `None` if it is not one.
     fn as_block(&self, py: Python<'_>) -> PyResult<Option<PyTagBlock>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
         Ok(field.as_block().map(|_| PyTagBlock {
             tag: self.tag.clone_ref(py),
@@ -708,7 +803,7 @@ impl PyTagField {
     /// This field as a fixed-count array, or `None` if it is not one.
     fn as_array(&self, py: Python<'_>) -> PyResult<Option<PyTagArray>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
         Ok(field.as_array().map(|_| PyTagArray {
             tag: self.tag.clone_ref(py),
@@ -721,7 +816,7 @@ impl PyTagField {
     /// This field as a pageable resource, or `None` if it is not one.
     fn as_resource(&self, py: Python<'_>) -> PyResult<Option<PyTagResource>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
         Ok(field.as_resource().map(|_| PyTagResource {
             tag: self.tag.clone_ref(py),
@@ -734,7 +829,7 @@ impl PyTagField {
     /// The field's raw `data` payload, or `None` if it is not a data field.
     fn as_data<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
         Ok(field.as_data().map(|d| PyBytes::new(py, d)))
     }
@@ -742,7 +837,7 @@ impl PyTagField {
     /// Whether this field's `data` payload is a serialized tag function.
     fn is_function_data(&self, py: Python<'_>) -> PyResult<bool> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(field_of!(file, self).is_function_data())
     }
 
@@ -750,7 +845,7 @@ impl PyTagField {
     /// one.
     fn as_function(&self, py: Python<'_>) -> PyResult<Option<PyTagFunction>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(field_of!(file, self).as_function().map(PyTagFunction))
     }
 
@@ -941,7 +1036,7 @@ pub struct PyTagBlock {
 impl PyTagBlock {
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(resolve_block(&file, self.anchor, &self.path)?.len())
     }
 
@@ -953,7 +1048,7 @@ impl PyTagBlock {
     /// Element `index`, supporting Python's negative indexing.
     fn __getitem__(&self, py: Python<'_>, index: isize) -> PyResult<PyTagStruct> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let len = resolve_block(&file, self.anchor, &self.path)?.len();
         let resolved = if index < 0 { len as isize + index } else { index };
         if resolved < 0 || resolved as usize >= len {
@@ -973,7 +1068,7 @@ impl PyTagBlock {
     #[getter]
     fn element_size(&self, py: Python<'_>) -> PyResult<usize> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(resolve_block(&file, self.anchor, &self.path)?.element_size())
     }
 
@@ -987,7 +1082,7 @@ impl PyTagBlock {
     #[getter]
     fn classic_block_header<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(resolve_block(&file, self.anchor, &self.path)?
             .classic_block_header()
             .map(|b| PyBytes::new(py, b)))
@@ -997,7 +1092,7 @@ impl PyTagBlock {
     /// another block.
     fn snapshot(&self, py: Python<'_>, index: usize) -> PyResult<PyTagBlockElement> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         resolve_block(&file, self.anchor, &self.path)?
             .element_snapshot(index)
             .map(PyTagBlockElement)
@@ -1083,7 +1178,7 @@ impl PyTagBlock {
         f: impl FnOnce(&mut blam_tags::api::TagBlockMut<'_>) -> PyResult<R>,
     ) -> PyResult<R> {
         let mut file = self.tag.borrow_mut(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let anchor = self.anchor;
         let path = self.path.clone();
         let result = {
@@ -1096,7 +1191,7 @@ impl PyTagBlock {
                 .ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("field is not a block"))?;
             f(&mut block)?
         };
-        file.record_edit(self.path.clone());
+        file.record_edit(anchor, path);
         Ok(result)
     }
 }
@@ -1114,7 +1209,7 @@ pub struct PyTagArray {
 impl PyTagArray {
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(resolve_array(&file, self.anchor, &self.path)?.len())
     }
 
@@ -1126,7 +1221,7 @@ impl PyTagArray {
     /// Element `index`, supporting Python's negative indexing.
     fn __getitem__(&self, py: Python<'_>, index: isize) -> PyResult<PyTagStruct> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let len = resolve_array(&file, self.anchor, &self.path)?.len();
         let resolved = if index < 0 { len as isize + index } else { index };
         if resolved < 0 || resolved as usize >= len {
@@ -1151,18 +1246,18 @@ impl PyTagArray {
     /// An opaque snapshot of element `index`.
     fn snapshot(&self, py: Python<'_>, index: usize) -> PyResult<PyTagBlockElement> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         resolve_array(&file, self.anchor, &self.path)?
             .element_snapshot(index)
             .map(PyTagBlockElement)
             .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("array element index out of range"))
     }
 
-    /// Exchange two elements. Arrays are fixed-count, so this is a value edit,
-    /// not a structural one.
+    /// Exchange two elements. Arrays are fixed-count, so the array handle stays
+    /// valid, but handles into either element do not.
     fn swap(&self, py: Python<'_>, i: usize, j: usize) -> PyResult<()> {
         let mut file = self.tag.borrow_mut(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let anchor = self.anchor;
         let path = self.path.clone();
         let mut base = base_struct_mut(&mut file, anchor)?;
@@ -1174,14 +1269,18 @@ impl PyTagArray {
             .ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("field is not an array"))?;
         array
             .swap(i, j)
-            .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e:?}")))
+            .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e:?}")))?;
+        // The array's length is unchanged, but what lives in each element is
+        // not: a handle into `arr[i]` must not silently read what moved there.
+        file.record_edit(anchor, path);
+        Ok(())
     }
 
     /// Overwrite element `index` with a snapshot of another element.
     fn replace(&self, py: Python<'_>, index: usize, element: &PyTagBlockElement) -> PyResult<()> {
         let snapshot = element.0.clone();
         let mut file = self.tag.borrow_mut(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let anchor = self.anchor;
         let path = self.path.clone();
         let mut base = base_struct_mut(&mut file, anchor)?;
@@ -1193,7 +1292,10 @@ impl PyTagArray {
             .ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("field is not an array"))?;
         array
             .replace_element(index, &snapshot)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:?}")))
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:?}")))?;
+        // As for `swap`: handles into the replaced element's contents go stale.
+        file.record_edit(anchor, path);
+        Ok(())
     }
 
     fn __repr__(&self, py: Python<'_>) -> String {
@@ -1219,7 +1321,7 @@ impl PyTagResource {
     #[getter]
     fn kind(&self, py: Python<'_>) -> PyResult<String> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(format!("{:?}", resolve_resource(&file, self.anchor, &self.path)?.kind()).to_lowercase())
     }
 
@@ -1233,7 +1335,7 @@ impl PyTagResource {
     #[getter]
     fn inline_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(PyBytes::new(
             py,
             resolve_resource(&file, self.anchor, &self.path)?.inline_bytes(),
@@ -1245,7 +1347,7 @@ impl PyTagResource {
     #[getter]
     fn exploded_payload<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(resolve_resource(&file, self.anchor, &self.path)?
             .exploded_payload()
             .map(|b| PyBytes::new(py, b)))
@@ -1255,7 +1357,7 @@ impl PyTagResource {
     #[getter]
     fn xsync_payload<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         Ok(resolve_resource(&file, self.anchor, &self.path)?
             .xsync_payload()
             .map(|b| PyBytes::new(py, b)))
@@ -1267,7 +1369,7 @@ impl PyTagResource {
         // handle over this field's path resolves to it via `descend_path`'s
         // resource handling.
         let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, &self.path)?;
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let has_struct = resolve_resource(&file, self.anchor, &self.path)?
             .as_struct()
             .is_some();

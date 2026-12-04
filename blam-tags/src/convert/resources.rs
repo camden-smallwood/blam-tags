@@ -71,23 +71,50 @@ pub(super) fn forgive_hydrated_geometry(target: &TagFile, context: &mut Conversi
     if context.resources_left_behind.is_empty() {
         return;
     }
-    if crate::render_geometry::author_geometry_populated(target) != Some(true) {
+    let Some(verified) = verified_geometry_resources(target) else {
         return;
-    }
-    let field_key = clean_field_key(crate::render_geometry::API_RESOURCE_FIELD);
+    };
     forgive_resources(
         context,
-        |path| {
-            path.rsplit('/')
-                .next()
-                .is_some_and(|leaf| clean_field_key(leaf) == field_key)
-        },
+        |path| verified.iter().any(|resource| *resource == clean_path_key(path)),
         |_| {
             "The GPU geometry resource was dropped; the mesh data came across in the \
              author-format raw vertex and index blocks instead"
                 .to_owned()
         },
     );
+}
+
+/// The api-resource paths, as clean keys, of the geometry structs whose
+/// author-format mesh data
+/// [`crate::render_geometry::author_geometry_populated`] verified, or `None`
+/// when it did not vouch for the tag.
+///
+/// Only those resources were replaced by the inline blocks. A tag can carry
+/// other geometry structs the hydrate pass never rebuilds (a Reach BSP's
+/// decorator instance buffer and preplaced decal geometry beside its render
+/// geometry), and forgiving their resources because a *different* struct
+/// hydrated is a silent loss with a message saying the opposite.
+fn verified_geometry_resources(target: &TagFile) -> Option<Vec<String>> {
+    if crate::render_geometry::author_geometry_populated(target) != Some(true) {
+        return None;
+    }
+    let root = target.root();
+    let resource = clean_field_key(crate::render_geometry::API_RESOURCE_FIELD);
+    Some(
+        crate::render_geometry::hydrate::geometry_struct_paths(target.header.group_tag)
+            .iter()
+            .filter(|path| root.field_path(path).and_then(|f| f.as_struct()).is_some())
+            .map(|path| format!("{}/{resource}", clean_path_key(path)))
+            .collect(),
+    )
+}
+
+/// A walk path with every segment reduced to its clean key (element
+/// subscripts and ordinals dropped), so a recorded path and a hand-written
+/// one compare equal.
+fn clean_path_key(path: &str) -> String {
+    path.split('/').map(clean_field_key).collect::<Vec<_>>().join("/")
 }
 
 /// Put a hydrated tag's compiled-geometry bookkeeping back to the shape an
@@ -421,7 +448,7 @@ pub(super) fn carry_structure_resources(
     let counted = tally;
     forgive_resources(
         context,
-        |path| path.starts_with("resource interface"),
+        |path| clean_path_key(path) == clean_path_key("resource interface/tag_resources"),
         move |_| {
             format!(
                 "The Xbox 360 structure resource was read out of the build's control data and \
@@ -429,6 +456,20 @@ pub(super) fn carry_structure_resources(
                  of payload)",
                 counted.structs, counted.block_elements, counted.data_bytes
             )
+        },
+    );
+    // The cache-file resource is a different struct (surfaces, surface to
+    // triangle mapping, pathfinding data, instance mopps, kd hierarchy) and
+    // nothing above reads it. It was cleared with the other, so say plainly
+    // that it was dropped rather than letting it pass as carried.
+    forgive_resources(
+        context,
+        |path| clean_path_key(path) == clean_path_key("resource interface/cache_file_resources"),
+        |_| {
+            "The Xbox 360 cache-file structure resource was dropped unread; whatever it \
+             held that the BSP's own blocks do not (pathfinding data, surface mappings, \
+             instance mopps) did not come across"
+                .to_owned()
         },
     );
 }
@@ -556,6 +597,11 @@ pub(super) fn carry_animation_resources(
     }
 
     let mut written = 0usize;
+    // The groups whose members were actually written. Only their left-behind
+    // resources are forgiven: a group skipped here, or one the ordinary transfer
+    // handled and failed on, stays a loss.
+    let mut written_groups: Vec<usize> = Vec::new();
+    let mut refused: Option<(String, String)> = None;
     {
         let mut target_root = target.root_mut();
         let Some(mut groups_field) = target_root.field_mut("tag resource groups") else {
@@ -576,21 +622,48 @@ pub(super) fn carry_animation_resources(
             );
             return;
         }
-        for (index, members) in carried.iter().enumerate() {
+        // `carried` is consumed so each codec stream moves into the target
+        // rather than being copied: a graph's streams run to a hundred
+        // megabytes, and a copy here doubled them at the peak.
+        'groups: for (index, members) in carried.into_iter().enumerate() {
             if members.is_empty() {
                 continue;
             }
-            let Some(mut group) = target_groups.element_mut(index) else { continue };
-            let Some(mut field) = group.field_mut("tag_resource") else { continue };
-            if field.init_resource().is_err() {
-                continue;
+            let path = format!("tag resource groups[{index}]/tag_resource");
+            // All or nothing, as the read above is: a group that cannot be
+            // written is a refusal, not a skip that later reads as carried.
+            let missing = |what: &str| Some((path.clone(), format!("The target's {what} is missing")));
+            let Some(mut group) = target_groups.element_mut(index) else {
+                refused = missing("resource group element");
+                break 'groups;
+            };
+            let Some(mut field) = group.field_mut("tag_resource") else {
+                refused = missing("tag_resource field");
+                break 'groups;
+            };
+            if let Err(why) = field.init_resource() {
+                refused = Some((path.clone(), format!("The target's resource could not be created: {why:?}")));
+                break 'groups;
             }
-            let Some(mut payload) = field.as_resource_struct_mut() else { continue };
-            let Some(mut members_field) = payload.field_mut("group_members") else { continue };
-            let Some(mut list) = members_field.as_block_mut() else { continue };
+            let Some(mut payload) = field.as_resource_struct_mut() else {
+                refused = missing("resource struct");
+                break 'groups;
+            };
+            let Some(mut members_field) = payload.field_mut("group_members") else {
+                refused = missing("group_members field");
+                break 'groups;
+            };
+            let Some(mut list) = members_field.as_block_mut() else {
+                refused = missing("group_members block");
+                break 'groups;
+            };
+            let mut size_names: Option<Vec<String>> = None;
             for member in members {
                 let at = list.add_element();
-                let Some(mut element) = list.element_mut(at) else { continue };
+                let Some(mut element) = list.element_mut(at) else {
+                    refused = missing("new member element");
+                    break 'groups;
+                };
                 set_int_field(&mut element, "animation_index", member.animation_index as i64);
                 set_int_field(&mut element, "animation_checksum", member.animation_checksum as i64);
                 set_int_field(&mut element, "frame count", member.frame_count as i64);
@@ -603,19 +676,27 @@ pub(super) fn carry_animation_resources(
                 if let Some(mut sizes_field) = element.field_mut("data sizes")
                     && let Some(mut sizes) = sizes_field.as_struct_mut()
                 {
-                    let names: Vec<String> = sizes.as_ref().field_names().map(str::to_owned).collect();
+                    // Every member of a group has the same struct, so its
+                    // field names are read once.
+                    let names = size_names.get_or_insert_with(|| {
+                        sizes.as_ref().field_names().map(str::to_owned).collect()
+                    });
                     for (name, value) in names.iter().zip(member.data_sizes.iter()) {
                         set_int_field(&mut sizes, name, *value as i64);
                     }
                 }
                 if let Some(mut data) = element.field_mut("animation_data") {
-                    let _ = data.set(TagFieldData::Data(member.animation_data.clone()));
+                    let _ = data.set(TagFieldData::Data(member.animation_data));
                 }
                 written += 1;
             }
+            written_groups.push(index);
         }
     }
-
+    if let Some((path, why)) = refused {
+        record_unsupported(context, path, why);
+        return;
+    }
 
     if !animations_without_data.is_empty() {
         // Named by the group they sit in, not by their own
@@ -643,9 +724,13 @@ pub(super) fn carry_animation_resources(
         });
     }
 
+    let written_prefixes: Vec<String> = written_groups
+        .iter()
+        .map(|index| format!("tag resource groups[{index}]/"))
+        .collect();
     forgive_resources(
         context,
-        |path| path.starts_with("tag resource groups"),
+        |path| written_prefixes.iter().any(|prefix| path.starts_with(prefix.as_str())),
         move |_| {
             format!(
                 "The Xbox 360 animation resource was read out of the build's control data and \
@@ -724,7 +809,15 @@ pub(super) fn convert_x360_bitmap_pixels(
         .field_path("hardware textures")
         .and_then(|f| f.as_block())
         .is_some_and(|block| !block.is_empty());
-    if has_pc_pixels || !has_hardware_textures {
+    // The second 360 shape: no per-image resources, the tiled pixels inline in
+    // `xenon processed pixel data`. `Bitmap::new` reads that shape too, and a
+    // tag in it has no resource to land on the lost list, so passing it by
+    // would write the bitmap with no PC pixels and no word said.
+    let has_xenon_pixels = root
+        .field_path("xenon processed pixel data")
+        .and_then(|f| f.as_data())
+        .is_some_and(|data| !data.is_empty());
+    if has_pc_pixels || !(has_hardware_textures || has_xenon_pixels) {
         return;
     }
 
@@ -1014,12 +1107,46 @@ fn x360_payloads_are_unhydrated(root: &TagStruct<'_>) -> bool {
 /// XMA stream, and that stream is the one thing about the tag that genuinely
 /// cannot move — but it also is not wanted, because the destination does not
 /// read it.
-/// The second field says whether the group also carries geometry that has to
-/// have arrived first. A BSP's meshes come across as author-format blocks like a
-/// render model's, and forgiving its resources before checking that would write
-/// a level with no geometry and no complaint.
-const PAYLOAD_LIVES_OUTSIDE_THE_TAG: &[(&str, bool)] =
-    &[("sound", false), ("scenario_structure_bsp", true)];
+struct ExternalPayload {
+    group: &'static str,
+    /// Whether the group also carries geometry that has to have arrived
+    /// first. A BSP's meshes come across as author-format blocks like a
+    /// render model's, and forgiving its resources before checking that would
+    /// write a level with no geometry and no complaint.
+    needs_geometry: bool,
+    /// Which left-behind resources (by walk path) this covers.
+    forgives: fn(&str) -> bool,
+}
+
+const PAYLOAD_LIVES_OUTSIDE_THE_TAG: &[ExternalPayload] = &[
+    ExternalPayload { group: "sound", needs_geometry: false, forgives: every_payload },
+    ExternalPayload {
+        group: "scenario_structure_bsp",
+        needs_geometry: true,
+        forgives: bsp_payload_lives_outside_the_tag,
+    },
+];
+
+/// Every left-behind resource: a sound's one payload is its samples.
+fn every_payload(_path: &str) -> bool {
+    true
+}
+
+/// A BSP's left-behind resources other than its structure resource and its
+/// geometry's GPU resources.
+///
+/// Both of those have their own passes, which forgive exactly what they
+/// carried. One still on the list here is one those passes could not carry --
+/// the structure resource failed to read, or a geometry struct was never
+/// rebuilt -- and forgiving it would write a BSP that still says its
+/// definitions live in a resource that is now null.
+fn bsp_payload_lives_outside_the_tag(path: &str) -> bool {
+    let key = clean_path_key(path);
+    let interface = clean_field_key("resource interface");
+    let api_resource = clean_field_key(crate::render_geometry::API_RESOURCE_FIELD);
+    key.split('/').next() != Some(interface.as_str())
+        && key.rsplit('/').next() != Some(api_resource.as_str())
+}
 
 /// Stop counting a resource as lost when the destination would not carry it.
 ///
@@ -1041,13 +1168,15 @@ pub(super) fn forgive_externally_stored_payload(
     if !byte_order_upgrade || context.resources_left_behind.is_empty() {
         return;
     }
-    let Some((_, needs_geometry)) = PAYLOAD_LIVES_OUTSIDE_THE_TAG
+    let Some(payload) = PAYLOAD_LIVES_OUTSIDE_THE_TAG
         .iter()
-        .find(|(group, _)| context.group_name.eq_ignore_ascii_case(group))
+        .find(|payload| context.group_name.eq_ignore_ascii_case(payload.group))
     else {
         return;
     };
-    if *needs_geometry && crate::render_geometry::author_geometry_populated(target) != Some(true) {
+    if payload.needs_geometry
+        && crate::render_geometry::author_geometry_populated(target) != Some(true)
+    {
         return;
     }
     // Cleared rather than left as the template found it: a resource copied from
@@ -1055,9 +1184,10 @@ pub(super) fn forgive_externally_stored_payload(
     // audio.
     clear_all_resources(&mut target.root_mut());
     let group = context.group_name.to_owned();
+    let forgives = payload.forgives;
     forgive_resources(
         context,
-        |_| true,
+        forgives,
         move |_| {
             format!(
                 "The Xbox 360 payload was dropped; a {group} on this side of the engine carries \
@@ -1115,9 +1245,16 @@ pub(super) fn swap_function_curves(
     }
 }
 
+/// Byte-swap every curve under `value`. Only fields declared to hold a
+/// mapping function are offered: the curve validator checks a few bounds and a
+/// type byte, which ordinary blobs (a small bitmap's pixels) can satisfy by
+/// chance, and a match truncates and scrambles them.
 fn swap_curves_in(value: &mut TagStructMut<'_>, swapped: &mut usize) {
     for_each_struct_mut(value, true, &mut |value| {
         value.for_each_field_mut(|mut field| {
+            if !field.as_ref().is_function_data() {
+                return;
+            }
             if let Some(bytes) = field.as_ref().as_data()
                 && let Some(fixed) = crate::tag_function::swap_function_definition(bytes)
             {
@@ -1440,6 +1577,58 @@ mod processed_flag {
         assert!(
             geom.field("runtime flags").is_some(),
             "the clean spelling does not resolve",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bsp_forgives_neither_its_structure_resource_nor_a_geometry_resource_here() {
+        for kept in [
+            "resource interface/tag_resources",
+            "resource interface/cache_file_resources",
+            "render geometry/api resource",
+            "decorator instance buffer/api resource",
+            "preplaced decal geometry/api resource",
+        ] {
+            assert!(!bsp_payload_lives_outside_the_tag(kept), "{kept} was forgiven");
+        }
+        assert!(bsp_payload_lives_outside_the_tag("some other payload/resource"));
+    }
+
+    #[test]
+    fn a_walk_path_and_a_written_one_compare_by_clean_key() {
+        assert_eq!(clean_path_key("Render Geometry/API Resource"), "render geometry/api resource");
+        assert_eq!(
+            clean_path_key("tag resource groups[3]/tag_resource"),
+            clean_path_key("tag resource groups/tag_resource")
+        );
+    }
+
+    /// A blob that happens to look like a curve -- a transition type byte,
+    /// a zero compact size and enough trailing bytes -- in a field that does
+    /// not hold one must come through the curve swap untouched.
+    #[test]
+    fn a_pixel_blob_that_looks_like_a_curve_survives_the_curve_swap() {
+        let schema = locate_definitions_root().join("haloreach_mcc").join("bitmap.json");
+        let mut tag = TagFile::new(&schema).expect("Reach bitmap schema");
+        let mut blob = vec![0x5Au8; 64];
+        blob[0] = 2;
+        blob[28..32].fill(0);
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut("processed pixel data").expect("pixel data field");
+            field.set(TagFieldData::Data(blob.clone())).expect("set pixels");
+        }
+        let mut swapped = 0;
+        swap_curves_in(&mut tag.root_mut(), &mut swapped);
+        assert_eq!(swapped, 0);
+        assert_eq!(
+            tag.root().field("processed pixel data").and_then(|f| f.as_data()),
+            Some(blob.as_slice())
         );
     }
 }

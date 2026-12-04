@@ -67,6 +67,16 @@ pub fn run(
             .as_block()
             .with_context(|| format!("field '{}' is not a block", resolved))?;
         let len = block.len();
+        // The schema's element cap (0 for none). The engine grows a block
+        // without checking it, so the shell does, as Baboon's editor does:
+        // a tag over its block limit is one the tools reject.
+        let max_count = block.definition().max_count() as usize;
+        let refuse_growth = || -> Result<()> {
+            if !can_grow(len, max_count) {
+                anyhow::bail!("{resolved} already holds its maximum of {max_count} elements");
+            }
+            Ok(())
+        };
 
         match action {
             BlockAction::Count => {
@@ -77,8 +87,12 @@ pub fn run(
                 }
                 return Ok(());
             }
-            BlockAction::Add => format!("add element at [{len}] to {resolved}"),
+            BlockAction::Add => {
+                refuse_growth()?;
+                format!("add element at [{len}] to {resolved}")
+            }
             BlockAction::Insert => {
+                refuse_growth()?;
                 let idx = index.context("insert requires an index argument")?;
                 if idx > len {
                     anyhow::bail!("index {} out of range (block has {} elements)", idx, len);
@@ -86,6 +100,7 @@ pub fn run(
                 format!("insert element at {resolved}[{idx}]")
             }
             BlockAction::Duplicate => {
+                refuse_growth()?;
                 let idx = index.context("duplicate requires an index argument")?;
                 if idx >= len {
                     anyhow::bail!("index {} out of range (block has {} elements)", idx, len);
@@ -167,4 +182,22 @@ pub fn run(
     }
 
     Ok(())
+}
+
+/// Whether a block of `len` elements may take one more under a schema cap of
+/// `max_count`, where 0 means no cap.
+fn can_grow(len: usize, max_count: usize) -> bool {
+    max_count == 0 || len < max_count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_grow;
+
+    #[test]
+    fn a_block_at_its_schema_maximum_cannot_grow() {
+        assert!(!can_grow(1, 1));
+        assert!(can_grow(0, 1));
+        assert!(can_grow(500, 0), "0 means no cap");
+    }
 }

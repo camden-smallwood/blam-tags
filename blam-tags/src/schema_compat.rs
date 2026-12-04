@@ -126,6 +126,9 @@ pub enum WireMismatch {
     /// A pageable resource nested inside a resource. Not seen in the shipped
     /// corpora; refused rather than guessed at.
     NestedResource { path: String },
+    /// One source struct (or block) is reached at two places where the target
+    /// has two different ones, so no single index translation describes both.
+    StructReused { path: String },
 }
 
 impl WireMismatch {
@@ -140,7 +143,8 @@ impl WireMismatch {
             | WireMismatch::DataDefinition { path, .. }
             | WireMismatch::ContainerShape { path, .. }
             | WireMismatch::ApiInteropGuid { path }
-            | WireMismatch::NestedResource { path } => path,
+            | WireMismatch::NestedResource { path }
+            | WireMismatch::StructReused { path } => path,
         }
     }
 }
@@ -174,6 +178,9 @@ impl fmt::Display for WireMismatch {
             }
             WireMismatch::NestedResource { path } => {
                 write!(f, "{path} nests a pageable resource inside a resource")
+            }
+            WireMismatch::StructReused { path } => {
+                write!(f, "{path} reuses a struct on one side that the other declares twice")
             }
         }
     }
@@ -209,6 +216,10 @@ enum WireClass {
     /// rather than a rename. Without this the hole was simply skipped, which is
     /// why a comparison reported Halo 3's whole render method as absent from
     /// Reach when in fact Reach carries the same 100 bytes unnamed.
+    ///
+    /// `group_tag` is [`UNKNOWN_TEMPLATE`] when the layout came from a tag's own
+    /// `blay`, which records the hole's width but not its template; see
+    /// [`WireField::same_class`] for how that compares.
     Template { group_tag: u32, size: u32 },
     /// No portable interpretation — compared by exact type instead.
     Opaque(TagFieldType),
@@ -299,6 +310,9 @@ impl WireClass {
             WireClass::Container(_) | WireClass::Opaque(_) | WireClass::LeafChunk(_) => {
                 type_name.to_owned()
             }
+            WireClass::Template { group_tag: UNKNOWN_TEMPLATE, size } => {
+                format!("{type_name} ({size}-byte template)")
+            }
             WireClass::Template { group_tag, size } => {
                 format!("{type_name} ({size}-byte {} template)", crate::format_group_tag(group_tag))
             }
@@ -315,7 +329,7 @@ impl WireClass {
 /// similarity score: any difference at all is a refusal, because the caller's
 /// next move is to move bytes between the two.
 ///
-/// The walk is memoized on the pair of struct indices, with the pair recorded
+/// The walk is memoized on the source struct index, with the pair recorded
 /// *before* its fields are visited, so a struct that reaches itself terminates
 /// on the in-progress entry rather than recursing forever. That memo is also
 /// what keeps a group like `scenario` — 258 shared structs, many reachable from
@@ -329,11 +343,33 @@ pub fn struct_trees_are_wire_identical(
     Ok(map)
 }
 
+/// The template group of a hole whose layout does not record it.
+const UNKNOWN_TEMPLATE: u32 = 0;
+
 /// One field reduced to what the comparison actually looks at.
 struct WireField<'a> {
     definition: crate::definition::TagFieldDefinition<'a>,
     clean_name: String,
     class: WireClass,
+}
+
+impl WireField<'_> {
+    /// Whether the two fields' bytes are interpreted alike.
+    ///
+    /// Two template holes agree when their widths do and, where *both* layouts
+    /// know which template fills them, their templates do too. A layout read
+    /// from a tag's own `blay` knows only the width, and requiring the
+    /// template there would make every tag with a hole differ from the schema
+    /// that describes it.
+    fn same_class(&self, other: &WireField<'_>) -> bool {
+        match (self.class, other.class) {
+            (
+                WireClass::Template { group_tag: a, size: s },
+                WireClass::Template { group_tag: b, size: t },
+            ) => s == t && (a == UNKNOWN_TEMPLATE || b == UNKNOWN_TEMPLATE || a == b),
+            (a, b) => a == b,
+        }
+    }
 }
 
 /// The wire-significant fields of a struct, in declaration order.
@@ -342,11 +378,24 @@ fn wire_fields(structure: TagStructDefinition<'_>) -> Vec<WireField<'_>> {
         .fields()
         .filter_map(|definition| {
             // Asked before `WireClass::of`, which sees only the type and would
-            // discard every `custom` as a zero-byte editor sentinel. A template
-            // hole is the one kind of custom that occupies bytes.
-            let class = match definition.template_hole() {
-                Some(hole) => WireClass::Template { group_tag: hole.group_tag, size: hole.size },
-                None => WireClass::of(definition.field_type())?,
+            // discard every `custom` as a zero-byte editor sentinel. A custom
+            // that occupies bytes is a template hole.
+            //
+            // The width decides, not whether the layout recorded a template:
+            // only a schema-built layout records one, for zero-width holes as
+            // well, while a `blay` keeps just the width. Classifying by width
+            // gives a struct the same field list whichever way its layout was
+            // built.
+            let class = if definition.field_type() == TagFieldType::Custom {
+                let width = definition.custom_width();
+                if width == 0 {
+                    return None;
+                }
+                let group_tag =
+                    definition.template_hole().map_or(UNKNOWN_TEMPLATE, |hole| hole.group_tag);
+                WireClass::Template { group_tag, size: width }
+            } else {
+                WireClass::of(definition.field_type())?
             };
             Some(WireField {
                 clean_name: crate::clean_field_name(definition.name()).into_owned(),
@@ -364,13 +413,16 @@ fn walk(
     map: &mut StructIndexMap,
 ) -> Result<(), WireMismatch> {
     // Record the pair before descending. A struct that reaches itself — through
-    // a block of its own type, say — finds this entry and stops.
-    if map
-        .structs
-        .insert(source.index(), target.index())
-        .is_some()
-    {
-        return Ok(());
+    // a block of its own type, say — finds this entry and stops. A source
+    // struct already paired with a *different* target is refused: the map has
+    // one entry per source struct, so it cannot translate both, and the fields
+    // already recorded describe only the first.
+    match map.structs.get(&source.index()) {
+        Some(&paired) if paired == target.index() => return Ok(()),
+        Some(_) => return Err(WireMismatch::StructReused { path: path.to_owned() }),
+        None => {
+            map.structs.insert(source.index(), target.index());
+        }
     }
 
     if source.size() != target.size() {
@@ -421,7 +473,7 @@ fn compare_field(
             target: b.definition.offset(),
         });
     }
-    if a.class != b.class || a.definition.wire_width() != b.definition.wire_width() {
+    if !a.same_class(b) || a.definition.wire_width() != b.definition.wire_width() {
         return Err(mismatch_for(a, b, path));
     }
 
@@ -473,7 +525,16 @@ fn compare_container(
         return walk(source, target, path, map);
     }
     if let (Some(source), Some(target)) = (a.definition.as_block(), b.definition.as_block()) {
-        map.blocks.insert(source.index(), target.index());
+        // As for structs: one source block paired with two target blocks has
+        // no single translation.
+        match map.blocks.get(&source.index()) {
+            Some(&paired) if paired != target.index() => {
+                return Err(WireMismatch::StructReused { path: path.to_owned() });
+            }
+            _ => {
+                map.blocks.insert(source.index(), target.index());
+            }
+        }
         return walk(source.struct_definition(), target.struct_definition(), path, map);
     }
     if let (Some(source), Some(target)) = (a.definition.as_array(), b.definition.as_array()) {
@@ -864,7 +925,7 @@ impl Builder {
     /// Whether `a` and `b` are the same field under two names, according to an
     /// alias one of the two schemas wrote down.
     fn aliased(&self, guids: (&[u8; 16], &[u8; 16]), a: &WireField<'_>, b: &WireField<'_>) -> bool {
-        a.class == b.class
+        a.same_class(b)
             && (self.aliases.alias_of(*guids.1, &b.clean_name) == Some(a.clean_name.as_str())
                 || self.aliases.alias_of(*guids.0, &a.clean_name) == Some(b.clean_name.as_str()))
     }
@@ -1031,7 +1092,7 @@ impl Builder {
             );
         }
 
-        if a.class != b.class {
+        if !a.same_class(b) {
             return (
                 FieldVerdict::Blocked(BlockReason::TypeIncompatible {
                     source: a.class.describe(a.definition.type_name(), a.definition.wire_width()),
@@ -1160,10 +1221,27 @@ fn type_equivalence(class: WireClass) -> Option<TypeEquivalence> {
 /// carried across unchanged would name something else.
 fn compare_options(a: &WireField<'_>, b: &WireField<'_>) -> FieldVerdict {
     let target: Vec<&str> = b.definition.option_names().collect();
+    option_verdict(a.definition.option_names(), &target)
+}
+
+/// Pair each source option with the target option of the same name.
+///
+/// Option names are raw schema strings and carry markup (`#description`,
+/// `{alias}`, `*`, `!`, `_` for a space), so they are matched the way the
+/// converter matches them; comparing the raw strings would report options as
+/// lost that a conversion carries across. An empty slot names nothing: a
+/// source one is skipped and a target one is never paired.
+fn option_verdict<'n>(source: impl Iterator<Item = &'n str>, target: &[&str]) -> FieldVerdict {
     let mut remap = Vec::new();
     let mut lost = Vec::new();
-    for (source_index, name) in a.definition.option_names().enumerate() {
-        match target.iter().position(|candidate| *candidate == name) {
+    for (source_index, name) in source.enumerate() {
+        if name.trim().is_empty() {
+            continue;
+        }
+        let paired = target.iter().position(|candidate| {
+            !candidate.trim().is_empty() && crate::convert::option_names_match(name, candidate)
+        });
+        match paired {
             Some(target_index) => remap.push((source_index as u32, target_index as u32)),
             None => lost.push(name.to_owned()),
         }
@@ -1212,7 +1290,7 @@ fn align_by_name(
     b: &[WireField<'_>],
 ) -> Vec<(Option<usize>, Option<usize>)> {
     crate::schema_compare::lcs_align(a.len(), b.len(), |i, j| {
-        a[i].clean_name == b[j].clean_name && a[i].class == b[j].class
+        a[i].clean_name == b[j].clean_name && a[i].same_class(&b[j])
     })
 }
 
@@ -1648,5 +1726,123 @@ mod tests {
         )
         .expect_err("a biped is not a weapon");
         assert!(matches!(error, WireMismatch::StructSize { .. }), "{error}");
+    }
+
+    /// A schema whose root holds two struct fields, `first` and `second`, of
+    /// the struct types named, each a single `long integer`.
+    fn two_struct_schema(dir: &Path, first: &str, second: &str) -> TagFile {
+        let mut structs = serde_json::Map::new();
+        structs.insert(
+            "root".into(),
+            serde_json::json!({
+                "guid": "00000000000000000000000000000001",
+                "size": 8,
+                "size_string": "",
+                "flags": 0,
+                "fields": [
+                    {"type": "struct", "name": "first", "definition": first},
+                    {"type": "struct", "name": "second", "definition": second},
+                    {"type": "terminator", "name": null}
+                ]
+            }),
+        );
+        for (i, name) in [first, second].into_iter().enumerate() {
+            structs.insert(
+                name.into(),
+                serde_json::json!({
+                    "guid": format!("{:032x}", 16 + i),
+                    "size": 4,
+                    "size_string": "",
+                    "flags": 0,
+                    "fields": [
+                        {"type": "long_integer", "name": "value"},
+                        {"type": "terminator", "name": null}
+                    ]
+                }),
+            );
+        }
+        let schema = serde_json::json!({
+            "name": "reuse_probe",
+            "tag": "rprb",
+            "version": 1,
+            "flags": 0,
+            "block": "root_block",
+            "blocks": {"root_block": {"max_count": 1, "max_count_string": "1", "struct": "root"}},
+            "structs": structs,
+        });
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("{first}_{second}.json"));
+        std::fs::write(&path, serde_json::to_vec(&schema).unwrap()).unwrap();
+        TagFile::new(&path).unwrap_or_else(|error| panic!("build {}: {error}", path.display()))
+    }
+
+    /// One source struct facing two target structs cannot be described by a
+    /// map with one entry per source struct, so the second pairing is refused
+    /// rather than overwriting the first.
+    #[test]
+    fn a_source_struct_paired_with_two_target_structs_is_refused() {
+        let dir = std::env::temp_dir().join(format!("schema-compat-reuse-{}", std::process::id()));
+        let reused = two_struct_schema(&dir, "inner", "inner");
+        let distinct = two_struct_schema(&dir, "inner_a", "inner_b");
+        let error = struct_trees_are_wire_identical(
+            reused.definitions().root_struct(),
+            distinct.definitions().root_struct(),
+        )
+        .expect_err("one struct cannot translate to two");
+        assert!(matches!(error, WireMismatch::StructReused { .. }), "{error}");
+        // The other way round, two source structs land on one target: every
+        // source struct still has exactly one translation.
+        struct_trees_are_wire_identical(
+            distinct.definitions().root_struct(),
+            reused.definitions().root_struct(),
+        )
+        .expect("two structs can translate to one");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A tag's own `blay` records a template hole's width but not its
+    /// template, while the schema records both. The two must still describe
+    /// the same struct, or a shipped tag never fits its own game's schema.
+    #[test]
+    fn a_template_hole_compares_the_same_from_a_schema_and_from_a_tags_own_layout() {
+        let schema = tag("haloreach_mcc", "particle");
+        assert!(
+            !schema.tag_stream.layout.tmpl_holes.is_empty(),
+            "Reach particle must have a template hole for this to test anything"
+        );
+        let bytes = schema.write_to_bytes().expect("writes");
+        let reread = TagFile::read_from_bytes(&bytes).expect("reads its own bytes");
+        assert!(reread.tag_stream.layout.tmpl_holes.is_empty(), "a blay records no templates");
+        struct_trees_are_wire_identical(
+            schema.definitions().root_struct(),
+            reread.definitions().root_struct(),
+        )
+        .unwrap_or_else(|error| panic!("schema and blay disagree: {error}"));
+        struct_trees_are_wire_identical(
+            reread.definitions().root_struct(),
+            schema.definitions().root_struct(),
+        )
+        .unwrap_or_else(|error| panic!("blay and schema disagree: {error}"));
+    }
+
+    #[test]
+    fn option_markup_is_not_reported_as_a_lost_option() {
+        let source = ["plasma_rifle#the blue one", "*needler!", "", "{spiker}"];
+        let target = ["", "needler", "plasma rifle", "spiker"];
+        let verdict = option_verdict(source.into_iter(), &target);
+        let FieldVerdict::OptionsRemapped { remap } = verdict else {
+            panic!("expected a remap, got {verdict:?}");
+        };
+        assert_eq!(remap, vec![(0, 2), (1, 1), (3, 3)]);
+    }
+
+    #[test]
+    fn an_option_with_no_counterpart_is_still_lost() {
+        let verdict = option_verdict(["pistol", "rocket"].into_iter(), &["pistol", ""]);
+        let FieldVerdict::OptionsLost { lost, remap } = verdict else {
+            panic!("expected a loss, got {verdict:?}");
+        };
+        assert_eq!(lost, vec!["rocket".to_string()]);
+        assert_eq!(remap, vec![(0, 0)]);
     }
 }

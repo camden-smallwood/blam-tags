@@ -133,8 +133,50 @@ fn repl_verb(word: &str) -> Option<ReplVerb> {
     REPL_VERBS.iter().find(|(name, _)| *name == word).map(|(_, verb)| *verb)
 }
 
+/// Split a REPL line into words at unquoted whitespace. Single and double
+/// quotes group a word and are removed; a backslash is always literal.
+///
+/// POSIX splitting (`shlex`) drops an unquoted backslash, but tag paths are
+/// spelled with them, and `get` prints references that way: pasting
+/// `objects\weapons\rifle\rifle.weapon` back stored `objectsweaponsriflerifle`,
+/// and `open C:\tags\x.biped` opened `C:tagsx.biped`. `None` when a quote is
+/// left open.
+fn split_line(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for character in line.chars() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            Some(_) => word.push(character),
+            None if character == '"' || character == '\'' => {
+                quote = Some(character);
+                in_word = true;
+            }
+            None if character.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            None => {
+                word.push(character);
+                in_word = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_word {
+        words.push(word);
+    }
+    Some(words)
+}
+
 fn handle_line(ctx: &mut CliContext, line: &str) -> LineOutcome {
-    let Some(words) = shlex::split(line) else {
+    let Some(words) = split_line(line) else {
         return LineOutcome::Error(anyhow::anyhow!("unbalanced quotes"));
     };
     if words.is_empty() {
@@ -420,4 +462,24 @@ fn confirm_discard_dirty(ctx: &CliContext, action: &str) -> bool {
         return false;
     }
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_line;
+
+    #[test]
+    fn a_backslash_in_a_repl_line_is_kept() {
+        assert_eq!(
+            split_line(r"set weapon objects\weapons\rifle\rifle.weapon").unwrap(),
+            ["set", "weapon", r"objects\weapons\rifle\rifle.weapon"]
+        );
+        assert_eq!(split_line(r"open C:\tags\x.biped").unwrap(), ["open", r"C:\tags\x.biped"]);
+        assert_eq!(
+            split_line(r#"set name "two words" 'a\b' """#).unwrap(),
+            ["set", "name", "two words", r"a\b", ""]
+        );
+        assert_eq!(split_line("  ").unwrap(), Vec::<String>::new());
+        assert!(split_line("set \"open").is_none());
+    }
 }

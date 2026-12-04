@@ -10,11 +10,14 @@
 //!   `api_interop` means the canonical empty/sentinel value.
 //! - Integer masks on `*_flags` / `*_block_flags` accept `0x…` hex or
 //!   plain decimal.
-//! - Enums accept either a variant name (case-insensitive) or a raw
-//!   integer.
+//! - Enums accept either a variant name or a raw integer. A name is matched
+//!   the way the engine matches option names (the stored name, else the
+//!   one option whose shown name or `{alias}` it is), then ignoring case.
+//! - Numbers too wide for the field are refused, never truncated.
 //! - `tag_reference` accepts the canonical filename form
-//!   `<path>.<group_name>` (e.g. `objects/characters/elite/elite.biped`)
-//!   or the legacy `GROUP:path` form (e.g. `hlmt:objects/...`).
+//!   `<path>.<group_name>` (e.g. `objects\characters\elite\elite.biped`)
+//!   or the legacy `GROUP:path` form (e.g. `hlmt:objects\...`). Tag paths
+//!   use `\`; a `/` typed in the path is stored as `\`.
 //! - `api_interop` accepts `reset`/`none` or a `desc,addr,def_addr`
 //!   triple of u32 values (decimal or `0x…` hex).
 //!
@@ -130,11 +133,11 @@ fn parse_value(
         )),
 
         TagFieldType::CharEnum => Ok(TagFieldData::CharEnum {
-            value: parse_enum_value(field, input)? as i8,
+            value: narrow(parse_enum_value(field, input)?, "char enum")?,
             name: None,
         }),
         TagFieldType::ShortEnum => Ok(TagFieldData::ShortEnum {
-            value: parse_enum_value(field, input)? as i16,
+            value: narrow(parse_enum_value(field, input)?, "short enum")?,
             name: None,
         }),
         TagFieldType::LongEnum => Ok(TagFieldData::LongEnum {
@@ -143,26 +146,43 @@ fn parse_value(
         }),
 
         TagFieldType::ByteFlags => Ok(TagFieldData::ByteFlags {
-            value: parse_int_mask(input)? as u8,
+            value: narrow(parse_int_mask(input)?, "8-bit flags")?,
             names: Vec::new(),
         }),
         TagFieldType::WordFlags => Ok(TagFieldData::WordFlags {
-            value: parse_int_mask(input)? as u16,
+            value: narrow(parse_int_mask(input)?, "16-bit flags")?,
             names: Vec::new(),
         }),
         TagFieldType::LongFlags => Ok(TagFieldData::LongFlags {
-            value: parse_int_mask(input)? as i32,
+            value: long_mask(parse_int_mask(input)?)?,
             names: Vec::new(),
         }),
 
-        TagFieldType::ByteBlockFlags => Ok(TagFieldData::ByteBlockFlags(parse_int_mask(input)? as u8)),
-        TagFieldType::WordBlockFlags => Ok(TagFieldData::WordBlockFlags(parse_int_mask(input)? as u16)),
-        TagFieldType::LongBlockFlags => Ok(TagFieldData::LongBlockFlags(parse_int_mask(input)? as i32)),
+        TagFieldType::ByteBlockFlags => {
+            Ok(TagFieldData::ByteBlockFlags(narrow(parse_int_mask(input)?, "8-bit flags")?))
+        }
+        TagFieldType::WordBlockFlags => {
+            Ok(TagFieldData::WordBlockFlags(narrow(parse_int_mask(input)?, "16-bit flags")?))
+        }
+        TagFieldType::LongBlockFlags => {
+            Ok(TagFieldData::LongBlockFlags(long_mask(parse_int_mask(input)?)?))
+        }
 
-        TagFieldType::CharBlockIndex => Ok(TagFieldData::CharBlockIndex(parse_block_index(input)? as i8)),
-        TagFieldType::CustomCharBlockIndex => Ok(TagFieldData::CustomCharBlockIndex(parse_block_index(input)? as i8)),
-        TagFieldType::ShortBlockIndex => Ok(TagFieldData::ShortBlockIndex(parse_block_index(input)? as i16)),
-        TagFieldType::CustomShortBlockIndex => Ok(TagFieldData::CustomShortBlockIndex(parse_block_index(input)? as i16)),
+        TagFieldType::CharBlockIndex => {
+            Ok(TagFieldData::CharBlockIndex(narrow(parse_block_index(input)?, "char block index")?))
+        }
+        TagFieldType::CustomCharBlockIndex => Ok(TagFieldData::CustomCharBlockIndex(narrow(
+            parse_block_index(input)?,
+            "char block index",
+        )?)),
+        TagFieldType::ShortBlockIndex => Ok(TagFieldData::ShortBlockIndex(narrow(
+            parse_block_index(input)?,
+            "short block index",
+        )?)),
+        TagFieldType::CustomShortBlockIndex => Ok(TagFieldData::CustomShortBlockIndex(narrow(
+            parse_block_index(input)?,
+            "short block index",
+        )?)),
         TagFieldType::LongBlockIndex => Ok(TagFieldData::LongBlockIndex(parse_block_index(input)?)),
         TagFieldType::CustomLongBlockIndex => Ok(TagFieldData::CustomLongBlockIndex(parse_block_index(input)?)),
 
@@ -194,15 +214,38 @@ fn parse_value(
     }
 }
 
+/// Fit a parsed number into a field's storage, refusing one that does not
+/// fit rather than truncating it to some other value.
+fn narrow<T: TryFrom<N>, N: Copy + fmt::Display>(n: N, what: &str) -> Result<T, ParseError> {
+    T::try_from(n).map_err(|_| bad(format!("{n} does not fit a {what}")))
+}
+
+/// A 32-bit mask, typed either as its bit pattern (`0xFFFFFFFF`) or as the
+/// signed value it is stored as (`-1`).
+fn long_mask(n: i64) -> Result<i32, ParseError> {
+    u32::try_from(n)
+        .map(|bits| bits as i32)
+        .or_else(|_| i32::try_from(n))
+        .map_err(|_| bad(format!("{n} does not fit 32-bit flags")))
+}
+
 fn parse_enum_value(field: &TagField<'_>, input: &str) -> Result<i32, ParseError> {
-    if let Ok(n) = input.parse::<i32>() {
-        return Ok(n);
+    if let Ok(n) = input.parse::<i64>() {
+        return narrow(n, "long enum");
+    }
+    // Option names carry markup, so the engine decides which option a name
+    // means. Ignoring case is the shell's own convenience, taken only when
+    // it is unambiguous.
+    if let Some(index) = field.option_index(input) {
+        return narrow(index, "long enum");
     }
     if let Some(TagOptions::Enum { names, .. }) = field.options() {
-        for (i, name) in names.iter().enumerate() {
-            if name.eq_ignore_ascii_case(input) {
-                return Ok(i as i32);
-            }
+        let mut matching = names.iter().enumerate().filter(|(_, name)| {
+            name.eq_ignore_ascii_case(input)
+                || blam_tags::option_display_name(name).eq_ignore_ascii_case(input)
+        });
+        if let (Some((i, _)), None) = (matching.next(), matching.next()) {
+            return narrow(i, "long enum");
         }
     }
     Err(bad(format!("enum option '{}' not found", input)))
@@ -220,7 +263,7 @@ fn parse_block_index(s: &str) -> Result<i32, ParseError> {
     if s.eq_ignore_ascii_case("none") {
         return Ok(-1);
     }
-    s.parse().map_err(|_| bad("expected integer or 'none'"))
+    s.parse().map_err(|_| bad("expected a 32-bit integer or 'none'"))
 }
 
 /// Parse an api_interop payload.
@@ -267,12 +310,12 @@ fn parse_tag_reference(ctx: &CliContext, s: &str) -> Result<TagReferenceData, Pa
     }
 
     // Preferred form: `<path>.<group_name>` — e.g.
-    // `objects/characters/elite/elite.biped`. Split on the *last* `.`
+    // `objects\characters\elite\elite.biped`. Split on the *last* `.`
     // so paths with literal `.` characters still work, then resolve
     // the trailing identifier to a group tag via the loaded TagIndex.
     if let Some((path, name)) = s.rsplit_once('.')
         && let Some(group_tag) = ctx.tag_index.group_tag_for(name) {
-            return Ok(TagReferenceData { group_tag_and_name: Some((group_tag, path.to_string())) });
+            return Ok(TagReferenceData { group_tag_and_name: Some((group_tag, tag_path(path))) });
         }
 
     // Legacy form: `<group_tag>:<path>`. Kept as a fallback for
@@ -280,11 +323,44 @@ fn parse_tag_reference(ctx: &CliContext, s: &str) -> Result<TagReferenceData, Pa
     if let Some((group_str, path)) = s.split_once(':') {
         let group_tag = parse_group_tag(group_str)
             .ok_or_else(|| bad("group tag must be 1..=4 ASCII chars"))?;
-        return Ok(TagReferenceData { group_tag_and_name: Some((group_tag, path.to_string())) });
+        return Ok(TagReferenceData { group_tag_and_name: Some((group_tag, tag_path(path))) });
     }
 
     Err(bad(
-        "tag reference format: <path>.<group_name> (e.g. objects/characters/elite/elite.biped), \
+        "tag reference format: <path>.<group_name> (e.g. objects\\characters\\elite\\elite.biped), \
          or legacy <group_tag>:<path>, or 'none'",
     ))
+}
+
+/// A typed tag path as a tag stores it: tag paths separate with `\`, and a
+/// `/` typed from habit would otherwise be written into the tag verbatim.
+fn tag_path(path: &str) -> String {
+    path.replace('/', "\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_too_wide_for_the_field_is_refused_rather_than_truncated() {
+        assert!(narrow::<i8, i64>(300, "char enum").is_err());
+        assert!(narrow::<i8, i32>(200, "char block index").is_err());
+        assert!(narrow::<u8, i64>(0x1FF, "8-bit flags").is_err());
+        assert_eq!(narrow::<i8, i32>(-1, "char block index").unwrap(), -1);
+        assert_eq!(narrow::<u8, i64>(0xFF, "8-bit flags").unwrap(), 0xFF);
+    }
+
+    #[test]
+    fn a_long_mask_takes_its_bit_pattern_or_its_signed_value() {
+        assert_eq!(long_mask(0xFFFF_FFFF).unwrap(), -1);
+        assert_eq!(long_mask(-1).unwrap(), -1);
+        assert!(long_mask(0x1_0000_0000).is_err());
+    }
+
+    #[test]
+    fn a_typed_tag_path_is_stored_with_backslashes() {
+        assert_eq!(tag_path("objects/characters/elite/elite"), "objects\\characters\\elite\\elite");
+        assert_eq!(tag_path("objects\\weapons\\rifle"), "objects\\weapons\\rifle");
+    }
 }

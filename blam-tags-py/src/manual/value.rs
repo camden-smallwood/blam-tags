@@ -168,7 +168,9 @@ pub fn apply_with_enum_names(
                 Some(get!((u32, String), "None or a (group_tag, path) tuple"))
             };
         }
-        D::Data(v) | D::Custom(v) => *v = get!(Vec<u8>, "bytes"),
+        // Borrowed from the Python buffer and copied once, rather than
+        // extracted element by element as a `Vec<u8>` would be.
+        D::Data(v) | D::Custom(v) => *v = get!(pyo3::pybacked::PyBackedBytes, "bytes").to_vec(),
         D::ApiInterop(_) => {
             return Err(pyo3::exceptions::PyNotImplementedError::new_err(
                 "api_interop fields are runtime pointers and are not writable",

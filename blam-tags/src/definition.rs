@@ -149,6 +149,17 @@ impl<'a> TagFieldDefinition<'a> {
         self.layout.template_hole(self.field_index).copied()
     }
 
+    /// For a `custom` field, how many bytes it occupies in its struct; zero for
+    /// every other field type.
+    ///
+    /// Non-zero only for a template hole, and unlike [`Self::template_hole`]
+    /// it is known however the layout was built, because a tag's own `blay`
+    /// stores the width even though it does not record the template.
+    pub fn custom_width(&self) -> u32 {
+        let record = &self.layout.fields[self.field_index];
+        if record.field_type == TagFieldType::Custom { record.definition } else { 0 }
+    }
+
     /// Byte offset of this field's raw data within its containing
     /// struct. Set after layout read; zero for padding.
     pub fn offset(&self) -> u32 {
@@ -254,9 +265,16 @@ impl<'a> TagFieldDefinition<'a> {
         ) {
             return None;
         }
+        // The definition comes from the file and is not range-checked when
+        // the layout is read (shipped tags carry out-of-range ones), so a
+        // field naming no entry has no target rather than a panicking one.
+        let block_layout_index = record.definition as usize;
+        if block_layout_index >= self.layout.block_layouts.len() {
+            return None;
+        }
         Some(TagBlockDefinition {
             layout: self.layout,
-            block_layout_index: record.definition as usize,
+            block_layout_index,
         })
     }
 
@@ -273,9 +291,16 @@ impl<'a> TagFieldDefinition<'a> {
         ) {
             return None;
         }
+        // The definition comes from the file and is not range-checked when
+        // the layout is read (shipped tags carry out-of-range ones), so a
+        // field naming no entry has no target rather than a panicking one.
+        let block_layout_index = record.definition as usize;
+        if block_layout_index >= self.layout.block_layouts.len() {
+            return None;
+        }
         Some(TagBlockDefinition {
             layout: self.layout,
-            block_layout_index: record.definition as usize,
+            block_layout_index,
         })
     }
 
@@ -298,9 +323,16 @@ impl<'a> TagFieldDefinition<'a> {
         if record.field_type != TagFieldType::PageableResource {
             return None;
         }
+        // The definition comes from the file and is not range-checked when
+        // the layout is read (shipped tags carry out-of-range ones), so a
+        // field naming no entry has no target rather than a panicking one.
+        let resource_layout_index = record.definition as usize;
+        if resource_layout_index >= self.layout.resource_layouts.len() {
+            return None;
+        }
         Some(TagResourceDefinition {
             layout: self.layout,
-            resource_layout_index: record.definition as usize,
+            resource_layout_index,
         })
     }
 
@@ -312,9 +344,16 @@ impl<'a> TagFieldDefinition<'a> {
         if record.field_type != TagFieldType::ApiInterop {
             return None;
         }
+        // The definition comes from the file and is not range-checked when
+        // the layout is read (shipped tags carry out-of-range ones), so a
+        // field naming no entry has no target rather than a panicking one.
+        let interop_layout_index = record.definition as usize;
+        if interop_layout_index >= self.layout.interop_layouts.len() {
+            return None;
+        }
         Some(TagApiInteropDefinition {
             layout: self.layout,
-            interop_layout_index: record.definition as usize,
+            interop_layout_index,
         })
     }
 }
@@ -446,5 +485,36 @@ impl<'a> TagResourceDefinition<'a> {
         let struct_index =
             self.layout.resource_layouts[self.resource_layout_index].struct_index as usize;
         TagStructDefinition { layout: self.layout, struct_index }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A field whose `definition` names no entry in the table it indexes has
+    /// no target, rather than a target whose accessors index out of range.
+    #[test]
+    fn a_field_definition_past_its_table_has_no_target() {
+        let mut layout = TagLayout::from_json("../definitions/halo4_mcc/device_control.json").unwrap();
+        let field_index = layout.struct_layouts[0].first_field_index as usize;
+        for field_type in [
+            TagFieldType::PageableResource,
+            TagFieldType::ApiInterop,
+            TagFieldType::ShortBlockIndex,
+            TagFieldType::WordBlockFlags,
+        ] {
+            layout.fields[field_index].field_type = field_type;
+            layout.fields[field_index].definition = u32::MAX;
+            let field = TagFieldDefinition::new(&layout, field_index);
+            assert!(field.as_resource().is_none(), "{field_type:?}");
+            assert!(field.as_api_interop().is_none(), "{field_type:?}");
+            assert!(field.block_index_target().is_none(), "{field_type:?}");
+            assert!(field.block_flags_target().is_none(), "{field_type:?}");
+        }
+        // In range, the target is still there.
+        layout.fields[field_index].field_type = TagFieldType::ShortBlockIndex;
+        layout.fields[field_index].definition = 0;
+        assert!(TagFieldDefinition::new(&layout, field_index).block_index_target().is_some());
     }
 }

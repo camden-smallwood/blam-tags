@@ -1397,15 +1397,32 @@ struct SchemaFieldAliases {
     /// of the field's name, and a struct GUID is unavailable for the classic
     /// profiles anyway.
     units: HashMap<String, String>,
-    /// Cleaned keys whose *schema* name carries `*` — the editor-owned marker.
+    /// Cleaned keys whose *schema* name carries `*` — the editor-owned marker —
+    /// by [`schema_struct_key`] of the struct declaring them.
     ///
     /// Stripped from a tag's own layout just like `:units`, so it has to be read
     /// off the definition. Used to tell an opaque blob the author wrote from one
     /// the toolchain wrote and will overwrite.
-    editor_owned: HashSet<String>,
+    ///
+    /// Per struct, unlike `units`: the marker belongs to one struct's field, and
+    /// a group reuses plain names for unrelated fields. Keyed group-wide, a
+    /// scenario's split-resource `effect scenery*` reference marked the root's
+    /// `effect scenery` placement block as well.
+    editor_owned: HashMap<String, HashSet<String>>,
     /// Cleaned keys whose *schema* name carries `!` — engine-managed / not in
-    /// cache. Stripped from a tag's own layout, so it too must come from here.
-    engine_managed: HashSet<String>,
+    /// cache — by struct, as `editor_owned` is. Stripped from a tag's own
+    /// layout, so it too must come from here.
+    engine_managed: HashMap<String, HashSet<String>>,
+    /// Each tag reference's `allowed` groups, by struct and then cleaned field
+    /// key. A layout drops the list from its field records, so the schema is
+    /// the only place that says which classes a reference field may hold.
+    reference_groups: HashMap<String, HashMap<String, Vec<u32>>>,
+}
+
+/// [`schema_struct_key`] for a struct definition, as the per-struct tables
+/// are looked up with.
+fn struct_definition_key(definition: crate::TagStructDefinition<'_>) -> String {
+    schema_struct_key(definition.guid(), definition.name())
 }
 
 type CachedAliases = (crate::schema::DefinitionStamp, std::sync::Arc<SchemaFieldAliases>);
@@ -1472,20 +1489,43 @@ impl SchemaFieldAliases {
             ) else {
                 continue;
             };
-            let aliases = result
-                .by_struct
-                .entry(schema_struct_key(guid, struct_name))
-                .or_default();
+            let struct_key = schema_struct_key(guid, struct_name);
+            let aliases = result.by_struct.entry(struct_key.clone()).or_default();
             for field in fields {
                 let Some(name) = field.get("name").and_then(Value::as_str) else {
                     continue;
                 };
                 let base = name.split(['#', ':']).next().unwrap_or(name);
                 if base.contains('*') {
-                    result.editor_owned.insert(clean_field_key(base));
+                    result
+                        .editor_owned
+                        .entry(struct_key.clone())
+                        .or_default()
+                        .insert(clean_field_key(base));
                 }
                 if base.contains('!') || base.trim_start().starts_with("runtime ") {
-                    result.engine_managed.insert(clean_field_key(base));
+                    result
+                        .engine_managed
+                        .entry(struct_key.clone())
+                        .or_default()
+                        .insert(clean_field_key(base));
+                }
+                if field.get("type").and_then(Value::as_str) == Some("tag_reference")
+                    && let Some(allowed) = field
+                        .get("definition")
+                        .and_then(|definition| definition.get("allowed"))
+                        .and_then(Value::as_array)
+                {
+                    let groups: Vec<u32> = allowed
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(parse_group_tag)
+                        .collect();
+                    result
+                        .reference_groups
+                        .entry(struct_key.clone())
+                        .or_default()
+                        .insert(clean_field_key(base), groups);
                 }
                 if let Some(unit) = field_unit_annotation(name) {
                     // Keyed by the base name, because that is all a tag's own
@@ -1531,13 +1571,60 @@ impl SchemaFieldAliases {
         self.units.get(key).map(String::as_str)
     }
 
-    fn is_editor_owned(&self, key: &str) -> bool {
-        self.editor_owned.contains(key)
+    /// Whether the struct `struct_key` names marks its field `key` with `*`.
+    fn is_editor_owned(&self, struct_key: &str, key: &str) -> bool {
+        self.marked(&self.editor_owned, struct_key, key)
     }
 
-    fn is_engine_managed(&self, key: &str) -> bool {
-        self.engine_managed.contains(key)
+    /// Whether the struct `struct_key` names marks its field `key` with `!`
+    /// or `runtime `.
+    fn is_engine_managed(&self, struct_key: &str, key: &str) -> bool {
+        self.marked(&self.engine_managed, struct_key, key)
     }
+
+    /// The groups the reference field `key` of the struct `struct_key` names
+    /// may hold, or `None` when the schema does not say.
+    fn allowed_reference_groups(&self, struct_key: &str, key: &str) -> Option<&[u32]> {
+        self.reference_groups.get(struct_key)?.get(key).map(Vec::as_slice)
+    }
+
+    /// Look `key` up in the marks of the struct `struct_key` names. A struct
+    /// these schemas do not declare at all (a template saved under an older
+    /// layout, whose struct GUID has since changed) has nothing per struct to
+    /// go on, so for it a mark on that name anywhere in the group still counts.
+    fn marked(&self, table: &HashMap<String, HashSet<String>>, struct_key: &str, key: &str) -> bool {
+        match table.get(struct_key) {
+            Some(keys) => keys.contains(key),
+            None if self.by_struct.contains_key(struct_key) => false,
+            None => table.values().any(|keys| keys.contains(key)),
+        }
+    }
+}
+
+/// `group` and every group it inherits from in `game`, nearest first.
+///
+/// Read off the schemas' `parent_tag` chain, once per group per process: a
+/// conversion asks this for every reference it carries.
+fn group_lineage(definitions_root: &Path, game: &str, groups: &GameTagIndex, group: u32) -> Vec<u32> {
+    static LINEAGES: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Vec<u32>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let Some(name) = groups.by_tag.get(&group) else {
+        return vec![group];
+    };
+    let path = definitions_root.join(game).join(format!("{name}.json"));
+    let lock = || LINEAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(lineage) = lock().get(&path) {
+        return lineage.clone();
+    }
+    let mut lineage = vec![group];
+    lineage.extend(
+        ancestor_schemas(&path)
+            .iter()
+            .filter_map(|value| value.get("tag").and_then(Value::as_str))
+            .filter_map(parse_group_tag),
+    );
+    lock().insert(path, lineage.clone());
+    lineage
 }
 
 /// Every ancestor group's schema JSON for `path`, nearest parent first.
@@ -2101,15 +2188,6 @@ fn analyze_conversion_inner(
     // conversion should start: the fields are then filled from the source and
     // nothing else is carried. `None` when the definitions cannot produce one —
     // a classic container, or a schema that does not survive construction.
-    let from_definitions = if CLASSIC_CONVERSION_GAMES.contains(&target_game) {
-        // `TagFile::new` can only build an MCC container: it hard-codes
-        // `TagContainer::Mcc` and `Endian::Le`, there is no `ClassicHeader`
-        // writer, and Halo 2's root block header is never synthesized. So a
-        // classic target has to start from a tag the kit authored.
-        None
-    } else {
-        build_target_from_definitions(&schema_path, false)
-    };
     // Which starting point wins when both are available.
     //
     // Building from the target's own definitions is the better design and the
@@ -2123,6 +2201,21 @@ fn analyze_conversion_inner(
     // A user with an *empty* kit gets the definitions either way, which is the
     // case that started this: it is a fallback, not a preference.
     let prefer_definitions = std::env::var_os("BLAM_BUILD_FROM_DEFINITIONS").is_some();
+    // Built only when it can win: with a kit template and no preference for
+    // the definitions, the template is used and a schema build (a layout parse,
+    // a fresh tag and every default element, once per tag in a folder run)
+    // would be thrown away.
+    let from_definitions = if CLASSIC_CONVERSION_GAMES.contains(&target_game) {
+        // `TagFile::new` can only build an MCC container: it hard-codes
+        // `TagContainer::Mcc` and `Endian::Le`, there is no `ClassicHeader`
+        // writer, and Halo 2's root block header is never synthesized. So a
+        // classic target has to start from a tag the kit authored.
+        None
+    } else if native_target.is_none() || prefer_definitions {
+        build_target_from_definitions(&schema_path, false)
+    } else {
+        None
+    };
     let mut built_without_a_template_body = false;
     // A byte-order upgrade will not fall back to the schema.
     //
@@ -2326,6 +2419,22 @@ fn analyze_conversion_inner(
                 ),
             });
             convert_struct(source.root(), target.root_mut(), "", true, &mut context);
+        } else {
+            // Only the struct at `source_path` went across. Every other field of
+            // the source root was never visited, so without this its values
+            // would vanish with no issue raised and nothing for a fail-closed
+            // import to refuse over (a Reach shader's `material name`, a
+            // sound environment's `lowpass settings`).
+            let reparented =
+                clean_field_key(source_path.split('/').next().unwrap_or(source_path));
+            for field in source.root().fields() {
+                let key = clean_field_key(field.name());
+                if key == reparented {
+                    continue;
+                }
+                let path = if key.is_empty() { field.type_name().to_owned() } else { key };
+                record_unmatched_field_values(field, &path, &mut context);
+            }
         }
     } else {
         convert_struct(source.root(), target.root_mut(), "", true, &mut context);
@@ -2362,24 +2471,6 @@ fn analyze_conversion_inner(
         }
     }
 
-    let dependency_schema = definitions_root
-        .join(target_game)
-        .join("tag_dependency_list.json");
-    if dependency_schema.is_file() {
-        target
-            .rebuild_dependency_list(&dependency_schema)
-            .map_err(|error| format!("Could not rebuild target dependencies: {error}"))?;
-    } else {
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Warning,
-            path: "dependency list".to_owned(),
-            message: format!(
-                "Target dependency schema is missing: {}",
-                dependency_schema.display()
-            ),
-        });
-    }
-
     validate_reference_fidelity(
         source,
         &target,
@@ -2403,12 +2494,36 @@ fn analyze_conversion_inner(
     // lost list.
     forgive_hydrated_geometry(&target, &mut context);
     settle_uncompiled_geometry(byte_order_upgrade, &mut target, &mut context);
+    // Before the passes below, which write fresh little-endian data: a curve
+    // swap after them would offer their bytes (a bitmap's pixels, an animation
+    // graph's streams) to the curve validator too.
+    swap_function_curves(byte_order_upgrade, &mut target, &mut context);
     carry_animation_resources(byte_order_upgrade, source, &mut target, &mut context);
     carry_structure_resources(byte_order_upgrade, source, &mut target, &mut context);
     convert_x360_bitmap_pixels(source, &mut target, &mut context);
     forgive_externally_stored_payload(byte_order_upgrade, &mut target, &mut context);
-    swap_function_curves(byte_order_upgrade, &mut target, &mut context);
     swap_geometry_user_data(byte_order_upgrade, &mut target, &mut context);
+    // Last of the passes that write the tag, because the list is rebuilt from
+    // the references the tag holds at that moment: the default material and
+    // the seeded material parameters above both add references, and a list
+    // built before them leaves those out of the tag that gets written.
+    let dependency_schema = definitions_root
+        .join(target_game)
+        .join("tag_dependency_list.json");
+    if dependency_schema.is_file() {
+        target
+            .rebuild_dependency_list(&dependency_schema)
+            .map_err(|error| format!("Could not rebuild target dependencies: {error}"))?;
+    } else {
+        context.report.issues.push(ConversionIssue {
+            kind: ConversionIssueKind::Warning,
+            path: "dependency list".to_owned(),
+            message: format!(
+                "Target dependency schema is missing: {}",
+                dependency_schema.display()
+            ),
+        });
+    }
     let fail_closed_losses = validate_critical_runtime_safety(source, &context, policy)?;
     if !fail_closed_losses.is_empty() {
         context.report.issues.push(ConversionIssue {
@@ -3525,6 +3640,11 @@ fn is_compiled_shader_group(group_name: &str) -> bool {
             | "vertex_shader"
             | "global_pixel_shader"
             | "global_vertex_shader"
+            // The same compiled-shader struct, `xenon compiled shader`
+            // included, under three more names.
+            | "compute_shader"
+            | "global_cache_file_pixel_shaders"
+            | "material_shader_bank"
             // Not code itself, but the thing that names it: a
             // template points at the pixel and vertex shaders and
             // declares which entry points they were built with. The
@@ -4360,6 +4480,7 @@ fn reset_struct_to_defaults(
     // else. A source with its own `definition` still overwrites this during
     // conversion, so it only decides what happens when none can be supplied.
     let render_method = is_render_method_struct(value.as_ref());
+    let struct_key = struct_definition_key(value.as_ref().definition());
     for ordinal in 0..field_count {
         let Some(mut field) = value.field_at_mut(ordinal) else {
             continue;
@@ -4390,9 +4511,24 @@ fn reset_struct_to_defaults(
         // kit template's is the only correct one available. `*` means the editor
         // derives this, not the author, which is precisely when the template
         // beats a zero.
-        if engine_managed.is_some_and(|table| {
-            table.is_engine_managed(&key) || table.is_editor_owned(&key)
-        }) {
+        //
+        // Only for leaf values. A block, struct, array, data blob or resource
+        // kept from the template is another tag's contents -- its PVS, editor
+        // folders, GPU buffers -- and the resource refusal below would never
+        // see what was nested inside, so those are reset like any other.
+        let leaf = !matches!(
+            field.as_ref().field_type(),
+            TagFieldType::Struct
+                | TagFieldType::Block
+                | TagFieldType::Array
+                | TagFieldType::Data
+                | TagFieldType::PageableResource
+        );
+        if leaf
+            && engine_managed.is_some_and(|table| {
+                table.is_engine_managed(&struct_key, &key) || table.is_editor_owned(&struct_key, &key)
+            })
+        {
             continue;
         }
         let field_path = join_path(
@@ -6160,12 +6296,13 @@ fn convert_field(
                     // graph's `last import results*`, the log `tool` writes and
                     // overwrites on the next import — is exactly the kind of
                     // bookkeeping a conversion has no business refusing over.
-                    let editor_owned = context
-                        .target_field_aliases
-                        .is_editor_owned(&clean_field_key(target.as_ref().name()))
-                        || context
-                            .source_field_aliases
-                            .is_editor_owned(&clean_field_key(source.name()));
+                    let editor_owned = context.target_field_aliases.is_editor_owned(
+                        &struct_definition_key(target.as_ref().parent_definition()),
+                        &clean_field_key(target.as_ref().name()),
+                    ) || context.source_field_aliases.is_editor_owned(
+                        &struct_definition_key(source.parent_definition()),
+                        &clean_field_key(source.name()),
+                    );
                     if source_type == TagFieldType::Data && !editor_owned {
                         context.payloads_left_behind.push(path.to_owned());
                     }
@@ -6278,6 +6415,39 @@ fn convert_reference(
         );
         return;
     };
+    // The target field may not accept that class at all: a Halo 2 attachment
+    // can point at a contrail, a Halo 3 one cannot. Written anyway, the tag
+    // holds a reference its own tools reject, and the conversion counted it
+    // clean. A group accepted through its parent (an `obje` field holding a
+    // `bipd`) is still accepted.
+    let struct_key = struct_definition_key(target.as_ref().parent_definition());
+    let field_key = clean_field_key(target.as_ref().name());
+    let target_aliases = context.target_field_aliases;
+    if let Some(allowed) = target_aliases
+        .allowed_reference_groups(&struct_key, &field_key)
+        .filter(|allowed| !allowed.is_empty())
+    {
+        let lineage = group_lineage(
+            context.definitions_root,
+            context.target_game,
+            context.target_groups,
+            target_group,
+        );
+        if !lineage.iter().any(|group| allowed.contains(group)) {
+            let accepted =
+                allowed.iter().map(|group| format_group_tag(*group)).collect::<Vec<_>>().join(", ");
+            record_unsupported(
+                context,
+                path.to_owned(),
+                format!(
+                    "The {} reference to {name} was dropped: this field in {} accepts only {accepted}",
+                    format_group_tag(target_group),
+                    context.target_game
+                ),
+            );
+            return;
+        }
+    }
     set_converted(
         &mut target,
         TagFieldData::TagReference(TagReferenceData {
@@ -6367,6 +6537,14 @@ fn retarget_function_bytes(
     }
 }
 
+/// Whether a curve crossing between the two spellings decodes, asked of its
+/// modern (data blob) side: `retargeted` when the target is the blob, the
+/// `source` bytes when the target is the legacy byte block.
+fn function_curve_parses(source: &[u8], retargeted: &[u8], target_is_data: bool) -> bool {
+    let modern = if target_is_data { retargeted } else { source };
+    crate::TagFunction::parse(modern).is_ok()
+}
+
 /// Carry a function curve between the block-of-bytes and data-blob spellings.
 ///
 /// Returns `true` when the pair was recognised and handled, so the caller stops.
@@ -6419,8 +6597,9 @@ fn convert_function_mapping(
     // A data blob is the modern spelling and a byte block the legacy one, so the
     // target's own shape says which header layout it wants.
     let source_len = bytes.len();
+    let source_bytes = bytes;
     let Some(bytes) = retarget_function_bytes(
-        &bytes,
+        &source_bytes,
         source_type == TagFieldType::Data,
         target_type == TagFieldType::Data,
     ) else {
@@ -6434,7 +6613,13 @@ fn convert_function_mapping(
     // The engine's own decoder is the arbiter. A curve that will not parse is
     // reported rather than written, because a malformed function is worse for the
     // target game's tools than an unset one.
-    if crate::TagFunction::parse(&bytes).is_err() {
+    //
+    // It decodes the modern spelling, so it is handed whichever side of the
+    // pair is the data blob: the bytes just built when the target is one, the
+    // source's own when the target is a byte block. The demoted bytes have the
+    // legacy header, which the blob decoder misreads -- a constant or identity
+    // curve is 28 bytes there and was refused as too short.
+    if !function_curve_parses(&source_bytes, &bytes, target_type == TagFieldType::Data) {
         record_unsupported(
             context,
             path.to_owned(),
@@ -6893,7 +7078,10 @@ fn convert_flag_family(
     }
 }
 
-fn option_names_match(left: &str, right: &str) -> bool {
+/// Whether two raw option names name the same option once their markup is
+/// set aside. The schema comparison uses it too, so the two agree on what a
+/// lost option is.
+pub(crate) fn option_names_match(left: &str, right: &str) -> bool {
     if left.trim().is_empty() || right.trim().is_empty() {
         return left.trim().is_empty() && right.trim().is_empty();
     }
@@ -8477,7 +8665,7 @@ mod tests {
             .unwrap()
             .set(TagFieldData::TagReference(TagReferenceData {
                 group_tag_and_name: Some((
-                    u32::from_be_bytes(*b"bitm"),
+                    u32::from_be_bytes(*b"effe"),
                     "objects\\test\\icon".to_owned(),
                 )),
             }))
@@ -8590,7 +8778,7 @@ mod tests {
             .root()
             .fields()
             .filter_map(|field| field.value())
-            .any(|value| matches!(value, TagFieldData::TagReference(reference) if reference.group_tag_and_name.as_ref().is_some_and(|(group, path)| *group == u32::from_be_bytes(*b"bitm") && path == "objects\\test\\icon"))));
+            .any(|value| matches!(value, TagFieldData::TagReference(reference) if reference.group_tag_and_name.as_ref().is_some_and(|(group, path)| *group == u32::from_be_bytes(*b"effe") && path == "objects\\test\\icon"))));
         assert_eq!(
             draft
                 .tag
@@ -12575,6 +12763,27 @@ mod tests {
         assert!(retarget_function_bytes(&[0u8; 20], false, true).is_none());
     }
 
+    /// A constant curve demoted to Halo 2's spelling is 28 bytes, which the
+    /// blob decoder refuses as too short. The parse gate has to ask the
+    /// modern side, or every constant and identity curve converted into
+    /// Halo 2 is reported as unparseable and dropped.
+    #[test]
+    fn a_constant_curve_demoted_to_halo_2_passes_the_parse_gate() {
+        let mut modern = vec![0u8; 32];
+        modern[0] = 1;
+        modern[1] = 1;
+        modern[4..8].copy_from_slice(&60.1f32.to_le_bytes());
+        modern[20..24].copy_from_slice(&1.0f32.to_le_bytes());
+        modern[24..28].copy_from_slice(&1.0f32.to_le_bytes());
+        assert!(crate::TagFunction::parse(&modern).is_ok());
+        let demoted = retarget_function_bytes(&modern, true, false).expect("demotes");
+        assert_eq!(demoted.len(), 28);
+        assert!(function_curve_parses(&modern, &demoted, false));
+        // Into a blob, the bytes just built are the ones that must decode.
+        assert!(function_curve_parses(&demoted, &modern, true));
+        assert!(!function_curve_parses(&modern, &[0u8; 8], true));
+    }
+
     /// Total bytes across every `data` blob in a tag.
     ///
     /// A bitmap's pixels live in one of these, so this is "is the image still
@@ -14185,15 +14394,16 @@ mod group_alias_regression {
         }
     }
 
-    /// A renamed tag class must not take the reference to it down with it.
+    /// A renamed tag class is resolved, and then checked against what the
+    /// target field accepts.
     ///
     /// Halo 2 calls the class `contrail`; Halo 3 renamed it to `contrail_system`.
-    /// An H2 projectile's attachment points at one, and before `group_aliases`
-    /// existed the canonical-name lookup found nothing and the reference was
-    /// dropped — a real loss on a real tag, reported only as `dropped_refs=1`.
-    /// Found by inspecting a converted `battle_rifle_bullet.projectile`.
+    /// An H2 projectile's attachment points at one, but Halo 3's attachment
+    /// `type` field allows only `ligh`, `effe`, `lsnd` and `lens`, so the
+    /// reference cannot land there and is reported as dropped. Found by
+    /// inspecting a converted `battle_rifle_bullet.projectile`.
     #[test]
-    fn an_h2_attachment_keeps_its_contrail_reference_as_a_contrail_system() {
+    fn an_h2_attachment_contrail_is_reported_rather_than_written_where_halo_3_refuses_it() {
         let (Some(h2), Some(h3)) = (
             kit_tags("BLAM_TEST_H2EK", "H2EK"),
             kit_tags("BLAM_TEST_H3EK", "H3EK"),
@@ -14227,16 +14437,26 @@ mod group_alias_regression {
                 Some(h3.as_path()),
             )
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            let landed = attachment_reference(draft.tag.root())
-                .unwrap_or_else(|| panic!("{}: the attachment reference was dropped", path.display()));
+            // The class is renamed correctly, but Halo 3's attachment `type`
+            // accepts only lights, effects, looping sounds and lens flares, so
+            // the contrail_system reference has nowhere legal to go. It is
+            // dropped and reported, never written into a field that cannot
+            // hold it.
             assert_eq!(
-                landed.0,
-                crate::parse_group_tag("cntl").unwrap(),
-                "{}: contrail should land as contrail_system, got {}",
-                path.display(),
-                format_group_tag(landed.0)
+                attachment_reference(draft.tag.root()),
+                None,
+                "{}: a contrail_system was written into a field that does not accept one",
+                path.display()
             );
-            assert_eq!(landed.1, expected.1, "{}: the tag path changed", path.display());
+            assert!(
+                draft.report.issues.iter().any(|issue| {
+                    issue.kind == ConversionIssueKind::Unsupported
+                        && issue.message.contains("cntl")
+                        && issue.message.contains(&expected.1)
+                }),
+                "{}: the dropped reference was not reported",
+                path.display()
+            );
             checked += 1;
             break;
         }
@@ -21138,5 +21358,89 @@ mod embedded_catalog {
         let covered = value["covered_groups"].as_array().expect("covered_groups");
         assert!(!covered.is_empty());
         assert_eq!(covered.len(), catalog.covered_groups.len());
+    }
+}
+
+#[cfg(test)]
+mod compiled_shader_groups {
+    /// A group that carries `xenon compiled shader` holds microcode no byte
+    /// order turns into DX9 bytecode, so every one must be refused, whichever
+    /// MCC game declares it.
+    #[test]
+    fn every_group_holding_xenon_shader_microcode_is_a_compiled_shader_group() {
+        let root = super::locate_definitions_root();
+        let mut checked = 0;
+        for game in ["haloreach_mcc", "halo4_mcc", "halo3_mcc", "halo2amp_mcc"] {
+            let Ok(entries) = std::fs::read_dir(root.join(game)) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+                if stem.starts_with('_') || path.extension().is_none_or(|e| e != "json") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                if text.contains("xenon compiled shader") {
+                    assert!(super::is_compiled_shader_group(stem), "{game}/{stem} is not refused");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "no definitions were found to check");
+        assert!(!super::is_compiled_shader_group("bitmap"));
+    }
+}
+
+#[cfg(test)]
+mod schema_markup_scope {
+    use super::*;
+
+    fn reach_scenario() -> (PathBuf, SchemaFieldAliases, TagFile) {
+        let path = locate_definitions_root().join("haloreach_mcc").join("scenario.json");
+        let aliases = SchemaFieldAliases::load(&path).expect("aliases load");
+        let tag = TagFile::new(&path).expect("scenario builds");
+        (path, aliases, tag)
+    }
+
+    /// Reach's root `effect scenery` placement block is plain; an unrelated
+    /// split-resource struct marks a reference of the same name `*`. The mark
+    /// belongs to that struct's field only.
+    #[test]
+    fn a_mark_on_one_structs_field_does_not_mark_a_same_named_field_elsewhere() {
+        let (path, aliases, tag) = reach_scenario();
+        let root = struct_definition_key(tag.root().definition());
+        assert!(!aliases.is_editor_owned(&root, "effect scenery"));
+
+        let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let (name, structure) = value["structs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, structure)| {
+                structure["fields"].as_array().is_some_and(|fields| {
+                    fields.iter().any(|field| {
+                        field["name"].as_str().is_some_and(|n| n.starts_with("effect scenery*"))
+                    })
+                })
+            })
+            .expect("a struct marks `effect scenery*`");
+        let guid = parse_schema_guid(structure["guid"].as_str().unwrap()).unwrap();
+        assert!(aliases.is_editor_owned(&schema_struct_key(guid, name), "effect scenery"));
+        // A struct the schemas do not declare falls back to the group's marks.
+        assert!(aliases.is_editor_owned("not a declared struct", "effect scenery"));
+    }
+
+    /// A template's managed *block* is another tag's contents, so the reset
+    /// clears it even though the name is marked; only leaf values survive.
+    #[test]
+    fn a_managed_block_in_the_template_is_cleared_by_the_reset() {
+        let (_, aliases, mut tag) = reach_scenario();
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut("zone set pvs").expect("zone set pvs");
+            field.as_block_mut().expect("a block").add_element();
+        }
+        reset_tag_to_defaults(&mut tag, Some(&aliases)).expect("resets");
+        let pvs = tag.root().field("zone set pvs").and_then(|f| f.as_block()).expect("block");
+        assert_eq!(pvs.len(), 0, "the template's PVS survived the reset");
     }
 }

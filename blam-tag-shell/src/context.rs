@@ -292,10 +292,18 @@ impl LoadedTag {
     /// Save and report where it went: the target, and whether it differs
     /// from the source, so callers print a "saved to <path>" line only when
     /// output went elsewhere.
+    ///
+    /// In the REPL a redirected commit is a Save As: the output becomes the
+    /// tag's path. The edit lives on in memory, so with the path left on the
+    /// source the next plain save wrote it there too, an edit the user had
+    /// sent elsewhere.
     pub fn commit(&mut self, dest: Option<&Path>) -> Result<Commit> {
         let source = self.path.clone();
         let target = self.save(dest)?;
         let redirected = target != source;
+        if redirected && self.defer {
+            self.path = target.clone();
+        }
         Ok(Commit { target, redirected })
     }
 }
@@ -378,5 +386,38 @@ mod persist_tests {
         // out, so it is compared with what was there before, not with `before`.
         assert!(std::fs::read(&path).unwrap() != on_disk, "one-shot mode did not write the change");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+
+    /// A REPL edit sent elsewhere with `--output` makes that file the tag's,
+    /// so a later plain save cannot write the edit back over the source.
+    #[test]
+    fn a_redirected_repl_commit_becomes_the_tags_path() {
+        let schema = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../definitions/halo3_mcc/model.json");
+        if !schema.exists() {
+            eprintln!("skipping: {} not present", schema.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("blam-shell-commit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.model");
+        let copy = dir.join("copy.model");
+        let mut loaded = LoadedTag {
+            path: source.clone(),
+            tag: TagFile::new(&schema).unwrap(),
+            dirty: false,
+            defer: true,
+        };
+        let commit = loaded.persist(Some(&copy)).unwrap().unwrap();
+        let source_written = source.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(commit.redirected);
+        assert_eq!(loaded.path, copy);
+        assert!(!source_written, "the source is left alone");
     }
 }

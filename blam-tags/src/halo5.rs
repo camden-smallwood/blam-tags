@@ -66,6 +66,10 @@ pub struct NativeTag {
     strings: HashMap<u32, String>,
     references: HashMap<usize, TagReference>,
     data_targets: HashMap<usize, usize>,
+    /// Where each tag block's elements live, keyed by the native data block
+    /// holding the block field and the field's offset in it. Built once so a
+    /// block field finds its target without scanning every structure.
+    block_targets: HashMap<(i32, usize), usize>,
     bindings: HashMap<String, Binding>,
 }
 impl NativeTag {
@@ -248,6 +252,13 @@ impl NativeTag {
             root_size,
             blocks[root_block].size
         );
+        let mut block_targets = HashMap::new();
+        for s in structures.iter().filter(|s| s.kind == 1) {
+            if let Ok(target) = usize::try_from(s.target) {
+                // The first entry wins, as the linear scan this replaces did.
+                block_targets.entry((s.host, s.offset)).or_insert(target);
+            }
+        }
         Ok(Self {
             bytes,
             version,
@@ -257,6 +268,7 @@ impl NativeTag {
             strings,
             references,
             data_targets,
+            block_targets,
             bindings: HashMap::new(),
         })
     }
@@ -285,6 +297,14 @@ impl NativeTag {
             ensure!(
                 b.section == 1 && count.checked_mul(size) == Some(b.size),
                 "block JSON layout does not match native data"
+            );
+            // A zero-size element costs nothing on disk, so its data block does
+            // not bound the count. Hold each element to at least one byte of
+            // what is left of the input, as the MCC reader does, so a corrupt
+            // count cannot build billions of elements.
+            ensure!(
+                size > 0 || count <= self.bytes.len().saturating_sub(b.address),
+                "block of {count} zero-size elements is larger than the tag"
             );
             // Each data block holds one block's elements, as each block's
             // bytes are its own in an MCC tag; a second claim is a cycle or
@@ -410,12 +430,9 @@ impl NativeTag {
                 TagFieldType::Block => {
                     let n = count(&self.bytes, address + 16)?;
                     let target = self
-                        .structures
-                        .iter()
-                        .find(|s| {
-                            s.kind == 1 && s.host == native_index as i32 && s.offset == base + off
-                        })
-                        .and_then(|s| usize::try_from(s.target).ok());
+                        .block_targets
+                        .get(&(native_index as i32, base + off))
+                        .copied();
                     binding.kind = BindingKind::Block(n);
                     Some(TagSubChunkContent::Block(self.block(
                         layout,
@@ -432,10 +449,19 @@ impl NativeTag {
                     let start = if len == 0 {
                         0
                     } else {
-                        let b = &self.blocks[*self
+                        let target = *self
                             .data_targets
                             .get(&address)
-                            .context("missing data relocation")?];
+                            .context("missing data relocation")?;
+                        // The save writes each data field back over its native
+                        // block, so two fields (or a field and a tag block)
+                        // sharing one would have the later write undo an edit
+                        // to the earlier one. Claim it, as a tag block does.
+                        ensure!(
+                            !std::mem::replace(&mut claimed[target], true),
+                            "native data block {target} is read by more than one field"
+                        );
+                        let b = &self.blocks[target];
                         range(0, len, b.size)?;
                         b.address
                     };
@@ -673,6 +699,24 @@ mod tests {
     fn definitions() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../definitions/halo5_guardians")
     }
+    /// A Halo 5 tag answers "no dependency-list stream", as a classic tag
+    /// does, rather than failing on the `BLAM` header it does not have.
+    #[test]
+    fn a_halo5_tag_has_no_dependency_list_rather_than_an_error() {
+        let mut bytes = vec![0u8; 128];
+        bytes[..4].copy_from_slice(b"ucsh");
+        bytes[4..8].copy_from_slice(&27u32.to_le_bytes());
+        assert!(looks_like_halo5(&bytes));
+        let path = std::env::temp_dir().join(format!(
+            "blam-tags-halo5-dependencies-{}.tag",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let read = crate::TagFile::read_dependency_references(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(read, Ok(None)), "{read:?}");
+    }
+
     fn native_bytes(layout: &TagLayout) -> Vec<u8> {
         let root = &layout.struct_layouts[layout.block_layouts
             [layout.header.tag_group_block_index as usize]
@@ -771,6 +815,74 @@ mod tests {
         let error = read_halo5_tag_file(&bytes, layout, group).unwrap_err();
         assert!(
             error.to_string().contains("more than one tag block"),
+            "{error}"
+        );
+    }
+    /// A bitmap whose root's first two data fields hold eight bytes each,
+    /// in one native data block both point at, or in a data block each.
+    fn two_root_data_fields(shared: bool) -> (Vec<u8>, TagLayout, u32) {
+        let (layout, meta) =
+            TagLayout::from_json_with_meta(definitions().join("bitmap.json")).unwrap();
+        let root = &layout.struct_layouts[layout.block_layouts
+            [layout.header.tag_group_block_index as usize]
+            .struct_index as usize];
+        let data: Vec<usize> = layout.fields[root.first_field_index as usize..]
+            .iter()
+            .take_while(|f| f.field_type != TagFieldType::Terminator)
+            .filter(|f| f.field_type == TagFieldType::Data)
+            .map(|f| f.offset as usize)
+            .take(2)
+            .collect();
+        let [first, second] = data[..] else {
+            panic!("bitmap's root has two data fields");
+        };
+        let (sizes, targets) = if shared {
+            (vec![root.size, 8], [1u32, 1])
+        } else {
+            (vec![root.size, 8, 8], [1u32, 2])
+        };
+        let header = 80 + 16 * sizes.len() + 32 + 20 * 2;
+        let mut bytes = vec![0u8; header + sizes.iter().sum::<usize>()];
+        fn put(bytes: &mut [u8], at: usize, value: u32) {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes())
+        }
+        put(&mut bytes, 0, u32::from_le_bytes(*b"ucsh"));
+        put(&mut bytes, 4, 27);
+        put(&mut bytes, 32, sizes.len() as u32);
+        put(&mut bytes, 36, 1);
+        put(&mut bytes, 40, 2);
+        put(&mut bytes, 60, header as u32);
+        put(&mut bytes, 64, sizes.iter().sum::<usize>() as u32);
+        let mut section_offset = 0;
+        for (i, size) in sizes.iter().enumerate() {
+            put(&mut bytes, 80 + 16 * i, *size as u32);
+            bytes[80 + 16 * i + 6] = 1;
+            bytes[80 + 16 * i + 8..80 + 16 * i + 16]
+                .copy_from_slice(&(section_offset as u64).to_le_bytes());
+            section_offset += size;
+        }
+        let structures = 80 + 16 * sizes.len();
+        bytes[structures..structures + 16].copy_from_slice(&root.guid);
+        put(&mut bytes, structures + 24, u32::MAX);
+        let relocations = structures + 32;
+        for (i, (offset, target)) in [first, second].into_iter().zip(targets).enumerate() {
+            let at = relocations + 20 * i;
+            put(&mut bytes, at + 8, target);
+            put(&mut bytes, at + 12, 0);
+            put(&mut bytes, at + 16, offset as u32);
+            put(&mut bytes, header + offset + 24, 8);
+        }
+        (bytes, layout, meta.tag)
+    }
+    #[test]
+    fn a_native_data_block_is_read_by_one_data_field() {
+        let (bytes, layout, group) = two_root_data_fields(false);
+        let tag = read_halo5_tag_file(&bytes, layout, group).unwrap();
+        assert_eq!(tag.write_to_bytes().unwrap(), bytes);
+        let (bytes, layout, group) = two_root_data_fields(true);
+        let error = read_halo5_tag_file(&bytes, layout, group).unwrap_err();
+        assert!(
+            error.to_string().contains("more than one field"),
             "{error}"
         );
     }
