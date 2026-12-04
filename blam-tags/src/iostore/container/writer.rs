@@ -20,7 +20,7 @@
 use crate::iostore::imports::ImportTarget;
 use crate::iostore::ue_types::FPackageObjectIndex;
 use crate::iostore::zen::FZenPackageHeader;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
@@ -3694,9 +3694,48 @@ pub struct PackageOverride<'a> {
     pub store: StoreEntry,
 }
 
+/// The package-store header of `archive`, and its chunk index.
+fn read_store_header(archive: &IoStoreArchive) -> Result<(u32, FIoContainerHeader)> {
+    let header_chunk = (0..archive.chunk_count())
+        .find(|&index| {
+            archive
+                .chunk_id(index)
+                .is_ok_and(|id| id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER)
+        })
+        .ok_or(IoStoreError::Package(
+            "container has no writable package-store header",
+        ))?;
+    let header = FIoContainerHeader::deserialize(
+        &mut std::io::Cursor::new(archive.read_chunk(header_chunk)?),
+        None,
+    )
+    .map_err(|_| IoStoreError::Package("container package-store header did not parse"))?;
+    Ok((header_chunk, header))
+}
+
+/// The store entry to install for a rebuilt package: the one built with it,
+/// keeping the base entry's shader map hashes when it has none of its own.
+///
+/// A package parsed without its store entry (as every editor parses one)
+/// rebuilds with no shader map hashes, because the header keeps them only in
+/// the store entry. Installed as built, the entry would drop every hash a
+/// material package had -- in place, permanently, in the game's own container.
+fn installed_store_entry(rebuilt: &StoreEntry, base: Option<StoreEntry>) -> StoreEntry {
+    let mut entry = rebuilt.clone();
+    if entry.shader_map_hashes.is_empty()
+        && let Some(base) = base
+    {
+        entry.shader_map_hashes = base.shader_map_hashes;
+    }
+    entry
+}
+
+/// `base_headers` holds each source archive's package-store header, read once
+/// per archive (keyed by its address) for the shader map hashes.
 fn add_package_override_to_writer(
     writer: &mut OverrideContainerWriter,
     over: &PackageOverride<'_>,
+    base_headers: &mut HashMap<*const IoStoreArchive, Option<FIoContainerHeader>>,
 ) -> Result<()> {
     use crate::iostore::package::ue_types::EIoStoreTocVersion;
     use crate::iostore::package::zen::FZenPackageHeader;
@@ -3726,7 +3765,14 @@ fn add_package_override_to_writer(
              container-header entry, not an override of the old one",
         ));
     }
-    writer.add_package(id, over.bytes.clone(), package_id, over.store.clone());
+    // An unreadable base header leaves the entry as built: the hashes are
+    // what is kept, not what decides whether the override can be written.
+    let base = base_headers
+        .entry(std::ptr::from_ref(over.archive))
+        .or_insert_with(|| read_store_header(over.archive).ok().map(|(_, header)| header))
+        .as_ref()
+        .and_then(|header| header.get_store_entry(package_id));
+    writer.add_package(id, over.bytes.clone(), package_id, installed_store_entry(&over.store, base));
     Ok(())
 }
 
@@ -3798,28 +3844,17 @@ pub fn overwrite_packages_in_place_with(
         packages.push((package_chunk, source_id, package_id, replacement));
     }
 
-    let header_chunk = (0..archive.chunk_count())
-        .find(|&index| {
-            archive
-                .chunk_id(index)
-                .is_ok_and(|id| id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER)
-        })
-        .ok_or(IoStoreError::Package(
-            "container has no writable package-store header",
-        ))?;
+    let (header_chunk, mut header) = read_store_header(archive)?;
     let header_id = archive.chunk_id(header_chunk)?;
-    let mut header =
-        FIoContainerHeader::deserialize(&mut Cursor::new(archive.read_chunk(header_chunk)?), None)
-            .map_err(|_| IoStoreError::Package("container package-store header did not parse"))?;
     crate::iostore::compat::check_writable_container_header_version(header.version)
         .map_err(|_| IoStoreError::Package("unsupported container package-store header"))?;
     for (_, _, package_id, replacement) in &packages {
-        if header.get_store_entry(*package_id).is_none() {
+        let Some(base) = header.get_store_entry(*package_id) else {
             return Err(IoStoreError::Package(
                 "package is absent from the container store",
             ));
-        }
-        header.add_package(*package_id, replacement.store.clone());
+        };
+        header.add_package(*package_id, installed_store_entry(replacement.store, Some(base)));
     }
     let mut serialized = Cursor::new(Vec::new());
     header
@@ -3977,8 +4012,9 @@ pub fn write_combined_mod_container(
             over.uasset_bytes,
         )?;
     }
+    let mut base_headers = HashMap::new();
     for over in package_overrides {
-        add_package_override_to_writer(&mut w, over)?;
+        add_package_override_to_writer(&mut w, over, &mut base_headers)?;
     }
     for pkg in new_packages {
         add_new_package_to_writer(&mut w, pkg)?;
@@ -5216,6 +5252,83 @@ mod tests {
 
         for extension in ["utoc", "ucas", "pak"] {
             let _ = std::fs::remove_file(utoc.with_extension(extension));
+        }
+    }
+
+    /// A rebuilt package's store entry keeps the shader map hashes its base
+    /// container held, in place and in a mod container alike. The rebuild
+    /// parses the package without its store entry, so it carries none, and
+    /// installing it as built dropped every hash a material package had.
+    #[test]
+    fn a_saved_package_keeps_its_shader_map_hashes() {
+        use crate::iostore::IoStoreArchive;
+        use crate::iostore::package::builder::{read_payloads, write_package};
+        use crate::iostore::package::ue_types::{EIoStoreTocVersion, FSHAHash};
+        use crate::iostore::package::zen::FZenPackageHeader;
+        use std::io::Cursor;
+
+        const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
+        const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
+        let original = include_bytes!("../../../tests/fixtures/ce/text.uasset").to_vec();
+        let header =
+            FZenPackageHeader::deserialize(&mut Cursor::new(&original), None, CV, HV, None)
+                .expect("parse fixture package");
+        let payloads = read_payloads(&header, &original).expect("read fixture payloads");
+        let (_, mut base_store) = write_package(&header, &payloads, HV).expect("rebuild");
+        base_store.shader_map_hashes = vec![FSHAHash::default(); 3];
+        let package_id = FPackageId::from_name(&header.package_name());
+        let dir = std::env::temp_dir();
+        let base_utoc = dir.join(format!("blamtags_shadermaps_base_{}.utoc", std::process::id()));
+        let mod_utoc = dir.join(format!("blamtags_shadermaps_mod_{}.utoc", std::process::id()));
+        let mut writer = OverrideContainerWriter::new("../../../");
+        writer.add_package(
+            make_chunk_id(package_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
+            original,
+            package_id,
+            base_store,
+        );
+        writer.write(&base_utoc).expect("write base container");
+
+        let mut archive = IoStoreArchive::open(&base_utoc).expect("open base container");
+        archive.recover_entries(&[], Some("Meteorite/Content/"));
+        let package_path = archive
+            .entries()
+            .iter()
+            .find(|entry| entry.path.ends_with(".uasset"))
+            .expect("recovered package path")
+            .path
+            .clone();
+        let mut edited_payloads = payloads;
+        edited_payloads.last_mut().expect("package export").push(0x5a);
+        let (edited, edited_store) = write_package(&header, &edited_payloads, HV).expect("edit");
+        assert!(edited_store.shader_map_hashes.is_empty(), "the premise: a rebuild carries none");
+
+        let hashes_in = |utoc: &std::path::Path| {
+            let archive = IoStoreArchive::open(utoc).expect("reopen");
+            let (_, header) = read_store_header(&archive).expect("store header");
+            header.get_store_entry(package_id).expect("entry").shader_map_hashes.len()
+        };
+        write_package_mod_container(
+            &[PackageOverride {
+                archive: &archive,
+                uasset_path: &package_path,
+                bytes: edited.clone(),
+                store: edited_store.clone(),
+            }],
+            &mod_utoc,
+        )
+        .expect("write mod container");
+        assert_eq!(hashes_in(&mod_utoc), 3, "the mod container's entry lost its shader maps");
+
+        overwrite_package_in_place_with(&archive, &base_utoc, &package_path, &edited, &edited_store)
+            .expect("overwrite in place");
+        drop(archive);
+        assert_eq!(hashes_in(&base_utoc), 3, "the in-place entry lost its shader maps");
+
+        for utoc in [base_utoc, mod_utoc] {
+            for extension in ["utoc", "ucas", "pak"] {
+                let _ = std::fs::remove_file(utoc.with_extension(extension));
+            }
         }
     }
 
