@@ -24,6 +24,11 @@
 /// 1..=11 (`11 * 1024`) = 18432 bytes. Extracted from the dllcache.
 pub static FUNCTION_TABLES: &[u8; 18432] = include_bytes!("function_tables.bin");
 
+/// Periodic functions whose table wraps (the engine blends across the wrap
+/// rather than through it): "slide" and "slide (variable period)".
+pub(super) const PERIODIC_SLIDE: u8 = 6;
+pub(super) const PERIODIC_SLIDE_VARIABLE_PERIOD: u8 = 7;
+
 const LUT_LEN: usize = 1024;
 /// Transition LUT holds function types 1..=7 (row = type - 1).
 const TRANSITION_ROWS: usize = 7;
@@ -95,12 +100,28 @@ pub fn periodic_function_evaluate(function_index: u8, time: f32) -> f32 {
     let i = ((scaled - v4) + 0.5) as i32 as usize & 0x3FF;
     let v7 = lut(base, i);
     let v9 = lut(base, (i + 1) & 0x3FF);
-    if (1u32 << function_index) & 0xC0 == 0 {
+    // The engine's `(1 << type) & 0xC0` test, spelled as a match so a corrupt
+    // type of 32 or more cannot overflow the shift.
+    if !matches!(function_index, PERIODIC_SLIDE | PERIODIC_SLIDE_VARIABLE_PERIOD) {
         (1.0 - v4) * v7 + v9 * v4
     } else {
         // Sawtooth wrap (types 6/7): lift the next sample over the seam.
         let v8 = if v7 > 0.75 && v9 < 0.25 { v9 + 1.0 } else { v9 };
         let r = (1.0 - v4) * v7 + v8 * v4;
         if r > 1.0 { r - 1.0 } else { r }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_periodic_type_past_the_shift_width_evaluates_without_panicking() {
+        // 0xcd is past both the table and the 32-bit shift the engine uses; it
+        // clamps to the last row and takes the plain (non-wrapping) blend.
+        let value = periodic_function_evaluate(0xcd, 0.25);
+        assert!(value.is_finite());
+        assert_eq!(value, periodic_function_evaluate(PERIODIC_ROWS as u8, 0.25));
     }
 }

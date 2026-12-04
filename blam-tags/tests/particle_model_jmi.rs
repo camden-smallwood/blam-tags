@@ -117,9 +117,7 @@ fn stem(path: &Path) -> String {
 fn gen3_multi_object_strip_splits_at_variant_boundaries() {
     let Some(tags) = kit_tags("haloreach") else { return };
     let path = tags.join("fx/particles/models/debris/glass_fragments/glass_fragments.particle_model");
-    if !path.is_file() {
-        return;
-    }
+    assert!(path.is_file(), "{} is missing from the kit", path.display());
     let tag = read(&path, "haloreach_mcc");
     let src = read_particle_model(&tag, &stem(&path)).expect("reconstruct");
 
@@ -157,9 +155,7 @@ fn gen3_gpu_strip_matches_the_object_meshes() {
     for (kit, rel, objects, max_size) in cases {
         let Some(tags) = kit_tags(kit) else { continue };
         let path = tags.join(rel);
-        if !path.is_file() {
-            continue;
-        }
+        assert!(path.is_file(), "{} is missing from the kit", path.display());
         let tag = read(&path, &format!("{kit}_mcc"));
         let strip = blam_tags::particle_model_strip(&tag).expect("strip");
         let meshes = blam_tags::particle_model_meshes(&tag, &stem(&path)).expect("meshes");
@@ -195,9 +191,7 @@ fn gen3_gpu_strip_matches_the_object_meshes() {
 fn gen3_default_index_type_still_decodes_as_strip() {
     let Some(tags) = kit_tags("halo3") else { return };
     let path = tags.join("fx/particles/models/weapons/carbine_clip/carbine_clip.particle_model");
-    if !path.is_file() {
-        return;
-    }
+    assert!(path.is_file(), "{} is missing from the kit", path.display());
     let tag = read(&path, "halo3_mcc");
     let src = read_particle_model(&tag, &stem(&path)).expect("reconstruct");
     let jms = &src.objects.first().expect("one object").jms;
@@ -217,9 +211,7 @@ fn gen3_default_index_type_still_decodes_as_strip() {
 fn halo2_recovers_object_names_and_decodes_as_list() {
     let Some(tags) = kit_tags("halo2") else { return };
     let path = tags.join("effects/particle_models/urban_debris/urban_debris.particle_model");
-    if !path.is_file() {
-        return;
-    }
+    assert!(path.is_file(), "{} is missing from the kit", path.display());
     let tag = read(&path, "halo2_mcc");
     let src = read_particle_model(&tag, &stem(&path)).expect("reconstruct");
 
@@ -248,13 +240,10 @@ fn manifest_and_objects_stay_in_step_across_kits() {
         ("halo4", "fx/particles/models/fx_mesh_plane/fx_mesh_plane.particle_model"),
         ("halo2", "effects/particle_models/leaves/alder_leaves.particle_model"),
     ];
-    let mut checked = 0;
     for (kit, rel) in cases {
         let Some(tags) = kit_tags(kit) else { continue };
         let path = tags.join(rel);
-        if !path.is_file() {
-            continue;
-        }
+        assert!(path.is_file(), "{} is missing from the kit", path.display());
         let tag = read(&path, &format!("{kit}_mcc"));
         let src = read_particle_model(&tag, &stem(&path)).expect("reconstruct");
         assert_eq!(
@@ -269,7 +258,5 @@ fn manifest_and_objects_stay_in_step_across_kits() {
                 "{kit}/{rel}: manifest path must match Tool's layout",
             );
         }
-        checked += 1;
     }
-    let _ = checked;
 }

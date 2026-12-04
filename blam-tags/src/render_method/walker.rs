@@ -70,8 +70,9 @@ pub enum ParameterSource {
 pub enum ResolvedValue {
     Bitmap(BitmapBinding),
     /// `Color` and `ArgbColor` parameters both land here. The 4 slots
-    /// are A, R, G, B in `[0, 1]`; bit-pack via [`crate::math::ArgbColor`] if you
-    /// need the original `u32`.
+    /// are R, G, B, A in `[0, 1]` -- the constant-buffer order the bake
+    /// writes (`compile_real_constant`), not the tag's ARGB packing; bit-pack
+    /// via [`crate::math::ArgbColor`] if you need the original `u32`.
     Color([f32; 4]),
     Real(f32),
     Int(i32),

@@ -12,7 +12,7 @@
 //! Mirrors `blam-tag-shell`'s `extract-geometry` scenario path.
 
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::game::Game;
@@ -138,14 +138,20 @@ pub fn scenario_geometry(
         // Halo 2 emits ASS v2 with no recoverable structure lights; Halo 3
         // emits v7 and layers in the paired stli's GENERIC_LIGHTs.
         let ass_version: u32 = if is_h2 { 2 } else { 7 };
-        let mut ass = if is_h2 {
-            AssFile::from_scenario_structure_bsp_h2(&bsp_tag).map_err(|e| {
-                ExtractError::msg(format!("structure_bsps[{bi}]: build H2 ASS from `{bsp_rel}`: {e}"))
-            })?
+        // One BSP that cannot be built is a note like an unreadable one, not
+        // the end of the export: earlier BSPs are already on disk, and the
+        // summary is what reports them.
+        let built = if is_h2 {
+            AssFile::from_scenario_structure_bsp_h2(&bsp_tag).map_err(|e| format!("build H2 ASS from `{bsp_rel}`: {e}"))
         } else {
-            AssFile::from_scenario_structure_bsp(&bsp_tag).map_err(|e| {
-                ExtractError::msg(format!("structure_bsps[{bi}]: build ASS from `{bsp_rel}`: {e}"))
-            })?
+            AssFile::from_scenario_structure_bsp(&bsp_tag).map_err(|e| format!("build ASS from `{bsp_rel}`: {e}"))
+        };
+        let mut ass = match built {
+            Ok(ass) => ass,
+            Err(e) => {
+                summary.warnings.push(format!("structure_bsps[{bi}]: {e}"));
+                continue;
+            }
         };
 
         if is_h2 {
@@ -186,6 +192,7 @@ pub fn scenario_geometry(
         }
         let mut writer = BufWriter::new(File::create(&path)?);
         ass.write_version(&mut writer, ass_version)?;
+        writer.flush()?;
 
         let total_verts: usize = ass.objects.iter().map(|o| o.vertices_len()).sum();
         let total_tris: usize = ass.objects.iter().map(|o| o.triangles_len()).sum();
@@ -261,6 +268,9 @@ fn write_jms(path: &Path, jms: &JmsFile, version: u16) -> Result<(), ExtractErro
     }
     let mut writer = BufWriter::new(File::create(path)?);
     jms.write(&mut writer, version)?;
+    // Flushed explicitly: a `BufWriter`'s drop swallows the error, and the
+    // last buffered bytes of the file could be lost with `Ok` returned.
+    writer.flush()?;
     Ok(())
 }
 

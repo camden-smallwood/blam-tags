@@ -360,8 +360,16 @@ fn find_field_in_struct(
     // through to name resolution and self-heals rather than editing the wrong
     // field.
     if let Some(ord) = ordinal {
-        let idx = first_field_index + ord;
-        if idx < layout.fields.len() {
+        let idx = first_field_index.saturating_add(ord);
+        // An ordinal past this struct's terminator lands in the next struct's
+        // fields, where a common name (`name`, `flags`, `type`) can match and
+        // hand back another struct's offset. Only fields before the
+        // terminator are this struct's.
+        let within_struct = layout
+            .fields
+            .get(first_field_index..idx)
+            .is_some_and(|run| run.iter().all(|field| field.field_type != TagFieldType::Terminator));
+        if within_struct && idx < layout.fields.len() {
             let field = &layout.fields[idx];
             let name_ok = field.field_type != TagFieldType::Terminator
                 && crate::data::field_name_matches(layout.get_string(field.name_offset), name);
@@ -475,7 +483,9 @@ fn descend_resource<'a>(
     struct_data: &'a TagStructData,
     field_index: usize,
 ) -> Option<(&'a TagStructData, &'a [u8])> {
-    let TagSubChunkContent::Resource(TagResourceChunk::Exploded { struct_data, exploded, .. }) =
+    // A resource hydrated from a monolithic cache (with an xsync state) holds
+    // a raw buffer, not a header struct.
+    let TagSubChunkContent::Resource(TagResourceChunk::Exploded { struct_data, exploded, xsync_state: None }) =
         sub_chunk(struct_data, field_index)?
     else {
         return None;
@@ -490,7 +500,7 @@ fn descend_resource_mut<'a>(
     struct_data: &'a mut TagStructData,
     field_index: usize,
 ) -> Option<(&'a mut TagStructData, &'a mut [u8])> {
-    let TagSubChunkContent::Resource(TagResourceChunk::Exploded { struct_data, exploded, .. }) =
+    let TagSubChunkContent::Resource(TagResourceChunk::Exploded { struct_data, exploded, xsync_state: None }) =
         sub_chunk_mut(struct_data, field_index)?
     else {
         return None;
@@ -503,6 +513,31 @@ fn descend_resource_mut<'a>(
 #[cfg(test)]
 mod tests {
     use super::parse_segment;
+
+    /// A stale `#ordinal` past the struct's terminator must not resolve to the
+    /// next struct's field of the same name.
+    #[test]
+    fn an_ordinal_past_the_terminator_does_not_reach_the_next_struct() {
+        use crate::fields::TagFieldType;
+        let layout = crate::layout::TagLayout::from_json("../definitions/halo4_mcc/device_control.json").unwrap();
+        // A struct whose terminator has another struct's fields after it.
+        let (struct_index, first, terminator) = (0..layout.struct_layouts.len())
+            .find_map(|index| {
+                let first = layout.struct_layouts[index].first_field_index as usize;
+                let terminator = (first..layout.fields.len())
+                    .find(|&field| layout.fields[field].field_type == TagFieldType::Terminator)?;
+                (terminator + 1 < layout.fields.len()).then_some((index, first, terminator))
+            })
+            .expect("a struct followed by another");
+        let beyond = terminator + 1;
+        let name = layout.get_string(layout.fields[beyond].name_offset).unwrap_or_default().to_owned();
+        let data = crate::data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
+        let found = super::find_field_in_struct(&layout, &data, &name, None, Some(beyond - first), false);
+        assert!(
+            found.is_none_or(|index| (first..terminator).contains(&index)),
+            "resolved to field {found:?}, outside struct {struct_index} ({first}..{terminator})"
+        );
+    }
 
     #[test]
     fn parse_segment_parses_type_name_ordinal_and_index() {

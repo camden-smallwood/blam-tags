@@ -327,7 +327,12 @@ impl ElementLabels {
             Cond::Truthy(operand) => match operand {
                 Operand::Slot(slot) => {
                     let value = self.slot_value(ctx, entry, here, &self.element_base(here), slot);
-                    self.is_set(&value, slot) && number(&value).is_none_or(|n| n != 0.0)
+                    // A slot that ends at a block element ("a placement
+                    // matches") is true when the element exists. Its number is
+                    // its index, so the `!= 0` test that suits plain numbers
+                    // made a match on element 0 count as no match.
+                    self.is_set(&value, slot)
+                        && (matches!(value, Val::Element { .. }) || number(&value).is_none_or(|n| n != 0.0))
                 }
                 other => self.operand_number(ctx, entry, here, base, other).is_some_and(|n| n != 0.0),
             },

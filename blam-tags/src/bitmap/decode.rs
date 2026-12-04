@@ -829,14 +829,17 @@ fn decode_dxt5nm(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
         out,
         16,
         |block| {
-            let mut alpha_values = [0u8; 8];
-            let alpha_indices = unpack_bc4_alpha_block(&block[0..8], &mut alpha_values);
+            // The whole block as BC3: its color half is always four-color.
+            // Decoding that half as BC1 switched to the three-color palette
+            // whenever `color0 <= color1`, which an encoder may choose freely
+            // and which, with R and B empty, follows green alone -- index 2
+            // became the midpoint and index 3 black, so Y read as -1.
             let mut staging = [0u8; 64];
-            bcdec_rs::bc1(&block[8..16], &mut staging, 16);
-            (alpha_values, alpha_indices, staging)
+            bcdec_rs::bc3(block, &mut staging, 16);
+            staging
         },
-        |(alpha_values, alpha_indices, staging), t| {
-            let r = bc4_value(alpha_values, *alpha_indices, t);
+        |staging, t| {
+            let r = staging[t * 4 + 3];
             let g = staging[t * 4 + 1];
             [r, g, calculate_normal_z(r, g), 255]
         },
@@ -957,6 +960,32 @@ mod tests {
     use super::*;
 
     fn rgba(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] { [r, g, b, a] }
+
+    /// A `dxt5nm` color half with `color0 < color1` is still four-color:
+    /// index 3 is the far endpoint's green, not black.
+    #[test]
+    fn dxt5nm_reads_its_color_half_as_four_color_whatever_the_endpoint_order() {
+        let mut block = [0u8; 16];
+        // Alpha (X) half: both endpoints 200, so every texel's X is 200.
+        block[0] = 200;
+        block[1] = 200;
+        // Color half: color0 is green 16 of 63 and color1 full green, so
+        // color0 < color1. Every texel picks index 1 except texel 0, which
+        // picks index 3, an interpolated green in four-color mode.
+        let color0: u16 = 0x0200; // green 16 of 63
+        let color1: u16 = 0x07E0; // green 63 of 63
+        block[8..10].copy_from_slice(&color0.to_le_bytes());
+        block[10..12].copy_from_slice(&color1.to_le_bytes());
+        let indices: u32 = 0x5555_5554 | 0b11;
+        block[12..16].copy_from_slice(&indices.to_le_bytes());
+        let out = decode_to_rgba8(BitmapFormat::Dxt5nm, 4, 4, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        assert_eq!(out[0], 200, "X comes from the alpha half");
+        assert!(out[1] > 0, "index 3 of a four-color block is not black (green {})", out[1]);
+        let mut reference = [0u8; 64];
+        bcdec_rs::bc3(&block, &mut reference, 16);
+        assert_eq!(out[1], reference[1]);
+        assert_eq!(out[4 + 1], reference[4 + 1]);
+    }
 
     #[test]
     fn a8_white_with_alpha() {

@@ -307,6 +307,14 @@ impl TagFile {
             if crate::classic::ClassicHeader::parse(&fixed_header).is_some() {
                 return Ok(None);
             }
+            // A Halo 5 tag has no dependency-list stream either, and no
+            // `BLAM` header to find one by: answered as "none" like a classic
+            // tag, so a caller falls back to reading it whole instead of
+            // taking the error as an unreadable tag.
+            #[cfg(feature = "halo5")]
+            if crate::halo5::looks_like_halo5(&fixed_header) {
+                return Ok(None);
+            }
         }
 
         let endian = detect_endian(&mut reader, tag_file_size)?;

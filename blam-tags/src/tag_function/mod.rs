@@ -865,17 +865,31 @@ impl LinearKeyCompact {
     /// Rebuild the engine's cached `times`/`increment`/`y_delta` vectors
     /// from `graph_points` after an edit. The runtime evaluator reads only
     /// these caches, so this MUST be called after any `graph_points` change.
+    ///
+    /// `c_linear_key_function::postprocess`'s caches, as the engine lays them
+    /// out for its evaluator: slot 0 is the base (`y_delta[0]` is the first
+    /// key's y, taken whole), and slots 1..3 are the three ramps, each its
+    /// start x, reciprocal width and rise. Each key's x is taken at least
+    /// 0.001 past the one before, as postprocess forces it.
+    ///
+    /// The separation is applied to the caches only. Postprocess also writes
+    /// it back into the keys, but the editor marks unused trailing keys by
+    /// repeating the last one, and moving them apart here would turn every
+    /// function into a four-key one; tool separates them again when it
+    /// postprocesses the tag, to the same caches.
     fn recompute_vectors(&mut self) {
-        for i in 0..4 {
-            self.times_vector[i] = self.graph_points[i].0;
+        const SEPARATION: f32 = 0.001;
+        let mut keys = self.graph_points;
+        for i in 1..4 {
+            let floor = keys[i - 1].0 + SEPARATION;
+            if floor > keys[i].0 {
+                keys[i].0 = floor;
+            }
         }
-        for i in 0..3 {
-            let dx = self.graph_points[i + 1].0 - self.graph_points[i].0;
-            self.increment_vector[i] = if dx.abs() > f32::EPSILON { 1.0 / dx } else { 0.0 };
-            self.y_delta_vector[i] = self.graph_points[i + 1].1 - self.graph_points[i].1;
-        }
-        self.increment_vector[3] = 0.0;
-        self.y_delta_vector[3] = 0.0;
+        let [(x0, y0), (x1, y1), (x2, y2), (x3, y3)] = keys;
+        self.times_vector = [-1.0, 0.0, x1, x2];
+        self.increment_vector = [1.0, 1.0 / (x1 - x0), 1.0 / (x2 - x1), 1.0 / (x3 - x2)];
+        self.y_delta_vector = [y0, y1 - y0, y2 - y1, y3 - y2];
     }
 
     fn to_bytes(&self) -> [u8; 80] {
@@ -954,8 +968,12 @@ pub enum FunctionKind {
     /// covering an `[ending_x[i-1], ending_x[i]]` sub-domain.
     MultiSpline { header: TagFunctionHeader, compact: MultiPartCompact },
     Exponent { header: TagFunctionHeader, compact: ExponentCompact },
-    /// Function type recognized but not yet implemented. `evaluate`
-    /// returns 0.0; `as_constant()` returns None.
+    /// Function type recognized but its compact did not parse. `evaluate`
+    /// returns 0.0; `as_constant()` returns None. `raw` is the unparsed
+    /// compact alone (not the header, nor the second graph or the editor
+    /// trailer after it), so the variant writes back as header + compact like
+    /// every other: header edits survive, and a dirty save does not append a
+    /// second copy of the trailer.
     Unsupported { header: TagFunctionHeader, raw: Vec<u8> },
 }
 
@@ -980,6 +998,13 @@ impl std::fmt::Display for TagFunctionError {
 }
 
 impl std::error::Error for TagFunctionError {}
+
+/// The compact a curve whose type did not parse occupies: `compact_size`
+/// bytes from where it starts, or what is left when the blob is shorter.
+fn unparsed_compact(header: &TagFunctionHeader, compact: &[u8]) -> Vec<u8> {
+    let size = usize::try_from(header.compact_size).unwrap_or(0);
+    compact.get(..size).unwrap_or(compact).to_vec()
+}
 
 impl FunctionKind {
     /// Parse a single per-type curve from a `mapping_function` blob:
@@ -1006,39 +1031,39 @@ impl FunctionKind {
             FunctionType::Constant => Self::Constant { header },
             FunctionType::Transition => match TransitionCompact::parse(compact) {
                 Some(c) => Self::Transition { header, compact: c },
-                None => Self::Unsupported { header, raw: data.to_vec() },
+                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
             },
             FunctionType::Periodic => match PeriodicCompact::parse(compact) {
                 Some(c) => Self::Periodic { header, compact: c },
-                None => Self::Unsupported { header, raw: data.to_vec() },
+                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
             },
             FunctionType::Linear => match LinearCompact::parse(compact) {
                 Some(c) => Self::Linear { header, compact: c },
-                None => Self::Unsupported { header, raw: data.to_vec() },
+                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
             },
             FunctionType::Spline => match SplineCompact::parse(compact) {
                 Some(c) => Self::Spline { header, compact: c },
-                None => Self::Unsupported { header, raw: data.to_vec() },
+                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
             },
             FunctionType::Spline2 => match Spline2Compact::parse(compact) {
                 Some(c) => Self::Spline2 { header, compact: c },
-                None => Self::Unsupported { header, raw: data.to_vec() },
+                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
             },
             FunctionType::Exponent => match ExponentCompact::parse(compact) {
                 Some(c) => Self::Exponent { header, compact: c },
-                None => Self::Unsupported { header, raw: data.to_vec() },
+                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
             },
             FunctionType::LinearKey => match LinearKeyCompact::parse(compact) {
                 Some(c) => Self::LinearKey { header, compact: c },
-                None => Self::Unsupported { header, raw: data.to_vec() },
+                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
             },
             FunctionType::MultiLinearKey => match LinearKeyCompact::parse(compact) {
                 Some(c) => Self::MultiLinearKey { header, compact: c },
-                None => Self::Unsupported { header, raw: data.to_vec() },
+                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
             },
             FunctionType::MultiSpline => match MultiPartCompact::parse(compact) {
                 Some(c) => Self::MultiSpline { header, compact: c },
-                None => Self::Unsupported { header, raw: data.to_vec() },
+                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
             },
         })
     }
@@ -1092,15 +1117,12 @@ impl FunctionKind {
             Self::Spline2 { compact, .. } => compact.to_bytes().to_vec(),
             Self::Exponent { compact, .. } => compact.to_bytes().to_vec(),
             Self::MultiSpline { compact, .. } => compact.to_bytes(),
-            Self::Unsupported { raw, .. } => raw.get(32..).unwrap_or(&[]).to_vec(),
+            Self::Unsupported { raw, .. } => raw.clone(),
         }
     }
 
     /// Serialize this single curve (header + compact) to its raw blob.
     fn to_bytes(&self) -> Vec<u8> {
-        if let Self::Unsupported { raw, .. } = self {
-            return raw.clone();
-        }
         let mut out = self.header().to_bytes().to_vec();
         out.extend_from_slice(&self.compact_to_bytes());
         out
@@ -1186,9 +1208,13 @@ impl BlobFunction {
         let header = kind.header();
         let compact_total = header.compact_size.max(0) as usize;
         let ftype = header.function_type;
+        // A first graph that did not parse holds the whole compact region
+        // (`compact_size` covers both graphs), so there is no second graph
+        // left to find after it.
         let ranged = header.flags.is_ranged()
             && ftype != FunctionType::Constant
-            && ftype != FunctionType::Identity;
+            && ftype != FunctionType::Identity
+            && !matches!(kind, FunctionKind::Unsupported { .. });
         // The second graph's compact starts right after the first graph's
         // compact (self-delimiting size, not `compact_size`, which is the
         // total across both graphs).
@@ -1196,7 +1222,14 @@ impl BlobFunction {
         let ranged_second = if ranged {
             FunctionKind::parse_at(data, 32 + first_len)
                 .ok()
-                .map(Box::new)
+                .map(|mut second| {
+                    // An unparsed second graph is what is left of the compact
+                    // region, not `compact_size` (the total) from its start.
+                    if let FunctionKind::Unsupported { raw, .. } = &mut second {
+                        raw.truncate(compact_total.saturating_sub(first_len));
+                    }
+                    Box::new(second)
+                })
         } else {
             None
         };
@@ -1517,7 +1550,8 @@ impl BlobFunction {
     /// An unmodified function returns its original bytes verbatim (byte-exact
     /// round-trip). After an edit it rebuilds the header + compact(s) and
     /// re-appends the editor trailer. For transition/periodic/exponent the
-    /// editor mirrors the compact, so the trailer is regenerated from the
+    /// editor mirrors the compact (unless EXCLUSION is set, when the editor
+    /// keeps the authored amplitudes), so the trailer is regenerated from the
     /// compacts to stay consistent; the multi_part editor trailer is
     /// maintained by [`crate::tag_function::editor::TagFunctionEditor`] and preserved verbatim here.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -1548,6 +1582,17 @@ impl BlobFunction {
     fn editor_trailer_bytes(&self) -> Vec<u8> {
         match self.function_type() {
             FunctionType::Transition | FunctionType::Periodic | FunctionType::Exponent => {
+                // With EXCLUSION set the compact is derived from the editor
+                // (`postprocess` copies it, then excludes the amplitudes), so
+                // the editor holds the authored amplitudes and the compact
+                // the excluded ones. Copying the compact back over the editor
+                // would exclude them a second time at the next postprocess:
+                // keep the editor as read while it still fits the graphs.
+                let graphs = 1 + usize::from(self.ranged_second.is_some());
+                let expected = editor_struct_size(self.function_type()).unwrap_or(0) * graphs;
+                if self.header().flags.has_exclusion() && self.editor_data.len() == expected {
+                    return self.editor_data.clone();
+                }
                 let mut t = self.kind.compact_to_bytes();
                 if let Some(second) = &self.ranged_second {
                     t.extend_from_slice(&second.compact_to_bytes());
@@ -1650,19 +1695,20 @@ impl BlobFunction {
 
     /// Overwrite LinearKey graph point `i` and recompute the eval caches.
     pub fn set_linear_key_point(&mut self, i: usize, x: f32, y: f32) {
-        self.dirty = true;
+        // Dirty only once something changed: a dirty save rebuilds the blob,
+        // and a no-op call on another type has no business doing that.
         if let FunctionKind::LinearKey { compact, .. } | FunctionKind::MultiLinearKey { compact, .. } =
             &mut self.kind
             && i < 4
         {
             compact.graph_points[i] = (x, y);
             compact.recompute_vectors();
+            self.dirty = true;
         }
     }
 
     /// Insert a LinearKey graph point in x-order (max 4). Returns its index.
     pub fn insert_linear_key_point(&mut self, x: f32, y: f32) -> Option<usize> {
-        self.dirty = true;
         let compact = match &mut self.kind {
             FunctionKind::LinearKey { compact, .. } | FunctionKind::MultiLinearKey { compact, .. } => {
                 compact
@@ -1685,13 +1731,13 @@ impl BlobFunction {
             compact.graph_points[j] = new_last;
         }
         compact.recompute_vectors();
+        self.dirty = true;
         Some(idx)
     }
 
     /// Delete LinearKey graph point `i` (keeps a minimum of 2). Returns
     /// whether a point was removed.
     pub fn delete_linear_key_point(&mut self, i: usize) -> bool {
-        self.dirty = true;
         let compact = match &mut self.kind {
             FunctionKind::LinearKey { compact, .. } | FunctionKind::MultiLinearKey { compact, .. } => {
                 compact
@@ -1710,6 +1756,7 @@ impl BlobFunction {
             compact.graph_points[j] = last;
         }
         compact.recompute_vectors();
+        self.dirty = true;
         true
     }
 }
@@ -2312,12 +2359,68 @@ mod tests {
         assert_eq!(len, 80);
         blob[28..32].copy_from_slice(&(len as i32).to_le_bytes());
         let mut f = BlobFunction::parse(&blob).unwrap();
+        // The default keys are (0,0), (1,1), (1,1), (1,1): an identity ramp,
+        // once the caches are laid out the way the engine reads them.
+        assert!((f.evaluate_legacy(0.5, 0.0) - 0.5).abs() < 1e-4, "{}", f.evaluate_legacy(0.5, 0.0));
+        assert!((f.evaluate_legacy(0.25, 0.0) - 0.25).abs() < 1e-4);
 
-        // Move the last key down to y=0; evaluation near x=1 should follow.
+        // Move the second key down to y=0; the ramp up to it is now flat.
         f.set_linear_key_point(1, 1.0, 0.0);
         assert_eq!(f.linear_key_points().unwrap()[1], (1.0, 0.0));
-        // Round-trips and the cached vectors were recomputed (no panic, parses back).
-        assert_eq!(BlobFunction::parse(&f.to_bytes()).unwrap().function_type(), FunctionType::LinearKey);
+        assert!(f.evaluate_legacy(0.5, 0.0).abs() < 1e-4, "{}", f.evaluate_legacy(0.5, 0.0));
+        // Coincident keys ramp over the 0.001 postprocess keeps between them,
+        // so just past the second key the curve is back at the third key's y.
+        assert!((f.evaluate_legacy(1.0025, 0.0) - 1.0).abs() < 1e-3, "{}", f.evaluate_legacy(1.0025, 0.0));
+        // Round-trips, and what it wrote evaluates the same way.
+        let back = BlobFunction::parse(&f.to_bytes()).unwrap();
+        assert_eq!(back.function_type(), FunctionType::LinearKey);
+        assert!(back.evaluate_legacy(0.5, 0.0).abs() < 1e-4);
+    }
+
+    /// With EXCLUSION set, the editor holds the authored amplitudes and the
+    /// compact the excluded ones; a dirty save keeps the editor as read.
+    #[test]
+    fn an_excluded_function_keeps_its_editor_amplitudes_on_a_dirty_save() {
+        let reals = |values: [f32; 3]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let mut blob = vec![0u8; 32];
+        blob[0] = FunctionType::Exponent as u8;
+        blob[1] = FunctionFlags::EXCLUSION;
+        blob[20..24].copy_from_slice(&0.2f32.to_le_bytes()); // exclusion min
+        blob[24..28].copy_from_slice(&0.8f32.to_le_bytes()); // exclusion max
+        blob[28..32].copy_from_slice(&12i32.to_le_bytes());
+        blob.extend(reals([0.0, 0.4, 1.0])); // compact: excluded amplitude
+        blob.extend(reals([0.0, 1.0, 1.0])); // editor: authored amplitude
+        let mut f = BlobFunction::parse(&blob).unwrap();
+        f.set_clamp_range(0.0, 2.0);
+        let written = f.to_bytes();
+        assert_eq!(written.len(), blob.len());
+        assert_eq!(&written[44..56], &reals([0.0, 1.0, 1.0])[..], "the editor is not overwritten by the compact");
+        assert_eq!(&written[32..44], &reals([0.0, 0.4, 1.0])[..]);
+    }
+
+    /// A curve whose compact does not parse keeps just that compact: a header
+    /// edit is written, and the compact follows it once.
+    #[test]
+    fn an_unparsed_compact_keeps_header_edits_and_is_written_once() {
+        let mut blob = vec![0u8; 32];
+        blob[0] = 4; // Linear, whose compact is 8 bytes
+        blob[28..32].copy_from_slice(&4i32.to_le_bytes());
+        blob.extend_from_slice(&[1, 2, 3, 4]);
+        let mut f = BlobFunction::parse(&blob).unwrap();
+        assert!(matches!(&f.kind, FunctionKind::Unsupported { raw, .. } if raw == &[1, 2, 3, 4]));
+        assert_eq!(f.to_bytes(), blob, "untouched, it is the original bytes");
+
+        f.set_clamp_range(2.0, 3.0);
+        let written = f.to_bytes();
+        assert_eq!(&written[32..36], &[1, 2, 3, 4], "the compact follows the header");
+        assert_eq!(i32::from_le_bytes(written[28..32].try_into().unwrap()), 4);
+        let back = BlobFunction::parse(&written).unwrap();
+        assert_eq!(back.evaluate(0.0, 0.0), 2.0, "the header edit was written");
+
+        // A linear-key edit on another type changes nothing and dirties nothing.
+        let mut untouched = BlobFunction::parse(&blob).unwrap();
+        untouched.set_linear_key_point(0, 0.5, 0.5);
+        assert_eq!(untouched.to_bytes(), blob);
     }
 
     /// grunt_armor.shader parameters[3] (`diffuse_coefficient`):

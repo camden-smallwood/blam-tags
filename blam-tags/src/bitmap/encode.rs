@@ -97,8 +97,8 @@ pub fn transcode_levels(
     let mut offset = 0usize;
     for _layer in 0..layers.max(1) {
         for level in 0..levels.max(1) {
-            let level_width = (width >> level).max(1);
-            let level_height = (height >> level).max(1);
+            let level_width = super::format::mip_extent(width, level);
+            let level_height = super::format::mip_extent(height, level);
             let size = source.level_bytes(level_width, level_height) as usize;
             let end = offset + size;
             if end > data.len() {

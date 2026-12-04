@@ -1584,6 +1584,41 @@ mod tests {
         assert!(checked > 30, "only {checked} permutations checked");
     }
 
+    /// An element added to a `LAMB` tag carries no phantom `old_string_id`
+    /// sub-chunk for its 32-byte inline names, so saving it does not stamp a
+    /// zero length over the name's third and fourth characters.
+    ///
+    /// Run with `H2_TAGS` and `H2_DEFS`, as above.
+    #[test]
+    #[ignore = "requires a loose Halo 2 tag tree; set H2_TAGS and H2_DEFS"]
+    fn a_node_added_to_a_legacy_string_tag_keeps_its_whole_name_on_save() {
+        let (Ok(tags), Ok(defs)) = (std::env::var("H2_TAGS"), std::env::var("H2_DEFS")) else {
+            eprintln!("skipping: set H2_TAGS and H2_DEFS");
+            return;
+        };
+        let path = std::path::PathBuf::from(tags).join("objects/vehicles/banshee/banshee.render_model");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        assert_eq!(&bytes[60..64], b"BMAL", "banshee is supposed to be a LAMB tag");
+        let definition = std::path::PathBuf::from(defs).join("render_model.json");
+        let mut tag = super::read_classic_tag_file(&bytes, crate::TagLayout::from_json(&definition).unwrap()).unwrap();
+        let added = {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut("nodes").expect("nodes");
+            let mut nodes = field.as_block_mut().expect("nodes is a block");
+            let index = nodes.add_element();
+            let mut node = nodes.element_mut(index).unwrap();
+            node.field_mut("name")
+                .unwrap()
+                .set(crate::TagFieldData::OldStringId(crate::fields::StringIdData { string: "added_node".to_owned() }))
+                .unwrap();
+            index
+        };
+        let written = tag.write_to_bytes().unwrap();
+        let read = super::read_classic_tag_file(&written, crate::TagLayout::from_json(&definition).unwrap()).unwrap();
+        let nodes = read.root().field("nodes").and_then(|f| f.as_block()).unwrap();
+        assert_eq!(nodes.element(added).unwrap().read_string_id("name").as_deref(), Some("added_node"));
+    }
+
     /// A new Halo CE tag has tool.exe's header — big-endian group, header
     /// size, group version, `00 FF`, `blam` — a checksum over its body, a body
     /// exactly one root element long, and it reads back to the same bytes.

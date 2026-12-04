@@ -303,8 +303,8 @@ impl SurfaceDef {
 
     /// The aligned, power-of-two-rounded size of one level, in texels.
     fn aligned_level(&self, level: u32) -> (u32, u32, u32) {
-        let level_width = (self.width >> level).max(1);
-        let level_height = (self.height >> level).max(1);
+        let level_width = super::format::mip_extent(self.width, level);
+        let level_height = super::format::mip_extent(self.height, level);
         let (mut aligned_width, mut aligned_height, aligned_depth) = align_texture_dimensions(
             level_width,
             level_height,
@@ -359,8 +359,8 @@ pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res
     let array_stride = def.array_stride();
     let mut offset = 0u32;
     for i in 0..level {
-        let level_width = (def.width >> i).max(1);
-        let level_height = (def.height >> i).max(1);
+        let level_width = super::format::mip_extent(def.width, i);
+        let level_height = super::format::mip_extent(def.height, i);
         let (aligned_width, aligned_height, aligned_depth) = def.aligned_level(i);
 
         // The base sits in the other buffer, so it takes up none of this one.
@@ -492,8 +492,8 @@ pub fn level_data(
     }
 
     // Crop to the level's own block grid, out of whatever tile it shares.
-    let level_width = (def.width >> level).max(1);
-    let level_height = (def.height >> level).max(1);
+    let level_width = super::format::mip_extent(def.width, level);
+    let level_height = super::format::mip_extent(def.height, level);
     let level_width = next_multiple_of_any(level_width, def.block_width);
     let level_height = next_multiple_of_any(level_height, def.block_height);
     let out_columns = level_width / def.block_width;

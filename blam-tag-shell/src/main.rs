@@ -161,7 +161,9 @@ enum Commands {
         file: String,
         /// Field path
         path: String,
-        /// Value to set
+        /// Value to set. Hyphen values are taken as values, so a negative
+        /// number (`-0.5`, as `export` writes it) is not read as a flag.
+        #[arg(allow_hyphen_values = true)]
         value: String,
         /// Write to a different file
         #[arg(long)]
@@ -1110,10 +1112,18 @@ fn list_cache(
 fn ensure_loaded(ctx: &mut CliContext, file: &str, reload: bool) -> Result<()> {
     if reload {
         ctx.load(file)?;
-    } else if ctx.loaded.is_none() {
-        anyhow::bail!("no tag loaded (use `open <path>` first)");
+        return Ok(());
     }
-    Ok(())
+    match ctx.loaded.as_ref() {
+        None => anyhow::bail!("no tag loaded (use `open <path>` first)"),
+        // A REPL line that names another file would otherwise run against
+        // the loaded tag (and, for `set`, save it), whatever it named.
+        Some(loaded) if std::path::Path::new(file) != loaded.path => anyhow::bail!(
+            "{file} is not the loaded tag ({}); use `open {file}` to switch tags",
+            loaded.path.display()
+        ),
+        Some(_) => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1295,5 +1305,37 @@ mod parity_tests {
             .cloned()
             .collect();
         assert!(shadowed.is_empty(), "REPL verbs hide subcommands: {shadowed:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use crate::context::{CliContext, LoadedTag};
+    use crate::{Cli, Commands};
+
+    /// `export` writes `set file path -0.5` for every negative value; the
+    /// value must come back as the value, not as an unknown flag.
+    #[test]
+    fn a_negative_set_value_parses_as_the_value() {
+        let cli = Cli::try_parse_from(["blam-tag-shell", "set", "a.biped", "mass", "-0.5"]).expect("parses");
+        match cli.command {
+            Commands::Set { value, .. } => assert_eq!(value, "-0.5"),
+            _ => panic!("not a set"),
+        }
+    }
+
+    /// A command naming a file other than the loaded tag is refused rather
+    /// than run against the loaded tag.
+    #[test]
+    fn a_command_naming_another_file_does_not_run_on_the_loaded_tag() {
+        let mut ctx = CliContext::new(None, None).expect("context");
+        assert!(super::ensure_loaded(&mut ctx, "loaded.scenery", false).is_err(), "nothing is loaded");
+        let tag = blam_tags::TagFile::new("../definitions/halo3_mcc/scenery.json").expect("new scenery");
+        ctx.loaded = Some(LoadedTag { path: "loaded.scenery".into(), tag, dirty: false, defer: false });
+        super::ensure_loaded(&mut ctx, "loaded.scenery", false).expect("the loaded tag itself");
+        let refused = super::ensure_loaded(&mut ctx, "other.scenery", false).unwrap_err();
+        assert!(refused.to_string().contains("open other.scenery"), "{refused}");
     }
 }

@@ -433,6 +433,10 @@ impl<'a> TagStruct<'a> {
     /// option this build never mapped is data, and a panic in a read path is
     /// indistinguishable from the aborts around it. Nothing in this crate's own
     /// readers uses it; use [`Self::try_read_enum`].
+    #[deprecated(
+        note = "panics on a stored option the typed enum lacks or an out-of-range value; \
+                use `try_read_enum` and default what does not resolve"
+    )]
     pub fn read_enum<T, U>(&self, name: &str) -> crate::typed_enums::Enum<T, U>
     where
         T: crate::typed_enums::SchemaEnum,
@@ -470,6 +474,7 @@ impl<'a> TagStruct<'a> {
     /// named bit can't be resolved to a `T`. (A set bit past the
     /// schema's name list is preserved in the raw value but not typed.)
     /// Use [`Self::try_read_flags`] for optional fields.
+    #[deprecated(note = "panics when the field is absent; use `try_read_flags`")]
     pub fn read_flags<T, U>(&self, name: &str) -> crate::typed_enums::Flags<T, U>
     where
         T: crate::typed_enums::SchemaEnum + PartialEq,
@@ -517,147 +522,139 @@ impl<'a> TagStruct<'a> {
         }
     }
 
-    /// Read a `real_quaternion` field as `[i, j, k, w]`. Returns the
     /// Read a `real_quaternion` field. Returns
     /// [`crate::math::RealQuaternion::IDENTITY`] when the field is *missing* (not
-    /// present in this struct). **Panics** if the field is present
-    /// but has a non-quaternion type — that's a code-vs-schema
-    /// mismatch, not a runtime data issue, and silent defaults would
-    /// hide it.
+    /// present in this struct), and the same when it is present with another
+    /// type: a tag's own layout decides field types, and an older one can
+    /// give the name to a different type.
     pub fn read_quat(&self, name: &str) -> crate::math::RealQuaternion {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::RealQuaternion(q)) => q,
             None => crate::math::RealQuaternion::IDENTITY,
-            Some(other) => type_mismatch_panic(name, "RealQuaternion", &other),
+            Some(other) => type_mismatch(name, "RealQuaternion", &other, crate::math::RealQuaternion::IDENTITY),
         }
     }
 
     /// Read a `real_point_3d` field. Returns [`crate::math::RealPoint3d::ZERO`]
-    /// when the field is missing. **Panics** if the field is present
-    /// but has a different math type — for `real_vector_3d` use
-    /// [`Self::read_vec3`].
+    /// when the field is missing or has another math type — for `real_vector_3d`
+    /// use [`Self::read_vec3`].
     pub fn read_point3d(&self, name: &str) -> crate::math::RealPoint3d {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::RealPoint3d(p)) => p,
             None => crate::math::RealPoint3d::ZERO,
-            Some(other) => type_mismatch_panic(name, "RealPoint3d", &other),
+            Some(other) => type_mismatch(name, "RealPoint3d", &other, crate::math::RealPoint3d::ZERO),
         }
     }
 
     /// Read a `real_vector_3d` field. Returns [`crate::math::RealVector3d::ZERO`]
-    /// when the field is missing. **Panics** on type mismatch — see
+    /// when the field is missing. A field of another type reads as missing — see
     /// [`Self::read_point3d`].
     pub fn read_vec3(&self, name: &str) -> crate::math::RealVector3d {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::RealVector3d(v)) => v,
             None => crate::math::RealVector3d::ZERO,
-            Some(other) => type_mismatch_panic(name, "RealVector3d", &other),
+            Some(other) => type_mismatch(name, "RealVector3d", &other, crate::math::RealVector3d::ZERO),
         }
     }
 
     /// Read a `real_point_2d` field. Returns [`crate::math::RealPoint2d::ZERO`]
-    /// when the field is missing. **Panics** on type mismatch.
+    /// when the field is missing. A field of another type reads as missing.
     pub fn read_point2d(&self, name: &str) -> crate::math::RealPoint2d {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::RealPoint2d(p)) => p,
             None => crate::math::RealPoint2d::ZERO,
-            Some(other) => type_mismatch_panic(name, "RealPoint2d", &other),
+            Some(other) => type_mismatch(name, "RealPoint2d", &other, crate::math::RealPoint2d::ZERO),
         }
     }
 
     /// Read a `real_vector_2d` field. Returns the default (zero) when
-    /// missing. **Panics** on type mismatch.
+    /// missing. A field of another type reads as missing.
     pub fn read_vec2(&self, name: &str) -> crate::math::RealVector2d {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::RealVector2d(v)) => v,
             None => crate::math::RealVector2d::default(),
-            Some(other) => type_mismatch_panic(name, "RealVector2d", &other),
+            Some(other) => type_mismatch(name, "RealVector2d", &other, crate::math::RealVector2d::default()),
         }
     }
 
     /// Read a `real_plane_3d` field. Returns the default (zero
-    /// normal, zero offset) when missing. **Panics** on type
-    /// mismatch.
+    /// normal, zero offset) when missing. A field of another type reads as missing.
     pub fn read_plane3d(&self, name: &str) -> crate::math::RealPlane3d {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::RealPlane3d(p)) => p,
             None => crate::math::RealPlane3d::default(),
-            Some(other) => type_mismatch_panic(name, "RealPlane3d", &other),
+            Some(other) => type_mismatch(name, "RealPlane3d", &other, crate::math::RealPlane3d::default()),
         }
     }
 
     /// Read a `real_rgb_color` field. Returns the default (all
-    /// zeros) when missing. **Panics** on type mismatch.
+    /// zeros) when missing. A field of another type reads as missing.
     pub fn read_rgb(&self, name: &str) -> crate::math::RealRgbColor {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::RealRgbColor(c)) => c,
             None => crate::math::RealRgbColor::default(),
-            Some(other) => type_mismatch_panic(name, "RealRgbColor", &other),
+            Some(other) => type_mismatch(name, "RealRgbColor", &other, crate::math::RealRgbColor::default()),
         }
     }
 
     /// Read a `real_bounds` field. Returns the default (`lower = 0`,
-    /// `upper = 0`) when missing. **Panics** on type mismatch.
+    /// `upper = 0`) when missing. A field of another type reads as missing.
     pub fn read_real_bounds(&self, name: &str) -> crate::math::RealBounds {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::RealBounds(b)) => b,
             None => crate::math::RealBounds::default(),
-            Some(other) => type_mismatch_panic(name, "RealBounds", &other),
+            Some(other) => type_mismatch(name, "RealBounds", &other, crate::math::RealBounds::default()),
         }
     }
 
     /// Read a `short_integer_bounds` field. Returns the default
-    /// (`lower = 0`, `upper = 0`) when missing. **Panics** on type
-    /// mismatch.
+    /// (`lower = 0`, `upper = 0`) when missing. A field of another type reads as missing.
     pub fn read_short_bounds(&self, name: &str) -> crate::math::ShortBounds {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::ShortIntegerBounds(b)) => b,
             None => crate::math::ShortBounds::default(),
-            Some(other) => type_mismatch_panic(name, "ShortBounds", &other),
+            Some(other) => type_mismatch(name, "ShortBounds", &other, crate::math::ShortBounds::default()),
         }
     }
 
     /// Read a `fraction_bounds` field (two `[0,1]`-range floats).
-    /// Returns the default (zero bounds) when missing. **Panics** on
-    /// type mismatch.
+    /// Returns the default (zero bounds) when missing. A field of another type reads as missing.
     pub fn read_fraction_bounds(&self, name: &str) -> crate::math::FractionBounds {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::FractionBounds(b)) => b,
             None => crate::math::FractionBounds::default(),
-            Some(other) => type_mismatch_panic(name, "FractionBounds", &other),
+            Some(other) => type_mismatch(name, "FractionBounds", &other, crate::math::FractionBounds::default()),
         }
     }
 
     /// Read an `angle_bounds` field (two radian-angle floats).
-    /// Returns the default (zero bounds) when missing. **Panics** on
-    /// type mismatch.
+    /// Returns the default (zero bounds) when missing. A field of another type reads as missing.
     pub fn read_angle_bounds(&self, name: &str) -> crate::math::AngleBounds {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::AngleBounds(b)) => b,
             None => crate::math::AngleBounds::default(),
-            Some(other) => type_mismatch_panic(name, "AngleBounds", &other),
+            Some(other) => type_mismatch(name, "AngleBounds", &other, crate::math::AngleBounds::default()),
         }
     }
 
     /// Read a `real_euler_angles_3d` field (yaw/pitch/roll in radians
     /// per Halo convention). Returns the default (all zeros) when
-    /// missing. **Panics** on type mismatch.
+    /// missing. A field of another type reads as missing.
     pub fn read_euler3d(&self, name: &str) -> crate::math::RealEulerAngles3d {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::RealEulerAngles3d(a)) => a,
             None => crate::math::RealEulerAngles3d::default(),
-            Some(other) => type_mismatch_panic(name, "RealEulerAngles3d", &other),
+            Some(other) => type_mismatch(name, "RealEulerAngles3d", &other, crate::math::RealEulerAngles3d::default()),
         }
     }
 
     /// Read a `real_euler_angles_2d` field (yaw/pitch in radians).
-    /// Returns the default (zeros) when missing. **Panics** on type
-    /// mismatch.
+    /// Returns the default (zeros) when missing. A field of another type reads as missing.
     pub fn read_euler2d(&self, name: &str) -> crate::math::RealEulerAngles2d {
         match self.field(name).and_then(|f| f.value()) {
             Some(TagFieldData::RealEulerAngles2d(a)) => a,
             None => crate::math::RealEulerAngles2d::default(),
-            Some(other) => type_mismatch_panic(name, "RealEulerAngles2d", &other),
+            Some(other) => type_mismatch(name, "RealEulerAngles2d", &other, crate::math::RealEulerAngles2d::default()),
         }
     }
 
@@ -669,19 +666,16 @@ impl<'a> TagStruct<'a> {
     }
 }
 
-/// Surface a code-vs-schema type mismatch as a loud panic. Called
-/// from the typed-math readers (`read_quat` / `read_point3d` /
-/// `read_vec3` / etc.) when the named field exists but has a
-/// different math type than the reader expects. Silent defaults
-/// would let bugs like "calling `read_point3d` on a
-/// `real_vector_3d` field" sit undetected.
+/// A named math field that exists with a different type than the reader asks
+/// for. Answered with the reader's own default for a missing field, not a
+/// panic: for an MCC tag the field types come from the tag's own `blay`, so a
+/// tag saved under an older layout where a field of the same name had another
+/// type is data, and a panic here takes a preview or an extraction down with
+/// it. The value read is the same one a tag without the field gets.
 #[cold]
-#[track_caller]
-fn type_mismatch_panic(field: &str, expected: &str, actual: &TagFieldData) -> ! {
-    panic!(
-        "field `{field}` is a `{actual:?}`, but reader expected `{expected}` \
-         — schema and code disagree (use the matching reader for the actual type)"
-    );
+fn type_mismatch<T>(field: &str, expected: &str, actual: &TagFieldData, fallback: T) -> T {
+    let _ = (field, expected, actual);
+    fallback
 }
 
 /// A resolved field within a [`TagStruct`]. Carries the field's
@@ -704,6 +698,13 @@ impl<'a> TagField<'a> {
     /// Bridges to the [`crate::definition`] facade.
     pub fn definition(&self) -> crate::TagFieldDefinition<'a> {
         crate::TagFieldDefinition::new(self.layout, self.field_index)
+    }
+
+    /// The definition of the struct this field belongs to. Schema markup such
+    /// as `*` and `!` describes one struct's field, so a lookup keyed by the
+    /// field's name alone needs this to say which struct it means.
+    pub fn parent_definition(&self) -> crate::TagStructDefinition<'a> {
+        crate::TagStructDefinition::new(self.layout, self.struct_data.struct_index as usize)
     }
 
     /// The field's 0-based ordinal position among its containing struct's
@@ -983,6 +984,19 @@ impl<'a> TagField<'a> {
         current == i64::from(index)
     }
 
+    /// The index of the enum option or flag bit named `name`, matched as
+    /// [`TagField::flag`] and [`TagField::enum_is`] match: the stored name,
+    /// else the one option whose display name or `{alias}` is `name`. `None`
+    /// for a field with no options, a name no option has, or one several
+    /// options share.
+    ///
+    /// Option names carry markup, so anything that turns a typed name into a
+    /// stored value goes through this rather than comparing raw names.
+    pub fn option_index(&self, name: &str) -> Option<u32> {
+        let field = &self.layout.fields[self.field_index];
+        find_option_index(self.layout, field, name)
+    }
+
     /// Look up a single flag by name on a flags-typed field.
     pub fn flag(&self, name: &str) -> Option<TagFlag<'a>> {
         let field = &self.layout.fields[self.field_index];
@@ -1060,9 +1074,11 @@ impl<'a> TagBlock<'a> {
         let size = self.block_data.element_size(self.layout);
         let start = index * size;
         let raw = self.block_data.raw_data.get(start..start + size)?;
+        let struct_index =
+            self.layout.block_layouts[self.block_data.block_index as usize].struct_index;
         Some(TagBlockElement {
-            struct_index: self.layout.block_layouts[self.block_data.block_index as usize]
-                .struct_index,
+            struct_index,
+            layout_fingerprint: struct_tree_fingerprint(self.layout, struct_index),
             endian: self.block_data.endian,
             raw: raw.to_vec(),
             data: struct_data.clone(),
@@ -1074,9 +1090,73 @@ impl<'a> TagBlock<'a> {
 #[derive(Debug, Clone)]
 pub struct TagBlockElement {
     struct_index: u32,
+    /// [`struct_tree_fingerprint`] of the element's struct in the layout it
+    /// was taken from. `data` names fields, structs and blocks by their
+    /// positions in that layout's tables, so it means the same thing in
+    /// another layout only when that layout agrees on the whole tree,
+    /// positions included; this is how a paste tells.
+    layout_fingerprint: u64,
     endian: Endian,
     raw: Vec<u8>,
     data: TagStructData,
+}
+
+/// A hash of the struct tree under `struct_index`: every struct's size and
+/// GUID, and every field's type, offset and definition, with the layout-local
+/// table positions they sit at (the pasted data tree carries those indices).
+///
+/// Two layouts that agree on it describe an element's bytes *and* its data
+/// tree identically, so a snapshot from one can be pasted into the other as
+/// it is. A tag saved under an older layout, or another game's tag of the same
+/// group, can share the element's struct index and byte size while a nested
+/// struct gained a field, and pasting across that would leave a nested block
+/// whose bytes no longer match the layout that writes them.
+fn struct_tree_fingerprint(layout: &TagLayout, struct_index: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![struct_index];
+    while let Some(index) = pending.pop() {
+        index.hash(&mut hasher);
+        if !seen.insert(index) {
+            continue;
+        }
+        let Some(record) = layout.struct_layouts.get(index as usize) else {
+            u64::MAX.hash(&mut hasher);
+            continue;
+        };
+        (record.size, record.guid).hash(&mut hasher);
+        for (position, field) in
+            layout.fields.iter().enumerate().skip(record.first_field_index as usize)
+        {
+            if field.field_type == TagFieldType::Terminator {
+                break;
+            }
+            position.hash(&mut hasher);
+            std::mem::discriminant(&field.field_type).hash(&mut hasher);
+            // Names are left out: they are what tools of different versions
+            // disagree on (markup, explanations) while the bytes and the data
+            // tree, which carries these indices, read the same.
+            (field.offset, field.definition, field.type_index).hash(&mut hasher);
+            let definition = field.definition as usize;
+            let nested = match field.field_type {
+                TagFieldType::Struct => Some(field.definition),
+                TagFieldType::Block => layout.block_layouts.get(definition).map(|b| b.struct_index),
+                TagFieldType::Array => layout.array_layouts.get(definition).map(|a| {
+                    a.count.hash(&mut hasher);
+                    a.struct_index
+                }),
+                TagFieldType::PageableResource => {
+                    layout.resource_layouts.get(definition).map(|r| r.struct_index)
+                }
+                _ => None,
+            };
+            if let Some(nested) = nested {
+                pending.push(nested);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 /// Why a [`TagBlockMut::paste_element`] was rejected.
@@ -1136,8 +1216,10 @@ impl<'a> TagArray<'a> {
         let size = self.layout.struct_layouts[self.element_struct_index() as usize].size;
         let start = index * size;
         let raw = self.array_raw.get(start..start + size)?;
+        let struct_index = self.element_struct_index();
         Some(TagBlockElement {
-            struct_index: self.element_struct_index(),
+            struct_index,
+            layout_fingerprint: struct_tree_fingerprint(self.layout, struct_index),
             endian: self.endian,
             raw: raw.to_vec(),
             data: struct_data.clone(),
@@ -1237,8 +1319,13 @@ impl<'a> TagResource<'a> {
     /// for Exploded resources, where the header struct's raw bytes
     /// live in the `tgdt` payload and its sub-chunk tree was parsed.
     /// Null and Xsync have no parsed struct to descend into.
+    ///
+    /// A resource hydrated from a monolithic cache (it carries an xsync
+    /// state) has no header struct: its payload is the raw GPU or pixel
+    /// buffer, and presenting its leading bytes as the resource's struct would
+    /// decode (and let an editor write) texture or vertex data as fields.
     pub fn as_struct(&self) -> Option<TagStruct<'a>> {
-        let TagResourceChunk::Exploded { struct_data, exploded, .. } = self.chunk else {
+        let TagResourceChunk::Exploded { struct_data, exploded, xsync_state: None } = self.chunk else {
             return None;
         };
         let struct_size =
@@ -1882,10 +1969,9 @@ impl<'a> TagFieldMut<'a> {
         if field.field_type != TagFieldType::PageableResource {
             return None;
         }
-        let resource_layout_index = field.definition as usize;
-        let struct_size = self.layout.struct_layouts
-            [self.layout.resource_layouts[resource_layout_index].struct_index as usize]
-            .size;
+        // An out-of-range resource definition is real in shipped tags.
+        let resource_layout = self.layout.resource_layouts.get(field.definition as usize)?;
+        let struct_size = self.layout.struct_layouts[resource_layout.struct_index as usize].size;
         let field_index = self.field_index as u32;
         let (exploded, struct_data) = self
             .struct_data
@@ -1893,10 +1979,11 @@ impl<'a> TagFieldMut<'a> {
             .iter_mut()
             .find(|entry| entry.field_index == Some(field_index))
             .and_then(|entry| match &mut entry.content {
+                // A hydrated monolithic resource has no header struct.
                 TagSubChunkContent::Resource(TagResourceChunk::Exploded {
                     exploded,
                     struct_data,
-                    ..
+                    xsync_state: None,
                 }) => Some((exploded, struct_data)),
                 _ => None,
             })?;
@@ -1926,9 +2013,14 @@ impl<'a> TagFieldMut<'a> {
         if field.field_type != TagFieldType::PageableResource {
             return Err(TagResourceCopyError::NotAResourceField);
         }
-        let resource_layout_index = field.definition as usize;
-        let struct_index =
-            self.layout.resource_layouts[resource_layout_index].struct_index as usize;
+        // An out-of-range resource definition is real in shipped tags; such a
+        // field has no shape to build.
+        let struct_index = self
+            .layout
+            .resource_layouts
+            .get(field.definition as usize)
+            .ok_or(TagResourceCopyError::NotAResourceField)?
+            .struct_index as usize;
         let struct_size = self.layout.struct_layouts[struct_index].size as usize;
         let struct_data =
             crate::data::TagStructData::new_default(self.layout, struct_index, Endian::Le);
@@ -2130,7 +2222,11 @@ impl<'a> TagBlockMut<'a> {
             return Err(TagPasteError::EndianMismatch);
         }
         let size = self.block_data.element_size(self.layout);
-        if element.struct_index != self.element_struct_index() || element.raw.len() != size {
+        if element.struct_index != self.element_struct_index()
+            || element.raw.len() != size
+            || element.layout_fingerprint
+                != struct_tree_fingerprint(self.layout, self.element_struct_index())
+        {
             return Err(TagPasteError::Incompatible);
         }
         let insert_offset = index * size;
@@ -2221,7 +2317,10 @@ impl<'a> TagArrayMut<'a> {
         }
         let element_struct_index =
             self.layout.array_layouts[self.array_layout_index as usize].struct_index;
-        if element.struct_index != element_struct_index {
+        if element.struct_index != element_struct_index
+            || element.layout_fingerprint
+                != struct_tree_fingerprint(self.layout, element_struct_index)
+        {
             return Err(TagPasteError::Incompatible);
         }
         if element.endian != self.endian {
@@ -2807,5 +2906,101 @@ mod enum_reads {
         };
 
         assert_eq!(read.expect("a known option resolves").get(), BeamProfileShape::NGon);
+    }
+}
+
+#[cfg(test)]
+mod element_paste_tests {
+    use super::*;
+
+    fn biped() -> TagFile {
+        TagFile::new("../definitions/halo3_mcc/biped.json").expect("H3 biped schema")
+    }
+
+    const SEATS: &str = "unit/seats";
+
+    fn seats_struct_index(tag: &TagFile) -> usize {
+        tag.root()
+            .field_path(SEATS)
+            .and_then(|f| f.as_block())
+            .expect("unit/seats is a block")
+            .definition()
+            .struct_definition()
+            .index()
+    }
+
+    /// A snapshot whose element struct has the same index and byte size in
+    /// the target, but whose tree differs below it, must not be pasted: its
+    /// data names fields by positions in the layout it came from.
+    #[test]
+    fn an_element_from_a_layout_whose_tree_differs_is_refused() {
+        let mut source = biped();
+        {
+            let mut root = source.root_mut();
+            let mut field = root.field_path_mut(SEATS).expect("seats");
+            field.as_block_mut().expect("block").add_element();
+        }
+        let snapshot = source
+            .root()
+            .field_path(SEATS)
+            .and_then(|f| f.as_block())
+            .and_then(|block| block.element_snapshot(0))
+            .expect("snapshot");
+
+        let mut same = biped();
+        {
+            let mut root = same.root_mut();
+            let mut field = root.field_path_mut(SEATS).expect("seats");
+            let mut block = field.as_block_mut().expect("block");
+            assert_eq!(block.paste_element(0, &snapshot), Ok(0), "same layout pastes");
+        }
+
+        // A field renamed alone still pastes: tools of different versions
+        // disagree on names while the bytes and the data tree read the same.
+        let mut renamed = biped();
+        let first = renamed.tag_stream.layout.struct_layouts[seats_struct_index(&renamed)]
+            .first_field_index as usize;
+        let other_name = renamed.tag_stream.layout.fields[first + 1].name_offset;
+        renamed.tag_stream.layout.fields[first].name_offset = other_name;
+        {
+            let mut root = renamed.root_mut();
+            let mut field = root.field_path_mut(SEATS).expect("seats");
+            let mut block = field.as_block_mut().expect("block");
+            assert_eq!(block.paste_element(0, &snapshot), Ok(0), "a renamed field pastes");
+        }
+
+        // A field whose type changed does not.
+        let mut drifted = biped();
+        let other_type = drifted.tag_stream.layout.fields[first + 1].type_index;
+        if drifted.tag_stream.layout.fields[first].type_index == other_type {
+            drifted.tag_stream.layout.fields[first].type_index = other_type.wrapping_add(1);
+        } else {
+            drifted.tag_stream.layout.fields[first].type_index = other_type;
+        }
+        let mut root = drifted.root_mut();
+        let mut field = root.field_path_mut(SEATS).expect("seats");
+        let mut block = field.as_block_mut().expect("block");
+        assert_eq!(block.paste_element(0, &snapshot), Err(TagPasteError::Incompatible));
+    }
+
+    /// A named math field that exists with another type reads as missing,
+    /// rather than panicking: an older layout can give a name another type.
+    #[test]
+    fn a_math_reader_given_a_field_of_another_type_returns_its_default() {
+        fn find_vector(value: TagStruct<'_>, depth: usize) -> Option<(TagStruct<'_>, String)> {
+            for field in value.fields() {
+                if field.field_type() == TagFieldType::RealVector3d {
+                    return Some((value, crate::clean_field_name(field.name()).into_owned()));
+                }
+            }
+            if depth == 0 {
+                return None;
+            }
+            value.fields().find_map(|field| find_vector(field.as_struct()?, depth - 1))
+        }
+        let tag = biped();
+        let (holder, name) = find_vector(tag.root(), 4).expect("a real_vector_3d in the biped");
+        assert!(holder.field(&name).is_some(), "{name} must resolve for this to test anything");
+        assert_eq!(holder.read_point3d(&name), crate::math::RealPoint3d::ZERO);
     }
 }

@@ -499,3 +499,37 @@ fn a_frame_index_function_picks_an_image_by_its_value() {
     value.kind = MaterialFunctionType::Value;
     assert_eq!(bitmap_index(&value, &Object { values: vec![("a", 0.5)], time: 0.0 }, 4), 0);
 }
+
+#[test]
+fn a_real_whose_register_offset_is_past_the_lanes_writes_nothing_rather_than_panicking() {
+    let shader = shader(vec![real("tint", 160, 5, 1, [0.5, 0.0, 0.0, 0.0]), real("gloss", 161, 3, 4, [0.25, 0.75, 0.0, 0.0])]);
+    let baked = bake(&material(Vec::new()), &shader, &any_bitmap);
+    assert_eq!(baked.real_vectors[0], [0.0; 4]);
+    // A count that runs past the last lane stops at it.
+    assert_eq!(baked.real_vectors[1], [0.0, 0.0, 0.0, 0.25]);
+}
+
+/// A bitmap's frame-index function picks the image; in the texture-transform
+/// pass it must leave the sampler's scale alone while a scroll beside it runs.
+#[test]
+fn a_flipbook_frame_index_does_not_overwrite_its_samplers_scale() {
+    let mut baked = bake(&material(Vec::new()), &shader(Vec::new()), &any_bitmap);
+    let queued = |kind: MaterialFunctionType| {
+        let mut curve = function(kind, ramp(0.0, 10.0));
+        curve.input_name = "a".to_owned();
+        BakedFunction {
+            parameter: "color_map".to_owned(),
+            parameter_kind: MaterialParameterType::Bitmap,
+            function: curve,
+            phase_mask: 0,
+            register_index: 0,
+            register_offset: 0,
+            vertex: false,
+        }
+    };
+    baked.functions = vec![queued(MaterialFunctionType::FrameIndex), queued(MaterialFunctionType::OffsetU)];
+    let object = Object { values: vec![("a", 0.5)], time: 0.0 };
+    let mut transforms = [[1.0, 1.0, 0.0, 0.0]; 12];
+    assert_eq!(update_constants(&baked, 0, TEXTURE_TRANSFORM_REGISTERS, &mut transforms, &object), 1);
+    assert_eq!(transforms[0], [1.0, 1.0, 5.0, 0.0], "the scale stays; only the scroll lands");
+}

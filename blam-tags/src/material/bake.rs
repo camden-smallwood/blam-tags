@@ -195,8 +195,12 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
                 MaterialParameterType::Real => {
                     if let Some((lanes, offset, is_pixel)) = real_storage(&mut baked, shader_parameter) {
                         let values = [source.real, source.vector[0], source.vector[1], source.vector[2]];
-                        let count = usize::from(shader_parameter.register_count).min(4 - offset.min(4));
-                        lanes[offset..offset + count].copy_from_slice(&values[..count]);
+                        // `register offset` comes from the tag unchecked: an offset past the
+                        // vector's four lanes writes nothing rather than slicing out of range.
+                        let count = usize::from(shader_parameter.register_count);
+                        for (slot, value) in lanes.iter_mut().skip(offset).zip(values).take(count) {
+                            *slot = value;
+                        }
                         pixel = is_pixel;
                         storage = Storage::Real;
                     }

@@ -105,6 +105,70 @@ pub enum TagFieldType {
 }
 
 impl TagFieldType {
+    /// How many bytes the value codec reads or writes in the element itself,
+    /// for a type whose width is the type's own rather than the layout's.
+    ///
+    /// `None` for containers, sub-chunk leaves, raw-only and custom types,
+    /// whose width comes from the layout (or does not touch the element).
+    /// A tag's `field_types` table declares every type's size, and nothing
+    /// checks that a known type's declared size matches this width, so the
+    /// codec bounds itself by the larger of the two rather than trusting the
+    /// file's number.
+    pub fn inline_width(self) -> Option<usize> {
+        use TagFieldType as T;
+        Some(match self {
+            T::String => 32,
+            T::LongString => 256,
+            T::CharInteger
+            | T::ByteInteger
+            | T::CharEnum
+            | T::ByteFlags
+            | T::ByteBlockFlags
+            | T::CharBlockIndex
+            | T::CustomCharBlockIndex => 1,
+            T::ShortInteger
+            | T::WordInteger
+            | T::ShortEnum
+            | T::WordFlags
+            | T::WordBlockFlags
+            | T::ShortBlockIndex
+            | T::CustomShortBlockIndex => 2,
+            T::LongInteger
+            | T::DwordInteger
+            | T::Tag
+            | T::LongEnum
+            | T::LongFlags
+            | T::LongBlockFlags
+            | T::LongBlockIndex
+            | T::CustomLongBlockIndex
+            | T::Angle
+            | T::Real
+            | T::RealSlider
+            | T::RealFraction
+            | T::RgbColor
+            | T::ArgbColor
+            | T::Point2d
+            | T::ShortIntegerBounds => 4,
+            T::Int64Integer
+            | T::QwordInteger
+            | T::Rectangle2d
+            | T::RealPoint2d
+            | T::RealVector2d
+            | T::RealEulerAngles2d
+            | T::AngleBounds
+            | T::RealBounds
+            | T::FractionBounds => 8,
+            T::RealPoint3d
+            | T::RealVector3d
+            | T::RealEulerAngles3d
+            | T::RealPlane2d
+            | T::RealRgbColor
+            | T::RealHsvColor => 12,
+            T::RealQuaternion | T::RealPlane3d | T::RealArgbColor | T::RealAhsvColor => 16,
+            _ => return None,
+        })
+    }
+
     /// Parse a field-type name string (as stored in the layout's
     /// `string_data`) into the dispatch enum. Unknown names are
     /// tolerated and returned as [`TagFieldType::Unknown`] — this is
@@ -821,9 +885,18 @@ fn decode_null_padded_string(bytes: &[u8]) -> String {
 
 /// Write `s` into a fixed-size buffer, truncating to fit and zero-padding
 /// the tail.
+///
+/// The last byte is always a terminator, as Bungie's writer leaves it
+/// (ManagedBlam's `StringCopyAnsi` copies at most `length - 1` characters, and
+/// tool asserts `strlen < k_tag_string_length`): a full-width value is cut to
+/// `len - 1` bytes, backing off to a character boundary so the cut never
+/// splits a UTF-8 sequence into a replacement character.
 pub(crate) fn encode_null_padded_string(s: &str, dest: &mut [u8]) {
     let bytes = s.as_bytes();
-    let n = bytes.len().min(dest.len());
+    let mut n = bytes.len().min(dest.len().saturating_sub(1));
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
     dest[..n].copy_from_slice(&bytes[..n]);
     for slot in &mut dest[n..] {
         *slot = 0;
@@ -993,8 +1066,9 @@ pub(crate) fn deserialize_field(
     // on-disk tail is genuinely absent; a consumer's `unwrap_or(default)`
     // then yields the same value the engine's zero-fill would. CE is
     // unaffected (headerless — element size always equals the schema).
-    let need = layout.field_types[field.type_index as usize].size as usize;
-    if offset + need > raw_struct.len() {
+    let declared = layout.field_types.get(field.type_index as usize).map_or(0, |t| t.size as usize);
+    let need = declared.max(field.field_type.inline_width().unwrap_or(0));
+    if offset.checked_add(need).is_none_or(|end| end > raw_struct.len()) {
         return None;
     }
 
@@ -1185,10 +1259,7 @@ pub(crate) fn deserialize_field(
 
         // Custom: variable-size opaque bytes. Size comes from the
         // field_type's declared `size`.
-        TagFieldType::Custom => {
-            let size = layout.field_types[field.type_index as usize].size as usize;
-            Some(TagFieldData::Custom(raw_struct[offset..offset + size].to_vec()))
-        }
+        TagFieldType::Custom => Some(TagFieldData::Custom(raw_struct[offset..offset + declared].to_vec())),
 
         // Sub-chunk leaves. A missing sub-chunk returns `None` to
         // match the graceful fall-back the container accessors
@@ -1442,6 +1513,42 @@ pub(crate) fn serialize_field(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_width_string_keeps_its_terminator_and_whole_characters() {
+        let mut dest = [0xAAu8; 32];
+        encode_null_padded_string(&"x".repeat(40), &mut dest);
+        assert_eq!(&dest[..31], "x".repeat(31).as_bytes());
+        assert_eq!(dest[31], 0, "the last byte is the terminator");
+        // A two-byte character straddling the cut is dropped, not split.
+        let mut dest = [0xAAu8; 4];
+        encode_null_padded_string("abé", &mut dest);
+        assert_eq!(dest, [b'a', b'b', 0, 0]);
+        assert_eq!(decode_null_padded_string(&dest), "ab");
+        let mut dest = [0xAAu8; 8];
+        encode_null_padded_string("short", &mut dest);
+        assert_eq!(&dest, b"short\0\0\0");
+    }
+
+    /// A layout that declares a known type smaller than its wire width (a
+    /// crafted or corrupt `field_types` table) reads as absent instead of
+    /// slicing past the element.
+    #[test]
+    fn a_type_declared_narrower_than_its_wire_width_reads_as_absent() {
+        let mut layout = TagLayout::from_json("../definitions/halo4_mcc/device_control.json").unwrap();
+        layout.field_types = vec![crate::layout::TagFieldTypeLayout { name_offset: 0, size: 4, needs_sub_chunk: 0 }];
+        let raw = [0u8; 8];
+        for field_type in [TagFieldType::String, TagFieldType::RealPoint3d, TagFieldType::RealQuaternion] {
+            let field = TagFieldLayout { name_offset: 0, type_index: 0, definition: 0, field_type, offset: 0 };
+            assert!(deserialize_field(&layout, &field, &raw, None, crate::io::Endian::Le).is_none(), "{field_type:?}");
+        }
+        layout.field_types[0].size = 0;
+        let field = TagFieldLayout { name_offset: 0, type_index: 0, definition: 0, field_type: TagFieldType::Real, offset: 6 };
+        assert!(deserialize_field(&layout, &field, &raw, None, crate::io::Endian::Le).is_none());
+        // The real width still decodes.
+        let field = TagFieldLayout { name_offset: 0, type_index: 0, definition: 0, field_type: TagFieldType::Real, offset: 4 };
+        assert!(deserialize_field(&layout, &field, &raw, None, crate::io::Endian::Le).is_some());
+    }
 
     #[test]
     fn enum_and_flag_names_refuse_invalid_string_lists() {

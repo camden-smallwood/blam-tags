@@ -814,13 +814,18 @@ impl ColorPlate {
 
     /// Write the color plate as a single-mip A8R8G8B8 DDS.
     pub fn write_dds(&self, out: &mut impl Write) -> Result<(), BitmapError> {
-        // Legacy A8R8G8B8 DDS stores little-endian BGRA bytes.
         let mut bgra = self.rgba.clone();
-        for px in bgra.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
+        rgba_to_bgra_in_place(&mut bgra);
         write_dds(out, BitmapFormat::A8r8g8b8, self.width, self.height, 1, false, &bgra)?;
         Ok(())
+    }
+}
+
+/// Reorder memory-order RGBA8 texels to the BGRA8 a legacy A8R8G8B8 DDS
+/// stores (a little-endian ARGB word).
+fn rgba_to_bgra_in_place(texels: &mut [u8]) {
+    for texel in texels.chunks_exact_mut(4) {
+        texel.swap(0, 2);
     }
 }
 
@@ -1022,7 +1027,7 @@ impl<'a> BitmapImage<'a> {
     /// other, with each level's six faces in [`Self::cube_face_bytes`]' order.
     pub fn cube_face_level_bytes(&self, level: u32, face: u32) -> Result<&'a [u8], BitmapError> {
         let format = self.format()?;
-        let side = |size: u32, level: u32| (size >> level).max(1);
+        let side = format::mip_extent;
         let (width, height) = (self.width(), self.height());
         let before: u64 = (0..level)
             .map(|at| format.level_bytes(side(width, at), side(height, at)) * 6)
@@ -1092,7 +1097,11 @@ impl<'a> BitmapImage<'a> {
         // laid out as a cube map, which the DXT10 writer can't express yet.
         let dx10 = is_array || format.requires_dxt10();
         if needs_decode_for_dds(format, dx10) || (is_cube && format.requires_dxt10()) {
-            let decoded = self.decode_all_to_rgba8(format, bytes)?;
+            // The decoder yields memory-order RGBA, and the A8R8G8B8 header
+            // (and its DX10 `B8G8R8A8` twin) declares BGRA: without the swap
+            // every decoded DDS had red and blue exchanged.
+            let mut decoded = self.decode_all_to_rgba8(format, bytes)?;
+            rgba_to_bgra_in_place(&mut decoded);
             return self.write_dds_with_format(
                 out, BitmapFormat::A8r8g8b8, &decoded, is_cube, is_array,
             );
@@ -1109,7 +1118,7 @@ impl<'a> BitmapImage<'a> {
         for slot in CUBE_FACE_SLOTS {
             let mut level_start = 0;
             for level in 0..self.mipmap_levels() {
-                let side = |side: u32| (side >> level).max(1);
+                let side = |side: u32| format::mip_extent(side, level);
                 let size = format.level_bytes(side(self.width()), side(self.height())) as usize;
                 let face_start = level_start + slot as usize * size;
                 chains.extend_from_slice(&pixels[face_start..face_start + size]);
@@ -1141,8 +1150,8 @@ impl<'a> BitmapImage<'a> {
             let face_start = face * face_src_bytes;
             let mut cursor = face_start;
             for level in 0..levels {
-                let w = (width >> level).max(1);
-                let h = (height >> level).max(1);
+                let w = format::mip_extent(width, level);
+                let h = format::mip_extent(height, level);
                 let level_size = format.level_bytes(w, h) as usize;
                 if cursor + level_size > bytes.len() {
                     return Err(BitmapError::PixelSliceOutOfBounds {
@@ -1193,5 +1202,19 @@ impl<'a> BitmapImage<'a> {
             write_dds(out, format, self.width(), self.height(), self.mipmap_levels(), is_cube, bytes)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the DDS decode fallback writes under an A8R8G8B8 header: the
+    /// decoder's RGBA as BGRA, so a pure-red texel stays red in a viewer.
+    #[test]
+    fn decoded_rgba_is_reordered_to_the_bgra_a8r8g8b8_declares() {
+        let mut texels = vec![0xFF, 0x10, 0x00, 0x80, 0x01, 0x02, 0x03, 0x04];
+        rgba_to_bgra_in_place(&mut texels);
+        assert_eq!(texels, [0x00, 0x10, 0xFF, 0x80, 0x03, 0x02, 0x01, 0x04]);
     }
 }

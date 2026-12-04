@@ -98,9 +98,14 @@ pub struct DataArrayHeader {
     pub signature: u32,
 }
 
-/// Datum indices are 16 bits, so no array has more addressable slots than
-/// this, whatever its header's `maximum_count` says.
-const ADDRESSABLE_SLOTS: usize = 1 << 16;
+/// Put `value` in slot `index` (already checked against the array's
+/// `maximum_count`), growing the table to reach it.
+fn place<T>(slots: &mut Vec<Option<T>>, index: usize, value: T) {
+    if slots.len() <= index {
+        slots.resize_with(index + 1, || None);
+    }
+    slots[index] = Some(value);
+}
 
 /// How many deep the chunk walkers follow container chunks. Real caches nest
 /// them a few deep; each level costs only a 12-byte header, so without a limit
@@ -108,10 +113,16 @@ const ADDRESSABLE_SLOTS: usize = 1 << 16;
 pub(crate) const MAX_CHUNK_NESTING: u32 = 16;
 
 impl DataArrayHeader {
-    /// Room for this array's slots: `maximum_count`, but never more than a
-    /// 16-bit index can reach (the count is the file's word).
+    /// An empty slot table for this array, grown by [`place`] only as far
+    /// as the elements actually read.
+    ///
+    /// Reserving `maximum_count` (even capped at the 65,536 a 16-bit index
+    /// reaches) up front cost ~1.3 MB per inner `blok` partition for 64 file
+    /// bytes, and with every outer slot live a few megabytes of crafted index
+    /// demanded tens of gigabytes. Lookups go through `get`, so a table
+    /// shorter than `maximum_count` reads its missing tail as unallocated.
     fn slots<T>(&self) -> Vec<Option<T>> {
-        (0..(self.maximum_count as usize).min(ADDRESSABLE_SLOTS)).map(|_| None).collect()
+        Vec::new()
     }
 
     /// `handle`'s slot, checked against `maximum_count`.
@@ -310,7 +321,7 @@ impl LruvCache {
                 return Err(unexpected_footer("LruvBlock", FOOTER_BANG, footer));
             }
             let handle = DatumHandle(datum_index);
-            blocks[blocks_header.slot(handle, "LruvCache blocks")?] = Some((handle.salt(), block));
+            place(&mut blocks, blocks_header.slot(handle, "LruvCache blocks")?, (handle.salt(), block));
         }
 
         let arr_footer = read_u32(reader, Endian::Be)?;
@@ -540,7 +551,7 @@ impl TagFileBlocks {
                     return Err(unexpected_footer("TagFileBlock", FOOTER_BANG, footer));
                 }
                 let h = DatumHandle(inner_datum_index);
-                blocks[inner_header.slot(h, "TagFileBlocks inner array")?] = Some((h.salt(), block));
+                place(&mut blocks, inner_header.slot(h, "TagFileBlocks inner array")?, (h.salt(), block));
             }
 
             // Inner array footer: `d@ft` + `!@#$`.
@@ -561,10 +572,11 @@ impl TagFileBlocks {
                 ));
             }
 
-            partitions[partitions_header.slot(outer_handle, "TagFileBlocks partitions")?] = Some((
-                outer_handle.salt(),
-                TagFileBlocksPartition { header: inner_header, blocks },
-            ));
+            place(
+                &mut partitions,
+                partitions_header.slot(outer_handle, "TagFileBlocks partitions")?,
+                (outer_handle.salt(), TagFileBlocksPartition { header: inner_header, blocks }),
+            );
         }
 
         // Outer array trailer: `d@ft` + `load`.

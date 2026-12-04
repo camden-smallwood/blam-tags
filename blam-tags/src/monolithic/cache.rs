@@ -503,11 +503,11 @@ fn hydrate_resource_chunk(
     exploded.extend_from_slice(secondary);
     exploded.extend_from_slice(primary);
 
-    // Default-empty struct_data for the resource — we don't yet
-    // materialize the control-data tree (Phase 4c). Consumers that
-    // only need the byte slice read via
-    // `TagResource::exploded_payload()` which returns this buffer
-    // directly.
+    // An empty struct tree: the payload is the raw buffer, not a header
+    // struct, and the `xsync_state` below is what tells the struct views
+    // (`TagResource::as_struct`, the path walkers) to offer none -- index 0
+    // here is no particular struct. Consumers read the bytes through
+    // `TagResource::exploded_payload()`.
     let struct_data = TagStructData {
         struct_index: 0,
         sub_chunks: Vec::new(),
@@ -725,8 +725,9 @@ mod malformed {
         assert!(matches!(cache, Err(TagReadError::DatumIndexOutOfRange { .. })), "{:?}", cache.err());
     }
 
-    /// Four billion partition slots claimed, none present: datum indices are
-    /// 16 bits, so only 65,536 can be addressed and only those are built.
+    /// Four billion partition slots claimed: only the slots the file actually
+    /// fills are built, never the claimed count (nor even the 65,536 a 16-bit
+    /// index could address).
     #[test]
     fn a_huge_maximum_count_allocates_only_addressable_slots() {
         let mut children = minimal();
@@ -734,7 +735,7 @@ mod malformed {
         let (cache, dir) = open("huge-max", &blob_index(&children));
         let _ = std::fs::remove_dir_all(&dir);
         let cache = cache.expect("huge maximum count");
-        assert_eq!(cache.tag_blocks.partitions.len(), 1 << 16);
+        assert!(cache.tag_blocks.partitions.len() <= 1, "{} slots built", cache.tag_blocks.partitions.len());
     }
 
     /// Container chunks nested a hundred thousand deep, twelve bytes each.

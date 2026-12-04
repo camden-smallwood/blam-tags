@@ -487,13 +487,12 @@ fn forward_kinematics(
         let t = local[i].translation;
         let lt = RealVector3d { i: t.x, j: t.y, k: t.z };
         let lr = local[i].rotation.normalized();
-        match skeleton.nodes[i].parent {
-            p if p < 0 => {
+        match skeleton.parent_of(i) {
+            None => {
                 oq[i] = lr;
                 op[i] = lt;
             }
-            p => {
-                let pi = p as usize;
+            Some(pi) => {
                 oq[i] = (oq[pi] * lr).normalized();
                 op[i] = op[pi] + oq[pi].rotate(lt);
             }
@@ -535,15 +534,9 @@ pub fn halo_bone_reorientation(
     // Object-space "down-bone" direction: toward the first child, or — for a
     // leaf — continuing the direction of the bone leading into it.
     let down_dir = |i: usize| -> Option<RealVector3d> {
-        let fc = skeleton.nodes[i].first_child;
-        let d = if fc >= 0 {
-            op[fc as usize] - op[i]
-        } else {
-            let p = skeleton.nodes[i].parent;
-            if p < 0 {
-                return None;
-            }
-            op[i] - op[p as usize]
+        let d = match skeleton.first_child_of(i) {
+            Some(fc) => op[fc] - op[i],
+            None => op[i] - op[skeleton.parent_of(i)?],
         };
         let v = d.normalized();
         (v != RealVector3d::ZERO).then_some(v)
@@ -583,10 +576,10 @@ pub fn apply_reorientation(
     skeleton: &Skeleton,
     corr: &[RealQuaternion],
 ) {
-    for i in 0..frame.len() {
-        let cp_inv = match skeleton.nodes[i].parent {
-            p if p < 0 => RealQuaternion::IDENTITY,
-            p => corr[p as usize].conjugate(),
+    for i in 0..frame.len().min(corr.len()) {
+        let cp_inv = match skeleton.parent_of(i).and_then(|parent| corr.get(parent)) {
+            None => RealQuaternion::IDENTITY,
+            Some(parent) => parent.conjugate(),
         };
         let new_rot = (cp_inv * frame[i].rotation * corr[i]).normalized();
         let t = frame[i].translation;
@@ -743,7 +736,9 @@ pub fn write_ce_group_jma(
         Some(&clip.movement),
         version,
     )?;
-    writer.flush().ok();
+    // Dropping a `BufWriter` flushes but swallows the error, so the last
+    // buffered bytes could be lost with the export reported as written.
+    writer.flush()?;
     Ok(())
 }
 

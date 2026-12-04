@@ -914,6 +914,23 @@ impl TagLayout {
                 return Err(invalid(format!("array {i} has struct {} of {structs}", array.struct_index)));
             }
         }
+        // The resource and interop tables point at structs the same way, and
+        // the definition facade follows them unchecked.
+        for (i, resource) in self.resource_layouts.iter().enumerate() {
+            if resource.struct_index as usize >= structs {
+                return Err(invalid(format!("resource {i} has struct {} of {structs}", resource.struct_index)));
+            }
+        }
+        for (i, interop) in self.interop_layouts.iter().enumerate() {
+            if interop.struct_index as usize >= structs {
+                return Err(invalid(format!("interop {i} has struct {} of {structs}", interop.struct_index)));
+            }
+        }
+        // A field's own `definition` into those tables (and a block index's or
+        // block flags' into the block table) is deliberately NOT refused here:
+        // a shipped tag can carry a pageable-resource field whose definition
+        // indexes past its own resource table. Those are checked where they are
+        // followed -- the definition facade answers `None` for them.
 
         // Where each field's run ends: the index of the first terminator at
         // or after it. One backward pass, so a crafted layout of many structs

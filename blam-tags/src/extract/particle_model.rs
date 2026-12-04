@@ -27,7 +27,7 @@
 //! See [`crate::particle_model`] for the tag-side reconstruction rules.
 
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::particle_model::read_particle_model;
@@ -141,5 +141,7 @@ where
     }
     let mut writer = BufWriter::new(File::create(path)?);
     f(&mut writer).map_err(|e| ExtractError::msg(e.to_string()))?;
+    // Flushed explicitly: a `BufWriter`'s drop swallows the error.
+    writer.flush()?;
     Ok(())
 }

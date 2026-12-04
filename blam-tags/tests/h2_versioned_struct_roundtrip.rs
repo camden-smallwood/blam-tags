@@ -25,9 +25,10 @@ fn layout(group: &str) -> Option<TagLayout> {
     TagLayout::from_json(Path::new(DEFS).join(format!("{group}.json"))).ok()
 }
 
+/// `None` only when the kit is not configured; a named tag missing from the
+/// kit, or failing to read, fails the test instead of skipping it.
 fn load_h2(rel: &str, group: &str) -> Option<blam_tags::file::TagFile> {
-    let bytes = std::fs::read(tags()?.join(rel)).ok()?;
-    read_classic_tag_file(&bytes, layout(group)?).ok()
+    common::kit_classic_tag("BLAM_TEST_H2EK", "halo2_mcc", group, rel)
 }
 
 fn reread(tag: &blam_tags::file::TagFile, group: &str) -> blam_tags::file::TagFile {
@@ -94,10 +95,7 @@ fn fresh_h2_function_struct_keeps_version_on_roundtrip() {
 fn real_h2_shaders_roundtrip_byte_exact() {
     let Some(tags) = tags() else { return };
     let dir = tags.join("incompetent/shaders");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        eprintln!("skip: {} not present", dir.display());
-        return;
-    };
+    let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("the kit has no {}: {e}", dir.display()));
     let mut checked = 0;
     for entry in entries.flatten() {
         let p = entry.path();
@@ -105,16 +103,14 @@ fn real_h2_shaders_roundtrip_byte_exact() {
             continue;
         }
         let orig = std::fs::read(&p).unwrap();
-        let Some(tag) = read_classic_tag_file(&orig, layout("shader").unwrap()).ok() else {
-            continue;
-        };
+        // A shader that does not parse is a failure of this round trip,
+        // not something to step over.
+        let tag = read_classic_tag_file(&orig, layout("shader").unwrap())
+            .unwrap_or_else(|e| panic!("decode {}: {e}", p.display()));
         let out = tag.write_to_bytes().unwrap();
         assert_eq!(orig, out, "round-trip not byte-exact: {}", p.display());
         checked += 1;
     }
-    if checked == 0 {
-        eprintln!("skip: no halo2_mcc shaders found");
-    } else {
-        eprintln!("byte-exact round-trip verified for {checked} H2 shaders");
-    }
+    assert!(checked > 0, "no shaders under {}: this proves nothing", dir.display());
+    eprintln!("byte-exact round-trip verified for {checked} H2 shaders");
 }

@@ -113,7 +113,15 @@ impl WwiseBanks {
             streamed: HashMap::new(),
         };
         for path in paths {
-            let Ok(pck) = Pck::open(&path) else { continue };
+            // A bank that cannot be opened or parsed is skipped, but said so:
+            // otherwise the only trace is a later "event not found".
+            let pck = match Pck::open(&path) {
+                Ok(pck) => pck,
+                Err(error) => {
+                    log::warn!("[audio] {}: skipped, {error}", path.display());
+                    continue;
+                }
+            };
             let pck_index = banks.pcks.len();
             // Streamed media: record locations from the stream table.
             for entry in &pck.streams {
@@ -126,10 +134,13 @@ impl WwiseBanks {
             // Bank media + event graph: read each bank once, extract HIRC and
             // embedded-media locations, then drop the bytes.
             for entry in &pck.banks {
-                let Ok(bytes) = pck.read_entry(entry) else {
-                    continue;
+                let bnk = match pck.read_entry(entry).and_then(Bnk::parse) {
+                    Ok(bnk) => bnk,
+                    Err(error) => {
+                        log::warn!("[audio] {}: bank {} skipped, {error}", path.display(), entry.id);
+                        continue;
+                    }
                 };
-                let Ok(bnk) = Bnk::parse(bytes) else { continue };
                 for (id, off_in_bank, size) in bnk.embedded_locations() {
                     banks.embedded.entry(id).or_insert(MediaLoc {
                         pck: pck_index,
@@ -151,8 +162,10 @@ impl WwiseBanks {
         Ok(banks)
     }
 
-    /// Read the raw `.wem` bytes for a resolved source id, if known.
-    fn read_source(&self, source_id: u32, streamed: bool) -> Option<Vec<u8>> {
+    /// Read the raw `.wem` bytes for a resolved source id: an error naming
+    /// what failed, an unknown id or the read itself, so `resolve` can report
+    /// the real cause.
+    fn read_source(&self, source_id: u32, streamed: bool) -> Result<Vec<u8>, String> {
         let loc = if streamed {
             self.streamed
                 .get(&source_id)
@@ -161,8 +174,11 @@ impl WwiseBanks {
             self.embedded
                 .get(&source_id)
                 .or_else(|| self.streamed.get(&source_id))
-        }?;
-        self.pcks[loc.pck].read_range(loc.offset, loc.size).ok()
+        }
+        .ok_or_else(|| format!("source {source_id} bytes not found"))?;
+        self.pcks[loc.pck]
+            .read_range(loc.offset, loc.size)
+            .map_err(|error| format!("source {source_id}: {error}"))
     }
 
     /// True if an event name resolves to at least one known media source.
@@ -184,9 +200,12 @@ impl WwiseBanks {
         let mut last_err = None;
         let mut empty: Option<DecodedPcm> = None;
         for src in sources {
-            let Some(bytes) = self.read_source(src.source_id, src.streamed) else {
-                last_err = Some(format!("source {} bytes not found", src.source_id));
-                continue;
+            let bytes = match self.read_source(src.source_id, src.streamed) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    last_err = Some(error);
+                    continue;
+                }
             };
             match decode_wem(&bytes) {
                 Ok(pcm) if pcm.frame_count() > 0 => return Ok(pcm),
@@ -239,6 +258,14 @@ fn pick_language_dir(base: &Path, language: Option<&str>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source that cannot be read says which, and why, rather than `None`.
+    #[test]
+    fn an_unknown_source_is_reported_by_id() {
+        let banks = WwiseBanks { pcks: Vec::new(), hirc: HircIndex::new(), embedded: HashMap::new(), streamed: HashMap::new() };
+        let error = banks.read_source(1234, true).unwrap_err();
+        assert!(error.contains("1234"), "{error}");
+    }
 
     /// End-to-end resolve against a real install. Set `WWISE_TAGS_ROOT` to a
     /// `<game>/tags` dir (its sibling `sound/pc/*.pck` are opened).

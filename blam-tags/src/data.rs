@@ -761,7 +761,10 @@ impl TagStructData {
                     | TagFieldType::Data
                     | TagFieldType::ApiInterop
             );
-        if !in_sub_chunk && field.offset as usize + size > struct_raw.len() {
+        // The encoder writes the value's own width, which a doctored layout
+        // can declare smaller than it is: bound by the larger of the two.
+        let width = size.max(value.field_type().inline_width().unwrap_or(0));
+        if !in_sub_chunk && (field.offset as usize).checked_add(width).is_none_or(|end| end > struct_raw.len()) {
             return Err(TagSetError::Absent);
         }
         if inline_old_string_id {
@@ -844,6 +847,16 @@ impl TagStructData {
                 }
                 TagFieldType::TagReference => Some(TagSubChunkContent::TagReference(Vec::new())),
                 TagFieldType::StringId => Some(TagSubChunkContent::StringId(Vec::new())),
+                // A legacy (`ambl`/`LAMB`) old string id is 32 inline bytes with
+                // no sub-chunk, the same test `deserialize_field` and
+                // `set_field` make. A phantom entry here was later matched by
+                // the save's count sync, which wrote its zero length over
+                // characters 2-3 of the inline name.
+                TagFieldType::OldStringId
+                    if layout.field_types.get(field.type_index as usize).is_some_and(|t| t.size == 32) =>
+                {
+                    None
+                }
                 TagFieldType::OldStringId => Some(TagSubChunkContent::OldStringId(Vec::new())),
                 TagFieldType::Data => {
                     Some(TagSubChunkContent::Data(Self::default_data_bytes(layout, field, endian)))

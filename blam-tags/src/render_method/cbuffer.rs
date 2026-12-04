@@ -809,6 +809,16 @@ mod input_tests {
         fn scenario_interpolator(&self, i: u8) -> f32 { self.interp[i as usize] }
     }
 
+    /// A color constant's slots are R, G, B, A: what `ResolvedValue::Color`
+    /// carries and what a consumer has to destructure.
+    #[test]
+    fn a_color_constant_is_red_green_blue_alpha() {
+        let [red, green, blue, alpha] = argb_u32_to_rgba(ArgbColor(0x80FF_4000));
+        assert_eq!((red, blue), (1.0, 0.0));
+        assert_eq!(green, 0x40 as f32 / 255.0);
+        assert_eq!(alpha, 0x80 as f32 / 255.0);
+    }
+
     /// Linear slope=1 offset=0, clamp_range [0,1] (no CLAMPED flag) → an
     /// identity map, so `evaluate(input) == input`.
     fn linear_identity() -> TagFunction {

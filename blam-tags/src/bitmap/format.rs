@@ -417,7 +417,7 @@ impl BitmapFormat {
     /// level).
     pub fn surface_bytes(self, width: u32, height: u32, mipmap_levels: u32) -> u64 {
         (0..mipmap_levels)
-            .map(|i| self.level_bytes((width >> i).max(1), (height >> i).max(1)))
+            .map(|i| self.level_bytes(mip_extent(width, i), mip_extent(height, i)))
             .sum()
     }
 
@@ -750,4 +750,33 @@ pub enum BitmapSwizzle {
     #[strum(serialize = "Set to 1.0")] SetOne = 5,
     #[strum(serialize = "Set to 0.0")] SetZero = 6,
     #[strum(serialize = "Set to 0.5")] SetHalf = 7,
+}
+
+/// A side of mip `level` of a surface whose base side is `size`: halved per
+/// level, never below one.
+///
+/// `level` comes from a tag's `mipmap count`, a byte a corrupt or hand-edited
+/// tag can set past 31, where a plain `size >> level` overflows the shift (a
+/// panic in a debug build, a masked shift and a wrong size in release).
+pub fn mip_extent(size: u32, level: u32) -> u32 {
+    size.checked_shr(level).unwrap_or(0).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mip_level_past_the_shift_width_is_one_texel_not_a_panic() {
+        assert_eq!(mip_extent(256, 3), 32);
+        assert_eq!(mip_extent(256, 9), 1);
+        assert_eq!(mip_extent(256, 32), 1);
+        assert_eq!(mip_extent(256, 127), 1);
+        // A corrupt `mipmap count` of 127 sizes 128 levels, the tail one texel each.
+        let one_texel = BitmapFormat::A8r8g8b8.level_bytes(1, 1);
+        assert_eq!(
+            BitmapFormat::A8r8g8b8.surface_bytes(1, 1, 128),
+            one_texel * 128
+        );
+    }
 }

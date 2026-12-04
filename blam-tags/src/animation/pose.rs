@@ -85,6 +85,24 @@ impl Skeleton {
         Self { nodes: Vec::new() }
     }
 
+    /// Node `i`'s parent, when it names a node of this skeleton.
+    ///
+    /// The indices are the tag's block indices, stored unvalidated, so one
+    /// past the block (corrupt or hand-edited) is treated like `-1`, a root,
+    /// rather than indexed.
+    pub fn parent_of(&self, i: usize) -> Option<usize> {
+        self.node_index(self.nodes.get(i)?.parent)
+    }
+
+    /// Node `i`'s first child, on the same terms as [`Self::parent_of`].
+    pub fn first_child_of(&self, i: usize) -> Option<usize> {
+        self.node_index(self.nodes.get(i)?.first_child)
+    }
+
+    fn node_index(&self, index: i16) -> Option<usize> {
+        usize::try_from(index).ok().filter(|&index| index < self.nodes.len())
+    }
+
     /// Number of skeleton nodes (bones).
     pub fn len(&self) -> usize { self.nodes.len() }
 
@@ -102,11 +120,10 @@ impl Skeleton {
         let world: Vec<Matrix4> = object.iter()
             .map(|t| Matrix4::from_loc_rot_scale(t.translation, t.rotation, t.scale))
             .collect();
-        self.nodes.iter().enumerate().map(|(i, n)| {
-            let local = if n.parent >= 0 && (n.parent as usize) < world.len() {
-                world[n.parent as usize].inverse() * world[i]
-            } else {
-                world[i]
+        self.nodes.iter().enumerate().map(|(i, _)| {
+            let local = match self.parent_of(i).filter(|&parent| parent < world.len()) {
+                Some(parent) => world[parent].inverse() * world[i],
+                None => world[i],
             };
             let (translation, rotation, scale) = local.decompose();
             NodeTransform { translation, rotation, scale }
@@ -825,6 +842,25 @@ mod tests {
 
     fn node(name: &str, first_child: i16, next_sibling: i16, parent: i16) -> SkeletonNode {
         SkeletonNode { name: name.to_owned(), first_child, next_sibling, parent }
+    }
+
+    /// A parent or first-child index past the node block is treated as none,
+    /// by the skeleton and by the bone reorientation that walks it.
+    #[test]
+    fn hierarchy_indices_past_the_node_block_are_treated_as_none() {
+        let skeleton = Skeleton { nodes: vec![node("root", 7, -1, -1), node("bone", -1, -1, 9)] };
+        assert_eq!(skeleton.parent_of(1), None);
+        assert_eq!(skeleton.first_child_of(0), None);
+        assert_eq!(skeleton.parent_of(5), None);
+        let good = Skeleton { nodes: vec![node("root", 1, -1, -1), node("bone", -1, -1, 0)] };
+        assert_eq!(good.parent_of(1), Some(0));
+        assert_eq!(good.first_child_of(0), Some(1));
+
+        let rest = vec![NodeTransform::IDENTITY; 2];
+        let corrections = crate::extract::animation::halo_bone_reorientation(&skeleton, &rest).expect("two nodes");
+        let mut frame = rest.clone();
+        crate::extract::animation::apply_reorientation(&mut frame, &skeleton, &corrections);
+        assert_eq!(skeleton.object_to_local(&rest).len(), 2);
     }
 
     fn about_z(degrees: f32) -> RealQuaternion {

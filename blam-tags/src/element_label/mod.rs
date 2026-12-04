@@ -1406,6 +1406,10 @@ mod tests {
         // No element matches: the slot is unset, so the only alternative
         // doesn't apply and the generic rule labels it.
         check(r#""[{/names[text == {name}]}]""#, 1, "1. thing_struct");
+        // A bare slot ending at an element is true when the element exists,
+        // element 0 included (`names[0]` is "first").
+        check(r#"{"when": "{/names[text == \"first\"]}", "format": "yes"}, "no""#, 0, "yes");
+        check(r#"{"when": "{/names[text == \"loud\"]}", "format": "yes"}, "no""#, 0, "no");
         // A predicate whose bare path compares against a literal, then a sub-path.
         check(r#""{/names[text != \"first\"]/text|noalias}""#, 0, "quiet");
         // `any()` over a block, with bare paths relative to each element.

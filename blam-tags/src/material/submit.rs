@@ -7,7 +7,7 @@
 //! its input lambda 0x83B06B48. MCC `halo4_tag_test`: 0x1408CAE80 and
 //! 0x1408C9E60, which agree.
 
-use super::{BakedMaterial, MaterialFunctionParameter, MaterialFunctionType};
+use super::{BakedMaterial, MaterialFunctionParameter, MaterialFunctionType, MaterialParameterType};
 use crate::tag_function::FunctionType;
 
 /// What a material's functions read: the drawn object's function values by
@@ -156,6 +156,12 @@ pub fn update_constants(
     for function in &baked.functions {
         let Some(slot) = function.register_index.checked_sub(start).filter(|slot| *slot < count) else { continue };
         if phase_mask != 0 && function.phase_mask & phase_mask == 0 {
+            continue;
+        }
+        // A bitmap's frame-index function picks which image is bound
+        // (`bitmap_index`); it owns no transform lane, so it must not land in
+        // the sampler's scale, the same as the bake leaves it out.
+        if function.parameter_kind == MaterialParameterType::Bitmap && function.function.kind == MaterialFunctionType::FrameIndex {
             continue;
         }
         let lanes = constants.as_flattened_mut();

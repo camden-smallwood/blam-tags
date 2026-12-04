@@ -304,7 +304,91 @@ impl TagFunctionEditor {
             self.blob_mut()?.set_flag(FunctionFlags::RANGE, ranged);
             return Ok(());
         }
-        self.rebuild(self.master_type(), ranged)
+        self.set_graph_count(ranged)
+    }
+
+    /// Keep graph 0 exactly as authored and either add graph 1 at the type's
+    /// defaults or drop graph 1.
+    ///
+    /// Rebuilding from the type's defaults instead lost the authored primary
+    /// graph (custom periodic parameters, curve points) and turned a legacy
+    /// linear/spline/linear-key function into an identity multi-part one.
+    /// Only a graph whose editor data is not there to copy falls back to
+    /// that rebuild.
+    fn set_graph_count(&mut self, ranged: bool) -> Result<(), FunctionEditError> {
+        let blob = self.blob()?;
+        let ftype = blob.function_type();
+        let Some(compact) = blob.graph_compact_bytes(0) else {
+            return self.rebuild(self.master_type(), ranged);
+        };
+        let editor_len = super::editor_struct_size(ftype).unwrap_or(0);
+        let read_editor = blob.editor_data().get(..editor_len).map(<[u8]>::to_vec);
+        let editor: Vec<u8> = match ftype {
+            // These editors mirror their compact -- except with EXCLUSION set,
+            // where the compact holds the excluded amplitudes and the editor
+            // the authored ones, so the editor as read is the one to copy.
+            FunctionType::Transition | FunctionType::Periodic | FunctionType::Exponent => {
+                match read_editor {
+                    Some(editor) if blob.header().flags.has_exclusion() => editor,
+                    _ => compact.clone(),
+                }
+            }
+            _ => read_editor.unwrap_or_default(),
+        };
+        if editor.len() != editor_len {
+            return self.rebuild(self.master_type(), ranged);
+        }
+
+        let graphs = if ranged { 2 } else { 1 };
+        let mut header = blob.header_bytes();
+        let mut flags = FunctionFlags(header[1]);
+        if ranged {
+            flags.0 |= FunctionFlags::RANGE;
+        } else {
+            flags.0 &= !FunctionFlags::RANGE;
+        }
+        if editor_len > 0 {
+            // The trailer is written, so the blob is not optimized.
+            flags.0 &= !FunctionFlags::OPTIMIZED;
+        }
+        header[1] = flags.0;
+
+        // The range graph starts at the type's defaults, as the editors add
+        // one; only graph 0 is the authored one to keep. Taken from a default
+        // rebuild of the same type, or a copy of graph 0 if that rebuild's
+        // graph has another shape.
+        let (range_compact, range_editor) = if ranged {
+            let mut fresh = self.clone();
+            fresh.rebuild(self.master_type(), true)?;
+            let fresh_blob = fresh.blob()?;
+            // A graph's compact can be another length than graph 0's (a curve
+            // grows with its points), so it is taken at its own length.
+            let default_compact = fresh_blob.graph_compact_bytes(1);
+            let default_editor = fresh_blob
+                .editor_data()
+                .get(editor_len..editor_len * 2)
+                .map(<[u8]>::to_vec);
+            match (default_compact, default_editor) {
+                (Some(range_compact), Some(range_editor)) => (range_compact, range_editor),
+                _ => (compact.clone(), editor.clone()),
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        header[28..32].copy_from_slice(&((compact.len() + range_compact.len()) as i32).to_le_bytes());
+        let mut bytes = Vec::with_capacity(32 + (compact.len() + editor.len()) * graphs);
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&compact);
+        if ranged {
+            bytes.extend_from_slice(&range_compact);
+        }
+        bytes.extend_from_slice(&editor);
+        if ranged {
+            bytes.extend_from_slice(&range_editor);
+        }
+        self.func = TagFunction::parse(&bytes).map_err(FunctionEditError::Serialize)?;
+        Ok(())
     }
 
     /// Convert the whole function to a Foundation master type, preserving the
@@ -945,6 +1029,32 @@ mod tests {
         assert!(!e.is_ranged());
         assert_eq!(e.graph_count(), 1);
         assert_eq!(e.to_bytes().len(), 72);
+    }
+
+    /// Toggling range keeps the authored primary graph: its non-default
+    /// parameters survive into graph 0, and graph 1 starts at the defaults.
+    #[test]
+    fn set_ranged_keeps_the_authored_primary_graph() {
+        let mut e = constant_0_1();
+        e.set_master_type(FoundationMasterType::Periodic).unwrap();
+        // Author non-default periodic parameters: index 3, frequency 2.5.
+        let mut bytes = e.to_bytes();
+        bytes[32] = 3;
+        bytes[36..40].copy_from_slice(&2.5f32.to_le_bytes());
+        bytes[52] = 3;
+        bytes[56..60].copy_from_slice(&2.5f32.to_le_bytes());
+        let mut e = TagFunctionEditor::parse(&bytes).unwrap();
+        let primary = e.function().as_blob().unwrap().graph_compact_bytes(0).unwrap();
+        assert_eq!(primary[0], 3);
+
+        e.set_ranged(true).unwrap();
+        let blob = e.function().as_blob().unwrap();
+        assert_eq!(blob.graph_compact_bytes(0).unwrap(), primary, "graph 0 kept");
+        assert_ne!(blob.graph_compact_bytes(1).unwrap(), primary, "graph 1 starts at the defaults");
+
+        e.set_ranged(false).unwrap();
+        assert_eq!(e.function().as_blob().unwrap().graph_compact_bytes(0).unwrap(), primary);
+        assert_eq!(e.to_bytes(), bytes, "back where it started");
     }
 
     #[test]

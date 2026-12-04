@@ -29,7 +29,7 @@
 //! in-place write.
 
 use super::editor::color_slots;
-use super::tables::lut;
+use super::tables::{lut, PERIODIC_SLIDE, PERIODIC_SLIDE_VARIABLE_PERIOD};
 use super::{ColorGraphType, FunctionType};
 
 /// Size of the fixed header + union that precedes the graph data.
@@ -49,10 +49,6 @@ const FLOATS_PER_GRAPH: [usize; 11] = [0, 1, 2, 4, 6, 20, 32, 12, 4, 3, 12];
 /// Default control-point count by type (0xDD58A0).
 const DEFAULT_POINT_COUNT: [usize; 11] = [0, 0, 0, 0, 2, 4, 16, 4, 16, 0, 4];
 
-/// Periodic functions whose table wraps (the engine blends across the wrap
-/// rather than through it): "slide" and "slide (variable period)".
-const PERIODIC_SLIDE: u8 = 6;
-const PERIODIC_SLIDE_VARIABLE_PERIOD: u8 = 7;
 
 const EPSILON: f32 = 0.000_1;
 const LUT_LEN: usize = 1024;

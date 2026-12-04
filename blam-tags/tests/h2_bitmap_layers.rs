@@ -11,26 +11,20 @@ const DDS_HEADER: usize = 128;
 
 use blam_tags::bitmap::decode::decode_to_rgba8;
 use blam_tags::bitmap::Bitmap;
-use blam_tags::classic::read_classic_tag_file;
 use blam_tags::file::TagFile;
-use blam_tags::layout::TagLayout;
 
+// `None` only when the kit is not configured: a tag missing from a kit that
+// is, or one that fails to read, fails the test rather than skipping it.
 fn load(rel: &str) -> Option<TagFile> {
-    let tags = common::kit("BLAM_TEST_H2EK")?.tags();
-    let bytes = std::fs::read(tags.join(rel)).ok()?;
-    let layout = TagLayout::from_json(common::definitions("halo2_mcc").join("bitmap.json")).ok()?;
-    read_classic_tag_file(&bytes, layout).ok()
+    common::kit_classic_tag("BLAM_TEST_H2EK", "halo2_mcc", "bitmap", rel)
 }
 
 fn load_halo_ce(rel: &str) -> Option<TagFile> {
-    let tags = common::kit("BLAM_TEST_HCEEK")?.tags();
-    let bytes = std::fs::read(tags.join(rel)).ok()?;
-    let layout = TagLayout::from_json(common::definitions("haloce_mcc").join("bitmap.json")).ok()?;
-    read_classic_tag_file(&bytes, layout).ok()
+    common::kit_classic_tag("BLAM_TEST_HCEEK", "haloce_mcc", "bitmap", rel)
 }
 
 fn load_gen3(env: &str, rel: &str) -> Option<TagFile> {
-    TagFile::read(common::kit(env)?.tags().join(rel)).ok()
+    common::kit_tag(env, rel)
 }
 
 /// `+X`'s top row is `+Y`'s right column reversed, so faces in the right

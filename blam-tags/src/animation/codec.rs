@@ -645,12 +645,24 @@ fn decode_fullframe(
     // back to `elem_size × frame_count`, which gives the correct
     // sequential stride for static (frame_count=1) and matches the
     // animated-codec value when the field is populated.
-    let stride_or = |stored: u32, elem_size: usize| -> usize {
-        if stored == 0 { elem_size * frames } else { stored as usize }
+    //
+    // A stored stride has to hold every frame of a node: the bounds below
+    // are `start + nodes × stride`, but each node reads `frames × elem`
+    // from its start, so a shorter stride (an edited frame count, or a blob
+    // decoded against the wrong member) read the last node past the end.
+    let stride_or = |stored: u32, elem_size: usize| -> Result<usize, AnimationError> {
+        let needed = elem_size.checked_mul(frames).unwrap_or(usize::MAX);
+        if stored == 0 {
+            Ok(needed)
+        } else if (stored as usize) < needed {
+            Err(AnimationError::TruncatedPayload { codec, want_end: needed, blob_size: stored as usize })
+        } else {
+            Ok(stored as usize)
+        }
     };
-    let rot_stride = stride_or(header.rotation_stride, quat_size);
-    let trans_stride = stride_or(header.translation_stride, 12);
-    let scale_stride = stride_or(header.scale_stride, 4);
+    let rot_stride = stride_or(header.rotation_stride, quat_size)?;
+    let trans_stride = stride_or(header.translation_stride, 12)?;
+    let scale_stride = stride_or(header.scale_stride, 4)?;
 
     let rot_start = FullframeCodecHeader::SIZE;
     let rot_end = rot_start
@@ -1574,6 +1586,24 @@ mod tests {
             }
             other => panic!("a negative size was decoded through: {:?}", other.map(|_| ())),
         }
+    }
+
+    /// A stored rotation stride shorter than one node's frames is refused,
+    /// rather than reading the last node's later frames past the blob.
+    #[test]
+    fn a_stride_shorter_than_its_frames_is_refused_not_read_past_the_end() {
+        // One rotated node, three 8-byte frames, but a stored stride of 8.
+        let mut blob = vec![0u8; 40];
+        blob[1] = 1;
+        blob[20..24].copy_from_slice(&8u32.to_le_bytes());
+        blob[12..16].copy_from_slice(&40u32.to_le_bytes());
+        blob[16..20].copy_from_slice(&40u32.to_le_bytes());
+        match decode_fullframe(&blob, Codec::UncompressedAnimated, 3, true) {
+            Err(AnimationError::TruncatedPayload { .. }) => {}
+            other => panic!("a short stride decoded: {:?}", other.map(|_| ())),
+        }
+        // The same blob read as one frame fits.
+        assert!(decode_fullframe(&blob, Codec::UncompressedAnimated, 1, true).is_ok());
     }
 
     #[test]

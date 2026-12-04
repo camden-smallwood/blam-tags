@@ -25,10 +25,6 @@ use blam_tags::classic::read_classic_tag_file;
 use blam_tags::layout::TagLayout;
 use std::path::Path;
 
-/// The Halo 2 kit's tags, from `BLAM_TEST_H2EK` (the kit root).
-fn tags() -> Option<std::path::PathBuf> {
-    common::kit("BLAM_TEST_H2EK").map(|kit| kit.tags())
-}
 const DEFS: &str = "../definitions/halo2_mcc";
 // A character with a populated "ready properties" block (the copy source).
 const SOURCE: &str = "objects/characters/jackal/ai/jackal.character";
@@ -40,9 +36,10 @@ fn layout(group: &str) -> Option<TagLayout> {
     TagLayout::from_json(Path::new(DEFS).join(format!("{group}.json"))).ok()
 }
 
+/// `None` only when the kit is not configured; a named tag missing from the
+/// kit, or failing to read, fails the test instead of skipping it.
 fn load_h2(rel: &str, group: &str) -> Option<blam_tags::file::TagFile> {
-    let bytes = std::fs::read(tags()?.join(rel)).ok()?;
-    read_classic_tag_file(&bytes, layout(group)?).ok()
+    common::kit_classic_tag("BLAM_TEST_H2EK", "halo2_mcc", group, rel)
 }
 
 #[test]

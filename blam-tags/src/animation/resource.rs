@@ -65,11 +65,23 @@ pub fn read_members(state: &XSyncState, primary: &[u8]) -> Option<Vec<AnimationR
     if address.tier() != FixupTier::Control {
         return None;
     }
-    let first = address.offset() as usize;
-    let mut members = Vec::with_capacity(count as usize);
-    for index in 0..count as usize {
+    read_member_array(&control, primary, address.offset() as usize, count)
+}
+
+/// Read `count` members laid end to end from `first` in `control`.
+///
+/// `count` is an unchecked word from the file, so it is bounded by the members
+/// the control data can actually hold before anything is reserved for it: a
+/// garbage count must miss, not ask the allocator for gigabytes.
+fn read_member_array(control: &[u8], primary: &[u8], first: usize, count: u32) -> Option<Vec<AnimationResourceMember>> {
+    let count = count as usize;
+    if count > control.len().saturating_sub(first) / MEMBER_SIZE {
+        return None;
+    }
+    let mut members = Vec::with_capacity(count);
+    for index in 0..count {
         let at = first.checked_add(index.checked_mul(MEMBER_SIZE)?)?;
-        members.push(read_member(&control, primary, at)?);
+        members.push(read_member(control, primary, at)?);
     }
     Some(members)
 }
@@ -123,4 +135,17 @@ fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
 
 fn be_i32(bytes: &[u8], at: usize) -> Option<i32> {
     be_u32(bytes, at).map(|value| value as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_member_count_past_the_control_data_misses_rather_than_reserving_it() {
+        let control = vec![0u8; MEMBER_SIZE * 2];
+        assert!(read_member_array(&control, &[], 0, u32::MAX).is_none());
+        assert!(read_member_array(&control, &[], MEMBER_SIZE, 2).is_none());
+        assert!(read_member_array(&control, &[], usize::MAX, 1).is_none());
+    }
 }
