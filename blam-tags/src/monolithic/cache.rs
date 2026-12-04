@@ -216,6 +216,9 @@ impl MonolithicCache {
     pub fn read_tag(&self, entry: &TagFileEntry) -> Result<TagFile, TagReadError> {
         let bytes = self.read_tag_bytes(entry)?;
         let mut tag = TagFile::read_from_bytes(&bytes)?;
+        // The build has no writer, and the tag's only address is its entry
+        // here, so every save path refuses it (`TagFile::unsaveable_reason`).
+        tag.from_monolithic_build = true;
         self.hydrate_resources(entry, &mut tag)?;
         Ok(tag)
     }
@@ -251,15 +254,15 @@ impl MonolithicCache {
         // the same shape as MCC-native tags. No-op when the tag has
         // no geometry struct or its api resource is MCC-native.
         //
-        // A geometry that will not decode comes back as an error and is
-        // deliberately dropped here. The tag itself read fine — one mesh
-        // whose buffers lie should not hide it from every viewer that does
-        // not need that mesh — and because `hydrate` plans every struct
-        // before it writes any, a refusal leaves the tag exactly as it was:
-        // the same empty author blocks any un-hydrated 360 tag has, which the
-        // exporters already report. `HydrateError` names the mesh and the
-        // stride, so the failure is recoverable by whoever asks why.
-        let _ = crate::render_geometry::hydrate(tag, &cache_bytes);
+        // A geometry that will not decode does not fail the read. The tag
+        // itself read fine — one mesh whose buffers lie should not hide it
+        // from every viewer that does not need that mesh — and because
+        // `hydrate` plans every struct before it writes any, a refusal leaves
+        // the tag exactly as it was: the same empty author blocks any
+        // un-hydrated 360 tag has. The failure is kept as a read warning, so
+        // whoever opens the tag is told why its geometry is missing.
+        let result = crate::render_geometry::hydrate(tag, &cache_bytes);
+        keep_hydrate_failure(tag, result);
         Ok(())
     }
 
@@ -315,6 +318,20 @@ impl MonolithicCache {
         let end = crate::io::stream_len(reader)?;
         reader.seek(SeekFrom::Start(offset))?;
         crate::io::read_bounded_bytes(reader, size, end, "partition block")
+    }
+}
+
+/// Record a geometry hydration failure on the tag as a read warning, rather
+/// than dropping it. Success leaves the tag's warnings alone.
+fn keep_hydrate_failure(
+    tag: &mut TagFile,
+    result: Result<usize, crate::render_geometry::HydrateError>,
+) {
+    if let Err(error) = result {
+        tag.read_warnings.push(format!(
+            "the build's geometry for this tag could not be decoded into author \
+             geometry, so its meshes are empty: {error}"
+        ));
     }
 }
 
@@ -857,5 +874,37 @@ mod malformed {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(huge, Err(TagReadError::SizeExceedsInput { .. })), "{:?}", huge.err());
         assert_eq!(fits.expect("in range").len(), 32);
+    }
+}
+
+#[cfg(test)]
+mod hydrate_warning_tests {
+    use super::keep_hydrate_failure;
+    use crate::render_geometry::HydrateError;
+    use crate::TagFile;
+
+    fn new_tag() -> TagFile {
+        TagFile::new("../definitions/halo3_mcc/collision_model.json").expect("a new Halo 3 tag")
+    }
+
+    /// A geometry that will not hydrate still lets the tag load, but the
+    /// reason is kept for the caller to show, not dropped.
+    #[test]
+    fn a_hydrate_failure_becomes_a_read_warning_not_silence() {
+        let mut tag = new_tag();
+        keep_hydrate_failure(
+            &mut tag,
+            Err(HydrateError::UnknownVertexType { name: "mystery".into(), stride: 52 }),
+        );
+        assert_eq!(tag.read_warnings().len(), 1);
+        let warning = &tag.read_warnings()[0];
+        assert!(warning.contains("mystery") && warning.contains("52"), "{warning}");
+    }
+
+    #[test]
+    fn a_clean_hydrate_leaves_no_warning() {
+        let mut tag = new_tag();
+        keep_hydrate_failure(&mut tag, Ok(3));
+        assert!(tag.read_warnings().is_empty());
     }
 }

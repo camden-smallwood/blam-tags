@@ -710,14 +710,18 @@ fn surface_def(elem: TagStruct<'_>) -> Result<SurfaceDef, BitmapError> {
 }
 
 /// Convert an Xbox 360 image into the linear, PC-ordered pixel buffer a
-/// `processed pixel data` blob holds.
+/// `processed pixel data` blob holds, in the [`SubresourceOrder`] every reader
+/// here expects of the image's type.
 ///
-/// Every level, every layer, laid out level-major: all six faces of the base,
-/// then all six of the next level, and so on. That is the order a shipped MCC
-/// cube map holds -- checked against the kit's own `processed pixel data`,
-/// where the first six face-sized runs are the six base faces rather than one
-/// face's whole chain. For a single-layer or single-level image the two orders
-/// are the same sequence.
+/// A cube map is level-major: all six faces of the base, then all six of the
+/// next level, and so on. That is the order a shipped MCC cube map holds --
+/// checked against the kit's own `processed pixel data`, where the first six
+/// face-sized runs are the six base faces rather than one face's whole chain.
+/// An array is chain-major, each layer's whole chain before the next layer's,
+/// which is what the layer readers and the DDS array writer take; writing
+/// arrays level-major as well left every layer after the first garbled in a
+/// mipped array. For a single-layer or single-level image the two orders are
+/// the same sequence.
 ///
 /// The faces themselves are not in D3D order in the resource: Xenos exchanges
 /// the second and third, so the kit's face 1 is the resource's face 2 and the
@@ -743,19 +747,22 @@ fn convert_x360_image_full(
     // set on images with no secondary buffer at all, and trusting it reads the
     // mip chain as though it were the base.
     def.high_res_in_secondary = !secondary.is_empty();
+    let order = if def.texture_type == xbox360::TextureType::CubeMap {
+        SubresourceOrder::LevelMajor
+    } else {
+        SubresourceOrder::ChainMajor
+    };
     let mut out = Vec::new();
-    for level in 0..def.level_count() {
-        for layer in 0..def.layer_count() {
-            let layer = swap_xenos_cube_faces(def.texture_type, layer);
-            let data = level_data(&def, primary, secondary, level, layer).ok_or(
-                BitmapError::PixelSliceOutOfBounds {
-                    offset: 0,
-                    size: 0,
-                    available: (primary.len() + secondary.len()) as u64,
-                },
-            )?;
-            out.extend_from_slice(&data);
-        }
+    for (layer, level) in order.walk(def.layer_count(), def.level_count()) {
+        let layer = swap_xenos_cube_faces(def.texture_type, layer);
+        let data = level_data(&def, primary, secondary, level, layer).ok_or(
+            BitmapError::PixelSliceOutOfBounds {
+                offset: 0,
+                size: 0,
+                available: (primary.len() + secondary.len()) as u64,
+            },
+        )?;
+        out.extend_from_slice(&data);
     }
     if out.is_empty() {
         return Err(BitmapError::NotABitmapTag);
@@ -900,6 +907,58 @@ pub struct BitmapImage<'a> {
 /// around the Z-up world: `+X +Y -X -Y +Z -Z`.
 const CUBE_FACE_SLOTS: [u32; 6] = [0, 2, 1, 3, 4, 5];
 
+/// How a multi-layer image's subresources follow one another in `processed
+/// pixel data`. One order per texture type, which every reader and writer in
+/// the engine uses ([`BitmapImage::subresource_order`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubresourceOrder {
+    /// Each level's layers together: all faces of the base, then all faces of
+    /// the next level. Cube maps, as the MCC kits store them.
+    LevelMajor,
+    /// Each layer's whole mip chain, then the next layer's. 2D textures and
+    /// arrays.
+    ChainMajor,
+}
+
+impl SubresourceOrder {
+    /// Every `(layer, level)` pair in storage order.
+    pub fn walk(self, layers: u32, levels: u32) -> impl Iterator<Item = (u32, u32)> {
+        let (layers, levels) = (layers.max(1), levels.max(1));
+        let total = layers * levels;
+        (0..total).map(move |i| match self {
+            Self::LevelMajor => (i % layers, i / layers),
+            Self::ChainMajor => (i / levels, i % levels),
+        })
+    }
+}
+
+/// Where subresource `(layer, level)` starts, in bytes, in an image of
+/// `format` laid out in `order`. `layer` is a storage slot (a cube's faces in
+/// the game's order, not DirectX's).
+#[allow(clippy::too_many_arguments)]
+pub fn subresource_offset(
+    format: BitmapFormat,
+    width: u32,
+    height: u32,
+    levels: u32,
+    layers: u32,
+    order: SubresourceOrder,
+    layer: u32,
+    level: u32,
+) -> u64 {
+    let level_size = |at: u32| format.level_bytes(format::mip_extent(width, at), format::mip_extent(height, at));
+    match order {
+        SubresourceOrder::LevelMajor => {
+            (0..level).map(|at| level_size(at) * u64::from(layers.max(1))).sum::<u64>()
+                + u64::from(layer) * level_size(level)
+        }
+        SubresourceOrder::ChainMajor => {
+            let chain: u64 = (0..levels.max(1)).map(level_size).sum();
+            u64::from(layer) * chain + (0..level).map(level_size).sum::<u64>()
+        }
+    }
+}
+
 impl<'a> BitmapImage<'a> {
     /// Base-mip width in pixels.
     pub fn width(&self) -> u32 { self.elem.read_int_any("width").unwrap_or(0).max(0) as u32 }
@@ -977,6 +1036,16 @@ impl<'a> BitmapImage<'a> {
     /// - 2D: 1
     /// - cube map: 6 (faces)
     /// - array: `depth` (layer count)
+    /// The order this image's layers and levels follow one another in its
+    /// pixel data: level-major for a cube, chain-major otherwise.
+    pub fn subresource_order(&self) -> SubresourceOrder {
+        if self.is_cube() {
+            SubresourceOrder::LevelMajor
+        } else {
+            SubresourceOrder::ChainMajor
+        }
+    }
+
     pub fn layer_count(&self) -> u32 {
         if self.is_cube() {
             6

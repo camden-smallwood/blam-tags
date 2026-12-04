@@ -29,7 +29,8 @@ pub use fsb5::{
     fmod_bank_subsound_id_hash, fmod_pitch_range_folder, sound_leaf_name, Fsb5, SubSound,
 };
 pub use vorbis::{
-    decode_ogg_vorbis, decode_subsound, downmix_to_stereo, encode_ogg_vorbis, DecodedPcm,
+    decode_ogg_vorbis, decode_subsound, downmix_to_stereo, encode_ogg_vorbis, vorbis_to_wave_order,
+    DecodedPcm,
 };
 
 use std::path::{Path, PathBuf};

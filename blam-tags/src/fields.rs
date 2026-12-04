@@ -947,6 +947,112 @@ pub(crate) fn find_option_index(layout: &TagLayout, field: &TagFieldLayout, name
     u32::try_from(bit).ok()
 }
 
+impl TagFieldData {
+    /// This value as JSON: numbers as numbers, composites as objects keyed
+    /// by their component names, flags as the value and the names of the
+    /// set bits, and opaque payloads by size. A tag reference is
+    /// `{"group": "<fourcc>", "path": "<path>"}`, or `null` when empty;
+    /// [`Self::to_json_with`] renders references another way.
+    pub fn to_json(&self) -> serde_json::Value {
+        self.to_json_with(|group_tag, path| {
+            serde_json::json!({ "group": format_group_tag(group_tag), "path": path })
+        })
+    }
+
+    /// [`Self::to_json`], with a set tag reference rendered by `reference`
+    /// from its group tag and path. An empty reference is always `null`.
+    pub fn to_json_with(
+        &self,
+        reference: impl FnOnce(u32, &str) -> serde_json::Value,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        let flags = |value: serde_json::Value, names: &[(u32, String)]| {
+            json!({
+                "value": value,
+                "set": names.iter().map(|(_, name)| name).collect::<Vec<_>>(),
+            })
+        };
+        match self {
+            TagFieldData::String(s) | TagFieldData::LongString(s) => json!(s),
+            TagFieldData::StringId(s) | TagFieldData::OldStringId(s) => json!({ "string": s.string }),
+            TagFieldData::TagReference(r) => match &r.group_tag_and_name {
+                None => serde_json::Value::Null,
+                Some((group_tag, path)) => reference(*group_tag, path),
+            },
+            TagFieldData::Data(d) => json!({ "size": d.len() }),
+            TagFieldData::ApiInterop(i) => match (i.descriptor(), i.address(), i.definition_address()) {
+                (Some(d), Some(a), Some(da)) => json!({
+                    "descriptor": d, "address": a, "definition_address": da,
+                }),
+                _ => json!({ "raw_size": i.raw.len() }),
+            },
+
+            TagFieldData::CharInteger(v) => json!(v),
+            TagFieldData::ShortInteger(v) => json!(v),
+            TagFieldData::LongInteger(v) => json!(v),
+            TagFieldData::Int64Integer(v) => json!(v),
+            TagFieldData::ByteInteger(v) => json!(v),
+            TagFieldData::WordInteger(v) => json!(v),
+            TagFieldData::DwordInteger(v) => json!(v),
+            TagFieldData::QwordInteger(v) => json!(v),
+            TagFieldData::Tag(v) => json!(format_group_tag(*v)),
+
+            TagFieldData::CharEnum { value, name } => json!({ "value": value, "name": name }),
+            TagFieldData::ShortEnum { value, name } => json!({ "value": value, "name": name }),
+            TagFieldData::LongEnum { value, name } => json!({ "value": value, "name": name }),
+
+            TagFieldData::ByteFlags { value, names } => flags(json!(value), names),
+            TagFieldData::WordFlags { value, names } => flags(json!(value), names),
+            TagFieldData::LongFlags { value, names } => flags(json!(value), names),
+
+            TagFieldData::ByteBlockFlags(v) => json!(v),
+            TagFieldData::WordBlockFlags(v) => json!(v),
+            TagFieldData::LongBlockFlags(v) => json!(v),
+
+            TagFieldData::CharBlockIndex(v) | TagFieldData::CustomCharBlockIndex(v) => json!(v),
+            TagFieldData::ShortBlockIndex(v) | TagFieldData::CustomShortBlockIndex(v) => json!(v),
+            TagFieldData::LongBlockIndex(v) | TagFieldData::CustomLongBlockIndex(v) => json!(v),
+
+            TagFieldData::Angle(v) => json!(v),
+            TagFieldData::Real(v) | TagFieldData::RealSlider(v) | TagFieldData::RealFraction(v) => json!(v),
+
+            TagFieldData::Point2d(p) => json!({ "x": p.x, "y": p.y }),
+            TagFieldData::Rectangle2d(r) => json!({
+                "top": r.top, "left": r.left, "bottom": r.bottom, "right": r.right
+            }),
+            TagFieldData::RealPoint2d(p) => json!({ "x": p.x, "y": p.y }),
+            TagFieldData::RealPoint3d(p) => json!({ "x": p.x, "y": p.y, "z": p.z }),
+            TagFieldData::RealVector2d(v) => json!({ "i": v.i, "j": v.j }),
+            TagFieldData::RealVector3d(v) => json!({ "i": v.i, "j": v.j, "k": v.k }),
+            TagFieldData::RealQuaternion(q) => json!({ "i": q.i, "j": q.j, "k": q.k, "w": q.w }),
+            TagFieldData::RealEulerAngles2d(e) => json!({ "yaw": e.yaw, "pitch": e.pitch }),
+            TagFieldData::RealEulerAngles3d(e) => {
+                json!({ "yaw": e.yaw, "pitch": e.pitch, "roll": e.roll })
+            }
+            TagFieldData::RealPlane2d(p) => json!({ "i": p.i, "j": p.j, "d": p.d }),
+            TagFieldData::RealPlane3d(p) => json!({ "i": p.i, "j": p.j, "k": p.k, "d": p.d }),
+
+            TagFieldData::RgbColor(c) => json!(c.0),
+            TagFieldData::ArgbColor(c) => json!(c.0),
+            TagFieldData::RealRgbColor(c) => json!({ "r": c.red, "g": c.green, "b": c.blue }),
+            TagFieldData::RealArgbColor(c) => {
+                json!({ "a": c.alpha, "r": c.red, "g": c.green, "b": c.blue })
+            }
+            TagFieldData::RealHsvColor(c) => json!({ "h": c.hue, "s": c.saturation, "v": c.value }),
+            TagFieldData::RealAhsvColor(c) => {
+                json!({ "a": c.alpha, "h": c.hue, "s": c.saturation, "v": c.value })
+            }
+
+            TagFieldData::ShortIntegerBounds(b) => json!({ "lower": b.lower, "upper": b.upper }),
+            TagFieldData::AngleBounds(b)
+            | TagFieldData::RealBounds(b)
+            | TagFieldData::FractionBounds(b) => json!({ "lower": b.lower, "upper": b.upper }),
+
+            TagFieldData::Custom(d) => json!({ "size": d.len() }),
+        }
+    }
+}
+
 /// Render a 4-byte group tag (stored as a BE-packed `u32` with
 /// trailing-space padding for short tags) as its ASCII form, with
 /// trailing spaces and NULs stripped. Matches the convention used
@@ -1513,6 +1619,27 @@ pub(crate) fn serialize_field(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_become_json_numbers_and_objects_not_debug_text() {
+        assert_eq!(TagFieldData::Real(0.5).to_json(), serde_json::json!(0.5));
+        assert_eq!(
+            TagFieldData::RealPoint3d(math::RealPoint3d { x: 1.0, y: 2.0, z: 3.0 }).to_json(),
+            serde_json::json!({ "x": 1.0, "y": 2.0, "z": 3.0 })
+        );
+        assert_eq!(TagFieldData::ShortBlockIndex(-1).to_json(), serde_json::json!(-1));
+        assert_eq!(
+            TagFieldData::TagReference(TagReferenceData {
+                group_tag_and_name: Some((u32::from_be_bytes(*b"bitm"), "a\\b".to_owned())),
+            })
+            .to_json(),
+            serde_json::json!({ "group": "bitm", "path": "a\\b" })
+        );
+        assert_eq!(
+            TagFieldData::TagReference(TagReferenceData { group_tag_and_name: None }).to_json(),
+            serde_json::Value::Null
+        );
+    }
 
     #[test]
     fn a_full_width_string_keeps_its_terminator_and_whole_characters() {

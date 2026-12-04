@@ -53,7 +53,9 @@ pub struct ElementLabels {
     /// name: Halo 2 reuses block names for different definitions across
     /// files (its physics `materials_block` has a callback, globals' does
     /// not).
-    entries_by_block: HashMap<(String, String), evaluate::Entry>,
+    /// Nested rather than keyed by a `(file, block)` pair, so a lookup
+    /// borrows both names instead of allocating them per label.
+    entries_by_block: HashMap<String, HashMap<String, evaluate::Entry>>,
     /// Group file → its parent group's file, from `parent_tag`.
     parent_files: HashMap<String, String>,
     /// Group file → enum name → options, for `|enum:` (Halo 2 reuses enum
@@ -69,7 +71,7 @@ pub struct ElementLabels {
     /// on load; see [`Self::upgraded_struct`].
     known_struct_guids: std::collections::HashSet<[u8; 16]>,
     /// (group file, block) → the block's struct in the definitions.
-    block_structs: HashMap<(String, String), String>,
+    block_structs: HashMap<String, HashMap<String, String>>,
     /// Struct key → short name, where they differ (gen3).
     struct_short_names_by_name: HashMap<String, String>,
 }
@@ -352,14 +354,14 @@ impl ElementLabels {
             }
             for (key, block) in group.blocks {
                 if let Some(structure) = block.structure {
-                    labels.block_structs.insert((file.clone(), key.clone()), structure);
+                    labels.block_structs.entry(file.clone()).or_default().insert(key.clone(), structure);
                 }
                 if let Some(display) = block.display_name {
                     labels.block_display_names.insert(key.clone(), display);
                 }
                 if let Some(entry) = block.element_label {
                     let entry = resolve(entry, &file, &path, &key)?;
-                    labels.entries_by_block.insert((file.clone(), key), entry);
+                    labels.entries_by_block.entry(file.clone()).or_default().insert(key, entry);
                 }
             }
             for (key, structure) in group.structs {
@@ -414,13 +416,14 @@ impl ElementLabels {
         let Some(element) = element else {
             return self.bad_index(index);
         };
-        if let Some(entry) = self.entry(ctx, block, element) {
+        // Asked once: the entry lookup and the fallbacks below both need it.
+        let upgraded = self.upgraded_struct(ctx, block, element);
+        if let Some(entry) = self.entry(ctx, block, element, upgraded) {
             let here = evaluate::Here { chain: ancestors.to_vec(), block, index, element };
             if let Some(label) = self.evaluate_entry(ctx, entry, &here) {
                 return label;
             }
         }
-        let upgraded = self.upgraded_struct(ctx, block, element);
         if let Some(label) = self.marked_field_label(ctx, ancestors, element, upgraded) {
             return label;
         }
@@ -433,10 +436,17 @@ impl ElementLabels {
 
     /// The `element_label` entry for an element of `block`, if its definition
     /// has one.
-    fn entry(&self, ctx: &Context, block: TagBlock<'_>, element: TagStruct<'_>) -> Option<&evaluate::Entry> {
+    /// `upgraded` is [`Self::upgraded_struct`]'s answer for the element.
+    fn entry(
+        &self,
+        ctx: &Context,
+        block: TagBlock<'_>,
+        element: TagStruct<'_>,
+        upgraded: Option<&str>,
+    ) -> Option<&evaluate::Entry> {
         match self.settings.callback {
             CallbackScope::Block => self.block_entry(ctx, block.definition().name()),
-            CallbackScope::Struct => match self.upgraded_struct(ctx, block, element) {
+            CallbackScope::Struct => match upgraded {
                 Some(current) => self.entries_by_name.get(current),
                 None => {
                     let guid = element.definition().guid();
@@ -462,7 +472,7 @@ impl ElementLabels {
         let name = block.definition().name();
         let mut file = ctx.group.and_then(|group| self.group_names.get(&group))?;
         for _ in 0..16 {
-            if let Some(structure) = self.block_structs.get(&(file.clone(), name.to_owned())) {
+            if let Some(structure) = self.block_structs.get(file).and_then(|blocks| blocks.get(name)) {
                 return Some(structure.as_str());
             }
             file = self.parent_files.get(file)?;
@@ -476,7 +486,7 @@ impl ElementLabels {
     fn block_entry(&self, ctx: &Context, name: &str) -> Option<&evaluate::Entry> {
         let mut file = ctx.group.and_then(|group| self.group_names.get(&group))?;
         for _ in 0..16 {
-            if let Some(entry) = self.entries_by_block.get(&(file.clone(), name.to_owned())) {
+            if let Some(entry) = self.entries_by_block.get(file).and_then(|blocks| blocks.get(name)) {
                 return Some(entry);
             }
             file = self.parent_files.get(file)?;
@@ -706,8 +716,11 @@ impl ElementLabels {
 
     /// The marker recorded for `holder`'s definition whose field it matches.
     fn marker(&self, holder: TagStruct<'_>) -> Option<&Marker> {
-        let fields: Vec<_> = holder.fields_all().map(|f| f.clean_name().into_owned()).collect();
-        let matches = |m: &&Marker| fields.get(m.ordinal).is_some_and(|name| *name == m.clean_name);
+        // Only the marker's own ordinal is compared, so look that one field up
+        // rather than collecting every field's name per struct the walk visits.
+        let matches = |m: &&Marker| {
+            holder.fields_all().nth(m.ordinal).is_some_and(|field| field.clean_name() == m.clean_name)
+        };
         let by_guid = self.markers_by_guid.get(&holder.definition().guid());
         by_guid
             .and_then(|markers| markers.iter().find(matches))

@@ -150,6 +150,16 @@ impl TagFileHeader {
     }
 }
 
+/// [`TagFile::unsaveable_reason`]'s answer for a tag read out of a monolithic
+/// build. Public so a caller that knows a tag's origin by other means can give
+/// the same refusal.
+pub const MONOLITHIC_UNSAVEABLE_REASON: &str = "Tags in a monolithic build are read-only — edits \
+     stay in this session and are lost when the tag is closed";
+
+/// [`TagFile::unsaveable_reason`]'s answer for a big-endian MCC tag.
+pub const BIG_ENDIAN_UNSAVEABLE_REASON: &str = "Only little-endian MCC tags can be saved — edits \
+     to this big-endian tag stay in this session";
+
 /// A fully parsed tag file.
 ///
 /// Structure on disk: `header` (64 bytes), then `tag_stream` (mandatory,
@@ -185,6 +195,15 @@ pub struct TagFile {
     /// corpus, but ManagedBlam registers a schema for it so we
     /// round-trip it faithfully when it does appear.
     pub(crate) asset_depot_storage_stream: Option<TagStream>,
+    /// Whether this tag was read out of a monolithic tag build
+    /// ([`crate::monolithic::MonolithicCache::read_tag`]). Such a tag's path
+    /// names an entry in the build, not a file, and the build has no writer,
+    /// so [`TagFile::unsaveable_reason`] refuses to save it anywhere.
+    pub(crate) from_monolithic_build: bool,
+    /// Problems found while reading that did not stop the tag from loading,
+    /// in plain sentences — e.g. a monolithic build's mesh whose GPU buffers
+    /// would not decode into author geometry. See [`TagFile::read_warnings`].
+    pub(crate) read_warnings: Vec<String>,
 }
 
 impl TagFile {
@@ -236,6 +255,8 @@ impl TagFile {
             dependency_list_stream: None,
             import_info_stream: None,
             asset_depot_storage_stream: None,
+            from_monolithic_build: false,
+            read_warnings: Vec::new(),
         };
         // The root element is a new element like any other: Guerilla's has its
         // block indices and empty references at NONE, not the zero-fill.
@@ -272,6 +293,8 @@ impl TagFile {
             dependency_list_stream: None,
             import_info_stream: None,
             asset_depot_storage_stream: None,
+            from_monolithic_build: false,
+            read_warnings: Vec::new(),
         }
     }
 
@@ -469,6 +492,8 @@ impl TagFile {
             dependency_list_stream,
             import_info_stream,
             asset_depot_storage_stream,
+            from_monolithic_build: false,
+            read_warnings: Vec::new(),
         })
     }
 
@@ -589,6 +614,42 @@ impl TagFile {
             TagContainer::Classic { engine, .. } => Some(engine),
             _ => None,
         }
+    }
+
+    /// Problems the read found and survived, for the caller to show the user.
+    ///
+    /// The tag loaded, but part of it is not what a viewer may expect: a
+    /// monolithic build's geometry that would not hydrate, for instance, leaves
+    /// that mesh's author blocks empty. Empty when the read was clean.
+    pub fn read_warnings(&self) -> &[String] {
+        &self.read_warnings
+    }
+
+    /// Whether this tag was read out of a monolithic tag build.
+    pub fn is_from_monolithic_build(&self) -> bool {
+        self.from_monolithic_build
+    }
+
+    /// Why this tag's edits can never be saved, or `None` when they can.
+    ///
+    /// Every save path asks this before writing, so the shell and the editor
+    /// refuse the same tags for the same reasons:
+    ///
+    /// - A tag read out of a monolithic build: the build has no writer, and the
+    ///   path the tag carries names an entry in the build rather than a file,
+    ///   so writing "back" would create a stray file relative to the working
+    ///   directory.
+    /// - A big-endian MCC tag (Xbox 360 / legacy debug build): the MCC writer
+    ///   emits little-endian chunks, so there is no round-trip for these bytes.
+    ///   Classic tags carry their own writer and are fine either way.
+    pub fn unsaveable_reason(&self) -> Option<&'static str> {
+        if self.from_monolithic_build {
+            return Some(MONOLITHIC_UNSAVEABLE_REASON);
+        }
+        if self.classic_engine().is_none() && self.endian != Endian::Le {
+            return Some(BIG_ENDIAN_UNSAVEABLE_REASON);
+        }
+        None
     }
 
     /// Serialize this tag to a `Vec<u8>`. Mirrors [`TagFile::write`];
@@ -991,6 +1052,38 @@ mod new_tag_generation {
         assert_eq!(generation("haloreach_mcc"), (1, 2, u32::MAX));
         assert_eq!(generation("haloce_evolved"), crate::convert::CAMPAIGN_EVOLVED_GENERATION);
         assert_eq!(generation("halo3_mcc"), (1, 1, u32::MAX));
+    }
+}
+
+#[cfg(test)]
+mod unsaveable {
+    use super::TagFile;
+    use crate::io::Endian;
+
+    fn new_tag() -> TagFile {
+        TagFile::new("../definitions/halo3_mcc/collision_model.json").expect("a new Halo 3 tag")
+    }
+
+    #[test]
+    fn a_little_endian_loose_tag_is_saveable() {
+        assert_eq!(new_tag().unsaveable_reason(), None);
+    }
+
+    #[test]
+    fn a_tag_from_a_monolithic_build_is_never_saveable_whatever_its_byte_order() {
+        let mut tag = new_tag();
+        tag.from_monolithic_build = true;
+        assert!(tag.is_from_monolithic_build());
+        let reason = tag.unsaveable_reason().expect("a monolithic tag is refused");
+        assert!(reason.contains("monolithic"), "{reason}");
+    }
+
+    #[test]
+    fn a_big_endian_mcc_tag_is_not_saveable_and_says_why() {
+        let mut tag = new_tag();
+        tag.endian = Endian::Be;
+        let reason = tag.unsaveable_reason().expect("a big-endian MCC tag is refused");
+        assert!(reason.contains("big-endian"), "{reason}");
     }
 }
 

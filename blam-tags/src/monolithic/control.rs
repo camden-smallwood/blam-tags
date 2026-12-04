@@ -112,19 +112,20 @@ fn read_struct_at(
     // and returns nothing for the ones that do not, which is the split this
     // needs anyway.
     let names: Vec<String> = target.as_ref().field_names().map(str::to_owned).collect();
-    let values: Vec<(String, crate::fields::TagFieldData)> = {
+    // Each value is paired with its name's index rather than a second copy of
+    // the name: this runs for every element of every block.
+    let values: Vec<(usize, crate::fields::TagFieldData)> = {
         let view = target.as_ref().over_raw(raw);
         names
             .iter()
-            .filter_map(|name| {
-                view.field(name)
-                    .and_then(|field| field.value())
-                    .map(|value| (name.clone(), value))
+            .enumerate()
+            .filter_map(|(index, name)| {
+                view.field(name).and_then(|field| field.value()).map(|value| (index, value))
             })
             .collect()
     };
-    for (name, value) in values {
-        if let Some(mut field) = target.field_mut(&name) {
+    for (index, value) in values {
+        if let Some(mut field) = target.field_mut(&names[index]) {
             let _ = field.set(value);
         }
     }
@@ -133,7 +134,12 @@ fn read_struct_at(
     // rather than by the names read above: those skip padding, and pairing the
     // two by position would read every field after the first pad at the wrong
     // offset.
-    let declared: Vec<(String, usize, TagFieldType)> = target
+    //
+    // Everything the walk needs from a field's definition is taken in this one
+    // pass -- an element's size and a block's limit included -- so the loop
+    // below never goes back to the definition for the n-th field, which made
+    // every struct quadratic in its field count.
+    let declared: Vec<_> = target
         .as_ref()
         .definition()
         .fields()
@@ -145,17 +151,18 @@ fn read_struct_at(
                 crate::field_name::clean_field_name(field.name()).into_owned(),
                 field.offset() as usize,
                 field.field_type(),
+                field
+                    .as_block()
+                    .map(|block| (block.struct_definition().size(), block.max_count())),
+                field.as_array().map(|array| array.struct_definition().size()),
             )
         })
         .collect();
-    for (index, (name, offset, field_type)) in declared.into_iter().enumerate() {
-        let definition = target.as_ref().definition().fields().nth(index).unwrap();
+    for (name, offset, field_type, block_shape, array_element_size) in declared {
         match field_type {
             TagFieldType::Block => {
-                let Some(block_definition) = definition.as_block() else { continue };
+                let Some((element_size, limit)) = block_shape else { continue };
                 let name = name.as_str();
-                let element_size = block_definition.struct_definition().size();
-                let limit = block_definition.max_count();
                 let (count, address) = read_tag_block(here, at + offset)?;
                 if count == 0 {
                     continue;
@@ -192,8 +199,7 @@ fn read_struct_at(
                 read_struct_at(control, primary, here, at + offset, &mut nested, tally, depth + 1)?;
             }
             TagFieldType::Array => {
-                let Some(array_definition) = definition.as_array() else { continue };
-                let element_size = array_definition.struct_definition().size();
+                let Some(element_size) = array_element_size else { continue };
                 let Some(mut field) = target.field_mut(&name) else { continue };
                 let Some(mut array) = field.as_array_mut() else { continue };
                 for element in 0..array.len() {

@@ -83,6 +83,12 @@ pub fn pack_from_rgba8(format: BitmapFormat, rgba: &[u8]) -> Option<Vec<u8>> {
 /// Levels are walked with the source's own sizes and written with the target's,
 /// which is the whole point: the two formats disagree about how many bytes a
 /// level takes, and the destination's `pixels size` is computed from its own.
+///
+/// The subresources are walked in `order`, the image's own
+/// ([`super::BitmapImage::subresource_order`]): a cube is level-major, and
+/// walking it chain-major cut its slices across faces, garbling everything
+/// after face 0's base level.
+#[allow(clippy::too_many_arguments)]
 pub fn transcode_levels(
     source: BitmapFormat,
     target: BitmapFormat,
@@ -90,13 +96,14 @@ pub fn transcode_levels(
     height: u32,
     levels: u32,
     layers: u32,
+    order: super::SubresourceOrder,
     data: &[u8],
     p8_palette: super::p8::P8Palette,
 ) -> Result<Vec<u8>, BitmapError> {
     let mut out = Vec::with_capacity(data.len() * 2);
     let mut offset = 0usize;
-    for _layer in 0..layers.max(1) {
-        for level in 0..levels.max(1) {
+    {
+        for (_layer, level) in order.walk(layers, levels) {
             let level_width = super::format::mip_extent(width, level);
             let level_height = super::format::mip_extent(height, level);
             let size = source.level_bytes(level_width, level_height) as usize;
@@ -150,5 +157,70 @@ mod tests {
             let packed = pack_from_rgba8(format, &rgba).unwrap_or_else(|| panic!("{format:?} packs"));
             assert_eq!(packed, stored, "{format:?} did not round-trip");
         }
+    }
+
+    /// A cube is level-major, and its slices are cut that way: each face of
+    /// each level transcodes from its own blocks. Walking it chain-major cut
+    /// slices across faces, so every face after the first came out as some
+    /// other face's (or level's) blocks.
+    #[test]
+    fn a_cube_transcodes_each_face_of_each_level_from_its_own_blocks() {
+        use crate::bitmap::SubresourceOrder;
+        let (width, height, levels, layers) = (8u32, 8u32, 2u32, 6u32);
+        let mut data = Vec::new();
+        let mut expected = Vec::new();
+        for (layer, level) in SubresourceOrder::LevelMajor.walk(layers, levels) {
+            let w = crate::bitmap::format::mip_extent(width, level);
+            let h = crate::bitmap::format::mip_extent(height, level);
+            let blocks = (w.div_ceil(4) * h.div_ceil(4)) as usize;
+            // Every block of one subresource is one flat colour of its own.
+            let color = (1 + layer * 8 + level) as u16 * 1000;
+            let [lo, hi] = color.to_le_bytes();
+            let mut slice = Vec::new();
+            for _ in 0..blocks {
+                slice.extend_from_slice(&[lo, hi, lo, hi, 0, 0, 0, 0]);
+            }
+            expected.extend(decode_to_rgba8(BitmapFormat::Dxt1, w, h, &slice, P8Palette::Halo2).unwrap());
+            data.extend(slice);
+        }
+        let out = transcode_levels(
+            BitmapFormat::Dxt1,
+            BitmapFormat::A8r8g8b8,
+            width,
+            height,
+            levels,
+            layers,
+            SubresourceOrder::LevelMajor,
+            &data,
+            P8Palette::Halo2,
+        )
+        .unwrap();
+        let expected: Vec<u8> = {
+            // `expected` is RGBA; the target stores its own byte order.
+            let mut packed = Vec::new();
+            let mut at = 0usize;
+            for (_, level) in SubresourceOrder::LevelMajor.walk(layers, levels) {
+                let w = crate::bitmap::format::mip_extent(width, level);
+                let h = crate::bitmap::format::mip_extent(height, level);
+                let n = (w * h * 4) as usize;
+                packed.extend(pack_from_rgba8(BitmapFormat::A8r8g8b8, &expected[at..at + n]).unwrap());
+                at += n;
+            }
+            packed
+        };
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn subresource_offsets_follow_each_order() {
+        use crate::bitmap::{SubresourceOrder, subresource_offset};
+        let f = BitmapFormat::A8r8g8b8;
+        // 4x4 then 2x2: 64 and 16 bytes a subresource.
+        let at = |order, layer, level| subresource_offset(f, 4, 4, 2, 6, order, layer, level);
+        assert_eq!(at(SubresourceOrder::LevelMajor, 1, 0), 64);
+        assert_eq!(at(SubresourceOrder::LevelMajor, 0, 1), 6 * 64);
+        assert_eq!(at(SubresourceOrder::LevelMajor, 2, 1), 6 * 64 + 2 * 16);
+        assert_eq!(at(SubresourceOrder::ChainMajor, 1, 0), 80);
+        assert_eq!(at(SubresourceOrder::ChainMajor, 2, 1), 2 * 80 + 64);
     }
 }

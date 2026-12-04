@@ -70,9 +70,17 @@ fn layer_mip0_bytes<'a>(
     let height = image.height();
     let bytes = image.pixel_bytes()?;
 
-    let chain_bytes = format.surface_bytes(width, height, image.mipmap_levels()) as usize;
     let mip0_bytes = format.level_bytes(width, height) as usize;
-    let start = (layer_index as usize) * chain_bytes;
+    let start = super::subresource_offset(
+        format,
+        width,
+        height,
+        image.mipmap_levels(),
+        image.layer_count(),
+        image.subresource_order(),
+        layer_index,
+        0,
+    ) as usize;
     let end = start + mip0_bytes;
 
     if end > bytes.len() {

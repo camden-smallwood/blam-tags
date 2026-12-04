@@ -83,6 +83,17 @@ jobs:
       - name: Test engine (all features)
         run: cargo test -p blam-tags --all-features --lib --tests
 
+      # Neither run above includes doctests (`--all-targets` leaves them out),
+      # so the `no_run` examples would never even compile; and a broken
+      # intra-doc link is a broken doc.
+      - name: Doctests and doc links
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --doc --workspace
+          cargo doc --no-deps --workspace
+        env:
+          RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links
+
       # The optional capabilities must stay optional.
       - name: Build without default features
         run: cargo build -p blam-tag-shell -p blam-tags-py --no-default-features

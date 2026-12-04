@@ -622,34 +622,44 @@ impl AnimationClip {
     /// values as its reference the way an exported JMO does, this is the
     /// pose the game shows.
     pub fn runtime_overlay_pose(&self, skeleton: &Skeleton, base: &[NodeTransform]) -> Pose {
-        let bones = skeleton.len();
         let frames_n = self.frame_count.max(1) as usize;
-        let resolutions: Vec<BoneResolution> = (0..bones)
-            .map(|b| BoneResolution::for_bone(b, self.node_flags.as_ref()))
-            .collect();
+        let resolutions = self.bone_resolutions(skeleton);
+        Pose { frames: (0..frames_n).map(|f| self.runtime_overlay_row(&resolutions, base, f)).collect() }
+    }
 
-        let mut frames = Vec::with_capacity(frames_n);
-        for f in 0..frames_n {
-            let mut row = Vec::with_capacity(bones);
-            for (b, res) in resolutions.iter().enumerate() {
-                let mut transform = base.get(b).copied().unwrap_or(NodeTransform::IDENTITY);
-                if let TrackSource::Animated(_) = res.rotation {
-                    transform.rotation = transform.rotation
-                        * pick_rotation(self, res, f).unwrap_or(RealQuaternion::IDENTITY);
-                }
-                if let TrackSource::Animated(_) = res.translation {
-                    let d = pick_translation(self, res, f).unwrap_or_default();
-                    let t = transform.translation;
-                    transform.translation = RealPoint3d { x: t.x + d.x, y: t.y + d.y, z: t.z + d.z };
-                }
-                if let TrackSource::Animated(_) = res.scale {
-                    transform.scale *= pick_scale(self, res, f).unwrap_or(1.0);
-                }
-                row.push(transform);
+    /// One frame of [`runtime_overlay_pose`](Self::runtime_overlay_pose),
+    /// without composing the rest of the clip. For a caller whose base
+    /// changes from frame to frame (an overlay played over another clip),
+    /// building the whole pose per frame to keep one row costs the clip's
+    /// length squared.
+    pub fn runtime_overlay_frame(&self, skeleton: &Skeleton, base: &[NodeTransform], frame: usize) -> Vec<NodeTransform> {
+        self.runtime_overlay_row(&self.bone_resolutions(skeleton), base, frame)
+    }
+
+    /// Where each of the skeleton's bones reads its tracks from.
+    fn bone_resolutions(&self, skeleton: &Skeleton) -> Vec<BoneResolution> {
+        (0..skeleton.len()).map(|b| BoneResolution::for_bone(b, self.node_flags.as_ref())).collect()
+    }
+
+    fn runtime_overlay_row(&self, resolutions: &[BoneResolution], base: &[NodeTransform], f: usize) -> Vec<NodeTransform> {
+        let mut row = Vec::with_capacity(resolutions.len());
+        for (b, res) in resolutions.iter().enumerate() {
+            let mut transform = base.get(b).copied().unwrap_or(NodeTransform::IDENTITY);
+            if let TrackSource::Animated(_) = res.rotation {
+                transform.rotation =
+                    transform.rotation * pick_rotation(self, res, f).unwrap_or(RealQuaternion::IDENTITY);
             }
-            frames.push(row);
+            if let TrackSource::Animated(_) = res.translation {
+                let d = pick_translation(self, res, f).unwrap_or_default();
+                let t = transform.translation;
+                transform.translation = RealPoint3d { x: t.x + d.x, y: t.y + d.y, z: t.z + d.z };
+            }
+            if let TrackSource::Animated(_) = res.scale {
+                transform.scale *= pick_scale(self, res, f).unwrap_or(1.0);
+            }
+            row.push(transform);
         }
-        Pose { frames }
+        row
     }
 
     /// Compose a **replacement** the way Halo 3 and ODST play one at full
@@ -735,34 +745,36 @@ impl AnimationClip {
     /// condition on the animated flag alone), so this deliberately does
     /// NOT read [`pose`](Self::pose)'s static-first track value.
     pub fn replacement_pose(&self, skeleton: &Skeleton, base: &[NodeTransform]) -> Pose {
-        let bones = skeleton.len();
         let frames_n = self.frame_count.max(1) as usize;
-        let resolutions: Vec<BoneResolution> = (0..bones)
-            .map(|b| BoneResolution::for_bone(b, self.node_flags.as_ref()))
-            .collect();
+        let resolutions = self.bone_resolutions(skeleton);
+        Pose { frames: (0..frames_n).map(|f| self.replacement_row(&resolutions, base, f)).collect() }
+    }
 
-        let mut frames = Vec::with_capacity(frames_n);
-        for f in 0..frames_n {
-            let mut row = Vec::with_capacity(bones);
-            for (b, res) in resolutions.iter().enumerate() {
-                let base_b = base.get(b).copied().unwrap_or(NodeTransform::IDENTITY);
-                let rotation = match res.rotation {
-                    TrackSource::Animated(_) => pick_rotation(self, res, f).unwrap_or(base_b.rotation),
-                    _ => base_b.rotation,
-                };
-                let translation = match res.translation {
-                    TrackSource::Animated(_) => pick_translation(self, res, f).unwrap_or(base_b.translation),
-                    _ => base_b.translation,
-                };
-                let scale = match res.scale {
-                    TrackSource::Animated(_) => pick_scale(self, res, f).unwrap_or(base_b.scale),
-                    _ => base_b.scale,
-                };
-                row.push(NodeTransform { rotation, translation, scale });
-            }
-            frames.push(row);
+    /// One frame of [`replacement_pose`](Self::replacement_pose), without
+    /// composing the rest of the clip, for a base that changes per frame.
+    pub fn replacement_frame(&self, skeleton: &Skeleton, base: &[NodeTransform], frame: usize) -> Vec<NodeTransform> {
+        self.replacement_row(&self.bone_resolutions(skeleton), base, frame)
+    }
+
+    fn replacement_row(&self, resolutions: &[BoneResolution], base: &[NodeTransform], f: usize) -> Vec<NodeTransform> {
+        let mut row = Vec::with_capacity(resolutions.len());
+        for (b, res) in resolutions.iter().enumerate() {
+            let base_b = base.get(b).copied().unwrap_or(NodeTransform::IDENTITY);
+            let rotation = match res.rotation {
+                TrackSource::Animated(_) => pick_rotation(self, res, f).unwrap_or(base_b.rotation),
+                _ => base_b.rotation,
+            };
+            let translation = match res.translation {
+                TrackSource::Animated(_) => pick_translation(self, res, f).unwrap_or(base_b.translation),
+                _ => base_b.translation,
+            };
+            let scale = match res.scale {
+                TrackSource::Animated(_) => pick_scale(self, res, f).unwrap_or(base_b.scale),
+                _ => base_b.scale,
+            };
+            row.push(NodeTransform { rotation, translation, scale });
         }
-        Pose { frames }
+        row
     }
 }
 
@@ -932,6 +944,31 @@ mod tests {
         // The export composition keeps the static value as its reference.
         let (_, exported) = clip.overlay_pose(&skeleton, &base);
         assert_rotation(exported.frames[0][0].rotation, about_z(70.0), "export keeps the static value");
+    }
+
+    #[test]
+    fn one_composed_frame_matches_that_row_of_the_whole_composed_clip() {
+        let skeleton = Skeleton { nodes: vec![node("root", 1, -1, -1), node("arm", -1, -1, 0)] };
+        let base = vec![at([0.0; 3], about_z(10.0)), at([1.0, 0.0, 0.0], about_z(20.0))];
+        let clip = clip(
+            (0b01, vec![about_z(70.0)]),
+            (0b10, vec![about_z(30.0)]),
+            (0b10, vec![RealPoint3d { x: 0.5, y: 0.0, z: 0.0 }]),
+        );
+        let overlay = clip.runtime_overlay_frame(&skeleton, &base, 0);
+        let replacement = clip.replacement_frame(&skeleton, &base, 0);
+        let flat = |row: &[NodeTransform]| -> Vec<f32> {
+            row.iter()
+                .flat_map(|t| {
+                    let (q, p) = (t.rotation, t.translation);
+                    [q.i, q.j, q.k, q.w, p.x, p.y, p.z, t.scale]
+                })
+                .collect()
+        };
+        assert_eq!(flat(&overlay), flat(&clip.runtime_overlay_pose(&skeleton, &base).frames[0]));
+        assert_eq!(flat(&replacement), flat(&clip.replacement_pose(&skeleton, &base).frames[0]));
+        // The two compositions differ, so matching each is not matching nothing.
+        assert_ne!(flat(&overlay), flat(&replacement));
     }
 
     #[test]

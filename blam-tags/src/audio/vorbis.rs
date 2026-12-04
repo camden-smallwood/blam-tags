@@ -73,6 +73,15 @@ fn ident_packet(channels: u8, sample_rate: u32) -> Vec<u8> {
 
 
 /// Decoded PCM: interleaved 16-bit samples plus stream parameters.
+///
+/// **Channel order is always WAVE/SMPTE order**, whatever the codec: FL, FR,
+/// C, LFE, BL, BR, then SL, SR (the order of the WAVEFORMATEXTENSIBLE channel
+/// mask bits, which WAV files and players expect). For 3 channels that is FL,
+/// FR, C; for 5, FL, FR, C, BL, BR. Vorbis stores its channels in its own
+/// order (C second), so every Vorbis decoder here remaps through
+/// [`vorbis_to_wave_order`] before returning; the PCM and ADPCM paths are WAVE
+/// order already. [`downmix_to_stereo`] and anything that writes a WAV can rely
+/// on it.
 pub struct DecodedPcm {
     pub samples: Vec<i16>,
     pub channels: u16,
@@ -166,6 +175,7 @@ pub fn decode_subsound(
     if num_samples > 0 {
         out.truncate(num_samples as usize * usize::from(channels));
     }
+    vorbis_to_wave_order(&mut out, usize::from(channels));
 
     Ok(DecodedPcm {
         samples: out,
@@ -190,19 +200,74 @@ fn interleave_into(out: &mut Vec<i16>, chans: &[Vec<i16>], channels: usize) {
     }
 }
 
-/// Downmix interleaved multi-channel PCM to stereo using standard Vorbis
-/// channel ordering and ITU-R BS.775 coefficients.
+/// Where each WAVE-order slot's channel sits in a Vorbis frame, for the channel
+/// counts whose orders differ (Vorbis I spec section 4.3.9). Index `w` holds
+/// the Vorbis channel that belongs in WAVE slot `w`. 1, 2 and 4 channels are
+/// the same in both orders; above 8 Vorbis leaves the order to the
+/// application, so nothing is moved.
+fn vorbis_slot_for_wave(channels: usize) -> Option<&'static [usize]> {
+    match channels {
+        // Vorbis FL, C, FR -> WAVE FL, FR, C.
+        3 => Some(&[0, 2, 1]),
+        // Vorbis FL, C, FR, BL, BR -> WAVE FL, FR, C, BL, BR.
+        5 => Some(&[0, 2, 1, 3, 4]),
+        // Vorbis FL, C, FR, BL, BR, LFE -> WAVE FL, FR, C, LFE, BL, BR.
+        6 => Some(&[0, 2, 1, 5, 3, 4]),
+        // Vorbis FL, C, FR, SL, SR, BC, LFE -> WAVE FL, FR, C, LFE, BC, SL, SR.
+        7 => Some(&[0, 2, 1, 6, 5, 3, 4]),
+        // Vorbis FL, C, FR, SL, SR, BL, BR, LFE -> WAVE FL, FR, C, LFE, BL, BR, SL, SR.
+        8 => Some(&[0, 2, 1, 7, 5, 6, 3, 4]),
+        _ => None,
+    }
+}
+
+/// Reorder interleaved Vorbis-order frames into WAVE order, in place.
 ///
-/// Vorbis channel assignments:
+/// The one place the two orders meet: every Vorbis decoder (FMOD, Ogg, rebuilt
+/// Wwise-Vorbis) calls it, so [`DecodedPcm`] is WAVE order whatever produced
+/// it. A trailing partial frame is left as it is.
+pub fn vorbis_to_wave_order(samples: &mut [i16], channels: usize) {
+    let Some(map) = vorbis_slot_for_wave(channels) else {
+        return;
+    };
+    let mut frame = [0i16; 8];
+    for chunk in samples.chunks_exact_mut(channels) {
+        frame[..channels].copy_from_slice(chunk);
+        for (slot, &source) in chunk.iter_mut().zip(map) {
+            *slot = frame[source];
+        }
+    }
+}
+
+/// The inverse of [`vorbis_to_wave_order`]: WAVE-order frames into Vorbis
+/// order, for the encoder.
+fn wave_to_vorbis_order(samples: &mut [i16], channels: usize) {
+    let Some(map) = vorbis_slot_for_wave(channels) else {
+        return;
+    };
+    let mut frame = [0i16; 8];
+    for chunk in samples.chunks_exact_mut(channels) {
+        frame[..channels].copy_from_slice(chunk);
+        for (wave, &vorbis) in map.iter().enumerate() {
+            chunk[vorbis] = frame[wave];
+        }
+    }
+}
+
+/// Downmix interleaved multi-channel PCM to stereo using ITU-R BS.775
+/// coefficients. The input is in WAVE order, as every [`DecodedPcm`] is:
+///
 /// - 1ch : C
 /// - 2ch : L, R  (returned unchanged)
-/// - 3ch : FL, C, FR
+/// - 3ch : FL, FR, C
 /// - 4ch : FL, FR, BL, BR
-/// - 5ch : FL, C, FR, BL, BR
-/// - 6ch : FL, C, FR, BL, BR, LFE
+/// - 5ch : FL, FR, C, BL, BR
+/// - 6ch : FL, FR, C, LFE, BL, BR
+/// - 7ch : FL, FR, C, LFE, BC, SL, SR
+/// - 8ch : FL, FR, C, LFE, BL, BR, SL, SR
 ///
-/// Returns a 2-channel (stereo) interleaved `Vec<i16>`.  If `channels` is
-/// already ≤2 the input slice is returned as-is via `to_vec()`.
+/// The LFE is left out of the fold-down, as BS.775 does. Returns a 2-channel
+/// interleaved `Vec<i16>`; with `channels` ≤ 2 the input is returned as-is.
 pub fn downmix_to_stereo(samples: &[i16], channels: usize) -> Vec<i16> {
     if channels <= 2 {
         return samples.to_vec();
@@ -217,23 +282,25 @@ pub fn downmix_to_stereo(samples: &[i16], channels: usize) -> Vec<i16> {
         let get = |c: usize| -> f32 { samples.get(b + c).copied().unwrap_or(0) as f32 };
 
         let (l, r) = match channels {
-            3 => {
-                // FL, C, FR
-                (get(0) + S * get(1), get(2) + S * get(1))
-            }
-            4 => {
-                // FL, FR, BL, BR
-                (get(0) + S * get(2), get(1) + S * get(3))
-            }
-            5 => {
-                // FL, C, FR, BL, BR
-                (get(0) + S * get(1) + S * get(3), get(2) + S * get(1) + S * get(4))
-            }
-            _ => {
-                // 6ch and above: FL, C, FR, BL, BR, LFE
-                // LFE (ch 5) omitted from stereo fold-down.
-                (get(0) + S * get(1) + S * get(3), get(2) + S * get(1) + S * get(4))
-            }
+            // FL, FR, C
+            3 => (get(0) + S * get(2), get(1) + S * get(2)),
+            // FL, FR, BL, BR
+            4 => (get(0) + S * get(2), get(1) + S * get(3)),
+            // FL, FR, C, BL, BR
+            5 => (get(0) + S * get(2) + S * get(3), get(1) + S * get(2) + S * get(4)),
+            // FL, FR, C, LFE, BL, BR
+            6 => (get(0) + S * get(2) + S * get(4), get(1) + S * get(2) + S * get(5)),
+            // FL, FR, C, LFE, BC, SL, SR: the back centre goes to both sides.
+            7 => (
+                get(0) + S * get(2) + S * get(4) + S * get(5),
+                get(1) + S * get(2) + S * get(4) + S * get(6),
+            ),
+            // 8 and above: FL, FR, C, LFE, BL, BR, SL, SR (anything past the
+            // eighth has no defined position and is dropped).
+            _ => (
+                get(0) + S * get(2) + S * get(4) + S * get(6),
+                get(1) + S * get(2) + S * get(5) + S * get(7),
+            ),
         };
 
         out.push(l.clamp(i16::MIN as f32, i16::MAX as f32) as i16);
@@ -280,6 +347,7 @@ pub fn decode_ogg_vorbis(bytes: &[u8]) -> Result<DecodedPcm, String> {
             pcm.samples.truncate(keep);
         }
     }
+    vorbis_to_wave_order(&mut pcm.samples, usize::from(pcm.channels));
     Ok(pcm)
 }
 
@@ -353,10 +421,14 @@ pub fn encode_ogg_vorbis(samples: &[i16], channels: u16, sample_rate: u32) -> Re
     }
     let freq = NonZeroU32::new(sample_rate).ok_or("invalid sample rate")?;
     let nch = NonZeroU8::new(ch as u8).ok_or("invalid channel count")?;
+    // The input is WAVE order, like every `DecodedPcm`; the stream has to be
+    // Vorbis order, or a decode (which remaps back) would move the channels.
+    let mut ordered = samples.to_vec();
+    wave_to_vorbis_order(&mut ordered, ch);
     // Deinterleave to per-channel f32 in [-1, 1].
     let frames = samples.len() / ch;
     let mut planar: Vec<Vec<f32>> = vec![Vec::with_capacity(frames); ch];
-    for (i, &s) in samples.iter().enumerate() {
+    for (i, &s) in ordered.iter().enumerate() {
         planar[i % ch].push(s as f32 / 32768.0);
     }
     let mut out = Vec::new();
@@ -455,16 +527,67 @@ mod tests {
     use crate::audio::banks::SoundBanks;
     use std::path::PathBuf;
 
-    /// Verify that 6-channel foley downmixes to stereo correctly.
+    /// A Vorbis 5.1 frame comes out in WAVE order: each distinct channel value
+    /// lands in its WAVE slot. Before, the decoders returned Vorbis order and
+    /// a WAV written from it had C/FR and BL/LFE swapped.
     #[test]
-    fn downmix_6ch_to_stereo() {
-        // One frame: [FL, C, FR, BL, BR, LFE] = [32767, 0, 32767, 0, 0, 0]
-        let samples = vec![32767i16, 0, 32767, 0, 0, 0];
-        let stereo = downmix_to_stereo(&samples, 6);
-        assert_eq!(stereo.len(), 2);
-        // FL (32767) is straight left, no center, no surround → L=32767
-        assert_eq!(stereo[0], 32767);
-        assert_eq!(stereo[1], 32767);
+    fn a_vorbis_six_channel_frame_is_remapped_to_wave_order() {
+        // Vorbis order: FL, C, FR, BL, BR, LFE.
+        let (fl, c, fr, bl, br, lfe) = (1, 2, 3, 4, 5, 6);
+        let mut frames = vec![fl, c, fr, bl, br, lfe, fl, c, fr, bl, br, lfe];
+        vorbis_to_wave_order(&mut frames, 6);
+        assert_eq!(frames, vec![fl, fr, c, lfe, bl, br, fl, fr, c, lfe, bl, br]);
+    }
+
+    #[test]
+    fn three_five_seven_and_eight_channel_vorbis_frames_are_remapped_to_wave_order() {
+        let mut three = vec![10, 20, 30]; // FL, C, FR
+        vorbis_to_wave_order(&mut three, 3);
+        assert_eq!(three, vec![10, 30, 20]);
+        let mut five = vec![10, 20, 30, 40, 50]; // FL, C, FR, BL, BR
+        vorbis_to_wave_order(&mut five, 5);
+        assert_eq!(five, vec![10, 30, 20, 40, 50]);
+        let mut seven = vec![1, 2, 3, 4, 5, 6, 7]; // FL, C, FR, SL, SR, BC, LFE
+        vorbis_to_wave_order(&mut seven, 7);
+        assert_eq!(seven, vec![1, 3, 2, 7, 6, 4, 5]);
+        let mut eight = vec![1, 2, 3, 4, 5, 6, 7, 8]; // FL, C, FR, SL, SR, BL, BR, LFE
+        vorbis_to_wave_order(&mut eight, 8);
+        assert_eq!(eight, vec![1, 3, 2, 8, 6, 7, 4, 5]);
+        // Quad and stereo are the same in both orders.
+        let mut quad = vec![1, 2, 3, 4];
+        vorbis_to_wave_order(&mut quad, 4);
+        assert_eq!(quad, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_encoder_order_is_the_inverse_of_the_decoder_order() {
+        for channels in 1..=8usize {
+            let original: Vec<i16> = (0..channels as i16 * 2).collect();
+            let mut round = original.clone();
+            wave_to_vorbis_order(&mut round, channels);
+            vorbis_to_wave_order(&mut round, channels);
+            assert_eq!(round, original, "{channels} channels");
+        }
+    }
+
+    /// The downmix reads WAVE order: the centre goes equally to both sides,
+    /// the LFE to neither, and each back channel to its own side.
+    #[test]
+    fn a_wave_order_six_channel_frame_downmixes_centre_to_both_sides_and_drops_the_lfe() {
+        // WAVE order: FL, FR, C, LFE, BL, BR.
+        let centre = downmix_to_stereo(&[0, 0, 10000, 0, 0, 0], 6);
+        assert_eq!(centre[0], centre[1], "centre must be split evenly: {centre:?}");
+        assert!(centre[0] > 0);
+        let lfe = downmix_to_stereo(&[0, 0, 0, 10000, 0, 0], 6);
+        assert_eq!(lfe, vec![0, 0], "the LFE is left out of the fold-down");
+        let back_left = downmix_to_stereo(&[0, 0, 0, 0, 10000, 0], 6);
+        assert!(back_left[0] > 0 && back_left[1] == 0, "{back_left:?}");
+        let front = downmix_to_stereo(&[32767, 0, 0, 0, 0, 0], 6);
+        assert_eq!(front, vec![32767, 0]);
+        // Three channels: FL, FR, C.
+        let three = downmix_to_stereo(&[0, 0, 10000], 3);
+        assert_eq!(three[0], three[1]);
+        assert!(three[0] > 0);
     }
 
     fn write_wav_i16(path: &str, samples: &[i16], channels: u16, rate: u32) {

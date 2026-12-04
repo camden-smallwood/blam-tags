@@ -70,6 +70,7 @@ pub mod field_name;
 pub mod element_label;
 pub mod string_editor;
 pub mod index_targets;
+pub mod block_remap;
 pub mod string_list;
 pub mod layout;
 pub mod schema;
@@ -152,7 +153,9 @@ pub use field_name::{clean_field_name, option_display_name, parse_field_name, Fi
 pub use field_path::{TagFieldPath, TagFieldPathSegment};
 pub use error::TagReadError;
 pub use typed_enums::{Enum, Flags, SchemaEnum, TagInt};
-pub use file::{TagFile, TagFileHeader};
+pub use file::{
+    BIG_ENDIAN_UNSAVEABLE_REASON, MONOLITHIC_UNSAVEABLE_REASON, TagFile, TagFileHeader,
+};
 pub use io::Endian;
 pub use layout::{TagLayout, TagTemplateHole};
 pub use schema::{TagGroupMeta, TagSchemaError};
