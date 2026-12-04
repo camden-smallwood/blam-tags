@@ -80,7 +80,8 @@ pub fn relative_tag_path(rel: &Path) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsafePath {
     /// A segment is `..`, which points above the folder the result is joined
-    /// onto.
+    /// onto -- or is made only of dots and spaces (`.. .`, `...`), which Windows
+    /// trims back to `..` or to nothing when it creates the name.
     ParentDirectory,
     /// A segment holds a character Windows refuses (`:`, `*`, `?`, `"`, `<`,
     /// `>`, `|`) or a control character. All of these are legal on macOS and
@@ -136,13 +137,18 @@ pub fn contained_path(input: &str) -> Result<PathBuf, UnsafePath> {
         if segment.is_empty() || segment == "." {
             continue;
         }
-        if segment == ".." {
+        // Windows drops a name's trailing dots and spaces when it creates it, so
+        // `.. .` is created as `..`. Take the name Windows will write, on every
+        // host, so one tag extracts to one tree; a name that is nothing but dots
+        // and spaces is a way out (or nowhere) and is refused.
+        let written = segment.trim_end_matches(['.', ' ']);
+        if written.is_empty() {
             return Err(UnsafePath::ParentDirectory);
         }
-        if segment.chars().any(is_unwritable_char) {
+        if written.chars().any(is_unwritable_char) {
             return Err(UnsafePath::InvalidCharacter);
         }
-        out.push(segment);
+        out.push(written);
     }
     if out.as_os_str().is_empty() {
         return Err(UnsafePath::Empty);
@@ -636,6 +642,19 @@ mod tests {
         for padded in [" ..", ".. ", "\t..", "a/ ../ b", r"data\ ..\ ..\evil"] {
             assert_eq!(contained_path(padded), Err(UnsafePath::ParentDirectory), "{padded:?}");
         }
+    }
+
+    /// Windows trims a name's trailing dots and spaces when it creates it, so
+    /// `.. .` becomes `..` there. A name of nothing but dots and spaces is refused,
+    /// and any other name is taken as Windows will write it, on every host.
+    #[test]
+    fn a_name_windows_would_trim_to_a_parent_is_refused_and_others_are_trimmed_as_windows_does() {
+        for dotted in [".. .", "a\\.. .\\b", "...", ". .", "a/... /b"] {
+            assert_eq!(contained_path(dotted), Err(UnsafePath::ParentDirectory), "{dotted:?}");
+        }
+        assert_eq!(contained_path("objects/foo.mat "), Ok(Path::new("objects").join("foo.mat")));
+        assert_eq!(contained_path("objects/foo."), Ok(Path::new("objects").join("foo")));
+        assert_eq!(contained_path("objects. ./foo"), Ok(Path::new("objects").join("foo")));
     }
 
     /// The shape these paths actually carry is the authoring tool's absolute
