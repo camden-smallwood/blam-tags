@@ -525,9 +525,9 @@ mod tests {
     /// 100% — so only a hand-built case can catch it.
     #[test]
     fn a_wide_string_of_ascii_stays_wide() {
-        let wide = FStr::new("Rocket", true);
+        let mut wide = FStr::new("Rocket", true);
         let mut w = Writer::new();
-        w.fstring(&mut wide.clone()).unwrap();
+        w.fstring(&mut wide).unwrap();
         let bytes = w.into_bytes();
         // Negative length = UTF-16: 7 characters including the terminator.
         assert_eq!(&bytes[..4], (-7i32).to_le_bytes());
@@ -552,11 +552,11 @@ mod tests {
     /// would have encoded it.
     #[test]
     fn an_authored_non_ascii_string_becomes_wide() {
-        let s = FStr::from("naïve");
+        let mut s = FStr::from("naïve");
         assert!(!s.wide, "not read from a file, so no recorded encoding");
         assert!(s.is_wide(), "but it cannot be written as bytes");
         let mut w = Writer::new();
-        w.fstring(&mut s.clone()).unwrap();
+        w.fstring(&mut s).unwrap();
         let bytes = w.into_bytes();
         let mut r = Reader::new(&bytes, &[]);
         let mut back = FStr::default();

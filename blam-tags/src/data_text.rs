@@ -221,25 +221,25 @@ mod tests {
     #[test]
     fn text_comes_from_the_definitions_flags() {
         let halo3 = definitions("halo3_mcc");
-        let include = halo3.get(group(b"hlsl"), "code_block").unwrap();
+        let include = halo3.get(group(*b"hlsl"), "code_block").unwrap();
         assert!(include.is_text());
         assert_eq!(include.max_size, 262_140);
         for (tag, name) in [(b"scnr", "hs_source_data_definition"), (b"hlmt", "parameters_text_definition"), (b"info", "event_text_data_definition")] {
-            assert!(halo3.get(group(tag), name).unwrap().is_text(), "{name}");
+            assert!(halo3.get(group(*tag), name).unwrap().is_text(), "{name}");
         }
         for (tag, name) in [(b"obje", "function_definition_data"), (b"mode", "render_geometry_vertex_buffer_data"), (b"snd!", "sound_samples"), (b"unic", "utf8_string_data")] {
-            assert!(!halo3.get(group(tag), name).unwrap().is_text(), "{name}");
+            assert!(!halo3.get(group(*tag), name).unwrap().is_text(), "{name}");
         }
         let halo1 = definitions("haloce_mcc");
-        assert!(halo1.get(group(b"scnr"), "hs_source_data_definition").unwrap().is_text());
+        assert!(halo1.get(group(*b"scnr"), "hs_source_data_definition").unwrap().is_text());
         let halo2 = definitions("halo2_mcc");
-        assert!(halo2.get(group(b"scnr"), "hs_source_data_definition").unwrap().is_text());
-        assert!(halo2.get(group(b"spas"), "shader_text_definition").unwrap().is_text());
-        assert!(!halo2.get(group(b"snd!"), "sound_samples").unwrap().is_text());
+        assert!(halo2.get(group(*b"scnr"), "hs_source_data_definition").unwrap().is_text());
+        assert!(halo2.get(group(*b"spas"), "shader_text_definition").unwrap().is_text());
+        assert!(!halo2.get(group(*b"snd!"), "sound_samples").unwrap().is_text());
     }
 
-    fn group(tag: &[u8; 4]) -> u32 {
-        u32::from_be_bytes(*tag)
+    fn group(tag: [u8; 4]) -> u32 {
+        u32::from_be_bytes(tag)
     }
 
     /// Groups that give one name different definitions each read their own,
@@ -248,14 +248,14 @@ mod tests {
     #[test]
     fn a_definition_is_its_groups_or_a_parent_groups() {
         let halo3 = definitions("halo3_mcc");
-        assert_eq!(halo3.get(group(b"hlsl"), "code_block").unwrap().max_size, 262_140);
-        assert_eq!(halo3.get(group(b"rmop"), "code_block").unwrap().max_size, 131_070);
-        assert_eq!(halo3.get(group(b"weap"), "function_definition_data"), halo3.get(group(b"obje"), "function_definition_data"));
-        assert!(halo3.get(group(b"weap"), "function_definition_data").is_some(), "weapon → item → object");
-        assert_eq!(halo3.get(group(b"obje"), "code_block"), None);
+        assert_eq!(halo3.get(group(*b"hlsl"), "code_block").unwrap().max_size, 262_140);
+        assert_eq!(halo3.get(group(*b"rmop"), "code_block").unwrap().max_size, 131_070);
+        assert_eq!(halo3.get(group(*b"weap"), "function_definition_data"), halo3.get(group(*b"obje"), "function_definition_data"));
+        assert!(halo3.get(group(*b"weap"), "function_definition_data").is_some(), "weapon → item → object");
+        assert_eq!(halo3.get(group(*b"obje"), "code_block"), None);
         let halo1 = definitions("haloce_mcc");
-        let hud = halo1.get(group(b"hmt "), "string data").unwrap();
-        let strings = halo1.get(group(b"ustr"), "string data").unwrap();
+        let hud = halo1.get(group(*b"hmt "), "string data").unwrap();
+        let strings = halo1.get(group(*b"ustr"), "string data").unwrap();
         assert_ne!(hud, strings);
         assert_eq!(hud.max_size, 65_536);
     }

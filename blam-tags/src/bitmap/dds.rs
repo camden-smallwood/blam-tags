@@ -43,7 +43,7 @@ const DDSCAPS_MIPMAP: u32 = 0x400000;
 const DDSCAPS2_CUBEMAP: u32 = 0x200;
 const DDSCAPS2_CUBEMAP_ALL_FACES: u32 = 0xFC00;
 
-fn fourcc(s: &[u8; 4]) -> u32 { u32::from_le_bytes(*s) }
+fn fourcc(s: [u8; 4]) -> u32 { u32::from_le_bytes(s) }
 
 struct PixelFormat {
     flags: u32, fourcc: u32, rgb_bit_count: u32,
@@ -62,11 +62,11 @@ fn pf_fourcc(value: u32) -> PixelFormat {
 fn pixel_format(format: BitmapFormat) -> Option<PixelFormat> {
     use BitmapFormat::*;
     Some(match format {
-        Dxt1 => pf_fourcc(fourcc(b"DXT1")),
-        Dxt3 => pf_fourcc(fourcc(b"DXT3")),
-        Dxt5 => pf_fourcc(fourcc(b"DXT5")),
-        Dxt5a => pf_fourcc(fourcc(b"ATI1")),
-        Dxn => pf_fourcc(fourcc(b"ATI2")),
+        Dxt1 => pf_fourcc(fourcc(*b"DXT1")),
+        Dxt3 => pf_fourcc(fourcc(*b"DXT3")),
+        Dxt5 => pf_fourcc(fourcc(*b"DXT5")),
+        Dxt5a => pf_fourcc(fourcc(*b"ATI1")),
+        Dxn => pf_fourcc(fourcc(*b"ATI2")),
 
         // D3DFMT enum value passed verbatim through fourcc — readers
         // treat fourcc values < 0x10000 as D3DFMT identifiers.
@@ -375,7 +375,7 @@ pub fn write_dds_dxgi(
     // DDS_PIXELFORMAT — DX10 marker
     write_u32(out, 32)?;
     write_u32(out, DDPF_FOURCC)?;
-    write_u32(out, fourcc(b"DX10"))?;
+    write_u32(out, fourcc(*b"DX10"))?;
     write_u32(out, 0)?;
     write_u32(out, 0)?;
     write_u32(out, 0)?;

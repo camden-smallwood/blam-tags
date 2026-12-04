@@ -857,7 +857,7 @@ pub(crate) fn dispatch(ctx: &mut CliContext, cmd: Commands, reload_tag: bool) ->
                 all,
                 full,
                 json,
-                commands::inspect::InspectFilters {
+                &commands::inspect::InspectFilters {
                     names: filter,
                     excludes: filter_not,
                     value: filter_value,
@@ -917,12 +917,12 @@ pub(crate) fn dispatch(ctx: &mut CliContext, cmd: Commands, reload_tag: bool) ->
             } else {
                 commands::list::OutputMode::Paths
             };
-            commands::list::run(ctx, &dir, filters, mode)
+            commands::list::run(ctx, &dir, &filters, mode)
         }
 
         Commands::Find { dir, value, group, field_name, regex, json, strict } => {
             let filters = commands::find::FindFilters { group, field_name, regex, json, strict };
-            commands::find::run(ctx, &dir, &value, filters)
+            commands::find::run(ctx, &dir, &value, &filters)
         }
 
         Commands::Check { file, tags_root, only, json, strict } => {

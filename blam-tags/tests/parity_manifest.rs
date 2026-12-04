@@ -11,6 +11,7 @@
 //! BLAM_PARITY_REGENERATE=1 cargo test -p blam-tags --test parity_manifest
 //! ```
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 const FEATURES: &[&str] = &["audio", "iostore"];
@@ -76,12 +77,13 @@ fn render(parity: &str) -> Result<String, String> {
             let cfgs: Vec<String> = features.iter().map(|f| format!("feature = \"{f}\"")).collect();
             // `all(..)` of one condition is that condition (clippy::non_minimal_cfg).
             if let [only] = cfgs.as_slice() {
-                out.push_str(&format!("#[cfg({only})]\n"));
+                let _ = writeln!(out, "#[cfg({only})]");
             } else {
-                out.push_str(&format!("#[cfg(all({}))]\n", cfgs.join(", ")));
+                let _ = writeln!(out, "#[cfg(all({}))]", cfgs.join(", "));
             }
         }
-        out.push_str(&format!("pub fn {}() {{\n", area.replace('-', "_")));
+        // Writing into a String cannot fail.
+        let _ = writeln!(out, "pub fn {}() {{", area.replace('-', "_"));
         for s in symbols {
             let s = s.as_str().ok_or(format!("[engine.{area}] symbol is not a string"))?;
             if !s.starts_with("blam_tags::") {

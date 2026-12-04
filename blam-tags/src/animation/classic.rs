@@ -401,7 +401,7 @@ fn read_flag_mask(elem: &crate::api::TagStruct<'_>, name: &str) -> u64 {
     let word = |i: usize| -> u64 {
         words.element(i)
             .and_then(|w| w.fields().next()?.value())
-            .and_then(super::int_value)
+            .as_ref().and_then(super::int_value)
             .map_or(0, |v| v as u32 as u64)
     };
     word(0) | (word(1) << 32)

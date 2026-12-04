@@ -1077,7 +1077,7 @@ mod tests {
             .unwrap()
             .set(TagFieldData::Real(2.5))
             .unwrap();
-        let mut expected = bytes.clone();
+        let mut expected = bytes;
         expected[offset..offset + 4].copy_from_slice(&2.5f32.to_le_bytes());
         assert_eq!(tag.write_to_bytes().unwrap(), expected);
         let output =

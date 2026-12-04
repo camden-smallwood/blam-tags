@@ -156,7 +156,7 @@ impl OverrideContainerWriter {
         // mod, say) whole rather than a new `.ucas` beside an old `.utoc`.
         let ucas_path = utoc_path.with_extension("ucas");
         let ucas_temp = temp_sibling(&ucas_path)?;
-        let staged = self.write_staged(&ucas_temp, container_id, header_chunk);
+        let staged = self.write_staged(&ucas_temp, container_id, header_chunk.as_ref());
         match staged {
             Ok(toc) => {
                 let installed = (|| -> Result<()> {
@@ -185,7 +185,7 @@ impl OverrideContainerWriter {
         &self,
         ucas_temp: &Path,
         container_id: u64,
-        header_chunk: Option<(FIoChunkId, Vec<u8>)>,
+        header_chunk: Option<&(FIoChunkId, Vec<u8>)>,
     ) -> Result<Vec<u8>> {
         let entry_count = self.chunks.len() + header_chunk.is_some() as usize;
         let mut ucas = BufWriter::new(
@@ -198,7 +198,7 @@ impl OverrideContainerWriter {
         let mut blocks: Vec<[u8; 12]> = Vec::new();
         let mut metas = Vec::with_capacity(entry_count * 24);
 
-        for (id, data) in self.chunks.iter().chain(header_chunk.as_ref()) {
+        for (id, data) in self.chunks.iter().chain(header_chunk) {
             let start_block = blocks.len() as u64;
             // Split into 64 KiB uncompressed blocks written straight to .ucas.
             let mut written = 0usize;
@@ -1741,12 +1741,12 @@ fn duplicate_tag_in_place_impl(
     ];
     let mut replacements = Vec::new();
     if let Some(mut replacement) = header_replacement {
-        replacement.bytes = header_bytes.clone();
+        replacement.bytes = header_bytes;
         replacements.push(replacement);
     } else {
         additions.push(NewTocChunk {
             id: header_id,
-            bytes: header_bytes.clone(),
+            bytes: header_bytes,
             path: None,
         });
     }
@@ -3369,7 +3369,7 @@ fn add_new_package_to_writer(w: &mut OverrideContainerWriter, pkg: &NewPackage) 
                 "a copied wrapper must be of the tag's own group",
             ));
         }
-        return finish_new_package(w, pkg, hdr, export_data, group);
+        return finish_new_package(w, pkg, hdr, &export_data, group);
     }
 
     // Strip what belongs to the donor rather than to the new tag, and set the
@@ -3416,7 +3416,7 @@ fn add_new_package_to_writer(w: &mut OverrideContainerWriter, pkg: &NewPackage) 
             ));
         }
     }
-    finish_new_package(w, pkg, hdr, export_data, group)
+    finish_new_package(w, pkg, hdr, &export_data, group)
 }
 
 /// Retarget a prepared wrapper to the new tag's identity and group, and add it
@@ -3428,7 +3428,7 @@ fn finish_new_package(
     w: &mut OverrideContainerWriter,
     pkg: &NewPackage,
     mut hdr: crate::iostore::package::zen::FZenPackageHeader,
-    export_data: Vec<u8>,
+    export_data: &[u8],
     group: &str,
 ) -> Result<()> {
     const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
@@ -3451,7 +3451,7 @@ fn finish_new_package(
     hdr.serialize(&mut buf, &mut store, HV)
         .map_err(|_| IoStoreError::Package("failed to serialize .uasset"))?;
     let mut new_uasset = buf.into_inner();
-    new_uasset.extend_from_slice(&export_data);
+    new_uasset.extend_from_slice(export_data);
 
     // Compute new chunk ids from the new package path.
     // A package id, which `FPackageId::from_name` computes; lookups by name
@@ -6277,7 +6277,7 @@ mod tests {
                     CHUNK_TYPE_EXPORT_BUNDLE_DATA,
                 ))
                 .map(|index| reopened.read_chunk(index).unwrap()),
-            Some(new_package.clone())
+            Some(new_package)
         );
         assert_eq!(
             reopened.find_chunk(&make_chunk_id(new_package_id.0, 0, CHUNK_TYPE_BULK_DATA)),

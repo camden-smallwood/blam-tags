@@ -118,7 +118,7 @@ pub fn scenario_geometry(
             let prefix = if flat {
                 format!("{scenario_stem}.{bsp_stem}")
             } else {
-                bsp_stem.clone()
+                bsp_stem
             };
             match emit_ce_bsp_jms(&bsp_tag, &bsp_root, &prefix, flat) {
                 Ok(items) => summary.emitted.extend(items.into_iter().map(|(path, s)| {

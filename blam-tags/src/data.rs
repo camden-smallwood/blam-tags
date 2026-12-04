@@ -744,7 +744,7 @@ impl TagStructData {
         layout: &TagLayout,
         struct_raw: &mut [u8],
         field_index: usize,
-        value: TagFieldData,
+        value: &TagFieldData,
         endian: Endian,
     ) -> Result<(), TagSetError> {
         let field = &self.placed_field(layout, field_index);
@@ -781,11 +781,11 @@ impl TagStructData {
                 .iter_mut()
                 .find(|entry| entry.field_index == Some(field_index as u32))
                 .ok_or(TagSetError::Absent)?;
-            if let Some(new_content) = serialize_field(field, &value, struct_raw, endian) {
+            if let Some(new_content) = serialize_field(field, value, struct_raw, endian) {
                 entry.content = new_content;
             }
         } else {
-            serialize_field(field, &value, struct_raw, endian);
+            serialize_field(field, value, struct_raw, endian);
         }
         Ok(())
     }

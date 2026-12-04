@@ -637,7 +637,7 @@ pub fn physics_model_from_jms(
         if !perm_index.contains_key(&key) {
             let within = perm_index.keys().filter(|(rr, _)| *rr == r).count();
             perm_index.insert(key.clone(), within);
-            let name = label.permutation.clone();
+            let name = label.permutation;
             let mut root = tag.root_mut();
             with_block(&mut root, "regions", |regions| {
                 let mut region = regions

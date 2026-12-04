@@ -5,6 +5,7 @@
 use crate::{TagField, TagFieldData, TagStruct};
 use serde::Deserialize;
 use std::{collections::HashMap, path::Path};
+use std::fmt::Write as _;
 
 /// One concrete target, including the selected block element in its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,7 +473,8 @@ fn block_at(root: TagStruct<'_>, path: &str) -> Option<IndexTarget> {
             });
         }
         if let Some(index) = indexed {
-            canonical.push_str(&format!("[{index}]"));
+            // Writing into a String cannot fail.
+            let _ = write!(canonical, "[{index}]");
         }
         // Use the normal tag traversal for blocks, arrays, structs and resources.
         holder = root.descend(&canonical)?;

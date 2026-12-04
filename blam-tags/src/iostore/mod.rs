@@ -879,7 +879,7 @@ fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
             }
 
             if first_child != INVALID {
-                stack.push((first_child, path.clone()));
+                stack.push((first_child, path));
             }
             d = next_sib;
         }

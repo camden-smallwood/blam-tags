@@ -59,12 +59,9 @@ pub fn write_rgba8_tiff(
     let mut buf: Vec<u8> = Vec::with_capacity(expected + 4096);
     {
         let cursor = Cursor::new(&mut buf);
-        let mut encoder = TiffEncoder::new(cursor)
-            .map_err(tiff_err)?;
+        let mut encoder = TiffEncoder::new(cursor)?;
 
-        let mut image = encoder
-            .new_image::<RGBA8>(width, height)
-            .map_err(tiff_err)?;
+        let mut image = encoder.new_image::<RGBA8>(width, height)?;
 
         // Match SnowyMouse's libtiff profile. Most values mirror
         // TIFF defaults, but writing them explicitly avoids reader
@@ -73,21 +70,20 @@ pub fn write_rgba8_tiff(
         let dir = image.encoder();
         // ExtraSamples: one extra sample (the alpha channel),
         // declared as unassociated (= straight alpha).
-        dir.write_tag(Tag::ExtraSamples, &[2u16][..])
-            .map_err(tiff_err)?;
-        dir.write_tag(Tag::Orientation, 1u16) // TOPLEFT
-            .map_err(tiff_err)?;
-        dir.write_tag(Tag::PlanarConfiguration, 1u16) // Chunky / CONTIG
-            .map_err(tiff_err)?;
+        dir.write_tag(Tag::ExtraSamples, &[2u16][..])?;
+        dir.write_tag(Tag::Orientation, 1u16)?; // TOPLEFT
+        dir.write_tag(Tag::PlanarConfiguration, 1u16)?; // Chunky / CONTIG
 
-        image.write_data(rgba).map_err(tiff_err)?;
+        image.write_data(rgba)?;
     }
     out.write_all(&buf)?;
     Ok(())
 }
 
-fn tiff_err(e: TiffError) -> BitmapError {
-    BitmapError::Tiff(e.to_string())
+impl From<TiffError> for BitmapError {
+    fn from(e: TiffError) -> Self {
+        BitmapError::Tiff(e.to_string())
+    }
 }
 
 /// Decode a `BitmapImage`'s mip 0 to RGBA8 and emit it as a TIFF.

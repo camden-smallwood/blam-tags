@@ -100,7 +100,7 @@ fn every_glyph_shows_as_text_that_reads_back() {
             for after in ["", "_forward", "s", "-up", " and & then \\ \r\n\"x\""] {
                 let text = format!("{glyph}{after}");
                 let shown = format_shown(&text, &syntax);
-                assert_eq!(parse_shown(&shown, &syntax), Ok(text.clone()), "{game:?} {shown:?}");
+                assert_eq!(parse_shown(&shown, &syntax), Ok(text), "{game:?} {shown:?}");
             }
         }
     }

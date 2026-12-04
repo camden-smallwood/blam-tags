@@ -406,12 +406,12 @@ impl ElementLabels {
     /// root) first and the struct with the block field last. They are where a
     /// block-index field looks for its target block, after the element itself.
     pub fn label(&self, ancestors: &[TagStruct<'_>], block: TagBlock<'_>, index: i64) -> String {
-        self.label_in(&Context::default(), ancestors, block, index)
+        self.label_in(Context::default(), ancestors, block, index)
     }
 
     /// [`Self::label`], knowing more about the tag (its group, for templates
     /// that ask).
-    pub fn label_in(&self, ctx: &Context, ancestors: &[TagStruct<'_>], block: TagBlock<'_>, index: i64) -> String {
+    pub fn label_in(&self, ctx: Context, ancestors: &[TagStruct<'_>], block: TagBlock<'_>, index: i64) -> String {
         let element = usize::try_from(index).ok().and_then(|i| block.element(i));
         let Some(element) = element else {
             return self.bad_index(index);
@@ -439,7 +439,7 @@ impl ElementLabels {
     /// `upgraded` is [`Self::upgraded_struct`]'s answer for the element.
     fn entry(
         &self,
-        ctx: &Context,
+        ctx: Context,
         block: TagBlock<'_>,
         element: TagStruct<'_>,
         upgraded: Option<&str>,
@@ -465,7 +465,7 @@ impl ElementLabels {
     /// they load it, so its label is the current struct's: its callback, its
     /// `^` field (matched by name, since an older layout orders fields
     /// differently) and its name. Needs the tag's group to find the block.
-    fn upgraded_struct(&self, ctx: &Context, block: TagBlock<'_>, element: TagStruct<'_>) -> Option<&str> {
+    fn upgraded_struct(&self, ctx: Context, block: TagBlock<'_>, element: TagStruct<'_>) -> Option<&str> {
         if self.known_struct_guids.is_empty() || self.known_struct_guids.contains(&element.definition().guid()) {
             return None;
         }
@@ -483,7 +483,7 @@ impl ElementLabels {
     /// A block's entry, from the tag's group file or one of its parents'.
     /// Classic block names aren't unique across files, so with the group
     /// unknown there is none.
-    fn block_entry(&self, ctx: &Context, name: &str) -> Option<&evaluate::Entry> {
+    fn block_entry(&self, ctx: Context, name: &str) -> Option<&evaluate::Entry> {
         let mut file = ctx.group.and_then(|group| self.group_names.get(&group))?;
         for _ in 0..16 {
             if let Some(entry) = self.entries_by_block.get(file).and_then(|blocks| blocks.get(name)) {
@@ -514,18 +514,18 @@ impl ElementLabels {
     /// with the tag's group known to the rule.
     pub fn label_tag(&self, tag: &crate::TagFile, block_path: &str, index: i64) -> Option<String> {
         let ctx = Context { group: Some(tag.group().tag) };
-        self.label_at_in(&ctx, tag.root(), block_path, index)
+        self.label_at_in(ctx, tag.root(), block_path, index)
     }
 
     /// The label of element `index` of the block at `block_path` under `root`,
     /// e.g. `"squads[2]/spawn points"`. `None` when the path doesn't reach a
     /// block.
     pub fn label_at(&self, root: TagStruct<'_>, block_path: &str, index: i64) -> Option<String> {
-        self.label_at_in(&Context::default(), root, block_path, index)
+        self.label_at_in(Context::default(), root, block_path, index)
     }
 
     /// [`Self::label_at`] with a [`Context`].
-    pub fn label_at_in(&self, ctx: &Context, root: TagStruct<'_>, block_path: &str, index: i64) -> Option<String> {
+    pub fn label_at_in(&self, ctx: Context, root: TagStruct<'_>, block_path: &str, index: i64) -> Option<String> {
         let mut ancestors = vec![root];
         let mut segments = block_path.split('/').peekable();
         let mut so_far = String::new();
@@ -574,7 +574,7 @@ impl ElementLabels {
     /// Step 3: the first `^` field, in flattened field order, formatted.
     fn marked_field_label(
         &self,
-        ctx: &Context,
+        ctx: Context,
         ancestors: &[TagStruct<'_>],
         element: TagStruct<'_>,
         upgraded: Option<&str>,
@@ -593,7 +593,7 @@ impl ElementLabels {
 
     /// The generic value formatter, with separator `,` and verbose off.
     /// `chain` ends with the struct holding `field`.
-    fn format_value(&self, ctx: &Context, chain: &[TagStruct<'_>], field: TagField<'_>) -> String {
+    fn format_value(&self, ctx: Context, chain: &[TagStruct<'_>], field: TagField<'_>) -> String {
         use TagFieldType as T;
         match field.field_type() {
             T::Block => return field.as_block().map_or(0, |b| b.len()).to_string(),
@@ -740,7 +740,7 @@ impl ElementLabels {
 
     /// A block index takes its target element's label: the whole rule again,
     /// on the block the field points into.
-    fn block_index(&self, ctx: &Context, chain: &[TagStruct<'_>], field: TagField<'_>, index: i64) -> String {
+    fn block_index(&self, ctx: Context, chain: &[TagStruct<'_>], field: TagField<'_>, index: i64) -> String {
         if index == -1 {
             return "NONE".to_owned();
         }
@@ -1372,7 +1372,7 @@ mod tests {
         // and the block index applies; with the group it matches.
         assert_eq!(label(things, 4), "<first>");
         let ctx = Context { group: Some(u32::from_be_bytes(*b"labt")) };
-        assert_eq!(rules.label_in(&ctx, &chain, things, 4), "big first 5/6");
+        assert_eq!(rules.label_in(ctx, &chain, things, 4), "big first 5/6");
         // An empty result is final; it does not fall through.
         assert_eq!(label(names, 1), "");
         assert_eq!(label(names, 0), "<first>");

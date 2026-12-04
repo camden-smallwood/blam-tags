@@ -45,6 +45,7 @@ pub enum BlockAction {
 
 /// What `block` was asked to do: the block at `path`, the action, the
 /// element indices it names, and how to write and report the result.
+#[derive(Clone, Copy)]
 pub struct BlockRequest<'a> {
     pub path: &'a str,
     pub action: BlockAction,

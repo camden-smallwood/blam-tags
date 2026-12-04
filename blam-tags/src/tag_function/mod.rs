@@ -468,7 +468,7 @@ impl LinearCompact {
             offset: f32::from_le_bytes(data[4..8].try_into().unwrap()),
         })
     }
-    fn evaluate(&self, input: f32) -> f32 {
+    fn evaluate(self, input: f32) -> f32 {
         input * self.slope + self.offset
     }
 }
@@ -2354,7 +2354,7 @@ mod tests {
     fn linear_key_edit_reflects_in_evaluation() {
         let mut header = TagFunctionHeader::parse(&[0u8; 32]).unwrap();
         header.function_type = FunctionType::LinearKey;
-        let (kind, len) = build_default_variant(FunctionType::LinearKey, header.clone());
+        let (kind, len) = build_default_variant(FunctionType::LinearKey, header);
         let mut blob = kind.to_bytes();
         assert_eq!(len, 80);
         blob[28..32].copy_from_slice(&(len as i32).to_le_bytes());

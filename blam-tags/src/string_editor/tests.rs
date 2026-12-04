@@ -94,7 +94,7 @@ pub(super) fn editor_fields(editors: &StringEditors, root: TagStruct<'_>) -> Vec
         for field in holder.fields() {
             let name = field.name();
             let segment = format!("{}#{}", crate::field_name::clean_field_name(name), field.ordinal());
-            let path = if prefix.is_empty() { segment.clone() } else { format!("{prefix}/{segment}") };
+            let path = if prefix.is_empty() { segment } else { format!("{prefix}/{segment}") };
             if let Some(editor) = editors.editor_of(holder, field.ordinal()) {
                 out.push((path.clone(), editor.to_owned()));
             }

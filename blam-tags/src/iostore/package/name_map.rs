@@ -430,7 +430,7 @@ mod corpus {
                     continue;
                 };
 
-                let mut edited = header.clone();
+                let mut edited = header;
                 // The last entry: renaming index 0 would usually move the
                 // package's own name, which is a different operation.
                 let index = before.len() - 1;

@@ -293,7 +293,7 @@ impl Fsb5 {
         }
 
         let (path_index, id_index) =
-            load_info_indexes(path.with_extension("fsb.info"), num_subsounds);
+            load_info_indexes(&path.with_extension("fsb.info"), num_subsounds);
 
         Ok(Self {
             path,
@@ -404,10 +404,10 @@ pub fn sound_leaf_name(rel: &str) -> String {
 /// the `fmod bank subsound id hash`, followed by the source path
 /// (`data\sound\...\<perm>.aif`). Returns `(path→index, id→index)`.
 fn load_info_indexes(
-    info_path: PathBuf,
+    info_path: &Path,
     num_subsounds: usize,
 ) -> (HashMap<String, usize>, HashMap<u32, usize>) {
-    let Ok(info) = std::fs::read(&info_path) else {
+    let Ok(info) = std::fs::read(info_path) else {
         return (HashMap::new(), HashMap::new());
     };
     let mut paths = HashMap::new();

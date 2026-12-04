@@ -310,7 +310,7 @@ fn repl_edit_block(ctx: &mut CliContext, rest: &[String]) -> Result<()> {
     }
 
     let prospective: Vec<String> = if absolute {
-        new_segments.clone()
+        new_segments
     } else {
         ctx.nav.iter().cloned().chain(new_segments.iter().cloned()).collect()
     };

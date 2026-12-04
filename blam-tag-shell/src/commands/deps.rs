@@ -68,7 +68,7 @@ impl FieldVisitor for DepsVisitor<'_> {
         write_tag_reference(
             self.ctx,
             &mut rendered,
-            &TagReferenceData { group_tag_and_name: r.group_tag_and_name.clone() },
+            &TagReferenceData { group_tag_and_name: r.group_tag_and_name },
         );
         self.refs.push((path.to_string(), rendered));
     }

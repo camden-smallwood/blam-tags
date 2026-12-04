@@ -1200,7 +1200,7 @@ mod agreement_tests {
             matches!(default, PropValue::Name(_)),
             "an enum at container depth defaulted to {default:?}; the writer wants a name there"
         );
-        let array = PropertyType::Array(Box::new(element.clone()));
+        let array = PropertyType::Array(Box::new(element));
         let mut w = Writer::new();
         write_value(
             &mut w,

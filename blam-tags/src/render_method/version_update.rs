@@ -126,7 +126,7 @@ impl RenderMethod {
     fn clone_parameter(&mut self, from: usize, name: &str, kind: RenderMethodParameterType) -> usize {
         let at = self.find_or_add(name, kind);
         let mut copy = self.parameters[from].clone();
-        copy.parameter_name = name.to_owned();
+        name.clone_into(&mut copy.parameter_name);
         self.parameters[at] = copy;
         at
     }

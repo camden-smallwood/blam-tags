@@ -626,7 +626,7 @@ pub fn render_model_from_jms(
             let i = block.add_element();
             let mut e = block.element_mut(i).expect("just added");
             if let Some(mut data) = e.field_mut("mesh pca data") {
-                let _ = data.set(TagFieldData::Data(bytes.clone()));
+                let _ = data.set(TagFieldData::Data(bytes));
             }
         }
     }

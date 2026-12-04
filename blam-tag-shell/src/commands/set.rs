@@ -12,7 +12,7 @@ use blam_tags::TagSetError;
 
 use crate::context::CliContext;
 use crate::format::format_value;
-use crate::parse::{parse_field_value, ParseError};
+use crate::parse::parse_field_value;
 
 pub fn run(
     ctx: &mut CliContext,
@@ -35,7 +35,7 @@ pub fn run(
             .field_path(&resolved)
             .with_context(|| format!("field '{}' not found", resolved))?;
         let previous = field.value().as_ref().map(|v| format_value(ctx, v, false));
-        let parsed = parse_field_value(ctx, &field, value).map_err(parse_error_to_anyhow)?;
+        let parsed = parse_field_value(ctx, &field, value).map_err(|e| anyhow::anyhow!("{e}"))?;
         (previous, parsed)
     };
 
@@ -67,10 +67,6 @@ pub fn run(
     }
 
     Ok(())
-}
-
-fn parse_error_to_anyhow(e: ParseError) -> anyhow::Error {
-    anyhow::anyhow!("{e}")
 }
 
 fn set_error_to_anyhow(e: TagSetError) -> anyhow::Error {

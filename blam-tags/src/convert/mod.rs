@@ -1302,6 +1302,7 @@ fn validate_mapping_rule_scope(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 struct FieldMappingRequest<'a> {
     group: &'a str,
     source_game: &'a str,
@@ -1802,7 +1803,7 @@ pub fn converted_group(
                 landed = None;
                 break;
             };
-            name = hop_name.clone();
+            name.clone_from(&hop_name);
             landed = Some((group_tag, hop_name));
         }
         if let Some(found) = landed {
@@ -3250,7 +3251,7 @@ fn seed_material_parameters(
     // disagree about them and about how many struct layers there are, while a
     // block and its index mean the same thing on both sides.
     let mut by_path: HashMap<String, Vec<ParameterFields>> = HashMap::new();
-    collect_render_parameters(source.root(), String::new(), &mut by_path);
+    collect_render_parameters(source.root(), "", &mut by_path);
 
     /// What every material in the walk is seeded against.
     #[derive(Clone, Copy)]
@@ -3355,7 +3356,7 @@ fn seed_material_parameters(
                                     if let TagFieldData::StringId(value)
                                     | TagFieldData::OldStringId(value) = &data
                                     {
-                                        source_name = value.string.clone();
+                                        source_name.clone_from(&value.string);
                                     }
                                     // The material shader's own spelling wins.
                                     continue;
@@ -3459,16 +3460,16 @@ fn seed_material_parameters(
 /// the converted tag finds nothing. The source always has it.
 fn collect_render_parameters(
     value: TagStruct<'_>,
-    path: String,
+    path: &str,
     out: &mut HashMap<String, Vec<ParameterFields>>,
 ) {
     for field in value.fields() {
         if let Some(child) = field.as_struct() {
             let parameters = parameter_elements(child, "parameters");
             if !parameters.is_empty() {
-                out.entry(path.clone()).or_insert(parameters);
+                out.entry(path.to_owned()).or_insert(parameters);
             }
-            collect_render_parameters(child, path.clone(), out);
+            collect_render_parameters(child, path, out);
         }
     }
     for field in value.fields() {
@@ -3481,7 +3482,7 @@ fn collect_render_parameters(
         let name = clean_field_key(field.name());
         for index in 0..block.len() {
             if let Some(element) = block.element(index) {
-                collect_render_parameters(element, format!("{path}/{name}[{index}]"), out);
+                collect_render_parameters(element, &format!("{path}/{name}[{index}]"), out);
             }
         }
     }
@@ -6304,7 +6305,7 @@ fn convert_field(
             convert_integer(source, target, path, context)
         }
         _ if is_real_scalar(source_type) && is_real_scalar(target_type) => {
-            let Some(value) = source.value().and_then(real_value) else {
+            let Some(value) = source.value().as_ref().and_then(real_value) else {
                 return;
             };
             // A NaN or an infinity is not a number an author typed, and writing one
@@ -7485,8 +7486,8 @@ fn integer_field_value(field_type: TagFieldType, value: i128) -> Option<TagField
     })
 }
 
-fn real_value(value: TagFieldData) -> Option<f32> {
-    match value {
+fn real_value(value: &TagFieldData) -> Option<f32> {
+    match *value {
         TagFieldData::Angle(value)
         | TagFieldData::Real(value)
         | TagFieldData::RealSlider(value)
@@ -7962,7 +7963,7 @@ mod tests {
         };
         let definitions = locate_definitions_root();
         let mut styles = Vec::new();
-        let mut folders = vec![odst.clone()];
+        let mut folders = vec![odst];
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(&folder).unwrap().flatten() {
                 let path = entry.path();
@@ -11965,7 +11966,7 @@ mod tests {
         for field in value.fields() {
             let key = clean_field_key(field.name());
             let path =
-                if prefix.is_empty() { key.clone() } else { format!("{prefix}/{key}") };
+                if prefix.is_empty() { key } else { format!("{prefix}/{key}") };
             if field.field_type() == TagFieldType::PageableResource
                 && let Some(resource) = field.as_resource()
             {
@@ -13311,7 +13312,7 @@ mod tests {
         for field in value.fields() {
             if clean_field_key(field.name()) == key
                 && is_real_scalar(field.field_type())
-                && let Some(number) = field.value().and_then(real_value)
+                && let Some(number) = field.value().as_ref().and_then(real_value)
             {
                 return Some((number, field.field_type()));
             }
@@ -14570,8 +14571,8 @@ mod x360_cache_conversion {
         MonolithicCache::open(&root).ok()
     }
 
-    fn read_cache_tag(cache: &MonolithicCache, group: &[u8; 4], name: &str) -> Option<TagFile> {
-        cache.read_tag_by_name(u32::from_be_bytes(*group), name).ok()
+    fn read_cache_tag(cache: &MonolithicCache, group: [u8; 4], name: &str) -> Option<TagFile> {
+        cache.read_tag_by_name(u32::from_be_bytes(group), name).ok()
     }
 
     fn convert_into_reach(
@@ -14610,7 +14611,7 @@ mod x360_cache_conversion {
         for entry in cache.iter_tags().filter(|entry| {
             entry.group_tag == u32::from_be_bytes(*b"weap") && !entry.name.is_empty()
         }) {
-            let Some(source) = read_cache_tag(&cache, b"weap", &entry.name) else {
+            let Some(source) = read_cache_tag(&cache, *b"weap", &entry.name) else {
                 continue;
             };
             assert_eq!(source.endian, Endian::Be, "{} is not a 360 tag", entry.name);
@@ -14660,7 +14661,7 @@ mod x360_cache_conversion {
         for entry in cache.iter_tags().filter(|entry| {
             entry.group_tag == u32::from_be_bytes(*b"mode") && !entry.name.is_empty()
         }) {
-            let Some(source) = read_cache_tag(&cache, b"mode", &entry.name) else {
+            let Some(source) = read_cache_tag(&cache, *b"mode", &entry.name) else {
                 continue;
             };
             // Only a model this build actually had resident says anything about
@@ -14703,7 +14704,7 @@ mod x360_cache_conversion {
         for entry in cache.iter_tags().filter(|entry| {
             entry.group_tag == u32::from_be_bytes(*b"bitm") && !entry.name.is_empty()
         }) {
-            let Some(source) = read_cache_tag(&cache, b"bitm", &entry.name) else {
+            let Some(source) = read_cache_tag(&cache, *b"bitm", &entry.name) else {
                 continue;
             };
             let Ok(draft) = convert_into_reach(&source, &reach, &definitions) else {
@@ -16140,7 +16141,7 @@ mod x360_cache_conversion {
             .filter(|entry| entry.group_tag == u32::from_be_bytes(*b"snd!") && !entry.name.is_empty())
             .step_by(997)
         {
-            let Some(source) = read_cache_tag(&cache, b"snd!", &entry.name) else {
+            let Some(source) = read_cache_tag(&cache, *b"snd!", &entry.name) else {
                 continue;
             };
             let draft = convert_into_reach(&source, &reach, &definitions)
@@ -16770,7 +16771,7 @@ mod x360_cache_conversion {
                 Err(e) => {
                     bad += 1;
                     // Strip the tag-specific tail so like reasons group.
-                    let text = e.to_string();
+                    let text = e;
                     let key: String = text.chars().take(90).collect();
                     let slot = reasons.entry(key).or_insert((0, entry.name.clone()));
                     slot.0 += 1;
@@ -20524,7 +20525,7 @@ mod x360_cache_conversion {
                     draft
                 }
                 Err(why) => {
-                    let list = refusals.entry(kind.clone()).or_default();
+                    let list = refusals.entry(kind).or_default();
                     if list.len() < 3 {
                         list.push(format!("{}: {}", entry.name, why.chars().take(150).collect::<String>()));
                     }

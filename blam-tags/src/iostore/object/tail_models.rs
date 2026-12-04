@@ -6640,7 +6640,7 @@ fn roundtrip_tail_exact(
             })()),
             "StringTable" => Some((|| {
                 let mut r = reader(tail, names, ctx);
-                let namespace = r.fstring()?;
+                let mut namespace = r.fstring()?;
                 let n = {
                     let n = r.i32()?;
                     super::limits::bounded(n, MAX_NATIVE_COUNT, "StringTable entries", r.o - 4)?
@@ -6670,7 +6670,7 @@ fn roundtrip_tail_exact(
                     bail!("model consumed {} of {} tail bytes", r.o, tail.len());
                 }
                 let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                w.fstring(&mut namespace.clone())?;
+                w.fstring(&mut namespace)?;
                 w.i32(&mut (entries.len() as i32))?;
                 for (k, v) in &entries {
                     w.fstring(&mut k.clone())?;

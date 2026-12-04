@@ -31,7 +31,7 @@ pub struct FindFilters {
     pub strict: bool,
 }
 
-pub fn run(ctx: &CliContext, dir: &str, query: &str, filters: FindFilters) -> Result<()> {
+pub fn run(ctx: &CliContext, dir: &str, query: &str, filters: &FindFilters) -> Result<()> {
     let value_re = if filters.regex {
         Some(Regex::new(query).context("invalid regex query")?)
     } else {

@@ -79,12 +79,12 @@ mod tests {
     fn editors() -> StringEditors {
         StringEditors::load(root().join("halo2_mcc")).unwrap()
     }
-    fn set_ref(tag: &mut TagFile, path: &str, group: &[u8; 4], target: &str) {
+    fn set_ref(tag: &mut TagFile, path: &str, group: [u8; 4], target: &str) {
         tag.root_mut()
             .field_path_mut(path)
             .unwrap()
             .set(TagFieldData::TagReference(TagReferenceData {
-                group_tag_and_name: Some((u32::from_be_bytes(*group), target.into())),
+                group_tag_and_name: Some((u32::from_be_bytes(group), target.into())),
             }))
             .unwrap();
     }
@@ -104,14 +104,14 @@ mod tests {
         set_ref(
             &mut globals,
             "interface tags[0]/hud globals",
-            b"hudg",
+            *b"hudg",
             "ui\\custom_hud",
         );
         let mut hud = tag("hud_globals");
         set_ref(
             &mut hud,
             "new globals/hud text",
-            b"unic",
+            *b"unic",
             "ui\\custom_strings",
         );
         let mut strings = tag("multilingual_unicode_string_list");
@@ -335,7 +335,7 @@ mod tests {
         set_ref(
             &mut globals,
             "interface tags[0]/chud globals",
-            b"chgd",
+            *b"chgd",
             "ui\\custom_chud",
         );
         let mut chud = gen3_tag(game, "chud_globals_definition");
@@ -344,7 +344,7 @@ mod tests {
             set_ref(
                 &mut chud,
                 &format!("skins[{index}]/chud text"),
-                b"unic",
+                *b"unic",
                 "ui\\custom_strings",
             );
         }
@@ -497,7 +497,7 @@ mod tests {
         set_ref(
             Arc::get_mut(source.0.get_mut(&key).unwrap()).unwrap(),
             "skins[1]/chud text",
-            b"unic",
+            *b"unic",
             "UI/custom_strings",
         );
         let list = editors
@@ -598,18 +598,18 @@ mod tests {
         set_ref(
             &mut globals,
             "interface tags[0]/multiplayer ui globals",
-            b"wgtz",
+            *b"wgtz",
             "ui\\mp",
         );
         // A mode-specific kit can retain dangling references to other modes.
         set_ref(
             &mut globals,
             "interface tags[0]/singleplayer ui globals",
-            b"wgtz",
+            *b"wgtz",
             "ui\\missing_sp",
         );
         let mut ui = gen3_tag(game, "user_interface_globals_definition");
-        set_ref(&mut ui, "HUD globals", b"uihg", "ui\\hud");
+        set_ref(&mut ui, "HUD globals", *b"uihg", "ui\\hud");
         let mut hud = gen3_tag(game, "user_interface_hud_globals_definition");
         add_elements(&mut hud, "string references", 4);
         for (i, path) in [
@@ -623,7 +623,7 @@ mod tests {
             set_ref(
                 &mut hud,
                 &format!("string references[{i}]/string list"),
-                b"unic",
+                *b"unic",
                 path,
             );
         }
@@ -773,7 +773,7 @@ mod tests {
         let mut tags = collection_fixture(game);
         let tag = gen3_tag(game, "vehicle");
         let mut ui = gen3_tag(game, "user_interface_globals_definition");
-        set_ref(&mut ui, "HUD globals", b"uihg", "ui\\sp_hud");
+        set_ref(&mut ui, "HUD globals", *b"uihg", "ui\\sp_hud");
         tags.0.insert(
             (u32::from_be_bytes(*b"wgtz"), "ui\\missing_sp".into()),
             Arc::new(ui),
@@ -783,7 +783,7 @@ mod tests {
         set_ref(
             &mut hud,
             "string references[0]/string list",
-            b"unic",
+            *b"unic",
             "ui\\strings\\sp",
         );
         tags.0.insert(

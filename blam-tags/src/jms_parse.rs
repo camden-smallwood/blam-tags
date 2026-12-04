@@ -658,6 +658,7 @@ impl JmsFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     /// The smallest legal 8213 file: every section present, all empty.
     fn empty_8213() -> String {
@@ -668,7 +669,8 @@ mod tests {
             "RAGDOLLS", "HINGES", "CAR WHEEL", "POINT TO POINT", "PRISMATIC",
             "BOUNDING SPHERE", "SKYLIGHT",
         ] {
-            s.push_str(&format!(";### {section} ###\n0\n;\t<comment is ignored>\n\n"));
+            // Writing into a String cannot fail.
+            let _ = write!(s, ";### {section} ###\n0\n;\t<comment is ignored>\n\n");
         }
         s
     }

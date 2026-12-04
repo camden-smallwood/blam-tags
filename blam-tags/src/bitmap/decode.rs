@@ -540,7 +540,7 @@ fn decode_bc7(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
 
 /// The value at texel `t` of an unpacked BC4-style block — 3-bit indices into
 /// its 8-entry palette.
-fn bc4_value(values: &[u8; 8], indices: u64, t: usize) -> u8 {
+fn bc4_value(values: [u8; 8], indices: u64, t: usize) -> u8 {
     values[((indices >> (3 * t)) & 0x07) as usize]
 }
 
@@ -568,7 +568,7 @@ fn decode_bc4_rgba(
             (values, indices)
         },
         |(values, indices), t| {
-            let v = bc4_value(values, *indices, t);
+            let v = bc4_value(*values, *indices, t);
             [v & mask.r, v & mask.g, v & mask.b, v & mask.a]
         },
     );
@@ -634,8 +634,8 @@ fn decode_dxn_mono_alpha_rgba(input: &[u8], width: u32, height: u32, out: &mut [
             (red_values, red_indices, green_values, green_indices)
         },
         |(red_values, red_indices, green_values, green_indices), t| {
-            let r = bc4_value(red_values, *red_indices, t);
-            [r, r, r, bc4_value(green_values, *green_indices, t)]
+            let r = bc4_value(*red_values, *red_indices, t);
+            [r, r, r, bc4_value(*green_values, *green_indices, t)]
         },
     );
 }
@@ -909,7 +909,7 @@ fn decode_bc3_single_channel(
         },
         |(values, indices), t| {
             let mut rgba = [0, 0, 0, 255];
-            rgba[target] = bc4_value(values, *indices, t);
+            rgba[target] = bc4_value(*values, *indices, t);
             rgba
         },
     );

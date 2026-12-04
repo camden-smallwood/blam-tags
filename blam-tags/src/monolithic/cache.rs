@@ -610,7 +610,7 @@ mod malformed {
     const BANG: u32 = 0x2140_2324; // `!@#$`
     const DFT: u32 = 0x6440_6674; // `d@ft`
 
-    fn chunk(signature: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    fn chunk(signature: [u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut out = signature.to_vec();
         out.extend_from_slice(&0u32.to_be_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -628,7 +628,7 @@ mod malformed {
         out.extend_from_slice(&[0; 16]);
         out.extend_from_slice(&be(&[tag_file_count as u32, 0, 0, 0, 0, name_buffer_size as u32, 0]));
         out.extend_from_slice(rest);
-        chunk(b"indx", &out)
+        chunk(*b"indx", &out)
     }
 
     /// A data-array header (32-byte name, size, maximum, actual, next id,
@@ -651,17 +651,17 @@ mod malformed {
         }
         out.extend_from_slice(&be(&[DFT]));
         out.extend_from_slice(b"load");
-        chunk(b"blok", &out)
+        chunk(*b"blok", &out)
     }
 
     fn blob_index(children: &[Vec<u8>]) -> Vec<u8> {
         let mut out = vec![0x11; 16];
-        out.extend_from_slice(&chunk(b"tgin", &children.concat()));
+        out.extend_from_slice(&chunk(*b"tgin", &children.concat()));
         out
     }
 
     fn minimal() -> Vec<Vec<u8>> {
-        vec![indx(0, 0, &[]), chunk(b"tags", &[]), chunk(b"cash", &[]), blok(4, &[0])]
+        vec![indx(0, 0, &[]), chunk(*b"tags", &[]), chunk(*b"cash", &[]), blok(4, &[0])]
     }
 
     fn open(name: &str, bytes: &[u8]) -> (Result<MonolithicCache, TagReadError>, PathBuf) {
@@ -736,7 +736,7 @@ mod malformed {
         part.extend_from_slice(&array(1, 1));
         part.extend_from_slice(&be(&[3, 0, 1, 0, 0, 0, 0, BANG, DFT]));
         let mut children = minimal();
-        children[1] = chunk(b"tags", &chunk(b"part", &part));
+        children[1] = chunk(*b"tags", &chunk(*b"part", &part));
         let (cache, dir) = open("part", &blob_index(&children));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(cache, Err(TagReadError::DatumIndexOutOfRange { .. })), "{:?}", cache.err());
@@ -760,7 +760,7 @@ mod malformed {
     fn containers_nested_past_any_real_cache_are_refused() {
         let mut nested = Vec::new();
         for _ in 0..100_000 {
-            nested = chunk(b"mtag", &nested);
+            nested = chunk(*b"mtag", &nested);
         }
         let (cache, dir) = open("nested", &blob_index(&[nested]));
         let _ = std::fs::remove_dir_all(&dir);
@@ -788,8 +788,8 @@ mod malformed {
         // `want` chunk; then page padding the reader must trim.
         let mut tag_bytes = vec![0u8; 60];
         tag_bytes.extend_from_slice(b"BLAM");
-        tag_bytes.extend_from_slice(&chunk(b"tag!", &[0x5A; 100]));
-        tag_bytes.extend_from_slice(&chunk(b"want", &[0x6B; 20]));
+        tag_bytes.extend_from_slice(&chunk(*b"tag!", &[0x5A; 100]));
+        tag_bytes.extend_from_slice(&chunk(*b"want", &[0x6B; 20]));
         let pages = tag_bytes.len().div_ceil(512) as u32 + 1;
 
         const GROUP: u32 = u32::from_be_bytes(*b"wind");
@@ -819,14 +819,14 @@ mod malformed {
 
         // `tags`: heap entry 0 -> partition 0's block slot 0, which spans
         // `pages` pages from page 1 of `tags_7`.
-        let hpls = chunk(b"hpls", &be(&[1, 1, 0, heap_salt << 16]));
+        let hpls = chunk(*b"hpls", &be(&[1, 1, 0, heap_salt << 16]));
         let mut part = be(&[7]);
         part.extend_from_slice(&[0; 60]);
         part.extend_from_slice(&array(1, 1));
         part.extend_from_slice(&be(&[heap_salt << 16, heap_salt << 16, pages, 1, 0, 0, 0, BANG, DFT]));
-        let tags = chunk(b"tags", &[hpls, chunk(b"ptls", &chunk(b"part", &part))].concat());
+        let tags = chunk(*b"tags", &[hpls, chunk(*b"ptls", &chunk(*b"part", &part))].concat());
 
-        let children = vec![chunk(b"mtfi", &chunk(b"mtag", &[index, tags, chunk(b"cash", &[]), chunk(b"blok", &blok_body)].concat()))];
+        let children = vec![chunk(*b"mtfi", &chunk(*b"mtag", &[index, tags, chunk(*b"cash", &[]), chunk(*b"blok", &blok_body)].concat()))];
         let (cache, dir) = open("synthetic", &blob_index(&children));
         let mut blob = vec![0u8; 512];
         blob.extend_from_slice(&tag_bytes);
@@ -854,7 +854,7 @@ mod malformed {
             stale.wide_block_index ^= 1 << 16;
             assert!(cache.resolve_tag_block(&stale).is_none());
             assert!(matches!(cache.read_tag(&stale), Err(TagReadError::TagHasNoDataInCache { .. })));
-            let mut other_partition = entry.clone();
+            let mut other_partition = entry;
             other_partition.wide_block_index ^= 1 << 48;
             assert!(cache.resolve_tag_block(&other_partition).is_none());
             Ok::<(), TagReadError>(())

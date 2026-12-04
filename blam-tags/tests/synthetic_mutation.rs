@@ -224,9 +224,9 @@ fn run_worker(game: &str, deadline: Duration) -> Result<String, String> {
         // The first line follows libtest's "test mutation_worker ... ".
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(at) = line.find("case ") {
-                *last.lock().unwrap() = line[at..].to_owned();
+                line[at..].clone_into(&mut last.lock().unwrap());
             } else if let Some(at) = line.find("done ") {
-                done = line[at..].to_owned();
+                line[at..].clone_into(&mut done);
             }
         }
         done

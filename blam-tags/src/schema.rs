@@ -453,7 +453,7 @@ impl TagLayout {
         // build so the layout describes them.
         fold_template_bases(&mut schema, defs_dir);
 
-        let layout = build_layout_from_schema(schema, defs_dir)?;
+        let layout = build_layout_from_schema(&schema, defs_dir)?;
         Ok((layout, meta))
     }
 }
@@ -975,7 +975,7 @@ fn tmpl_expansion_size(defs_dir: &Path, target_tag: &str) -> u32 {
 }
 
 fn build_layout_from_schema(
-    schema: TagSchema,
+    schema: &TagSchema,
     defs_dir: &Path,
 ) -> Result<TagLayout, TagSchemaError> {
     let _ = parse_group_tag(&schema.tag)?; // validate early
@@ -1163,7 +1163,7 @@ fn build_layout_from_schema(
                     }
                 }
             } else {
-                resolve_field_definition(field, info.ty, &schema)?
+                resolve_field_definition(field, info.ty, schema)?
             };
 
             fields.push(TagFieldLayout {

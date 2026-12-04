@@ -135,7 +135,7 @@ fn decode_xbox_pair(bytes: &[u8], ch: usize) -> Vec<Vec<i16>> {
 
 /// Interleave per-channel sample buffers (truncated to the shortest) into a
 /// single [`DecodedPcm`].
-fn interleave(per_channel: Vec<Vec<i16>>, sample_rate: u32) -> Result<DecodedPcm, String> {
+fn interleave(per_channel: &[Vec<i16>], sample_rate: u32) -> Result<DecodedPcm, String> {
     let ch = per_channel.len();
     let frames = per_channel.iter().map(Vec::len).min().unwrap_or(0);
     if frames == 0 {
@@ -143,7 +143,7 @@ fn interleave(per_channel: Vec<Vec<i16>>, sample_rate: u32) -> Result<DecodedPcm
     }
     let mut samples = Vec::with_capacity(frames * ch);
     for i in 0..frames {
-        for channel in &per_channel {
+        for channel in per_channel {
             samples.push(channel[i]);
         }
     }
@@ -167,7 +167,7 @@ fn interleave(per_channel: Vec<Vec<i16>>, sample_rate: u32) -> Result<DecodedPcm
 pub fn decode_xbox_adpcm(bytes: &[u8], channels: u16, sample_rate: u32) -> Result<DecodedPcm, String> {
     let ch = channels.max(1) as usize;
     if ch <= 2 {
-        return interleave(decode_xbox_pair(bytes, ch), sample_rate);
+        return interleave(&decode_xbox_pair(bytes, ch), sample_rate);
     }
     let mut channel_bytes: Vec<Vec<u8>> = vec![Vec::new(); ch];
     for (w, word) in bytes.as_chunks::<2>().0.iter().enumerate() {
@@ -177,7 +177,7 @@ pub fn decode_xbox_adpcm(bytes: &[u8], channels: u16, sample_rate: u32) -> Resul
     for buf in &channel_bytes {
         per_channel.push(decode_xbox_pair(buf, 1).pop().unwrap_or_default());
     }
-    interleave(per_channel, sample_rate)
+    interleave(&per_channel, sample_rate)
 }
 
 /// Reinterpret raw interleaved 16-bit PCM (H2 "none" compression) as samples.

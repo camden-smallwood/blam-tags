@@ -20,17 +20,17 @@ fn baseline_bytes() -> Vec<u8> {
 /// Source-literal → on-disk byte order. The lib stores 4-byte
 /// signatures as BE-packed u32s (`from_be_bytes`) and writes them
 /// little-endian (`to_le_bytes`), which reverses the bytes on disk.
-fn on_disk(sig: &[u8; 4]) -> [u8; 4] {
+fn on_disk(sig: [u8; 4]) -> [u8; 4] {
     [sig[3], sig[2], sig[1], sig[0]]
 }
 
 /// Locate the first occurrence of a source-literal signature on disk.
-fn find_sig(bytes: &[u8], sig: &[u8; 4]) -> usize {
+fn find_sig(bytes: &[u8], sig: [u8; 4]) -> usize {
     let needle = on_disk(sig);
     bytes.windows(4).position(|w| w == needle).unwrap_or_else(|| {
         panic!(
             "signature {:?} (on-disk {:?}) not found",
-            std::str::from_utf8(sig).unwrap_or("?"),
+            std::str::from_utf8(&sig).unwrap_or("?"),
             std::str::from_utf8(&needle).unwrap_or("?"),
         )
     })
@@ -63,8 +63,8 @@ fn truncated_tag_surfaces_io_error() {
 #[test]
 fn bad_blam_signature() {
     let mut bytes = baseline_bytes();
-    let pos = find_sig(&bytes, b"BLAM");
-    bytes[pos..pos + 4].copy_from_slice(&on_disk(b"XXXX"));
+    let pos = find_sig(&bytes, *b"BLAM");
+    bytes[pos..pos + 4].copy_from_slice(&on_disk(*b"XXXX"));
     let err = TagFile::read_from_bytes(&bytes).expect_err("bad BLAM must error");
     let TagReadError::BadChunkSignature { expected, got, .. } = err else {
         panic!("expected BadChunkSignature, got {err:?}");
@@ -76,8 +76,8 @@ fn bad_blam_signature() {
 #[test]
 fn bad_outer_tag_signature() {
     let mut bytes = baseline_bytes();
-    let pos = find_sig(&bytes, b"tag!");
-    bytes[pos..pos + 4].copy_from_slice(&on_disk(b"yyyy"));
+    let pos = find_sig(&bytes, *b"tag!");
+    bytes[pos..pos + 4].copy_from_slice(&on_disk(*b"yyyy"));
     let err = TagFile::read_from_bytes(&bytes).expect_err("bad tag! must error");
     let TagReadError::BadChunkSignature { expected, got, .. } = err else {
         panic!("expected BadChunkSignature, got {err:?}");
@@ -89,8 +89,8 @@ fn bad_outer_tag_signature() {
 #[test]
 fn bad_blay_signature() {
     let mut bytes = baseline_bytes();
-    let pos = find_sig(&bytes, b"blay");
-    bytes[pos..pos + 4].copy_from_slice(&on_disk(b"zzzz"));
+    let pos = find_sig(&bytes, *b"blay");
+    bytes[pos..pos + 4].copy_from_slice(&on_disk(*b"zzzz"));
     let err = TagFile::read_from_bytes(&bytes).expect_err("bad blay must error");
     let TagReadError::BadChunkSignature { expected, got, .. } = err else {
         panic!("expected BadChunkSignature, got {err:?}");
@@ -104,7 +104,7 @@ fn bad_blay_chunk_version() {
     let mut bytes = baseline_bytes();
     // blay chunk-header version sits 4 bytes after the signature
     // (sig + version + size little-endian u32s).
-    let pos = find_sig(&bytes, b"blay");
+    let pos = find_sig(&bytes, *b"blay");
     bytes[pos + 4..pos + 8].copy_from_slice(&99u32.to_le_bytes());
     let err = TagFile::read_from_bytes(&bytes).expect_err("bad blay version must error");
     let TagReadError::BadChunkVersion { chunk, version } = err else {
@@ -121,7 +121,7 @@ fn unsupported_layout_payload_version() {
     // 24-byte payload header is `root_data_size (4) + guid (16) +
     // version (4)`, so the payload `version` field sits 12 + 4 + 16
     // = 32 bytes after the start of the blay chunk-header signature.
-    let pos = find_sig(&bytes, b"blay");
+    let pos = find_sig(&bytes, *b"blay");
     let version_offset = pos + 12 + 4 + 16;
     bytes[version_offset..version_offset + 4].copy_from_slice(&7u32.to_le_bytes());
     let err = TagFile::read_from_bytes(&bytes).expect_err("bad payload version must error");
@@ -137,7 +137,7 @@ fn count_mismatch_on_str_chunk() {
     // Find str* chunk and bump its declared size so it disagrees
     // with the count in the layout header. str* size lives 8 bytes
     // after the signature.
-    let pos = find_sig(&bytes, b"str*");
+    let pos = find_sig(&bytes, *b"str*");
     let size_offset = pos + 8;
     let original_size = u32::from_le_bytes(bytes[size_offset..size_offset + 4].try_into().unwrap());
     let bogus = original_size.wrapping_add(123);
@@ -159,8 +159,8 @@ fn count_mismatch_on_str_chunk() {
 #[test]
 fn bad_tgly_chunk_signature() {
     let mut bytes = baseline_bytes();
-    let pos = find_sig(&bytes, b"tgly");
-    bytes[pos..pos + 4].copy_from_slice(&on_disk(b"qqqq"));
+    let pos = find_sig(&bytes, *b"tgly");
+    bytes[pos..pos + 4].copy_from_slice(&on_disk(*b"qqqq"));
     let err = TagFile::read_from_bytes(&bytes).expect_err("bad tgly must error");
     let TagReadError::BadChunkSignature { expected, got, .. } = err else {
         panic!("expected BadChunkSignature, got {err:?}");
@@ -175,7 +175,7 @@ fn unknown_top_level_chunk_signature() {
     // unhandled-signature path in TagFile::read.
     let mut bytes = baseline_bytes();
     // Chunk header: 4-byte sig + 4-byte version + 4-byte size = 12 bytes.
-    bytes.extend_from_slice(&on_disk(b"junk"));
+    bytes.extend_from_slice(&on_disk(*b"junk"));
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&0u32.to_le_bytes());
     let err = TagFile::read_from_bytes(&bytes).expect_err("unknown chunk must error");

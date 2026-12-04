@@ -95,7 +95,7 @@ enum Val<'a> {
 
 impl ElementLabels {
     /// The entry's text for `here`, or `None` when no alternative applies.
-    pub(super) fn evaluate_entry(&self, ctx: &Context, entry: &Entry, here: &Here<'_>) -> Option<String> {
+    pub(super) fn evaluate_entry(&self, ctx: Context, entry: &Entry, here: &Here<'_>) -> Option<String> {
         let mut text = self.first_that_applies(ctx, entry, here, entry.alternatives.as_ref()?)?;
         if let Some(max) = entry.max_length
             && let Some((cut, _)) = text.char_indices().nth(max)
@@ -105,7 +105,7 @@ impl ElementLabels {
         Some(text)
     }
 
-    fn first_that_applies(&self, ctx: &Context, entry: &Entry, here: &Here<'_>, alternatives: &[Alternative]) -> Option<String> {
+    fn first_that_applies(&self, ctx: Context, entry: &Entry, here: &Here<'_>, alternatives: &[Alternative]) -> Option<String> {
         for alternative in alternatives {
             let applies = match (&alternative.when, &alternative.join) {
                 (Some(cond), _) => self.holds(ctx, entry, here, &self.element_base(here), cond),
@@ -143,7 +143,7 @@ impl ElementLabels {
         base
     }
 
-    fn render_template(&self, ctx: &Context, entry: &Entry, here: &Here<'_>, template: &Template) -> String {
+    fn render_template(&self, ctx: Context, entry: &Entry, here: &Here<'_>, template: &Template) -> String {
         let base = self.element_base(here);
         let mut out = String::new();
         for piece in &template.pieces {
@@ -158,7 +158,7 @@ impl ElementLabels {
         out
     }
 
-    fn all_slots_set(&self, ctx: &Context, entry: &Entry, here: &Here<'_>, template: &Template) -> bool {
+    fn all_slots_set(&self, ctx: Context, entry: &Entry, here: &Here<'_>, template: &Template) -> bool {
         let base = self.element_base(here);
         template.pieces.iter().all(|piece| match piece {
             Piece::Text(_) => true,
@@ -166,11 +166,11 @@ impl ElementLabels {
         })
     }
 
-    fn slot_value<'a>(&self, ctx: &Context, entry: &Entry, here: &Here<'a>, base: &[TagStruct<'a>], slot: &Slot) -> Val<'a> {
+    fn slot_value<'a>(&self, ctx: Context, entry: &Entry, here: &Here<'a>, base: &[TagStruct<'a>], slot: &Slot) -> Val<'a> {
         self.expr_value(ctx, entry, here, base, &slot.expr)
     }
 
-    fn expr_value<'a>(&self, ctx: &Context, entry: &Entry, here: &Here<'a>, base: &[TagStruct<'a>], expr: &Expr) -> Val<'a> {
+    fn expr_value<'a>(&self, ctx: Context, entry: &Entry, here: &Here<'a>, base: &[TagStruct<'a>], expr: &Expr) -> Val<'a> {
         match expr {
             Expr::Number(n) => Val::Number(*n),
             Expr::Hash(hash) => {
@@ -206,7 +206,7 @@ impl ElementLabels {
     }
 
     /// Every value `path` reaches (more than one only through `[*]`).
-    fn path_values<'a>(&self, ctx: &Context, entry: &Entry, here: &Here<'a>, base: &[TagStruct<'a>], path: &Path) -> Vec<Val<'a>> {
+    fn path_values<'a>(&self, ctx: Context, entry: &Entry, here: &Here<'a>, base: &[TagStruct<'a>], path: &Path) -> Vec<Val<'a>> {
         if path.then.is_some() {
             // Following a reference into another tag needs a way to open it,
             // which the context doesn't carry yet.
@@ -228,7 +228,7 @@ impl ElementLabels {
 
     fn walk<'a>(
         &self,
-        ctx: &Context,
+        ctx: Context,
         entry: &Entry,
         here: &Here<'a>,
         holders: Vec<TagStruct<'a>>,
@@ -316,7 +316,7 @@ impl ElementLabels {
         }
     }
 
-    fn holds(&self, ctx: &Context, entry: &Entry, here: &Here<'_>, base: &[TagStruct<'_>], cond: &Cond) -> bool {
+    fn holds(&self, ctx: Context, entry: &Entry, here: &Here<'_>, base: &[TagStruct<'_>], cond: &Cond) -> bool {
         match cond {
             Cond::Or(parts) => parts.iter().any(|c| self.holds(ctx, entry, here, base, c)),
             Cond::And(parts) => parts.iter().all(|c| self.holds(ctx, entry, here, base, c)),
@@ -393,7 +393,7 @@ impl ElementLabels {
         }
     }
 
-    fn operand_value<'a>(&self, ctx: &Context, entry: &Entry, here: &Here<'a>, base: &[TagStruct<'a>], operand: &Operand) -> (Val<'a>, Option<Slot>) {
+    fn operand_value<'a>(&self, ctx: Context, entry: &Entry, here: &Here<'a>, base: &[TagStruct<'a>], operand: &Operand) -> (Val<'a>, Option<Slot>) {
         match operand {
             // A `{slot}` is the element being labelled; a bare path is the
             // candidate element of a predicate or `any()`.
@@ -406,7 +406,7 @@ impl ElementLabels {
         }
     }
 
-    fn operand_number(&self, ctx: &Context, entry: &Entry, here: &Here<'_>, base: &[TagStruct<'_>], operand: &Operand) -> Option<f64> {
+    fn operand_number(&self, ctx: Context, entry: &Entry, here: &Here<'_>, base: &[TagStruct<'_>], operand: &Operand) -> Option<f64> {
         let (value, slot) = self.operand_value(ctx, entry, here, base, operand);
         match slot {
             Some(slot) if slot.filters.contains(&Filter::Count) => match value {
@@ -417,7 +417,7 @@ impl ElementLabels {
         }
     }
 
-    fn operand_text(&self, ctx: &Context, entry: &Entry, here: &Here<'_>, base: &[TagStruct<'_>], operand: &Operand) -> Option<String> {
+    fn operand_text(&self, ctx: Context, entry: &Entry, here: &Here<'_>, base: &[TagStruct<'_>], operand: &Operand) -> Option<String> {
         let (value, slot) = self.operand_value(ctx, entry, here, base, operand);
         if matches!(value, Val::Unset) {
             return None;
@@ -464,7 +464,7 @@ impl ElementLabels {
         element.map(|_| (chain[..=depth].to_vec(), block))
     }
 
-    fn render(&self, ctx: &Context, entry: &Entry, value: &Val<'_>, slot: &Slot) -> String {
+    fn render(&self, ctx: Context, entry: &Entry, value: &Val<'_>, slot: &Slot) -> String {
         // Filters that read the field itself rather than its formatted value.
         if let Val::Field { field, chain } = value {
             for filter in &slot.filters {

@@ -281,7 +281,7 @@ fn sort_layer_and_single_pass_follow_the_shader() {
     assert_eq!(baked.sort_layer, 2, "an invalid layer is normal outside screen materials");
     assert_ne!(baked.flags & postprocess_flags::FORCE_SINGLE_PASS, 0);
 
-    let mut lit = single.clone();
+    let mut lit = single;
     lit.vertex_shader_hashes[7] = vec![678];
     let mut screen = material(Vec::new());
     screen.shader = "shaders\\material_shaders\\screen\\tint_alpha".to_owned();

@@ -3051,7 +3051,7 @@ where
             // contiguous raw span; sum the subpart counts as u32 because the
             // part-level `index count` is an i16 that overflows on large meshes
             // (the bug the 2026-06-07 per-subpart pass worked around).
-            indices = raw_index_list.clone();
+            indices.clone_from(&raw_index_list);
             let n = indices.len() as u32;
             for pi in 0..parts_block.len() {
                 let part = parts_block.element(pi).unwrap();

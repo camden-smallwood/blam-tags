@@ -528,7 +528,7 @@ pub fn split_oversized_sections(
                     None => {
                         let src = &jms.materials[old as usize];
                         let mut label = MaterialLabel::parse(&src.material_name);
-                        label.region = new_region.clone();
+                        label.region.clone_from(&new_region);
                         let created = JmsMaterial {
                             name: src.name.clone(),
                             material_name: label.to_label(),

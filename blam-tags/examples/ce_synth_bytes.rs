@@ -109,7 +109,7 @@ fn main() {
             {
                 let mut buffer = Cursor::new(Vec::new());
                 let mut store = StoreEntry::default();
-                if shipped.clone().serialize(&mut buffer, &mut store, HV).is_ok() {
+                if shipped.serialize(&mut buffer, &mut store, HV).is_ok() {
                     let mut round = buffer.into_inner();
                     round.extend_from_slice(&shipped_bytes[shipped.summary.header_size as usize..]);
                     if round == shipped_bytes {

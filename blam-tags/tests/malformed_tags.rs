@@ -70,7 +70,7 @@ fn baseline() -> Vec<u8> {
 }
 
 /// Source-literal signature to its on-disk (little-endian) bytes.
-fn on_disk(signature: &[u8; 4]) -> [u8; 4] {
+fn on_disk(signature: [u8; 4]) -> [u8; 4] {
     [signature[3], signature[2], signature[1], signature[0]]
 }
 
@@ -213,7 +213,7 @@ fn a_block_count_larger_than_the_file_allocates_nothing_for_it() {
     let mut bytes = baseline();
     let bdat = chunk_end(&bytes, BLAY);
     let tgbl = bdat + 12;
-    assert_eq!(bytes[tgbl..tgbl + 4], on_disk(b"tgbl"));
+    assert_eq!(bytes[tgbl..tgbl + 4], on_disk(*b"tgbl"));
     put_u32(&mut bytes, tgbl + 12, u32::MAX);
 
     let (result, largest) = read(&bytes);
@@ -225,7 +225,7 @@ fn a_block_count_larger_than_the_file_allocates_nothing_for_it() {
 #[test]
 fn a_leaf_chunk_larger_than_the_file_allocates_nothing_for_it() {
     let mut bytes = baseline();
-    let tgsi = bytes.windows(4).position(|w| w == on_disk(b"tgsi")).expect("a string id chunk");
+    let tgsi = bytes.windows(4).position(|w| w == on_disk(*b"tgsi")).expect("a string id chunk");
     put_u32(&mut bytes, tgsi + 8, u32::MAX - 64);
 
     let (result, largest) = read(&bytes);
@@ -242,7 +242,7 @@ fn a_string_table_larger_than_the_file_allocates_nothing_for_it() {
     // whose second word (after the root block index) is the string data size.
     let string_data_size = BLAY + 12 + 24 + 4;
     let original = u32_at(&bytes, string_data_size);
-    let str_chunk = bytes.windows(4).position(|w| w == on_disk(b"str*")).expect("str*");
+    let str_chunk = bytes.windows(4).position(|w| w == on_disk(*b"str*")).expect("str*");
     assert_eq!(u32_at(&bytes, str_chunk + 8), original);
     put_u32(&mut bytes, string_data_size, u32::MAX - 64);
     put_u32(&mut bytes, str_chunk + 8, u32::MAX - 64);
@@ -257,7 +257,7 @@ fn a_string_table_larger_than_the_file_allocates_nothing_for_it() {
 fn a_field_count_larger_than_the_file_allocates_nothing_for_it() {
     let mut bytes = baseline();
     let field_count = BLAY + 12 + 24 + 4 * 8;
-    let gras = bytes.windows(4).position(|w| w == on_disk(b"gras")).expect("gras");
+    let gras = bytes.windows(4).position(|w| w == on_disk(*b"gras")).expect("gras");
     assert_eq!(u32_at(&bytes, gras + 8), 12 * u32_at(&bytes, field_count));
     put_u32(&mut bytes, field_count, 0x1000_0000);
     put_u32(&mut bytes, gras + 8, 0xC000_0000);
@@ -277,10 +277,10 @@ fn an_empty_root_block_is_refused() {
 
     let mut out = bytes[..bdat].to_vec();
     // bdat (version 1) holding a tgbl of no elements: count and flags only.
-    out.extend_from_slice(&on_disk(b"bdat"));
+    out.extend_from_slice(&on_disk(*b"bdat"));
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&20u32.to_le_bytes());
-    out.extend_from_slice(&on_disk(b"tgbl"));
+    out.extend_from_slice(&on_disk(*b"tgbl"));
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&8u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
@@ -310,9 +310,9 @@ fn nested_blocks(levels: usize) -> Vec<u8> {
     let tgbl_end = chunk_end(&bytes, tgbl);
     let element_size = layout.struct_layouts[root].size;
     let tgst = tgbl + 20 + element_size;
-    assert_eq!(bytes[tgst..tgst + 4], on_disk(b"tgst"));
+    assert_eq!(bytes[tgst..tgst + 4], on_disk(*b"tgst"));
     let inner = tgbl_end - 20; // the empty camera settings tgbl: 12 + count + flags
-    assert_eq!(bytes[inner..inner + 4], on_disk(b"tgbl"));
+    assert_eq!(bytes[inner..inner + 4], on_disk(*b"tgbl"));
     let leaves = &bytes[tgst + 12..inner];
     let head = &bytes[tgbl + 12..tgst]; // count, flags, raw
 
@@ -320,11 +320,11 @@ fn nested_blocks(levels: usize) -> Vec<u8> {
     for _ in 0..levels {
         let tgst_size = (leaves.len() + level.len()) as u32;
         let mut next = Vec::with_capacity(level.len() + 64 + element_size);
-        next.extend_from_slice(&on_disk(b"tgbl"));
+        next.extend_from_slice(&on_disk(*b"tgbl"));
         next.extend_from_slice(&0u32.to_le_bytes());
         next.extend_from_slice(&((head.len() + 12) as u32 + tgst_size).to_le_bytes());
         next.extend_from_slice(head);
-        next.extend_from_slice(&on_disk(b"tgst"));
+        next.extend_from_slice(&on_disk(*b"tgst"));
         next.extend_from_slice(&tgst_size.to_le_bytes());
         next.extend_from_slice(&tgst_size.to_le_bytes());
         next.extend_from_slice(leaves);
@@ -333,7 +333,7 @@ fn nested_blocks(levels: usize) -> Vec<u8> {
     }
 
     let mut out = bytes[..bdat].to_vec();
-    out.extend_from_slice(&on_disk(b"bdat"));
+    out.extend_from_slice(&on_disk(*b"bdat"));
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&(level.len() as u32).to_le_bytes());
     out.extend_from_slice(&level);

@@ -129,7 +129,7 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
-    fn problem(&mut self, message: String) {
+    fn problem(&mut self, message: &str) {
         self.problems.push(format!("{}/{}: {message}", self.file, self.key));
     }
 
@@ -142,7 +142,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            Err(error) => self.problem(format!("{text:?}: {error}")),
+            Err(error) => self.problem(&format!("{text:?}: {error}")),
         }
     }
 
@@ -152,18 +152,18 @@ impl Checker<'_> {
                 let base = self.element_struct.clone();
                 self.cond(&cond, &base);
             }
-            Err(error) => self.problem(format!("when {text:?}: {error}")),
+            Err(error) => self.problem(&format!("when {text:?}: {error}")),
         }
     }
 
     fn slot(&mut self, slot: &Slot) {
         for filter in &slot.filters {
             match filter {
-                Filter::Map(name) if !self.maps.contains(name) => self.problem(format!("no map `{name}`")),
+                Filter::Map(name) if !self.maps.contains(name) => self.problem(&format!("no map `{name}`")),
                 Filter::Map(name) => {
                     self.used_maps.insert(name.clone());
                 }
-                Filter::Enum(name) if !self.schema.enums.contains(name) => self.problem(format!("no enum `{name}`")),
+                Filter::Enum(name) if !self.schema.enums.contains(name) => self.problem(&format!("no enum `{name}`")),
                 _ => {}
             }
         }
@@ -233,7 +233,7 @@ impl Checker<'_> {
             };
             let Some(fields) = self.schema.fields(self.file, &current) else { return Reached::Unknown };
             let Some((_, ty, definition)) = fields.iter().find(|(clean, _, _)| clean == name).cloned() else {
-                self.problem(format!("no field `{name}` in {current}"));
+                self.problem(&format!("no field `{name}` in {current}"));
                 return Reached::Unknown;
             };
             let inner = match (ty.as_str(), &definition) {
@@ -259,7 +259,7 @@ impl Checker<'_> {
                 Some(next) => current = next,
                 None if last => return Reached::Field,
                 None => {
-                    self.problem(format!("`{name}` in {current} is a {ty}, not a container"));
+                    self.problem(&format!("`{name}` in {current} is a {ty}, not a container"));
                     return Reached::Unknown;
                 }
             }

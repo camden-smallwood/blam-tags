@@ -53,7 +53,7 @@ pub fn run(
     show_all: bool,
     full: bool,
     json_output: bool,
-    filters: InspectFilters,
+    filters: &InspectFilters,
 ) -> Result<()> {
     let nav_path = ctx.nav.join("/");
     let resolved = path.map(|p| ctx.resolve_path(p));
@@ -75,9 +75,9 @@ pub fn run(
                 .with_context(|| format!("nav path '{}' does not resolve to a struct", nav_path))?
         };
         if json_output {
-            println!("{}", serde_json::to_string_pretty(&struct_to_json(ctx, target, &filters, show_all, full))?);
+            println!("{}", serde_json::to_string_pretty(&struct_to_json(ctx, target, filters, show_all, full))?);
         } else {
-            print_via_walker(ctx, target, &filters, show_all, full);
+            print_via_walker(ctx, target, filters, show_all, full);
         }
         return Ok(());
     }
@@ -94,9 +94,9 @@ pub fn run(
         && let Some(target) = root.descend(p)
     {
         if json_output {
-            println!("{}", serde_json::to_string_pretty(&struct_to_json(ctx, target, &filters, show_all, full))?);
+            println!("{}", serde_json::to_string_pretty(&struct_to_json(ctx, target, filters, show_all, full))?);
         } else {
-            print_via_walker(ctx, target, &filters, show_all, full);
+            print_via_walker(ctx, target, filters, show_all, full);
         }
         return Ok(());
     }
@@ -105,16 +105,16 @@ pub fn run(
 
     if let Some(nested) = field.as_struct() {
         if json_output {
-            println!("{}", serde_json::to_string_pretty(&struct_to_json(ctx, nested, &filters, show_all, full))?);
+            println!("{}", serde_json::to_string_pretty(&struct_to_json(ctx, nested, filters, show_all, full))?);
         } else {
-            print_via_walker(ctx, nested, &filters, show_all, full);
+            print_via_walker(ctx, nested, filters, show_all, full);
         }
     } else if let Some(block) = field.as_block() {
-        print_block(ctx, block, p, json_output, &filters, show_all, full)?;
+        print_block(ctx, block, p, json_output, filters, show_all, full)?;
     } else if let Some(array) = field.as_array() {
-        print_array(ctx, array, p, json_output, &filters, show_all, full)?;
+        print_array(ctx, array, p, json_output, filters, show_all, full)?;
     } else if let Some(resource) = field.as_resource() {
-        print_resource(ctx, resource, p, json_output, &filters, show_all, full)?;
+        print_resource(ctx, resource, p, json_output, filters, show_all, full)?;
     } else {
         anyhow::bail!("field '{}' is not a struct, block, array, or pageable_resource", p);
     }

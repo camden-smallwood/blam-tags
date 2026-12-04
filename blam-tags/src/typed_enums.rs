@@ -181,7 +181,7 @@ impl_tag_int!(i8, i16, i32, u8, u16, u32);
 
 /// The canonical discriminant of a variant as a `u64` (its bit/option index).
 #[inline]
-fn discriminant<T: ToPrimitive>(v: T) -> u64 {
+fn discriminant<T: ToPrimitive + Copy>(v: T) -> u64 {
     v.to_u64().expect("enum discriminant must fit in u64")
 }
 

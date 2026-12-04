@@ -40,7 +40,7 @@ fn blobs(tag: &TagFile) -> BTreeMap<String, usize> {
         for field in value.fields() {
             let name = field.name().to_owned();
             let path = if prefix.is_empty() {
-                name.clone()
+                name
             } else {
                 format!("{prefix}/{name}")
             };
@@ -72,7 +72,7 @@ fn data_definition_names(tag: &TagFile) -> BTreeMap<String, String> {
         for field in value.fields() {
             let name = field.name().to_owned();
             let path = if prefix.is_empty() {
-                name.clone()
+                name
             } else {
                 format!("{prefix}/{name}")
             };
@@ -936,8 +936,8 @@ fn report_particle_rmdf_categories_on_both_sides() {
                     .fields()
                     .find(|f| f.name().to_ascii_lowercase().contains("name"))
                     .and_then(|f| match f.value() {
-                        Some(TagFieldData::StringId(s)) => Some(s.string.clone()),
-                        Some(TagFieldData::OldStringId(s)) => Some(s.string.clone()),
+                        Some(TagFieldData::StringId(s)) => Some(s.string),
+                        Some(TagFieldData::OldStringId(s)) => Some(s.string),
                         _ => None,
                     })
                     .unwrap_or_else(|| "?".to_owned());
@@ -1089,8 +1089,8 @@ fn report_the_tenth_particle_option_category() {
                         .element(index)
                         .and_then(|o| {
                             o.fields().find_map(|f| match f.value() {
-                                Some(TagFieldData::StringId(s)) => Some(s.string.clone()),
-                                Some(TagFieldData::OldStringId(s)) => Some(s.string.clone()),
+                                Some(TagFieldData::StringId(s)) => Some(s.string),
+                                Some(TagFieldData::OldStringId(s)) => Some(s.string),
                                 _ => None,
                             })
                         })

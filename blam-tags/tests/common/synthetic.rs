@@ -263,23 +263,23 @@ impl Filler {
 /// field by field: `(path, Debug of the value)`.
 pub fn dump(tag: &TagFile) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    dump_struct(&tag.root(), String::new(), &mut out);
+    dump_struct(&tag.root(), "", &mut out);
     out
 }
 
-fn dump_struct(element: &TagStruct<'_>, prefix: String, out: &mut Vec<(String, String)>) {
+fn dump_struct(element: &TagStruct<'_>, prefix: &str, out: &mut Vec<(String, String)>) {
     for (ordinal, field) in element.fields().enumerate() {
         let path = format!("{prefix}/{ordinal}:{}", field.name());
         match field.field_type() {
             TagFieldType::Struct => {
                 if let Some(child) = field.as_struct() {
-                    dump_struct(&child, path, out);
+                    dump_struct(&child, &path, out);
                 }
             }
             TagFieldType::Array => {
                 if let Some(array) = field.as_array() {
                     for (i, element) in array.iter().enumerate() {
-                        dump_struct(&element, format!("{path}[{i}]"), out);
+                        dump_struct(&element, &format!("{path}[{i}]"), out);
                     }
                 }
             }
@@ -287,13 +287,13 @@ fn dump_struct(element: &TagStruct<'_>, prefix: String, out: &mut Vec<(String, S
                 if let Some(block) = field.as_block() {
                     out.push((format!("{path}#len"), block.len().to_string()));
                     for (i, element) in block.iter().enumerate() {
-                        dump_struct(&element, format!("{path}[{i}]"), out);
+                        dump_struct(&element, &format!("{path}[{i}]"), out);
                     }
                 }
             }
             TagFieldType::PageableResource => {
                 if let Some(payload) = field.as_resource().and_then(|r| r.as_struct()) {
-                    dump_struct(&payload, format!("{path}@"), out);
+                    dump_struct(&payload, &format!("{path}@"), out);
                 }
             }
             _ => out.push((path, format!("{:?}", field.value()))),

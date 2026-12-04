@@ -310,7 +310,7 @@ impl LoadedTag {
         let target = self.save(dest)?;
         let redirected = target != source;
         if redirected && self.defer {
-            self.path = target.clone();
+            self.path.clone_from(&target);
         }
         Ok(Commit { target, redirected })
     }

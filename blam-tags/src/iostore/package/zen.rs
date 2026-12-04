@@ -1296,8 +1296,8 @@ impl FZenPackageHeader {
         }
 
         // Write imported package IDs and shader map IDs into the store entry
-        store_entry.imported_packages = self.imported_packages.clone();
-        store_entry.shader_map_hashes = self.shader_map_hashes.clone();
+        store_entry.imported_packages.clone_from(&self.imported_packages);
+        store_entry.shader_map_hashes.clone_from(&self.shader_map_hashes);
 
         let mut legacy_external_arcs_serialized_offsets: Vec<u64> = Vec::new();
 

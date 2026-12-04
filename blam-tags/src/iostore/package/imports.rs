@@ -652,7 +652,7 @@ mod edit_corpus {
                     object_hash: public_export_hash("BP_EmptyActor_C"),
                 };
                 let Some(new_bytes) =
-                    rebuild(&header, &payloads, &export, &class, &usmap, target.clone())
+                    rebuild(&header, &payloads, &export, &class, &usmap, target)
                 else {
                     if failures.len() < 8 {
                         failures.push(format!("{}: edited rebuild failed", entry.path));
@@ -1048,7 +1048,7 @@ mod new_package_corpus {
             }
         }
         let (template, tag_bytes, donor_header) = donor.expect("a biped donor with imports");
-        let donor_packages = donor_header.imported_package_names.clone();
+        let donor_packages = donor_header.imported_package_names;
         assert!(!donor_packages.is_empty());
         println!("donor imports: {donor_packages:?}");
 

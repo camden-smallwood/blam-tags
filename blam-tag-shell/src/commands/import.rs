@@ -70,6 +70,7 @@ impl Kind {
 
 /// What `import` was asked to do: the source file, where the tag goes, the
 /// importer to use, and its options.
+#[derive(Clone, Copy)]
 pub struct ImportRequest<'a> {
     pub source: &'a str,
     pub output: Option<&'a str>,

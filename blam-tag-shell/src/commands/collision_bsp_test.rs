@@ -39,7 +39,7 @@ pub fn run(input: &str, rays: Option<usize>, verbose: bool) -> Result<()> {
     let targets = if path.is_dir() {
         walk(&path)
     } else {
-        vec![path.clone()]
+        vec![path]
     };
     if targets.is_empty() {
         return Err(anyhow!("no collision_model tags under {input}"));

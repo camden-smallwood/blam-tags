@@ -506,7 +506,7 @@ impl<'a> Animation<'a> {
                     read_packed_data_sizes(&metadata)
                 };
                 if movement_type.is_none() {
-                    movement_type = frame_info_type.clone();
+                    movement_type.clone_from(&frame_info_type);
                 }
                 if checksum.is_none() {
                     checksum = metadata.read_int_any("production checksum").map(|v| v as i32);
@@ -878,7 +878,7 @@ fn read_h2_data_sizes(anim: &TagStruct<'_>) -> Option<PackedDataSizes> {
     if let Some(s) = anim.field("data sizes").and_then(|f| f.as_struct())
         .or_else(|| anim.fields().find_map(|f| f.as_struct()))
     {
-        let vals: Vec<i64> = s.fields().filter_map(|f| int_value(f.value()?)).collect();
+        let vals: Vec<i64> = s.fields().filter_map(|f| int_value(&f.value()?)).collect();
         if vals.len() >= 7 {
             let (static_flags, animated_flags, movement, pill, static_data, uncompressed, compressed) =
                 (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6]);
@@ -902,8 +902,8 @@ fn read_h2_data_sizes(anim: &TagStruct<'_>) -> Option<PackedDataSizes> {
 /// Extract an integer from any integer-shaped [`TagFieldData`] variant.
 /// Used to read the Halo 2 `data sizes` struct's *unnamed* fields by
 /// position (where [`TagStruct::read_int_any`]'s name lookup can't help).
-pub(crate) fn int_value(v: TagFieldData) -> Option<i64> {
-    Some(match v {
+pub(crate) fn int_value(v: &TagFieldData) -> Option<i64> {
+    Some(match *v {
         TagFieldData::CharInteger(x) => x as i64,
         TagFieldData::ShortInteger(x) => x as i64,
         TagFieldData::LongInteger(x) => x as i64,

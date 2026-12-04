@@ -227,8 +227,8 @@ impl fmt::Display for TagReadError {
             Self::BadChunkSignature { offset, expected, got } => write!(
                 f,
                 "bad chunk signature at offset 0x{offset:X}: expected {}, got {}",
-                show_sig(expected),
-                show_sig(got),
+                show_sig(*expected),
+                show_sig(*got),
             ),
             Self::BadChunkVersion { chunk, version } => {
                 write!(f, "{chunk:?} chunk has unsupported version {version}")
@@ -259,12 +259,12 @@ impl fmt::Display for TagReadError {
             Self::UnknownSubChunkSignature { context, signature } => write!(
                 f,
                 "unknown sub-chunk signature {} in {context}",
-                show_sig(signature),
+                show_sig(*signature),
             ),
             Self::TagHasNoDataInCache { name, group } => write!(
                 f,
                 "the build lists {} {name} but kept none of its bytes to read",
-                show_sig(group),
+                show_sig(*group),
             ),
             Self::InvalidUtf8 { context } => {
                 write!(f, "invalid UTF-8 in {context}")
@@ -280,7 +280,7 @@ impl fmt::Display for TagReadError {
             Self::DuplicateOptionalStream { signature } => write!(
                 f,
                 "duplicate optional stream {} — tags carry at most one each of want / info / assd",
-                show_sig(signature),
+                show_sig(*signature),
             ),
             Self::UnexpectedEof { chunk } => {
                 write!(f, "unexpected EOF while reading {chunk:?} chunk")
@@ -300,10 +300,10 @@ impl fmt::Display for TagReadError {
             ),
             Self::NegativeCount { context, count } => write!(f, "{context} count is negative ({count})"),
             Self::MissingChunk { context, signature } => {
-                write!(f, "{context} has no {} chunk", show_sig(signature))
+                write!(f, "{context} has no {} chunk", show_sig(*signature))
             }
             Self::TagNotFound { group, name } => {
-                write!(f, "no {} tag named {name:?} in the cache", show_sig(group))
+                write!(f, "no {} tag named {name:?} in the cache", show_sig(*group))
             }
         }
     }
@@ -324,10 +324,10 @@ impl From<std::io::Error> for TagReadError {
 
 /// Render a 4-byte chunk signature as ASCII (e.g. `b"blay"` → `"blay"`).
 /// Non-printable bytes are shown as `?`.
-fn show_sig(sig: &[u8; 4]) -> String {
+fn show_sig(sig: [u8; 4]) -> String {
     let mut s = String::with_capacity(6);
     s.push('"');
-    for &b in sig {
+    for b in sig {
         if b.is_ascii_graphic() || b == b' ' {
             s.push(b as char);
         } else {

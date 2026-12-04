@@ -309,7 +309,7 @@ impl StringEditors {
                     *occurrence += 1;
                     let Some(editor) = &field.string_editor else { continue };
                     if !editors.specs.contains_key(editor) {
-                        return Err(StringEditorsError::UnknownEditor { file: path.clone(), field: format!("{struct_name}/{name}"), editor: editor.clone() });
+                        return Err(StringEditorsError::UnknownEditor { file: path, field: format!("{struct_name}/{name}"), editor: editor.clone() });
                     }
                     fields.push(FieldEditor { occurrence: *occurrence - 1, clean_name, editor: editor.clone() });
                 }

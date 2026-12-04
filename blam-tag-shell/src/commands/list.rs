@@ -41,6 +41,7 @@ pub struct ListFilters {
 
 /// Output mode for the `list` command. `Paths` is one path per line;
 /// `Summary` tallies by group; `Json` emits a structured form.
+#[derive(Clone, Copy)]
 pub enum OutputMode {
     /// One path per line.
     Paths,
@@ -53,7 +54,7 @@ pub enum OutputMode {
     Json,
 }
 
-pub fn run(ctx: &CliContext, dir: &str, filters: ListFilters, mode: OutputMode) -> Result<()> {
+pub fn run(ctx: &CliContext, dir: &str, filters: &ListFilters, mode: OutputMode) -> Result<()> {
     let regex = filters.regex.as_deref().map(Regex::new).transpose().context("invalid --regex pattern")?;
     let from_file = load_from_file(filters.from_file.as_deref())?;
 

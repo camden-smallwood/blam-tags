@@ -1766,7 +1766,7 @@ impl<'a> TagFieldMut<'a> {
         {
             return Err(TagSetError::SizeMismatch { expected: size, got: bytes.len() });
         }
-        self.struct_data.set_field(self.layout, &mut *self.struct_raw, self.field_index, value, self.endian)
+        self.struct_data.set_field(self.layout, &mut *self.struct_raw, self.field_index, &value, self.endian)
     }
 
     /// `value` as this field's own integer type, when both are integers and it

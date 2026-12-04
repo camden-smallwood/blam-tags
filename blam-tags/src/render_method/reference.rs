@@ -194,7 +194,7 @@ impl LockedPart {
 /// A bitmap's reference and sampler fields from `from`, where `own` sets none.
 fn inherit_bitmap(own: &mut RenderMethodParameter, from: &RenderMethodParameter) {
     if own.bitmap_path.is_empty() {
-        own.bitmap_path = from.bitmap_path.clone();
+        own.bitmap_path.clone_from(&from.bitmap_path);
     }
     let flags = own.bitmap_flags;
     let set = |flag: i16| flags & flag != 0;

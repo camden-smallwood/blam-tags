@@ -251,7 +251,7 @@ pub(super) fn bake_texture(
     };
     if let Some(rm) = rm.filter(|rm| !rm.bitmap_path.is_empty()) {
         let set = |flag: i16| rm.bitmap_flags & flag != 0;
-        texture.bitmap_path = rm.bitmap_path.clone();
+        texture.bitmap_path.clone_from(&rm.bitmap_path);
         texture.bitmap_index = rm.real_parameter as i32 as i16;
         if set(FLAG_FILTER) {
             texture.filter_mode = rm.bitmap_filter_mode;
@@ -281,7 +281,7 @@ pub(super) fn bake_texture(
         }
     }
     if texture.bitmap_path.is_empty() {
-        texture.bitmap_path = DEFAULT_BITMAP.to_owned();
+        DEFAULT_BITMAP.clone_into(&mut texture.bitmap_path);
     }
     texture
 }
@@ -706,7 +706,7 @@ fn populate_routing_from_rmt2(
     const REAL_TYPE_FILTER:       u32 = 0xFFFFFFE7;
     const REAL_ANIM_FILTER:       u32 = 0xFFFFFFFF;
 
-    pp.entry_points = rmt2.entry_points.clone();
+    pp.entry_points.clone_from(&rmt2.entry_points);
     pp.routing_info.clear();
     pp.passes = Vec::with_capacity(rmt2.passes.len());
 

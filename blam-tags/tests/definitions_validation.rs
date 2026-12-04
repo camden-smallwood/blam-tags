@@ -525,7 +525,7 @@ fn every_group_builds_a_layout_and_a_new_tag() {
         for (tag, name) in tag_index(game) {
             let path = common::definitions(game).join(format!("{name}.json"));
             if let Err(error) = TagLayout::from_json(&path) {
-                failures.insert((game.to_string(), tag.clone(), format!("layout: {error}")));
+                failures.insert((game.to_string(), tag, format!("layout: {error}")));
                 continue;
             }
             let Some(generation) = generation else {
@@ -548,7 +548,7 @@ fn every_group_builds_a_layout_and_a_new_tag() {
                     }
                 }
                 Err(error) => {
-                    failures.insert((game.to_string(), tag.clone(), format!("new: {error}")));
+                    failures.insert((game.to_string(), tag, format!("new: {error}")));
                 }
             }
         }
