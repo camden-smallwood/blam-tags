@@ -483,13 +483,12 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
         // builder had them within 6 microns.
         let raw = sf.read_int_any("plane").unwrap_or(0) as i64 as u16;
         facing.push(((raw & 0x7FFF) as u32, raw & 0x8000 != 0));
-        // Unsigned, for the same reason the edge links are: a
-        // structure BSP has more than 32,767 edges, and read as
-        // signed this walk stops before it starts.
-        let first = {
-            let bits = crate::geometry::index_field(&sf, "first edge") as u16;
-            if bits == 0xFFFF { -1 } else { bits as i32 }
-        };
+        // At the field's own width, as the edge links are: a structure
+        // BSP has more than 32,767 edges (read signed, this walk stopped
+        // before it started), and a large BSP stores the field as a long,
+        // where narrowing to a word wrapped edge 65,536 back to edge 0.
+        // `index_field` already reads NONE as -1.
+        let first = crate::geometry::index_field(&sf, "first edge");
         let mut ring = Vec::new();
         let mut at = first;
         for _ in 0..64 {
