@@ -118,12 +118,12 @@ impl EndianSwap {
         match self {
             Self::None => {}
             Self::In16 => {
-                for pair in buffer.chunks_exact_mut(2) {
+                for pair in buffer.as_chunks_mut::<2>().0.iter_mut() {
                     pair.swap(0, 1);
                 }
             }
             Self::In32 => {
-                for word in buffer.chunks_exact_mut(4) {
+                for word in buffer.as_chunks_mut::<4>().0.iter_mut() {
                     word.reverse();
                 }
             }
@@ -181,18 +181,10 @@ pub enum TextureType {
 
 /// Round a surface up to the tile grid the GPU stores it on.
 ///
-/// Returns the aligned dimensions. TagTool's `AlignTextureDimensions`, minus the
-/// size it also returns and nothing here uses.
-pub fn align_texture_dimensions(
-    width: u32,
-    height: u32,
-    depth: u32,
-    bits_per_pixel: u32,
-    block_width: u32,
-    block_height: u32,
-    texture_type: TextureType,
-    tiled: bool,
-) -> (u32, u32, u32) {
+/// Returns the aligned dimensions of a `width` x `height` level of `def`. TagTool's
+/// `AlignTextureDimensions`, minus the size it also returns and nothing here uses.
+pub fn align_texture_dimensions(def: &SurfaceDef, width: u32, height: u32) -> (u32, u32, u32) {
+    let SurfaceDef { depth, bits_per_pixel, block_width, block_height, texture_type, tiled, .. } = *def;
     let mut tile_width = 32;
     let tile_height = 32;
     let tile_depth = if texture_type == TextureType::Volume { 4 } else { 1 };
@@ -305,16 +297,8 @@ impl SurfaceDef {
     fn aligned_level(&self, level: u32) -> (u32, u32, u32) {
         let level_width = super::format::mip_extent(self.width, level);
         let level_height = super::format::mip_extent(self.height, level);
-        let (mut aligned_width, mut aligned_height, aligned_depth) = align_texture_dimensions(
-            level_width,
-            level_height,
-            self.depth,
-            self.bits_per_pixel,
-            self.block_width,
-            self.block_height,
-            self.texture_type,
-            self.tiled,
-        );
+        let (mut aligned_width, mut aligned_height, aligned_depth) =
+            align_texture_dimensions(self, level_width, level_height);
         if level > 0 {
             aligned_width = round_up_to_power_of_two(aligned_width);
             aligned_height = round_up_to_power_of_two(aligned_height);
@@ -339,19 +323,7 @@ pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res
     if level == 0 && !(packed && (def.width <= 16 || def.height <= 16)) {
         // The base level of an unpacked image: nothing before it but whichever
         // layers of itself come first.
-        let (aligned_width, aligned_height, _) = {
-            let (w, h, d) = align_texture_dimensions(
-                def.width,
-                def.height,
-                def.depth,
-                def.bits_per_pixel,
-                def.block_width,
-                def.block_height,
-                def.texture_type,
-                def.tiled,
-            );
-            (w, h, d)
-        };
+        let (aligned_width, aligned_height, _) = align_texture_dimensions(def, def.width, def.height);
         let layer_size = (def.bits_per_pixel * aligned_width * aligned_height) >> 3;
         return next_multiple_of(layer_size, 0x1000) * array_index;
     }

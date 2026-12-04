@@ -289,7 +289,7 @@ fn decode_ay8(input: &[u8], out: &mut [u8]) {
 /// `a8y8`: u16 LE = `(A << 8) | Y`. Memory `[Y, A]`. Replicate Y to
 /// RGB; A goes to alpha.
 fn decode_a8y8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(2).enumerate() {
+    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let y = chunk[0];
         let a = chunk[1];
         let p = i * 4;
@@ -303,7 +303,7 @@ fn decode_a8y8(input: &[u8], out: &mut [u8]) {
 /// `a4r4g4b4`: u16 LE with bits `AAAA RRRR GGGG BBBB`. Each 4-bit
 /// nibble expanded to 8 bits via `n * 0x11` (bit replication).
 fn decode_a4r4g4b4(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(2).enumerate() {
+    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let v = u16::from_le_bytes([chunk[0], chunk[1]]);
         let a = ((v >> 12) & 0xF) as u8;
         let r = ((v >> 8) & 0xF) as u8;
@@ -322,7 +322,7 @@ fn decode_a4r4g4b4(input: &[u8], out: &mut [u8]) {
 /// the existing DDS pixelformat. Bias by `+128` so signed bytes
 /// display as unsigned, then reconstruct Z from X and Y.
 fn decode_v8u8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(2).enumerate() {
+    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let u = chunk[0] as i8;
         let v = chunk[1] as i8;
         let p = i * 4;
@@ -341,7 +341,7 @@ fn decode_v8u8(input: &[u8], out: &mut [u8]) {
 
 /// `x8r8g8b8`: u32 LE bytes `[B, G, R, X]`. Output `(R, G, B, 255)`.
 fn decode_x8r8g8b8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(4).enumerate() {
+    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
         let p = i * 4;
         out[p] = chunk[2];
         out[p + 1] = chunk[1];
@@ -352,7 +352,7 @@ fn decode_x8r8g8b8(input: &[u8], out: &mut [u8]) {
 
 /// `a8r8g8b8`: u32 LE bytes `[B, G, R, A]`. Output `(R, G, B, A)`.
 fn decode_a8r8g8b8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(4).enumerate() {
+    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
         let p = i * 4;
         out[p] = chunk[2];
         out[p + 1] = chunk[1];
@@ -366,7 +366,7 @@ fn decode_a8r8g8b8(input: &[u8], out: &mut [u8]) {
 /// `R8G8B8A8_SNORM` → `(U, V, W, Q)` in `(R, G, B, A)`. Bias each
 /// signed byte by `+128`.
 fn decode_q8w8v8u8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(4).enumerate() {
+    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
         let p = i * 4;
         for c in 0..4 {
             out[p + c] = ((chunk[c] as i8) as i16 + 128) as u8;
@@ -381,7 +381,7 @@ fn decode_q8w8v8u8(input: &[u8], out: &mut [u8]) {
 /// `a16b16g16r16`: 4×u16 LE in memory order `[R, G, B, A]`. Truncate
 /// each u16 to its high byte (`>> 8`).
 fn decode_a16b16g16r16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(8).enumerate() {
+    for (i, chunk) in input.as_chunks::<8>().0.iter().enumerate() {
         let r = u16::from_le_bytes([chunk[0], chunk[1]]);
         let g = u16::from_le_bytes([chunk[2], chunk[3]]);
         let b = u16::from_le_bytes([chunk[4], chunk[5]]);
@@ -397,7 +397,7 @@ fn decode_a16b16g16r16(input: &[u8], out: &mut [u8]) {
 /// `signedr16g16b16a16`: 4×i16 LE in memory order `[R, G, B, A]`.
 /// Bias by `+32768`, then truncate to high byte.
 fn decode_signedr16g16b16a16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(8).enumerate() {
+    for (i, chunk) in input.as_chunks::<8>().0.iter().enumerate() {
         let r = i16::from_le_bytes([chunk[0], chunk[1]]) as i32 + 32768;
         let g = i16::from_le_bytes([chunk[2], chunk[3]]) as i32 + 32768;
         let b = i16::from_le_bytes([chunk[4], chunk[5]]) as i32 + 32768;
@@ -414,7 +414,7 @@ fn decode_signedr16g16b16a16(input: &[u8], out: &mut [u8]) {
 /// `[0, 1]`, scale to 255. Lossy for HDR — float TIFF will skip
 /// this path.
 fn decode_abgrfp16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(8).enumerate() {
+    for (i, chunk) in input.as_chunks::<8>().0.iter().enumerate() {
         let r = half_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
         let g = half_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
         let b = half_to_f32(u16::from_le_bytes([chunk[4], chunk[5]]));
@@ -430,7 +430,7 @@ fn decode_abgrfp16(input: &[u8], out: &mut [u8]) {
 /// `abgrfp32`: 4×f32 in memory order `[R, G, B, A]`. Same clamp as
 /// `abgrfp16`.
 fn decode_abgrfp32(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(16).enumerate() {
+    for (i, chunk) in input.as_chunks::<16>().0.iter().enumerate() {
         let r = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let g = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
         let b = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
@@ -644,7 +644,7 @@ fn decode_dxn_mono_alpha_rgba(input: &[u8], width: u32, height: u32, out: &mut [
 /// expansion (`r5 → r8 = (r5 << 3) | (r5 >> 2)`, etc.) matches what
 /// hardware samplers do.
 fn decode_r5g6b5(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(2).enumerate() {
+    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let v = u16::from_le_bytes([chunk[0], chunk[1]]);
         let r = ((v >> 11) & 0x1F) as u8;
         let g = ((v >> 5) & 0x3F) as u8;
@@ -660,7 +660,7 @@ fn decode_r5g6b5(input: &[u8], out: &mut [u8]) {
 /// `a1r5g5b5`: u16 LE with bits `A RRRRR GGGGG BBBBB`. The single
 /// alpha bit expands to `0` or `255` (1 → fully opaque).
 fn decode_a1r5g5b5(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(2).enumerate() {
+    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let v = u16::from_le_bytes([chunk[0], chunk[1]]);
         let a = ((v >> 15) & 0x1) as u8;
         let r = ((v >> 10) & 0x1F) as u8;
@@ -677,7 +677,7 @@ fn decode_a1r5g5b5(input: &[u8], out: &mut [u8]) {
 /// `g8b8`: unsigned 16-bit two-channel. Memory `[G, B]` per the
 /// schema enum name. Output `(0, G, B, 255)`.
 fn decode_g8b8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(2).enumerate() {
+    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let p = i * 4;
         out[p] = 0;
         out[p + 1] = chunk[0];
@@ -689,7 +689,7 @@ fn decode_g8b8(input: &[u8], out: &mut [u8]) {
 /// `l16`: 16-bit unsigned luminance LE. Truncate to high byte and
 /// replicate into RGB; alpha = 255.
 fn decode_l16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(2).enumerate() {
+    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let v = u16::from_le_bytes([chunk[0], chunk[1]]);
         let y = (v >> 8) as u8;
         let p = i * 4;
@@ -703,7 +703,7 @@ fn decode_l16(input: &[u8], out: &mut [u8]) {
 /// `16f_mono`: single half-float per pixel. Clamp to `[0, 1]` and
 /// replicate into RGB; alpha = 255.
 fn decode_f16_mono(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(2).enumerate() {
+    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let f = half_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
         let v = clamp_unit_to_u8(f);
         let p = i * 4;
@@ -717,7 +717,7 @@ fn decode_f16_mono(input: &[u8], out: &mut [u8]) {
 /// `16f_red`: single half-float per pixel routed to the red channel.
 /// Other channels zero; alpha = 255.
 fn decode_f16_red(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(2).enumerate() {
+    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let f = half_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
         let p = i * 4;
         out[p] = clamp_unit_to_u8(f);
@@ -731,7 +731,7 @@ fn decode_f16_red(input: &[u8], out: &mut [u8]) {
 /// BBBBBBBBBB`. Top 8 bits of each 10-bit channel; alpha bit
 /// pair expands to `0/85/170/255`.
 fn decode_a2r10g10b10(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(4).enumerate() {
+    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
         let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let a = ((v >> 30) & 0x3) as u8;
         let r = ((v >> 20) & 0x3FF) as u16;
@@ -751,7 +751,7 @@ fn decode_a2r10g10b10(input: &[u8], out: &mut [u8]) {
 /// V_lo, V_hi]` as two i16s. Bias by `+32768` and truncate to high
 /// byte; output `(V, U, z, 255)` matching the V8U8 convention.
 fn decode_v16u16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(4).enumerate() {
+    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
         let u = i16::from_le_bytes([chunk[0], chunk[1]]) as i32 + 32768;
         let v = i16::from_le_bytes([chunk[2], chunk[3]]) as i32 + 32768;
         let p = i * 4;
@@ -767,7 +767,7 @@ fn decode_v16u16(input: &[u8], out: &mut [u8]) {
 /// `r16g16`: unsigned 32-bit two-channel. Memory `[R_lo, R_hi, G_lo,
 /// G_hi]`. Truncate each to high byte; B = 0, alpha = 255.
 fn decode_r16g16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.chunks_exact(4).enumerate() {
+    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
         let r = u16::from_le_bytes([chunk[0], chunk[1]]);
         let g = u16::from_le_bytes([chunk[2], chunk[3]]);
         let p = i * 4;
@@ -922,7 +922,7 @@ fn decode_bc3_single_channel(
 fn calculate_normal_z(r: u8, g: u8) -> u8 {
     let x = (r as f32) / 127.5 - 1.0;
     let y = (g as f32) / 127.5 - 1.0;
-    let z = (1.0 - x * x - y * y).max(0.0).min(1.0).sqrt();
+    let z = (1.0 - x * x - y * y).clamp(0.0, 1.0).sqrt();
     ((z + 1.0) * 127.5 + 0.5) as u8
 }
 
@@ -1399,7 +1399,7 @@ mod tests {
         assert_eq!(at(1, 0), white);
         assert_eq!(at(4, 0), white); // pixel 0 of the right block
         assert_eq!(at(3, 3), white);
-        let lows = out.chunks_exact(4).filter(|p| *p == low).count();
+        let lows = out.as_chunks::<4>().0.iter().filter(|p| **p == low).count();
         assert_eq!(lows, 3);
 
         // The single-pixel sampler agrees with the full decode.

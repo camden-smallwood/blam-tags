@@ -73,7 +73,7 @@ impl Bnk {
                     soundbank_id = rd_u32(&bytes, body + 4);
                 }
                 b"DIDX" => {
-                    for e in bytes[body..end].chunks_exact(12) {
+                    for e in bytes[body..end].as_chunks::<12>().0.iter() {
                         didx.push(DidxEntry {
                             id: rd_u32(e, 0),
                             offset: rd_u32(e, 4),

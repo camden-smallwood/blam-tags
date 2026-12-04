@@ -153,7 +153,7 @@ pub fn compose_layer_strip(
 fn make_filled(width: u32, height: u32, pixel: [u8; 4]) -> Vec<u8> {
     let len = (width as usize) * (height as usize) * 4;
     let mut out = vec![0u8; len];
-    for chunk in out.chunks_exact_mut(4) {
+    for chunk in out.as_chunks_mut::<4>().0.iter_mut() {
         chunk.copy_from_slice(&pixel);
     }
     out

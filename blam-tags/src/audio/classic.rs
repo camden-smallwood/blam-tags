@@ -170,7 +170,7 @@ pub fn decode_xbox_adpcm(bytes: &[u8], channels: u16, sample_rate: u32) -> Resul
         return interleave(decode_xbox_pair(bytes, ch), sample_rate);
     }
     let mut channel_bytes: Vec<Vec<u8>> = vec![Vec::new(); ch];
-    for (w, word) in bytes.chunks_exact(2).enumerate() {
+    for (w, word) in bytes.as_chunks::<2>().0.iter().enumerate() {
         channel_bytes[w % ch].extend_from_slice(word);
     }
     let mut per_channel: Vec<Vec<i16>> = Vec::with_capacity(ch);
@@ -190,7 +190,7 @@ pub fn decode_pcm(
     big_endian: bool,
 ) -> Result<DecodedPcm, String> {
     let samples: Vec<i16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|b| {
             if big_endian {
                 i16::from_be_bytes([b[0], b[1]])
@@ -305,6 +305,8 @@ fn encode_xbox_pair(per_channel: &[Vec<i16>], ch: usize) -> Vec<u8> {
             }
         }
         for it in 0..8 {
+            // The channel index interleaves into the output frame.
+            #[allow(clippy::needless_range_loop)]
             for c in 0..ch {
                 for b in 0..4 {
                     let lo = nibbles[c][it * 8 + b * 2] & 0x0f;
@@ -390,7 +392,7 @@ mod tests {
         // correlated (~0.7-0.95); a wrong deinterleave gives ~0.
         let corr = if ch == 2 {
             let (mut sll, mut srr, mut slr) = (0f64, 0f64, 0f64);
-            for f in s.chunks_exact(2) {
+            for f in s.as_chunks::<2>().0.iter() {
                 let (l, r) = (f[0] as f64, f[1] as f64);
                 sll += l * l;
                 srr += r * r;
@@ -515,7 +517,7 @@ mod tests {
             .map(|p| p + 8)
             .expect("data chunk");
         let ref_pcm: Vec<i16> = ref_bytes[data_at..]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
         let n = mine.samples.len().min(ref_pcm.len());

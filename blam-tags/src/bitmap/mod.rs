@@ -831,7 +831,7 @@ impl ColorPlate {
 /// Reorder memory-order RGBA8 texels to the BGRA8 a legacy A8R8G8B8 DDS
 /// stores (a little-endian ARGB word).
 fn rgba_to_bgra_in_place(texels: &mut [u8]) {
-    for texel in texels.chunks_exact_mut(4) {
+    for texel in texels.as_chunks_mut::<4>().0.iter_mut() {
         texel.swap(0, 2);
     }
 }
@@ -877,7 +877,7 @@ pub fn color_plate(tag: &TagFile) -> Result<Option<ColorPlate>, BitmapError> {
     }
 
     // Stored ARGB8888 (memory `[B, G, R, A]`) → straight RGBA8.
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0.iter_mut() {
         px.swap(0, 2);
     }
     Ok(Some(ColorPlate { width, height, rgba }))
@@ -1032,10 +1032,6 @@ impl<'a> BitmapImage<'a> {
         self.type_name().is_some_and(|t| t.eq_ignore_ascii_case("array"))
     }
 
-    /// Number of stacked surfaces beyond the base mip chain:
-    /// - 2D: 1
-    /// - cube map: 6 (faces)
-    /// - array: `depth` (layer count)
     /// The order this image's layers and levels follow one another in its
     /// pixel data: level-major for a cube, chain-major otherwise.
     pub fn subresource_order(&self) -> SubresourceOrder {
@@ -1046,6 +1042,10 @@ impl<'a> BitmapImage<'a> {
         }
     }
 
+    /// Number of stacked surfaces beyond the base mip chain:
+    /// - 2D: 1
+    /// - cube map: 6 (faces)
+    /// - array: `depth` (layer count)
     pub fn layer_count(&self) -> u32 {
         if self.is_cube() {
             6

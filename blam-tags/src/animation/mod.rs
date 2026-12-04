@@ -659,11 +659,14 @@ impl<'a> Animation<'a> {
     }
 }
 
+/// A resource member's frame count, codec, name, packed sizes, flags and blob.
+type ResolvedMember<'a> = (Option<i32>, Option<i16>, Option<String>, Option<PackedDataSizes>, Option<u8>, &'a [u8]);
+
 fn resolve_member<'a>(
     table: &[Option<Vec<TagStruct<'a>>>],
     rg: i16,
     rgm: i16,
-) -> (Option<i32>, Option<i16>, Option<String>, Option<PackedDataSizes>, Option<u8>, &'a [u8]) {
+) -> ResolvedMember<'a> {
     if rg < 0 || rgm < 0 {
         return (None, None, None, None, None, &[]);
     }
@@ -1123,8 +1126,8 @@ impl BitArray {
     /// words. Trailing bytes that don't fill a full u32 are dropped.
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let words = bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         Self { words }
     }

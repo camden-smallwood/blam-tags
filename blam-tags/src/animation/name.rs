@@ -87,8 +87,8 @@ impl AnimationName {
         }
 
         // Trailing `var*` is a variant suffix.
-        if tokens.last().is_some_and(|t| t.starts_with("var")) {
-            out.variant = tokens.pop().unwrap();
+        if let Some(variant) = tokens.pop_if(|t| t.starts_with("var")) {
+            out.variant = variant;
         }
 
         // Single remaining token → custom (and not `valid`).

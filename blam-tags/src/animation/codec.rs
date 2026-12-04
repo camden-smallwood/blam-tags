@@ -506,8 +506,8 @@ fn read_node_flags(
 /// Compute the on-disk byte size of an animated codec stream so the
 /// caller can locate the flag table that follows it.
 ///
-/// - Fullframe codecs (slots 1, 2, 3, 8): size = `32 + n_rot * rot_stride
-///   + n_trans * trans_stride + n_scale * scale_stride`. Equivalent to
+/// - Fullframe codecs (slots 1, 2, 3, 8): size =
+///   `32 + n_rot * rot_stride + n_trans * trans_stride + n_scale * scale_stride`. Equivalent to
 ///   `scale_offset + n_scale * scale_stride` but we compute from the
 ///   header strides directly to be robust to MCC reorderings.
 /// - Keyframe codecs (slots 4-7): size = max-payload-end across the
@@ -808,14 +808,26 @@ fn decode_keyframe(
     // Decode one component (rotations, translations, or scales) for
     // all of its nodes. Generic over element type via closures so
     // we don't repeat the per-node bracket-finding loop three times.
-    fn decode_component<T, F>(
-        blob: &[u8],
+    /// What every component of the stream shares.
+    #[derive(Clone, Copy)]
+    struct KeyedStream<'a> {
+        blob: &'a [u8],
         codec: Codec,
         frame_count: u16,
         time_byte_size: usize,
+    }
+
+    /// Where one component's key times and payloads start, and how big a key is.
+    #[derive(Clone, Copy)]
+    struct ComponentTables {
         time_table_start: usize,
         payload_table_start: usize,
         element_size: usize,
+    }
+
+    fn decode_component<T, F>(
+        stream: KeyedStream<'_>,
+        tables: ComponentTables,
         node_packs: impl Iterator<Item = (u32, u32)>,
         identity: T,
         read_element: impl Fn(&[u8], usize) -> T,
@@ -825,6 +837,8 @@ fn decode_keyframe(
         T: Clone,
         F: Fn(&T, &T, f32) -> T,
     {
+        let KeyedStream { blob, codec, frame_count, time_byte_size } = stream;
+        let ComponentTables { time_table_start, payload_table_start, element_size } = tables;
         let mut out = Vec::new();
         for (time_off, key_count) in node_packs {
             let key_count = key_count as usize;
@@ -891,11 +905,14 @@ fn decode_keyframe(
     let trans_packs: Vec<_> = (n_rot..n_rot + n_trans).map(read_packed).collect();
     let scale_packs: Vec<_> = (n_rot + n_trans..packed_total).map(read_packed).collect();
 
+    let stream = KeyedStream { blob, codec, frame_count, time_byte_size };
     let rotations = decode_component(
-        blob, codec, frame_count, time_byte_size,
-        header.rotation_key_time_offset as usize,
-        header.rotation_key_payload_offset as usize,
-        /*element_size=*/8,
+        stream,
+        ComponentTables {
+            time_table_start: header.rotation_key_time_offset as usize,
+            payload_table_start: header.rotation_key_payload_offset as usize,
+            element_size: 8,
+        },
         rot_packs.into_iter(),
         RealQuaternion::IDENTITY,
         |b, off| RealQuaternion {
@@ -907,10 +924,12 @@ fn decode_keyframe(
         nlerp_short_arc,
     )?;
     let translations = decode_component(
-        blob, codec, frame_count, time_byte_size,
-        header.translation_key_time_offset as usize,
-        header.translation_key_payload_offset as usize,
-        /*element_size=*/12,
+        stream,
+        ComponentTables {
+            time_table_start: header.translation_key_time_offset as usize,
+            payload_table_start: header.translation_key_payload_offset as usize,
+            element_size: 12,
+        },
         trans_packs.into_iter(),
         RealPoint3d::default(),
         |b, off| RealPoint3d {
@@ -923,10 +942,12 @@ fn decode_keyframe(
         },
     )?;
     let scales = decode_component(
-        blob, codec, frame_count, time_byte_size,
-        header.scale_key_time_offset as usize,
-        header.scale_key_payload_offset as usize,
-        /*element_size=*/4,
+        stream,
+        ComponentTables {
+            time_table_start: header.scale_key_time_offset as usize,
+            payload_table_start: header.scale_key_payload_offset as usize,
+            element_size: 4,
+        },
         scale_packs.into_iter(),
         1.0f32,
         f32_at,
@@ -937,11 +958,9 @@ fn decode_keyframe(
 }
 
 
-/// Tiny seekable byte cursor — lets the curve decoder mirror Foundry's
-/// position-based read pattern (read forward, occasionally `skip(-6)`
-/// to back up so the next keyframe's `p1` reads where the previous
-/// keyframe's `p2` was).
-/// A reader over one codec stream.
+/// A reader over one codec stream. It seeks, so the curve decoder can mirror
+/// Foundry's position-based read pattern: read forward, occasionally `skip(-6)` to
+/// back up so the next keyframe's `p1` reads where the previous keyframe's `p2` was.
 ///
 /// Two things beyond a position. It reads in a chosen byte order, so the same
 /// traversal works on a stream an Xbox 360 build wrote; and it can record where
@@ -1830,12 +1849,10 @@ mod tests {
         out[36..40].copy_from_slice(&(trans_payload_start as u32).to_le_bytes());
         out[40..44].copy_from_slice(&(scale_payload_start as u32).to_le_bytes());
 
-        let mut idx = 0;
-        for &(t, c) in rot_packs.iter().chain(trans_packs.iter()).chain(scale_packs.iter()) {
+        for (idx, &(t, c)) in rot_packs.iter().chain(trans_packs.iter()).chain(scale_packs.iter()).enumerate() {
             let pd = (t << 12) | (c & 0xFFF);
             out[packed_start + idx * 4..packed_start + idx * 4 + 4]
                 .copy_from_slice(&pd.to_le_bytes());
-            idx += 1;
         }
 
         for (i, (t, _)) in rot_keys.iter().enumerate() { out[rot_time_start + i] = *t; }

@@ -151,7 +151,7 @@ mod tests {
         for format in [A8, Y8, R8, Ay8, A8y8, V8u8, G8b8, A8r8g8b8, X8r8g8b8] {
             let mut stored = pattern(format.level_bytes(width, height) as usize);
             if format == X8r8g8b8 {
-                stored.chunks_exact_mut(4).for_each(|p| p[3] = 0xFF);
+                stored.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 0xFF);
             }
             let rgba = decode_to_rgba8(format, width, height, &stored, P8Palette::Halo2).unwrap();
             let packed = pack_from_rgba8(format, &rgba).unwrap_or_else(|| panic!("{format:?} packs"));

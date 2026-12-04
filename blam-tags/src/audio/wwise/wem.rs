@@ -114,7 +114,7 @@ pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
                 return Err(format!("unsupported PCM bit depth {bits}"));
             }
             let mut samples = Vec::with_capacity(data.len() / 2);
-            for s in data.chunks_exact(2) {
+            for s in data.as_chunks::<2>().0.iter() {
                 samples.push(i16::from_le_bytes([s[0], s[1]]));
             }
             Ok(DecodedPcm {
@@ -242,7 +242,7 @@ mod tests {
             p = body + size + (size & 1);
         }
         let frame = channels * (bits / 8).max(1);
-        if frame == 0 { 0 } else { data_len / frame }
+        data_len.checked_div(frame).unwrap_or(0)
     }
 
     /// A RIFF/WAVE from the given chunks, where a chunk's declared size is allowed

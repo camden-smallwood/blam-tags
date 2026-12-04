@@ -315,7 +315,7 @@ pub fn write_dds_dx10(
         height,
         mipmap_levels,
         layer_count,
-        block.map(|(bx, by, bytes)| (bx, by, bytes)),
+        block,
         (!format.is_compressed()).then(|| format.bytes_per_pixel() * 8),
         pixel_bytes,
     )

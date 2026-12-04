@@ -594,17 +594,33 @@ pub fn resolve_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefinition) ->
 ///
 /// Returns the count of entries appended; caller packs `(start, count)`
 /// into a TagBlockIndex for the per-pass field.
+/// What every pass's routing is filtered against: the template's routing table, the
+/// option parameters and their index by name, and the overlays they made.
+#[derive(Clone, Copy)]
+struct RoutingSources<'a> {
+    rmt2_routing_info: &'a [super::types::RenderMethodRoutingInfo],
+    rmop_chain: &'a [RenderMethodOptionParameter],
+    rmop_idx_by_name: &'a HashMap<&'a str, usize>,
+    overlay_map: &'a OverlayMap,
+}
+
+/// A pass field's filter: `1 << parameter_type` and `1 << animated_parameter_type`
+/// bitmasks.
+#[derive(Clone, Copy)]
+struct RoutingFilter {
+    types: u32,
+    animated_types: u32,
+}
+
 fn filter_routing_pass(
     pp_routing_info: &mut Vec<super::types::RenderMethodRoutingInfo>,
-    rmt2_routing_info: &[super::types::RenderMethodRoutingInfo],
+    sources: RoutingSources<'_>,
     rmt2_pass_field: TagBlockIndex,
     rmt2_param_names: &[String],
-    rmop_chain: &[RenderMethodOptionParameter],
-    rmop_idx_by_name: &HashMap<&str, usize>,
-    overlay_map: &OverlayMap,
-    type_filter: u32,       // 1 << parameter_type bitmask
-    anim_type_filter: u32,  // 1 << animated_parameter_type bitmask
+    filter: RoutingFilter,
 ) -> u16 {
+    let RoutingSources { rmt2_routing_info, rmop_chain, rmop_idx_by_name, overlay_map } = sources;
+    let RoutingFilter { types: type_filter, animated_types: anim_type_filter } = filter;
     let mut emitted: u16 = 0;
     let rmt2_start = rmt2_pass_field.start() as usize;
     let rmt2_count = rmt2_pass_field.count() as usize;
@@ -656,9 +672,9 @@ fn filter_routing_pass(
 ///
 /// Per-pass filter rules (mirror tool.exe call sites verbatim):
 /// - **textures**:      `type_filter = 1<<Bitmap (0x01)`,
-///                      `anim_type_filter = 1<<FrameIndex (0x80)`
+///   `anim_type_filter = 1<<FrameIndex (0x80)`
 /// - **vertex_real**:   `type_filter = 0xFFFFFFE7` (all except Int, Bool),
-///                      `anim_type_filter = 0xFFFFFFFF`
+///   `anim_type_filter = 0xFFFFFFFF`
 /// - **pixel_real**:    same as vertex_real
 ///
 /// The output `pp.routing_info` is populated in entry-point traversal
@@ -716,44 +732,38 @@ fn populate_routing_from_rmt2(
             visited[pass_idx] = true;
             let Some(rmt2_pass) = rmt2.passes.get(pass_idx) else { continue };
 
+            let sources = RoutingSources {
+                rmt2_routing_info: &rmt2.routing_info,
+                rmop_chain,
+                rmop_idx_by_name,
+                overlay_map,
+            };
             // textures field
             let routing_start_t = pp.routing_info.len() as u16;
             let count_t = filter_routing_pass(
                 &mut pp.routing_info,
-                &rmt2.routing_info,
+                sources,
                 rmt2_pass.bitmaps,
                 &rmt2.textures,
-                rmop_chain,
-                rmop_idx_by_name,
-                overlay_map,
-                TEXTURE_TYPE_FILTER,
-                TEXTURE_ANIM_FILTER,
+                RoutingFilter { types: TEXTURE_TYPE_FILTER, animated_types: TEXTURE_ANIM_FILTER },
             );
             // vertex_real field
             let routing_start_vr = pp.routing_info.len() as u16;
             let count_vr = filter_routing_pass(
                 &mut pp.routing_info,
-                &rmt2.routing_info,
+                sources,
                 rmt2_pass.vertex_real_constants,
                 &rmt2.float_constants,
-                rmop_chain,
-                rmop_idx_by_name,
-                overlay_map,
-                REAL_TYPE_FILTER,
-                REAL_ANIM_FILTER,
+                RoutingFilter { types: REAL_TYPE_FILTER, animated_types: REAL_ANIM_FILTER },
             );
             // pixel_real field
             let routing_start_pr = pp.routing_info.len() as u16;
             let count_pr = filter_routing_pass(
                 &mut pp.routing_info,
-                &rmt2.routing_info,
+                sources,
                 rmt2_pass.pixel_real_constants,
                 &rmt2.float_constants,
-                rmop_chain,
-                rmop_idx_by_name,
-                overlay_map,
-                REAL_TYPE_FILTER,
-                REAL_ANIM_FILTER,
+                RoutingFilter { types: REAL_TYPE_FILTER, animated_types: REAL_ANIM_FILTER },
             );
 
             // Engine semantic (mirrors sub_140C4F690 overlay packing):
