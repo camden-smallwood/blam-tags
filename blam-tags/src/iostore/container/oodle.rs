@@ -57,12 +57,32 @@ pub trait OodleCodec: Send + Sync {
 /// no proprietary blob). It cannot encode.
 pub struct OozextractCodec;
 
+thread_local! {
+    /// One extractor per thread, reused across blocks.
+    ///
+    /// A fresh `Extractor` allocates and zeroes about 768 KiB of scratch, which
+    /// dwarfed the 64 KiB blocks a container read decodes one after another.
+    /// Reuse is safe: a read at offset 0 resets the extractor's output base,
+    /// and the Bitknit and LZNA states are rebuilt by the restart flag every
+    /// well-formed stream opens with; the position it carries only labels
+    /// error messages.
+    static EXTRACTOR: std::cell::RefCell<oozextract::Extractor> = std::cell::RefCell::new(oozextract::Extractor::new());
+}
+
 impl OodleCodec for OozextractCodec {
     fn decompress(&self, src: &[u8], dst: &mut [u8]) -> Result<(), OodleError> {
-        oozextract::Extractor::new()
-            .read_from_slice(src, dst)
-            .map(|_written| ())
-            .map_err(|e| OodleError::Decode(e.to_string()))
+        let mut decode = |extractor: &mut oozextract::Extractor| {
+            extractor
+                .read_from_slice(src, dst)
+                .map(|_written| ())
+                .map_err(|e| OodleError::Decode(e.to_string()))
+        };
+        EXTRACTOR.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut extractor) => decode(&mut *extractor),
+            // Only reachable if a decode re-entered this one on the same
+            // thread; a private extractor keeps that correct.
+            Err(_) => decode(&mut oozextract::Extractor::new()),
+        })
     }
 }
 

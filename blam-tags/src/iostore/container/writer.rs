@@ -21,7 +21,6 @@ use crate::iostore::imports::ImportTarget;
 use crate::iostore::ue_types::FPackageObjectIndex;
 use crate::iostore::zen::FZenPackageHeader;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::File;
 use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -148,11 +147,50 @@ impl OverrideContainerWriter {
                     bytes,
                 ))
             };
-        let entry_count = self.chunks.len() + header_chunk.is_some() as usize;
 
         // --- .ucas + per-chunk TOC arrays ---
+        //
+        // The `.ucas` streams to a temporary sibling and every file is only
+        // renamed into place once all three are complete, so a failure part
+        // way leaves whatever was at the destination (an installed copy of the
+        // mod, say) whole rather than a new `.ucas` beside an old `.utoc`.
         let ucas_path = utoc_path.with_extension("ucas");
-        let mut ucas = BufWriter::new(File::create(&ucas_path)?);
+        let ucas_temp = temp_sibling(&ucas_path)?;
+        let staged = self.write_staged(&ucas_temp, container_id, header_chunk);
+        match staged {
+            Ok(toc) => {
+                let installed = (|| -> Result<()> {
+                    std::fs::rename(&ucas_temp, &ucas_path)?;
+                    atomic_replace_file(utoc_path, &toc)?;
+                    // The stock-UE loader discovers containers by scanning
+                    // `Paks/*.pak` and derives the `.utoc`/`.ucas` from that
+                    // path, so without a `.pak` next to us the override is
+                    // never mounted.
+                    atomic_replace_file(&utoc_path.with_extension("pak"), &empty_pak_stub())
+                })();
+                if installed.is_err() {
+                    let _ = std::fs::remove_file(&ucas_temp);
+                }
+                installed
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&ucas_temp);
+                Err(error)
+            }
+        }
+    }
+
+    /// Stream the chunks to `ucas_temp` and return the TOC that describes it.
+    fn write_staged(
+        &self,
+        ucas_temp: &Path,
+        container_id: u64,
+        header_chunk: Option<(FIoChunkId, Vec<u8>)>,
+    ) -> Result<Vec<u8>> {
+        let entry_count = self.chunks.len() + header_chunk.is_some() as usize;
+        let mut ucas = BufWriter::new(
+            std::fs::OpenOptions::new().write(true).create_new(true).open(ucas_temp)?,
+        );
         let mut ucas_offset: u64 = 0;
 
         let mut chunk_ids = Vec::with_capacity(entry_count * 12);
@@ -193,6 +231,8 @@ impl OverrideContainerWriter {
             metas.extend_from_slice(&[0u8; 3]); // pad
         }
         ucas.flush()?;
+        ucas.get_ref().sync_all()?;
+        drop(ucas);
 
         // --- .utoc ---
         let mut toc = Vec::with_capacity(HEADER_SIZE + chunk_ids.len() + blocks.len() * 12);
@@ -213,14 +253,7 @@ impl OverrideContainerWriter {
 
         // mount_point kept for API symmetry; unused without a directory index.
         let _ = &self.mount_point;
-
-        std::fs::write(utoc_path, &toc)?;
-
-        // Emit the sibling `.pak` stub. The stock-UE loader discovers containers
-        // by scanning `Paks/*.pak` and derives the `.utoc`/`.ucas` from that
-        // path, so without a `.pak` next to us the override is never mounted.
-        std::fs::write(utoc_path.with_extension("pak"), empty_pak_stub())?;
-        Ok(())
+        Ok(toc)
     }
 }
 
@@ -713,7 +746,7 @@ fn clone_tag_package(
         .name_map
         .store(request.destination_package_path);
     cloned_header.export_map[0].object_name = cloned_header.name_map.store(object_name);
-    cloned_header.export_map[0].public_export_hash = container_id_from_name(object_name);
+    cloned_header.export_map[0].public_export_hash = crate::iostore::package::imports::public_export_hash(object_name);
     cloned_header.bulk_data[0].serial_size = request.tag_bytes.len() as i64;
 
     let mut store = StoreEntry::default();
@@ -1555,13 +1588,25 @@ fn clean_mount_for_writer(mount: &str) -> String {
     value.trim_end_matches('/').to_string()
 }
 
-fn duplicate_tag_in_place_impl(
-    archive: &IoStoreArchive,
-    utoc_path: &Path,
-    request: &InPlaceTagDuplicate<'_>,
-    failure: Option<DuplicateFailurePoint>,
-) -> Result<()> {
-    let object_name = validate_destination_path_forms(request)?;
+/// The target `.utoc` as it is on disk now, proven to be the container
+/// `archive` was opened from, byte for byte.
+struct FreshToc {
+    original_toc_bytes: Vec<u8>,
+    toc: ParsedToc,
+    /// Every live chunk id, for collision checks against additions.
+    raw_ids: BTreeSet<[u8; 12]>,
+}
+
+/// The prologue every in-place edit shares: re-read the `.utoc`, refuse a
+/// handle that no longer describes it (a game update, another tool, a second
+/// editor), and refuse a TOC whose live chunk ids repeat.
+///
+/// Retired slots are left out of the duplicate check. A tombstone keeps its
+/// package id and index, so retiring the same package twice (rename away and
+/// back and away again, or delete and re-create and delete) leaves identical
+/// tombstones behind; nothing resolves a retired id, so they are not an
+/// ambiguity, and counting them locked the container against every later edit.
+fn read_fresh_toc(archive: &IoStoreArchive, utoc_path: &Path) -> Result<FreshToc> {
     let original_toc_bytes = std::fs::read(utoc_path)?;
     if !archive.matches_utoc_path(utoc_path) || archive.toc_bytes() != original_toc_bytes {
         return Err(IoStoreError::Package(
@@ -1578,13 +1623,24 @@ fn duplicate_tag_in_place_impl(
         }
     }
     let mut raw_ids = BTreeSet::new();
-    for id in &toc.chunk_ids {
+    for id in toc.chunk_ids.iter().filter(|id| id.chunk_type() != RETIRED_CHUNK_TYPE) {
         if !raw_ids.insert(id.0) {
             return Err(IoStoreError::Package(
                 "target TOC contains a duplicate chunk id",
             ));
         }
     }
+    Ok(FreshToc { original_toc_bytes, toc, raw_ids })
+}
+
+fn duplicate_tag_in_place_impl(
+    archive: &IoStoreArchive,
+    utoc_path: &Path,
+    request: &InPlaceTagDuplicate<'_>,
+    failure: Option<DuplicateFailurePoint>,
+) -> Result<()> {
+    let object_name = validate_destination_path_forms(request)?;
+    let FreshToc { original_toc_bytes, toc, raw_ids } = read_fresh_toc(archive, utoc_path)?;
 
     let cloned = clone_tag_package(request, &object_name)?;
     if toc
@@ -1638,6 +1694,9 @@ fn duplicate_tag_in_place_impl(
             return Err(IoStoreError::Package(
                 "destination package is already in the package store",
             ));
+        }
+        if let Some(hazard) = header.store_mutation_hazard() {
+            return Err(IoStoreError::Package(hazard));
         }
         header.add_package(cloned.package_id, cloned.store.clone());
         let bytes = serialize_aligned_container_header(&header)?;
@@ -1822,8 +1881,11 @@ fn resolve_tag_deletion(
     // A third chunk sharing the identity (an optional-segment payload, a second
     // bulk index) would be orphaned by retiring only these two.
     let package_id_bytes = package_id.0.to_le_bytes();
+    // Tombstones are not chunks: a path deleted and re-created, or renamed
+    // away and back, keeps its old retired slots under the same package id.
     if toc.chunk_ids.iter().enumerate().any(|(index, id)| {
         id.package_id() == package_id_bytes
+            && id.chunk_type() != RETIRED_CHUNK_TYPE
             && index as u32 != uasset_index
             && index as u32 != ubulk_index
     }) {
@@ -1897,15 +1959,8 @@ fn resolve_tag_deletion(
         .map_err(|_| IoStoreError::Package("unsupported container package-store header"))?;
     // Each of these is keyed by store-entry ordinal or by package id, and none
     // of them is rewritten here, so removing a package would silently desync it.
-    if container_header.has_soft_package_references() {
-        return Err(IoStoreError::Package(
-            "container header carries soft package references",
-        ));
-    }
-    if container_header.has_optional_segment() {
-        return Err(IoStoreError::Package(
-            "container header carries an optional segment",
-        ));
+    if let Some(hazard) = container_header.store_mutation_hazard() {
+        return Err(IoStoreError::Package(hazard));
     }
     if container_header.redirects_to(package_id) {
         return Err(IoStoreError::Package(
@@ -1946,29 +2001,7 @@ fn delete_tag_in_place_impl(
     request: &InPlaceTagDeletion<'_>,
     failure: Option<DuplicateFailurePoint>,
 ) -> Result<()> {
-    let original_toc_bytes = std::fs::read(utoc_path)?;
-    if !archive.matches_utoc_path(utoc_path) || archive.toc_bytes() != original_toc_bytes {
-        return Err(IoStoreError::Package(
-            "archive handle is stale or targets another container",
-        ));
-    }
-    let toc = parse_toc(&original_toc_bytes)?;
-    if archive.chunk_count() != toc.entry_count {
-        return Err(IoStoreError::Package("archive handle chunk count is stale"));
-    }
-    for (index, expected_id) in toc.chunk_ids.iter().enumerate() {
-        if archive.chunk_id(index as u32)? != *expected_id {
-            return Err(IoStoreError::Package("archive handle chunk ids are stale"));
-        }
-    }
-    let mut raw_ids = BTreeSet::new();
-    for id in &toc.chunk_ids {
-        if !raw_ids.insert(id.0) {
-            return Err(IoStoreError::Package(
-                "target TOC contains a duplicate chunk id",
-            ));
-        }
-    }
+    let FreshToc { original_toc_bytes, toc, .. } = read_fresh_toc(archive, utoc_path)?;
 
     let resolved = resolve_tag_deletion(archive, &toc, request)?;
     if resolved.header_index == resolved.uasset_index || resolved.header_index == resolved.ubulk_index
@@ -2136,13 +2169,7 @@ fn retarget_package_identity(
         None,
     )
     .map_err(|_| IoStoreError::Package("the package to rename did not parse"))?;
-    let header_size = header.summary.header_size as usize;
-    if header_size > bytes.len() {
-        return Err(IoStoreError::Package(
-            "the package to rename has a header longer than its bytes",
-        ));
-    }
-    let tail = bytes[header_size..].to_vec();
+    let tail = package_tail(&header, bytes, "the package to rename has a header longer than its bytes")?.to_vec();
 
     header.summary.name = header.name_map.store(new_package);
 
@@ -2450,15 +2477,8 @@ fn resolve_package_rename(
         .map_err(|_| IoStoreError::Package("unsupported container package-store header"))?;
     // Both are keyed by store-entry ordinal, and the store is a BTreeMap over
     // FPackageId — so adding renumbers them exactly as removing does.
-    if container_header.has_soft_package_references() {
-        return Err(IoStoreError::Package(
-            "container header carries soft package references",
-        ));
-    }
-    if container_header.has_optional_segment() {
-        return Err(IoStoreError::Package(
-            "container header carries an optional segment",
-        ));
+    if let Some(hazard) = container_header.store_mutation_hazard() {
+        return Err(IoStoreError::Package(hazard));
     }
     if container_header.is_localized_source(old_id) {
         return Err(IoStoreError::Package(
@@ -2511,29 +2531,7 @@ fn rename_package_in_place_impl(
     request: &InPlacePackageRename<'_>,
     failure: Option<DuplicateFailurePoint>,
 ) -> Result<()> {
-    let original_toc_bytes = std::fs::read(utoc_path)?;
-    if !archive.matches_utoc_path(utoc_path) || archive.toc_bytes() != original_toc_bytes {
-        return Err(IoStoreError::Package(
-            "archive handle is stale or targets another container",
-        ));
-    }
-    let toc = parse_toc(&original_toc_bytes)?;
-    if archive.chunk_count() != toc.entry_count {
-        return Err(IoStoreError::Package("archive handle chunk count is stale"));
-    }
-    for (index, expected_id) in toc.chunk_ids.iter().enumerate() {
-        if archive.chunk_id(index as u32)? != *expected_id {
-            return Err(IoStoreError::Package("archive handle chunk ids are stale"));
-        }
-    }
-    let mut raw_ids = BTreeSet::new();
-    for id in &toc.chunk_ids {
-        if !raw_ids.insert(id.0) {
-            return Err(IoStoreError::Package(
-                "target TOC contains a duplicate chunk id",
-            ));
-        }
-    }
+    let FreshToc { original_toc_bytes, toc, .. } = read_fresh_toc(archive, utoc_path)?;
 
     let resolved = resolve_package_rename(archive, &toc, request)?;
 
@@ -2857,7 +2855,9 @@ fn restore_original_toc(utoc_path: &Path, original: &[u8], error: IoStoreError) 
     }
 }
 
-fn atomic_replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+/// A unique hidden name beside `path`, on the same volume so a rename onto
+/// `path` replaces it atomically.
+fn temp_sibling(path: &Path) -> Result<std::path::PathBuf> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -2867,7 +2867,11 @@ fn atomic_replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let temp = parent.join(format!(".{file_name}.codex-{nonce}-{}", std::process::id()));
+    Ok(parent.join(format!(".{file_name}.codex-{nonce}-{}", std::process::id())))
+}
+
+fn atomic_replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = temp_sibling(path)?;
     let write_result = (|| -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -3099,7 +3103,7 @@ fn validate_cloned_package(
         .first()
         .ok_or(IoStoreError::Package("saved cloned .uasset has no export"))?;
     if parsed.name_map.get(export.object_name) != cloned.object_name
-        || export.public_export_hash != container_id_from_name(&cloned.object_name)
+        || export.public_export_hash != crate::iostore::package::imports::public_export_hash(&cloned.object_name)
     {
         return Err(IoStoreError::Package("cloned export identity is incorrect"));
     }
@@ -3311,6 +3315,17 @@ fn add_override_to_writer(
     Ok(())
 }
 
+/// The export data after a parsed package's header.
+///
+/// `header_size` is the package's own word, read from container bytes, so a
+/// header that claims more than the package holds is refused with `what`
+/// rather than sliced into a panic.
+fn package_tail<'a>(header: &FZenPackageHeader, bytes: &'a [u8], what: &'static str) -> Result<&'a [u8]> {
+    bytes
+        .get(header.summary.header_size as usize..)
+        .ok_or(IoStoreError::Package(what))
+}
+
 /// Add one brand-new tag package (retargeting the donor `.uasset` to
 /// `new_package_path`'s identity and group, setting the `.ubulk` content, plus
 /// an optional redirect) to an in-progress override container writer.
@@ -3328,7 +3343,7 @@ fn add_new_package_to_writer(w: &mut OverrideContainerWriter, pkg: &NewPackage) 
     if hdr.export_map.is_empty() {
         return Err(IoStoreError::Package("template .uasset has no export"));
     }
-    let export_data = pkg.template_uasset[hdr.summary.header_size as usize..].to_vec();
+    let export_data = package_tail(&hdr, pkg.template_uasset, "template .uasset header exceeds its bytes")?.to_vec();
 
     // A donor only supplies structure. Everything that makes the wrapper belong
     // to a *group* is derived from the destination path, so a tag can be created
@@ -3426,7 +3441,7 @@ fn finish_new_package(
         .unwrap_or(pkg.new_package_path);
     hdr.summary.name = hdr.name_map.store(pkg.new_package_path);
     hdr.export_map[0].object_name = hdr.name_map.store(new_obj);
-    hdr.export_map[0].public_export_hash = container_id_from_name(new_obj);
+    hdr.export_map[0].public_export_hash = crate::iostore::package::imports::public_export_hash(new_obj);
     if let Some(entry) = hdr.bulk_data.first_mut() {
         entry.serial_size = pkg.tag_bytes.len() as i64;
     }
@@ -3439,7 +3454,9 @@ fn finish_new_package(
     new_uasset.extend_from_slice(&export_data);
 
     // Compute new chunk ids from the new package path.
-    let new_pid = container_id_from_name(pkg.new_package_path);
+    // A package id, which `FPackageId::from_name` computes; lookups by name
+    // find the new package only if both sides hash it the same way.
+    let new_pid = FPackageId::from_name(pkg.new_package_path).0;
     let uasset_id = make_chunk_id(new_pid, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA);
     let ubulk_id = make_chunk_id(new_pid, 0, CHUNK_TYPE_BULK_DATA);
 
@@ -3558,7 +3575,7 @@ fn sanitize_donated_export(
         .unwrap_or(&class_path)
         .to_owned();
 
-    let Ok(usmap) = Usmap::meteorite() else {
+    let Some(usmap) = Usmap::meteorite_shared() else {
         return Err(SanitizeSkip::NothingToStrip);
     };
     if usmap.get(&class).is_none() {
@@ -3572,7 +3589,7 @@ fn sanitize_donated_export(
     let trailing = export_data[payload_len.min(export_data.len())..].to_vec();
 
     let names = hdr.name_map.copy_raw_names();
-    let Ok(mut export) = read_export(payload, &names, &usmap, &class, export_entry.object_flags)
+    let Ok(mut export) = read_export(payload, &names, usmap, &class, export_entry.object_flags)
     else {
         return Err(SanitizeSkip::NothingToStrip);
     };
@@ -3610,7 +3627,7 @@ fn sanitize_donated_export(
             "AssetReference",
             target,
             &class,
-            &usmap,
+            usmap,
         )
         .map_err(|e| {
             // A requested binding that cannot be applied must fail loudly. The
@@ -3863,15 +3880,16 @@ pub fn overwrite_packages_in_place_with(
     let mut header_bytes = serialized.into_inner();
     header_bytes.resize((header_bytes.len() + 15) & !15, 0);
 
-    let original_toc = std::fs::read(utoc_path)?;
+    // The chunk indices above came from `archive`; refuse a handle that no
+    // longer describes the file before anything is appended.
+    let FreshToc { original_toc_bytes: original_toc, .. } = read_fresh_toc(archive, utoc_path)?;
     let mut chunks: Vec<(u32, Vec<u8>)> = packages
         .iter()
         .map(|(chunk, _, _, replacement)| (*chunk, replacement.rebuilt_bytes.to_vec()))
         .collect();
     chunks.push((header_chunk, header_bytes));
-    if let Err(error) = overwrite_chunks_in_place(utoc_path, &chunks) {
-        std::fs::write(utoc_path, &original_toc)?;
-        return Err(error);
+    if let Err(error) = overwrite_chunks_from_toc(utoc_path, &original_toc, &chunks) {
+        return restore_original_toc(utoc_path, &original_toc, error);
     }
 
     let validation = (|| -> Result<()> {
@@ -3904,8 +3922,7 @@ pub fn overwrite_packages_in_place_with(
         Ok(())
     })();
     if let Err(error) = validation {
-        std::fs::write(utoc_path, original_toc)?;
-        return Err(error);
+        return restore_original_toc(utoc_path, &original_toc, error);
     }
     Ok(())
 }
@@ -4058,7 +4075,7 @@ pub fn overwrite_tag_in_place_with(
     new_tag_bytes: &[u8],
 ) -> Result<()> {
     let updates = plan_tag_overwrite(archive, ubulk_rel_path, new_tag_bytes)?;
-    overwrite_chunks_in_place(utoc_path, &updates)
+    overwrite_chunks_with_handle(archive, utoc_path, &updates)
 }
 
 /// Resolve what an in-place tag overwrite has to rewrite: the `.ubulk` chunk
@@ -4138,7 +4155,30 @@ pub fn overwrite_chunks_in_place(
     updates: &[(u32, Vec<u8>)],
 ) -> Result<()> {
     let original = std::fs::read(utoc_path)?;
-    let toc = parse_toc(&original)?;
+    overwrite_chunks_from_toc(utoc_path, &original, updates)
+}
+
+/// [`overwrite_chunks_in_place`] for chunk indices resolved against `archive`.
+///
+/// The indices only mean anything in the TOC they were read from. If the file
+/// on disk is no longer the one `archive` parsed (a game update, another tool,
+/// a second editor), a different chunk may sit at that index now, so the write
+/// is refused exactly as the duplicate, delete and rename paths refuse it.
+fn overwrite_chunks_with_handle(
+    archive: &IoStoreArchive,
+    utoc_path: &std::path::Path,
+    updates: &[(u32, Vec<u8>)],
+) -> Result<()> {
+    let FreshToc { original_toc_bytes, .. } = read_fresh_toc(archive, utoc_path)?;
+    overwrite_chunks_from_toc(utoc_path, &original_toc_bytes, updates)
+}
+
+fn overwrite_chunks_from_toc(
+    utoc_path: &std::path::Path,
+    original: &[u8],
+    updates: &[(u32, Vec<u8>)],
+) -> Result<()> {
+    let toc = parse_toc(original)?;
     let ucas_path = utoc_path.with_extension("ucas");
     let old_ucas_len = std::fs::metadata(&ucas_path)?.len();
     let replacements = updates
@@ -4155,13 +4195,13 @@ pub fn overwrite_chunks_in_place(
 
 /// `FIoContainerId::from_name`: CityHash64 of the lowercased container name
 /// encoded as UTF-16LE.
+///
+/// A thin alias of [`FIoContainerId::from_name`], kept for its callers. It
+/// lowered with Unicode `to_lowercase` while every other id in this crate
+/// lowers ASCII only, as UE does (`TChar::ToLower` touches `A`-`Z` alone), so
+/// a non-ASCII name hashed differently here than anywhere else.
 pub fn container_id_from_name(name: &str) -> u64 {
-    let utf16: Vec<u8> = name
-        .to_lowercase()
-        .encode_utf16()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
-    cityhash64(&utf16)
+    FIoContainerId::from_name(name).0
 }
 
 // --- CityHash64 (Google CityHash v1.1, the variant UE uses) ---
@@ -4852,6 +4892,23 @@ mod tests {
         );
     }
 
+    /// Container ids, package ids and export hashes are one hash, lowering
+    /// ASCII only as UE's `TChar::ToLower` does, so a non-ASCII name gives the
+    /// same id whichever of them computes it.
+    #[test]
+    fn every_name_hash_lowers_ascii_only_and_agrees() {
+        use crate::iostore::package::imports::public_export_hash;
+        use crate::iostore::package::ue_types::FIoContainerId;
+        let name = "/Game/Tags/Caf\u{c9}/Thing-weapon";
+        let id = FPackageId::from_name(name).0;
+        assert_eq!(container_id_from_name(name), id);
+        assert_eq!(FIoContainerId::from_name(name).0, id);
+        assert_eq!(public_export_hash(name), id);
+        // ASCII folds; `É` does not become `é`.
+        assert_eq!(id, FPackageId::from_name("/GAME/TAGS/Caf\u{c9}/THING-WEAPON").0);
+        assert_ne!(id, FPackageId::from_name("/Game/Tags/Caf\u{e9}/Thing-weapon").0);
+    }
+
     #[test]
     fn public_export_hash_is_cityhash_of_name() {
         // A tag export's public_export_hash = CityHash64(lowercased UTF-16 of
@@ -5521,6 +5578,71 @@ mod tests {
 
         let _ = std::fs::remove_file(&utoc);
         let _ = std::fs::remove_file(utoc.with_extension("ucas"));
+    }
+
+    #[test]
+    fn a_donor_whose_header_claims_more_than_its_bytes_is_refused_not_sliced() {
+        use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
+        let source = include_bytes!("../../../tests/fixtures/ce/leading-empty.uasset");
+        let header = FZenPackageHeader::deserialize(&mut Cursor::new(&source[..]), None, CE_TOC_VERSION, CE_CONTAINER_HEADER_VERSION, None)
+            .expect("parse fixture");
+        let header_size = header.summary.header_size as usize;
+        assert_eq!(package_tail(&header, source, "short").unwrap(), &source[header_size..]);
+        assert!(matches!(package_tail(&header, &source[..header_size - 1], "short"), Err(IoStoreError::Package("short"))));
+    }
+
+    /// A container written over an existing one replaces all three files and
+    /// leaves no staging file behind.
+    #[test]
+    fn rewriting_a_container_replaces_the_triplet_through_staging_files() {
+        use crate::iostore::IoStoreArchive;
+        let utoc = two_chunk_container("restage");
+        let mut writer = OverrideContainerWriter::new("../../../");
+        writer.add_chunk(make_chunk_id(0x3333, 0, CHUNK_TYPE_BULK_DATA), vec![0x77; 300]);
+        writer.write(&utoc).expect("rewrite over the existing container");
+        let reopened = IoStoreArchive::open(&utoc).unwrap();
+        assert_eq!(reopened.chunk_count(), 1);
+        assert_eq!(reopened.read_chunk(0).unwrap(), vec![0x77; 300]);
+        drop(reopened);
+        let stem = utoc.file_stem().unwrap().to_string_lossy().into_owned();
+        let leftovers = std::fs::read_dir(utoc.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with(&format!(".{stem}.")) && name.contains(".codex-")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "no staging file survives a successful write");
+        for extension in ["utoc", "ucas", "pak"] {
+            let _ = std::fs::remove_file(utoc.with_extension(extension));
+        }
+    }
+
+    /// An overwrite resolved against a handle on an older copy of the TOC is
+    /// refused before anything is appended: the index it carries may name a
+    /// different chunk in the file as it is now.
+    #[test]
+    fn an_overwrite_through_a_stale_handle_is_refused_and_writes_nothing() {
+        use crate::iostore::IoStoreArchive;
+        let utoc = two_chunk_container("stale-handle");
+        let archive = IoStoreArchive::open(&utoc).unwrap();
+        // Something else rewrites the container after the handle was opened.
+        overwrite_chunks_in_place(&utoc, &[(0, vec![0xDD; 10])]).unwrap();
+        let toc_now = std::fs::read(&utoc).unwrap();
+        let ucas_now = std::fs::metadata(utoc.with_extension("ucas")).unwrap().len();
+
+        let refused = overwrite_chunks_with_handle(&archive, &utoc, &[(1, vec![0xCC; 8])]);
+        assert!(matches!(refused, Err(IoStoreError::Package(message)) if message.contains("stale")));
+        assert_eq!(std::fs::read(&utoc).unwrap(), toc_now);
+        assert_eq!(std::fs::metadata(utoc.with_extension("ucas")).unwrap().len(), ucas_now);
+
+        let fresh = IoStoreArchive::open(&utoc).unwrap();
+        overwrite_chunks_with_handle(&fresh, &utoc, &[(1, vec![0xCC; 8])]).expect("a fresh handle writes");
+        drop((archive, fresh));
+        for extension in ["utoc", "ucas", "pak"] {
+            let _ = std::fs::remove_file(utoc.with_extension(extension));
+        }
     }
 
     /// Write a two-chunk override container and hand back its `.utoc` path. Each
@@ -6371,15 +6493,19 @@ mod tests {
     fn duplicate_tag_rejects_raw_id_collision_without_directory_collision() {
         let (utoc, source_uasset, source_header, _old_uasset_path, _old_ubulk_path, _old_bulk) =
             duplicate_fixture("raw-id-collision", false, false);
+        // The destination is the source's own package under paths no directory
+        // entry lists, so only the raw chunk-id check can refuse it. The asset
+        // paths follow the package name, or the path-form check refuses first.
         let destination_package = source_header.package_name();
-        let destination_uasset = "Other/Tags/Fixture/leading-empty.uasset";
-        let destination_ubulk = "Other/Tags/Fixture/leading-empty.ubulk";
+        let relative = destination_package.strip_prefix("/Game/").expect("fixture package is under /Game/");
+        let destination_uasset = format!("Other/{relative}.uasset");
+        let destination_ubulk = format!("Other/{relative}.ubulk");
         let request = InPlaceTagDuplicate {
             source_uasset: &source_uasset,
             tag_bytes: &[0x29; 17],
             destination_package_path: &destination_package,
-            destination_uasset_path: destination_uasset,
-            destination_ubulk_path: destination_ubulk,
+            destination_uasset_path: &destination_uasset,
+            destination_ubulk_path: &destination_ubulk,
         };
         let archive = IoStoreArchive::open(&utoc).expect("open raw-id fixture");
         assert!(archive.entries().is_empty());
@@ -6387,7 +6513,12 @@ mod tests {
         let original_ucas_len = std::fs::metadata(utoc.with_extension("ucas"))
             .expect("original raw-id UCAS")
             .len();
-        assert!(duplicate_tag_in_place_with(&archive, &utoc, &request).is_err());
+        match duplicate_tag_in_place_with(&archive, &utoc, &request) {
+            Err(IoStoreError::Package(message)) => {
+                assert_eq!(message, "destination chunk id already exists")
+            }
+            other => panic!("expected the raw chunk-id refusal, got {other:?}"),
+        }
         assert_eq!(std::fs::read(&utoc).unwrap(), original_toc);
         assert_eq!(
             std::fs::metadata(utoc.with_extension("ucas"))
@@ -6886,26 +7017,65 @@ mod tests {
 
         let reopened = IoStoreArchive::open(&utoc).expect("reopen after re-create");
         assert_eq!(reopened.read(DELETE_FIXTURE_UBULK).unwrap(), vec![0x43; 64]);
+
+        // The re-created tag still has the first generation's tombstones under
+        // its package id. Deleting it again must not count them as chunks, and
+        // the second set of identical tombstones must not lock the container
+        // against the edit after that.
+        delete_tag_in_place_with(&reopened, &utoc, &delete_request(Some(before.entry_count)))
+            .expect("delete the re-created tag");
+        let archive = IoStoreArchive::open(&utoc).expect("reopen after the second delete");
+        assert!(!archive.contains(DELETE_FIXTURE_UBULK));
+        duplicate_tag_in_place_with(
+            &archive,
+            &utoc,
+            &InPlaceTagDuplicate {
+                source_uasset: &source_uasset,
+                tag_bytes: &[0x44; 32],
+                destination_package_path: DELETE_FIXTURE_PACKAGE,
+                destination_uasset_path: DELETE_FIXTURE_UASSET,
+                destination_ubulk_path: DELETE_FIXTURE_UBULK,
+            },
+        )
+        .expect("a third generation after two identical retirements");
+        let reopened = IoStoreArchive::open(&utoc).expect("reopen after the third create");
+        assert_eq!(reopened.read(DELETE_FIXTURE_UBULK).unwrap(), vec![0x44; 32]);
         remove_duplicate_fixture(&utoc);
     }
 
     #[test]
     fn delete_tag_refuses_shipped_chunks_and_unknown_packages() {
-        let (utoc, before_duplicate, _source, _uasset_path, _ubulk_path) =
+        use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
+
+        let (utoc, before_duplicate, source, _uasset_path, _ubulk_path) =
             fixture_with_one_duplicate("delete-refuses", true, true);
         let before = parse_toc(&before_duplicate).expect("parse pre-duplicate TOC");
         let untouched = std::fs::read(&utoc).expect("TOC");
         let ucas_len = std::fs::metadata(utoc.with_extension("ucas")).unwrap().len();
         let archive = IoStoreArchive::open(&utoc).expect("open duplicated fixture");
 
-        // The container's own tag predates anything this caller appended.
+        // The container's own tag predates anything this caller appended. It
+        // must be named by the package the fixture really holds, or the delete
+        // stops at "not in this container" before reaching this refusal.
+        let shipped_package = FZenPackageHeader::deserialize(
+            &mut Cursor::new(&source),
+            None,
+            CE_TOC_VERSION,
+            CE_CONTAINER_HEADER_VERSION,
+            None,
+        )
+        .expect("parse source fixture")
+        .package_name();
         let shipped = InPlaceTagDeletion {
-            package_path: "/Game/Fixture/leading-empty",
+            package_path: &shipped_package,
             minimum_appended_index: Some(before.entry_count),
             expected_uasset_path: None,
             expected_ubulk_path: None,
         };
-        assert!(delete_tag_in_place_with(&archive, &utoc, &shipped).is_err());
+        match delete_tag_in_place_with(&archive, &utoc, &shipped) {
+            Err(IoStoreError::Package(message)) => assert!(message.contains("predates"), "{message}"),
+            other => panic!("expected the shipped-chunk refusal, got {other:?}"),
+        }
 
         // A package that was never in this container at all.
         let absent = InPlaceTagDeletion {
@@ -7384,9 +7554,12 @@ mod tests {
                 .expect("the round trip itself works");
             drop(archive);
         }
-        // Redirects now name both paths as sources; neither is localized.
+        // Home lives at home again, so only away still redirects (to home), and
+        // neither path is localized.
         let reopened = IoStoreArchive::open(&utoc).expect("reopen");
         let header = container_header_of(&reopened);
+        assert_eq!(header.lookup_package_redirect(FPackageId::from_name(&home)), None, "no redirect shadows the live package");
+        assert_eq!(header.lookup_package_redirect(FPackageId::from_name(away)), Some(FPackageId::from_name(&home)));
         assert!(!header.is_localized_source(FPackageId::from_name(&home)));
         assert!(!header.is_localized_source(FPackageId::from_name(away)));
         drop(reopened);
@@ -7394,6 +7567,14 @@ mod tests {
         let archive = IoStoreArchive::open(&utoc).expect("reopen");
         rename_package_in_place_with(&archive, &utoc, &rename_request(&home, onward))
             .expect("and the package can still be moved on");
+        drop(archive);
+
+        // That last move retired home's second generation onto the same
+        // tombstone ids the first move left; the container must still take
+        // another edit afterwards.
+        let archive = IoStoreArchive::open(&utoc).expect("reopen after onward");
+        rename_package_in_place_with(&archive, &utoc, &rename_request(onward, away))
+            .expect("identical tombstones do not lock the container");
         drop(archive);
         remove_duplicate_fixture(&utoc);
     }

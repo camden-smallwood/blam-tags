@@ -10,7 +10,8 @@
 //! property-schema changes across patches.
 
 use anyhow::{bail, Result};
-use half::f16;
+
+use super::static_mesh::{decode_normal, decode_uv};
 
 /// One bone of the mesh's reference skeleton.
 #[derive(Debug, Clone)]
@@ -75,11 +76,34 @@ impl<'a> R<'a> {
         Self { b, p }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let s = self.b.get(self.p..self.p + n).ok_or_else(|| {
+        let s = self.p.checked_add(n).and_then(|end| self.b.get(self.p..end)).ok_or_else(|| {
             anyhow::anyhow!("skeletal mesh: read past end at {} (+{n})", self.p)
         })?;
         self.p += n;
         Ok(s)
+    }
+    /// A count word, refused when negative. The anchor is a heuristic first
+    /// match, so a misread count must be an error, not a cast to a huge
+    /// `usize` that a reservation aborts on or a multiply wraps.
+    fn count(&mut self, what: &str) -> Result<usize> {
+        let n = self.i32()?;
+        usize::try_from(n).map_err(|_| anyhow::anyhow!("skeletal mesh: {what} is negative ({n})"))
+    }
+    /// `count` elements of `elem` bytes each, with the product checked.
+    fn take_n(&mut self, count: usize, elem: usize) -> Result<&'a [u8]> {
+        let n = count
+            .checked_mul(elem)
+            .ok_or_else(|| anyhow::anyhow!("skeletal mesh: element run overflows ({count} x {elem})"))?;
+        self.take(n)
+    }
+    /// Whether `count` elements of at least `elem` bytes could still follow:
+    /// the bound a reservation is checked against before it is made.
+    fn fits(&self, count: usize, elem: usize) -> Result<()> {
+        let left = self.b.len().saturating_sub(self.p);
+        if count.checked_mul(elem).is_none_or(|n| n > left) {
+            bail!("skeletal mesh: {count} elements of {elem} bytes do not fit the {left} left");
+        }
+        Ok(())
     }
     fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
@@ -152,10 +176,6 @@ fn find_ref_skeleton(body: &[u8], names_len: usize) -> Option<usize> {
 /// RenderingObjectVersion::IncreaseNormalPrecision stores the signed-normal
 /// bit pattern directly. Rebias the sign bit before treating it as UNORM;
 /// without this, CE normals point into unrelated octants and look inverted.
-fn packed_component(b: u8) -> f32 {
-    ((b ^ 0x80) as f32 / 127.5) - 1.0
-}
-
 impl SkeletalMesh {
     /// Parse the highest LOD from a `USkeletalMesh` export body. `names` is
     /// the package name map (`FZenPackageHeader::name_map.copy_raw_names()`);
@@ -169,7 +189,8 @@ impl SkeletalMesh {
         let mut r = R::new(body, anchor);
 
         // FReferenceSkeleton: FMeshBoneInfo[], FTransform[] refpose, TMap.
-        let nbones = r.i32()? as usize;
+        let nbones = r.count("bone count")?;
+        r.fits(nbones, 12)?;
         let mut bones = Vec::with_capacity(nbones);
         for _ in 0..nbones {
             let name_idx = r.i32()? as usize;
@@ -182,12 +203,12 @@ impl SkeletalMesh {
                 rest_translation: [0.0; 3],
             });
         }
-        let refpose_n = r.i32()? as usize;
+        let refpose_n = r.count("reference pose count")?;
         // FTransform size: LWC double (80) vs float (40), by which makes the
         // following map count read back nbones.
         let tsize = [80usize, 40]
             .into_iter()
-            .find(|&ts| r.peek_i32(refpose_n * ts) == Some(nbones as i32))
+            .find(|&ts| refpose_n.checked_mul(ts).and_then(|at| r.peek_i32(at)) == Some(nbones as i32))
             .ok_or_else(|| anyhow::anyhow!("could not determine FTransform size"))?;
         // FTransform = FQuat rotation + FVector translation + FVector scale.
         for i in 0..refpose_n {
@@ -207,8 +228,8 @@ impl SkeletalMesh {
                 b.rest_translation = trans;
             }
         }
-        let map_n = r.i32()? as usize;
-        r.skip(map_n * 12)?; // FName(8) + i32(4)
+        let map_n = r.count("bone name map count")?;
+        r.take_n(map_n, 12)?; // FName(8) + i32(4)
 
         let _b_cooked = r.boolean()?;
         let num_lods = r.i32()?;
@@ -223,8 +244,8 @@ impl SkeletalMesh {
         if lod_cooked_out {
             bail!("LOD0 is cooked out");
         }
-        let req = r.i32()? as usize;
-        r.skip(req * 2)?; // RequiredBones (u16[])
+        let req = r.count("required bone count")?;
+        r.take_n(req, 2)?; // RequiredBones (u16[])
 
         let nsec = r.i32()?;
         if !(0..=256).contains(&nsec) {
@@ -244,23 +265,24 @@ impl SkeletalMesh {
             let base_vertex = r.u32()?;
             let cloth_outer = r.i32()?;
             for _ in 0..cloth_outer {
-                let inner = r.i32()? as usize;
-                r.skip(inner * FMESH_TO_MESH_VERTDATA)?;
+                let inner = r.count("cloth mapping count")?;
+                r.take_n(inner, FMESH_TO_MESH_VERTDATA)?;
             }
-            let bonemap_n = r.i32()? as usize;
-            let mut bone_map = Vec::with_capacity(bonemap_n);
-            for _ in 0..bonemap_n {
-                bone_map.push(r.u16()?);
-            }
+            let bonemap_n = r.count("bone map count")?;
+            let bone_map: Vec<u16> = r
+                .take_n(bonemap_n, 2)?
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
             let num_vertices = r.u32()?;
             let _max_influences = r.i32()?;
             let _corr_cloth = r.i16()?;
             r.skip(20)?; // FClothingSectionData: FGuid(16) + i32
             if sclass & 1 == 0 {
-                let dv = r.i32()? as usize;
-                r.skip(dv * 4)?; // DupVertData
-                let dvi = r.i32()? as usize;
-                r.skip(dvi * 8)?; // DupVertIndexData
+                let dv = r.count("duplicated vertex count")?;
+                r.take_n(dv, 4)?; // DupVertData
+                let dvi = r.count("duplicated vertex index count")?;
+                r.take_n(dvi, 8)?; // DupVertIndexData
             }
             let _b_disabled = r.boolean()?;
             sections.push(SkelSection {
@@ -273,8 +295,8 @@ impl SkeletalMesh {
             });
         }
 
-        let active_n = r.i32()? as usize;
-        r.skip(active_n * 2)?; // ActiveBoneIndices
+        let active_n = r.count("active bone count")?;
+        r.take_n(active_n, 2)?; // ActiveBoneIndices
         let _buffers_size = r.u32()?;
         if !inlined {
             bail!("LOD0 is not inlined (streamed to .ubulk) — not yet supported");
@@ -285,7 +307,8 @@ impl SkeletalMesh {
         // FMultisizeIndexContainer
         let data_size = r.u8()?;
         let idx_elem = r.i32()? as usize;
-        let idx_count = r.i32()? as usize;
+        let idx_count = r.count("index count")?;
+        r.fits(idx_count, 2)?;
         let mut indices = Vec::with_capacity(idx_count);
         for _ in 0..idx_count {
             match data_size {
@@ -299,28 +322,29 @@ impl SkeletalMesh {
         // FPositionVertexBuffer
         let _pos_stride = r.i32()?;
         let _pos_numverts = r.i32()?;
-        let pos_elem = r.i32()? as usize;
-        let pos_count = r.i32()? as usize;
+        let pos_elem = r.count("position element size")?;
+        let pos_count = r.count("position count")?;
         if pos_elem != 12 {
             bail!("unexpected position element size {pos_elem}");
         }
-        let mut positions = Vec::with_capacity(pos_count);
-        for _ in 0..pos_count {
-            positions.push([r.f32()?, r.f32()?, r.f32()?]);
-        }
+        let positions: Vec<[f32; 3]> = r
+            .take_n(pos_count, 12)?
+            .chunks_exact(12)
+            .map(|p| [0, 4, 8].map(|o| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]])))
+            .collect();
 
         // FStaticMeshVertexBuffer (tangents + UVs)
         r.skip(2)?; // FStripDataFlags
-        let num_uv = r.i32()? as usize;
+        let num_uv = r.count("UV channel count")?;
         let _vb_numverts = r.i32()?;
         let _full_uv = r.boolean()?;
         let high_tangent = r.boolean()?;
-        let tan_elem = r.i32()? as usize;
-        let tan_count = r.i32()? as usize;
-        let tan_data = r.take(tan_count * tan_elem)?;
-        let uv_elem = r.i32()? as usize;
-        let uv_count = r.i32()? as usize;
-        let uv_data = r.take(uv_count * uv_elem)?;
+        let tan_elem = r.count("tangent element size")?;
+        let tan_count = r.count("tangent count")?;
+        let tan_data = r.take_n(tan_count, tan_elem)?;
+        let uv_elem = r.count("UV element size")?;
+        let uv_count = r.count("UV count")?;
+        let uv_data = r.take_n(uv_count, uv_elem)?;
 
         // FSkinWeightVertexBuffer
         r.skip(2)?; // FStripDataFlags
@@ -330,21 +354,24 @@ impl SkeletalMesh {
         let _sw_numverts = r.u32()?;
         let use16_idx = r.boolean()?;
         let use16_wt = r.boolean()?;
-        let sw_elem = r.i32()? as usize;
-        let sw_count = r.i32()? as usize;
-        let sw_data = r.take(sw_count * sw_elem)?;
+        let sw_elem = r.count("skin weight element size")?;
+        let sw_count = r.count("skin weight count")?;
+        let sw_data = r.take_n(sw_count, sw_elem)?;
 
         // Assemble vertices.
         let nverts = pos_count;
         let idx_bytes = if use16_idx { 2 } else { 1 };
         let wt_bytes = if use16_wt { 2 } else { 1 };
-        let stride = sw_maxinfl * (idx_bytes + wt_bytes);
+        let stride = sw_maxinfl.saturating_mul(idx_bytes + wt_bytes);
         let mut vertices = Vec::with_capacity(nverts);
         for v in 0..nverts {
-            // Normal from tangent Z (second FPackedNormal / FPackedRGBA16N).
-            let normal = decode_normal(tan_data, v, tan_elem, high_tangent);
-            // UV: per-vertex contiguous, first set.
-            let uv = decode_uv(uv_data, v * num_uv, uv_elem);
+            // Normal from tangent Z (second FPackedNormal / FPackedRGBA16N),
+            // and UV from the first set: both bounds-checked by the shared
+            // decoders, so a short buffer is an error rather than a panic.
+            let normal = decode_normal(tan_data, v, tan_elem, high_tangent)
+                .ok_or_else(|| anyhow::anyhow!("skeletal mesh: vertex {v} past the tangent buffer"))?;
+            let uv = decode_uv(uv_data, v * num_uv, uv_elem)
+                .ok_or_else(|| anyhow::anyhow!("skeletal mesh: vertex {v} past the UV buffer"))?;
             // Skin influences via the owning section's bone map.
             let sec = section_of(&sections, v as u32);
             let influences = decode_influences(
@@ -362,44 +389,8 @@ const FMESH_TO_MESH_VERTDATA: usize = 80;
 fn section_of(sections: &[SkelSection], v: u32) -> Option<&SkelSection> {
     sections
         .iter()
-        .find(|s| v >= s.base_vertex && v < s.base_vertex + s.num_vertices)
+        .find(|s| v >= s.base_vertex && u64::from(v) < u64::from(s.base_vertex) + u64::from(s.num_vertices))
         .or_else(|| sections.first())
-}
-
-fn decode_normal(tan: &[u8], v: usize, elem: usize, high: bool) -> [f32; 3] {
-    let base = v * elem;
-    if high {
-        // FPackedRGBA16N: TangentX(8) + TangentZ(8), each 4×u16 mapped [-1,1].
-        let z = base + 8;
-        let c = |o: usize| {
-            let raw = u16::from_le_bytes([tan[z + o], tan[z + o + 1]]) ^ 0x8000;
-            (raw as f32 / 32767.5) - 1.0
-        };
-        normalize([c(0), c(2), c(4)])
-    } else {
-        // FPackedNormal: TangentX(4) + TangentZ(4), each 4×u8.
-        let z = base + 4;
-        normalize([
-            packed_component(tan[z]),
-            packed_component(tan[z + 1]),
-            packed_component(tan[z + 2]),
-        ])
-    }
-}
-
-fn decode_uv(uv: &[u8], item: usize, elem: usize) -> [f32; 2] {
-    let base = item * elem;
-    if elem == 4 {
-        // FMeshUVHalf: 2×f16
-        let u = f16::from_le_bytes([uv[base], uv[base + 1]]).to_f32();
-        let v = f16::from_le_bytes([uv[base + 2], uv[base + 3]]).to_f32();
-        [u, v]
-    } else {
-        // FMeshUVFloat: 2×f32
-        let u = f32::from_le_bytes(uv[base..base + 4].try_into().unwrap());
-        let v = f32::from_le_bytes(uv[base + 4..base + 8].try_into().unwrap());
-        [u, v]
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -412,12 +403,14 @@ fn decode_influences(
     wt_bytes: usize,
     bone_map: Option<&Vec<u16>>,
 ) -> Vec<Influence> {
-    let base = v * stride;
+    // Saturating throughout: `maxinfl` and the stride come from the file, and
+    // an offset that saturates fails the bounds check below like any other.
+    let base = v.saturating_mul(stride);
     let mut out = Vec::new();
     for i in 0..maxinfl {
-        let idx_off = base + i * idx_bytes;
-        let wt_off = base + maxinfl * idx_bytes + i * wt_bytes;
-        if wt_off + wt_bytes > sw.len() || idx_off + idx_bytes > sw.len() {
+        let idx_off = base.saturating_add(i.saturating_mul(idx_bytes));
+        let wt_off = base.saturating_add(maxinfl.saturating_mul(idx_bytes)).saturating_add(i.saturating_mul(wt_bytes));
+        if wt_off.saturating_add(wt_bytes) > sw.len() || idx_off.saturating_add(idx_bytes) > sw.len() {
             break;
         }
         let local = if idx_bytes == 2 {
@@ -439,33 +432,45 @@ fn decode_influences(
     out
 }
 
-fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 1e-6 {
-        [v[0] / len, v[1] / len, v[2] / len]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A section whose vertex range runs past `u32::MAX` is matched without
+    /// overflowing, and negative counts are refused by the reader.
+    #[test]
+    fn sections_and_counts_from_a_misanchor_do_not_overflow() {
+        let section = SkelSection {
+            material_index: 0,
+            base_index: 0,
+            num_triangles: 0,
+            base_vertex: u32::MAX - 1,
+            num_vertices: 10,
+            bone_map: Vec::new(),
+        };
+        assert!(section_of(std::slice::from_ref(&section), u32::MAX).is_some_and(|s| s.base_vertex == u32::MAX - 1));
+        let bytes = (-5i32).to_le_bytes();
+        let mut r = R::new(&bytes, 0);
+        assert!(r.count("bone count").is_err());
+        let r = R::new(&[0u8; 8], 0);
+        assert!(r.fits(usize::MAX, 2).is_err());
+        assert!(r.fits(4, 2).is_ok());
+    }
+
     #[test]
     fn modern_packed_normals_rebase_the_signed_bit_pattern() {
         let low_positive_x = [0, 0, 0, 0, 0x7f, 0, 0, 0];
-        let normal = decode_normal(&low_positive_x, 0, 8, false);
+        let normal = decode_normal(&low_positive_x, 0, 8, false).unwrap();
         assert!(normal[0] > 0.999);
         assert!(normal[1].abs() < 0.01 && normal[2].abs() < 0.01);
 
         let mut high_positive_x = [0u8; 16];
         high_positive_x[8..10].copy_from_slice(&0x7fffu16.to_le_bytes());
-        let normal = decode_normal(&high_positive_x, 0, 16, true);
+        let normal = decode_normal(&high_positive_x, 0, 16, true).unwrap();
         assert!(normal[0] > 0.999);
         assert!(normal[1].abs() < 0.001 && normal[2].abs() < 0.001);
 
         let low_negative_x = [0, 0, 0, 0, 0x80, 0, 0, 0];
-        assert!(decode_normal(&low_negative_x, 0, 8, false)[0] < -0.999);
+        assert!(decode_normal(&low_negative_x, 0, 8, false).unwrap()[0] < -0.999);
     }
 }

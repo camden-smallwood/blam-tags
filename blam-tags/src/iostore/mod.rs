@@ -326,6 +326,12 @@ impl IoStoreArchive {
         let cmeth_count = rd_u32(36);
         let cmeth_len = rd_u32(40);
         let cblock_size = rd_u32(44) as u64;
+        // Every chunk read divides by the block size, and a block's raw size
+        // is a 24-bit field, so anything outside that range is not a TOC this
+        // reader can address.
+        if cblock_size == 0 || cblock_size > (1 << 24) - 1 {
+            return Err(IoStoreError::Truncated("compression block size out of range"));
+        }
         let diridx_size = rd_u32(48) as usize;
         let partition_count = rd_u32(52);
         let flags = rd_u32(80);
@@ -664,10 +670,8 @@ impl IoStoreArchive {
             return Ok(Vec::new());
         }
         let cbs = self.cblock_size;
-        let first = offset / cbs;
-        let last = (offset + want - 1) / cbs;
-
-        let mut out: Vec<u8> = Vec::with_capacity(want as usize + cbs as usize);
+        let (first, last, capacity) = self.covering_blocks(offset, want)?;
+        let mut out: Vec<u8> = Vec::with_capacity(capacity);
         for bi in first..=last {
             let blk = self.block(bi as usize)?;
             let start = blk.offset as usize;
@@ -696,10 +700,8 @@ impl IoStoreArchive {
             return Ok(Vec::new());
         }
         let cbs = self.cblock_size;
-        let first = offset / cbs;
-        let last = (offset + length - 1) / cbs;
-
-        let mut out: Vec<u8> = Vec::with_capacity(length as usize + cbs as usize);
+        let (first, last, capacity) = self.covering_blocks(offset, length)?;
+        let mut out: Vec<u8> = Vec::with_capacity(capacity);
         for bi in first..=last {
             let blk = self.block(bi as usize)?;
             let start = blk.offset as usize;
@@ -735,10 +737,26 @@ impl IoStoreArchive {
         Ok((be40(&b[0..5]), be40(&b[5..10])))
     }
 
+    /// The first and last compression blocks covering `length` (non-zero)
+    /// bytes at `offset`, and how many decoded bytes they can hold.
+    ///
+    /// The length is a 40-bit TOC word, so the capacity is only reserved once
+    /// the TOC is known to hold the last block: a crafted length then costs no
+    /// more than the table that describes it, rather than a terabyte
+    /// allocation that aborts the process.
+    fn covering_blocks(&self, offset: u64, length: u64) -> Result<(u64, u64, usize)> {
+        let cbs = self.cblock_size;
+        let first = offset / cbs;
+        let last = (offset + length - 1) / cbs;
+        self.block(usize::try_from(last).map_err(|_| IoStoreError::Truncated("compression block index out of range"))?)?;
+        let capacity = (last - first + 1).saturating_mul(cbs).min(length + cbs);
+        Ok((first, last, usize::try_from(capacity).unwrap_or(usize::MAX)))
+    }
+
     /// Unpack a compression-block entry.
     fn block(&self, i: usize) -> Result<Block> {
-        let o = self.cblock_off + i * 12;
-        if o + 12 > self.toc.len() {
+        let o = i.checked_mul(12).and_then(|at| at.checked_add(self.cblock_off)).unwrap_or(usize::MAX);
+        if o.saturating_add(12) > self.toc.len() {
             return Err(IoStoreError::Truncated("compression block index out of range"));
         }
         let v = u64::from_le_bytes(self.toc[o..o + 8].try_into().unwrap());
@@ -1048,6 +1066,7 @@ mod malformed {
         let mut toc = vec![0u8; HEADER_SIZE];
         toc[..16].copy_from_slice(TOC_MAGIC);
         toc[16] = MIN_VERSION;
+        toc[44..48].copy_from_slice(&0x10000u32.to_le_bytes());
         toc[52..56].copy_from_slice(&1u32.to_le_bytes());
         fill(&mut toc);
         toc
@@ -1092,6 +1111,16 @@ mod malformed {
         });
         let result = open("overflow", &bytes);
         assert!(matches!(result, Err(IoStoreError::Truncated(_))), "{:?}", result.err());
+    }
+
+    /// A zero block size divided every chunk read; an oversized one is wider
+    /// than a block's 24-bit raw size can describe.
+    #[test]
+    fn a_compression_block_size_of_zero_or_past_24_bits_is_refused() {
+        for size in [0, 1 << 24] {
+            let result = open("block-size", &toc(|t| put(t, 44, size)));
+            assert!(matches!(result, Err(IoStoreError::Truncated(_))), "{size}: {:?}", result.err());
+        }
     }
 
     /// A well-formed TOC with no tables reaches the `.ucas` (absent here):

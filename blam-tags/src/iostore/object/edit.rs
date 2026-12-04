@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use super::block::{flattened_schema, zero_value};
 use super::structs::{CustomStruct, custom_struct};
+use super::native::NativeStruct;
 use crate::iostore::object::archive::PackageResolver;
 use super::hand_written::{HandWritten, TextHistory, TextValue};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
@@ -300,6 +301,11 @@ pub fn validate_value_for_type_in(
     use PropertyType as T;
     let valid = match (ty, value) {
         (T::Bool, PropValue::Bool(_)) => true,
+        // Inside a container an enum-naming byte is read and written as an
+        // `FName`; an integer there is what the writer refuses.
+        (T::Byte { enum_name: Some(_) }, PropValue::Int(_)) if in_container => false,
+        // The writer refuses a value its slot cannot hold, so the editor gets
+        // the same answer here, before anything is written.
         (
             T::Byte { .. }
             | T::Int
@@ -309,8 +315,13 @@ pub fn validate_value_for_type_in(
             | T::Int64
             | T::Int16
             | T::Int8,
-            PropValue::Int(_),
-        ) => true,
+            PropValue::Int(n),
+        ) => {
+            if !super::property::int_fits(ty, *n) {
+                bail!("{n} is out of range for a {ty:?} property");
+            }
+            true
+        }
         // A byte or enum property inside a container goes out *by name*; the
         // reader produces `Name` there (property.rs), and the validator used to
         // demand the integer, so an untouched `TArray<enum>` failed to save.
@@ -326,7 +337,9 @@ pub fn validate_value_for_type_in(
         (T::Float | T::Double, PropValue::Float(_)) => true,
         (T::Name, PropValue::Name(_)) => true,
         (T::Str | T::Utf8Str | T::AnsiStr, PropValue::Str(_)) => true,
-        (T::Object | T::Interface | T::WeakObject | T::LazyObject, PropValue::Object(_)) => true,
+        (T::Object | T::Interface | T::WeakObject, PropValue::Object(_)) => true,
+        // A lazy pointer is its 16-byte object GUID, not a package index.
+        (T::LazyObject, PropValue::Native(NativeStruct::Guid(_))) => true,
         // `FAssetObjectProperty` is read and written as a soft reference, so that
         // is the shape it holds; `Object` is accepted too because the editor offers
         // it and the writer takes it for the other object flavours.
@@ -382,7 +395,12 @@ fn struct_value_matches(name: &str, value: &PropValue) -> bool {
         // Preserving bytes is always valid: the writer emits them unchanged, and
         // the reader falls back to `Raw` for a block it cannot decode.
         PropValue::Raw(_) => true,
-        PropValue::Struct(_) | PropValue::Native(_) | PropValue::HandWritten(_) => true,
+        // A property block only for a struct the reader reads as one: the
+        // writer refuses a block for a struct with its own serializer. An
+        // empty block is still accepted, because that is what a zero-masked
+        // slot reads as, and a masked slot is re-masked rather than written.
+        PropValue::Struct(block) => custom_struct(name).is_none() || block.entries.is_empty(),
+        PropValue::Native(_) | PropValue::HandWritten(_) => true,
         PropValue::SoftObject(_) => matches!(custom_struct(name), Some(CustomStruct::SoftPath)),
         PropValue::Array(_) => {
             matches!(custom_struct(name), Some(CustomStruct::TagContainer))
@@ -915,30 +933,41 @@ pub fn set_object_property(
 /// so a top-level-only count would report zero for exactly the properties most
 /// likely to share a slot.
 pub fn count_object_references(block: &PropertyBlock, package_index: i32) -> usize {
-    fn count_value(value: &PropValue, package_index: i32) -> usize {
-        match value.unwrapped() {
-            PropValue::Object(i) => usize::from(*i == package_index),
-            PropValue::Array(items) | PropValue::Set(items) => {
-                items.iter().map(|v| count_value(v, package_index)).sum()
-            }
-            PropValue::Map(pairs) => pairs
-                .iter()
-                .map(|(k, v)| count_value(k, package_index) + count_value(v, package_index))
-                .sum(),
-            PropValue::Struct(inner) => count_object_references(inner, package_index),
-            PropValue::Delegate { object, .. } => usize::from(*object == package_index),
-            PropValue::MulticastDelegate(list) => {
-                list.iter().filter(|(o, _)| *o == package_index).count()
-            }
-            _ => 0,
-        }
-    }
-    block
-        .entries
-        .iter()
-        .map(|e| count_value(&e.value, package_index))
-        .sum()
+    let mut count = 0;
+    block.visit_object_refs(&mut |index| count += usize::from(index == package_index));
+    count
 }
+#[cfg(test)]
+mod reference_count_tests {
+    use super::count_object_references;
+    use crate::iostore::object::hand_written::{FontData, HandWritten};
+    use crate::iostore::object::value::{PropValue, PropertyBlock, PropertyEntry};
+
+    fn entry(name: &str, value: PropValue) -> PropertyEntry {
+        PropertyEntry { name: name.into(), value, slot: None }
+    }
+
+    /// A slot used by a field path's owner or by a hand-written struct is
+    /// still used: counting those as nothing let an in-place edit repoint them.
+    #[test]
+    fn references_in_field_paths_and_hand_written_structs_are_counted() {
+        let block = PropertyBlock {
+            entries: vec![
+                entry("Plain", PropValue::Object(3)),
+                entry("Path", PropValue::FieldPath { path: Vec::new(), owner: 3 }),
+                entry(
+                    "Font",
+                    PropValue::HandWritten(HandWritten::FontData(FontData { font_face_asset: 3, inline_face: None, sub_face_index: 0 })),
+                ),
+                entry("Other", PropValue::Object(4)),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(count_object_references(&block, 3), 3);
+        assert_eq!(count_object_references(&block, 4), 1);
+    }
+}
+
 #[cfg(test)]
 mod agreement_tests {
     use super::{default_value_for_type_in, validate_value_for_type_in};

@@ -137,6 +137,67 @@ impl HandWritten {
     }
 }
 
+impl HandWritten {
+    /// Visit every `FPackageIndex` this struct carries, including those in the
+    /// property blocks nested inside it.
+    pub fn visit_object_refs(&self, f: &mut dyn FnMut(i32)) {
+        match self {
+            HandWritten::NiagaraVariable(variable) => variable.type_def.visit_object_refs(f),
+            HandWritten::NiagaraGpuParamInfo(info) => {
+                for function in &info.generated_functions {
+                    for reference in function.variadic_inputs.iter().chain(&function.variadic_outputs) {
+                        f(reference.underlying_type);
+                    }
+                }
+            }
+            HandWritten::MovieSceneInlineValue(value) => {
+                if let Some(payload) = &value.payload {
+                    payload.visit_object_refs(f);
+                }
+            }
+            HandWritten::MaterialOverrideNanite(nanite) => {
+                if let Some(material) = nanite.override_material {
+                    f(material);
+                }
+                nanite.properties.visit_object_refs(f);
+            }
+            HandWritten::TimeWarpVariant(TimeWarpVariant::Typed { object, payload, .. }) => {
+                if let Some(object) = object {
+                    f(*object);
+                }
+                if let Some(payload) = payload {
+                    payload.visit_object_refs(f);
+                }
+            }
+            HandWritten::TimeWarpVariant(TimeWarpVariant::Literal(_)) => {}
+            HandWritten::LocatorFragment(fragment) => {
+                if let Some(payload) = &fragment.payload {
+                    payload.visit_object_refs(f);
+                }
+            }
+            HandWritten::InstancedPropertyBag(bag) => {
+                for descriptor in bag.descriptors.iter().flatten() {
+                    f(descriptor.value_type_object);
+                }
+                if let Some(values) = &bag.values {
+                    values.visit_object_refs(f);
+                }
+            }
+            HandWritten::FontData(font) => f(font.font_face_asset),
+            // Numeric, string or name throughout.
+            HandWritten::MovieSceneChannel(_)
+            | HandWritten::PcgPoint(_)
+            | HandWritten::SkeletalMeshSamplingLod(_)
+            | HandWritten::SkeletalMeshSamplingRegion(_)
+            | HandWritten::Text(_)
+            | HandWritten::EvaluationTree(_)
+            | HandWritten::ShaderValueType(_)
+            | HandWritten::PerQualityLevel(_)
+            | HandWritten::MaterialLayersTree(_) => {}
+        }
+    }
+}
+
 impl TextValue {
     pub fn visit_names_mut(&mut self, f: &mut dyn FnMut(&mut FName)) {
         self.history.visit_names_mut(f);
@@ -220,9 +281,10 @@ impl ShaderValueType {
 pub struct InstancedPropertyBag {
     /// Absent when the bag was written empty.
     pub descriptors: Option<Vec<PropertyBagDesc>>,
-    /// The size the file declares for the block below. Kept because it is what
-    /// a loader without the schema seeks past, and it is not derivable from the
-    /// decoded values.
+    /// The size the file declared for the block below when it was read. It is
+    /// the length of that block, so the writer emits the length of the block it
+    /// actually writes instead, and an edit that changes a value's length still
+    /// produces a bag a loader can skip. Kept for diagnostics only.
     pub serial_size: i32,
     /// The values, decoded against the schema the descriptors describe.
     pub values: Option<PropertyBlock>,
@@ -582,6 +644,11 @@ pub enum TextHistory {
     OrderedFormat { source_fmt: Box<TextValue>, arguments: Vec<TextFormatArgument> },
     /// `NamedFormat` (1) and `ArgumentDataFormat` (3): both a count followed by
     /// name/value pairs. Only the latter appears in Campaign Evolved.
+    ///
+    /// The two encode their values differently: `NamedFormat` stores
+    /// `FFormatArgumentValue`s, while `ArgumentDataFormat` stores
+    /// `FFormatArgumentData`, where a gender is one byte and an unsigned value
+    /// has no payload. `kind` decides which codec the arguments go through.
     NamedFormat {
         kind: i8,
         source_fmt: Box<TextValue>,
@@ -934,6 +1001,47 @@ impl TextFormatArgument {
             }
         }
     }
+    /// The `FFormatArgumentData` encoding that `ArgumentDataFormat` (history
+    /// kind 3) uses, which is not the `FFormatArgumentValue` one above:
+    /// `operator<<(FStructuredArchive::FSlot, FFormatArgumentData&)`
+    /// (Text.cpp) writes a gender as a single `uint8` and has no case for
+    /// `UInt`, so an unsigned argument carries no payload at all. Reading
+    /// either with the eight-byte value codec loses the stream's position.
+    fn read_data(r: &mut Reader, depth: usize) -> Result<Self> {
+        let ty = r.u8()? as i8;
+        Ok(match ty {
+            0 => TextFormatArgument::Int(r.u64()? as i64),
+            1 => TextFormatArgument::UInt(0),
+            2 => TextFormatArgument::Float(r.f32()?),
+            3 => TextFormatArgument::Double(r.f64()?),
+            4 => TextFormatArgument::Text(Box::new(TextValue::read(r, depth + 1)?)),
+            5 => TextFormatArgument::Gender(u64::from(r.u8()?)),
+            other => anyhow::bail!("FText format argument type {other} not modeled (@ {})", r.o - 1),
+        })
+    }
+    /// Write in the `FFormatArgumentData` encoding (see [`Self::read_data`]).
+    /// A value that encoding cannot hold is refused rather than truncated.
+    fn write_data(&self, ar: &mut impl Ar) -> Result<()> {
+        match self {
+            TextFormatArgument::UInt(v) => {
+                if *v != 0 {
+                    anyhow::bail!(
+                        "an ArgumentDataFormat text cannot store the unsigned argument {v}: \
+                         the engine writes no value for that type"
+                    );
+                }
+                ar.u8(&mut 1)
+            }
+            TextFormatArgument::Gender(v) => {
+                let Ok(mut byte) = u8::try_from(*v) else {
+                    anyhow::bail!("gender argument {v} does not fit the one byte ArgumentDataFormat stores");
+                };
+                ar.u8(&mut 5)?;
+                ar.u8(&mut byte)
+            }
+            other => other.write(ar),
+        }
+    }
     fn semantic_eq(&self, o: &TextFormatArgument) -> bool {
         use TextFormatArgument::*;
         match (self, o) {
@@ -979,7 +1087,13 @@ impl TextValue {
                 let n = count(r, "FText arguments")?;
                 let mut arguments = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
                 for _ in 0..n {
-                    arguments.push((r.fstring()?, TextFormatArgument::read(r, depth + 1)?));
+                    let name = r.fstring()?;
+                    let value = if kind == 3 {
+                        TextFormatArgument::read_data(r, depth + 1)?
+                    } else {
+                        TextFormatArgument::read(r, depth + 1)?
+                    };
+                    arguments.push((name, value));
                 }
                 TextHistory::NamedFormat { kind, source_fmt, arguments }
             }
@@ -1087,7 +1201,11 @@ impl TextValue {
                 ar.i32(&mut (arguments.len() as i32))?;
                 for (name, a) in arguments {
                     ar.fstring(&mut name.clone())?;
-                    a.write(ar)?;
+                    if *kind == 3 {
+                        a.write_data(ar)?;
+                    } else {
+                        a.write(ar)?;
+                    }
                 }
             }
             TextHistory::AsNumber {
@@ -1633,7 +1751,7 @@ impl HandWritten {
                     let slots: Vec<(&UsmapProperty, u8, &str)> =
                         schema.iter().map(|p| (p, 0u8, "PropertyBag")).collect();
                     let values =
-                        super::block::read_struct_with_schema(r, "PropertyBag", &slots, usmap, 0)?;
+                        super::block::read_struct_with_schema(r, "PropertyBag", &slots, usmap, depth + 1)?;
                     if r.o - at != serial.max(0) as usize {
                         anyhow::bail!(
                             "property bag block consumed {} bytes, the file declares {serial}",
@@ -1891,14 +2009,29 @@ impl HandWritten {
                             ar.raw(&mut cts, n)?;
                             ar.u32(&mut 0)?;
                         }
-                        ar.i32(&mut b.serial_size.to_owned())?;
                         let Some(values) = &b.values else {
                             anyhow::bail!("a property bag with descriptors has no values")
                         };
-                        let schema = property_bag_schema(descs, ar.resolver());
-                        let slots: Vec<(&UsmapProperty, u8, &str)> =
-                            schema.iter().map(|p| (p, 0u8, "PropertyBag")).collect();
-                        write_block(ar, values, &slots, usmap)?;
+                        // `SerialSize` is the length of the block that follows,
+                        // which the reader checks and UE seeks by. An edit to a
+                        // string or array value changes that length, so the
+                        // block is written aside first and its real length
+                        // emitted, never the size it had when it was read.
+                        let mut block = {
+                            let resolver = ar.resolver();
+                            let schema = property_bag_schema(descs, resolver);
+                            let slots: Vec<(&UsmapProperty, u8, &str)> =
+                                schema.iter().map(|p| (p, 0u8, "PropertyBag")).collect();
+                            let mut scratch = super::archive::Writer::with_resolver(resolver);
+                            write_block(&mut scratch, values, &slots, usmap)?;
+                            scratch.into_bytes()
+                        };
+                        let Ok(mut serial_size) = i32::try_from(block.len()) else {
+                            anyhow::bail!("property bag block of {} bytes is too large", block.len())
+                        };
+                        ar.i32(&mut serial_size)?;
+                        let n = block.len();
+                        ar.raw(&mut block, n)?;
                     }
                     Option::None => ar.u32(&mut 0)?,
                 }
@@ -2055,8 +2188,9 @@ impl HandWritten {
                 _ => false,
             },
             (HandWritten::InstancedPropertyBag(a), HandWritten::InstancedPropertyBag(b)) => {
+                // `serial_size` is derived from the values on write, so an
+                // edited bag and its re-read differ there and nowhere else.
                 a.descriptors == b.descriptors
-                    && a.serial_size == b.serial_size
                     && match (&a.values, &b.values) {
                         (Some(x), Some(y)) => x.semantic_eq(y),
                         (Option::None, Option::None) => true,
@@ -2110,5 +2244,305 @@ impl HandWritten {
             HandWritten::InstancedPropertyBag(_) => 0,
             _ => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::archive::Writer;
+    use super::super::value::PropValue;
+    use super::*;
+
+    fn fstr_bytes(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&((s.len() + 1) as i32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+        out.push(0);
+    }
+
+    fn plain(s: &str) -> Box<TextValue> {
+        Box::new(TextValue {
+            flags: 0,
+            history: TextHistory::Base {
+                namespace: FStr::from("ns"),
+                key: FStr::from("key"),
+                source: FStr::from(s),
+            },
+        })
+    }
+
+    fn write_text(text: &TextValue) -> Vec<u8> {
+        let mut w = Writer::new();
+        text.write(&mut w).expect("writes");
+        w.into_bytes()
+    }
+
+    /// Write, re-read and re-write: the value must survive and the second
+    /// write must produce the same bytes as the first.
+    fn assert_text_round_trips(text: &TextValue, names: &[String]) {
+        let bytes = write_text(text);
+        let mut r = Reader::new(&bytes, names);
+        let back = TextValue::read(&mut r, 0).expect("reads back");
+        assert_eq!(r.o, bytes.len(), "{:?} left bytes unread", text.history);
+        assert!(text.semantic_eq(&back), "{:?} changed to {:?}", text.history, back.history);
+        assert_eq!(write_text(&back), bytes, "{:?} re-wrote differently", text.history);
+    }
+
+    #[test]
+    fn every_ftext_history_kind_round_trips() {
+        let names = vec!["Table".to_string(), "None".to_string(), "Gen".to_string()];
+        let histories = vec![
+            TextHistory::None { culture_invariant: None },
+            TextHistory::None { culture_invariant: Some(FStr::from("x")) },
+            TextHistory::Base {
+                namespace: FStr::from("a"),
+                key: FStr::from("b"),
+                source: FStr::from("c"),
+            },
+            TextHistory::StringTableEntry {
+                table_id: FName::new(0, 0, "Table"),
+                key: FStr::from("row"),
+            },
+            TextHistory::OrderedFormat {
+                source_fmt: plain("{0} {1}"),
+                arguments: vec![TextFormatArgument::Int(-4), TextFormatArgument::Gender(1)],
+            },
+            TextHistory::NamedFormat {
+                kind: 1,
+                source_fmt: plain("{who}"),
+                arguments: vec![
+                    (FStr::from("who"), TextFormatArgument::Text(plain("me"))),
+                    (FStr::from("n"), TextFormatArgument::UInt(9)),
+                ],
+            },
+            TextHistory::NamedFormat {
+                kind: 3,
+                source_fmt: plain("{g}"),
+                arguments: vec![
+                    (FStr::from("g"), TextFormatArgument::Gender(2)),
+                    (FStr::from("f"), TextFormatArgument::Float(1.5)),
+                    (FStr::from("d"), TextFormatArgument::Double(2.5)),
+                    (FStr::from("u"), TextFormatArgument::UInt(0)),
+                ],
+            },
+            TextHistory::AsNumber {
+                kind: 4,
+                currency_code: None,
+                source_value: TextFormatArgument::Int(12),
+                options: None,
+                target_culture: FStr::from("en"),
+            },
+            TextHistory::AsNumber {
+                kind: 6,
+                currency_code: Some(FStr::from("USD")),
+                source_value: TextFormatArgument::Double(3.25),
+                options: Some(NumberFormattingOptions {
+                    always_sign: true,
+                    use_grouping: false,
+                    rounding_mode: 2,
+                    minimum_integral_digits: 1,
+                    maximum_integral_digits: 9,
+                    minimum_fractional_digits: 0,
+                    maximum_fractional_digits: 3,
+                }),
+                target_culture: FStr::from(""),
+            },
+            TextHistory::AsDateTime {
+                kind: 7,
+                source_date_time: 1234,
+                date_style: Some(1),
+                time_style: None,
+                custom_pattern: None,
+                time_zone: FStr::from("UTC"),
+                target_culture: FStr::from("en"),
+            },
+            TextHistory::AsDateTime {
+                kind: 8,
+                source_date_time: 1234,
+                date_style: None,
+                time_style: Some(2),
+                custom_pattern: None,
+                time_zone: FStr::from("UTC"),
+                target_culture: FStr::from("en"),
+            },
+            TextHistory::AsDateTime {
+                kind: 9,
+                source_date_time: -5,
+                date_style: Some(5),
+                time_style: Some(0),
+                custom_pattern: Some(FStr::from("yyyy")),
+                time_zone: FStr::from(""),
+                target_culture: FStr::from(""),
+            },
+            TextHistory::Transform { source_text: plain("Hi"), transform_type: 1 },
+            TextHistory::TextGenerator {
+                generator_type_id: FName::new(1, 0, "None"),
+                contents: None,
+            },
+            TextHistory::TextGenerator {
+                generator_type_id: FName::new(2, 0, "Gen"),
+                contents: Some(vec![1, 2, 3]),
+            },
+        ];
+        for history in histories {
+            assert_text_round_trips(&TextValue { flags: 2, history }, &names);
+        }
+    }
+
+    #[test]
+    fn an_argument_data_format_gender_is_one_byte_and_an_unsigned_value_carries_nothing() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // flags
+        bytes.push(3); // ArgumentDataFormat
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // source format flags
+        bytes.push(0xFF); // history None
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // no culture-invariant string
+        bytes.extend_from_slice(&3i32.to_le_bytes()); // three arguments
+        fstr_bytes(&mut bytes, "G");
+        bytes.extend_from_slice(&[5, 1]); // Gender, one byte
+        fstr_bytes(&mut bytes, "U");
+        bytes.push(1); // UInt, no payload
+        fstr_bytes(&mut bytes, "I");
+        bytes.push(0); // Int, eight bytes
+        bytes.extend_from_slice(&7u64.to_le_bytes());
+
+        let mut r = Reader::new(&bytes, &[]);
+        let text = TextValue::read(&mut r, 0).expect("reads");
+        assert_eq!(r.o, bytes.len(), "the arguments lost the stream's position");
+        let TextHistory::NamedFormat { kind: 3, arguments, .. } = &text.history else {
+            panic!("expected an ArgumentDataFormat, got {:?}", text.history);
+        };
+        assert!(matches!(arguments[0].1, TextFormatArgument::Gender(1)));
+        assert!(matches!(arguments[1].1, TextFormatArgument::UInt(0)));
+        assert!(matches!(arguments[2].1, TextFormatArgument::Int(7)));
+        assert_eq!(write_text(&text), bytes);
+    }
+
+    #[test]
+    fn a_named_format_gender_keeps_the_eight_byte_value_encoding() {
+        let text = TextValue {
+            flags: 0,
+            history: TextHistory::NamedFormat {
+                kind: 1,
+                source_fmt: plain(""),
+                arguments: vec![(FStr::from("g"), TextFormatArgument::Gender(1))],
+            },
+        };
+        let bytes = write_text(&text);
+        assert_eq!(&bytes[bytes.len() - 9..], &[5, 1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn argument_data_values_that_encoding_cannot_hold_are_refused() {
+        for argument in [TextFormatArgument::UInt(5), TextFormatArgument::Gender(300)] {
+            let text = TextValue {
+                flags: 0,
+                history: TextHistory::NamedFormat {
+                    kind: 3,
+                    source_fmt: plain(""),
+                    arguments: vec![(FStr::from("a"), argument.clone())],
+                },
+            };
+            let mut w = Writer::new();
+            assert!(text.write(&mut w).is_err(), "{argument:?} was written lossily");
+        }
+    }
+
+    #[test]
+    fn mismatched_ftext_shapes_are_refused_on_write() {
+        let bad = [
+            TextHistory::AsNumber {
+                kind: 4,
+                currency_code: Some(FStr::from("USD")),
+                source_value: TextFormatArgument::Int(1),
+                options: None,
+                target_culture: FStr::from(""),
+            },
+            TextHistory::AsDateTime {
+                kind: 7,
+                source_date_time: 0,
+                date_style: Some(1),
+                time_style: Some(1),
+                custom_pattern: None,
+                time_zone: FStr::from(""),
+                target_culture: FStr::from(""),
+            },
+            TextHistory::AsDateTime {
+                kind: 9,
+                source_date_time: 0,
+                date_style: Some(1),
+                time_style: Some(1),
+                custom_pattern: Some(FStr::from("p")),
+                time_zone: FStr::from(""),
+                target_culture: FStr::from(""),
+            },
+            TextHistory::TextGenerator {
+                generator_type_id: FName::new(0, 0, "None"),
+                contents: Some(vec![1]),
+            },
+        ];
+        for history in bad {
+            let mut w = Writer::new();
+            let text = TextValue { flags: 0, history };
+            assert!(text.write(&mut w).is_err(), "{:?} was written", text.history);
+        }
+    }
+
+    /// A bag holding one `String` member named `Label`, declaring `serial`
+    /// bytes for a block that really holds the string `value`.
+    fn string_bag_bytes(value: &str, serial: Option<i32>) -> Vec<u8> {
+        let mut block = vec![0x00, 0x03]; // one value present, is-last
+        fstr_bytes(&mut block, value);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // has descriptors
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // one descriptor
+        bytes.extend_from_slice(&0i32.to_le_bytes()); // ValueTypeObject
+        bytes.extend_from_slice(&[0; 16]); // ID
+        bytes.extend_from_slice(&0i32.to_le_bytes()); // Name -> "Label"
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.push(PropertyBagPropertyType::String.to_u8());
+        bytes.push(0); // no containers
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // no metadata
+        let serial = serial.unwrap_or(block.len() as i32);
+        bytes.extend_from_slice(&serial.to_le_bytes());
+        bytes.extend_from_slice(&block);
+        bytes
+    }
+
+    #[test]
+    fn an_edited_property_bag_value_writes_the_block_length_it_actually_writes() {
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        let names = vec!["Label".to_string()];
+        let bytes = string_bag_bytes("ab", None);
+        let mut r = Reader::new(&bytes, &names);
+        let Some(mut bag) =
+            HandWritten::read(&mut r, "InstancedPropertyBag", &usmap, 0).expect("reads")
+        else {
+            panic!("the bag is modeled");
+        };
+        assert_eq!(r.o, bytes.len());
+
+        let HandWritten::InstancedPropertyBag(b) = &mut bag else { panic!("a bag") };
+        let values = b.values.as_mut().expect("values");
+        values.entries[0].value = PropValue::Str(FStr::from("a much longer label"));
+
+        let mut w = Writer::new();
+        bag.write(&mut w, "InstancedPropertyBag", &usmap).expect("writes");
+        let written = w.into_bytes();
+        assert_eq!(written, string_bag_bytes("a much longer label", None));
+
+        let mut r = Reader::new(&written, &names);
+        let back = HandWritten::read(&mut r, "InstancedPropertyBag", &usmap, 0)
+            .expect("the edited bag reads back")
+            .expect("modeled");
+        assert!(bag.semantic_eq(&back));
+    }
+
+    #[test]
+    fn a_property_bag_whose_declared_size_disagrees_with_its_block_is_refused() {
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        let names = vec!["Label".to_string()];
+        let bytes = string_bag_bytes("ab", Some(99));
+        let mut r = Reader::new(&bytes, &names);
+        assert!(HandWritten::read(&mut r, "InstancedPropertyBag", &usmap, 0).is_err());
     }
 }

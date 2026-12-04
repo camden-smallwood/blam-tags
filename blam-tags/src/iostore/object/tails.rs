@@ -1061,8 +1061,6 @@ pub(super) fn read_compressed_buffer(r: &mut Reader) -> Result<()> {
 /// element count, and when non-zero a flag saying whether the blocks were
 /// Oodle-compressed as one buffer.
 pub(super) fn read_dynamic_vector(r: &mut Reader, elem: usize) -> Result<()> {
-    /// `TDynamicVector`'s default block length.
-    const BLOCK_SIZE: usize = 512;
     let n = r.u32()? as usize;
     if n == 0 {
         return Ok(());
@@ -1070,10 +1068,11 @@ pub(super) fn read_dynamic_vector(r: &mut Reader, elem: usize) -> Result<()> {
     if r.u32()? != 0 {
         return read_compressed_buffer(r);
     }
-    // Uncompressed, the blocks are written whole: `Load` reads
-    // `min(Num, BlockSize)` elements for each of `ceil(Num / BlockSize)` blocks.
-    let blocks = n.div_ceil(BLOCK_SIZE);
-    r.take(blocks * n.min(BLOCK_SIZE) * elem)?;
+    // Uncompressed, `Load` walks `ceil(Num / BlockSize)` blocks reading
+    // `min(Num, BlockSize)` elements from each, but decrements `Num` by a
+    // block after every one (DynamicVector.h:525-531). So the full blocks
+    // come whole and the last one partial: exactly `Num` elements in all.
+    r.take(n.checked_mul(elem).context("implausible dynamic vector size")?)?;
     Ok(())
 }
 
@@ -2060,9 +2059,14 @@ pub(super) fn read_class_native_tail(
             r.take(8)?;
         }
         // `ALevelInstance::Serialize` appends `LevelInstanceActorGuid`; the
-        // packed variant's own `PackedVersion` is editor-only.
+        // packed variant's own `PackedVersion` is editor-only. The GUID is
+        // written only `if (!Actor->IsTemplate())`, so an archetype or class
+        // default has none, and reading sixteen bytes anyway ran off the end
+        // of the one archetype that has bytes after `AActor`'s tail.
         "LevelInstance" => {
-            r.take(16)?; // FGuid
+            if !super::tail_models::is_template_flags(object_flags) {
+                r.take(16)?; // FGuid
+            }
         }
         // `UVectorFieldStatic::Serialize` appends its volume texture source as
         // a single bulk payload, which the cook forces inline.
@@ -2965,9 +2969,9 @@ pub(super) fn read_static_mesh_buffers(r: &mut Reader, sections: usize) -> Resul
         read_bulk_array(r, "ray tracing geometry")?;
     }
     for _ in 0..sections {
-        read_weighted_random_sampler(r)?;
+        skip_weighted_random_sampler(r)?;
     }
-    read_weighted_random_sampler(r)?;
+    skip_weighted_random_sampler(r)?;
     Ok(())
 }
 
@@ -3046,4 +3050,33 @@ pub(super) fn read_static_mesh_component_lod_info(r: &mut Reader) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A level-instance archetype has no actor GUID after its properties;
+    /// an instance has one.
+    #[test]
+    fn only_a_level_instance_that_is_not_a_template_carries_a_guid() {
+        assert!(super::super::tail_models::is_template_flags(0x20));
+        assert!(super::super::tail_models::is_template_flags(0x10));
+        assert!(!super::super::tail_models::is_template_flags(0x1));
+    }
+
+    /// An uncompressed dynamic vector of 513 elements is 513 elements: the
+    /// last block is partial, not padded to a whole one.
+    #[test]
+    fn an_uncompressed_dynamic_vector_ends_after_its_count() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&513u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&vec![0u8; 513 * 4]);
+        bytes.push(0xAB);
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(&bytes, &names);
+        read_dynamic_vector(&mut r, 4).unwrap();
+        assert_eq!(r.o, bytes.len() - 1);
+    }
 }

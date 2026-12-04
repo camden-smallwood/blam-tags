@@ -116,14 +116,17 @@ pub fn walk_export(
     // begins immediately with the class's own data. `URigVM::Serialize`
     // (RigVM.cpp:109) only calls up for reference collection and memory
     // counting; loading goes straight to `Load`.
-    if class == "RigVM" || class == "RigHierarchy" {
+    if NO_PROPERTY_BLOCK.contains(&class) {
         if class == "RigHierarchy" {
             let props = PropertyBlock::default();
             let at = r.o;
-            if read_rig_hierarchy(&mut r).is_err() {
+            // A hierarchy that does not read is a stop like any other tail
+            // boundary: reporting `None` claimed the whole export was walked.
+            let stopped = read_rig_hierarchy(&mut r).is_err().then(|| {
                 r.o = at;
-            }
-            return Ok(TailWalk { block: props, consumed: r.o, stopped: None });
+                TailStop { class: class.to_owned(), at, remaining: export.len().saturating_sub(at) }
+            });
+            return Ok(TailWalk { block: props, consumed: r.o, stopped });
         }
         let props = PropertyBlock::default();
         read_rigvm(&mut r, usmap)?;
@@ -151,7 +154,7 @@ pub fn walk_export(
     let mut chain = Vec::new();
     let mut cur = Some(class.to_string());
     while let Some(c) = cur {
-        if chain.len() > 64 {
+        if chain.len() > super::limits::MAX_CHAIN_DEPTH {
             break;
         }
         cur = usmap.get(&c).and_then(|s| s.super_name.clone());
@@ -464,6 +467,18 @@ pub(super) fn read_uobject_trailer(r: &mut Reader, _object_flags: u32) -> Result
 mod tests {
     use super::*;
     use crate::iostore::usmap::{PropertyType, UsmapProperty};
+
+    /// A rig hierarchy that does not read is reported as where the walk
+    /// stopped, not as an export walked to the end.
+    #[test]
+    fn an_unreadable_rig_hierarchy_is_a_stop_not_a_complete_walk() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let garbage = [0xFFu8; 6];
+        let walk = walk_export(&garbage, &[], usmap, "RigHierarchy", 0, &ExportContext::default()).unwrap();
+        let stopped = walk.stopped.expect("the hierarchy did not read");
+        assert_eq!((stopped.class.as_str(), stopped.at, stopped.remaining), ("RigHierarchy", 0, garbage.len()));
+        assert_eq!(walk.consumed, 0);
+    }
 
     /// A one-`int32` class, so an export is a two-byte header, four bytes of
     /// value, the trailer, then whatever the class serializes natively.

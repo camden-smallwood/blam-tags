@@ -5,8 +5,8 @@
 use anyhow::{bail, Context, Result};
 
 use super::archive::{ExportContext, Reader};
-use super::limits::{bounded, MAX_FIELD_COUNT};
-use super::block::{flattened_schema, read_header, read_struct, read_struct_with_schema};
+use super::limits::{bounded, MAX_DEPTH, MAX_FIELD_COUNT, PREALLOC_CAP};
+use super::block::{flattened_schema, read_struct, read_struct_with_schema};
 use super::common::native_count;
 use super::export::read_uobject_trailer;
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
@@ -40,6 +40,20 @@ pub(super) fn deguid(name: &str) -> String {
 /// `(field_name, PropertyType, array_dim)`, or `None` for the `None`
 /// terminator/null field.
 pub(super) fn read_single_field(r: &mut Reader) -> Result<Option<(String, PropertyType, u8)>> {
+    read_single_field_at(r, 0)
+}
+
+/// [`read_single_field`] for a field nested `depth` containers deep. Array,
+/// set, map and enum properties each carry a nested field, so a crafted chain
+/// of them would otherwise recurse until the stack overflows. UE nests these
+/// only a few levels, so anything past [`MAX_DEPTH`] is refused as corrupt.
+fn read_single_field_at(
+    r: &mut Reader,
+    depth: usize,
+) -> Result<Option<(String, PropertyType, u8)>> {
+    if depth > MAX_DEPTH {
+        bail!("FField nesting deeper than {MAX_DEPTH} at offset {}", r.o);
+    }
     let type_name = r.name()?;
     if type_name == "None" {
         return Ok(None);
@@ -52,13 +66,14 @@ pub(super) fn read_single_field(r: &mut Reader) -> Result<Option<(String, Proper
     let _rep_index = r.u16()?;
     let _rep_notify = r.name()?;
     let _bp_rep_cond = r.u8()?;
-    let ty = read_ffield_tail(r, &type_name)?;
+    let ty = read_ffield_tail_at(r, &type_name, depth)?;
     Ok(Some((field_name, ty, array_dim.clamp(1, 255) as u8)))
 }
 
 /// The `FProperty`-subclass-specific serialized tail, mapped to the [`PropertyType`]
-/// the unversioned value reader understands.
-pub(super) fn read_ffield_tail(r: &mut Reader, type_name: &str) -> Result<PropertyType> {
+/// the unversioned value reader understands, for a field nested `depth`
+/// containers deep; the nested fields it reads are one level deeper.
+fn read_ffield_tail_at(r: &mut Reader, type_name: &str, depth: usize) -> Result<PropertyType> {
     Ok(match type_name {
         "BoolProperty" => {
             // FieldSize, ByteOffset, ByteMask, FieldMask, BoolSize, bIsNativeBool.
@@ -140,28 +155,28 @@ pub(super) fn read_ffield_tail(r: &mut Reader, type_name: &str) -> Result<Proper
         // negative index — which fails the whole chain.
         "EnumProperty" => {
             r.i32()?; // Enum object ref
-            let inner = read_single_field(r)?
+            let inner = read_single_field_at(r, depth + 1)?
                 .map(|(_, t, _)| t)
                 .unwrap_or(PropertyType::Byte { enum_name: None });
             PropertyType::Enum { inner: Box::new(inner), enum_name: String::new() }
         }
         "ArrayProperty" => {
-            let inner = read_single_field(r)?
+            let inner = read_single_field_at(r, depth + 1)?
                 .map(|(_, t, _)| t)
                 .context("ArrayProperty inner missing")?;
             PropertyType::Array(Box::new(inner))
         }
         "SetProperty" => {
-            let elem = read_single_field(r)?
+            let elem = read_single_field_at(r, depth + 1)?
                 .map(|(_, t, _)| t)
                 .context("SetProperty element missing")?;
             PropertyType::Set(Box::new(elem))
         }
         "MapProperty" => {
-            let key = read_single_field(r)?
+            let key = read_single_field_at(r, depth + 1)?
                 .map(|(_, t, _)| t)
                 .context("MapProperty key missing")?;
-            let val = read_single_field(r)?
+            let val = read_single_field_at(r, depth + 1)?
                 .map(|(_, t, _)| t)
                 .context("MapProperty value missing")?;
             PropertyType::Map(Box::new(key), Box::new(val))
@@ -201,55 +216,31 @@ pub(super) fn read_ffield_tail(r: &mut Reader, type_name: &str) -> Result<Proper
     })
 }
 
-/// Extract the serialized Kismet **bytecode blob** of a `UFunction` export. A
-/// `UFunction` serializes as a `UStruct` (UObject unversioned header, then native
-/// `SuperStruct` i32, two empty arrays, `numFields` + the `FField` param/local
-/// chain) followed by the script: `ScriptBytecodeSize`(i32),
-/// `ScriptStorageSize`(i32), then that many bytes of `SerializeExpr`-encoded
-/// bytecode (object/name refs inline). Returns the raw storage bytes for a
-/// disassembler to walk. `names` is the package name map.
-pub fn read_ufunction_script(export: &[u8], names: &[String]) -> Result<Vec<u8>> {
-    let mut r = Reader::new(export, names);
-    let present = read_header(&mut r)?; // UObject block (usually empty for a UFunction)
-    for (_, non_zero) in &present.present {
-        if *non_zero {
-            r.take(16)?;
-        }
-    }
-    // Native UStruct prefix, then the script. The two i32s after SuperStruct are
-    // empty arrays (Children + script/property-object refs); probe a couple of
-    // offsets for the `numFields` that yields a fully-parsing FField chain.
-    let base = r.o;
-    let mut last_err: Option<anyhow::Error> = None;
-    for pad in [3usize, 2, 4, 1, 0] {
-        r.o = base + pad * 4;
-        match try_read_script(&mut r) {
-            Ok(blob) if !blob.is_empty() => return Ok(blob),
-            Ok(_) => {}
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no UFunction script found")))
+/// Extract the serialized Kismet **bytecode blob** of a `UFunction` export.
+/// A `UFunction` serializes as a `UStruct`: its reflected property block, the
+/// `UObject` trailer, `SuperStruct`, the child array, the `FField` param/local
+/// chain, and then the script (`ScriptBytecodeSize`, `ScriptStorageSize` and
+/// that many bytes of `SerializeExpr`-encoded bytecode, object and name refs
+/// inline). Returns the raw storage bytes for a disassembler to walk.
+///
+/// This walks that layout exactly, the same way [`read_ustruct_layout`] does,
+/// and fails when any part of it does not parse. An earlier version probed a
+/// handful of word offsets for the field count and returned the first one that
+/// parsed, which handed back a fragment of the script, or a piece of the field
+/// chain, as though it were the whole bytecode.
+pub fn read_ufunction_script(
+    export: &[u8],
+    names: &[String],
+    usmap: &Usmap,
+    object_flags: u32,
+    ctx: &ExportContext<'_>,
+) -> Result<Vec<u8>> {
+    let mut r = Reader::with_ctx(export, names, ctx);
+    read_struct(&mut r, "Function", usmap, 0).context("Function property block")?;
+    read_uobject_trailer(&mut r, object_flags)?;
+    Ok(super::tail_models::StructTail::read(&mut r)?.script)
 }
 
-pub(super) fn try_read_script(r: &mut Reader) -> Result<Vec<u8>> {
-    let num = r.i32()?;
-    let num = bounded(num, MAX_FIELD_COUNT, "numFields", r.o - 4)? as i32;
-    for _ in 0..num {
-        // A wrong offset yields an unknown FProperty class → error, rejecting it.
-        read_single_field(r)?;
-    }
-    let _bytecode_size = r.i32()?;
-    let storage = r.i32()?;
-    if !(1..=16_000_000).contains(&storage) {
-        bail!("implausible ScriptStorageSize {storage}");
-    }
-    Ok(r.take(storage as usize)?.to_vec())
-}
-
-/// A `UStruct`'s `FField` chain followed by its script blob. Unlike
-/// [`try_read_script`] this accepts an empty script, which is the normal case
-/// for a struct that carries no bytecode.
 /// `UStruct::SerializeProperties`: an `int32` count and that many `FField`s,
 /// as a schema the unversioned property walker can index by.
 pub(super) fn read_field_chain(r: &mut Reader) -> Result<Vec<UsmapProperty>> {
@@ -351,7 +342,9 @@ pub fn read_datatable(
     read_uobject_trailer(&mut r, object_flags)?;
     let flat = flattened_schema(row_struct, usmap)?;
     let num = native_count(&mut r, "DataTable rows")?;
-    let mut rows = Vec::with_capacity(num);
+    // The row count comes from the file, so the reservation is capped the way
+    // every other speculative one is; the vector still grows to the real count.
+    let mut rows = Vec::with_capacity(num.min(PREALLOC_CAP));
     for i in 0..num {
         let key = r.name()?;
         let row = read_struct_with_schema(&mut r, row_struct, &flat, usmap, 0)
@@ -359,4 +352,59 @@ pub fn read_datatable(
         rows.push((key, row));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One serialized `FField` header naming `type_index` as its class; the
+    /// type-specific tail (if any) follows it in the stream.
+    fn field_header(out: &mut Vec<u8>, type_index: i32) {
+        out.extend_from_slice(&type_index.to_le_bytes()); // type-name FName index
+        out.extend_from_slice(&0i32.to_le_bytes()); // FName number
+        out.extend_from_slice(&1i32.to_le_bytes()); // field-name FName index
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // flags
+        out.extend_from_slice(&1i32.to_le_bytes()); // array_dim
+        out.extend_from_slice(&4i32.to_le_bytes()); // element size
+        out.extend_from_slice(&0u64.to_le_bytes()); // property flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // rep index
+        out.extend_from_slice(&2i32.to_le_bytes()); // rep-notify FName index
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.push(0); // blueprint replication condition
+    }
+
+    fn names() -> Vec<String> {
+        ["ArrayProperty", "Field", "None", "IntProperty"].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn a_shallow_array_of_arrays_still_reads() {
+        let mut bytes = Vec::new();
+        field_header(&mut bytes, 0);
+        field_header(&mut bytes, 0);
+        field_header(&mut bytes, 3);
+        let names = names();
+        let mut r = Reader::new(&bytes, &names);
+        let (_, ty, _) = read_single_field(&mut r).expect("reads").expect("a field");
+        assert!(matches!(
+            ty,
+            PropertyType::Array(ref inner) if matches!(**inner, PropertyType::Array(ref i) if matches!(**i, PropertyType::Int))
+        ));
+        assert_eq!(r.o, bytes.len());
+    }
+
+    #[test]
+    fn a_hostile_chain_of_nested_arrays_is_refused_rather_than_overflowing_the_stack() {
+        let mut bytes = Vec::new();
+        for _ in 0..100_000 {
+            field_header(&mut bytes, 0);
+        }
+        field_header(&mut bytes, 3);
+        let names = names();
+        let mut r = Reader::new(&bytes, &names);
+        let err = read_single_field(&mut r).expect_err("nesting this deep is corrupt");
+        assert!(format!("{err:#}").contains("nesting"), "{err:#}");
+    }
 }

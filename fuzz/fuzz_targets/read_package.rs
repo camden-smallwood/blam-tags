@@ -22,7 +22,9 @@ const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(usmap) = Usmap::meteorite() else { return };
+    // The bundled mappings are parsed once per process; parsing them per input
+    // dominated the run.
+    let Some(usmap) = Usmap::meteorite_shared() else { return };
     let Ok(header) = FZenPackageHeader::deserialize(&mut Cursor::new(data), None, CV, HV, None)
     else {
         return;
@@ -31,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
     let names = header.name_map.copy_raw_names();
     for (i, ex) in header.export_map.iter().enumerate() {
         for class in ["FontFace", "HaloAudioCategory", "WidgetTree", "StaticMeshComponent"] {
-            let _ = read_export(&payloads[i], &names, &usmap, class, ex.object_flags);
+            let _ = read_export(&payloads[i], &names, usmap, class, ex.object_flags);
         }
     }
 });

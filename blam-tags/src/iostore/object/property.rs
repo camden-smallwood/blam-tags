@@ -12,8 +12,28 @@ use super::value::{BlockLayout, PropValue, SoftObjectPath};
 use super::common::{read_container_removals, with_removals};
 use super::limits::{bounded, MAX_CONTAINER_ELEMENTS, PREALLOC_CAP};
 use super::native::NativeStruct;
-use super::structs::{native_struct_size, read_native_variable_struct};
+use super::structs::{custom_struct, native_struct_size, read_native_variable_struct};
 use super::text::read_text;
+
+/// The native struct a lazy object pointer's `FGuid` is held as.
+pub(super) const LAZY_OBJECT_GUID: &str = "Guid";
+
+/// Whether `n` is a value an integer property of type `ty` can hold, in the
+/// spelling `read_value` produces for it (unsigned types as their unsigned
+/// value, signed types as their signed one). The 64-bit types hold any `i64`:
+/// `uint64` is read as its bit pattern.
+pub(crate) fn int_fits(ty: &PropertyType, n: i64) -> bool {
+    match ty {
+        PropertyType::Byte { .. } => u8::try_from(n).is_ok(),
+        PropertyType::Int8 => i8::try_from(n).is_ok(),
+        PropertyType::Int16 => i16::try_from(n).is_ok(),
+        PropertyType::UInt16 => u16::try_from(n).is_ok(),
+        PropertyType::Int => i32::try_from(n).is_ok(),
+        PropertyType::UInt32 => u32::try_from(n).is_ok(),
+        PropertyType::Enum { inner, .. } => int_fits(inner, n),
+        _ => true,
+    }
+}
 
 /// Reads one property value.
 ///
@@ -63,8 +83,12 @@ pub(super) fn read_value(
         }
         PropertyType::Object
         | PropertyType::WeakObject
-        | PropertyType::LazyObject
         | PropertyType::Interface => PropValue::Object(r.i32()?),
+        // A lazy pointer is not a package index: the export loader serializes
+        // `FLazyObjectPtr` as its `FUniqueObjectGuid`, one 16-byte `FGuid`
+        // (AsyncLoading2.cpp, `FExportArchive::operator<<(FLazyObjectPtr&)`).
+        // Reading four bytes misplaced everything after it in the block.
+        PropertyType::LazyObject => PropValue::Native(NativeStruct::decode(LAZY_OBJECT_GUID, r.take(16)?)?),
         PropertyType::SoftObject | PropertyType::AssetObject => {
             let package = r.fname()?;
             let asset = r.fname()?;
@@ -230,28 +254,40 @@ pub(super) fn write_value(
     /// Widths follow the property's alignment, per `SerializeAsInteger`
     /// (UnversionedPropertySerialization.cpp:234) — the same rule `read_value`
     /// reads by.
-    fn int_of(v: &PropValue, what: &str) -> Result<i64> {
-        match v {
-            PropValue::Int(n) => Ok(*n),
-            PropValue::Bool(b) => Ok(*b as i64),
-            other => bail!("expected an integer for {what}, have {other:?}"),
+    ///
+    /// The value must fit the slot: narrowing with `as` wrote 300 into an
+    /// `int8` as 44 and `1 << 40` into an `int32` as 0, with no error.
+    fn int_of(v: &PropValue, ty: &PropertyType) -> Result<i64> {
+        let n = match v {
+            PropValue::Int(n) => *n,
+            PropValue::Bool(b) => *b as i64,
+            other => bail!("expected an integer for {ty:?}, have {other:?}"),
+        };
+        if !int_fits(ty, n) {
+            bail!("{n} does not fit a {ty:?} property");
         }
+        Ok(n)
     }
     match (ty, v) {
         (PropertyType::Bool, PropValue::Bool(b)) => ar.u8(&mut (*b as u8)),
         (PropertyType::Byte { enum_name: Some(_) }, PropValue::Name(n)) if in_container => {
             ar.fname(&mut n.clone())
         }
-        (PropertyType::Byte { .. } | PropertyType::Int8, _) => {
-            ar.u8(&mut (int_of(v, "byte")? as u8))
+        // The reader always takes an eight-byte `FName` here, so a one-byte
+        // integer would desync every element after it.
+        (PropertyType::Byte { enum_name: Some(_) }, other) if in_container => {
+            bail!("expected an enum name in a container, have {other:?}")
         }
-        (PropertyType::Int, _) => ar.i32(&mut (int_of(v, "int32")? as i32)),
-        (PropertyType::UInt32, _) => ar.u32(&mut (int_of(v, "uint32")? as u32)),
+        (PropertyType::Byte { .. } | PropertyType::Int8, _) => {
+            ar.u8(&mut (int_of(v, ty)? as u8))
+        }
+        (PropertyType::Int, _) => ar.i32(&mut (int_of(v, ty)? as i32)),
+        (PropertyType::UInt32, _) => ar.u32(&mut (int_of(v, ty)? as u32)),
         (PropertyType::Int16 | PropertyType::UInt16, _) => {
-            ar.u16(&mut (int_of(v, "int16")? as u16))
+            ar.u16(&mut (int_of(v, ty)? as u16))
         }
         (PropertyType::Int64 | PropertyType::UInt64, _) => {
-            ar.u64(&mut (int_of(v, "int64")? as u64))
+            ar.u64(&mut (int_of(v, ty)? as u64))
         }
         (PropertyType::Float, PropValue::Float(f)) => ar.f32(&mut (*f as f32)),
         (PropertyType::Double, PropValue::Float(f)) => ar.f64(&mut f.to_owned()),
@@ -272,10 +308,13 @@ pub(super) fn write_value(
         (
             PropertyType::Object
             | PropertyType::WeakObject
-            | PropertyType::LazyObject
             | PropertyType::Interface,
             PropValue::Object(i),
         ) => ar.i32(&mut i.to_owned()),
+        (PropertyType::LazyObject, PropValue::Native(guid @ NativeStruct::Guid(_))) => {
+            let mut bytes = guid.encode(LAZY_OBJECT_GUID)?;
+            ar.raw(&mut bytes, 16)
+        }
         // `FSoftObjectPath`/`FSoftClassPath` carry a custom serializer that
         // writes their parts back-to-back with no property header, so as a
         // *struct* type they take the same shape as the soft-object property
@@ -388,6 +427,13 @@ pub(super) fn write_value(
         // A nested struct: either a real property block, whose header is
         // regenerated from the *nested* class's schema, or a hand-written one,
         // which replays its retained bytes and needs no schema at all.
+        // A struct whose own serializer the reader uses never holds a property
+        // block, so a block here was built (from a default or by hand) rather
+        // than read. Writing it would emit an unversioned header where the
+        // reader expects the custom layout -- a silently corrupt package.
+        (PropertyType::Struct(name), PropValue::Struct(_)) if custom_struct(name).is_some() => {
+            bail!("struct {name} has its own serializer and cannot be written as a property block")
+        }
         (PropertyType::Struct(name), PropValue::Struct(b)) => {
             // The block has to be written against the schema it was *read*
             // against, and there are two possible sources: the `.usmap`, and the
@@ -764,4 +810,71 @@ mod tests {
         assert!(e.contains("Transform"), "refusal does not name the struct: {e}");
     }
 
+
+    /// An integer that does not fit its slot is refused rather than truncated.
+    #[test]
+    fn an_integer_wider_than_its_slot_is_refused_rather_than_narrowed() {
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        for (ty, n) in [
+            (PropertyType::Int8, 300i64),
+            (PropertyType::Int8, 200),
+            (PropertyType::Byte { enum_name: None }, -1),
+            (PropertyType::Int, 1 << 40),
+            (PropertyType::UInt32, -1),
+            (PropertyType::UInt16, 70_000),
+        ] {
+            let mut w = Writer::new();
+            assert!(write_value(&mut w, &ty, &PropValue::Int(n), false, &usmap).is_err(), "{ty:?} took {n}");
+            assert!(super::super::edit::validate_value_for_type(&ty, &PropValue::Int(n)).is_err(), "{ty:?} validated {n}");
+        }
+        // The edges still go through.
+        round_trip(&PropertyType::Int8, &PropValue::Int(-128), false, &[]);
+        round_trip(&PropertyType::Byte { enum_name: None }, &PropValue::Int(255), false, &[]);
+        round_trip(&PropertyType::UInt32, &PropValue::Int(u32::MAX as i64), false, &[]);
+    }
+
+    /// Inside a container a `TEnumAsByte` element is read as an eight-byte
+    /// `FName`; writing an integer there would desync every element after it.
+    #[test]
+    fn an_enum_byte_in_a_container_refuses_an_integer() {
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        let ty = PropertyType::Byte { enum_name: Some("EFixture".into()) };
+        let mut w = Writer::new();
+        let refused = write_value(&mut w, &ty, &PropValue::Int(0), true, &usmap).unwrap_err();
+        assert!(format!("{refused}").contains("enum name"), "{refused}");
+        // At the top level the same property is a plain byte.
+        round_trip(&ty, &PropValue::Int(3), false, &[]);
+        round_trip(&ty, &PropValue::Name(FName::none()), true, &["None".to_owned()]);
+    }
+
+    /// A lazy object pointer is a 16-byte GUID; an `int32` after it must still
+    /// read from the right place.
+    #[test]
+    fn a_lazy_object_pointer_consumes_its_whole_guid() {
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        let mut bytes = Vec::new();
+        for word in [1u32, 2, 3, 4] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(77i32.to_le_bytes());
+        let mut r = Reader::new(&bytes, &[]);
+        let lazy = read_value(&mut r, &PropertyType::LazyObject, &usmap, 0, false).expect("lazy pointer");
+        assert!(matches!(lazy, PropValue::Native(NativeStruct::Guid([1, 2, 3, 4]))), "{lazy:?}");
+        assert!(matches!(read_value(&mut r, &PropertyType::Int, &usmap, 0, false).unwrap(), PropValue::Int(77)));
+        round_trip(&PropertyType::LazyObject, &lazy, false, &[]);
+        let zero = super::super::block::zero_value(&PropertyType::LazyObject);
+        super::super::edit::validate_value_for_type(&PropertyType::LazyObject, &zero).expect("the zero is valid");
+        round_trip(&PropertyType::LazyObject, &zero, false, &[]);
+    }
+
+    /// `SoftObjectPath` is read by its own serializer, never as a property
+    /// block; a block built for it is refused instead of written as a header.
+    #[test]
+    fn a_property_block_for_a_natively_serialized_struct_is_refused() {
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        let ty = PropertyType::Struct("SoftObjectPath".into());
+        let block = PropValue::Struct(Default::default());
+        let mut w = Writer::new();
+        assert!(write_value(&mut w, &ty, &block, false, &usmap).is_err());
+    }
 }

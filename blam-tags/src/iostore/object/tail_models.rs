@@ -742,10 +742,17 @@ pub struct TailContext<'a> {
 impl TailContext<'_> {
     /// `UObject::IsTemplate()` — `RF_ClassDefaultObject | RF_ArchetypeObject`.
     pub fn is_template(&self) -> bool {
-        const RF_CLASS_DEFAULT_OBJECT: u32 = 0x10;
-        const RF_ARCHETYPE_OBJECT: u32 = 0x20;
-        self.object_flags & (RF_CLASS_DEFAULT_OBJECT | RF_ARCHETYPE_OBJECT) != 0
+        is_template_flags(self.object_flags)
     }
+}
+
+/// `UObject::IsTemplate()` on an export's raw `object_flags`:
+/// `RF_ClassDefaultObject | RF_ArchetypeObject`. Shared by the model and the
+/// tail walker, which both have to agree on which tails are conditional.
+pub(super) fn is_template_flags(object_flags: u32) -> bool {
+    const RF_CLASS_DEFAULT_OBJECT: u32 = 0x10;
+    const RF_ARCHETYPE_OBJECT: u32 = 0x20;
+    object_flags & (RF_CLASS_DEFAULT_OBJECT | RF_ARCHETYPE_OBJECT) != 0
 }
 
 /// A texture's CPU-side copy (`FSharedImage`, an `FImage`; ImageCore.h:412).
@@ -2571,7 +2578,7 @@ pub struct StructTail {
 }
 
 impl StructTail {
-    fn read(r: &mut Reader) -> Result<Self> {
+    pub(super) fn read(r: &mut Reader) -> Result<Self> {
         let super_struct = r.i32()?;
         let children = read_i32_array(r, "ChildArray")?;
         let at = r.o;

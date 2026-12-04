@@ -506,7 +506,67 @@ impl PropValue {
     }
 }
 
+impl PropValue {
+    /// Visit every `FPackageIndex` this value carries, recursively: object
+    /// references, delegate objects, a field path's owner, and the indices a
+    /// hand-written struct holds.
+    ///
+    /// Exhaustive like [`visit_names_mut`](Self::visit_names_mut), for the same
+    /// reason: a missed reference is invisible until something rewrites the
+    /// slot it names in place, believing nothing else uses it.
+    pub fn visit_object_refs(&self, f: &mut dyn FnMut(i32)) {
+        match self {
+            PropValue::Object(index) => f(*index),
+            PropValue::Array(values) | PropValue::Set(values) => {
+                for value in values {
+                    value.visit_object_refs(f);
+                }
+            }
+            PropValue::Map(pairs) => {
+                for (key, value) in pairs {
+                    key.visit_object_refs(f);
+                    value.visit_object_refs(f);
+                }
+            }
+            PropValue::WithRemovals { removals, inner } => {
+                for value in removals.iter().flatten() {
+                    value.visit_object_refs(f);
+                }
+                inner.visit_object_refs(f);
+            }
+            PropValue::Struct(block) => block.visit_object_refs(f),
+            PropValue::HandWritten(value) => value.visit_object_refs(f),
+            PropValue::Delegate { object, .. } => f(*object),
+            PropValue::MulticastDelegate(bindings) => {
+                for (object, _) in bindings {
+                    f(*object);
+                }
+            }
+            PropValue::FieldPath { owner, .. } => f(*owner),
+            // A soft reference is a path, and a lazy pointer (held as a native
+            // `Guid`) is an object GUID: neither is a package index.
+            PropValue::Bool(_)
+            | PropValue::Int(_)
+            | PropValue::Float(_)
+            | PropValue::Name(_)
+            | PropValue::Str(_)
+            | PropValue::SoftObject(_)
+            | PropValue::Native(_)
+            | PropValue::Unset
+            | PropValue::Raw(_) => {}
+        }
+    }
+}
+
 impl PropertyBlock {
+    /// Visit every `FPackageIndex` reachable from this block — see
+    /// [`PropValue::visit_object_refs`].
+    pub fn visit_object_refs(&self, f: &mut dyn FnMut(i32)) {
+        for entry in &self.entries {
+            entry.value.visit_object_refs(f);
+        }
+    }
+
     /// Visit every [`FName`] reachable from this block, in place.
     ///
     /// An `FName` serializes as its index and number, so renaming a name-map

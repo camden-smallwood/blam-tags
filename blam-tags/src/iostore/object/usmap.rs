@@ -122,6 +122,18 @@ impl Usmap {
         Self::parse(METEORITE_USMAP)
     }
 
+    /// The bundled mappings, parsed once per process and shared.
+    ///
+    /// Parsing the 2.4 MB file is the expensive part of reading a package, so
+    /// a caller that only reads the schema (rather than registering
+    /// Blueprint structs into its own copy) should borrow this one. `None`
+    /// when the bundled file does not parse, which every caller already
+    /// treats as "no schema".
+    pub fn meteorite_shared() -> Option<&'static Usmap> {
+        static SHARED: std::sync::OnceLock<Option<Usmap>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Self::meteorite().ok()).as_ref()
+    }
+
     /// Look up a struct/class schema by name.
     pub fn get(&self, name: &str) -> Option<&UsmapStruct> {
         self.by_name.get(name).map(|&i| &self.structs[i])
@@ -433,6 +445,14 @@ fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String]) -> Result<Propert
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shared_meteorite_mappings_are_parsed_once_and_reused() {
+        let first = Usmap::meteorite_shared().expect("bundled usmap parses");
+        let second = Usmap::meteorite_shared().expect("bundled usmap parses");
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(first.structs.len(), Usmap::meteorite().unwrap().structs.len());
+    }
 
     #[test]
     fn parses_bundled_meteorite_usmap() {

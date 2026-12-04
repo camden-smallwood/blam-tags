@@ -2,8 +2,7 @@
 //! than a property block. Fixed-size ones are a size table; the rest have a
 //! hand-written reader each, cited to the engine source it was read from.
 
-use anyhow::{bail, Result};
-use std::collections::BTreeMap;
+use anyhow::Result;
 
 use super::archive::Reader;
 use super::common::native_count;
@@ -291,30 +290,17 @@ pub(super) fn read_native_variable_struct(
 
 
 /// `FWeightedRandomSampler`: `TArray<float> Prob`, `TArray<int32> Alias`,
-/// `float TotalWeight`.
-pub(super) fn read_weighted_random_sampler(r: &mut Reader) -> Result<PropValue> {
-    let count = |r: &mut Reader| -> Result<usize> {
-        let n = r.i32()?;
-        if !(0..=100_000_000).contains(&n) {
-            bail!("implausible sampler array count {n} @ {}", r.o - 4);
-        }
-        Ok(n as usize)
-    };
-    let n = count(r)?;
-    let mut prob = Vec::with_capacity(n.min(PREALLOC_CAP));
-    for _ in 0..n {
-        prob.push(PropValue::Float(r.f32()? as f64));
+/// `float TotalWeight`, stepped over. Nothing reads the values, and the
+/// arrays run one entry per triangle (an area-weighted sampler), so
+/// building them as property values only to drop them cost a heap value
+/// per triangle of every static mesh decoded.
+pub(super) fn skip_weighted_random_sampler(r: &mut Reader) -> Result<()> {
+    for what in ["sampler Prob", "sampler Alias"] {
+        let n = native_count(r, what)?;
+        r.take(n * 4)?;
     }
-    let n = count(r)?;
-    let mut alias = Vec::with_capacity(n.min(PREALLOC_CAP));
-    for _ in 0..n {
-        alias.push(PropValue::Int(r.i32()? as i64));
-    }
-    let mut s = BTreeMap::new();
-    s.insert("Prob".to_string(), PropValue::Array(prob));
-    s.insert("Alias".to_string(), PropValue::Array(alias));
-    s.insert("TotalWeight".to_string(), PropValue::Float(r.f32()? as f64));
-    Ok(PropValue::Struct(s.into()))
+    r.take(4)?; // TotalWeight
+    Ok(())
 }
 
 
@@ -330,6 +316,26 @@ mod native_size_tests {
     /// name removed from the match; a name added to the match without being
     /// listed is not detectable from here, which is why the list sits directly
     /// above it.
+    /// The sampler is stepped over exactly: two counted arrays of four-byte
+    /// entries and the total weight, leaving the reader at the next field.
+    #[test]
+    fn a_weighted_random_sampler_is_skipped_to_its_end() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&1.5f32.to_le_bytes());
+        bytes.extend_from_slice(&[0xAB]);
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(&bytes, &names);
+        skip_weighted_random_sampler(&mut r).unwrap();
+        assert_eq!(r.o, bytes.len() - 1);
+        let negative_count = (-1i32).to_le_bytes();
+        let mut negative = Reader::new(&negative_count, &names);
+        assert!(skip_weighted_random_sampler(&mut negative).is_err());
+    }
+
     #[test]
     fn every_listed_native_struct_has_a_size() {
         for name in NATIVE_STRUCT_NAMES {

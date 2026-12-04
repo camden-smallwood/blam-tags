@@ -623,8 +623,8 @@ impl World {
             }
             FPackageObjectIndexType::Export => {
                 let ex = header.export_map.get(class.raw_index() as usize)?;
-                let names = header.name_map.copy_raw_names();
-                let object = names.get(ex.object_name.index() as usize)?;
+                // Borrowed, not copied: this runs per export from draw code.
+                let object = header.name_map.names().get(ex.object_name.index() as usize)?;
                 Some(format!("{}.{object}", header.package_name()))
             }
             _ => None,
@@ -671,7 +671,7 @@ impl World {
                 ) else {
                     continue;
                 };
-                let names = h.name_map.copy_raw_names();
+                let names = h.name_map.names();
                 let resolver = self.resolver(&h, &b, &names);
                 let bulk: Vec<(i64, i64)> = h
                     .bulk_data
@@ -861,7 +861,7 @@ impl PackageResolver for PkgResolver<'_> {
                 None,
             )
             .ok()?;
-            let names = h.name_map.copy_raw_names();
+            let names = h.name_map.names();
             let ex = match want {
                 Some(hash) => h.export_map.iter().find(|x| x.public_export_hash == hash)?,
                 None => {

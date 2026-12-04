@@ -209,7 +209,13 @@ impl FIoContainerHeader {
         }
     }
 
+    /// Add (or replace) a package's store entry.
+    ///
+    /// A redirect whose source is this id is dropped: the loader asks for a
+    /// redirect before it asks the store, so a surviving `A -> B` would send
+    /// every request for the new A to B and leave A unreachable.
     pub fn add_package(&mut self, package_id: FPackageId, store_entry: StoreEntry) {
+        self.remove_package_redirect(package_id);
         self.packages.0.insert(package_id, store_entry);
     }
 
@@ -237,8 +243,12 @@ impl FIoContainerHeader {
         Ok(())
     }
 
+    /// Redirect `source_package_name` to `redirect_package_id`, replacing any
+    /// redirect that source already had: one source resolves to one target,
+    /// and a second entry would only pile up beside the first.
     pub fn add_package_redirect(&mut self, source_package_name: &str, redirect_package_id: FPackageId) -> Result<()> {
         let source_package_id = FPackageId::from_name(source_package_name);
+        self.remove_package_redirect(source_package_id);
 
         // New style redirects track the package name as well as it's package ID
         if self.version > EIoContainerHeaderVersion::Initial {
@@ -287,7 +297,13 @@ impl FIoContainerHeader {
     /// next rename would find B redirected-to and refuse rather than leave the
     /// first redirect dangling. Collapsing `A → B → C` to `A → C, B → C` keeps
     /// every name that ever pointed here resolving.
+    ///
+    /// A redirect whose *source* is `to` is dropped first: `to` is where the
+    /// package now lives, and a redirect away from it would shadow it (and a
+    /// move back, `A -> B` then `B -> A`, would otherwise leave the self-loop
+    /// `A -> A`).
     pub fn retarget_package_redirect(&mut self, from: FPackageId, to: FPackageId) -> usize {
+        self.remove_package_redirect(to);
         let mut moved = 0;
         for redirect in &mut self.package_redirects {
             if redirect.target_package_id == from {
@@ -352,6 +368,23 @@ impl FIoContainerHeader {
     /// arrays have the same ordinal coupling as the soft references.
     pub fn has_optional_segment(&self) -> bool {
         !self.optional_segment_package_ids.is_empty()
+    }
+
+    /// Why adding or removing a store entry would corrupt this header, if it
+    /// would.
+    ///
+    /// The soft-package-reference block and the optional segment are keyed by
+    /// store-entry ordinal, and the store is ordered by package id, so adding a
+    /// package renumbers them exactly as removing one does. Every path that
+    /// changes the set of packages refuses such a header the same way.
+    pub fn store_mutation_hazard(&self) -> Option<&'static str> {
+        if self.has_soft_package_references() {
+            return Some("container header carries soft package references");
+        }
+        if self.has_optional_segment() {
+            return Some("container header carries an optional segment");
+        }
+        None
     }
 
     /// Whether any redirect, new-style or legacy, points at `package_id`.
@@ -758,6 +791,58 @@ impl Writeable for FCulturePackageMap {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header() -> FIoContainerHeader {
+        FIoContainerHeader::new(EIoContainerHeaderVersion::default(), FIoContainerId(1))
+    }
+
+    #[test]
+    fn a_package_added_under_a_redirected_name_drops_the_redirect_that_would_shadow_it() {
+        let mut header = header();
+        let (a, b) = ("/Game/Tags/a", "/Game/Tags/b");
+        header.add_package_redirect(a, FPackageId::from_name(b)).unwrap();
+        header.add_package(FPackageId::from_name(a), StoreEntry::default());
+        assert_eq!(header.lookup_package_redirect(FPackageId::from_name(a)), None);
+        assert!(!header.redirects_to(FPackageId::from_name(b)));
+    }
+
+    #[test]
+    fn a_move_there_and_back_leaves_no_self_loop_and_no_repeated_redirects() {
+        let mut header = header();
+        let (a, b) = ("/Game/Tags/a", "/Game/Tags/b");
+        let (id_a, id_b) = (FPackageId::from_name(a), FPackageId::from_name(b));
+        // A -> B, the way a rename records it.
+        header.retarget_package_redirect(id_a, id_b);
+        header.add_package_redirect(a, id_b).unwrap();
+        // B -> A.
+        header.retarget_package_redirect(id_b, id_a);
+        header.add_package_redirect(b, id_a).unwrap();
+        assert_eq!(header.lookup_package_redirect(id_a), None, "A lives at A again");
+        assert_eq!(header.lookup_package_redirect(id_b), Some(id_a));
+        // And A -> B once more: one redirect per source, never a self-loop.
+        header.retarget_package_redirect(id_a, id_b);
+        header.add_package_redirect(a, id_b).unwrap();
+        assert_eq!(header.lookup_package_redirect(id_a), Some(id_b));
+        assert_eq!(header.lookup_package_redirect(id_b), None);
+        assert_eq!(header.package_redirects.len(), 1);
+        assert!(header.package_redirects.iter().all(|r| r.source_package_id != r.target_package_id));
+    }
+
+    #[test]
+    fn a_header_with_ordinal_keyed_blocks_refuses_store_changes() {
+        let mut header = header();
+        assert_eq!(header.store_mutation_hazard(), None);
+        header.soft_package_references = Some(FIoContainerHeaderSoftPackageReferences { package_ids: vec![], package_indices: vec![] });
+        assert!(header.store_mutation_hazard().is_some_and(|why| why.contains("soft package references")));
+        header.soft_package_references = None;
+        header.optional_segment_package_ids.push(FPackageId::from_name("/Game/Tags/optional"));
+        assert!(header.store_mutation_hazard().is_some_and(|why| why.contains("optional segment")));
     }
 }
 

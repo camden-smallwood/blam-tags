@@ -837,7 +837,10 @@ impl Cluster {
         }
 
         // --- ref / non-ref vertex classification ---
-        let num_vertex_refs = cdh.num_vertex_refs;
+        // The ref count is a disk word and the anchor a byte scan, so it is
+        // clamped to the cluster's own vertex count (at most 511) before it
+        // sizes anything or is subtracted from.
+        let num_vertex_refs = cdh.num_vertex_refs.min(self.num_verts);
         let num_non_ref = self.num_verts - num_vertex_refs;
         let mut group_ref_to_vertex = vec![0u32; num_vertex_refs as usize];
         let mut group_non_ref_to_vertex = vec![0u32; num_non_ref as usize];
@@ -865,11 +868,18 @@ impl Cluster {
                 (group_refs_prev[(dword_index >> 2) as usize] >> shift) & 0xff;
             let dword_mask = read_u32(data, aligned_bitmask_offset + dword_index as usize * 4);
             let num_prev_ref = get_bits(dword_mask, bit_index, 0).count_ones() + num_refs_in_prev_dwords;
+            // The popcounts come from the bitmask, which nothing reconciles
+            // with the ref count: a slot they point past is left unset rather
+            // than indexed.
             if dword_mask & (1u32 << bit_index) != 0 {
-                group_ref_to_vertex[num_prev_ref as usize] = vertex_index;
-            } else {
-                let num_prev_non_ref = vertex_index - num_prev_ref;
-                group_non_ref_to_vertex[num_prev_non_ref as usize] = vertex_index;
+                if let Some(slot) = group_ref_to_vertex.get_mut(num_prev_ref as usize) {
+                    *slot = vertex_index;
+                }
+            } else if let Some(slot) = vertex_index
+                .checked_sub(num_prev_ref)
+                .and_then(|num_prev_non_ref| group_non_ref_to_vertex.get_mut(num_prev_non_ref as usize))
+            {
+                *slot = vertex_index;
             }
         }
 
@@ -1064,9 +1074,11 @@ impl Page {
         let cdh = self.cluster_disk_headers[cluster_index];
         let base = self.disk_header_offset + cdh.vertex_ref_data_offset as usize;
         let coded_base = base + self.disk_header.num_vertex_refs as usize;
-        let mut out = Vec::with_capacity(cdh.num_vertex_refs as usize);
+        // Bounded by the destinations the cluster decode actually built.
+        let count = (cdh.num_vertex_refs as usize).min(group_ref_to_vertex.len());
+        let mut out = Vec::with_capacity(count);
         let mut prev_ref = 0i32;
-        for r in 0..cdh.num_vertex_refs as usize {
+        for r in 0..count {
             let page_cluster_index = *data.get(base + r).unwrap_or(&0) as usize;
             let page_cluster_data = read_u32(
                 data,
@@ -1414,8 +1426,17 @@ pub fn decode_nanite(uasset: &[u8], ubulk: &[u8], res: &NaniteResources) -> Nani
                     }
                 }
             }
+            // A strip-decoded index past the cluster's vertices (a misread
+            // page) would index past the mesh later; it is dropped and
+            // counted like an unresolved vertex, so the caller does not take
+            // the mesh as complete.
+            let in_cluster = dc.vertices.len();
             for t in &dc.tri_indices {
-                mesh.triangles.push([base + t[0], base + t[1], base + t[2]]);
+                if t.iter().all(|&i| (i as usize) < in_cluster) {
+                    mesh.triangles.push([base + t[0], base + t[1], base + t[2]]);
+                } else {
+                    mesh.unresolved_vertices += 1;
+                }
             }
         }
     }

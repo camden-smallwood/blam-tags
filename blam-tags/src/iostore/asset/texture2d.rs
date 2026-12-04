@@ -1065,6 +1065,54 @@ fn decode_bc5(width: u32, height: u32, input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Supplies the bulk-data payloads [`decode_texture2d_surfaces`] asks for, from
+/// a package's sibling `.ubulk` chunks in an IoStore container.
+///
+/// Each read of a sibling chunk decompresses all of it, and the decoder asks
+/// once per streamed mip and per virtual-texture chunk, so every chunk is read
+/// once and sliced from then on. A negative or out-of-range bulk index, or an
+/// entry that lies outside its chunk, is an error rather than entry 0.
+pub struct BulkFetcher<'a> {
+    archive: &'a crate::iostore::IoStoreArchive,
+    package_chunk: u32,
+    entries: &'a [crate::iostore::package::zen::FBulkDataMapEntry],
+    chunks: std::collections::HashMap<u8, Vec<u8>>,
+}
+
+impl<'a> BulkFetcher<'a> {
+    /// `entries` is the package header's bulk-data map; `package_chunk` the
+    /// TOC index of the package's export-bundle chunk.
+    pub fn new(
+        archive: &'a crate::iostore::IoStoreArchive,
+        package_chunk: u32,
+        entries: &'a [crate::iostore::package::zen::FBulkDataMapEntry],
+    ) -> Self {
+        Self { archive, package_chunk, entries, chunks: std::collections::HashMap::new() }
+    }
+
+    /// The exact payload of bulk-data map entry `bulk_index`.
+    pub fn entry(&mut self, bulk_index: i32) -> Result<Vec<u8>> {
+        let entry = usize::try_from(bulk_index)
+            .ok()
+            .and_then(|index| self.entries.get(index))
+            .with_context(|| format!("bulk-data index {bulk_index} names no bulk-data entry"))?;
+        let chunk = match self.chunks.entry(entry.cooked_index) {
+            std::collections::hash_map::Entry::Occupied(chunk) => chunk.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(
+                self.archive
+                    .read_bulk_for(self.package_chunk, u16::from(entry.cooked_index))
+                    .context("read sibling bulk chunk")?,
+            ),
+        };
+        let start = usize::try_from(entry.serial_offset).context("negative bulk-data offset")?;
+        let size = usize::try_from(entry.serial_size).context("negative bulk-data size")?;
+        chunk
+            .get(start..start.checked_add(size).context("bulk-data entry overflows")?)
+            .map(ToOwned::to_owned)
+            .context("bulk-data entry lies outside its sibling chunk")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1505,23 +1553,8 @@ mod tests {
                 };
                 let texture = parse_texture_chain_tail(&export.tail, &names, tail_context, true)
                     .expect("parse Texture2D tail");
-                let result = decode_texture2d_preview(&texture, |bulk_index| {
-                    let bulk_entry = header
-                        .bulk_data
-                        .get(bulk_index.max(0) as usize)
-                        .context("bulk-data index out of range")?;
-                    let chunk = archive
-                        .read_bulk_for(package_chunk, bulk_entry.cooked_index as u16)
-                        .context("read sibling bulk chunk")?;
-                    let start = usize::try_from(bulk_entry.serial_offset)
-                        .context("negative bulk-data offset")?;
-                    let size = usize::try_from(bulk_entry.serial_size)
-                        .context("negative bulk-data size")?;
-                    chunk
-                        .get(start..start.saturating_add(size))
-                        .map(ToOwned::to_owned)
-                        .context("bulk-data entry lies outside sibling chunk")
-                });
+                let mut bulk = BulkFetcher::new(archive, package_chunk, &header.bulk_data);
+                let result = decode_texture2d_preview(&texture, |bulk_index| bulk.entry(bulk_index));
                 match result {
                     Ok(preview) => {
                         println!(
@@ -1899,20 +1932,8 @@ mod tests {
                     // Reassemble every VT mip. The preview API stops at the first
                     // that works, which hides exactly the mip-0 failures this
                     // survey exists to find.
-                    let surfaces = decode_texture2d_surfaces(&texture, |bulk_index| {
-                        let bulk = header
-                            .bulk_data
-                            .get(bulk_index.max(0) as usize)
-                            .context("bulk entry out of range")?;
-                        let bytes =
-                            archive.read_bulk_for(package_chunk, bulk.cooked_index as u16)?;
-                        let start = usize::try_from(bulk.serial_offset)?;
-                        let size = usize::try_from(bulk.serial_size)?;
-                        bytes
-                            .get(start..start.saturating_add(size))
-                            .map(ToOwned::to_owned)
-                            .context("bulk entry lies outside its chunk")
-                    });
+                    let mut bulk = BulkFetcher::new(archive, package_chunk, &header.bulk_data);
+                    let surfaces = decode_texture2d_surfaces(&texture, |bulk_index| bulk.entry(bulk_index));
                     match surfaces {
                         Ok(surfaces) => {
                             for (layer_index, layer) in surfaces.layers.iter().enumerate() {

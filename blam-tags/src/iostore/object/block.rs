@@ -672,8 +672,9 @@ pub(super) fn zero_value(ty: &PropertyType) -> PropValue {
         PropertyType::Float | PropertyType::Double => PropValue::Float(0.0),
         PropertyType::Object
         | PropertyType::Interface
-        | PropertyType::WeakObject
-        | PropertyType::LazyObject => PropValue::Object(0),
+        | PropertyType::WeakObject => PropValue::Object(0),
+        // A lazy pointer's zero is the null object GUID.
+        PropertyType::LazyObject => PropValue::Native(NativeStruct::Guid([0; 4])),
         // An `FName` of index 0 is `NAME_None`, whatever the package name map
         // holds at that slot — the zero is the engine's, not the package's.
         PropertyType::Name => PropValue::Name(FName::none()),

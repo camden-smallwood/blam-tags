@@ -41,7 +41,6 @@ use crate::iostore::package::zen::{
     FDependencyBundleHeader, FExportBundleEntry, FExportMapEntry, FPackageFileVersion,
     FZenPackageHeader, FZenPackageVersioningInfo,
 };
-use crate::iostore::writer::container_id_from_name;
 
 /// The module every `Blam*TagDataAsset` class is declared in.
 const BLAM_MODULE: &str = "/Script/BlamSynchronization";
@@ -236,7 +235,7 @@ pub fn build_bare_tag_package(
         class_index,
         super_index: FPackageObjectIndex::create_null(),
         template_index,
-        public_export_hash: container_id_from_name(object_name),
+        public_export_hash: crate::iostore::package::imports::public_export_hash(object_name),
         object_flags: if is_generated_group(group) { 0x1 } else { 0xb },
         filter_flags: EExportFilterFlags::None,
         padding: [0; 3],
