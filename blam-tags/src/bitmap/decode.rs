@@ -68,7 +68,9 @@ pub fn decode_to_rgba8(
         R5g6b5 => decode_r5g6b5(&input[..need], &mut out),
         A1r5g5b5 => decode_a1r5g5b5(&input[..need], &mut out),
         A4r4g4b4 => decode_a4r4g4b4(&input[..need], &mut out),
-        A4r4g4b4Font => decode_a4r4g4b4_font(&input[..need], &mut out),
+        // The font variant has the plain format's 16-bit storage, which is how the
+        // DDS writer already stores it (`B4G4R4A4`), so both read it one way.
+        A4r4g4b4Font => decode_a4r4g4b4(&input[..need], &mut out),
         G8b8 => decode_g8b8(&input[..need], &mut out),
         V8u8 => decode_v8u8(&input[..need], &mut out),
         L16 => decode_l16(&input[..need], &mut out),
@@ -672,20 +674,6 @@ fn decode_a1r5g5b5(input: &[u8], out: &mut [u8]) {
     }
 }
 
-/// `a4r4g4b4 font`: same 16-bit storage as [`decode_a4r4g4b4`] but
-/// engine treats it as palette index → grayscale-with-alpha. Mirrors
-/// TagTool's `DecodeP8`: each source byte is replicated into RGB
-/// with full alpha.
-fn decode_a4r4g4b4_font(input: &[u8], out: &mut [u8]) {
-    for (i, &b) in input.iter().enumerate() {
-        let p = i * 4;
-        out[p] = b;
-        out[p + 1] = b;
-        out[p + 2] = b;
-        out[p + 3] = 255;
-    }
-}
-
 /// `g8b8`: unsigned 16-bit two-channel. Memory `[G, B]` per the
 /// schema enum name. Output `(0, G, B, 255)`.
 fn decode_g8b8(input: &[u8], out: &mut [u8]) {
@@ -977,6 +965,17 @@ mod tests {
         assert_eq!(&out[4..8], &rgba(255, 255, 255, 0x80));
         assert_eq!(&out[8..12], &rgba(255, 255, 255, 0xFF));
         assert_eq!(&out[12..16], &rgba(255, 255, 255, 0x40));
+    }
+
+    /// Two bytes a pixel, like the plain format. The old decoder walked bytes
+    /// and wrote four out per byte, past the end from the second byte on.
+    #[test]
+    fn a4r4g4b4_font_is_two_bytes_a_pixel() {
+        let input = [0x34, 0x12, 0xBA, 0xFE];
+        let font = decode_to_rgba8(BitmapFormat::A4r4g4b4Font, 2, 1, &input, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        let plain = decode_to_rgba8(BitmapFormat::A4r4g4b4, 2, 1, &input, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        assert_eq!(font, plain);
+        assert_eq!(&font[0..4], &rgba(0x22, 0x33, 0x44, 0x11));
     }
 
     #[test]
