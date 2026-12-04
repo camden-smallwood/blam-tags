@@ -6469,9 +6469,10 @@ fn convert_function_mapping(
             return true;
         };
         let field_type = field.as_ref().field_type();
-        if let Some(value) = integer_field_value(field_type, i128::from(*byte))
-            && field.set(value).is_err()
-        {
+        // A byte that cannot be written leaves the curve corrupt, so it is a
+        // failure and the block is cleared, never a skipped element left at 0.
+        if function_byte_value(field_type, *byte).is_none_or(|value| field.set(value).is_err()) {
+            block.clear();
             record_unsupported(
                 context,
                 path.to_owned(),
@@ -6482,6 +6483,19 @@ fn convert_function_mapping(
     }
     context.report.copied_exact += 1;
     true
+}
+
+/// One byte of a serialized function curve as the value of a byte-block
+/// element of `field_type`: the same eight bits, whatever the element's
+/// signedness. Halo 2's byte block is a *signed* `char_integer`, so a value
+/// conversion (`i8::try_from(200)`) fails for every byte from 128 up -- the
+/// float `1.0` alone is `00 00 80 3F` -- and those elements were left at 0.
+fn function_byte_value(field_type: TagFieldType, byte: u8) -> Option<TagFieldData> {
+    Some(match field_type {
+        TagFieldType::CharInteger => TagFieldData::CharInteger(byte as i8),
+        TagFieldType::ByteInteger => TagFieldData::ByteInteger(byte),
+        other => integer_field_value(other, i128::from(byte))?,
+    })
 }
 
 fn convert_enum(
@@ -12497,6 +12511,22 @@ mod tests {
             break;
         }
         assert_eq!(checked, 1, "no Halo 2 vehicle with an authored forward speed was converted");
+    }
+
+    /// Every byte of a function curve survives being written into a byte-block
+    /// element and read back, at the signed width Halo 2 uses as well as the
+    /// unsigned one. Bytes from 128 up used to fail the signed conversion and be
+    /// left at 0, silently corrupting every function converted to Halo 2.
+    #[test]
+    fn every_function_byte_survives_a_signed_byte_block() {
+        for field_type in [TagFieldType::CharInteger, TagFieldType::ByteInteger, TagFieldType::ShortInteger] {
+            for byte in 0..=u8::MAX {
+                let value = function_byte_value(field_type, byte)
+                    .unwrap_or_else(|| panic!("{field_type:?} refused byte {byte}"));
+                let back = u8::try_from(value.integer().expect("an integer") & 0xff).unwrap();
+                assert_eq!(back, byte, "{field_type:?} turned byte {byte} into {back}");
+            }
+        }
     }
 
     /// The Halo 2 -> Halo 3 function header splice, and that it is reversible.
