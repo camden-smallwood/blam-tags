@@ -1258,6 +1258,7 @@ mod tests {
             include_str!("tail_models/reflection.rs"),
             include_str!("tail_models/composed.rs"),
             include_str!("tail_models/chaos.rs"),
+            include_str!("tail_models/shader.rs"),
         ] {
             check_citations(src, &["TailContext", "Result2", "TailPiece", "TailValue"]);
         }
