@@ -76,48 +76,6 @@ pub trait SchemaEnum: Copy + 'static + fmt::Debug + FromPrimitive + ToPrimitive 
     fn variants() -> &'static [Self];
 }
 
-/// Schema-name special characters, per `Bungie.Tags.TagFieldNameInfo`.
-/// The canonical field name is the substring BEFORE the first of these:
-/// `#` description, `&` display-name, `:` units, `!` hidden,
-/// `*` read-only, `^` block-element label. (`/` is path-normalized to
-/// `\` in the canonical name but isn't a terminator; it folds away as
-/// non-alphanumeric regardless.)
-const NAME_SPECIALS: [char; 6] = ['#', '&', ':', '!', '*', '^'];
-
-/// Fold a schema name to a comparison key.
-///
-/// Mirrors `TagFieldNameInfo`: take the text before the first special
-/// character (the metadata after it — tooltip / display name / units —
-/// is UI-only, carried in the source schema → our JSON, but NOT in tag
-/// files), then drop everything non-alphanumeric and lowercase so
-/// cosmetic spacing/dash/underscore/case differences also fold away.
-/// `"allow shadows and gels#CPU lights..."`, `"shader flags*"`,
-/// `"type^"`, `"N-Gon"` fold to `"allowshadowsandgels"`,
-/// `"shaderflags"`, `"type"`, `"ngon"`.
-fn fold(name: &str) -> String {
-    folded_chars(name).collect()
-}
-
-/// Whether `fold(name) == key`, compared character by character so a miss
-/// allocates nothing.
-fn folds_to(name: &str, key: &str) -> bool {
-    folded_chars(name).eq(key.chars())
-}
-
-/// The characters [`fold`] keeps, lazily.
-fn folded_chars(name: &str) -> impl Iterator<Item = char> + '_ {
-    // Strip Bungie field-name markers first, then any `{alternate name}`
-    // annotation. Enum option strings in the source schema list old /
-    // display alternates after the canonical name as `primary{alternate}`
-    // (e.g. `system age{emitter age}`); only the primary is canonical, and
-    // a tag may embed either form, so cut at the first `{` on both sides.
-    let base = name.split(NAME_SPECIALS).next().unwrap_or(name);
-    let base = base.split('{').next().unwrap_or(base);
-    base.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-}
-
 impl<T> SchemaEnum for T
 where
     T: Copy
@@ -133,11 +91,18 @@ where
         if let Ok(v) = name.parse::<T>() {
             return Some(v);
         }
-        let key = fold(name);
-        T::VARIANTS
-            .iter()
-            .copied()
-            .find(|v| folds_to((*v).into(), &key))
+        // Then the folded match (`crate::field_name::NameTier::Folded`),
+        // mirroring `TagFieldNameInfo`: the text before the first markup
+        // character (the tooltip, display name and units after it are
+        // UI-only, carried in the source schema but not in tag files), with
+        // everything non-alphanumeric dropped and the rest lowercased, so
+        // `"allow shadows and gels#CPU lights..."`, `"shader flags*"`,
+        // `"type^"` and `"N-Gon"` meet `allowshadowsandgels`, `shaderflags`,
+        // `type` and `ngon`. An `{alternate name}` is cut too: only the
+        // primary is canonical, and a tag may embed either form.
+        T::VARIANTS.iter().copied().find(|variant| {
+            crate::field_name::names_match((*variant).into(), name, crate::field_name::NameTier::Folded)
+        })
     }
 
     fn schema_name(self) -> &'static str {
@@ -566,21 +531,6 @@ impl<T, U: fmt::UpperHex> fmt::UpperHex for Flags<T, U> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The allocation-free comparison agrees with folding both names.
-    #[test]
-    fn comparing_folded_characters_agrees_with_folding() {
-        for (name, key) in [
-            ("allow shadows and gels!", "allowshadowsandgels"),
-            ("system age{emitter age}", "systemage"),
-            ("N-Gon", "ngon"),
-            ("N-Gon", "ngo"),
-            ("type^", "types"),
-            ("", ""),
-        ] {
-            assert_eq!(folds_to(name, key), fold(name) == key, "{name:?} vs {key:?}");
-        }
-    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug, num_derive::FromPrimitive, num_derive::ToPrimitive)]
     #[repr(u8)]
