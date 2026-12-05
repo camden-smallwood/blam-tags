@@ -354,6 +354,15 @@ pub(crate) fn decode_fstring(bytes: &[u8], cursor: &mut usize) -> std::result::R
     Ok(String::from_utf16_lossy(&units))
 }
 
+/// [`decode_fstring`] at a slice cursor's position, advancing the cursor past
+/// the string.
+pub(crate) fn decode_fstring_from(cursor: &mut crate::io::slice::Cursor<'_>) -> std::result::Result<String, &'static str> {
+    let mut end = cursor.position();
+    let text = decode_fstring(cursor.data(), &mut end)?;
+    cursor.skip(end - cursor.position()).map_err(|_| "FString bytes")?;
+    Ok(text)
+}
+
 /// Encode a UE `FString` as `FString::operator<<` does: empty as a bare zero
 /// length, ASCII as NUL-terminated bytes, anything else as NUL-terminated
 /// UTF-16LE with a negated length. Refuses a string too long for the `i32`.

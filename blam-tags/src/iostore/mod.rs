@@ -928,10 +928,7 @@ pub(crate) fn clean_mount(mount: &str) -> String {
 
 /// The directory index's next UE `FString`, through the one slice decoder.
 fn dir_index_fstring(c: &mut slice::Cursor<'_>) -> Result<String> {
-    let mut end = c.position();
-    let text = package::ser::decode_fstring(c.data(), &mut end).map_err(IoStoreError::Truncated)?;
-    c.skip(end - c.position()).map_err(|_| IoStoreError::Truncated("dir index string"))?;
-    Ok(text)
+    package::ser::decode_fstring_from(c).map_err(IoStoreError::Truncated)
 }
 
 /// True if `payload` is a Reach MCC tag file: at least a 64-byte header with

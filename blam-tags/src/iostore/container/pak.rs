@@ -56,10 +56,7 @@ const FOOTER_LEN: u64 = (16 + 1 + 4 + 4 + 8 + 8 + 20 + METHOD_NAME_LEN * MAX_MET
 
 /// Little-endian cursor over an in-memory index blob, reading through
 /// [`slice`]; a short read is [`IoStoreError::Truncated`].
-struct Cur<'a> {
-    b: &'a [u8],
-    o: usize,
-}
+struct Cur<'a>(slice::Cursor<'a>);
 
 /// What every short read of the index says.
 fn short(_: slice::OutOfBounds) -> IoStoreError {
@@ -68,29 +65,23 @@ fn short(_: slice::OutOfBounds) -> IoStoreError {
 
 impl<'a> Cur<'a> {
     fn new(b: &'a [u8]) -> Self {
-        Self { b, o: 0 }
+        Self(slice::Cursor::new(b, 0, Endian::Le))
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let bytes = slice::bytes(self.b, self.o, n).map_err(short)?;
-        self.o += n;
-        Ok(bytes)
+        self.0.take(n).map_err(short)
     }
     fn i32(&mut self) -> Result<i32> {
-        Ok(self.u32()? as i32)
+        self.0.i32().map_err(short)
     }
     fn u32(&mut self) -> Result<u32> {
-        let value = slice::u32_at(self.b, self.o, Endian::Le).map_err(short)?;
-        self.o += 4;
-        Ok(value)
+        self.0.u32().map_err(short)
     }
     fn u64(&mut self) -> Result<u64> {
-        let value = slice::u64_at(self.b, self.o, Endian::Le).map_err(short)?;
-        self.o += 8;
-        Ok(value)
+        self.0.u64().map_err(short)
     }
     /// UE `FString`, through the one slice decoder.
     fn fstring(&mut self) -> Result<String> {
-        crate::iostore::package::ser::decode_fstring(self.b, &mut self.o).map_err(IoStoreError::Truncated)
+        crate::iostore::package::ser::decode_fstring_from(&mut self.0).map_err(IoStoreError::Truncated)
     }
 }
 
