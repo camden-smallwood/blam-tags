@@ -10,6 +10,7 @@
 //! `shader` group has the update; no other render method class runs one.
 
 use crate::tag_function::editor::{ExponentParams, FoundationMasterType, TagFunctionEditor};
+use crate::io::{Endian, slice};
 use crate::tag_function::TagFunction;
 
 use crate::typed_enums::Enum;
@@ -41,8 +42,8 @@ fn evaluate(function: &TagFunction) -> f32 {
 fn rescaled(function: &TagFunction, by: f32) -> Option<TagFunction> {
     let mut bytes = function.to_bytes();
     for at in [4usize, 8, 20, 24] {
-        let value = f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
-        bytes[at..at + 4].copy_from_slice(&(value * by).to_le_bytes());
+        let value = slice::f32_at(&bytes, at, Endian::Le).ok()?;
+        bytes.get_mut(at..at + 4)?.copy_from_slice(&(value * by).to_le_bytes());
     }
     TagFunction::parse(&bytes).ok()
 }
@@ -53,13 +54,13 @@ const COLOR_SLOTS: [[usize; 4]; 5] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 3, 0, 0], 
 
 fn color(function: &TagFunction, index: usize) -> Option<u32> {
     let bytes = function.to_bytes();
-    let slot = COLOR_SLOTS.get(*bytes.get(2)? as usize)?[index];
-    Some(u32::from_le_bytes(bytes.get(4 + 4 * slot..8 + 4 * slot)?.try_into().ok()?))
+    let slot = *COLOR_SLOTS.get(slice::u8_at(&bytes, 2).ok()? as usize)?.get(index)?;
+    slice::u32_at(&bytes, 4 + 4 * slot, Endian::Le).ok()
 }
 
 fn with_color(function: &TagFunction, index: usize, argb: u32) -> Option<TagFunction> {
     let mut bytes = function.to_bytes();
-    let slot = COLOR_SLOTS.get(*bytes.get(2)? as usize)?[index];
+    let slot = *COLOR_SLOTS.get(slice::u8_at(&bytes, 2).ok()? as usize)?.get(index)?;
     bytes.get_mut(4 + 4 * slot..8 + 4 * slot)?.copy_from_slice(&argb.to_le_bytes());
     TagFunction::parse(&bytes).ok()
 }
@@ -428,6 +429,18 @@ impl RenderMethod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A color index past the four a function stores, or a color graph type
+    /// past the table, is no color rather than a panic.
+    #[test]
+    fn a_color_index_or_graph_type_out_of_range_is_none() {
+        let function = constant(0.5).unwrap();
+        assert_eq!(color(&function, 0), Some(0.5f32.to_bits()));
+        assert_eq!(color(&function, 4), None);
+        assert!(with_color(&function, 4, 0).is_none());
+        let unknown_graph = with_color_graph_type(&function, 9);
+        assert!(unknown_graph.is_none_or(|function| color(&function, 0).is_none()));
+    }
 
     #[test]
     fn a_constant_evaluates_to_its_value() {
