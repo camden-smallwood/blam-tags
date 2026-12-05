@@ -573,7 +573,11 @@ pub struct Mesh {
     /// Held in the canonical index space (Reach and H4 name bits past 7),
     /// not the H3 byte the field is stored in.
     pub mesh_flags: Flags<MeshFlags, u32>,
-    pub rigid_node_index: i8,
+    /// The node the mesh is bound to whole, as stored: the byte read
+    /// unsigned, so nodes 128-255 keep their index, and `None` for NONE
+    /// (`0xFF`) or an absent field. Not checked against the vertex type;
+    /// [`RenderMesh::rigid_node_index`] is the decoded answer.
+    pub rigid_node_index: Option<i16>,
     pub vertex_type: Enum<MeshVertexType, i8>,
     pub prt_vertex_type: Enum<PrtVertexType, i8>,
     pub index_buffer_type: Enum<MeshIndexBufferType, i8>,
@@ -1714,6 +1718,14 @@ pub(crate) fn mesh_rigid_node(mesh: &TagStruct<'_>) -> Option<i16> {
     if !crate::geometry::mesh_vertex_type(mesh).is_some_and(MeshVertexType::is_rigid) {
         return None;
     }
+    rigid_node_index_field(mesh)
+}
+
+/// A mesh's `rigid node index` as stored, with no check against its vertex
+/// type: the node byte read unsigned ([`node_index_byte`]), `None` for NONE
+/// (`0xFF`) or an absent field. A wider field reads as it stands, negative
+/// meaning none.
+fn rigid_node_index_field(mesh: &TagStruct<'_>) -> Option<i16> {
     let value = mesh.field("rigid node index")?.value()?;
     match node_index_byte(&value) {
         Some(0xFF) => None,
@@ -2639,7 +2651,7 @@ fn read_meshes_schema(geo: &TagStruct<'_>) -> Vec<Mesh> {
             index_buffer_index: read_i16(&m, "index buffer index"),
             index_buffer_tessellation: read_i16(&m, "index buffer tessellation"),
             mesh_flags: m.try_read_flags("mesh flags").unwrap_or_default(),
-            rigid_node_index: read_i8(&m, "rigid node index"),
+            rigid_node_index: rigid_node_index_field(&m),
             vertex_type: m.try_read_enum("vertex type").unwrap_or_default(),
             prt_vertex_type: m.try_read_enum("PRT vertex type").unwrap_or_default(),
             index_buffer_type: m.try_read_enum("index buffer type").unwrap_or_default(),
