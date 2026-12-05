@@ -1,3 +1,5 @@
+//! Tests of whole conversions through the entry points: the indices, byte order, classic round trips and the field trace.
+
 use super::*;
 
 /// A game's tag index is parsed once and shared while its `_meta.json`

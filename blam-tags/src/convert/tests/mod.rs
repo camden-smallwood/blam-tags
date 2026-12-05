@@ -1,7 +1,7 @@
 use super::*;
 use crate::monolithic::MonolithicCache;
 
-mod conversion;
+mod analyze;
 mod resources;
 mod templates;
 mod fields;
