@@ -1247,7 +1247,7 @@ mod tests {
     #[test]
     fn every_tail_model_cites_its_engine_serializer() {
         check_citations(
-            include_str!("tail_models.rs"),
+            include_str!("tail_models/mod.rs"),
             &["TailContext", "Result2", "TailPiece", "TailValue"],
         );
     }
