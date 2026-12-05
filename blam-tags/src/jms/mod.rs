@@ -44,6 +44,7 @@ use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 mod collision;
 mod markers;
 mod nodes;
+pub mod parse;
 mod physics;
 mod render;
 mod ue;
