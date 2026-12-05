@@ -1,4 +1,9 @@
 use super::*;
+use super::toc::{
+    ExistingTocReplacement, FLAG_TOC_ENCRYPTED, FLAG_TOC_SIGNED, NewTocChunk, ParsedToc,
+    RETIRED_CHUNK_TYPE, TOC_HEADER_SIZE, TOC_MAGIC_BYTES, TOC_META_SIZE, parse_toc, plan_toc_append,
+    retire_chunk_id,
+};
 
 /// Campaign Evolved's `pakchunk0-WinGDK.utoc`, named by `BLAM_TEST_CE_PAK0`.
 fn pak0() -> Option<std::path::PathBuf> {
