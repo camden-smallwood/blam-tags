@@ -322,7 +322,7 @@ impl SurfaceDef {
 /// (`XGGetMipLevelOffset`, statically linked in `halo3_cache_debug.xex` at
 /// 0x831ECF80, run in an emulator). The shape is a running sum over the levels
 /// before this one: each level is one layer rounded up to a 4KB page, times
-/// the layers a mip level stacks ([`SurfaceDef::array_stride`]: six faces, or
+/// the layers a mip level stacks (six faces, or
 /// an array's layers rounded up to four). The base level in a single buffer
 /// stacks only the image's own layers (an array of three takes three pages,
 /// not four). A flat array's layer is not also multiplied by its depth: that

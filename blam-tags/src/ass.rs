@@ -828,7 +828,7 @@ impl AssFile {
     /// A material is one `(shader, cell)` pair: its `name` is the shader's
     /// tag basename and its `material_name` the cell, `"<perm> <region>"`,
     /// the two tokens tool's material-name parser reads; the instance mesh,
-    /// which no region names, takes [`crate::geometry::INSTANCE_MESH_CELL`].
+    /// which no region names, takes `default default` (tool's legacy single-region cell).
     /// No `(slot)` prefix is written: tool parses none on the ASS path. An
     /// instance placement's INSTANCE is named `"(<perm> <region>) <placement
     /// name>"`, the form tool takes a placement's cell and name from
