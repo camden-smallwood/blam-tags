@@ -1,4 +1,5 @@
 use crate::convert::{GameTagIndex, NativeTemplateIndex, read_tag_for_conversion, reparse_intermediate};
+use super::scratch;
 use crate::TagLayout;
 use std::path::{Path, PathBuf};
 
@@ -9,14 +10,6 @@ const COLL: u32 = u32::from_be_bytes(*b"coll");
 fn definitions_root() -> &'static Path {
     static ROOT: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(crate::convert::locate_definitions_root);
     &ROOT
-}
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir()
-        .join(format!("blam-tags-per-game-group-names-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 /// A Halo CE `coll` tag with nothing in it: the 64-byte classic header
@@ -48,6 +41,7 @@ fn the_cross_game_name_is_not_a_halo_ce_definition() {
 #[test]
 fn a_halo_ce_collision_tag_reads_through_its_own_definition() {
     let dir = scratch("read");
+    std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("empty.model_collision_geometry");
     std::fs::write(&path, empty_ce_collision()).unwrap();
     let read = read_tag_for_conversion(&path, Some("haloce_mcc"), Some(definitions_root()), COLL);
@@ -76,6 +70,7 @@ fn a_group_the_game_lacks_is_refused() {
 #[test]
 fn halo_ce_kit_templates_are_indexed_by_their_own_extension() {
     let dir = scratch("templates");
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.model_collision_geometry"), []).unwrap();
     std::fs::write(dir.join("b.collision_model"), []).unwrap();
     let groups = GameTagIndex::load(definitions_root(), "haloce_mcc").unwrap();
