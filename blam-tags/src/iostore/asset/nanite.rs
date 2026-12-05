@@ -561,8 +561,9 @@ fn unpack_tex_coord(packed: [u32; 2], uv: &UvRange) -> [f32; 2] {
     ]
 }
 
-/// A fully decoded vertex (position in UE cm, attributes).
-#[derive(Debug, Clone, Default)]
+/// A fully decoded vertex (position in UE cm, attributes). Plain data, so the
+/// reference passes copy it rather than clone it.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct DecodedVertex {
     pub raw_pos: [i32; 3],
     pub pos: [f32; 3],
@@ -1070,7 +1071,7 @@ impl DecodedPage {
                         .clusters
                         .get(vr.src_cluster as usize)
                         .and_then(|c| c.vertices.get(vr.src_vertex as usize))
-                        .and_then(|v| v.clone());
+                        .and_then(|v| *v);
                     if let Some(sv) = src {
                         let mut nv = sv;
                         nv.pos = [
@@ -1351,7 +1352,7 @@ pub fn decode_nanite(uasset: &[u8], ubulk: &[u8], res: &NaniteResources) -> Nani
                         .and_then(|p| p.as_ref())
                         .and_then(|p| p.decoded.clusters.get(vr.src_cluster as usize))
                         .and_then(|c| c.vertices.get(vr.src_vertex as usize))
-                        .and_then(|v| v.clone());
+                        .and_then(|v| *v);
                     if let Some(sv) = src {
                         let mut nv = sv;
                         nv.pos = [
