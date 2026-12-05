@@ -211,11 +211,19 @@ fn clear_all_resources(value: &mut TagStructMut<'_>) {
 pub(super) fn swap_function_curves(target: &mut TagFile, context: &mut ConversionContext<'_>) {
     let mut swapped = 0usize;
     swap_curves_in(&mut target.root_mut(), &mut swapped);
-    if swapped > 0 {
+    warn_count(context, swapped, |swapped| {
+        format!("{swapped} function curve(s) were byte-swapped for the target")
+    });
+}
+
+/// Report a whole-tag fix-up pass that touched `count` things as one warning,
+/// with no path; a pass that touched nothing says nothing.
+fn warn_count(context: &mut ConversionContext<'_>, count: usize, message: impl FnOnce(usize) -> String) {
+    if count > 0 {
         context.report.issues.push(ConversionIssue {
             kind: ConversionIssueKind::Warning,
             path: String::new(),
-            message: format!("{swapped} function curve(s) were byte-swapped for the target"),
+            message: message(count),
         });
     }
 }

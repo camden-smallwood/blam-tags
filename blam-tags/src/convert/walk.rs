@@ -96,7 +96,7 @@ pub(super) fn convert_struct(
     };
     run_reparents(root, &mut reparents);
     let ReparentCx { consumed: reparented_fields, filled: reparent_filled, .. } = reparents;
-    let families = flag_families(source, target.as_ref(), &plan);
+    let families = &plan.families;
     let in_family: HashSet<usize> = families
         .iter()
         .flat_map(|family| family.sources.iter().map(|member| member.source))
@@ -144,7 +144,7 @@ pub(super) fn convert_struct(
     // A family can fill a target field the plan left unpaired (Halo 3's
     // `Behaviors7` for ODST's six), which the plan counted as defaulted.
     let mut family_filled = 0;
-    for family in &families {
+    for family in families {
         family_filled += convert_flag_family(source, &mut target, family, path, context);
     }
 
@@ -396,6 +396,10 @@ pub(super) struct MatchPlan {
     pub(super) fields: Vec<PlannedField>,
     /// Target fields left unmatched that count as defaulted.
     defaulted: usize,
+    /// The numbered flags families of this struct pair ([`flag_families`]).
+    /// Schema only, like the rest of the plan, so cached with it rather than
+    /// rebuilt for every element.
+    pub(super) families: Vec<FlagFamily>,
 }
 
 pub(super) struct PlannedField {
@@ -554,5 +558,7 @@ pub(super) fn build_match_plan(
         .zip(&target_fields)
         .filter(|(used, field)| !**used && is_reportable_target_default(field.field_type))
         .count();
-    MatchPlan { fields, defaulted }
+    let mut plan = MatchPlan { fields, defaulted, families: Vec::new() };
+    plan.families = flag_families(source, target, &plan);
+    plan
 }

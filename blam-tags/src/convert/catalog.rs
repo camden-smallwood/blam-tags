@@ -350,60 +350,20 @@ impl ConversionMappingCatalog {
             }
         }
         for (index, rule) in catalog.reference_drops.iter().enumerate() {
-            validate_game_scopes(
-                "reference_drops",
-                index,
-                &rule.group,
-                &rule.source_games,
-                &rule.target_games,
-            )?;
-            if clean_field_key(&rule.source_path).is_empty() || rule.reason.trim().is_empty() {
-                return Err(format!(
-                    "conversion_mappings.json reference_drops[{index}] has an empty path or reason"
-                ));
-            }
+            let scope = (rule.group.as_str(), &rule.source_games[..], &rule.target_games[..]);
+            validate_path_rule("reference_drops", index, scope, &rule.source_path, &rule.reason)?;
         }
         for (index, rule) in catalog.accepted_field_drops.iter().enumerate() {
-            validate_game_scopes(
-                "accepted_field_drops",
-                index,
-                &rule.group,
-                &rule.source_games,
-                &rule.target_games,
-            )?;
-            if clean_field_key(&rule.source_path).is_empty() || rule.reason.trim().is_empty() {
-                return Err(format!(
-                    "conversion_mappings.json accepted_field_drops[{index}] has an empty path or reason"
-                ));
-            }
+            let scope = (rule.group.as_str(), &rule.source_games[..], &rule.target_games[..]);
+            validate_path_rule("accepted_field_drops", index, scope, &rule.source_path, &rule.reason)?;
         }
         for (index, rule) in catalog.flattened_structs.iter().enumerate() {
-            validate_game_scopes(
-                "flattened_structs",
-                index,
-                &rule.group,
-                &rule.source_games,
-                &rule.target_games,
-            )?;
-            if clean_field_key(&rule.source_path).is_empty() || rule.reason.trim().is_empty() {
-                return Err(format!(
-                    "conversion_mappings.json flattened_structs[{index}] has an empty path or reason"
-                ));
-            }
+            let scope = (rule.group.as_str(), &rule.source_games[..], &rule.target_games[..]);
+            validate_path_rule("flattened_structs", index, scope, &rule.source_path, &rule.reason)?;
         }
         for (index, rule) in catalog.accepted_payload_drops.iter().enumerate() {
-            validate_game_scopes(
-                "accepted_payload_drops",
-                index,
-                &rule.group,
-                &rule.source_games,
-                &rule.target_games,
-            )?;
-            if clean_field_key(&rule.source_path).is_empty() || rule.reason.trim().is_empty() {
-                return Err(format!(
-                    "conversion_mappings.json accepted_payload_drops[{index}] has an empty path or reason"
-                ));
-            }
+            let scope = (rule.group.as_str(), &rule.source_games[..], &rule.target_games[..]);
+            validate_path_rule("accepted_payload_drops", index, scope, &rule.source_path, &rule.reason)?;
         }
         for (index, rule) in catalog.payload_aliases.iter().enumerate() {
             validate_game_scopes(
@@ -636,11 +596,12 @@ impl ConversionMappingCatalog {
         target_game: &str,
         source_path: &str,
     ) -> Option<&'a str> {
+        let reported = clean_field_key(source_path);
         self.reference_drops.iter().find_map(|rule| {
             (rule.group.eq_ignore_ascii_case(group)
                 && game_scope_matches(&rule.source_games, source_game)
                 && game_scope_matches(&rule.target_games, target_game)
-                && clean_field_key(&rule.source_path) == clean_field_key(source_path))
+                && clean_field_key(&rule.source_path) == reported)
             .then_some(rule.reason.as_str())
         })
     }
@@ -667,21 +628,11 @@ impl ConversionMappingCatalog {
         // `is_ancestor_of` compares segment by segment and ignores element
         // indices, so this cannot match a differently-named sibling and one
         // rule covers every element of a repeated block.
-        let matches = |rule: &'a ReferenceDropRule| {
-            if !rule.group.eq_ignore_ascii_case(group)
-                || !game_scope_matches(&rule.source_games, source_game)
-                || !game_scope_matches(&rule.target_games, target_game)
-            {
-                return None;
-            }
-            let covered = crate::TagFieldPath::parse(&clean_field_key(&rule.source_path));
-            let reported = crate::TagFieldPath::parse(&clean_field_key(source_path));
-            covered.is_ancestor_of(&reported).then_some(rule.reason.as_str())
-        };
-        self.accepted_field_drops
-            .iter()
-            .find_map(matches)
-            .or_else(|| self.reference_drops.iter().find_map(matches))
+        let reported = crate::TagFieldPath::parse(&clean_field_key(source_path));
+        covering_drop_reason(&self.accepted_field_drops, group, source_game, target_game, &reported)
+            .or_else(|| {
+                covering_drop_reason(&self.reference_drops, group, source_game, target_game, &reported)
+            })
     }
 
     /// Why an inline `data` blob is reviewed as safe to lose.
@@ -696,18 +647,30 @@ impl ConversionMappingCatalog {
         target_game: &str,
         source_path: &str,
     ) -> Option<&'a str> {
-        self.accepted_payload_drops.iter().find_map(|rule| {
-            if !rule.group.eq_ignore_ascii_case(group)
-                || !game_scope_matches(&rule.source_games, source_game)
-                || !game_scope_matches(&rule.target_games, target_game)
-            {
-                return None;
-            }
-            let covered = crate::TagFieldPath::parse(&clean_field_key(&rule.source_path));
-            let reported = crate::TagFieldPath::parse(&clean_field_key(source_path));
-            covered.is_ancestor_of(&reported).then_some(rule.reason.as_str())
-        })
+        let reported = crate::TagFieldPath::parse(&clean_field_key(source_path));
+        covering_drop_reason(&self.accepted_payload_drops, group, source_game, target_game, &reported)
     }
+}
+
+/// The reason of the first rule in `rules` scoped to this group and game pair
+/// whose path is `reported` or one of its ancestors.
+fn covering_drop_reason<'a>(
+    rules: &'a [ReferenceDropRule],
+    group: &str,
+    source_game: &str,
+    target_game: &str,
+    reported: &crate::TagFieldPath,
+) -> Option<&'a str> {
+    rules.iter().find_map(|rule| {
+        if !rule.group.eq_ignore_ascii_case(group)
+            || !game_scope_matches(&rule.source_games, source_game)
+            || !game_scope_matches(&rule.target_games, target_game)
+        {
+            return None;
+        }
+        let covered = crate::TagFieldPath::parse(&clean_field_key(&rule.source_path));
+        covered.is_ancestor_of(reported).then_some(rule.reason.as_str())
+    })
 }
 
 pub(super) fn validate_game_scopes(
@@ -722,6 +685,34 @@ pub(super) fn validate_game_scopes(
             "conversion_mappings.json {section}[{index}] has an empty group or game scope"
         ));
     }
+    validate_profiles(section, index, source_games, target_games)
+}
+
+/// A rule keyed by a source field path: its group and game scope, then a
+/// non-empty path and reason. The four path-rule sections share this.
+fn validate_path_rule(
+    section: &str,
+    index: usize,
+    (group, source_games, target_games): (&str, &[String], &[String]),
+    source_path: &str,
+    reason: &str,
+) -> Result<(), String> {
+    validate_game_scopes(section, index, group, source_games, target_games)?;
+    if clean_field_key(source_path).is_empty() || reason.trim().is_empty() {
+        return Err(format!(
+            "conversion_mappings.json {section}[{index}] has an empty path or reason"
+        ));
+    }
+    Ok(())
+}
+
+/// Every game a rule names must be a conversion profile.
+fn validate_profiles(
+    section: &str,
+    index: usize,
+    source_games: &[String],
+    target_games: &[String],
+) -> Result<(), String> {
     for game in source_games.iter().chain(target_games) {
         if !CONVERSION_PROFILES.contains(&game.as_str()) {
             return Err(format!(
@@ -749,14 +740,7 @@ pub(super) fn validate_mapping_rule_scope(
             "conversion_mappings.json {section}[{index}] has an empty group or name"
         ));
     }
-    for game in source_games.iter().chain(target_games) {
-        if !CONVERSION_PROFILES.contains(&game.as_str()) {
-            return Err(format!(
-                "conversion_mappings.json {section}[{index}] uses unsupported game {game}"
-            ));
-        }
-    }
-    Ok(())
+    validate_profiles(section, index, source_games, target_games)
 }
 
 #[derive(Clone, Copy)]

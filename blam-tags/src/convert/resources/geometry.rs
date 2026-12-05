@@ -94,16 +94,12 @@ pub(in crate::convert) fn settle_uncompiled_geometry(target: &mut TagFile, conte
     }
     let mut settled = 0usize;
     settle_geometry_in(&mut target.root_mut(), &mut settled);
-    if settled > 0 {
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Warning,
-            path: String::new(),
-            message: format!(
-                "{settled} mesh(es) were re-described as uncompiled, because the compiled \
-                 geometry buffers they named did not come across"
-            ),
-        });
-    }
+    warn_count(context, settled, |settled| {
+        format!(
+            "{settled} mesh(es) were re-described as uncompiled, because the compiled \
+             geometry buffers they named did not come across"
+        )
+    });
 }
 
 /// Walk for `render_geometry` structs. Identified by shape rather than by a
@@ -223,23 +219,14 @@ pub(super) fn settle_mesh(mesh: &mut TagStructMut<'_>) {
 pub(in crate::convert) fn swap_geometry_user_data(target: &mut TagFile, context: &mut ConversionContext<'_>) {
     let mut counts = UserDataSwaps::default();
     swap_user_data_in(&mut target.root_mut(), &mut counts);
-    if counts.swapped > 0 {
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Warning,
-            path: String::new(),
-            message: format!("{} geometry user-data blob(s) were byte-swapped for the target", counts.swapped),
-        });
-    }
-    if counts.left_big_endian > 0 {
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Warning,
-            path: String::new(),
-            message: format!(
-                "{} PRT blob(s) (PRT Info user data or mesh PCA data) are not whole 32-bit words, so they were left in the source's byte order",
-                counts.left_big_endian
-            ),
-        });
-    }
+    warn_count(context, counts.swapped, |swapped| {
+        format!("{swapped} geometry user-data blob(s) were byte-swapped for the target")
+    });
+    warn_count(context, counts.left_big_endian, |left| {
+        format!(
+            "{left} PRT blob(s) (PRT Info user data or mesh PCA data) are not whole 32-bit words, so they were left in the source's byte order"
+        )
+    });
 }
 
 /// What [`swap_user_data_in`] did: blobs turned round, and `PRT Info` blobs

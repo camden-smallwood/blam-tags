@@ -2,13 +2,18 @@
 
 use super::*;
 
+/// The engines whose weapon melee and effect looping-sound layouts are the
+/// legacy shape (Halo 3 and ODST), shared by both reshapes.
+const LEGACY_GAMES: &[&str] = &["halo3_mcc", "halo3odst_mcc"];
+
+/// The engines whose same two layouts are the block shape (Reach and later).
+const BLOCK_GAMES: &[&str] = &["haloreach_mcc", "halo4_mcc", "halo2amp_mcc"];
+
 pub(super) fn convert_weapon_melee_layout(
     source: TagStruct<'_>,
     target: &mut TagStructMut<'_>,
     context: &mut ConversionContext<'_>,
 ) -> HashSet<String> {
-    const LEGACY_GAMES: &[&str] = &["halo3_mcc", "halo3odst_mcc"];
-    const BLOCK_GAMES: &[&str] = &["haloreach_mcc", "halo4_mcc", "halo2amp_mcc"];
     let legacy_to_block =
         LEGACY_GAMES.contains(&context.source_game) && BLOCK_GAMES.contains(&context.target_game);
     let block_to_legacy =
@@ -533,8 +538,6 @@ pub(super) fn convert_effect_looping_sound_layout(
     target: &mut TagStructMut<'_>,
     context: &mut ConversionContext<'_>,
 ) -> HashSet<String> {
-    const LEGACY_GAMES: &[&str] = &["halo3_mcc", "halo3odst_mcc"];
-    const BLOCK_GAMES: &[&str] = &["haloreach_mcc", "halo4_mcc", "halo2amp_mcc"];
     if LEGACY_GAMES.contains(&context.source_game) && BLOCK_GAMES.contains(&context.target_game) {
         convert_legacy_effect_looping_sound_to_block(source, target, context)
     } else if BLOCK_GAMES.contains(&context.source_game)

@@ -3,6 +3,10 @@ use crate::convert::*;
 use super::x360_shared::*;
 use crate::monolithic::MonolithicCache;
 
+/// 2020-01-01 in Unix seconds. A kit tag modified before it is one the kit
+/// shipped; a newer one may be this converter's own output.
+const SHIPPED_BEFORE_SECS: u64 = 1_577_836_800;
+
 fn read_cache_tag(cache: &MonolithicCache, group: [u8; 4], name: &str) -> Option<TagFile> {
     cache.read_tag_by_name(u32::from_be_bytes(group), name).ok()
 }
@@ -233,7 +237,7 @@ fn a_360_animation_graph_arrives_with_its_animations() {
     };
     let templates = NativeTemplateIndex::build(&reach, &groups);
     let cutoff =
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(SHIPPED_BEFORE_SECS);
     // Only a kit tag the kit shipped: an imported one is this converter's
     // own output and proves nothing.
     let shared: Vec<_> = cache
@@ -416,7 +420,7 @@ fn a_big_endian_tag_reads_the_same_struct_guids_as_a_little_endian_one() {
         return;
     };
     let cutoff =
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(SHIPPED_BEFORE_SECS);
     let (mut compared, mut agreed) = (0usize, 0usize);
     let mut differing: Vec<String> = Vec::new();
     for entry in cache.iter_tags().step_by(701).take(80) {
@@ -527,7 +531,7 @@ fn a_360_bitmap_arrives_with_the_kits_own_pixels() {
     // Only tags the kit has not had written over by an import of its own:
     // one of those is this converter's output, not an oracle.
     let cutoff =
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(SHIPPED_BEFORE_SECS);
     let shared: Vec<_> = cache
         .iter_tags()
         .filter(|entry| entry.group_tag == u32::from_be_bytes(*b"bitm"))
@@ -1096,7 +1100,7 @@ fn a_360_animation_blob_matches_the_kits_own_bytes() {
             .modified()
             .ok()
             .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
-            .is_some_and(|age| age.as_secs() < 1_577_836_800);
+            .is_some_and(|age| age.as_secs() < SHIPPED_BEFORE_SECS);
         if !shipped {
             continue;
         }
@@ -2055,7 +2059,7 @@ fn scratch_animation_codecs() {
     let mut build_codecs: std::collections::BTreeMap<u8, usize> = Default::default();
     if let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") {
         let cutoff =
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(SHIPPED_BEFORE_SECS);
         let mut seen = 0usize;
         for path in walk_files(&reach) {
             if path.extension().and_then(|e| e.to_str()) != Some("model_animation_graph") {
@@ -2547,7 +2551,7 @@ fn scratch_curve_against_kit() {
             .modified()
             .ok()
             .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
-            .is_some_and(|age| age.as_secs() < 1_577_836_800);
+            .is_some_and(|age| age.as_secs() < SHIPPED_BEFORE_SECS);
         if !shipped {
             continue;
         }
