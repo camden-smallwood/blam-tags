@@ -1,6 +1,7 @@
 use super::*;
 
 mod chain_sweep;
+mod group_alias;
 
 /// A routed conversion's loss counters cover every hop, matching the
 /// issues it carries, while the tallies of what arrived stay the last
