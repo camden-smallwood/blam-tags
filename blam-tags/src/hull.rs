@@ -85,8 +85,8 @@ pub struct HullOptions {
 /// `coplanar_offset` is **not** covered — the sweep held it at 1e-5. It
 /// is still a guess.
 ///
-/// Reproduce with `cargo test -p blam-tags --release --test hull_corpus
-/// fit_hull_tolerances -- --ignored --nocapture`.
+/// Reproduce with `cargo run -p blam-tags --release --example
+/// hull_tolerance_fit` (`BLAM_TEST_H3EK` set).
 impl Default for HullOptions {
     fn default() -> Self {
         // Fitted against the shipped corpus rather than guessed: these

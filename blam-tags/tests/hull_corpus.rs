@@ -127,7 +127,7 @@ fn our_hull_agrees_with_havoks_on_shipped_physics_models() {
     let mut poly_match = 0usize;
     let mut examples: Vec<String> = Vec::new();
 
-    // The same 200 tags `fit_hull_tolerances_against_havok` fits on, so the
+    // The same 200 tags `examples/hull_tolerance_fit.rs` fits on, so the
     // floors below are the counts recorded on `HullOptions::default`.
     for tag_path in tags.iter().take(200) {
         let Ok(tag) = TagFile::read(tag_path) else { continue };
