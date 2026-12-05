@@ -164,7 +164,7 @@ pub fn animations_to_dir(
         };
         write_group_jma(
             group, &clip, &animation, &graph, &skeleton, &defaults, reorient.as_deref(),
-            actor_name, &dest, version,
+            JmaOutput { actor_name, dest: &dest, version },
         )?;
         summary.written += 1;
     }
@@ -221,7 +221,7 @@ fn ce_animations_to_dir(
         }
 
         let clip = group.decode();
-        write_ce_group_jma(group, &clip, &skeleton, &defaults, actor_name, &dest, version)?;
+        write_ce_group_jma(group, &clip, &skeleton, &defaults, JmaOutput { actor_name, dest: &dest, version })?;
         summary.written += 1;
     }
 
@@ -625,10 +625,43 @@ pub fn jma_extension_for(group: &AnimationGroup<'_>) -> &'static str {
     jma_kind_for(group).file_extension(!group.object_space_parents.is_empty())
 }
 
+/// Where and how a composed animation is written: the file, the actor name
+/// it carries, and the JMA version ([`Game::jma_version`]).
+#[derive(Debug, Clone, Copy)]
+pub struct JmaOutput<'a> {
+    pub actor_name: &'a str,
+    pub dest: &'a Path,
+    pub version: u16,
+}
+
+/// Write a composed `pose`, `leading` its reference frame, to `out`: the
+/// tail every JMA export shares.
+fn finish_jma(
+    pose: &Pose,
+    leading: &[NodeTransform],
+    skeleton: &Skeleton,
+    node_list_checksum: i32,
+    kind: JmaKind,
+    clip: &AnimationClip,
+    out: JmaOutput<'_>,
+) -> Result<(), ExtractError> {
+    super::write_file(out.dest, |writer| {
+        Ok(pose.write_jma(
+            writer,
+            skeleton,
+            leading,
+            node_list_checksum,
+            kind,
+            out.actor_name,
+            Some(&clip.movement),
+            out.version,
+        )?)
+    })
+}
+
 /// Compose and write one gen3 animation group as a JMA-family file at
-/// `dest`. `defaults` is the per-bone rest pose from [`build_defaults`];
-/// `version` is the JMA version to write ([`Game::jma_version`]).
-#[expect(clippy::too_many_arguments, reason = "each argument is a distinct input of the composition; a JmaOutput struct is the follow-up")]
+/// `out`. `defaults` is the per-bone rest pose from [`build_defaults`].
+#[expect(clippy::too_many_arguments, reason = "each argument is a distinct input of the composition: the group, its clip, the graph it resolves its base in, the rig and its rest pose, and the CE reorientation")]
 pub fn write_group_jma(
     group: &AnimationGroup<'_>,
     clip: &AnimationClip,
@@ -637,9 +670,7 @@ pub fn write_group_jma(
     skeleton: &Skeleton,
     defaults: &[NodeTransform],
     reorient: Option<&[RealQuaternion]>,
-    actor_name: &str,
-    dest: &Path,
-    version: u16,
+    out: JmaOutput<'_>,
 ) -> Result<(), ExtractError> {
     let kind = jma_kind_for(group);
     // Overlay/replacement codec values are deltas authored against a
@@ -687,18 +718,7 @@ pub fn write_group_jma(
         apply_reorientation(&mut leading, skeleton, corr);
     }
 
-    super::write_file(dest, |writer| {
-        Ok(pose.write_jma(
-            writer,
-            skeleton,
-            &leading,
-            group.node_list_checksum,
-            kind,
-            actor_name,
-            Some(&clip.movement),
-            version,
-        )?)
-    })
+    finish_jma(&pose, &leading, skeleton, group.node_list_checksum, kind, clip, out)
 }
 
 /// Compose and write one Halo CE animation group as a JMA-family file.
@@ -710,9 +730,7 @@ pub fn write_ce_group_jma(
     clip: &AnimationClip,
     skeleton: &Skeleton,
     defaults: &[NodeTransform],
-    actor_name: &str,
-    dest: &Path,
-    version: u16,
+    out: JmaOutput<'_>,
 ) -> Result<(), ExtractError> {
     let kind = JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative);
     // CE has no per-graph base resolution; overlays/replacements compose
@@ -726,18 +744,7 @@ pub fn write_ce_group_jma(
         _ => (clip.pose(skeleton, Some(defaults)), defaults.to_vec()),
     };
 
-    super::write_file(dest, |writer| {
-        Ok(pose.write_jma(
-            writer,
-            skeleton,
-            &leading,
-            group.node_list_checksum,
-            kind,
-            actor_name,
-            Some(&clip.movement),
-            version,
-        )?)
-    })
+    finish_jma(&pose, &leading, skeleton, group.node_list_checksum, kind, clip, out)
 }
 
 /// `<sanitized_name_or_anim_index>.<ext>` for an animation group: the name

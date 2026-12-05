@@ -67,7 +67,7 @@ use blam_tags::animation::OptionName;
 use blam_tags::extract::animation::{
     additional_node_data_is_object_space, build_defaults, halo_bone_reorientation, jma_extension_for,
     anim_filename, ce_skeleton, display_name, resolve_animation_inputs, resolve_ce_animation_graph,
-    write_ce_group_jma, write_group_jma, CE_NO_SKELETON,
+    write_ce_group_jma, write_group_jma, JmaOutput, CE_NO_SKELETON,
 };
 use blam_tags::{Animation, AnimationGraph, AnimationGroup, JmaKind, Skeleton, TagFile};
 
@@ -214,9 +214,11 @@ pub fn run(
                     &skeleton,
                     &defaults,
                     reorient.as_deref(),
-                    &stem,
-                    &destinations[i],
-                    blam_tags::game::Game::of(jmad_tag).jma_version(),
+                    JmaOutput {
+                        actor_name: &stem,
+                        dest: &destinations[i],
+                        version: blam_tags::game::Game::of(jmad_tag).jma_version(),
+                    },
                 )?;
                 println!(
                     "{}: {} frames ({}+1) × {} bones [{}]  movement={:?}",
@@ -327,7 +329,13 @@ fn run_ce(
 
         // Base kinds pose against the rest defaults; overlay/replacement
         // compose deltas onto the rest pose (CE base resolution is N/A).
-        write_ce_group_jma(group, &clip, &skeleton, &defaults, &stem, &dest, blam_tags::game::Game::Halo1.jma_version())?;
+        write_ce_group_jma(
+            group,
+            &clip,
+            &skeleton,
+            &defaults,
+            JmaOutput { actor_name: &stem, dest: &dest, version: blam_tags::game::Game::Halo1.jma_version() },
+        )?;
         println!("{}: {} frames × {} bones [{}]  movement={:?}",
             dest.display(), clip.frame_count, skeleton.len(), kind.extension(), clip.movement.kind);
     }
