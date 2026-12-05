@@ -794,6 +794,32 @@ pub struct RenderMesh {
     pub has_lightmap_uvs: bool,
 }
 
+impl RenderMesh {
+    /// A mesh from a format with no subparts, water, PRT or mesh flags: every
+    /// derived field at its empty or false default.
+    pub fn new(
+        vertices: Vec<RenderVertex>,
+        indices: Vec<u32>,
+        parts: Vec<RenderMeshPart>,
+        rigid_node_index: Option<i16>,
+    ) -> Self {
+        Self {
+            subparts: Vec::new(),
+            vertices,
+            indices,
+            parts,
+            rigid_node_index,
+            water_data: None,
+            prt_vertex_type: Enum::default(),
+            has_prt_vertex_stream: false,
+            prt_ambient_stream: Vec::new(),
+            has_vertex_color: false,
+            use_region_index_for_sorting: false,
+            has_lightmap_uvs: false,
+        }
+    }
+}
+
 /// Per-mesh water-surface data, resolved at parse time. Each triangle's
 /// 3 control points carry `(regular_idx, water_idx)` pairs already
 /// de-referenced through `raw_indices` / `raw_water_indices`.
@@ -1188,20 +1214,7 @@ impl RenderModel {
                 BakedBinding::Static(node) => Some(i16::from(node as u8)),
                 BakedBinding::Skinned | BakedBinding::World(_) => None,
             };
-            let mesh = RenderMesh {
-                subparts: Vec::new(),
-                vertices,
-                indices: part.indices.to_vec(),
-                parts: mesh_parts,
-                rigid_node_index,
-                water_data: None,
-                prt_vertex_type: Enum::default(),
-                has_prt_vertex_stream: false,
-                prt_ambient_stream: Vec::new(),
-                has_vertex_color: false,
-                use_region_index_for_sorting: false,
-                has_lightmap_uvs: false,
-            };
+            let mesh = RenderMesh::new(vertices, part.indices.to_vec(), mesh_parts, rigid_node_index);
             // Prefer the caller's authoritative (region, permutation) — from the
             // hlmt variant data — falling back to name-matching when unset. A
             // MetaHuman world part always carries its own.
@@ -1727,20 +1740,7 @@ fn read_h2_section(section: &TagStruct<'_>) -> RenderMesh {
         }
     }
 
-    RenderMesh {
-        subparts: Vec::new(),
-        vertices,
-        indices,
-        parts,
-        rigid_node_index: skin.rigid_node,
-        water_data: None,
-        prt_vertex_type: Enum::default(),
-        has_prt_vertex_stream: false,
-        prt_ambient_stream: Vec::new(),
-        has_vertex_color: false,
-        use_region_index_for_sorting: false,
-        has_lightmap_uvs: false,
-    }
+    RenderMesh::new(vertices, indices, parts, skin.rigid_node)
 }
 
 /// A raw vertex's influences as global node indices, by the rule tool.exe
@@ -2150,20 +2150,7 @@ fn read_gbxmodel_geometry(geo: &TagStruct<'_>, uv_scale: [f32; 2], local_nodes: 
         }
     }
 
-    RenderMesh {
-        subparts: Vec::new(),
-        vertices,
-        indices,
-        parts,
-        rigid_node_index: None,
-        water_data: None,
-        prt_vertex_type: Enum::default(),
-        has_prt_vertex_stream: false,
-        prt_ambient_stream: Vec::new(),
-        has_vertex_color: false,
-        use_region_index_for_sorting: false,
-        has_lightmap_uvs: false,
-    }
+    RenderMesh::new(vertices, indices, parts, None)
 }
 
 /// One CE `uncompressed vertices[i]` → [`RenderVertex`]. Full-float object-space
