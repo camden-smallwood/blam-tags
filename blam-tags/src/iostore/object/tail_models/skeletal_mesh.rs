@@ -213,11 +213,7 @@ impl SkelRenderSection {
         let num_vertices = r.u32()?;
         let max_bone_influences = r.i32()?;
         let correspond_cloth_asset_index = r.u16()? as i16;
-        let clothing_section_data = {
-            let mut c = ClothingSectionData::default();
-            c.serialize(r)?;
-            c
-        };
+        let clothing_section_data = read_one::<ClothingSectionData>(r)?;
         let dup_verts = (!strip.class_data_stripped(1))
             .then(|| -> Result<(Vec<u32>, Vec<DuplicatedVertexIndex>)> {
                 let a = read_u32_array(r, "DupVertData")?;
@@ -861,11 +857,7 @@ impl SkeletalMeshTail {
     pub fn read(r: &mut Reader, block: &PropertyBlock, ctx: TailContext) -> Result<Self> {
         let flag = |name: &str| matches!(block.get(name), Some(PropValue::Bool(true)));
         let strip_flags = StripDataFlags::read(r)?;
-        let imported_bounds = {
-            let mut b = BoxSphereBounds::default();
-            b.serialize(r)?;
-            b
-        };
+        let imported_bounds = read_one::<BoxSphereBounds>(r)?;
         let n = native_count(r, "Materials")?;
         let mut materials = Vec::with_capacity(n.min(64));
         for _ in 0..n {
@@ -876,11 +868,7 @@ impl SkeletalMeshTail {
                 material_interface,
                 slot_name,
                 imported_slot_name,
-                uv_channel_info: {
-                    let mut u = MeshUvChannelInfo::default();
-                    u.serialize(r)?;
-                    u
-                },
+                uv_channel_info: read_one::<MeshUvChannelInfo>(r)?,
             });
         }
         let reference_skeleton = ReferenceSkeleton::read(r)?;

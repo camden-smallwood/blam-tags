@@ -67,11 +67,7 @@ pub struct ShaderMap {
 
 impl ShaderMap {
     pub(super) fn read(r: &mut Reader, niagara_pointer_table: bool) -> Result<Self> {
-        let layout_params = {
-            let mut p = PlatformTypeLayoutParameters::default();
-            p.serialize(r)?;
-            p
-        };
+        let layout_params = read_one::<PlatformTypeLayoutParameters>(r)?;
         // Bounded by the bytes actually left: `take` slices before anything
         // is copied, so a flat ceiling only refused images that are real.
         let n = {
@@ -87,11 +83,7 @@ impl ShaderMap {
         let n_vf = native_count(r, "vertex factory types")?;
         let hashed = |r: &mut Reader, n: usize| -> Result<Vec<HashedName>> {
             (0..n)
-                .map(|_| {
-                    let mut h = HashedName::default();
-                    h.serialize(r)?;
-                    Ok(h)
-                })
+                .map(|_| read_one::<HashedName>(r))
                 .collect()
         };
         let shader_types = hashed(r, n_types)?;
@@ -114,11 +106,7 @@ impl ShaderMap {
         let mut vtable_patches = Vec::with_capacity(n_vtable.min(64));
         for _ in 0..n_vtable {
             vtable_patches.push(VTablePatchTable {
-                type_name_hash: {
-                    let mut h = HashedName::default();
-                    h.serialize(r)?;
-                    h
-                },
+                type_name_hash: read_one::<HashedName>(r)?,
                 patches: {
                     let n = native_count(r, "vtable patches")?;
                     read_vec(r, "vtable patches", n)?

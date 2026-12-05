@@ -38,11 +38,7 @@ impl SoundWaveTail {
         for _ in 0..n {
             cue_points.push(read_struct(r, "SoundWaveCuePoint", ctx.usmap, super::super::limits::TOP)?);
         }
-        let compressed_data_guid = {
-            let mut g = Guid::default();
-            g.serialize(r)?;
-            g
-        };
+        let compressed_data_guid = read_one::<Guid>(r)?;
         let n = native_count(r, "audio chunks")?;
         // The format name comes *after* the chunk count, not before it.
         let audio_format = r.fname()?;

@@ -503,11 +503,7 @@ impl GeometryCollectionTail {
                 let bone_map = BulkArray::read(r, "collection bone map")?;
                 let description_num_vertices = r.i32()?;
                 let description_num_triangles = r.i32()?;
-                let pre_skinned_bounds = {
-                    let mut b = BoxSphereBounds::default();
-                    b.serialize(r)?;
-                    b
-                };
+                let pre_skinned_bounds = read_one::<BoxSphereBounds>(r)?;
                 let mut sections: [Vec<GeometryCollectionMeshElement>; 3] =
                     [Vec::new(), Vec::new(), Vec::new()];
                 for (slot, what) in

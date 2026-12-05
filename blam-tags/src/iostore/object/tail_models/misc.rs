@@ -146,11 +146,7 @@ pub struct BodySetupTail {
 
 impl BodySetupTail {
     pub fn read(r: &mut Reader, ctx: TailContext) -> Result<Self> {
-        let guid = {
-            let mut g = Guid::default();
-            g.serialize(r)?;
-            g
-        };
+        let guid = read_one::<Guid>(r)?;
         let cooked = r.u32()? != 0;
         if !cooked {
             return Ok(BodySetupTail {

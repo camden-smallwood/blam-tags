@@ -123,7 +123,7 @@ use super::ue_struct::{
     MorphTargetDelta, NameToIndex, PackedHierarchyNode, PageStreamingState, PerPlatformFloat,
     PlatformTypeLayoutParameters, PrecomputedVisibilityCell, ShaHash, SparseDistanceFieldMip,
     StaticMaterial, StaticMeshBuffersSize, StaticMeshSection, StripDataFlags, Transform,
-    UcsModifiedProperty, VTablePatch, Vector2d, Vector2f, Vector3f, Vector4f,
+    UcsModifiedProperty, VTablePatch, Vector2d, Vector2f, Vector3f, Vector4f, read_one,
     read_vec, write_vec,
 };
 use super::usmap::Usmap;

@@ -53,11 +53,7 @@ pub struct ModelTail {
 impl ModelTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
         let strip = StripDataFlags::read(r)?;
-        let bounds = {
-            let mut b = BoxSphereBounds::default();
-            b.serialize(r)?;
-            b
-        };
+        let bounds = read_one::<BoxSphereBounds>(r)?;
         let vectors = BulkArray::read(r, "Vectors")?;
         let points = BulkArray::read(r, "Points")?;
         let nodes = BulkArray::read(r, "Nodes")?;
@@ -87,11 +83,7 @@ impl ModelTail {
             linked,
             num_unique_vertices,
             vertex_buffer,
-            lighting_guid: {
-                let mut g = Guid::default();
-                g.serialize(r)?;
-                g
-            },
+            lighting_guid: read_one::<Guid>(r)?,
             lightmass_settings: {
                 let n = native_count(r, "LightmassSettings")?;
                 read_vec(r, "LightmassSettings", n)?
@@ -185,8 +177,7 @@ impl LevelTail {
         let level_script_actor = r.i32()?;
         let nav_list_start = r.i32()?;
         let nav_list_end = r.i32()?;
-        let mut visibility_bucket_origin_xy = Vector2d::default();
-        visibility_bucket_origin_xy.serialize(r)?;
+        let visibility_bucket_origin_xy = read_one::<Vector2d>(r)?;
         let visibility_cell_size_xy = r.f32()?;
         let visibility_cell_size_z = r.f32()?;
         let visibility_cell_bucket_size_xy = r.i32()?;
@@ -233,11 +224,7 @@ impl LevelTail {
             visibility_num_cell_buckets,
             visibility_buckets,
             volume_distance_field_scale: r.f32()?,
-            volume_distance_field_box: {
-                let mut b = Box3d::default();
-                b.serialize(r)?;
-                b
-            },
+            volume_distance_field_box: read_one::<Box3d>(r)?,
             volume_size_x: r.i32()?,
             volume_size_y: r.i32()?,
             volume_size_z: r.i32()?,

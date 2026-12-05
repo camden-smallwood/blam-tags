@@ -1191,6 +1191,14 @@ ue_structs!(
     ClothingSectionData,
 );
 
+/// Read one `T` — the single-value counterpart of [`read_vec`], for a struct
+/// that sits inline in a tail rather than in an array.
+pub fn read_one<T: UeStruct>(ar: &mut impl Ar) -> Result<T> {
+    let mut t = T::default();
+    t.ser(ar)?;
+    Ok(t)
+}
+
 /// Read a `TArray<T>` written with a bare count.
 pub fn read_vec<T: UeStruct, A: Ar>(ar: &mut A, what: &str, n: usize) -> Result<Vec<T>> {
     // The reservation is capped (`prealloc`), not taken from the count: a
@@ -1237,6 +1245,20 @@ mod tests {
     ///
     /// A type whose declaration genuinely could not be found must say *that*,
     /// in those words, rather than quietly looking cited.
+    /// `read_one` reads exactly one struct's width and leaves the rest.
+    #[test]
+    fn read_one_reads_one_struct_and_stops() {
+        use super::*;
+        use crate::iostore::object::archive::Reader;
+        let bytes: Vec<u8> = (0u8..20).collect();
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(&bytes, &names);
+        let g: Guid = read_one(&mut r).unwrap();
+        assert_eq!(r.o, Guid::SIZE);
+        let mut again = Reader::new(&bytes, &names);
+        assert_eq!(read_vec::<Guid, _>(&mut again, "test", 1).unwrap()[0], g);
+    }
+
     #[test]
     fn a_skin_weight_influence_offset_pair_is_eight_bytes_not_twelve() {
         use super::*;

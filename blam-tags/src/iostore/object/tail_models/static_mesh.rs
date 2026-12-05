@@ -263,11 +263,7 @@ impl StaticMeshLod {
             Some(StaticMeshLodRender {
                 has_ray_tracing_geometry,
                 buffers,
-                buffers_size: {
-                    let mut b = StaticMeshBuffersSize::default();
-                    b.serialize(r)?;
-                    b
-                },
+                buffers_size: read_one::<StaticMeshBuffersSize>(r)?,
             })
         } else {
             None
@@ -503,11 +499,7 @@ impl StaticMeshTail {
         let cooked = r.u32()?;
         let body_setup = r.i32()?;
         let nav_collision = r.i32()?;
-        let lighting_guid = {
-            let mut g = Guid::default();
-            g.serialize(r)?;
-            g
-        };
+        let lighting_guid = read_one::<Guid>(r)?;
         let n = native_count(r, "Sockets")?;
         let sockets = (0..n).map(|_| r.i32()).collect::<Result<Vec<_>>>()?;
         let n = native_count(r, "LODs")?;
@@ -571,11 +563,7 @@ impl StaticMeshTail {
                         if r.u32()? == 0 {
                             return Ok(None);
                         }
-                        let bounds = {
-                            let mut b = Box3d::default();
-                            b.serialize(r)?;
-                            b
-                        };
+                        let bounds = read_one::<Box3d>(r)?;
                         let mostly_two_sided = r.u32()?;
                         let n = native_count(r, "CardBuildData")?;
                         let cards: Vec<LumenCardBuildData> = read_vec(r, "CardBuildData", n)?;
@@ -598,11 +586,7 @@ impl StaticMeshTail {
                         if r.u32()? == 0 {
                             return Ok(None);
                         }
-                        let local_space_mesh_bounds = {
-                            let mut b = Box3f::default();
-                            b.serialize(r)?;
-                            b
-                        };
+                        let local_space_mesh_bounds = read_one::<Box3f>(r)?;
                         let mostly_two_sided = r.u32()?;
                         let mut mips = [SparseDistanceFieldMip::default(); 3];
                         for m in &mut mips {
@@ -621,11 +605,7 @@ impl StaticMeshTail {
             })
             .transpose()?;
 
-        let bounds = {
-            let mut b = BoxSphereBounds::default();
-            b.serialize(r)?;
-            b
-        };
+        let bounds = read_one::<BoxSphereBounds>(r)?;
         let lods_share_static_lighting = r.u32()?;
         let mut screen_sizes = [PerPlatformFloat::default(); 8];
         for v in &mut screen_sizes {

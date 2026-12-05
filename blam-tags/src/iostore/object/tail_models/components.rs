@@ -492,11 +492,7 @@ impl ModelComponentTail {
         let mut elements = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             elements.push(ModelElement {
-                map_build_data_id: {
-                    let mut g = Guid::default();
-                    g.serialize(r)?;
-                    g
-                },
+                map_build_data_id: read_one::<Guid>(r)?,
                 component: r.i32()?,
                 material: r.i32()?,
                 nodes: read_u16_array(r, "element nodes")?,
@@ -540,10 +536,8 @@ pub struct ActorTail {
 impl ActorTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
         let name = (r.u32()? != 0).then(|| r.fstring()).transpose()?;
-        let mut actor_guid = Guid::default();
-        actor_guid.serialize(r)?;
-        let mut actor_instance_guid = Guid::default();
-        actor_instance_guid.serialize(r)?;
+        let actor_guid = read_one::<Guid>(r)?;
+        let actor_instance_guid = read_one::<Guid>(r)?;
         Ok(ActorTail {
             name,
             actor_guid,

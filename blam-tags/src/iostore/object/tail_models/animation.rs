@@ -45,11 +45,7 @@ impl SkeletonTail {
                 reference_pose,
             });
         }
-        let guid = {
-            let mut g = Guid::default();
-            g.serialize(r)?;
-            g
-        };
+        let guid = read_one::<Guid>(r)?;
         let smart_names = r.i32()?;
         if smart_names != 0 {
             bail!("non-empty deprecated SmartNames container");
@@ -206,11 +202,7 @@ pub struct AnimSequenceChainTail {
 impl AnimSequenceChainTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
         Ok(AnimSequenceChainTail {
-            animation_asset_guid: {
-                let mut g = Guid::default();
-                g.serialize(r)?;
-                g
-            },
+            animation_asset_guid: read_one::<Guid>(r)?,
             sequence: AnimSequenceTail::read(r)?,
         })
     }

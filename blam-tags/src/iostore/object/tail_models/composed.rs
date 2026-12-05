@@ -186,17 +186,12 @@ pub(super) fn read_pieces(
                 TailValue::OptStr((r.u32()? != 0).then(|| r.fstring()).transpose()?)
             }
             TailPiece::Bytes(n) => TailValue::Bytes(r.take(n)?.to_vec()),
-            TailPiece::Guid => TailValue::Guid({
-                let mut g = Guid::default();
-                g.serialize(r)?;
-                g
-            }),
+            TailPiece::Guid => TailValue::Guid(read_one::<Guid>(r)?),
             TailPiece::GuidUnlessTemplate => {
                 if ctx.is_template() {
                     TailValue::Absent
                 } else {
-                    let mut g = Guid::default();
-                    g.serialize(r)?;
+                    let g = read_one::<Guid>(r)?;
                     TailValue::Guid(g)
                 }
             }
