@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod placed;
 pub mod synthetic;
 #[cfg(feature = "iostore")]
 pub mod ce;
@@ -218,19 +219,10 @@ pub fn source_matches_tag(tag: &blam_tags::TagFile, jms: &blam_tags::jms::JmsFil
     let p1 = first.read_point3d("position bounds 1");
     let pairs = [(p0.x, p0.y), (p0.z, p1.x), (p1.y, p1.z)];
 
-    let s = blam_tags::render_import::JMS_TO_WORLD;
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for v in &jms.vertices {
-        for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
-            lo[a] = lo[a].min(c * s);
-            hi[a] = hi[a].max(c * s);
-        }
-    }
-    // No vertices leaves the bounds at their starting extremes, which are
-    // finite, so test for the empty source itself.
-    if jms.vertices.is_empty() {
+    // An empty source matches nothing.
+    let Some((lo, hi)) = blam_tags::render_import::world_bounds(jms, blam_tags::render_import::JMS_TO_WORLD) else {
         return false;
-    }
+    };
     // Scaled by the extent so large models are not judged by absolutes.
     let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a])).max(1e-6);
     (0..3).all(|a| {

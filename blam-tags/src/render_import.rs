@@ -271,6 +271,36 @@ struct Mesh {
     parts: Vec<(i16, Vec<[u32; 3]>)>,
 }
 
+/// A JMS vertex's position in world units: the source position times
+/// `scale` (the importer's [`RenderOptions::scale`], normally
+/// [`JMS_TO_WORLD`]).
+pub fn world_position(v: &crate::jms::JmsVertex, scale: f32) -> RealPoint3d {
+    RealPoint3d { x: v.position.x * scale, y: v.position.y * scale, z: v.position.z * scale }
+}
+
+/// The per-axis `(min, max)` of `jms`'s vertices in world units (see
+/// [`world_position`]), or `None` for a scene with no vertices.
+pub fn world_bounds(jms: &JmsFile, scale: f32) -> Option<([f32; 3], [f32; 3])> {
+    if jms.vertices.is_empty() {
+        return None;
+    }
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for v in &jms.vertices {
+        let p = world_position(v, scale);
+        for (a, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+            lo[a] = lo[a].min(c);
+            hi[a] = hi[a].max(c);
+        }
+    }
+    Some((lo, hi))
+}
+
+/// The largest side of `jms`'s [`world_bounds`], which the coarse weld
+/// tolerance scales with; 0 for a scene with no vertices.
+pub fn world_extent(jms: &JmsFile, scale: f32) -> f32 {
+    world_bounds(jms, scale).map_or(0.0, |(lo, hi)| (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a])))
+}
+
 /// A JMS vertex as the welder sees it, the importer's own conversion:
 /// positions times `scale` (the welder's tolerances are in world units), V
 /// flipped (here rather than at encode time, so the welder compares what
@@ -279,7 +309,7 @@ struct Mesh {
 /// canonical as tool does).
 pub fn weld_vertex(v: &crate::jms::JmsVertex, scale: f32) -> WeldVertex {
     WeldVertex {
-        position: RealPoint3d { x: v.position.x * scale, y: v.position.y * scale, z: v.position.z * scale },
+        position: world_position(v, scale),
         normal: v.normal,
         texcoords: v.uvs.iter().map(|t| RealPoint2d { x: t.x, y: 1.0 - t.y }).collect(),
         influences: crate::render_model::heaviest_four_influences(
@@ -393,16 +423,7 @@ pub fn render_model_from_jms(
     let s = opts.scale;
     let source: Vec<WeldVertex> = copy_source.iter().map(|&i| weld_vertex(&jms.vertices[i as usize], s)).collect();
 
-    let extent = {
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for v in &jms.vertices {
-            for (a, c) in [v.position.x * s, v.position.y * s, v.position.z * s].into_iter().enumerate() {
-                lo[a] = lo[a].min(c);
-                hi[a] = hi[a].max(c);
-            }
-        }
-        (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a]))
-    };
+    let extent = world_extent(jms, s);
 
     // Which copies came from a precise material. `sub_1400FE9E0`: for
     // each triangle whose material carries the flag, mark all three

@@ -270,15 +270,10 @@ fn ambient_transfer_against_tools_own_values() {
             .collect();
 
         // Ours, on the same source.
-        let s = blam_tags::render_import::JMS_TO_WORLD;
         let positions: Vec<blam_tags::math::RealPoint3d> = jms
             .vertices
             .iter()
-            .map(|v| blam_tags::math::RealPoint3d {
-                x: v.position.x * s,
-                y: v.position.y * s,
-                z: v.position.z * s,
-            })
+            .map(|v| blam_tags::render_import::world_position(v, blam_tags::render_import::JMS_TO_WORLD))
             .collect();
         let normals: Vec<blam_tags::math::RealVector3d> =
             jms.vertices.iter().map(|v| v.normal).collect();
@@ -444,15 +439,10 @@ fn linear_transfer_against_tools_own_values() {
             continue;
         }
 
-        let s = blam_tags::render_import::JMS_TO_WORLD;
         let positions: Vec<blam_tags::math::RealPoint3d> = jms
             .vertices
             .iter()
-            .map(|v| blam_tags::math::RealPoint3d {
-                x: v.position.x * s,
-                y: v.position.y * s,
-                z: v.position.z * s,
-            })
+            .map(|v| blam_tags::render_import::world_position(v, blam_tags::render_import::JMS_TO_WORLD))
             .collect();
         let normals: Vec<blam_tags::math::RealVector3d> =
             jms.vertices.iter().map(|v| v.normal).collect();

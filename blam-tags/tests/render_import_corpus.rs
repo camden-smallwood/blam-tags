@@ -644,16 +644,8 @@ fn indices_against_tools_own_output() {
 /// scales with the model. Measuring from `precise()` alone measures a
 /// welder nobody runs.
 fn tol_for(jms: &JmsFile) -> WeldTolerances {
-    let s = blam_tags::render_import::JMS_TO_WORLD;
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for v in &jms.vertices {
-        for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
-            lo[a] = lo[a].min(c * s);
-            hi[a] = hi[a].max(c * s);
-        }
-    }
-    let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a]));
-    WeldTolerances::for_render_model(extent)
+    use blam_tags::render_import::{JMS_TO_WORLD, world_extent};
+    WeldTolerances::for_render_model(world_extent(jms, JMS_TO_WORLD))
 }
 
 /// How many vertices `source` welds to, over `jms`'s triangles. The
@@ -1120,14 +1112,10 @@ fn does_the_info_stream_jms_match_the_tag() {
         let (b0, b1) = ((p0.x, p0.y, p0.z), (p1.x, p1.y, p1.z));
 
         // The JMS's own bounds, at the 0.01 scale the importer applies.
-        let s = blam_tags::render_import::JMS_TO_WORLD;
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for v in &jms.vertices {
-            for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
-                lo[a] = lo[a].min(c * s);
-                hi[a] = hi[a].max(c * s);
-            }
-        }
+        let Some((lo, hi)) = blam_tags::render_import::world_bounds(&jms, blam_tags::render_import::JMS_TO_WORLD)
+        else {
+            continue;
+        };
 
         // The six floats are three consecutive (min, max) pairs, not two
         // corner points — `00_corpus_ground_truth.md` records this and
