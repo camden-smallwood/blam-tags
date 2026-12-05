@@ -45,7 +45,7 @@ use crate::TagFile;
 /// and with it the last buffered bytes) and synced, then renamed into place.
 /// A failed export leaves whatever was at `path` before, rather than a
 /// truncated file reported as written.
-pub(crate) fn write_file(
+pub fn write_file(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<(), ExtractError>,
 ) -> Result<(), ExtractError> {

@@ -103,7 +103,7 @@ pub fn run(ctx: &CliContext, request: ImportRequest<'_>) -> Result<()> {
         })?,
     };
 
-    let schema = PathBuf::from("definitions").join(game).join(format!("{}.json", kind.group()));
+    let schema = crate::context::CliContext::definitions_path(game, &format!("{}.json", kind.group()));
     if !schema.exists() {
         return Err(anyhow!(
             "schema not found: {} (is `definitions/{game}/` present?)",

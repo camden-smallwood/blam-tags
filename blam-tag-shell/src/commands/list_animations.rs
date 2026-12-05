@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use blam_tags::animation::classic::CeAnimations;
+use blam_tags::animation::OptionName;
 use blam_tags::Animation;
 
 use crate::context::CliContext;
@@ -31,15 +32,15 @@ pub fn run(ctx: &mut CliContext, json_output: bool) -> Result<()> {
             json!({
                 "index": g.index,
                 "name": g.name,
-                "type": g.animation_type,
-                "frame_info_type": g.frame_info_type,
+                "type": g.animation_type.as_ref().map(OptionName::name),
+                "frame_info_type": g.frame_info_type.as_ref().map(OptionName::name),
                 "frame_count": g.frame_count,
                 "node_count": g.node_count,
                 "node_list_checksum": g.node_list_checksum,
                 "resource_group": g.resource_group,
                 "resource_group_member": g.resource_group_member,
                 "checksum": g.checksum,
-                "movement_type": g.movement_type,
+                "movement_type": g.movement_type.as_ref().map(OptionName::name),
                 "codec": g.codec_byte,
                 "blob_size": g.blob.len(),
                 "data_sizes": g.data_sizes.as_ref().map(|d| {
@@ -75,8 +76,8 @@ pub fn run(ctx: &mut CliContext, json_output: bool) -> Result<()> {
     );
     for g in animation.iter() {
         let codec = g.codec_byte.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
-        let typ = g.animation_type.as_deref().unwrap_or("");
-        let mvmt = g.movement_type.as_deref().or(g.frame_info_type.as_deref()).unwrap_or("");
+        let typ = g.animation_type.as_ref().map_or("", OptionName::name);
+        let mvmt = g.movement_type.as_ref().or(g.frame_info_type.as_ref()).map_or("", OptionName::name);
         let warn = if g.movement_type_mismatch() { " !" } else { "" };
         println!(
             "{:>5}  {:>3}  {:>5} {:>4}  {:<10}  {:<14}{:>2}  {:>9}  {}",
@@ -110,8 +111,8 @@ fn run_ce(animations: &CeAnimations<'_>, json_output: bool) -> Result<()> {
         let rows: Vec<_> = animations.iter().map(|g| json!({
             "index": g.index,
             "name": g.name,
-            "type": g.animation_type,
-            "frame_info_type": g.frame_info_type,
+            "type": g.animation_type.as_ref().map(OptionName::name),
+            "frame_info_type": g.frame_info_type.as_ref().map(OptionName::name),
             "frame_count": g.frame_count,
             "node_count": g.node_count,
             "node_list_checksum": g.node_list_checksum,
@@ -138,8 +139,8 @@ fn run_ce(animations: &CeAnimations<'_>, json_output: bool) -> Result<()> {
             g.index,
             g.frame_count,
             g.node_count,
-            g.animation_type.as_deref().unwrap_or(""),
-            g.frame_info_type.as_deref().unwrap_or(""),
+            g.animation_type.as_ref().map_or("", OptionName::name),
+            g.frame_info_type.as_ref().map_or("", OptionName::name),
             g.name.as_deref().unwrap_or("(unnamed)"),
         );
     }

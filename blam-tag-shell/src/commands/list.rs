@@ -66,9 +66,7 @@ pub fn run(ctx: &CliContext, dir: &str, filters: &ListFilters, mode: OutputMode)
         if !Path::new(dir).is_dir() {
             anyhow::bail!("`{dir}` is not a directory");
         }
-        let mut paths = Vec::new();
-        walk(Path::new(dir), &mut paths)?;
-        paths
+        blam_tags::fs::walk_files(Path::new(dir), &blam_tags::fs::WalkOptions::default())
     };
 
     // Resolve `--group` once: prefer it as an extension/long-name
@@ -165,22 +163,6 @@ pub(crate) fn resolve_group(ctx: &CliContext, raw: &str) -> Result<String> {
     // a user filter for `.foo` even when `foo` isn't a registered
     // group, instead of erroring out.
     Ok(raw.to_string())
-}
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    if !dir.is_dir() { return Ok(()); }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            walk(&path, out)?;
-            continue;
-        }
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name == ".DS_Store" { continue; }
-        out.push(path);
-    }
-    Ok(())
 }
 
 fn load_from_file(path: Option<&str>) -> Result<Option<Vec<PathBuf>>> {

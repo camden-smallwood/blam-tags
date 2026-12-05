@@ -68,7 +68,15 @@ pub struct LoadedTag {
     pub defer: bool,
 }
 
+/// The folder the shell reads definitions from, relative to where it runs.
+pub const DEFINITIONS_DIR: &str = "definitions";
+
 impl CliContext {
+    /// `definitions/<game>/<file>`: one definition file for `game`.
+    pub fn definitions_path(game: &str, file: &str) -> PathBuf {
+        Path::new(DEFINITIONS_DIR).join(game).join(file)
+    }
+
     /// Build a context for the given game. When `game` is `Some`,
     /// eagerly loads `definitions/<game>/_meta.json` — errors if that
     /// file is missing or malformed. When `game` is `None`,
@@ -78,7 +86,7 @@ impl CliContext {
     /// dispatch time.
     pub fn new(game: Option<&str>, cache: Option<&str>) -> Result<Self> {
         let (game, tag_index) = match game {
-            Some(g) => (Some(g.to_owned()), TagNameIndex::load_game_folder(Path::new("definitions"), g)?),
+            Some(g) => (Some(g.to_owned()), TagNameIndex::load_game_folder(Path::new(DEFINITIONS_DIR), g)?),
             None => (None, TagNameIndex::default()),
         };
         let cache = match cache {
@@ -172,7 +180,7 @@ impl CliContext {
                     String::from_utf8_lossy(&header.group_tag).trim_end()
                 )
             })?;
-            let def_path = Path::new("definitions").join(game).join(format!("{name}.json"));
+            let def_path = Self::definitions_path(game, &format!("{name}.json"));
             let layout = TagLayout::from_json(&def_path).map_err(|e| {
                 anyhow::anyhow!("failed to load classic layout {}: {e}", def_path.display())
             })?;

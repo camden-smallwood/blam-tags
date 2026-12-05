@@ -19,7 +19,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use blam_tags::collision_codec::{ref_index, unpack_node3d, unpack_s15, NONE};
+use blam_tags::collision_codec::{flagged, ref_index, unpack_node3d, unpack_s15, NONE};
 use blam_tags::collision_import::{collision_model_from_jms, CollisionError, CollisionOptions};
 use blam_tags::jms::JmsFile;
 use blam_tags::TagFile;
@@ -54,10 +54,10 @@ fn source_jms(tag: &TagFile) -> Option<JmsFile> {
 /// decoder from the writer's packer — a shared one would agree with
 /// itself about a wrong layout.
 struct Decoded {
-    nodes: Vec<(i32, i32, i32)>, // plane, back, front  (children: >=0 node, <0 !leaf, i32::MAX none)
+    nodes: Vec<(i32, i32, i32)>, // plane, back, front  (children: >=0 node, NONE none, else a flagged leaf)
     planes: Vec<[f32; 4]>,
     leaves: Vec<(i32, u16)>, // first ref, count
-    refs: Vec<(i32, i32)>,   // plane (bit31 = flipped), node (>=0 bsp2d, <0 !surface)
+    refs: Vec<(i32, i32)>,   // plane (bit31 = flipped), node (>=0 bsp2d, else a flagged surface)
     nodes2d: Vec<([f32; 3], i32, i32)>,
     surfaces: Vec<(i32, u16)>, // plane (bit31 = flipped), first edge
     edges: Vec<(u16, u16, u16, u16, i16, i16)>,
@@ -196,7 +196,7 @@ fn collect_2d(d: &Decoded, node: i32, out: &mut Vec<usize>) {
     let mut stack = vec![node];
     while let Some(node) = stack.pop() {
         if node < 0 {
-            out.push(ref_index(node));
+            out.extend(flagged(node));
             continue;
         }
         let Some(&(_, l, r)) = d.nodes2d.get(node as usize) else { continue };

@@ -1174,7 +1174,7 @@ fn a_synthetic_animation_graph_decodes_and_poses() {
     assert_eq!(animation.len(), 1);
     assert!(animation.parent().is_none());
     let group = animation.find("combat:idle").expect("found by name");
-    assert_eq!(group.animation_type.as_deref(), Some("base"));
+    assert_eq!(group.animation_type.as_ref().map(blam_tags::animation::OptionName::name), Some("base"));
     assert_eq!(group.frame_count, ANIM_FRAMES as i16);
     assert_eq!(group.node_count, 2);
     assert_eq!(group.codec_byte, Some(1), "the blob opens with the static stream");

@@ -66,7 +66,7 @@ pub fn run(
     prt_threads: usize,
 ) -> Result<()> {
     let game = ctx.require_game("jms-to-render")?;
-    let schema = PathBuf::from("definitions").join(game).join("render_model.json");
+    let schema = crate::context::CliContext::definitions_path(game, "render_model.json");
     if !schema.exists() {
         return Err(anyhow!(
             "schema not found: {} (run from the workspace root, or check `definitions/{}/`)",

@@ -5,6 +5,8 @@
 //! in their stored pixel format, plus an RGBA8 conversion for previews. It never
 //! replaces the stored compressed bytes, so package round trips remain lossless.
 
+use std::borrow::Cow;
+
 use anyhow::{Context, Result, bail};
 use crate::bitmap::BitmapError;
 use crate::bitmap::unreal::UePixelFormat;
@@ -248,10 +250,13 @@ fn read_stored_mip(
     if width == 0 || height == 0 {
         bail!("mip has empty dimensions");
     }
-    let payload = match &mip.payload {
-        Some(payload) => payload.clone(),
-        None => external_payload(mip.bulk_index)
-            .with_context(|| format!("bulk-data entry {}", mip.bulk_index))?,
+    // An inline payload is borrowed until it has passed the length check, so
+    // it is copied once, into the surface, and not at all when it is refused.
+    let payload: Cow<'_, [u8]> = match &mip.payload {
+        Some(payload) => Cow::Borrowed(payload),
+        None => Cow::Owned(
+            external_payload(mip.bulk_index).with_context(|| format!("bulk-data entry {}", mip.bulk_index))?,
+        ),
     };
     // Length is checked exactly, not as a lower bound. An over-long payload
     // means the wrong bytes were fetched, and block decoders happily turn those
@@ -264,7 +269,7 @@ fn read_stored_mip(
             payload.len()
         );
     }
-    Ok(payload)
+    Ok(payload.into_owned())
 }
 
 /// Decode the largest available, supported mip in a cooked texture.
@@ -506,8 +511,11 @@ fn virtual_tile_location(
 }
 
 /// A virtual texture chunk's payload once fetched, shared by every tile in it, or why
-/// it could not be read.
-type CachedChunk = Option<std::rc::Rc<Result<Vec<u8>, String>>>;
+/// it could not be read. An inline chunk is borrowed from the texture, never copied.
+type ChunkPayload<'t> = std::rc::Rc<Result<Cow<'t, [u8]>, String>>;
+
+/// A [`ChunkPayload`] slot, empty until the chunk is first needed.
+type CachedChunk<'t> = Option<ChunkPayload<'t>>;
 
 /// A reassembled mip: its pixel format, its bytes, and the tiles that were missing.
 type ReassembledMip = (UePixelFormat, Vec<u8>, Vec<(u32, u32)>);
@@ -515,14 +523,14 @@ type ReassembledMip = (UePixelFormat, Vec<u8>, Vec<(u32, u32)>);
 /// Reassemble one mip of one layer, keeping the stored pixel format when the
 /// tile geometry allows it.
 #[allow(clippy::too_many_arguments)]
-fn virtual_texture_mip(
-    texture: &VirtualTextureBuiltData,
+fn virtual_texture_mip<'t>(
+    texture: &'t VirtualTextureBuiltData,
     layer: usize,
     level: usize,
     width: u32,
     height: u32,
     pixel_format: &UePixelFormat,
-    chunk_cache: &mut [CachedChunk],
+    chunk_cache: &mut [CachedChunk<'t>],
     external_payload: &mut impl FnMut(i32) -> Result<Vec<u8>>,
 ) -> Result<ReassembledMip> {
     let grid = virtual_mip_grid(texture, level)?;
@@ -723,12 +731,12 @@ fn constant_codec_colour(codec: u8) -> Option<[u8; 4]> {
     })
 }
 
-fn virtual_chunk_payload(
-    texture: &VirtualTextureBuiltData,
+fn virtual_chunk_payload<'t>(
+    texture: &'t VirtualTextureBuiltData,
     chunk_index: usize,
-    chunk_cache: &mut [CachedChunk],
+    chunk_cache: &mut [CachedChunk<'t>],
     external_payload: &mut impl FnMut(i32) -> Result<Vec<u8>>,
-) -> Result<std::rc::Rc<Result<Vec<u8>, String>>> {
+) -> Result<ChunkPayload<'t>> {
     if let Some(cached) = chunk_cache.get(chunk_index).and_then(Clone::clone) {
         return Ok(cached);
     }
@@ -737,8 +745,9 @@ fn virtual_chunk_payload(
         .get(chunk_index)
         .context("virtual texture chunk index is out of range")?;
     let payload = match &chunk.payload {
-        Some(payload) => Ok(payload.clone()),
+        Some(payload) => Ok(Cow::Borrowed(payload.as_slice())),
         None => external_payload(chunk.bulk_index)
+            .map(Cow::Owned)
             .with_context(|| format!("virtual texture chunk {chunk_index}"))
             .map_err(|error| format!("{error:#}")),
     };

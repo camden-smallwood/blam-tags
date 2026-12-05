@@ -63,9 +63,10 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use blam_tags::animation::classic::{CeAnimation, CeAnimations};
+use blam_tags::animation::OptionName;
 use blam_tags::extract::animation::{
     additional_node_data_is_object_space, build_defaults, halo_bone_reorientation, jma_extension_for,
-    ce_skeleton, resolve_animation_inputs, resolve_ce_animation_graph, sanitize,
+    anim_filename, ce_skeleton, display_name, resolve_animation_inputs, resolve_ce_animation_graph,
     write_ce_group_jma, write_group_jma, CE_NO_SKELETON,
 };
 use blam_tags::{Animation, AnimationGraph, AnimationGroup, JmaKind, Skeleton, TagFile};
@@ -291,14 +292,10 @@ fn run_ce(
     // sanitize to one file fail loudly instead of overwriting each other.
     let mut destinations = Vec::with_capacity(groups.len());
     for group in &groups {
-        let kind = JmaKind::from_metadata(
-            group.animation_type.as_deref(),
-            group.frame_info_type.as_deref(),
-            group.world_relative,
-        );
+        let kind = JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative);
         let name = group.name.clone().unwrap_or_else(|| format!("anim_{}", group.index));
         let ext = match format { Format::Json => "json", Format::Jma => kind.extension() };
-        let filename = format!("{}.{ext}", sanitize(&name));
+        let filename = anim_filename(group.name.as_deref(), group.index, ext);
         destinations.push((ce_destination(&target, &stem, &filename, flat), name, kind));
     }
     let paths: Vec<PathBuf> = destinations.iter().map(|(dest, _, _)| dest.clone()).collect();
@@ -318,8 +315,9 @@ fn run_ce(
         if matches!(format, Format::Json) {
             ensure_parent_dir(&dest)?;
             let json = serde_json::to_string_pretty(&json!({
-                "name": group.name, "type": group.animation_type,
-                "frame_info_type": group.frame_info_type, "frame_count": group.frame_count,
+                "name": group.name, "type": group.animation_type.as_ref().map(OptionName::name),
+                "frame_info_type": group.frame_info_type.as_ref().map(OptionName::name),
+                "frame_count": group.frame_count,
                 "node_count": group.node_count, "world_relative": group.world_relative,
             }))?;
             fs::write(&dest, json).with_context(|| format!("write {}", dest.display()))?;
@@ -402,7 +400,7 @@ fn resolve_destination(
         Format::Json => "json",
         Format::Jma => jma_extension_for(group),
     };
-    let nested_filename = default_filename(group, ext);
+    let nested_filename = anim_filename(group.name.as_deref(), group.index, ext);
     // `--flat` prefixes the stem onto the filename (e.g. multiple
     // tags' anims dropped into the same dir don't collide), matching
     // `extract-geometry --flat`'s `<stem>.<kind>.jms` shape.
@@ -491,30 +489,9 @@ fn json_payload(group: &AnimationGroup<'_>, clip: &blam_tags::AnimationClip) -> 
     })
 }
 
-/// `<anim_name>.<ext>` for a group, falling back to `anim_<index>`
-/// when the animation has no resolvable string-id name.
-fn default_filename(group: &AnimationGroup<'_>, ext: &str) -> String {
-    let safe_name = group
-        .name
-        .as_deref()
-        .map(sanitize)
-        .unwrap_or_else(|| format!("anim_{}", group.index));
-    format!("{safe_name}.{ext}")
-}
-
-fn display_name(group: &AnimationGroup<'_>) -> String {
-    group
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("[{}]", group.index))
-}
-
 fn ensure_parent_dir(path: &Path) -> Result<()> {
-    let Some(parent) = path.parent() else { return Ok(()) };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))
+    blam_tags::io::atomic::create_parent_dir(path)
+        .with_context(|| format!("create {}", path.parent().unwrap_or(path).display()))
 }
 
 fn pick_animation<'a, 'b>(

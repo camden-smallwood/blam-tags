@@ -197,6 +197,47 @@ fn is_unwritable_char(ch: char) -> bool {
     matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control()
 }
 
+/// Whether Windows reserves `name` for a device, so no file or folder can
+/// have it: `CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9` and `LPT1`-`LPT9`, in
+/// any case. The reservation covers the part before the first dot, so
+/// `nul.wav` is the device too, and ignores trailing spaces there.
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|digit| digit.len() == 1 && digit.bytes().all(|byte| (b'1'..=b'9').contains(&byte)))
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
+}
+
+/// An untrusted name (an animation, a sound, a script, a mod) made into one
+/// file or folder name that every host writes as given.
+///
+/// [`contained_path`] is the rule for a whole path and refuses what it cannot
+/// keep; this one is for a single name and always gives one back:
+///
+/// - a separator (`/`, `\`), a character Windows refuses (`:`, `*`, `?`, `"`,
+///   `<`, `>`, `|`) or a control character becomes `_`;
+/// - leading and trailing dots and white space go, since Windows drops the
+///   trailing ones when it creates the name and a leading dot hides the file;
+/// - a name with nothing left is `fallback`;
+/// - a name Windows reserves for a device ([`is_windows_reserved_name`]) gets
+///   a leading `_`.
+pub fn safe_file_name(untrusted: &str, fallback: &str) -> String {
+    let cleaned: String = untrusted
+        .chars()
+        .map(|c| if c == '/' || c == '\\' || is_unwritable_char(c) { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Map a tag group FOURCC (big-endian u32 such as `rmtr`) to the
 /// matching on-disk file extension. Returns `None` for unknown
 /// groups — caller falls back to a sensible default (typically
@@ -627,6 +668,54 @@ pub fn group_tag_to_extension(group: u32) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One table over the cases every former sanitizer handled: a parent
+    /// segment, a drive, a device name, trailing dots, a `:` inside a name,
+    /// a UNC prefix and multi-byte text.
+    #[test]
+    fn untrusted_names_and_paths_are_made_safe_or_refused() {
+        let paths: &[(&str, Result<&str, UnsafePath>)] = &[
+            ("..", Err(UnsafePath::ParentDirectory)),
+            ("a\\..\\b", Err(UnsafePath::ParentDirectory)),
+            (" .. \\x", Err(UnsafePath::ParentDirectory)),
+            ("c:", Err(UnsafePath::Empty)),
+            ("c:\\mcc\\a.jms", Ok("mcc/a.jms")),
+            ("x:y\\a.jms", Err(UnsafePath::InvalidCharacter)),
+            ("\\\\server\\share\\a.jms", Ok("server/share/a.jms")),
+            ("dir\\a.", Ok("dir/a")),
+            ("données\\éclair.jms", Ok("données/éclair.jms")),
+        ];
+        for (input, want) in paths {
+            let got = contained_path(input);
+            match want {
+                Ok(want) => assert_eq!(got, Ok(want.split('/').collect::<PathBuf>()), "{input:?}"),
+                Err(why) => assert_eq!(got, Err(*why), "{input:?}"),
+            }
+        }
+        let names: &[(&str, &str)] = &[
+            ("..", "fallback"),
+            ("", "fallback"),
+            (" . ", "fallback"),
+            ("c:", "c_"),
+            ("con", "_con"),
+            ("NUL.wav", "_NUL.wav"),
+            ("com1", "_com1"),
+            ("com0", "com0"),
+            ("console", "console"),
+            ("a.", "a"),
+            ("x:y", "x_y"),
+            ("a/b\\c", "a_b_c"),
+            ("\\\\server", "__server"),
+            ("tab\there", "tab_here"),
+            ("éclair", "éclair"),
+        ];
+        for (input, want) in names {
+            assert_eq!(safe_file_name(input, "fallback"), *want, "{input:?}");
+        }
+        assert!(is_windows_reserved_name("lpt9.txt"));
+        assert!(is_windows_reserved_name("Aux "));
+        assert!(!is_windows_reserved_name("lpt10"));
+    }
 
     /// A kit whose folder is spelled `Tags` still has a tags root, and of
     /// two `tags` folders on the path the innermost is the one returned.

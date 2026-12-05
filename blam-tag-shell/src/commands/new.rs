@@ -17,7 +17,7 @@ use crate::context::CliContext;
 
 pub fn run(ctx: &CliContext, group: &str, output: Option<&str>) -> Result<()> {
     let game = ctx.require_game("new")?;
-    let schema = PathBuf::from("definitions").join(game).join(format!("{group}.json"));
+    let schema = crate::context::CliContext::definitions_path(game, &format!("{group}.json"));
     if !schema.exists() {
         return Err(anyhow!(
             "schema not found: {} (is the group name right and `definitions/{}/` present?)",

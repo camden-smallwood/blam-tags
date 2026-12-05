@@ -31,6 +31,7 @@ use anyhow::{Context, Result};
 use blam_tags::{AssFile, JmsFile, TagFieldData, TagFile};
 
 use crate::context::{CliContext, CtxResolver};
+use blam_tags::extract::geometry::jms_summary;
 use blam_tags::paths::{tag_ref_path, tag_stem};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -341,38 +342,16 @@ fn detect_render_format(tag: &TagFile) -> Option<Force> {
 }
 
 fn output_path_for(out_root: &Path, stem: &str, kind: Kind, flat: bool, ext: &str) -> PathBuf {
-    if flat {
-        out_root.join(format!("{stem}.{}.{ext}", kind.as_str()))
-    } else {
-        out_root.join(stem).join(kind.as_str()).join(format!("{stem}.{}", ext.to_uppercase()))
-    }
+    blam_tags::extract::geometry::ce_output_path(out_root, stem, kind.as_str(), flat, ext)
 }
 
+/// Write one output file through the engine's extract writer: its folder is
+/// made, and a failed write leaves what was at `path` before.
 fn write_to<F>(path: &Path, f: F) -> Result<()>
 where
-    F: FnOnce(&mut BufWriter<File>) -> Result<(), Box<dyn std::error::Error>>,
+    F: FnOnce(&mut BufWriter<File>) -> Result<(), blam_tags::extract::ExtractError>,
 {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create {}", parent.display()))?;
-    }
-    super::write_or_remove(path, |writer| f(writer).map_err(|e| anyhow::anyhow!("{e}")))
-}
-
-fn jms_summary(jms: &JmsFile) -> String {
-    let mut parts = Vec::new();
-    if !jms.nodes.is_empty() { parts.push(format!("{} nodes", jms.nodes.len())); }
-    if !jms.materials.is_empty() { parts.push(format!("{} mats", jms.materials.len())); }
-    if !jms.markers.is_empty() { parts.push(format!("{} markers", jms.markers.len())); }
-    if !jms.vertices.is_empty() { parts.push(format!("{} verts", jms.vertices.len())); }
-    if !jms.triangles.is_empty() { parts.push(format!("{} tris", jms.triangles.len())); }
-    if !jms.spheres.is_empty() { parts.push(format!("{} spheres", jms.spheres.len())); }
-    if !jms.boxes.is_empty() { parts.push(format!("{} boxes", jms.boxes.len())); }
-    if !jms.capsules.is_empty() { parts.push(format!("{} capsules", jms.capsules.len())); }
-    if !jms.convex_shapes.is_empty() { parts.push(format!("{} convex", jms.convex_shapes.len())); }
-    if !jms.ragdolls.is_empty() { parts.push(format!("{} ragdolls", jms.ragdolls.len())); }
-    if !jms.hinges.is_empty() { parts.push(format!("{} hinges", jms.hinges.len())); }
-    parts.join(", ")
+    blam_tags::extract::write_file(path, f).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn ass_summary(ass: &AssFile) -> String {
