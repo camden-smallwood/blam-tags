@@ -20,8 +20,8 @@ fn vertex(x: f32, y: f32, z: f32) -> JmsVertex {
         normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
         tangent: None,
         binormal: None,
-        node_sets: vec![(0, 1.0)],
-        uvs: vec![RealPoint2d { x: 0.25, y: 0.75 }],
+        node_sets: smallvec::smallvec![(0, 1.0)],
+        uvs: smallvec::smallvec![RealPoint2d { x: 0.25, y: 0.75 }],
         color: None,
     }
 }

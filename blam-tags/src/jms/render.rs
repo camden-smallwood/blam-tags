@@ -173,7 +173,7 @@ fn build_geometry(
                 for vi in corners {
                     let mut jv = decoded.get(vi).clone();
                     if let Some(node) = rigid_node {
-                        jv.node_sets = vec![(node, 1.0)];
+                        jv.node_sets = smallvec::smallvec![(node, 1.0)];
                     } else if !node_map.is_empty() {
                         for (node, _) in &mut jv.node_sets {
                             if let Some(&global) = usize::try_from(*node).ok().and_then(|l| node_map.get(l)) {
@@ -405,7 +405,7 @@ pub(super) fn read_vertex(v: &TagStruct<'_>, bounds: &CompressionBounds) -> JmsV
     let normal = v.read_point3d("normal").as_vector();
     let raw_uv = v.read_point2d("texcoord");
     let texcoord = bounds.decompress_texcoord(raw_uv);
-    let mut node_sets = Vec::with_capacity(4);
+    let mut node_sets = super::JmsNodeSets::new();
     if let (Some(idx_arr), Some(wt_arr)) = (
         v.field("node indices").and_then(|f| f.as_array()),
         v.field("node weights").and_then(|f| f.as_array()),
@@ -427,7 +427,7 @@ pub(super) fn read_vertex(v: &TagStruct<'_>, bounds: &CompressionBounds) -> JmsV
     JmsVertex {
         position, normal, node_sets,
         tangent: None, binormal: None,
-        uvs: vec![crate::math::RealPoint2d { x: texcoord.x, y: 1.0 - texcoord.y }],
+        uvs: smallvec::smallvec![crate::math::RealPoint2d { x: texcoord.x, y: 1.0 - texcoord.y }],
         // Every gen3 `raw_vertex_block` carries one, and the importer
         // writes it back, so it survives a round trip.
         color: match v.field("vertex color").and_then(|f| f.value()) {
@@ -460,8 +460,8 @@ pub(crate) fn read_h2_vertex(v: &TagStruct<'_>) -> JmsVertex {
         binormal: read_basis("binormal"),
         // Skinning needs the section (its node map and classification):
         // [`crate::render_model::H2SectionSkin`] resolves it.
-        node_sets: Vec::new(),
-        uvs: vec![crate::math::RealPoint2d { x: uv.x, y: 1.0 - uv.y }],
+        node_sets: smallvec::SmallVec::new(),
+        uvs: smallvec::smallvec![crate::math::RealPoint2d { x: uv.x, y: 1.0 - uv.y }],
         color: None,
     }
 }
@@ -484,7 +484,7 @@ fn read_ce_vertex(v: &TagStruct<'_>, local_nodes: Option<&[i32]>) -> JmsVertex {
         tangent: None,
         binormal: None,
         node_sets,
-        uvs: vec![crate::math::RealPoint2d { x: uv.x, y: 1.0 - uv.y }],
+        uvs: smallvec::smallvec![crate::math::RealPoint2d { x: uv.x, y: 1.0 - uv.y }],
         color: None,
     }
 }
@@ -906,10 +906,10 @@ impl JmsFile {
                         // 56-byte rendered vertex: binormal floats 6-8, tangent 9-11.
                         binormal: Some(RealVector3d { i: f(6), j: f(7), k: f(8) }),
                         tangent: Some(RealVector3d { i: f(9), j: f(10), k: f(11) }),
-                        node_sets: vec![(0, 1.0)],
+                        node_sets: smallvec::smallvec![(0, 1.0)],
                         // Stored V-down like a gbxmodel's vertices; the
                         // level's source JMS holds `1 - v` for every one.
-                        uvs: vec![crate::math::RealPoint2d { x: f(12), y: 1.0 - f(13) }],
+                        uvs: smallvec::smallvec![crate::math::RealPoint2d { x: f(12), y: 1.0 - f(13) }],
                         color: None,
                     });
                 }

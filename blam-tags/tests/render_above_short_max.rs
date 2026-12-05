@@ -52,8 +52,8 @@ fn ribbon(quads: usize) -> JmsFile {
                 normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
                 tangent: None,
                 binormal: None,
-                node_sets: vec![(0, 1.0)],
-                uvs: vec![RealPoint2d { x: i as f32 * 0.01, y: k as f32 }],
+                node_sets: smallvec::smallvec![(0, 1.0)],
+                uvs: smallvec::smallvec![RealPoint2d { x: i as f32 * 0.01, y: k as f32 }],
                 color: None,
             });
         }

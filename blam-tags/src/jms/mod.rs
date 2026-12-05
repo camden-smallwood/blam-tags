@@ -127,6 +127,12 @@ pub struct JmsMarker {
     pub radius: f32,
 }
 
+/// A [`JmsVertex`]'s influences: node index and weight, inline up to four.
+pub type JmsNodeSets = smallvec::SmallVec<[(i16, f32); 4]>;
+
+/// A [`JmsVertex`]'s texture coordinates, inline for one channel.
+pub type JmsUvs = smallvec::SmallVec<[crate::math::RealPoint2d; 1]>;
+
 /// JMS vertex entry. JMS doesn't share vertices across triangles —
 /// each triangle owns a fresh 3-tuple of vertex entries.
 #[derive(Debug, Clone)]
@@ -138,8 +144,11 @@ pub struct JmsVertex {
     /// engine's exact tangent frame for normal mapping instead of deriving one.
     pub tangent: Option<RealVector3d>,
     pub binormal: Option<RealVector3d>,
-    pub node_sets: Vec<(i16, f32)>,
-    pub uvs: Vec<crate::math::RealPoint2d>,
+    /// Node index and weight per influence. Inline up to four, which covers
+    /// every vertex a Halo importer writes; more spill to the heap.
+    pub node_sets: JmsNodeSets,
+    /// Texture coordinates per channel. Inline for one channel.
+    pub uvs: JmsUvs,
     /// Per-vertex colour, present from JMS 8211 on. `None` means the
     /// source had no colour channel (pre-8211, or a tag with none, such as
     /// Halo 2's and CE's); the writer emits black for it. A gen3

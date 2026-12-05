@@ -725,8 +725,8 @@ mod tests {
                     normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
                     tangent: None,
                     binormal: None,
-                    node_sets: vec![(0, 1.0)],
-                    uvs: vec![RealPoint2d { x: 0.0, y: 0.0 }],
+                    node_sets: smallvec::smallvec![(0, 1.0)],
+                    uvs: smallvec::smallvec![RealPoint2d { x: 0.0, y: 0.0 }],
                     color: None,
                 });
             }
@@ -961,8 +961,8 @@ mod tests {
             normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
             tangent: None,
             binormal: None,
-            node_sets: vec![(0, 1.0)],
-            uvs: vec![],
+            node_sets: smallvec::smallvec![(0, 1.0)],
+            uvs: smallvec::SmallVec::new(),
             color: None,
         });
         for m in 0..3 {

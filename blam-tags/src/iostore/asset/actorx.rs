@@ -204,7 +204,7 @@ pub fn skeletal_mesh_to_jms(mesh: &SkeletalMesh, material_names: &[String]) -> J
             // Unreal and the Halo engines both store V downward from a top-left
             // origin; JMS is the odd one out, so every JMS writer here flips it
             // (see `static_mesh_to_jms` and the classic `read_*_vertex` paths).
-            uvs: vec![RealPoint2d {
+            uvs: smallvec::smallvec![RealPoint2d {
                 x: vertex.uv[0],
                 y: 1.0 - vertex.uv[1],
             }],
@@ -269,8 +269,8 @@ pub fn static_mesh_to_jms(mesh: &StaticMesh, material_names: &[String]) -> JmsFi
             normal: ue_normal_to_jms(vertex.normal),
             tangent: None,
             binormal: None,
-            node_sets: vec![(0, 1.0)],
-            uvs: vec![RealPoint2d {
+            node_sets: smallvec::smallvec![(0, 1.0)],
+            uvs: smallvec::smallvec![RealPoint2d {
                 x: vertex.uv[0],
                 y: 1.0 - vertex.uv[1],
             }],

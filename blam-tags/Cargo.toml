@@ -19,6 +19,9 @@ flate2 = { version = "1.1", features = ["zlib-rs"] }
 # Tag checksums (classic header, MCC live-reload). Already in the tree through
 # flate2; hardware CRC instructions where the CPU has them.
 crc32fast = "1"
+# Per-vertex weights and texture coordinates in JMS, kept inline (up to four
+# and one) instead of two heap allocations per vertex. Already in the tree.
+smallvec = "1"
 
 # `audio` feature: FSB5 sound-bank parsing + FMOD-Vorbis decode (Halo 3+), plus
 # classic inline codecs — Ogg Vorbis (CE), Opus + Xbox-ADPCM (H2).

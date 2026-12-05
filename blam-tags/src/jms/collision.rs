@@ -261,8 +261,8 @@ impl JmsFile {
                         normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
                         tangent: None,
                         binormal: None,
-                        node_sets: vec![(node_idx, 1.0)],
-                        uvs: vec![crate::math::RealPoint2d::ZERO],
+                        node_sets: smallvec::smallvec![(node_idx, 1.0)],
+                        uvs: smallvec::smallvec![crate::math::RealPoint2d::ZERO],
                         color: None,
                     });
                 }

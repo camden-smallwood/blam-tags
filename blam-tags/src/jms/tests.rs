@@ -501,7 +501,7 @@ fn reach_meshes_export_through_their_node_palettes() {
 
     let helmet = cell("default head");
     assert!(!helmet.is_empty());
-    assert!(helmet.iter().all(|v| v.node_sets == vec![(node("b_helmet") as i16, 1.0)]));
+    assert!(helmet.iter().all(|v| v.node_sets.as_slice() == [(node("b_helmet") as i16, 1.0)]));
 
     let body = cell("default body");
     assert!(!body.is_empty());

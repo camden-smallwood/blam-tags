@@ -447,7 +447,7 @@ impl JmsFile {
             let normal = r.vector3("VERTICES", "normal")?;
 
             let influences = r.count("VERTICES")?;
-            let mut node_sets = Vec::with_capacity(r.hint(influences, 2));
+            let mut node_sets = super::JmsNodeSets::with_capacity(r.hint(influences, 2));
             for _ in 0..influences {
                 let idx = r.i16("VERTICES", "node influence index")?;
                 let weight = r.f32("VERTICES", "node influence weight")?;
@@ -455,7 +455,7 @@ impl JmsFile {
             }
 
             let uv_count = r.count("VERTICES")?;
-            let mut uvs = Vec::with_capacity(r.hint(uv_count, 2));
+            let mut uvs = super::JmsUvs::with_capacity(r.hint(uv_count, 2));
             for _ in 0..uv_count {
                 uvs.push(r.point2("VERTICES", "texture coordinate")?);
             }
@@ -813,8 +813,8 @@ mod tests {
         let (jms, _) = JmsFile::parse(&src).unwrap();
         let v = &jms.vertices[0];
         assert_eq!(v.position, RealPoint3d { x: 1.0, y: 2.0, z: 3.0 });
-        assert_eq!(v.node_sets, vec![(0i16, 1.0f32)]);
-        assert_eq!(v.uvs, vec![RealPoint2d { x: 0.25, y: 0.75 }]);
+        assert_eq!(v.node_sets.as_slice(), [(0i16, 1.0f32)]);
+        assert_eq!(v.uvs.as_slice(), [RealPoint2d { x: 0.25, y: 0.75 }]);
         assert_eq!(v.color, Some(RealPoint3d { x: 0.5, y: 0.25, z: 0.125 }));
     }
 
@@ -836,8 +836,8 @@ mod tests {
             normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
             tangent: None,
             binormal: None,
-            node_sets: vec![(0, 1.0)],
-            uvs: vec![RealPoint2d { x: 0.5, y: 0.25 }],
+            node_sets: smallvec::smallvec![(0, 1.0)],
+            uvs: smallvec::smallvec![RealPoint2d { x: 0.5, y: 0.25 }],
             color: Some(RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }),
         });
         jms.triangles.push(JmsTriangle { material: 0, v: [0, 0, 0], region: 0 });
@@ -857,6 +857,43 @@ mod tests {
         assert_eq!(back.triangles[0].v, jms.triangles[0].v);
     }
 
+    /// More influences and channels than a vertex keeps inline (four and one)
+    /// survive a write and parse: they spill to the heap, never get cut.
+    #[test]
+    fn a_vertex_past_the_inline_influences_and_channels_round_trips() {
+        let mut jms = JmsFile::default();
+        for name in ["a", "b", "c", "d", "e"] {
+            jms.nodes.push(JmsNode {
+                name: name.into(),
+                parent: -1,
+                rotation: RealQuaternion { i: 0.0, j: 0.0, k: 0.0, w: 1.0 },
+                translation: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+            });
+        }
+        jms.materials.push(JmsMaterial { name: "hull".into(), material_name: "(0) default hull".into() });
+        let node_sets: crate::jms::JmsNodeSets =
+            [(0, 0.25), (1, 0.25), (2, 0.25), (3, 0.125), (4, 0.125)].into_iter().collect();
+        let uvs: crate::jms::JmsUvs =
+            [RealPoint2d { x: 0.5, y: 0.25 }, RealPoint2d { x: 0.75, y: 0.125 }].into_iter().collect();
+        assert!(node_sets.spilled() && uvs.spilled());
+        jms.vertices.push(JmsVertex {
+            position: RealPoint3d { x: 1.0, y: 2.0, z: 3.0 },
+            normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            tangent: None,
+            binormal: None,
+            node_sets,
+            uvs,
+            color: Some(RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }),
+        });
+        jms.triangles.push(JmsTriangle { material: 0, v: [0, 0, 0], region: 0 });
+
+        let mut buf = Vec::new();
+        jms.write(&mut buf, 8213).unwrap();
+        let (back, _) = JmsFile::parse(&String::from_utf8(buf).unwrap()).expect("our own output must parse");
+        assert_eq!(back.vertices[0].node_sets, jms.vertices[0].node_sets);
+        assert_eq!(back.vertices[0].uvs, jms.vertices[0].uvs);
+    }
+
     /// A scene with every section the struct models populated, using
     /// values that print exactly at ten decimals.
     fn every_section() -> JmsFile {
@@ -873,8 +910,8 @@ mod tests {
             normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
             tangent: None,
             binormal: None,
-            node_sets: vec![(0, 1.0)],
-            uvs: vec![RealPoint2d { x: 0.5, y: 0.25 }],
+            node_sets: smallvec::smallvec![(0, 1.0)],
+            uvs: smallvec::smallvec![RealPoint2d { x: 0.5, y: 0.25 }],
             color: Some(RealPoint3d { x: 0.5, y: 0.25, z: 0.125 }),
         });
         jms.triangles.push(JmsTriangle { material: 0, v: [0, 0, 0], region: 0 });

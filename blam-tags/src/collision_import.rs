@@ -3490,8 +3490,8 @@ mod node_space_tests {
                 normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
                 tangent: None,
                 binormal: None,
-                node_sets: vec![(node, 1.0)],
-                uvs: Vec::new(),
+                node_sets: smallvec::smallvec![(node, 1.0)],
+                uvs: smallvec::SmallVec::new(),
                 color: None,
             })
             .collect();

@@ -515,10 +515,10 @@ fn mesh_to_jms(mesh: &ParticleObjectMesh) -> JmsFile {
     let to_jms_vertex = |v: &ParticleVertex| JmsVertex {
         position: v.position * SCALE,
         normal: v.normal,
-        node_sets: vec![(0, 1.0)],
+        node_sets: smallvec::smallvec![(0, 1.0)],
         tangent: None,
         binormal: None,
-        uvs: vec![RealPoint2d { x: v.texcoord.x, y: 1.0 - v.texcoord.y }],
+        uvs: smallvec::smallvec![RealPoint2d { x: v.texcoord.x, y: 1.0 - v.texcoord.y }],
         color: None,
     };
 

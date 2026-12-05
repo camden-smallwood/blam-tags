@@ -118,7 +118,7 @@ impl JmsFile {
                 tangent: None,
                 binormal: None,
                 node_sets: v.influences.iter().map(|&(node, weight)| (node as i16, weight)).collect(),
-                uvs: vec![crate::math::RealPoint2d { x: v.uv[0], y: 1.0 - v.uv[1] }],
+                uvs: smallvec::smallvec![crate::math::RealPoint2d { x: v.uv[0], y: 1.0 - v.uv[1] }],
                 color: None,
             }));
             // Modern JMS convention (matches `from_h2_render_model`): line 1
