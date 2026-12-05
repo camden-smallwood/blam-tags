@@ -51,7 +51,8 @@ const COLOR_SLOTS: [[usize; 4]; 5] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 3, 0, 0], 
 /// The physical header slots of a color graph type's colors, in index order
 /// (none for a scalar graph).
 pub(crate) fn color_slots(cgt: ColorGraphType) -> &'static [usize] {
-    &COLOR_SLOTS[cgt as usize][..cgt as usize]
+    let count = cgt as usize;
+    COLOR_SLOTS.get(count).and_then(|slots| slots.get(..count)).unwrap_or(&[])
 }
 
 /// Typed parameters of a Periodic graph.
@@ -364,9 +365,13 @@ impl TagFunctionEditor {
             (Vec::new(), Vec::new())
         };
 
-        let compacts = [compact.as_slice(), range_compact.as_slice()];
-        let editors = [editor.as_slice(), range_editor.as_slice()];
-        self.func = self.assemble(None, Some(ranged), &compacts[..graphs], &editors[..graphs])?;
+        let mut compacts = vec![compact.as_slice()];
+        let mut editors = vec![editor.as_slice()];
+        if graphs == 2 {
+            compacts.push(range_compact.as_slice());
+            editors.push(range_editor.as_slice());
+        }
+        self.func = self.assemble(None, Some(ranged), &compacts, &editors)?;
         Ok(())
     }
 
@@ -489,7 +494,7 @@ impl TagFunctionEditor {
             return f.color(index);
         }
         let slot = *color_slots(self.color_graph_type()).get(index)?;
-        Some(self.func.as_blob()?.header().colors()[slot])
+        self.func.as_blob()?.header().colors().get(slot).copied()
     }
 
     /// Set the color at logical index `index`, preserving all untouched color
@@ -638,7 +643,9 @@ impl TagFunctionEditor {
         let mut compacts: Vec<Vec<u8>> = (0..graphs)
             .map(|g| func.graph_compact_bytes(g).unwrap_or_default())
             .collect();
-        compacts[slot] = new_compact;
+        if let Some(graph) = compacts.get_mut(slot) {
+            *graph = new_compact;
+        }
 
         let compacts: Vec<&[u8]> = compacts.iter().map(Vec::as_slice).collect();
         // Editor trailer mirrors the compacts for these types.
@@ -764,7 +771,9 @@ impl TagFunctionEditor {
                 return Err(FunctionEditError::InvalidOperation("no such control point"));
             }
             let movable_x = self.curve_point_x_movable(graph, point);
-            let f = self.func.as_h2_mut().expect("checked above");
+            let Some(f) = self.func.as_h2_mut() else {
+                return Err(FunctionEditError::InvalidOperation("no such control point"));
+            };
             if movable_x {
                 f.set_control_point_x(graph, point, value.0)?;
             }

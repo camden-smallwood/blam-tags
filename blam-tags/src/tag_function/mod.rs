@@ -56,6 +56,12 @@
 //! - **v2 functions** (`function_definitions_v2.{h,cpp}`) — Reach-era
 //!   successor, irrelevant for H3 MCC tags.
 
+// Data reaches every reader here, so none of them may end the process on it:
+// a malformed file is an error. Tests may panic; that is how they say no. The
+// source scan in `crate::panic_scan` keeps the rule in the test suite too.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable)]
+#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable))]
+
 use crate::io::Endian;
 use crate::io::slice::{bytes_at, f32_at, i32_at, u32_at, u8_at};
 use crate::math::RealRgbColor;
@@ -290,8 +296,6 @@ pub mod curve;
 pub mod editor;
 pub mod h2;
 pub use h2::{H2Function, H2FunctionError};
-#[cfg(test)]
-mod corpus_tests;
 
 // ---------------------------------------------------------------------------
 // Byte order
@@ -477,14 +481,14 @@ pub(crate) fn build_identity_multipart_bytes() -> (Vec<u8>, Vec<u8>) {
     // Editor: 148 bytes = [count:i32][4 × 36-byte parts]. Part =
     // [type, corner_l, corner_r, pad][4 × real_point2d]. Segment 0 is a
     // Linear (0,0)→(1,1); remaining points/parts stay zero.
-    let mut editor = vec![0u8; 148];
+    let mut editor = [0u8; 148];
     editor[0..4].copy_from_slice(&1i32.to_le_bytes()); // count
     editor[4] = 4; // part 0 type = Linear
     editor[8..12].copy_from_slice(&0.0f32.to_le_bytes()); // p0.x
     editor[12..16].copy_from_slice(&0.0f32.to_le_bytes()); // p0.y
     editor[16..20].copy_from_slice(&1.0f32.to_le_bytes()); // p1.x
     editor[20..24].copy_from_slice(&1.0f32.to_le_bytes()); // p1.y
-    (compact, editor)
+    (compact, editor.to_vec())
 }
 
 // ---------------------------------------------------------------------------
@@ -778,13 +782,11 @@ impl LinearKeyCompact {
     fn evaluate(&self, input: f32) -> f32 {
         // Engine `c_linear_key_function::evaluate @0x1804FBAF0`: sum of three
         // clamped ramps over the cached vectors (NOT a graph_points search).
-        let ramp = |k: usize| {
-            ((input - self.times_vector[k]) * self.increment_vector[k]).clamp(0.0, 1.0)
-        };
+        let ramp = |time: f32, increment: f32| ((input - time) * increment).clamp(0.0, 1.0);
         self.y_delta_vector[0]
-            + ramp(1) * self.y_delta_vector[1]
-            + ramp(2) * self.y_delta_vector[2]
-            + ramp(3) * self.y_delta_vector[3]
+            + ramp(self.times_vector[1], self.increment_vector[1]) * self.y_delta_vector[1]
+            + ramp(self.times_vector[2], self.increment_vector[2]) * self.y_delta_vector[2]
+            + ramp(self.times_vector[3], self.increment_vector[3]) * self.y_delta_vector[3]
     }
 
     /// Rebuild the engine's cached `times`/`increment`/`y_delta` vectors
@@ -805,11 +807,13 @@ impl LinearKeyCompact {
     fn recompute_vectors(&mut self) {
         const SEPARATION: f32 = 0.001;
         let mut keys = self.graph_points;
-        for i in 1..4 {
-            let floor = keys[i - 1].0 + SEPARATION;
-            if floor > keys[i].0 {
-                keys[i].0 = floor;
+        let mut previous = keys[0].0;
+        for key in keys.iter_mut().skip(1) {
+            let floor = previous + SEPARATION;
+            if floor > key.0 {
+                key.0 = floor;
             }
+            previous = key.0;
         }
         let [(x0, y0), (x1, y1), (x2, y2), (x3, y3)] = keys;
         self.times_vector = [-1.0, 0.0, x1, x2];
@@ -843,10 +847,12 @@ impl Compact for LinearKeyCompact {
         let mut times_vector = [0.0f32; 4];
         let mut increment_vector = [0.0f32; 4];
         let mut y_delta_vector = [0.0f32; 4];
-        for i in 0..4 {
-            times_vector[i]     = float(32 + i * 4)?;
-            increment_vector[i] = float(48 + i * 4)?;
-            y_delta_vector[i]   = float(64 + i * 4)?;
+        for (i, ((time, increment), y_delta)) in
+            times_vector.iter_mut().zip(&mut increment_vector).zip(&mut y_delta_vector).enumerate()
+        {
+            *time      = float(32 + i * 4)?;
+            *increment = float(48 + i * 4)?;
+            *y_delta   = float(64 + i * 4)?;
         }
         Some(Self { graph_points, times_vector, increment_vector, y_delta_vector })
     }
@@ -1045,7 +1051,12 @@ impl TagFunctionHeader {
     pub fn to_bytes(&self) -> [u8; 32] {
         let mut out = Vec::with_capacity(32);
         self.layout().write(Endian::Le, &mut out);
-        out.try_into().expect("a header layout is 32 bytes")
+        // A header layout writes exactly 32 bytes; copy them over.
+        let mut bytes = [0u8; 32];
+        for (to, from) in bytes.iter_mut().zip(&out) {
+            *to = *from;
+        }
+        bytes
     }
 }
 
@@ -1158,8 +1169,10 @@ impl FunctionCurve {
             Self::Unparsed(raw) => {
                 let start = out.len();
                 out.extend_from_slice(raw);
-                if endian == Endian::Be {
-                    swap_words(&mut out[start..]);
+                if endian == Endian::Be
+                    && let Some(written) = out.get_mut(start..)
+                {
+                    swap_words(written);
                 }
             }
         }
@@ -1594,14 +1607,15 @@ impl BlobFunction {
             return RealRgbColor { red: t, green: t, blue: t };
         }
         let stops = editor::color_slots(h.color_graph_type);
+        let stop = |k: usize| unpack(stops.get(k).and_then(|&slot| colors.get(slot)).copied().unwrap_or(0));
         if stops.len() == 1 {
-            return unpack(colors[stops[0]]);
+            return stop(0);
         }
         let pos = t * (stops.len() - 1) as f32;
         let i = (pos.floor() as usize).min(stops.len() - 2);
         let f = pos - i as f32;
-        let a = unpack(colors[stops[i]]);
-        let b = unpack(colors[stops[i + 1]]);
+        let a = stop(i);
+        let b = stop(i + 1);
         RealRgbColor {
             red: a.red + (b.red - a.red) * f,
             green: a.green + (b.green - a.green) * f,
@@ -1652,7 +1666,9 @@ impl BlobFunction {
         // Recompute the total compact size in the serialized header so the
         // editor trailer offset stays correct after an edit changed the type.
         let compact_total = out.len() - 32;
-        out[28..32].copy_from_slice(&(compact_total as i32).to_le_bytes());
+        if let Some(size) = out.get_mut(28..32) {
+            size.copy_from_slice(&(compact_total as i32).to_le_bytes());
+        }
         // Re-append the editor trailer (unless OPTIMIZED, which has none).
         if !self.header().flags.is_optimized() {
             let trailer = self.editor_trailer_bytes();
@@ -2034,7 +2050,7 @@ impl TagFunction {
 /// of those are byte-identical to what this returns. (The odd one out differs
 /// only by a stale `OPTIMIZED` bit, which `postprocess` clears.)
 pub fn default_function_definition_bytes(endian: Endian) -> Vec<u8> {
-    let mut bytes = vec![0u8; 32];
+    let mut bytes = [0u8; 32];
     bytes[0] = FunctionType::Identity as u8;
     bytes[1] = FunctionFlags::CLAMPED | FunctionFlags::GPU;
     // `clamp_range_max` at offset 8. The rest of the header — clamp_range_min,
@@ -2046,7 +2062,7 @@ pub fn default_function_definition_bytes(endian: Endian) -> Vec<u8> {
         Endian::Le => max.to_le_bytes(),
         Endian::Be => max.to_be_bytes(),
     });
-    bytes
+    bytes.to_vec()
 }
 
 #[cfg(test)]
@@ -3329,3 +3345,16 @@ mod truncation_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod never_panics_on_data {
+    /// Product code in this module reports malformed data instead of ending
+    /// the process; a site data cannot reach carries a `data-invariant:` note.
+    #[test]
+    fn nothing_in_this_module_panics_on_data() {
+        crate::panic_scan::assert_module_never_panics("tag_function", 5);
+    }
+}
+
+#[cfg(test)]
+mod corpus_tests;

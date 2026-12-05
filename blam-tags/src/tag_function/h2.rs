@@ -112,7 +112,7 @@ pub const TRANSITION_FUNCTION_NAMES: [&str; 8] =
 
 /// f32s per graph for a function type.
 pub fn floats_per_graph(function_type: FunctionType) -> usize {
-    FLOATS_PER_GRAPH[function_type as usize]
+    FLOATS_PER_GRAPH.get(function_type as usize).copied().unwrap_or(0)
 }
 
 /// The byte-block size the engine keeps for a function type.
@@ -203,26 +203,43 @@ impl H2Function {
         self.data.clone()
     }
 
+    #[allow(clippy::expect_used, reason = "byte 0 is validated at parse and on every type change")]
     pub fn function_type(&self) -> FunctionType {
-        FunctionType::from_byte(self.data[0]).expect("checked at parse and on every type change")
+        // data-invariant: byte 0 is checked at parse and on every type change
+        FunctionType::from_byte(self.byte(0)).expect("checked at parse and on every type change")
     }
 
     /// True when the RANGE flag is set: a second graph blended by the second
     /// evaluation input.
     pub fn is_ranged(&self) -> bool {
-        self.data[1] & flags::RANGE != 0
+        self.byte(1) & flags::RANGE != 0
     }
 
     /// Scalar, or how many colors (the flags' high nibble; checked at parse).
+    #[allow(clippy::expect_used, reason = "the color nibble is validated at parse and on every change")]
     pub fn color_graph_type(&self) -> ColorGraphType {
-        ColorGraphType::from_byte(self.data[1] >> flags::COLOR_GRAPH_TYPE_SHIFT)
-            .expect("checked at parse and on every change")
+        let nibble = self.byte(1) >> flags::COLOR_GRAPH_TYPE_SHIFT;
+        // data-invariant: the high nibble is checked at parse and on every change
+        ColorGraphType::from_byte(nibble).expect("checked at parse and on every change")
     }
 
     /// Periodic/transition index (or point count, for spline/multi types) of
     /// `graph` (0 or 1).
     pub fn function_index(&self, graph: usize) -> u8 {
-        self.data[2 + graph.min(1)]
+        self.byte(2 + graph.min(1))
+    }
+
+    /// The byte at `at`; 0 past the end of a short block (parse and
+    /// `ensure_header` keep the header present).
+    fn byte(&self, at: usize) -> u8 {
+        self.data.get(at).copied().unwrap_or(0)
+    }
+
+    /// Set the byte at `at`; past the end of a short block it is dropped.
+    fn set_byte(&mut self, at: usize, value: u8) {
+        if let Some(byte) = self.data.get_mut(at) {
+            *byte = value;
+        }
     }
 
     /// The f32 at byte `offset`; 0.0 past the end of a short block.
@@ -239,7 +256,9 @@ impl H2Function {
         if self.data.len() < offset + 4 {
             self.data.resize(offset + 4, 0);
         }
-        self.data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        if let Some(word) = self.data.get_mut(offset..offset + 4) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
     }
 
     fn put_f32(&mut self, offset: usize, value: f32) {
@@ -560,7 +579,7 @@ impl H2Function {
         if self.function_type() == function_type && self.data.len() == size {
             return;
         }
-        self.data[0] = function_type as u8;
+        self.set_byte(0, function_type as u8);
         self.data.resize(size, 0);
         self.initialize_graphs();
     }
@@ -585,19 +604,19 @@ impl H2Function {
             }
             match function_type {
                 FunctionType::Linear | FunctionType::LinearKey => {
-                    let points = DEFAULT_POINT_COUNT[function_type as usize];
+                    let points = DEFAULT_POINT_COUNT.get(function_type as usize).copied().unwrap_or(0);
                     let step = 1.0 / (points as f32 - 1.0);
                     for i in 0..points {
                         self.put_f32(at(2 * i), i as f32 * step);
                         self.put_f32(at(2 * i + 1), 1.0);
                     }
                 }
-                FunctionType::Spline | FunctionType::Spline2 => self.data[2 + graph] = 4,
+                FunctionType::Spline | FunctionType::Spline2 => self.set_byte(2 + graph, 4),
                 FunctionType::Transition
                 | FunctionType::Periodic
                 | FunctionType::MultiLinearKey
                 | FunctionType::MultiSpline
-                | FunctionType::Exponent => self.data[2 + graph] = 0,
+                | FunctionType::Exponent => self.set_byte(2 + graph, 0),
                 _ => {}
             }
         }
@@ -655,16 +674,16 @@ impl H2Function {
     pub fn set_ranged(&mut self, ranged: bool) {
         self.ensure_header();
         if ranged {
-            self.data[1] |= flags::RANGE;
+            self.set_byte(1, self.byte(1) | flags::RANGE);
         } else {
-            self.data[1] &= !flags::RANGE;
+            self.set_byte(1, self.byte(1) & !flags::RANGE);
         }
     }
 
     /// `set_color_graph_type` (0x810CD0).
     pub fn set_color_graph_type(&mut self, color_graph_type: ColorGraphType) {
         self.ensure_header();
-        self.data[1] = (self.data[1] & 0x0F) | ((color_graph_type as u8) << flags::COLOR_GRAPH_TYPE_SHIFT);
+        self.set_byte(1, (self.byte(1) & 0x0F) | ((color_graph_type as u8) << flags::COLOR_GRAPH_TYPE_SHIFT));
     }
 
     /// `set_color` (0x810C00): logical color `index` → its physical slot.
@@ -713,7 +732,7 @@ impl H2Function {
         if index >= limit {
             return Err(H2FunctionError::InvalidEdit("function index out of range"));
         }
-        self.data[2 + graph] = index;
+        self.set_byte(2 + graph, index);
         Ok(())
     }
 

@@ -167,7 +167,12 @@ impl CurveGraph {
         }
         let mut out = Vec::with_capacity(EDITOR_SIZE);
         layout.write(Endian::Le, &mut out);
-        out.try_into().expect("an editor layout is EDITOR_SIZE bytes")
+        // An editor layout writes exactly EDITOR_SIZE bytes; copy them over.
+        let mut bytes = [0u8; EDITOR_SIZE];
+        for (to, from) in bytes.iter_mut().zip(&out) {
+            *to = *from;
+        }
+        bytes
     }
 
     // -- Navigation (ports `c_multi_part_function_editor`). --
@@ -204,13 +209,13 @@ impl CurveGraph {
             match seg.seg_type {
                 CurveSegmentType::Linear => {
                     if (0..2).contains(&v) {
-                        return Some(seg.points[v as usize]);
+                        return seg.points.get(v as usize).copied();
                     }
                     v -= 1;
                 }
                 CurveSegmentType::Spline | CurveSegmentType::Spline2 => {
                     if (0..4).contains(&v) {
-                        return Some(seg.points[v as usize]);
+                        return seg.points.get(v as usize).copied();
                     }
                     v -= 3;
                 }
@@ -263,13 +268,16 @@ impl CurveGraph {
     /// behaviour of `set_control_point_x/y @0x82e8ffa8 / 0x82e964d8`.
     pub(crate) fn set_control_point(&mut self, index: usize, x: f32, y: f32) {
         for (i, p) in self.point_locations(index) {
-            self.segments[i].points[p] = (x, y);
+            if let Some(point) = self.segments.get_mut(i).and_then(|segment| segment.points.get_mut(p)) {
+                *point = (x, y);
+            }
         }
     }
 
     /// Change a segment's type, adapting its control points: growing Linear →
     /// Spline/Spline2 synthesizes interior handles at 1/3 and 2/3; shrinking to
     /// Linear keeps the endpoints.
+    #[allow(clippy::indexing_slicing, reason = "points is a [_; 4] and point_count() - 1 is at most 3")]
     pub(crate) fn set_segment_type(&mut self, seg: usize, new_type: CurveSegmentType) {
         let Some(s) = self.segments.get_mut(seg) else { return };
         if s.seg_type == new_type {
@@ -305,8 +313,8 @@ impl CurveGraph {
     /// `seg` (both sides of the shared join are updated).
     pub(crate) fn set_join_mode(&mut self, seg: usize, mode: CurvePointMode) {
         let smooth = mode == CurvePointMode::Smooth;
-        if seg < self.segments.len() {
-            self.segments[seg].smooth_left = smooth;
+        if let Some(segment) = self.segments.get_mut(seg) {
+            segment.smooth_left = smooth;
         }
         if seg > 0
             && let Some(prev) = self.segments.get_mut(seg - 1) {
@@ -318,6 +326,7 @@ impl CurveGraph {
     /// into two Linear pieces (max 4 segments). Returns whether a point was
     /// added. Ports the intent of `add_point @0x82e94008` (a linear split;
     /// spline subdivision is a later refinement).
+    #[allow(clippy::indexing_slicing, reason = "i runs below segments.len(), and points is a [_; 4] indexed by point_count() - 1, at most 3")]
     pub(crate) fn insert_point(&mut self, x: f32) -> bool {
         if self.segments.len() >= 4 {
             return false;
@@ -354,6 +363,7 @@ impl CurveGraph {
     /// Delete the graph point `index` by merging the two segments that meet at
     /// it (keeps a minimum of one segment). Ports the intent of
     /// `delete_point @0x82e94c20`.
+    #[allow(clippy::indexing_slicing, reason = "i + 1 runs below segments.len(), and points is a [_; 4] indexed by point_count() - 1, at most 3")]
     pub(crate) fn delete_point(&mut self, index: usize) -> bool {
         if self.segments.len() <= 1 {
             return false;
@@ -386,6 +396,7 @@ impl CurveGraph {
     /// derive corner flags, clamp endpoints to x∈[0,1], enforce monotonic x,
     /// then per-segment compute coefficients and `ending_x` (last = FLT_MAX).
     /// Mirrors `c_multi_part_function_editor::postprocess @0x82e8f0f8`.
+    #[allow(clippy::indexing_slicing, reason = "i runs below n = segments.len(), and points is a [_; 4] indexed by point_count() - 1, at most 3")]
     pub(crate) fn postprocess_to_compact(&mut self) -> Vec<u8> {
         let n = self.segments.len();
         // 1. Corner-flag normalization. The native postprocess
