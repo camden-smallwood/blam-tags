@@ -29,7 +29,7 @@ use flate2::read::ZlibDecoder;
 
 use crate::api::{TagBlock, TagStruct};
 use crate::file::TagFile;
-use crate::typed_enums::{Enum, Flags, SchemaEnum, TagInt};
+use crate::typed_enums::{Enum, Flags, SchemaEnum};
 use xbox360::{EndianSwap, SurfaceDef, TextureType, level_data};
 
 pub mod dds;
@@ -561,14 +561,14 @@ impl BitmapDefinition {
     pub fn from_tag(tag: &TagFile) -> Self {
         let root = tag.root();
         Self {
-            usage: enum_by_name(&root, "Usage"),
-            flags: flags_by_name(&root, "Flags"),
+            usage: root.enum_or_default("Usage"),
+            flags: root.flags_named("Flags").unwrap_or_default(),
             sprite_spacing: root.read_int_any("sprite spacing").unwrap_or(0) as i16,
             bump_height: root.read_real("bump map height").unwrap_or(0.0),
             detail_fade_factor: root.read_real("fade factor").unwrap_or(0.0),
-            curve_override: enum_by_name(&root, "curve mode"),
+            curve_override: root.enum_or_default("curve mode"),
             mipmap_limit: root.read_int_any("max mipmap level").unwrap_or(0) as i8,
-            force_format: enum_by_name(&root, "force bitmap format"),
+            force_format: root.enum_or_default("force bitmap format"),
             usage_overrides: read_usage_overrides(&root),
             sequences: read_sequence_block(root.field("sequences").and_then(|f| f.as_block()).as_ref()),
             manual_sequences: read_sequence_block(
@@ -591,32 +591,6 @@ impl BitmapDefinition {
 /// An image element's `type`, by option name.
 fn texture_type_of(elem: &TagStruct<'_>) -> Option<BitmapType> {
     elem.read_enum_name("type").and_then(|name| BitmapType::from_schema_name(&name))
-}
-
-/// An enum field by its option name; the default where the field is absent
-/// or names an option `T` does not list. Later games add options the typed
-/// enums lack (Reach's and Halo 4's usages, a `Random` swizzle), and
-/// `try_read_enum` panics on those: 2,817 of the six kits' 49,392 bitmaps.
-/// The default is indistinguishable from a real value of that option, so a
-/// caller that must tell "unnamed" apart reads the stored name itself.
-fn enum_by_name<T: SchemaEnum + Default, U: TagInt>(holder: &TagStruct<'_>, name: &str) -> Enum<T, U> {
-    holder
-        .read_enum_name(name)
-        .and_then(|option| T::from_schema_name(&option))
-        .map(Enum::from_variant)
-        .unwrap_or_default()
-}
-
-/// A flags field's set bits by their names, leaving out any `T` does not
-/// list, for the reason [`enum_by_name`] gives.
-fn flags_by_name<T: SchemaEnum, U: TagInt>(holder: &TagStruct<'_>, name: &str) -> Flags<T, U> {
-    let set: Vec<T> = holder
-        .read_flag_names(name)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|(_, option)| T::from_schema_name(option))
-        .collect();
-    Flags::from_slice(&set)
 }
 
 /// The block that describes a tag's images: `bitmaps[]`, unless the PC
@@ -648,16 +622,16 @@ fn read_image_defs(root: &TagStruct<'_>) -> Vec<BitmapImageDef> {
             width: e.read_int_any("width").unwrap_or(0).max(0) as u16,
             height: e.read_int_any("height").unwrap_or(0).max(0) as u16,
             depth: e.read_int_any("depth").unwrap_or(1).max(0) as u8,
-            more_flags: flags_by_name(&e, "more flags"),
-            bitmap_type: enum_by_name(&e, "type"),
+            more_flags: e.flags_named("more flags").unwrap_or_default(),
+            bitmap_type: e.enum_or_default("type"),
             format: e.read_enum_name("format").and_then(|n| BitmapFormat::from_schema_name(&n)),
-            flags: flags_by_name(&e, "flags"),
+            flags: e.flags_named("flags").unwrap_or_default(),
             registration_point: match e.field("registration point").and_then(|f| f.value()) {
                 Some(crate::fields::TagFieldData::Point2d(p)) => p,
                 _ => crate::math::Point2d::default(),
             },
             mipmap_count_excluding_highest: e.read_int_any("mipmap count").unwrap_or(0) as i8,
-            curve: enum_by_name(&e, "curve"),
+            curve: e.enum_or_default("curve"),
             interleaved_interop_index: e.read_int_any("interleaved interop").unwrap_or(-1) as i8,
             interleaved_texture_index: e.read_int_any("interleaved texture index").unwrap_or(0) as i8,
             pixels_offset: e.read_int_any("pixels offset").unwrap_or(0) as i32,
@@ -676,21 +650,21 @@ fn read_usage_overrides(root: &TagStruct<'_>) -> Vec<BitmapUsageOverride> {
         let Some(e) = block.element(i) else { continue };
         out.push(BitmapUsageOverride {
             source_gamma: e.read_real("source gamma").unwrap_or(0.0),
-            bitmap_curve: enum_by_name(&e, "bitmap curve"),
-            flags: flags_by_name(&e, "flags"),
-            slicer: enum_by_name(&e, "slicer"),
-            dicer_flags: flags_by_name(&e, "dicer flags"),
-            packer: enum_by_name(&e, "packer"),
-            bitmap_type: enum_by_name(&e, "type"),
+            bitmap_curve: e.enum_or_default("bitmap curve"),
+            flags: e.flags_named("flags").unwrap_or_default(),
+            slicer: e.enum_or_default("slicer"),
+            dicer_flags: e.flags_named("dicer flags").unwrap_or_default(),
+            packer: e.enum_or_default("packer"),
+            bitmap_type: e.enum_or_default("type"),
             mipmap_limit: e.read_int_any("mipmap limit").unwrap_or(0) as i16,
-            downsample_filter: enum_by_name(&e, "downsample filter"),
-            downsample_flags: flags_by_name(&e, "downsample flags"),
+            downsample_filter: e.enum_or_default("downsample filter"),
+            downsample_flags: e.flags_named("downsample flags").unwrap_or_default(),
             sprite_background_color: e.read_rgb("sprite background color"),
-            swizzle_red: enum_by_name(&e, "swizzle red"),
-            swizzle_green: enum_by_name(&e, "swizzle green"),
-            swizzle_blue: enum_by_name(&e, "swizzle blue"),
-            swizzle_alpha: enum_by_name(&e, "swizzle alpha"),
-            bitmap_format: enum_by_name(&e, "bitmap format"),
+            swizzle_red: e.enum_or_default("swizzle red"),
+            swizzle_green: e.enum_or_default("swizzle green"),
+            swizzle_blue: e.enum_or_default("swizzle blue"),
+            swizzle_alpha: e.enum_or_default("swizzle alpha"),
+            bitmap_format: e.enum_or_default("bitmap format"),
         });
     }
     out
@@ -726,7 +700,7 @@ fn resolve_image_pixels<'a>(
     use std::borrow::Cow;
     match *source {
         PixelSource::Xenon { hardware_textures, inline } => {
-            let more_flags: Flags<BitmapMoreFlags, u8> = flags_by_name(&elem, "more flags");
+            let more_flags: Flags<BitmapMoreFlags, u8> = elem.flags_named("more flags").unwrap_or_default();
             if more_flags.contains(BitmapMoreFlags::X360Interleaved) {
                 return Err(BitmapError::X360Unsupported("interleaved textures"));
             }
@@ -815,7 +789,7 @@ fn surface_def(elem: TagStruct<'_>) -> Result<SurfaceDef, BitmapError> {
     };
 
     let more_flags: Flags<BitmapMoreFlags, u8> =
-        flags_by_name(&elem, "more flags");
+        elem.flags_named("more flags").unwrap_or_default();
 
     Ok(SurfaceDef {
         width: elem.read_int_any("width").unwrap_or(0).max(0) as u32,
