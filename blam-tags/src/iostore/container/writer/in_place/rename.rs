@@ -348,7 +348,7 @@ fn resolve_package_rename(
         Some(bytes) => bytes.to_vec(),
         None => archive.read_chunk(bundle_index)?,
     };
-    {
+    let bundle_header = {
         use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
         let header = FZenPackageHeader::deserialize(
             &mut Cursor::new(&bundle_bytes),
@@ -366,7 +366,8 @@ fn resolve_package_rename(
                 "the package to rename names a different package",
             ));
         }
-    }
+        header
+    };
 
     // A replacement body must name exactly one chunk, or "the new length" does
     // not say which one changed.
@@ -525,9 +526,18 @@ fn resolve_package_rename(
     // its store entry would silently drop every shader map hash it had.
     // Anything that pointed at the old id follows it, so a package can be
     // renamed more than once.
-    let store = container_header
+    let mut store = container_header
         .rename_package(request.old_package_path, new_id, request.redirect)
         .map_err(|e| IoStoreError::package_because("the package store refused the rename", e))?;
+    // A replacement bundle is a rebuilt package, whose imports may differ from
+    // the stored ones; keeping the old entry would leave a new import
+    // undeclared and unresolvable.
+    if request.replacement_export_bundle.is_some() {
+        store = StoreEntry::rebuilt_from(&bundle_header, &store);
+        container_header
+            .replace_store_entry(new_id, store.clone())
+            .map_err(|e| IoStoreError::package_because("the package store refused the rebuilt entry", e))?;
+    }
     let expected_package_ids: BTreeSet<FPackageId> = container_header.package_ids().collect();
     let header_bytes = serialize_aligned_container_header(&container_header)?;
 

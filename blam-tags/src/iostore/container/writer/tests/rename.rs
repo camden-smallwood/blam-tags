@@ -729,3 +729,64 @@ fn a_folder_move_whose_tail_cut_lands_inside_a_character_is_refused_not_a_panic(
     // The one-byte tail `x` puts the cut in the middle of the two-byte `é`.
     assert!(rename_entry_path("Aé/Mesh.uasset", "/Game/x/Mesh", "/Game/y/Mesh").is_err());
 }
+
+/// A rename that carries a rebuilt export bundle installs the rebuilt
+/// package's imports, not the old entry's: an import the edit added must be
+/// declared in the store or the game cannot resolve it. The shader map hashes,
+/// which a UE 5.5 package does not carry, come across from the old entry.
+#[test]
+fn renaming_with_a_rebuilt_bundle_declares_its_imports() {
+    use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
+    use crate::iostore::package::builder::{read_payloads, write_package};
+
+    let (utoc, source_uasset, source_header, _, _, _) = duplicate_fixture("rename-rebuilt", true, true);
+    let old_package = source_header.package_name();
+    let new_package = "/Game/Tags/Fixture/rebuilt-leading-empty";
+    let added_name = "/Game/Tags/Fixture/newly-imported";
+    let added_import = FPackageId::from_name(added_name);
+
+    let mut rebuilt_header = FZenPackageHeader::deserialize(
+        &mut Cursor::new(&source_uasset),
+        None,
+        CE_TOC_VERSION,
+        CE_CONTAINER_HEADER_VERSION,
+        None,
+    )
+    .expect("parse the source");
+    let payloads = read_payloads(&rebuilt_header, &source_uasset).expect("payloads");
+    // A 5.5 package declares its imports by name; the ids derive from them.
+    rebuilt_header.imported_package_names.push(added_name.to_string());
+    rebuilt_header.imported_packages.push(added_import);
+    let (rebuilt, _) = write_package(&rebuilt_header, &payloads, CE_CONTAINER_HEADER_VERSION)
+        .expect("rebuild with an extra import");
+
+    let archive = IoStoreArchive::open(&utoc).expect("open fixture");
+    let before = container_header_of(&archive)
+        .store_entry(FPackageId::from_name(&old_package))
+        .cloned()
+        .expect("the fixture's entry");
+    assert!(!before.imported_packages.contains(&added_import));
+    rename_package_in_place_with(
+        &archive,
+        &utoc,
+        &InPlacePackageRename {
+            replacement_export_bundle: Some(&rebuilt),
+            ..rename_request(&old_package, new_package)
+        },
+    )
+    .expect("rename with a rebuilt bundle");
+    drop(archive);
+
+    let reopened = IoStoreArchive::open(&utoc).expect("reopen");
+    let saved = container_header_of(&reopened)
+        .store_entry(FPackageId::from_name(new_package))
+        .cloned()
+        .expect("the renamed entry");
+    drop(reopened);
+    assert_eq!(saved.imported_packages, rebuilt_header.imported_packages);
+    assert!(saved.imported_packages.contains(&added_import), "the added import was not declared");
+    assert_eq!(saved.shader_map_hashes, before.shader_map_hashes);
+    for extension in ["utoc", "ucas", "pak"] {
+        let _ = std::fs::remove_file(utoc.with_extension(extension));
+    }
+}

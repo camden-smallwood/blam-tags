@@ -667,6 +667,26 @@ pub struct StoreEntry {
 }
 
 impl StoreEntry {
+    /// The entry a rebuilt package needs, given the one it is replacing.
+    ///
+    /// The imports are the rebuilt package's own: an edit that adds an import
+    /// must declare it here, or the game cannot resolve it. Shader map hashes
+    /// are not in a UE 5.5 package at all — they live only in the store — so
+    /// the previous entry's are carried unless the rebuilt header has its own.
+    /// Everything else is carried from `previous`; at the container header
+    /// version Campaign Evolved ships, nothing else is stored.
+    pub fn rebuilt_from(header: &crate::iostore::zen::FZenPackageHeader, previous: &StoreEntry) -> StoreEntry {
+        StoreEntry {
+            imported_packages: header.imported_packages.clone(),
+            shader_map_hashes: if header.shader_map_hashes.is_empty() {
+                previous.shader_map_hashes.clone()
+            } else {
+                header.shader_map_hashes.clone()
+            },
+            ..previous.clone()
+        }
+    }
+
     /// This entry as a container header of `version` reads it back: the
     /// fields that version does not write come back as zero or empty, as
     /// `FFilePackageStoreEntry::serialize` and `deserialize` decide.
