@@ -299,28 +299,13 @@ mod tests {
             ..category_marker(&category, RenderMethodParameterType::Int, 0)
         };
         let rm = RenderMethod {
-            definition_path: String::new(),
-            version: 9,
-            reference: None,
-            is_template: false,
-            locked_options: 0,
-            locked_parameters: Vec::new(),
-            options: Vec::new(),
             parameters: vec![RenderMethodParameter {
                 parameter_name: "count".to_owned(),
                 parameter_type: Some(Enum::from_variant(RenderMethodParameterType::Int)),
                 int_parameter: 16_777_217,
                 ..Default::default()
             }],
-            postprocess_definition: None,
-            flags: Default::default(),
-            sort_layer: Default::default(),
-            runtime_flags: Default::default(),
-            custom_fog_setting_index: 0,
-            prediction_atom_index: 0,
-            group_tag: 0,
-            class: Default::default(),
-            material_names: Vec::new(),
+            ..super::super::fixtures::method(&[])
         };
         match resolve_one(&rm, &op).source {
             ParameterSource::Inline(ResolvedValue::Int(value)) => assert_eq!(value, 16_777_217),

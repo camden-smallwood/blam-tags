@@ -406,7 +406,7 @@ pub struct RenderMethodOption {
 /// One row of the rmdf categories block. Names a category (e.g.,
 /// "albedo") and lists the option choices available for it; each
 /// option links to an `rmop`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RenderMethodDefinitionCategory {
     pub category_name: String,
     pub vertex_function: String,
@@ -414,7 +414,7 @@ pub struct RenderMethodDefinitionCategory {
     pub options: Vec<RenderMethodDefinitionCategoryOption>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RenderMethodDefinitionCategoryOption {
     pub option_name: String,
     /// Path to the `rmop` tag declaring this option's parameters.
@@ -424,7 +424,7 @@ pub struct RenderMethodDefinitionCategoryOption {
 }
 
 /// rmdf top level. Mirrors `c_render_method_definition` (92 bytes).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RenderMethodDefinition {
     pub global_options_path: String,
     pub categories: Vec<RenderMethodDefinitionCategory>,
@@ -443,7 +443,7 @@ pub struct RenderMethodDefinition {
 /// Subclasses (rmsh, rmtr, rmw, etc.) prepend their own struct on the
 /// outside; the `c_render_method` portion is parsed from the inner
 /// `render_method` struct field. This loader takes either form.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RenderMethod {
     pub definition_path: String,
     /// The tag's `version`: Reach's `shader` group runs

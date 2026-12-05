@@ -447,4 +447,82 @@ mod tests {
         bytes[4..8].copy_from_slice(&0.25f32.to_le_bytes());
         assert_eq!(constant(0.25).to_bytes(), bytes);
     }
+
+    fn real(name: &str, value: f32) -> RenderMethodParameter {
+        RenderMethodParameter {
+            parameter_name: name.to_owned(),
+            parameter_type: kind_of(RenderMethodParameterType::Real),
+            real_parameter: value,
+            ..Default::default()
+        }
+    }
+
+    fn at_version(version: u8, options: &[i16], parameters: Vec<RenderMethodParameter>) -> RenderMethod {
+        RenderMethod { version, parameters, ..crate::render_method::fixtures::method(options) }
+    }
+
+    /// Step 6/7 to 8: `misc` option 3 becomes 1, any other set option 0, and
+    /// an unset one (-1) stays unset.
+    #[test]
+    fn the_misc_option_is_renumbered_from_version_six() {
+        use crate::render_method::fixtures::category;
+        let definition = RenderMethodDefinition {
+            categories: vec![category("albedo", &["default"]), category("misc", &["a", "b", "c", "d"])],
+            ..Default::default()
+        };
+        for (before, after) in [(3, 1), (1, 0), (2, 0), (0, 0), (-1, -1)] {
+            for version in [6, 7] {
+                let mut shader = at_version(version, &[0, before], Vec::new());
+                shader.version_update(&definition);
+                assert_eq!(shader.options, [0, after], "misc {before} at version {version}");
+                assert_eq!(shader.version, SHADER_VERSION);
+            }
+        }
+        // A version-8 shader's misc is already current.
+        let mut current = at_version(8, &[0, 3], Vec::new());
+        current.version_update(&definition);
+        assert_eq!(current.options, [0, 3]);
+    }
+
+    /// Step 5 to 6: a bitmap flagged 0x20 has its sharpen mode moved up past
+    /// the eight modes inserted ahead of it; an unflagged one keeps its own.
+    #[test]
+    fn a_flagged_bitmaps_sharpen_mode_moves_up_by_eight() {
+        let bitmap = |flags: i16| RenderMethodParameter {
+            parameter_type: kind_of(RenderMethodParameterType::Bitmap),
+            bitmap_flags: flags,
+            bitmap_sharpen_mode: 2,
+            ..Default::default()
+        };
+        let mut shader = at_version(5, &[], vec![bitmap(0x20), bitmap(0)]);
+        shader.version_update(&RenderMethodDefinition::default());
+        assert_eq!(shader.parameters[0].bitmap_sharpen_mode, 10);
+        assert_eq!(shader.parameters[1].bitmap_sharpen_mode, 2);
+    }
+
+    /// Step 4 to 5: `area_specular_contribution` is divided by pi, and its
+    /// first function becomes a constant of the old value over pi.
+    #[test]
+    fn area_specular_contribution_is_divided_by_pi() {
+        let pi = std::f32::consts::PI;
+        let mut shader = at_version(4, &[], vec![real("area_specular_contribution", pi)]);
+        shader.version_update(&RenderMethodDefinition::default());
+        let parameter = &shader.parameters[0];
+        assert!((parameter.real_parameter - 1.0).abs() < 1e-6);
+        assert_eq!(parameter.animated_parameters.len(), 1);
+        let function = parameter.animated_parameters[0].function.as_ref().unwrap();
+        assert!((evaluate(function) - 1.0).abs() < 1e-6);
+    }
+
+    /// Step 8 to 9: the two roughness reals gain a constant function of
+    /// their stored value when they have none.
+    #[test]
+    fn version_eight_roughness_reals_gain_a_constant_function() {
+        let mut shader = at_version(8, &[], vec![real("analytical_roughness", 0.25), real("env_roughness_offset", 0.5)]);
+        shader.version_update(&RenderMethodDefinition::default());
+        for (parameter, value) in shader.parameters.iter().zip([0.25, 0.5]) {
+            let function = parameter.animated_parameters[0].function.as_ref().unwrap();
+            assert!((evaluate(function) - value).abs() < 1e-6, "{}", parameter.parameter_name);
+        }
+    }
 }
