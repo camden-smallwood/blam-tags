@@ -12,6 +12,9 @@
 //! sub-editor `postprocess` routines (linear @0x82e8df00, spline @0x82e8e018,
 //! spline2 @0x82e8e778).
 
+use crate::io::Endian;
+use crate::io::slice::{f32_at, i32_at, u8_at};
+
 /// Foundation segment types (`FunctionEditorSegmentType`). The compact stores
 /// these as the function-type bytes Linear=4, Spline=7, Spline2=10.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,23 +90,21 @@ impl CurveGraph {
         if b.len() < EDITOR_SIZE {
             return None;
         }
-        let count = i32::from_le_bytes(b[0..4].try_into().ok()?);
+        let count = i32_at(b, 0, Endian::Le).ok()?;
         if !(1..=4).contains(&count) {
             return None;
         }
+        let float = |at: usize| f32_at(b, at, Endian::Le).ok();
         let mut segments = Vec::with_capacity(count as usize);
         for i in 0..count as usize {
             let base = 4 + i * EDITOR_PART_STRIDE;
-            let seg_type = CurveSegmentType::from_type_byte(b[base])?;
-            let smooth_left = b[base + 1] != 0;
-            let smooth_right = b[base + 2] != 0;
+            let seg_type = CurveSegmentType::from_type_byte(u8_at(b, base).ok()?)?;
+            let smooth_left = u8_at(b, base + 1).ok()? != 0;
+            let smooth_right = u8_at(b, base + 2).ok()? != 0;
             let mut points = [(0.0f32, 0.0f32); 4];
             for (p, pt) in points.iter_mut().enumerate() {
                 let o = base + 4 + p * 8;
-                *pt = (
-                    f32::from_le_bytes(b[o..o + 4].try_into().ok()?),
-                    f32::from_le_bytes(b[o + 4..o + 8].try_into().ok()?),
-                );
+                *pt = (float(o)?, float(o + 4)?);
             }
             segments.push(CurveSegment {
                 seg_type,
