@@ -7,7 +7,8 @@ use crate::iostore::package::cityhash::container_id_from_name;
 use crate::iostore::package::ue_types::{FIoContainerId, FPackageId};
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use super::{CHUNK_TYPE_CONTAINER_HEADER, atomic_replace_file, make_chunk_id};
+use super::{CHUNK_TYPE_CONTAINER_HEADER, make_chunk_id};
+use super::in_place::atomic_replace_file;
 
 const COMPRESSION_BLOCK_SIZE: u64 = 0x10000;
 const HEADER_SIZE: usize = 144;

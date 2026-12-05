@@ -1,5 +1,12 @@
 use super::*;
 use super::directory_index::{encode_directory_fstring, serialize_directory_index};
+use super::in_place::{
+    DuplicateFailurePoint, InPlacePackageRename, InPlaceTagDeletion, InPlaceTagDuplicate,
+    InPlaceTagRename, delete_tag_in_place_with, delete_tag_in_place_with_failure_for_test,
+    duplicate_tag_in_place_with, duplicate_tag_in_place_with_failure_for_test,
+    rename_package_in_place_with, rename_package_in_place_with_failure_for_test,
+    rename_tag_in_place_with, restore_original_toc,
+};
 use super::override_writer::{OverrideContainerWriter, empty_pak_stub, patch_uasset_serial_size};
 use super::toc::{
     ExistingTocReplacement, FLAG_TOC_ENCRYPTED, FLAG_TOC_SIGNED, NewTocChunk, ParsedToc,

@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use super::in_place::{InPlacePackageRename, rename_package_in_place_with};
 
 fn utocs_under(root: &str) -> Vec<PathBuf> {
     let mut utocs: Vec<PathBuf> = std::fs::read_dir(root)
