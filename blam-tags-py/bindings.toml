@@ -303,6 +303,14 @@ reason = "Rust typing helpers over schema enums; Python sets enums by name"
 strategy = "skip"
 reason = "filesystem and definitions-folder helpers; Python has pathlib"
 
+[module.fs]
+strategy = "skip"
+reason = "a folder walker; Python has os.walk and pathlib"
+
+[module.import_info]
+strategy = "skip"
+reason = "not bound yet: ImportFile borrows its tag's struct; TagFile.import_info reaches the same rows"
+
 [module.ass_parse]
 strategy = "skip"
 reason = "text parser behind `ass`; bound with it"

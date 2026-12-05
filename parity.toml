@@ -115,7 +115,7 @@ gap = "Geometry extraction (modules `extract`, `jms`) is not bound."
 gap = "Data-field extraction (module `extract`) is not bound."
 
 [cli.extract-import-info]
-gap = "Import-info extraction (module `extract`) is not bound."
+gap = "Import-info extraction (module `import_info`) is not bound."
 
 [cli.list-animations]
 gap = "Animation graphs (module `animation`) are not bound."
