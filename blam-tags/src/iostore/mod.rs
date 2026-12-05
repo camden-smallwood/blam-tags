@@ -65,6 +65,11 @@ use container::toc::{Toc, TocBlock};
 /// Lowest IoStore version we parse (`ReplaceIoChunkHashWithIoHash`).
 const MIN_VERSION: u8 = container::toc::MIN_TOC_VERSION;
 
+/// The prefix sizes [`IoStoreArchive::read_zen_header`] tries, smallest
+/// first, before reading a whole package. 64 KiB holds nearly every CE
+/// header; 1 MiB holds the large Blueprint and level ones.
+pub const ZEN_HEADER_PREFIXES: [usize; 2] = [64 * 1024, 1024 * 1024];
+
 /// Errors from opening or reading an IoStore container.
 #[derive(Debug)]
 pub enum IoStoreError {
@@ -570,6 +575,30 @@ impl IoStoreArchive {
         self.read_chunk(self.entries[idx].chunk_index)
     }
 
+    /// The Zen header of the package at `path`, decompressing as little of
+    /// it as will do.
+    ///
+    /// The header sits at the front of the package, so this decodes the first
+    /// [`ZEN_HEADER_PREFIXES`] bytes in turn and stops at the first prefix the
+    /// header parses from. A prefix shorter than asked for is the whole
+    /// package, so its error stands; a header longer than every prefix is
+    /// read from the whole package.
+    pub fn read_zen_header(&self, path: &str) -> Result<zen::FZenPackageHeader> {
+        let parse = |bytes: &[u8]| {
+            zen::FZenPackageHeader::from_ce_bytes(bytes)
+                .map_err(|error| IoStoreError::PackageCause { what: "zen package header", cause: error.to_string() })
+        };
+        for max_bytes in ZEN_HEADER_PREFIXES {
+            let prefix = self.read_prefix(path, max_bytes)?;
+            match parse(&prefix) {
+                Ok(header) => return Ok(header),
+                Err(error) if prefix.len() < max_bytes => return Err(error),
+                Err(_) => {}
+            }
+        }
+        parse(&self.read(path)?)
+    }
+
     /// The raw 12-byte `FIoChunkId` for a TOC chunk index. Used to reuse an
     /// original chunk's id when authoring an override container.
     pub fn chunk_id(&self, chunk_index: u32) -> Result<FIoChunkId> {
@@ -994,6 +1023,27 @@ mod tests {
             }
         }
         assert!(tags > 400, "expected the sample to contain real tags, got {tags}");
+    }
+
+    /// The prefix ladder reads the same header as the whole package does,
+    /// and a missing path is an error rather than an empty header.
+    #[test]
+    fn a_zen_header_read_from_a_prefix_matches_the_whole_package() {
+        let Some(pak0) = pak0() else {
+            eprintln!("skipped: no BLAM_TEST_CE_PAK0");
+            return;
+        };
+        let archive = IoStoreArchive::open(&pak0).expect("open pakchunk0");
+        let packages: Vec<&Entry> = archive.entries().iter().filter(|e| e.path.ends_with(".uasset")).take(300).collect();
+        assert!(packages.len() > 100, "expected many packages");
+        for entry in packages {
+            let whole = zen::FZenPackageHeader::from_ce_bytes(&archive.read(&entry.path).expect("read")).expect("parse whole");
+            let ladder = archive.read_zen_header(&entry.path).expect("read header");
+            assert_eq!(ladder.name_map.copy_raw_names(), whole.name_map.copy_raw_names(), "{}", entry.path);
+            assert_eq!(ladder.export_map.len(), whole.export_map.len(), "{}", entry.path);
+            assert_eq!(ladder.summary, whole.summary, "{}", entry.path);
+        }
+        assert!(matches!(archive.read_zen_header("no/such/package.uasset"), Err(IoStoreError::NotFound(_))));
     }
 }
 

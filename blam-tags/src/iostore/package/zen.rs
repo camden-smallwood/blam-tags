@@ -2,7 +2,7 @@
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::str::FromStr;
 use strum::FromRepr;
 
@@ -851,6 +851,14 @@ pub struct FZenPackageHeader {
     pub cell_export_map: Vec<FCellExportMapEntry>,
 }
 impl FZenPackageHeader {
+    /// A Campaign Evolved package's header from its bytes (the whole package
+    /// or a prefix that holds the header): [`Self::deserialize`] with CE's
+    /// TOC and container-header versions, so callers need not name them.
+    pub fn from_ce_bytes(bytes: &[u8]) -> Result<Self> {
+        use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
+        Self::deserialize(&mut Cursor::new(bytes), None, CE_TOC_VERSION, CE_CONTAINER_HEADER_VERSION, None)
+    }
+
     /// `export`'s serialized bytes within `bytes`, the whole package: `None`
     /// when its offset and size, which come from package data, run past
     /// `bytes` or overflow.
