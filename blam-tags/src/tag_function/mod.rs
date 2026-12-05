@@ -63,7 +63,7 @@ use crate::math::RealRgbColor;
 /// 11 function types defined in Halo's `e_function_type` enum
 /// (Ares `function_definitions.h:26-41`).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::FromRepr)]
 pub enum FunctionType {
     Identity        = 0,
     Constant        = 1,
@@ -105,21 +105,9 @@ impl FunctionType {
         }
     }
 
+    /// The type a header's first byte names, or `None` past the eleven.
     pub fn from_byte(b: u8) -> Option<Self> {
-        Some(match b {
-            0 => Self::Identity,
-            1 => Self::Constant,
-            2 => Self::Transition,
-            3 => Self::Periodic,
-            4 => Self::Linear,
-            5 => Self::LinearKey,
-            6 => Self::MultiLinearKey,
-            7 => Self::Spline,
-            8 => Self::MultiSpline,
-            9 => Self::Exponent,
-            10 => Self::Spline2,
-            _ => return None,
-        })
+        Self::from_repr(b)
     }
 }
 
@@ -149,7 +137,7 @@ impl FunctionFlags {
 /// When non-Scalar, the union at bytes 4-19 holds 4 ARGB u32s instead
 /// of clamp_range floats.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::FromRepr)]
 pub enum ColorGraphType {
     Scalar     = 0,
     OneColor   = 1,
@@ -159,15 +147,9 @@ pub enum ColorGraphType {
 }
 
 impl ColorGraphType {
+    /// The graph type a header's third byte names, or `None` past the five.
     pub fn from_byte(b: u8) -> Option<Self> {
-        Some(match b {
-            0 => Self::Scalar,
-            1 => Self::OneColor,
-            2 => Self::TwoColor,
-            3 => Self::ThreeColor,
-            4 => Self::FourColor,
-            _ => return None,
-        })
+        Self::from_repr(b)
     }
 }
 
