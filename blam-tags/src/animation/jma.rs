@@ -467,11 +467,7 @@ fn compose_frame_bone(
     let s = transform.scale;
 
     if kind.folds_movement() && bone_idx == 0 {
-        t = RealPoint3d {
-            x: t.x + accumulated_translation.x,
-            y: t.y + accumulated_translation.y,
-            z: t.z + accumulated_translation.z,
-        };
+        t = t + accumulated_translation.as_vector();
         q = accumulated_rotation * q;
     }
 
