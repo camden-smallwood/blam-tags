@@ -2808,10 +2808,7 @@ fn analyze_conversion_inner(
 fn render_method_option_counts(tag: &TagFile) -> HashMap<String, usize> {
     fn walk(value: TagStruct<'_>, prefix: &str, out: &mut HashMap<String, usize>) {
         if is_render_method_struct(value)
-            && let Some(options) = value
-                .fields()
-                .find(|field| clean_field_key(field.name()) == "options")
-                .and_then(|field| field.as_block())
+            && let Some(options) = field_by_key(value, "options").and_then(|field| field.as_block())
             {
                 out.insert(prefix.to_owned(), options.len());
             }
@@ -2879,10 +2876,7 @@ fn restore_render_method_option_slots(
     ) {
         if is_render_method_struct(value.as_ref())
             && let Some(&wanted) = counts.get(prefix) {
-                let ordinal = value
-                    .as_ref()
-                    .fields()
-                    .position(|field| clean_field_key(field.name()) == "options");
+                let ordinal = field_ordinal_by_key(value.as_ref(), "options");
                 if let Some(ordinal) = ordinal
                     && let Some(mut field) = value.field_at_mut(ordinal)
                         && let Some(mut options) = field.as_block_mut() {
@@ -3005,11 +2999,7 @@ const DEFAULT_MATERIALS: &[(&str, &str, &str)] = &[
 /// shader` alone is not distinctive enough to blanket-match on, and the group is
 /// not the right key when the same struct appears in several.
 fn is_material_struct(value: TagStruct<'_>) -> bool {
-    let has = |name: &str| {
-        value
-            .fields()
-            .any(|field| clean_field_key(field.name()) == name)
-    };
+    let has = |name: &str| field_by_key(value, name).is_some();
     has("material shader") && has("material parameters") && has("physics material name")
 }
 
@@ -3054,10 +3044,7 @@ fn apply_default_material(target: &mut TagFile, context: &mut ConversionContext<
         applied: &mut usize,
     ) {
         if is_material_struct(value.as_ref()) {
-            let shader_ordinal = value
-                .as_ref()
-                .fields()
-                .position(|field| clean_field_key(field.name()) == "material shader");
+            let shader_ordinal = field_ordinal_by_key(value.as_ref(), "material shader");
             if let Some(ordinal) = shader_ordinal
                 && let Some(mut shader) = value.field_at_mut(ordinal) {
                     let empty = match shader.as_ref().value() {
@@ -3140,9 +3127,7 @@ fn apply_default_material(target: &mut TagFile, context: &mut ConversionContext<
 fn report_materials_without_a_shader(target: &TagFile, context: &mut ConversionContext<'_>) {
     fn walk(value: TagStruct<'_>, prefix: &str, empty: &mut Vec<String>) {
         if is_material_struct(value) {
-            let shader = value
-                .fields()
-                .find(|field| clean_field_key(field.name()) == "material shader")
+            let shader = field_by_key(value, "material shader")
                 .and_then(|field| match field.value() {
                     Some(TagFieldData::TagReference(reference)) => reference
                         .group_tag_and_name
@@ -3370,11 +3355,7 @@ fn inferred_parameter_type(fields: &[(String, TagFieldData)]) -> Option<String> 
 /// field's own option list, never by a remembered index. Leaves the field as
 /// it is when it has no such option.
 fn set_named_enum_option(element: &mut TagStructMut<'_>, key: &str, option: &str) {
-    let Some(ordinal) = element
-        .as_ref()
-        .fields()
-        .position(|field| clean_field_key(field.name()) == key)
-    else {
+    let Some(ordinal) = field_ordinal_by_key(element.as_ref(), key) else {
         return;
     };
     let Some(mut field) = element.field_at_mut(ordinal) else {
@@ -3437,10 +3418,7 @@ fn squashed_parameter_name(name: &str) -> String {
 
 /// Every element of `block_name`, as its parameter name plus its field values.
 fn parameter_elements(value: TagStruct<'_>, block_name: &str) -> Vec<ParameterFields> {
-    let Some(block) = value
-        .fields()
-        .find(|field| clean_field_key(field.name()) == block_name)
-        .and_then(|field| field.as_block())
+    let Some(block) = field_by_key(value, block_name).and_then(|field| field.as_block())
     else {
         return Vec::new();
     };
@@ -3627,11 +3605,7 @@ fn seed_material_parameters(
                 .fields()
                 .nth(material_ordinal)
                 .and_then(|field| field.as_struct())
-                .and_then(|material| {
-                    material
-                        .fields()
-                        .find(|field| clean_field_key(field.name()) == "material shader")
-                })
+                .and_then(|material| field_by_key(material, "material shader"))
                 .and_then(|field| match field.value() {
                     Some(TagFieldData::TagReference(reference)) => {
                         reference.group_tag_and_name.map(|(_, path)| path)
@@ -3669,10 +3643,7 @@ fn seed_material_parameters(
                     && let Some(mut field) = value.field_at_mut(material_ordinal)
                     && let Some(mut material) = field.as_struct_mut()
                 {
-                    let block_ordinal = material
-                        .as_ref()
-                        .fields()
-                        .position(|field| clean_field_key(field.name()) == "material parameters");
+                    let block_ordinal = field_ordinal_by_key(material.as_ref(), "material parameters");
                     if let Some(block_ordinal) = block_ordinal
                         && let Some(mut block_field) = material.field_at_mut(block_ordinal)
                         && let Some(mut block) = block_field.as_block_mut()
@@ -3828,11 +3799,7 @@ fn collect_render_parameters(
 /// most of their fields but not all, and a field the material's element does not
 /// have is one the material shader has no use for.
 fn set_named_field(element: &mut TagStructMut<'_>, key: &str, data: TagFieldData) {
-    let Some(ordinal) = element
-        .as_ref()
-        .fields()
-        .position(|field| clean_field_key(field.name()) == key)
-    else {
+    let Some(ordinal) = field_ordinal_by_key(element.as_ref(), key) else {
         return;
     };
     if let Some(mut field) = element.field_at_mut(ordinal) {
@@ -3931,10 +3898,7 @@ fn strip_cross_engine_scripts(target: &mut TagFile, context: &mut ConversionCont
     if emptied.is_empty() {
         return;
     }
-    let sources = target
-        .root()
-        .fields()
-        .find(|field| clean_field_key(field.name()) == "source files")
+    let sources = field_by_key(target.root(), "source files")
         .and_then(|field| field.as_block())
         .map(|block| block.len())
         .unwrap_or(0);
@@ -4161,10 +4125,7 @@ fn validate_critical_runtime_safety(
 
 fn struct_at_path<'a>(mut structure: TagStruct<'a>, path: &str) -> Option<TagStruct<'a>> {
     for component in path.split('/').filter(|component| !component.is_empty()) {
-        structure = structure
-            .fields()
-            .find(|field| clean_field_key(field.name()) == clean_field_key(component))?
-            .as_struct()?;
+        structure = field_by_key(structure, component)?.as_struct()?;
     }
     Some(structure)
 }
@@ -4192,12 +4153,7 @@ fn convert_to_struct_path(
         return true;
     };
     let remainder = components.collect::<Vec<_>>().join("/");
-    let ordinal = target
-        .as_ref()
-        .fields()
-        .enumerate()
-        .find(|(_, field)| clean_field_key(field.name()) == clean_field_key(component))
-        .map(|(ordinal, _)| ordinal);
+    let ordinal = field_ordinal_by_key(target.as_ref(), component);
     let Some(ordinal) = ordinal else {
         return false;
     };
@@ -5602,25 +5558,19 @@ fn convert_weapon_melee_layout(
 
 type ReferencePair = (Option<(u32, String)>, Option<(u32, String)>);
 
+/// The ordinal of `structure`'s first field whose [`clean_field_key`] is
+/// `key`'s, as `TagStructMut::field_at_mut` takes it.
 fn field_ordinal_by_key(structure: TagStruct<'_>, key: &str) -> Option<usize> {
-    structure
-        .fields()
-        .enumerate()
-        .find(|(_, field)| clean_field_key(field.name()) == clean_field_key(key))
-        .map(|(ordinal, _)| ordinal)
+    let key = clean_field_key(key);
+    structure.fields().position(|field| clean_field_key(field.name()) == key)
 }
 
 fn struct_field_by_key<'a>(structure: TagStruct<'a>, key: &str) -> Option<TagStruct<'a>> {
-    structure
-        .fields()
-        .find(|field| clean_field_key(field.name()) == clean_field_key(key))?
-        .as_struct()
+    field_by_key(structure, key)?.as_struct()
 }
 
 fn reference_by_key(structure: TagStruct<'_>, key: &str) -> Option<(u32, String)> {
-    let field = structure
-        .fields()
-        .find(|field| clean_field_key(field.name()) == clean_field_key(key))?;
+    let field = field_by_key(structure, key)?;
     let TagFieldData::TagReference(reference) = field.value()? else {
         return None;
     };
@@ -5793,10 +5743,7 @@ fn convert_block_melee_to_legacy(
     target: &mut TagStructMut<'_>,
     context: &mut ConversionContext<'_>,
 ) -> HashSet<String> {
-    let Some(source_field) = source
-        .fields()
-        .find(|field| clean_field_key(field.name()) == "melee damage parameters")
-    else {
+    let Some(source_field) = field_by_key(source, "melee damage parameters") else {
         return HashSet::new();
     };
     let Some(source_block) = source_field.as_block() else {
@@ -5878,10 +5825,10 @@ fn convert_block_melee_to_legacy(
     HashSet::from(["melee damage parameters".to_owned()])
 }
 
+/// `structure`'s first field whose [`clean_field_key`] is `key`'s.
 fn field_by_key<'a>(structure: TagStruct<'a>, key: &str) -> Option<TagField<'a>> {
-    structure
-        .fields()
-        .find(|field| clean_field_key(field.name()) == clean_field_key(key))
+    let key = clean_field_key(key);
+    structure.fields().find(|field| clean_field_key(field.name()) == key)
 }
 
 /// Copy every value `target` can hold from a *flat* `source` struct, descending
