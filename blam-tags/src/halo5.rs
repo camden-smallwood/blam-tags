@@ -91,6 +91,8 @@ struct TagReference {
     asset_id: u64,
 }
 /// Original native bytes and relocation tables, retained for lossless saving.
+///
+/// Never changed once the tag is decoded; a [`TagFile`] holds it shared.
 #[derive(Clone, Debug)]
 pub struct NativeTag {
     bytes: Vec<u8>,
@@ -708,7 +710,7 @@ pub fn read_halo5_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
             checksum: 0,
             signature: u32::from_be_bytes(*b"BLAM"),
         },
-        TagContainer::Halo5(Box::new(native)),
+        TagContainer::Halo5(std::sync::Arc::new(native)),
         Endian::Le,
         TagStream { layout, data },
     ))
@@ -1037,6 +1039,20 @@ mod tests {
         put(&mut bytes, at + 28, offset as u32);
         put(&mut bytes, header + offset + 16, 1);
         (bytes, layout, meta.tag)
+    }
+
+    /// A clone of a Halo 5 tag holds the original's native file rather than
+    /// a copy of it, and writes the same bytes.
+    #[test]
+    fn a_cloned_halo5_tag_shares_its_native_file() {
+        let (bytes, layout, group) = bitmap_with_one_image();
+        let tag = read_halo5_tag_file(&bytes, layout, group).unwrap();
+        let copy = tag.clone();
+        let (TagContainer::Halo5(original), TagContainer::Halo5(cloned)) = (&tag.container, &copy.container) else {
+            panic!("a Halo 5 tag has a Halo 5 container");
+        };
+        assert!(std::sync::Arc::ptr_eq(original, cloned), "the clone copied the native file");
+        assert_eq!(copy.write_to_bytes().unwrap(), bytes);
     }
 
     /// A pageable resource added to a Halo 5 tag has nowhere to go in the

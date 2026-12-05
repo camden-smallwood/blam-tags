@@ -21,8 +21,12 @@ use crate::stream::TagStream;
 #[derive(Debug, Clone)]
 pub enum TagContainer {
     /// Extracted Halo 5 data and its original native metadata.
+    ///
+    /// Shared: the native bytes and relocation tables are only read after the
+    /// tag is decoded (a save patches a copy of the bytes), so a cloned tag
+    /// holds the same ones rather than a copy of the whole file.
     #[cfg(feature = "halo5")]
-    Halo5(Box<crate::halo5::NativeTag>),
+    Halo5(std::sync::Arc<crate::halo5::NativeTag>),
     /// MCC self-describing container (`tag!`/`blay`/`tgbl` chunks).
     Mcc,
     /// Classic (Halo CE / H2) flat tag — no embedded layout. Carries the
