@@ -1,7 +1,22 @@
 use super::*;
 use crate::monolithic::MonolithicCache;
 
-mod conversion;
+mod analyze;
+mod resources;
+mod templates;
+mod fields;
+mod walk;
+mod reshape;
+mod references;
+mod materials;
+mod safety;
+mod groups;
+mod aliases;
+mod values;
+mod pairs;
+mod catalog;
+mod routing;
+mod report;
 mod chain_sweep;
 mod group_alias;
 mod per_game_group_names;
@@ -432,4 +447,41 @@ fn unique_numbers(
         .filter(|(key, _, _)| counts.get(key.as_str()) == Some(&1))
         .map(|(key, number, kind)| (key.clone(), (*number, *kind)))
         .collect()
+}
+
+fn issue(kind: ConversionIssueKind, path: &str) -> ConversionIssue {
+    ConversionIssue { kind, path: path.to_owned(), message: String::new() }
+}
+
+/// The first real-scalar field anywhere under `value` whose cleaned name is
+/// `key`, as `(f32, TagFieldType)`.
+fn find_real_by_key(value: TagStruct<'_>, key: &str) -> Option<(f32, TagFieldType)> {
+    for field in value.fields() {
+        if clean_field_key(field.name()) == key
+            && is_real_scalar(field.field_type())
+            && let Some(number) = field.value().as_ref().and_then(real_value)
+        {
+            return Some((number, field.field_type()));
+        }
+        if let Some(child) = field.as_struct()
+            && let Some(found) = find_real_by_key(child, key)
+        {
+            return Some(found);
+        }
+        if let Some(block) = field.as_block() {
+            for element in block.iter() {
+                if let Some(found) = find_real_by_key(element, key) {
+                    return Some(found);
+                }
+            }
+        }
+        if let Some(array) = field.as_array() {
+            for element in array.iter() {
+                if let Some(found) = find_real_by_key(element, key) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
 }

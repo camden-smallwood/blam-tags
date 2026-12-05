@@ -13,7 +13,7 @@
 //! spline2 @0x82e8e778).
 
 use crate::io::Endian;
-use crate::io::slice::{f32_at, i32_at, u8_at};
+use crate::io::slice::{bytes_at, f32_at, i32_at};
 
 /// Foundation segment types (`FunctionEditorSegmentType`). The compact stores
 /// these as the function-type bytes Linear=4, Spline=7, Spline2=10.
@@ -60,6 +60,58 @@ pub enum CurvePointMode {
 const EDITOR_PART_STRIDE: usize = 36;
 pub(crate) const EDITOR_SIZE: usize = 4 + 4 * EDITOR_PART_STRIDE; // 148
 
+/// One 36-byte part of the editor struct: `[type, corner_l, corner_r, pad]`
+/// then four `real_point2d`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EditorPart {
+    bytes: [u8; 4],
+    points: [(f32, f32); 4],
+}
+
+/// The 148-byte `c_multi_part_function_editor` struct as laid out on disk:
+/// `[count: i32][4 × EditorPart]`. Read and written whole, unused parts and
+/// bytes included, so a byte swap carries everything over; [`CurveGraph`] is
+/// the checked segment model built from it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EditorLayout {
+    count: i32,
+    parts: [EditorPart; 4],
+}
+
+impl EditorLayout {
+    /// The struct at the front of `data`, in `endian`.
+    pub(crate) fn parse(data: &[u8], endian: Endian) -> Option<Self> {
+        let count = i32_at(data, 0, endian).ok()?;
+        let mut parts = [EditorPart::default(); 4];
+        for (i, part) in parts.iter_mut().enumerate() {
+            let base = 4 + i * EDITOR_PART_STRIDE;
+            part.bytes = bytes_at(data, base).ok()?;
+            for (p, point) in part.points.iter_mut().enumerate() {
+                let at = base + 4 + p * 8;
+                *point = (f32_at(data, at, endian).ok()?, f32_at(data, at + 4, endian).ok()?);
+            }
+        }
+        Some(Self { count, parts })
+    }
+
+    pub(crate) fn write(&self, endian: Endian, out: &mut Vec<u8>) {
+        let word = |out: &mut Vec<u8>, value: u32| {
+            out.extend_from_slice(&match endian {
+                Endian::Le => value.to_le_bytes(),
+                Endian::Be => value.to_be_bytes(),
+            });
+        };
+        word(out, self.count as u32);
+        for part in &self.parts {
+            out.extend_from_slice(&part.bytes);
+            for (x, y) in part.points {
+                word(out, x.to_bits());
+                word(out, y.to_bits());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CurveSegment {
     pub seg_type: CurveSegmentType,
@@ -87,30 +139,18 @@ pub(crate) struct CurveGraph {
 impl CurveGraph {
     /// Parse a 148-byte editor struct into the segment model.
     pub(crate) fn from_editor_bytes(b: &[u8]) -> Option<Self> {
-        if b.len() < EDITOR_SIZE {
+        let layout = EditorLayout::parse(b, Endian::Le)?;
+        if !(1..=4).contains(&layout.count) {
             return None;
         }
-        let count = i32_at(b, 0, Endian::Le).ok()?;
-        if !(1..=4).contains(&count) {
-            return None;
-        }
-        let float = |at: usize| f32_at(b, at, Endian::Le).ok();
-        let mut segments = Vec::with_capacity(count as usize);
-        for i in 0..count as usize {
-            let base = 4 + i * EDITOR_PART_STRIDE;
-            let seg_type = CurveSegmentType::from_type_byte(u8_at(b, base).ok()?)?;
-            let smooth_left = u8_at(b, base + 1).ok()? != 0;
-            let smooth_right = u8_at(b, base + 2).ok()? != 0;
-            let mut points = [(0.0f32, 0.0f32); 4];
-            for (p, pt) in points.iter_mut().enumerate() {
-                let o = base + 4 + p * 8;
-                *pt = (float(o)?, float(o + 4)?);
-            }
+        let mut segments = Vec::with_capacity(layout.count as usize);
+        for part in layout.parts.iter().take(layout.count as usize) {
+            let [seg_type, smooth_left, smooth_right, _] = part.bytes;
             segments.push(CurveSegment {
-                seg_type,
-                smooth_left,
-                smooth_right,
-                points,
+                seg_type: CurveSegmentType::from_type_byte(seg_type)?,
+                smooth_left: smooth_left != 0,
+                smooth_right: smooth_right != 0,
+                points: part.points,
             });
         }
         Some(Self { segments })
@@ -118,21 +158,16 @@ impl CurveGraph {
 
     /// Serialize the model back to a 148-byte editor struct.
     pub(crate) fn to_editor_bytes(&self) -> [u8; EDITOR_SIZE] {
-        let mut b = [0u8; EDITOR_SIZE];
-        let count = self.segments.len().min(4) as i32;
-        b[0..4].copy_from_slice(&count.to_le_bytes());
-        for (i, seg) in self.segments.iter().take(4).enumerate() {
-            let base = 4 + i * EDITOR_PART_STRIDE;
-            b[base] = seg.seg_type.type_byte();
-            b[base + 1] = seg.smooth_left as u8;
-            b[base + 2] = seg.smooth_right as u8;
-            for (p, &(x, y)) in seg.points.iter().enumerate() {
-                let o = base + 4 + p * 8;
-                b[o..o + 4].copy_from_slice(&x.to_le_bytes());
-                b[o + 4..o + 8].copy_from_slice(&y.to_le_bytes());
-            }
+        let mut layout = EditorLayout { count: self.segments.len().min(4) as i32, parts: [EditorPart::default(); 4] };
+        for (part, seg) in layout.parts.iter_mut().zip(&self.segments) {
+            *part = EditorPart {
+                bytes: [seg.seg_type.type_byte(), seg.smooth_left as u8, seg.smooth_right as u8, 0],
+                points: seg.points,
+            };
         }
-        b
+        let mut out = Vec::with_capacity(EDITOR_SIZE);
+        layout.write(Endian::Le, &mut out);
+        out.try_into().expect("an editor layout is EDITOR_SIZE bytes")
     }
 
     // -- Navigation (ports `c_multi_part_function_editor`). --
