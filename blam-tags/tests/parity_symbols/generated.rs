@@ -333,6 +333,5 @@ pub fn tag_paths() {
 
 #[cfg(feature = "iostore")]
 pub fn unreal_meshes() {
-    let _ = blam_tags::JmsFile::from_ue_skeletal_mesh;
     let _ = blam_tags::JmsFile::from_ue_meshes;
 }

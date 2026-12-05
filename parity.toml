@@ -355,7 +355,7 @@ shell_gap = "No command mounts a Campaign Evolved install."
 python_gap = "Module `iostore` is not bound."
 
 [engine.unreal-meshes]
-symbols = ["blam_tags::JmsFile::from_ue_skeletal_mesh", "blam_tags::JmsFile::from_ue_meshes"]
+symbols = ["blam_tags::JmsFile::from_ue_meshes"]
 features = ["iostore"]
 shell_gap = "No command exports an Unreal mesh."
 python_gap = "Modules `iostore` and `jms` are not bound."
