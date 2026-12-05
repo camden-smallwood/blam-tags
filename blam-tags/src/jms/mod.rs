@@ -47,6 +47,7 @@ mod nodes;
 pub mod parse;
 mod physics;
 mod render;
+pub mod split;
 mod ue;
 mod write;
 
