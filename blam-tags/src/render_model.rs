@@ -3068,16 +3068,14 @@ where
             .and_then(|blk| blk.element(mi))
             .and_then(|e| e.field("mesh pca data").and_then(|f| f.as_data()))
             .filter(|bytes| !bytes.is_empty() && bytes.len() == 12 * vertices.len())
-            .map(|bytes| {
-                let mut out = Vec::with_capacity(vertices.len());
-                for v in 0..vertices.len() {
-                    let off = v * 12;
-                    let r = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-                    let g = f32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
-                    let b = f32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
-                    out.push((r + g + b) * (1.0 / 3.0));
-                }
-                out
+            .and_then(|bytes| {
+                let mut rgb = crate::io::slice::Cursor::new(bytes, 0, crate::io::Endian::Le);
+                (0..vertices.len())
+                    .map(|_| {
+                        let (r, g, b) = (rgb.f32().ok()?, rgb.f32().ok()?, rgb.f32().ok()?);
+                        Some((r + g + b) * (1.0 / 3.0))
+                    })
+                    .collect::<Option<Vec<f32>>>()
             })
             .unwrap_or_default();
 
