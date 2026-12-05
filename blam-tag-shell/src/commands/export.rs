@@ -272,4 +272,96 @@ mod tests {
         assert_eq!(format_tag_value(0), "0x00000000", "zero is not written as an empty name");
         assert_eq!(format_tag_value(u32::from_be_bytes(*b"bipd")), "bipd");
     }
+
+    /// Every leaf `export` writes, as `(path, value text)`, in walk order.
+    fn exported(ctx: &CliContext, tag: &blam_tags::TagFile) -> Vec<(String, String)> {
+        let mut visitor =
+            ExportVisitor { ctx, prefix: String::new(), tag_path: "probe", lines: Vec::new(), skipped: Vec::new() };
+        walk(tag.root(), &mut visitor);
+        visitor
+            .lines
+            .iter()
+            .filter(|line| line.starts_with("set "))
+            .map(|line| {
+                let words = shlex::split(line).unwrap_or_else(|| panic!("unquotable line {line}"));
+                let [_, _, path, value] = words.as_slice() else { panic!("not a set line: {line}") };
+                (path.clone(), value.clone())
+            })
+            .collect()
+    }
+
+    /// Parse `text` for the field at `path` as `set` does and store it.
+    fn set(ctx: &CliContext, tag: &mut blam_tags::TagFile, path: &str, text: &str) {
+        let parsed = {
+            let root = tag.root();
+            let field = root.field_path(path).unwrap_or_else(|| panic!("{path} does not resolve"));
+            blam_tags::text::parse_value(&ctx.tag_index, &field, text)
+                .unwrap_or_else(|error| panic!("{path} = {text:?} does not parse: {error}"))
+        };
+        tag.root_mut()
+            .field_path_mut(path)
+            .unwrap()
+            .set(parsed)
+            .unwrap_or_else(|error| panic!("{path} = {text:?} does not store: {error}"));
+    }
+
+    /// What `export` writes, replayed through `set` into a fresh tag of the
+    /// same group, gives back every value it wrote: integers at their
+    /// range's ends, reals, angles, enums, flags, block indices and string
+    /// ids, on a Halo 3 `damage_effect` built in memory.
+    #[test]
+    fn an_exported_tag_replays_through_set_to_the_same_values() {
+        let ctx = CliContext::new(None, None).unwrap();
+        let schema = concat!(env!("CARGO_MANIFEST_DIR"), "/../definitions/halo3_mcc/damage_effect.json");
+        let mut original = blam_tags::TagFile::new(schema).expect("a Halo 3 damage_effect");
+        // Give every leaf `export` writes a value other than its default.
+        for (path, _) in exported(&ctx, &original) {
+            let text = {
+                let root = original.root();
+                let field = root.field_path(&path).unwrap();
+                let options = field.options().map_or(0, |options| match options {
+                    blam_tags::TagOptions::Enum { names, .. } => names.len(),
+                    blam_tags::TagOptions::Flags(flags) => flags.len(),
+                });
+                match field.value() {
+                    Some(TagFieldData::CharInteger(_)) => i8::MIN.to_string(),
+                    Some(TagFieldData::ShortInteger(_)) => i16::MAX.to_string(),
+                    Some(TagFieldData::LongInteger(_)) => i32::MIN.to_string(),
+                    Some(TagFieldData::ByteInteger(_)) => u8::MAX.to_string(),
+                    Some(TagFieldData::WordInteger(_)) => u16::MAX.to_string(),
+                    Some(TagFieldData::DwordInteger(_)) => u32::MAX.to_string(),
+                    Some(TagFieldData::Angle(_) | TagFieldData::Real(_) | TagFieldData::RealSlider(_)) => "1.25".into(),
+                    Some(TagFieldData::RealFraction(_)) => "0.75".into(),
+                    Some(TagFieldData::CharEnum { .. } | TagFieldData::ShortEnum { .. } | TagFieldData::LongEnum { .. })
+                        if options > 1 =>
+                    {
+                        (options - 1).to_string()
+                    }
+                    Some(TagFieldData::ByteFlags { .. } | TagFieldData::WordFlags { .. } | TagFieldData::LongFlags { .. })
+                        if options > 0 =>
+                    {
+                        "0x1".into()
+                    }
+                    Some(TagFieldData::StringId(_)) => "probe_name".into(),
+                    _ => continue,
+                }
+            };
+            set(&ctx, &mut original, &path, &text);
+        }
+        let written = exported(&ctx, &original);
+        assert!(written.len() > 20, "too few leaves to say anything: {}", written.len());
+
+        let mut replayed = blam_tags::TagFile::new(schema).unwrap();
+        for (path, text) in &written {
+            set(&ctx, &mut replayed, path, text);
+        }
+        let default = blam_tags::TagFile::new(schema).unwrap();
+        let mut changed = 0usize;
+        for (path, text) in &written {
+            let value = |tag: &blam_tags::TagFile| tag.root().field_path(path).and_then(|field| field.value());
+            assert_eq!(value(&replayed), value(&original), "{path} = {text:?} came back different");
+            changed += usize::from(value(&replayed) != value(&default));
+        }
+        assert!(changed > 20, "the replay carried too few non-default values: {changed}");
+    }
 }
