@@ -38,7 +38,7 @@ use std::io::{self, Write};
 use crate::api::TagStruct;
 use crate::file::TagFile;
 use crate::geometry::{
-    index_count, index_start, mesh_is_triangle_strip, read_compression_bounds_at,
+    index_count, index_range, index_start, mesh_is_triangle_strip, read_compression_bounds_at,
     read_mesh_indices, read_mesh_indices_for, strip_to_list_u32, write_floats, CompressionBounds,
     SCALE,
 };
@@ -1476,11 +1476,7 @@ fn build_cluster_object(
             // H3: short_integer (i16, may wrap negative); H4:
             // long_integer (i32, no wrap < 2^31). A negative count is the
             // same wrap, not an empty part.
-            let start = index_start(start_i);
-            let count = index_count(count_i);
-            if count == 0 || start >= indices.len() { return; }
-            let end = start.saturating_add(count).min(indices.len());
-            let slice = &indices[start..end];
+            let Some(slice) = index_range(&indices, start_i, count_i) else { return };
             for chunk in slice.as_chunks::<3>().0.iter() {
                 tri_pool.push((material_index, chunk[0], chunk[1], chunk[2]));
             }
@@ -2305,11 +2301,7 @@ fn build_render_model_object(
                            vertex_remap: &mut HashMap<u32, u32>| {
             // H3: short_integer (i16, wraps negative); H4: long_integer.
             // The count wraps the same way, so negative is not empty.
-            let start = index_start(start_i);
-            let count = index_count(count_i);
-            if count == 0 || start >= indices.len() { return; }
-            let end = start.saturating_add(count).min(indices.len());
-            let slice = &indices[start..end];
+            let Some(slice) = index_range(&indices, start_i, count_i) else { return };
             let tris: Vec<(u32, u32, u32)> = if is_strip {
                 strip_to_list_u32(slice)
             } else {

@@ -6,7 +6,7 @@ use crate::api::TagStruct;
 use crate::fields::TagFieldData;
 use crate::file::TagFile;
 use crate::geometry::{
-    h2_part_triangles, index_count, index_start, mesh_is_triangle_strip, read_compression_bounds,
+    h2_part_triangles, part_index_range, mesh_is_triangle_strip, read_compression_bounds,
     read_mesh_indices_for, strip_to_list, strip_to_list_u32, CompressionBounds, SCALE,
 };
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
@@ -291,26 +291,6 @@ fn append_instance_geometry(
         });
     }
     Ok(())
-}
-
-/// The span of `indices` a part or subpart's `index start` / `index count`
-/// names, clamped to the buffer, or `None` for an empty span or one that
-/// starts past the end.
-///
-/// The two fields' types differ per engine: H3 declares them as
-/// `short_integer` (values above 32,767 wrap negative); H4 widened them to
-/// `long_integer`. A negative raw value falls back to the H3 u16 wrap, so
-/// both builds read without per-engine branching; the count wraps the same
-/// way, so a negative one is a part of more than 32,767 indices, not an empty
-/// part.
-fn part_index_range<'i>(indices: &'i [u32], part: &TagStruct<'_>) -> Option<&'i [u32]> {
-    let start = index_start(part.read_int_any("index start").unwrap_or(0));
-    let count = index_count(part.read_int_any("index count").unwrap_or(0));
-    if count == 0 || start >= indices.len() {
-        return None;
-    }
-    let end = start.saturating_add(count).min(indices.len());
-    Some(&indices[start..end])
 }
 
 /// Where [`emit_part_triangles`] appends: the JMS's unwelded vertex and
