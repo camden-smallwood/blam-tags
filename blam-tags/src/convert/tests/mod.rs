@@ -1,5 +1,7 @@
 use super::*;
 
+mod chain_sweep;
+
 /// A routed conversion's loss counters cover every hop, matching the
 /// issues it carries, while the tallies of what arrived stay the last
 /// hop's own.
@@ -3345,7 +3347,7 @@ fn report_halo2_v0_mapping_function_shapes() {
     };
     let definitions = locate_definitions_root();
     let index = GameTagIndex::load(&definitions, "halo2_mcc").unwrap();
-    let by_ext = super::chain_sweep::extension_to_group_tag(&index);
+    let by_ext = chain_sweep::extension_to_group_tag(&index);
     // `(function type, value count)` -> how many mappings look like that.
     let mut shapes: HashMap<(i128, usize), usize> = HashMap::new();
     let mut blobs = 0usize;
@@ -3452,7 +3454,7 @@ fn report_runtime_versus_schema_struct_identity() {
     };
     let definitions = locate_definitions_root();
     let index = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
-    let Some(&group_tag) = super::chain_sweep::extension_to_group_tag(&index).get("biped")
+    let Some(&group_tag) = chain_sweep::extension_to_group_tag(&index).get("biped")
     else {
         return;
     };
@@ -3574,7 +3576,7 @@ fn report_why_the_ground_fitting_alias_does_not_fire() {
     let source_index = GameTagIndex::load(&definitions, "halo3_mcc").unwrap();
     let target_index = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
     let Some(&group_tag) =
-        super::chain_sweep::extension_to_group_tag(&source_index).get("biped")
+        chain_sweep::extension_to_group_tag(&source_index).get("biped")
     else {
         return;
     };
@@ -3582,7 +3584,7 @@ fn report_why_the_ground_fitting_alias_does_not_fire() {
     // The same picker the numeric sweep uses, so the two diagnostics are
     // talking about the same tag. Reading "a" biped instead of "the" biped is
     // exactly how a fix can look proven while the ranking disagrees.
-    let sampled = super::chain_sweep::first_tag_by_extension(&h3);
+    let sampled = chain_sweep::first_tag_by_extension(&h3);
     let candidates = sampled
         .get("biped")
         .cloned()
@@ -4648,13 +4650,13 @@ fn a_converted_reach_particle_keeps_a_render_method_definition() {
     let source_index = GameTagIndex::load(&definitions, "halo3_mcc").unwrap();
     let target_index = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
     let Some(&group_tag) =
-        super::chain_sweep::extension_to_group_tag(&source_index).get("particle")
+        chain_sweep::extension_to_group_tag(&source_index).get("particle")
     else {
         eprintln!("skipping: halo3_mcc declares no particle");
         return;
     };
     let templates = NativeTemplateIndex::build(&reach, &target_index);
-    let found = super::chain_sweep::first_tag_by_extension(&h3);
+    let found = chain_sweep::first_tag_by_extension(&h3);
     let Some(path) = found.get("particle") else {
         eprintln!("skipping: H3EK ships no .particle");
         return;
@@ -4742,7 +4744,7 @@ fn report_the_converted_reach_particle_render_method() {
     let source_index = GameTagIndex::load(&definitions, "halo3_mcc").unwrap();
     let target_index = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
     let Some(&group_tag) =
-        super::chain_sweep::extension_to_group_tag(&source_index).get("particle")
+        chain_sweep::extension_to_group_tag(&source_index).get("particle")
     else {
         return;
     };
@@ -4764,7 +4766,7 @@ fn report_the_converted_reach_particle_render_method() {
             eprintln!("      {:?} {:?}{extra}", field.name(), field.field_type());
         }
     };
-    let native = super::chain_sweep::first_tag_by_extension(&reach);
+    let native = chain_sweep::first_tag_by_extension(&reach);
     if let Some(path) = native.get("particle")
         && let Ok(tag) = TagFile::read(path)
     {
@@ -4780,7 +4782,7 @@ fn report_the_converted_reach_particle_render_method() {
             }
         }
     }
-    let found = super::chain_sweep::first_tag_by_extension(&h3);
+    let found = chain_sweep::first_tag_by_extension(&h3);
     let Some(path) = found.get("particle") else { return };
     let Ok(source) = crate::convert::read_tag_for_conversion(
         path,
@@ -4866,7 +4868,7 @@ fn a_halo2_bitmaps_pixels_arrive_in_halo3() {
     };
     let definitions = locate_definitions_root();
     let index = GameTagIndex::load(&definitions, "halo2_mcc").unwrap();
-    let Some(&group_tag) = super::chain_sweep::extension_to_group_tag(&index).get("bitmap")
+    let Some(&group_tag) = chain_sweep::extension_to_group_tag(&index).get("bitmap")
     else {
         return;
     };
@@ -4970,7 +4972,7 @@ fn report_native_bitmap_resource_shape() {
             continue;
         };
         let index = GameTagIndex::load(&definitions, game).unwrap();
-        let Some(&group_tag) = super::chain_sweep::extension_to_group_tag(&index).get("bitmap")
+        let Some(&group_tag) = chain_sweep::extension_to_group_tag(&index).get("bitmap")
         else {
             continue;
         };
@@ -5059,7 +5061,7 @@ fn every_reach_shader_family_group_converts_into_a_halo4_material() {
     };
     let definitions = locate_definitions_root();
     let index = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
-    let by_ext = super::chain_sweep::extension_to_group_tag(&index);
+    let by_ext = chain_sweep::extension_to_group_tag(&index);
     // The whole family, not just `shader`: H4EK ships 0 of every one of these
     // against 7,140 `.material`, so each needed the same three rules.
     // Every member HREK actually ships. Enumerated from the kits, not guessed:
@@ -5317,7 +5319,7 @@ fn a_halo1_bitmaps_pixels_arrive_in_halo2() {
     let definitions = locate_definitions_root();
     let index = GameTagIndex::load(&definitions, "haloce_mcc").unwrap();
     let Some(&group_tag) =
-        super::chain_sweep::extension_to_group_tag(&index).get("bitmap")
+        chain_sweep::extension_to_group_tag(&index).get("bitmap")
     else {
         return;
     };
@@ -5413,7 +5415,7 @@ fn every_classic_conversion_the_kits_can_make_survives_write_verification() {
     };
     let definitions = locate_definitions_root();
     let source_index = GameTagIndex::load(&definitions, "haloce_mcc").unwrap();
-    let by_ext = super::chain_sweep::extension_to_group_tag(&source_index);
+    let by_ext = chain_sweep::extension_to_group_tag(&source_index);
     let scratch = std::env::temp_dir().join("baboon-classic-verify");
     let mut written = 0usize;
     let mut failures = Vec::new();
@@ -5484,7 +5486,7 @@ fn report_predicted_classic_trailing_offsets() {
     };
     let definitions = locate_definitions_root();
     let source_index = GameTagIndex::load(&definitions, "haloce_mcc").unwrap();
-    let by_ext = super::chain_sweep::extension_to_group_tag(&source_index);
+    let by_ext = chain_sweep::extension_to_group_tag(&source_index);
     for group in ["sky", "weapon"] {
         let (Some(&group_tag), Some(path)) = (
             by_ext.get(group),
@@ -5571,7 +5573,7 @@ fn report_which_stage_desyncs_a_classic_tag() {
     };
     let definitions = locate_definitions_root();
     let index = GameTagIndex::load(&definitions, "halo2_mcc").unwrap();
-    let by_ext = super::chain_sweep::extension_to_group_tag(&index);
+    let by_ext = chain_sweep::extension_to_group_tag(&index);
     for group in ["weapon", "sky", "scenario"] {
         let Some(&group_tag) = by_ext.get(group) else {
             continue;
@@ -5644,7 +5646,7 @@ fn a_real_halo2_vehicles_speed_reaches_halo3s_physics_block() {
     };
     let definitions = locate_definitions_root();
     let source_index = GameTagIndex::load(&definitions, "halo2_mcc").unwrap();
-    let group_tag = *super::chain_sweep::extension_to_group_tag(&source_index)
+    let group_tag = *chain_sweep::extension_to_group_tag(&source_index)
         .get("vehicle")
         .expect("halo2_mcc defines vehicle");
 
@@ -6096,7 +6098,7 @@ fn report_numbers_that_change_across_a_conversion() {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .map_or(8, |value| if value == 0 { usize::MAX } else { value });
-    for (source_kit, source_game, target_kit, target_game) in super::chain_sweep::CHAIN {
+    for (source_kit, source_game, target_kit, target_game) in chain_sweep::CHAIN {
         if only_pair.as_deref().is_some_and(|want| want != *source_game) {
             continue;
         }
@@ -6109,8 +6111,8 @@ fn report_numbers_that_change_across_a_conversion() {
         };
         let source_index = GameTagIndex::load(&definitions, source_game).unwrap();
         let target_index = GameTagIndex::load(&definitions, target_game).unwrap();
-        let by_ext = super::chain_sweep::extension_to_group_tag(&source_index);
-        let found = super::chain_sweep::first_tag_by_extension(&source_tags);
+        let by_ext = chain_sweep::extension_to_group_tag(&source_index);
+        let found = chain_sweep::first_tag_by_extension(&source_tags);
         let templates = NativeTemplateIndex::build(&target_tags, &target_index);
         eprintln!("== {source_game} -> {target_game}");
         for group in GROUPS {
