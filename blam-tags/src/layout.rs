@@ -484,18 +484,6 @@ impl TagLayout {
         }
 
         
-        let mut string_offsets;
-        let mut string_lists;
-        let mut custom_block_index_search_names_offsets;
-        let mut data_definition_name_offsets;
-        let mut array_layouts;
-        let mut field_types;
-        let mut field_layouts;
-        let mut block_layouts;
-        let mut resource_layouts;
-        let mut interop_layouts;
-        let mut struct_layouts;
-
         //================================================================================
         // Read the tag layout header
         //================================================================================
@@ -555,149 +543,23 @@ impl TagLayout {
         let string_data = read_bounded_bytes(reader, header.string_data_size as u64, blay_end, "str*")?;
 
         //================================================================================
-        // Read the string offsets
+        // Read the tables. v2/v3/v4 put each in a section chunk whose size
+        // must agree with the header's count; v1 has the records bare.
         //================================================================================
 
-        if block_layout_version > 1 {
-            let string_offsets_header = read_validated_chunk_header(reader, *b"sz+x", "sz+x", endian)?;
-            check_count_matches_size(
-                "sz+x",
-                header.string_offset_count,
-                string_offsets_header.size,
-                std::mem::size_of::<u32>() as u32,
-            )?;
-        }
-
-        ensure_available(reader, header.string_offset_count as u64 * 4, blay_end, "sz+x")?;
-        string_offsets = vec![0; header.string_offset_count as usize];
-
-        for slot in &mut string_offsets {
-            *slot = read_u32(reader, endian)?;
-        }
-
-        //================================================================================
-        // Read the string lists
-        //================================================================================
-
-        if block_layout_version > 1 {
-            let string_lists_header = read_validated_chunk_header(reader, *b"sz[]", "sz[]", endian)?;
-            check_count_matches_size("sz[]", header.string_list_count, string_lists_header.size, 12)?;
-        }
-
-        ensure_available(reader, header.string_list_count as u64 * 12, blay_end, "sz[]")?;
-        string_lists = Vec::with_capacity(header.string_list_count as usize);
-
-        for _ in 0..header.string_list_count {
-            string_lists.push(TagStringList {
-                offset: read_u32(reader, endian)?,
-                count: read_u32(reader, endian)?,
-                first: read_u32(reader, endian)?,
-            });
-        }
-
-        //================================================================================
-        // Read the custom block index search names
-        //================================================================================
-
-        if block_layout_version > 1 {
-            let csbn_header = read_validated_chunk_header(reader, *b"csbn", "csbn", endian)?;
-            check_count_matches_size(
-                "csbn",
-                header.custom_block_index_search_names_count,
-                csbn_header.size,
-                std::mem::size_of::<u32>() as u32,
-            )?;
-        }
-
-        ensure_available(reader, header.custom_block_index_search_names_count as u64 * 4, blay_end, "csbn")?;
-        custom_block_index_search_names_offsets = Vec::with_capacity(header.custom_block_index_search_names_count as usize);
-
-        for _ in 0..header.custom_block_index_search_names_count {
-            custom_block_index_search_names_offsets.push(read_u32(reader, endian)?);
-        }
-
-        //================================================================================
-        // Read the data definition names
-        //================================================================================
-
-        if block_layout_version > 1 {
-            let dtnm_header = read_validated_chunk_header(reader, *b"dtnm", "dtnm", endian)?;
-            check_count_matches_size(
-                "dtnm",
-                header.data_definition_name_count,
-                dtnm_header.size,
-                std::mem::size_of::<u32>() as u32,
-            )?;
-        }
-
-        ensure_available(reader, header.data_definition_name_count as u64 * 4, blay_end, "dtnm")?;
-        data_definition_name_offsets = vec![0; header.data_definition_name_count as usize];
-
-        for slot in &mut data_definition_name_offsets {
-            *slot = read_u32(reader, endian)?;
-        }
-
-        //================================================================================
-        // Read the array definitions
-        //================================================================================
-
-        if block_layout_version > 1 {
-            let arr_header = read_validated_chunk_header(reader, *b"arr!", "arr!", endian)?;
-            check_count_matches_size("arr!", header.array_layout_count, arr_header.size, 12)?;
-        }
-
-        ensure_available(reader, header.array_layout_count as u64 * 12, blay_end, "arr!")?;
-        array_layouts = Vec::with_capacity(header.array_layout_count as usize);
-
-        for _ in 0..header.array_layout_count {
-            array_layouts.push(TagArrayLayout {
-                name_offset: read_u32(reader, endian)?,
-                count: read_u32(reader, endian)?,
-                struct_index: read_u32(reader, endian)?,
-            });
-        }
-
-        //================================================================================
-        // Read the field types
-        //================================================================================
-
-        if block_layout_version > 1 {
-            let tgft_header = read_validated_chunk_header(reader, *b"tgft", "tgft", endian)?;
-            check_count_matches_size("tgft", header.field_type_count, tgft_header.size, 12)?;
-        }
-
-        ensure_available(reader, header.field_type_count as u64 * 12, blay_end, "tgft")?;
-        field_types = Vec::with_capacity(header.field_type_count as usize);
-
-        for _ in 0..header.field_type_count {
-            field_types.push(TagFieldTypeLayout {
-                name_offset: read_u32(reader, endian)?,
-                size: read_u32(reader, endian)?,
-                needs_sub_chunk: read_u32(reader, endian)?,
-            });
-        }
-
-        //================================================================================
-        // Read the fields
-        //================================================================================
-
-        if block_layout_version > 1 {
-            let gras_header = read_validated_chunk_header(reader, *b"gras", "gras", endian)?;
-            check_count_matches_size("gras", header.field_count, gras_header.size, 12)?;
-        }
-
-        ensure_available(reader, header.field_count as u64 * 12, blay_end, "gras")?;
-        field_layouts = Vec::with_capacity(header.field_count as usize);
-
-        for _ in 0..header.field_count {
-            field_layouts.push(TagFieldLayout {
-                name_offset: read_u32(reader, endian)?,
-                type_index: read_u32(reader, endian)?,
-                definition: read_u32(reader, endian)?,
-                field_type: TagFieldType::Unknown,
-                offset: 0,
-            });
-        }
+        let mut sections = SectionReader { reader: &mut *reader, endian, end: blay_end, wrapped: block_layout_version > 1 };
+        let string_offsets: Vec<u32> = sections.section("sz+x", header.string_offset_count)?;
+        let string_lists = sections.section("sz[]", header.string_list_count)?;
+        let custom_block_index_search_names_offsets: Vec<u32> =
+            sections.section("csbn", header.custom_block_index_search_names_count)?;
+        let data_definition_name_offsets: Vec<u32> = sections.section("dtnm", header.data_definition_name_count)?;
+        let array_layouts = sections.section("arr!", header.array_layout_count)?;
+        let field_types = sections.section("tgft", header.field_type_count)?;
+        let field_layouts = sections.section("gras", header.field_count)?;
+        let mut block_layouts: Vec<TagBlockLayout>;
+        let mut struct_layouts: Vec<TagStructLayout>;
+        let resource_layouts: Vec<TagResourceLayout>;
+        let interop_layouts: Vec<TagInteropLayout>;
 
         if block_layout_version == 1 {
             //================================================================================
@@ -738,64 +600,14 @@ impl TagLayout {
             resource_layouts = vec![];
             interop_layouts = vec![];
         } else {
-            //================================================================================
-            // Read the block definitions
-            //================================================================================
-
-            let block_layout_header = read_validated_chunk_header(reader, *b"blv2", "blv2", endian)?;
-            check_count_matches_size("blv2", header.block_layout_count, block_layout_header.size, 12)?;
-
-            ensure_available(reader, header.block_layout_count as u64 * 12, blay_end, "blv2")?;
-            block_layouts = Vec::with_capacity(header.block_layout_count as usize);
-
-            for i in 0..header.block_layout_count {
-                block_layouts.push(TagBlockLayout {
-                    index: i,
-                    name_offset: read_u32(reader, endian)?,
-                    max_count: read_u32(reader, endian)?,
-                    struct_index: read_u32(reader, endian)?,
-                });
-            }
-
-            //================================================================================
-            // Read the resource definitions
-            //================================================================================
-
-            let rcv2_header = read_validated_chunk_header(reader, *b"rcv2", "rcv2", endian)?;
-            check_count_matches_size("rcv2", header.resource_layout_count, rcv2_header.size, 12)?;
-
-            ensure_available(reader, header.resource_layout_count as u64 * 12, blay_end, "rcv2")?;
-            resource_layouts = Vec::with_capacity(header.resource_layout_count as usize);
-
-            for _ in 0..header.resource_layout_count {
-                resource_layouts.push(TagResourceLayout {
-                    name_offset: read_u32(reader, endian)?,
-                    unknown: read_u32(reader, endian)?,
-                    struct_index: read_u32(reader, endian)?,
-                });
-            }
-
-            //================================================================================
-            // Read the interop definitions (not present in V2; present in V3 and V4)
-            //================================================================================
-
-            interop_layouts = vec![];
-
-            if matches!(block_layout_version, 3 | 4) {
-                let interop_header = read_validated_chunk_header(reader, *b"]==[", "]==[", endian)?;
-                check_count_matches_size("]==[", header.interop_layout_count, interop_header.size, 24)?;
-
-                ensure_available(reader, header.interop_layout_count as u64 * 24, blay_end, "]==[")?;
-                interop_layouts.reserve(header.interop_layout_count as usize);
-
-                for _ in 0..header.interop_layout_count {
-                    interop_layouts.push(TagInteropLayout {
-                        name_offset: read_u32(reader, endian)?,
-                        struct_index: read_u32(reader, endian)?,
-                        guid: read_guid(reader, endian)?,
-                    });
-                }
-            }
+            block_layouts = sections.section("blv2", header.block_layout_count)?;
+            resource_layouts = sections.section("rcv2", header.resource_layout_count)?;
+            // Interop definitions: not present in V2; present in V3 and V4.
+            interop_layouts = if matches!(block_layout_version, 3 | 4) {
+                sections.section("]==[", header.interop_layout_count)?
+            } else {
+                vec![]
+            };
 
             //================================================================================
             // Read the struct definitions (stv2 for V2/V3, stv4 for V4).
@@ -803,38 +615,15 @@ impl TagLayout {
             // stv2 is 24 bytes.
             //================================================================================
 
-            let (expected_struct_sig, struct_chunk_name, struct_record_size) = if block_layout_version == 4 {
-                (*b"stv4", "stv4", 28u32)
-            } else {
-                (*b"stv2", "stv2", 24u32)
-            };
-
-            let struct_layouts_header =
-                read_validated_chunk_header(reader, expected_struct_sig, struct_chunk_name, endian)?;
-            check_count_matches_size(
-                struct_chunk_name,
-                header.struct_layout_count,
-                struct_layouts_header.size,
-                struct_record_size,
-            )?;
-
-            ensure_available(reader, header.struct_layout_count as u64 * struct_record_size as u64, blay_end, struct_chunk_name)?;
-            struct_layouts = Vec::with_capacity(header.struct_layout_count as usize);
-
-            for i in 0..header.struct_layout_count {
+            let (struct_chunk_name, struct_record_size) =
+                if block_layout_version == 4 { ("stv4", 28) } else { ("stv2", 24) };
+            struct_layouts = sections.records(struct_chunk_name, header.struct_layout_count, struct_record_size, |reader, endian, index| {
                 let guid = read_guid(reader, endian)?;
                 let name_offset = read_u32(reader, endian)?;
                 let first_field_index = read_u32(reader, endian)?;
                 let version = if block_layout_version == 4 { read_u32(reader, endian)? } else { 0 };
-                struct_layouts.push(TagStructLayout {
-                    index: i,
-                    guid,
-                    name_offset,
-                    first_field_index,
-                    size: 0,
-                    version,
-                });
-            }
+                Ok(TagStructLayout { index, guid, name_offset, first_field_index, size: 0, version })
+            })?;
         }
 
         //================================================================================
@@ -1173,25 +962,25 @@ impl TagLayout {
     fn compute_layout_size(&self, block_layout_version: u32) -> u32 {
         assert!(matches!(block_layout_version, 2..=4));
 
-        let section_size = |chunk_count: usize, chunk_size: usize| -> u32 {
-            (12 + chunk_count * chunk_size) as u32
+        let section_size = |chunk_count: usize, chunk_size: u32| -> u32 {
+            (12 + chunk_count * chunk_size as usize) as u32
         };
 
         let struct_record_size = if block_layout_version == 4 { 28 } else { 24 };
 
         let mut size = 0u32;
         size += section_size(self.string_data.len(), 1);
-        size += section_size(self.string_offsets.len(), size_of::<u32>());
-        size += section_size(self.string_lists.len(), 12);
-        size += section_size(self.custom_block_index_search_names_offsets.len(), size_of::<u32>());
-        size += section_size(self.data_definition_name_offsets.len(), size_of::<u32>());
-        size += section_size(self.array_layouts.len(), 12);
-        size += section_size(self.field_types.len(), 12);
-        size += section_size(self.fields.len(), 12);
-        size += section_size(self.block_layouts.len(), 12);
-        size += section_size(self.resource_layouts.len(), 12);
+        size += section_size(self.string_offsets.len(), u32::SIZE);
+        size += section_size(self.string_lists.len(), TagStringList::SIZE);
+        size += section_size(self.custom_block_index_search_names_offsets.len(), u32::SIZE);
+        size += section_size(self.data_definition_name_offsets.len(), u32::SIZE);
+        size += section_size(self.array_layouts.len(), TagArrayLayout::SIZE);
+        size += section_size(self.field_types.len(), TagFieldTypeLayout::SIZE);
+        size += section_size(self.fields.len(), TagFieldLayout::SIZE);
+        size += section_size(self.block_layouts.len(), TagBlockLayout::SIZE);
+        size += section_size(self.resource_layouts.len(), TagResourceLayout::SIZE);
         if matches!(block_layout_version, 3 | 4) {
-            size += section_size(self.interop_layouts.len(), 24);
+            size += section_size(self.interop_layouts.len(), TagInteropLayout::SIZE);
         }
         size += section_size(self.struct_layouts.len(), struct_record_size);
         size
@@ -1220,121 +1009,13 @@ impl TagLayout {
         }
         writer.write_all(&self.string_data)?;
 
-        //------------------------------------------------------------
-        // sz+x  — string offsets (u32 each)
-        //------------------------------------------------------------
-        if wrap_sections {
-            write_tag_chunk_header(
-                writer,
-                u32::from_be_bytes(*b"sz+x"),
-                0,
-                (self.string_offsets.len() * size_of::<u32>()) as u32,
-            )?;
-        }
-        for string_offset in &self.string_offsets {
-            writer.write_all(&string_offset.to_le_bytes())?;
-        }
-
-        //------------------------------------------------------------
-        // sz[]  — string lists (12 bytes each: offset, count, first)
-        //------------------------------------------------------------
-        if wrap_sections {
-            write_tag_chunk_header(
-                writer,
-                u32::from_be_bytes(*b"sz[]"),
-                0,
-                (self.string_lists.len() * 12) as u32,
-            )?;
-        }
-        for string_list in &self.string_lists {
-            writer.write_all(&string_list.offset.to_le_bytes())?;
-            writer.write_all(&string_list.count.to_le_bytes())?;
-            writer.write_all(&string_list.first.to_le_bytes())?;
-        }
-
-        //------------------------------------------------------------
-        // csbn  — custom block index search name offsets (u32 each)
-        //------------------------------------------------------------
-        if wrap_sections {
-            write_tag_chunk_header(
-                writer,
-                u32::from_be_bytes(*b"csbn"),
-                0,
-                (self.custom_block_index_search_names_offsets.len() * size_of::<u32>()) as u32,
-            )?;
-        }
-        for name_offset in &self.custom_block_index_search_names_offsets {
-            writer.write_all(&name_offset.to_le_bytes())?;
-        }
-
-        //------------------------------------------------------------
-        // dtnm  — data definition name offsets (u32 each)
-        //------------------------------------------------------------
-        if wrap_sections {
-            write_tag_chunk_header(
-                writer,
-                u32::from_be_bytes(*b"dtnm"),
-                0,
-                (self.data_definition_name_offsets.len() * size_of::<u32>()) as u32,
-            )?;
-        }
-        for name_offset in &self.data_definition_name_offsets {
-            writer.write_all(&name_offset.to_le_bytes())?;
-        }
-
-        //------------------------------------------------------------
-        // arr!  — array definitions (12 bytes each)
-        //------------------------------------------------------------
-        if wrap_sections {
-            write_tag_chunk_header(
-                writer,
-                u32::from_be_bytes(*b"arr!"),
-                0,
-                (self.array_layouts.len() * 12) as u32,
-            )?;
-        }
-        for array_layout in &self.array_layouts {
-            writer.write_all(&array_layout.name_offset.to_le_bytes())?;
-            writer.write_all(&array_layout.count.to_le_bytes())?;
-            writer.write_all(&array_layout.struct_index.to_le_bytes())?;
-        }
-
-        //------------------------------------------------------------
-        // tgft  — field types (12 bytes each)
-        //------------------------------------------------------------
-        if wrap_sections {
-            write_tag_chunk_header(
-                writer,
-                u32::from_be_bytes(*b"tgft"),
-                0,
-                (self.field_types.len() * 12) as u32,
-            )?;
-        }
-        for field_type_layout in &self.field_types {
-            writer.write_all(&field_type_layout.name_offset.to_le_bytes())?;
-            writer.write_all(&field_type_layout.size.to_le_bytes())?;
-            writer.write_all(&field_type_layout.needs_sub_chunk.to_le_bytes())?;
-        }
-
-        //------------------------------------------------------------
-        // gras  — field definitions (12 bytes each: name_offset,
-        // type_index, definition). The in-memory TagFieldLayout also
-        // carries derived `field_type` / `offset`, which are not
-        // serialized — they're recomputed from the layout at read time.
-        //------------------------------------------------------------
-        if wrap_sections {
-            write_tag_chunk_header(
-                writer,
-                u32::from_be_bytes(*b"gras"),
-                0,
-                (self.fields.len() * 12) as u32,
-            )?;
-        }
-        for field_layout in &self.fields {
-            writer.write_all(&field_layout.name_offset.to_le_bytes())?;
-            writer.write_all(&field_layout.type_index.to_le_bytes())?;
-            writer.write_all(&field_layout.definition.to_le_bytes())?;
-        }
+        write_section(writer, wrap_sections, "sz+x", &self.string_offsets)?;
+        write_section(writer, wrap_sections, "sz[]", &self.string_lists)?;
+        write_section(writer, wrap_sections, "csbn", &self.custom_block_index_search_names_offsets)?;
+        write_section(writer, wrap_sections, "dtnm", &self.data_definition_name_offsets)?;
+        write_section(writer, wrap_sections, "arr!", &self.array_layouts)?;
+        write_section(writer, wrap_sections, "tgft", &self.field_types)?;
+        write_section(writer, wrap_sections, "gras", &self.fields)?;
 
         //------------------------------------------------------------
         // v1 aggregate definitions: flat 28-byte records reconstructed
@@ -1353,51 +1034,11 @@ impl TagLayout {
             return Ok(());
         }
 
-        //------------------------------------------------------------
-        // blv2  — block definitions (12 bytes each)
-        //------------------------------------------------------------
-        write_tag_chunk_header(
-            writer,
-            u32::from_be_bytes(*b"blv2"),
-            0,
-            (self.block_layouts.len() * 12) as u32,
-        )?;
-        for block_layout in &self.block_layouts {
-            writer.write_all(&block_layout.name_offset.to_le_bytes())?;
-            writer.write_all(&block_layout.max_count.to_le_bytes())?;
-            writer.write_all(&block_layout.struct_index.to_le_bytes())?;
-        }
-
-        //------------------------------------------------------------
-        // rcv2  — resource definitions (12 bytes each)
-        //------------------------------------------------------------
-        write_tag_chunk_header(
-            writer,
-            u32::from_be_bytes(*b"rcv2"),
-            0,
-            (self.resource_layouts.len() * 12) as u32,
-        )?;
-        for resource_layout in &self.resource_layouts {
-            writer.write_all(&resource_layout.name_offset.to_le_bytes())?;
-            writer.write_all(&resource_layout.unknown.to_le_bytes())?;
-            writer.write_all(&resource_layout.struct_index.to_le_bytes())?;
-        }
-
-        //------------------------------------------------------------
-        // ]==[  — interop definitions (v3 and v4; 24 bytes each)
-        //------------------------------------------------------------
+        write_section(writer, true, "blv2", &self.block_layouts)?;
+        write_section(writer, true, "rcv2", &self.resource_layouts)?;
+        // Interop definitions: v3 and v4 only.
         if matches!(block_layout_version, 3 | 4) {
-            write_tag_chunk_header(
-                writer,
-                u32::from_be_bytes(*b"]==["),
-                0,
-                (self.interop_layouts.len() * 24) as u32,
-            )?;
-            for interop_layout in &self.interop_layouts {
-                writer.write_all(&interop_layout.name_offset.to_le_bytes())?;
-                writer.write_all(&interop_layout.struct_index.to_le_bytes())?;
-                writer.write_all(&interop_layout.guid)?;
-            }
+            write_section(writer, true, "]==[", &self.interop_layouts)?;
         }
 
         //------------------------------------------------------------
@@ -1406,28 +1047,161 @@ impl TagLayout {
         // is not serialized. v4 adds a trailing `version: u32` per
         // record → 28 bytes/record; v2/v3 is 24.
         //------------------------------------------------------------
-        let (struct_sig, struct_record_size) = if block_layout_version == 4 {
-            (u32::from_be_bytes(*b"stv4"), 28usize)
-        } else {
-            (u32::from_be_bytes(*b"stv2"), 24usize)
-        };
-        write_tag_chunk_header(
-            writer,
-            struct_sig,
-            0,
-            (self.struct_layouts.len() * struct_record_size) as u32,
-        )?;
-        for struct_layout in &self.struct_layouts {
+        let (struct_chunk_name, struct_record_size) =
+            if block_layout_version == 4 { ("stv4", 28) } else { ("stv2", 24) };
+        write_records(writer, true, struct_chunk_name, struct_record_size, &self.struct_layouts, |struct_layout, writer| {
             writer.write_all(&struct_layout.guid)?;
             writer.write_all(&struct_layout.name_offset.to_le_bytes())?;
             writer.write_all(&struct_layout.first_field_index.to_le_bytes())?;
             if block_layout_version == 4 {
                 writer.write_all(&struct_layout.version.to_le_bytes())?;
             }
-        }
+            Ok(())
+        })?;
 
         Ok(())
     }
+}
+
+//================================================================================
+// blay table sections
+//================================================================================
+
+/// One fixed-size record of a `blay` table, as both the reader and the
+/// writer see it, so the two cannot disagree about its size or field order.
+trait Record: Sized {
+    /// Bytes per record on disk.
+    const SIZE: u32;
+    /// Read one record; `index` is its position in its table.
+    fn read<R: Read>(reader: &mut std::io::BufReader<R>, endian: Endian, index: u32) -> std::io::Result<Self>;
+    /// Write one record. A layout is always written little-endian.
+    fn write<W: Write>(&self, writer: &mut W) -> std::io::Result<()>;
+}
+
+/// `sz+x`, `csbn` and `dtnm` entries: a bare offset into the string data.
+impl Record for u32 {
+    const SIZE: u32 = 4;
+    fn read<R: Read>(reader: &mut std::io::BufReader<R>, endian: Endian, _index: u32) -> std::io::Result<Self> {
+        read_u32(reader, endian)
+    }
+    fn write<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(&self.to_le_bytes())
+    }
+}
+
+/// Implement [`Record`] for a record of three `u32`s, read and written in
+/// the order named; `index` names a field that takes the record's position,
+/// and the `extra` fields, which are not stored, take the values given.
+macro_rules! three_u32_record {
+    ($record:ident { $a:ident, $b:ident, $c:ident } $(index: $index:ident)? $(extra { $($extra:ident: $value:expr),+ })?) => {
+        impl Record for $record {
+            const SIZE: u32 = 12;
+            fn read<R: Read>(reader: &mut std::io::BufReader<R>, endian: Endian, index: u32) -> std::io::Result<Self> {
+                let _ = index;
+                Ok(Self {
+                    $($index: index,)?
+                    $a: read_u32(reader, endian)?,
+                    $b: read_u32(reader, endian)?,
+                    $c: read_u32(reader, endian)?,
+                    $($($extra: $value,)+)?
+                })
+            }
+            fn write<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+                writer.write_all(&self.$a.to_le_bytes())?;
+                writer.write_all(&self.$b.to_le_bytes())?;
+                writer.write_all(&self.$c.to_le_bytes())
+            }
+        }
+    };
+}
+
+three_u32_record!(TagStringList { offset, count, first });
+three_u32_record!(TagArrayLayout { name_offset, count, struct_index });
+three_u32_record!(TagFieldTypeLayout { name_offset, size, needs_sub_chunk });
+// A field's type and offset are resolved from the layout once it is read.
+three_u32_record!(TagFieldLayout { name_offset, type_index, definition } extra { field_type: TagFieldType::Unknown, offset: 0 });
+three_u32_record!(TagBlockLayout { name_offset, max_count, struct_index } index: index);
+three_u32_record!(TagResourceLayout { name_offset, unknown, struct_index });
+
+impl Record for TagInteropLayout {
+    const SIZE: u32 = 24;
+    fn read<R: Read>(reader: &mut std::io::BufReader<R>, endian: Endian, _index: u32) -> std::io::Result<Self> {
+        Ok(Self { name_offset: read_u32(reader, endian)?, struct_index: read_u32(reader, endian)?, guid: read_guid(reader, endian)? })
+    }
+    fn write<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(&self.name_offset.to_le_bytes())?;
+        writer.write_all(&self.struct_index.to_le_bytes())?;
+        writer.write_all(&self.guid)
+    }
+}
+
+/// The chunk signature a section is named by: its four-character name.
+fn section_signature(name: &'static str) -> [u8; 4] {
+    name.as_bytes().try_into().expect("a blay section name is four characters")
+}
+
+/// Reads `blay` tables: for a v2/v3/v4 layout (`wrapped`) each sits in a
+/// section chunk whose size must agree with the header's count, and in a v1
+/// layout the records are bare. Nothing is allocated for more records than
+/// the input has bytes left to hold.
+struct SectionReader<'r, R> {
+    reader: &'r mut std::io::BufReader<R>,
+    endian: Endian,
+    end: u64,
+    wrapped: bool,
+}
+
+impl<R: Read + Seek> SectionReader<'_, R> {
+    /// The `count` records of section `name`.
+    fn section<T: Record>(&mut self, name: &'static str, count: u32) -> Result<Vec<T>, TagReadError> {
+        self.records(name, count, T::SIZE, T::read)
+    }
+
+    /// The `count` records of section `name`, each `size` bytes and read by
+    /// `read_one`, for a record whose shape depends on the layout version.
+    fn records<T>(
+        &mut self,
+        name: &'static str,
+        count: u32,
+        size: u32,
+        mut read_one: impl FnMut(&mut std::io::BufReader<R>, Endian, u32) -> std::io::Result<T>,
+    ) -> Result<Vec<T>, TagReadError> {
+        if self.wrapped {
+            let header = read_validated_chunk_header(self.reader, section_signature(name), name, self.endian)?;
+            check_count_matches_size(name, count, header.size, size)?;
+        }
+        ensure_available(self.reader, u64::from(count) * u64::from(size), self.end, name)?;
+        let mut records = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            records.push(read_one(self.reader, self.endian, index)?);
+        }
+        Ok(records)
+    }
+}
+
+/// Write section `name`'s records, in a section chunk when `wrapped`.
+fn write_section<W: Write, T: Record>(writer: &mut W, wrapped: bool, name: &'static str, records: &[T]) -> std::io::Result<()> {
+    write_records(writer, wrapped, name, T::SIZE, records, T::write)
+}
+
+/// [`write_section`], with each record `size` bytes and written by
+/// `write_one`, for a record whose shape depends on the layout version.
+fn write_records<W: Write, T>(
+    writer: &mut W,
+    wrapped: bool,
+    name: &'static str,
+    size: u32,
+    records: &[T],
+    mut write_one: impl FnMut(&T, &mut W) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if wrapped {
+        let payload = u32::try_from(records.len() * size as usize).unwrap_or(u32::MAX);
+        write_tag_chunk_header(writer, u32::from_be_bytes(section_signature(name)), 0, payload)?;
+    }
+    for record in records {
+        write_one(record, writer)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1448,6 +1222,39 @@ mod tests {
         let read = TagLayout::read(&mut reader, Endian::Le).expect("the written layout reads back");
         assert_eq!(read.fields.len(), fields);
         assert_eq!(read.header.field_count as usize, fields);
+    }
+
+    /// A layout written at each sectioned version reads back to the same
+    /// tables and writes the same bytes again: the reader and writer share
+    /// each record's size and field order, and v4's `stv4` adds a struct
+    /// version that v2/v3 have no room for.
+    #[test]
+    fn a_layout_at_each_sectioned_version_reads_back_and_rewrites_byte_for_byte() {
+        let mut layout = TagLayout::from_json(crate::test_kits::definition("haloreach_mcc/bitmap.json")).expect("Reach bitmap layout");
+        for (index, entry) in layout.struct_layouts.iter_mut().enumerate() {
+            entry.version = index as u32 % 3;
+        }
+        for version in 2..=4 {
+            layout.version = version;
+            let mut bytes = Vec::new();
+            layout.write(&mut bytes).expect("write");
+            let mut reader = std::io::BufReader::new(std::io::Cursor::new(&bytes));
+            let read = TagLayout::read(&mut reader, Endian::Le).expect("the written layout reads back");
+            let mut again = Vec::new();
+            read.write(&mut again).expect("rewrite");
+            assert_eq!(again, bytes, "v{version} rewrites byte for byte");
+            assert_eq!(read.fields.len(), layout.fields.len());
+            assert_eq!(read.string_lists.len(), layout.string_lists.len());
+            assert_eq!(read.interop_layouts.len(), if version == 2 { 0 } else { layout.interop_layouts.len() });
+            let versions: Vec<u32> = read.struct_layouts.iter().map(|entry| entry.version).collect();
+            let expected: Vec<u32> =
+                layout.struct_layouts.iter().map(|entry| if version == 4 { entry.version } else { 0 }).collect();
+            assert_eq!(versions, expected, "v{version} struct versions");
+            assert!(
+                read.block_layouts.iter().enumerate().all(|(index, block)| block.index as usize == index),
+                "a block record takes its position"
+            );
+        }
     }
 
     /// A `custom` field's width is its definition slot, as struct sizing
