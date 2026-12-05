@@ -869,40 +869,9 @@ impl Cursor<'_> {
         Ok(())
     }
 
-    /// UE `FString`: i32 length. 0 = empty; >0 = ASCII (len incl NUL);
-    /// <0 = UTF-16LE (-len code units incl NUL).
+    /// UE `FString`, through the one slice decoder.
     fn fstring(&mut self) -> Result<String> {
-        if self.p + 4 > self.d.len() {
-            return Err(IoStoreError::Truncated("fstring length"));
-        }
-        let len = i32::from_le_bytes(self.d[self.p..self.p + 4].try_into().unwrap());
-        self.p += 4;
-        if len == 0 {
-            return Ok(String::new());
-        }
-        if len > 0 {
-            let n = len as usize;
-            if self.p + n > self.d.len() {
-                return Err(IoStoreError::Truncated("fstring ascii"));
-            }
-            let bytes = &self.d[self.p..self.p + n];
-            self.p += n;
-            let s = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
-            Ok(String::from_utf8_lossy(s).into_owned())
-        } else {
-            let n = len.checked_neg().ok_or(IoStoreError::Truncated("fstring length"))? as usize;
-            let bytes = n * 2;
-            if self.p + bytes > self.d.len() {
-                return Err(IoStoreError::Truncated("fstring utf16"));
-            }
-            let units: Vec<u16> = self.d[self.p..self.p + bytes]
-                .as_chunks::<2>().0.iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            self.p += bytes;
-            let s: String = String::from_utf16_lossy(&units);
-            Ok(s.trim_end_matches('\0').to_string())
-        }
+        package::ser::decode_fstring(self.d, &mut self.p).map_err(IoStoreError::Truncated)
     }
 }
 

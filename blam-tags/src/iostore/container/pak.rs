@@ -78,23 +78,9 @@ impl<'a> Cur<'a> {
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
-    /// UE `FString`: positive length = ASCII, negative = UTF-16; both are
-    /// NUL-terminated and the length counts the terminator.
+    /// UE `FString`, through the one slice decoder.
     fn fstring(&mut self) -> Result<String> {
-        let n = self.i32()?;
-        if n == 0 {
-            return Ok(String::new());
-        }
-        if n < 0 {
-            let n = n.unsigned_abs() as usize;
-            let raw = self.take(n * 2)?;
-            let u: Vec<u16> =
-                raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            Ok(String::from_utf16_lossy(&u).trim_end_matches('\0').to_string())
-        } else {
-            let raw = self.take(n as usize)?;
-            Ok(String::from_utf8_lossy(raw).trim_end_matches('\0').to_string())
-        }
+        crate::iostore::package::ser::decode_fstring(self.b, &mut self.o).map_err(IoStoreError::Truncated)
     }
 }
 

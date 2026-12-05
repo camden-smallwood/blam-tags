@@ -5,7 +5,8 @@ use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::Entry;
 use crate::iostore::zen::FZenPackageHeader;
 use std::io::Cursor;
-use super::directory_index::{encode_directory_fstring, serialize_directory_index};
+use super::directory_index::serialize_directory_index;
+use crate::iostore::package::ser::encode_fstring;
 use super::in_place::{
     DuplicateFailurePoint, InPlacePackageRename, InPlaceTagDeletion, InPlaceTagDuplicate,
     InPlaceTagRename, delete_tag_in_place_with, delete_tag_in_place_with_failure_for_test,
@@ -55,7 +56,7 @@ fn pak0() -> Option<std::path::PathBuf> {
 }
 
 fn empty_directory_index_for_test() -> Vec<u8> {
-    let mut bytes = encode_directory_fstring("../../../").expect("mount FString");
+    let mut bytes = encode_fstring("../../../").expect("mount FString");
     bytes.extend_from_slice(&1u32.to_le_bytes()); // root directory
     bytes.extend_from_slice(&[u8::MAX; 16]); // no name/children/files
     bytes.extend_from_slice(&0u32.to_le_bytes()); // files
