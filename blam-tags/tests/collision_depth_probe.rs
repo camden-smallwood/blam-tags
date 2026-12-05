@@ -10,48 +10,8 @@
 
 mod common;
 
-use blam_tags::collision_codec::unpack_node3d;
+use blam_tags::collision_verify::bsp3d_depth;
 use blam_tags::TagFile;
-
-/// A shipped `bsp3d_node`'s children: `>= 0` a node; a leaf or no child
-/// (both negative) ends the depth there.
-fn children(packed: i64) -> (i32, i32) {
-    let (_, back, front) = unpack_node3d(packed);
-    (back, front)
-}
-
-fn depth_of(nodes: &[i64]) -> usize {
-    let mut memo: Vec<u32> = vec![u32::MAX; nodes.len()];
-    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
-    while let Some((at, expanded)) = stack.pop() {
-        if at >= nodes.len() {
-            continue;
-        }
-        let (b, f) = children(nodes[at]);
-        if !expanded {
-            if memo[at] != u32::MAX {
-                continue;
-            }
-            memo[at] = 0; // marks "in progress", so a cycle cannot loop
-            stack.push((at, true));
-            for c in [b, f] {
-                if c >= 0 && (c as usize) < nodes.len() && memo[c as usize] == u32::MAX {
-                    stack.push((c as usize, false));
-                }
-            }
-        } else {
-            let d = |c: i32| -> u32 {
-                if c >= 0 && (c as usize) < nodes.len() {
-                    memo[c as usize]
-                } else {
-                    0
-                }
-            };
-            memo[at] = 1 + d(b).max(d(f));
-        }
-    }
-    memo.first().copied().unwrap_or(0) as usize
-}
 
 #[test]
 #[ignore = "measures the shipped corpus; run with --ignored"]
@@ -87,7 +47,7 @@ fn how_deep_are_tools_own_collision_trees() {
                         surfaces += s.len();
                     }
                     if !nodes.is_empty() {
-                        deepest = deepest.max(depth_of(&nodes));
+                        deepest = deepest.max(bsp3d_depth(&nodes));
                     }
                 }
             }

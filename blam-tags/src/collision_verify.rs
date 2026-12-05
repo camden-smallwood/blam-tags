@@ -761,7 +761,7 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
         leaf_surfaces,
         max_depth: 0,
     };
-    d.max_depth = depth_of(&d);
+    d.max_depth = bsp3d_depth(&d.nodes);
     Some(d)
 }
 
@@ -814,20 +814,22 @@ fn reaches_a_leaf(d: &Decoded) -> bool {
     false
 }
 
-/// Deepest root-to-leaf path.
+/// Deepest root-to-leaf path of a BSP's `bsp3d nodes`, each a packed
+/// `node data designator` ([`crate::collision_codec::unpack_node3d`]); a
+/// child that is a leaf, none, or past the block ends the path there.
 ///
 /// Memoised, because this descends both children: a depth guard alone
 /// makes a mis-decoded cycle cost 2^depth, which is a hang rather than a
 /// wrong answer. Caching each node's depth makes it linear whatever the
 /// bytes say.
-fn depth_of(d: &Decoded) -> usize {
-    let mut memo: Vec<u32> = vec![u32::MAX; d.nodes.len()];
+pub fn bsp3d_depth(nodes: &[i64]) -> usize {
+    let mut memo: Vec<u32> = vec![u32::MAX; nodes.len()];
     let mut stack: Vec<(usize, bool)> = vec![(0, false)];
     while let Some((at, expanded)) = stack.pop() {
-        if at >= d.nodes.len() {
+        if at >= nodes.len() {
             continue;
         }
-        let (_, back, front) = unpack_node3d(d.nodes[at]);
+        let (_, back, front) = unpack_node3d(nodes[at]);
         if !expanded {
             if memo[at] != u32::MAX {
                 continue;
@@ -835,13 +837,13 @@ fn depth_of(d: &Decoded) -> usize {
             memo[at] = 0; // marks in-progress, so a cycle cannot loop
             stack.push((at, true));
             for c in [back, front] {
-                if c >= 0 && (c as usize) < d.nodes.len() && memo[c as usize] == u32::MAX {
+                if c >= 0 && (c as usize) < nodes.len() && memo[c as usize] == u32::MAX {
                     stack.push((c as usize, false));
                 }
             }
         } else {
             let at_depth = |c: i32| -> u32 {
-                if c >= 0 && (c as usize) < d.nodes.len() {
+                if c >= 0 && (c as usize) < nodes.len() {
                     memo[c as usize]
                 } else {
                     0
@@ -1585,7 +1587,7 @@ mod tests {
     #[test]
     fn an_occluded_surface_the_tree_cannot_reach_is_counted_unreachable() {
         let mut d = floors(&[300.0, 301.0], vec![1], BOTH_LEAF_0);
-        d.max_depth = depth_of(&d);
+        d.max_depth = bsp3d_depth(&d.nodes);
         let mut report = VerifyReport::default();
         check(&d, 0, &mut report);
         assert_eq!(report.unreachable_surfaces, 1, "{report:#?}");

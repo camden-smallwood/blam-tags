@@ -23,6 +23,7 @@ use std::path::PathBuf;
 
 use blam_tags::collision_codec::{flagged, ref_index, unpack_node3d, unpack_s15, NONE};
 use blam_tags::collision_import::{collision_model_from_jms, CollisionError, CollisionOptions};
+use blam_tags::collision_verify::bsp3d_depth;
 use blam_tags::TagFile;
 
 fn schema() -> PathBuf {
@@ -34,6 +35,8 @@ fn schema() -> PathBuf {
 /// decoder from the writer's packer — a shared one would agree with
 /// itself about a wrong layout.
 struct Decoded {
+    /// Each node's packed designator, for [`bsp3d_depth`].
+    packed: Vec<i64>,
     nodes: Vec<(i32, i32, i32)>, // plane, back, front  (children: >=0 node, NONE none, else a flagged leaf)
     planes: Vec<[f32; 4]>,
     leaves: Vec<(i32, u16)>, // first ref, count
@@ -47,6 +50,7 @@ struct Decoded {
 fn decode(bsp: &blam_tags::TagStruct<'_>) -> Option<Decoded> {
     let blk = |n: &str| bsp.field(n).and_then(|f| f.as_block());
     let mut d = Decoded {
+        packed: Vec::new(),
         nodes: Vec::new(),
         planes: Vec::new(),
         leaves: Vec::new(),
@@ -62,6 +66,7 @@ fn decode(bsp: &blam_tags::TagStruct<'_>) -> Option<Decoded> {
             _ => return None,
         };
         let (plane, back, front) = unpack_node3d(w as i64);
+        d.packed.push(w as i64);
         d.nodes.push((plane as i32, back, front));
     }
     for e in blk("planes")?.iter() {
@@ -112,36 +117,6 @@ fn decode(bsp: &blam_tags::TagStruct<'_>) -> Option<Decoded> {
         d.vertices.push([p.x, p.y, p.z]);
     }
     Some(d)
-}
-
-/// Deepest root-to-leaf path, walked iteratively with each node's depth
-/// memoised. A written tree with a cycle in it is exactly what this oracle
-/// is for, and a recursive walk of both children made such a cycle cost
-/// 2^depth calls: a hang rather than a failure. A node revisited while in
-/// progress counts as a leaf, so a cycle ends the walk.
-fn depth(d: &Decoded) -> usize {
-    let mut memo: Vec<u32> = vec![u32::MAX; d.nodes.len()];
-    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
-    let child = |c: i32| (c >= 0 && (c as usize) < d.nodes.len()).then_some(c as usize);
-    while let Some((at, expanded)) = stack.pop() {
-        let Some(&(_, back, front)) = d.nodes.get(at) else { continue };
-        if !expanded {
-            if memo[at] != u32::MAX {
-                continue;
-            }
-            memo[at] = 0;
-            stack.push((at, true));
-            for c in [back, front].into_iter().filter_map(child) {
-                if memo[c] == u32::MAX {
-                    stack.push((c, false));
-                }
-            }
-        } else {
-            let at_depth = |c: i32| child(c).map_or(0, |c| memo[c]);
-            memo[at] = 1 + at_depth(back).max(at_depth(front));
-        }
-    }
-    memo.first().copied().unwrap_or(0) as usize
 }
 
 fn descend(d: &Decoded, p: [f32; 3]) -> Option<usize> {
@@ -267,7 +242,7 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
                     if d.nodes.is_empty() {
                         continue;
                     }
-                    let dep = depth(&d);
+                    let dep = bsp3d_depth(&d.packed);
                     assert!(dep <= 128, "{name}: BSP is {dep} deep, over the 128 the game allows");
 
                     for (si, (plane, first_edge)) in d.surfaces.iter().enumerate() {
