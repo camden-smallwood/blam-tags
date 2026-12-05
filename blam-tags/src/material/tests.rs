@@ -24,6 +24,7 @@ fn function(kind: MaterialFunctionType, curve: TagFunction) -> MaterialFunctionP
 
 fn parameter(name: &str, kind: MaterialParameterType) -> MaterialParameter {
     MaterialParameter {
+        index: 0,
         name: name.to_owned(),
         kind,
         bitmap: None,
