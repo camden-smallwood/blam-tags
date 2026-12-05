@@ -64,8 +64,41 @@ pub enum ImportSlot {
 /// The same function produces an `FPackageId` from a package name — the two are
 /// different namespaces computed identically, which is why they are easy to
 /// swap by accident.
-pub fn public_export_hash(object_name: &str) -> u64 {
-    lower_utf16_cityhash(object_name)
+pub fn public_export_hash(relative_path: &str) -> u64 {
+    lower_utf16_cityhash(relative_path)
+}
+
+/// The public export hash export `export_index` would have if it were named
+/// `object_name`: [`public_export_hash`] of its package-relative path, its
+/// outers' names joined by `/` before `object_name`. Taking the name lets an
+/// editor ask what a rename would produce before applying it.
+///
+/// `None` when the outer chain leaves the export map (an outer that is not an
+/// export of this package), names an entry the name map cannot render, or
+/// loops. Whether the export is public at all is the caller's question: a
+/// non-public export stores 0, whatever its path.
+pub fn public_export_hash_of(
+    header: &FZenPackageHeader,
+    export_index: usize,
+    object_name: &str,
+) -> Option<u64> {
+    let mut path = object_name.to_owned();
+    let mut outer = header.export_map.get(export_index)?.outer_index;
+    // Each step moves to a different export, so a chain longer than the map
+    // can only be a loop.
+    for _ in 0..header.export_map.len() {
+        if outer.is_null() {
+            return Some(public_export_hash(&path));
+        }
+        if outer.kind() != FPackageObjectIndexType::Export {
+            return None;
+        }
+        let ex = header.export_map.get(outer.raw_index() as usize)?;
+        let name = header.name_map.try_get(ex.object_name)?;
+        path = format!("{name}/{path}");
+        outer = ex.outer_index;
+    }
+    None
 }
 
 /// Resolve a package's import map into named targets.
@@ -268,6 +301,50 @@ pub fn import_slot_of(package_index: i32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every public export in a real package hashes back to the value the
+    /// cooker stored, and a nested export's hash covers its outers' names.
+    #[test]
+    fn a_public_export_hash_is_of_the_package_relative_path() {
+        use crate::iostore::container_header::EIoContainerHeaderVersion;
+        use crate::iostore::ue_types::EIoStoreTocVersion;
+        let package = include_bytes!("../../../tests/fixtures/ce/multi-export.uasset");
+        let mut header = FZenPackageHeader::deserialize(
+            &mut std::io::Cursor::new(&package[..]),
+            None,
+            EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash,
+            EIoContainerHeaderVersion::SoftPackageReferences,
+            None,
+        )
+        .expect("parse fixture package");
+        let mut checked = 0;
+        for (i, export) in header.export_map.iter().enumerate() {
+            if export.public_export_hash == 0 {
+                continue;
+            }
+            let name = header.name_map.try_get(export.object_name).expect("export name");
+            assert_eq!(
+                public_export_hash_of(&header, i, &name),
+                Some(export.public_export_hash),
+                "export {i} ({name})"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "the fixture has no public export to check");
+
+        // Nest export 1 under export 0: its path gains the outer's name.
+        assert!(header.export_map.len() >= 2, "the fixture has fewer than two exports");
+        header.export_map[0].outer_index = FPackageObjectIndex::create_null();
+        header.export_map[1].outer_index = FPackageObjectIndex::create_export(0);
+        let outer = header.name_map.try_get(header.export_map[0].object_name).expect("name").into_owned();
+        assert_eq!(
+            public_export_hash_of(&header, 1, "Inner"),
+            Some(public_export_hash(&format!("{outer}/Inner")))
+        );
+        // A loop through the export map has no path.
+        header.export_map[0].outer_index = FPackageObjectIndex::create_export(1);
+        assert_eq!(public_export_hash_of(&header, 1, "Inner"), None);
+    }
 
     #[test]
     fn a_tag_package_prefix_in_any_letter_case_still_splits() {
@@ -527,19 +604,44 @@ mod corpus {
 
         let (mut total, mut with_imports, mut identical) = (0usize, 0usize, 0usize);
         let mut mismatches: Vec<String> = Vec::new();
+        // A package that cannot be opened, read or parsed is a failure, not a
+        // smaller denominator: skipping it silently let a parser change that
+        // broke all but one package pass.
+        let (mut unopenable, mut unreadable, mut unparsable) =
+            (Vec::<String>::new(), Vec::<String>::new(), Vec::<String>::new());
 
         for utoc in &utocs {
-            let Ok(archive) = IoStoreArchive::open(utoc) else { continue };
+            let archive = match IoStoreArchive::open(utoc) {
+                Ok(archive) => archive,
+                Err(error) => {
+                    unopenable.push(format!("{}: {error:#}", utoc.display()));
+                    continue;
+                }
+            };
             for entry in archive.entries() {
                 let lower = entry.path.to_ascii_lowercase().replace('\\', "/");
                 if !lower.ends_with(".uasset") || !lower.contains("/content/tags/") {
                     continue;
                 }
-                let Ok(bytes) = archive.read(&entry.path) else { continue };
-                let Ok(header) =
-                    FZenPackageHeader::deserialize(&mut Cursor::new(&bytes[..]), None, CV, HV, None)
-                else {
-                    continue;
+                let bytes = match archive.read(&entry.path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        unreadable.push(format!("{}: {error:#}", entry.path));
+                        continue;
+                    }
+                };
+                let header = match FZenPackageHeader::deserialize(
+                    &mut Cursor::new(&bytes[..]),
+                    None,
+                    CV,
+                    HV,
+                    None,
+                ) {
+                    Ok(header) => header,
+                    Err(error) => {
+                        unparsable.push(format!("{}: {error:#}", entry.path));
+                        continue;
+                    }
                 };
                 total += 1;
                 if !header.imported_packages.is_empty() {
@@ -577,7 +679,21 @@ mod corpus {
         for m in &mismatches {
             println!("MISMATCH {m}");
         }
-        assert!(total > 0, "no tag packages found");
+        for (what, failures) in [
+            ("unopenable containers", &unopenable),
+            ("unreadable entries", &unreadable),
+            ("unparsable headers", &unparsable),
+        ] {
+            println!("{what:<22}{}", failures.len());
+            for failure in failures.iter().take(5) {
+                println!("  {failure}");
+            }
+        }
+        assert!(unopenable.is_empty(), "{} containers did not open", unopenable.len());
+        assert!(unreadable.is_empty(), "{} tag packages could not be read", unreadable.len());
+        assert!(unparsable.is_empty(), "{} tag headers did not parse", unparsable.len());
+        // The shipped corpus size recorded with `tag_package_flags`.
+        assert_eq!(total, 12_291, "expected every shipped tag package");
         assert_eq!(identical, total, "some packages did not rebuild identically");
     }
 }
@@ -644,9 +760,22 @@ mod edit_corpus {
         let (mut with_ref, mut noop_identical, mut edited, mut verified, mut neighbours_ok) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut failures: Vec<String> = Vec::new();
+        // Packages that fail to open, read, parse or decode are counted and
+        // must be none: skipping them silently shrank the denominator instead
+        // of failing the gate. The legitimate filters (not a tag, no group
+        // suffix, a class the usmap lacks, no import-backed `AssetReference`)
+        // stay filters.
+        let mut skipped: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+        let mut skip = |kind: &'static str, what: String| skipped.entry(kind).or_default().push(what);
 
         for utoc in &utocs {
-            let Ok(archive) = IoStoreArchive::open(utoc) else { continue };
+            let archive = match IoStoreArchive::open(utoc) {
+                Ok(archive) => archive,
+                Err(error) => {
+                    skip("unopenable containers", format!("{}: {error:#}", utoc.display()));
+                    continue;
+                }
+            };
             for entry in archive.entries() {
                 let lower = entry.path.to_ascii_lowercase().replace('\\', "/");
                 if !lower.ends_with(".uasset") || !lower.contains("/content/tags/") {
@@ -661,25 +790,52 @@ mod edit_corpus {
                 if usmap.get(&class).is_none() {
                     continue;
                 }
-                let Ok(bytes) = archive.read(&entry.path) else { continue };
-                let Ok(header) =
-                    FZenPackageHeader::deserialize(&mut Cursor::new(&bytes[..]), None, CV, HV, None)
-                else {
-                    continue;
+                let bytes = match archive.read(&entry.path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        skip("unreadable entries", format!("{}: {error:#}", entry.path));
+                        continue;
+                    }
                 };
-                let Ok(payloads) = read_payloads(&header, &bytes) else { continue };
+                let header = match FZenPackageHeader::deserialize(
+                    &mut Cursor::new(&bytes[..]),
+                    None,
+                    CV,
+                    HV,
+                    None,
+                ) {
+                    Ok(header) => header,
+                    Err(error) => {
+                        skip("unparsable headers", format!("{}: {error:#}", entry.path));
+                        continue;
+                    }
+                };
+                let payloads = match read_payloads(&header, &bytes) {
+                    Ok(payloads) => payloads,
+                    Err(error) => {
+                        skip("unpayloadable packages", format!("{}: {error:#}", entry.path));
+                        continue;
+                    }
+                };
                 let (Some(payload), Some(export_entry)) =
                     (payloads.first(), header.export_map.first())
                 else {
+                    skip("packages with no export", entry.path.clone());
                     continue;
                 };
                 let names = header.name_map.copy_raw_names();
-                let Ok(export) =
-                    read_export(payload, &names, &usmap, &class, export_entry.object_flags)
-                else {
+                let export =
+                    match read_export(payload, &names, &usmap, &class, export_entry.object_flags) {
+                        Ok(export) => export,
+                        Err(error) => {
+                            skip("undecodable exports", format!("{}: {error:#}", entry.path));
+                            continue;
+                        }
+                    };
+                let Some(block) = export.properties() else {
+                    skip("exports with no property block", entry.path.clone());
                     continue;
                 };
-                let Some(block) = export.properties() else { continue };
                 let Some(PropValue::Object(current)) =
                     block.get("AssetReference").map(PropValue::unwrapped)
                 else {
@@ -791,6 +947,13 @@ mod edit_corpus {
         for f in &failures {
             println!("FAIL {f}");
         }
+        for (kind, what) in &skipped {
+            println!("{kind:<26}{}", what.len());
+            for one in what.iter().take(5) {
+                println!("  {one}");
+            }
+        }
+        assert!(skipped.is_empty(), "some tag packages were skipped: {:?}", skipped.keys().collect::<Vec<_>>());
         assert!(with_ref > 0, "no tag carried an AssetReference");
         assert_eq!(noop_identical, with_ref, "a no-op rebuild was not byte-identical");
         assert_eq!(verified, with_ref, "an edit did not read back");
@@ -1087,14 +1250,43 @@ mod new_package_corpus {
     const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
     const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
 
+    /// Whether a biped wrapper's block carries both bindings a new tag must not
+    /// inherit: an `AssetReference` and a non-empty `CookedAssetsReferencedByTag`.
+    fn carries_both_bindings(header: &FZenPackageHeader, bytes: &[u8], usmap: &Usmap) -> bool {
+        let Ok(payloads) = read_payloads(header, bytes) else { return false };
+        let (Some(payload), Some(entry)) = (payloads.first(), header.export_map.first()) else {
+            return false;
+        };
+        let names = header.name_map.copy_raw_names();
+        let Ok(export) = read_export(payload, &names, usmap, "BlamBipedTagDataAsset", entry.object_flags)
+        else {
+            return false;
+        };
+        let Some(block) = export.properties() else { return false };
+        block.get("AssetReference").is_some()
+            && has_non_empty_dependency_list(block)
+    }
+
+    /// Whether `CookedAssetsReferencedByTag` is present with at least one entry.
+    fn has_non_empty_dependency_list(block: &crate::iostore::object::value::PropertyBlock) -> bool {
+        match block.get("CookedAssetsReferencedByTag").map(PropValue::unwrapped) {
+            Some(PropValue::Array(items)) | Some(PropValue::Set(items)) => !items.is_empty(),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
     /// A new tag built from a donor template must not inherit the donor's
     /// bindings.
     ///
     /// This was a real defect and a silent one: creating a new biped cloned some
     /// other biped's wrapper verbatim, so the new tag presented as *that* biped's
     /// actor and declared that biped's dependencies, with nothing on screen or in
-    /// the file to say so. The check is that the donor's `AssetReference` and
-    /// package imports are gone, and that a requested one takes its place.
+    /// the file to say so. The check is that the donor's `AssetReference`,
+    /// `CookedAssetsReferencedByTag` and package imports are gone, and that a
+    /// requested one takes its place. The donor is required to carry all
+    /// three, since a donor lacking one would pass that check whatever the
+    /// writer did.
     ///
     ///   CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
     #[test]
@@ -1128,13 +1320,24 @@ mod new_package_corpus {
                 if header.imported_packages.is_empty() {
                     continue;
                 }
+                // The assertions below are that the donor's `AssetReference`
+                // and `CookedAssetsReferencedByTag` are gone; a donor without
+                // them would pass those whatever the writer did.
+                if !carries_both_bindings(&header, &bytes, &usmap) {
+                    continue;
+                }
                 let ubulk = entry.path.replace(".uasset", ".ubulk");
                 let Ok(tag) = archive.read(&ubulk) else { continue };
                 donor = Some((bytes, tag, header));
                 break 'outer;
             }
         }
-        let (template, tag_bytes, donor_header) = donor.expect("a biped donor with imports");
+        let (template, tag_bytes, donor_header) =
+            donor.expect("a biped donor with imports, an AssetReference and a dependency list");
+        assert!(
+            carries_both_bindings(&donor_header, &template, &usmap),
+            "the donor cannot disagree with a writer that copies it verbatim"
+        );
         let donor_packages = donor_header.imported_package_names;
         assert!(!donor_packages.is_empty());
         println!("donor imports: {donor_packages:?}");
@@ -1287,11 +1490,12 @@ mod new_package_corpus {
                 ) else {
                     continue;
                 };
-                let has_table = export
-                    .properties()
-                    .and_then(|b| b.get("ModelRegionStringTable"))
-                    .is_some();
-                if !has_table {
+                // The dependency list is compared too, so a donor without one
+                // would compare absent with absent whatever the writer did.
+                let usable = export.properties().is_some_and(|b| {
+                    b.get("ModelRegionStringTable").is_some() && has_non_empty_dependency_list(b)
+                });
+                if !usable {
                     continue;
                 }
                 let ubulk = entry.path.trim_end_matches(".uasset").to_owned() + ".ubulk";
@@ -1301,7 +1505,11 @@ mod new_package_corpus {
             }
         }
         let (template, tag_bytes, donor_header, donor_export) =
-            donor.expect("a model donor carrying a ModelRegionStringTable");
+            donor.expect("a model donor carrying a ModelRegionStringTable and a dependency list");
+        assert!(
+            donor_export.properties().is_some_and(has_non_empty_dependency_list),
+            "the donor cannot disagree with a writer that drops its dependency list"
+        );
 
         // What the donor names, resolved through its own import map, so the copy
         // can be compared against a package path rather than an index that both
@@ -1440,7 +1648,10 @@ mod new_package_corpus {
 
     /// The first shipped wrapper of a group whose tags carry no properties at
     /// all, which is what makes its export body transferable to any group.
-    fn bare_donor(archives: &[IoStoreArchive]) -> (Vec<u8>, Vec<u8>) {
+    ///
+    /// The emptiness is checked, not assumed from the group: the retarget
+    /// tests rely on the donor's body carrying nothing.
+    fn bare_donor(archives: &[IoStoreArchive], usmap: &Usmap) -> (Vec<u8>, Vec<u8>) {
         for archive in archives {
             for entry in archive.entries() {
                 let lower = entry.path.to_ascii_lowercase().replace('\\', "/");
@@ -1448,13 +1659,36 @@ mod new_package_corpus {
                     continue;
                 }
                 let Ok(bytes) = archive.read(&entry.path) else { continue };
+                let Ok(header) =
+                    FZenPackageHeader::deserialize(&mut Cursor::new(&bytes[..]), None, CV, HV, None)
+                else {
+                    continue;
+                };
+                let Ok(payloads) = read_payloads(&header, &bytes) else { continue };
+                let (Some(payload), Some(export)) = (payloads.first(), header.export_map.first())
+                else {
+                    continue;
+                };
+                let names = header.name_map.copy_raw_names();
+                let empty = read_export(
+                    payload,
+                    &names,
+                    usmap,
+                    "BlamCollisionModelTagDataAsset",
+                    export.object_flags,
+                )
+                .ok()
+                .and_then(|export| export.properties().map(|block| block.entries.is_empty()));
+                if empty != Some(true) {
+                    continue;
+                }
                 let Ok(tag) = archive.read(&entry.path.replace(".uasset", ".ubulk")) else {
                     continue;
                 };
                 return (bytes, tag);
             }
         }
-        panic!("no collision_model donor in the shipped paks");
+        panic!("no collision_model donor with an empty property block in the shipped paks");
     }
 
     /// A group the game ships no tag of can still be authored.
@@ -1462,8 +1696,11 @@ mod new_package_corpus {
     /// `cinematic_scene` is the reported case: 38 of the 139 defined groups have
     /// no shipped instance, so there is no same-group wrapper to donate and the
     /// tag could not be created at all. The wrapper is instead retargeted onto a
-    /// bare donor, and this asserts every group-shaped field came from the
-    /// destination rather than the donor.
+    /// bare donor, and this asserts the identity, class and imports came from
+    /// the destination rather than the donor. The flags are checked here
+    /// too, but `cinematic_scene` and the `collision_model` donor share them,
+    /// so the case that can tell destination from donor is
+    /// `a_retarget_onto_a_generated_group_takes_that_groups_flags`.
     ///
     ///   CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
     #[test]
@@ -1471,7 +1708,7 @@ mod new_package_corpus {
     fn a_group_with_no_shipped_tag_can_still_be_created() {
         let archives = open_shipped_archives();
         let usmap = Usmap::meteorite().expect("bundled usmap");
-        let (template, tag_bytes) = bare_donor(&archives);
+        let (template, tag_bytes) = bare_donor(&archives, &usmap);
 
         const NEW_PKG: &str = "/Game/Tags/objects/test/probe_new-cinematic_scene";
         let dir = std::env::temp_dir().join(format!("blam-newgroup-{}", std::process::id()));
@@ -1529,7 +1766,8 @@ mod new_package_corpus {
             "a fresh tag declares no package imports"
         );
 
-        // And it decodes as the class it now claims to be, carrying nothing.
+        // And the donor's empty body survives the retarget, decoding under the
+        // class it now claims (the class itself is pinned above).
         let payloads = read_payloads(&header, &bytes).expect("payloads");
         let names = header.name_map.copy_raw_names();
         let export = read_export(
@@ -1543,6 +1781,58 @@ mod new_package_corpus {
         assert!(
             export.properties().expect("a block").entries.is_empty(),
             "a fresh tag's wrapper carries no properties"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Retargeting the bare donor onto one of the cook-generated groups takes
+    /// that group's flags, which differ from the donor's own: the disagreeing
+    /// case the `cinematic_scene` retarget cannot be, since its flags and the
+    /// donor's are the same pair.
+    ///
+    ///   CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
+    #[test]
+    #[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+    fn a_retarget_onto_a_generated_group_takes_that_groups_flags() {
+        let archives = open_shipped_archives();
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        let (template, tag_bytes) = bare_donor(&archives, &usmap);
+        let donor = FZenPackageHeader::deserialize(&mut Cursor::new(&template[..]), None, CV, HV, None)
+            .expect("the donor parses");
+
+        let wanted = tag_package_flags("structure_seams");
+        assert_ne!(
+            wanted,
+            tag_package_flags("collision_model"),
+            "the destination's flags must differ from the donor group's for this to test anything"
+        );
+
+        const NEW_PKG: &str = "/Game/Tags/objects/test/probe_new-structure_seams";
+        let dir = std::env::temp_dir().join(format!("blam-newgenerated-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let out = dir.join("probe-WinGDK_P.utoc");
+        write_new_tag_container(&template, &tag_bytes, NEW_PKG, None, WrapperOrigin::Template, &out)
+            .expect("a retarget onto a generated group builds");
+
+        let modded = IoStoreArchive::open(&out).expect("open the new container");
+        let id = crate::iostore::writer::make_chunk_id(
+            FPackageId::from_name(NEW_PKG).0,
+            0,
+            crate::iostore::CHUNK_TYPE_EXPORT_BUNDLE,
+        );
+        let index = modded.find_chunk(&id).expect("the container carries the wrapper");
+        let bytes = modded.read_chunk(index).expect("read the wrapper");
+        let header = FZenPackageHeader::deserialize(&mut Cursor::new(&bytes[..]), None, CV, HV, None)
+            .expect("the new wrapper parses");
+
+        assert_eq!(header.export_map[0].object_flags, wanted.0, "object flags are not the destination's");
+        assert_eq!(header.summary.package_flags, wanted.1, "package flags are not the destination's");
+        assert_ne!(header.export_map[0].object_flags, donor.export_map[0].object_flags, "object flags are still the donor's");
+        assert_ne!(header.summary.package_flags, donor.summary.package_flags, "package flags are still the donor's");
+        assert_eq!(
+            header.export_map[0].class_index,
+            FPackageObjectIndex::create_script_import(&tag_wrapper_class_path("structure_seams")),
+            "class is still the donor's"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1611,7 +1901,17 @@ mod new_package_corpus {
                 }
             );
         }
-        assert!(total > 10_000, "expected the whole tag corpus, read {total}");
+        // The recorded measurement is `crate::convert::CAMPAIGN_EVOLVED_GENERATION`
+        // (convert/mod.rs), whose doc points back here: one generation, on all
+        // 12,289 blobs across all 101 shipped groups.
+        let expected = crate::convert::CAMPAIGN_EVOLVED_GENERATION;
+        assert_eq!(
+            census.keys().copied().collect::<Vec<_>>(),
+            [expected],
+            "the shipped blobs no longer carry one generation"
+        );
+        assert_eq!(total, 12_289, "expected the whole tag corpus");
+        assert_eq!(by_group[&expected].len(), 101, "expected every shipped group");
     }
 
     /// The derivations are checked against the 101 groups that *do* ship, which

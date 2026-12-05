@@ -244,6 +244,13 @@ pub trait PackageResolver {
     fn struct_layout(&self, _name: &str) -> Option<Vec<UsmapProperty>> {
         None
     }
+
+    /// Why [`struct_layout`](PackageResolver::struct_layout) found nothing for
+    /// `name`, when the resolver knows: a decode that then misses the struct
+    /// adds this to its error, so the cause is not lost.
+    fn struct_layout_failure(&self, _name: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Package-level context an export's native tail needs but its own bytes
@@ -339,8 +346,8 @@ impl Ar for Writer<'_> {
         // UTF-16 one is a negated count of 1 plus its terminator, six bytes
         // rather than four. Checking emptiness before the encoding dropped that
         // and changed 825 exports across every text-bearing class — caught by
-        // `ce_semantic_roundtrip` reporting them as value-stable but no longer
-        // byte-identical.
+        // a since-removed corpus census (`ce_semantic_roundtrip`) reporting them
+        // as value-stable but no longer byte-identical.
         // `trailing` is whatever ran past the terminator in the file. It counts
         // towards the declared length, so it has to be in the length as well as
         // in the payload.
@@ -445,6 +452,19 @@ impl Ar for Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `take` used to compute `self.o + n`, which wraps on a hostile count and
+    /// can turn a read-past-end into an in-range slice. Only reachable from a
+    /// malformed container, which is exactly what this module now reads.
+    #[test]
+    fn a_huge_take_errors_instead_of_wrapping() {
+        let bytes = [0u8; 8];
+        let mut r = Reader::new(&bytes, &[]);
+        r.o = 4;
+        assert!(r.take(usize::MAX).is_err(), "an overflowing take must not succeed");
+        assert!(r.take(usize::MAX - 3).is_err());
+        assert!(r.take(4).is_ok(), "a legitimate read still works");
+    }
 
     /// An FString length of i32::MIN has no negation (UTF-16 lengths are
     /// stored negated).

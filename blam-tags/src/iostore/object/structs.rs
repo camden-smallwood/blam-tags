@@ -18,9 +18,12 @@ use super::value::{PropValue, SoftObjectPath};
 /// matrix proves every entry that *appears* in Campaign Evolved's data, and
 /// says nothing about the rest.
 ///
-/// Measured by `ce_native_struct_census`: **27 of these 50 are exercised**, the
-/// most-read being `Guid` (788,623), `Vector` (597,297), `Rotator` (190,999)
-/// and `Quat` (43,320). The other 23 are claims:
+/// Measured by `ce_native_struct_census` on 2026-07-28: **27 of the 50 entries
+/// then in this table were exercised**, the most-read being `Guid` (788,623),
+/// `Vector` (597,297), `Rotator` (190,999) and `Quat` (43,320).
+/// `KeyHandleMap` and `KeyHandleLookupTable` were added afterwards because the
+/// corpus reached them, in 53 animation Blueprints, so at least 28 of the
+/// current 52 are exercised. The 23 below are claims:
 ///
 /// ```text
 /// DateTime, Int32Point, Int32Vector2, Int64Point, Int64Vector4, IntVector4,

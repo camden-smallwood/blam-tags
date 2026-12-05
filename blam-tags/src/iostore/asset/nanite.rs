@@ -1379,14 +1379,25 @@ pub fn decode_nanite(uasset: &[u8], ubulk: &[u8], res: &NaniteResources) -> Nani
     // 1. Parse + decode every page (same-page refs resolved inside decode_page).
     let mut pages: Vec<Option<PageBundle>> = Vec::with_capacity(res.streaming_states.len());
     for (i, st) in res.streaming_states.iter().enumerate() {
-        let (buf, start) = if (i as u32) < res.num_root_pages {
-            (root, st.bulk_offset as usize)
-        } else {
-            (ubulk, st.bulk_offset as usize)
-        };
-        let bundle = Page::parse(buf, start).map(|page| {
-            let decoded = decode_page(buf, &page);
-            PageBundle { page, decoded }
+        let buf = if (i as u32) < res.num_root_pages { root } else { ubulk };
+        // A page is exactly `[BulkOffset, BulkOffset + BulkSize)`: UE 5.5.4
+        // NaniteStreamingManager.cpp reads a root page's fixup chunk at
+        // `RootData + BulkOffset` and checks `PageSize == BulkSize -
+        // FixupChunkSize` (:2393-2410), and installs a streamed page as that
+        // span of the streamable pages (:2575, :3291-3299). Parsing against the
+        // whole buffer let a bad offset walk into the next page and still count
+        // as decoded; a span that does not fit is a missing page instead. The
+        // page is parsed and decoded against the same slice, since every
+        // offset inside it is relative to the buffer it was parsed from.
+        let start = st.bulk_offset as usize;
+        let span = start
+            .checked_add(st.bulk_size as usize)
+            .and_then(|end| buf.get(start..end));
+        let bundle = span.and_then(|page_buf| {
+            Page::parse(page_buf, 0).map(|page| {
+                let decoded = decode_page(page_buf, &page);
+                PageBundle { page, decoded }
+            })
         });
         pages.push(bundle);
     }
@@ -1563,6 +1574,35 @@ mod tests {
     fn unaligned_dword_before_the_buffer_reads_zero() {
         let data = [0xFFu8; 8];
         assert_eq!(read_unaligned_dword(&data, 0, -64), 0);
+    }
+
+    /// A page is read only within its own `[bulk_offset, bulk_offset +
+    /// bulk_size)` span: one whose span is too short for its contents, or runs
+    /// past the buffer, is missing rather than decoded from whatever follows.
+    #[test]
+    fn a_page_is_read_only_within_its_own_bulk_span() {
+        // A one-cluster fixup chunk and disk header, padded with zeros so the
+        // rest of the page reads as an empty cluster.
+        let mut ubulk = vec![0u8; 4096];
+        ubulk[0..2].copy_from_slice(&FIXUP_MAGIC.to_le_bytes());
+        ubulk[2..4].copy_from_slice(&1u16.to_le_bytes());
+        ubulk[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let missing = |bulk_size: u32| {
+            let res = NaniteResources {
+                root_data_offset: 0,
+                root_data_len: 0,
+                num_root_pages: 0,
+                position_precision: 0,
+                num_input_triangles: 0,
+                num_clusters: 1,
+                streaming_states: vec![StreamingState { bulk_offset: 0, bulk_size, ..Default::default() }],
+                page_dependencies: Vec::new(),
+            };
+            decode_nanite(&[], &ubulk, &res).missing_pages
+        };
+        assert_eq!(missing(4096), 0, "a page inside its span decodes");
+        assert_eq!(missing(4), 1, "a span too short for the page's own header");
+        assert_eq!(missing(8192), 1, "a span past the end of the buffer");
     }
 
     #[test]

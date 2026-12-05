@@ -6,7 +6,7 @@
 //! tag itself. Authoring a *new* tag therefore needs a wrapper, and until now
 //! the only way to get one was to clone some existing tag of the same group and
 //! rewrite its identity. That fails outright for a group the game ships no tag
-//! of — 26 of Campaign Evolved's 140 defined groups, `cinematic_scene` among
+//! of — 38 of Campaign Evolved's 139 defined groups, `cinematic_scene` among
 //! them — because there is nothing to clone.
 //!
 //! There does not need to be. The wrapper is fully derivable from the package
@@ -17,14 +17,12 @@
 //! # Scope
 //!
 //! Groups whose `Blam*TagDataAsset` class adds no properties over
-//! [`BlamTagDataAssetBase`][base] — no `AssetReference`, so no package imports,
+//! `BlamTagDataAssetBase` — no `AssetReference`, so no package imports,
 //! so nothing in the header depends on what the tag happens to reference. That
 //! is what makes the result derivable rather than merely plausible. A group
 //! that does carry properties still needs a donor, and
 //! [`build_bare_tag_package`] refuses it rather than writing a wrapper that
 //! omits them.
-//!
-//! [base]: https://github.com/EpicGames/UnrealEngine
 
 use anyhow::{bail, Result};
 

@@ -51,9 +51,9 @@ pub fn write_package(
     // packages, which is what `ce_package_rebuild` re-checks. The offsets are
     // relative to the end of the header, so they depend only on the payload
     // sizes and not on how large the header turns out to be.
-    let mut patched = header.clone();
+    let mut export_map = header.export_map.clone();
     let mut offset = 0u64;
-    for (entry, payload) in patched.export_map.iter_mut().zip(payloads) {
+    for (entry, payload) in export_map.iter_mut().zip(payloads) {
         entry.cooked_serial_offset = offset;
         entry.cooked_serial_size = payload.len() as u64;
         offset += payload.len() as u64;
@@ -61,7 +61,7 @@ pub fn write_package(
 
     let mut out = Cursor::new(Vec::new());
     let mut store_entry = StoreEntry::default();
-    patched.serialize(&mut out, &mut store_entry, container_header_version)?;
+    header.serialize_with_export_map(&mut out, &mut store_entry, container_header_version, &export_map)?;
     let mut out = out.into_inner();
     for payload in payloads {
         out.write_all(payload)?;

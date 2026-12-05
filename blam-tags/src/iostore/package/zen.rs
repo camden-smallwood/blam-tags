@@ -1188,6 +1188,27 @@ impl FZenPackageHeader {
     }
 
     pub fn serialize<S: Write + Seek>(&self, s: &mut S, store_entry: &mut StoreEntry, container_header_version: EIoContainerHeaderVersion) -> Result<Vec<u64>> {
+        self.serialize_with_export_map(s, store_entry, container_header_version, &self.export_map)
+    }
+
+    /// As [`serialize`](Self::serialize), writing `export_map` in place of
+    /// the header's own. A rebuild only moves each export's serial offset and
+    /// size, so it patches a copy of the export map rather than cloning the
+    /// whole header (name map, lookup and every other array) to change them.
+    pub(crate) fn serialize_with_export_map<S: Write + Seek>(
+        &self,
+        s: &mut S,
+        store_entry: &mut StoreEntry,
+        container_header_version: EIoContainerHeaderVersion,
+        export_map: &[FExportMapEntry],
+    ) -> Result<Vec<u64>> {
+        if export_map.len() != self.export_map.len() {
+            bail!(
+                "{} export map entries given for a header with {}",
+                export_map.len(),
+                self.export_map.len()
+            );
+        }
         let mut package_summary = self.summary;
         package_summary.has_versioning_info = if self.is_unversioned { 0 } else { 1 };
 
@@ -1284,7 +1305,7 @@ impl FZenPackageHeader {
 
         // Export map starts directly after import map
         package_summary.export_map_offset = (s.stream_position()? - package_summary_offset) as i32;
-        for export_map_entry in &self.export_map {
+        for export_map_entry in export_map {
             s.ser(export_map_entry)?;
         }
 

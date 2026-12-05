@@ -416,7 +416,15 @@ pub(super) fn read_struct(r: &mut Reader, class: &str, usmap: &Usmap, depth: usi
                 .collect();
             return read_struct_with_schema(r, class, &schema, usmap, depth);
         }
-    let flat = flattened_schema(class, usmap)?;
+    let flat = match flattened_schema(class, usmap) {
+        Ok(flat) => flat,
+        Err(error) => {
+            return Err(match r.resolver.and_then(|p| p.struct_layout_failure(class)) {
+                Some(cause) => error.context(cause),
+                None => error,
+            });
+        }
+    };
     read_struct_with_schema(r, class, &flat, usmap, depth)
 }
 
@@ -716,6 +724,30 @@ pub(super) fn zero_value(ty: &PropertyType) -> PropValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A struct the resolver could not recover says why, not only that it is
+    /// unknown.
+    #[test]
+    fn a_struct_the_resolver_could_not_recover_carries_the_cause() {
+        struct Unmounted;
+        impl super::super::archive::PackageResolver for Unmounted {
+            fn struct_name(&self, _package_index: i32) -> Option<String> {
+                None
+            }
+            fn struct_layout_failure(&self, _name: &str) -> Option<String> {
+                Some("package /Game/Missing is not mounted".to_owned())
+            }
+        }
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let ctx = super::super::archive::ExportContext { bulk_data: &[], resolver: Some(&Unmounted) };
+        let bytes = [0u8; 8];
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::with_ctx(&bytes, &names, &ctx);
+        let Err(error) = read_struct(&mut r, "/Game/Missing.NoSuchStruct", usmap, 0) else {
+            panic!("an unknown struct decoded");
+        };
+        assert!(format!("{error:#}").contains("not mounted"), "{error:#}");
+    }
 
     /// Round-trip a header through the reader and the builder.
     fn roundtrip(present: &[(usize, bool)], schema_len: usize, leading_empty: u8) -> Vec<u8> {

@@ -352,7 +352,15 @@ pub fn validate_value_for_type_in(
                 return validate_value_for_type_in(inner, value, false);
             }
         }
-        (T::Float | T::Double, PropValue::Float(_)) => true,
+        // The writer refuses a finite value an `f32` cannot hold rather than
+        // writing infinity, so the editor hears it first.
+        (T::Float, PropValue::Float(f)) => {
+            if f.is_finite() && (*f as f32).is_infinite() {
+                bail!("{f} is out of range for a float property");
+            }
+            true
+        }
+        (T::Double, PropValue::Float(_)) => true,
         (T::Name, PropValue::Name(_)) => true,
         (T::Str | T::Utf8Str | T::AnsiStr, PropValue::Str(_)) => true,
         (T::Object | T::Interface | T::WeakObject, PropValue::Object(_)) => true,
@@ -430,7 +438,11 @@ fn struct_value_matches(name: &str, value: &PropValue) -> bool {
         // empty block is still accepted, because that is what a zero-masked
         // slot reads as, and a masked slot is re-masked rather than written.
         PropValue::Struct(block) => custom_struct(name).is_none() || block.entries.is_empty(),
-        PropValue::Native(_) | PropValue::HandWritten(_) => true,
+        // Only under a name that reads as this layout or shape: the writer
+        // refuses any other, and a size-only check let `LinearColor` pass
+        // under `Vector2D`, both sixteen bytes.
+        PropValue::Native(native) => native.layout_matches(name),
+        PropValue::HandWritten(hand_written) => hand_written.accepts(name),
         PropValue::SoftObject(_) => matches!(custom_struct(name), Some(CustomStruct::SoftPath)),
         PropValue::Array(_) => {
             matches!(custom_struct(name), Some(CustomStruct::TagContainer))
@@ -626,6 +638,65 @@ mod tests {
         let result = set_name_property(&mut block, "InsertProbe", &mut map, "NoSuchProperty", "Typed", &usmap);
         assert!(result.is_err());
         assert_eq!(map.len(), 1);
+    }
+
+    /// Repointing an object property allocates an import slot and stores its
+    /// index; asking the same of a property that is not an object reference is
+    /// refused before the import map or the block changes.
+    #[test]
+    fn set_object_property_repoints_an_object_and_refuses_any_other_type() {
+        use crate::iostore::container_header::EIoContainerHeaderVersion;
+        use crate::iostore::ue_types::EIoStoreTocVersion;
+        use std::io::Cursor;
+
+        let package = include_bytes!("../../../tests/fixtures/ce/leading-empty.uasset");
+        let mut header = FZenPackageHeader::deserialize(
+            &mut Cursor::new(&package[..]),
+            None,
+            EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash,
+            EIoContainerHeaderVersion::SoftPackageReferences,
+            None,
+        )
+        .expect("parse fixture package");
+        let mut usmap = Usmap::meteorite().expect("bundled usmap");
+        usmap.register_struct(
+            "ObjectReferenceProbe",
+            None,
+            vec![
+                UsmapProperty { schema_index: 0, array_dim: 1, name: "Target".into(), ty: PropertyType::Object },
+                UsmapProperty { schema_index: 1, array_dim: 1, name: "Label".into(), ty: PropertyType::Name },
+            ],
+        );
+        let mut block = PropertyBlock {
+            layout: BlockLayout::Unversioned { schema_len: 2, leading_empty: 0 },
+            ..Default::default()
+        };
+        let target = ImportTarget {
+            package: "/Game/Probe/BP_Probe".to_owned(),
+            object_hash: 0x1234_5678,
+        };
+        let before = read_import_slots(&header).expect("fixture import slots");
+
+        let refused = set_object_property(
+            &mut header,
+            &mut block,
+            "Label",
+            target.clone(),
+            "ObjectReferenceProbe",
+            &usmap,
+        );
+        assert!(refused.is_err(), "a name property took an import index");
+        assert!(block.entries.is_empty(), "the refused edit left an entry behind");
+        assert_eq!(read_import_slots(&header).expect("slots"), before);
+
+        set_object_property(&mut header, &mut block, "Target", target.clone(), "ObjectReferenceProbe", &usmap)
+            .expect("repoint an object property");
+        let slots = read_import_slots(&header).expect("slots after the edit");
+        let Some(PropValue::Object(index)) = block.get("Target") else {
+            panic!("Target is not an object reference: {:?}", block.get("Target"));
+        };
+        let slot = import_slot_of(*index).expect("Target names an import");
+        assert_eq!(slots.get(slot), Some(&ImportSlot::Package(target)));
     }
 
     /// A three-property class, so a block can plausibly be missing the middle
@@ -916,6 +987,20 @@ mod tests {
     }
 
     #[test]
+    fn a_native_or_hand_written_value_validates_only_under_its_own_struct_name() {
+        let color = PropValue::Native(NativeStruct::LinearColor([1.0, 0.0, 0.0, 1.0]));
+        validate_value_for_type(&PropertyType::Struct("LinearColor".to_owned()), &color).unwrap();
+        assert!(validate_value_for_type(&PropertyType::Struct("Vector2D".to_owned()), &color).is_err());
+        let font = PropValue::HandWritten(HandWritten::FontData(super::super::hand_written::FontData {
+            font_face_asset: 3,
+            inline_face: None,
+            sub_face_index: 0,
+        }));
+        validate_value_for_type(&PropertyType::Struct("FontData".to_owned()), &font).unwrap();
+        assert!(validate_value_for_type(&PropertyType::Struct("MovieSceneFloatChannel".to_owned()), &font).is_err());
+    }
+
+    #[test]
     fn editor_validation_walks_nested_containers() {
         let ty = PropertyType::Map(
             Box::new(PropertyType::Name),
@@ -1023,6 +1108,22 @@ pub fn set_object_property(
     // read first, and an inserted property is taken back out if the map then
     // cannot be written.
     let mut slots = read_import_slots(header)?;
+    // The value written is an `FPackageIndex`, which only an object reference
+    // holds. Without this check a property of any other type was inserted as
+    // an object index (insertion takes whatever value it is given) and then
+    // written over with the import slot, giving the writer a value its slot
+    // cannot carry.
+    let declared = schema_slots(class, usmap, None)?
+        .into_iter()
+        .find(|(p, _)| p.name == property)
+        .map(|(p, _)| p.ty)
+        .with_context(|| format!("class {class} has no property {property}"))?;
+    if !matches!(
+        declared,
+        PropertyType::Object | PropertyType::Interface | PropertyType::WeakObject
+    ) {
+        bail!("{property} is not an object reference (it is declared {declared:?})");
+    }
     let inserted = !block.entries.iter().any(|e| &*e.name == property);
     if inserted {
         set_property(block, class, property, PropValue::Object(0), usmap)

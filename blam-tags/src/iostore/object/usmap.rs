@@ -135,9 +135,15 @@ const COMP_BROTLI: u8 = 2;
 const COMP_ZSTD: u8 = 3;
 
 impl Usmap {
-    /// Parse the bundled Campaign Evolved (UE 5.5.4) mappings.
+    /// Parse the bundled Campaign Evolved (UE 5.5.4) mappings, with the
+    /// editor-plugin classes no dumped `.usmap` can hold registered on top
+    /// ([`register_editor_plugin_classes`]). Without them every real session
+    /// read the HLOD builder-settings exports as untyped blocks, while only the
+    /// tests, which registered them by hand, decoded them fully.
     pub fn meteorite() -> Result<Self> {
-        Self::parse(METEORITE_USMAP)
+        let mut usmap = Self::parse(METEORITE_USMAP)?;
+        register_editor_plugin_classes(&mut usmap);
+        Ok(usmap)
     }
 
     /// The bundled mappings, parsed once per process and shared.
@@ -581,6 +587,15 @@ pub fn register_editor_plugin_classes(usmap: &mut Usmap) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_bundled_mappings_carry_the_editor_plugin_classes() {
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        assert!(usmap.get("HLODBuilderMeshMergeSettings").is_some());
+        assert!(usmap.get("HLODBuilderInstancingSettings").is_some());
+        let shared = Usmap::meteorite_shared().expect("bundled usmap");
+        assert!(shared.get("HLODBuilderMeshMergeSettings").is_some());
+    }
+
     /// A flattened schema is cached, and re-registering a struct the chain
     /// runs through is seen by the next flattening rather than served stale.
     #[test]
@@ -705,7 +720,9 @@ mod tests {
 
     #[test]
     fn parses_bundled_meteorite_usmap() {
-        let m = Usmap::meteorite().expect("parse bundled usmap");
+        // The dump itself, before `meteorite` adds the editor-plugin classes
+        // the native reflection leaves out: these counts fingerprint the file.
+        let m = Usmap::parse(METEORITE_USMAP).expect("parse bundled usmap");
         // Fingerprint of the bundled asset, so replacing it is a deliberate act
         // rather than a silent one. These move whenever the mappings are
         // re-dumped for a game update — they are not an invariant, and

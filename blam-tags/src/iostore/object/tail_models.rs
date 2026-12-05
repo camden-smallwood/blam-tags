@@ -88,14 +88,16 @@
 //!
 //! Worse for a writer: some of it is conditional on *property values*.
 //! `USceneComponent` writes its baked bounds only when `bComputeBoundsOnceForGame`
-//! is set, so the tail cannot be written without the property block — the two
-//! are not independent, and any tail model has to take the block as an input.
+//! is set on the live object, so the tail cannot be written without the property
+//! block — the two are not independent, and any tail model has to take the block
+//! as an input. See [`scene_component_writes_bounds`] for how far the block alone
+//! can answer that.
 
 use anyhow::{Context, Result, bail};
 
 use super::archive::{Ar, Reader};
 use super::block::{flattened_schema, read_struct, write_block};
-use super::common::read_bulk_array;
+use super::common::{bulk_entry, read_bulk_array};
 use super::limits::MAX_NATIVE_COUNT;
 use super::ue_struct::{
     Box3d, Box3f, BoxSphereBounds, BspSurf, ClothBufferIndexMapping, ClothingSectionData,
@@ -310,7 +312,8 @@ pub struct ActorComponentTail {
 }
 
 /// `USceneComponent`'s tail: baked bounds, written only when the component asked
-/// for them to be computed once for game.
+/// for them to be computed once for game (see [`scene_component_writes_bounds`]
+/// for what the block can and cannot say about that).
 ///
 /// `None` means the property flag was clear, so *nothing* is written — not even
 /// the four-byte present flag. That distinction is the whole difficulty: the
@@ -330,8 +333,19 @@ pub struct StaticMeshComponentChainTail {
     pub static_mesh_component: StaticMeshComponentTail,
 }
 
-/// Whether `USceneComponent` writes anything, which only the property block
-/// knows. Mirrors the condition in [`super::tails::read_class_native_tail`].
+/// Whether `USceneComponent` writes anything, as far as the export's own
+/// property block can tell. Mirrors the condition in
+/// [`super::tails::read_class_native_tail`].
+///
+/// A heuristic, not the engine's test. UE 5.5.4 `USceneComponent::Serialize`
+/// (SceneComponent.cpp:3573) gates on the live `bComputeBoundsOnceForGame`,
+/// which includes what the component inherits from its archetype, and a cooked
+/// block omits any value equal to the archetype's. So a component whose flag
+/// is inherited carries neither flag here, and its bounds are not expected.
+/// `bComputedBoundsOnceForGame` is accepted too because it implies the other
+/// (SceneComponent.cpp:1421), which covers the inherited case whenever the
+/// computed flag differs from the archetype. Resolving the archetype's value
+/// would need the template export's block, which no resolver offers yet.
 fn scene_component_writes_bounds(block: &PropertyBlock) -> bool {
     let flag = |name: &str| matches!(block.get(name), Some(PropValue::Bool(true)));
     flag("bComputeBoundsOnceForGame") || flag("bComputedBoundsOnceForGame")
@@ -900,7 +914,8 @@ impl TextureCookedData {
                 .checked_add_signed(skip as isize)
                 .filter(|e| *e > r.o && *e <= r.b.len())
                 .with_context(|| format!("implausible texture SkipOffset {skip} @ {loc}"))?;
-            let mut pd = TexturePlatformData::read(r, ctx, mip_data, end)?;
+            // The caller checks the read ended at `end`.
+            let mut pd = TexturePlatformData::read(r, ctx, mip_data)?;
             pd.format_name = format_name;
             formats.push(pd);
             if r.o != end {
@@ -946,7 +961,7 @@ impl TextureCookedData {
 impl TexturePlatformData {
     /// The caller owns the format name — it is read before the skip offset that
     /// bounds this block — and assigns it after.
-    fn read(r: &mut Reader, ctx: TailContext, mip_data: bool, end: usize) -> Result<Self> {
+    fn read(r: &mut Reader, ctx: TailContext, mip_data: bool) -> Result<Self> {
         let format_name = FName::none_placeholder();
         let using_derived_data = r.u8()? != 0;
         if using_derived_data {
@@ -996,7 +1011,6 @@ impl TexturePlatformData {
         let virtual_data = (r.u32()? != 0)
             .then(|| VirtualTextureBuiltData::read(r, ctx))
             .transpose()?;
-        let _ = end;
         Ok(TexturePlatformData {
             format_name,
             using_derived_data,
@@ -1068,9 +1082,7 @@ impl TextureMip {
         let mut payload = None;
         if mip_data {
             bulk_index = r.i32()?;
-            let Some(&(offset, size)) = ctx.bulk_data.get(bulk_index.max(0) as usize) else {
-                bail!("texture mip: bulk data index {bulk_index} out of range");
-            };
+            let (offset, size) = bulk_entry(ctx.bulk_data, bulk_index, "texture mip")?;
             // Inline exactly when the map says this payload lives here.
             if offset as usize == ctx.origin + r.o {
                 payload = Some(r.take(size.max(0) as usize)?.to_vec());
@@ -1260,9 +1272,7 @@ impl VirtualTextureBuiltData {
                 codecs.push((r.u8()?, r.u32()?));
             }
             let bulk_index = r.i32()?;
-            let Some(&(offset, size)) = ctx.bulk_data.get(bulk_index.max(0) as usize) else {
-                bail!("virtual texture chunk: bulk data index {bulk_index} out of range");
-            };
+            let (offset, size) = bulk_entry(ctx.bulk_data, bulk_index, "virtual texture chunk")?;
             let payload = (offset as usize == ctx.origin + r.o)
                 .then(|| r.take(size.max(0) as usize).map(<[u8]>::to_vec))
                 .transpose()?;
@@ -1998,12 +2008,11 @@ impl StaticMeshTail {
                         .transpose()?;
                     let owns_ray_tracing_geometry = r.u32()?;
                     let bulk_index = r.i32()?;
-                    let payload = match ctx.bulk_data.get(bulk_index.max(0) as usize) {
-                        Some(&(offset, size)) if offset as usize == ctx.origin + r.o => {
-                            Some(r.take(size.max(0) as usize)?.to_vec())
-                        }
-                        _ => None,
-                    };
+                    let (offset, size) =
+                        bulk_entry(ctx.bulk_data, bulk_index, "ray tracing proxy")?;
+                    let payload = (offset as usize == ctx.origin + r.o)
+                        .then(|| r.take(size.max(0) as usize).map(<[u8]>::to_vec))
+                        .transpose()?;
                     proxy_lods.push(RayTracingProxyLod {
                         sections,
                         owns_ray_tracing_geometry,
@@ -2750,41 +2759,39 @@ impl ClassTail {
     }
 }
 
-/// `UBlueprintGeneratedClass::Serialize`'s editor tags.
+/// `UBlueprintGeneratedClass::Serialize`'s cooked editor tags.
 ///
-/// Only read when more than four bytes remain, which is the engine's own guard
-/// against reading a short tail's last word as a count.
+/// Mirrors UE 5.5.4 BlueprintGeneratedClass.cpp:2537-2550: when
+/// `FFortniteMainBranchObjectVersion >= BPGCCookedEditorTags` and the archive
+/// filters editor-only data, both always true for Campaign Evolved's
+/// unversioned cook, `Ar << CookedEditorTags` writes the map's count and pairs
+/// unconditionally, so an empty map is still its four-byte zero count. There is
+/// no bytes-left guard in the engine; skipping the count when four or fewer
+/// bytes remained left exactly that empty map unread.
 #[derive(Debug, Clone, PartialEq)]
-/// Mirrors `UBlueprintGeneratedClass::Serialize` (BlueprintGeneratedClass.cpp).
 pub struct BlueprintGeneratedClassTail {
-    pub editor_tags: Option<Vec<(FName, FStr)>>,
+    pub editor_tags: Vec<(FName, FStr)>,
 }
 
 impl BlueprintGeneratedClassTail {
     fn read(r: &mut Reader) -> Result<Self> {
-        if r.b.len().saturating_sub(r.o) <= 4 {
-            return Ok(BlueprintGeneratedClassTail { editor_tags: None });
-        }
         let n = {
             let n = r.i32()?;
             super::limits::bounded(n, MAX_NATIVE_COUNT, "EditorTags", r.o - 4)?
         };
-        let mut tags = Vec::with_capacity(n.min(64));
+        let mut editor_tags = Vec::with_capacity(n.min(64));
         for _ in 0..n {
-            tags.push((r.fname()?, r.fstring()?));
+            editor_tags.push((r.fname()?, r.fstring()?));
         }
-        Ok(BlueprintGeneratedClassTail {
-            editor_tags: Some(tags),
-        })
+        Ok(BlueprintGeneratedClassTail { editor_tags })
     }
 
     fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        if let Some(tags) = &self.editor_tags {
-            ar.i32(&mut (tags.len() as i32))?;
-            for (n, v) in tags {
-                ar.fname(&mut n.clone())?;
-                ar.fstring(&mut v.clone())?;
-            }
+        let mut n = i32::try_from(self.editor_tags.len())?;
+        ar.i32(&mut n)?;
+        for (name, value) in &self.editor_tags {
+            ar.fname(&mut name.clone())?;
+            ar.fstring(&mut value.clone())?;
         }
         Ok(())
     }
@@ -2834,6 +2841,10 @@ pub enum TailPiece {
     StrPairArray,
     /// A four-byte present flag and, when set, an `int32`.
     OptI32,
+    /// A `TMap<uint16, uint16>`: the count, then each key and value.
+    U16PairMap,
+    /// An `FName`.
+    Name,
 }
 
 /// A decoded [`TailPiece`].
@@ -2859,6 +2870,8 @@ pub enum TailValue {
     StrArray(Vec<FStr>),
     StrPairArray(Vec<(FStr, FStr)>),
     OptI32(Option<i32>),
+    U16PairMap(Vec<(u16, u16)>),
+    Name(FName),
 }
 
 /// Families whose whole tail is a flat piece sequence, keyed the same way
@@ -2902,8 +2915,10 @@ pub const COMPOSED_TAILS: &[(&str, &[TailPiece])] = &[
         ],
     ),
     ("NiagaraDataInterfaceTexture", &[TailPiece::U32]),
-    ("Font", &[TailPiece::U32]),
-    ("FileMediaSource", &[TailPiece::Bytes(8)]),
+    // `UFont::CharRemap` (Font.cpp:46-50).
+    ("Font", &[TailPiece::U16PairMap]),
+    // `UBaseMediaSource::PlayerName` (BaseMediaSource.cpp:65-95).
+    ("BaseMediaSource", &[TailPiece::Name]),
     // `UTexture` alone writes its strip flags.
     ("Texture", &[TailPiece::Bytes(2)]),
     ("AnimationAsset", &[TailPiece::Guid]),
@@ -3025,6 +3040,15 @@ fn read_pieces(
                 TailValue::StrArray((0..n).map(|_| r.fstring()).collect::<Result<_>>()?)
             }
             TailPiece::OptI32 => TailValue::OptI32((r.u32()? != 0).then(|| r.i32()).transpose()?),
+            TailPiece::U16PairMap => {
+                let n = bounded_count(r.i32()?, "uint16 map", r.o - 4)?;
+                let mut v = Vec::with_capacity(n.min(4096));
+                for _ in 0..n {
+                    v.push((r.u16()?, r.u16()?));
+                }
+                TailValue::U16PairMap(v)
+            }
+            TailPiece::Name => TailValue::Name(r.fname()?),
             TailPiece::StrPairArray => {
                 let n = {
                     let n = r.i32()?;
@@ -3133,6 +3157,14 @@ fn write_pieces(
                 }
                 None => ar.u32(&mut 0)?,
             },
+            (TailValue::U16PairMap(v), TailPiece::U16PairMap) => {
+                ar.i32(&mut i32::try_from(v.len())?)?;
+                for (key, value) in v {
+                    ar.u16(&mut key.to_owned())?;
+                    ar.u16(&mut value.to_owned())?;
+                }
+            }
+            (TailValue::Name(name), TailPiece::Name) => ar.fname(&mut name.clone())?,
             (v, p) => bail!("tail value {v:?} does not match piece {p:?}"),
         }
     }
@@ -4128,9 +4160,7 @@ pub struct InlineBulkPayload {
 impl InlineBulkPayload {
     fn read(r: &mut Reader, ctx: TailContext, what: &str) -> Result<Self> {
         let bulk_index = r.i32()?;
-        let Some(&(offset, size)) = ctx.bulk_data.get(bulk_index.max(0) as usize) else {
-            bail!("{what}: bulk data index {bulk_index} out of range");
-        };
+        let (offset, size) = bulk_entry(ctx.bulk_data, bulk_index, what)?;
         let payload = (offset as usize == ctx.origin + r.o)
             .then(|| r.take(size.max(0) as usize).map(<[u8]>::to_vec))
             .transpose()?;
@@ -5649,11 +5679,7 @@ impl SkeletalMeshLod {
             )?))
         } else {
             let bulk_index = r.i32()?;
-            let size = ctx
-                .bulk_data
-                .get(bulk_index.max(0) as usize)
-                .map(|&(_, s)| s)
-                .unwrap_or(0);
+            let (_, size) = bulk_entry(ctx.bulk_data, bulk_index, "skeletal mesh LOD")?;
             SkeletalMeshLodBuffers::Streamed {
                 bulk_index,
                 availability: (size != 0)
@@ -5920,9 +5946,7 @@ impl BodySetupTail {
         for _ in 0..n {
             let format = r.fname()?;
             let bulk_index = r.i32()?;
-            let Some(&(offset, size)) = ctx.bulk_data.get(bulk_index.max(0) as usize) else {
-                bail!("body setup: bulk data index {bulk_index} out of range");
-            };
+            let (offset, size) = bulk_entry(ctx.bulk_data, bulk_index, "body setup")?;
             if offset as usize != ctx.origin + r.o {
                 bail!(
                     "body setup payload at {offset} is not inline at {}",
@@ -6698,12 +6722,15 @@ fn roundtrip_tail_exact(
                 }
                 let mut w = super::archive::Writer::with_resolver(ctx.resolver);
                 w.i32(&mut (rows.len() as i32))?;
-                for (key, row) in &rows {
-                    w.fname(&mut key.clone())?;
+                // The rows were read here and are not needed afterwards, so
+                // they are moved into the writer rather than cloned per row.
+                let row_type = super::usmap::PropertyType::Struct(row_struct);
+                for (mut key, row) in rows {
+                    w.fname(&mut key)?;
                     super::property::write_value(
                         &mut w,
-                        &super::usmap::PropertyType::Struct(row_struct.clone()),
-                        &PropValue::Struct(row.clone()),
+                        &row_type,
+                        &PropValue::Struct(row),
                         false,
                         ctx.usmap,
                     )?;
@@ -6767,6 +6794,19 @@ fn roundtrip_tail_exact(
                 let mut r = reader(tail, names, ctx);
                 let base = StructTail::read(&mut r)?;
                 let script_struct_flag = r.u32()?;
+                // The field chain is kept as read, and the borrowed schema the
+                // block reader and writer take is rebuilt from it each way,
+                // rather than cloning every property into an owned copy.
+                fn schema_of(
+                    fields: &[super::usmap::UsmapProperty],
+                ) -> Vec<(&super::usmap::UsmapProperty, u8, &'static str)> {
+                    fields
+                        .iter()
+                        .flat_map(|f| {
+                            (0..f.array_dim.max(1)).map(move |i| (f, i, "UserDefinedStruct"))
+                        })
+                        .collect()
+                }
                 let fields = r.struct_fields.take();
                 let defaults = if r.o == tail.len() {
                     None
@@ -6774,25 +6814,14 @@ fn roundtrip_tail_exact(
                     let Some(fields) = fields else {
                         bail!("no field chain for a user-defined struct's defaults")
                     };
-                    let schema: Vec<(&super::usmap::UsmapProperty, u8, &str)> = fields
-                        .iter()
-                        .flat_map(|f| {
-                            (0..f.array_dim.max(1)).map(move |i| (f, i, "UserDefinedStruct"))
-                        })
-                        .collect();
-                    Some((
-                        super::block::read_struct_with_schema(
-                            &mut r,
-                            "UserDefinedStruct default",
-                            &schema,
-                            ctx.usmap,
-                            0,
-                        )?,
-                        schema
-                            .iter()
-                            .map(|(p, i, o)| ((*p).clone(), *i, o.to_string()))
-                            .collect::<Vec<_>>(),
-                    ))
+                    let block = super::block::read_struct_with_schema(
+                        &mut r,
+                        "UserDefinedStruct default",
+                        &schema_of(&fields),
+                        ctx.usmap,
+                        0,
+                    )?;
+                    Some((block, fields))
                 };
                 if r.o != tail.len() {
                     bail!("model consumed {} of {} tail bytes", r.o, tail.len());
@@ -6800,10 +6829,8 @@ fn roundtrip_tail_exact(
                 let mut w = super::archive::Writer::with_resolver(ctx.resolver);
                 base.write(&mut w)?;
                 w.u32(&mut script_struct_flag.to_owned())?;
-                if let Some((blk, schema)) = &defaults {
-                    let flat: Vec<(&super::usmap::UsmapProperty, u8, &str)> =
-                        schema.iter().map(|(p, i, o)| (p, *i, o.as_str())).collect();
-                    write_block(&mut w, blk, &flat, ctx.usmap)?;
+                if let Some((blk, fields)) = &defaults {
+                    write_block(&mut w, blk, &schema_of(fields), ctx.usmap)?;
                 }
                 Ok(w.into_bytes())
             })()),
@@ -7405,6 +7432,67 @@ mod tests {
         assert!(format!("{error:#}").contains("bForceNaniteUsage"), "{error:#}");
     }
 
+
+    #[test]
+    fn an_inline_bulk_payload_with_a_negative_or_out_of_range_index_is_refused() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let ctx = TailContext {
+            bulk_data: &[(4, 2)],
+            origin: 0,
+            usmap,
+            resolver: None,
+            object_flags: 0,
+        };
+        for index in [-1i32, 1] {
+            let mut bytes = index.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&[7, 7]);
+            let mut r = Reader::new(&bytes, &[]);
+            assert!(InlineBulkPayload::read(&mut r, ctx, "test").is_err(), "index {index}");
+        }
+        let mut bytes = 0i32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[7, 7]);
+        let mut r = Reader::new(&bytes, &[]);
+        let read = InlineBulkPayload::read(&mut r, ctx, "test").unwrap();
+        assert_eq!(read.payload.as_deref(), Some(&[7u8, 7][..]));
+    }
+
+    /// An empty editor-tag map is a zero count the engine always writes, even
+    /// when it is the last four bytes of the export.
+    #[test]
+    fn an_empty_editor_tag_map_at_the_end_of_a_tail_is_read_and_written() {
+        let bytes = 0i32.to_le_bytes();
+        let mut r = Reader::new(&bytes, &[]);
+        let tail = BlueprintGeneratedClassTail::read(&mut r).expect("read");
+        assert_eq!(r.o, 4, "the count was left unread");
+        assert!(tail.editor_tags.is_empty());
+        let mut w = super::super::archive::Writer::new();
+        tail.write(&mut w).expect("write");
+        assert_eq!(w.into_bytes(), bytes);
+    }
+
+    /// A remapped font's `CharRemap` pairs and a media source's `PlayerName`
+    /// are read as values, not as a bare count or eight anonymous bytes.
+    #[test]
+    fn a_font_char_remap_and_a_media_player_name_round_trip_as_values() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let ctx = TailContext { bulk_data: &[], origin: 0, usmap, resolver: None, object_flags: 0 };
+        let block = PropertyBlock::default();
+        let names: Vec<String> = vec!["None".into(), "PlayerName".into()];
+        let mut font = 2i32.to_le_bytes().to_vec();
+        for half in [65u16, 97, 66, 98] {
+            font.extend_from_slice(&half.to_le_bytes());
+        }
+        let mut player = 1u32.to_le_bytes().to_vec();
+        player.extend_from_slice(&0u32.to_le_bytes());
+        for (pieces, bytes) in [(&[TailPiece::U16PairMap][..], font), (&[TailPiece::Name][..], player)] {
+            let mut r = Reader::new(&bytes, &names);
+            let values = read_pieces(&mut r, pieces, &block, ctx).expect("read");
+            assert_eq!(r.o, bytes.len(), "{pieces:?} left bytes unread");
+            let mut w = super::super::archive::Writer::new();
+            write_pieces(&mut w, &values, pieces, &block, ctx).expect("write");
+            assert_eq!(w.into_bytes(), bytes, "{pieces:?}");
+        }
+    }
 
     #[test]
     fn writers_refuse_models_whose_parts_disagree() {

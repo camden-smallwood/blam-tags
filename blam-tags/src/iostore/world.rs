@@ -704,9 +704,7 @@ impl World {
             }
             FPackageObjectIndexType::Export => {
                 let ex = header.export_map.get(class.raw_index() as usize)?;
-                // Borrowed, not copied: this runs per export from draw code.
-                let object = header.name_map.names().get(ex.object_name.index() as usize)?;
-                Some(format!("{}.{object}", header.package_name()))
+                export_key(header, ex)
             }
             _ => None,
         }
@@ -786,7 +784,7 @@ impl World {
                     let Some(payload) = h.export_bytes(&b, ex) else {
                         continue;
                     };
-                    let Some(object) = names.get(ex.object_name.index() as usize) else {
+                    let Some(key) = export_key(&h, ex) else {
                         continue;
                     };
                     match read_ustruct_layout(
@@ -799,7 +797,7 @@ impl World {
                     ) {
                         Ok((super_index, props)) => found.push((
                             format!("{}#{:016x}", h.package_name(), ex.public_export_hash),
-                            format!("{}.{object}", h.package_name()),
+                            key,
                             resolver.struct_name(super_index),
                             props,
                         )),
@@ -849,7 +847,11 @@ impl World {
     }
 }
 
-type LayoutCache = RefCell<HashMap<String, Option<Vec<UsmapProperty>>>>;
+/// A recovered layout, or why it could not be recovered. The reason is kept
+/// so a decode that then misses the struct can say what went wrong (package
+/// not mounted, header unreadable, no such export) instead of only that the
+/// struct is unknown.
+type LayoutCache = RefCell<HashMap<String, Result<Vec<UsmapProperty>, String>>>;
 
 /// Resolves the struct references made by one package, against a whole [`World`].
 pub struct PkgResolver<'a> {
@@ -865,8 +867,11 @@ pub struct PkgResolver<'a> {
 
 impl PkgResolver<'_> {
     /// Read a `UUserDefinedStruct` export's declared field layout.
-    fn layout_of_export(&self, ex: &FExportMapEntry) -> Option<Vec<UsmapProperty>> {
-        let payload = self.header.export_bytes(self.bytes, ex)?;
+    fn layout_of_export(&self, ex: &FExportMapEntry) -> Result<Vec<UsmapProperty>, String> {
+        let payload = self
+            .header
+            .export_bytes(self.bytes, ex)
+            .ok_or_else(|| "the struct's export runs past its package".to_owned())?;
         let ctx = ExportContext {
             bulk_data: &[],
             resolver: Some(self),
@@ -878,7 +883,7 @@ impl PkgResolver<'_> {
             ex.object_flags,
             &ctx,
         )
-        .ok()
+        .map_err(|error| format!("the struct's layout did not read: {error:#}"))
     }
 }
 
@@ -886,8 +891,7 @@ impl PackageResolver for PkgResolver<'_> {
     fn struct_name(&self, package_index: i32) -> Option<String> {
         if package_index > 0 {
             let ex = self.header.export_map.get(package_index as usize - 1)?;
-            let object = self.names.get(ex.object_name.index() as usize)?;
-            return Some(format!("{}.{object}", self.header.package_name()));
+            return export_key(self.header, ex);
         }
         let oi = *self.header.import_map.get(crate::iostore::imports::import_slot_of(package_index)?)?;
         match oi.kind() {
@@ -919,21 +923,37 @@ impl PackageResolver for PkgResolver<'_> {
 
     fn struct_layout(&self, name: &str) -> Option<Vec<UsmapProperty>> {
         if let Some(hit) = self.layouts.borrow().get(name) {
-            return hit.clone();
+            return hit.clone().ok();
         }
         // Guard against a reference cycle: claim the slot before recursing.
-        self.layouts.borrow_mut().insert(name.to_string(), None);
+        self.layouts
+            .borrow_mut()
+            .insert(name.to_string(), Err(format!("{name} refers back to itself")));
 
-        let (pkg, want) = match name.split_once('#') {
-            Some((pkg, hash)) => (pkg, Some(u64::from_str_radix(hash, 16).ok()?)),
-            None => (name.rsplit_once('.')?.0, None),
-        };
-        let out = (|| {
-            let record = self.world.package(pkg)?;
-            let provider = record.active_provider()?;
+        let out = (|| -> Result<Vec<UsmapProperty>, String> {
+            let (pkg, want) = match name.split_once('#') {
+                Some((pkg, hash)) => {
+                    let hash = u64::from_str_radix(hash, 16)
+                        .map_err(|_| format!("{hash} is not an export hash"))?;
+                    (pkg, Some(hash))
+                }
+                None => {
+                    let (pkg, _) = name
+                        .rsplit_once('.')
+                        .ok_or_else(|| "the name has no package part".to_owned())?;
+                    (pkg, None)
+                }
+            };
+            let record = self
+                .world
+                .package(pkg)
+                .ok_or_else(|| format!("package {pkg} is not mounted"))?;
+            let provider = record
+                .active_provider()
+                .ok_or_else(|| format!("package {pkg} has no active provider"))?;
             let bytes = self.world.archives[provider.container]
                 .read(&provider.entry_path)
-                .ok()?;
+                .map_err(|error| format!("package {pkg} could not be read: {error}"))?;
             let h = FZenPackageHeader::deserialize(
                 &mut Cursor::new(&bytes),
                 None,
@@ -941,17 +961,20 @@ impl PackageResolver for PkgResolver<'_> {
                 CE_HEADER_VERSION,
                 None,
             )
-            .ok()?;
+            .map_err(|error| format!("package {pkg}'s header did not parse: {error:#}"))?;
             let names = h.name_map.names();
             let ex = match want {
-                Some(hash) => h.export_map.iter().find(|x| x.public_export_hash == hash)?,
+                Some(hash) => h
+                    .export_map
+                    .iter()
+                    .find(|x| x.public_export_hash == hash)
+                    .ok_or_else(|| format!("package {pkg} has no export with hash {hash:016x}"))?,
                 None => {
-                    let object = name.rsplit_once('.')?.1;
-                    h.export_map.iter().find(|x| {
-                        names
-                            .get(x.object_name.index() as usize)
-                            .is_some_and(|n| n == object)
-                    })?
+                    let object = name.rsplit_once('.').map_or(name, |(_, object)| object);
+                    h.export_map
+                        .iter()
+                        .find(|x| h.name_map.try_get(x.object_name).is_some_and(|n| n == object))
+                        .ok_or_else(|| format!("package {pkg} has no export named {object}"))?
                 }
             };
             let inner = PkgResolver {
@@ -966,13 +989,48 @@ impl PackageResolver for PkgResolver<'_> {
         self.layouts
             .borrow_mut()
             .insert(name.to_string(), out.clone());
-        out
+        out.ok()
     }
+
+    fn struct_layout_failure(&self, name: &str) -> Option<String> {
+        self.layouts.borrow().get(name).and_then(|hit| hit.as_ref().err().cloned())
+    }
+}
+
+/// The key a package's own export is known by: `package.object`, with the
+/// object name rendered **with its number** (`Foo_1`). An export's name is an
+/// `FMappedName` of base and number, and two exports that share a base but
+/// differ in number are different objects; keying on the base alone gave both
+/// one key, so the second's layout silently replaced the first's.
+fn export_key(header: &FZenPackageHeader, ex: &FExportMapEntry) -> Option<String> {
+    let object = header.name_map.try_get(ex.object_name)?;
+    Some(format!("{}.{object}", header.package_name()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two exports that share a base name and differ only in number key apart.
+    #[test]
+    fn an_export_key_keeps_the_object_names_number() {
+        let package = include_bytes!("../../tests/fixtures/ce/text.uasset");
+        let mut header = FZenPackageHeader::deserialize(
+            &mut Cursor::new(&package[..]),
+            None,
+            CE_TOC_VERSION,
+            CE_HEADER_VERSION,
+            None,
+        )
+        .expect("parse fixture package");
+        let mut numbered = header.export_map[0].clone();
+        numbered.object_name.number = 3;
+        header.export_map[0].object_name.number = 0;
+        let plain = export_key(&header, &header.export_map[0]).expect("plain key");
+        let suffixed = export_key(&header, &numbered).expect("numbered key");
+        assert_ne!(plain, suffixed);
+        assert_eq!(suffixed, format!("{plain}_2"));
+    }
 
     #[cfg(unix)]
     #[test]

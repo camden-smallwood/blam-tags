@@ -66,21 +66,7 @@ pub(super) fn bounded(n: i32, max: i32, what: &str, at: usize) -> Result<usize> 
 
 #[cfg(test)]
 mod tests {
-    use super::super::archive::Reader;
     use super::*;
-
-    /// `take` used to compute `self.o + n`, which wraps on a hostile count and
-    /// can turn a read-past-end into an in-range slice. Only reachable from a
-    /// malformed container, which is exactly what this module now reads.
-    #[test]
-    fn a_huge_take_errors_instead_of_wrapping() {
-        let bytes = [0u8; 8];
-        let mut r = Reader::new(&bytes, &[]);
-        r.o = 4;
-        assert!(r.take(usize::MAX).is_err(), "an overflowing take must not succeed");
-        assert!(r.take(usize::MAX - 3).is_err());
-        assert!(r.take(4).is_ok(), "a legitimate read still works");
-    }
 
     /// The bound names what was being counted and where, because a bad count is
     /// almost always the symptom of a desync earlier in the stream.

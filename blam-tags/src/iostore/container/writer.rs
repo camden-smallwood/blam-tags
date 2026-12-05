@@ -5081,9 +5081,10 @@ mod tests {
     fn public_export_hash_is_cityhash_of_name() {
         // A tag export's public_export_hash = CityHash64(lowercased UTF-16 of
         // the object name). Validated against real tag export hashes read from
-        // pak0 — exercises the 33..64-byte CityHash path (16/17-32/>64 covered
-        // elsewhere). If these hold, tag reference resolution ids are fully
-        // computable from names.
+        // pak0. The names hash 24 bytes (the 17..32-byte CityHash path) and 40
+        // and 44 bytes (the 33..64-byte path); the >64-byte path is pinned by
+        // the script-import test below. If these hold, tag reference
+        // resolution ids are fully computable from names.
         assert_eq!(container_id_from_name("jackal-model"), 0x9595babddd1ed22f); // 24 B
         assert_eq!(
             container_id_from_name("plasma_pistol-weapon"),
@@ -5093,6 +5094,31 @@ mod tests {
             container_id_from_name("default-sound_combiner"),
             0xb7a53f4d676890ac
         ); // 44 B
+    }
+
+    /// Script-import class ids are CityHash64 of the lowercased UTF-16 object
+    /// path with `.` and `:` as `/`, masked to 62 bits. The expected values are
+    /// the cooker's own, read from Campaign Evolved's global container and
+    /// recorded in `tests/fixtures/ce/classes.tsv`, and the paths are long
+    /// enough to reach CityHash's >64-byte path, which no tag name does.
+    #[test]
+    fn script_import_hashes_match_the_cookers_class_ids() {
+        use crate::iostore::package::ue_types::FPackageObjectIndex;
+        for (path, expected) in [
+            ("/Script/UMG.Border", 763687228353401242u64), // 36 B
+            ("/Script/UMG.WidgetBlueprintGeneratedClass", 4288014842187488114), // 82 B
+            ("/Script/BlamSynchronization.BlamStyleTagDataAsset", 2031580248105896752), // 98 B
+            (
+                "/Script/BlamSynchronization.BlamMeshSynchronizationComponent",
+                1315917789421624909,
+            ), // 120 B
+        ] {
+            assert_eq!(
+                FPackageObjectIndex::create_script_import(path).raw_index(),
+                expected,
+                "{path}"
+            );
+        }
     }
 
     /// Campaign Evolved's `pakchunk0-WinGDK.utoc`, named by `BLAM_TEST_CE_PAK0`.

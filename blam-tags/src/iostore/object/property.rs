@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use super::archive::{Ar, Reader, Writer};
 use super::block::{flattened_schema, read_struct, write_block};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
-use super::value::{BlockLayout, PropValue, SoftObjectPath};
+use super::value::{BlockLayout, FStr, PropValue, SoftObjectPath};
 use super::common::{read_container_removals, with_removals};
 use super::limits::{bounded, MAX_CONTAINER_ELEMENTS, PREALLOC_CAP};
 use super::native::NativeStruct;
@@ -48,6 +48,86 @@ pub(crate) fn int_fits(ty: &PropertyType, n: i64) -> bool {
 /// `FByteProperty::SerializeItem` (PropertyByte.cpp:51) write the enumerator's
 /// **`FName`** so that reordering an enum cannot corrupt saved data. Same
 /// property, one byte or eight, depending only on where it sits.
+/// A `Utf8StrProperty` or `AnsiStrProperty` value: an `int32` count of code
+/// units, then that many bytes, with **no terminator** and no UTF-16 form.
+///
+/// Not an `FString`. UE 5.5.4 `FUtf8String`/`FAnsiString` serialize through
+/// String.cpp.inl's `operator<<` built with `UE_STRING_CHARTYPE_IS_TCHAR 0`:
+/// a negative count is archive corruption, and the terminator is added in
+/// memory only ("we never saved a null terminator"). Reading them as an
+/// `FString` grew every unedited value by a byte on write. An ANSI string is
+/// Latin-1, one byte per character; a UTF-8 one that is not valid UTF-8 is
+/// refused rather than replaced, which would change it on write.
+fn read_narrow_string(r: &mut Reader, ty: &PropertyType) -> Result<String> {
+    let at = r.o;
+    let n = r.i32()?;
+    let Ok(n) = usize::try_from(n) else {
+        bail!("{ty:?} has a negative length {n} @ {at}");
+    };
+    let bytes = r.take(n)?;
+    if matches!(ty, PropertyType::AnsiStr) {
+        return Ok(bytes.iter().map(|&b| char::from(b)).collect());
+    }
+    String::from_utf8(bytes.to_vec()).with_context(|| format!("{ty:?} is not valid UTF-8 @ {at}"))
+}
+
+/// The inverse of [`read_narrow_string`].
+fn write_narrow_string(ar: &mut impl Ar, ty: &PropertyType, text: &str) -> Result<()> {
+    let bytes: Vec<u8> = if matches!(ty, PropertyType::AnsiStr) {
+        text.chars()
+            .map(|c| u8::try_from(u32::from(c)).map_err(|_| anyhow::anyhow!("{c:?} is not a Latin-1 character for {ty:?}")))
+            .collect::<Result<_>>()?
+    } else {
+        text.as_bytes().to_vec()
+    };
+    let mut len = i32::try_from(bytes.len()).context("string too long for its int32 length")?;
+    ar.i32(&mut len)?;
+    let n = bytes.len();
+    ar.put_bytes(&bytes, n)
+}
+
+/// A `FloatProperty`'s `f32` as the `f64` a [`PropValue::Float`] holds, keeping
+/// every bit [`narrow_to_f32`] needs to give back the same `f32`.
+///
+/// UE 5.5.4 serializes a float property as its four raw IEEE bytes
+/// (`TProperty_WithEqualityAndSerializer::SerializeItem`, UnrealType.h:1689), so
+/// the engine keeps every bit pattern, signalling NaN payloads included.
+/// Widening is exact for every other value, but `as` sets a NaN's quiet bit on
+/// x86-64 and aarch64, so an unedited signalling NaN wrote back changed. A NaN
+/// is widened by hand instead: the sign, and the 23 mantissa bits moved to the
+/// top of the 52, quiet bit and all.
+fn widen_f32(x: f32) -> f64 {
+    if x.is_nan() {
+        let bits = x.to_bits();
+        let sign = u64::from(bits >> 31) << 63;
+        let mantissa = u64::from(bits & 0x007f_ffff) << 29;
+        f64::from_bits(sign | 0x7ff0_0000_0000_0000 | mantissa)
+    } else {
+        f64::from(x)
+    }
+}
+
+/// The inverse of [`widen_f32`] for writing a `FloatProperty`.
+///
+/// A finite value too large for an `f32` is refused rather than written as
+/// infinity; infinities and NaNs given explicitly go through.
+fn narrow_to_f32(x: f64) -> Result<f32> {
+    if x.is_nan() {
+        let bits = x.to_bits();
+        let sign = ((bits >> 63) as u32) << 31;
+        let mantissa = ((bits >> 29) & 0x007f_ffff) as u32;
+        // A NaN whose payload sat only in the low bits would otherwise come
+        // out as an infinity.
+        let mantissa = if mantissa == 0 { 0x0040_0000 } else { mantissa };
+        return Ok(f32::from_bits(sign | 0x7f80_0000 | mantissa));
+    }
+    let narrowed = x as f32;
+    if x.is_finite() && narrowed.is_infinite() {
+        bail!("{x} is out of range for a float property");
+    }
+    Ok(narrowed)
+}
+
 pub(super) fn read_value(
     r: &mut Reader,
     ty: &PropertyType,
@@ -69,10 +149,13 @@ pub(super) fn read_value(
         PropertyType::UInt16 => PropValue::Int(r.u16()? as i64),
         PropertyType::Int16 => PropValue::Int(r.u16()? as i16 as i64),
         PropertyType::Int64 | PropertyType::UInt64 => PropValue::Int(r.u64()? as i64),
-        PropertyType::Float => PropValue::Float(r.f32()? as f64),
+        PropertyType::Float => PropValue::Float(widen_f32(r.f32()?)),
         PropertyType::Double => PropValue::Float(r.f64()?),
         PropertyType::Name => PropValue::Name(r.fname()?),
-        PropertyType::Str | PropertyType::Utf8Str | PropertyType::AnsiStr => PropValue::Str(r.fstring()?),
+        PropertyType::Str => PropValue::Str(r.fstring()?),
+        PropertyType::Utf8Str | PropertyType::AnsiStr => {
+            PropValue::Str(FStr::new(read_narrow_string(r, ty)?, false))
+        }
         PropertyType::Enum { inner, .. } => {
             if in_container {
                 PropValue::Name(r.fname()?)
@@ -298,11 +381,12 @@ pub(super) fn write_value(
         (PropertyType::Int64 | PropertyType::UInt64, _) => {
             ar.u64(&mut (int_of(v, ty)? as u64))
         }
-        (PropertyType::Float, PropValue::Float(f)) => ar.f32(&mut (*f as f32)),
+        (PropertyType::Float, PropValue::Float(f)) => ar.f32(&mut narrow_to_f32(*f)?),
         (PropertyType::Double, PropValue::Float(f)) => ar.f64(&mut f.to_owned()),
         (PropertyType::Name, PropValue::Name(n)) => ar.fname(&mut n.clone()),
-        (PropertyType::Str | PropertyType::Utf8Str | PropertyType::AnsiStr, PropValue::Str(s)) => {
-            ar.fstring(&mut s.clone())
+        (PropertyType::Str, PropValue::Str(s)) => ar.fstring(&mut s.clone()),
+        (PropertyType::Utf8Str | PropertyType::AnsiStr, PropValue::Str(s)) => {
+            write_narrow_string(ar, ty, s.as_str())
         }
         (PropertyType::Enum { inner, .. }, _) => {
             if in_container {
@@ -661,6 +745,50 @@ mod tests {
             };
             assert_eq!(n, expected, "{ty:?} of {bytes:?}");
         }
+    }
+
+    /// A float property's bytes come back exactly, signalling NaN included, and
+    /// a value no `f32` can hold is refused rather than written as infinity.
+    #[test]
+    fn a_float_property_keeps_its_bits_and_refuses_an_overflowing_value() {
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        let names: Vec<String> = vec!["None".into()];
+        for bits in [0x7f80_0001u32, 0xffc0_1234, 0x8000_0000, 0x0000_0001, 0x7f80_0000] {
+            let bytes = bits.to_le_bytes();
+            let mut r = Reader::new(&bytes, &names);
+            let value = read_value(&mut r, &PropertyType::Float, &usmap, 0, false).expect("read");
+            let out = emit_value(&PropertyType::Float, &value, &usmap).expect("write");
+            assert_eq!(out, bytes, "{bits:#010x}");
+        }
+        assert!(emit_value(&PropertyType::Float, &PropValue::Float(1e39), &usmap).is_err());
+        assert!(emit_value(&PropertyType::Float, &PropValue::Float(f64::INFINITY), &usmap).is_ok());
+    }
+
+    /// UTF-8 and ANSI string properties are a length and that many bytes, with
+    /// no terminator; read as an `FString` they grew by a byte on every write.
+    #[test]
+    fn narrow_string_properties_have_no_terminator_and_round_trip_exactly() {
+        let usmap = Usmap::meteorite().expect("bundled usmap");
+        let names: Vec<String> = vec!["None".into()];
+        let utf8 = "caf\u{e9}";
+        let mut bytes = (utf8.len() as i32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(utf8.as_bytes());
+        let mut ansi = 3i32.to_le_bytes().to_vec();
+        ansi.extend_from_slice(&[b'a', 0xe9, b'z']);
+        for (ty, bytes, text) in [
+            (PropertyType::Utf8Str, bytes, utf8.to_owned()),
+            (PropertyType::AnsiStr, ansi, "a\u{e9}z".to_owned()),
+        ] {
+            let mut r = Reader::new(&bytes, &names);
+            let value = read_value(&mut r, &ty, &usmap, 0, false).expect("read");
+            assert_eq!(r.o, bytes.len(), "{ty:?} read past its bytes");
+            assert_eq!(value.as_str(), Some(text.as_str()), "{ty:?}");
+            assert_eq!(emit_value(&ty, &value, &usmap).expect("write"), bytes, "{ty:?}");
+        }
+        let negative = (-2i32).to_le_bytes();
+        assert!(read_value(&mut Reader::new(&negative, &names), &PropertyType::Utf8Str, &usmap, 0, false).is_err());
+        let wide = PropValue::Str(FStr::new("\u{263a}", false));
+        assert!(emit_value(&PropertyType::AnsiStr, &wide, &usmap).is_err());
     }
 
     #[test]

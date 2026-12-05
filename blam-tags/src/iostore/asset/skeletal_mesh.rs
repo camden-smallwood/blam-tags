@@ -3,11 +3,11 @@
 //! highest LOD. Campaign Evolved (UE 5.5.4) layout, validated byte-exact
 //! against real meshes.
 //!
-//! We reach the native `FSkeletalMeshRenderData` by ANCHORING on the
-//! `FReferenceSkeleton` (a recognizable `numBones` + valid `FMeshBoneInfo`
-//! run) rather than decoding the unversioned property block that precedes
-//! it — so no `.usmap` is required for geometry, and it's resilient to
-//! property-schema changes across patches.
+//! The native `FSkeletalMeshRenderData` is reached by decoding the
+//! `USkeletalMesh` export's property block against the bundled `.usmap` and
+//! reading the fixed fields of its native tail up to the `FReferenceSkeleton`
+//! (see `skeletal_mesh_tail`). An earlier version scanned for a plausible bone
+//! run instead, which could not find a skeleton of fewer than eight bones.
 
 use anyhow::{bail, Result};
 
@@ -86,9 +86,9 @@ impl<'a> R<'a> {
         self.p += n;
         Ok(s)
     }
-    /// A count word, refused when negative. The anchor is a heuristic first
-    /// match, so a misread count must be an error, not a cast to a huge
-    /// `usize` that a reservation aborts on or a multiply wraps.
+    /// A count word, refused when negative. The counts come from package
+    /// data, so a misread one must be an error, not a cast to a huge `usize`
+    /// that a reservation aborts on or a multiply wraps.
     fn count(&mut self, what: &str) -> Result<usize> {
         let n = self.i32()?;
         usize::try_from(n).map_err(|_| anyhow::anyhow!("skeletal mesh: {what} is negative ({n})"))
@@ -145,40 +145,63 @@ impl<'a> R<'a> {
     }
 }
 
-/// The fewest bones [`find_ref_skeleton`] will anchor on. A shorter run of
-/// plausible name indices and parents turns up by chance in ordinary data.
-const MIN_SCANNED_BONES: i32 = 8;
-
-/// Locate the `FReferenceSkeleton` in an export body: `i32 numBones` then a
-/// fully-valid run of `FMeshBoneInfo` = FName(8) + `i32 parent`.
+/// The `USkeletalMesh` export's native tail, and where its `FReferenceSkeleton`
+/// starts inside it.
 ///
-/// This is a scan, not a parse, so the run has to be long enough not to match
-/// by chance: a skeleton of fewer than [`MIN_SCANNED_BONES`] bones is not found.
-fn find_ref_skeleton(body: &[u8], names_len: usize) -> Option<usize> {
-    let i32_at = |o: usize| body.get(o..o + 4).map(|s| i32::from_le_bytes(s.try_into().unwrap()));
-    let mut o = 0;
-    while o + 8 < body.len() {
-        if let Some(n) = i32_at(o)
-            && (MIN_SCANNED_BONES..=4096).contains(&n) {
-                let n = n as usize;
-                let ok = (0..n).all(|i| {
-                    let e = o + 4 + i * 12;
-                    match (i32_at(e), i32_at(e + 8)) {
-                        (Some(ni), Some(par)) => {
-                            ni >= 0
-                                && (ni as usize) < names_len
-                                && if i == 0 { par == -1 } else { par >= 0 && (par as usize) < n }
-                        }
-                        _ => false,
-                    }
-                });
-                if ok {
-                    return Some(o);
-                }
-            }
-        o += 1;
+/// Read, not scanned. The tail begins with `USkeletalMesh::Serialize`'s own
+/// fields — `FStripDataFlags` (2 bytes), `ImportedBounds` as an LWC
+/// `FBoxSphereBounds` (56 bytes), then the `Materials` array — exactly as the
+/// corpus-verified tail walker reads them (`tails.rs`, the `SkeletalMesh` arm),
+/// and the reference skeleton follows. Scanning for a plausible bone run
+/// instead needed a floor of eight bones not to match by chance, which left
+/// every smaller rig (several shipped translucent weapon meshes among them)
+/// with no anchor at all.
+fn skeletal_mesh_tail(package_bytes: &[u8], names: &[String], header_size: usize) -> Result<(Vec<u8>, usize)> {
+    use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
+    use crate::iostore::object::export::read_export;
+    use crate::iostore::object::usmap::Usmap;
+    use crate::iostore::package::ue_types::FPackageObjectIndex;
+    use crate::iostore::package::zen::FZenPackageHeader;
+
+    let header = FZenPackageHeader::deserialize(
+        &mut std::io::Cursor::new(package_bytes),
+        None,
+        CE_TOC_VERSION,
+        CE_CONTAINER_HEADER_VERSION,
+        None,
+    )?;
+    let class = FPackageObjectIndex::create_script_import("/Script/Engine.SkeletalMesh").raw_index();
+    let export = header
+        .export_map
+        .iter()
+        .find(|ex| ex.class_index.raw_index() == class)
+        .ok_or_else(|| anyhow::anyhow!("the package has no SkeletalMesh export"))?;
+    let start = usize::try_from(export.cooked_serial_offset)
+        .ok()
+        .and_then(|offset| header_size.checked_add(offset));
+    let payload = start
+        .zip(usize::try_from(export.cooked_serial_size).ok())
+        .and_then(|(start, size)| package_bytes.get(start..start.checked_add(size)?))
+        .ok_or_else(|| anyhow::anyhow!("the SkeletalMesh export runs past the package"))?;
+    let usmap = Usmap::meteorite_shared().ok_or_else(|| anyhow::anyhow!("bundled usmap"))?;
+    let tail = read_export(payload, names, usmap, "SkeletalMesh", export.object_flags)?.tail;
+
+    let mut r = R::new(&tail, 0);
+    r.skip(2)?; // FStripDataFlags
+    r.skip(56)?; // ImportedBounds: FBoxSphereBounds, LWC doubles
+    let materials = r.count("material count")?;
+    for _ in 0..materials {
+        r.skip(4)?; // MaterialInterface
+        r.skip(8)?; // MaterialSlotName
+        // The imported slot name survives only a cook that keeps editor data,
+        // and the flag saying so is itself serialized.
+        if r.u32()? != 0 {
+            r.skip(8)?; // ImportedMaterialSlotName
+        }
+        r.skip(24)?; // FMeshUVChannelInfo: two 32-bit bools and four floats
     }
-    None
+    let anchor = r.p;
+    Ok((tail, anchor))
 }
 
 /// Decode a modern UE `FPackedNormal` component to `[-1, 1]`.
@@ -191,16 +214,8 @@ impl SkeletalMesh {
     /// the package name map (`FZenPackageHeader::name_map.copy_raw_names()`);
     /// `header_size` is `FZenPackageSummary::header_size` (export data start).
     pub fn from_package(package_bytes: &[u8], names: &[String], header_size: usize) -> Result<Self> {
-        let body = package_bytes
-            .get(header_size..)
-            .ok_or_else(|| anyhow::anyhow!("header_size past end"))?;
-        let anchor =
-            find_ref_skeleton(body, names.len()).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no FReferenceSkeleton anchor (meshes with fewer than {MIN_SCANNED_BONES} bones are not found)"
-                )
-            })?;
-        let mut r = R::new(body, anchor);
+        let (tail, anchor) = skeletal_mesh_tail(package_bytes, names, header_size)?;
+        let mut r = R::new(&tail, anchor);
 
         // FReferenceSkeleton: FMeshBoneInfo[], FTransform[] refpose, TMap.
         let nbones = r.count("bone count")?;

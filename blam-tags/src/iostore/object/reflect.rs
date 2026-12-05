@@ -164,11 +164,15 @@ fn read_ffield_tail_at(r: &mut Reader, type_name: &str, depth: usize) -> Result<
         // the nested field's type-name FName land on the enum reference — a
         // negative index — which fails the whole chain.
         "EnumProperty" => {
-            r.i32()?; // Enum object ref
+            // The enum is named the way `ByteProperty`'s is. Nothing in the
+            // codec reads the name (the value's shape comes from `inner`); an
+            // editor uses it to list the enum's options.
+            let idx = r.i32()?;
+            let enum_name = r.resolver.and_then(|p| p.struct_name(idx)).unwrap_or_default();
             let inner = read_single_field_at(r, depth + 1)?
                 .map(|(_, t, _)| t)
                 .unwrap_or(PropertyType::Byte { enum_name: None });
-            PropertyType::Enum { inner: Box::new(inner), enum_name: String::new() }
+            PropertyType::Enum { inner: Box::new(inner), enum_name }
         }
         "ArrayProperty" => {
             let inner = read_single_field_at(r, depth + 1)?

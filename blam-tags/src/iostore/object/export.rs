@@ -213,11 +213,11 @@ pub enum Trailer {
 /// One export, decomposed into the parts a writer needs.
 ///
 /// The tail — everything each class in the inheritance chain natively
-/// serializes after the reflected properties — is kept as bytes. That is 71% of
-/// the corpus and 4.88 GiB, and modeling it is Phase 4. Keeping it verbatim
-/// makes the export round trip exact *now*, and gives every future tail model
-/// something to be checked against: convert one class, and the gate proves the
-/// model is lossless against the span it replaces.
+/// serializes after the reflected properties — is kept here as bytes (71% of
+/// the corpus, 4.88 GiB, when measured). The typed models of those bytes live
+/// in [`super::tail_models`] and are checked against this span; keeping it
+/// verbatim is what makes the export round trip exact whether or not a class
+/// has a model.
 #[derive(Debug, Clone, Default)]
 pub struct Export {
     pub block: ExportBlock,
@@ -285,9 +285,9 @@ impl Export {
     /// whatever could be read out originally must still read out after writing,
     /// whether or not the bytes match.
     ///
-    /// While a tail is a retained span its bytes *are* its value, so this is
-    /// byte comparison for it today and becomes a real value comparison as each
-    /// arm is modeled.
+    /// The tail is a retained span here, so its bytes *are* its value and this
+    /// compares them; value comparison of a modeled tail is done on the models
+    /// in [`super::tail_models`].
     pub fn semantic_eq(&self, other: &Export) -> bool {
         use ExportBlock::*;
         let block_eq = match (&self.block, &other.block) {
@@ -391,8 +391,9 @@ pub fn read_export_in(
 
 /// Reassemble the bytes [`read_export`] took apart.
 ///
-/// Inverse by construction, and measured as such: `ce_export_roundtrip` runs it
-/// over every export in the shipped corpus.
+/// Inverse by construction. It was measured over every export in the shipped
+/// corpus by a since-removed census (`ce_export_roundtrip`); the committed
+/// fixtures keep the claim in CI (`tests/ce_iostore_roundtrip.rs`).
 pub fn write_export(class: &str, ex: &Export, usmap: &Usmap) -> Result<Vec<u8>> {
     write_export_in(class, ex, usmap, None)
 }

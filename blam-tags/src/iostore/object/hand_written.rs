@@ -299,14 +299,34 @@ pub struct InstancedPropertyBag {
 /// built without the package context — the same dependency `UDataTable`'s row
 /// struct has.
 ///
+/// Not every descriptor becomes a property. UE 5.5.4
+/// `UPropertyBag::GetOrCreateFromDescs` (PropertyBag.cpp:3010-3016) first drops
+/// any descriptor whose name repeats an earlier one (`FName` equality, which
+/// ignores case), then every descriptor typed `None`, and `CreatePropertyFromDesc`
+/// (:229, `default:` at :433) adds nothing for a type it does not handle. The
+/// block indexes only the properties that were created, so the schema keeps the
+/// same members in the same order. The descriptors themselves are still written
+/// back verbatim.
+///
 /// Errors on a member whose type cannot be named or whose container type is
 /// not one this knows: decoding it as anything else would desync the block.
 pub fn property_bag_schema(
     descs: &[PropertyBagDesc],
     resolver: Option<&dyn super::archive::PackageResolver>,
 ) -> Result<Vec<UsmapProperty>> {
-    descs
-        .iter()
+    let mut kept: Vec<&PropertyBagDesc> = Vec::with_capacity(descs.len());
+    for d in descs {
+        if !kept.iter().any(|k| k.name.as_str().eq_ignore_ascii_case(d.name.as_str())) {
+            kept.push(d);
+        }
+    }
+    kept.retain(|d| {
+        !matches!(
+            d.value_type,
+            PropertyBagPropertyType::None | PropertyBagPropertyType::Unknown(_)
+        )
+    });
+    kept.into_iter()
         .enumerate()
         .map(|(i, d)| {
             Ok(UsmapProperty {
@@ -360,8 +380,12 @@ fn property_bag_type(
         T::SoftObject | T::SoftClass => PropertyType::SoftObject,
         T::UInt32 => PropertyType::UInt32,
         T::UInt64 => PropertyType::UInt64,
-        T::None => PropertyType::Unknown(0),
-        T::Unknown(v) => PropertyType::Unknown(v),
+        // `property_bag_schema` leaves these out, as the engine creates no
+        // property for them.
+        T::None | T::Unknown(_) => anyhow::bail!(
+            "property bag member {} has no property type the engine creates",
+            d.name.as_str()
+        ),
     };
     // Outermost container first, so wrap from the inside out.
     for c in d.container_types.iter().rev() {
@@ -522,6 +546,22 @@ pub struct MovieSceneInlineValue {
     pub payload: Option<PropertyBlock>,
 }
 
+impl MovieSceneInlineValue {
+    /// The struct the payload is read and written as: the leaf of
+    /// `type_name` (`/Script/Module.Struct` is `Struct`), or `None` for an
+    /// empty name, which carries no payload. What an editor looks the
+    /// payload's schema up by.
+    pub fn payload_struct(&self) -> Option<&str> {
+        inline_value_struct(&self.type_name)
+    }
+}
+
+/// The struct an inline value named `type_name` holds; see
+/// [`MovieSceneInlineValue::payload_struct`].
+fn inline_value_struct(type_name: &str) -> Option<&str> {
+    (!type_name.is_empty()).then(|| type_name.rsplit('.').next().unwrap_or(type_name))
+}
+
 /// `FEvaluationTreeEntryHandle` / the entry records — start, size, capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeEntry {
@@ -631,6 +671,17 @@ pub enum TimeWarpVariant {
     Typed { kind: u8, object: Option<i32>, payload: Option<PropertyBlock> },
 }
 
+impl TimeWarpVariant {
+    /// The struct a typed variant's payload is read and written as, chosen
+    /// by its kind; `None` for a literal or a kind that writes no block.
+    pub fn payload_struct(&self) -> Option<&'static str> {
+        match self {
+            TimeWarpVariant::Typed { kind, .. } => time_warp_struct(*kind),
+            TimeWarpVariant::Literal(_) => Option::None,
+        }
+    }
+}
+
 /// The small struct an `EMovieSceneTimeWarpType` writes as its payload, for
 /// the kinds that write one (`Custom` writes an object reference instead, and
 /// `FixedPlayRate` nothing).
@@ -651,6 +702,15 @@ fn time_warp_struct(kind: u8) -> Option<&'static str> {
 pub struct LocatorFragment {
     pub fragment_type: FName,
     pub payload: Option<PropertyBlock>,
+}
+
+impl LocatorFragment {
+    /// The struct the payload is read and written as, mapped from the
+    /// fragment's registered type name (`subobj` is `SubObjectLocator`);
+    /// `None` for an unmapped or empty type.
+    pub fn payload_struct(&self) -> Option<&'static str> {
+        super::text::locator_fragment_payload(self.fragment_type.as_str())
+    }
 }
 
 /// `FText`: flags, then a history whose type byte decides everything after it.
@@ -1565,6 +1625,77 @@ fn f64_bits_eq(a: &[f64], b: &[f64]) -> bool {
 }
 
 impl HandWritten {
+    /// Whether `name` is a struct [`HandWritten::read`] decodes to this
+    /// variant, so the value can be written under it.
+    ///
+    /// Mirrors the name arms of `read` (and `Text`, which the property layer
+    /// reads); a name added there must be added here too, or values of it
+    /// will refuse to write.
+    pub fn accepts(&self, name: &str) -> bool {
+        match self {
+            HandWritten::NiagaraVariable(_) => matches!(
+                name,
+                "NiagaraVariableBase"
+                    | "NiagaraVariable"
+                    | "NiagaraVariableWithOffset"
+                    | "NiagaraDataChannelVariable"
+            ),
+            HandWritten::MovieSceneChannel(_) => {
+                matches!(name, "MovieSceneFloatChannel" | "MovieSceneDoubleChannel")
+            }
+            HandWritten::PcgPoint(_) => name == "PCGPoint",
+            HandWritten::SkeletalMeshSamplingLod(_) => name == "SkeletalMeshSamplingLODBuiltData",
+            HandWritten::SkeletalMeshSamplingRegion(_) => {
+                name == "SkeletalMeshSamplingRegionBuiltData"
+            }
+            HandWritten::NiagaraGpuParamInfo(_) => name == "NiagaraDataInterfaceGPUParamInfo",
+            HandWritten::Text(_) => name == "Text",
+            HandWritten::MovieSceneInlineValue(_) => matches!(
+                name,
+                "MovieSceneEvalTemplatePtr"
+                    | "MovieSceneTrackImplementationPtr"
+                    | "MovieSceneSequenceInstanceDataPtr"
+            ),
+            HandWritten::EvaluationTree(_) => matches!(
+                name,
+                "MovieSceneEvaluationFieldEntityTree" | "MovieSceneSubSequenceTree"
+            ),
+            HandWritten::ShaderValueType(_) => name == "ShaderValueTypeHandle",
+            HandWritten::PerQualityLevel(_) => {
+                matches!(name, "PerQualityLevelInt" | "PerQualityLevelFloat")
+            }
+            HandWritten::FontData(_) => name == "FontData",
+            HandWritten::MaterialOverrideNanite(_) => name == "MaterialOverrideNanite",
+            HandWritten::TimeWarpVariant(_) => name == "MovieSceneTimeWarpVariant",
+            HandWritten::LocatorFragment(_) => name == "UniversalObjectLocatorFragment",
+            HandWritten::InstancedPropertyBag(_) => name == "InstancedPropertyBag",
+            HandWritten::MaterialLayersTree(_) => name == "MaterialLayersFunctionsTree",
+        }
+    }
+
+    /// The variant's name, for messages.
+    fn variant_name(&self) -> &'static str {
+        match self {
+            HandWritten::NiagaraVariable(_) => "NiagaraVariable",
+            HandWritten::MovieSceneChannel(_) => "MovieSceneChannel",
+            HandWritten::PcgPoint(_) => "PcgPoint",
+            HandWritten::SkeletalMeshSamplingLod(_) => "SkeletalMeshSamplingLod",
+            HandWritten::SkeletalMeshSamplingRegion(_) => "SkeletalMeshSamplingRegion",
+            HandWritten::NiagaraGpuParamInfo(_) => "NiagaraGpuParamInfo",
+            HandWritten::Text(_) => "Text",
+            HandWritten::MovieSceneInlineValue(_) => "MovieSceneInlineValue",
+            HandWritten::EvaluationTree(_) => "EvaluationTree",
+            HandWritten::ShaderValueType(_) => "ShaderValueType",
+            HandWritten::PerQualityLevel(_) => "PerQualityLevel",
+            HandWritten::FontData(_) => "FontData",
+            HandWritten::MaterialOverrideNanite(_) => "MaterialOverrideNanite",
+            HandWritten::TimeWarpVariant(_) => "TimeWarpVariant",
+            HandWritten::LocatorFragment(_) => "LocatorFragment",
+            HandWritten::InstancedPropertyBag(_) => "InstancedPropertyBag",
+            HandWritten::MaterialLayersTree(_) => "MaterialLayersTree",
+        }
+    }
+
     /// Read `name`, or `None` if it is not modeled here yet.
     pub(super) fn read(
         r: &mut Reader,
@@ -1634,7 +1765,7 @@ impl HandWritten {
                 let payload = if type_name.is_empty() {
                     Option::None
                 } else {
-                    let short = type_name.rsplit('.').next().unwrap_or(&type_name).to_string();
+                    let short = inline_value_struct(&type_name).unwrap_or(&type_name).to_string();
                     Some(read_struct(r, &short, usmap, depth + 1)?)
                 };
                 Some(HandWritten::MovieSceneInlineValue(MovieSceneInlineValue {
@@ -1849,6 +1980,12 @@ impl HandWritten {
 
     /// Write it back from the typed fields — not from a retained span.
     pub(super) fn write(&self, ar: &mut impl Ar, name: &str, usmap: &Usmap) -> Result<()> {
+        // Each variant writes its own shape whatever `name` says, so a value
+        // under a struct name that reads as another shape would write bytes
+        // that load as something else.
+        if !self.accepts(name) {
+            anyhow::bail!("{name} is not a struct a {} value can be written as", self.variant_name());
+        }
         match self {
             HandWritten::NiagaraVariable(v) => {
                 // The payload shape is decided by the struct's *name*, so a
@@ -1931,8 +2068,7 @@ impl HandWritten {
                 ar.fstring(&mut v.type_name.clone())?;
                 match (&v.payload, v.type_name.is_empty()) {
                     (Some(b), false) => {
-                        let short =
-                            v.type_name.rsplit('.').next().unwrap_or(&v.type_name).to_string();
+                        let short = v.payload_struct().unwrap_or(&v.type_name).to_string();
                         let flat = flattened_schema(&short, usmap)?;
                         write_block(ar, b, &flat, usmap)
                     }
@@ -2293,6 +2429,26 @@ mod tests {
     use super::super::value::PropValue;
     use super::*;
 
+    /// Each hand-written payload names the struct it is read and written
+    /// as, the same name the reader uses, so an editor can find its schema:
+    /// the leaf of an inline value's type, a time warp's kind's struct, and a
+    /// locator fragment's mapped struct.
+    #[test]
+    fn hand_written_payloads_name_the_struct_they_are_read_as() {
+        let inline = MovieSceneInlineValue {
+            type_name: FStr::from("/Script/MovieScene.MovieSceneEventSectionTemplate"),
+            payload: Option::None,
+        };
+        assert_eq!(inline.payload_struct(), Some("MovieSceneEventSectionTemplate"));
+        let empty = MovieSceneInlineValue { type_name: FStr::from(""), payload: Option::None };
+        assert_eq!(empty.payload_struct(), Option::None);
+        let warp = TimeWarpVariant::Typed { kind: 4, object: Option::None, payload: Option::None };
+        assert_eq!(warp.payload_struct(), Some("MovieSceneTimeWarpLoop"));
+        assert_eq!(TimeWarpVariant::Literal(1.0).payload_struct(), Option::None);
+        let fragment = LocatorFragment { fragment_type: FName::new(0, 0, "subobj"), payload: Option::None };
+        assert_eq!(fragment.payload_struct(), Some("SubObjectLocator"));
+    }
+
     fn fstr_bytes(out: &mut Vec<u8>, s: &str) {
         out.extend_from_slice(&((s.len() + 1) as i32).to_le_bytes());
         out.extend_from_slice(s.as_bytes());
@@ -2398,6 +2554,45 @@ mod tests {
         assert!(property_bag_schema(&[unknown], Option::None).is_err());
         let array = desc(PropertyBagPropertyType::Int32, vec![PropertyBagContainerType::Array]);
         assert!(property_bag_schema(&[array], Option::None).is_ok());
+    }
+
+    #[test]
+    fn a_hand_written_value_is_written_only_under_a_struct_name_that_reads_as_it() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let font = HandWritten::FontData(FontData { font_face_asset: 3, inline_face: Option::None, sub_face_index: 0 });
+        assert!(font.accepts("FontData"));
+        assert!(!font.accepts("Text"));
+        let mut w = Writer::new();
+        assert!(font.write(&mut w, "Text", usmap).is_err());
+        let mut w = Writer::new();
+        font.write(&mut w, "FontData", usmap).expect("its own name");
+    }
+
+    #[test]
+    fn a_property_bag_schema_skips_repeated_names_and_typeless_members_as_the_engine_does() {
+        let desc = |name: &str, value_type| PropertyBagDesc {
+            value_type_object: 0,
+            id: super::super::ue_struct::Guid::default(),
+            name: FName::new(0, 0, name),
+            value_type,
+            container_types: Vec::new(),
+        };
+        let descs = [
+            desc("First", PropertyBagPropertyType::Int32),
+            desc("Typeless", PropertyBagPropertyType::None),
+            desc("first", PropertyBagPropertyType::Float),
+            desc("Unhandled", PropertyBagPropertyType::Unknown(200)),
+            desc("Second", PropertyBagPropertyType::Bool),
+        ];
+        let schema = property_bag_schema(&descs, Option::None).expect("schema");
+        let got: Vec<(&str, u16, PropertyType)> = schema
+            .iter()
+            .map(|p| (&*p.name, p.schema_index, p.ty.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [("First", 0, PropertyType::Int), ("Second", 1, PropertyType::Bool)]
+        );
     }
 
     #[test]

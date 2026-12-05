@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use super::archive::{tail_why, trace_enabled, ExportContext, Reader};
 use super::block::{read_struct, read_struct_with_schema};
-use super::common::{native_count, read_bulk_array, read_inline_bulk_data};
+use super::common::{bulk_entry, native_count, read_bulk_array, read_inline_bulk_data};
 use super::structs::*;
 use super::reflect::try_read_struct_fields_and_script;
 use super::usmap::{Usmap, UsmapProperty};
@@ -271,7 +271,7 @@ pub(super) fn read_skel_lod(r: &mut Reader, has_vertex_colors: bool, bulk_data: 
         // availability metadata stay in the export. A zero-size payload means
         // the LOD was discarded outright and no metadata follows.
         let index = r.i32()?;
-        let size = bulk_data.get(index.max(0) as usize).map(|&(_, s)| s).unwrap_or(0);
+        let (_, size) = bulk_entry(bulk_data, index, "skeletal mesh LOD")?;
         if size != 0 {
             read_skel_availability_info(r, has_cloth)?;
         }
@@ -1312,6 +1312,7 @@ pub const CLASSES_WITH_OWN_TAIL: &[&str] = &[
     "AnimSequence",
     "AnimationAsset",
     "AnimInstance",
+    "BaseMediaSource",
     "BlueprintGeneratedClass",
     "BodySetup",
     "Class",
@@ -1321,7 +1322,6 @@ pub const CLASSES_WITH_OWN_TAIL: &[&str] = &[
     "DataTable",
     "DynamicMesh",
     "Enum",
-    "FileMediaSource",
     "Font",
     "FontFace",
     "Function",
@@ -1396,7 +1396,14 @@ pub(super) fn read_class_native_tail(
             r.take(n * 28)?;
         }
         // `USceneComponent` writes its baked bounds only when the component
-        // asked for them to be computed once for game.
+        // asked for them to be computed once for game. The engine tests the
+        // live `bComputeBoundsOnceForGame` (SceneComponent.cpp:3573), which a
+        // component can inherit from its archetype; a cooked block omits a
+        // value equal to the archetype's, so the block's own flag can be
+        // absent while the engine's is set. Resolving the archetype is not
+        // done here; `bComputedBoundsOnceForGame` is accepted as well because
+        // it implies the other (SceneComponent.cpp:1421) and so covers some of
+        // the inherited cases. The gate is `scene_component_writes_bounds`.
         "SceneComponent" => {
             if (flag("bComputeBoundsOnceForGame") || flag("bComputedBoundsOnceForGame"))
                 && r.u32()? != 0 {
@@ -1479,9 +1486,9 @@ pub(super) fn read_class_native_tail(
             // `UMaterial::Serialize` then writes `bForceNaniteUsage`
             // (Material.cpp:2965) as a 32-bit bool. Leaving it unread declined
             // nothing and reported no stop -- the walk simply ended four bytes
-            // early on all 1,397 materials, which is why `ce_tail_stop_census`
-            // now measures bytes consumed rather than only whether an arm gave
-            // up.
+            // early on all 1,397 materials, which is why the tail census (the
+            // since-removed `ce_tail_stop_census`) came to measure bytes
+            // consumed rather than only whether an arm gave up.
             r.i32()?; // bForceNaniteUsage
         }
         // `UWorld`: the persistent level, then the extra-referenced-object and
@@ -2050,14 +2057,12 @@ pub(super) fn read_class_native_tail(
                 return Ok(false);
             }
         }
-        // Three classes end with a trailing empty container that no arm read.
-        // Each is zero on every export in the corpus, and each was invisible
-        // until the census started measuring bytes *consumed* rather than only
-        // whether an arm declined: an arm that returns "kept going" while
-        // leaving bytes behind reports no stop at all.
+        // Classes that end with a trailing field no arm used to read, each
+        // invisible until the census started measuring bytes *consumed* rather
+        // than only whether an arm declined: an arm that returns "kept going"
+        // while leaving bytes behind reports no stop at all.
         //
-        // `UNiagaraDataInterfaceTexture` (3,260 exports) leaves one `int32`;
-        // `UFileMediaSource` (54) leaves two.
+        // `UNiagaraDataInterfaceTexture` (3,260 exports) leaves one `int32`.
         "NiagaraDataInterfaceTexture" => {
             r.i32()?;
         }
@@ -2068,8 +2073,13 @@ pub(super) fn read_class_native_tail(
             let pairs = native_count(r, "Font CharRemap")?;
             r.take(pairs.checked_mul(4).context("Font CharRemap size overflows")?)?;
         }
-        "FileMediaSource" => {
-            r.take(8)?;
+        // `UBaseMediaSource::Serialize` (BaseMediaSource.cpp:65-95) writes
+        // `PlayerName`, an `FName`, when the archive filters editor-only data,
+        // as a cook does. Every media source inherits it; the 54
+        // `UFileMediaSource` exports were where it was first seen, as eight
+        // unidentified bytes.
+        "BaseMediaSource" => {
+            r.name()?;
         }
         // `ALevelInstance::Serialize` appends `LevelInstanceActorGuid`; the
         // packed variant's own `PackedVersion` is editor-only. The GUID is
@@ -2211,9 +2221,7 @@ pub(super) fn read_class_native_tail(
                 for _ in 0..n {
                     r.name()?;
                     let index = r.i32()?;
-                    let Some(&(offset, size)) = bulk_data.get(index.max(0) as usize) else {
-                        bail!("bulk data index {index} out of range");
-                    };
+                    let (offset, size) = bulk_entry(bulk_data, index, "body setup")?;
                     if offset as usize != r.o {
                         bail!("bulk payload at {offset} is not inline at {}", r.o);
                     }
@@ -2458,23 +2466,23 @@ pub(super) fn read_class_native_tail(
                 return Ok(false);
             }
         }
-        // `UBlueprintGeneratedClass` appends its cooked editor tags, but only
-        // when there is more than a trailing word left to read.
+        // `UBlueprintGeneratedClass` appends its `CookedEditorTags`, written
+        // unconditionally by a filter-editor-only cook
+        // (BlueprintGeneratedClass.cpp:2537-2550), so an empty map is still its
+        // zero count; see `BlueprintGeneratedClassTail`.
         "BlueprintGeneratedClass" => {
             let at = r.o;
-            if r.b.len().saturating_sub(r.o) > 4 {
-                let ok = (|| -> Result<()> {
-                    let n = native_count(r, "EditorTags")?;
-                    for _ in 0..n {
-                        r.name()?;
-                        r.fstring()?;
-                    }
-                    Ok(())
-                })();
-                if ok.is_err() {
-                    r.o = at;
-                    return Ok(false);
+            let ok = (|| -> Result<()> {
+                let n = native_count(r, "EditorTags")?;
+                for _ in 0..n {
+                    r.name()?;
+                    r.fstring()?;
                 }
+                Ok(())
+            })();
+            if ok.is_err() {
+                r.o = at;
+                return Ok(false);
             }
         }
         // `UNiagaraSystem` appends one `FNiagaraEmitterCompiledData` property
@@ -2589,10 +2597,10 @@ pub(super) fn read_class_native_tail(
                         // StreamableData: an `FByteBulkData` index; its payload
                         // is inline only when the map's offset is right here.
                         let index = r.i32()?;
-                        if let Some(&(offset, size)) = bulk_data.get(index.max(0) as usize)
-                            && offset as usize == r.o {
-                                r.take(size.max(0) as usize)?;
-                            }
+                        let (offset, size) = bulk_entry(bulk_data, index, "ray tracing proxy")?;
+                        if offset as usize == r.o {
+                            r.take(size.max(0) as usize)?;
+                        }
                     }
                 }
                 // `SerializeInlineDataRepresentations` — the **card

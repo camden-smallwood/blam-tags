@@ -43,20 +43,30 @@ pub(super) fn read_bulk_array(r: &mut Reader, what: &str) -> Result<usize> {
 /// — a payload that lives in the sibling `.ubulk` must be left alone.
 pub(super) fn read_inline_bulk_data(r: &mut Reader, bulk_data: &[(i64, i64)], what: &str) -> Result<()> {
     let index = r.i32()?;
-    // A negative index names no entry, so nothing inline follows it. Mapping it
-    // to entry 0, as this once did, swallowed entry 0's payload whenever its
-    // offset happened to match the cursor. Whether the cooker ever writes one is
-    // unmeasured, so it is not treated as an error.
-    let Ok(index) = usize::try_from(index) else {
-        return Ok(());
-    };
-    let Some(&(offset, size)) = bulk_data.get(index) else {
-        bail!("{what}: bulk data index {index} out of range");
-    };
+    let (offset, size) = bulk_entry(bulk_data, index, what)?;
     if offset as usize == r.o {
         r.take(size.max(0) as usize)?;
     }
     Ok(())
+}
+
+/// The `(offset, size)` entry an `FByteBulkData` index names in the package's
+/// bulk-data map.
+///
+/// A negative or out-of-range index is an error, never "no bulk data": UE
+/// 5.5.4 `FExportArchive::SerializeBulkMeta` (AsyncLoading2.cpp:2225-2262)
+/// indexes `BulkDataMap[EntryIndex]` directly, with no `INDEX_NONE` case and no
+/// range handling, so a cooked Zen package never carries such an index. Reading
+/// one as entry 0, or as an empty entry, used to misread every field after it
+/// without naming the cause.
+pub(super) fn bulk_entry(bulk_data: &[(i64, i64)], index: i32, what: &str) -> Result<(i64, i64)> {
+    let Ok(at) = usize::try_from(index) else {
+        bail!("{what}: negative bulk data index {index}");
+    };
+    match bulk_data.get(at) {
+        Some(&entry) => Ok(entry),
+        None => bail!("{what}: bulk data index {index} out of range ({} entries)", bulk_data.len()),
+    }
 }
 
 /// The delta-serialization prefix shared by `TSet` and `TMap`: a count of
@@ -113,13 +123,27 @@ mod tests {
     }
 
     #[test]
-    fn a_negative_bulk_data_index_takes_nothing_rather_than_entry_zero() {
-        // Entry 0's payload starts right after the index, so the old mapping
-        // would have consumed it.
+    fn a_negative_bulk_data_index_is_an_error_rather_than_no_bulk_data() {
+        // Entry 0's payload starts right after the index, so mapping -1 to
+        // entry 0 would have consumed it, and treating it as "none" would
+        // have hidden a corrupt package.
         let mut bytes = (-1i32).to_le_bytes().to_vec();
         bytes.extend_from_slice(&[0; 8]);
         let mut reader = Reader::new(&bytes, &[]);
+        assert!(read_inline_bulk_data(&mut reader, &[(4, 8)], "test").is_err());
+        assert!(bulk_entry(&[(4, 8)], -1, "test").is_err());
+    }
+
+    #[test]
+    fn an_out_of_range_bulk_data_index_is_an_error_and_an_in_range_one_names_its_entry() {
+        assert!(bulk_entry(&[(4, 8)], 1, "test").is_err());
+        assert!(bulk_entry(&[], 0, "test").is_err());
+        assert_eq!(bulk_entry(&[(4, 8), (12, 3)], 1, "test").unwrap(), (12, 3));
+        // An inline payload is still taken when the entry's offset is the cursor.
+        let mut bytes = 0i32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0; 8]);
+        let mut reader = Reader::new(&bytes, &[]);
         read_inline_bulk_data(&mut reader, &[(4, 8)], "test").unwrap();
-        assert_eq!(reader.o, 4);
+        assert_eq!(reader.o, 12);
     }
 }

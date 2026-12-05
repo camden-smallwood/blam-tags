@@ -256,8 +256,39 @@ impl NativeStruct {
         })
     }
 
+    /// Whether this value has the layout [`NativeStruct::decode`] produces for
+    /// `name`.
+    ///
+    /// Size alone cannot tell: `FVector2D` (two doubles) and `FLinearColor`
+    /// (four floats) are both sixteen bytes, so a `LinearColor` value under a
+    /// `Vector2D` name would encode to the right length and be read back as
+    /// different numbers. The expected variant comes from decoding zeros under
+    /// `name`, so this follows `decode`'s own name table rather than a copy.
+    pub fn layout_matches(&self, name: &str) -> bool {
+        let Some(size) = native_struct_size(name) else {
+            return false;
+        };
+        let Ok(expected) = NativeStruct::decode(name, &vec![0u8; size]) else {
+            return false;
+        };
+        match (self, &expected) {
+            // Every `FPerPlatform*` shares the variant; the value inside is
+            // what differs.
+            (NativeStruct::PerPlatform { value: a, .. }, NativeStruct::PerPlatform { value: b, .. }) => {
+                std::mem::discriminant(a) == std::mem::discriminant(b)
+            }
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        }
+    }
+
     /// Re-encode. Inverse of [`NativeStruct::decode`] for the same `name`.
+    ///
+    /// Refuses a value whose layout is not the one `name` decodes to, rather
+    /// than writing it in its own layout under the wrong name.
     pub fn encode(&self, name: &str) -> Result<Vec<u8>> {
+        if !self.layout_matches(name) {
+            bail!("{name} cannot hold a {}", self.variant_name());
+        }
         let mut out = Vec::new();
         match self {
             NativeStruct::EmptySerializer => {}
@@ -332,6 +363,36 @@ impl NativeStruct {
     }
 }
 
+impl NativeStruct {
+    /// The variant's name, for messages.
+    fn variant_name(&self) -> &'static str {
+        match self {
+            NativeStruct::Vec3d(_) => "Vec3d",
+            NativeStruct::Vec4d(_) => "Vec4d",
+            NativeStruct::Vec2d(_) => "Vec2d",
+            NativeStruct::Vec3f(_) => "Vec3f",
+            NativeStruct::Vec2f(_) => "Vec2f",
+            NativeStruct::TwoVec3d(_) => "TwoVec3d",
+            NativeStruct::EmptySerializer => "EmptySerializer",
+            NativeStruct::Mat4d(_) => "Mat4d",
+            NativeStruct::Mat4f(_) => "Mat4f",
+            NativeStruct::Ints(_) => "Ints",
+            NativeStruct::Guid(_) => "Guid",
+            NativeStruct::Color(_) => "Color",
+            NativeStruct::LinearColor(_) => "LinearColor",
+            NativeStruct::Box3d { .. } => "Box3d",
+            NativeStruct::RichCurveKey { .. } => "RichCurveKey",
+            NativeStruct::FontCharacter { .. } => "FontCharacter",
+            NativeStruct::PackedBits(_) => "PackedBits",
+            NativeStruct::I32(_) => "I32",
+            NativeStruct::I64(_) => "I64",
+            NativeStruct::FrameRange { .. } => "FrameRange",
+            NativeStruct::EvaluationKey(_) => "EvaluationKey",
+            NativeStruct::PerPlatform { .. } => "PerPlatform",
+        }
+    }
+}
+
 /// Element width in bytes for each integer-vector type.
 fn int_width(name: &str) -> usize {
     match name {
@@ -388,6 +449,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_value_is_encoded_only_under_a_name_with_its_layout() {
+        // Both sixteen bytes, so a size check alone let either through.
+        let color = NativeStruct::LinearColor([1.0, 0.5, 0.25, 1.0]);
+        assert!(color.encode("Vector2D").is_err());
+        assert!(color.encode("LinearColor").is_ok());
+        assert!(NativeStruct::Vec2d([1.0, 2.0]).encode("Guid").is_err());
+        let per_platform_int = NativeStruct::PerPlatform { cooked: true, value: PerPlatformValue::Int(3) };
+        assert!(per_platform_int.encode("PerPlatformInt").is_ok());
+        assert!(per_platform_int.encode("PerPlatformFloat").is_err());
+        assert!(!color.layout_matches("NotANativeStruct"));
+    }
+
+    #[test]
     fn an_edited_int_out_of_range_for_its_element_is_refused_rather_than_wrapped() {
         let mut out = Vec::new();
         assert!(encode_ints("IntVector", &[5_000_000_000, 0, 0], &mut out).is_err());
@@ -408,7 +482,7 @@ mod tests {
     /// that the engine itself reads as `!= 0` and writes back as `1`, so a
     /// struct containing one cannot preserve an arbitrary non-boolean pattern
     /// and neither can UE. The contract it *can* meet is that the value
-    /// survives, which is exactly the bar `ce_semantic_roundtrip` sets.
+    /// survives, which is the bar the export round trip's `semantic_eq` sets.
     #[test]
     fn every_native_struct_round_trips() {
         /// Structs with an `FArchive` bool, which normalizes to 0 or 1.
