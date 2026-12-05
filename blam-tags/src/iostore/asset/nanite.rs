@@ -13,6 +13,9 @@
 
 #![allow(dead_code)]
 
+use crate::io::slice;
+use crate::io::Endian;
+
 /// `BitFieldExtractU32`: `numBits` bits of `value` starting at `offset`.
 #[inline]
 pub fn get_bits(value: u32, num_bits: u32, offset: u32) -> u32 {
@@ -147,30 +150,26 @@ pub fn read_unaligned_dword(data: &[u8], base_addr: usize, bit_offset: i64) -> u
     bit_align_u32(high, low, shift)
 }
 
-/// [`read_u32`] at a signed offset; wholly negative offsets read as zero.
+/// [`read_u32`] at a signed offset: bytes before the start of `data` read as
+/// zero, like those past its end.
 #[inline]
 fn read_u32_at(data: &[u8], offset: i64) -> u32 {
-    let mut b = [0u8; 4];
-    for (i, byte) in b.iter_mut().enumerate() {
-        if let Ok(at) = usize::try_from(offset + i as i64)
-            && let Some(&x) = data.get(at) {
-                *byte = x;
-            }
+    match usize::try_from(offset) {
+        Ok(offset) => read_u32(data, offset),
+        // The low `before` bytes of the dword lie before the buffer; the rest
+        // are the buffer's first bytes, shifted up past them.
+        Err(_) => match offset.unsigned_abs() {
+            before @ 1..=3 => read_u32(data, 0) << (8 * before),
+            _ => 0,
+        },
     }
-    u32::from_le_bytes(b)
 }
 
 /// Little-endian `u32` at `offset`, zero-filled past the end (Nanite readers
 /// deliberately over-read at page boundaries).
 #[inline]
 pub fn read_u32(data: &[u8], offset: usize) -> u32 {
-    let mut b = [0u8; 4];
-    for (i, byte) in b.iter_mut().enumerate() {
-        if let Some(&x) = data.get(offset + i) {
-            *byte = x;
-        }
-    }
-    u32::from_le_bytes(b)
+    u32::from_le_bytes(slice::bytes_at_zero_filled(data, offset))
 }
 
 /// The SOA low/mid/high byte-stream reader for 5.4+ cluster vertex data. Each
@@ -196,26 +195,25 @@ impl<'a> LmhStreamReader<'a> {
         index: u32,
         prev: &mut [i32; 4],
     ) -> [i32; 4] {
-        let pos = [
-            low_mid_high[0] + index * count as u32,
-            low_mid_high[1] + index * count as u32,
-            low_mid_high[2] + index * count as u32,
-        ];
+        // Offsets wrap as the shader's `uint` arithmetic does; a wrapped one
+        // reads past the end, as zeros.
+        let step = index.wrapping_mul(count as u32);
+        let pos = low_mid_high.map(|bank| bank.wrapping_add(step) as usize);
         let mut packed = [0u32; 4];
 
         if components >= 3 {
             for (i, word) in packed.iter_mut().enumerate().take(count) {
-                *word |= (*self.data.get(pos[2] as usize + i).unwrap_or(&0) as u32) << 16;
+                *word |= u32::from(read_u8(self.data, pos[2] + i)) << 16;
             }
         }
         if components >= 2 {
             for (i, word) in packed.iter_mut().enumerate().take(count) {
-                *word |= (*self.data.get(pos[1] as usize + i).unwrap_or(&0) as u32) << 8;
+                *word |= u32::from(read_u8(self.data, pos[1] + i)) << 8;
             }
         }
         if components >= 1 {
             for (i, word) in packed.iter_mut().enumerate().take(count) {
-                *word |= *self.data.get(pos[0] as usize + i).unwrap_or(&0) as u32;
+                *word |= u32::from(read_u8(self.data, pos[0] + i));
             }
         }
 
@@ -431,10 +429,13 @@ pub struct Cluster {
 /// Read a `u16` LE (zero-filled past end).
 #[inline]
 fn read_u16(data: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([
-        data.get(offset).copied().unwrap_or(0),
-        data.get(offset + 1).copied().unwrap_or(0),
-    ])
+    u16::from_le_bytes(slice::bytes_at_zero_filled(data, offset))
+}
+
+/// The byte at `offset`, or zero past the end.
+#[inline]
+fn read_u8(data: &[u8], offset: usize) -> u8 {
+    slice::u8_at(data, offset).unwrap_or(0)
 }
 
 /// A decoded root/streaming page: its cluster metadata + the raw page bytes.
@@ -919,22 +920,24 @@ impl Cluster {
 
         // --- non-ref vertices via the low/mid/high SOA reader ---
         let mut vertices: Vec<Option<DecodedVertex>> = vec![None; self.num_verts as usize];
+        // The bank offsets are disk words, so the sums wrap as the shader's
+        // `uint` arithmetic does rather than overflow; a wrapped offset reads
+        // past the page, as zeros.
         let base = |o: u32| -> [u32; 3] {
-            [
-                page.disk_header_offset as u32 + cdh.low_bytes_offset + o,
-                page.disk_header_offset as u32 + cdh.mid_bytes_offset + o,
-                page.disk_header_offset as u32 + cdh.high_bytes_offset + o,
-            ]
+            [cdh.low_bytes_offset, cdh.mid_bytes_offset, cdh.high_bytes_offset]
+                .map(|bank| (page.disk_header_offset as u32).wrapping_add(bank).wrapping_add(o))
         };
         // Running low/mid/high increment as each stream is consumed in order.
         let mut acc = [0u32; 3];
         let add = |acc: &mut [u32; 3], inc: [u32; 3]| {
             for i in 0..3 {
-                acc[i] += inc[i];
+                acc[i] = acc[i].wrapping_add(inc[i]);
             }
         };
 
         let position_off = base(0);
+        // Where the next stream starts: `acc` bytes into each bank.
+        let at = |acc: [u32; 3]| -> [u32; 3] { std::array::from_fn(|i| position_off[i].wrapping_add(acc[i])) };
         let position_bytes = self.pos_bits[0].max(self.pos_bits[1]).max(self.pos_bits[2]).div_ceil(8);
         let position_mask = [
             low_bit_mask(self.pos_bits[0]),
@@ -950,11 +953,7 @@ impl Cluster {
         ];
         add(&mut acc, low_mid_high_increment(position_bytes, 3 * num_non_ref));
 
-        let normal_offsets = [
-            position_off[0] + acc[0],
-            position_off[1] + acc[1],
-            position_off[2] + acc[2],
-        ];
+        let normal_offsets = at(acc);
         let normal_bytes = self.normal_precision.div_ceil(8);
         let normal_mask = [low_bit_mask(self.normal_precision); 4];
         let mut prev_normal = [0i32; 4];
@@ -966,11 +965,7 @@ impl Cluster {
             let tangent_bytes = (self.tangent_precision + 1).div_ceil(8);
             add(&mut acc, low_mid_high_increment(tangent_bytes, num_non_ref));
         }
-        let color_offsets = [
-            position_off[0] + acc[0],
-            position_off[1] + acc[1],
-            position_off[2] + acc[2],
-        ];
+        let color_offsets = at(acc);
         let color_mask = [
             low_bit_mask(self.color_component_bits[0] as u32),
             low_bit_mask(self.color_component_bits[1] as u32),
@@ -987,11 +982,7 @@ impl Cluster {
         let mut uv_prev = [[0i32; 4]; MAX_UVS];
         let mut uv_masks = [[0i32; 4]; MAX_UVS];
         for i in 0..self.num_uvs.min(MAX_UVS as u32) as usize {
-            uv_offsets[i] = [
-                position_off[0] + acc[0],
-                position_off[1] + acc[1],
-                position_off[2] + acc[2],
-            ];
+            uv_offsets[i] = at(acc);
             uv_masks[i] = [
                 low_bit_mask(uv_ranges[i].num_bits[0]),
                 low_bit_mask(uv_ranges[i].num_bits[1]),
@@ -1108,7 +1099,7 @@ impl Page {
         // `r` offsets into the page data as well.
         #[allow(clippy::needless_range_loop)]
         for r in 0..count {
-            let page_cluster_index = *data.get(base + r).unwrap_or(&0) as usize;
+            let page_cluster_index = read_u8(data, base + r) as usize;
             let page_cluster_data = read_u32(
                 data,
                 self.disk_header_offset
@@ -1117,7 +1108,7 @@ impl Page {
             );
             let parent_page_index = page_cluster_data >> MAX_CLUSTERS_PER_PAGE_BITS;
             let src_cluster = get_bits(page_cluster_data, MAX_CLUSTERS_PER_PAGE_BITS, 0);
-            let coded = *data.get(coded_base + r).unwrap_or(&0);
+            let coded = read_u8(data, coded_base + r);
             // 5.4+ zig-zag delta accumulation (wraps to a u8 vertex index).
             let temp = decode_zigzag(coded as u32) + prev_ref;
             prev_ref = temp;
@@ -1261,7 +1252,7 @@ impl NaniteResources {
         // Where a table of `n` entries of `stride` bytes at `at` ends, when it
         // fits in what is left of `b`.
         let table = |at: usize, n: i32, stride: usize| {
-            crate::io::slice::table_end(at, n as usize, stride, b.len()).ok()
+            slice::table_end(at, n as usize, stride, b.len()).ok()
         };
         let root_data_offset = c + 4;
         let mut o = root_data_offset + root_len;
@@ -1283,7 +1274,7 @@ impl NaniteResources {
                 bulk_size: read_u32(b, o + 4),
                 page_size: read_u32(b, o + 8),
                 deps_start: read_u32(b, o + 12),
-                deps_num: u16::from_le_bytes([*b.get(o + 16)?, *b.get(o + 17)?]),
+                deps_num: slice::u16_at(b, o + 16, Endian::Le).ok()?,
             });
             o += 20;
         }
@@ -1321,8 +1312,10 @@ impl NaniteResources {
         let num_root_pages = i32at(b, o)?;
         let position_precision = i32at(b, o + 4)?;
         let _normal_precision = i32at(b, o + 8)?;
-        let num_input_triangles = read_u32(b, o + 12);
-        let num_clusters = read_u32(b, o + 24);
+        // Read checked, not zero-filled: these are the resource's own fields,
+        // not a page the decoder over-reads, so a block cut short is refused.
+        let num_input_triangles = slice::u32_at(b, o + 12, Endian::Le).ok()?;
+        let num_clusters = slice::u32_at(b, o + 24, Endian::Le).ok()?;
         if !(0..=64).contains(&num_root_pages)
             || !(-20..=43).contains(&position_precision)
             || num_input_triangles == 0
@@ -1345,7 +1338,7 @@ impl NaniteResources {
 
 #[inline]
 fn i32at(b: &[u8], o: usize) -> Option<i32> {
-    b.get(o..o + 4).map(|s| i32::from_le_bytes(s.try_into().unwrap()))
+    slice::i32_at(b, o, Endian::Le).ok()
 }
 
 /// One page fully parsed + decoded (same-page refs resolved).
@@ -1374,7 +1367,9 @@ pub struct NaniteMesh {
 /// `.ubulk`), resolve all vertex references, and assemble the FULL_LEAF
 /// clusters into a single high-resolution mesh.
 pub fn decode_nanite(uasset: &[u8], ubulk: &[u8], res: &NaniteResources) -> NaniteMesh {
-    let root = &uasset[res.root_data_offset..res.root_data_offset + res.root_data_len];
+    // `res` is plain data a caller can build; a root span outside the asset
+    // leaves every root page missing rather than slicing past the end.
+    let root = slice::bytes(uasset, res.root_data_offset, res.root_data_len).unwrap_or_default();
 
     // 1. Parse + decode every page (same-page refs resolved inside decode_page).
     let mut pages: Vec<Option<PageBundle>> = Vec::with_capacity(res.streaming_states.len());
@@ -1615,5 +1610,50 @@ mod tests {
         assert_eq!(low_bit_mask(32), -1);
         assert_eq!(low_bit_mask(5), 31);
         assert_eq!(low_bit_mask(0), 0);
+    }
+
+    /// An `FNaniteResources` block with one inline root page and every table
+    /// after it empty, as `NaniteResources::parse` finds and reads it.
+    fn one_root_page_resources() -> Vec<u8> {
+        let mut root = vec![0u8; 64];
+        root[0..2].copy_from_slice(&FIXUP_MAGIC.to_le_bytes());
+        root[2..4].copy_from_slice(&1u16.to_le_bytes());
+        root[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let mut b = Vec::new();
+        b.extend((root.len() as i32).to_le_bytes());
+        b.extend(&root);
+        // One streaming state spanning the root page.
+        b.extend(1i32.to_le_bytes());
+        for word in [0u32, root.len() as u32, root.len() as u32, 0] {
+            b.extend(word.to_le_bytes());
+        }
+        b.extend([0u8; 4]);
+        // No hierarchy nodes, root offsets, page dependencies or imposter atlas.
+        b.extend([0u8; 16]);
+        // NumRootPages, PositionPrecision, NormalPrecision, NumInputTriangles,
+        // two words this reader skips, NumClusters.
+        for word in [1i32, 4, 8, 12, 0, 0, 1] {
+            b.extend(word.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn a_nanite_resource_block_cut_short_at_any_length_is_refused_not_a_panic() {
+        let asset = one_root_page_resources();
+        let res = NaniteResources::parse(&asset, 0).expect("the whole block parses");
+        assert_eq!((res.root_data_offset, res.root_data_len), (4, 64));
+        assert_eq!((res.num_root_pages, res.position_precision, res.num_input_triangles), (1, 4, 12));
+        assert_eq!(res.num_clusters, 1);
+        assert_eq!(res.streaming_states.len(), 1);
+        let mesh = decode_nanite(&asset, &[], &res);
+        assert_eq!(mesh.missing_pages, 0, "the root page decodes");
+        for len in 0..asset.len() {
+            assert!(NaniteResources::parse(&asset[..len], 0).is_none(), "cut at {len}");
+            // The same resources against an asset cut inside the root page
+            // lose the page rather than read past the end.
+            let root_cut = len < res.root_data_offset + res.root_data_len;
+            assert_eq!(decode_nanite(&asset[..len], &[], &res).missing_pages, usize::from(root_cut), "cut at {len}");
+        }
     }
 }
