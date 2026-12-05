@@ -1759,6 +1759,15 @@ impl BlobFunction {
     pub fn set_color(&mut self, slot: usize, argb: u32) {
         self.header_mut().set_color(slot, argb);
     }
+
+    /// Set the exclusion range (header bytes 20 and 24). A header edit, as
+    /// [`Self::set_clamp_range`] is: the compacts and the trailer are written
+    /// as read, so a later graph edit is what folds the new bounds in.
+    pub fn set_exclusion_bounds(&mut self, min: f32, max: f32) {
+        let header = self.header_mut();
+        header.exclusion_min = min;
+        header.exclusion_max = max;
+    }
 }
 
 // ---------------------------------------------------------------------------

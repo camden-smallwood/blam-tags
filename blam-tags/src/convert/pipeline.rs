@@ -89,8 +89,8 @@ pub(super) const PASSES: &[Pass] = &[
         run: |cx| {
             let context = &mut *cx.context;
             validate_reference_fidelity(
-                ReferenceSide { tag: cx.source, game: context.source_game, groups: context.source_groups },
-                ReferenceSide { tag: cx.target, game: context.target_game, groups: context.target_groups },
+                ReferenceSide { tag: cx.source, game: context.source_game.as_str(), groups: context.source_groups },
+                ReferenceSide { tag: cx.target, game: context.target_game.as_str(), groups: context.target_groups },
                 context.group_name,
                 context.mapping_catalog,
                 &mut context.report,
@@ -263,10 +263,10 @@ pub(super) fn run_passes(gate: PassGate, cx: &mut PassCx<'_, '_>) -> Result<(), 
 /// asserts on. Only runs when something was truncated; a conversion into
 /// Campaign Evolved is left as it was.
 fn clear_indices_past_truncated_blocks(target: &mut TagFile, context: &mut ConversionContext<'_>) {
-    if context.report.truncated() == 0 || context.target_game == CAMPAIGN_EVOLVED_GAME {
+    if context.report.truncated() == 0 || context.target_game == GameId::CampaignEvolved {
         return;
     }
-    let game_dir = context.definitions_root.join(context.target_game);
+    let game_dir = context.definitions_root.join(context.target_game.as_str());
     let cleared = crate::index_targets::IndexTargets::load(&game_dir)
         .and_then(|targets| crate::block_remap::clear_block_indices_past_the_end(target, &targets));
     match cleared {
@@ -294,7 +294,7 @@ fn rebuild_dependency_list(cx: &mut PassCx<'_, '_>) -> Result<(), String> {
     let dependency_schema = cx
         .context
         .definitions_root
-        .join(cx.context.target_game)
+        .join(cx.context.target_game.as_str())
         .join("tag_dependency_list.json");
     if dependency_schema.is_file() {
         cx.target
@@ -325,7 +325,7 @@ fn record_fail_closed_losses(cx: &mut PassCx<'_, '_>) -> Result<(), String> {
             message: format!(
                 "Imported with {} audited field(s) lost, because that was asked for. {} has no counterpart for them.",
                 fail_closed_losses.len(),
-                context.target_game
+                context.target_game.as_str()
             ),
         });
     }

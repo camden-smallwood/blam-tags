@@ -101,7 +101,7 @@ pub(super) fn strip_cross_engine_scripts(target: &mut TagFile, context: &mut Con
         format!(
             "The {sources} .hsc source file(s) came across with the tag \u{2014} recompile them \
              with {}'s tools to get working scripts.",
-            context.target_game
+            context.target_game.as_str()
         )
     } else {
         "This scenario carried no .hsc source, so the scripts have to be reauthored.".to_owned()
@@ -113,7 +113,7 @@ pub(super) fn strip_cross_engine_scripts(target: &mut TagFile, context: &mut Con
             "Compiled scripts were cleared rather than carried. A script node indexes its own \
              game's function table, and {} renumbers {}'s \u{2014} the two tables diverge within \
              the first two dozen entries, so carried bytecode would call the wrong functions. {advice}",
-            context.target_game, context.source_game
+            context.target_game.as_str(), context.source_game.as_str()
         ),
     });
 }
@@ -196,8 +196,8 @@ pub(super) fn validate_critical_runtime_safety(
              the tag was not written{because}",
             context.group_name,
             context.resources_left_behind.len(),
-            context.source_game,
-            context.target_game,
+            context.source_game.as_str(),
+            context.target_game.as_str(),
             context
                 .resources_left_behind
                 .iter()
@@ -219,8 +219,8 @@ pub(super) fn validate_critical_runtime_safety(
                 .mapping_catalog
                 .accepted_drop_reason(
                     context.group_name,
-                    context.source_game,
-                    context.target_game,
+                    context.source_game.as_str(),
+                    context.target_game.as_str(),
                     path,
                 )
                 .is_none()
@@ -228,8 +228,8 @@ pub(super) fn validate_critical_runtime_safety(
                     .mapping_catalog
                     .accepted_payload_drop_reason(
                         context.group_name,
-                        context.source_game,
-                        context.target_game,
+                        context.source_game.as_str(),
+                        context.target_game.as_str(),
                         path,
                     )
                     .is_none()
@@ -241,8 +241,8 @@ pub(super) fn validate_critical_runtime_safety(
              the substance of the tag, so it was not written rather than written empty",
             context.group_name,
             unreviewed_payloads.len(),
-            context.source_game,
-            context.target_game,
+            context.source_game.as_str(),
+            context.target_game.as_str(),
             unreviewed_payloads
                 .iter()
                 .take(3)
@@ -269,8 +269,8 @@ pub(super) fn validate_critical_runtime_safety(
                 .mapping_catalog
                 .accepted_drop_reason(
                     context.group_name,
-                    context.source_game,
-                    context.target_game,
+                    context.source_game.as_str(),
+                    context.target_game.as_str(),
                     &issue.path,
                 )
                 .is_none()
@@ -287,8 +287,8 @@ pub(super) fn validate_critical_runtime_safety(
     let animation_graph = context
         .group_name
         .eq_ignore_ascii_case("model_animation_graph");
-    let audited_h3_to_reach = ["halo3_mcc", "halo3odst_mcc"].contains(&context.source_game)
-        && context.target_game == "haloreach_mcc";
+    let audited_h3_to_reach = [GameId::Halo3, GameId::Halo3Odst].contains(&context.source_game)
+        && context.target_game == GameId::HaloReach;
     if (animation_graph
         || (audited_h3_to_reach
             && FAIL_CLOSED_GROUPS

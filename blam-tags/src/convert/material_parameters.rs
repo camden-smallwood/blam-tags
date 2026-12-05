@@ -315,7 +315,7 @@ pub(super) fn seed_material_parameters(
     // Halo 4's `tracers`) is applied to the source's block names.
     let mut by_path: HashMap<String, Vec<ParameterFields>> = HashMap::new();
     let catalog = context.mapping_catalog;
-    let (group, source_game, target_game) = (context.group_name, context.source_game, context.target_game);
+    let (group, source_game, target_game) = (context.group_name, context.source_game.as_str(), context.target_game.as_str());
     let target_block_name = |name: &str| {
         catalog
             .renamed_field(group, source_game, target_game, name)
@@ -479,7 +479,7 @@ pub(super) fn seed_material_parameters(
     let mut seeded = Vec::new();
     let seeding = Seeding {
         templates,
-        target_game: context.target_game,
+        target_game: context.target_game.as_str(),
         definitions_root: context.definitions_root,
         group: context.group_name,
     };

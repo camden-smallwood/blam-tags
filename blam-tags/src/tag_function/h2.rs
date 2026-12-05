@@ -1051,6 +1051,85 @@ mod tests {
         assert_eq!(f.to_bytes().len(), size);
     }
 
+    /// Guerilla's picker lists all eleven types, the multi types included;
+    /// the color graph type names have no "scalar (alpha)" (that was the
+    /// RANGE bit) and one color is "constant". Moved from Baboon's function
+    /// editor tests.
+    #[test]
+    fn option_tables_are_guerillas() {
+        assert_eq!(FUNCTION_TYPES.len(), 11);
+        assert_eq!(function_type_name(FunctionType::MultiLinearKey), "multi linear key");
+        assert_eq!(function_type_name(FunctionType::MultiSpline), "multi spline");
+        assert_eq!(color_graph_type_name(ColorGraphType::Scalar), "scalar (intensity)");
+        assert_eq!(color_graph_type_name(ColorGraphType::OneColor), "constant");
+        assert_eq!(TRANSITION_FUNCTION_NAMES.len(), 8);
+    }
+
+    /// A 52-byte periodic block: the clamp range at 4/8, then frequency,
+    /// phase and amplitudes from byte 20; reading never rewrites it.
+    #[test]
+    fn a_52_byte_periodic_reads_frequency_at_offset_20() {
+        let mut raw = vec![0u8; 52];
+        raw[..3].copy_from_slice(&[FunctionType::Periodic as u8, 0, 6]);
+        raw[8..12].copy_from_slice(&1.0f32.to_le_bytes());
+        raw[20..24].copy_from_slice(&0.25f32.to_le_bytes());
+        raw[32..36].copy_from_slice(&1.0f32.to_le_bytes());
+        let f = H2Function::parse(&raw).unwrap();
+        assert_eq!(block_size(FunctionType::Periodic), 52);
+        assert_eq!(f.function_index(0), 6);
+        assert_eq!((f.clamp_range_min(), f.clamp_range_max()), (0.0, 1.0));
+        assert_eq!(f.periodic_frequency_phase(0), Some((0.25, 0.0)));
+        assert_eq!(f.amplitude_range(0), Some((0.0, 1.0)));
+        assert_eq!(f.to_bytes(), raw, "reading never rewrites");
+    }
+
+    /// Setting a two-color function's second color writes physical slot 3
+    /// and leaves slots 0-2 alone.
+    #[test]
+    fn setting_the_second_of_two_colors_writes_slot_3_only() {
+        let mut raw = vec![0u8; 52];
+        raw[..3].copy_from_slice(&[FunctionType::Periodic as u8, 0x20, 2]);
+        raw[4..8].copy_from_slice(&[0x10, 0x20, 0x30, 0x40]);
+        raw[8..12].copy_from_slice(&[0x50, 0x60, 0x70, 0x80]);
+        raw[16..20].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        let mut f = H2Function::parse(&raw).unwrap();
+        assert_eq!(super::super::TagFunction::H2(f.clone()).color_count(), 2);
+        assert_eq!(f.color(1), Some(0x0403_0201));
+        f.set_color(1, 0x04CC_BBAA).unwrap();
+        let data = f.to_bytes();
+        assert_eq!(&data[16..20], &[0xAA, 0xBB, 0xCC, 0x04]);
+        assert_eq!(&data[4..16], &raw[4..16], "slots 0-2 untouched");
+    }
+
+    /// Flags 0x40 is four colors, read from slots 0-3.
+    #[test]
+    fn flags_0x40_is_four_color() {
+        let mut raw = vec![0u8; 116];
+        raw[..3].copy_from_slice(&[FunctionType::Spline as u8, 0x40, 4]);
+        for slot in 0..4u8 {
+            let base = 0x10 * (slot + 1);
+            let at = 4 + 4 * usize::from(slot);
+            raw[at..at + 4].copy_from_slice(&[base, base + 1, base + 2, base + 3]);
+        }
+        let f = H2Function::parse(&raw).unwrap();
+        assert_eq!(f.color_graph_type(), ColorGraphType::FourColor);
+        assert_eq!(f.color(3), Some(0x4342_4140));
+    }
+
+    /// The color graph type and RANGE live in their own flag bits: picking
+    /// the old "scalar (alpha)" output type once set RANGE.
+    #[test]
+    fn color_graph_type_and_range_never_touch_each_other() {
+        let mut raw = vec![0u8; 28];
+        raw[0] = FunctionType::Constant as u8;
+        let mut f = H2Function::parse(&raw).unwrap();
+        f.set_color_graph_type(ColorGraphType::TwoColor);
+        assert!(!f.is_ranged());
+        f.set_ranged(true);
+        assert_eq!(f.color_graph_type(), ColorGraphType::TwoColor);
+        assert_eq!(f.to_bytes()[1], 0x21);
+    }
+
     #[test]
     fn rejects_short_and_bad_type() {
         assert!(matches!(H2Function::parse(&[1, 0, 0]), Err(H2FunctionError::TooShort { len: 3 })));

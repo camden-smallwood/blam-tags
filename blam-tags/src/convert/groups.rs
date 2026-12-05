@@ -168,8 +168,8 @@ pub(super) fn fields_pair(
             .matches(pair.source_guid, pair.source_name, key, &candidate.key)
         || context.mapping_catalog.field_names_match(&FieldMappingRequest {
             group: context.group_name,
-            source_game: context.source_game,
-            target_game: context.target_game,
+            source_game: context.source_game.as_str(),
+            target_game: context.target_game.as_str(),
             source_guid: pair.source_guid,
             target_guid: pair.target_guid,
             source_name: key,

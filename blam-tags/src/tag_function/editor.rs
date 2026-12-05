@@ -314,14 +314,28 @@ impl TagFunctionEditor {
     /// Rebuilding from the type's defaults instead lost the authored primary
     /// graph (custom periodic parameters, curve points) and turned a legacy
     /// linear/spline/linear-key function into an identity multi-part one.
-    /// Only a graph whose editor data is not there to copy falls back to
-    /// that rebuild.
+    /// An OPTIMIZED function (one written without its editor trailer) stays
+    /// one: its graphs are kept as compacts only and no trailer is written.
+    /// Only a graph whose editor data is not there to copy otherwise falls
+    /// back to that rebuild.
     fn set_graph_count(&mut self, ranged: bool) -> Result<(), FunctionEditError> {
         let blob = self.blob()?;
         let ftype = blob.function_type();
         let Some(compact) = blob.graph_compact_bytes(0) else {
             return self.rebuild(self.master_type(), ranged);
         };
+        if blob.header().flags.is_optimized() && blob.editor_data().is_empty() {
+            let mut compacts = vec![compact.clone()];
+            if ranged {
+                let mut fresh = self.clone();
+                fresh.rebuild(self.master_type(), true)?;
+                let range_compact = fresh.blob()?.graph_compact_bytes(1).unwrap_or_else(|| compact.clone());
+                compacts.push(range_compact);
+            }
+            let compacts: Vec<&[u8]> = compacts.iter().map(Vec::as_slice).collect();
+            self.func = self.assemble(None, Some(ranged), &compacts, &[])?;
+            return Ok(());
+        }
         let editor_len = super::editor_struct_size(ftype);
         let read_editor = blob.editor_data().get(..editor_len).map(<[u8]>::to_vec);
         let editor: Vec<u8> = match ftype {
@@ -471,6 +485,25 @@ impl TagFunctionEditor {
             TagFunction::Blob(f) => f.set_clamp_range(min, max),
             TagFunction::H2(f) => f.set_clamp_range(min, max)?,
         }
+        Ok(())
+    }
+
+    /// The exclusion range `(min, max)` from the header; `None` for a Halo 2
+    /// function, which has none.
+    pub fn exclusion_bounds(&self) -> Option<(f32, f32)> {
+        let blob = self.func.as_blob()?;
+        Some((blob.exclusion_min(), blob.exclusion_max()))
+    }
+
+    /// Set the exclusion range (see [`BlobFunction::set_exclusion_bounds`]).
+    /// Non-finite bounds and Halo 2 functions are refused; the bounds are
+    /// otherwise stored as given, so a caller that keeps them in `0..=1`
+    /// with `min <= max` clamps first.
+    pub fn set_exclusion_bounds(&mut self, min: f32, max: f32) -> Result<(), FunctionEditError> {
+        if !min.is_finite() || !max.is_finite() {
+            return Err(FunctionEditError::InvalidOperation("exclusion bounds must be finite"));
+        }
+        self.blob_mut()?.set_exclusion_bounds(min, max);
         Ok(())
     }
 
@@ -1472,5 +1505,135 @@ mod tests {
         // 32 + 2×20 compact + 2×148 editor.
         assert_eq!(e.to_bytes().len(), 32 + 40 + 296);
         assert!(e.function().as_blob().unwrap().ranged_second().is_some());
+    }
+
+    /// Every curve variant presents as the Curve master type, which writes
+    /// a MultiSpline (moved from Baboon's function editor tests).
+    #[test]
+    fn every_curve_variant_presents_as_the_curve_master_type() {
+        use FoundationMasterType as M;
+        assert_eq!(M::from_function_type(FunctionType::Constant), M::Basic);
+        assert_eq!(M::from_function_type(FunctionType::Periodic), M::Periodic);
+        assert_eq!(M::from_function_type(FunctionType::Exponent), M::Exponent);
+        assert_eq!(M::from_function_type(FunctionType::Transition), M::Transition);
+        for kind in [
+            FunctionType::Identity,
+            FunctionType::Linear,
+            FunctionType::LinearKey,
+            FunctionType::MultiLinearKey,
+            FunctionType::Spline,
+            FunctionType::MultiSpline,
+            FunctionType::Spline2,
+        ] {
+            assert_eq!(M::from_function_type(kind), M::Curve, "{kind:?} presents as a curve");
+        }
+        assert_eq!(M::Curve.function_type(), FunctionType::MultiSpline);
+    }
+
+    /// The logical-to-physical color slots: two colors use slots 0 and 3.
+    #[test]
+    fn color_slots_skip_to_slot_three() {
+        assert_eq!(color_slots(ColorGraphType::Scalar), &[] as &[usize]);
+        assert_eq!(color_slots(ColorGraphType::OneColor), &[0]);
+        assert_eq!(color_slots(ColorGraphType::TwoColor), &[0, 3]);
+        assert_eq!(color_slots(ColorGraphType::ThreeColor), &[0, 1, 3]);
+        assert_eq!(color_slots(ColorGraphType::FourColor), &[0, 1, 2, 3]);
+    }
+
+    /// A ranged curve with an inserted point and a spline segment survives a
+    /// parse round trip (moved from Baboon's function editor tests).
+    #[test]
+    fn a_ranged_curve_with_edited_segments_roundtrips() {
+        let mut e = constant_0_1();
+        e.set_master_type(FoundationMasterType::Curve).unwrap();
+        e.set_ranged(true).unwrap();
+        e.insert_curve_point(0, 0.5).unwrap();
+        e.set_curve_segment_type(0, 0, CurveSegmentType::Spline).unwrap();
+        let re = TagFunctionEditor::parse(&e.to_bytes()).unwrap();
+        assert_eq!(re.master_type(), FoundationMasterType::Curve);
+        assert_eq!(re.graph_count(), 2);
+        assert_eq!(re.curve_segment_count(0), Some(2));
+        assert_eq!(re.curve_segment_type(0, 0), Some(CurveSegmentType::Spline));
+    }
+
+    /// The exclusion bounds are a header edit: bytes 20 and 24 change and
+    /// every other byte is written as read. Non-finite bounds and Halo 2
+    /// functions are refused without touching the function.
+    #[test]
+    fn exclusion_bounds_are_a_header_edit() {
+        let mut e = constant_0_1();
+        e.set_master_type(FoundationMasterType::Periodic).unwrap();
+        e.set_ranged(true).unwrap();
+        let before = e.to_bytes();
+        e.set_exclusion_bounds(0.25, 0.75).unwrap();
+        assert_eq!(e.exclusion_bounds(), Some((0.25, 0.75)));
+        let after = e.to_bytes();
+        assert_eq!(&after[20..24], &0.25f32.to_le_bytes());
+        assert_eq!(&after[24..28], &0.75f32.to_le_bytes());
+        assert_eq!(&after[..20], &before[..20]);
+        assert_eq!(&after[28..], &before[28..]);
+        let re = TagFunctionEditor::parse(&after).unwrap();
+        assert_eq!(re.exclusion_bounds(), Some((0.25, 0.75)));
+        assert_eq!(re.periodic_params(1), e.periodic_params(1));
+
+        assert!(e.set_exclusion_bounds(f32::NAN, 1.0).is_err());
+        assert!(e.set_exclusion_bounds(0.0, f32::INFINITY).is_err());
+        assert_eq!(e.to_bytes(), after, "a refused edit leaves the bytes alone");
+
+        let mut h2 = TagFunctionEditor::from_function(TagFunction::H2(super::super::H2Function::new(FunctionType::Linear)));
+        assert_eq!(h2.exclusion_bounds(), None);
+        assert!(h2.set_exclusion_bounds(0.1, 0.2).is_err());
+    }
+
+    /// An OPTIMIZED function (no editor trailer) keeps its authored graph 0
+    /// through a range toggle and stays optimized: compacts only, the range
+    /// graph at the type's defaults, and dropping it gives the bytes back.
+    #[test]
+    fn set_ranged_keeps_an_optimized_function_optimized() {
+        let mut e = constant_0_1();
+        e.set_master_type(FoundationMasterType::Periodic).unwrap();
+        let mut bytes = e.to_bytes();
+        bytes.truncate(32 + 20);
+        bytes[1] |= FunctionFlags::OPTIMIZED;
+        bytes[32] = 3;
+        bytes[36..40].copy_from_slice(&2.5f32.to_le_bytes());
+        let mut e = TagFunctionEditor::parse(&bytes).unwrap();
+        let primary = e.periodic_params(0).unwrap();
+        assert_eq!(primary.function_index, 3);
+
+        e.set_ranged(true).unwrap();
+        let ranged = e.to_bytes();
+        assert_eq!(ranged.len(), 32 + 40, "two compacts, no trailer");
+        assert!(ranged[1] & FunctionFlags::OPTIMIZED != 0);
+        assert_eq!(e.periodic_params(0), Some(primary), "graph 0 kept");
+        let defaults = PeriodicParams { function_index: 0, frequency: 1.0, phase: 0.0, amplitude_min: 0.0, amplitude_max: 1.0 };
+        assert_eq!(e.periodic_params(1), Some(defaults), "graph 1 at the defaults");
+
+        e.set_ranged(false).unwrap();
+        assert_eq!(e.to_bytes(), bytes, "back where it started");
+    }
+
+    /// An OPTIMIZED multi-part curve keeps its authored compact when the
+    /// range graph is added, although it has no 148-byte editor to copy.
+    #[test]
+    fn set_ranged_keeps_an_optimized_curves_compact() {
+        let mut e = constant_0_1();
+        e.set_master_type(FoundationMasterType::Curve).unwrap();
+        e.insert_curve_point(0, 0.5).unwrap();
+        let full = e.to_bytes();
+        let compact_size = i32::from_le_bytes(full[28..32].try_into().unwrap()) as usize;
+        let mut bytes = full[..32 + compact_size].to_vec();
+        bytes[1] |= FunctionFlags::OPTIMIZED;
+        let mut e = TagFunctionEditor::parse(&bytes).unwrap();
+        let primary = e.function().as_blob().unwrap().graph_compact_bytes(0).unwrap();
+
+        e.set_ranged(true).unwrap();
+        let blob = e.function().as_blob().unwrap();
+        assert_eq!(blob.graph_compact_bytes(0).unwrap(), primary, "graph 0 kept");
+        assert!(blob.graph_compact_bytes(1).is_some());
+        assert!(blob.editor_data().is_empty(), "still no trailer");
+
+        e.set_ranged(false).unwrap();
+        assert_eq!(e.to_bytes(), bytes);
     }
 }

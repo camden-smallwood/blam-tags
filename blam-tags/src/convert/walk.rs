@@ -362,8 +362,8 @@ pub(super) fn lift_unmatched_source_structs(
         let struct_path = join_path(path, &planned.key);
         if !context.mapping_catalog.flattens_struct(
             context.group_name,
-            context.source_game,
-            context.target_game,
+            context.source_game.as_str(),
+            context.target_game.as_str(),
             &struct_path,
         ) {
             continue;
