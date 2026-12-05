@@ -128,7 +128,8 @@ mod tests {
         let normal_z = |r: u8, g: u8| {
             decode_to_rgba8(V8u8, 1, 1, &[r.wrapping_sub(128), g.wrapping_sub(128)], P8Palette::Halo2).unwrap()[2]
         };
-        let masks: [(BitmapFormat, &dyn Fn([u8; 4]) -> [u8; 4]); 9] = [
+        type ChannelMask<'a> = &'a dyn Fn([u8; 4]) -> [u8; 4];
+        let masks: [(BitmapFormat, ChannelMask); 9] = [
             (A8, &|[_, _, _, a]| [255, 255, 255, a]),
             (Y8, &|p| { let y = luma(p); [y, y, y, 255] }),
             (R8, &|[r, _, _, _]| [r, 0, 0, 255]),
