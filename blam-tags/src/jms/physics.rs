@@ -165,96 +165,168 @@ fn shape_type_key(shape_reference: &TagStruct<'_>) -> Option<i64> {
     })
 }
 
-pub(super) fn read_phmo_spheres(root: &TagStruct<'_>, parents: &std::collections::HashMap<(i64, i64), i32>) -> Vec<JmsSphere> {
+/// Where a physics_model keeps each shape's name, parent, material, radius
+/// and transform. The four shape readers are written once over this.
+pub(super) enum PhmoLayout<'a> {
+    /// Halo 3 onward. The name and material sit in each shape's `base`
+    /// struct, the radius in the shape's Havok sub-struct (`sphere shape`,
+    /// `capsule shape`, `box shape`), and the transform in `translate shape`
+    /// (spheres) or `convex transform shape` (boxes). A shape's parent is the
+    /// node of the rigid body whose shape reference reaches it
+    /// ([`build_phmo_parent_lookup`]).
+    Gen3 { parents: &'a std::collections::HashMap<(i64, i64), i32> },
+    /// Halo 2, which stores every shape flat: name, material, radius,
+    /// `rotation i/j/k` and `translation` are all on the shape element. The
+    /// parent comes from the rigid bodies' raw shape references
+    /// ([`build_h2_shape_parent_map`]), then a node of the shape's name, then
+    /// the lone rigid body's node.
+    H2 {
+        parent_map: &'a std::collections::HashMap<(i64, i64), i32>,
+        name_to_node: &'a std::collections::HashMap<String, i32>,
+        default_node: i32,
+    },
+}
+
+/// The fields every JMS shape opens with.
+struct ShapeHeader {
+    name: String,
+    parent: i32,
+    material: i32,
+}
+
+impl PhmoLayout<'_> {
+    /// Shape `index` of kind `shape_type`'s name, parent and material, or
+    /// `None` for a gen3 shape with no `base` struct, which is skipped.
+    fn header(&self, s: &TagStruct<'_>, shape_type: i64, index: usize) -> Option<ShapeHeader> {
+        match self {
+            Self::Gen3 { parents } => {
+                let base = s.field("base").and_then(|f| f.as_struct())?;
+                Some(ShapeHeader {
+                    name: base.read_string_id("name").unwrap_or_default(),
+                    parent: parent_for(parents, shape_type, index),
+                    material: base.read_int_any("material").map(|v| v as i32).unwrap_or(0),
+                })
+            }
+            Self::H2 { parent_map, name_to_node, default_node } => {
+                let (name, parent) = h2_shape_parent(s, shape_type, index, parent_map, name_to_node, *default_node);
+                Some(ShapeHeader {
+                    name,
+                    parent,
+                    material: s.read_int_any("material").map(|v| v as i32).unwrap_or(0),
+                })
+            }
+        }
+    }
+
+    /// A shape's Havok convex radius, in world units: inside the sub-struct
+    /// `havok_shape` on gen3, on the element itself on Halo 2.
+    fn radius(&self, s: &TagStruct<'_>, havok_shape: &str) -> f32 {
+        match self {
+            Self::Gen3 { .. } => s.field(havok_shape).and_then(|f| f.as_struct()),
+            Self::H2 { .. } => Some(*s),
+        }
+        .and_then(|shape| shape.read_real("radius"))
+        .unwrap_or(0.0)
+    }
+
+    /// The struct holding a shape's `rotation i/j/k` and `translation`: the
+    /// sub-struct `transform` on gen3, the element itself on Halo 2.
+    fn transform<'b>(&self, s: &TagStruct<'b>, transform: &str) -> Option<TagStruct<'b>> {
+        match self {
+            Self::Gen3 { .. } => s.field(transform).and_then(|f| f.as_struct()),
+            Self::H2 { .. } => Some(*s),
+        }
+    }
+}
+
+pub(super) fn read_phmo_spheres(root: &TagStruct<'_>, layout: &PhmoLayout<'_>) -> Vec<JmsSphere> {
     let Some(block) = root.field_path("spheres").and_then(|f| f.as_block()) else { return Vec::new(); };
     let mut out = Vec::with_capacity(block.len());
     for i in 0..block.len() {
         let s = block.element(i).unwrap();
-        let base = match s.field("base").and_then(|f| f.as_struct()) { Some(b) => b, None => continue };
-        // Neither the radius nor the centre is on the sphere element itself.
+        let Some(header) = layout.header(&s, SHAPE_TYPE_SPHERE, i) else { continue };
+        // Neither the radius nor the centre is on a gen3 sphere element.
         // `spheres_block_struct` is `base`, then `sphere shape` (a
         // `havok_convex_shape_struct`, which holds `radius`), then `translate
         // shape`, which holds `translation`. `TagStruct::field` does not descend
         // into a sub-struct, so reading `radius` off the element found nothing and
         // defaulted: every gen3 physics sphere exported with radius 0 at the node
-        // origin, and a tag with a hundred spheres exported a hundred points. The
-        // comment here used to name a path that does not exist (`sphere/radius`).
-        // Pills (`capsule shape/radius`) and boxes (`box shape/radius`) already
-        // reach through their own sub-structs; the H2 reader is correct because H2
-        // stores its spheres flat.
+        // origin, and a tag with a hundred spheres exported a hundred points.
+        // Halo 2 stores its spheres flat.
         //
-        // There is still no per-shape rotation: `translate shape` carries a
+        // A gen3 sphere has no per-shape rotation: `translate shape` carries a
         // translation and nothing else, so identity is the right answer, not a
-        // placeholder.
-        let radius = s
-            .field("sphere shape")
-            .and_then(|shape| shape.as_struct())
-            .and_then(|shape| shape.read_real("radius"))
-            .unwrap_or(0.0)
-            * SCALE;
-        let translation = s
-            .field("translate shape")
-            .and_then(|shape| shape.as_struct())
-            .map(|shape| shape.read_vec3("translation").as_point() * SCALE)
-            .unwrap_or(RealPoint3d::ZERO);
+        // placeholder. A Halo 2 sphere stores its rotation columns.
+        let placement = layout.transform(&s, "translate shape");
+        let rotation = match layout {
+            PhmoLayout::Gen3 { .. } => RealQuaternion::IDENTITY,
+            PhmoLayout::H2 { .. } => rotation_from_basis(&s),
+        };
         out.push(JmsSphere {
-            name: base.read_string_id("name").unwrap_or_default(),
-            parent: parent_for(parents, SHAPE_TYPE_SPHERE, i),
-            material: base.read_int_any("material").map(|v| v as i32).unwrap_or(0),
-            rotation: RealQuaternion::IDENTITY,
-            translation,
-            radius,
+            name: header.name,
+            parent: header.parent,
+            material: header.material,
+            rotation,
+            translation: placement
+                .map(|t| t.read_vec3("translation").as_point() * SCALE)
+                .unwrap_or(RealPoint3d::ZERO),
+            radius: layout.radius(&s, "sphere shape") * SCALE,
         });
     }
     out
 }
 
-fn read_phmo_boxes(root: &TagStruct<'_>, parents: &std::collections::HashMap<(i64, i64), i32>) -> Vec<JmsBox> {
+pub(super) fn read_phmo_boxes(root: &TagStruct<'_>, layout: &PhmoLayout<'_>) -> Vec<JmsBox> {
     let Some(block) = root.field_path("boxes").and_then(|f| f.as_block()) else { return Vec::new(); };
     let mut out = Vec::with_capacity(block.len());
     for i in 0..block.len() {
         let b = block.element(i).unwrap();
-        let base = match b.field("base").and_then(|f| f.as_struct()) { Some(s) => s, None => continue };
-        let cts = match b.field("convex transform shape").and_then(|f| f.as_struct()) { Some(c) => c, None => continue };
-        // The box-specific half_extents lives at top-level on the
-        // box block (sibling to `box shape`), as `half extents` —
-        // 3-vec3 in world units. The Havok convex skin-width radius
-        // is at `box shape/radius`. H3's Tool takes that radius off each
-        // half of the JMS box before storing it, so the shell Havok adds
+        let Some(header) = layout.header(&b, SHAPE_TYPE_BOX, i) else { continue };
+        let Some(placement) = layout.transform(&b, "convex transform shape") else { continue };
+        // `half extents` is on the box element in every game, in world units.
+        //
+        // H3's Tool takes the Havok convex radius (`box shape/radius`) off
+        // each half of the JMS box before storing it, so the shell Havok adds
         // back lands on the authored faces (`tool.exe` `sub_1400CEA40`:
-        // `half = max(half − radius, radius)`), and the side is recovered
-        // by adding it again (typically 0.0164 wu = 1.64cm, the standard
-        // Halo convex radius). JMS dimension formula:
-        //   side = (half_extent + radius) × 2 × 100
+        // `half = max(half − radius, radius)`), and the side is recovered by
+        // adding it again (typically 0.0164 wu = 1.64cm, the standard Halo
+        // convex radius): side = (half_extent + radius) × 2 × 100.
+        //
+        // H2's Tool does not take the radius off: its box import
+        // (`halo2_mcc_tool.exe` `sub_45E271`) builds the `hkBoxShape` straight
+        // from half the JMS dimensions. So the side is the stored half extent
+        // doubled, with no radius added back. The shipped elevator_lockout box
+        // is 120 × 160 × 20 in its source JMS and stores half extents 0.6,
+        // 0.8, 0.1.
         let half = b.read_vec3("half extents");
-        let convex_radius = b.field("box shape").and_then(|f| f.as_struct())
-            .and_then(|bs| bs.read_real("radius"))
-            .unwrap_or(0.0);
+        let skin = match layout {
+            PhmoLayout::Gen3 { .. } => Some(layout.radius(&b, "box shape")),
+            PhmoLayout::H2 { .. } => None,
+        };
+        let side = |h: f32| skin.map_or(h, |r| h + r) * 2.0 * SCALE;
         out.push(JmsBox {
-            name: base.read_string_id("name").unwrap_or_default(),
-            parent: parent_for(parents, SHAPE_TYPE_BOX, i),
-            material: base.read_int_any("material").map(|v| v as i32).unwrap_or(0),
-            rotation: rotation_from_basis(&cts),
-            translation: cts.read_vec3("translation").as_point() * SCALE,
-            width:  (half.i + convex_radius) * 2.0 * SCALE,
-            length: (half.j + convex_radius) * 2.0 * SCALE,
-            height: (half.k + convex_radius) * 2.0 * SCALE,
+            name: header.name,
+            parent: header.parent,
+            material: header.material,
+            rotation: rotation_from_basis(&placement),
+            translation: placement.read_vec3("translation").as_point() * SCALE,
+            width: side(half.i),
+            length: side(half.j),
+            height: side(half.k),
         });
     }
     out
 }
 
-fn read_phmo_pills(root: &TagStruct<'_>, parents: &std::collections::HashMap<(i64, i64), i32>) -> Vec<JmsCapsule> {
+fn read_phmo_pills(root: &TagStruct<'_>, layout: &PhmoLayout<'_>) -> Vec<JmsCapsule> {
     let Some(block) = root.field_path("pills").and_then(|f| f.as_block()) else { return Vec::new(); };
     let mut out = Vec::with_capacity(block.len());
     for i in 0..block.len() {
         let p = block.element(i).unwrap();
-        let base = match p.field("base").and_then(|f| f.as_struct()) { Some(s) => s, None => continue };
-        // Pill radius lives at `capsule shape/radius` (sibling to
+        let Some(header) = layout.header(&p, SHAPE_TYPE_PILL, i) else { continue };
+        // A gen3 pill's radius lives at `capsule shape/radius` (sibling to
         // `capsule shape/base`, which is a generic Havok shape base).
-        let radius = p.field("capsule shape").and_then(|f| f.as_struct())
-            .and_then(|cs| cs.read_real("radius"))
-            .unwrap_or(0.0);
+        let radius = layout.radius(&p, "capsule shape");
         let bottom = p.read_vec3("bottom");
         let top = p.read_vec3("top");
         // A pill is stored as its two end centres. JMS gives it an origin and an
@@ -278,9 +350,9 @@ fn read_phmo_pills(root: &TagStruct<'_>, parents: &std::collections::HashMap<(i6
             axis,
         );
         out.push(JmsCapsule {
-            name: base.read_string_id("name").unwrap_or_default(),
-            parent: parent_for(parents, SHAPE_TYPE_PILL, i),
-            material: base.read_int_any("material").map(|v| v as i32).unwrap_or(0),
+            name: header.name,
+            parent: header.parent,
+            material: header.material,
             rotation: rot,
             translation: anchor.as_point() * SCALE,
             height,
@@ -301,8 +373,16 @@ pub(super) fn four_vector_run(size: Option<i128>, offset: usize, available: usiz
     size.min(available.saturating_sub(offset))
 }
 
-fn read_phmo_polyhedra(root: &TagStruct<'_>, parents: &std::collections::HashMap<(i64, i64), i32>) -> Vec<JmsConvex> {
+fn read_phmo_polyhedra(root: &TagStruct<'_>, layout: &PhmoLayout<'_>) -> Vec<JmsConvex> {
     let Some(block) = root.field_path("polyhedra").and_then(|f| f.as_block()) else { return Vec::new(); };
+    // Every game keeps the packed Havok four-vectors in the top-level
+    // `polyhedron four vectors` block, each polyhedron's `four vectors size`
+    // advancing a running offset. Halo 2 names only the x/y/z vec3 of each
+    // four-vector group — the 4th packed vertex (the Havok `w` lane) sits in
+    // unnamed skip bytes, so 3 of every 4 hull vertices are recovered there.
+    // Polyhedra are rare in an H2 phmo (most shapes are sphere/pill/box); the
+    // convex hull is slightly under-sampled but positioned correctly.
+    let w_lane = matches!(layout, PhmoLayout::Gen3 { .. });
     let four_vectors = root.field_path("polyhedron four vectors").and_then(|f| f.as_block());
     let mut out = Vec::with_capacity(block.len());
     let mut fv_offset: usize = 0;
@@ -319,7 +399,7 @@ fn read_phmo_polyhedra(root: &TagStruct<'_>, parents: &std::collections::HashMap
         // so the offset moves past it before anything can skip.
         let run_start = fv_offset;
         fv_offset += fv_size;
-        let Some(base) = p.field("base").and_then(|f| f.as_struct()) else { continue };
+        let Some(header) = layout.header(&p, SHAPE_TYPE_POLYHEDRON, i) else { continue };
         let fv_offset = run_start;
         let mut verts: Vec<RealPoint3d> = Vec::new();
         if let Some(fvb) = &four_vectors {
@@ -328,15 +408,17 @@ fn read_phmo_polyhedra(root: &TagStruct<'_>, parents: &std::collections::HashMap
                 let xv = fv.read_vec3("four vectors x");
                 let yv = fv.read_vec3("four vectors y");
                 let zv = fv.read_vec3("four vectors z");
-                let xw = fv.read_real("havok w four vectors x").unwrap_or(0.0);
-                let yw = fv.read_real("havok w four vectors y").unwrap_or(0.0);
-                let zw = fv.read_real("havok w four vectors z").unwrap_or(0.0);
                 // 4 vertices packed: (x.i, y.i, z.i), (x.j, y.j, z.j),
                 // (x.k, y.k, z.k), (x_w, y_w, z_w)
                 verts.push(RealPoint3d { x: xv.i, y: yv.i, z: zv.i } * SCALE);
                 verts.push(RealPoint3d { x: xv.j, y: yv.j, z: zv.j } * SCALE);
                 verts.push(RealPoint3d { x: xv.k, y: yv.k, z: zv.k } * SCALE);
-                verts.push(RealPoint3d { x: xw, y: yw, z: zw } * SCALE);
+                if w_lane {
+                    let xw = fv.read_real("havok w four vectors x").unwrap_or(0.0);
+                    let yw = fv.read_real("havok w four vectors y").unwrap_or(0.0);
+                    let zw = fv.read_real("havok w four vectors z").unwrap_or(0.0);
+                    verts.push(RealPoint3d { x: xw, y: yw, z: zw } * SCALE);
+                }
             }
         }
         // Dedupe duplicates (the 4-vector packing left padding when
@@ -348,9 +430,9 @@ fn read_phmo_polyhedra(root: &TagStruct<'_>, parents: &std::collections::HashMap
         });
         // Polyhedron transform is identity — vertices are absolute.
         out.push(JmsConvex {
-            name: base.read_string_id("name").unwrap_or_default(),
-            parent: parent_for(parents, SHAPE_TYPE_POLYHEDRON, i),
-            material: base.read_int_any("material").map(|v| v as i32).unwrap_or(0),
+            name: header.name,
+            parent: header.parent,
+            material: header.material,
             rotation: RealQuaternion::IDENTITY,
             translation: RealPoint3d::ZERO,
             vertices: verts,
@@ -423,132 +505,6 @@ fn h2_shape_parent(
         .or_else(|| name_to_node.get(&name).copied())
         .unwrap_or(default_node);
     (name, parent)
-}
-
-fn read_phmo_h2_spheres(root: &TagStruct<'_>, parent_map: &std::collections::HashMap<(i64, i64), i32>, name_to_node: &std::collections::HashMap<String, i32>, default_node: i32) -> Vec<JmsSphere> {
-    let Some(block) = root.field_path("spheres").and_then(|f| f.as_block()) else { return Vec::new(); };
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        let s = block.element(i).unwrap();
-        let (name, parent) = h2_shape_parent(&s, SHAPE_TYPE_SPHERE, i, parent_map, name_to_node, default_node);
-        out.push(JmsSphere {
-            name,
-            parent,
-            material: s.read_int_any("material").map(|v| v as i32).unwrap_or(0),
-            rotation: rotation_from_basis(&s),
-            translation: s.read_vec3("translation").as_point() * SCALE,
-            radius: s.read_real("radius").unwrap_or(0.0) * SCALE,
-        });
-    }
-    out
-}
-
-pub(super) fn read_phmo_h2_boxes(root: &TagStruct<'_>, parent_map: &std::collections::HashMap<(i64, i64), i32>, name_to_node: &std::collections::HashMap<String, i32>, default_node: i32) -> Vec<JmsBox> {
-    let Some(block) = root.field_path("boxes").and_then(|f| f.as_block()) else { return Vec::new(); };
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        let b = block.element(i).unwrap();
-        let (name, parent) = h2_shape_parent(&b, SHAPE_TYPE_BOX, i, parent_map, name_to_node, default_node);
-        // Flat layout: `half extents` + convex skin `radius` + the
-        // `rotation i/j/k` + `translation` are all on the box block.
-        //
-        // Unlike H3, H2's Tool does not take the convex radius off the
-        // box: its box import (`halo2_mcc_tool.exe` `sub_45E271`) builds
-        // the `hkBoxShape` straight from half the JMS dimensions. So the
-        // side is the stored half extent doubled, with no radius added
-        // back. The shipped elevator_lockout box is 120 × 160 × 20 in its
-        // source JMS and stores half extents 0.6, 0.8, 0.1.
-        let half = b.read_vec3("half extents");
-        out.push(JmsBox {
-            name,
-            parent,
-            material: b.read_int_any("material").map(|v| v as i32).unwrap_or(0),
-            rotation: rotation_from_basis(&b),
-            translation: b.read_vec3("translation").as_point() * SCALE,
-            width:  half.i * 2.0 * SCALE,
-            length: half.j * 2.0 * SCALE,
-            height: half.k * 2.0 * SCALE,
-        });
-    }
-    out
-}
-
-fn read_phmo_h2_pills(root: &TagStruct<'_>, parent_map: &std::collections::HashMap<(i64, i64), i32>, name_to_node: &std::collections::HashMap<String, i32>, default_node: i32) -> Vec<JmsCapsule> {
-    let Some(block) = root.field_path("pills").and_then(|f| f.as_block()) else { return Vec::new(); };
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        let p = block.element(i).unwrap();
-        let (name, parent) = h2_shape_parent(&p, SHAPE_TYPE_PILL, i, parent_map, name_to_node, default_node);
-        let radius = p.read_real("radius").unwrap_or(0.0);
-        let bottom = p.read_vec3("bottom");
-        let top = p.read_vec3("top");
-        // Same anchor/orientation math as the H3 pill reader — local +Z runs
-        // from the bottom cap's tip toward `top`.
-        let anchor = pill_anchor(bottom, top, radius);
-        let height = (top - bottom).length() * SCALE;
-        let rot = RealQuaternion::shortest_arc(
-            RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
-            top - bottom,
-        );
-        out.push(JmsCapsule {
-            name,
-            parent,
-            material: p.read_int_any("material").map(|v| v as i32).unwrap_or(0),
-            rotation: rot,
-            translation: anchor.as_point() * SCALE,
-            height,
-            radius: radius * SCALE,
-        });
-    }
-    out
-}
-
-fn read_phmo_h2_polyhedra(root: &TagStruct<'_>, parent_map: &std::collections::HashMap<(i64, i64), i32>, name_to_node: &std::collections::HashMap<String, i32>, default_node: i32) -> Vec<JmsConvex> {
-    let Some(block) = root.field_path("polyhedra").and_then(|f| f.as_block()) else { return Vec::new(); };
-    // H2 keeps the packed Havok four-vectors in the top-level
-    // `polyhedron four vectors` block (like H3), each polyhedron's
-    // `four vectors size` advancing a running offset. NOTE: H2 only
-    // names the x/y/z vec3 of each four-vector group — the 4th packed
-    // vertex (the Havok `w` lane) sits in unnamed skip bytes, so we
-    // recover 3 of every 4 hull vertices. Polyhedra are rare in phmo
-    // (most shapes are sphere/pill/box); the convex hull is slightly
-    // under-sampled but positioned correctly.
-    let four_vectors = root.field_path("polyhedron four vectors").and_then(|f| f.as_block());
-    let mut out = Vec::with_capacity(block.len());
-    let mut fv_offset: usize = 0;
-    for i in 0..block.len() {
-        let p = block.element(i).unwrap();
-        let (name, parent) = h2_shape_parent(&p, SHAPE_TYPE_POLYHEDRON, i, parent_map, name_to_node, default_node);
-        let fv_size = four_vector_run(
-            p.read_int_any("four vectors size"),
-            fv_offset,
-            four_vectors.as_ref().map_or(0, |b| b.len()),
-        );
-        let mut verts: Vec<RealPoint3d> = Vec::new();
-        if let Some(fvb) = &four_vectors {
-            for k in 0..fv_size {
-                let Some(fv) = fvb.element(fv_offset + k) else { continue };
-                let xv = fv.read_vec3("four vectors x");
-                let yv = fv.read_vec3("four vectors y");
-                let zv = fv.read_vec3("four vectors z");
-                verts.push(RealPoint3d { x: xv.i, y: yv.i, z: zv.i } * SCALE);
-                verts.push(RealPoint3d { x: xv.j, y: yv.j, z: zv.j } * SCALE);
-                verts.push(RealPoint3d { x: xv.k, y: yv.k, z: zv.k } * SCALE);
-            }
-        }
-        let mut seen = std::collections::HashSet::new();
-        verts.retain(|v| seen.insert((v.x.to_bits(), v.y.to_bits(), v.z.to_bits())));
-        out.push(JmsConvex {
-            name,
-            parent,
-            material: p.read_int_any("material").map(|v| v as i32).unwrap_or(0),
-            rotation: RealQuaternion::IDENTITY,
-            translation: RealPoint3d::ZERO,
-            vertices: verts,
-        });
-        fv_offset += fv_size;
-    }
-    out
 }
 
 fn read_phmo_ragdolls(root: &TagStruct<'_>) -> Vec<JmsRagdoll> {
@@ -679,10 +635,11 @@ impl JmsFile {
         }
         let materials = read_phmo_materials(&root)?;
         let parent_lookup = build_phmo_parent_lookup(&root);
-        let spheres = read_phmo_spheres(&root, &parent_lookup);
-        let boxes = read_phmo_boxes(&root, &parent_lookup);
-        let capsules = read_phmo_pills(&root, &parent_lookup);
-        let convex_shapes = read_phmo_polyhedra(&root, &parent_lookup);
+        let layout = PhmoLayout::Gen3 { parents: &parent_lookup };
+        let spheres = read_phmo_spheres(&root, &layout);
+        let boxes = read_phmo_boxes(&root, &layout);
+        let capsules = read_phmo_pills(&root, &layout);
+        let convex_shapes = read_phmo_polyhedra(&root, &layout);
         let ragdolls = read_phmo_ragdolls(&root);
         let mut hinges = read_phmo_hinges(&root, false);
         hinges.extend(read_phmo_hinges(&root, true));
@@ -739,10 +696,11 @@ impl JmsFile {
         let (parent_map, default_node) = build_h2_shape_parent_map(&root);
         let name_to_node: std::collections::HashMap<String, i32> = nodes.iter()
             .enumerate().map(|(i, n)| (n.name.clone(), i as i32)).collect();
-        let spheres = read_phmo_h2_spheres(&root, &parent_map, &name_to_node, default_node);
-        let boxes = read_phmo_h2_boxes(&root, &parent_map, &name_to_node, default_node);
-        let capsules = read_phmo_h2_pills(&root, &parent_map, &name_to_node, default_node);
-        let convex_shapes = read_phmo_h2_polyhedra(&root, &parent_map, &name_to_node, default_node);
+        let layout = PhmoLayout::H2 { parent_map: &parent_map, name_to_node: &name_to_node, default_node };
+        let spheres = read_phmo_spheres(&root, &layout);
+        let boxes = read_phmo_boxes(&root, &layout);
+        let capsules = read_phmo_pills(&root, &layout);
+        let convex_shapes = read_phmo_polyhedra(&root, &layout);
         let ragdolls = read_phmo_ragdolls(&root);
         let mut hinges = read_phmo_hinges(&root, false);
         hinges.extend(read_phmo_hinges(&root, true));

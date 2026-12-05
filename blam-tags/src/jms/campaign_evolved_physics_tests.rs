@@ -170,7 +170,7 @@ fn pelican_collision_carries_a_posed_armature() {
 /// Built from the definitions rather than a shipped tag, so it runs anywhere.
 #[test]
 fn a_gen3_physics_sphere_exports_its_radius_and_its_centre() {
-    use super::physics::read_phmo_spheres;
+    use super::physics::{read_phmo_spheres, PhmoLayout};
     use crate::fields::TagFieldData;
     use crate::math::RealVector3d;
     use crate::TagFile;
@@ -195,7 +195,7 @@ fn a_gen3_physics_sphere_exports_its_radius_and_its_centre() {
             .expect("set the translation");
     }
 
-    let spheres = read_phmo_spheres(&tag.root(), &HashMap::new());
+    let spheres = read_phmo_spheres(&tag.root(), &PhmoLayout::Gen3 { parents: &HashMap::new() });
 
     assert_eq!(spheres.len(), 1);
     let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
@@ -250,7 +250,7 @@ fn a_shape_behind_a_list_takes_its_rigid_bodys_node() {
 /// extents 0.6, 0.8, 0.1. The rotation columns read straight through.
 #[test]
 fn an_h2_box_exports_its_stored_size_without_a_radius() {
-    use super::physics::read_phmo_h2_boxes;
+    use super::physics::{read_phmo_boxes, PhmoLayout};
     use crate::fields::TagFieldData;
     use crate::math::{RealQuaternion, RealVector3d};
     use crate::TagFile;
@@ -282,7 +282,10 @@ fn an_h2_box_exports_its_stored_size_without_a_radius() {
         }
     }
 
-    let boxes = read_phmo_h2_boxes(&tag.root(), &HashMap::new(), &HashMap::new(), -1);
+    let boxes = read_phmo_boxes(
+        &tag.root(),
+        &PhmoLayout::H2 { parent_map: &HashMap::new(), name_to_node: &HashMap::new(), default_node: -1 },
+    );
     assert_eq!(boxes.len(), 1);
     let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
     let b = &boxes[0];
