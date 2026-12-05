@@ -708,18 +708,6 @@ impl H2Function {
         Ok(())
     }
 
-    /// `set_constant` (0x810D90): a constant's per-graph value, stored in the
-    /// clamp-range union (graph 0 at byte 4, graph 1 at byte 8).
-    pub fn set_constant(&mut self, graph: usize, value: f32) -> Result<(), H2FunctionError> {
-        Self::check_graph(graph)?;
-        self.ensure_header();
-        if self.function_type() != FunctionType::Constant {
-            return Err(H2FunctionError::InvalidEdit("set_constant needs a constant function"));
-        }
-        self.put_f32(4 + 4 * graph, value);
-        Ok(())
-    }
-
     /// `set_function_index` (0x810F80): transition 0..7, periodic 0..11.
     pub fn set_function_index(&mut self, graph: usize, index: u8) -> Result<(), H2FunctionError> {
         Self::check_graph(graph)?;
@@ -997,7 +985,6 @@ mod tests {
     #[test]
     fn edits_the_engine_refuses() {
         let mut f = H2Function::parse(&block(FunctionType::Linear, 0, [0, 0], range(0.0, 1.0), &[])).unwrap();
-        assert!(f.set_constant(0, 1.0).is_err());
         assert!(f.set_function_index(0, 1).is_err());
         assert!(matches!(
             H2Function::parse(&block(FunctionType::Constant, 5 << 4, [0, 0], range(0.0, 1.0), &[])),
