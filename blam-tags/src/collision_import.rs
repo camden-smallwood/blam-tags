@@ -90,6 +90,8 @@ pub const CHOP_EPS_MIN: f64 = 2.4414062e-6;
 pub const MAX_DEPTH: usize = 128;
 /// s15 with a flag bit leaves this many indices.
 pub const MAX_SURFACES: usize = 32_767;
+/// A bsp3d node's plane index is a signed 16-bit value.
+pub const MAX_PLANES: usize = 32_767;
 /// A permutation holds at most this many BSPs, and they all collide.
 pub const MAX_BSPS_PER_PERMUTATION: usize = 64;
 
@@ -1134,12 +1136,14 @@ fn build_tree_with(
     // separate a cell, so these are only bounded once it is built.
     // `pack_node3d` carries the plane in 16 bits and each child in 24,
     // the top one being the leaf flag; past either the mask writes
-    // something plausible instead of failing.
-    if bsp.planes.len() > 65_535 {
+    // something plausible instead of failing. The plane index is read
+    // signed (Ares `bsp3d.h`, and H3 tool `sub_140933FF0`), so the cap
+    // is 32,767, as the table at the top of this file says.
+    if bsp.planes.len() > MAX_PLANES {
         return Err(CollisionError::TooLarge {
             what: "planes",
             count: bsp.planes.len(),
-            max: 65_535,
+            max: MAX_PLANES,
         });
     }
     if bsp.nodes3d.len() > 0x7F_FFFF {
