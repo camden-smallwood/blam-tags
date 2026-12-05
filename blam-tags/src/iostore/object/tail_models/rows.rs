@@ -116,7 +116,7 @@ pub(super) fn landscape_collision_tail(tail: &[u8], names: &[String], input: &Ta
 /// the three-`FName` form the unversioned property reader uses.
 pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
     let ctx = input.ctx;
-    use super::super::tails::{pcg_array_element_size, pcg_value_size};
+    use super::super::tails::PcgMetadataType;
     let mut r = reader(tail, names, ctx);
     let n = native_count(&mut r, "PCG attributes")?;
     let mut attrs = Vec::with_capacity(n.min(1024));
@@ -130,9 +130,10 @@ pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput
         let attribute_id = r.i32()?;
         let count = native_count(&mut r, "PCG values")?;
         // `Values` then a single `DefaultValue`, both of that type.
-        let values: Vec<Vec<u8>> = match pcg_value_size(type_id) {
+        let kind = PcgMetadataType::from_id(type_id);
+        let values: Vec<Vec<u8>> = match kind.and_then(PcgMetadataType::value_size) {
             Some(size) => {
-                let elem = pcg_array_element_size(type_id).unwrap_or(size);
+                let elem = kind.and_then(PcgMetadataType::array_element_size).unwrap_or(size);
                 let mut v = Vec::with_capacity(crate::io::limits::prealloc(count) + 1);
                 for _ in 0..count {
                     v.push(r.take(elem)?.to_vec());
@@ -140,7 +141,7 @@ pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput
                 v.push(r.take(size)?.to_vec());
                 v
             }
-            None if type_id == 9 => {
+            None if kind == Some(PcgMetadataType::String) => {
                 let mut v = Vec::with_capacity(crate::io::limits::prealloc(count) + 1);
                 for _ in 0..=count {
                     let at = r.o;
@@ -149,7 +150,11 @@ pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput
                 }
                 v
             }
-            None if type_id == 13 || type_id == 14 => {
+            None if matches!(
+                kind,
+                Some(PcgMetadataType::SoftObjectPath | PcgMetadataType::SoftClassPath)
+            ) =>
+            {
                 let mut v = Vec::with_capacity(crate::io::limits::prealloc(count) + 1);
                 for _ in 0..=count {
                     let at = r.o;

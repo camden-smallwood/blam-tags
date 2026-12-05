@@ -147,7 +147,7 @@ pub struct ManagedArrayCollection {
 
 impl ManagedArrayCollection {
     fn read(r: &mut Reader) -> Result<Self> {
-        use super::super::tails::{MANAGED_ARRAY_TYPES, read_bvh_particles, read_chaos_implicit_object};
+        use super::super::tails::{ManagedArrayType, read_bvh_particles, read_chaos_implicit_object};
         let version = r.i32()?;
         let n = bounded_count(r.i32()?, "collection groups", r.o - 4)?;
         let mut groups = Vec::with_capacity(n.min(256));
@@ -166,10 +166,8 @@ impl ManagedArrayCollection {
             let type_id = r.i32()?;
             let group_index_dependency = r.fname()?;
             let persistent = r.u32()?;
-            let ty = MANAGED_ARRAY_TYPES
-                .get(type_id as usize)
-                .copied()
-                .unwrap_or("?");
+            let kind = ManagedArrayType::from_id(type_id);
+            let ty = kind.map_or("?", ManagedArrayType::name);
             let array_version = r.i32()?;
             // Bulk kinds are self-describing: the stream writes an element
             // size and a count, and the size is kept because it is data.
@@ -195,29 +193,29 @@ impl ManagedArrayCollection {
                 }
                 Ok((element_size, n as usize))
             };
-            let values = match ty {
-                "Vector" => {
+            let values = match kind {
+                Some(ManagedArrayType::Vector) => {
                     let (element_size, n) = bulk(r, Vector3f::SIZE)?;
                     ManagedArrayValues::Vector {
                         element_size,
                         items: read_vec(r, ty, n)?,
                     }
                 }
-                "IntVector" => {
+                Some(ManagedArrayType::IntVector) => {
                     let (element_size, n) = bulk(r, Int32Vector::SIZE)?;
                     ManagedArrayValues::IntVector {
                         element_size,
                         items: read_vec(r, ty, n)?,
                     }
                 }
-                "Vector2D" => {
+                Some(ManagedArrayType::Vector2D) => {
                     let (element_size, n) = bulk(r, Vector2f::SIZE)?;
                     ManagedArrayValues::Vector2D {
                         element_size,
                         items: read_vec(r, ty, n)?,
                     }
                 }
-                "Int32" => {
+                Some(ManagedArrayType::Int32) => {
                     let (element_size, n) = bulk(r, 4)?;
                     let items = (0..n).map(|_| r.i32()).collect::<Result<_>>()?;
                     ManagedArrayValues::Int32 {
@@ -225,14 +223,14 @@ impl ManagedArrayCollection {
                         items,
                     }
                 }
-                "Bool" => {
+                Some(ManagedArrayType::Bool) => {
                     let (element_size, n) = bulk(r, 1)?;
                     ManagedArrayValues::Bool {
                         element_size,
                         items: r.take(n)?.to_vec(),
                     }
                 }
-                "Float" => {
+                Some(ManagedArrayType::Float) => {
                     let (element_size, n) = bulk(r, 4)?;
                     let items = (0..n).map(|_| r.f32()).collect::<Result<_>>()?;
                     ManagedArrayValues::Float {
@@ -240,24 +238,24 @@ impl ManagedArrayCollection {
                         items,
                     }
                 }
-                "String" => {
+                Some(ManagedArrayType::String) => {
                     let n = bounded_count(r.i32()?, "collection strings", r.o - 4)?;
                     ManagedArrayValues::Strings((0..n).map(|_| r.fstring()).collect::<Result<_>>()?)
                 }
-                "LinearColor" => {
+                Some(ManagedArrayType::LinearColor) => {
                     let n = bounded_count(r.i32()?, ty, r.o - 4)?;
                     ManagedArrayValues::LinearColor(read_vec(r, ty, n)?)
                 }
-                "MeshSection" => {
+                Some(ManagedArrayType::MeshSection) => {
                     let n = bounded_count(r.i32()?, ty, r.o - 4)?;
                     ManagedArrayValues::MeshSection(read_vec(r, ty, n)?)
                 }
-                "Box" => {
+                Some(ManagedArrayType::Box) => {
                     let n = bounded_count(r.i32()?, ty, r.o - 4)?;
                     ManagedArrayValues::Box(read_vec(r, ty, n)?)
                 }
-                "Transform" | "Transform3f" => {
-                    let double = ty == "Transform";
+                Some(ManagedArrayType::Transform) | Some(ManagedArrayType::Transform3f) => {
+                    let double = kind == Some(ManagedArrayType::Transform);
                     let width = if double {
                         Transform::SIZE_DOUBLE
                     } else {
@@ -272,7 +270,7 @@ impl ManagedArrayCollection {
                     }
                     ManagedArrayValues::Transform { double, items }
                 }
-                "IntArray" => {
+                Some(ManagedArrayType::IntArray) => {
                     let n = bounded_count(r.i32()?, "collection nested array", r.o - 4)?;
                     let mut arrays = Vec::with_capacity(n.min(256));
                     for _ in 0..n {
@@ -280,7 +278,7 @@ impl ManagedArrayCollection {
                     }
                     ManagedArrayValues::IntArray(arrays)
                 }
-                "ImplicitObjectRefCountedPtr" | "ConvexRefCountedPtr" => {
+                Some(ManagedArrayType::ImplicitObjectRefCountedPtr) | Some(ManagedArrayType::ConvexRefCountedPtr) => {
                     let n = bounded_count(r.i32()?, "collection implicit objects", r.o - 4)?;
                     let mut ptrs = Vec::with_capacity(n.min(256));
                     for _ in 0..n {
@@ -288,7 +286,7 @@ impl ManagedArrayCollection {
                     }
                     ManagedArrayValues::ChaosPointers(ptrs)
                 }
-                "BVHParticlesFloat3UniquePointer" => {
+                Some(ManagedArrayType::BVHParticlesFloat3UniquePointer) => {
                     let n = bounded_count(r.i32()?, "collection BVH particles", r.o - 4)?;
                     let mut ptrs = Vec::with_capacity(n.min(256));
                     for _ in 0..n {
