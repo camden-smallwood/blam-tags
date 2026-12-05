@@ -142,7 +142,10 @@ pub(super) fn plan_toc_append(
         }
         items.push(TocAppendItem {
             chunk_index: replacement.chunk_index,
-            id: sections.chunk_ids[replacement.chunk_index as usize],
+            id: *sections
+                .chunk_ids
+                .get(replacement.chunk_index as usize)
+                .ok_or(IoStoreError::Truncated("rewritten chunk index out of range"))?,
             bytes: replacement.bytes,
             path: None,
         });
@@ -167,9 +170,16 @@ pub(super) fn plan_toc_append(
         }
         // The slot keeps its index and loses everything else: no payload, no
         // content hash, and an id no lookup can construct.
-        sections.chunk_ids[index] = retire_chunk_id(sections.chunk_ids[index]);
-        sections.offset_lengths[index] = [0; 10];
-        sections.metas[index] = [0; TOC_META_SIZE];
+        let (Some(id), Some(offset_length), Some(meta)) = (
+            sections.chunk_ids.get_mut(index),
+            sections.offset_lengths.get_mut(index),
+            sections.metas.get_mut(index),
+        ) else {
+            return Err(IoStoreError::Truncated("retired chunk index out of range"));
+        };
+        *id = retire_chunk_id(*id);
+        *offset_length = [0; 10];
+        *meta = [0; TOC_META_SIZE];
         retired_chunk_indices.push(tombstone.chunk_index);
     }
     overflow.retain(|index| !retired_chunk_indices.contains(&(*index as u32)));
@@ -209,12 +219,17 @@ pub(super) fn plan_toc_append(
             physical_offset = physical_end;
             block_offset = block_end;
         }
-        sections.offset_lengths[item.chunk_index as usize] =
-            encode_offset_length(logical_offset, item.bytes.len() as u64);
         let hash = blake3::hash(&item.bytes);
         let mut meta = [0u8; TOC_META_SIZE];
         meta[..20].copy_from_slice(&hash.as_bytes()[..20]);
-        sections.metas[item.chunk_index as usize] = meta;
+        let index = item.chunk_index as usize;
+        let (Some(offset_length), Some(meta_slot)) =
+            (sections.offset_lengths.get_mut(index), sections.metas.get_mut(index))
+        else {
+            return Err(IoStoreError::Truncated("rewritten chunk index out of range"));
+        };
+        *offset_length = encode_offset_length(logical_offset, item.bytes.len() as u64);
+        *meta_slot = meta;
     }
     sections.blocks.extend(appended_blocks);
 

@@ -194,7 +194,9 @@ pub(super) fn add_new_package_to_writer(w: &mut OverrideContainerWriter, pkg: &N
         // another group would leave a property block indexed against another
         // class, which decodes to plausible values instead of failing.
         let class_path = crate::iostore::package::imports::tag_wrapper_class_path(group);
-        if hdr.export_map[0].class_index != FPackageObjectIndex::create_script_import(&class_path) {
+        if hdr.export_map.first().map(|export| export.class_index)
+            != Some(FPackageObjectIndex::create_script_import(&class_path))
+        {
             return Err(IoStoreError::Package(
                 "a copied wrapper must be of the tag's own group",
             ));
@@ -272,8 +274,13 @@ fn finish_new_package(
         .next()
         .unwrap_or(pkg.new_package_path);
     hdr.summary.name = hdr.name_map.store(pkg.new_package_path);
-    hdr.export_map[0].object_name = hdr.name_map.store(new_obj);
-    hdr.export_map[0].public_export_hash = crate::iostore::package::imports::public_export_hash(new_obj);
+    let object_name = hdr.name_map.store(new_obj);
+    let first_export = hdr
+        .export_map
+        .first_mut()
+        .ok_or(IoStoreError::Package("the wrapper package has no export"))?;
+    first_export.object_name = object_name;
+    first_export.public_export_hash = crate::iostore::package::imports::public_export_hash(new_obj);
     // The tag body ships as the package's bulk chunk, so the wrapper has to
     // describe it, through the same check the duplicate and rename paths use.
     set_sole_bulk_serial_size(&mut hdr, pkg.tag_bytes.len() as i64)?;
@@ -430,7 +437,7 @@ fn sanitize_donated_export(
     let Some(payload) = export_data.get(..payload_len) else {
         return Err(SanitizeSkip::NothingToStrip);
     };
-    let trailing = export_data[payload_len.min(export_data.len())..].to_vec();
+    let trailing = export_data.get(payload_len..).unwrap_or_default().to_vec();
 
     let names = hdr.name_map.copy_raw_names();
     let mut export = read_export(payload, &names, usmap, &class, export_entry.object_flags)
@@ -462,8 +469,10 @@ fn sanitize_donated_export(
     write_import_slots(hdr, &slots).map_err(|_| SanitizeSkip::NothingToStrip)?;
 
     if let Some(target) = pkg.asset_reference.clone() {
-        // data-invariant: the export was checked to carry properties above
-        let block = export.properties_mut().expect("checked above");
+        // The export was checked to carry properties above.
+        let Some(block) = export.properties_mut() else {
+            return Err(SanitizeSkip::NothingToStrip);
+        };
         // Re-inserted through the same path an edit uses, so the import slot and
         // the property index are produced by one piece of code.
         crate::iostore::object::edit::set_object_property(
@@ -487,7 +496,10 @@ fn sanitize_donated_export(
 
     let mut out = write_export(&class, &export, usmap)
         .map_err(|e| SanitizeSkip::Failed(IoStoreError::package_because("re-encode donated wrapper", e)))?;
-    hdr.export_map[0].cooked_serial_size = out.len() as u64;
+    hdr.export_map
+        .first_mut()
+        .ok_or(SanitizeSkip::NothingToStrip)?
+        .cooked_serial_size = out.len() as u64;
     out.extend_from_slice(&trailing);
     // Any object reference still pointing into the import map is dangling,
     // since every package slot was dropped: it would name past the end of the

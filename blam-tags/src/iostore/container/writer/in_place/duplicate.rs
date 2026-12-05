@@ -72,7 +72,11 @@ fn clone_tag_package(
         }
     }
 
-    let export_payload = request.source_uasset[source_header_size..].to_vec();
+    let export_payload = request
+        .source_uasset
+        .get(source_header_size..)
+        .ok_or(IoStoreError::Package("source header exceeds its .uasset"))?
+        .to_vec();
     if request.tag_bytes.len() > i64::MAX as usize {
         return Err(IoStoreError::Package(
             "tag body is too large for SerialSize",
@@ -83,8 +87,13 @@ fn clone_tag_package(
     cloned_header.summary.name = cloned_header
         .name_map
         .store(request.destination_package_path);
-    cloned_header.export_map[0].object_name = cloned_header.name_map.store(object_name);
-    cloned_header.export_map[0].public_export_hash = crate::iostore::package::imports::public_export_hash(object_name);
+    let object_name_id = cloned_header.name_map.store(object_name);
+    let first_export = cloned_header
+        .export_map
+        .first_mut()
+        .ok_or(IoStoreError::Package("the source package has no export"))?;
+    first_export.object_name = object_name_id;
+    first_export.public_export_hash = crate::iostore::package::imports::public_export_hash(object_name);
     set_sole_bulk_serial_size(&mut cloned_header, request.tag_bytes.len() as i64)?;
 
     let mut store = StoreEntry::default();

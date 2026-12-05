@@ -16,7 +16,10 @@ pub(super) fn serialize_directory_index(original: &[u8], entries: &[Entry]) -> R
     }
     let mut cursor = 0usize;
     let mount = decode_fstring(original, &mut cursor).map_err(IoStoreError::Truncated)?;
-    let mount_encoded = original[..cursor].to_vec();
+    let mount_encoded = original
+        .get(..cursor)
+        .ok_or(IoStoreError::Truncated("directory index mount point"))?
+        .to_vec();
     let mount_prefix = crate::iostore::clean_mount(&mount);
     let mut nodes = vec![DirectoryNode {
         name: None,
@@ -45,13 +48,16 @@ pub(super) fn serialize_directory_index(original: &[u8], entries: &[Entry]) -> R
         let mut node_index = 0usize;
         for (part_index, part) in parts.iter().enumerate() {
             let last = part_index + 1 == parts.len();
+            let pushed_index = nodes.len();
+            // node_index is the root or a node pushed below.
+            let node = nodes.get_mut(node_index).ok_or(IoStoreError::Package("directory index node missing"))?;
             if last {
-                if nodes[node_index].children.contains_key(*part) {
+                if node.children.contains_key(*part) {
                     return Err(IoStoreError::Package(
                         "directory index has a file/directory name collision",
                     ));
                 }
-                if nodes[node_index]
+                if node
                     .files
                     .insert((*part).to_string(), entry.chunk_index)
                     .is_some()
@@ -61,21 +67,21 @@ pub(super) fn serialize_directory_index(original: &[u8], entries: &[Entry]) -> R
                     ));
                 }
             } else {
-                if nodes[node_index].files.contains_key(*part) {
+                if node.files.contains_key(*part) {
                     return Err(IoStoreError::Package(
                         "directory index has a file/directory name collision",
                     ));
                 }
-                let next = if let Some(next) = nodes[node_index].children.get(*part) {
+                let next = if let Some(next) = node.children.get(*part) {
                     *next
                 } else {
-                    let next = nodes.len();
+                    let next = pushed_index;
+                    node.children.insert((*part).to_string(), next);
                     nodes.push(DirectoryNode {
                         name: Some((*part).to_string()),
                         children: BTreeMap::new(),
                         files: BTreeMap::new(),
                     });
-                    nodes[node_index].children.insert((*part).to_string(), next);
                     next
                 };
                 node_index = next;
@@ -99,23 +105,30 @@ pub(super) fn serialize_directory_index(original: &[u8], entries: &[Entry]) -> R
 
     const INVALID: u32 = u32::MAX;
     let mut directories = vec![[INVALID; 4]; nodes.len()];
-    for (index, node) in nodes.iter().enumerate() {
+    for (directory, node) in directories.iter_mut().zip(&nodes) {
         if let Some(name) = &node.name {
-            directories[index][0] = *string_indices
+            directory[0] = *string_indices
                 .get(name)
                 .ok_or(IoStoreError::Truncated("directory name string missing"))?;
         }
+        if let Some(&first) = node.children.values().next() {
+            directory[1] = first as u32;
+        }
+    }
+    // Each child's next sibling; every child index is a node pushed above.
+    for node in &nodes {
         let children: Vec<usize> = node.children.values().copied().collect();
-        if let Some(first) = children.first() {
-            directories[index][1] = *first as u32;
-            for pair in children.windows(2) {
-                directories[pair[0]][2] = pair[1] as u32;
+        for pair in children.windows(2) {
+            if let [child, sibling] = *pair
+                && let Some(directory) = directories.get_mut(child)
+            {
+                directory[2] = sibling as u32;
             }
         }
     }
 
     let mut files: Vec<[u32; 3]> = Vec::with_capacity(entries.len());
-    for (directory_index, node) in nodes.iter().enumerate() {
+    for (directory, node) in directories.iter_mut().zip(&nodes) {
         let mut first_file = INVALID;
         let mut previous_file = None;
         for (name, chunk_index) in &node.files {
@@ -124,15 +137,18 @@ pub(super) fn serialize_directory_index(original: &[u8], entries: &[Entry]) -> R
             let name_index = *string_indices
                 .get(name)
                 .ok_or(IoStoreError::Truncated("file name string missing"))?;
-            files.push([name_index, INVALID, *chunk_index]);
-            if let Some(previous) = previous_file {
-                files[previous as usize][1] = current;
+            // The previous file of this directory is the last one pushed.
+            if previous_file.is_some() {
+                if let Some(previous) = files.last_mut() {
+                    previous[1] = current;
+                }
             } else {
                 first_file = current;
             }
+            files.push([name_index, INVALID, *chunk_index]);
             previous_file = Some(current);
         }
-        directories[directory_index][3] = first_file;
+        directory[3] = first_file;
     }
 
     let directory_count = u32::try_from(directories.len())

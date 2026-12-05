@@ -184,7 +184,7 @@ impl OverrideContainerWriter {
             let mut written = 0usize;
             while written < data.len() {
                 let end = (written + COMPRESSION_BLOCK_SIZE as usize).min(data.len());
-                let block = &data[written..end];
+                let block = data.get(written..end).unwrap_or_default();
                 ucas.write_all(block)?;
                 toc.blocks.push(encode_block(
                     ucas_offset,
@@ -335,7 +335,10 @@ pub fn patch_uasset_serial_size(uasset: &mut [u8], old_len: u64, new_len: u64) -
             "current SerialSize != old .ubulk length",
         ));
     }
-    uasset[serial_size_off..serial_size_off + 8].copy_from_slice(&new_len.to_le_bytes());
+    uasset
+        .get_mut(serial_size_off..serial_size_off + 8)
+        .ok_or(IoStoreError::Package("SerialSize lies outside the .uasset"))?
+        .copy_from_slice(&new_len.to_le_bytes());
     Ok(())
 }
 
