@@ -25,13 +25,8 @@ pub struct StaticMeshComponentLodInfo {
     /// Three states, and they are genuinely distinct on the wire:
     /// `None` — the class strip flags say override colours are gone, so not
     /// even a flag byte is written; `Some(None)` — the flag is written and
-    /// zero; `Some(Some(..))` — the flag is non-zero and a buffer follows.
+    /// zero; `Some(Some(..))` — the flag is one and a buffer follows.
     pub vertex_colors: Option<Option<ColorVertexBuffer>>,
-    /// The `bLoadVertexColorData` byte as written. UE tests it for truth
-    /// (StaticMeshComponent.cpp:3938-3941), so any non-zero byte means a
-    /// buffer follows; kept so a byte other than 0 or 1 goes back out as it
-    /// was. 0 when `vertex_colors` is `None`.
-    pub load_vertex_color_data: u8,
 }
 
 /// The `UStaticMeshComponent` tail: 126,158 exports, median 16 bytes.
@@ -83,10 +78,9 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
     } else {
         None
     };
-    let load_vertex_color_data = if strip.class_data_stripped(1) { 0 } else { r.u8()? };
     let vertex_colors = if strip.class_data_stripped(1) {
         None
-    } else if load_vertex_color_data == 0 {
+    } else if r.u8()? != 1 {
         Some(None)
     } else {
         let cb_strip = StripDataFlags::read(r)?;
@@ -104,17 +98,10 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
             colors,
         }))
     };
-    // With editor data kept, UE writes `PaintedVertices` next
-    // (StaticMeshComponent.cpp:3972-3975). It is not modeled, so decline
-    // rather than read the next LOD from the middle of it.
-    if !strip.editor_data_stripped() {
-        bail!("static mesh component LOD keeps editor data, and its PaintedVertices are not modeled");
-    }
     Ok(StaticMeshComponentLodInfo {
         strip,
         map_build_data,
         vertex_colors,
-        load_vertex_color_data,
     })
 }
 
@@ -131,9 +118,9 @@ fn write_lod_info(ar: &mut impl Put, lod: &StaticMeshComponentLodInfo) -> Result
     match (&lod.vertex_colors, lod.strip.class_data_stripped(1)) {
         (None, true) => {}
         (Some(v), false) => match v {
-            None if lod.load_vertex_color_data == 0 => ar.put_u8(0)?,
-            Some(cb) if lod.load_vertex_color_data != 0 => {
-                ar.put_u8(lod.load_vertex_color_data)?;
+            None => ar.put_u8(0)?,
+            Some(cb) => {
+                ar.put_u8(1)?;
                 cb.strip.write(ar)?;
                 ar.put_i32(cb.stride)?;
                 ar.put_i32(cb.num_vertices)?;
@@ -143,12 +130,8 @@ fn write_lod_info(ar: &mut impl Put, lod: &StaticMeshComponentLodInfo) -> Result
                     _ => bail!("override colour presence disagrees with the buffer's flags"),
                 }
             }
-            _ => bail!("override colour presence disagrees with the bLoadVertexColorData byte"),
         },
         _ => bail!("vertex colour presence disagrees with the strip flags"),
-    }
-    if !lod.strip.editor_data_stripped() {
-        bail!("static mesh component LOD keeps editor data, and its PaintedVertices are not modeled");
     }
     Ok(())
 }
