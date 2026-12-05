@@ -732,7 +732,6 @@ impl Cluster {
     /// ref/non-ref vertex classification, and all non-ref vertices. Ref
     /// vertices are left `None` for the same-page and cross-page resolution
     /// passes.
-    #[allow(clippy::indexing_slicing, reason = "group_refs_prev is indexed by (vertex_index >> 5) >> 2, at most 1 for the 256 vertices parse allows a cluster; acc and the bank triples by 0..3; the UV tables are [_; MAX_UVS] indexed below num_uvs.min(MAX_UVS)")]
     pub fn decode(&self, data: &[u8], page: &Page, cluster_index: u32) -> DecodedCluster {
         // Parse builds one disk header per cluster.
         let cdh = page.cluster_disk_headers.get(cluster_index as usize).copied().unwrap_or_default();
@@ -767,8 +766,10 @@ impl Cluster {
                 read_u32(data, aligned_bitmask_offset + group_index as usize * 4).count_ones();
             let count8888 = count.wrapping_mul(0x0101_0101);
             let index = group_index + 1;
-            group_refs_prev[(index >> 2) as usize] =
-                group_refs_prev[(index >> 2) as usize].wrapping_add(count8888 << ((index & 3) << 3));
+            // `index` is 1..=7, so its quarter is 0 or 1.
+            if let Some(prev) = group_refs_prev.get_mut((index >> 2) as usize) {
+                *prev = prev.wrapping_add(count8888 << ((index & 3) << 3));
+            }
             if self.num_verts > 128 && index < 4 {
                 group_refs_prev[1] = group_refs_prev[1].wrapping_add(count8888);
             }
@@ -777,8 +778,9 @@ impl Cluster {
             let dword_index = vertex_index >> 5;
             let bit_index = vertex_index & 31;
             let shift = (dword_index & 3) << 3;
+            // At most 1 for the 256 vertices parse allows a cluster.
             let num_refs_in_prev_dwords =
-                (group_refs_prev[(dword_index >> 2) as usize] >> shift) & 0xff;
+                (group_refs_prev.get((dword_index >> 2) as usize).copied().unwrap_or(0) >> shift) & 0xff;
             let dword_mask = read_u32(data, aligned_bitmask_offset + dword_index as usize * 4);
             let num_prev_ref = get_bits(dword_mask, bit_index, 0).count_ones() + num_refs_in_prev_dwords;
             // The popcounts come from the bitmask, which nothing reconciles
@@ -815,14 +817,20 @@ impl Cluster {
         // Running low/mid/high increment as each stream is consumed in order.
         let mut acc = [0u32; 3];
         let add = |acc: &mut [u32; 3], inc: [u32; 3]| {
-            for i in 0..3 {
-                acc[i] = acc[i].wrapping_add(inc[i]);
+            for (acc, inc) in acc.iter_mut().zip(inc) {
+                *acc = acc.wrapping_add(inc);
             }
         };
 
         let position_off = base(0);
         // Where the next stream starts: `acc` bytes into each bank.
-        let at = |acc: [u32; 3]| -> [u32; 3] { std::array::from_fn(|i| position_off[i].wrapping_add(acc[i])) };
+        let at = |acc: [u32; 3]| -> [u32; 3] {
+            [
+                position_off[0].wrapping_add(acc[0]),
+                position_off[1].wrapping_add(acc[1]),
+                position_off[2].wrapping_add(acc[2]),
+            ]
+        };
         let position_bytes = self.pos_bits[0].max(self.pos_bits[1]).max(self.pos_bits[2]).div_ceil(8);
         let position_mask = [
             low_bit_mask(self.pos_bits[0]),
@@ -863,21 +871,14 @@ impl Cluster {
             add(&mut acc, low_mid_high_increment(1, 4 * num_non_ref));
         }
 
+        let num_uvs = self.num_uvs.min(MAX_UVS as u32) as usize;
         let mut uv_offsets = [[0u32; 3]; MAX_UVS];
         let mut uv_prev = [[0i32; 4]; MAX_UVS];
         let mut uv_masks = [[0i32; 4]; MAX_UVS];
-        for i in 0..self.num_uvs.min(MAX_UVS as u32) as usize {
-            uv_offsets[i] = at(acc);
-            uv_masks[i] = [
-                low_bit_mask(uv_ranges[i].num_bits[0]),
-                low_bit_mask(uv_ranges[i].num_bits[1]),
-                0,
-                0,
-            ];
-            add(
-                &mut acc,
-                low_mid_high_increment(uv_ranges[i].bytes_per_value, 2 * num_non_ref),
-            );
+        for ((offsets, mask), range) in uv_offsets.iter_mut().zip(&mut uv_masks).zip(&uv_ranges).take(num_uvs) {
+            *offsets = at(acc);
+            *mask = [low_bit_mask(range.num_bits[0]), low_bit_mask(range.num_bits[1]), 0, 0];
+            add(&mut acc, low_mid_high_increment(range.bytes_per_value, 2 * num_non_ref));
         }
 
         let reader = LmhStreamReader::new(data);
@@ -919,19 +920,11 @@ impl Cluster {
                 ];
             }
 
-            for i in 0..self.num_uvs.min(MAX_UVS as u32) as usize {
-                let uval = reader.read(
-                    uv_offsets[i],
-                    uv_ranges[i].bytes_per_value,
-                    2,
-                    nr,
-                    &mut uv_prev[i],
-                );
-                let packed = [
-                    (uval[0] & uv_masks[i][0]) as u32,
-                    (uval[1] & uv_masks[i][1]) as u32,
-                ];
-                v.uvs[i] = unpack_tex_coord(packed, &uv_ranges[i]);
+            let uv_streams = uv_offsets.iter().zip(&uv_masks).zip(&uv_ranges);
+            for ((uv, prev), ((offsets, mask), range)) in v.uvs.iter_mut().zip(&mut uv_prev).zip(uv_streams).take(num_uvs) {
+                let uval = reader.read(*offsets, range.bytes_per_value, 2, nr, prev);
+                let packed = [(uval[0] & mask[0]) as u32, (uval[1] & mask[1]) as u32];
+                *uv = unpack_tex_coord(packed, range);
             }
 
             // Each slot holds a vertex index below num_verts, the length of

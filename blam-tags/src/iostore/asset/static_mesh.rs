@@ -307,32 +307,33 @@ fn interpolate_nanite_vertex(a: &StaticVertex, b: &StaticVertex, t: f32) -> Stat
     }
 }
 
-#[allow(clippy::indexing_slicing, reason = "axis is 0 or 1, from split_nanite_negative_uv_wraps's [0, 1], and uv is a [f32; 2]")]
 fn clip_nanite_uv_polygon(
     polygon: &[StaticVertex],
     axis: usize,
     boundary: f32,
     keep_greater: bool,
 ) -> Vec<StaticVertex> {
+    // `axis` is 0 (U) or 1 (V); anything else reads as V.
+    let coord = |vertex: &StaticVertex| if axis == 0 { vertex.uv[0] } else { vertex.uv[1] };
     let Some(mut previous) = polygon.last() else {
         return Vec::new();
     };
     let mut previous_inside = if keep_greater {
-        previous.uv[axis] >= boundary
+        coord(previous) >= boundary
     } else {
-        previous.uv[axis] <= boundary
+        coord(previous) <= boundary
     };
     let mut clipped = Vec::with_capacity(polygon.len() + 1);
     for current in polygon {
         let current_inside = if keep_greater {
-            current.uv[axis] >= boundary
+            coord(current) >= boundary
         } else {
-            current.uv[axis] <= boundary
+            coord(current) <= boundary
         };
         if current_inside != previous_inside {
-            let denominator = current.uv[axis] - previous.uv[axis];
+            let denominator = coord(current) - coord(previous);
             if denominator != 0.0 {
-                let t = (boundary - previous.uv[axis]) / denominator;
+                let t = (boundary - coord(previous)) / denominator;
                 clipped.push(interpolate_nanite_vertex(previous, current, t));
             }
         }
@@ -448,32 +449,39 @@ fn split_nanite_negative_uv_wraps(
     split_triangles
 }
 
-#[allow(clippy::indexing_slicing, reason = "every vertex is a triangle corner from_nanite kept inside the vertex list, and every edge and hole comes from the boundary repair_nanite_triangular_holes built from them, so each hole corner has candidates")]
+/// The vertices to fill `hole` with: for each canonical corner, the vertex
+/// among the boundary edges' (and `placeholder`'s) that best matches the UVs
+/// along the hole's edges. `None` when a hole edge or corner is missing from
+/// the tables built from the same triangles, which their construction rules
+/// out; the caller then leaves the hole alone.
 fn select_nanite_hole_vertices(
     vertices: &[StaticVertex],
     canonical_vertices: &[u32],
     hole: [u32; 3],
     boundary_edges: &HashMap<u64, [u32; 2]>,
     placeholder: Option<&[u32]>,
-) -> [u32; 3] {
+) -> Option<[u32; 3]> {
     let mut candidates = [Vec::<u32>::new(), Vec::new(), Vec::new()];
-    let hole_index = |canonical: u32| hole.iter().position(|&value| value == canonical);
+    let canonical_of = |vertex: u32| canonical_vertices.get(vertex as usize).copied();
+    let mut add = |vertex: u32| -> Option<()> {
+        let canonical = canonical_of(vertex)?;
+        if let Some(index) = hole.iter().position(|&value| value == canonical)
+            && let Some(slot) = candidates.get_mut(index)
+        {
+            slot.push(vertex);
+        }
+        Some(())
+    };
 
     for [a, b] in [[hole[0], hole[1]], [hole[1], hole[2]], [hole[2], hole[0]]] {
-        let edge = boundary_edges[&nanite_edge_key(a, b)];
-        for vertex in edge {
-            let canonical = canonical_vertices[vertex as usize];
-            if let Some(index) = hole_index(canonical) {
-                candidates[index].push(vertex);
-            }
+        let edge = boundary_edges.get(&nanite_edge_key(a, b))?;
+        for &vertex in edge {
+            add(vertex)?;
         }
     }
     if let Some(placeholder) = placeholder {
         for &vertex in placeholder {
-            let canonical = canonical_vertices[vertex as usize];
-            if let Some(index) = hole_index(canonical) {
-                candidates[index].push(vertex);
-            }
+            add(vertex)?;
         }
     }
     for candidates in &mut candidates {
@@ -481,29 +489,26 @@ fn select_nanite_hole_vertices(
         candidates.dedup();
     }
 
-    let mut best = [candidates[0][0], candidates[1][0], candidates[2][0]];
+    let [first_a, first_b, first_c] = &candidates;
+    let mut best = [*first_a.first()?, *first_b.first()?, *first_c.first()?];
+    // Each hole edge's boundary vertices, oriented to the hole's corners.
+    let mut expected = Vec::with_capacity(3);
+    for (left, right) in [(hole[0], hole[1]), (hole[1], hole[2]), (hole[2], hole[0])] {
+        let edge = *boundary_edges.get(&nanite_edge_key(left, right))?;
+        let first_is = |corner: u32| canonical_of(edge[0]).map(|canonical| canonical == corner);
+        let expected_left = if first_is(left)? { edge[0] } else { edge[1] };
+        let expected_right = if first_is(right)? { edge[0] } else { edge[1] };
+        expected.push((expected_left, expected_right));
+    }
     let mut best_score = (f32::INFINITY, usize::MAX);
-    for &a in &candidates[0] {
-        for &b in &candidates[1] {
-            for &c in &candidates[2] {
+    for &a in first_a {
+        for &b in first_b {
+            for &c in first_c {
                 let selected = [a, b, c];
                 let mut uv_mismatch = 0.0;
-                for [left, right] in [[0usize, 1usize], [1, 2], [2, 0]] {
-                    let edge = boundary_edges[&nanite_edge_key(hole[left], hole[right])];
-                    let expected_left = if canonical_vertices[edge[0] as usize] == hole[left] {
-                        edge[0]
-                    } else {
-                        edge[1]
-                    };
-                    let expected_right = if canonical_vertices[edge[0] as usize] == hole[right] {
-                        edge[0]
-                    } else {
-                        edge[1]
-                    };
-                    uv_mismatch +=
-                        nanite_uv_distance_squared(vertices, selected[left], expected_left);
-                    uv_mismatch +=
-                        nanite_uv_distance_squared(vertices, selected[right], expected_right);
+                for ((left, right), &(expected_left, expected_right)) in [(a, b), (b, c), (c, a)].into_iter().zip(&expected) {
+                    uv_mismatch += nanite_uv_distance_squared(vertices, left, expected_left);
+                    uv_mismatch += nanite_uv_distance_squared(vertices, right, expected_right);
                 }
                 let placeholder_changes = placeholder.map_or(0, |placeholder| {
                     selected
@@ -519,7 +524,7 @@ fn select_nanite_hole_vertices(
             }
         }
     }
-    best
+    Some(best)
 }
 
 /// Repair the isolated one-triangle boundary loops produced when the Nanite
@@ -528,7 +533,6 @@ fn select_nanite_hole_vertices(
 /// remain untouched. A matching zero-area triangle is replaced where possible.
 /// Unmatched loops are filled only when a large mesh overwhelmingly exhibits
 /// the same decoder failure, which avoids closing an isolated authored opening.
-#[allow(clippy::indexing_slicing, reason = "every corner is one from_nanite kept inside the vertex list (canonical_vertices has one entry per vertex), and cursors and hole indices run within the vectors built here")]
 fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u32>) -> usize {
     if vertices.len() < 3 || indices.len() < 9 {
         return 0;
@@ -551,13 +555,18 @@ fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u
         canonical_vertices.push(canonical);
     }
 
+    // Every corner is one from_nanite kept inside the vertex list, so each
+    // has a canonical id; a corner without one leaves its face alone.
+    let canonical_ids = |triangle: &[u32; 3]| -> Option<[u32; 3]> {
+        let [Some(a), Some(b), Some(c)] = triangle.map(|vertex| canonical_vertices.get(vertex as usize).copied())
+        else {
+            return None;
+        };
+        Some([a, b, c])
+    };
     let mut edges = Vec::<BoundaryEdge>::with_capacity(indices.len());
     for triangle in indices.as_chunks::<3>().0.iter() {
-        let ids = [
-            canonical_vertices[triangle[0] as usize],
-            canonical_vertices[triangle[1] as usize],
-            canonical_vertices[triangle[2] as usize],
-        ];
+        let Some(ids) = canonical_ids(triangle) else { continue };
         if ids[0] == ids[1]
             || ids[1] == ids[2]
             || ids[0] == ids[2]
@@ -582,21 +591,16 @@ fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u
     // the same order every run and extracted files stay byte-reproducible.
     let mut boundary_adjacency = BTreeMap::<u32, Vec<u32>>::new();
     let mut boundary_edge_vertices = HashMap::<u64, [u32; 2]>::new();
-    let mut cursor = 0usize;
-    while cursor < edges.len() {
-        let edge = edges[cursor].key;
-        let mut end = cursor + 1;
-        while end < edges.len() && edges[end].key == edge {
-            end += 1;
-        }
-        if end - cursor == 1 {
+    for run in edges.chunk_by(|left, right| left.key == right.key) {
+        // An edge only one face has is on the boundary.
+        if let [only] = run {
+            let edge = only.key;
             let a = (edge >> 32) as u32;
             let b = edge as u32;
             boundary_adjacency.entry(a).or_default().push(b);
             boundary_adjacency.entry(b).or_default().push(a);
-            boundary_edge_vertices.insert(edge, edges[cursor].vertices);
+            boundary_edge_vertices.insert(edge, only.vertices);
         }
-        cursor = end;
     }
 
     let mut visited = HashSet::<u32>::new();
@@ -610,7 +614,7 @@ fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u
         let mut degree_sum = 0usize;
         while let Some(vertex) = stack.pop() {
             component.push(vertex);
-            let neighbours = &boundary_adjacency[&vertex];
+            let Some(neighbours) = boundary_adjacency.get(&vertex) else { continue };
             degree_sum += neighbours.len();
             for &neighbour in neighbours {
                 if visited.insert(neighbour) {
@@ -618,9 +622,11 @@ fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u
                 }
             }
         }
-        if component.len() == 3 && degree_sum == 6 {
-            component.sort_unstable();
-            holes.push([component[0], component[1], component[2]]);
+        component.sort_unstable();
+        if let &[a, b, c] = component.as_slice()
+            && degree_sum == 6
+        {
+            holes.push([a, b, c]);
         }
     }
     if holes.is_empty() {
@@ -638,46 +644,45 @@ fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u
         if nanite_triangle_area_squared(vertices, triangle) > 1.0e-12 {
             continue;
         }
-        let ids = [
-            canonical_vertices[triangle[0] as usize],
-            canonical_vertices[triangle[1] as usize],
-            canonical_vertices[triangle[2] as usize],
-        ];
+        let Some(ids) = canonical_ids(triangle) else { continue };
         let candidate = [[ids[0], ids[1]], [ids[1], ids[2]], [ids[2], ids[0]]]
             .into_iter()
             .filter(|[a, b]| a != b)
             .find_map(|[a, b]| hole_by_edge.get(&nanite_edge_key(a, b)).copied())
-            .filter(|hole_index| !repaired[*hole_index]);
+            .filter(|&hole_index| repaired.get(hole_index) == Some(&false));
         let Some(hole_index) = candidate else {
             continue;
         };
-        let hole = holes[hole_index];
-        let replacement = select_nanite_hole_vertices(
+        let (Some(&hole), Some(done)) = (holes.get(hole_index), repaired.get_mut(hole_index)) else {
+            continue;
+        };
+        let Some(replacement) = select_nanite_hole_vertices(
             vertices,
             &canonical_vertices,
             hole,
             &boundary_edge_vertices,
             Some(triangle),
-        );
-        triangle.copy_from_slice(&replacement);
-        repaired[hole_index] = true;
+        ) else {
+            continue;
+        };
+        *triangle = replacement;
+        *done = true;
     }
 
     let directly_repaired = repaired.iter().filter(|&&repaired| repaired).count();
     let recover_unmatched = holes.len() >= 16 && directly_repaired * 10 >= holes.len() * 9;
     if recover_unmatched {
-        for (hole_index, hole) in holes.iter().enumerate() {
-            if repaired[hole_index] {
+        for (hole, done) in holes.iter().zip(repaired.iter_mut()) {
+            if *done {
                 continue;
             }
-            indices.extend(select_nanite_hole_vertices(
-                vertices,
-                &canonical_vertices,
-                *hole,
-                &boundary_edge_vertices,
-                None,
-            ));
-            repaired[hole_index] = true;
+            let Some(fill) =
+                select_nanite_hole_vertices(vertices, &canonical_vertices, *hole, &boundary_edge_vertices, None)
+            else {
+                continue;
+            };
+            indices.extend(fill);
+            *done = true;
         }
     }
     repaired.iter().filter(|&&repaired| repaired).count()
