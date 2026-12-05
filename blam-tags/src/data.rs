@@ -390,6 +390,7 @@ impl TagStructData {
         endian: Endian,
         end: u64,
         depth: u32,
+        cache: &mut ReadCache,
     ) -> Result<Self, TagReadError> {
         let tag_struct_header_offset = reader.stream_position()?;
         let tag_struct_header = read_chunk_header(reader, endian)?;
@@ -417,7 +418,7 @@ impl TagStructData {
 
         // tgst with size=0 is a null struct: no sub-chunks follow.
         let sub_chunks = if tag_struct_header.size != 0 {
-            let mut sub_chunks = read_sub_chunks(layout, definition, reader, endian, tag_struct_end, depth)?;
+            let mut sub_chunks = read_sub_chunks(layout, definition, reader, endian, tag_struct_end, depth, cache)?;
 
             // Trailing empty-tgst absorb: the chunk of a zero-byte
             // struct the layout dropped (see `absorb_empty_tgsts`)
@@ -466,13 +467,17 @@ impl TagStructData {
                 }
             }
 
+            // Trailing placeholders grew the list past the capacity
+            // `read_sub_chunks` sized it to.
+            sub_chunks.shrink_to_fit();
             sub_chunks
         } else {
             // Empty tgst (size=0): no sub-chunk bytes on disk, but the
             // struct may still hold fixed-size containers (Array,
             // Struct) that need scaffolding to be navigable via the
-            // API. Same situation as a simple-block element.
-            TagStructData::new_default(layout, definition.index as usize, endian).sub_chunks
+            // API. Same situation as a simple-block element, and as there
+            // the scaffolding is built once per struct and copied.
+            cache.empty_default(layout, definition.index as usize, endian).sub_chunks.clone()
         };
 
         Ok(Self {
@@ -733,6 +738,8 @@ impl TagStructData {
             field_index += 1;
         }
 
+        // Held for as long as the element lives, so no growth slack.
+        sub_chunks.shrink_to_fit();
         Self {
             struct_index: struct_layout.index,
             sub_chunks,
@@ -930,8 +937,13 @@ fn read_sub_chunks<R: Seek + Read>(
     endian: Endian,
     end: u64,
     depth: u32,
+    cache: &mut ReadCache,
 ) -> Result<Vec<TagSubChunkEntry>, TagReadError> {
-    let mut sub_chunks = Vec::new();
+    // One entry per chunk-writing field; only an orphan placeholder (see
+    // `absorb_empty_tgsts`) grows it past that, and the list is trimmed back
+    // below. Millions of these lists stay alive for as long as the tag does,
+    // so growth slack here was a sixth of a large tag's heap.
+    let mut sub_chunks = Vec::with_capacity(cache.entry_count(layout, definition.index as usize));
     let mut field_index = definition.first_field_index as usize;
 
     loop {
@@ -953,7 +965,7 @@ fn read_sub_chunks<R: Seek + Read>(
                     absorb_empty_tgsts(reader, endian, &mut sub_chunks)?;
                 }
 
-                let nested = TagStructData::read(layout, nested_definition, reader, endian, end, depth)?;
+                let nested = TagStructData::read(layout, nested_definition, reader, endian, end, depth, cache)?;
 
                 sub_chunks.push(TagSubChunkEntry {
                     field_index: Some(field_index as u32),
@@ -969,7 +981,7 @@ fn read_sub_chunks<R: Seek + Read>(
 
                 for _ in 0..array_layout.count as usize {
                     let element_sub_chunks =
-                        read_sub_chunks(layout, element_definition, reader, endian, end, depth)?;
+                        read_sub_chunks(layout, element_definition, reader, endian, end, depth, cache)?;
 
                     elements.push(TagStructData {
                         struct_index: element_definition.index,
@@ -987,7 +999,7 @@ fn read_sub_chunks<R: Seek + Read>(
             TagFieldType::Block => {
                 absorb_empty_tgsts(reader, endian, &mut sub_chunks)?;
                 let block_layout = &layout.block_layouts[field.definition as usize];
-                let block_data = TagBlockData::read(layout, block_layout, reader, endian, end, depth + 1)?;
+                let block_data = TagBlockData::read(layout, block_layout, reader, endian, end, depth + 1, cache)?;
 
                 sub_chunks.push(TagSubChunkEntry {
                     field_index: Some(field_index as u32),
@@ -1067,6 +1079,7 @@ fn read_sub_chunks<R: Seek + Read>(
                             endian,
                             outer_end,
                             depth,
+                            cache,
                         )?;
 
                         TagResourceChunk::Exploded {
@@ -1131,7 +1144,66 @@ fn read_sub_chunks<R: Seek + Read>(
         field_index += 1;
     }
 
+    sub_chunks.shrink_to_fit();
     Ok(sub_chunks)
+}
+
+/// What a read works out once per struct definition and reuses for every
+/// instance of it: how many sub-chunk entries an instance holds, and the
+/// scaffolding a size-0 `tgst` stands for. One lives for the whole of a
+/// [`TagBlockData::read`] from the root down, so a block of a million
+/// elements walks its struct's fields once rather than a million times.
+#[derive(Default)]
+pub(crate) struct ReadCache {
+    /// Per struct index: the number of chunk-writing fields, `u32::MAX`
+    /// until worked out.
+    entry_counts: Vec<u32>,
+    /// Per struct index: [`TagStructData::new_default`], once built.
+    empty_defaults: Vec<Option<TagStructData>>,
+}
+
+impl ReadCache {
+    /// How many entries [`read_sub_chunks`] pushes for `struct_index` when
+    /// the stream holds no orphan placeholders: one per field whose type
+    /// writes a chunk of its own (or, for an array, one for the whole array).
+    fn entry_count(&mut self, layout: &TagLayout, struct_index: usize) -> usize {
+        if self.entry_counts.len() <= struct_index {
+            self.entry_counts.resize(layout.struct_layouts.len().max(struct_index + 1), u32::MAX);
+        }
+        if self.entry_counts[struct_index] == u32::MAX {
+            let first = layout.struct_layouts[struct_index].first_field_index as usize;
+            let count = layout.fields[first..]
+                .iter()
+                .take_while(|field| field.field_type != TagFieldType::Terminator)
+                .filter(|field| {
+                    matches!(
+                        field.field_type,
+                        TagFieldType::Struct
+                            | TagFieldType::Array
+                            | TagFieldType::Block
+                            | TagFieldType::TagReference
+                            | TagFieldType::StringId
+                            | TagFieldType::OldStringId
+                            | TagFieldType::Data
+                            | TagFieldType::ApiInterop
+                            | TagFieldType::PageableResource
+                    )
+                })
+                .count();
+            self.entry_counts[struct_index] = count as u32;
+        }
+        self.entry_counts[struct_index] as usize
+    }
+
+    /// The scaffolding of a `struct_index` instance that has no sub-chunks
+    /// on disk, as [`TagStructData::new_default`] builds it.
+    fn empty_default(&mut self, layout: &TagLayout, struct_index: usize, endian: Endian) -> &TagStructData {
+        if self.empty_defaults.len() <= struct_index {
+            self.empty_defaults.resize(layout.struct_layouts.len().max(struct_index + 1), None);
+        }
+        self.empty_defaults[struct_index]
+            .get_or_insert_with(|| TagStructData::new_default(layout, struct_index, endian))
+    }
 }
 
 /// Serialize a vec of sub-chunk entries in stored order. Mirrors
@@ -1295,6 +1367,7 @@ impl TagBlockData {
         endian: Endian,
         end: u64,
         depth: u32,
+        cache: &mut ReadCache,
     ) -> Result<Self, TagReadError> {
         if depth > MAX_BLOCK_NESTING {
             return Err(TagReadError::NestingTooDeep { limit: MAX_BLOCK_NESTING });
@@ -1324,7 +1397,7 @@ impl TagBlockData {
             // Complex block: per-element tgst sub-chunks.
             elements.reserve(block_element_count as usize);
             for _ in 0..block_element_count {
-                elements.push(TagStructData::read(layout, struct_layout, reader, endian, tag_block_end, depth)?);
+                elements.push(TagStructData::read(layout, struct_layout, reader, endian, tag_block_end, depth, cache)?);
             }
         } else {
             // Simple block: raw bytes only, no per-element tgst on disk.
@@ -1336,8 +1409,7 @@ impl TagBlockData {
             // gets the same one, so walk the fields once and copy it — per
             // element, the walk was the most expensive thing a read did.
             if block_element_count > 0 {
-                let scaffold =
-                    TagStructData::new_default(layout, struct_layout.index as usize, endian);
+                let scaffold = cache.empty_default(layout, struct_layout.index as usize, endian).clone();
                 // These elements are built, not read, so their bytes do not
                 // bound them: a zero-size struct costs nothing on disk. Hold
                 // each struct instance to at least one byte of the element
@@ -1903,7 +1975,7 @@ mod orphan_empty_tgst_tests {
 
                 let mut reader = std::io::BufReader::new(std::io::Cursor::new(&spliced));
                 let end = spliced.len() as u64;
-                let read = read_sub_chunks(&layout, &layout.struct_layouts[struct_index], &mut reader, Endian::Le, end, 0)
+                let read = read_sub_chunks(&layout, &layout.struct_layouts[struct_index], &mut reader, Endian::Le, end, 0, &mut super::ReadCache::default())
                     .unwrap_or_else(|e| panic!("{group} struct {struct_index} ({kind:?} first): {e}"));
                 assert!(
                     matches!(read[0].content, TagSubChunkContent::EmptyPlaceholder) && read[0].field_index.is_none(),

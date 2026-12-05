@@ -65,7 +65,15 @@ impl TagStream {
         let block_data_offset = reader.stream_position()?;
 
         let block_data_end = bounded_chunk_end(block_data_offset, block_data_header.size, end, "bdat")?;
-        let tag_block_data = TagBlockData::read(&layout, root_block_layout, reader, endian, block_data_end, 0)?;
+        let tag_block_data = TagBlockData::read(
+            &layout,
+            root_block_layout,
+            reader,
+            endian,
+            block_data_end,
+            0,
+            &mut crate::data::ReadCache::default(),
+        )?;
 
         check_chunk_end(reader, "bdat", block_data_offset, block_data_header.size)?;
 
