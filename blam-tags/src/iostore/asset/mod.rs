@@ -10,7 +10,7 @@
 #![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable))]
 
 pub mod actorx;
-pub mod level;
+pub mod instanced_static_mesh;
 pub mod mesh_sync;
 pub mod nanite;
 pub mod skeletal_mesh;
