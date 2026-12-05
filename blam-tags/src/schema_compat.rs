@@ -998,7 +998,7 @@ impl Builder<'_> {
         let guids = (source.guid(), target.guid());
         let a = wire_fields(source);
         let b = wire_fields(target);
-        let aligned = self.rescue_by_alias(align_by_name(&a, &b), (&guids.0, &guids.1), &a, &b);
+        let aligned = self.rescue_by_alias(&align_by_name(&a, &b), (&guids.0, &guids.1), &a, &b);
         let mut rows = Vec::new();
         for (left, right) in aligned {
             rows.push(match (left, right) {
@@ -1053,7 +1053,7 @@ impl Builder<'_> {
     /// rename down, so this is a record, not an inference.
     fn rescue_by_alias(
         &self,
-        rows: Vec<(Option<usize>, Option<usize>)>,
+        rows: &[(Option<usize>, Option<usize>)],
         guids: (&[u8; 16], &[u8; 16]),
         a: &[WireField<'_>],
         b: &[WireField<'_>],

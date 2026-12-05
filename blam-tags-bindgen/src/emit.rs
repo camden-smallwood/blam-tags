@@ -37,6 +37,10 @@ pub struct Target {
     pub is_manual: bool,
 }
 
+/// Each dunder method's Python name, its Rust trait and the operand pairs
+/// its impls cover.
+type DunderImpls<'a> = BTreeMap<&'a str, (&'a str, Vec<(Mapped, Mapped)>)>;
+
 impl Target {
     /// The Rust path including any concrete generic arguments, for use in
     /// *type* position (`pub blam_tags::math::Bounds<f32>`).
@@ -1587,7 +1591,7 @@ impl<'a> Emitter<'a> {
         target: &Target,
         impls: &HashMap<String, Vec<&Value>>,
     ) -> (String, String, Vec<(String, String)>) {
-        let mut by_dunder: BTreeMap<&str, (&str, Vec<(Mapped, Mapped)>)> = BTreeMap::new();
+        let mut by_dunder: DunderImpls<'_> = BTreeMap::new();
         let mut skips = Vec::new();
 
         for imp in impls.get(&target.id).into_iter().flatten() {

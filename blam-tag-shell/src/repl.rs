@@ -588,11 +588,11 @@ mod tests {
 
     #[test]
     fn get_and_inspect_refuse_an_element_past_the_end() {
-        let mut ctx = with_materials(3);
-        assert!(crate::commands::get::run(&mut ctx, "materials[99]", true, false, false).is_err());
-        assert!(crate::commands::get::run(&mut ctx, "materials[1]", true, false, false).is_ok());
+        let ctx = with_materials(3);
+        assert!(crate::commands::get::run(&ctx, "materials[99]", true, false, false).is_err());
+        assert!(crate::commands::get::run(&ctx, "materials[1]", true, false, false).is_ok());
         let filters = crate::commands::inspect::InspectFilters { names: Vec::new(), excludes: Vec::new(), value: None };
-        assert!(crate::commands::inspect::run(&mut ctx, Some("materials[99]"), false, false, false, &filters).is_err());
+        assert!(crate::commands::inspect::run(&ctx, Some("materials[99]"), false, false, false, &filters).is_err());
     }
 
     #[test]

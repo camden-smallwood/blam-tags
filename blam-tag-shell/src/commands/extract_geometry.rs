@@ -267,7 +267,7 @@ fn run_hlmt(
                         };
                         let path = output_path_for(&out_root, &stem, kind, flat, "jms");
                         write_to(&path, |w| Ok(jms.write(w, jms_version)?))?;
-                        emitted.push((kind, path, format!("[render: JMS]  {}", jms_summary(&jms))));
+                        emitted.push((kind, path, format!("[render: JMS]  {}", jms_summary(jms))));
                     }
                     Force::Ass => {
                         let ass = AssFile::from_render_model(rt)
@@ -378,7 +378,7 @@ fn run_scenario(ctx: &CliContext, output: Option<&str>, flat: bool) -> Result<()
     let loaded = ctx.loaded("extract-geometry")?;
     let scenario_stem = tag_stem(&loaded.path, "scenario");
     let out_root = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let resolver = CtxResolver { ctx: &*ctx };
+    let resolver = CtxResolver { ctx };
     let summary = blam_tags::extract::geometry::scenario_geometry(
         &loaded.tag,
         &resolver,
