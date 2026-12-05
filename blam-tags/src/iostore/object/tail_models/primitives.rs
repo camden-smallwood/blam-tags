@@ -25,10 +25,7 @@ impl<T> TypedBulkArray<T> {
     /// and decoding it anyway would silently produce wrong values.
     pub(super) fn read(r: &mut Reader, what: &str, expect: i32, f: impl Fn(&[u8]) -> T) -> Result<Self> {
         let at = r.o;
-        let element_size =
-            r.b.get(at..at + 4)
-                .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
-                .unwrap_or(0);
+        let element_size = crate::io::slice::i32_at(r.b, at, crate::io::Endian::Le).unwrap_or(0);
         let count = read_bulk_array(r, what)?;
         if count > 0 && element_size != expect {
             bail!("{what} has {count} elements of {element_size} bytes, expected {expect}");
