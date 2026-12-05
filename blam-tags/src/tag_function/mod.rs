@@ -1404,13 +1404,6 @@ impl BlobFunction {
         &self.editor_data
     }
 
-    /// The 32-byte header, serialized (preserves flags, color graph type,
-    /// colors, exclusion, clamp range). Used by [`TagFunctionEditor`] to
-    /// carry unrelated header bytes across a rebuild.
-    pub(crate) fn header_bytes(&self) -> [u8; 32] {
-        self.header().to_bytes()
-    }
-
     /// On-disk compact bytes for graph `slot` (0 = primary, 1 = ranged
     /// second). Used by [`TagFunctionEditor`] to rebuild typed-compact edits.
     pub(crate) fn graph_compact_bytes(&self, slot: usize) -> Option<Vec<u8>> {
