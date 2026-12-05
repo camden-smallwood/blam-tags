@@ -218,7 +218,8 @@ pub fn skeletal_mesh_to_jms(mesh: &SkeletalMesh, material_names: &[String]) -> J
         let end = start
             .saturating_add(section.num_triangles as usize * 3)
             .min(mesh.indices.len());
-        for triangle in mesh.indices[start.min(mesh.indices.len())..end].as_chunks::<3>().0.iter() {
+        let indices = mesh.indices.get(start.min(mesh.indices.len())..end).unwrap_or_default();
+        for triangle in indices.as_chunks::<3>().0.iter() {
             if is_writable_face(triangle, mesh.vertices.len()) {
                 triangles.push(JmsTriangle {
                     material,
@@ -337,7 +338,7 @@ fn write_common<W: Write>(
             .first_index
             .saturating_add(section.index_count)
             .min(indices.len());
-        for &index in &indices[section.first_index.min(indices.len())..end] {
+        for &index in indices.get(section.first_index.min(indices.len())..end).unwrap_or_default() {
             if let Some(material) = wedge_material.get_mut(index as usize) {
                 *material = section.material;
             }
@@ -347,7 +348,7 @@ fn write_common<W: Write>(
     for (index, uv) in uvs.iter().enumerate() {
         writer.write_all(&(index as i32).to_le_bytes())?;
         floats(writer, uv)?;
-        writer.write_all(&[wedge_material[index], 0])?;
+        writer.write_all(&[wedge_material.get(index).copied().unwrap_or(0), 0])?;
         writer.write_all(&0i16.to_le_bytes())?;
     }
 
@@ -358,7 +359,9 @@ fn write_common<W: Write>(
                 .first_index
                 .saturating_add(section.index_count)
                 .min(indices.len());
-            indices[section.first_index.min(indices.len())..end]
+            indices
+                .get(section.first_index.min(indices.len())..end)
+                .unwrap_or_default()
                 .as_chunks::<3>().0.iter()
                 .filter(move |face| is_writable_face(face, positions.len()))
                 .map(move |face| ([face[1], face[0], face[2]], section.material))
@@ -484,7 +487,9 @@ fn fixed_string<W: Write>(writer: &mut W, value: &str, length: usize) -> Result<
     let mut bytes = vec![0u8; length];
     let source = value.as_bytes();
     let count = source.len().min(length.saturating_sub(1));
-    bytes[..count].copy_from_slice(&source[..count]);
+    for (to, from) in bytes.iter_mut().zip(source).take(count) {
+        *to = *from;
+    }
     writer.write_all(&bytes)?;
     Ok(())
 }

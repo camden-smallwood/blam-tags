@@ -90,7 +90,7 @@ impl EventCookedData {
 
     /// Whether the event is non-localized (its only language is `SFX`).
     pub fn is_sfx(&self) -> bool {
-        self.languages.len() == 1 && self.languages[0].eq_ignore_ascii_case("SFX")
+        matches!(self.languages.as_slice(), [only] if only.eq_ignore_ascii_case("SFX"))
     }
 }
 
@@ -162,8 +162,9 @@ fn locate_cooked_struct(
     usmap: &Usmap,
 ) -> Option<PropertyBlock> {
     for off in 0..PROBE_WINDOW.min(export.len()) {
+        let Some(rest) = export.get(off..) else { continue };
         let Ok(props) =
-            read_export_struct(&export[off..], names, usmap, "WwiseLocalizedEventCookedData")
+            read_export_struct(rest, names, usmap, "WwiseLocalizedEventCookedData")
         else {
             continue;
         };

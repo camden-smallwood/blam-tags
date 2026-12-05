@@ -120,7 +120,13 @@ pub(super) fn read_position_buffer(r: &mut MeshReader) -> Result<Vec<[f32; 3]>> 
         .as_chunks::<12>()
         .0
         .iter()
-        .map(|p| [0, 4, 8].map(|o| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]])))
+        .map(|p| {
+            [
+                f32::from_le_bytes([p[0], p[1], p[2], p[3]]),
+                f32::from_le_bytes([p[4], p[5], p[6], p[7]]),
+                f32::from_le_bytes([p[8], p[9], p[10], p[11]]),
+            ]
+        })
         .collect())
 }
 
@@ -182,12 +188,12 @@ pub(super) fn decode_normal(tan: &[u8], v: usize, elem: usize, high: bool) -> Op
     let base = v.checked_mul(elem)?;
     if high {
         // FPackedRGBA16N: TangentX(8) + TangentZ(8), each 4×u16 → [-1,1].
-        let z = tan.get(base.checked_add(8)?..base.checked_add(14)?)?;
-        let c = |o: usize| ((u16::from_le_bytes([z[o], z[o + 1]]) ^ 0x8000) as f32 / 32767.5) - 1.0;
-        Some(normalize([c(0), c(2), c(4)]))
+        let z = tan.get(base.checked_add(8)?..)?.first_chunk::<6>()?;
+        let c = |lo: u8, hi: u8| ((u16::from_le_bytes([lo, hi]) ^ 0x8000) as f32 / 32767.5) - 1.0;
+        Some(normalize([c(z[0], z[1]), c(z[2], z[3]), c(z[4], z[5])]))
     } else {
         // FPackedNormal: TangentX(4) + TangentZ(4), each 4×u8.
-        let z = tan.get(base.checked_add(4)?..base.checked_add(7)?)?;
+        let z = tan.get(base.checked_add(4)?..)?.first_chunk::<3>()?;
         Some(normalize([packed_component(z[0]), packed_component(z[1]), packed_component(z[2])]))
     }
 }
@@ -197,10 +203,10 @@ pub(super) fn decode_normal(tan: &[u8], v: usize, elem: usize, high: bool) -> Op
 pub(super) fn decode_uv(uv: &[u8], item: usize, elem: usize) -> Option<[f32; 2]> {
     let base = item.checked_mul(elem)?;
     if elem == 4 {
-        let b = uv.get(base..base.checked_add(4)?)?;
+        let b = uv.get(base..)?.first_chunk::<4>()?;
         Some([f16::from_le_bytes([b[0], b[1]]).to_f32(), f16::from_le_bytes([b[2], b[3]]).to_f32()])
     } else {
-        let b = uv.get(base..base.checked_add(8)?)?;
+        let b = uv.get(base..)?.first_chunk::<8>()?;
         Some([
             f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             f32::from_le_bytes([b[4], b[5], b[6], b[7]]),

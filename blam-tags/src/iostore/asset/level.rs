@@ -99,7 +99,7 @@ fn read_transforms_at(tail: &[u8], at: usize, count: usize) -> Option<Vec<Instan
     let mut transforms = Vec::with_capacity(count);
     for bytes in array.as_chunks::<MATRIX_STRIDE>().0 {
         let elements = bytes.as_chunks::<8>().0;
-        let matrix: InstanceTransform = std::array::from_fn(|element| f64::from_le_bytes(elements[element]));
+        let matrix: InstanceTransform = std::array::from_fn(|element| elements.get(element).map_or(0.0, |bytes| f64::from_le_bytes(*bytes)));
         if !is_affine(&matrix) {
             return None;
         }

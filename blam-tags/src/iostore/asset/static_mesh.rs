@@ -116,9 +116,9 @@ impl StaticMesh {
 
     /// Convert a decoded [`super::nanite::NaniteMesh`] into a `StaticMesh`.
     pub fn from_nanite(mesh: &super::nanite::NaniteMesh) -> Self {
-        let mut vertices: Vec<StaticVertex> = (0..mesh.positions.len())
-            .map(|i| StaticVertex {
-                position: mesh.positions[i],
+        let mut vertices: Vec<StaticVertex> = mesh.positions.iter().enumerate()
+            .map(|(i, &position)| StaticVertex {
+                position,
                 normal: *mesh.normals.get(i).unwrap_or(&[0.0; 3]),
                 uv: *mesh.uvs.get(i).unwrap_or(&[0.0; 2]),
             })
@@ -254,12 +254,13 @@ fn nanite_edge_key(a: u32, b: u32) -> u64 {
 }
 
 #[inline]
-fn nanite_triangle_area_squared(vertices: &[StaticVertex], triangle: &[u32]) -> f32 {
-    let [a, b, c] = [
-        vertices[triangle[0] as usize].position,
-        vertices[triangle[1] as usize].position,
-        vertices[triangle[2] as usize].position,
-    ];
+fn nanite_triangle_area_squared(vertices: &[StaticVertex], triangle: &[u32; 3]) -> f32 {
+    // A corner outside the vertex list (from_nanite filters those out) reads
+    // as a zero-area face, which every caller leaves alone.
+    let [Some(a), Some(b), Some(c)] = triangle.map(|index| vertices.get(index as usize).map(|vertex| vertex.position))
+    else {
+        return 0.0;
+    };
     let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
     let cross = [
@@ -272,18 +273,21 @@ fn nanite_triangle_area_squared(vertices: &[StaticVertex], triangle: &[u32]) -> 
 
 #[inline]
 fn nanite_uv_distance_squared(vertices: &[StaticVertex], a: u32, b: u32) -> f32 {
-    let a = vertices[a as usize].uv;
-    let b = vertices[b as usize].uv;
+    let (Some(a), Some(b)) = (vertices.get(a as usize), vertices.get(b as usize)) else {
+        return f32::INFINITY;
+    };
+    let (a, b) = (a.uv, b.uv);
     let du = a[0] - b[0];
     let dv = a[1] - b[1];
     du * du + dv * dv
 }
 
 fn interpolate_nanite_vertex(a: &StaticVertex, b: &StaticVertex, t: f32) -> StaticVertex {
-    let position =
-        std::array::from_fn(|axis| a.position[axis] + (b.position[axis] - a.position[axis]) * t);
-    let mut normal =
-        std::array::from_fn(|axis| a.normal[axis] + (b.normal[axis] - a.normal[axis]) * t);
+    let lerp = |from: &mut f32, to: f32| *from += (to - *from) * t;
+    let mut position = a.position;
+    position.iter_mut().zip(b.position).for_each(|(from, to)| lerp(from, to));
+    let mut normal = a.normal;
+    normal.iter_mut().zip(b.normal).for_each(|(from, to)| lerp(from, to));
     let normal_length = normal
         .iter()
         .map(|component| component * component)
@@ -294,7 +298,8 @@ fn interpolate_nanite_vertex(a: &StaticVertex, b: &StaticVertex, t: f32) -> Stat
             *component /= normal_length;
         }
     }
-    let uv = std::array::from_fn(|axis| a.uv[axis] + (b.uv[axis] - a.uv[axis]) * t);
+    let mut uv = a.uv;
+    uv.iter_mut().zip(b.uv).for_each(|(from, to)| lerp(from, to));
     StaticVertex {
         position,
         normal,
@@ -302,6 +307,7 @@ fn interpolate_nanite_vertex(a: &StaticVertex, b: &StaticVertex, t: f32) -> Stat
     }
 }
 
+#[allow(clippy::indexing_slicing, reason = "axis is 0 or 1, from split_nanite_negative_uv_wraps's [0, 1], and uv is a [f32; 2]")]
 fn clip_nanite_uv_polygon(
     polygon: &[StaticVertex],
     axis: usize,
@@ -356,7 +362,7 @@ const MAX_NEGATIVE_UV_BANDS: f32 = 64.0;
 fn negative_wrap_span(vertices: &[StaticVertex], triangle: &[u32; 3], axis: usize) -> Option<(f32, f32)> {
     let (minimum, maximum) = triangle
         .iter()
-        .map(|&index| vertices[index as usize].uv[axis])
+        .filter_map(|&index| vertices.get(index as usize)?.uv.get(axis).copied())
         .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), uv| (low.min(uv), high.max(uv)));
     let wraps = minimum.is_finite()
         && maximum.is_finite()
@@ -388,9 +394,11 @@ fn split_nanite_negative_uv_wraps(
             indices.extend_from_slice(triangle);
             continue;
         }
-        let source =
-            [triangle[0], triangle[1], triangle[2]].map(|index| vertices[index as usize].clone());
-        let mut polygons = vec![source.to_vec()];
+        let [Some(a), Some(b), Some(c)] = triangle.map(|index| vertices.get(index as usize).cloned()) else {
+            indices.extend_from_slice(triangle);
+            continue;
+        };
+        let mut polygons = vec![vec![a, b, c]];
         let mut split = false;
 
         for (axis, span) in spans.into_iter().enumerate() {
@@ -411,7 +419,9 @@ fn split_nanite_negative_uv_wraps(
                         continue;
                     }
                     for vertex in &mut clipped {
-                        vertex.uv[axis] -= lower;
+                        if let Some(uv) = vertex.uv.get_mut(axis) {
+                            *uv -= lower;
+                        }
                     }
                     banded.push(clipped);
                 }
@@ -438,6 +448,7 @@ fn split_nanite_negative_uv_wraps(
     split_triangles
 }
 
+#[allow(clippy::indexing_slicing, reason = "every vertex is a triangle corner from_nanite kept inside the vertex list, and every edge and hole comes from the boundary repair_nanite_triangular_holes built from them, so each hole corner has candidates")]
 fn select_nanite_hole_vertices(
     vertices: &[StaticVertex],
     canonical_vertices: &[u32],
@@ -517,6 +528,7 @@ fn select_nanite_hole_vertices(
 /// remain untouched. A matching zero-area triangle is replaced where possible.
 /// Unmatched loops are filled only when a large mesh overwhelmingly exhibits
 /// the same decoder failure, which avoids closing an isolated authored opening.
+#[allow(clippy::indexing_slicing, reason = "every corner is one from_nanite kept inside the vertex list (canonical_vertices has one entry per vertex), and cursors and hole indices run within the vectors built here")]
 fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u32>) -> usize {
     if vertices.len() < 3 || indices.len() < 9 {
         return 0;

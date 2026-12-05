@@ -216,12 +216,11 @@ impl<'a> LmhStreamReader<'a> {
             }
         }
 
-        let mut value = [0i32; 4];
-        for i in 0..count {
-            value[i] = decode_zigzag(packed[i]) + prev[i];
-        }
         // Components beyond `count` carry the previous value forward unchanged.
-        value[count..4].copy_from_slice(&prev[count..4]);
+        let mut value = *prev;
+        for (component, &word) in value.iter_mut().zip(&packed).take(count) {
+            *component += decode_zigzag(word);
+        }
         *prev = value;
         value
     }
@@ -594,7 +593,8 @@ impl Cluster {
         cluster_index: u32,
         tri_index: u32,
     ) -> (u32, u32, u32) {
-        let cdh = page.cluster_disk_headers[cluster_index as usize];
+        // Parse builds one disk header per cluster.
+        let cdh = page.cluster_disk_headers.get(cluster_index as usize).copied().unwrap_or_default();
         let dword_index = tri_index >> 5;
         let bit_index = tri_index & 31;
 
@@ -731,8 +731,10 @@ impl Cluster {
     /// ref/non-ref vertex classification, and all non-ref vertices. Ref
     /// vertices are left `None` for the same-page and cross-page resolution
     /// passes.
+    #[allow(clippy::indexing_slicing, reason = "group_refs_prev is indexed by (vertex_index >> 5) >> 2, at most 1 for the 256 vertices parse allows a cluster; acc and the bank triples by 0..3; the UV tables are [_; MAX_UVS] indexed below num_uvs.min(MAX_UVS)")]
     pub fn decode(&self, data: &[u8], page: &Page, cluster_index: u32) -> DecodedCluster {
-        let cdh = page.cluster_disk_headers[cluster_index as usize];
+        // Parse builds one disk header per cluster.
+        let cdh = page.cluster_disk_headers.get(cluster_index as usize).copied().unwrap_or_default();
 
         // --- triangle indices (with the canonical winding rotation) ---
         let mut tri_indices = Vec::with_capacity(self.num_tris as usize);
@@ -931,8 +933,14 @@ impl Cluster {
                 v.uvs[i] = unpack_tex_coord(packed, &uv_ranges[i]);
             }
 
-            let vertex_index = group_non_ref_to_vertex[nr as usize] as usize;
-            vertices[vertex_index] = Some(v);
+            // Each slot holds a vertex index below num_verts, the length of
+            // `vertices`.
+            if let Some(slot) = group_non_ref_to_vertex
+                .get(nr as usize)
+                .and_then(|&vertex_index| vertices.get_mut(vertex_index as usize))
+            {
+                *slot = Some(v);
+            }
         }
 
         DecodedCluster {
@@ -971,7 +979,8 @@ impl Page {
         cluster_index: usize,
         group_ref_to_vertex: &[u32],
     ) -> Vec<VertexRef> {
-        let cdh = self.cluster_disk_headers[cluster_index];
+        // Parse builds one disk header per cluster.
+        let cdh = self.cluster_disk_headers.get(cluster_index).copied().unwrap_or_default();
         let base = self.disk_header_offset + cdh.vertex_ref_data_offset as usize;
         let coded_base = base + self.disk_header.num_vertex_refs as usize;
         // Bounded by the destinations the cluster decode actually built.
@@ -979,8 +988,7 @@ impl Page {
         let mut out = Vec::with_capacity(count);
         let mut prev_ref = 0i32;
         // `r` offsets into the page data as well.
-        #[allow(clippy::needless_range_loop)]
-        for r in 0..count {
+        for (r, &dest) in group_ref_to_vertex.iter().enumerate().take(count) {
             let page_cluster_index = read_u8(data, base + r) as usize;
             let page_cluster_data = read_u32(
                 data,
@@ -995,7 +1003,7 @@ impl Page {
             let temp = decode_zigzag(coded as u32) + prev_ref;
             prev_ref = temp;
             out.push(VertexRef {
-                dest: group_ref_to_vertex[r],
+                dest,
                 parent_page_index,
                 src_cluster,
                 src_vertex: (temp as u8) as u32,
@@ -1016,11 +1024,16 @@ pub struct DecodedPage {
 
 /// Decode every cluster in a page and resolve same-page vertex references.
 pub fn decode_page(data: &[u8], page: &Page) -> DecodedPage {
-    let clusters: Vec<DecodedCluster> = (0..page.clusters.len())
-        .map(|i| page.clusters[i].decode(data, page, i as u32))
+    let clusters: Vec<DecodedCluster> = page
+        .clusters
+        .iter()
+        .enumerate()
+        .map(|(i, cluster)| cluster.decode(data, page, i as u32))
         .collect();
-    let refs: Vec<Vec<VertexRef>> = (0..page.clusters.len())
-        .map(|i| page.vertex_refs(data, i, &clusters[i].group_ref_to_vertex))
+    let refs: Vec<Vec<VertexRef>> = clusters
+        .iter()
+        .enumerate()
+        .map(|(i, cluster)| page.vertex_refs(data, i, &cluster.group_ref_to_vertex))
         .collect();
     let pos_scales: Vec<f32> = page.clusters.iter().map(|c| c.pos_scale).collect();
     let mut dp = DecodedPage {
@@ -1038,14 +1051,19 @@ impl DecodedPage {
     fn resolve_same_page(&mut self) {
         for _ in 0..16 {
             let mut changed = false;
-            for ci in 0..self.clusters.len() {
-                let pos_scale = self.pos_scales[ci];
-                for r in 0..self.refs[ci].len() {
-                    let vr = self.refs[ci][r];
+            // decode_page builds one pos_scale and one ref list per cluster.
+            for (ci, (refs, &pos_scale)) in self.refs.iter().zip(&self.pos_scales).enumerate() {
+                for &vr in refs {
                     if vr.parent_page_index != 0 {
                         continue; // cross-page, resolved once the source page is loaded
                     }
-                    if self.clusters[ci].vertices[vr.dest as usize].is_some() {
+                    // A destination is a vertex index the cluster decode built.
+                    let resolved = self
+                        .clusters
+                        .get(ci)
+                        .and_then(|c| c.vertices.get(vr.dest as usize))
+                        .is_none_or(Option::is_some);
+                    if resolved {
                         continue;
                     }
                     let src = self
@@ -1061,8 +1079,12 @@ impl DecodedPage {
                             nv.raw_pos[2] as f32 * pos_scale,
                         ];
                         nv.is_ref = true;
-                        self.clusters[ci].vertices[vr.dest as usize] = Some(nv);
-                        changed = true;
+                        if let Some(slot) =
+                            self.clusters.get_mut(ci).and_then(|c| c.vertices.get_mut(vr.dest as usize))
+                        {
+                            *slot = Some(nv);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1283,26 +1305,35 @@ pub fn decode_nanite(uasset: &[u8], ubulk: &[u8], res: &NaniteResources) -> Nani
     for _ in 0..32 {
         let mut changed = false;
         for pi in 0..pages.len() {
-            let (deps_start, deps_num, n_clusters) = match &pages[pi] {
-                Some(b) => (
-                    res.streaming_states[pi].deps_start as usize,
-                    res.streaming_states[pi].deps_num as usize,
-                    b.decoded.clusters.len(),
-                ),
-                None => continue,
+            // `pages` holds one entry per streaming state.
+            let (Some(Some(bundle)), Some(state)) = (pages.get(pi), res.streaming_states.get(pi)) else {
+                continue;
             };
-            for ci in 0..n_clusters {
-                let pos_scale = pages[pi].as_ref().unwrap().page.clusters[ci].pos_scale;
-                let refs = pages[pi].as_ref().unwrap().decoded.refs[ci].clone();
+            let deps_start = state.deps_start as usize;
+            let deps_num = state.deps_num as usize;
+            // decode_page builds one ref list per cluster of the page.
+            let pending: Vec<(usize, f32, Vec<VertexRef>)> = bundle
+                .page
+                .clusters
+                .iter()
+                .zip(&bundle.decoded.refs)
+                .enumerate()
+                .map(|(ci, (cluster, refs))| (ci, cluster.pos_scale, refs.clone()))
+                .collect();
+            for (ci, pos_scale, refs) in pending {
                 for vr in refs {
                     if vr.parent_page_index == 0 {
                         continue;
                     }
-                    // Already resolved?
-                    if pages[pi].as_ref().unwrap().decoded.clusters[ci].vertices
-                        [vr.dest as usize]
-                        .is_some()
-                    {
+                    // Already resolved? (A destination is a vertex index the
+                    // cluster decode built.)
+                    let resolved = pages
+                        .get(pi)
+                        .and_then(Option::as_ref)
+                        .and_then(|b| b.decoded.clusters.get(ci))
+                        .and_then(|c| c.vertices.get(vr.dest as usize))
+                        .is_none_or(Option::is_some);
+                    if resolved {
                         continue;
                     }
                     // A parent past this page's own dependency list would
@@ -1329,9 +1360,15 @@ pub fn decode_nanite(uasset: &[u8], ubulk: &[u8], res: &NaniteResources) -> Nani
                             nv.raw_pos[2] as f32 * pos_scale,
                         ];
                         nv.is_ref = true;
-                        pages[pi].as_mut().unwrap().decoded.clusters[ci].vertices
-                            [vr.dest as usize] = Some(nv);
-                        changed = true;
+                        if let Some(slot) = pages
+                            .get_mut(pi)
+                            .and_then(Option::as_mut)
+                            .and_then(|b| b.decoded.clusters.get_mut(ci))
+                            .and_then(|c| c.vertices.get_mut(vr.dest as usize))
+                        {
+                            *slot = Some(nv);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1347,11 +1384,11 @@ pub fn decode_nanite(uasset: &[u8], ubulk: &[u8], res: &NaniteResources) -> Nani
         ..NaniteMesh::default()
     };
     for bundle in pages.iter().flatten() {
-        for (ci, cl) in bundle.page.clusters.iter().enumerate() {
+        // decode_page decodes one cluster per page cluster.
+        for (cl, dc) in bundle.page.clusters.iter().zip(&bundle.decoded.clusters) {
             if cl.flags & CLUSTER_FLAG_FULL_LEAF == 0 {
                 continue;
             }
-            let dc = &bundle.decoded.clusters[ci];
             let base = mesh.positions.len() as u32;
             for v in &dc.vertices {
                 match v {
