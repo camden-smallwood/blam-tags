@@ -277,6 +277,14 @@ pub struct TagLayout {
     /// schema. Deliberately additive — it changes no size, field list or offset,
     /// so a tag still builds byte-for-byte the way the kits write it.
     pub tmpl_holes: Vec<TagTemplateHole>,
+    /// Whether any struct is tagged ([`Self::struct_tags`] non-zero): a
+    /// tagged inline struct carries its own version in a header, so an
+    /// older Halo 2 tag can store it at another size than this layout gives
+    /// it, and every later field moves. With none, a struct's bytes are
+    /// exactly the layout's sizes and field offsets, so a field read skips
+    /// the walk that measures inline structs. Computed where the layout is
+    /// built from `struct_tags`, which nothing changes afterwards.
+    pub(crate) has_versioned_structs: bool,
 }
 
 /// One `tmpl` custom hole: where it sits, what template fills it, how wide.
@@ -864,6 +872,7 @@ impl TagLayout {
             tmpl_holes: Vec::new(),
             // MCC tags are single-version (no on-disk FieldSet selection).
             struct_version_table: Vec::new(),
+            has_versioned_structs: false,
         };
 
         //================================================================================
@@ -1461,5 +1470,30 @@ mod tests {
             .find(|field| field.field_type == TagFieldType::LongInteger)
             .expect("a long integer");
         assert_eq!(integer.byte_width(&layout), 4);
+    }
+
+    /// Only a layout with a tagged struct can store a struct at another size
+    /// than it gives it, so only that one makes a field read measure inline
+    /// structs. An MCC layout has none, from its JSON or read back from a
+    /// `blay`; a Halo 2 `damage_effect` has one (its `MAPP` functions);
+    /// a Halo 2 `color_table` has none and takes the fast path too.
+    #[test]
+    fn only_a_layout_with_a_tagged_struct_has_versioned_structs() {
+        let mcc = TagLayout::from_json(crate::test_kits::definition("halo3_mcc/biped.json")).expect("H3 biped layout");
+        assert!(!mcc.has_versioned_structs);
+        let mut bytes = Vec::new();
+        mcc.write(&mut bytes).expect("write");
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
+        let read = TagLayout::read(&mut reader, Endian::Le).expect("the written layout reads back");
+        assert!(!read.has_versioned_structs);
+
+        let h2 = TagLayout::from_json(crate::test_kits::definition("halo2_mcc/damage_effect.json"))
+            .expect("H2 damage_effect layout");
+        assert!(h2.struct_tags.iter().any(|tag| *tag != 0), "the premise: a tagged struct");
+        assert!(h2.has_versioned_structs);
+
+        let untagged = TagLayout::from_json(crate::test_kits::definition("halo2_mcc/color_table.json"))
+            .expect("H2 color_table layout");
+        assert!(!untagged.has_versioned_structs);
     }
 }

@@ -551,7 +551,15 @@ impl TagStructData {
 
     /// How much further on the inline structs ahead of `field_index` end up
     /// than the layout has them.
+    ///
+    /// Only a tagged struct can be stored at another size than the layout
+    /// gives it (an untagged one is sized as its own `struct_index`, so it
+    /// adds only what its own inline structs add), so a layout with none
+    /// has no growth anywhere and skips the walk.
     fn inline_growth(&self, layout: &TagLayout, field_index: usize) -> isize {
+        if !layout.has_versioned_structs {
+            return 0;
+        }
         let mut growth = 0;
         for entry in &self.sub_chunks {
             let (Some(at), TagSubChunkContent::Struct(nested)) = (entry.field_index, &entry.content) else {
