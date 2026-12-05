@@ -3,8 +3,8 @@
 //! A JMS stores an unshared triangle soup: every triangle carries three
 //! fresh vertices, so a cube arrives as 36 vertices rather than 8.
 //! `tool.exe` welds them, and welding is not an optimisation here — it
-//! decides the vertex count, which decides whether a section fits inside
-//! the 32,767-vertex limit. Measured over 86 shipped models, welding
+//! decides the vertex count, which decides whether a mesh fits inside
+//! the 65,535 vertices a mesh can index. Measured over 86 shipped models, welding
 //! removes about two thirds: 2,453,466 source vertices become 844,997.
 //!
 //! # Two passes, in this order
@@ -167,7 +167,7 @@
 //! vertex count on the corpus.
 //!
 //! **This does not make a tag invalid.** Any correct weld produces valid
-//! geometry; the count only decides how close to the 32,767-per-section
+//! geometry; the count only decides how close to the 65,535-per-mesh
 //! limit a mesh lands. It is recorded because a reader comparing output
 //! against a shipped tag will see it.
 
@@ -303,13 +303,9 @@ pub fn weld(vertices: &[WeldVertex], tol: &WeldTolerances) -> Welded {
 /// Either may be empty, which means "none" and "unknown" respectively;
 /// an empty `sections` skips the second pass entirely.
 ///
-/// **The precise flag is not currently derived from anything.** The JMS
-/// symbol run on a material name becomes a bitmask where bit *i* is the
-/// *i*th entry of `%#?!@*$^-&=.;)><|~({}['` (`sub_14010FDA0`, table at
-/// `0x140FBA568`), and it is stored at `material+36`. The flag the
-/// welder tests is `material+8` bit 3, and the mapping between the two
-/// was not located — so callers pass `precise` themselves or leave it
-/// empty rather than have this guess which symbol means precise.
+/// The caller derives `precise` from the materials, as the module docs
+/// describe (a trailing or leading `)` run, through
+/// [`crate::jms_split::material_is_precise`]); `render_import` does.
 pub fn weld_sectioned(
     vertices: &[WeldVertex],
     tol: &WeldTolerances,
@@ -504,7 +500,9 @@ fn merge_points(
             'search: for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
-                        let Some(bucket) = grid.get(&(kx + dx, ky + dy, kz + dz)) else { continue };
+                        // A huge or infinite coordinate saturates its cell key
+                        // at i64's ends, where a plain `+ 1` would overflow.
+                        let Some(bucket) = grid.get(&(kx.saturating_add(dx), ky.saturating_add(dy), kz.saturating_add(dz))) else { continue };
                         for &q in bucket {
                             if !alive[q as usize] {
                                 continue;
@@ -621,6 +619,15 @@ mod tests {
             influences: vec![(0, 1.0)],
             color: None,
         }
+    }
+
+    /// A coordinate too big for its cell key to fit an i64 saturates the
+    /// key; probing the cells around it must not overflow.
+    #[test]
+    fn a_coordinate_past_the_cell_range_welds_without_overflowing() {
+        let a = v([3.0e38, 0.0, 0.0], [0.0, 0.0, 1.0], [0.5, 0.5]);
+        let welded = weld(&[a.clone(), a], &WeldTolerances::precise());
+        assert_eq!(welded.vertices.len(), 1);
     }
 
     #[test]

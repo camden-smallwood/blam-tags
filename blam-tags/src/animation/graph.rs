@@ -256,7 +256,7 @@ impl GraphAction {
 /// (`graph_index = -1`, `animation` indexes into our own
 /// [`super::Animation::iter`]) or inherited (positive `graph_index`
 /// references a parent animation_graph chain entry).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct GraphActionAnimation {
     /// `graph_index` — -1 = local. Otherwise an index into the parent
     /// graph chain (Halo's animation inheritance system).
@@ -264,6 +264,14 @@ pub struct GraphActionAnimation {
     /// `animation` — block index into `definitions/animations[]`.
     /// `-1` if no animation is bound.
     pub animation_index: i16,
+}
+
+/// No animation bound: the `-1` sentinels, so that an action whose
+/// `animation` struct is missing does not read as local animation 0.
+impl Default for GraphActionAnimation {
+    fn default() -> Self {
+        Self { graph_index: -1, animation_index: -1 }
+    }
 }
 
 impl GraphActionAnimation {
@@ -282,7 +290,7 @@ impl GraphActionAnimation {
 }
 
 /// One transition between two states — a transition animation
-/// (e.g. "idle_to_run") referenced by source + destination state names.
+/// (e.g. "idle_to_run"). Only the destination state is kept.
 #[derive(Debug, Clone, Default)]
 pub struct GraphTransition {
     /// `state name` — destination state.
@@ -328,4 +336,16 @@ where
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_animation_reads_as_none_bound_not_animation_zero() {
+        let a = GraphActionAnimation::default();
+        assert_eq!((a.graph_index, a.animation_index), (-1, -1));
+        assert_eq!(GraphAction::default().animation.animation_index, -1);
+    }
 }

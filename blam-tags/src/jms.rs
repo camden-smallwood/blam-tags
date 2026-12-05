@@ -257,7 +257,8 @@ pub struct JmsBox {
     pub height: f32,
 }
 
-/// JMS capsule (Halo "pill"). Anchored at the bottom-cap center.
+/// JMS capsule (Halo "pill"). Anchored at the tip of the bottom cap, one
+/// radius below the bottom sphere's centre along the pill's axis.
 #[derive(Debug, Clone)]
 pub struct JmsCapsule {
     pub name: String,
@@ -657,7 +658,8 @@ impl JmsFile {
         // placement — no UE skeletal-mesh bind pose needed.
         for part in static_parts {
             let bone = name_to_node.get(&part.bone_name.to_ascii_lowercase()).copied().unwrap_or(0);
-            let bnode = &world_nodes[bone as usize];
+            // A skeleton with no nodes has no bone to bake the part at.
+            let bnode = world_nodes.get(bone as usize).ok_or(JmsError::MissingField("nodes"))?;
             let brot = bnode.rotation;
             let bpos = RealVector3d { i: bnode.translation.x, j: bnode.translation.y, k: bnode.translation.z };
             let vbase = vertices.len() as u32;
@@ -816,8 +818,8 @@ impl JmsFile {
     /// material. Node binding follows the section's classification:
     /// worldspace/rigid bind every vertex to the section's single `rigid
     /// node`; rigid-boned/skinned use the per-vertex node indices/weights
-    /// (node-map remap is not yet applied — H2 sections in the corpus
-    /// carry `node map size == 0`, i.e. already-global indices).
+    /// (section-local indices, remapped through the section's `node map`
+    /// to global nodes; an empty map means they are already global).
     pub fn from_h2_render_model(tag: &TagFile) -> Result<Self, JmsError> {
         let root = tag.root();
         let world_nodes = chain_local_to_world(&read_nodes(&root)?);
@@ -865,9 +867,8 @@ impl JmsFile {
                 emitted_sections.push(sec_idx);
 
                 let section = sections_block.element(sec_idx as usize).unwrap();
-                let classification = section
-                    .read_int_any("global_geometry_classification_enum_definition")
-                    .unwrap_or(1) as i32;
+                // An unreadable classification binds the section rigidly.
+                let rigid_section = crate::render_model::h2_section_is_rigid(&section).unwrap_or(true);
                 let rigid_node = section.read_int_any("rigid node").map(|v| v as i16).unwrap_or(-1);
 
                 let Some(sd_elem) = section
@@ -928,15 +929,19 @@ impl JmsFile {
                     let jms_mat = material_slot(&mut materials, shader_name, &cell_label);
 
                     for (a, b, c) in h2_part_triangles(&part, &strip_idx) {
+                        // All three corners or none: the triangle's indices
+                        // assume three vertices were pushed for it.
+                        let Some(corners) = [a, b, c].map(|vi| raw_v.element(vi as usize)).into_iter().collect::<Option<Vec<_>>>() else {
+                            continue;
+                        };
                         let base = vertices.len() as u32;
-                        for vi in [a, b, c] {
-                            let Some(v) = raw_v.element(vi as usize) else { continue };
+                        for v in corners {
                             let mut jv = read_h2_vertex(&v);
                             // Classification 0/1 = worldspace/rigid: bind
                             // the whole section to its single rigid node.
                             // Skinned/rigid-boned: remap each per-vertex
                             // local bone index through the section node map.
-                            if classification <= 1 {
+                            if rigid_section {
                                 jv.node_sets = vec![(remap(rigid_node.max(0)), 1.0)];
                             } else {
                                 for ns in jv.node_sets.iter_mut() {
@@ -1102,12 +1107,21 @@ impl JmsFile {
                         // make winding agree with the normals — matching the
                         // General-101 Blender toolset, which reverses CE model
                         // triangles "to fix facing normals".
-                        for vi in [a, c, b] {
-                            let Some(v) = uv.element(vi as usize) else { continue };
+                        // All three corners or none: the triangle's indices
+                        // assume three vertices were pushed for it.
+                        let Some(corners) = [a, c, b].map(|vi| uv.element(vi as usize)).into_iter().collect::<Option<Vec<_>>>() else {
+                            continue;
+                        };
+                        for v in corners {
                             let mut vert = read_ce_vertex(&v, local_table.as_deref());
+                            // `read_ce_vertex` has already flipped V (`1 - v`), so
+                            // the scale applies to the engine's `v` underneath:
+                            // `1 - v * s`, the flip of what the preview draws.
+                            // Scaling the flipped value shifted any fractional
+                            // v-scale by `s - 1`.
                             for uv in &mut vert.uvs {
                                 uv.x *= uv_scale[0];
-                                uv.y *= uv_scale[1];
+                                uv.y = 1.0 - (1.0 - uv.y) * uv_scale[1];
                             }
                             vertices.push(vert);
                         }
@@ -1154,6 +1168,14 @@ impl JmsFile {
     pub fn reorient_for_campaign_evolved(&mut self, skeleton_model: &TagFile) {
         let root = skeleton_model.root();
         let Ok(local) = read_nodes(&root) else { return };
+        // The file's skeleton has to be this one, node for node: matching
+        // only by name would move the bones the two happen to share and
+        // leave the rest, which is not leaving the file alone.
+        let same_skeleton = self.nodes.len() == local.len()
+            && self.nodes.iter().zip(&local).all(|(a, b)| a.name.eq_ignore_ascii_case(&b.name));
+        if !same_skeleton {
+            return;
+        }
         let world = chain_local_to_world(&local);
         let reoriented = ce_reorient_rest(&local, &world, skeleton_model);
         if reoriented.len() != world.len() {
@@ -1460,7 +1482,8 @@ impl JmsFile {
     /// that material's vertex array. Emits one JMS mesh with a
     /// single `frame` node (CE structure JMS form: no skeleton, no
     /// regions) and per-shader materials. Vertex floats are read
-    /// big-endian to match the CE engine.
+    /// little-endian: the vertex blob keeps its original byte order even
+    /// though CE's structured fields are big-endian.
     pub fn from_scenario_structure_bsp_ce(tag: &TagFile) -> Result<Self, JmsError> {
         let root = tag.root();
         let global_surfaces = root.field_path("surfaces").and_then(|f| f.as_block())
@@ -1763,7 +1786,7 @@ impl JmsFile {
         writeln!(w, "{}", self.nodes.len())?;
         for (i, n) in self.nodes.iter().enumerate() {
             let (rotation, translation) = parent_relative_node(&self.nodes, i);
-            writeln!(w, "{}", n.name)?;
+            writeln!(w, "{}", name_token(&n.name))?;
             writeln!(w, "{}", children[i])?;
             writeln!(w, "{}", siblings[i])?;
             write_floats(w, &rotation.conjugate().to_array())?;
@@ -1772,13 +1795,13 @@ impl JmsFile {
 
         writeln!(w, "{}", self.materials.len())?;
         for m in &self.materials {
-            writeln!(w, "{}", m.name)?;
+            writeln!(w, "{}", name_token(&m.name))?;
             writeln!(w, "{}", m.material_name)?; // 8197 "texture path" slot
         }
 
         writeln!(w, "{}", self.markers.len())?;
         for m in &self.markers {
-            writeln!(w, "{}", m.name)?;
+            writeln!(w, "{}", name_token(&m.name))?;
             // Region -1: Halo CE tool.exe gives the marker the region of the
             // nearest vertex skinned to its node (`sub_42C350`).
             writeln!(w, "-1")?;
@@ -1830,7 +1853,7 @@ impl JmsFile {
         writeln!(w)?;
         for (i, n) in self.nodes.iter().enumerate() {
             writeln!(w, ";NODE {i}")?;
-            writeln!(w, "{}", n.name)?;
+            writeln!(w, "{}", name_token(&n.name))?;
             writeln!(w, "{}", n.parent)?;
             write_floats(w, &n.rotation.to_array())?;
             write_floats(w, &n.translation.to_array())?;
@@ -1844,7 +1867,7 @@ impl JmsFile {
         writeln!(w)?;
         for (i, m) in self.materials.iter().enumerate() {
             writeln!(w, ";MATERIAL {i}")?;
-            writeln!(w, "{}", m.name)?;
+            writeln!(w, "{}", name_token(&m.name))?;
             writeln!(w, "{}", m.material_name)?;
             writeln!(w)?;
         }
@@ -1859,7 +1882,7 @@ impl JmsFile {
         writeln!(w)?;
         for (i, m) in self.markers.iter().enumerate() {
             writeln!(w, ";MARKER {i}")?;
-            writeln!(w, "{}", m.name)?;
+            writeln!(w, "{}", name_token(&m.name))?;
             writeln!(w, "{}", m.node_index)?;
             write_floats(w, &m.rotation.to_array())?;
             write_floats(w, &m.translation.to_array())?;
@@ -2077,7 +2100,7 @@ impl JmsFile {
 
         writeln!(w, ";### HINGES ###")?;
         writeln!(w, "{}", self.hinges.len())?;
-        for h in ["<name>", "<body A index>", "<body B index>", "<body A transform>", "<body B transform>", "<is limited>", "<friction limit>", "<min angle>", "<max angle"] {
+        for h in ["<name>", "<body A index>", "<body B index>", "<body A transform>", "<body B transform>", "<is limited>", "<friction limit>", "<min angle>", "<max angle>"] {
             writeln!(w, ";\t{h}")?;
         }
         writeln!(w)?;
@@ -2202,14 +2225,6 @@ fn ce_reorient_rest(
     }
 }
 
-/// Convert per-node local transforms (parent-relative, as the tag
-/// stores them) to world transforms (root-relative, as JMS expects).
-/// Forward-iteration works because the tag stores nodes
-/// parent-before-child. Mirrors Foundry's
-/// `RenderArmature.{create_bone, parent_bone}` matrix chain in
-/// `connected_geometry.py:621-645`, just expressed with quaternions
-/// directly instead of via 4×4 matrices: same composition rule
-/// `world = parent_world * local`.
 /// The bake transform for a MetaHuman `Face`/hair mesh (component space). The
 /// game poses the face onto a skeleton aligned with the body (`BPC_MetaHumanCreator`
 /// snap-attaches via sockets; there is **no** hardcoded rotation in its bytecode
@@ -2330,6 +2345,14 @@ fn parent_relative_node(nodes: &[JmsNode], index: usize) -> (RealQuaternion, Rea
     (inverse * node.rotation, RealPoint3d { x: offset.i, y: offset.j, z: offset.k })
 }
 
+/// Convert per-node local transforms (parent-relative, as the tag
+/// stores them) to world transforms (root-relative, as JMS expects).
+/// Forward-iteration works because the tag stores nodes
+/// parent-before-child. Mirrors Foundry's
+/// `RenderArmature.{create_bone, parent_bone}` matrix chain in
+/// `connected_geometry.py:621-645`, just expressed with quaternions
+/// directly instead of via 4×4 matrices: same composition rule
+/// `world = parent_world * local`.
 fn chain_local_to_world(local: &[JmsNode]) -> Vec<JmsNode> {
     let mut out: Vec<JmsNode> = Vec::with_capacity(local.len());
     for (i, n) in local.iter().enumerate() {
@@ -2352,19 +2375,9 @@ fn chain_local_to_world(local: &[JmsNode]) -> Vec<JmsNode> {
 }
 
 //================================================================================
-// collision_model walkers
-//================================================================================
-
-//================================================================================
 // physics_model walkers
 //================================================================================
 
-/// Read the physics_model nodes block (parallel structure to
-/// render_model nodes — same `name`/`parent`/`sibling`/`child` shape).
-/// JMS stores nodes as world-space bind pose, but the physics_model
-/// nodes block has only names + tree links (no transforms), so we
-/// emit them with identity transforms; bones are placed by the
-/// caller's render_model when combining into a model.
 /// Give a phmo/coll node list the rest-pose transforms it does not store,
 /// matched by bone name. Bones absent from the skeleton keep identity, so a
 /// collision tag shared with a differently-rigged model degrades to unposed
@@ -2496,7 +2509,13 @@ fn build_phmo_parent_lookup(root: &TagStruct<'_>) -> std::collections::HashMap<(
             out.insert((ty, idx), node_idx);
             let list = match ty {
                 SHAPE_TYPE_LIST => idx,
-                SHAPE_TYPE_MOPP => mopp_list.get(idx.max(0) as usize).copied().unwrap_or(-1) as i64,
+                // A negative mopp index names no mopp; clamping it to 0 would
+                // hang another body's children here.
+                SHAPE_TYPE_MOPP => usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| mopp_list.get(i))
+                    .copied()
+                    .unwrap_or(-1) as i64,
                 _ => continue,
             };
             if list < 0 {
@@ -2633,9 +2652,7 @@ fn read_phmo_pills(root: &TagStruct<'_>, parents: &std::collections::HashMap<(i6
         // orientation instead: the origin is the tip of the bottom cap, one
         // radius beyond `bottom` along the axis, and the body runs from there
         // for `height + 2 * radius`.
-        let dir = bottom - top;
-        let unit = dir.normalized();
-        let anchor = bottom + unit * radius;
+        let anchor = pill_anchor(bottom, top, radius);
         let height = (top - bottom).length() * SCALE;
         // The consumer builds the pill along its own local +Z from that origin
         // — both the Blender toolset and Foundry create a depth-2 cylinder,
@@ -2693,7 +2710,6 @@ fn read_phmo_polyhedra(root: &TagStruct<'_>, parents: &std::collections::HashMap
     let mut fv_offset: usize = 0;
     for i in 0..block.len() {
         let p = block.element(i).unwrap();
-        let base = match p.field("base").and_then(|f| f.as_struct()) { Some(s) => s, None => continue };
         // `four vectors size` is at the polyhedron top level, not
         // inside `polyhedron shape` (which only carries base + radius).
         let fv_size = four_vector_run(
@@ -2701,6 +2717,12 @@ fn read_phmo_polyhedra(root: &TagStruct<'_>, parents: &std::collections::HashMap
             fv_offset,
             four_vectors.as_ref().map_or(0, |b| b.len()),
         );
+        // A polyhedron that is skipped still owns its run of four-vectors,
+        // so the offset moves past it before anything can skip.
+        let run_start = fv_offset;
+        fv_offset += fv_size;
+        let Some(base) = p.field("base").and_then(|f| f.as_struct()) else { continue };
+        let fv_offset = run_start;
         let mut verts: Vec<RealPoint3d> = Vec::new();
         if let Some(fvb) = &four_vectors {
             for k in 0..fv_size {
@@ -2735,9 +2757,30 @@ fn read_phmo_polyhedra(root: &TagStruct<'_>, parents: &std::collections::HashMap
             translation: RealPoint3d::ZERO,
             vertices: verts,
         });
-        fv_offset += fv_size;
     }
     out
+}
+
+/// A name as the writer puts it on its own line. The reader, like
+/// tool's, skips blank lines, so an empty name would drop a token and
+/// shift every field after it; it is written as `unnamed` instead.
+fn name_token(name: &str) -> &str {
+    if name.trim().is_empty() { "unnamed" } else { name }
+}
+
+/// A JMS pill's origin: the tip of its bottom cap, one radius beyond
+/// `bottom` away from `top`. A pill whose ends coincide is a sphere with no
+/// axis; its rotation comes out as the identity, so the body runs up local
+/// +Z and the tip is one radius below `bottom`. Without that the origin
+/// stayed at the cap's centre and the sphere sat a radius too high.
+fn pill_anchor(bottom: RealVector3d, top: RealVector3d, radius: f32) -> RealVector3d {
+    let dir = bottom - top;
+    let unit = if dir.length_squared() > 0.0 {
+        dir.normalized()
+    } else {
+        RealVector3d { i: 0.0, j: 0.0, k: -1.0 }
+    };
+    bottom + unit * radius
 }
 
 /// Build the `(shape_type, shape_index) → node` map from the H2
@@ -2850,8 +2893,7 @@ fn read_phmo_h2_pills(root: &TagStruct<'_>, parent_map: &std::collections::HashM
         let top = p.read_vec3("top");
         // Same anchor/orientation math as the H3 pill reader — local +Z runs
         // from the bottom cap's tip toward `top`.
-        let dir = bottom - top;
-        let anchor = bottom + dir.normalized() * radius;
+        let anchor = pill_anchor(bottom, top, radius);
         let height = (top - bottom).length() * SCALE;
         let rot = RealQuaternion::shortest_arc(
             RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
@@ -3025,7 +3067,7 @@ fn read_gbxmodel_permutation_markers(perm: &TagStruct<'_>, markers: &mut Vec<Jms
         let m = block.element(mi).unwrap();
         let marker = JmsMarker {
             name: m.read_string("name").unwrap_or_default(),
-            node_index: m.read_int_any("node index").unwrap_or(-1) as i16,
+            node_index: marker_node_index(&m),
             rotation: m.read_quat("rotation").conjugate(),
             translation: m.read_point3d("translation") * SCALE,
             radius: -1.0,
@@ -3039,6 +3081,17 @@ fn read_gbxmodel_permutation_markers(perm: &TagStruct<'_>, markers: &mut Vec<Jms
         if !repeats {
             markers.push(marker);
         }
+    }
+}
+
+/// A marker's node. H3, ODST and Reach type it `char_integer` over a
+/// node block of up to 255, so nodes 128-254 arrive negative and are
+/// turned back into their byte; only `-1` keeps its meaning of no node.
+fn marker_node_index(m: &TagStruct<'_>) -> i16 {
+    match m.field("node index").and_then(|f| f.value()) {
+        Some(TagFieldData::CharInteger(-1)) => -1,
+        Some(TagFieldData::CharInteger(c)) => c as u8 as i16,
+        _ => m.read_int_any("node index").unwrap_or(-1) as i16,
     }
 }
 
@@ -3064,7 +3117,7 @@ fn read_markers(root: &TagStruct<'_>) -> Result<Vec<JmsMarker>, JmsError> {
             let permutation_index = m.read_int_any("permutation index").unwrap_or(-1);
             out.push(JmsMarker {
                 name: marker_display_name(&group_name, region_index, permutation_index, &region_perms),
-                node_index: m.read_int_any("node index").unwrap_or(-1) as i16,
+                node_index: marker_node_index(&m),
                 rotation: m.read_quat("rotation"),
                 translation: m.read_point3d("translation") * SCALE,
                 radius: -1.0,
@@ -3213,7 +3266,9 @@ fn build_geometry(
         let vt = crate::geometry::mesh_vertex_type(&mesh);
         // And its vertices decompress by that type, not the flags word.
         let bounds = bounds.for_vertex_type(vt);
-        let rigid_node = if matches!(vt, 1 | 5) {
+        let rigid_node = if crate::render_model::MeshVertexType::of_mesh(&mesh)
+            .is_some_and(crate::render_model::MeshVertexType::is_rigid)
+        {
             mesh.read_int_any("rigid node index").map(|v| v as i16).filter(|&v| v >= 0)
         } else { None };
         // Otherwise a mesh with a node palette indexes it, not the skeleton.
@@ -3362,6 +3417,11 @@ fn append_instance_geometry(
         let left = placement.read_vec3("left");
         let up = placement.read_vec3("up");
         let position = placement.read_point3d("position") * SCALE;
+        // A negative scale mirrors the copy: the position takes the sign
+        // through the pre-scale, but the normal must take it too and the
+        // winding must reverse, or the copy exports inside out.
+        let mirrored = scale < 0.0;
+        let normal_sign = if mirrored { -1.0 } else { 1.0 };
 
         // Pair instance i with subpart i. Skip silently if the runtime
         // tag has fewer subparts than placements (defensive — should
@@ -3423,9 +3483,9 @@ fn append_instance_geometry(
                 };
                 let n = jv.normal;
                 jv.normal = crate::math::RealVector3d {
-                    i: forward.i * n.i + left.i * n.j + up.i * n.k,
-                    j: forward.j * n.i + left.j * n.j + up.j * n.k,
-                    k: forward.k * n.i + left.k * n.j + up.k * n.k,
+                    i: (forward.i * n.i + left.i * n.j + up.i * n.k) * normal_sign,
+                    j: (forward.j * n.i + left.j * n.j + up.j * n.k) * normal_sign,
+                    k: (forward.k * n.i + left.k * n.j + up.k * n.k) * normal_sign,
                 };
                 // Override skin weights — instance is rigidly attached
                 // to its placement bone, regardless of mesh-N's original
@@ -3438,17 +3498,13 @@ fn append_instance_geometry(
             }
             triangles.push(JmsTriangle {
                 material: material_index,
-                v: [base, base + 1, base + 2],
+                v: if mirrored { [base, base + 2, base + 1] } else { [base, base + 1, base + 2] },
                                 region: 0,
             });
         }
     }
     Ok(())
 }
-
-//================================================================================
-// raw_vertex_block reader
-//================================================================================
 
 /// The JMS material slot for `shader_name` in the cell `cell_label`
 /// (`"{permutation} {region}"`), added as `(slot) {cell_label}` if it is new.
@@ -3512,17 +3568,11 @@ fn read_vertex(v: &TagStruct<'_>, bounds: &CompressionBounds) -> JmsVertex {
         for k in 0..idx_arr.len().min(wt_arr.len()) {
             let idx_e = idx_arr.element(k).unwrap();
             let wt_e = wt_arr.element(k).unwrap();
-            // H3 declares the array element as char_integer (signed
-            // i8); H4 switched it to byte_integer (unsigned u8). Same
-            // wire byte either way — pick whichever variant the
-            // schema currently surfaces.
+            // The same unsigned node byte the preview reads, so nodes
+            // 128-255 do not sign-extend into negative indices.
             let idx = idx_e.fields().next().and_then(|f| f.value())
-                .and_then(|v| match v {
-                    TagFieldData::CharInteger(c) => Some(c as i16),
-                    TagFieldData::ByteInteger(b) => Some(b as i16),
-                    _ => None,
-                })
-                .unwrap_or(-1);
+                .and_then(|value| crate::render_model::node_index_byte(&value))
+                .map_or(-1, i16::from);
             let wt = wt_e.fields().next().and_then(|f| f.value())
                 .and_then(|v| if let TagFieldData::Real(r) = v { Some(r) } else { None })
                 .unwrap_or(0.0);
@@ -3686,6 +3736,59 @@ mod tests {
     use super::{overlay_skeleton, JmsFile, JmsNode};
     use crate::math::{RealPoint3d, RealQuaternion};
 
+    /// A kit's tags folder from the environment variable `var` (a kit root,
+    /// or its `tags` folder), or `None` with a note that the test skipped.
+    fn kit_tags(var: &str) -> Option<std::path::PathBuf> {
+        let Some(root) = std::env::var_os(var).map(std::path::PathBuf::from) else {
+            eprintln!("skipping: set {var}");
+            return None;
+        };
+        Some(if root.join("tags").is_dir() { root.join("tags") } else { root })
+    }
+
+    #[test]
+    fn a_pill_with_no_height_anchors_below_its_centre() {
+        use crate::math::RealVector3d;
+        let centre = RealVector3d { i: 1.0, j: 2.0, k: 3.0 };
+        let tip = super::pill_anchor(centre, centre, 0.5);
+        assert!((tip.i - 1.0).abs() < 1e-6 && (tip.j - 2.0).abs() < 1e-6 && (tip.k - 2.5).abs() < 1e-6, "{tip:?}");
+        let top = RealVector3d { i: 1.0, j: 2.0, k: 5.0 };
+        let tip = super::pill_anchor(centre, top, 0.5);
+        assert!((tip.k - 2.5).abs() < 1e-6, "{tip:?}");
+    }
+
+    #[test]
+    fn an_empty_node_or_material_name_does_not_shift_the_file() {
+        use crate::jms::JmsMaterial;
+        for version in [8205u16, 8213] {
+            let jms = JmsFile {
+                nodes: vec![JmsNode {
+                    name: String::new(),
+                    parent: -1,
+                    rotation: RealQuaternion::IDENTITY,
+                    translation: RealPoint3d::default(),
+                }],
+                materials: vec![JmsMaterial { name: String::new(), material_name: "(1) default default".into() }],
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            jms.write(&mut out, version).unwrap();
+            let (back, _) = JmsFile::parse(&String::from_utf8(out).unwrap()).expect("reparses");
+            assert_eq!(back.nodes.len(), 1, "version {version}");
+            assert_eq!(back.nodes[0].name, "unnamed");
+            assert_eq!(back.materials[0].name, "unnamed");
+        }
+    }
+
+    /// The hinge legend is written whole, the way the artist files carry it.
+    #[test]
+    fn the_hinge_legend_closes_its_last_bracket() {
+        let mut out = Vec::new();
+        JmsFile::default().write(&mut out, 8213).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(";\t<max angle>\n"), "{text}");
+    }
+
     /// A section whose base index is past the index buffer draws nothing
     /// instead of slicing backwards, and one running off the end stops there.
     #[test]
@@ -3758,15 +3861,12 @@ mod tests {
     /// Ignored by default — it needs a loose Halo 3 tag tree.
     ///
     /// Run with:
-    ///   H3_TAGS=~/Halo/halo3_mcc/tags cargo test pill_runs_from -- --ignored
+    ///   BLAM_TEST_H3EK=~/Halo/H3EK cargo test pill_runs_from -- --ignored
     #[test]
-    #[ignore = "requires a loose Halo 3 tag tree; set H3_TAGS"]
+    #[ignore = "requires a loose Halo 3 tag tree; set BLAM_TEST_H3EK"]
     fn pill_runs_from_its_anchor_toward_the_far_end() {
-        let Ok(root) = std::env::var("H3_TAGS") else {
-            eprintln!("skipping: set H3_TAGS to a loose Halo 3 tags directory");
-            return;
-        };
-        let path = std::path::PathBuf::from(root)
+        let Some(root) = kit_tags("BLAM_TEST_H3EK") else { return };
+        let path = root
             .join("objects/characters/flood_tank/flood_tank.physics_model");
         let tag = crate::TagFile::read(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -3817,15 +3917,11 @@ mod tests {
     /// Ignored by default — it needs a loose Halo 3 tag tree.
     ///
     /// Run with:
-    ///   H3_TAGS=~/Halo/halo3_mcc/tags cargo test collision_armature -- --ignored
+    ///   BLAM_TEST_H3EK=~/Halo/H3EK cargo test collision_armature -- --ignored
     #[test]
-    #[ignore = "requires a loose Halo 3 tag tree; set H3_TAGS"]
+    #[ignore = "requires a loose Halo 3 tag tree; set BLAM_TEST_H3EK"]
     fn collision_armature_matches_the_render_models_hierarchy() {
-        let Ok(root) = std::env::var("H3_TAGS") else {
-            eprintln!("skipping: set H3_TAGS to a loose Halo 3 tags directory");
-            return;
-        };
-        let root = std::path::PathBuf::from(root);
+        let Some(root) = kit_tags("BLAM_TEST_H3EK") else { return };
         let open = |relative: &str| {
             crate::TagFile::read(root.join(relative))
                 .unwrap_or_else(|e| panic!("read {relative}: {e}"))
@@ -3897,11 +3993,7 @@ mod tests {
     /// their `rigid node index`, whatever local index their vertices carry.
     #[test]
     fn reach_meshes_export_through_their_node_palettes() {
-        let Some(tags) = std::env::var_os("BLAM_TEST_HREK").map(std::path::PathBuf::from) else {
-            eprintln!("skipping reach_meshes_export_through_their_node_palettes: set BLAM_TEST_HREK");
-            return;
-        };
-        let tags = if tags.join("tags").is_dir() { tags.join("tags") } else { tags };
+        let Some(tags) = kit_tags("BLAM_TEST_HREK") else { return };
         let path = tags.join("objects/characters/spartans/spartans.render_model");
         let tag = crate::TagFile::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let jms = JmsFile::from_render_model(&tag).expect("jms");
@@ -3941,11 +4033,7 @@ mod tests {
     /// node palettes.
     #[test]
     fn halo4_export_skips_empty_meshes_and_follows_palettes() {
-        let Some(tags) = std::env::var_os("BLAM_TEST_H4EK").map(std::path::PathBuf::from) else {
-            eprintln!("skipping halo4_export_skips_empty_meshes_and_follows_palettes: set BLAM_TEST_H4EK");
-            return;
-        };
-        let tags = if tags.join("tags").is_dir() { tags.join("tags") } else { tags };
+        let Some(tags) = kit_tags("BLAM_TEST_H4EK") else { return };
         let path = tags.join("objects/characters/storm_masterchief/storm_masterchief_solo.render_model");
         let tag = crate::TagFile::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let jms = JmsFile::from_render_model(&tag).expect("jms");

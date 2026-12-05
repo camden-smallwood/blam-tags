@@ -1,7 +1,9 @@
 //! Geometry primitives shared across format-specific exporters
-//! ([`crate::jms`], [`crate::ass`], future ones). All items are
-//! `pub(crate)` — these are extraction-pipeline internals, not the
-//! crate's public API.
+//! ([`crate::jms`], [`crate::ass`], future ones). Most items are
+//! `pub(crate)` pipeline internals; the module is public for the few that
+//! callers outside the crate use (`CompressionBounds`, the strip-to-list
+//! helpers, `read_compression_bounds*`, `mesh_vertex_type`,
+//! `JMS_TO_WORLD`).
 //!
 //! Categories:
 //! - **Compression bounds**: dequantize bounds-compressed positions
@@ -510,6 +512,7 @@ mod tests {
     fn a_16_bit_index_past_32767_is_not_sign_extended() {
         let schema = "../definitions/halo3_mcc/render_model.json";
         if !std::path::Path::new(schema).exists() {
+            eprintln!("skipping: {schema} is missing");
             return;
         }
         let mut tag = TagFile::new(schema).unwrap();
@@ -537,6 +540,7 @@ mod tests {
     fn a_16_bit_strip_restart_widens_and_a_32_bit_index_does_not() {
         let schema = "../definitions/haloreach_mcc/render_model.json";
         if !std::path::Path::new(schema).exists() {
+            eprintln!("skipping: {schema} is missing");
             return;
         }
         let build = |block: &str, field: &str, values: &[i32], data: fn(i32) -> TagFieldData| {
@@ -573,6 +577,7 @@ mod tests {
     fn a_strip_read_for_drawing_splits_at_its_16_bit_restart() {
         let schema = "../definitions/haloreach_mcc/render_model.json";
         if !std::path::Path::new(schema).exists() {
+            eprintln!("skipping: {schema} is missing");
             return;
         }
         let mut tag = TagFile::new(schema).unwrap();

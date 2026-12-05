@@ -27,7 +27,7 @@
 //! Layout RE'd from the symbolated pre-release CE Anniversary X360 build
 //! (`animation_get_node_orientations` @ 0x83796b48, `animation_get_frame_data`
 //! @ 0x838186f0, `quaternion_decompress_6byte` @ 0x837959f0, the
-//! `animation_get_keyframe_*` family). See `project_classic_animation_plan`.
+//! `animation_get_keyframe_*` family).
 
 use crate::file::TagFile;
 use crate::io::Endian;
@@ -102,9 +102,11 @@ impl<'a> CeAnimations<'a> {
         let mut animations = Vec::with_capacity(block.len());
         for i in 0..block.len() {
             let Some(e) = block.element(i) else { continue };
-            let node_count = e.read_int_any("node count").unwrap_or(0).max(0) as usize;
-            let flags = e.read_int_any("flags").unwrap_or(0) as u32;
-            let compressed = flags & 1 == 1;
+            // Halo CE caps an animation at 64 nodes, and the per-node masks
+            // below are 64-bit, so a larger count is a malformed tag that
+            // would shift past the mask.
+            let node_count = (e.read_int_any("node count").unwrap_or(0).max(0) as usize).min(64);
+            let compressed = super::flag_set(&e, "flags", "compressed data");
             let compressed_offset = e.read_int_any("offset to compressed data").unwrap_or(0).max(0) as usize;
             let frame_data = e.field("frame data").and_then(|f| f.as_data()).unwrap_or(&[]);
             animations.push(CeAnimation {
@@ -112,7 +114,7 @@ impl<'a> CeAnimations<'a> {
                 name: e.read_string("name").or_else(|| e.read_string_id("name")),
                 animation_type: e.read_enum_name("type"),
                 frame_info_type: e.read_enum_name("frame info type"),
-                world_relative: (flags >> 1) & 1 == 1,
+                world_relative: super::flag_set(&e, "flags", "world relative"),
                 frame_count: e.read_int_any("frame count").unwrap_or(0).max(0) as u16,
                 loop_frame_index: e.read_int_any("loop frame index").unwrap_or(0).max(0) as u16,
                 node_count,
@@ -267,7 +269,8 @@ impl<'a> CeAnimation<'a> {
     /// Decode the keyframe-compressed block (`compressed data` flag set):
     /// 6-byte quaternions / real_point3d translations / f32 scales, each
     /// with a per-node `(keyframe_count | offset<<12)` header and an int16
-    /// frame-index table, interpolated to dense per-frame tracks. RE'd from
+    /// frame-index table, expanded to dense per-frame tracks in which each
+    /// frame holds the latest keyframe at or before it. RE'd from
     /// `animation_get_keyframe_{rotation,translation,scale}`.
     fn decode_compressed(&self) -> AnimationClip {
         let frames = self.frame_count.max(1) as usize;
@@ -295,28 +298,22 @@ impl<'a> CeAnimation<'a> {
             // Rotation.
             let hdr = read_dword(blk, (11 + node) * 4, be);
             let (kf, ko) = ((hdr & 0xFFF) as usize, (hdr >> 12) as usize);
-            if let Some(track) = decode_keyframe_track(
-                blk, kf, tbl(0) + 2 * ko, tbl(2) + 6 * ko, tbl(1) + 6 * node, frames,
-                6, be, RealQuaternion::IDENTITY, |b, o| read_quat6(b, o, be),
-            ) {
+            let keys = KeyTrack { kf, index_off: tbl(0) + 2 * ko, value_off: tbl(2) + 6 * ko, stride: 6 };
+            if let Some(track) = decode_keyframe_track(blk, keys, frames, be, |b, o| read_quat6(b, o, be)) {
                 rot.push(track); rm |= 1 << node;
             }
             // Translation.
             let hdr = read_dword(blk, tbl(3) + 4 * node, be);
             let (kf, ko) = ((hdr & 0xFFF) as usize, (hdr >> 12) as usize);
-            if let Some(track) = decode_keyframe_track(
-                blk, kf, tbl(4) + 2 * ko, tbl(6) + 12 * ko, tbl(5) + 12 * node, frames,
-                12, be, RealPoint3d::default(), |b, o| read_point(b, &mut { o }, be),
-            ) {
+            let keys = KeyTrack { kf, index_off: tbl(4) + 2 * ko, value_off: tbl(6) + 12 * ko, stride: 12 };
+            if let Some(track) = decode_keyframe_track(blk, keys, frames, be, |b, o| read_point(b, &mut { o }, be)) {
                 trn.push(track); tm |= 1 << node;
             }
             // Scale.
             let hdr = read_dword(blk, tbl(7) + 4 * node, be);
             let (kf, ko) = ((hdr & 0xFFF) as usize, (hdr >> 12) as usize);
-            if let Some(track) = decode_keyframe_track(
-                blk, kf, tbl(8) + 2 * ko, tbl(10) + 4 * ko, tbl(9) + 4 * node, frames,
-                4, be, 1.0f32, |b, o| read_f32(b, &mut { o }, be),
-            ) {
+            let keys = KeyTrack { kf, index_off: tbl(8) + 2 * ko, value_off: tbl(10) + 4 * ko, stride: 4 };
+            if let Some(track) = decode_keyframe_track(blk, keys, frames, be, |b, o| read_f32(b, &mut { o }, be)) {
                 scl.push(track); sm |= 1 << node;
             }
         }
@@ -344,26 +341,31 @@ impl<'a> CeAnimation<'a> {
     }
 }
 
-/// Decode one node's compressed keyframe track to a per-frame value vector,
-/// or `None` when the component is absent (computed offsets fall outside the
-/// block). `index_off`/`value_off` point at the int16 frame-index table and
-/// the keyframe value array; `default_off` is the single value used when
-/// `kf == 0`. Between keyframes the value is held from the last keyframe at
-/// or before the frame (the JMA export re-normalizes rotations); `fallback`
-/// is returned per-frame only if individual reads slip out of bounds.
-#[allow(clippy::too_many_arguments)]
-fn decode_keyframe_track<T: Copy>(
-    blk: &[u8],
+/// Where one node's compressed keyframe track lies in the block: its
+/// keyframe count, the int16 frame-index table, the keyframe value array
+/// and the bytes per value. The engine also keeps a per-node default value
+/// for `kf == 0`; it is not read here, because an absent component falls
+/// back to the rest pose, which is the same value.
+#[derive(Debug, Clone, Copy)]
+struct KeyTrack {
     kf: usize,
     index_off: usize,
     value_off: usize,
-    default_off: usize,
-    frames: usize,
     stride: usize,
+}
+
+/// Decode one node's compressed keyframe track to a per-frame value vector,
+/// or `None` when the component is absent (computed offsets fall outside the
+/// block). Between keyframes the value is held from the last keyframe at
+/// or before the frame (the JMA export re-normalizes rotations).
+fn decode_keyframe_track<T: Copy>(
+    blk: &[u8],
+    keys: KeyTrack,
+    frames: usize,
     be: bool,
-    fallback: T,
     read: impl Fn(&[u8], usize) -> T,
 ) -> Option<Vec<T>> {
+    let KeyTrack { kf, index_off, value_off, stride } = keys;
     // Present only when the per-node header carries a sane keyframe count
     // (`1..=frames`) and its index table + value array land inside the
     // block. A `kf` of 0 (no keyframes) or an out-of-range count is the
@@ -371,10 +373,7 @@ fn decode_keyframe_track<T: Copy>(
     // onto the end of the previous component's data — so we return `None`
     // and let the caller leave the component unflagged, which makes
     // `pose()` hold the render_model / skeleton rest pose (the correct
-    // value for a non-animated component in a base animation). `default_off`
-    // is retained for documentation of the engine's kf==0 default array but
-    // isn't read, since the rest pose is the equivalent fallback.
-    let _ = default_off;
+    // value for a non-animated component in a base animation).
     if kf == 0 || kf > frames {
         return None;
     }
@@ -382,14 +381,16 @@ fn decode_keyframe_track<T: Copy>(
         return None;
     }
     let key_index = |k: usize| read_word(blk, index_off + 2 * k, be) as usize;
-    let _ = fallback;
     let key_val = |k: usize| read(blk, value_off + stride * k);
     let mut out = Vec::with_capacity(frames);
+    // Frames only move forward, so the key reached for one frame is where
+    // the search for the next starts.
+    let mut k = 0;
     for f in 0..frames {
-        // Hold the last keyframe whose frame index is at or before `f`.
-        let mut k = 0;
-        while k + 1 < kf && key_index(k + 1) <= f { k += 1; }
-        out.push(key_val(k.min(kf - 1)));
+        while k + 1 < kf && key_index(k + 1) <= f {
+            k += 1;
+        }
+        out.push(key_val(k));
     }
     Some(out)
 }
@@ -507,6 +508,22 @@ fn read_quat6(b: &[u8], o: usize, be: bool) -> RealQuaternion {
 mod tests {
     use super::*;
 
+    /// Each frame holds the latest key at or before it, whatever frame the
+    /// search for the previous frame stopped on.
+    #[test]
+    fn a_keyframe_track_holds_each_key_until_the_next() {
+        let mut blk = Vec::new();
+        for key in [0u16, 2] {
+            blk.extend_from_slice(&key.to_le_bytes());
+        }
+        for value in [10.0f32, 20.0] {
+            blk.extend_from_slice(&value.to_le_bytes());
+        }
+        let keys = KeyTrack { kf: 2, index_off: 0, value_off: 4, stride: 4 };
+        let track = decode_keyframe_track(&blk, keys, 4, false, |b, o| read_f32(b, &mut { o }, false));
+        assert_eq!(track, Some(vec![10.0, 10.0, 20.0, 20.0]));
+    }
+
     #[test]
     fn quat6_identity_packs_to_unit() {
         // w component = 0x7FF (max positive 12-bit), i=j=k=0 → identity-ish
@@ -582,5 +599,46 @@ mod tests {
         }
         // tag is big-endian; LE reading is in bounds → block is little-endian.
         assert!(!detect_be(true, true, &blk, 0));
+    }
+
+    /// The disagreeing case: offsets small in the tag's own order and huge
+    /// the other way keep the tag's order, so a detector that always
+    /// answered `!tag_be` for compressed blocks fails. A block too short
+    /// for the table keeps it too.
+    #[test]
+    fn detect_be_compressed_keeps_the_tag_order_when_only_it_is_in_bounds() {
+        let mut blk = vec![0u8; 64];
+        for (i, v) in [8u32, 16, 44].iter().enumerate() {
+            blk[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        assert!(detect_be(true, true, &blk, 0));
+        let mut blk = vec![0u8; 64];
+        for (i, v) in [8u32, 16, 44].iter().enumerate() {
+            blk[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert!(!detect_be(false, true, &blk, 0));
+        assert!(detect_be(true, true, &[0u8; 8], 0));
+        assert!(!detect_be(false, true, &[0u8; 8], 0));
+    }
+
+    /// All four 12-bit components distinct and non-zero, j and k spanning
+    /// two words each, so a wrong split of either shows in the ratios
+    /// (normalising keeps them).
+    #[test]
+    fn quat6_reads_every_component_from_its_own_bits() {
+        let (i, j, k, w) = (0x123u16, 0x345u16, 0x567u16, 0x789u16);
+        let iiij = (i << 4) | (j >> 8);
+        let jjkk = ((j & 0xFF) << 8) | (k >> 4);
+        let kwww = ((k & 0xF) << 12) | w;
+        let mut bytes = Vec::new();
+        for word in [iiij, jjkk, kwww] {
+            bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        assert_eq!(bytes, [0x12, 0x33, 0x45, 0x56, 0x77, 0x89]);
+        let q = read_quat6(&bytes, 0, true);
+        let ratio = |a: f32, b: u16| (a / q.i - f32::from(b) / f32::from(i)).abs() < 1e-4;
+        assert!(ratio(q.j, j), "j/i: {q:?}");
+        assert!(ratio(q.k, k), "k/i: {q:?}");
+        assert!(ratio(q.w, w), "w/i: {q:?}");
     }
 }

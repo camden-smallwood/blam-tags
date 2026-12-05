@@ -425,11 +425,12 @@ fn swap_codec_stream(
             }
             Ok(())
         }
-        // A stream of int16 indices into a graph-level pool.
-        Codec::SharedStatic => {
-            swap_words(&mut stream[4..], 2);
-            Ok(())
-        }
+        // Indices into a graph-level pool, behind a header whose offsets
+        // the decoder reads as 32-bit words (at 12 and 16). There is no
+        // big-endian sample to say how the rest of that header and the
+        // index tables are laid out, so it is refused rather than turned
+        // round as halves throughout, which would scramble those words.
+        Codec::SharedStatic => Err(SwapRefusal::UnreadableStream(codec)),
         Codec::NoCompression => Err(SwapRefusal::UnknownCodec(byte)),
     }
 }
@@ -569,6 +570,19 @@ fn swap_one(bytes: &mut [u8], at: usize, width: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_static_stream_is_refused_rather_than_swapped_as_halves() {
+        for len in [1usize, 3, 40] {
+            let mut stream = vec![0u8; len];
+            stream[0] = Codec::SharedStatic as u8;
+            assert_eq!(
+                swap_codec_stream(&mut stream, 1, true),
+                Err(SwapRefusal::UnreadableStream(Codec::SharedStatic)),
+                "{len} bytes"
+            );
+        }
+    }
 
     /// `data sizes` with one section carrying `size` bytes.
     fn sizes_with(index: usize, size: usize) -> [i32; 17] {

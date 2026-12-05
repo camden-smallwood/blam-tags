@@ -554,9 +554,9 @@ mod tests {
     }
 
     #[test]
-    fn rigid_compressed_origin_has_unit_tangent_normal() {
-        // All-zero buffer → position (0,0,0), normal (0,0,0),
-        // tangent (0,0,0). Just exercise the path.
+    fn rigid_compressed_zero_bytes_decode_to_the_origin() {
+        // All-zero buffer → one vertex at position (0,0,0); the normal and
+        // tangent words are not asserted here.
         let bytes = vec![0u8; 16];
         let v = decode_vertex_buffer(MeshVertexType::RigidCompressed, 1, 16, &bytes).unwrap();
         assert_eq!(v.len(), 1);

@@ -9,14 +9,7 @@
 //!
 //! # What is reproduced exactly
 //!
-//! * **Plane selection cost.** `splits + |below − above|`, unit weights,
-//!   no tunables, first candidate wins ties. Derived from the binary's
-//!   `3T − A − B + |B − A|`, which is `2T + splits + |below − above|`
-//!   with `2T` constant per node.
 //! * **The classification epsilon**, `2⁻¹² = 0.000244140625`.
-//! * **The chop epsilon**, `|n₁ × n₂| · 2⁻¹²` floored at `2.4414062e-6` —
-//!   it scales with the angle between the surface and the splitting
-//!   plane, so a near-tangent split does not shatter into slivers.
 //! * **Every packed field**: the 64-bit `bsp3d_node` with its two
 //!   unaligned sign-extended 24-bit children, and the shared s15+bit15
 //!   encoding used by surface planes, bsp2d children and bsp2d
@@ -24,12 +17,26 @@
 //!
 //! # What is deliberately not reproduced
 //!
+//! * **Plane selection cost.** The binary's `3T − A − B + |B − A|` is
+//!   `2T + splits + |below − above|`, first candidate winning ties. This
+//!   ranks by `(max(above, below) + splits, splits)` instead, then the
+//!   first candidate: depth is set by the larger child, and minimising it
+//!   keeps trees inside the depth the runtime allows.
+//! * **The chop epsilon.** Tool's is `|n₁ × n₂| · 2⁻¹²` floored at
+//!   `2.4414062e-6`, scaling with the angle between the surface and the
+//!   splitting plane. This takes the larger of that and a quantisation
+//!   epsilon derived from the polygon's coordinates (about 4.8e-4 at
+//!   1,000 units), because the tag stores planes in f32 and a side decided
+//!   on digits it cannot carry puts the surface in a cell the runtime
+//!   never looks in.
+//!
 //! Tool carries **two** parallel surface lists down the recursion — "bsp
 //! geometry" chopped with the epsilon above, which plane selection sees,
 //! and "connection geometry" chopped exactly, which the leaves see. This
-//! carries one list and assigns surfaces to leaves afterwards, by
-//! descending the finished tree from each surface's centroid pushed
-//! just behind its own plane.
+//! carries one list and assigns surfaces to leaves afterwards, from three
+//! sources: the cells the recursion's fragments landed in; the leaves
+//! that probes just behind the face reach, from its centroid and from a
+//! point near each corner; and every leaf the polygon itself touches.
 //!
 //! That is a different construction, and it is the right trade because
 //! it is **checkable**: the property a collision BSP has to have is that
@@ -224,11 +231,6 @@ pub struct CollisionReport {
     pub bsp2d_nodes: usize,
     pub bsp2d_references: usize,
     pub max_depth: usize,
-    /// Surfaces discarded because they overlap a coplanar neighbour and a
-    /// bsp2d leaf can only hold one. Collision that will not be there —
-    /// small in practice (0.6% on the largest shipped collision JMS) but
-    /// reported rather than silently lost.
-    pub dropped_surfaces: usize,
     pub skipped: Vec<String>,
 }
 
@@ -278,12 +280,6 @@ struct Bsp {
     leaf_surfaces: Vec<Vec<u32>>,
     bsp2d_nodes: Vec<Node2d>,
     bsp2d_refs: Vec<Ref2d>,
-    /// Surfaces the 2D builder had to discard because no line separates
-    /// them from a coplanar neighbour. A bsp2d leaf holds exactly one
-    /// surface, so a group of mutually overlapping coplanar faces cannot
-    /// all be represented. Tool hits the same wall and warns
-    /// ("overlapping surfaces … may be caused by t-junctions or slivers").
-    dropped: Vec<u32>,
     /// How many (leaf, surface) pairs the assignment decided on. The
     /// tag has to give all of them back; anything fewer is collision
     /// that was worked out and then not written.
@@ -297,8 +293,8 @@ struct Bsp {
 #[derive(Debug, Clone, Copy)]
 struct Node3d {
     plane: u32,
-    /// Encoded child: `>= 0` a node index, `< 0` a leaf as `!leaf`, or
-    /// `i32::MIN` for none.
+    /// Encoded child: `>= 0` a node index, `< 0` a leaf as
+    /// `flag_ref(leaf)`.
     back: i32,
     front: i32,
 }
@@ -319,7 +315,7 @@ struct Node2d {
     /// right when `n·q − d >= 0`. The builder classifies with `n·q + d`, so
     /// this holds its constant negated.
     plane: [f32; 3],
-    left: i32,       // >= 0 node, < 0 surface as !surface
+    left: i32,       // >= 0 node, < 0 a surface as `flag_ref(surface)`
     right: i32,
 }
 
@@ -327,7 +323,7 @@ struct Node2d {
 struct Ref2d {
     plane: u32,
     flipped: bool,
-    node: i32, // >= 0 bsp2d node, < 0 surface as !surface
+    node: i32, // >= 0 bsp2d node, < 0 a surface as `flag_ref(surface)`
 }
 
 /// Build a `collision_model` tag from a JMS scene.
@@ -353,7 +349,9 @@ pub fn collision_model_from_jms(
             position: RealPoint3d { x: v.position.x * s, y: v.position.y * s, z: v.position.z * s },
             normal: v.normal,
             texcoords: Vec::new(),
-            influences: v.node_sets.clone(),
+            // The collision weld merges by position alone
+            // (`node_weight` 0), so the influences are never consulted.
+            influences: Vec::new(),
             color: None,
         })
         .collect();
@@ -366,13 +364,28 @@ pub fn collision_model_from_jms(
     let labels: Vec<MaterialLabel> =
         jms.materials.iter().map(|m| MaterialLabel::parse(&m.material_name)).collect();
     let materials = CollisionMaterials::from_jms(jms);
-    let mut groups: BTreeMap<(String, String, i16), Vec<usize>> = BTreeMap::new();
-    let mut order: Vec<(String, String, i16)> = Vec::new();
+    // Each material's (region, permutation) pair, numbered once, so that a
+    // triangle's group key is two integers rather than two cloned strings.
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let section_of: Vec<usize> = labels
+        .iter()
+        .map(|l| {
+            sections
+                .iter()
+                .position(|(r, p)| *r == l.region && *p == l.permutation)
+                .unwrap_or_else(|| {
+                    sections.push((l.region.clone(), l.permutation.clone()));
+                    sections.len() - 1
+                })
+        })
+        .collect();
+    let mut groups: BTreeMap<(usize, i16), Vec<usize>> = BTreeMap::new();
+    let mut order: Vec<(usize, i16)> = Vec::new();
     let mut dropped = 0usize;
     let mut not_collidable = 0usize;
     for (i, tri) in jms.triangles.iter().enumerate() {
         let material = usize::try_from(tri.material).unwrap_or(usize::MAX);
-        let Some(label) = labels.get(material) else {
+        let Some(&section) = section_of.get(material) else {
             dropped += 1;
             continue;
         };
@@ -389,9 +402,9 @@ pub fn collision_model_from_jms(
             .get(tri.v[0] as usize)
             .and_then(|v| v.node_sets.first().map(|(n, _)| *n))
             .unwrap_or(0);
-        let key = (label.region.clone(), label.permutation.clone(), node);
+        let key = (section, node);
         if !groups.contains_key(&key) {
-            order.push(key.clone());
+            order.push(key);
         }
         groups.entry(key).or_default().push(i);
     }
@@ -411,7 +424,7 @@ pub fn collision_model_from_jms(
     let mut built: Vec<((String, String), Bsp)> = Vec::new();
     for key in &order {
         let tris = &groups[key];
-        let mut bsp = build_geometry(jms, &welded, tris, key.2, s, &materials)?;
+        let mut bsp = build_geometry(jms, &welded, tris, key.1, s, &materials)?;
         build_tree(&mut bsp, MAX_DEPTH)?;
         apply_surface_flags(&mut bsp, &materials.surface_flags);
         report.surfaces += bsp.surfaces.len();
@@ -423,8 +436,7 @@ pub fn collision_model_from_jms(
         report.bsp2d_nodes += bsp.bsp2d_nodes.len();
         report.bsp2d_references += bsp.bsp2d_refs.len();
         report.max_depth = report.max_depth.max(depth_of(&bsp, 0));
-        report.dropped_surfaces += bsp.dropped.len();
-        built.push(((key.0.clone(), key.1.clone()), bsp));
+        built.push((sections[key.0].clone(), bsp));
     }
     report.bsps = built.len();
 
@@ -1031,12 +1043,10 @@ fn build_tree_with(
     let root = recurse(bsp, frags, &mut Vec::new(), 0, max_depth, forced, box_)?;
     // The root must be a node; a single-leaf BSP is rejected by the
     // runtime, which only processes a leaf's references when a plane was
-    // pushed on the way down.
-    if root >= 0 {
-        // `recurse` returns an encoded child; the root has to be node 0.
-        if bsp.nodes3d.is_empty() {
-            return Err(CollisionError::Empty);
-        }
+    // pushed on the way down. `recurse` returns an encoded child, and a
+    // negative one is a leaf.
+    if root < 0 {
+        return Err(CollisionError::Empty);
     }
     // The tree adds planes of its own where face planes will not
     // separate a cell, so these are only bounded once it is built.
@@ -1765,8 +1775,8 @@ fn classify2d(
 }
 
 /// A 2D BSP over the surfaces coplanar with one plane in one leaf.
-/// Returns an encoded child: `>= 0` node index, `< 0` surface as
-/// `!surface`.
+/// Returns an encoded child: `>= 0` node index, `< 0` a surface as
+/// `flag_ref(surface)`.
 fn build_bsp2d(
     bsp: &mut Bsp,
     axis: usize,
@@ -2332,12 +2342,13 @@ fn apply_surface_flags(bsp: &mut Bsp, by_material: &[u8]) {
 }
 
 /// Every surface under a bsp2d child: `>= 0` a node, `< 0` a surface as
-/// `!surface`.
+/// `flag_ref(surface)`. The flag is a set bit, not a complement, so the
+/// surface comes back through [`ref_index`].
 fn bsp2d_surfaces(bsp: &Bsp, child: i32, out: &mut Vec<usize>) {
     let mut stack = vec![child];
     while let Some(c) = stack.pop() {
         if c < 0 {
-            out.push(!c as usize);
+            out.push(ref_index(c));
         } else if let Some(n) = bsp.bsp2d_nodes.get(c as usize) {
             stack.push(n.left);
             stack.push(n.right);
@@ -2519,11 +2530,6 @@ impl CollisionBsp {
     }
     pub fn nodes(&self) -> usize {
         self.0.nodes3d.len()
-    }
-    /// Surfaces the 2D builder had to discard — collision that will not
-    /// be there.
-    pub fn dropped(&self) -> usize {
-        self.0.dropped.len()
     }
     /// (leaf, surface) pairs the assignment produced.
     pub fn assigned_pairs(&self) -> usize {
@@ -3168,6 +3174,21 @@ mod tests {
         assert!(matches!(check_bsp2d_limits(&bsp), Err(CollisionError::TooLarge { .. })));
     }
 
+    /// A bsp2d child names its surfaces with the leaf flag set, so a leaf's
+    /// surfaces have to come back out through that flag, not a complement.
+    #[test]
+    fn a_leaf_reads_the_surfaces_under_its_bsp2d_child_by_their_flagged_index() {
+        let mut bsp = Bsp::default();
+        bsp.bsp2d_nodes.push(Node2d { plane: [1.0, 0.0, 0.0], left: flag_ref(2), right: flag_ref(5) });
+        let mut out = Vec::new();
+        bsp2d_surfaces(&bsp, 0, &mut out);
+        out.sort_unstable();
+        assert_eq!(out, [2, 5]);
+        let mut out = Vec::new();
+        bsp2d_surfaces(&bsp, flag_ref(7), &mut out);
+        assert_eq!(out, [7]);
+    }
+
     #[test]
     fn the_dominant_axis_is_the_largest_component() {
         assert_eq!(dominant_axis([1.0, 0.0, 0.0]), 0);
@@ -3308,10 +3329,10 @@ mod pack_tests {
         v as i32
     }
 
-    /// Pack every node of a real tree and read it back. A descent over
-    /// the unpacked tree must reach the same leaf as one over the
-    /// in-memory tree, for every surface — that is the property the
-    /// corpus test relies on.
+    /// Pack every node of a real tree and read it back: each node's plane
+    /// and both children survive the 24-bit packing, so a descent over the
+    /// packed tree is the descent over the built one (a second walk over
+    /// identical nodes would compare a computation with itself).
     #[test]
     fn the_packed_tree_descends_identically_to_the_built_one() {
         let mut bsp = super::build_tests::box_bsp();
@@ -3335,40 +3356,6 @@ mod pack_tests {
             assert_eq!(packed[i].1, n.back, "node {i} back child");
             assert_eq!(packed[i].2, n.front, "node {i} front child");
         }
-
-        // And the descents agree.
-        for si in 0..bsp.surfaces.len() {
-            let s = &bsp.surfaces[si];
-            let poly: Vec<V3> = s.ring.iter().map(|&v| pt(&bsp.vertices[v as usize])).collect();
-            let mut c = [0.0f64; 3];
-            for p in &poly {
-                for k in 0..3 {
-                    c[k] += p[k] / poly.len() as f64;
-                }
-            }
-            let (n, _) = plane_of(&bsp, s.plane);
-            let dir = if s.flipped { 1.0 } else { -1.0 };
-            let probe =
-                [c[0] + n[0] * dir * 1e-4, c[1] + n[1] * dir * 1e-4, c[2] + n[2] * dir * 1e-4];
-
-            let want = descend(&bsp, probe);
-            // The same walk, over the packed form and in f32, exactly as
-            // the runtime and the corpus test do it.
-            let p32 = [probe[0] as f32, probe[1] as f32, probe[2] as f32];
-            let mut cur = 0i32;
-            let mut got = -1i32;
-            for _ in 0..256 {
-                if cur < 0 {
-                    got = ref_index(cur) as i32;
-                    break;
-                }
-                let (pl, b, f) = packed[cur as usize];
-                let pd = &bsp.planes[pl as usize];
-                let sdist = pd.i * p32[0] + pd.j * p32[1] + pd.k * p32[2] - pd.d;
-                cur = if sdist >= 0.0 { f } else { b };
-            }
-            assert_eq!(got, want, "surface {si}: packed descent went elsewhere");
-        }
     }
 }
 
@@ -3386,10 +3373,20 @@ mod real_geometry_tests {
     }
 
     /// Find a collision JMS under the kit's `data` tree.
+    /// The same collision JMS on every machine: `read_dir` order is
+    /// unspecified, so every match is collected and sorted, and guardian's
+    /// (the one this module's notes measure) wins when the kit has it.
     fn a_collision_jms(kit: &std::path::Path) -> Option<std::path::PathBuf> {
         let mut stack = vec![kit.join("data")];
+        let mut found = Vec::new();
         while let Some(dir) = stack.pop() {
-            let rd = std::fs::read_dir(&dir).ok()?;
+            let rd = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    eprintln!("skipping {}: {e}", dir.display());
+                    continue;
+                }
+            };
             for e in rd.flatten() {
                 let p = e.path();
                 if p.is_dir() {
@@ -3399,11 +3396,18 @@ mod real_geometry_tests {
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| n.to_ascii_lowercase().ends_with(".jms"))
                 {
-                    return Some(p);
+                    found.push(p);
                 }
             }
         }
-        None
+        found.sort();
+        let guardian = found.iter().position(|p| {
+            p.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("guardian"))
+        });
+        match guardian {
+            Some(i) => Some(found.swap_remove(i)),
+            None => found.into_iter().next(),
+        }
     }
 
     /// The welded triangles' indices by region, permutation and node.
@@ -3430,7 +3434,7 @@ mod real_geometry_tests {
                 },
                 normal: v.normal,
                 texcoords: Vec::new(),
-                influences: v.node_sets.clone(),
+                influences: Vec::new(),
                 color: None,
             })
             .collect();
@@ -3457,15 +3461,15 @@ mod real_geometry_tests {
         (welded, groups)
     }
 
-    /// The same reachability property as the box test, but on a real
-    /// shipped collision JMS and against the writer's own structures.
+    /// A real shipped collision JMS builds through geometry and tree,
+    /// with surfaces, and every tree stays within [`MAX_DEPTH`].
     ///
-    /// This separates "the build is wrong on real geometry" from "the
-    /// packing or the decoder disagrees" — the box passes either way.
-    ///
-    /// `build_tree` is the assertion: it places every surface in a leaf
-    /// and returns [`CollisionError::Unreachable`] for any it cannot,
-    /// so a plain `Ok` here means no collision went missing.
+    /// It does not prove reachability: every surface is put into the leaf
+    /// its own probe descends to, so [`CollisionError::Unreachable`] only
+    /// fires for a leaf index the tree did not make. Whether rays reach
+    /// their surfaces in the written tag is
+    /// [`collision_verify`](crate::collision_verify)'s question, which the
+    /// corpus tests ask.
     #[test]
     fn a_real_collision_jms_builds_a_reachable_tree() {
         let Some(kit) = h3ek() else { return };
@@ -3480,14 +3484,13 @@ mod real_geometry_tests {
         let (welded, groups) = welded_groups(&jms, &opts);
         assert!(!groups.is_empty(), "{}: no BSP groups", path.display());
 
-        let (mut surfaces, mut dropped) = (0usize, 0usize);
+        let mut surfaces = 0usize;
         for (key, tris) in &groups {
             let mut bsp = build_geometry(&jms, &welded, tris, key.2, opts.scale, &CollisionMaterials::from_jms(&jms))
                 .unwrap_or_else(|e| panic!("{}: geometry: {e}", path.display()));
             surfaces += bsp.surfaces.len();
             build_tree(&mut bsp, MAX_DEPTH)
                 .unwrap_or_else(|e| panic!("{}: tree: {e}", path.display()));
-            dropped += bsp.dropped.len();
             assert!(
                 depth_of(&bsp, 0) <= MAX_DEPTH,
                 "{}: tree is {} deep",
@@ -3497,13 +3500,6 @@ mod real_geometry_tests {
         }
 
         assert!(surfaces > 0, "{}: built no surfaces", path.display());
-        // Coplanar faces that no 2D line separates cannot all be kept, so
-        // some loss is inherent; a large share of it is not.
-        assert!(
-            dropped * 100 <= surfaces,
-            "{}: dropped {dropped} of {surfaces} surfaces",
-            path.display()
-        );
     }
 
     /// Diagnostic: how deep does each of guardian's BSPs really go?

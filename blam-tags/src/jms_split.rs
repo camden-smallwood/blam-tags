@@ -138,6 +138,14 @@ const MATERIAL_SYMBOLS: &[u8; 25] = b"%#?!@*$^-&=.;)><|~({}['\0]";
 /// one the point welder calls *precise*.
 const PRECISE_SYMBOL_BIT: u32 = 1 << 13;
 
+/// The whitespace a material name's symbol runs may be broken by: C's
+/// `isspace` set, vertical tab included. [`material_symbol_flags`] and
+/// [`material_base_name`] both use it, so a name they disagree on cannot
+/// read flags one way and compare equal another.
+fn is_material_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
+}
+
 /// The flag bits a material name's symbol runs set.
 ///
 /// `sub_14010FDA0`: walk in from each end, skipping whitespace, setting
@@ -149,7 +157,7 @@ pub fn material_symbol_flags(name: &str) -> u32 {
     let index = |c: u8| -> Option<u32> {
         MATERIAL_SYMBOLS.iter().position(|&s| s != 0 && s == c).map(|i| i as u32)
     };
-    let is_space = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r');
+    let is_space = is_material_space;
 
     let bytes = name.as_bytes();
     let mut flags = 0u32;
@@ -183,7 +191,7 @@ pub fn material_symbol_flags(name: &str) -> u32 {
 /// equal.
 pub fn material_base_name(name: &str) -> &str {
     let symbol = |c: u8| MATERIAL_SYMBOLS.iter().any(|&s| s != 0 && s == c);
-    let strip = |c: u8| symbol(c) || c.is_ascii_whitespace();
+    let strip = |c: u8| symbol(c) || is_material_space(c);
     let b = name.as_bytes();
     let mut lo = 0usize;
     while lo < b.len() && strip(b[lo]) {
@@ -387,7 +395,7 @@ impl MaterialLabel {
 
 /// `l` or `L` followed by a single digit — the LOD token the importer
 /// skips before reading permutation and region.
-fn is_lod_token(t: &str) -> bool {
+pub(crate) fn is_lod_token(t: &str) -> bool {
     let b = t.as_bytes();
     b.len() == 2 && (b[0] == b'l' || b[0] == b'L') && b[1].is_ascii_digit()
 }
@@ -643,6 +651,12 @@ fn morton3(x: u32, y: u32, z: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vertical_tab_is_whitespace_to_both_symbol_readers() {
+        assert_eq!(material_base_name("\x0bmetal%\x0b"), "metal");
+        assert_eq!(material_symbol_flags("metal \x0b%"), material_symbol_flags("metal%"));
+    }
     use crate::jms::{JmsTriangle, JmsVertex};
     use crate::math::{RealPoint2d, RealPoint3d, RealVector3d};
 

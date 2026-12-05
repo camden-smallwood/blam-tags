@@ -32,9 +32,8 @@
 //! ```
 //!
 //! with `lo`/`hi` the **exact per-axis min and max over every vertex of
-//! every mesh, after welding** — no padding and no snapping — then
-//! The bounds are taken from the vertices as they arrive, **before**
-//! welding. The welder moves a survivor to the mean of everything on it,
+//! every mesh** — no padding and no snapping. The bounds are taken from
+//! the vertices as they arrive, **before** welding. The welder moves a survivor to the mean of everything on it,
 //! which pulls the extremes inward; tool's own compression bounds show no
 //! such pull, reproducing the raw JMS bounding box to 1e-9 on every model
 //! whose source matches its tag. Computing them from welded positions
@@ -52,13 +51,14 @@
 //! Positions scale by 0.01 on the way in, and the texcoord V is flipped
 //! (`v := 1 - v`). Both proven against shipped tags to the last digit.
 //!
-//! # What is not written
+//! # PRT, and what is not written
 //!
-//! **PRT.** Ambient transfer is solved here — see [`crate::prt`] — and
-//! written as `PRT vertex type = 1` with the coefficients in
-//! `per_mesh_prt_data`. Linear and quadratic are not: those are the same
-//! visibility projected onto more spherical-harmonic bands, and together
-//! they are 31% of shipped meshes against ambient's 48%.
+//! **PRT.** Transfer is solved here — see [`crate::prt`] — and written
+//! with the coefficients in `per_mesh_prt_data`. Ambient (`PRT vertex
+//! type = 1`) is the default; [`RenderOptions::prt_order`] 1 or 2 writes
+//! linear or quadratic instead, the same visibility projected onto more
+//! spherical-harmonic bands (31% of shipped meshes between them, against
+//! ambient's 48%).
 //!
 //! Passing `prt_samples: None` writes `PRT vertex type = 0`
 //! (`No PRT`), which 21% of shipped meshes also use, so it is
@@ -75,7 +75,7 @@ use crate::jms::JmsFile;
 use crate::jms_split::{material_base_name, material_is_precise, MaterialLabel};
 use crate::math::{RealPoint2d, RealPoint3d, RealVector3d};
 use crate::strip::stripify;
-use crate::tag_writer::{node_links, string_id, try_set};
+use crate::tag_writer::{node_links, string_id, try_set, try_set_index_run};
 use crate::tangent;
 use crate::weld::{weld_sectioned, WeldTolerances, WeldVertex};
 use crate::{TagFieldData, TagFile};
@@ -109,11 +109,12 @@ const MAX_INDICES_PER_PART: usize = 32_766;
 /// How to interpret the JMS.
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
+    /// JMS units to world units, for vertices, nodes and markers alike.
     pub scale: f32,
     /// Weld tolerances. See [`crate::weld`].
     pub weld: WeldTolerances,
     /// Refuse a mesh above this many welded vertices. Defaults to
-    /// `tool.exe`'s own limit; the format permits 65,535.
+    /// [`MAX_VERTICES_PER_MESH`], the 65,535 the format can index.
     pub max_vertices_per_mesh: usize,
     /// Rays per vertex for the ambient PRT solve, or `None` to write
     /// every mesh as `No PRT`.
@@ -376,7 +377,17 @@ pub fn render_model_from_jms(
             ]
         })
         .collect();
-    let basis = tangent::build(&positions, &normals, &uv0, &global_tris);
+    // The triangles that will be written: one with an out-of-range
+    // material is dropped below, so it must not bend its neighbours'
+    // tangents here or shadow the model in the transfer solve.
+    let kept_tris: Vec<[u32; 3]> = jms
+        .triangles
+        .iter()
+        .zip(&global_tris)
+        .filter(|(t, _)| usize::try_from(t.material).is_ok_and(|m| m < jms.materials.len()))
+        .map(|(_, g)| *g)
+        .collect();
+    let basis = tangent::build(&positions, &normals, &uv0, &kept_tris);
 
     // ---- split into meshes ------------------------------------------
     let labels: Vec<MaterialLabel> =
@@ -556,10 +567,10 @@ pub fn render_model_from_jms(
         RenderError::Schema(format!("cannot create a render_model from {}: {e}", schema.display()))
     })?;
 
-    write_nodes(&mut tag, jms)?;
+    write_nodes(&mut tag, jms, opts.scale)?;
     report.nodes = jms.nodes.len();
     let regions = region_table(&meshes);
-    report.markers = write_markers(&mut tag, jms, &regions, &mut report.skipped)?;
+    report.markers = write_markers(&mut tag, jms, opts.scale, &regions, &mut report.skipped)?;
     report.materials = write_materials(&mut tag, names.len())?;
     write_regions(&mut tag, &regions, &mut report)?;
     write_compression(&mut tag, lo, hi, ulo, uhi)?;
@@ -574,7 +585,7 @@ pub fn render_model_from_jms(
         crate::prt::sh_transfer(
             &pos,
             &nrm,
-            &global_tris,
+            &kept_tris,
             order,
             &crate::prt::PrtOptions { samples, threads: opts.prt_threads, ..Default::default() },
         )
@@ -662,7 +673,7 @@ fn point3(p: RealPoint3d) -> TagFieldData {
     TagFieldData::RealPoint3d(p)
 }
 
-fn write_nodes(tag: &mut TagFile, jms: &JmsFile) -> R<()> {
+fn write_nodes(tag: &mut TagFile, jms: &JmsFile, scale: f32) -> R<()> {
     let parents: Vec<i16> = jms.nodes.iter().map(|node| node.parent).collect();
     let (first_child, sibling) = node_links(&parents);
     let mut root = tag.root_mut();
@@ -676,7 +687,7 @@ fn write_nodes(tag: &mut TagFile, jms: &JmsFile) -> R<()> {
             try_set(&mut el, "next sibling node", TagFieldData::ShortBlockIndex(sibling[i]));
             // JMS node transforms are world-space bind pose; the tag
             // wants them local to the parent, so chain the inverse.
-            let (t, r) = local_transform(jms, i);
+            let (t, r) = local_transform(jms, i, scale);
             try_set(&mut el, "default translation", point3(t));
             try_set(&mut el, "default rotation", TagFieldData::RealQuaternion(r));
             try_set(&mut el, "inverse scale", TagFieldData::Real(1.0));
@@ -687,12 +698,12 @@ fn write_nodes(tag: &mut TagFile, jms: &JmsFile) -> R<()> {
 }
 
 /// A node's transform relative to its parent, from JMS's world-space one.
-fn local_transform(jms: &JmsFile, i: usize) -> (RealPoint3d, crate::math::RealQuaternion) {
+fn local_transform(jms: &JmsFile, i: usize, scale: f32) -> (RealPoint3d, crate::math::RealQuaternion) {
     let node = &jms.nodes[i];
     let world_t = RealPoint3d {
-        x: node.translation.x * JMS_TO_WORLD,
-        y: node.translation.y * JMS_TO_WORLD,
-        z: node.translation.z * JMS_TO_WORLD,
+        x: node.translation.x * scale,
+        y: node.translation.y * scale,
+        z: node.translation.z * scale,
     };
     let p = node.parent;
     if p < 0 || (p as usize) >= jms.nodes.len() {
@@ -700,9 +711,9 @@ fn local_transform(jms: &JmsFile, i: usize) -> (RealPoint3d, crate::math::RealQu
     }
     let parent = &jms.nodes[p as usize];
     let pt = RealPoint3d {
-        x: parent.translation.x * JMS_TO_WORLD,
-        y: parent.translation.y * JMS_TO_WORLD,
-        z: parent.translation.z * JMS_TO_WORLD,
+        x: parent.translation.x * scale,
+        y: parent.translation.y * scale,
+        z: parent.translation.z * scale,
     };
     // inverse(parent) * child, for a rotation-plus-translation.
     let pq = parent.rotation;
@@ -768,6 +779,7 @@ fn marker_scope_indices(
 fn write_markers(
     tag: &mut TagFile,
     jms: &JmsFile,
+    scale: f32,
     regions: &RegionTable,
     skipped: &mut Vec<String>,
 ) -> R<usize> {
@@ -814,21 +826,21 @@ fn write_markers(
                 try_set(
                     &mut el,
                     "node index",
-                    TagFieldData::CharInteger(i8::try_from(m.node_index).unwrap_or(0)),
+                    TagFieldData::CharInteger(node_byte(m.node_index)),
                 );
                 try_set(
                     &mut el,
                     "translation",
                     point3(RealPoint3d {
-                        x: m.translation.x * JMS_TO_WORLD,
-                        y: m.translation.y * JMS_TO_WORLD,
-                        z: m.translation.z * JMS_TO_WORLD,
+                        x: m.translation.x * scale,
+                        y: m.translation.y * scale,
+                        z: m.translation.z * scale,
                     }),
                 );
                 try_set(&mut el, "rotation", TagFieldData::RealQuaternion(m.rotation));
                 // The JMS calls it a radius; the tag calls it scale, and
                 // it takes the same 0.01 factor.
-                try_set(&mut el, "scale", TagFieldData::Real(m.radius * JMS_TO_WORLD));
+                try_set(&mut el, "scale", TagFieldData::Real(m.radius * scale));
             }
         }
         Ok(count)
@@ -1021,19 +1033,16 @@ fn write_mesh(
             &mut el,
             "rigid node index",
             TagFieldData::CharInteger(if is_rigid {
-                i8::try_from(rigid_node.unwrap_or(0)).unwrap_or(0)
+                node_byte(rigid_node.unwrap_or(0))
             } else {
                 -1
             }),
         );
         try_set(&mut el, "vertex type", TagFieldData::CharEnum { value: vertex_type as i8, name: None });
-        // PRT is not computed here. 76 of 313 shipped meshes also carry
-        // `No PRT`, so the shape is one the engine already handles.
-        try_set(&mut el, "PRT vertex type", TagFieldData::CharEnum { value: 0, name: None });
         // 313 of 313 shipped meshes are triangle strips.
         try_set(&mut el, "index buffer type", TagFieldData::CharEnum { value: 5, name: None });
-        // 1 = PRT Ambient, 0 = No PRT. Ambient is what the solver
-        // produces; the rest of the enum is linear and quadratic.
+        // 0 = No PRT (76 of 313 shipped meshes carry it too), otherwise
+        // the solved order plus one: 1 ambient, 2 linear, 3 quadratic.
         try_set(
             &mut el,
             "PRT vertex type",
@@ -1052,8 +1061,8 @@ fn write_mesh(
                 let mut p = pb.element_mut(i).expect("just added");
                 try_set(&mut p, "render method index", TagFieldData::ShortBlockIndex(*material));
                 try_set(&mut p, "transparent sorting index", TagFieldData::ShortBlockIndex(-1));
-                try_set(&mut p, "index start", TagFieldData::ShortInteger(*start as i16));
-                try_set(&mut p, "index count", TagFieldData::ShortInteger(*count as i16));
+                try_set_index_run(&mut p, "index start", *start);
+                try_set_index_run(&mut p, "index count", *count);
                 try_set(&mut p, "subpart start", TagFieldData::ShortInteger(pi as i16));
                 try_set(&mut p, "subpart count", TagFieldData::ShortInteger(1));
                 try_set(&mut p, "part type", TagFieldData::CharInteger(2));
@@ -1074,8 +1083,8 @@ fn write_mesh(
             for (pi, (_m, start, count)) in parts.iter().enumerate() {
                 let i = sb.add_element();
                 let mut s = sb.element_mut(i).expect("just added");
-                try_set(&mut s, "index start", TagFieldData::ShortInteger(*start as i16));
-                try_set(&mut s, "index count", TagFieldData::ShortInteger(*count as i16));
+                try_set_index_run(&mut s, "index start", *start);
+                try_set_index_run(&mut s, "index count", *count);
                 try_set(&mut s, "part index", TagFieldData::ShortBlockIndex(pi as i16));
                 try_set(
                     &mut s,
@@ -1163,6 +1172,14 @@ fn write_mesh(
     Ok(n_indices)
 }
 
+/// A node index as the `char` field stores it. Node maps are `u8`, so
+/// nodes 128 to 254 keep their bit pattern (and read back as negative in a
+/// signed field) rather than being rebound to node 0. The node count is
+/// already capped at 255 by the time anything is written.
+fn node_byte(node: i16) -> i8 {
+    node as u8 as i8
+}
+
 /// Node indices are four `char`s with `-1` for none; weights are four
 /// floats. Both are arrays, so they are written element by element.
 fn write_skin(el: &mut crate::TagStructMut<'_>, influences: &[(i16, f32)]) {
@@ -1170,7 +1187,7 @@ fn write_skin(el: &mut crate::TagStructMut<'_>, influences: &[(i16, f32)]) {
         && let Some(mut arr) = fld.as_array_mut() {
             for k in 0..4 {
                 let Some(mut slot) = arr.element_mut(k) else { continue };
-                let v = influences.get(k).map(|(n, _)| *n as i8).unwrap_or(-1);
+                let v = influences.get(k).map(|&(n, _)| node_byte(n)).unwrap_or(-1);
                 try_set(&mut slot, "node index", TagFieldData::CharInteger(v));
             }
         }
@@ -1186,7 +1203,32 @@ fn write_skin(el: &mut crate::TagStructMut<'_>, influences: &[(i16, f32)]) {
 
 #[cfg(test)]
 mod marker_scope_tests {
-    use super::{RegionTable, marker_scope_indices};
+    use super::{RegionTable, local_transform, marker_scope_indices, node_byte};
+
+    #[test]
+    fn node_translations_follow_the_scale_option() {
+        use crate::jms::{JmsFile, JmsNode};
+        use crate::math::{RealPoint3d, RealQuaternion};
+        let node = |parent, x| JmsNode {
+            name: "n".into(),
+            parent,
+            rotation: RealQuaternion::IDENTITY,
+            translation: RealPoint3d { x, y: 0.0, z: 0.0 },
+        };
+        let jms = JmsFile { nodes: vec![node(-1, 10.0), node(0, 30.0)], ..Default::default() };
+        let (root, _) = local_transform(&jms, 0, 2.0);
+        assert!((root.x - 20.0).abs() < 1e-5, "{root:?}");
+        let (child, _) = local_transform(&jms, 1, 2.0);
+        assert!((child.x - 40.0).abs() < 1e-5, "{child:?}");
+    }
+
+    #[test]
+    fn nodes_past_127_keep_their_byte_rather_than_becoming_node_zero() {
+        assert_eq!(node_byte(5), 5);
+        assert_eq!(node_byte(200) as u8, 200);
+        assert_eq!(node_byte(254) as u8, 254);
+        assert_eq!(node_byte(-1), -1);
+    }
 
     fn regions() -> RegionTable {
         vec![

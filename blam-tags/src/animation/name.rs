@@ -268,9 +268,10 @@ mod tests {
     }
 
     #[test]
-    fn base_states_bare_aim_is_idle() {
-        let c = base_state_candidates("aim_still");
-        assert_eq!(c.last().map(String::as_str), Some("idle"));
+    fn base_states_try_the_aimed_stance_before_idle() {
+        assert_eq!(base_state_candidates("aim_still"), ["still", "still_fast", "still_slow", "idle"]);
+        // A bare `aim` has no stance to strip, so idle is all there is.
+        assert_eq!(base_state_candidates("aim"), ["idle"]);
     }
 
     #[test]

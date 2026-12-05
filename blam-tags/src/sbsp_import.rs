@@ -6,13 +6,13 @@
 //!
 //! # Scope, stated plainly
 //!
-//! An sbsp has 56 top-level blocks. This writes the ones that carry
-//! geometry — materials, world bounds, clusters, and the render geometry
-//! those clusters point at — and leaves the rest empty. That is enough
-//! for the mesh to survive the trip intact, which is the thing that is
-//! hard to get right and easy to get silently wrong, and it is **not**
-//! enough for a level to run: portals, pathfinding, lightmap data,
-//! instanced geometry and the structure collision BSP are all absent.
+//! An sbsp has 56 top-level blocks. This writes materials, world bounds,
+//! clusters and the render geometry they point at, the structure
+//! collision BSP, cluster portals, the leaf partition that files every
+//! leaf under a cluster, and instanced geometry (unless turned off). It
+//! leaves the rest empty, so it is **not** enough for a level to run:
+//! pathfinding, lightmap data, weather and the FX palettes are absent,
+//! and the report's `not_written` says so on every build.
 //!
 //! # What is easy to get silently wrong
 //!
@@ -41,7 +41,7 @@ use std::path::Path;
 
 use crate::ass::{AssFile, AssObjectPayload};
 use crate::math::{RealOrientation, RealPoint2d, RealPoint3d, RealVector3d};
-use crate::tag_writer::try_set;
+use crate::tag_writer::{block_limit, try_set, try_set_index_run};
 use crate::{TagFieldData, TagFile};
 
 /// ASS centimetres to world units.
@@ -68,6 +68,8 @@ pub enum SbspError {
     TooManyVertices { object: usize, vertices: usize },
     /// A mesh triangle names a vertex past the end of its object's list.
     BadVertexIndex { object: usize, index: u32, vertices: usize },
+    /// The scene needs more elements in a block than the schema allows.
+    TooMany { block: &'static str, count: usize, max: usize },
 }
 
 impl From<crate::tag_writer::MissingField> for SbspError {
@@ -82,6 +84,10 @@ impl std::fmt::Display for SbspError {
             Self::Schema(m) => write!(f, "{m}"),
             Self::MissingField(m) => write!(f, "the schema has no field {m:?}"),
             Self::Empty => write!(f, "the scene has no geometry to import"),
+            Self::TooMany { block, count, max } => write!(
+                f,
+                "the scene needs {count} {block}, over the {max} the structure allows"
+            ),
             Self::TooManyIndices { object, indices } => write!(
                 f,
                 "object {object} needs {indices} indices, over the 65,535 a mesh can address"
@@ -121,17 +127,16 @@ pub enum MeshRole {
 
 /// Which role a material name marks.
 ///
-/// `+portal` and `+weather` are prefixes; the collision markers are
-/// whole names, and both spellings appear.
+/// All three are prefixes, matched as written: `+portal` and `+weather`
+/// start the name, and any name starting `@` is collision only, which
+/// covers both spellings `ass.rs` and the kit use (`@collision_only`,
+/// `@CollideOnly`).
 pub fn role_of_material(name: &str) -> MeshRole {
     if name.starts_with("+portal") {
         MeshRole::Portal
     } else if name.starts_with("+weather") {
         MeshRole::Weather
-    } else if name.eq_ignore_ascii_case("@collision_only")
-        || name.eq_ignore_ascii_case("@CollideOnly")
-        || name.starts_with('@')
-    {
+    } else if name.starts_with('@') {
         MeshRole::Collision
     } else {
         MeshRole::Render
@@ -147,16 +152,14 @@ pub struct SbspReport {
     pub triangles: usize,
     /// Objects that carried no geometry, or none this writes.
     pub skipped_objects: usize,
-    /// Meshes recognised as portals, weather or collision. Their target
-    /// blocks are not written yet, so these are carried through the
-    /// report rather than dropped without a word.
+    /// Meshes recognised as portals, weather or collision. Portals become
+    /// cluster portals and collision meshes the structure collision BSP;
+    /// weather is counted here but not written.
     pub portals: usize,
     pub weather: usize,
     pub collision_meshes: usize,
-    /// Surfaces in the structure collision BSP, and how many the 2D
-    /// builder had to discard.
+    /// Surfaces in the structure collision BSP.
     pub collision_surfaces: usize,
-    pub collision_dropped: usize,
     /// (leaf, surface) pairs the collision builder assigned.
     pub collision_pairs: usize,
     /// Winged edges the collision needs.
@@ -181,9 +184,7 @@ pub struct SbspReport {
     /// scene marked no collision meshes.
     pub collision_from_render: bool,
     /// Leaves no cluster could reach, filed by nearest geometry instead.
-    /// Leaves whose nearest cluster was behind a portal, so a
-    /// further one took them.
-    pub leaves_behind_a_portal: usize,
+    pub leaves_unseeded: usize,
     pub adjacency_fragments: usize,
     pub adjacency_joins: usize,
     pub regions_found: usize,
@@ -246,9 +247,9 @@ pub fn structure_bsp_from_ass_with(
     })?;
 
     // Every MESH that carries geometry becomes one cluster. A real
-    // importer partitions space into clusters by visibility; without
-    // portals to partition against, one cluster per authored mesh keeps
-    // the geometry intact and the mapping obvious.
+    // importer partitions space into clusters by visibility, which this
+    // does not compute; one cluster per authored mesh keeps the geometry
+    // intact and the mapping obvious, and the portals only divide them.
     let mut meshes: Vec<(usize, &Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
         Vec::new();
     let mut with_geometry = 0usize;
@@ -273,7 +274,8 @@ pub fn structure_bsp_from_ass_with(
         // the geometry belongs somewhere other than the render path.
         let role = triangles
             .first()
-            .and_then(|t| ass.materials.get(t.material.max(0) as usize))
+            // No material (-1) is plain render geometry, not material 0's role.
+            .and_then(|t| usize::try_from(t.material).ok().and_then(|m| ass.materials.get(m)))
             .map(|m| role_of_material(&m.name))
             .unwrap_or(MeshRole::Render);
         match role {
@@ -326,21 +328,26 @@ pub fn structure_bsp_from_ass_with(
             list.first().and_then(|&i| instance_world.get(i)).and_then(Placement::of)
         })
         .collect();
+    let big: Vec<bool> = meshes
+        .iter()
+        .map(|(_, v, t)| t.len() * 3 > MAX_INDICES_PER_MESH || v.len() > MAX_VERTICES_PER_MESH)
+        .collect();
     let split: Vec<Vec<(Vec<crate::ass::AssVertex>, Vec<crate::ass::AssTriangle>)>> = meshes
         .iter()
         .zip(&bake)
-        .map(|((_, v, t), place)| {
-            let big = t.len() * 3 > MAX_INDICES_PER_MESH || v.len() > MAX_VERTICES_PER_MESH;
+        .zip(&big)
+        .map(|(((_, v, t), place), &big)| {
             match (big, place) {
                 (false, None) => Vec::new(),
                 (true, None) => split_object(v, t),
                 (big, Some(x)) => {
                     let moved: Vec<crate::ass::AssVertex> =
                         v.iter().map(|vert| x.apply(vert)).collect();
+                    let tris = x.place_triangles(t);
                     if big {
-                        split_object(&moved, t)
+                        split_object(&moved, &tris)
                     } else {
-                        vec![(moved, t.to_vec())]
+                        vec![(moved, tris)]
                     }
                 }
             }
@@ -359,8 +366,11 @@ pub fn structure_bsp_from_ass_with(
         .enumerate()
         .map(|(position, (object, verts, tris))| MeshRef { object, mesh: position, verts, tris })
         .collect();
-    report.split_objects = split.iter().filter(|p| !p.is_empty()).count();
-    report.meshes_from_splits = split.iter().map(|p| p.len()).sum();
+    // A baked object that fits is one piece in `split` too, but it was
+    // moved, not split, so only the objects that were too big count.
+    report.split_objects = big.iter().filter(|b| **b).count();
+    report.meshes_from_splits =
+        split.iter().zip(&big).filter(|(_, b)| **b).map(|(p, _)| p.len()).sum();
 
     // Split the render meshes into clusters and instanced geometry.
     //
@@ -431,6 +441,20 @@ pub fn structure_bsp_from_ass_with(
         }
     }
 
+    // `add_element` does not enforce a block's limit, so the blocks a
+    // scene sizes are checked against the schema before anything is
+    // written past what the game reads.
+    for (block, count) in [
+        ("materials", ass.materials.len()),
+        ("render geometry/meshes", meshes.len()),
+        ("clusters", clusters.len()),
+    ] {
+        if let Some(max) = block_limit(&tag, block)
+            && count > max
+        {
+            return Err(SbspError::TooMany { block, count, max });
+        }
+    }
     write_materials(&mut tag, ass, &mut report)?;
     write_world_bounds(&mut tag, &clusters)?;
     write_render_geometry(&mut tag, &meshes, &mut report)?;
@@ -477,7 +501,7 @@ pub fn structure_bsp_from_ass_with(
         ));
         portal_rings.clear();
     }
-    let world = world_box(&clusters, &portal_rings);
+    let world = world_box(&clusters, &collision, &portal_rings);
     let sealed =
         write_structure_collision(&mut tag, collision_source, &portal_rings, world, &mut report)?;
     if !portal_rings.is_empty() {
@@ -604,7 +628,9 @@ fn write_structure_collision(
         for t in triangles.iter() {
             tris.push((
                 [t.v[0] + base, t.v[1] + base, t.v[2] + base],
-                t.material.clamp(0, i16::MAX as i32) as i16,
+                // No material (-1) stays none rather than taking material 0's
+                // shader and physics.
+                i16::try_from(t.material).unwrap_or(-1),
             ));
         }
     }
@@ -620,9 +646,9 @@ fn write_structure_collision(
     let planes: Vec<([f32; 3], f32)> = portals
         .iter()
         .filter(|r| r.len() >= 3)
-        .map(|r| {
-            let n = ring_normal(r);
-            (n, n[0] * r[0].x + n[1] * r[0].y + n[2] * r[0].z)
+        .filter_map(|r| {
+            let n = ring_normal(r)?;
+            Some((n, n[0] * r[0].x + n[1] * r[0].y + n[2] * r[0].z))
         })
         .collect();
     let bsp = match crate::collision_import::collision_bsp_from_triangles_with_portals(
@@ -642,7 +668,6 @@ fn write_structure_collision(
         }
     };
     report.collision_surfaces = bsp.surfaces();
-    report.collision_dropped = bsp.dropped();
     report.collision_pairs = bsp.assigned_pairs();
     report.collision_rings = bsp.rings();
     report.collision_edges = bsp.edges();
@@ -715,9 +740,19 @@ fn portal_rings(
                 z: v.position.z * ASS_TO_WORLD,
             })
             .collect();
-        if ring.len() == order.len() {
-            rings.push(ring);
+        if ring.len() != order.len() {
+            continue;
         }
+        // A ring with no plane (every corner collinear, or edges too short
+        // to measure) would force a made-up plane through the whole world.
+        if ring_normal(&ring).is_none() {
+            report.not_written.push(format!(
+                "a cluster portal with {} vertices that are collinear or coincident, so it has no plane",
+                ring.len()
+            ));
+            continue;
+        }
+        rings.push(ring);
     }
     rings
 }
@@ -838,6 +873,23 @@ impl Placement {
         };
         out.normal = RealVector3d { i: nrm[0], j: nrm[1], k: nrm[2] };
         out
+    }
+
+    /// The triangles of a copy placed by this. A negative scale is a point
+    /// reflection: the turned corners keep their winding's normal while the
+    /// surface's outside flips (and [`Self::apply`] flips the vertex
+    /// normals), so the winding is reversed to match.
+    fn place_triangles(&self, t: &[crate::ass::AssTriangle]) -> Vec<crate::ass::AssTriangle> {
+        if self.scale < 0.0 {
+            t.iter()
+                .map(|tri| crate::ass::AssTriangle {
+                    material: tri.material,
+                    v: [tri.v[0], tri.v[2], tri.v[1]],
+                })
+                .collect()
+        } else {
+            t.to_vec()
+        }
     }
 }
 
@@ -1206,14 +1258,12 @@ fn leaf_cluster_byte(cluster: i16) -> i8 {
 /// across five levels and 114,162 leaves, tool never writes a negative
 /// one.
 ///
-/// Which cluster is a question about a point in space, and the rule here
-/// is the nearest cluster geometry. Scored against tool's own answers on
-/// shipped levels it agrees on about 91% of armory's leaves and 98% of
-/// bunkerworld's. It is not what tool does: tool's clusters are the
-/// regions its portals cut space into, and reproducing that needs a
-/// flood fill across leaf adjacency this does not compute. The
-/// difference shows up as a leaf near a cluster boundary filed on the
-/// far side of it.
+/// Which cluster is a question about a point in space. Tool's clusters are
+/// the regions its portals cut space into, and this follows that: the
+/// leaves are flooded into regions across their adjacency, not crossing a
+/// portal (`leaf_regions`), each region takes the cluster its seeds vote
+/// for, and only a region no seed reached falls back to the nearest
+/// cluster geometry.
 ///
 /// What is written is at least self-consistent: a portal's two clusters
 /// come from the same assignment the leaves got, and a cluster's portal
@@ -1266,7 +1316,7 @@ fn write_partition(
     let rings: Vec<(Vec<[f32; 3]>, [f32; 3])> = portals
         .iter()
         .filter(|r| r.len() >= 3)
-        .map(|r| (r.iter().map(|p| [p.x, p.y, p.z]).collect(), ring_normal(r)))
+        .filter_map(|r| Some((r.iter().map(|p| [p.x, p.y, p.z]).collect(), ring_normal(r)?)))
         .collect();
     let solidity = Solidity::build(bsp.rings(), world);
     let solid: Vec<bool> = cells
@@ -1388,7 +1438,7 @@ fn write_partition(
             }
         };
     }
-    report.leaves_behind_a_portal = unseeded;
+    report.leaves_unseeded = unseeded;
     {
         let mut sizes: std::collections::HashMap<u32, usize> = Default::default();
         for r in &region {
@@ -1420,7 +1470,11 @@ fn write_partition(
         let c = ring
             .iter()
             .fold([0.0f32; 3], |a, p| [a[0] + p.x * inv, a[1] + p.y * inv, a[2] + p.z * inv]);
-        let n = ring_normal(ring);
+        // `portal_rings` keeps only rings with a plane.
+        let Some(n) = ring_normal(ring) else {
+            sides.push((-1, -1));
+            continue;
+        };
         let side = |dir: f32| -> i16 {
             let q = [
                 c[0] + n[0] * dir * 0.05,
@@ -1771,8 +1825,9 @@ fn point_in_ring(p: [f32; 3], ring: &[[f32; 3]], n: [f32; 3]) -> bool {
     inside
 }
 
-/// A polygon's unit normal, from the first corner that gives one.
-fn ring_normal(ring: &[RealPoint3d]) -> [f32; 3] {
+/// A polygon's unit normal, from the first corner that gives one; `None`
+/// when no corner does (a collinear or collapsed ring).
+fn ring_normal(ring: &[RealPoint3d]) -> Option<[f32; 3]> {
     for k in 1..ring.len().saturating_sub(1) {
         let a = [ring[k].x - ring[0].x, ring[k].y - ring[0].y, ring[k].z - ring[0].z];
         let b = [
@@ -1787,10 +1842,10 @@ fn ring_normal(ring: &[RealPoint3d]) -> [f32; 3] {
         ];
         let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         if l > 1e-12 {
-            return [n[0] / l, n[1] / l, n[2] / l];
+            return Some([n[0] / l, n[1] / l, n[2] / l]);
         }
     }
-    [0.0, 0.0, 1.0]
+    None
 }
 
 /// A uniform grid over the cluster geometry, for nearest-cluster queries.
@@ -1838,7 +1893,8 @@ impl Grid {
                 .min(self.dims[2] - 1),
         ];
         let mut seen: Vec<i16> = Vec::new();
-        let mut hit_at: Option<usize> = None;
+        let mut measured = 0usize;
+        let mut best = (f32::MAX, 0i16);
         for r in 0..self.dims[0] {
             let rr = r as isize;
             for dz in -rr..=rr {
@@ -1864,25 +1920,27 @@ impl Grid {
                     }
                 }
             }
-            // One shell past the first hit, so a cluster just beyond it
-            // that is actually nearer still gets measured.
-            match hit_at {
-                Some(first) if r > first => break,
-                None if !seen.is_empty() => hit_at = Some(r),
-                _ => {}
+            for &ci in &seen[measured..] {
+                for q in &points[ci as usize] {
+                    let d = (0..3).map(|k| (p[k] - q[k]) * (p[k] - q[k])).sum::<f32>();
+                    if d < best.0 {
+                        best = (d, ci);
+                    }
+                }
+            }
+            measured = seen.len();
+            // Every cell of the next shell is more than `r` cells from `p`
+            // on some axis, so once the best found is within that reach no
+            // later shell can hold anything nearer. A hit in shell `r` can
+            // be up to sqrt(3)(r + 1) cells away, so stopping a fixed
+            // number of shells after it could miss a nearer cluster.
+            let reach = r as f32 * self.cell;
+            if best.0 < f32::MAX && reach * reach >= best.0 {
+                break;
             }
         }
         if seen.is_empty() {
             return 0;
-        }
-        let mut best = (f32::MAX, 0i16);
-        for ci in seen {
-            for q in &points[ci as usize] {
-                let d = (0..3).map(|k| (p[k] - q[k]) * (p[k] - q[k])).sum::<f32>();
-                if d < best.0 {
-                    best = (d, ci);
-                }
-            }
         }
         best.1
     }
@@ -1893,12 +1951,6 @@ impl Grid {
 /// [`crate::tag_writer::with_block`], failing with this importer's error.
 /// How many elements the block at `path` may hold, by the schema the tag was
 /// built from; `None` where the schema has no such block.
-fn block_limit(tag: &TagFile, path: &str) -> Option<usize> {
-    let root = tag.root();
-    let field = root.field_path(path)?;
-    Some(field.as_block()?.definition().max_count() as usize)
-}
-
 fn with_block<T>(
     root: &mut crate::TagStructMut<'_>,
     path: &str,
@@ -2013,15 +2065,22 @@ fn split_object(
 /// Padded a little: the partition descends a box down the tree and
 /// a leaf whose cell reaches the very edge would otherwise get a
 /// centre sitting exactly on it.
-fn world_box(meshes: &[MeshRef<'_>], portals: &[Vec<RealPoint3d>]) -> [[f32; 2]; 3] {
+fn world_box(
+    meshes: &[MeshRef<'_>],
+    collision: &[(&[crate::ass::AssVertex], &Vec<crate::ass::AssTriangle>)],
+    portals: &[Vec<RealPoint3d>],
+) -> [[f32; 2]; 3] {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for m in meshes {
-        let verts = m.verts;
-        for v in verts.iter() {
-            for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
-                lo[a] = lo[a].min(c * ASS_TO_WORLD);
-                hi[a] = hi[a].max(c * ASS_TO_WORLD);
-            }
+    // Collision meshes count as well as the clusters: when the scene has
+    // them they are the sealed world, and collision outside the render
+    // geometry (invisible walls, soft ceilings) would otherwise have its
+    // leaves squashed onto the box's faces.
+    let render = meshes.iter().flat_map(|m| m.verts.iter());
+    let sealed = collision.iter().flat_map(|(verts, _)| verts.iter());
+    for v in render.chain(sealed) {
+        for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
+            lo[a] = lo[a].min(c * ASS_TO_WORLD);
+            hi[a] = hi[a].max(c * ASS_TO_WORLD);
         }
     }
     // The portals count too. A portal outside the cluster geometry
@@ -2137,8 +2196,8 @@ fn write_render_geometry(
                             "render method index",
                             TagFieldData::ShortBlockIndex(*material as i16),
                         );
-                        try_set(&mut part, "index start", TagFieldData::ShortInteger(*start as i16));
-                        try_set(&mut part, "index count", TagFieldData::ShortInteger(*count as i16));
+                        try_set_index_run(&mut part, "index start", *start);
+                        try_set_index_run(&mut part, "index count", *count);
                         try_set(&mut part, "subpart start", TagFieldData::ShortInteger(k as i16));
                         try_set(&mut part, "subpart count", TagFieldData::ShortInteger(1));
                     }
@@ -2146,8 +2205,8 @@ fn write_render_geometry(
                     && let Some(mut subs) = sf.as_block_mut() {
                         let si = subs.add_element();
                         let mut sub = subs.element_mut(si).expect("just added");
-                        try_set(&mut sub, "index start", TagFieldData::ShortInteger(*start as i16));
-                        try_set(&mut sub, "index count", TagFieldData::ShortInteger(*count as i16));
+                        try_set_index_run(&mut sub, "index start", *start);
+                        try_set_index_run(&mut sub, "index count", *count);
                         try_set(&mut sub, "part index", TagFieldData::ShortBlockIndex(k as i16));
                     }
             }
@@ -2550,8 +2609,8 @@ mod placement_tests {
     /// leaves name every cluster and nothing past the last.
     #[test]
     fn shipped_leaves_name_clusters_past_127_as_unsigned_bytes() {
-        let Some(root) = std::env::var_os("BLAM_TEST_H3ODSTEK").map(std::path::PathBuf::from) else {
-            eprintln!("skipping shipped_leaves_name_clusters_past_127_as_unsigned_bytes: set BLAM_TEST_H3ODSTEK");
+        let Some(root) = std::env::var_os("BLAM_TEST_ODSTEK").map(std::path::PathBuf::from) else {
+            eprintln!("skipping shipped_leaves_name_clusters_past_127_as_unsigned_bytes: set BLAM_TEST_ODSTEK");
             return;
         };
         let tags = if root.join("tags").is_dir() { root.join("tags") } else { root };
@@ -2568,5 +2627,51 @@ mod placement_tests {
         }
         assert_eq!(named.len(), clusters);
         assert_eq!(named.last().copied(), Some(clusters - 1));
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::{ring_normal, Grid, Placement};
+    use crate::ass::AssTriangle;
+    use crate::math::RealPoint3d;
+
+    /// A mirrored placement reverses its triangles' winding, so the copy is
+    /// not inside out; an ordinary one keeps it.
+    #[test]
+    fn a_mirrored_placement_reverses_the_winding() {
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let tris = [AssTriangle { material: 2, v: [0, 1, 2] }];
+        let mirror = Placement { rotation: identity, translation: [0.0; 3], scale: -1.0 };
+        let placed = mirror.place_triangles(&tris);
+        assert_eq!((placed[0].material, placed[0].v), (2, [0, 2, 1]));
+        let plain = Placement { rotation: identity, translation: [0.0; 3], scale: 2.0 };
+        assert_eq!(plain.place_triangles(&tris)[0].v, [0, 1, 2]);
+    }
+
+    /// A cluster found first in a near shell's far corner must not hide a
+    /// nearer one a few shells out along an axis.
+    #[test]
+    fn the_nearest_cluster_wins_over_the_first_one_found() {
+        let world = [[0.0, 64.0], [0.0, 64.0], [0.0, 64.0]];
+        // Cluster 0 sits diagonally in the next cell, about 3.45 away;
+        // cluster 1 is three cells along x, 2.5 away.
+        let points = vec![vec![[11.99, 11.99, 11.99]], vec![[7.5, 10.0, 10.0]]];
+        let grid = Grid::build(&points, world);
+        assert_eq!(grid.nearest(&points, [10.0, 10.0, 10.0]), 1);
+    }
+
+    /// A collinear ring has no plane, rather than a made-up horizontal one.
+    #[test]
+    fn a_collinear_ring_has_no_normal() {
+        let p = |x: f32| RealPoint3d { x, y: 2.0 * x, z: 0.5 };
+        assert_eq!(ring_normal(&[p(0.0), p(1.0), p(2.0), p(3.0)]), None);
+        let square = [
+            RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+            RealPoint3d { x: 1.0, y: 0.0, z: 0.0 },
+            RealPoint3d { x: 1.0, y: 0.0, z: 1.0 },
+        ];
+        let n = ring_normal(&square).expect("a plane");
+        assert!((n[1] + 1.0).abs() < 1e-6, "{n:?}");
     }
 }

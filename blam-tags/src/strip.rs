@@ -29,11 +29,11 @@
 //! triangle inside out, which is why there is a test that reconstructs
 //! the triangle set and compares it to the input.
 
-
 /// Turn triangles into one strip index run.
 ///
 /// Returns indices to be drawn as a single `TRIANGLESTRIP`. Degenerate
 /// triangles (two equal indices) separate the runs and draw nothing.
+///
 /// # How good is it
 ///
 /// Against tool on **byte-identical source geometry** — the JMS out of
@@ -142,8 +142,9 @@ fn build_strips(triangles: &[[u32; 3]]) -> Vec<Vec<u32>> {
     // are about to be stranded.
     let mut free: Vec<usize> = neighbours.iter().map(|n| n.len()).collect();
 
-    // A triangle has at most three neighbours, so bucketing by that count
-    // makes "least constrained first" O(1) instead of a scan per strip.
+    // Bucketed by unused-neighbour count, clamped to 3 (a non-manifold
+    // edge can give a triangle more), which makes "most constrained first"
+    // (fewest unused neighbours) O(1) instead of a scan per strip.
     // Entries are left stale and skipped on the way out rather than
     // removed.
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 4];
@@ -315,9 +316,10 @@ pub fn destripify(indices: &[u32]) -> Vec<[u32; 3]> {
 mod tests {
     use super::*;
 
-    /// Every call builds the same strips. Each hash map gets its own random
-    /// seed, so neighbour order taken from one made repeated calls — and
-    /// repeated imports of one model — disagree.
+    /// Every call builds the same strips. The edge maps are fixed-seed
+    /// (`fast_hash::IntMap`) today, but neighbour order is sorted rather than
+    /// taken from map iteration, so a map with a per-instance seed would not
+    /// make repeated calls (and repeated imports of one model) disagree.
     #[test]
     fn stripify_is_deterministic() {
         // Irregular connectivity — seeded random diagonals, fins, shuffled
@@ -404,9 +406,13 @@ mod tests {
         let strip = stripify(&t);
         let back = destripify(&strip);
         let want: HashSet<[u32; 3]> = t.iter().map(|x| canon(*x)).collect();
+        // Every triangle comes back, so the winding loop below cannot pass
+        // by having nothing to look at.
+        assert_eq!(back.len(), t.len(), "triangles lost: {back:?} from {strip:?}");
         for tri in &back {
             assert!(want.contains(&canon(*tri)), "wound the wrong way: {tri:?} from {strip:?}");
         }
+        assert_round_trip(&t);
     }
 
     #[test]

@@ -276,9 +276,6 @@ pub struct ParticleModelStrip {
     pub max_size: usize,
 }
 
-/// `mesh flags` bit 4, `mesh is unindexed (do not modify)`.
-const MESH_IS_UNINDEXED: i128 = 0x10;
-
 /// Decode a gen3 `pmdf` into its strip, for a renderer that draws it as
 /// the game's GPU does. Halo 2's `PRTM` has no such buffer.
 pub fn particle_model_strip(tag: &TagFile) -> Result<ParticleModelStrip, JmsError> {
@@ -291,8 +288,9 @@ pub fn particle_model_strip(tag: &TagFile) -> Result<ParticleModelStrip, JmsErro
         .field_path("render geometry/meshes")
         .and_then(|f| f.as_block())
         .and_then(|b| b.element(0))
-        .and_then(|mesh| mesh.read_int_any("mesh flags"))
-        .is_some_and(|flags| flags & MESH_IS_UNINDEXED != 0);
+        .and_then(|mesh| mesh.field("mesh flags"))
+        .and_then(|f| f.flag("mesh is unindexed (do not modify)"))
+        .is_some_and(|flag| flag.is_set());
     let vertices: Vec<ParticleVertex> = if unindexed {
         indices
             .iter()
@@ -398,6 +396,7 @@ fn read_halo2(tag: &TagFile) -> Result<Vec<ParticleObjectMesh>, JmsError> {
 
     let mut out = Vec::with_capacity(models.len());
     let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     for mi in 0..models.len() {
         let m = models.element(mi).unwrap();
         let start = m.read_int_any("index start").unwrap_or(0).max(0) as usize;
@@ -407,21 +406,16 @@ fn read_halo2(tag: &TagFile) -> Result<Vec<ParticleObjectMesh>, JmsError> {
         }
         let end = (start + count).min(indices.len());
 
-        let raw_name = m.read_string_id("model name").unwrap_or_default();
-        let authentic = !raw_name.is_empty();
-        let base = if authentic { raw_name } else { format!("model_{}", mi + 1) };
+        // The name becomes a folder and a file name on extraction, so it is
+        // made safe here, once, where the manifest and the paths both read it.
+        let read_name = m
+            .read_string_id("model name")
+            .and_then(|name| crate::extract::sanitize_file_stem(&name));
+        let authentic = read_name.is_some();
+        let base = read_name.unwrap_or_else(|| format!("model_{}", mi + 1));
         // Two models sharing a name would collide on disk (same
         // directory, same JMS) and silently lose geometry.
-        let name = match seen.entry(base.clone()) {
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                *e.get_mut() += 1;
-                format!("{base}_{}", e.get())
-            }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(1);
-                base
-            }
-        };
+        let name = unique_model_name(&base, &mut seen, &mut used);
 
         // Halo 2 indices are a triangle LIST — every shipped model's
         // `index count` divides by 3, and list decoding scores a 0.966
@@ -540,4 +534,40 @@ fn mesh_to_jms(mesh: &ParticleObjectMesh) -> JmsFile {
     }
 
     JmsFile { nodes, materials, vertices, triangles, ..Default::default() }
+}
+
+/// `base`, or `base_2`, `base_3`, ... when that name is already taken.
+/// The check is against every name handed out, suffixed ones included, so
+/// a model genuinely called `can_2` after two `can`s does not land on the
+/// `can_2` made for the second of them.
+fn unique_model_name(
+    base: &str,
+    counters: &mut HashMap<String, usize>,
+    used: &mut std::collections::HashSet<String>,
+) -> String {
+    let counter = counters.entry(base.to_owned()).or_insert(1);
+    let mut name = base.to_owned();
+    // Compared without case: the names become folders, and two that differ
+    // only in case are one folder on NTFS and APFS.
+    while !used.insert(name.to_lowercase()) {
+        *counter += 1;
+        name = format!("{base}_{counter}");
+    }
+    name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_generated_suffix_never_collides_with_a_real_name() {
+        let mut counters = HashMap::new();
+        let mut used = std::collections::HashSet::new();
+        let names: Vec<String> = ["can", "can", "can_2", "can"]
+            .into_iter()
+            .map(|b| unique_model_name(b, &mut counters, &mut used))
+            .collect();
+        assert_eq!(names, ["can", "can_2", "can_2_2", "can_3"]);
+    }
 }

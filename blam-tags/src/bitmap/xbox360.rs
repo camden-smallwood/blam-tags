@@ -1,16 +1,17 @@
 //! Xbox 360 (Xenos GPU) texture format handling.
 //!
-//! Halo 4's X360 monolithic builds store bitmap pixels in two
+//! Reach's and Halo 4's X360 builds store bitmap pixels in two
 //! GPU-friendly transforms relative to PC:
 //!
 //! 1. **2D-tiled layout.** Texture data is stored in a 32×32-tile
 //!    swizzled order so the GPU can fetch any (x, y) with locality.
 //!    See [`xg_address_2d_tiled_offset`] for the formula and
 //!    [`detile_blocks`] for the bulk conversion to linear order.
-//! 2. **Big-endian byte order within compressed blocks.** Each
-//!    16-bit half of a DXT/BC block lands in memory with its bytes
-//!    reversed relative to PC. The fix-up is a pairwise byte swap
-//!    over the entire detiled buffer — see [`EndianSwap::In16`].
+//! 2. **Big-endian byte order.** Each word lands in memory with its
+//!    bytes reversed relative to PC, at the width the format's Xenos
+//!    endian field names: 16-bit for block and 16-bit formats
+//!    ([`EndianSwap::In16`]), 32-bit for 32-bit texels
+//!    ([`EndianSwap::In32`]), applied over the detiled buffer.
 //!
 //! Ported from TagTool's `XboxGraphics.XGAddress2DTiledOffset` and
 //! `XGEndianSwapSurface` (Xbox-360 SDK reference implementations).
@@ -144,9 +145,12 @@ pub fn next_multiple_of(value: u32, multiple: u32) -> u32 {
 /// TagTool's `Log2Ceiling`, which is really a bit length.
 ///
 /// It shifts left until the sign bit lands and returns `32 - shifts`, so 4 gives
-/// 3, not 2. That is why its callers pass `x - 1`: `bit_length(x - 1)` is the
-/// true ceiling of log2 for `x > 1`. Reproduced with the quirk intact, because
-/// the offset arithmetic is built on it.
+/// 3, not 2. Callers that want ceil(log2 x) for any `x` pass `x - 1`:
+/// `bit_length(x - 1)` is the true ceiling of log2 for `x > 1`.
+/// `round_up_to_power_of_two` passes `x` itself, because it returns powers of
+/// two first and for every other `x` the bit length already is the ceiling.
+/// Reproduced with the quirk intact, because the offset arithmetic is built on
+/// it.
 #[inline]
 pub fn log2_ceiling(input: i32) -> u32 {
     if input < 0 {
@@ -263,7 +267,8 @@ impl SurfaceDef {
     /// How many layers one level's offset advances by.
     ///
     /// A cube map's six faces are stored as six, an array's layers round up to
-    /// an even count, and a plain 2D texture is one.
+    /// a multiple of four (TagTool's `arrayFactor = 2`), and a plain 2D
+    /// texture is one.
     fn array_stride(&self) -> u32 {
         match self.texture_type {
             TextureType::CubeMap => next_multiple_of(6, 1),
@@ -318,18 +323,31 @@ impl SurfaceDef {
 ///   [`mip_tail_offset`] instead.
 /// - When the base level lives in the secondary buffer it contributes nothing to
 ///   an offset into the primary one, so it is skipped rather than added.
-pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res: bool) -> u32 {
+///
+/// Sizes are summed in 64 bits and `None` comes back when the offset does not
+/// fit a `u32`: a corrupt `mipmap count` or size must not wrap into some other
+/// level's bytes.
+pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res: bool) -> Option<u32> {
+    // One layer of an aligned level, in bytes, and that rounded up to a page.
+    let layer_bytes = |width: u32, height: u32| {
+        u64::from(def.bits_per_pixel)
+            .checked_mul(u64::from(width))?
+            .checked_mul(u64::from(height))
+            .map(|bits| bits >> 3)
+    };
+    let page = |bytes: u64| bytes.checked_next_multiple_of(0x1000);
+
     let packed = def.is_packed();
     if level == 0 && !(packed && (def.width <= 16 || def.height <= 16)) {
         // The base level of an unpacked image: nothing before it but whichever
         // layers of itself come first.
         let (aligned_width, aligned_height, _) = align_texture_dimensions(def, def.width, def.height);
-        let layer_size = (def.bits_per_pixel * aligned_width * aligned_height) >> 3;
-        return next_multiple_of(layer_size, 0x1000) * array_index;
+        let offset = page(layer_bytes(aligned_width, aligned_height)?)?.checked_mul(u64::from(array_index))?;
+        return u32::try_from(offset).ok();
     }
 
-    let array_stride = def.array_stride();
-    let mut offset = 0u32;
+    let array_stride = u64::from(def.array_stride());
+    let mut offset = 0u64;
     for i in 0..level {
         let level_width = super::format::mip_extent(def.width, i);
         let level_height = super::format::mip_extent(def.height, i);
@@ -343,23 +361,24 @@ pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res
         if (level_width <= 16 || level_height <= 16) && packed {
             break;
         }
-        let layer_size = (def.bits_per_pixel * aligned_width * aligned_height) >> 3;
+        let layer_size = layer_bytes(aligned_width, aligned_height)?;
+        let depth = u64::from(aligned_depth);
         let level_size = if def.texture_type == TextureType::Volume {
-            next_multiple_of(aligned_depth * layer_size, 0x1000)
+            page(depth.checked_mul(layer_size)?)?
         } else {
-            aligned_depth * next_multiple_of(layer_size, 0x1000)
+            depth.checked_mul(page(layer_size)?)?
         };
-        offset += array_stride * level_size;
+        offset = offset.checked_add(array_stride.checked_mul(level_size)?)?;
     }
 
     // The loop above covers every layer of every earlier level; this steps into
     // the right layer of *this* one.
     if array_index > 0 {
         let (aligned_width, aligned_height, _) = def.aligned_level(level);
-        let size = aligned_width * aligned_height * def.bits_per_pixel / 8;
-        offset += array_index * next_multiple_of(size, 0x1000);
+        let size = page(layer_bytes(aligned_width, aligned_height)?)?;
+        offset = offset.checked_add(u64::from(array_index).checked_mul(size)?)?;
     }
-    offset
+    u32::try_from(offset).ok()
 }
 
 /// Where a packed level sits inside the shared tail tile, in texels.
@@ -389,10 +408,15 @@ pub fn mip_tail_offset(def: &SurfaceDef, level: u32) -> (u32, u32) {
         } else {
             (16 >> tail_level, 0)
         }
-    } else if tail_log_width > tail_log_height {
-        ((1u32 << tail_log_width) >> (tail_level - 2), 0)
     } else {
-        (0, (1u32 << tail_log_height) >> (tail_level - 2))
+        // A corrupt `mipmap count` runs `tail_level` far past the 32-bit
+        // shift width; those levels sit at the tile's corner, not a panic.
+        let shift = |log: u32| (1u32 << log).checked_shr(tail_level - 2).unwrap_or(0);
+        if tail_log_width > tail_log_height {
+            (shift(tail_log_width), 0)
+        } else {
+            (0, shift(tail_log_height))
+        }
     };
 
     // Reported in blocks, because everything downstream indexes in blocks.
@@ -427,25 +451,29 @@ pub fn level_data(
     let mut aligned_width = aligned_width;
     let mut aligned_height = aligned_height;
     if point_x >= 32 {
-        aligned_width *= 1 + point_x / 32;
+        aligned_width = aligned_width.checked_mul(1 + point_x / 32)?;
     }
     if point_y >= 32 {
-        aligned_height *= 1 + point_y / 32;
+        aligned_height = aligned_height.checked_mul(1 + point_y / 32)?;
     }
 
     let texel_pitch = def.texel_pitch();
-    let size = (aligned_width * aligned_height * def.bits_per_pixel / 8) as usize;
     // Each packed level is page-aligned, which is what lets the un-tiler read a
-    // whole number of tiles.
-    let size = (size + 0xFFF) & !0xFFF;
+    // whole number of tiles. Sized in 64 bits so a corrupt size is refused
+    // rather than wrapped.
+    let size = u64::from(aligned_width)
+        .checked_mul(u64::from(aligned_height))?
+        .checked_mul(u64::from(def.bits_per_pixel))?
+        / 8;
+    let size = usize::try_from(size.checked_next_multiple_of(0x1000)?).ok()?;
 
     let use_secondary = level == 0 && def.high_res_in_secondary;
     let (buffer, offset) = if use_secondary {
-        (secondary, level_offset(def, array_index, level, false))
+        (secondary, level_offset(def, array_index, level, false)?)
     } else {
         (
             primary,
-            level_offset(def, array_index, level, def.high_res_in_secondary),
+            level_offset(def, array_index, level, def.high_res_in_secondary)?,
         )
     };
     let offset = offset as usize;
@@ -505,5 +533,45 @@ fn next_multiple_of_any(value: u32, multiple: u32) -> u32 {
         value
     } else {
         value + multiple - value % multiple
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dxt1(width: u32, height: u32, mipmap_count: u32) -> SurfaceDef {
+        SurfaceDef {
+            width,
+            height,
+            depth: 1,
+            texture_type: TextureType::Flat,
+            bits_per_pixel: 4,
+            block_width: 4,
+            block_height: 4,
+            tiled: true,
+            endian_swap: EndianSwap::In16,
+            mipmap_count,
+            high_res_in_secondary: false,
+        }
+    }
+
+    /// A `mipmap count` of 127 runs the tail level far past the shift width;
+    /// the tail offset and level data stay defined instead of panicking.
+    #[test]
+    fn a_corrupt_mipmap_count_does_not_overflow_the_tail_shift() {
+        let def = dxt1(64, 64, 127);
+        assert_eq!(mip_tail_offset(&def, 127), (0, 0));
+        let primary = vec![0u8; 0x10000];
+        assert!(level_data(&def, &primary, &[], 127, 0).is_some());
+    }
+
+    /// An offset past 4 GiB is refused, not wrapped into an earlier level.
+    #[test]
+    fn an_offset_past_four_gigabytes_is_refused() {
+        let mut def = dxt1(1 << 15, 1 << 15, 0);
+        def.bits_per_pixel = 128;
+        assert_eq!(level_offset(&def, 1, 0, false), None);
+        assert_eq!(level_offset(&dxt1(64, 64, 0), 0, 0, false), Some(0));
     }
 }

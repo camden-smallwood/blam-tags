@@ -287,7 +287,6 @@ fn decode_mesh(
         });
     }
 
-    let _ = ibi;
 
     let vb = resource
         .xenon_vertex_buffers

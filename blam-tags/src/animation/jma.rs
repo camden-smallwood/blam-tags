@@ -84,8 +84,9 @@ impl JmaKind {
     ///
     /// `world_relative` is the `internal flags / world relative` bit
     /// from the jmad's `animations[i]` block — JMW is base + this
-    /// bit, NOT a separate `animation_type` enum value (the schema
-    /// only has `base / overlay / replacement`). Mirrors TagTool's
+    /// bit, NOT a separate `animation_type` enum value (the schema has
+    /// `base / overlay / replacement`, plus `none` from Reach on, which
+    /// is read as base). Mirrors TagTool's
     /// `GetAnimationExtension(type, frame_info, worldRelative)` and
     /// Foundry's `internal_flags.TestBit("world relative")`.
     pub fn from_metadata(
@@ -194,6 +195,22 @@ impl Pose {
         version: u16,
     ) -> std::io::Result<()> {
         let codec_count = self.frames.len();
+        // The header promises one transform per skeleton node in every
+        // frame, so a frame (or a rest pose that will be written) of any
+        // other length would make a file Tool misreads from that point on.
+        let nodes = skeleton.len();
+        let short = |what: &str, len: usize| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{what} has {len} transforms but the skeleton has {nodes} nodes"),
+            )
+        };
+        if let Some(frame) = self.frames.iter().find(|f| f.len() != nodes) {
+            return Err(short("a frame", frame.len()));
+        }
+        if codec_count > 0 && kind.prepends_rest_pose() && defaults.len() != nodes {
+            return Err(short("the rest pose", defaults.len()));
+        }
         // Tool re-importers expect codec_count + 1 frames: a leading
         // rest pose for JMR/JMO, or a held trailing frame for the
         // base kinds and JMW.
@@ -489,11 +506,29 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
+    #[test]
+    fn a_frame_shorter_than_the_skeleton_is_refused() {
+        let (skeleton, frame) = arm();
+        let pose = Pose { frames: vec![frame[..1].to_vec()] };
+        let mut out = Vec::new();
+        let err = pose
+            .write_jma(&mut out, &skeleton, &frame, 1234, JmaKind::Jmm, "actor", None, 16392)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let pose = Pose { frames: vec![frame.clone()] };
+        let err = pose
+            .write_jma(&mut out, &skeleton, &frame[..1], 1234, JmaKind::Jmr, "actor", None, 16392)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
     fn floats(line: &str) -> Vec<f32> {
         line.split('\t').map(|v| v.parse().unwrap()).collect()
     }
 
-    /// Halo CE's layout is what every game got before 16394 existed here.
+    /// Only an overlay or replacement carrying object-space parents gets the
+    /// X extension; every other kind keeps its own.
     #[test]
     fn only_an_overlay_or_replacement_with_object_space_parents_takes_the_x_extension() {
         assert_eq!(JmaKind::Jmr.file_extension(true), "JMRX");
@@ -505,6 +540,7 @@ mod tests {
         }
     }
 
+    /// Halo CE's layout is what every game got before 16394 existed here.
     #[test]
     fn version_16392_keeps_the_parent_relative_layout() {
         let text = write(16392);
@@ -613,13 +649,37 @@ mod tests {
     #[test]
     fn every_schema_frame_info_option_has_a_movement_kind() {
         use crate::animation::MovementKind;
+        // The enum's key differs by game (`frame_info_type_enum`, or CE's and
+        // H2's `frame info type`), so it is found through the field's own
+        // `definition` rather than a fixed key.
+        fn frame_info_enums(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let is_field = map.get("name").and_then(|n| n.as_str())
+                        .is_some_and(|n| n.starts_with("frame info type"));
+                    if let (true, Some(def)) = (is_field, map.get("definition").and_then(|d| d.as_str())) {
+                        out.push(def.to_owned());
+                    }
+                    map.values().for_each(|v| frame_info_enums(v, out));
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|v| frame_info_enums(v, out)),
+                _ => {}
+            }
+        }
         let mut checked = 0;
         for entry in std::fs::read_dir("../definitions").unwrap().flatten() {
             for group in ["model_animation_graph.json", "model_animations.json"] {
                 let Ok(text) = std::fs::read_to_string(entry.path().join(group)) else { continue };
                 let schema: serde_json::Value = serde_json::from_str(&text).unwrap();
-                let Some(options) = schema["enums_flags"]["frame_info_type_enum"]["options"].as_array() else { continue };
-                for option in options.iter().filter_map(|option| option.as_str()) {
+                let mut enums = Vec::new();
+                frame_info_enums(&schema, &mut enums);
+                let options: Vec<&str> = enums.iter()
+                    .filter_map(|name| schema["enums_flags"][name.as_str()]["options"].as_array())
+                    .flatten()
+                    .filter_map(|option| option.as_str())
+                    .collect();
+                assert!(!options.is_empty(), "{}: no frame info type options", entry.path().join(group).display());
+                for option in options {
                     let movement = MovementKind::from_schema_name(option);
                     let kind = JmaKind::from_metadata(Some("base"), Some(option), false);
                     let want = match movement {
@@ -639,6 +699,7 @@ mod tests {
                 }
             }
         }
-        assert!(checked >= 32, "only {checked} options found under ../definitions");
+        // Every game, Halo CE and Halo 2 included.
+        assert!(checked >= 40, "only {checked} options found under ../definitions");
     }
 }

@@ -12,9 +12,10 @@
 //!
 //! Engine-specific ordering quirks (H3 hardcoded total counts vs
 //! Reach cumulative-sum) are handled by the offsets we read out of
-//! the codec header rather than per-slot branches. See
-//! `project_jmad_extraction_shipped` in auto-memory for the
-//! reference binaries.
+//! the codec header rather than per-slot branches. The layouts were
+//! checked against the Halo 3 dllcache build named above and the Reach
+//! binary's `c_animation_data::get_animation_compression_codec`, cited
+//! where each is used.
 
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
@@ -73,8 +74,8 @@ impl Codec {
 
 /// Fields we actually use from the 20-byte `s_animation_codec_header`.
 /// `compression_type` (byte 0) is dispatched separately via
-/// [`Codec::from_byte`]; `error_value` and `compression_rate` are
-/// surfaced via [`PackedDataSizes`] when needed. The struct shape is
+/// [`Codec::from_byte`]; `error_value` and `compression_rate` are not
+/// read. The struct shape is
 /// verified against `animation_compute_orientations_interface.h` in
 /// the Halo 3 PDB; `SIZE` reflects the on-disk size, not this Rust
 /// struct's size.
@@ -115,6 +116,19 @@ struct FullframeCodecHeader {
 
 impl FullframeCodecHeader {
     const SIZE: usize = 32;
+
+    /// A node's stride for one component: the stored one, or
+    /// `elem_size × frames` when it is zero. MCC-authored static streams
+    /// leave the strides zero, and both TagTool and Foundry read them
+    /// sequentially; the animated codecs carry the same value explicitly.
+    /// The decoder and the stream-size measure both go through this.
+    fn stride(stored: u32, elem_size: usize, frames: usize) -> usize {
+        if stored == 0 {
+            elem_size.saturating_mul(frames)
+        } else {
+            stored as usize
+        }
+    }
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < Self::SIZE { return None; }
@@ -164,17 +178,18 @@ impl<'a> AnimationGroup<'a> {
     /// rest-pose stream and the per-frame animated stream, plus
     /// per-bone flag bitarrays and per-frame movement deltas.
     ///
-    /// Animated-stream codecs that aren't implemented (currently just
-    /// `SharedStatic`) surface as
-    /// [`AnimatedStreamStatus::Unsupported`] on the returned clip
+    /// An animated stream in a codec with no animated decoder
+    /// (`NoCompression`, `UncompressedStatic`, `SharedStatic`) surfaces as
+    /// [`AnimatedStreamStatus::Unsupported`], and one whose decoder
+    /// refuses it as [`AnimatedStreamStatus::Failed`], on the returned clip
     /// rather than an `Err` — the static rest pose is independently
     /// useful even if the animated stream can't be read.
     ///
     /// Hard errors (`Err`) only fire for genuinely malformed input:
-    /// truncated codec headers, codec_byte ∉ 0..=11, no payload at all.
+    /// truncated codec headers, a static codec byte ∉ 0..=11 (read only
+    /// where a static section exists), no payload at all.
     pub fn decode(&self) -> Result<AnimationClip, AnimationError> {
         let codec_byte = self.codec_byte.ok_or(AnimationError::NoCodecPayload)?;
-        let codec = Codec::from_byte(codec_byte).ok_or(AnimationError::UnknownCodec(codec_byte))?;
         // Every size below is cast to `usize` and summed into an offset, so a
         // negative one (the field is editable) would wrap into a huge slice
         // bound. Refuse it here, once, and add the offsets saturating.
@@ -183,18 +198,35 @@ impl<'a> AnimationGroup<'a> {
         {
             return Err(AnimationError::NegativeDataSize { field: field.clone(), value: *value });
         }
+        // Reach uses cumulative-sum from positional indices in the
+        // (renamed-but-misleading) `data sizes` struct: index 0 = static
+        // codec stream, index 1 = animated codec stream, 2/3 = flag
+        // triplets, 4 = movement, 5 = pill, 6+ = Reach-only extras.
+        // H3 instead has hardcoded offsets where `default_data` is the
+        // static codec stream, animated codec immediately follows.
+        let layout = self.data_sizes.as_ref().map(|d| d.layout()).unwrap_or(SizeLayout::H3);
         // Some Reach animations have no static rest pose at all —
         // the blob starts directly with an animated codec. Detect via
-        // either codec ≠ UncompressedStatic OR (Reach AND data_sizes[0] == 0).
-        let static_first_size = self.data_sizes.as_ref()
-            .and_then(|d| d.fields.first())
-            .map(|(_, v)| *v as usize)
+        // either codec ≠ UncompressedStatic OR a zero static-codec size,
+        // read from each layout's own field (H3's first field is the
+        // static node flags, not the codec size).
+        let static_codec_size = self.data_sizes.as_ref()
+            .map(|d| d.static_codec_size(layout) as usize)
             .unwrap_or(0);
-        let has_static_stream = matches!(codec, Codec::UncompressedStatic)
-            && static_first_size > 0;
+        // In the cumulative layouts an empty static section leaves byte 0
+        // as the first byte of whatever section comes next (a Halo 4
+        // static-only animation keeps its rest pose in the shared pool and
+        // may start with node flags), so it is read as a codec only when
+        // that section is there.
+        let codec = match layout {
+            SizeLayout::Reach | SizeLayout::Halo2 if static_codec_size == 0 => None,
+            _ => Some(Codec::from_byte(codec_byte).ok_or(AnimationError::UnknownCodec(codec_byte))?),
+        };
+        let has_static_stream = matches!(codec, Some(Codec::UncompressedStatic))
+            && static_codec_size > 0;
         let static_tracks = if has_static_stream {
             decode_uncompressed_static(self.blob)?
-        } else if let Some(tracks) = self.decode_shared_static() {
+        } else if let Some(tracks) = self.decode_shared_static()? {
             // Halo 4: the static rest pose is a `SharedStatic` (codec 11)
             // stream of int16 indices into the graph-level shared pool.
             tracks
@@ -224,28 +256,20 @@ impl<'a> AnimationGroup<'a> {
             .or(Some(self.frame_count))
             .map(|f| f.max(1) as u16)
             .unwrap_or(1);
-        // Reach uses cumulative-sum from positional indices in the
-        // (renamed-but-misleading) `data sizes` struct: index 0 = static
-        // codec stream, index 1 = animated codec stream, 2/3 = flag
-        // triplets, 4 = movement, 5 = pill, 6+ = Reach-only extras.
-        // H3 instead has hardcoded offsets where `default_data` is the
-        // static codec stream, animated codec immediately follows.
-        let layout = self.data_sizes.as_ref().map(|d| d.layout()).unwrap_or(SizeLayout::H3);
-        let static_size = if has_static_stream {
-            match layout {
-                SizeLayout::H3 => self.data_sizes.as_ref().map(|d| d.get("default_data") as usize).unwrap_or(0),
-                SizeLayout::Reach | SizeLayout::Halo2 => static_first_size,
-            }
-        } else { 0 };
+        let static_size = if has_static_stream { static_codec_size } else { 0 };
         // Per the Reach binary's `c_animation_data::get_animation_compression_codec`
         // (`animation_data.cpp:74`), the animated codec_byte ALWAYS lives at
         // `get_data_offset(e_internal_data_type::1) = cumsum(sizes[0..0])`.
-        // For Reach with cumulative-sum layout that's `static_size` (which is 0
-        // when no static stream). For H3 the static codec stream is at offset 0
-        // when present, so the animated section starts at `static_size` either
-        // way — no-static animations get the whole blob routed through the
-        // animated decoder.
-        let animated_offset = static_size;
+        // For the cumulative layouts that is `sizes[0]` whatever the static
+        // section's codec, as `animated_codec_byte` reads it; a static section
+        // in a codec other than 1 is skipped, not fed to the animated decoder.
+        // For H3 the static codec stream is at offset 0 when present, so the
+        // animated section starts at `static_size` — no-static animations get
+        // the whole blob routed through the animated decoder.
+        let animated_offset = match layout {
+            SizeLayout::Reach | SizeLayout::Halo2 => static_codec_size,
+            SizeLayout::H3 => static_size,
+        };
         let animated_blob_len = match layout {
             SizeLayout::Reach | SizeLayout::Halo2 => self.data_sizes.as_ref()
                 .and_then(|d| d.fields.get(1))
@@ -285,7 +309,7 @@ impl<'a> AnimationGroup<'a> {
                     .and_then(|d| d.fields.get(1))
                     .map(|(_, v)| *v as usize),
                 SizeLayout::H3 => matches!(status, AnimatedStreamStatus::Decoded)
-                    .then(|| Codec::from_byte(anim_byte).and_then(|c| animated_codec_stream_size(anim_blob, c)))
+                    .then(|| Codec::from_byte(anim_byte).and_then(|c| animated_codec_stream_size(anim_blob, c, frame_count)))
                     .flatten(),
             };
             (tracks, status, size)
@@ -356,24 +380,36 @@ impl<'a> AnimationGroup<'a> {
     /// int16 indices into the graph-level [`super::SharedStaticPool`];
     /// each component's values come from that pool. Returns one static
     /// frame per component, in codec-node order (= the static-flag
-    /// popcount order [`super::AnimationClip::pose`] expects). `None` when
-    /// there's no pool / no `compressed_static_pose` section / the section
-    /// header isn't a `SharedStatic` codec. RE'd from the H4 Xbox debug
-    /// build (`c_shared_static_data_codec::get_node_*_index`): rotation
-    /// index table at byte 32, translation at `u32@12`, scale at `u32@16`.
-    fn decode_shared_static(&self) -> Option<AnimationTracks> {
-        let pool = self.shared_static.as_ref()?;
-        let cps = self.data_sizes.as_ref()?.get("compressed_static_pose") as usize;
-        if cps == 0 || cps > self.blob.len() { return None; }
+    /// popcount order [`super::AnimationClip::pose`] expects). `Ok(None)`
+    /// when there's no pool / no `compressed_static_pose` section / the
+    /// section header isn't a `SharedStatic` codec; `Err` when the section
+    /// is there but does not read (past the blob, or an index table past
+    /// the section), so a truncated rest pose is not mistaken for none.
+    /// RE'd from the H4 Xbox debug build
+    /// (`c_shared_static_data_codec::get_node_*_index`): rotation index
+    /// table at byte 32, translation at `u32@12`, scale at `u32@16`.
+    fn decode_shared_static(&self) -> Result<Option<AnimationTracks>, AnimationError> {
+        let (Some(pool), Some(sizes)) = (self.shared_static.as_ref(), self.data_sizes.as_ref()) else {
+            return Ok(None);
+        };
+        let cps = sizes.get("compressed_static_pose") as usize;
+        if cps == 0 { return Ok(None); }
+        let truncated = |want_end: usize, blob_size: usize| AnimationError::TruncatedPayload {
+            codec: Codec::SharedStatic, want_end, blob_size,
+        };
+        if cps > self.blob.len() { return Err(truncated(cps, self.blob.len())); }
         // `compressed_static_pose` is the last data_sizes section, so it
         // sits at the tail of the blob.
         let s = &self.blob[self.blob.len() - cps..];
-        if s.len() < 32 || s[0] != Codec::SharedStatic as u8 { return None; }
+        if s.first() != Some(&(Codec::SharedStatic as u8)) { return Ok(None); }
+        if s.len() < 32 { return Err(truncated(32, s.len())); }
         let (n_rot, n_trn, n_scl) = (s[1] as usize, s[2] as usize, s[3] as usize);
-        let trn_off = u32::from_le_bytes(s.get(12..16)?.try_into().ok()?) as usize;
-        let scl_off = u32::from_le_bytes(s.get(16..20)?.try_into().ok()?) as usize;
-        let index = |o: usize| -> Option<i16> {
-            s.get(o..o + 2).map(|b| i16::from_le_bytes([b[0], b[1]]))
+        let word = |o: usize| u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]) as usize;
+        let (trn_off, scl_off) = (word(12), word(16));
+        let index = |o: usize| -> Result<i16, AnimationError> {
+            s.get(o..o + 2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .ok_or_else(|| truncated(o.saturating_add(2), s.len()))
         };
         let mut rotations = Vec::with_capacity(n_rot);
         for k in 0..n_rot {
@@ -383,17 +419,17 @@ impl<'a> AnimationGroup<'a> {
         }
         let mut translations = Vec::with_capacity(n_trn);
         for k in 0..n_trn {
-            let idx = index(trn_off + 2 * k)?;
+            let idx = index(trn_off.saturating_add(2 * k))?;
             let t = (idx >= 0).then(|| pool.translations.get(idx as usize).copied()).flatten();
             translations.push(vec![t.unwrap_or_default()]);
         }
         let mut scales = Vec::with_capacity(n_scl);
         for k in 0..n_scl {
-            let idx = index(scl_off + 2 * k)?;
+            let idx = index(scl_off.saturating_add(2 * k))?;
             let v = (idx >= 0).then(|| pool.scales.get(idx as usize).copied()).flatten();
             scales.push(vec![v.unwrap_or(1.0)]);
         }
-        Some(AnimationTracks { codec: Codec::SharedStatic, frame_count: 1, rotations, translations, scales })
+        Ok(Some(AnimationTracks { codec: Codec::SharedStatic, frame_count: 1, rotations, translations, scales }))
     }
 }
 
@@ -506,14 +542,15 @@ fn read_node_flags(
 /// Compute the on-disk byte size of an animated codec stream so the
 /// caller can locate the flag table that follows it.
 ///
-/// - Fullframe codecs (slots 1, 2, 3, 8): size =
-///   `32 + n_rot * rot_stride + n_trans * trans_stride + n_scale * scale_stride`. Equivalent to
-///   `scale_offset + n_scale * scale_stride` but we compute from the
-///   header strides directly to be robust to MCC reorderings.
+/// - Fullframe codecs (slots 1, 2, 3, 8): size = the furthest end of the
+///   three blocks, `32 + n_rot * rot_stride`, `translation_offset +
+///   n_trans * trans_stride` and `scale_offset + n_scale * scale_stride`,
+///   with a zero stride read as `elem_size × frame_count` as the decoder
+///   reads it.
 /// - Keyframe codecs (slots 4-7): size = max-payload-end across the
 ///   three components. `*_key_payload_offset + count * sizeof(elem)`
 ///   for whichever component had the highest payload offset.
-fn animated_codec_stream_size(blob: &[u8], codec: Codec) -> Option<usize> {
+fn animated_codec_stream_size(blob: &[u8], codec: Codec, frame_count: u16) -> Option<usize> {
     use Codec::*;
     match codec {
         UncompressedStatic | UncompressedAnimated | EightByteQuantizedRotationOnly | BlendScreen => {
@@ -521,15 +558,22 @@ fn animated_codec_stream_size(blob: &[u8], codec: Codec) -> Option<usize> {
             let n_rot = h.base.total_rotated_nodes as usize;
             let n_trans = h.base.total_translated_nodes as usize;
             let n_scale = h.base.total_scaled_nodes as usize;
-            // Use header offsets when set (translation_offset and
-            // scale_offset are absolute from codec base); fall back to
-            // contiguous stride math when zero.
-            let rot_end = 32 + n_rot * h.rotation_stride as usize;
+            // The stream ends where the furthest of its three blocks does:
+            // rotations from the header's end, translations and scales from
+            // their stored offsets (absolute from the codec base, used as
+            // stored, as the decoder does), each `nodes × stride` long with
+            // the decoder's zero-stride rule.
+            let frames = usize::from(frame_count.max(1));
+            let quat_size = if matches!(codec, UncompressedAnimated | BlendScreen) { 16 } else { 8 };
+            let rot_stride = FullframeCodecHeader::stride(h.rotation_stride, quat_size, frames);
+            let trans_stride = FullframeCodecHeader::stride(h.translation_stride, 12, frames);
+            let scale_stride = FullframeCodecHeader::stride(h.scale_stride, 4, frames);
+            let rot_end = FullframeCodecHeader::SIZE.saturating_add(n_rot.saturating_mul(rot_stride));
             let trans_end = if n_trans > 0 {
-                h.base.translation_offset as usize + n_trans * h.translation_stride as usize
+                (h.base.translation_offset as usize).saturating_add(n_trans.saturating_mul(trans_stride))
             } else { 0 };
             let scale_end = if n_scale > 0 {
-                h.base.scale_offset as usize + n_scale * h.scale_stride as usize
+                (h.base.scale_offset as usize).saturating_add(n_scale.saturating_mul(scale_stride))
             } else { 0 };
             Some(rot_end.max(trans_end).max(scale_end))
         }
@@ -597,7 +641,7 @@ fn decode_uncompressed_static(blob: &[u8]) -> Result<AnimationTracks, AnimationE
 }
 
 /// Wrap a codec decode so any error demotes to
-/// `AnimatedStreamStatus::Unsupported(codec)`. Used for animated-stream
+/// `AnimatedStreamStatus::Failed(codec, reason)`. Used for animated-stream
 /// dispatch where a Reach blob's coincidental codec_byte match
 /// shouldn't fail the whole `decode()`.
 fn try_animated(
@@ -606,7 +650,7 @@ fn try_animated(
 ) -> (Option<AnimationTracks>, AnimatedStreamStatus) {
     match decode() {
         Ok(t) => (Some(t), AnimatedStreamStatus::Decoded),
-        Err(_) => (None, AnimatedStreamStatus::Unsupported(codec)),
+        Err(e) => (None, AnimatedStreamStatus::Failed(codec, e.to_string())),
     }
 }
 
@@ -615,9 +659,9 @@ fn try_animated(
 /// count; the rotation-stride / translation-offset / scale-offset
 /// fields in the header drive the per-node-outermost layout.
 ///
-/// `quat_8byte = true` → 4× i16 quaternion (8 bytes). The slot-2 raw
-/// `real_quaternion` variant (slot 8 BlendScreen also) is a future
-/// path with `quat_8byte = false` (4× f32, 16 bytes per quat).
+/// `quat_8byte = true` → 4× i16 quaternion (8 bytes). `false` reads the
+/// slot-2 raw `real_quaternion` variant (slot 8 BlendScreen also): 4× f32,
+/// 16 bytes per quat.
 fn decode_fullframe(
     blob: &[u8],
     codec: Codec,
@@ -652,12 +696,11 @@ fn decode_fullframe(
     // decoded against the wrong member) read the last node past the end.
     let stride_or = |stored: u32, elem_size: usize| -> Result<usize, AnimationError> {
         let needed = elem_size.saturating_mul(frames);
-        if stored == 0 {
-            Ok(needed)
-        } else if (stored as usize) < needed {
+        let stride = FullframeCodecHeader::stride(stored, elem_size, frames);
+        if stride < needed {
             Err(AnimationError::TruncatedPayload { codec, want_end: needed, blob_size: stored as usize })
         } else {
-            Ok(stored as usize)
+            Ok(stride)
         }
     };
     let rot_stride = stride_or(header.rotation_stride, quat_size)?;
@@ -891,7 +934,9 @@ fn decode_keyframe(
                 }
                 let t_a = read_time(bracket) as f32;
                 let t_b = read_time(bracket + 1) as f32;
-                let t = if t_b > t_a { (frame_idx as f32 - t_a) / (t_b - t_a) } else { 0.0 };
+                // Before the first key the bracket is still key 0 and `t`
+                // would go negative, extrapolating; clamp to hold key 0.
+                let t = if t_b > t_a { ((frame_idx as f32 - t_a) / (t_b - t_a)).max(0.0) } else { 0.0 };
                 let va = read_value(bracket);
                 let vb = read_value(bracket + 1);
                 frames.push(interpolate(&va, &vb, t));
@@ -1132,7 +1177,9 @@ fn decode_curve_inner(
     let translation_data_offset = c.read_u32()? as usize;
     let scale_data_offset = c.read_u32()? as usize;
     let payload_data_offset = c.read_u32()? as usize;
-    let total_compressed_size = c.read_u32()? as usize;
+    // `total compressed size`: read so a recording cursor turns it round,
+    // but the stream's end comes from `data sizes`, not from here.
+    c.read_u32()?;
     c.read_u32()?; // reserved/unused
 
     let n_rot = blob[1] as usize;
@@ -1141,7 +1188,7 @@ fn decode_curve_inner(
     let frames = frame_count as usize;
 
     // Per-rotation-node u32 offsets array sits right after the 32-byte
-    // header (we're at position 32 now after reading the 5 u32 + skip 12).
+    // header (we're at position 32 now: skip 4, then seven u32 words).
     let mut rotation_offsets = Vec::with_capacity(n_rot);
     for _ in 0..n_rot { rotation_offsets.push(c.read_u32()? as usize); }
 
@@ -1174,11 +1221,6 @@ fn decode_curve_inner(
     }
 
     // Position is now wherever the last per-node read left it; the
-    // Reach get_data_offset model uses the explicit cumulative-sum
-    // size from `data sizes`, so we don't need to advance to
-    // total_compressed_size — but skip if needed for correctness.
-    let _ = total_compressed_size;
-
     Ok(AnimationTracks { codec, frame_count, rotations, translations, scales })
 }
 
@@ -1539,12 +1581,8 @@ fn curve_position_vec(t: f32, tan1: RealVector3d, tan2: RealVector3d, p1: RealPo
     }
 }
 
-/// Short-arc normalized lerp for unit quaternions. Thin wrapper over
-/// [`RealQuaternion::nlerp`] kept here because `decode_component` takes
-/// the interpolator as an `fn(&Q, &Q, f32) -> Q` pointer (so it can
-/// pass-through a `(p1, p2, _) -> p1` for non-quat tracks); the math
-/// type's inherent method has a `(self, Self, f32)` shape that doesn't
-/// match. Mirrors the H3 binary's
+/// Short-arc normalized lerp for unit quaternions, over
+/// [`RealQuaternion::nlerp`]. Mirrors the H3 binary's
 /// `fast_short_arc_quaternion_interpolate_and_normalize`.
 fn nlerp_short_arc(a: &RealQuaternion, b: &RealQuaternion, t: f32) -> RealQuaternion {
     a.nlerp(*b, t)
@@ -1565,6 +1603,14 @@ fn f32_at(blob: &[u8], off: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_that_fails_to_decode_is_not_reported_as_unsupported() {
+        let (tracks, status) =
+            try_animated(Codec::Curve, || Err(AnimationError::NoCodecPayload));
+        assert!(tracks.is_none());
+        assert!(matches!(status, AnimatedStreamStatus::Failed(Codec::Curve, _)), "{status:?}");
+    }
 
     /// A negative `data sizes` field is refused before any offset is built
     /// from it. Cast to `usize` it wrapped into a huge section length, and
@@ -1605,6 +1651,152 @@ mod tests {
             }
             other => panic!("a negative size was decoded through: {:?}", other.map(|_| ())),
         }
+    }
+
+    /// H3's static codec size is `default_data`, not its first field (the
+    /// static node flags). With no static flags but a static stream, the
+    /// rest pose is still decoded.
+    #[test]
+    fn an_h3_static_stream_is_found_by_its_default_data_size() {
+        let blob = build_static(1, 0, 0);
+        let group = AnimationGroup {
+            index: 0,
+            name: None,
+            animation_type: None,
+            frame_info_type: None,
+            frame_count: 1,
+            loop_frame_index: 0,
+            node_count: 1,
+            node_list_checksum: 0,
+            resource_group: 0,
+            resource_group_member: 0,
+            checksum: None,
+            codec_frame_count: None,
+            movement_type: None,
+            data_sizes: Some(super::super::PackedDataSizes {
+                fields: vec![
+                    ("static_node_flags".into(), 0),
+                    ("animated_node_flags".into(), 0),
+                    ("movement_data".into(), 0),
+                    ("pill_offset_data".into(), 0),
+                    ("default_data".into(), blob.len() as i64),
+                    ("uncompressed_data".into(), 0),
+                    ("compressed_data".into(), 0),
+                ],
+            }),
+            codec_byte: Some(blob[0]),
+            blob: &blob,
+            world_relative: false,
+            object_space_parents: Vec::new(),
+            shared_static: None,
+        };
+        let clip = group.decode().expect("decodes");
+        assert_eq!(clip.static_tracks.rotations.len(), 1);
+    }
+
+    /// Halo 2's positional sizes hand the decoder the compressed block as
+    /// the animated stream, yet still add up to the whole blob: the
+    /// uncompressed mirror rides at the end, past what the decoder reads.
+    #[test]
+    fn halo2_sizes_total_the_blob_with_both_animated_blocks() {
+        let sizes = super::super::h2_positional_sizes(10, 50, 30, 2, 3, 4, 5);
+        assert_eq!(sizes.layout(), SizeLayout::Halo2);
+        assert_eq!(sizes.fields[1].1, 30, "the compressed block is the animated stream");
+        assert_eq!(sizes.total(), 10 + 30 + 2 + 3 + 4 + 5 + 50);
+        let only_uncompressed = super::super::h2_positional_sizes(10, 50, 0, 2, 3, 4, 5);
+        assert_eq!(only_uncompressed.fields[1].1, 50);
+        assert_eq!(only_uncompressed.total(), 10 + 50 + 2 + 3 + 4 + 5);
+    }
+
+    /// A node count past 127 is a count, whether the schema stores it as a
+    /// byte (Halo 4) or as a char that reads back negative.
+    #[test]
+    fn a_node_count_past_127_stays_positive() {
+        assert_eq!(super::super::node_count_byte(200), 200);
+        assert_eq!(super::super::node_count_byte(-56), 200);
+        assert_eq!(super::super::node_count_byte(5), 5);
+    }
+
+    /// A Reach-layout blob with empty static and animated sections starts
+    /// with some other section's byte, which is not a codec: it decodes to
+    /// no animated stream rather than failing as an unknown codec.
+    #[test]
+    fn empty_codec_sections_do_not_read_byte_zero_as_a_codec() {
+        let blob = [0xFFu8; 8];
+        let group = AnimationGroup {
+            index: 0,
+            name: None,
+            animation_type: None,
+            frame_info_type: None,
+            frame_count: 1,
+            loop_frame_index: 0,
+            node_count: 1,
+            node_list_checksum: 0,
+            resource_group: 0,
+            resource_group_member: 0,
+            checksum: None,
+            codec_frame_count: None,
+            movement_type: None,
+            data_sizes: Some(super::super::PackedDataSizes {
+                fields: vec![
+                    ("static_node_flags".into(), 0),
+                    ("animated_node_flags".into(), 0),
+                    ("blend_screen_data".into(), 0),
+                ],
+            }),
+            codec_byte: Some(blob[0]),
+            blob: &blob,
+            world_relative: false,
+            object_space_parents: Vec::new(),
+            shared_static: None,
+        };
+        let clip = group.decode().expect("no codec byte to refuse");
+        assert!(matches!(clip.animated_status, AnimatedStreamStatus::NoAnimatedStream), "{:?}", clip.animated_status);
+    }
+
+    /// A Halo 4 shared-static section whose index table runs past it is an
+    /// error, not "no rest pose": the static bones would otherwise fall back
+    /// to the render model's pose without a word.
+    #[test]
+    fn a_truncated_shared_static_section_is_an_error() {
+        let mut blob = vec![0u8; 40];
+        blob[0] = Codec::SharedStatic as u8;
+        blob[1] = 30; // 30 rotation indices from byte 32: far past 40 bytes.
+        let group = AnimationGroup {
+            index: 0,
+            name: None,
+            animation_type: None,
+            frame_info_type: None,
+            frame_count: 1,
+            loop_frame_index: 0,
+            node_count: 1,
+            node_list_checksum: 0,
+            resource_group: 0,
+            resource_group_member: 0,
+            checksum: None,
+            codec_frame_count: None,
+            movement_type: None,
+            data_sizes: Some(super::super::PackedDataSizes {
+                fields: vec![
+                    ("static_node_flags".into(), 0),
+                    ("animated_node_flags".into(), 0),
+                    ("blend_screen_data".into(), 0),
+                    ("compressed_static_pose".into(), 40),
+                ],
+            }),
+            codec_byte: Some(blob[0]),
+            blob: &blob,
+            world_relative: false,
+            object_space_parents: Vec::new(),
+            shared_static: Some(std::rc::Rc::new(super::super::SharedStaticPool::default())),
+        };
+        match group.decode_shared_static() {
+            Err(AnimationError::TruncatedPayload { codec: Codec::SharedStatic, .. }) => {}
+            other => panic!("a truncated section read as {:?}", other.map(|t| t.is_some())),
+        }
+        // With no pool there is simply no shared static.
+        let none = AnimationGroup { shared_static: None, ..group };
+        assert!(matches!(none.decode_shared_static(), Ok(None)));
     }
 
     /// A stored rotation stride shorter than one node's frames is refused,
@@ -1748,7 +1940,16 @@ mod tests {
     #[test]
     fn translation_uses_header_offset_not_implicit() {
         let mut blob = build_static(2, 1, 0);
-        let trans_off = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
+        // A 16-byte gap of 9.0s between the rotations and the stored
+        // translation offset, so a reader that starts translations right
+        // after the rotations reads the gap, not the values.
+        let implicit = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
+        let gap: Vec<u8> = (0..4).flat_map(|_| 9.0f32.to_le_bytes()).collect();
+        blob.splice(implicit..implicit, gap);
+        let trans_off = implicit + 16;
+        blob[12..16].copy_from_slice(&(trans_off as u32).to_le_bytes());
+        let scale_off = u32::from_le_bytes(blob[16..20].try_into().unwrap()) + 16;
+        blob[16..20].copy_from_slice(&scale_off.to_le_bytes());
         blob[trans_off..trans_off + 4].copy_from_slice(&1.5f32.to_le_bytes());
         blob[trans_off + 4..trans_off + 8].copy_from_slice(&(-2.0f32).to_le_bytes());
         blob[trans_off + 8..trans_off + 12].copy_from_slice(&3.25f32.to_le_bytes());
@@ -1757,6 +1958,58 @@ mod tests {
         assert_eq!(t.x, 1.5);
         assert_eq!(t.y, -2.0);
         assert_eq!(t.z, 3.25);
+    }
+
+    /// Every `[node][frame]` of a fullframe stream reads its own value, so a
+    /// frame-major reading (or a node stride mistaken for a frame step) of
+    /// the rotation, translation or scale blocks fails.
+    #[test]
+    fn a_fullframe_stream_is_read_node_major_for_every_component() {
+        let frames = 3usize;
+        let mut blob = build_animated_8byte(2, 2, 2, frames as u16);
+        let trans_start = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
+        let scale_start = u32::from_le_bytes(blob[16..20].try_into().unwrap()) as usize;
+        // A value naming (node, frame): 1..=6 for the two nodes' three frames.
+        let tag = |node: usize, frame: usize| (node * frames + frame + 1) as f32;
+        for node in 0..2 {
+            for frame in 0..frames {
+                let rot = FullframeCodecHeader::SIZE + (node * frames + frame) * 8;
+                blob[rot..rot + 2].copy_from_slice(&((tag(node, frame) * 1000.0) as i16).to_le_bytes());
+                blob[rot + 6..rot + 8].copy_from_slice(&20000i16.to_le_bytes());
+                let t = trans_start + (node * frames + frame) * 12;
+                blob[t..t + 4].copy_from_slice(&tag(node, frame).to_le_bytes());
+                blob[t + 4..t + 8].copy_from_slice(&(-tag(node, frame)).to_le_bytes());
+                blob[t + 8..t + 12].copy_from_slice(&(tag(node, frame) * 2.0).to_le_bytes());
+                let sc = scale_start + (node * frames + frame) * 4;
+                blob[sc..sc + 4].copy_from_slice(&(10.0 + tag(node, frame)).to_le_bytes());
+            }
+        }
+        let tracks =
+            decode_fullframe(&blob, Codec::EightByteQuantizedRotationOnly, frames as u16, true).unwrap();
+        for node in 0..2 {
+            for frame in 0..frames {
+                let want = tag(node, frame);
+                let q = tracks.rotations[node][frame];
+                assert!((q.i / q.w - want * 1000.0 / 20000.0).abs() < 1e-4, "rotation [{node}][{frame}]");
+                let t = tracks.translations[node][frame];
+                assert_eq!((t.x, t.y, t.z), (want, -want, want * 2.0), "translation [{node}][{frame}]");
+                assert_eq!(tracks.scales[node][frame], 10.0 + want, "scale [{node}][{frame}]");
+            }
+        }
+    }
+
+    /// A fullframe stream with zero strides is measured the way the decoder
+    /// reads it, `elem_size × frames` a node, so the flag table after it is
+    /// found where it starts.
+    #[test]
+    fn a_zero_stride_stream_is_measured_as_the_decoder_reads_it() {
+        let mut blob = build_animated_8byte(2, 1, 1, 3);
+        blob[20..32].fill(0);
+        assert_eq!(
+            animated_codec_stream_size(&blob, Codec::EightByteQuantizedRotationOnly, 3),
+            Some(blob.len())
+        );
+        assert!(decode_fullframe(&blob, Codec::EightByteQuantizedRotationOnly, 3, true).is_ok());
     }
 
     /// Build a fullframe blob with raw 16-byte real_quaternions
@@ -1894,6 +2147,19 @@ mod tests {
         for q in &tracks.rotations[0] {
             assert!((q.w - 1.0).abs() < 1e-6);
         }
+
+        // Identity is also what an empty node is filled with, so a
+        // non-identity key is what shows the one key is held on every
+        // frame rather than only the first.
+        let blob = build_keyframe_byte(&[], &[], &[(0, 1)], &[(0, [1.5, -2.0, 3.25])], &[], &[]);
+        let tracks = decode_keyframe(&blob, Codec::ByteKeyframeLightlyQuantized, 5, 1).unwrap();
+        assert_eq!(tracks.translations[0].len(), 5);
+        for t in &tracks.translations[0] {
+            assert!(
+                (t.x - 1.5).abs() < 1e-6 && (t.y + 2.0).abs() < 1e-6 && (t.z - 3.25).abs() < 1e-6,
+                "{t:?}"
+            );
+        }
     }
 
     #[test]
@@ -1916,14 +2182,15 @@ mod tests {
 
     #[test]
     fn keyframe_packed_data_skips_to_correct_node() {
-        // Two rotated nodes; node 0 has 1 key starting at time_offset 0,
-        // node 1 has 1 key starting at time_offset 1. Verify node 1
-        // reads its OWN payload (not node 0's).
+        // Two rotated nodes stored out of order: node 0's one key is at
+        // time_offset 1 and node 1's at 0. Each node must read the key its
+        // own time_offset names; a decoder that walks keys in node order
+        // (or by a running sum of counts) swaps them.
         let blob = build_keyframe_byte(
-            &[(0, 1), (1, 1)],
+            &[(1, 1), (0, 1)],
             &[
-                (0, [0, 0, 0, i16::MAX]),     // node 0: identity
-                (0, [i16::MAX, 0, 0, 0]),     // node 1: (1, 0, 0, 0)
+                (0, [i16::MAX, 0, 0, 0]),     // key 0, node 1's: (1, 0, 0, 0)
+                (0, [0, 0, 0, i16::MAX]),     // key 1, node 0's: identity
             ],
             &[], &[], &[], &[],
         );
@@ -1946,6 +2213,23 @@ mod tests {
         let tracks = decode_keyframe(&blob, Codec::ByteKeyframeLightlyQuantized, 5, 1).unwrap();
         assert!((tracks.translations[0][3].x - 2.0).abs() < 1e-6);
         assert!((tracks.translations[0][4].x - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn keyframe_holds_the_first_key_before_it() {
+        // Keys at frames 2 and 4: frames 0 and 1 hold the first key's value
+        // rather than extrapolating backwards from the 2-to-4 slope.
+        let blob = build_keyframe_byte(
+            &[],
+            &[],
+            &[(0, 2)],
+            &[(2, [2.0, 0.0, 0.0]), (4, [4.0, 0.0, 0.0])],
+            &[], &[],
+        );
+        let tracks = decode_keyframe(&blob, Codec::ByteKeyframeLightlyQuantized, 5, 1).unwrap();
+        assert!((tracks.translations[0][0].x - 2.0).abs() < 1e-6, "{:?}", tracks.translations[0][0]);
+        assert!((tracks.translations[0][1].x - 2.0).abs() < 1e-6);
+        assert!((tracks.translations[0][3].x - 3.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1974,6 +2258,30 @@ mod tests {
         let q_neg = decompress_revised_quat(1, 1, 1);
         assert!((q_pos.w - 1.0).abs() < 1e-5);
         assert!((q_neg.w + 1.0).abs() < 1e-5);
+    }
+
+    /// Each missing-component slot puts the reconstructed value and the
+    /// three stored ones in their own places: i one past the slot, j two
+    /// past, k three past (mod 4). Distinct non-zero i/j/k catch a swapped
+    /// slot bit or a misplaced component.
+    #[test]
+    fn revised_quat_places_every_component_for_every_slot() {
+        const SQRT_HALF: f32 = 0.707_106_77;
+        let (vi, vj, vk) = (8000i16, 4000i16, 2000i16);
+        let unit = |v: i16| v as f32 / i16::MAX as f32 * SQRT_HALF;
+        let (i, j, k) = (unit(vi), unit(vj), unit(vk));
+        let m = (1.0 - i * i - j * j - k * k).sqrt();
+        // [i, j, k, w] for slot 0..=3, written out rather than derived.
+        let want = [[m, i, j, k], [k, m, i, j], [j, k, m, i], [i, j, k, m]];
+        for (slot, want) in want.iter().enumerate() {
+            // The slot's high bit rides on v4, its low bit on v5.
+            let v4 = vj | ((slot as i16 >> 1) & 1);
+            let v5 = vk | (slot as i16 & 1);
+            let q = decompress_revised_quat(vi, v4, v5);
+            for (got, want) in [q.i, q.j, q.k, q.w].iter().zip(want) {
+                assert!((got - want).abs() < 1e-5, "slot {slot}: {:?} vs {want:?}", [q.i, q.j, q.k, q.w]);
+            }
+        }
     }
 
     #[test]

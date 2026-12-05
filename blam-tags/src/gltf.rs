@@ -19,7 +19,8 @@
 //! * `TRIANGLES` primitives. Other modes are refused rather than
 //!   silently approximated.
 //! * `POSITION`, `NORMAL`, `TEXCOORD_0`, `TEXCOORD_1`, `COLOR_0`,
-//!   `JOINTS_0`, `WEIGHTS_0`.
+//!   `JOINTS_0`, `WEIGHTS_0`. A primitive without `NORMAL` gets normals
+//!   computed from its faces, as glTF requires of a reader.
 //! * Skinning, with the bind pose taken from `inverseBindMatrices` where
 //!   present, because that is the pose the skin was authored against —
 //!   the node's current transform may be an animation frame.
@@ -27,8 +28,12 @@
 //!   skeleton nodes, following Halo's own naming convention.
 //!
 //! Deliberately refused, with a named error rather than a guess: sparse
-//! accessors, non-triangle primitives, and more than four influences per
-//! vertex.
+//! accessors, non-triangle primitives, more than four influences per
+//! vertex (a second `JOINTS_1`/`WEIGHTS_1` set), and a skin without
+//! `inverseBindMatrices`.
+//!
+//! Only the nodes the scene reaches are converted: a node in another
+//! scene, or in none, has no placement to give it.
 //!
 //! # Two conversions that are not optional
 //!
@@ -53,8 +58,9 @@
 //! [`crate::jms_split`], which is the piece that gets a big mesh past
 //! `tool.exe`'s per-section limit.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
+use std::rc::Rc;
 
 use serde_json::Value;
 
@@ -108,6 +114,8 @@ pub enum GltfError {
     Unsupported(String),
     /// The result would not fit JMS or `tool.exe`.
     TooLarge(String),
+    /// The `.gltf`/`.glb` itself could not be read from disk.
+    Io(String),
 }
 
 impl std::fmt::Display for GltfError {
@@ -118,6 +126,7 @@ impl std::fmt::Display for GltfError {
             Self::MissingBuffer(m) => write!(f, "cannot resolve buffer: {m}"),
             Self::Unsupported(m) => write!(f, "unsupported glTF feature: {m}"),
             Self::TooLarge(m) => write!(f, "{m}"),
+            Self::Io(m) => write!(f, "cannot read glTF file: {m}"),
         }
     }
 }
@@ -142,7 +151,7 @@ pub fn jms_from_gltf(bytes: &[u8], base_dir: Option<&Path>, opts: &GltfOptions) 
 /// Read a glTF from disk, resolving external buffers next to it.
 pub fn jms_from_gltf_path(path: &Path, opts: &GltfOptions) -> R<JmsFile> {
     let bytes = std::fs::read(path)
-        .map_err(|e| GltfError::MissingBuffer(format!("{}: {e}", path.display())))?;
+        .map_err(|e| GltfError::Io(format!("{}: {e}", path.display())))?;
     jms_from_gltf(&bytes, path.parent(), opts)
 }
 
@@ -150,7 +159,9 @@ pub fn jms_from_gltf_path(path: &Path, opts: &GltfOptions) -> R<JmsFile> {
 
 struct Document {
     json: Value,
-    buffers: Vec<Vec<u8>>,
+    /// Shared so that every URI-less buffer can point at the one GLB BIN
+    /// chunk instead of each holding its own copy of it.
+    buffers: Vec<Rc<[u8]>>,
 }
 
 /// Where an accessor's rows sit: its view's bytes, the stride between rows
@@ -191,7 +202,7 @@ impl Document {
                 }
                 match kind {
                     b"JSON" => json = Some(bytes[start..end].to_vec()),
-                    b"BIN\0" => bin = Some(bytes[start..end].to_vec()),
+                    b"BIN\0" => bin = Some(Rc::<[u8]>::from(&bytes[start..end])),
                     _ => {} // unknown chunks are skippable by spec
                 }
                 at = end + (4 - end % 4) % 4;
@@ -220,7 +231,7 @@ impl Document {
         let mut buffers = Vec::new();
         for (i, buf) in arr(&json, "buffers").iter().enumerate() {
             let len = buf.get("byteLength").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let data = match buf.get("uri").and_then(Value::as_str) {
+            let data: Rc<[u8]> = match buf.get("uri").and_then(Value::as_str) {
                 None => glb_bin
                     .clone()
                     .ok_or_else(|| bad(format!("buffer {i} has no uri and there is no BIN chunk")))?,
@@ -233,6 +244,7 @@ impl Document {
                         ))?;
                     decode_base64(payload)
                         .ok_or_else(|| bad(format!("buffer {i} has invalid base64")))?
+                        .into()
                 }
                 Some(uri) => {
                     let dir = base_dir.ok_or_else(|| {
@@ -240,10 +252,16 @@ impl Document {
                             "buffer {i} is external ({uri}) but no base directory was given"
                         ))
                     })?;
-                    let path = dir.join(percent_decode(uri));
-                    std::fs::read(&path).map_err(|e| {
-                        GltfError::MissingBuffer(format!("{}: {e}", path.display()))
-                    })?
+                    let relative = percent_decode(uri);
+                    if !stays_inside(Path::new(&relative)) {
+                        return Err(GltfError::MissingBuffer(format!(
+                            "buffer {i} ({uri}) points outside the glTF's folder"
+                        )));
+                    }
+                    let path = dir.join(relative);
+                    std::fs::read(&path)
+                        .map_err(|e| GltfError::MissingBuffer(format!("{}: {e}", path.display())))?
+                        .into()
                 }
             };
             if data.len() < len {
@@ -401,6 +419,13 @@ impl Document {
 
 // ---------------------------------------------------------------- helpers
 
+/// Whether a buffer URI names a file under the glTF's own folder. An
+/// absolute path, a drive or root prefix, or a `..` would let a file name
+/// any file on the machine and have it read in as vertex data.
+fn stays_inside(relative: &Path) -> bool {
+    relative.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
 fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
 }
@@ -540,6 +565,28 @@ fn mat_dir(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
         m[1] * p[0] + m[5] * p[1] + m[9] * p[2],
         m[2] * p[0] + m[6] * p[1] + m[10] * p[2],
     ]
+}
+
+/// Determinant of the upper 3x3: negative for a transform that mirrors.
+fn mat_det3(m: &Mat4) -> f32 {
+    let (a, b, c) = (m[0], m[4], m[8]);
+    let (d, e, f) = (m[1], m[5], m[9]);
+    let (g, h, i) = (m[2], m[6], m[10]);
+    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+}
+
+/// The inverse-transpose of `m`'s upper 3x3, for carrying normals: unlike
+/// `m` itself it keeps them perpendicular to the surface under a
+/// non-uniform scale. The result wants normalising afterwards.
+fn normal_matrix(m: &Mat4) -> Mat4 {
+    let inv = mat_invert_affine(m);
+    let mut out = IDENTITY;
+    for c in 0..3 {
+        for r in 0..3 {
+            out[c * 4 + r] = inv[r * 4 + c];
+        }
+    }
+    out
 }
 
 /// Invert an affine 4x4 (the bottom row is assumed `0 0 0 1`, which is
@@ -692,7 +739,49 @@ fn node_local_matrix(node: &Value) -> Mat4 {
 impl Document {
     fn to_jms(&self, opts: &GltfOptions) -> R<JmsFile> {
         let nodes = arr(&self.json, "nodes");
-        let world = self.world_transforms(nodes)?;
+
+        // The permutation and region go into the material label, which is
+        // split on whitespace and reads a two-character `l<digit>` token as
+        // a LOD, so they are folded the way material names are and a
+        // permutation that would read as a LOD is refused.
+        let permutation = sanitise_material(&opts.permutation);
+        let region = sanitise_material(&opts.region);
+        if crate::jms_split::is_lod_token(&permutation) {
+            return Err(bad(format!(
+                "permutation {permutation:?} would be read back as a LOD"
+            )));
+        }
+
+        // Bind-pose overrides from inverseBindMatrices: the pose the skin
+        // was authored against, which the node's own transform may no
+        // longer be.
+        let mut bind = BTreeMap::<usize, Mat4>::new();
+        for (skin_index, skin) in arr(&self.json, "skins").iter().enumerate() {
+            let Some(ibm) = skin.get("inverseBindMatrices").and_then(Value::as_u64) else {
+                continue;
+            };
+            let rows = self.read_mat4s(ibm as usize)?;
+            let joints = arr(skin, "joints");
+            if rows.len() < joints.len() {
+                return Err(bad(format!(
+                    "skin {skin_index} has {} joints but only {} inverse bind matrices",
+                    joints.len(),
+                    rows.len()
+                )));
+            }
+            for (joint, m) in joints.iter().zip(&rows) {
+                let Some(joint) = joint.as_u64().map(|j| j as usize) else { continue };
+                bind.insert(joint, mat_invert_affine(m));
+            }
+        }
+
+        // Every node in its bind pose: a joint where its inverse bind
+        // matrix puts it, and anything below one carried along with it, so
+        // a file saved mid-animation does not leave sockets, markers and
+        // rigid meshes at the posed place while their joints sit at bind.
+        let walk = self.scene_walk(nodes, &bind)?;
+        let world = &walk.world;
+        let parent = &walk.parent;
 
         // A node whose name starts with '#' is a marker, following the
         // convention Halo's own exporters use, and is kept out of the
@@ -700,15 +789,33 @@ impl Document {
         let is_marker = |i: usize| {
             nodes[i].get("name").and_then(Value::as_str).is_some_and(|n| n.starts_with('#'))
         };
+        let in_skeleton = |i: usize| walk.reached[i] && !is_marker(i);
 
-        // Map glTF node index -> JMS node index, skipping markers.
-        let mut jms_index = vec![usize::MAX; nodes.len()];
+        // JMS chains nodes parent-before-child, which glTF's array order
+        // does not promise. Array order is kept, except that a node whose
+        // ancestor comes later in the array waits for that ancestor.
         let mut skeleton: Vec<usize> = Vec::new();
-        for (i, slot) in jms_index.iter_mut().enumerate() {
-            if !is_marker(i) {
-                *slot = skeleton.len();
-                skeleton.push(i);
+        let mut placed = vec![false; nodes.len()];
+        for i in 0..nodes.len() {
+            if !in_skeleton(i) || placed[i] {
+                continue;
             }
+            let mut chain = Vec::new();
+            let mut at = i as i32;
+            // The walk's parents form a tree, but the bound keeps a
+            // malformed chain from looping all the same.
+            for _ in 0..nodes.len() {
+                let Ok(a) = usize::try_from(at) else { break };
+                if placed[a] {
+                    break;
+                }
+                if in_skeleton(a) {
+                    placed[a] = true;
+                    chain.push(a);
+                }
+                at = parent[a];
+            }
+            skeleton.extend(chain.into_iter().rev());
         }
         if skeleton.len() > MAX_NODES {
             return Err(GltfError::TooLarge(format!(
@@ -716,35 +823,11 @@ impl Document {
                 skeleton.len()
             )));
         }
-
-        // Parent pointers, derived from glTF's children lists.
-        let mut parent = vec![-1i32; nodes.len()];
-        for (i, node) in nodes.iter().enumerate() {
-            for c in arr(node, "children") {
-                if let Some(c) = c.as_u64() {
-                    let c = c as usize;
-                    if c < parent.len() {
-                        parent[c] = i as i32;
-                    }
-                }
-            }
-        }
-
-        // Bind-pose overrides from inverseBindMatrices: the pose the skin
-        // was authored against, which the node's own transform may no
-        // longer be.
-        let mut bind = BTreeMap::<usize, Mat4>::new();
-        for skin in arr(&self.json, "skins") {
-            let Some(ibm) = skin.get("inverseBindMatrices").and_then(Value::as_u64) else {
-                continue;
-            };
-            let rows = self.read_mat4s(ibm as usize)?;
-            for (slot, joint) in arr(skin, "joints").iter().enumerate() {
-                let Some(joint) = joint.as_u64().map(|j| j as usize) else { continue };
-                if let Some(m) = rows.get(slot) {
-                    bind.insert(joint, mat_invert_affine(m));
-                }
-            }
+        // Map glTF node index -> JMS node index; markers and nodes outside
+        // the scene have none.
+        let mut jms_index = vec![usize::MAX; nodes.len()];
+        for (slot, &n) in skeleton.iter().enumerate() {
+            jms_index[n] = slot;
         }
 
         let convert = |m: &Mat4| -> Mat4 {
@@ -766,19 +849,16 @@ impl Document {
 
         let mut jms = JmsFile::default();
 
-        for (slot, &n) in skeleton.iter().enumerate() {
-            let m = bind.get(&n).copied().unwrap_or(world[n]);
-            let converted = convert(&m);
+        let mut used_names = BTreeSet::new();
+        for &n in &skeleton {
+            let converted = convert(&world[n]);
             let t = [converted[12], converted[13], converted[14]];
             // Parent must point at a JMS index; a marker parent is
             // skipped over to the nearest real ancestor.
-            let mut p = parent[n];
-            while p >= 0 && jms_index[p as usize] == usize::MAX {
-                p = parent[p as usize];
-            }
+            let p = skeleton_ancestor(parent[n], parent, &jms_index);
             jms.nodes.push(JmsNode {
-                name: node_name(&nodes[n], n),
-                parent: if p < 0 { -1 } else { jms_index[p as usize] as i16 },
+                name: unique_name(node_name(&nodes[n], n), &mut used_names),
+                parent: p.map_or(-1, |p| p as i16),
                 rotation: mat_to_quat(&converted),
                 translation: RealPoint3d {
                     x: t[0] * opts.scale,
@@ -786,7 +866,6 @@ impl Document {
                     z: t[2] * opts.scale,
                 },
             });
-            let _ = slot;
         }
         if jms.nodes.is_empty() {
             // JMS needs a skeleton. A rigid model with no nodes gets one
@@ -800,23 +879,16 @@ impl Document {
         }
 
         for (i, node) in nodes.iter().enumerate() {
-            if !is_marker(i) {
+            if !walk.reached[i] || !is_marker(i) {
                 continue;
             }
-            let mut p = parent[i];
-            while p >= 0 && jms_index[p as usize] == usize::MAX {
-                p = parent[p as usize];
-            }
-            let node_index = if p < 0 { 0 } else { jms_index[p as usize] };
+            let node_index = skeleton_ancestor(parent[i], parent, &jms_index).unwrap_or(0);
             // A JMS marker is local to the node it is attached to; the
             // importer composes it with that node's bind pose. So the
             // marker's world transform is taken back through the same bind
             // pose the node was written with.
             let local = match skeleton.get(node_index) {
-                Some(&n) => {
-                    let anchor = bind.get(&n).copied().unwrap_or(world[n]);
-                    mat_mul(&mat_invert_affine(&anchor), &world[i])
-                }
+                Some(&n) => mat_mul(&mat_invert_affine(&world[n]), &world[i]),
                 // No skeleton: the synthetic root is at the origin.
                 None => world[i],
             };
@@ -840,26 +912,50 @@ impl Document {
         let materials = arr(&self.json, "materials");
 
         for (node_index, node) in nodes.iter().enumerate() {
+            if !walk.reached[node_index] {
+                continue;
+            }
             let Some(mesh_index) = node.get("mesh").and_then(Value::as_u64) else { continue };
             let Some(mesh) = arr(&self.json, "meshes").get(mesh_index as usize) else { continue };
-            let skinned = node.get("skin").is_some();
-            let skin_joints: Vec<usize> = node
-                .get("skin")
-                .and_then(Value::as_u64)
-                .and_then(|s| arr(&self.json, "skins").get(s as usize).cloned())
-                .map(|s| {
-                    arr(&s, "joints").iter().filter_map(|j| j.as_u64().map(|j| j as usize)).collect()
-                })
+            // A skin that is not a valid index is an error, not a rigid
+            // mesh that quietly loses its node transform.
+            let skin = match node.get("skin") {
+                None => None,
+                Some(s) => Some(
+                    s.as_u64()
+                        .and_then(|s| arr(&self.json, "skins").get(s as usize))
+                        .ok_or_else(|| bad(format!("node {node_index} names a skin that does not exist")))?,
+                ),
+            };
+            if let Some(skin) = skin
+                && skin.get("inverseBindMatrices").is_none()
+            {
+                // Without them glTF's bind matrices are the identity, so the
+                // vertices are relative to each joint and would have to be
+                // carried out by their weighted joints to land in place.
+                return Err(GltfError::Unsupported(format!(
+                    "the skin on node {node_index} has no inverseBindMatrices"
+                )));
+            }
+            let skinned = skin.is_some();
+            let skin_joints: Vec<usize> = skin
+                .map(|s| arr(s, "joints").iter().filter_map(|j| j.as_u64().map(|j| j as usize)).collect())
                 .unwrap_or_default();
             // A skinned mesh's vertices are already in skin space, so the
             // node transform must NOT be applied — glTF says so
             // explicitly, and applying it doubles the transform.
             let place = if skinned { IDENTITY } else { world[node_index] };
-            let default_bind = if jms_index[node_index] == usize::MAX {
-                0
-            } else {
-                jms_index[node_index]
-            };
+            // Normals carry through the inverse-transpose, which is what
+            // keeps them perpendicular under a non-uniform scale, and a
+            // mirroring transform turns every triangle inside out unless
+            // its winding is reversed too.
+            let normal_place = normal_matrix(&place);
+            let mirrored = (mat_det3(&place) < 0.0) != (opts.scale < 0.0);
+            let wind = |tri: &[u32; 3]| if mirrored { [tri[0], tri[2], tri[1]] } else { *tri };
+            // A mesh on a marker node follows the marker's nearest real
+            // ancestor, as the marker itself does.
+            let default_bind =
+                skeleton_ancestor(node_index as i32, parent, &jms_index).unwrap_or(0);
 
             for prim in arr(mesh, "primitives") {
                 let mode = prim.get("mode").and_then(Value::as_u64).unwrap_or(4);
@@ -869,6 +965,13 @@ impl Document {
                     )));
                 }
                 let attrs = prim.get("attributes").ok_or_else(|| bad("primitive has no attributes"))?;
+                // Only the first set of four influences is read, so a second
+                // set is refused rather than dropped.
+                if attrs.get("JOINTS_1").is_some() || attrs.get("WEIGHTS_1").is_some() {
+                    return Err(GltfError::Unsupported(
+                        "more than four node influences on a vertex (JOINTS_1/WEIGHTS_1)".into(),
+                    ));
+                }
                 let Some(pos_acc) = attrs.get("POSITION").and_then(Value::as_u64) else {
                     return Err(bad("primitive has no POSITION"));
                 };
@@ -947,10 +1050,7 @@ impl Document {
                     let slot = jms.materials.len();
                     jms.materials.push(JmsMaterial {
                         name: sanitise_material(&name),
-                        material_name: format!(
-                            "({slot}) {} {}",
-                            opts.permutation, opts.region
-                        ),
+                        material_name: format!("({slot}) {permutation} {region}"),
                     });
                     slot as i32
                 });
@@ -959,6 +1059,34 @@ impl Document {
                     .ok()
                     .filter(|base| u32::try_from(vertex_count).ok().and_then(|n| base.checked_add(n)).is_some())
                     .ok_or_else(|| GltfError::TooLarge("more vertices than a JMS can index".into()))?;
+                // glTF requires a reader to make normals for a primitive that
+                // has none. Each vertex takes the sum of its faces' normals,
+                // weighted by area, so a flat face shades flat.
+                let face_normals = if normals.is_none() {
+                    let placed: Vec<[f32; 3]> = positions
+                        .iter()
+                        .map(|p| convert_point(mat_point(&place, [p[0], p[1], p[2]])))
+                        .collect();
+                    let mut sums = vec![[0.0f32; 3]; vertex_count];
+                    for tri in indices.as_chunks::<3>().0.iter() {
+                        let [a, b, c] = wind(tri).map(|v| v as usize);
+                        let e1 = [0, 1, 2].map(|k| placed[b][k] - placed[a][k]);
+                        let e2 = [0, 1, 2].map(|k| placed[c][k] - placed[a][k]);
+                        let face = [
+                            e1[1] * e2[2] - e1[2] * e2[1],
+                            e1[2] * e2[0] - e1[0] * e2[2],
+                            e1[0] * e2[1] - e1[1] * e2[0],
+                        ];
+                        for v in [a, b, c] {
+                            for (sum, f) in sums[v].iter_mut().zip(face) {
+                                *sum += f;
+                            }
+                        }
+                    }
+                    Some(sums)
+                } else {
+                    None
+                };
                 for i in 0..positions.len() {
                     let p = convert_point(mat_point(&place, [
                         positions[i][0],
@@ -967,7 +1095,8 @@ impl Document {
                     ]));
                     let n = normals
                         .as_ref()
-                        .map(|n| convert_dir(mat_dir(&place, [n[i][0], n[i][1], n[i][2]])))
+                        .map(|n| convert_dir(mat_dir(&normal_place, [n[i][0], n[i][1], n[i][2]])))
+                        .or_else(|| face_normals.as_ref().map(|f| f[i]))
                         .unwrap_or([0.0, 0.0, 1.0]);
                     let n = {
                         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
@@ -985,11 +1114,12 @@ impl Document {
                                 continue;
                             }
                             let joint = j.get(i * 4 + c).copied().unwrap_or(0) as usize;
+                            // A joint that is a marker binds to its nearest
+                            // real ancestor, as marker parents do.
                             let target = skin_joints
                                 .get(joint)
-                                .and_then(|n| jms_index.get(*n))
-                                .copied()
-                                .filter(|v| *v != usize::MAX)
+                                .and_then(|&n| i32::try_from(n).ok())
+                                .and_then(|n| skeleton_ancestor(n, parent, &jms_index))
                                 .unwrap_or(default_bind);
                             node_sets.push((target as i16, weight));
                         }
@@ -1006,11 +1136,6 @@ impl Document {
                         for slot in &mut node_sets {
                             slot.1 /= sum;
                         }
-                    }
-                    if node_sets.len() > 4 {
-                        return Err(GltfError::Unsupported(
-                            "more than four node influences on a vertex".into(),
-                        ));
                     }
 
                     // glTF puts the texture origin at the top left and Halo's
@@ -1045,9 +1170,10 @@ impl Document {
                 }
 
                 for tri in indices.as_chunks::<3>().0.iter() {
+                    let [a, b, c] = wind(tri);
                     jms.triangles.push(JmsTriangle {
                         material,
-                        v: [base + tri[0], base + tri[1], base + tri[2]],
+                        v: [base + a, base + b, base + c],
                         region: 0,
                     });
                 }
@@ -1057,13 +1183,23 @@ impl Document {
         if jms.materials.is_empty() {
             jms.materials.push(JmsMaterial {
                 name: "default".into(),
-                material_name: format!("(0) {} {}", opts.permutation, opts.region),
+                material_name: format!("(0) {permutation} {region}"),
             });
         }
         Ok(jms)
     }
 
     fn read_mat4s(&self, accessor: usize) -> R<Vec<Mat4>> {
+        let acc = self.accessor(accessor)?;
+        // Anything but a float MAT4 would be read as some other shape of
+        // number and come out as a singular matrix, which inverts to the
+        // identity and silently drops the joint at the origin.
+        if acc.get("type").and_then(Value::as_str) != Some("MAT4") {
+            return Err(bad(format!("accessor {accessor} is not a MAT4")));
+        }
+        if acc.get("componentType").and_then(Value::as_u64) != Some(5126) {
+            return Err(bad(format!("accessor {accessor} is a MAT4 of non-float components")));
+        }
         let rows = self.read_floats_wide(accessor, 16)?;
         Ok(rows
             .as_chunks::<16>().0.iter()
@@ -1078,6 +1214,9 @@ impl Document {
     /// Like [`Document::read_floats`] but for wide types (MAT4), returned flat.
     fn read_floats_wide(&self, index: usize, comps: usize) -> R<Vec<f32>> {
         let acc = self.accessor(index)?;
+        if acc.get("sparse").is_some() {
+            return Err(GltfError::Unsupported("sparse accessors".into()));
+        }
         let ctype = acc
             .get("componentType")
             .and_then(Value::as_u64)
@@ -1101,11 +1240,15 @@ impl Document {
         Ok(out)
     }
 
-    /// World transform per node, from the scene roots down.
-    fn world_transforms(&self, nodes: &[Value]) -> R<Vec<Mat4>> {
+    /// World transform per node, from the scene roots down, with `bind`
+    /// replacing the transform of the nodes it names (and so carrying
+    /// their descendants along). Also says which nodes the scene reaches
+    /// and which node each was reached from.
+    fn scene_walk(&self, nodes: &[Value], bind: &BTreeMap<usize, Mat4>) -> R<SceneWalk> {
         let mut out = vec![IDENTITY; nodes.len()];
         let mut seen = vec![false; nodes.len()];
-        let mut stack: Vec<(usize, Mat4)> = Vec::new();
+        let mut from = vec![-1i32; nodes.len()];
+        let mut stack: Vec<(usize, i32, Mat4)> = Vec::new();
 
         // Scene roots, or every node that is nobody's child.
         let scene = self.json.get("scene").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -1128,9 +1271,9 @@ impl Document {
         };
 
         for r in roots {
-            stack.push((r, IDENTITY));
+            stack.push((r, -1, IDENTITY));
         }
-        while let Some((i, parent)) = stack.pop() {
+        while let Some((i, parent_index, parent)) = stack.pop() {
             let Some(node) = nodes.get(i) else { continue };
             if seen[i] {
                 // A cycle, or a node reachable twice. Take the first
@@ -1138,15 +1281,67 @@ impl Document {
                 continue;
             }
             seen[i] = true;
-            let m = mat_mul(&parent, &node_local_matrix(node));
+            from[i] = parent_index;
+            let m = bind
+                .get(&i)
+                .copied()
+                .unwrap_or_else(|| mat_mul(&parent, &node_local_matrix(node)));
             out[i] = m;
             for c in arr(node, "children") {
                 if let Some(c) = c.as_u64() {
-                    stack.push((c as usize, m));
+                    stack.push((c as usize, i as i32, m));
                 }
             }
         }
-        Ok(out)
+        Ok(SceneWalk { world: out, reached: seen, parent: from })
+    }
+}
+
+/// What [`Document::scene_walk`] found.
+struct SceneWalk {
+    /// World (bind-pose) transform per node; identity for nodes the scene
+    /// does not reach.
+    world: Vec<Mat4>,
+    /// Whether the scene reaches the node. Nodes in another scene, or in
+    /// none, have no placement and are left out of the conversion.
+    reached: Vec<bool>,
+    /// The node each was reached from, or -1 for a root. Taken from the
+    /// walk so that it is a tree even when the file's children lists are
+    /// not.
+    parent: Vec<i32>,
+}
+
+/// The JMS node that glTF node `start` hangs from: itself when it is in
+/// the skeleton, otherwise its nearest ancestor that is. Markers and nodes
+/// outside the skeleton are skipped over. The walk is bounded by the node
+/// count, so a malformed parent chain cannot loop.
+fn skeleton_ancestor(start: i32, parent: &[i32], jms_index: &[usize]) -> Option<usize> {
+    let mut at = start;
+    for _ in 0..=parent.len() {
+        let a = usize::try_from(at).ok()?;
+        let j = *jms_index.get(a)?;
+        if j != usize::MAX {
+            return Some(j);
+        }
+        at = *parent.get(a)?;
+    }
+    None
+}
+
+/// JMS and render_model look nodes up by name, and glTF allows two nodes
+/// to share one, so later duplicates get `_1`, `_2`, and so on. Names are
+/// compared without case, as the importers fold it.
+fn unique_name(name: String, used: &mut BTreeSet<String>) -> String {
+    if used.insert(name.to_ascii_lowercase()) {
+        return name;
+    }
+    let mut k = 1usize;
+    loop {
+        let candidate = format!("{name}_{k}");
+        if used.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+        k += 1;
     }
 }
 
@@ -1162,9 +1357,14 @@ fn node_name(node: &Value, index: usize) -> String {
 /// tab-delimited file, so a space in a shader name would split it. The
 /// corpus does contain spaces in material names, but only in files the
 /// importer itself wrote; a converter has no reason to risk it.
+///
+/// The importers also read leading and trailing symbol runs (`*`, `@`,
+/// `)` and the rest of [`crate::jms_split::material_symbol_flags`]'s
+/// table) as shader and collision flags, so an ordinary DCC name such as
+/// `glass*` or `Material (1)` would quietly change how its faces build.
+/// Those runs are stripped.
 fn sanitise_material(name: &str) -> String {
-    let cleaned: String = name
-        .trim()
+    let cleaned: String = crate::jms_split::material_base_name(name)
         .chars()
         .map(|c| if c.is_whitespace() { '_' } else { c })
         .collect();
@@ -1661,5 +1861,351 @@ mod tests {
         assert_eq!(back.triangles.len(), 1);
         assert_eq!(back.vertices.len(), 3);
         assert_eq!(back.nodes.len(), 1);
+    }
+
+    fn convert_doc(doc: &Value, opts: &GltfOptions) -> R<JmsFile> {
+        jms_from_gltf(&serde_json::to_vec(doc).unwrap(), None, opts)
+    }
+
+    fn triangle_doc(positions: [[f32; 3]; 3]) -> Value {
+        serde_json::from_slice(&one_triangle(positions)).unwrap()
+    }
+
+    /// A doc whose second buffer view holds one identity matrix, with
+    /// accessor 1 reading it as a MAT4.
+    fn with_identity_ibm(mut doc: Value) -> Value {
+        let mut bin = Vec::new();
+        for p in [[0.0f32; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let positions_len = bin.len();
+        for f in IDENTITY {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        doc["buffers"][0] = json!({"byteLength": bin.len(), "uri": format!("data:application/octet-stream;base64,{}", encode_base64(&bin))});
+        doc["bufferViews"] = json!([
+            {"buffer": 0, "byteOffset": 0, "byteLength": positions_len},
+            {"buffer": 0, "byteOffset": positions_len, "byteLength": 64}
+        ]);
+        doc["accessors"].as_array_mut().unwrap().push(json!({
+            "bufferView": 1, "componentType": 5126, "count": 1, "type": "MAT4"
+        }));
+        doc
+    }
+
+    #[test]
+    fn a_second_influence_set_is_refused_rather_than_dropped() {
+        let mut doc = triangle_doc([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        doc["meshes"][0]["primitives"][0]["attributes"]["WEIGHTS_1"] = json!(0);
+        let err = convert_doc(&doc, &GltfOptions::default()).unwrap_err();
+        assert!(matches!(err, GltfError::Unsupported(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_mirroring_node_reverses_the_winding() {
+        let mut doc = triangle_doc([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        doc["nodes"][0]["scale"] = json!([-1.0, 1.0, 1.0]);
+        let jms = convert_doc(&doc, &GltfOptions::default()).unwrap();
+        assert_eq!(jms.triangles[0].v, [0, 2, 1]);
+        // The computed normal follows the reversed winding, so it still
+        // faces the way the mirrored face does: glTF +Z, Halo -Y.
+        let n = &jms.vertices[0].normal;
+        assert!((n.j + 1.0).abs() < 1e-5, "{n:?}");
+    }
+
+    #[test]
+    fn a_normal_stays_perpendicular_under_a_non_uniform_scale() {
+        // Positions, then one normal per corner, for a face tilted 45°.
+        let mut bin = Vec::new();
+        let normal = [std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2, 0.0];
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 1.0], normal, normal, normal] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut doc = triangle_doc([[0.0; 3]; 3]);
+        doc["buffers"][0] = json!({"byteLength": bin.len(), "uri": format!("data:application/octet-stream;base64,{}", encode_base64(&bin))});
+        doc["bufferViews"] = json!([
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 36}
+        ]);
+        doc["accessors"].as_array_mut().unwrap().push(json!({
+            "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"
+        }));
+        doc["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] = json!(1);
+        doc["nodes"][0]["scale"] = json!([2.0, 1.0, 1.0]);
+        let opts = GltfOptions { y_up_to_z_up: false, ..Default::default() };
+        let jms = convert_doc(&doc, &opts).unwrap();
+        // The scaled face spans (2, 1, 0) and (0, 0, 1), so its normal is
+        // along (1, -2, 0); carrying the normal by the matrix itself gives
+        // (2, -1, 0) instead.
+        let n = &jms.vertices[0].normal;
+        let expected = [1.0 / 5f32.sqrt(), -2.0 / 5f32.sqrt(), 0.0];
+        assert!(
+            (n.i - expected[0]).abs() < 1e-5 && (n.j - expected[1]).abs() < 1e-5 && n.k.abs() < 1e-5,
+            "{n:?}"
+        );
+    }
+
+    #[test]
+    fn a_primitive_without_normals_gets_them_from_its_faces() {
+        // glTF's XZ "ground" winds to face glTF -Y, which is Halo -Z.
+        let doc = triangle_doc([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        let jms = convert_doc(&doc, &GltfOptions::default()).unwrap();
+        for v in &jms.vertices {
+            assert!((v.normal.k + 1.0).abs() < 1e-5, "{:?}", v.normal);
+        }
+        // A face in glTF's XY plane faces glTF +Z, which is Halo -Y.
+        let doc = triangle_doc([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let jms = convert_doc(&doc, &GltfOptions::default()).unwrap();
+        assert!((jms.vertices[0].normal.j + 1.0).abs() < 1e-5, "{:?}", jms.vertices[0].normal);
+    }
+
+    #[test]
+    fn the_ancestor_walk_skips_markers_and_ends_on_a_cycle() {
+        // 2 is a marker under bone 1.
+        assert_eq!(skeleton_ancestor(2, &[-1, 0, 1], &[0, 1, usize::MAX]), Some(1));
+        // 1 and 2 are markers that are each other's parent.
+        assert_eq!(skeleton_ancestor(1, &[-1, 2, 1], &[0, usize::MAX, usize::MAX]), None);
+        assert_eq!(skeleton_ancestor(-1, &[-1], &[0]), None);
+    }
+
+    #[test]
+    fn markers_whose_children_lists_form_a_cycle_still_convert() {
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [
+                {"name": "root", "children": [1]},
+                {"name": "#a", "children": [2]},
+                {"name": "#b", "children": [1]}
+            ]
+        });
+        let jms = convert_doc(&doc, &GltfOptions::default()).unwrap();
+        assert_eq!(jms.markers.len(), 2);
+        assert!(jms.markers.iter().all(|m| m.node_index == 0));
+    }
+
+    #[test]
+    fn a_mesh_on_a_marker_binds_to_the_markers_nearest_real_ancestor() {
+        let mut doc = triangle_doc([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        doc["nodes"] = json!([
+            {"name": "root", "children": [1]},
+            {"name": "bone", "children": [2]},
+            {"name": "#socket", "mesh": 0}
+        ]);
+        let jms = convert_doc(&doc, &GltfOptions::default()).unwrap();
+        assert_eq!(jms.vertices[0].node_sets, vec![(1i16, 1.0f32)]);
+    }
+
+    #[test]
+    fn nodes_outside_the_scene_are_left_out() {
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}, {"nodes": [1]}],
+            "nodes": [{"name": "here"}, {"name": "elsewhere", "translation": [5.0, 0.0, 0.0]}]
+        });
+        let jms = convert_doc(&doc, &GltfOptions::default()).unwrap();
+        assert_eq!(jms.nodes.len(), 1);
+        assert_eq!(jms.nodes[0].name, "here");
+    }
+
+    #[test]
+    fn a_child_listed_before_its_parent_is_written_after_it() {
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [1]}],
+            "nodes": [{"name": "child"}, {"name": "parent", "children": [0]}]
+        });
+        let jms = convert_doc(&doc, &GltfOptions::default()).unwrap();
+        assert_eq!(jms.nodes[0].name, "parent");
+        assert_eq!(jms.nodes[1].name, "child");
+        assert_eq!(jms.nodes[1].parent, 0);
+    }
+
+    #[test]
+    fn duplicate_node_names_are_made_unique() {
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1, 2]}],
+            "nodes": [{"name": "bone"}, {"name": "Bone"}, {"name": "bone"}]
+        });
+        let jms = convert_doc(&doc, &GltfOptions::default()).unwrap();
+        let names: Vec<&str> = jms.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["bone", "Bone_1", "bone_2"]);
+    }
+
+    #[test]
+    fn an_external_buffer_outside_the_gltf_folder_is_refused() {
+        for uri in ["../secret.bin", "/etc/hosts"] {
+            let mut doc = triangle_doc([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+            doc["buffers"][0]["uri"] = json!(uri);
+            let err = jms_from_gltf(
+                &serde_json::to_vec(&doc).unwrap(),
+                Some(Path::new(".")),
+                &GltfOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, GltfError::MissingBuffer(m) if m.contains("outside")),
+                "{uri}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skin_that_is_not_an_index_is_malformed() {
+        let mut doc = triangle_doc([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        doc["nodes"][0]["skin"] = json!(7);
+        let err = convert_doc(&doc, &GltfOptions::default()).unwrap_err();
+        assert!(matches!(err, GltfError::Malformed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_skin_without_inverse_bind_matrices_is_refused() {
+        let mut doc = triangle_doc([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        doc["nodes"][0]["skin"] = json!(0);
+        doc["skins"] = json!([{"joints": [0]}]);
+        let err = convert_doc(&doc, &GltfOptions::default()).unwrap_err();
+        assert!(matches!(err, GltfError::Unsupported(_)), "{err:?}");
+    }
+
+    #[test]
+    fn inverse_bind_matrices_must_be_one_float_mat4_per_joint() {
+        let mut doc = with_identity_ibm(triangle_doc([[0.0; 3]; 3]));
+        doc["nodes"] = json!([{"name": "a", "children": [1]}, {"name": "b"}]);
+        doc["scenes"] = json!([{"nodes": [0]}]);
+        doc["skins"] = json!([{"joints": [0, 1], "inverseBindMatrices": 1}]);
+        let err = convert_doc(&doc, &GltfOptions::default()).unwrap_err();
+        assert!(matches!(err, GltfError::Malformed(_)), "short: {err:?}");
+
+        doc["skins"] = json!([{"joints": [0], "inverseBindMatrices": 1}]);
+        doc["accessors"][1]["type"] = json!("VEC4");
+        let err = convert_doc(&doc, &GltfOptions::default()).unwrap_err();
+        assert!(matches!(err, GltfError::Malformed(_)), "not MAT4: {err:?}");
+
+        doc["accessors"][1]["type"] = json!("MAT4");
+        doc["accessors"][1]["sparse"] = json!({"count": 1});
+        let err = convert_doc(&doc, &GltfOptions::default()).unwrap_err();
+        assert!(matches!(err, GltfError::Unsupported(_)), "sparse: {err:?}");
+    }
+
+    /// A joint posed away from its bind pose carries its non-joint child
+    /// and the child's marker back to bind with it.
+    #[test]
+    fn a_non_joint_under_a_posed_joint_is_written_in_bind_pose() {
+        let mut doc = with_identity_ibm(triangle_doc([[0.0; 3]; 3]));
+        doc["nodes"] = json!([
+            {"name": "joint", "children": [1], "translation": [99.0, 99.0, 99.0]},
+            {"name": "socket", "children": [2], "translation": [0.0, 1.0, 0.0]},
+            {"name": "#tip", "translation": [0.0, 1.0, 0.0]}
+        ]);
+        doc["scenes"] = json!([{"nodes": [0]}]);
+        doc["skins"] = json!([{"joints": [0], "inverseBindMatrices": 1}]);
+        doc["meshes"] = json!([]);
+        let jms = convert_doc(&doc, &GltfOptions::default()).unwrap();
+        // glTF (0, 1, 0) is Halo (0, 0, 1), with no trace of the pose.
+        let socket = &jms.nodes[1].translation;
+        assert!(socket.x.abs() < 1e-4 && socket.y.abs() < 1e-4 && (socket.z - 1.0).abs() < 1e-4, "{socket:?}");
+        let tip = &jms.markers[0].translation;
+        assert!(tip.x.abs() < 1e-4 && tip.y.abs() < 1e-4 && (tip.z - 1.0).abs() < 1e-4, "{tip:?}");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_reported_as_a_missing_buffer() {
+        let err = jms_from_gltf_path(Path::new("no such folder/no such file.gltf"), &GltfOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, GltfError::Io(_)), "{err:?}");
+    }
+
+    #[test]
+    fn the_label_options_cannot_split_or_turn_into_a_lod() {
+        let doc = triangle_doc([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let opts = GltfOptions { region: "upper body".into(), ..Default::default() };
+        let jms = convert_doc(&doc, &opts).unwrap();
+        let label = crate::jms_split::MaterialLabel::parse(&jms.materials[0].material_name);
+        assert_eq!(label.region, "upper_body");
+        assert_eq!(label.permutation, "default");
+
+        let opts = GltfOptions { permutation: "L1".into(), ..Default::default() };
+        let err = convert_doc(&doc, &opts).unwrap_err();
+        assert!(matches!(err, GltfError::Malformed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_material_name_loses_the_symbols_the_importers_read_as_flags() {
+        assert_eq!(sanitise_material("glass*"), "glass");
+        assert_eq!(sanitise_material("@trim"), "trim");
+        assert_eq!(sanitise_material("Material (1)"), "Material_(1");
+        assert_eq!(sanitise_material("***"), "default");
+    }
+
+    /// The positions of `one_triangle`'s points, as raw little-endian floats.
+    fn triangle_bytes(points: [[f32; 3]; 3]) -> Vec<u8> {
+        points.iter().flatten().flat_map(|c| c.to_le_bytes()).collect()
+    }
+
+    /// A doc whose only buffer has no inline data: `uri` is `None` for a
+    /// GLB's BIN chunk, or the name of an external file.
+    fn triangle_doc_with_buffer(uri: Option<&str>, len: usize) -> Value {
+        let mut doc = triangle_doc([[0.0; 3]; 3]);
+        doc["buffers"] = match uri {
+            Some(uri) => json!([{"byteLength": len, "uri": uri}]),
+            None => json!([{"byteLength": len}]),
+        };
+        doc
+    }
+
+    fn glb_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8], pad: u8) {
+        let padded = data.len().div_ceil(4) * 4;
+        out.extend_from_slice(&(padded as u32).to_le_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(data);
+        out.resize(out.len() + padded - data.len(), pad);
+    }
+
+    #[test]
+    fn a_glb_reads_its_buffer_from_the_bin_chunk_past_an_unknown_chunk() {
+        let points = [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 0.0, 2.0]];
+        let bin = triangle_bytes(points);
+        let json_bytes = serde_json::to_vec(&triangle_doc_with_buffer(None, bin.len())).unwrap();
+        let mut chunks = Vec::new();
+        glb_chunk(&mut chunks, *b"JSON", &json_bytes, b' ');
+        // Three bytes, so the padding rule is what finds the next chunk.
+        glb_chunk(&mut chunks, *b"XTRA", &[1, 2, 3], 0);
+        glb_chunk(&mut chunks, *b"BIN\0", &bin, 0);
+        let mut glb = Vec::new();
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&((12 + chunks.len()) as u32).to_le_bytes());
+        glb.extend_from_slice(&chunks);
+
+        let jms = jms_from_gltf(&glb, None, &GltfOptions::default()).unwrap();
+        // glTF (x, y, z) is Halo (x, -z, y).
+        let p = &jms.vertices[1].position;
+        assert!((p.x - 3.0).abs() < 1e-6 && p.y.abs() < 1e-6 && p.z.abs() < 1e-6, "{p:?}");
+        let p = &jms.vertices[2].position;
+        assert!(p.x.abs() < 1e-6 && (p.y + 2.0).abs() < 1e-6 && p.z.abs() < 1e-6, "{p:?}");
+    }
+
+    #[test]
+    fn a_gltf_reads_an_external_bin_beside_it() {
+        let dir = std::env::temp_dir().join(format!("blam_tags_gltf_external_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let points = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let bin = triangle_bytes(points);
+        std::fs::write(dir.join("mesh data.bin"), &bin).unwrap();
+        let doc = triangle_doc_with_buffer(Some("mesh%20data.bin"), bin.len());
+        let result = jms_from_gltf(&serde_json::to_vec(&doc).unwrap(), Some(&dir), &GltfOptions::default());
+        let _ = std::fs::remove_dir_all(&dir);
+        let jms = result.unwrap();
+        assert!((jms.vertices[1].position.x - 4.0).abs() < 1e-6, "{:?}", jms.vertices[1].position);
+        assert!((jms.vertices[2].position.z - 1.0).abs() < 1e-6, "{:?}", jms.vertices[2].position);
     }
 }

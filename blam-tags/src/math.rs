@@ -1106,14 +1106,15 @@ mod tests {
 
     #[test]
     fn quat_nlerp_picks_shorter_arc() {
-        // Two quats with negative dot — nlerp should flip one to take
-        // the short arc.
+        // A quarter turn about Z, stored negated so the two quats' dot is
+        // negative. Halfway along the short arc is an eighth of a turn;
+        // without the flip the blend heads the long way round instead.
         let a = RealQuaternion::IDENTITY;
-        let b = RealQuaternion { i: 0.0, j: 0.0, k: 0.0, w: -1.0 };
+        let q = RealQuaternion::from_yaw(std::f32::consts::FRAC_PI_2);
+        let b = RealQuaternion { i: -q.i, j: -q.j, k: -q.k, w: -q.w };
         let mid = a.nlerp(b, 0.5);
-        // Both endpoints encode identity; midpoint should also be
-        // identity (or the negated form of it — also valid).
-        assert!(approx_eq(mid.length(), 1.0) || mid == RealQuaternion::default());
+        let want = RealQuaternion::from_yaw(std::f32::consts::FRAC_PI_4);
+        assert!(approx_eq(mid.dot(want).abs(), 1.0), "{mid:?} is not {want:?}");
     }
 
     // --- planes ---------------------------------------------------------

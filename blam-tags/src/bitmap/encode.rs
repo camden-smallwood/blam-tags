@@ -44,21 +44,21 @@ pub fn pack_from_rgba8(format: BitmapFormat, rgba: &[u8]) -> Option<Vec<u8>> {
             }
         }
         // A signed two-channel normal map, memory `[U, V]`. The decoder maps
-        // -128..127 onto 0..255 and puts V in red, U in green, so this is the
+        // -128..127 onto 0..255 and puts U in red, V in green, so this is the
         // same shift back in memory order.
         V8u8 => {
             for i in 0..pixels {
                 let p = px(i);
-                out.push(p[1].wrapping_sub(128));
                 out.push(p[0].wrapping_sub(128));
+                out.push(p[1].wrapping_sub(128));
             }
         }
-        // Unsigned, memory `[G, B]`; the decoder copies both unbiased.
+        // Unsigned, memory `[B, G]`; the decoder copies both unbiased.
         G8b8 => {
             for i in 0..pixels {
                 let p = px(i);
-                out.push(p[1]);
                 out.push(p[2]);
+                out.push(p[1]);
             }
         }
         A8r8g8b8 => {

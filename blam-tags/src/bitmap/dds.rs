@@ -65,7 +65,6 @@ fn pixel_format(format: BitmapFormat) -> Option<PixelFormat> {
         Dxt1 => pf_fourcc(fourcc(*b"DXT1")),
         Dxt3 => pf_fourcc(fourcc(*b"DXT3")),
         Dxt5 => pf_fourcc(fourcc(*b"DXT5")),
-        Dxt5a => pf_fourcc(fourcc(*b"ATI1")),
         Dxn => pf_fourcc(fourcc(*b"ATI2")),
 
         // D3DFMT enum value passed verbatim through fourcc — readers
@@ -79,8 +78,14 @@ fn pixel_format(format: BitmapFormat) -> Option<PixelFormat> {
             flags: DDPF_ALPHA, fourcc: 0, rgb_bit_count: 8,
             r_mask: 0, g_mask: 0, b_mask: 0, a_mask: 0xFF,
         },
-        Y8 | R8 => PixelFormat {
+        Y8 => PixelFormat {
             flags: DDPF_LUMINANCE, fourcc: 0, rgb_bit_count: 8,
+            r_mask: 0xFF, g_mask: 0, b_mask: 0, a_mask: 0,
+        },
+        // Red alone, as the decoder and the DXT10 `R8_UNORM` arm read it;
+        // a luminance header would show it grey.
+        R8 => PixelFormat {
+            flags: DDPF_RGB, fourcc: 0, rgb_bit_count: 8,
             r_mask: 0xFF, g_mask: 0, b_mask: 0, a_mask: 0,
         },
         Ay8 => PixelFormat {
@@ -118,11 +123,11 @@ fn pixel_format(format: BitmapFormat) -> Option<PixelFormat> {
             r_mask: 0x3FF00000, g_mask: 0x000FFC00, b_mask: 0x000003FF, a_mask: 0xC0000000,
         },
         V8u8 => PixelFormat {
-            // Signed bumpmap — TagTool writes RG masks. Most viewers
-            // display the bytes as RG; signedness interpretation is
-            // up to the reader.
+            // Signed bumpmap: U (byte 0) is red and V green, as the
+            // decoder and the DXT10 `R8G8_SNORM` arm read it.
+            // Signedness interpretation is up to the reader.
             flags: DDPF_RGB, fourcc: 0, rgb_bit_count: 16,
-            r_mask: 0xFF00, g_mask: 0x00FF, b_mask: 0, a_mask: 0,
+            r_mask: 0x00FF, g_mask: 0xFF00, b_mask: 0, a_mask: 0,
         },
 
         _ => return None,
@@ -134,7 +139,8 @@ fn pixel_format(format: BitmapFormat) -> Option<PixelFormat> {
 /// ([`pixel_format`], [`dxgi_format`]), so a format is written verbatim exactly
 /// when that writer can name it: `A2r10g10b10` has a legacy mask but no DXGI
 /// format (DXGI's `R10G10B10A2` keeps red in the low bits), so an array of it is
-/// decoded.
+/// decoded. Neither table names `Dxt5a`: it is intensity replicated to ARGB,
+/// which any reader of a BC4 file shows as opaque red.
 pub(crate) fn needs_decode_for_dds(format: BitmapFormat, dx10: bool) -> bool {
     if dx10 {
         dxgi_format(format).is_none()
@@ -178,8 +184,10 @@ pub fn write_dds(
     let (pitch_or_linear_size, size_flag) = if format.is_compressed() {
         (format.level_bytes(width, height) as u32, DDSD_LINEARSIZE)
     } else {
-        let pitch = (width * pf.rgb_bit_count).div_ceil(8);
-        (pitch, DDSD_PITCH)
+        // From the format, not the pixel format's bit count: a format
+        // carried as a D3DFMT fourcc (`Q8w8v8u8`, `A16b16g16r16`, the float
+        // ones) has no RGB bit count and would write a pitch of 0.
+        (width * format.bytes_per_pixel(), DDSD_PITCH)
     };
     flags |= size_flag;
 
@@ -243,9 +251,8 @@ const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
 const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
 const DXGI_FORMAT_R16G16B16A16_UNORM: u32 = 11;
 const DXGI_FORMAT_R16G16B16A16_SNORM: u32 = 13;
-const DXGI_FORMAT_R8G8B8A8_SNORM: u32 = 32;
+const DXGI_FORMAT_R8G8B8A8_SNORM: u32 = 31;
 const DXGI_FORMAT_R8G8_SNORM: u32 = 51;
-const DXGI_FORMAT_R8G8_UNORM: u32 = 49;
 const DXGI_FORMAT_R8_UNORM: u32 = 61;
 const DXGI_FORMAT_A8_UNORM: u32 = 65;
 const DXGI_FORMAT_BC1_UNORM: u32 = 71;
@@ -266,18 +273,19 @@ fn dxgi_format(format: BitmapFormat) -> Option<u32> {
     Some(match format {
         // `Ay8` is alpha-only here as in the legacy header (`DDPF_ALPHA`), so
         // the two headers read it alike.
+        // DXGI has no luminance formats, so `Y8` and `A8y8` are decoded
+        // rather than written as red (and red-green) the legacy header and
+        // the decoder would show grey.
         A8 | Ay8 => DXGI_FORMAT_A8_UNORM,
-        Y8 | R8 => DXGI_FORMAT_R8_UNORM,
+        R8 => DXGI_FORMAT_R8_UNORM,
         R5g6b5 => DXGI_FORMAT_B5G6R5_UNORM,
         A1r5g5b5 => DXGI_FORMAT_B5G5R5A1_UNORM,
-        A8y8 => DXGI_FORMAT_R8G8_UNORM,
         A4r4g4b4 | A4r4g4b4Font => DXGI_FORMAT_B4G4R4A4_UNORM,
         X8r8g8b8 => DXGI_FORMAT_B8G8R8X8_UNORM,
         A8r8g8b8 => DXGI_FORMAT_B8G8R8A8_UNORM,
         Dxt1 => DXGI_FORMAT_BC1_UNORM,
         Dxt3 => DXGI_FORMAT_BC2_UNORM,
         Dxt5 => DXGI_FORMAT_BC3_UNORM,
-        Dxt5a => DXGI_FORMAT_BC4_UNORM,
         Dxn => DXGI_FORMAT_BC5_UNORM,
         DxnSnorm => DXGI_FORMAT_BC5_SNORM,
         V8u8 => DXGI_FORMAT_R8G8_SNORM,
@@ -411,6 +419,16 @@ const DXGI_FORMAT_BC6H_UF16: u32 = 95;
 const DXGI_FORMAT_BC7_UNORM: u32 = 98;
 const DXGI_FORMAT_BC4_SNORM: u32 = 81;
 const DXGI_FORMAT_BC5_SNORM: u32 = 84;
+const DXGI_FORMAT_R16G16B16A16_UINT: u32 = 12;
+const DXGI_FORMAT_R32G32_FLOAT: u32 = 16;
+const DXGI_FORMAT_R11G11B10_FLOAT: u32 = 26;
+const DXGI_FORMAT_R8G8B8A8_UINT: u32 = 30;
+const DXGI_FORMAT_R16G16_UINT: u32 = 36;
+const DXGI_FORMAT_R16G16_SNORM: u32 = 37;
+const DXGI_FORMAT_R32_UINT: u32 = 42;
+const DXGI_FORMAT_R32_SINT: u32 = 43;
+const DXGI_FORMAT_R16_UINT: u32 = 57;
+const DXGI_FORMAT_R16_SINT: u32 = 59;
 
 /// Map an Unreal `EPixelFormat` name to its `DXGI_FORMAT`.
 ///
@@ -431,7 +449,7 @@ pub fn ue_dxgi_format(format: &str) -> Option<u32> {
         "PF_B8G8R8A8" => DXGI_FORMAT_B8G8R8A8_UNORM,
         "PF_R8G8B8A8" => DXGI_FORMAT_R8G8B8A8_UNORM,
         "PF_R8G8B8A8_SNORM" => DXGI_FORMAT_R8G8B8A8_SNORM,
-        "PF_G8" | "PF_R8" => DXGI_FORMAT_R8_UNORM,
+        "PF_G8" | "PF_R8" | "PF_L8" => DXGI_FORMAT_R8_UNORM,
         "PF_A8" => DXGI_FORMAT_A8_UNORM,
         "PF_G16" => DXGI_FORMAT_R16_UNORM,
         "PF_R16F" | "PF_R16F_FILTER" => DXGI_FORMAT_R16_FLOAT,
@@ -439,6 +457,18 @@ pub fn ue_dxgi_format(format: &str) -> Option<u32> {
         "PF_G16R16" => DXGI_FORMAT_R16G16_UNORM,
         "PF_A2B10G10R10" => DXGI_FORMAT_R10G10B10A2_UNORM,
         "PF_R5G6B5_UNORM" => DXGI_FORMAT_B5G6R5_UNORM,
+        "PF_B5G5R5A1_UNORM" => DXGI_FORMAT_B5G5R5A1_UNORM,
+        "PF_FLOATR11G11B10" | "PF_FLOATRGB" => DXGI_FORMAT_R11G11B10_FLOAT,
+        "PF_G16R16_SNORM" => DXGI_FORMAT_R16G16_SNORM,
+        "PF_R16G16B16A16_SNORM" => DXGI_FORMAT_R16G16B16A16_SNORM,
+        "PF_G32R32F" => DXGI_FORMAT_R32G32_FLOAT,
+        "PF_R16_UINT" => DXGI_FORMAT_R16_UINT,
+        "PF_R16_SINT" => DXGI_FORMAT_R16_SINT,
+        "PF_R8G8B8A8_UINT" => DXGI_FORMAT_R8G8B8A8_UINT,
+        "PF_R16G16_UINT" => DXGI_FORMAT_R16G16_UINT,
+        "PF_R32_UINT" => DXGI_FORMAT_R32_UINT,
+        "PF_R32_SINT" => DXGI_FORMAT_R32_SINT,
+        "PF_R16G16B16A16_UINT" => DXGI_FORMAT_R16G16B16A16_UINT,
         "PF_FLOATRGBA" => DXGI_FORMAT_R16G16B16A16_FLOAT,
         "PF_A16B16G16R16" | "PF_R16G16B16A16_UNORM" => DXGI_FORMAT_R16G16B16A16_UNORM,
         "PF_A32B32G32R32F" => DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -478,5 +508,56 @@ mod tests {
         assert!(!needs_decode_for_dds(A1r5g5b5, true), "A1r5g5b5 has a DXGI format");
         assert!(needs_decode_for_dds(A2r10g10b10, true), "no DXGI format keeps red high");
         assert_eq!(dxgi_format(Ay8), Some(DXGI_FORMAT_A8_UNORM), "both headers read Ay8 as alpha");
+    }
+
+    /// Both headers show a format the way the decoder does: R8 red, Y8 and
+    /// A8y8 grey (decoded for DXT10, which has no luminance format), V8u8 with
+    /// U in red, and Dxt5a as replicated intensity rather than BC4's red.
+    #[test]
+    fn the_two_headers_and_the_decoder_agree_on_channels() {
+        use BitmapFormat::*;
+        let r8 = pixel_format(R8).unwrap();
+        assert_eq!((r8.flags, r8.r_mask), (DDPF_RGB, 0xFF));
+        assert_eq!(dxgi_format(R8), Some(DXGI_FORMAT_R8_UNORM));
+        assert_eq!(pixel_format(Y8).unwrap().flags, DDPF_LUMINANCE);
+        assert!(needs_decode_for_dds(Y8, true));
+        assert!(needs_decode_for_dds(A8y8, true));
+        let v8u8 = pixel_format(V8u8).unwrap();
+        assert_eq!((v8u8.r_mask, v8u8.g_mask), (0x00FF, 0xFF00));
+        assert_eq!(dxgi_format(V8u8), Some(DXGI_FORMAT_R8G8_SNORM));
+        assert!(needs_decode_for_dds(Dxt5a, false));
+        assert!(needs_decode_for_dds(Dxt5a, true));
+        assert_eq!(dxgi_format(Q8w8v8u8), Some(31), "R8G8B8A8_SNORM, not _SINT");
+    }
+
+    /// Every Unreal format the texture reader sizes and DXGI can name maps
+    /// to a DXGI format, so its textures are not refused for DDS export.
+    #[test]
+    fn every_sized_unreal_format_with_a_dxgi_form_has_one() {
+        for format in [
+            "PF_FloatR11G11B10", "PF_FloatRGB", "PF_B5G5R5A1_UNORM", "PF_G16R16_SNORM",
+            "PF_R16G16B16A16_SNORM", "PF_G32R32F", "PF_L8", "PF_R16_UINT", "PF_R16_SINT",
+            "PF_R8G8B8A8_UINT", "PF_R16G16_UINT", "PF_R32_UINT", "PF_R32_SINT",
+            "PF_R16G16B16A16_UINT",
+        ] {
+            assert!(ue_dxgi_format(format).is_some(), "{format}");
+        }
+        assert_eq!(ue_dxgi_format("PF_FloatRGB"), Some(26));
+        assert_eq!(ue_dxgi_format("PF_R8G8B8A8_SNORM"), Some(31));
+    }
+
+    /// The legacy header's pitch is a row of the format's bytes, including
+    /// for formats the header names by fourcc.
+    #[test]
+    fn a_fourcc_format_writes_its_real_pitch() {
+        use BitmapFormat::*;
+        for (format, bytes_per_pixel) in [(Q8w8v8u8, 4), (A16b16g16r16, 8), (Abgrfp32, 16), (A8r8g8b8, 4)] {
+            let bytes = vec![0u8; format.level_bytes(4, 4) as usize];
+            let mut out = Vec::new();
+            write_dds(&mut out, format, 4, 4, 1, false, &bytes).unwrap();
+            // Magic, then dwSize, dwFlags, dwHeight, dwWidth, dwPitchOrLinearSize.
+            let pitch = u32::from_le_bytes(out[20..24].try_into().unwrap());
+            assert_eq!(pitch, 4 * bytes_per_pixel, "{format:?}");
+        }
     }
 }

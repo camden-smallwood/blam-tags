@@ -133,7 +133,14 @@ pub fn build(
 
     (0..n)
         .map(|i| {
-            let nrm = normals.get(i).copied().unwrap_or(RealVector3d { i: 0.0, j: 0.0, k: 1.0 });
+            // A missing normal, or a zero one (some exporters write `0 0 0`
+            // for a degenerate face), has nothing to be perpendicular to and
+            // would leave the basis zero; both take +Z.
+            let nrm = normals
+                .get(i)
+                .copied()
+                .filter(|n| n.i * n.i + n.j * n.j + n.k * n.k > 1e-24)
+                .unwrap_or(RealVector3d { i: 0.0, j: 0.0, k: 1.0 });
             orthonormalise(nrm, acc_t[i], acc_b[i])
         })
         .collect()
@@ -253,6 +260,13 @@ mod tests {
         let b = build(&pos, &nrm, &tex, &tri);
         for basis in &b {
             assert!((basis.tangent.i + 1.0).abs() < 1e-5, "tangent should be -X: {basis:?}");
+            // V still runs up +Y, so the bitangent stays +Y where cross(n, t)
+            // would say -Y: the basis is left-handed.
+            assert!((basis.bitangent.j - 1.0).abs() < 1e-5, "bitangent should stay +Y: {basis:?}");
+            let (t, bt) = (basis.tangent, basis.bitangent);
+            // The normal is +Z, so dot(cross(t, b), n) is cross(t, b)'s z.
+            let handedness = t.i * bt.j - t.j * bt.i;
+            assert!(handedness < 0.0, "cross(t, b) must oppose the normal: {basis:?}");
         }
     }
 
@@ -274,19 +288,29 @@ mod tests {
 
     #[test]
     fn the_relative_guard_rejects_a_big_triangle_with_collapsed_uvs() {
-        // A metre-wide triangle whose UVs span 1e-7: the absolute
-        // determinant guard alone would let this through and produce a
-        // tangent of magnitude 1e7 before normalisation.
+        // A UV triangle collapsed to a sliver: its determinant (1e-8) is
+        // above the absolute floor, so only the relative guard (span 1
+        // times 1e-6) turns it away. Accepted, it would give a tangent
+        // along +X; turned away, no triangle contributes and the fallback
+        // basis (tangent -Y for a +Z normal) is used.
         let pos = vec![p(0.0, 0.0, 0.0), p(1000.0, 0.0, 0.0), p(0.0, 1000.0, 0.0)];
         let nrm = vec![v(0.0, 0.0, 1.0); 3];
-        let e = 1e-7f32;
-        let tex = vec![uv(0.0, 0.0), uv(e, 0.0), uv(0.0, e)];
+        let tex = vec![uv(0.0, 0.0), uv(1.0, 0.0), uv(1.0, 1e-8)];
         let b = build(&pos, &nrm, &tex, &[[0, 1, 2]]);
         for basis in &b {
-            assert!(basis.tangent.i.is_finite(), "must not produce a garbage tangent");
             let t = basis.tangent;
-            assert!((t.i * t.i + t.j * t.j + t.k * t.k - 1.0).abs() < 1e-4);
+            assert!(t.i.abs() < 1e-5 && (t.j + 1.0).abs() < 1e-5, "the sliver must not contribute: {basis:?}");
         }
+    }
+
+    #[test]
+    fn a_zero_normal_still_gets_a_unit_basis() {
+        let (pos, mut nrm, tex, tri) = flat_quad();
+        nrm[0] = v(0.0, 0.0, 0.0);
+        let b = build(&pos, &nrm, &tex, &tri);
+        let len = |q: RealVector3d| (q.i * q.i + q.j * q.j + q.k * q.k).sqrt();
+        assert!((len(b[0].tangent) - 1.0).abs() < 1e-5, "{:?}", b[0]);
+        assert!((len(b[0].bitangent) - 1.0).abs() < 1e-5, "{:?}", b[0]);
     }
 
     #[test]

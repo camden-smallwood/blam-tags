@@ -14,11 +14,8 @@
 //! Step #2 is what makes the resolution robust to per-build index
 //! shuffling: we always go through the schema's name table.
 //!
-//! Strides recorded here mirror the engine's per-format vertex
-//! stride (TagTool's `VertexBufferFormat` size comments plus what
-//! we've observed on H4 X360 monolithic dumps). They're advisory —
-//! the on-disk vertex buffer descriptor's `stride` field is
-//! authoritative.
+//! The vertex types carry no stride: the on-disk vertex buffer
+//! descriptor's `stride` field is authoritative, for the PRT stream too.
 
 // One enum per schema option list: these are the `typed_enums`-style types
 // `render_model` reads its meshes with, re-exported under the names this
@@ -65,10 +62,5 @@ mod tests {
     #[test]
     fn unknown_returns_none() {
         assert_eq!(MeshVertexType::from_schema_name("totally fake"), None);
-    }
-
-    #[test]
-    fn prt_quadratic_stride_is_36() {
-        assert_eq!(MeshPrtVertexType::Quadratic.stride(), 36);
     }
 }

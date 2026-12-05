@@ -130,13 +130,14 @@ pub enum BitmapFormat {
     /// BC1-shaped (8 bytes/block) two-channel normal map. Color
     /// endpoints are 8-8 rather than 5-6-5 RGB; Z is reconstructed.
     Ctx1,
-    /// `Dxt3a` with `R=G=B=alpha, A=255`.
+    /// `Dxt3a` with `R=G=B=0, A=alpha` (alpha-only).
     Dxt3aAlpha,
-    /// `Dxt3a` with `R=G=B=alpha, A=0` (alpha mask zeroed).
+    /// `Dxt3a` with `R=G=B=value, A=255` (the engine samples it XYZ1).
     Dxt3aMono,
     /// `Dxt5a` with `R=G=B=0, A=alpha` (alpha-only).
     Dxt5aAlpha,
-    /// `Dxt5a` with `R=G=B=alpha, A=0`.
+    /// `Dxt5a` with `R=G=B=value, A=255` (the engine samples it XYZ1,
+    /// and PC uploads it as `BC4_UNORM`).
     Dxt5aMono,
     /// Halo-specific: BC5-shaped (16 bytes/4×4 block) but the two
     /// sub-blocks are *luminance* (red half) and *alpha* (green
@@ -153,7 +154,8 @@ pub enum BitmapFormat {
     /// 24-bit depth (Reach+). Render-only; not observed in shipped tags.
     Depth24,
     /// Classic Halo CE / Halo 2 palettized 8-bit. Each pixel is an
-    /// index into a fixed 256-entry palette (`super::p8::P8_PALETTE`).
+    /// index into a fixed 256-entry palette (`super::p8`'s
+    /// `P8_PALETTE_HALO1` / `P8_PALETTE_HALO2`, chosen per game).
     /// Used for height / vector (bump) maps. Decodes to A8R8G8B8 via
     /// the palette — no native DDS pixelformat.
     P8,
@@ -459,7 +461,9 @@ pub enum BitmapCurve {
     #[strum(serialize = "gamma 2.0")] Gamma2 = 2,
     #[strum(serialize = "linear")] Linear = 3,
     #[strum(serialize = "offset log")] OffsetLog = 4,
-    #[strum(serialize = "sRGB")] Srgb = 5,
+    /// H3 names this option `sRGB`; Reach and H4 name it `sRGB (gamma 2.2)`.
+    /// The short name stays the canonical one so writing it back fits H3 too.
+    #[strum(to_string = "sRGB", serialize = "sRGB (gamma 2.2)")] Srgb = 5,
 }
 
 // ===========================================================================
@@ -765,6 +769,21 @@ pub fn mip_extent(size: u32, level: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typed_enums::SchemaEnum;
+
+    #[test]
+    fn every_games_srgb_curve_spelling_reads_as_srgb() {
+        assert_eq!(BitmapCurve::from_schema_name("sRGB"), Some(BitmapCurve::Srgb));
+        assert_eq!(
+            BitmapCurve::from_schema_name("sRGB (gamma 2.2)"),
+            Some(BitmapCurve::Srgb)
+        );
+        assert_eq!(BitmapCurve::Srgb.schema_name(), "sRGB");
+        assert_eq!(
+            BitmapCurve::from_schema_name("xRGB (gamma about 2.0){SRGB (gamma 2.2)}"),
+            Some(BitmapCurve::XrgbGamma2)
+        );
+    }
 
     #[test]
     fn a_mip_level_past_the_shift_width_is_one_texel_not_a_panic() {

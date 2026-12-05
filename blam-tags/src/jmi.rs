@@ -18,8 +18,9 @@
 //! ```
 //!
 //! with CRLF line endings throughout. Lines beginning with `;` are
-//! comments; the reader consumes whitespace-delimited records and uses
-//! the label text only for diagnostics.
+//! comments, as are blank lines; the reader takes the rest one line per
+//! record, so an object name keeps any spaces inside it, and uses the
+//! label text only for diagnostics.
 //!
 //! Importing one JMI produces ONE `particle_model` tag: every listed
 //! object is merged into a single mesh, and the per-object index
@@ -143,7 +144,10 @@ impl JmiFile {
         if objects.len() != count {
             return Err(JmiError::CountMismatch { expected: count, found: objects.len() });
         }
-        Ok(Self { version: version as u16, objects })
+        // The version is stored as a u16, so one past its range is refused
+        // rather than wrapped into some other, smaller version.
+        let version = u16::try_from(version).map_err(|_| JmiError::UnknownVersion(version))?;
+        Ok(Self { version, objects })
     }
 }
 
@@ -217,5 +221,11 @@ mod tests {
         let jmi = JmiFile::new(vec!["can_1".into()]);
         assert_eq!(jmi.object_jms_path(0).unwrap(), "can_1/render/can_1.jms");
         assert!(jmi.object_jms_path(1).is_none());
+    }
+
+    #[test]
+    fn a_version_past_u16_is_refused_rather_than_wrapped() {
+        let text = ";### VERSION NUMBER ###\r\n74000\r\n\r\n1\r\n\r\nfoo\r\n";
+        assert!(matches!(JmiFile::parse(text), Err(JmiError::UnknownVersion(74000))));
     }
 }

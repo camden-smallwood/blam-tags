@@ -13,9 +13,9 @@
 //! Inheriting jmads (zero local animations, parent reference set) are
 //! a normal success: `Animation::len() == 0` with `parent()` non-null.
 //!
-//! See `project_jmad_extraction_shipped` in auto-memory for the
-//! engine-specific blob layouts (H3 hardcoded vs Reach cumulative-sum)
-//! and the binary references they were verified against.
+//! The engine-specific blob layouts (H3 hardcoded vs Reach
+//! cumulative-sum) are described on [`SizeLayout`] and in [`codec`],
+//! with the binary references they were verified against.
 
 pub mod byte_order;
 pub mod classic;
@@ -95,11 +95,13 @@ impl std::error::Error for AnimationError {}
 /// sanity-checking total length against the sum of subsections.
 ///
 /// Held as a name/value list rather than a fixed struct because the
-/// shape varies by engine: H3 uses `packed_data_sizes_struct` (16
-/// bytes, mixed i8/i16/i32), Reach widens to a `_reach` variant with
-/// 17+ i32 fields (`blend_screen_data`, `object_space_offset_data`,
-/// `ik_chain_*`, `uncompressed_object_space_data`, …). All fields
-/// are byte counts and decode losslessly to i64.
+/// shape varies by engine. Every engine's struct is named
+/// `packed_data_sizes_struct`: H3/ODST's is 16 bytes (7 mixed
+/// i8/i16/i32 fields), Reach's 68 (17 i32 fields adding
+/// `blend_screen_data`, `object_space_offset_data`, `ik_chain_*`,
+/// `uncompressed_object_space_data`, …) and H4's 72 (adding
+/// `compressed_static_pose`). All fields are byte counts and decode
+/// losslessly to i64.
 #[derive(Debug, Clone, Default)]
 pub struct PackedDataSizes {
     pub fields: Vec<(String, i64)>,
@@ -117,9 +119,21 @@ impl PackedDataSizes {
         self.fields.iter().find(|(n, _)| n == name).map(|(_, v)| *v).unwrap_or(0)
     }
 
+    /// Bytes of the static codec stream: H3's `default_data`, or the first
+    /// positional field in the Reach and Halo 2 layouts. Every reader of
+    /// the static size goes through this, so the layouts cannot disagree.
+    pub fn static_codec_size(&self, layout: SizeLayout) -> i64 {
+        match layout {
+            SizeLayout::H3 => self.get("default_data"),
+            SizeLayout::Reach | SizeLayout::Halo2 => {
+                self.fields.first().map(|(_, v)| *v).unwrap_or(0)
+            }
+        }
+    }
+
     /// Which engine's `data sizes` struct this is. H3 uses
     /// `packed_data_sizes_struct` (0x10 bytes, 7 mixed-width fields);
-    /// Reach widens to `packed_data_sizes_reach_struct` (0x44 bytes,
+    /// Reach's struct of the same name widens to 0x44 bytes (H4's 0x48), with
     /// 17 i32 fields adding `blend_screen_data`, `object_space_*`,
     /// `ik_chain_*`, `compressed_event_curve`, etc.). The presence of
     /// any of those Reach-only fields tells us we're reading a
@@ -152,12 +166,13 @@ impl PackedDataSizes {
 pub enum SizeLayout {
     /// Pre-Reach (H3, ODST). 7 fields, mixed widths.
     H3,
-    /// Reach onward. 17 fields, all i32. Field names kept the same,
+    /// Reach onward. 17 fields, all i32 (H4 adds an 18th,
+    /// `compressed_static_pose`). Field names kept the same,
     /// but several now carry codec/flag sizes rather than what the
     /// names suggest — see the Reach arms of the size accessors below.
     Reach,
     /// Halo 2 (`jmad`). The on-disk `data sizes` are stored either as
-    /// a 7-field unnamed struct (pool-block v1/v2) or as separate inline
+    /// a 7-field unnamed struct (pool-block v1 onward) or as separate inline
     /// fields (pool-block v0); `read_h2_data_sizes` normalizes both to
     /// the positional order `[static_codec, animated_codec, static_flags,
     /// animated_flags, movement, pill]`. That order matches Reach's, so
@@ -174,8 +189,9 @@ pub struct AnimationGroup<'a> {
     pub index: usize,
     /// Resolved `name` string-id.
     pub name: Option<String>,
-    /// `animation type` enum name (`base`, `overlay`, `replacement`,
-    /// `world`, …).
+    /// `animation type` enum name (`base`, `overlay`, `replacement`, and
+    /// on Reach onward `none`, which is read as base). World-relative
+    /// animations are base ones with [`Self::world_relative`] set.
     pub animation_type: Option<String>,
     /// `frame info type` enum name from `animations[i]`. The matching
     /// resource group_member's `movement_data_type` should agree;
@@ -186,8 +202,9 @@ pub struct AnimationGroup<'a> {
     /// `loop frame index`: the frame a looping animation continues from
     /// after its last. The game restarts at frame 0 when it is 0.
     pub loop_frame_index: i16,
-    /// Engine-recorded `node count` (from `animations[i]`).
-    pub node_count: i8,
+    /// Engine-recorded `node count` (from `animations[i]`). Unsigned: Halo 4
+    /// stores it as a byte, so 128-255 nodes are real counts.
+    pub node_count: u8,
     /// `node list checksum` from `animations[i]` — used to verify the
     /// jmad targets the same skeleton as the consuming render_model.
     pub node_list_checksum: i32,
@@ -277,7 +294,9 @@ impl<'a> AnimationGroup<'a> {
             frame_info_type: movement_type.clone(),
             frame_count,
             loop_frame_index: 0,
-            node_count,
+            // The converter's members carry the count as the H3 `char`; the
+            // byte it stores is the count.
+            node_count: node_count as u8,
             node_list_checksum: 0,
             resource_group: -1,
             resource_group_member: -1,
@@ -359,13 +378,27 @@ impl<'a> AnimationGroup<'a> {
     /// codec — return that.
     pub fn animated_codec_byte(&self) -> Option<u8> {
         let sizes = self.data_sizes.as_ref()?;
-        let off = match sizes.layout() {
-            SizeLayout::H3 => sizes.get("default_data") as usize,
-            SizeLayout::Reach | SizeLayout::Halo2 =>
-                sizes.fields.first().map(|(_, v)| *v as usize).unwrap_or(0),
-        };
+        let off = usize::try_from(sizes.static_codec_size(sizes.layout())).ok()?;
         self.blob.get(off).copied()
     }
+}
+
+/// Whether the flags field `field` has its `flag` option set, by name.
+fn flag_set(holder: &TagStruct<'_>, field: &str, flag: &str) -> bool {
+    holder
+        .field(field)
+        .and_then(|f| f.flag(flag))
+        .is_some_and(|f| f.is_set())
+}
+
+/// A `node count` read as the byte the tag stores. Halo 4 types it
+/// `byte_integer` (0-255) and earlier games `char_integer`, where a count
+/// past 127 reads back negative; both are the same byte.
+fn node_count_byte(value: i128) -> u8 {
+    u8::try_from(value)
+        .ok()
+        .or_else(|| i8::try_from(value).ok().map(|c| c.to_ne_bytes()[0]))
+        .unwrap_or(0)
 }
 
 /// All animations in a jmad, paired with their per-animation payload
@@ -465,19 +498,18 @@ impl<'a> Animation<'a> {
                 .read_int_any("loop frame index")
                 .or_else(|| anim.read_int_any("loop frame index"))
                 .unwrap_or(0) as i16;
-            let node_count = metadata.read_int_any("node count").unwrap_or(0) as i8;
+            let node_count = metadata.read_int_any("node count").map_or(0, node_count_byte);
             let node_list_checksum = metadata.read_int_any("node list checksum").unwrap_or(0) as i32;
             let resource_group = metadata.read_int_any("resource_group").unwrap_or(-1) as i16;
             let resource_group_member = metadata.read_int_any("resource_group_member").unwrap_or(-1) as i16;
-            // `internal flags` bit 1 = "world relative". The schema's
-            // `animation type` enum has only base/overlay/replacement;
-            // JMW (world-relative base) is selected here, not from a
+            // `internal flags / world relative`, by name. The schema's
+            // `animation type` enum has base/overlay/replacement (and
+            // `none`, read as base, from Reach on); JMW (world-relative base) is selected here, not from a
             // type enum value. Matches Foundry's `internal_flags
             // .TestBit("world relative")` lookup and TagTool's
             // `GetAnimationExtension(type, frame_info, worldRelative)`
             // boolean parameter.
-            let internal_flags = metadata.read_int_any("internal flags").unwrap_or(0) as u32;
-            let world_relative = (internal_flags >> 1) & 1 == 1;
+            let world_relative = flag_set(&metadata, "internal flags", "world relative");
 
             let (mut checksum, mut codec_frame_count, mut movement_type, mut data_sizes, mut codec_byte, mut blob) =
                 resolve_member(&group_member_table, resource_group, resource_group_member);
@@ -757,7 +789,9 @@ fn read_packed_data_sizes(member: &TagStruct<'_>) -> Option<PackedDataSizes> {
     let s = member.field("data sizes").and_then(|f| f.as_struct())?;
     let mut fields = Vec::new();
     for f in s.fields() {
-        let name = f.name().to_string();
+        // The clean name: `get` and `layout` compare bare names, and the
+        // schema marks these fields `!`.
+        let name = f.clean_name().into_owned();
         if let Some(v) = s.read_int_any(&name) {
             fields.push((name, v as i64));
         }
@@ -765,27 +799,6 @@ fn read_packed_data_sizes(member: &TagStruct<'_>) -> Option<PackedDataSizes> {
     Some(PackedDataSizes { fields })
 }
 
-/// Build the codec decoder's positional [`PackedDataSizes`] from a Halo 2
-/// `animation_pool_block` element, normalizing the two on-disk shapes:
-///
-/// - **pool-block v1/v2** carry an unnamed 7-field `data sizes` struct in
-///   the order `StaticNodeFlags(b) AnimatedNodeFlags(b) MovementData(s)
-///   PillOffsetData(s) StaticDataSize(s) UncompressedDataSize(i)
-///   CompressedDataSize(i)` (TagTool `Gen2.ModelAnimationGraph.
-///   PackedDataSizesStructBlock`);
-/// - **pool-block v0** stores the same values as separate inline fields
-///   (`static node flag data size`, `animated node flag data size`,
-///   `movement_data size`, `default_data size`, `uncompressed_data size`,
-///   `compressed_data size`).
-///
-/// Both are emitted in the positional order the codec decoder expects for
-/// [`SizeLayout::Halo2`]: `[static_codec, animated_codec, static_flags,
-/// animated_flags, movement, pill]`, where `animated_codec = uncompressed
-/// + compressed` (the animated stream is one codec, either form). The
-/// leading `h2_static_data` name is the marker [`PackedDataSizes::layout`]
-/// keys on. Blob section order verified against TagTool's
-/// `AnimationResourceData.Read` (static codec → animated codec → static
-/// flags → animated flags → movement).
 /// Read a Halo 2 `animation_pool_block` element's `animation data` blob.
 /// Tries the named field first, then falls back to the element's sole
 /// `data`-typed field. The named lookup succeeds against the current
@@ -837,35 +850,29 @@ fn read_shared_static_pool(root: &TagStruct<'_>) -> Option<SharedStaticPool> {
     Some(pool)
 }
 
+/// Build the codec decoder's positional [`PackedDataSizes`] from a Halo 2
+/// `animation_pool_block` element, normalizing the two on-disk shapes:
+///
+/// - **pool-block v1 onward** (v1-v4 and the base block) carry an unnamed
+///   7-field `data sizes` struct in the order `StaticNodeFlags(b)
+///   AnimatedNodeFlags(b) MovementData(s) PillOffsetData(s)
+///   StaticDataSize(s) UncompressedDataSize(i) CompressedDataSize(i)`
+///   (TagTool `Gen2.ModelAnimationGraph.PackedDataSizesStructBlock`);
+/// - **pool-block v0** stores the same values as separate inline fields
+///   (`static node flag data size`, `animated node flag data size`,
+///   `movement_data size`, `default_data size`, `uncompressed_data size`,
+///   `compressed_data size`).
+///
+/// Both are emitted by [`h2_positional_sizes`] in the order the codec
+/// decoder expects for [`SizeLayout::Halo2`]: `[static_codec,
+/// animated_codec, static_flags, animated_flags, movement, pill,
+/// uncompressed_mirror]`, where `animated_codec` is `compressed`, or
+/// `uncompressed` when there is no compressed block; the trailing
+/// uncompressed mirror is not part of it. The leading `h2_static_data`
+/// name is the marker [`PackedDataSizes::layout`] keys on. Blob section
+/// order verified against TagTool's `AnimationResourceData.Read` (static
+/// codec → animated codec → static flags → animated flags → movement).
 fn read_h2_data_sizes(anim: &TagStruct<'_>) -> Option<PackedDataSizes> {
-    let build = |static_data: i64, animated: i64, static_flags: i64,
-                 animated_flags: i64, movement: i64, pill: i64| {
-        PackedDataSizes {
-            fields: vec![
-                ("h2_static_data".into(), static_data),
-                ("h2_animated_data".into(), animated),
-                ("h2_static_flags".into(), static_flags),
-                ("h2_animated_flags".into(), animated_flags),
-                ("h2_movement".into(), movement),
-                ("h2_pill".into(), pill),
-            ],
-        }
-    };
-
-    // The animated codec stream that the engine plays (and TagTool
-    // extracts) is the COMPRESSED block, laid out right after the static
-    // block: `[static][compressed][static_flags][animated_flags][movement]
-    // [pill][uncompressed]`. The trailing `uncompressed` block is an
-    // unplayed lossless mirror — NOT part of the animated codec stream and
-    // NOT counted toward the flag offset. So the positional "animated
-    // data" size we hand the codec decoder is `compressed` alone (falling
-    // back to `uncompressed` for the rare compressed-less animation, where
-    // the uncompressed block takes the compressed block's slot). Summing
-    // the two was the bug that put the flag offset 14 KB into the trailing
-    // mirror, scrambling every node's transform.
-    let animated_stream = |uncompressed: i64, compressed: i64| {
-        if compressed > 0 { compressed } else { uncompressed }
-    };
 
     // v1-v5: the `data sizes` struct, read positionally. The named
     // lookup works against the current def; the `find_map` fallback
@@ -882,7 +889,7 @@ fn read_h2_data_sizes(anim: &TagStruct<'_>) -> Option<PackedDataSizes> {
         if vals.len() >= 7 {
             let (static_flags, animated_flags, movement, pill, static_data, uncompressed, compressed) =
                 (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6]);
-            return Some(build(static_data, animated_stream(uncompressed, compressed),
+            return Some(h2_positional_sizes(static_data, uncompressed, compressed,
                 static_flags, animated_flags, movement, pill));
         }
     }
@@ -895,8 +902,46 @@ fn read_h2_data_sizes(anim: &TagStruct<'_>) -> Option<PackedDataSizes> {
     let static_data = g("default_data size").unwrap_or(0);
     let uncompressed = g("uncompressed_data size").unwrap_or(0);
     let compressed = g("compressed_data size").unwrap_or(0);
-    Some(build(static_data, animated_stream(uncompressed, compressed),
+    Some(h2_positional_sizes(static_data, uncompressed, compressed,
         static_flags, animated_flags, movement, 0))
+}
+
+/// The positional Halo 2 sizes [`read_h2_data_sizes`] describes.
+///
+/// The animated codec stream that the engine plays (and TagTool
+/// extracts) is the COMPRESSED block, laid out right after the static
+/// block: `[static][compressed][static_flags][animated_flags][movement]
+/// [pill][uncompressed]`. The trailing `uncompressed` block is an
+/// unplayed lossless mirror — NOT part of the animated codec stream and
+/// NOT counted toward the flag offset. So the positional "animated
+/// data" size we hand the codec decoder is `compressed` alone (falling
+/// back to `uncompressed` for the rare compressed-less animation, where
+/// the uncompressed block takes the compressed block's slot). Summing
+/// the two was the bug that put the flag offset 14 KB into the trailing
+/// mirror, scrambling every node's transform. The mirror is kept as a
+/// seventh entry after the ones the decoder addresses, so
+/// [`PackedDataSizes::total`] still adds up to the blob.
+fn h2_positional_sizes(
+    static_data: i64,
+    uncompressed: i64,
+    compressed: i64,
+    static_flags: i64,
+    animated_flags: i64,
+    movement: i64,
+    pill: i64,
+) -> PackedDataSizes {
+    let (animated, mirror) = if compressed > 0 { (compressed, uncompressed) } else { (uncompressed, 0) };
+    PackedDataSizes {
+        fields: vec![
+            ("h2_static_data".into(), static_data),
+            ("h2_animated_data".into(), animated),
+            ("h2_static_flags".into(), static_flags),
+            ("h2_animated_flags".into(), animated_flags),
+            ("h2_movement".into(), movement),
+            ("h2_pill".into(), pill),
+            ("h2_uncompressed_mirror".into(), mirror),
+        ],
+    }
 }
 
 /// Extract an integer from any integer-shaped [`TagFieldData`] variant.
@@ -946,18 +991,27 @@ pub struct AnimationTracks {
     pub scales: Vec<Vec<f32>>,
 }
 
-/// Animated-stream decode outcome attached to [`AnimationClip`] when
-/// the animated codec wasn't (yet) decoded. `Unsupported` carries the
-/// codec we recognized but can't yet decode (slot 4/5/6/7/8 etc.);
-/// `Unknown` carries the raw byte when it didn't map to a known slot.
+/// Animated-stream decode outcome attached to [`AnimationClip`].
+/// `Unsupported` carries a codec recognized but with no animated decoder
+/// (`NoCompression`, `UncompressedStatic`, `SharedStatic` in the animated
+/// slot); `Failed` one whose decoder refused the stream; `Unknown` the raw
+/// byte when it didn't map to a known slot.
 #[derive(Debug, Clone)]
 pub enum AnimatedStreamStatus {
-    /// `data sizes/default_data == 0` — animation is static-only.
+    /// No animated section: an empty one (Reach/H2 `sizes[1] == 0`), or
+    /// none past the static stream in the blob. The animation is
+    /// static-only. (In H3 a zero `default_data` means no *static*
+    /// stream, and the whole blob goes to the animated decoder.)
     NoAnimatedStream,
     /// Decoded successfully — values live in `clip.animated_tracks`.
     Decoded,
     /// Recognized codec but no decoder yet.
     Unsupported(Codec),
+    /// A codec with a decoder whose stream did not decode (truncated, or
+    /// offsets past the blob), with the decoder's reason. Kept apart from
+    /// `Unsupported` so a corrupt stream is not reported as a missing
+    /// decoder.
+    Failed(Codec, String),
     /// Codec byte ∉ 0..=11.
     Unknown(u8),
 }
@@ -971,8 +1025,9 @@ pub enum AnimatedStreamStatus {
 ///   [`Codec::UncompressedStatic`].
 /// - [`animated_tracks`](Self::animated_tracks): the per-frame
 ///   section, addressed by the *animated* node-flag bitarrays. `None`
-///   when `data sizes/default_data == 0` (the animation is purely a
-///   rest pose with no per-frame motion). The animated codec varies:
+///   when there is no animated section (the animation is purely a rest
+///   pose with no per-frame motion) or it did not decode; see
+///   [`AnimationClip::animated_status`]. The animated codec varies:
 ///   slot 3 (8-byte fullframe), slot 4/5/6/7 (keyframe), slot 8
 ///   (blend-screen) all common.
 ///
@@ -1008,6 +1063,10 @@ pub struct AnimationClip {
 /// - [`DxDy`](MovementKind::DxDy): 2 f32 per frame (dx, dy).
 /// - [`DxDyDyaw`](MovementKind::DxDyDyaw): 3 f32 per frame (dx, dy, dyaw radians).
 /// - [`DxDyDzDyaw`](MovementKind::DxDyDzDyaw): 4 f32 (dx, dy, dz, dyaw radians).
+/// - [`DxDyDzDangleAxis`](MovementKind::DxDyDzDangleAxis): 6 f32 (dx, dy, dz,
+///   then an angle-axis rotation whose length is the angle).
+/// - [`XyzAbsolute`](MovementKind::XyzAbsolute): 3 f32, an absolute root
+///   position per frame.
 ///
 /// Layout matches TagTool's `MovementData.Read` (per-frame, packed
 /// little-endian floats).
@@ -1029,7 +1088,8 @@ pub enum MovementKind {
     /// `DxDyDz + angle_axis` — Reach+ addition. The rotation is the full
     /// angle-axis 3-vector (magnitude = angle), decoded to a quaternion.
     DxDyDzDangleAxis,
-    /// `xyz_absolute` — Reach+ addition. The translation is an
+    /// `x,y,z - absolute` — Halo 4 onward (H4, H2A, H5; Reach stops at
+    /// `dx,dy,dz,dangle-axis`). The translation is an
     /// **absolute** root position per frame (not accumulated), no
     /// rotation. Used by some cinematic/scripted root paths.
     XyzAbsolute,

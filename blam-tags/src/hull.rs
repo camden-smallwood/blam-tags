@@ -91,8 +91,7 @@ impl Default for HullOptions {
     fn default() -> Self {
         // Fitted against the shipped corpus rather than guessed: these
         // are the values that best reproduce Havok's own vertex and
-        // plane counts over the 49 shipped `physics_model` tags whose
-        // `info` stream carries exactly one source JMS. See
+        // plane counts over the 89 tags in the table above. See
         // `tests/hull_corpus.rs`. A stricter hull is not "more correct"
         // here — it is more planes against a 4,096 budget that shipped
         // Forge terrain already fills to 83%.
@@ -204,8 +203,11 @@ pub fn convex_hull_with(points: &[RealPoint3d], opts: &HullOptions) -> Result<Hu
             .iter_mut()
             .find(|(n, d)| dot(*n, f.n) > 1.0 - angular && (*d - f.d).abs() <= offset)
         {
-            // Average, so a face split across many triangles does not
-            // inherit one triangle's rounding.
+            // Blend, so a face split across many triangles does not
+            // inherit one triangle's rounding. It is a running blend with
+            // weight one half, not a mean: each later triangle halves the
+            // weight of everything before it. The tolerances above were
+            // fitted with this blend, so it stays.
             let w = 0.5;
             existing.0 = [
                 existing.0[0] * (1.0 - w) + f.n[0] * w,

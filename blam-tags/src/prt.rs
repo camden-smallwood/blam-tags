@@ -414,13 +414,7 @@ pub fn coefficients_for(order: u32) -> usize {
 /// Per-vertex transfer, projected onto spherical harmonics of `order`.
 ///
 /// The coefficients are in **object space**, not the vertex's tangent
-/// frame. Shipped linear data settles it: all three l=1 slots are
-/// symmetric about zero with medians of 0.00002, 0.0006 and -0.007 over
-/// 212,245 vertices, which is what an object frame gives when normals
-/// point every way across a mesh. A tangent frame would pin one slot at
-/// `0.4886 * 2/3 = 0.3257` for every open vertex; the observed maxima do
-/// reach ~0.33, but as the extreme of a zero-centred spread rather than
-/// as the norm.
+/// frame; the module docs give the shipped data that settles it.
 ///
 /// Sampling is cosine weighted, so the estimator is the plain mean of
 /// `Y_lm` over the directions that were not blocked. For order 0 that
@@ -572,7 +566,6 @@ mod tests {
         RealVector3d { i, j, k }
     }
 
-    /// A lone triangle has nothing to shadow it.
     /// Spreading the vertices over threads changes nothing: the same
     /// transfer, in the same order, for any thread count.
     #[test]

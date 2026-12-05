@@ -1,9 +1,9 @@
 //! Decode raw `.bitmap` pixel bytes into RGBA8 (memory order
 //! `[R, G, B, A]`) for downstream TIFF / preview pipelines.
 //!
-//! Phase 1 covered the 14 uncompressed formats. Phase 3 wires in
-//! BC1/2/3/4/5 via `bcdec_rs` plus the Halo-specific
-//! `dxn_mono_alpha` codec, and BC7 (Halo CE MCC) via the same crate.
+//! Covers the uncompressed formats, BC1/2/3/5 and BC7 via `bcdec_rs`,
+//! and the Halo-specific block formats (`dxt5a`/`dxt3a` families,
+//! `dxn_mono_alpha`, `ctx1`, `dxt5nm`, the single-channel `dxt5`s).
 //!
 //! Channel-mapping conventions matched to the engine pipeline:
 //! - Packed integer formats (`a8r8g8b8`, `x8r8g8b8`, `a4r4g4b4`,
@@ -96,12 +96,12 @@ pub fn decode_to_rgba8(
         Dxt3 => decode_bc2(&input[..need], width, height, &mut out),
         Dxt5 => decode_bc3(&input[..need], width, height, &mut out),
         Dxt5a => decode_bc4_rgba(&input[..need], width, height, &mut out, ChannelMask::ALL),
-        Dxt5aMono => decode_bc4_rgba(&input[..need], width, height, &mut out, ChannelMask::RGB_ONLY),
+        Dxt5aMono => decode_bc4_rgba(&input[..need], width, height, &mut out, ChannelMask::MONO),
         Dxt5aAlpha => decode_bc4_rgba(&input[..need], width, height, &mut out, ChannelMask::ALPHA_ONLY),
         Dxn => decode_bc5(&input[..need], width, height, &mut out, false),
         DxnSnorm => decode_bc5(&input[..need], width, height, &mut out, true),
         Dxt3a => decode_dxt3a(&input[..need], width, height, &mut out, ChannelMask::ALL),
-        Dxt3aMono => decode_dxt3a(&input[..need], width, height, &mut out, ChannelMask::RGB_ONLY),
+        Dxt3aMono => decode_dxt3a(&input[..need], width, height, &mut out, ChannelMask::MONO),
         Dxt3aAlpha => decode_dxt3a(&input[..need], width, height, &mut out, ChannelMask::ALPHA_ONLY),
         Dxt3a1111 => decode_dxt3a_1111(&input[..need], width, height, &mut out),
         Dxt5nm => decode_dxt5nm(&input[..need], width, height, &mut out),
@@ -218,18 +218,30 @@ struct ChannelMask {
     g: u8,
     b: u8,
     a: u8,
+    /// OR-ed into alpha after the mask, so a format whose alpha the
+    /// engine reads as 1 comes out opaque.
+    a_fill: u8,
+}
+
+impl ChannelMask {
+    /// The source value through the mask, as `[R, G, B, A]`.
+    fn apply(self, v: u8) -> [u8; 4] {
+        [v & self.r, v & self.g, v & self.b, (v & self.a) | self.a_fill]
+    }
 }
 
 impl ChannelMask {
     /// Splat the source value into all four channels. Matches
     /// TagTool's `DecompressDXT5a` / `DecompressDXT3a` (full).
-    const ALL: Self = Self { r: 0xFF, g: 0xFF, b: 0xFF, a: 0xFF };
-    /// Splat into RGB only; alpha forced to `0`. Matches the
-    /// `*Mono` variants.
-    const RGB_ONLY: Self = Self { r: 0xFF, g: 0xFF, b: 0xFF, a: 0 };
+    const ALL: Self = Self { r: 0xFF, g: 0xFF, b: 0xFF, a: 0xFF, a_fill: 0 };
+    /// Splat into RGB with alpha forced to `255`, for the `*Mono`
+    /// variants. TagTool zeroes alpha here, but the engine samples them
+    /// opaque: the Xenos formats swizzle to XYZ1 and PC `dxt5a_mono`
+    /// is `BC4_UNORM`, whose alpha is 1.
+    const MONO: Self = Self { r: 0xFF, g: 0xFF, b: 0xFF, a: 0, a_fill: 0xFF };
     /// Splat into alpha only; RGB forced to `0`. Matches the
     /// `*Alpha` variants.
-    const ALPHA_ONLY: Self = Self { r: 0, g: 0, b: 0, a: 0xFF };
+    const ALPHA_ONLY: Self = Self { r: 0, g: 0, b: 0, a: 0xFF, a_fill: 0 };
 }
 
 //================================================================================
@@ -318,16 +330,17 @@ fn decode_a4r4g4b4(input: &[u8], out: &mut [u8]) {
 }
 
 /// `v8u8`: 16-bit signed normalmap. u16 packed `V<<8 | U` → memory
-/// `[U, V]` (V is the high byte). Maps to `(V, U)` in `(R, G)` per
-/// the existing DDS pixelformat. Bias by `+128` so signed bytes
-/// display as unsigned, then reconstruct Z from X and Y.
+/// `[U, V]` (V is the high byte). The engine uploads it as
+/// `R8G8_SNORM` and its CPU decoder puts the low byte in red, so U is
+/// red and V green. Bias by `+128` so signed bytes display as
+/// unsigned, then reconstruct Z from X and Y.
 fn decode_v8u8(input: &[u8], out: &mut [u8]) {
     for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let u = chunk[0] as i8;
         let v = chunk[1] as i8;
         let p = i * 4;
-        let r = (v as i16 + 128) as u8;        // R = V
-        let g = (u as i16 + 128) as u8;        // G = U
+        let r = (u as i16 + 128) as u8;        // R = U
+        let g = (v as i16 + 128) as u8;        // G = V
         out[p] = r;
         out[p + 1] = g;
         out[p + 2] = calculate_normal_z(r, g);
@@ -514,7 +527,7 @@ fn decode_bcdec_rgba(
             decode(block, &mut staging, 16);
             staging
         },
-        |staging, t| staging[t * 4..t * 4 + 4].try_into().unwrap(),
+        |staging, t| staging.as_chunks::<4>().0[t],
     );
 }
 
@@ -569,7 +582,7 @@ fn decode_bc4_rgba(
         },
         |(values, indices), t| {
             let v = bc4_value(*values, *indices, t);
-            [v & mask.r, v & mask.g, v & mask.b, v & mask.a]
+            mask.apply(v)
         },
     );
 }
@@ -611,7 +624,7 @@ fn decode_bc5(input: &[u8], width: u32, height: u32, out: &mut [u8], signed: boo
 
 /// Re-bias one two's-complement signed byte (`-127..=127`) into the
 /// unsigned `1..=255` range the RGBA8 output uses.
-fn bias_signed(v: u8) -> u8 {
+pub(crate) fn bias_signed(v: u8) -> u8 {
     ((v as i8) as i16 + 128) as u8
 }
 
@@ -674,14 +687,16 @@ fn decode_a1r5g5b5(input: &[u8], out: &mut [u8]) {
     }
 }
 
-/// `g8b8`: unsigned 16-bit two-channel. Memory `[G, B]` per the
-/// schema enum name. Output `(0, G, B, 255)`.
+/// `g8b8`: unsigned 16-bit two-channel, u16 packed `G<<8 | B`, so
+/// memory `[B, G]` like the other packed formats (the last-named
+/// channel at byte 0), as the engine's CPU decoder reads it. Output
+/// `(0, G, B, 255)`.
 fn decode_g8b8(input: &[u8], out: &mut [u8]) {
     for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
         let p = i * 4;
         out[p] = 0;
-        out[p + 1] = chunk[0];
-        out[p + 2] = chunk[1];
+        out[p + 1] = chunk[1];
+        out[p + 2] = chunk[0];
         out[p + 3] = 255;
     }
 }
@@ -743,20 +758,21 @@ fn decode_a2r10g10b10(input: &[u8], out: &mut [u8]) {
         out[p + 1] = (g >> 2) as u8;
         out[p + 2] = (b >> 2) as u8;
         // 2-bit alpha: 0=0, 1=85, 2=170, 3=255 (= a * 85).
-        out[p + 3] = a.saturating_mul(85);
+        out[p + 3] = a * 85;
     }
 }
 
 /// `v16u16`: signed 32-bit two-channel normalmap. Memory `[U_lo, U_hi,
 /// V_lo, V_hi]` as two i16s. Bias by `+32768` and truncate to high
-/// byte; output `(V, U, z, 255)` matching the V8U8 convention.
+/// byte; output `(U, V, z, 255)`, as the engine's `R16G16_SNORM`
+/// upload reads it (the first i16 is red), matching `v8u8`.
 fn decode_v16u16(input: &[u8], out: &mut [u8]) {
     for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
         let u = i16::from_le_bytes([chunk[0], chunk[1]]) as i32 + 32768;
         let v = i16::from_le_bytes([chunk[2], chunk[3]]) as i32 + 32768;
         let p = i * 4;
-        let r = (v >> 8) as u8;
-        let g = (u >> 8) as u8;
+        let r = (u >> 8) as u8;
+        let g = (v >> 8) as u8;
         out[p] = r;
         out[p + 1] = g;
         out[p + 2] = calculate_normal_z(r, g);
@@ -790,11 +806,11 @@ fn decode_dxt3a(input: &[u8], width: u32, height: u32, out: &mut [u8], mask: Cha
         height,
         out,
         8,
-        |block| u64::from_le_bytes(block.try_into().unwrap()),
+        |block| u64::from_le_bytes(*block.first_chunk::<8>().unwrap_or(&[0; 8])),
         |alpha_data, t| {
             let nibble = ((alpha_data >> (4 * t)) & 0xF) as u8;
-            let value = nibble.wrapping_mul(17);
-            [value & mask.r, value & mask.g, value & mask.b, value & mask.a]
+            let value = nibble * 17;
+            mask.apply(value)
         },
     );
 }
@@ -809,7 +825,7 @@ fn decode_dxt3a_1111(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
         height,
         out,
         8,
-        |block| u64::from_le_bytes(block.try_into().unwrap()),
+        |block| u64::from_le_bytes(*block.first_chunk::<8>().unwrap_or(&[0; 8])),
         |bits, t| {
             let nibble = ((bits >> (4 * t)) & 0xF) as u8;
             [nibble & 1, (nibble >> 1) & 1, (nibble >> 2) & 1, (nibble >> 3) & 1].map(|bit| bit * 255)
@@ -1054,15 +1070,42 @@ mod tests {
         assert_eq!(&out, &rgba(0x30, 0x20, 0x10, 0x40));
     }
 
+    /// U, the low byte, is red and V green, as the engine's
+    /// `R8G8_SNORM` upload reads them.
     #[test]
-    fn v8u8_signed_bias_to_unsigned() {
-        // Memory [U, V] = [-1, 0] → expected (V+128, U+128, z, 255) = (128, 127, z, 255)
+    fn v8u8_puts_u_in_red_and_v_in_green() {
+        // Memory [U, V] = [-1, 0] → (U+128, V+128, z, 255) = (127, 128, z, 255)
         let out = decode_to_rgba8(BitmapFormat::V8u8, 1, 1, &[0xFF, 0x00], crate::bitmap::p8::P8Palette::Halo2).unwrap();
-        assert_eq!(&out, &rgba(128, 127, calculate_normal_z(128, 127), 255));
+        assert_eq!(&out, &rgba(127, 128, calculate_normal_z(127, 128), 255));
 
-        // Memory [U=+127, V=-128] → (0, 255, z, 255)
+        // Memory [U=+127, V=-128] → (255, 0, z, 255)
         let out = decode_to_rgba8(BitmapFormat::V8u8, 1, 1, &[0x7F, 0x80], crate::bitmap::p8::P8Palette::Halo2).unwrap();
-        assert_eq!(&out, &rgba(0, 255, calculate_normal_z(0, 255), 255));
+        assert_eq!(&out, &rgba(255, 0, calculate_normal_z(255, 0), 255));
+    }
+
+    /// The first i16 (U) is red, the second (V) green.
+    #[test]
+    fn v16u16_puts_u_in_red_and_v_in_green() {
+        // U = +0x7F00, V = -0x8000.
+        let out = decode_to_rgba8(BitmapFormat::V16u16, 1, 1, &[0x00, 0x7F, 0x00, 0x80], crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        assert_eq!(&out, &rgba(0xFF, 0x00, calculate_normal_z(0xFF, 0x00), 255));
+    }
+
+    /// `g8b8` is u16 `G<<8 | B`: byte 0 is blue, byte 1 green.
+    #[test]
+    fn g8b8_reads_blue_from_byte_zero() {
+        let out = decode_to_rgba8(BitmapFormat::G8b8, 1, 1, &[0x11, 0xEE], crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        assert_eq!(&out, &rgba(0, 0xEE, 0x11, 255));
+    }
+
+    /// `Dxt3aMono` is grey and opaque, like `Dxt5aMono`.
+    #[test]
+    fn dxt3a_mono_is_grey_and_opaque() {
+        let block = [0x77u8; 8];
+        let out = decode_to_rgba8(BitmapFormat::Dxt3aMono, 4, 4, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        for i in 0..16 {
+            assert_eq!(&out[i * 4..i * 4 + 4], &[0x77, 0x77, 0x77, 0xFF]);
+        }
     }
 
     /// A flat normal — both tangent components at zero — must come back
@@ -1177,15 +1220,15 @@ mod tests {
         }
     }
 
-    /// `Dxt5aMono` splats the decoded value into RGB and zeros alpha.
+    /// `Dxt5aMono` splats the decoded value into RGB and is opaque.
     #[test]
-    fn bc4_dxt5a_mono_rgb_only() {
+    fn bc4_dxt5a_mono_is_grey_and_opaque() {
         let mut block = [0u8; 8];
         block[0] = 0x60;
         block[1] = 0x60;
         let out = decode_to_rgba8(BitmapFormat::Dxt5aMono, 2, 2, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
         for i in 0..4 {
-            assert_eq!(&out[i * 4..i * 4 + 4], &[0x60, 0x60, 0x60, 0x00]);
+            assert_eq!(&out[i * 4..i * 4 + 4], &[0x60, 0x60, 0x60, 0xFF]);
         }
     }
 
@@ -1222,6 +1265,45 @@ mod tests {
         for i in 0..4 {
             assert_eq!(&out[i * 4..i * 4 + 4], &[0x00, 0xFF, 0x00, 0xFF]);
         }
+    }
+
+    /// `ctx1` with distinct endpoints and one texel of each palette entry:
+    /// red is each endpoint's second byte and green its first, and the
+    /// 2-bit index picks the entry, so swapping the bytes or ignoring the
+    /// index fails.
+    #[test]
+    fn ctx1_picks_each_palette_entry_with_red_from_the_second_byte() {
+        // Endpoint 0 = (R 0xF0, G 0x10), endpoint 1 = (R 0x10, G 0xF0);
+        // the first four texels use indices 0, 1, 2, 3.
+        let block = [0x10, 0xF0, 0xF0, 0x10, 0xE4, 0x00, 0x00, 0x00];
+        let out = decode_to_rgba8(BitmapFormat::Ctx1, 4, 4, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        let palette = [(0xF0u8, 0x10u8), (0x10, 0xF0), (165, 90), (90, 165)];
+        for (t, (r, g)) in palette.into_iter().enumerate() {
+            assert_eq!(&out[t * 4..t * 4 + 4], &rgba(r, g, calculate_normal_z(r, g), 0xFF), "texel {t}");
+        }
+    }
+
+    /// Every channel of the uncompressed two- and four-channel formats
+    /// carries a different value, so a swapped channel or a wrong shift
+    /// shows.
+    #[test]
+    fn uncompressed_formats_keep_every_channel_apart() {
+        let decode = |format, bytes: &[u8]| {
+            decode_to_rgba8(format, 1, 1, bytes, crate::bitmap::p8::P8Palette::Halo2).unwrap()
+        };
+        // a1r5g5b5 0x4104: A 0, R 16, G 8, B 4, each 5-bit value bit-replicated.
+        assert_eq!(decode(BitmapFormat::A1r5g5b5, &[0x04, 0x41]), rgba(132, 66, 33, 0));
+        // l16 keeps its high byte.
+        assert_eq!(decode(BitmapFormat::L16, &[0x34, 0x12]), rgba(0x12, 0x12, 0x12, 255));
+        // 16f_mono 0.5 replicated; 16f_red 1.0 in red alone.
+        let half = clamp_unit_to_u8(0.5);
+        assert_eq!(decode(BitmapFormat::F16Mono, &0x3800u16.to_le_bytes()), rgba(half, half, half, 255));
+        assert_eq!(decode(BitmapFormat::F16Red, &0x3C00u16.to_le_bytes()), rgba(clamp_unit_to_u8(1.0), 0, 0, 255));
+        // a2r10g10b10: A 2, R 0x3FC, G 0x100, B 0x004, each to its top 8 bits.
+        let word: u32 = (2 << 30) | (0x3FC << 20) | (0x100 << 10) | 0x004;
+        assert_eq!(decode(BitmapFormat::A2r10g10b10, &word.to_le_bytes()), rgba(0xFF, 0x40, 0x01, 170));
+        // r16g16: red is the first u16, green the second, high bytes kept.
+        assert_eq!(decode(BitmapFormat::R16g16, &[0x00, 0x12, 0x00, 0xAB]), rgba(0x12, 0xAB, 0, 255));
     }
 
     /// `R5g6b5` 0xF800 = pure red (R=31, G=0, B=0) → (0xFF, 0, 0, 255).

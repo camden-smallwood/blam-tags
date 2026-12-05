@@ -22,10 +22,9 @@
 //! - `Orientation = 1` (TOPLEFT)
 //! - `PlanarConfiguration = 1` (Chunky / CONTIG — interleaved)
 //!
-//! Phase 2 scope is 2D textures only (mip 0, layer 0). Cube maps
-//! emit the +X face; layered / array textures emit layer 0. The
-//! horizontal-cross cube layout and vertical-strip array layout
-//! land in Phase 4.
+//! Mip 0 only. Cube maps are written as a 4×3 horizontal cross and
+//! arrays as a vertical strip of their layers ([`super::layout`]); 3D
+//! textures are refused.
 
 use std::io::{Cursor, Write};
 

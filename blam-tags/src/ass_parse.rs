@@ -76,17 +76,15 @@ impl Lexer {
     fn new(src: &str) -> Self {
         let mut toks = Vec::new();
         for line in src.lines() {
-            // A comment runs to end of line, and the section banners are
-            // comments too — the counts are what drive the parse, not
-            // the banners.
-            let line = match line.find(';') {
-                Some(i) => &line[..i],
-                None => line,
-            };
+            // A comment runs from a `;` outside quotes to the end of the
+            // line, and the section banners are comments too — the counts
+            // are what drive the parse, not the banners. A `;` inside a
+            // quoted name is part of the name, so comments are found while
+            // tokenising rather than cut off first.
             let mut rest = line;
             while !rest.is_empty() {
                 let trimmed = rest.trim_start();
-                if trimmed.is_empty() {
+                if trimmed.is_empty() || trimmed.starts_with(';') {
                     break;
                 }
                 if let Some(after) = trimmed.strip_prefix('"') {
@@ -119,7 +117,9 @@ impl Lexer {
                         }
                     }
                 } else {
-                    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+                    let end = trimmed
+                        .find(|c: char| c.is_whitespace() || c == ';')
+                        .unwrap_or(trimmed.len());
                     toks.push(trimmed[..end].to_owned());
                     rest = &trimmed[end..];
                 }
@@ -140,9 +140,19 @@ impl Lexer {
 
     fn i32(&mut self, what: &'static str) -> R<i32> {
         let t = self.next(what)?;
+        // Counts and indices are integers. A float written with a zero
+        // fraction (`3.0`) is still read, but `3.9`, `nan` or `1e20` is a
+        // corrupt count and is reported, not truncated into a different
+        // number that desyncs everything after it.
         t.parse::<i32>()
-            .or_else(|_| t.parse::<f64>().map(|v| v as i32))
-            .map_err(|_| AssParseError::Bad { what, got: t.to_owned() })
+            .ok()
+            .or_else(|| {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.fract() == 0.0 && *v >= i32::MIN as f64 && *v <= i32::MAX as f64)
+                    .map(|v| v as i32)
+            })
+            .ok_or_else(|| AssParseError::Bad { what, got: t.to_owned() })
     }
 
     fn usize(&mut self, what: &'static str) -> R<usize> {
@@ -257,10 +267,17 @@ pub fn parse(src: &str) -> R<(AssFile, u32)> {
         let pivot_rotation = lx.quat("a pivot rotation")?;
         let pivot_translation = lx.point3("a pivot translation")?;
         let pivot_scale = lx.f32("a pivot scale")?;
-        // Bone groups are only meaningful on a skinned instance, and the
-        // writer emits one line each with no count in front — so they run
-        // to the end of the record, which is the end of the file for the
-        // last instance. Nothing in the H3 structure path uses them.
+        // Bone groups have no count in front: the object's vertices decide
+        // it (their highest local node index, plus one), and the object has
+        // already been read.
+        let group_count = usize::try_from(object_index)
+            .ok()
+            .and_then(|i| objects.get(i))
+            .map_or(0, AssObject::bone_group_count);
+        let mut bone_groups = Vec::with_capacity(lx.hint(group_count, 1));
+        for _ in 0..group_count {
+            bone_groups.push(lx.i32("a bone group node index")?);
+        }
         instances.push(AssInstance {
             object_index,
             name,
@@ -273,7 +290,7 @@ pub fn parse(src: &str) -> R<(AssFile, u32)> {
             pivot_rotation,
             pivot_translation,
             pivot_scale,
-            bone_groups: Vec::new(),
+            bone_groups,
         });
     }
 
@@ -509,5 +526,75 @@ mod tests {
             matches!(err, AssParseError::Truncated { .. }),
             "expected a truncation, got {err:?}"
         );
+    }
+
+    #[test]
+    fn a_semicolon_inside_a_quoted_name_is_part_of_the_name() {
+        let lexer = Lexer::new("\"glass;frosted\" 3 ; trailing comment\n;banner\n7;note\n");
+        assert_eq!(lexer.toks, ["glass;frosted", "3", "7"]);
+    }
+
+    #[test]
+    fn a_count_with_a_fraction_is_refused_rather_than_truncated() {
+        for bad in ["3.9", "nan", "1e20"] {
+            let mut lexer = Lexer::new(bad);
+            assert!(lexer.i32("count").is_err(), "{bad} was accepted");
+        }
+        let mut lexer = Lexer::new("3.0 -2");
+        assert_eq!(lexer.i32("count").unwrap(), 3);
+        assert_eq!(lexer.i32("index").unwrap(), -2);
+    }
+
+    /// Bone groups carry no count, so a reader that skipped them left the
+    /// next instance reading the groups as its own fields.
+    #[test]
+    fn bone_groups_round_trip_and_leave_the_next_instance_intact() {
+        let vertex = |node_set: Vec<(i32, f32)>| AssVertex {
+            position: RealPoint3d::ZERO,
+            normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            color: RealRgbColor { red: 1.0, green: 1.0, blue: 1.0 },
+            node_set,
+            uvs: Vec::new(),
+        };
+        let ass = AssFile {
+            objects: vec![AssObject {
+                xref_filepath: String::new(),
+                xref_objectname: String::new(),
+                payload: AssObjectPayload::Mesh {
+                    vertices: vec![
+                        vertex(vec![(3, 1.0)]),
+                        vertex(vec![(5, 0.5), (3, 0.5)]),
+                    ],
+                    triangles: Vec::new(),
+                },
+            }],
+            instances: vec![
+                // Local indices 3 and 5 make the list six long, the unused
+                // slots included.
+                AssInstance {
+                    object_index: 0,
+                    name: "skinned".into(),
+                    bone_groups: vec![10, 11, 12, 13, 14, 15],
+                    ..Default::default()
+                },
+                AssInstance { object_index: -1, name: "after".into(), unique_id: 9, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        ass.write(&mut out).unwrap();
+        let (back, _) = parse(&String::from_utf8(out).unwrap()).expect("parse");
+        assert_eq!(back.instances[0].bone_groups, [10, 11, 12, 13, 14, 15]);
+        assert_eq!(back.instances[1].name, "after");
+        assert_eq!(back.instances[1].unique_id, 9);
+
+        // A list of the wrong length is refused rather than written for
+        // Tool to misread.
+        let mut short = ass;
+        short.instances[0].bone_groups.truncate(2);
+        assert!(matches!(
+            short.write(&mut Vec::new()),
+            Err(crate::ass::AssError::BoneGroupCount { listed: 2, needed: 6, .. })
+        ));
     }
 }

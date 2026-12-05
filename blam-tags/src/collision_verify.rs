@@ -36,11 +36,6 @@
 
 use crate::TagFile;
 
-/// How many surfaces to aim a ray at, per BSP.
-///
-/// The truth side scans every surface, so this bounds the check at
-/// `SURFACE_SAMPLE * surfaces` polygon tests rather than `surfaces`
-/// squared.
 /// How near a polygon's rim counts as clipping it, in world units.
 ///
 /// A millimetre. Vertices are f32 and level coordinates reach a few
@@ -50,6 +45,11 @@ use crate::TagFile;
 /// tree. Outside it, a disagreement is a real one.
 const GRAZE: f32 = 1e-3;
 
+/// How many surfaces to aim a ray at, per BSP.
+///
+/// The truth side scans every surface, so this bounds the check at
+/// `SURFACE_SAMPLE * surfaces` polygon tests rather than `surfaces`
+/// squared.
 const SURFACE_SAMPLE: usize = 250;
 
 /// The deepest any walk of a tree goes before giving up on the branch. A
@@ -78,8 +78,6 @@ struct Hit {
 /// One BSP's worth of decoded collision.
 struct Decoded {
     vertices: Vec<[f32; 3]>,
-    /// `(start, end, forward, reverse, left surface, right surface)`
-    edges: Vec<(i32, i32, i32, i32, i32, i32)>,
     /// Each surface's vertex ring, in order.
     rings: Vec<Vec<u32>>,
     /// The rings' positions, flattened, so a polygon test never
@@ -92,7 +90,7 @@ struct Decoded {
     nodes: Vec<i64>,
     /// Surfaces each leaf indexes, through its bsp2d references.
     leaf_surfaces: Vec<Vec<u32>>,
-    /// Deepest root-to-leaf path, which sets the march resolution.
+    /// Deepest root-to-leaf path.
     max_depth: usize,
 }
 
@@ -151,8 +149,10 @@ pub struct VerifyReport {
     pub wrong_surface: usize,
     /// The tree reported a hit where the surfaces had none.
     pub phantom: usize,
-    /// Surfaces a ray at their own centre could not reach through the
-    /// tree — collision that is present in the list but unreachable.
+    /// Of the surfaces aimed at (every surface, or an even stride of about
+    /// `SURFACE_SAMPLE` of them in a larger BSP), those a ray at their own
+    /// centre could not reach through the tree — collision that is present
+    /// in the list but unreachable.
     pub unreachable_surfaces: usize,
     /// Deepest root-to-leaf path.
     pub max_depth: usize,
@@ -164,8 +164,8 @@ pub struct VerifyReport {
     pub open_rings: usize,
     /// Distinct planes the tree carries.
     pub planes: usize,
-    /// Of the missed rays, how many struck within a thousandth of the
-    /// model's size of a polygon edge — grazing, where the tree may
+    /// Of the missed rays, how many struck within [`GRAZE`] (a millimetre,
+    /// in world units) of a polygon edge — grazing, where the tree may
     /// legitimately have filed that sliver with the neighbour.
     pub missed_grazing: usize,
     /// Disagreements where the nearer surface is clipped at its very
@@ -191,8 +191,9 @@ impl VerifyReport {
 
 /// Check every BSP in a `collision_model`.
 ///
-/// `rays_per_bsp` random rays are cast in addition to one per surface;
-/// pass 0 for the per-surface check alone.
+/// `rays_per_bsp` random rays are cast in addition to one per sampled
+/// surface (every surface, or an even stride of about `SURFACE_SAMPLE` of
+/// them in a larger BSP); pass 0 for the per-surface check alone.
 pub fn test_collision_model(
     tag: &TagFile,
     rays_per_bsp: usize,
@@ -224,13 +225,6 @@ pub fn test_collision_model(
 }
 
 
-/// Check one BSP-shaped struct.
-///
-/// A `collision_model` wraps each in a `bsp` struct under
-/// `regions/permutations/bsps`; a `scenario_structure_bsp` keeps the
-/// sealed world at `resource interface/raw_resources/raw_items/collision
-/// bsp` with the same blocks directly on the element. Same structure,
-/// same check.
 /// How far each surface's written ring strays from its own plane.
 ///
 /// The checker tests the polygon it walks out of the edge rings. If that
@@ -389,6 +383,14 @@ pub fn dangling_leaf_refs(bsp: &crate::TagStruct<'_>) -> Option<(usize, usize, u
     Some((dangling, worst, d.leaf_surfaces.len()))
 }
 
+/// Check one BSP-shaped struct.
+///
+/// A `collision_model` wraps each in a `bsp` struct under
+/// `regions/permutations/bsps`; a `scenario_structure_bsp` keeps the
+/// sealed world at `resource interface/raw_resources/raw_items/collision
+/// bsp` with the same blocks directly on the element. Same structure,
+/// same check. Only that small collision-BSP layout is decoded; Reach's,
+/// Halo 4's and Halo 2 Anniversary's `large collision bsp` is not.
 pub fn test_collision_bsp(
     bsp: &crate::TagStruct<'_>,
     rays: usize,
@@ -422,13 +424,16 @@ fn check_one_bsp(
         }
         return Err(VerifyError::Malformed("a bsp block".into()));
     };
-    if d.rings.is_empty() || d.nodes.is_empty() {
+    // A BSP with no surfaces has nothing to check. One with surfaces and
+    // no tree at all is the extreme of an unusable tree: none of them can
+    // ever be hit.
+    if d.rings.is_empty() {
         return Ok(());
     }
     // A tree that reaches no leaf cannot be tested, and is not the
     // check's failure — say so rather than count every ray as a
     // disagreement.
-    if !reaches_a_leaf(&d) {
+    if d.nodes.is_empty() || !reaches_a_leaf(&d) {
         return Err(VerifyError::NoUsableTree {
             nodes: d.nodes.len(),
             surfaces: d.rings.len(),
@@ -661,11 +666,15 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
     let mut leaf_surfaces = Vec::new();
     if let Some(b) = blk("leaves") {
         for e in b.iter() {
-            let first = e.read_int_any("first bsp2d reference").unwrap_or(-1) as i32;
-            let count = e.read_int_any("bsp2d reference count").unwrap_or(0) as i32;
+            // Both come from the tag, so the run is clamped to the
+            // references that exist: a start near i32::MAX would overflow
+            // the add, and a huge count would spin through misses.
+            let first = e.read_int_any("first bsp2d reference").unwrap_or(-1);
+            let count = e.read_int_any("bsp2d reference count").unwrap_or(0);
             let mut list = Vec::new();
-            for k in 0..count.max(0) {
-                let Some(&node) = refs.get((first + k) as usize) else { continue };
+            let start = usize::try_from(first).unwrap_or(usize::MAX);
+            let take = usize::try_from(count).unwrap_or(0);
+            for &node in refs.iter().skip(start).take(take) {
                 let mut budget = 4096u32;
                 collect_2d(&bsp2d, node, &mut list, &mut budget);
             }
@@ -723,7 +732,7 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
     }
 
     let mut d =
-        Decoded { vertices, edges, rings, flat, polys, planes, nodes, leaf_surfaces, max_depth: 0 };
+        Decoded { vertices, rings, flat, polys, planes, nodes, leaf_surfaces, max_depth: 0 };
     d.max_depth = depth_of(&d);
     Some(d)
 }
@@ -950,26 +959,14 @@ impl TreeHit {
 /// The nearest surface the ray meets, out of the candidates the tree
 /// gives it.
 ///
-/// The candidate set is gathered by **marching**: step along the ray,
-/// descend each point to its cell, and union what those cells index. A
-/// cell the ray passes through cannot be missed, because the question is
-/// asked of the points themselves.
-///
-/// This replaced an interval-splitting walk that had a hole in it — for a
-/// ray that struck a surface, the walk reported three leaves and no empty
-/// cells while a point descent of the hit itself landed in an empty one.
-/// Splitting is the faster shape and worth returning to, but only against
-/// this as a reference.
+/// The candidate set is every surface indexed by a cell the ray segment
+/// passes through, gathered by [`visit_cells`], which splits the segment
+/// at each node's plane the way the runtime does.
 ///
 /// The candidate set is the thing under test. If the tree routes a ray
 /// past the surface it is about to hit, that surface never enters the set
 /// and the answer differs from a scan of every surface.
 fn through_tree(d: &Decoded, o: [f32; 3], dir: [f32; 3], reach: f32) -> TreeHit {
-    // Resolution has to beat the thinnest cell, and cells get thinner
-    // with depth: every extra level can halve one. A fixed 1024 stepped
-    // straight over cells in the 51-deep material-sample models and lost
-    // 34 rays in 188; scaling with depth is what makes the check
-    // resolution-independent rather than tuned to one corpus.
     let mut candidates: Vec<u32> = Vec::new();
     visit_cells(d, 0, o, dir, 0.0, reach, 0, &mut |leaf| {
         if let Some(list) = d.leaf_surfaces.get(leaf) {
@@ -989,11 +986,6 @@ fn through_tree(d: &Decoded, o: [f32; 3], dir: [f32; 3], reach: f32) -> TreeHit 
     TreeHit { hit: best, candidates }
 }
 
-/// The leaf a point lands in, walking the same tree the ray does.
-///
-/// Used only to explain a disagreement: it separates "the descent went
-/// to the wrong leaf" from "the descent was right but that leaf does not
-/// index the surface".
 /// Every cell the ray segment truly passes through.
 ///
 /// Sampling the ray at a stride cannot do this. The builder registers a
@@ -1066,6 +1058,11 @@ fn visit_cells(
     }
 }
 
+/// The leaf a point lands in, walking the same tree the ray does.
+///
+/// Used only to explain a disagreement: it separates "the descent went
+/// to the wrong leaf" from "the descent was right but that leaf does not
+/// index the surface".
 fn descend_point(d: &Decoded, x: [f32; 3]) -> i32 {
     let mut at = 0i32;
     for _ in 0..MAX_WALK_DEPTH {
@@ -1082,13 +1079,13 @@ fn descend_point(d: &Decoded, x: [f32; 3]) -> i32 {
 }
 
 
-/// How far the point is inside its polygon, as a fraction of the model.
+/// How far the point is from its polygon's nearest edge, in world units.
 ///
 /// A ray that clips a surface's very edge is ambiguous: the polygon test
 /// says hit, and the tree may legitimately have filed that sliver of
 /// space with the neighbour. Reporting the margin is what distinguishes
 /// "the tree is wrong" from "this ray grazed".
-fn edge_margin(d: &Decoded, si: usize, x: [f32; 3], extent: f32) -> f32 {
+fn edge_margin(d: &Decoded, si: usize, x: [f32; 3]) -> f32 {
     let Some(poly) = d.polys.get(si) else { return 0.0 };
     let (base, count) = (poly.first as usize, poly.count as usize);
     if count < 3 {
@@ -1108,7 +1105,6 @@ fn edge_margin(d: &Decoded, si: usize, x: [f32; 3], extent: f32) -> f32 {
         let dv = sub(x, proj);
         nearest = nearest.min(dot(dv, dv).sqrt());
     }
-    let _ = extent;
     // Absolute, in world units. As a fraction of the model this was
     // meaningless across scales: a thousandth of a two-unit weapon is two
     // millimetres and genuinely ambiguous, while a thousandth of a
@@ -1184,7 +1180,6 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                             d,
                             a.surface as usize,
                             [o[0] + dir[0] * a.t, o[1] + dir[1] * a.t, o[2] + dir[2] * a.t],
-                            extent,
                         );
                         if m < GRAZE {
                             report.wrong_surface_grazing += 1;
@@ -1240,7 +1235,6 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                                 o[1] + dir[1] * a.t,
                                 o[2] + dir[2] * a.t,
                             ],
-                            extent,
                         );
                         report.examples.push(format!(
                             "surface {si}: surfaces say {} at {:.5}, tree says {} at {:.5}; missed one is in {anywhere} leaves, offered={offered}, margin={margin:.6}, cell before={lb} knows={kb}, cell after={la} knows={ka}",
@@ -1257,7 +1251,7 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                     report.unreachable_surfaces += 1;
                 }
                 let x = [o[0] + dir[0] * a.t, o[1] + dir[1] * a.t, o[2] + dir[2] * a.t];
-                if edge_margin(d, a.surface as usize, x, extent) < 1e-3 {
+                if edge_margin(d, a.surface as usize, x) < GRAZE {
                     report.missed_grazing += 1;
                 }
                 if report.examples.len() < 8 {
@@ -1345,7 +1339,6 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                             d,
                             a.surface as usize,
                             [o[0] + dir[0] * a.t, o[1] + dir[1] * a.t, o[2] + dir[2] * a.t],
-                            extent,
                         );
                         if m < GRAZE {
                             report.wrong_surface_grazing += 1;
@@ -1364,8 +1357,8 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
             (Some(a), None) => {
                 report.missed += 1;
                 let x = [o[0] + dir[0] * a.t, o[1] + dir[1] * a.t, o[2] + dir[2] * a.t];
-                let margin = edge_margin(d, a.surface as usize, x, extent);
-                if margin < 1e-3 {
+                let margin = edge_margin(d, a.surface as usize, x);
+                if margin < GRAZE {
                     report.missed_grazing += 1;
                 }
                 if report.examples.len() < 8 {
@@ -1379,7 +1372,6 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
             (None, None) => report.agreed += 1,
         }
     }
-    let _ = &d.edges;
 }
 
 #[cfg(test)]
@@ -1462,7 +1454,6 @@ mod tests {
         }
         Decoded {
             vertices,
-            edges: Vec::new(),
             rings,
             flat,
             polys,

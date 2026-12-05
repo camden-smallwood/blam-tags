@@ -283,6 +283,22 @@ pub enum MeshVertexType {
     #[strum(serialize = "skinned compressed")] SkinnedCompressed = 57,
 }
 
+impl MeshVertexType {
+    /// A mesh bound whole to its `rigid node index`, whose raw vertices'
+    /// influences are palette-local rather than the node to bind to.
+    /// Halo 4's `rigid compressed` and `rigid_boned` are left out until a
+    /// shipped mesh shows they bind the same way.
+    pub fn is_rigid(self) -> bool {
+        matches!(self, Self::Rigid | Self::FlatRigid)
+    }
+
+    /// A mesh's `vertex type`, resolved by option name.
+    pub fn of_mesh(mesh: &TagStruct<'_>) -> Option<Self> {
+        use crate::typed_enums::SchemaEnum;
+        mesh.read_enum_name("vertex type").and_then(|name| Self::from_schema_name(&name))
+    }
+}
+
 /// `mesh_transfer_vertex_type_definition` (char_enum). Selects which
 /// PRT entry point the engine remaps to at `render_mesh_part_default @
 /// 0x18069EBC0` via `entry_point_remapping_0[transfer_vector_vertex_type]`.
@@ -301,16 +317,6 @@ pub enum PrtVertexType {
 
 impl PrtVertexType {
     pub fn is_some(self) -> bool { !matches!(self, Self::None) }
-
-    /// Per-vertex stride in bytes of the PRT data buffer; 0 for no PRT (no
-    /// buffer slot is used).
-    pub fn stride(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::Ambient | Self::Linear => 4,
-            Self::Quadratic => 36,
-        }
-    }
 }
 
 /// `mesh_index_buffer_type_definition` (char_enum).
@@ -361,12 +367,17 @@ pub enum RenderModelError {
     /// A required field was missing from the tag — schema mismatch or
     /// the field was empty in the instance. Carries the dotted field path.
     MissingField(&'static str),
+    /// As `MissingField`, for a path built at run time: the geometry
+    /// readers serve several roots (`render geometry`, `imported
+    /// geometry`, ...), and the error names the one actually read.
+    MissingPath(String),
 }
 
 impl std::fmt::Display for RenderModelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingField(p) => write!(f, "render_model is missing required field: {p}"),
+            Self::MissingPath(p) => write!(f, "render_model is missing required field: {p}"),
         }
     }
 }
@@ -544,7 +555,9 @@ pub struct Mesh {
     pub vertex_buffer_indices: [u16; 8],
     pub index_buffer_index: i16,
     pub index_buffer_tessellation: i16,
-    pub mesh_flags: Flags<MeshFlags, u8>,
+    /// Held in the canonical index space (Reach and H4 name bits past 7),
+    /// not the H3 byte the field is stored in.
+    pub mesh_flags: Flags<MeshFlags, u32>,
     pub rigid_node_index: i8,
     pub vertex_type: Enum<MeshVertexType, i8>,
     pub prt_vertex_type: Enum<PrtVertexType, i8>,
@@ -571,7 +584,9 @@ pub struct Part {
     pub subpart_start: i16,
     pub subpart_count: i16,
     pub part_type: GeometryPartType,
-    pub part_flags: Flags<PartFlags, u8>,
+    /// Held in the canonical index space (bits up to 20), not the byte the
+    /// field is stored in on H3.
+    pub part_flags: Flags<PartFlags, u32>,
     pub budget_vertex_count: i16,
 }
 
@@ -1008,19 +1023,7 @@ impl RenderModel {
             regions: &[(String, Vec<String>)],
         ) -> (String, String) {
             let n = name.to_ascii_lowercase();
-            let token = if n.contains("helmet") {
-                "helmet"
-            } else if n.contains("head") {
-                "head"
-            } else if n.contains("arm") {
-                "arms"
-            } else if n.contains("leg") {
-                "legs"
-            } else if n.contains("armor") {
-                "armor"
-            } else {
-                "body"
-            };
+            let token = region_token(&n);
             let region = regions
                 .iter()
                 .map(|(r, _)| r)
@@ -1265,7 +1268,10 @@ impl RenderModel {
             // CE model), so converting each UE-space vertex to classic (Y-negate)
             // BEFORE applying the tag bone transform yields the in-game placement
             // exactly — no need to load the UE skeletal-mesh bind pose.
-            let (brot, bpos) = node_world[bone as usize];
+            // A skeleton with no nodes has no bone to bake the part at.
+            let (brot, bpos) = *node_world
+                .get(bone as usize)
+                .ok_or(RenderModelError::MissingField("nodes"))?;
             let rt = &part.rel_transform;
             let rq = crate::math::RealQuaternion {
                 i: rt.rotation[0],
@@ -1465,7 +1471,12 @@ impl RenderModel {
         // permutation to its matched mesh (unmatched perms get mesh_count 0).
         let regions: Vec<Region> = if skel_regions.is_empty() {
             let mut m: BTreeMap<String, Vec<Permutation>> = BTreeMap::new();
-            for ((region, perm), (mesh_index, mesh_count)) in &bindings {
+            // In first-seen order: `bindings` is a hash map, and walking it
+            // would change which permutation is a region's first (its
+            // default) from run to run.
+            for key in &key_order {
+                let (region, perm) = key;
+                let (mesh_index, mesh_count) = &bindings[key];
                 m.entry(region.clone()).or_default().push(Permutation {
                     name: perm.clone(),
                     mesh_index: *mesh_index,
@@ -1642,11 +1653,36 @@ fn elem_scalar_i128(e: &TagStruct<'_>) -> i128 {
         .and_then(|f| f.value())
         .map(|v| match v {
             TagFieldData::CharInteger(c) => c as i128,
+            // Halo 4 and H2A type `node_indices_array` as a byte.
+            TagFieldData::ByteInteger(b) => b as i128,
             TagFieldData::ShortInteger(s) => s as i128,
             TagFieldData::LongInteger(l) => l as i128,
             _ => 0,
         })
         .unwrap_or(0)
+}
+
+/// Whether a Halo 2 section's classification binds it whole to its `rigid
+/// node`: `worldspace` or `rigid`, by option name, against `rigid boned` and
+/// `skinned`, which remap each vertex's own bones. `None` when the field is
+/// absent or names no option.
+pub(crate) fn h2_section_is_rigid(section: &TagStruct<'_>) -> Option<bool> {
+    let class = section.read_enum_option("global_geometry_classification_enum_definition")?;
+    Some(matches!(class.as_str(), "worldspace" | "rigid"))
+}
+
+/// A raw vertex's `node indices` element as the node byte it stores.
+///
+/// H3/Reach type the index `char_integer`, H4/H2A `byte_integer`. Either way
+/// it is a byte of a `u8` node map, so a signed one keeps its bit pattern:
+/// nodes 128-255 read back negative there, and sign-extending or clamping
+/// them bound them to a negative node or the root.
+pub(crate) fn node_index_byte(value: &TagFieldData) -> Option<u8> {
+    match *value {
+        TagFieldData::CharInteger(c) => Some(c.to_ne_bytes()[0]),
+        TagFieldData::ByteInteger(b) => Some(b),
+        _ => None,
+    }
 }
 
 /// First scalar field of a single-field array element, as f32.
@@ -1763,9 +1799,7 @@ fn read_h2_section(section: &TagStruct<'_>) -> RenderMesh {
     // Worldspace (0) and rigid (1) sections draw every vertex on the section's
     // `rigid node`, which is already a global index (1,969 of the 1,975 mapped
     // rigid sections in halo2_mcc carry `node map == [rigid node]`).
-    let rigid = section
-        .read_int_any("global_geometry_classification_enum_definition")
-        .is_some_and(|class| class <= 1);
+    let rigid = h2_section_is_rigid(section).unwrap_or(false);
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut parts = Vec::new();
@@ -2043,7 +2077,10 @@ fn read_gbxmodel_markers(root: &TagStruct<'_>) -> Vec<MarkerGroup> {
                     permutation_index: pi as i8,
                     node_index: m.read_int_any("node index").unwrap_or(-1) as i8,
                     translation: m.read_point3d("translation"),
-                    rotation: m.read_quat("rotation"),
+                    // A gbxmodel stores the conjugate, as it does for a
+                    // node's default rotation; turned here so nodes and
+                    // markers share the H2/H3 convention.
+                    rotation: m.read_quat("rotation").conjugate(),
                     scale: 1.0,
                 };
                 match groups.iter_mut().find(|g| g.name == name) {
@@ -2426,10 +2463,8 @@ pub(crate) fn read_geometry(root: &TagStruct<'_>) -> Result<Geometry, RenderMode
 }
 
 /// Decode a `global_render_geometry_struct` from an already-resolved
-/// struct (the caller has navigated to the geometry-bearing field). Used
-/// by `structure_bsp`, whose `render geometry` and `decorator instance
-/// buffer` fields both carry this schema.
-pub(crate) fn read_geometry_from(geo: &TagStruct<'_>) -> Geometry {
+/// struct (the caller has navigated to the geometry-bearing field).
+fn read_geometry_from(geo: &TagStruct<'_>) -> Geometry {
     Geometry {
         flags: geo.try_read_flags("runtime flags").unwrap_or_default(),
         meshes: read_meshes_schema(geo),
@@ -2890,11 +2925,11 @@ where
     let pmt_block = root
         .field_path(&pmt_path)
         .and_then(|f| f.as_block())
-        .ok_or(RenderModelError::MissingField("render geometry/per mesh temporary"))?;
+        .ok_or_else(|| RenderModelError::MissingPath(pmt_path.clone()))?;
     let meshes_block = root
         .field_path(&meshes_path)
         .and_then(|f| f.as_block())
-        .ok_or(RenderModelError::MissingField("render geometry/meshes"))?;
+        .ok_or_else(|| RenderModelError::MissingPath(meshes_path.clone()))?;
 
     let prt_path = format!("{path_prefix}/per_mesh_prt_data");
     let prt_data_block = root.field_path(&prt_path).and_then(|f| f.as_block());
@@ -2940,16 +2975,9 @@ where
         // dllcache addresses `extract_rigid_vertex_data @0x180490610`,
         // `render_mesh_submit_compression @0x18069DF90` and
         // `extract_world_vertex_data @0x180490a10`).
-        if std::env::var_os("BLAM_DIAG_DECOMPRESS").is_some() {
-            eprintln!(
-                "[decompress] mesh{mi} vt={vt} flag_pos_compressed={} -> override, pbounds x[{:.4},{:.4}] y[{:.4},{:.4}] z[{:.4},{:.4}]",
-                bounds.pos_compressed,
-                bounds.px_min, bounds.px_max, bounds.py_min, bounds.py_max, bounds.pz_min, bounds.pz_max,
-            );
-        }
         bounds = bounds.for_vertex_type(vt);
 
-        let rigid_node_index = if matches!(vt, 1 | 5) {
+        let rigid_node_index = if MeshVertexType::of_mesh(&mesh).is_some_and(MeshVertexType::is_rigid) {
             mesh.read_int_any("rigid node index").map(|v| v as i16).filter(|&v| v >= 0)
         } else {
             None
@@ -2968,7 +2996,7 @@ where
             })
             .unwrap_or(false);
 
-        let mesh_flags: Flags<MeshFlags, u8> = mesh.try_read_flags("mesh flags").unwrap_or_default();
+        let mesh_flags: Flags<MeshFlags, u32> = mesh.try_read_flags("mesh flags").unwrap_or_default();
         let has_vertex_color = mesh_flags.contains(MeshFlags::MeshHasVertexColor);
         let use_region_index_for_sorting =
             mesh_flags.contains(MeshFlags::UseRegionIndexForSorting);
@@ -3036,6 +3064,9 @@ where
         // summary and decodes WRONG for multi-subpart parts. Fall back to
         // the part's own range when subparts are absent.
         let subparts_block = mesh.field("subparts").and_then(|f| f.as_block());
+        // Read before the list branch below moves the raw buffer into
+        // `indices`, so it is not copied just to be read here.
+        let water_data = read_raw_water_data(&mesh, &pmt, &raw_index_list, &parts_block);
 
         let mut indices: Vec<u32> = Vec::new();
         let mut parts: Vec<RenderMeshPart> = Vec::with_capacity(parts_block.len());
@@ -3051,7 +3082,7 @@ where
             // contiguous raw span; sum the subpart counts as u32 because the
             // part-level `index count` is an i16 that overflows on large meshes
             // (the bug the 2026-06-07 per-subpart pass worked around).
-            indices.clone_from(&raw_index_list);
+            indices = raw_index_list;
             let n = indices.len() as u32;
             for pi in 0..parts_block.len() {
                 let part = parts_block.element(pi).unwrap();
@@ -3158,8 +3189,6 @@ where
                 });
             }
         }
-
-        let water_data = read_raw_water_data(&mesh, &pmt, &raw_index_list, &parts_block);
 
         // PRT Ambient bake: `per_mesh_prt_data[mi].mesh pca data` = 3
         // little-endian floats RGB per vertex, averaged to grayscale.
@@ -3355,7 +3384,7 @@ fn read_raw_water_data(
     let mut parts: Vec<RawWaterPart> = Vec::new();
     for p in 0..parts_block.len() {
         let Some(part) = parts_block.element(p) else { continue };
-        let part_flags: Flags<PartFlags, u8> = part.try_read_flags("part flags").unwrap_or_default();
+        let part_flags: Flags<PartFlags, u32> = part.try_read_flags("part flags").unwrap_or_default();
         if !part_flags.contains(PartFlags::IsWaterSurface) {
             continue;
         }
@@ -3417,21 +3446,16 @@ fn decode_render_vertex(
         v.field("node weights").and_then(|f| f.as_array()),
     ) {
         for k in 0..idx_arr.len().min(wt_arr.len()).min(4) {
-            // H3/Reach type the index `char_integer`, H4/H2A `byte_integer`.
             let idx = idx_arr.element(k).unwrap().fields().next()
                 .and_then(|f| f.value())
-                .and_then(|v| match v {
-                    TagFieldData::CharInteger(c) => Some(c as i16),
-                    TagFieldData::ByteInteger(b) => Some(b as i16),
-                    _ => None,
-                })
+                .and_then(|value| node_index_byte(&value))
                 .unwrap_or(0);
             let wt = wt_arr.element(k).unwrap().fields().next()
                 .and_then(|f| f.value())
                 .and_then(|v| if let TagFieldData::Real(r) = v { Some(r) } else { None })
                 .unwrap_or(0.0);
             if wt > 0.0 {
-                node_indices[filled] = idx.max(0) as u8;
+                node_indices[filled] = idx;
                 node_weights[filled] = wt;
                 filled += 1;
             }
@@ -3460,10 +3484,59 @@ fn decode_render_vertex(
     }
 }
 
+
+/// The region a lowercased UE mesh name's body-part token suggests.
+/// `armor` contains `arm`, so it is tested first or no mesh would ever
+/// reach it.
+#[cfg(any(feature = "iostore", test))]
+fn region_token(name: &str) -> &'static str {
+    if name.contains("helmet") {
+        "helmet"
+    } else if name.contains("head") {
+        "head"
+    } else if name.contains("armor") {
+        "armor"
+    } else if name.contains("arm") {
+        "arms"
+    } else if name.contains("leg") {
+        "legs"
+    } else {
+        "body"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::math::{RealOrientation, RealPoint3d, RealQuaternion};
+
+    /// A flag whose canonical index is past 7 survives being read; a byte
+    /// store truncated every Reach/H4 part and mesh flag above bit 7.
+    #[test]
+    fn a_part_flag_past_bit_seven_is_kept() {
+        let names = [(20u32, "draw cull rendering active camo".to_owned())];
+        let flags = Flags::<PartFlags, u32>::resolve(&names);
+        assert!(flags.contains(PartFlags::DrawCullRenderingActiveCamo));
+        let names = [(15u32, "per vertex lighting".to_owned())];
+        let flags = Flags::<MeshFlags, u32>::resolve(&names);
+        assert!(flags.contains(MeshFlags::PerVertexLighting));
+    }
+
+    #[test]
+    fn a_node_index_past_127_reads_as_its_byte_in_every_typing() {
+        assert_eq!(node_index_byte(&TagFieldData::CharInteger(-56)), Some(200));
+        assert_eq!(node_index_byte(&TagFieldData::ByteInteger(200)), Some(200));
+        assert_eq!(node_index_byte(&TagFieldData::CharInteger(7)), Some(7));
+        assert_eq!(node_index_byte(&TagFieldData::Real(1.0)), None);
+    }
+
+    #[test]
+    fn an_armor_mesh_maps_to_armor_not_arms() {
+        assert_eq!(region_token("mc_armor_chest"), "armor");
+        assert_eq!(region_token("mc_arm_left"), "arms");
+        assert_eq!(region_token("mc_helmet"), "helmet");
+        assert_eq!(region_token("mc_torso"), "body");
+    }
 
     /// `from_tag` no longer decodes the raw geometry tree nobody reads; it is
     /// there on request.
@@ -3487,6 +3560,10 @@ mod tests {
     fn the_reach_and_halo4_only_buffer_options_resolve_by_name() {
         use crate::typed_enums::SchemaEnum;
         assert_eq!(MeshVertexType::from_schema_name("bink"), Some(MeshVertexType::Bink));
+        // Rigid by option name, not by the on-disk numbers 1 and 5.
+        assert!(MeshVertexType::from_schema_name("flat rigid").is_some_and(MeshVertexType::is_rigid));
+        assert!(MeshVertexType::from_schema_name("rigid").is_some_and(MeshVertexType::is_rigid));
+        assert!(!MeshVertexType::from_schema_name("skinned").is_some_and(MeshVertexType::is_rigid));
         assert_eq!(MeshIndexBufferType::from_schema_name("rect list"), Some(MeshIndexBufferType::RectList));
     }
 
@@ -3838,7 +3915,7 @@ mod tests {
         let mut skinned_sections = 0;
         for (si, mesh) in meshes.iter().enumerate() {
             let section = sections.element(si).unwrap();
-            if section.read_int_any("global_geometry_classification_enum_definition").unwrap_or(0) < 2 {
+            if h2_section_is_rigid(&section).unwrap_or(true) {
                 continue;
             }
             skinned_sections += 1;
@@ -3932,13 +4009,17 @@ mod tests {
         assert!(!meshes.is_empty());
         let triangles: usize = meshes.iter().map(|mesh| mesh.indices.len() / 3).sum();
         assert!(triangles > 0, "the banshee imposter draws nothing");
-        // Every mesh decompressed into the banshee's bounds (about 2.4 by
-        // 2.6 by 1.2 units), not left in the unit cube.
+        // Every mesh lies inside the banshee's bounds (about 2.4 by 2.6 by
+        // 1.2 units) on both sides; that alone a mesh left in the unit cube
+        // would pass, so the check below that the whole model reaches past
+        // -1 is what catches positions left compressed.
         let bounds = crate::geometry::read_compression_bounds_at_path(&root, "geometry", 0);
         assert!(bounds.pos_compressed);
         for (mi, mesh) in meshes.iter().enumerate() {
             let min_x = mesh.vertices.iter().map(|v| v.position.x).fold(f32::MAX, f32::min);
+            let max_x = mesh.vertices.iter().map(|v| v.position.x).fold(f32::MIN, f32::max);
             assert!(min_x >= bounds.px_min - 0.01, "mesh {mi} outside the bounds: {min_x}");
+            assert!(max_x <= bounds.px_max + 0.01, "mesh {mi} outside the bounds: {max_x}");
         }
         let min_x = meshes
             .iter()

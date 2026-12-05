@@ -164,7 +164,7 @@ fn read_vertex_buffers(
     }
     let base = addr.offset() as usize;
     let elem_size = 16;
-    let mut out = Vec::with_capacity(count as usize);
+    let mut out = Vec::with_capacity(capacity_for(count, control.len(), base, elem_size));
     for i in 0..count as usize {
         let off = base + i * elem_size;
         if off + elem_size > control.len() {
@@ -186,6 +186,13 @@ fn read_vertex_buffers(
     Some(out)
 }
 
+/// How many elements of `elem_size` bytes from `base` to reserve room
+/// for: the declared count, but never more than the control data could
+/// hold, so a corrupt count cannot ask for gigabytes up front.
+fn capacity_for(count: u32, control_len: usize, base: usize, elem_size: usize) -> usize {
+    (count as usize).min(control_len.saturating_sub(base) / elem_size.max(1))
+}
+
 /// PC index buffers — schema's `index_buffers_block` (12 bytes):
 /// `(declaration_type:u8, stride:u8, pad:u16, count:u32,
 ///   d3d_hw_format:u32)`. No data pointer on the PC side.
@@ -201,19 +208,22 @@ fn read_index_buffers(
     }
     let base = addr.offset() as usize;
     let elem_size = 12;
-    let mut out = Vec::with_capacity(count as usize);
+    let mut out = Vec::with_capacity(capacity_for(count, control.len(), base, elem_size));
     for i in 0..count as usize {
         let off = base + i * elem_size;
         if off + elem_size > control.len() {
             return None;
         }
+        let stride = control[off + 1];
         let cnt = u32::from_be_bytes([
             control[off + 4], control[off + 5], control[off + 6], control[off + 7],
         ]);
+        // The block stores an index count and its stride; the descriptor
+        // carries bytes and the index width, as the Xenon one does.
         out.push(IndexBufferDescriptor {
             primitive_type: 0,
-            is_index32: false,
-            data_size: cnt,
+            is_index32: stride == 4,
+            data_size: cnt.saturating_mul(u32::from(stride)),
             data_address: FixupAddress(0),
         });
     }
@@ -239,12 +249,22 @@ fn read_xenon_vertex_buffers(
     }
     let base = addr.offset() as usize;
     let elem_size = 12;
-    let mut out = Vec::with_capacity(count as usize);
+    let mut out = Vec::with_capacity(capacity_for(count, control.len(), base, elem_size));
     for i in 0..count as usize {
         let off = base + i * elem_size;
         let desc_addr = read_be_u32(control, off)?;
         let desc_addr = FixupAddress(desc_addr);
         if desc_addr.tier() != FixupTier::Control {
+            // Meshes name these buffers by position, so one that cannot
+            // be read still holds its place: an empty buffer, rather than
+            // every later mesh landing on its neighbour's.
+            out.push(VertexBufferDescriptor {
+                vertex_count: 0,
+                declaration: 0,
+                stride: 0,
+                data_size: 0,
+                data_address: FixupAddress(0),
+            });
             continue;
         }
         let desc = parse_vertex_descriptor(control, desc_addr.offset() as usize)?;
@@ -268,12 +288,21 @@ fn read_xenon_index_buffers(
     }
     let base = addr.offset() as usize;
     let elem_size = 12;
-    let mut out = Vec::with_capacity(count as usize);
+    let mut out = Vec::with_capacity(capacity_for(count, control.len(), base, elem_size));
     for i in 0..count as usize {
         let off = base + i * elem_size;
         let desc_addr = read_be_u32(control, off)?;
         let desc_addr = FixupAddress(desc_addr);
         if desc_addr.tier() != FixupTier::Control {
+            // Meshes name these buffers by position, so one that cannot
+            // be read still holds its place: an empty buffer, rather than
+            // every later mesh landing on its neighbour's.
+            out.push(IndexBufferDescriptor {
+                primitive_type: 0,
+                is_index32: false,
+                data_size: 0,
+                data_address: FixupAddress(0),
+            });
             continue;
         }
         let desc = parse_index_descriptor(control, desc_addr.offset() as usize)?;
@@ -339,4 +368,42 @@ fn read_be_u32(bytes: &[u8], at: usize) -> Option<u32> {
 
 fn read_be_u16(bytes: &[u8], at: usize) -> Option<u16> {
     bytes.get(at..at + 2).map(|s| u16::from_be_bytes([s[0], s[1]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_corrupt_count_reserves_no_more_than_the_control_data_holds() {
+        assert_eq!(capacity_for(u32::MAX, 100, 4, 12), 8);
+        assert_eq!(capacity_for(3, 100, 4, 12), 3);
+        assert_eq!(capacity_for(5, 10, 40, 12), 0);
+    }
+
+    /// Two Xenon wrappers whose descriptors are not in the control data
+    /// still take two slots, so the meshes after them index the right
+    /// buffers.
+    #[test]
+    fn an_unreadable_xenon_descriptor_keeps_its_place() {
+        let mut control = Vec::new();
+        for _ in 0..2 {
+            control.extend_from_slice(&(2u32 << 29).to_be_bytes());
+            control.extend_from_slice(&[0; 8]);
+        }
+        let list = (2, FixupAddress(1 << 29));
+        assert_eq!(read_xenon_vertex_buffers(&control, list).map(|v| v.len()), Some(2));
+        assert_eq!(read_xenon_index_buffers(&control, list).map(|v| v.len()), Some(2));
+    }
+
+    #[test]
+    fn a_pc_index_buffer_carries_bytes_and_width() {
+        // declaration, stride 4, pad, count 6, hardware format.
+        let mut control = vec![0u8, 4, 0, 0];
+        control.extend_from_slice(&6u32.to_be_bytes());
+        control.extend_from_slice(&[0; 4]);
+        let buffers = read_index_buffers(&control, (1, FixupAddress(1 << 29))).unwrap();
+        assert_eq!(buffers[0].data_size, 24);
+        assert!(buffers[0].is_index32);
+    }
 }

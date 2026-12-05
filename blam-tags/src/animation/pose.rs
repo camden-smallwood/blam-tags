@@ -7,7 +7,8 @@
 //! `Skeleton` and resolves every (frame, bone) pair through the
 //! per-component flag bitarrays — bones flagged static read from
 //! `static_tracks`, bones flagged animated read the right frame from
-//! `animated_tracks`, unflagged bones fall back to identity.
+//! `animated_tracks`, unflagged bones fall back to the `defaults` the
+//! caller passes (the render model's rest pose), or identity without them.
 //!
 //! The output [`Pose`] is the unit the JMA writer
 //! ([`super::jma`]) consumes.
@@ -822,11 +823,13 @@ fn pick_source(bone: usize, static_flags: &BitArray, animated_flags: &BitArray) 
     else { TrackSource::Identity }
 }
 
+// Past a track's end the last frame holds; an empty track (the fields are
+// public, so a hand-built clip can have one) has nothing to give.
 fn pick_rotation(clip: &AnimationClip, res: &BoneResolution, frame: usize) -> Option<RealQuaternion> {
     match res.rotation {
         TrackSource::Static(i) => clip.static_tracks.rotations.get(i).and_then(|f| f.first()).copied(),
         TrackSource::Animated(i) => clip.animated_tracks.as_ref()
-            .and_then(|t| t.rotations.get(i)).and_then(|f| f.get(frame.min(f.len() - 1))).copied(),
+            .and_then(|t| t.rotations.get(i)).and_then(|f| f.get(frame).or_else(|| f.last())).copied(),
         TrackSource::Identity => None,
     }
 }
@@ -834,7 +837,7 @@ fn pick_translation(clip: &AnimationClip, res: &BoneResolution, frame: usize) ->
     match res.translation {
         TrackSource::Static(i) => clip.static_tracks.translations.get(i).and_then(|f| f.first()).copied(),
         TrackSource::Animated(i) => clip.animated_tracks.as_ref()
-            .and_then(|t| t.translations.get(i)).and_then(|f| f.get(frame.min(f.len() - 1))).copied(),
+            .and_then(|t| t.translations.get(i)).and_then(|f| f.get(frame).or_else(|| f.last())).copied(),
         TrackSource::Identity => None,
     }
 }
@@ -842,7 +845,7 @@ fn pick_scale(clip: &AnimationClip, res: &BoneResolution, frame: usize) -> Optio
     match res.scale {
         TrackSource::Static(i) => clip.static_tracks.scales.get(i).and_then(|f| f.first()).copied(),
         TrackSource::Animated(i) => clip.animated_tracks.as_ref()
-            .and_then(|t| t.scales.get(i)).and_then(|f| f.get(frame.min(f.len() - 1))).copied(),
+            .and_then(|t| t.scales.get(i)).and_then(|f| f.get(frame).or_else(|| f.last())).copied(),
         TrackSource::Identity => None,
     }
 }
@@ -917,6 +920,22 @@ mod tests {
             }),
             movement: MovementData::default(),
         }
+    }
+
+    /// An animated track with no frames gives nothing rather than
+    /// underflowing its last index, and one shorter than the frame asked
+    /// for holds its last frame.
+    #[test]
+    fn an_empty_animated_track_gives_nothing_instead_of_underflowing() {
+        let mut c = clip((0, Vec::new()), (1, vec![RealQuaternion::IDENTITY]), (0, Vec::new()));
+        let res = BoneResolution {
+            rotation: TrackSource::Animated(0),
+            translation: TrackSource::Identity,
+            scale: TrackSource::Identity,
+        };
+        assert!(pick_rotation(&c, &res, 5).is_some(), "a short track holds its last frame");
+        c.animated_tracks.as_mut().unwrap().rotations[0].clear();
+        assert_eq!(pick_rotation(&c, &res, 0), None);
     }
 
     fn assert_rotation(got: RealQuaternion, want: RealQuaternion, what: &str) {

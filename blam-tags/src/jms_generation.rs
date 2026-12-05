@@ -271,8 +271,21 @@ fn index_of<T>(items: &mut Vec<T>, name: &str, key: impl Fn(&T) -> &str, make: i
 /// Cut a vertex down to Halo CE's two influences: the two heaviest real
 /// nodes, renormalised to sum to one (Halo CE derives `node0`'s weight as
 /// `1 − node1`'s). Returns whether any weight was dropped.
+///
+/// A node listed twice (two palette slots remapped to one node) is one
+/// influence: its weights are summed before the heaviest two are kept, so
+/// such a vertex neither loses weight nor counts as having too many.
 fn two_influences(vertex: &mut JmsVertex) -> bool {
-    let mut sets: Vec<(i16, f32)> = vertex.node_sets.iter().copied().filter(|&(node, weight)| node >= 0 && weight > 0.0).collect();
+    let mut sets: Vec<(i16, f32)> = Vec::new();
+    for &(node, weight) in &vertex.node_sets {
+        if node < 0 || weight <= 0.0 {
+            continue;
+        }
+        match sets.iter_mut().find(|(n, _)| *n == node) {
+            Some(set) => set.1 += weight,
+            None => sets.push((node, weight)),
+        }
+    }
     sets.sort_by(|a, b| b.1.total_cmp(&a.1));
     let lossy = sets.len() > 2;
     sets.truncate(2);
@@ -365,6 +378,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repeated_nodes_merge_before_the_heaviest_two_are_kept() {
+        let mut v = vertex(&[(0, 0.5), (1, 0.3), (1, 0.2)]);
+        assert!(!two_influences(&mut v));
+        assert_eq!(v.node_sets.len(), 2);
+        assert!(v.node_sets.iter().all(|&(_, w)| (w - 0.5).abs() < 1e-6), "{:?}", v.node_sets);
+
+        let mut v = vertex(&[(0, 0.5), (1, 0.3), (2, 0.2)]);
+        assert!(two_influences(&mut v), "three distinct nodes lose one");
+        assert_eq!(v.node_sets.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1]);
+    }
+
     fn modern() -> JmsFile {
         let node = |name: &str, parent| JmsNode {
             name: name.to_owned(),
@@ -414,13 +439,15 @@ mod tests {
         let damaged = &files[1].jms;
         assert_eq!(damaged.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["primary", "smoke"]);
         assert_eq!(damaged.materials[0].name, "glass");
-        // Two influences, renormalised; one UV; no colour.
+        // Node 1's two entries are one influence, so the vertex keeps both
+        // nodes at their true weights and is not counted as lossy; one UV;
+        // no colour.
         let v = &base.vertices[0];
         assert_eq!(v.node_sets.len(), 2);
-        assert!((v.node_sets[0].1 - 0.625).abs() < 1e-6 && (v.node_sets[1].1 - 0.375).abs() < 1e-6);
+        assert!((v.node_sets[0].1 - 0.5).abs() < 1e-6 && (v.node_sets[1].1 - 0.5).abs() < 1e-6);
         assert_eq!(v.uvs.len(), 1);
         assert!(v.color.is_none());
-        assert!(warnings.iter().any(|w| w.contains("two heaviest")), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("two heaviest")), "{warnings:?}");
         assert_eq!(files[0].file_name(), "base.jms");
     }
 

@@ -554,6 +554,7 @@ pub fn physics_model_from_jms(
     }
 
     // ---- nodes -----------------------------------------------------
+    refuse_past_limit(&tag, "nodes", jms.nodes.len())?;
     write_nodes(&mut tag, jms)?;
     report.nodes = jms.nodes.len().max(1);
 
@@ -562,7 +563,11 @@ pub fn physics_model_from_jms(
     // the physics material and whose definition line gives the region
     // and permutation.
     let mut material_slot: BTreeMap<String, i16> = BTreeMap::new();
+    // Regions are keyed without case, as the render splitter's section key
+    // is, because the corpus is inconsistent about it: `Default` and
+    // `default` are one region, written with the first spelling seen.
     let mut region_slot: BTreeMap<String, usize> = BTreeMap::new();
+    let mut region_names: Vec<String> = Vec::new();
     let mut placement: Vec<(i16, i16, i16)> = Vec::with_capacity(shapes.len());
 
     for sh in &shapes {
@@ -580,19 +585,17 @@ pub fn physics_model_from_jms(
         let mat =
             *material_slot.entry(material_base_name(&jm.name).to_owned()).or_insert(next);
 
-        let region_index = match region_slot.get(&label.region) {
-            Some(i) => *i,
-            None => {
-                let i = region_slot.len();
-                region_slot.insert(label.region.clone(), i);
-                i
-            }
-        };
+        let region_index = *region_slot.entry(label.region.to_ascii_lowercase()).or_insert_with(|| {
+            region_names.push(label.region.clone());
+            region_names.len() - 1
+        });
         // Permutations are per region; resolved after the region block
         // exists, so remember the name by index for now.
         placement.push((mat, region_index as i16, 0));
-        let _ = &label.permutation;
     }
+
+    refuse_past_limit(&tag, "materials", material_slot.len())?;
+    refuse_past_limit(&tag, "regions", region_names.len())?;
 
     // Materials block.
     {
@@ -603,7 +606,7 @@ pub fn physics_model_from_jms(
             for (name, _) in by_slot {
                 let i = block.add_element();
                 let mut el = block.element_mut(i).expect("just added");
-                set_required(&mut el, "name", string_id(name))?;
+                set_required(&mut el, "name", string_id(&name.to_ascii_lowercase()))?;
             }
             Ok(())
         })?;
@@ -612,15 +615,13 @@ pub fn physics_model_from_jms(
 
     // Regions, in the order their shapes first mentioned them.
     {
-        let mut ordered: Vec<(&String, &usize)> = region_slot.iter().collect();
-        ordered.sort_by_key(|(_, v)| **v);
-        let names: Vec<String> = ordered.iter().map(|(nm, _)| (*nm).clone()).collect();
+        let names = &region_names;
         let mut root = tag.root_mut();
         with_block(&mut root, "regions", |block| {
-            for name in &names {
+            for name in names {
                 let i = block.add_element();
                 let mut el = block.element_mut(i).expect("just added");
-                set_required(&mut el, "name", string_id(name))?;
+                set_required(&mut el, "name", string_id(&name.to_ascii_lowercase()))?;
             }
             Ok(())
         })?;
@@ -651,7 +652,7 @@ pub fn physics_model_from_jms(
                     .ok_or_else(|| PhysicsError::MissingField("permutations".into()))?;
                 let i = perms.add_element();
                 let mut el = perms.element_mut(i).expect("just added");
-                set_required(&mut el, "name", string_id(&name))?;
+                set_required(&mut el, "name", string_id(&name.to_ascii_lowercase()))?;
                 Ok(())
             })?;
         }
@@ -683,6 +684,7 @@ pub fn physics_model_from_jms(
         bodies.entry((sh.node, placement[n].1, placement[n].2)).or_default().push(n);
     }
 
+    refuse_past_limit(&tag, "rigid bodies", bodies.len())?;
     for ((node, region, perm), members) in &bodies {
         // Five or more shapes is where tool compiles a Havok MOPP and
         // has the body reference that instead of the list. We cannot
@@ -959,7 +961,10 @@ fn write_nodes(tag: &mut TagFile, jms: &JmsFile) -> R<()> {
         for (i, node) in jms.nodes.iter().enumerate() {
             let idx = block.add_element();
             let mut el = block.element_mut(idx).expect("just added");
-            set_required(&mut el, "name", string_id(&node.name))?;
+            // Lowercased like the render and collision importers' names:
+            // the model binds the three by string_id, so `B_Head` here
+            // against `b_head` there would find no node.
+            set_required(&mut el, "name", string_id(&node.name.to_ascii_lowercase()))?;
             try_set(&mut el, "parent", TagFieldData::ShortBlockIndex(node.parent));
             try_set(&mut el, "sibling", TagFieldData::ShortBlockIndex(sibling[i]));
             try_set(&mut el, "child", TagFieldData::ShortBlockIndex(first_child[i]));
@@ -1264,6 +1269,15 @@ fn write_list(tag: &mut TagFile, kids: &[(i16, i16)]) -> R<i16> {
     })
 }
 
+/// Refuse `count` elements for the block at `path` when the schema allows
+/// fewer: the tag would carry more than the game reads.
+fn refuse_past_limit(tag: &TagFile, path: &str, count: usize) -> R<()> {
+    match crate::tag_writer::block_limit(tag, path) {
+        Some(max) if count > max => Err(PhysicsError::BlockFull { block: path.to_owned(), max }),
+        _ => Ok(()),
+    }
+}
+
 fn write_rigid_body(
     tag: &mut TagFile,
     node: i32,
@@ -1281,21 +1295,23 @@ fn write_rigid_body(
     with_block(&mut root, "rigid bodies", |block| {
         let i = block.add_element();
         let mut el = block.element_mut(i).expect("just added");
-        let node16 = i16::try_from(node).unwrap_or(-1);
-        try_set(&mut el, "node", TagFieldData::ShortBlockIndex(node16));
-        try_set(&mut el, "region", TagFieldData::ShortBlockIndex(region));
+        // Which node, region and permutation a body belongs to, and its
+        // bounds, are what make it a body at all: every physics schema has
+        // them, so a failure to write one is an error rather than a body
+        // quietly left on node 0 or unparented.
+        let node16 = i16::try_from(node)
+            .map_err(|_| PhysicsError::Schema(format!("rigid body node {node} does not fit a block index")))?;
+        set_required(&mut el, "node", TagFieldData::ShortBlockIndex(node16))?;
+        set_required(&mut el, "region", TagFieldData::ShortBlockIndex(region))?;
         // Shipped schema carries the typo.
         if !try_set(&mut el, "permutattion", TagFieldData::CustomShortBlockIndex(permutation)) {
-            try_set(&mut el, "permutation", TagFieldData::CustomShortBlockIndex(permutation));
+            set_required(&mut el, "permutation", TagFieldData::CustomShortBlockIndex(permutation))?;
         }
-        if !try_set(&mut el, "bouding sphere offset", TagFieldData::RealPoint3d(
-            RealPoint3d { x: centre[0], y: centre[1], z: centre[2] },
-        )) {
-            try_set(&mut el, "bounding sphere offset", TagFieldData::RealPoint3d(
-                RealPoint3d { x: centre[0], y: centre[1], z: centre[2] },
-            ));
+        let offset = RealPoint3d { x: centre[0], y: centre[1], z: centre[2] };
+        if !try_set(&mut el, "bouding sphere offset", TagFieldData::RealPoint3d(offset)) {
+            set_required(&mut el, "bounding sphere offset", TagFieldData::RealPoint3d(offset))?;
         }
-        try_set(&mut el, "bounding sphere radius", TagFieldData::Real(radius));
+        set_required(&mut el, "bounding sphere radius", TagFieldData::Real(radius))?;
         set_shape_reference(&mut el, shape.0, shape.1)?;
         Ok(())
     })
@@ -1540,5 +1556,44 @@ mod tests {
             panic!("a box")
         };
         assert!(near(half[2], 0.0164), "thin half {}", half[2]);
+    }
+
+    #[test]
+    fn regions_differing_only_in_case_are_one_region() {
+        let mut jms = yawed_box_jms(40.0, 60.0, 80.0);
+        jms.materials[0].material_name = "(1) default Body".into();
+        jms.materials.push(crate::jms::JmsMaterial {
+            name: "hard_metal_thin".into(),
+            material_name: "(2) default body".into(),
+        });
+        let mut second = jms.boxes[0].clone();
+        second.material = 1;
+        jms.boxes.push(second);
+        let (_, report) = physics_model_from_jms(&jms, &h3_schema(), &PhysicsOptions::default())
+            .expect("a two-box physics_model");
+        assert_eq!(report.regions, 1);
+    }
+
+    /// Halo 3 allows 16 physics regions; a seventeenth is refused rather
+    /// than written past what the game reads.
+    #[test]
+    fn more_regions_than_the_schema_allows_are_refused() {
+        let mut jms = yawed_box_jms(40.0, 60.0, 80.0);
+        let template = jms.boxes[0].clone();
+        jms.materials.clear();
+        jms.boxes.clear();
+        for i in 0..17 {
+            jms.materials.push(crate::jms::JmsMaterial {
+                name: "hard_metal_thin".into(),
+                material_name: format!("({}) default region_{i}", i + 1),
+            });
+            let mut b = template.clone();
+            b.material = i;
+            jms.boxes.push(b);
+        }
+        let Err(err) = physics_model_from_jms(&jms, &h3_schema(), &PhysicsOptions::default()) else {
+            panic!("seventeen regions are refused");
+        };
+        assert!(matches!(err, PhysicsError::BlockFull { ref block, max: 16 } if block == "regions"), "{err}");
     }
 }

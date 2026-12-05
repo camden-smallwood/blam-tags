@@ -2,14 +2,11 @@
 //!
 //! Two layers:
 //!
-//! 1. [`BitmapFormat`] — the subset of the schema's `bitmap_formats`
-//!    enum that maps directly to a DDS pixelformat without a pixel
-//!    decoder pass. Mapping coverage matches TagTool's
-//!    `BitmapDdsFormatDetection` table plus the single-channel and
-//!    16-bit-per-channel formats observed in halo3_mcc /
-//!    haloreach_mcc bitmap corpora. Formats outside this set
-//!    (`dxn_mono_alpha`, `ctx1`, etc.) need a pixel decoder and are
-//!    surfaced via [`BitmapError::FormatNotSupported`].
+//! 1. [`BitmapFormat`] — the schema's `bitmap_formats` options this
+//!    reader knows. Those a DDS header can name are written verbatim;
+//!    the rest (`dxn_mono_alpha`, `ctx1`, etc.) go through
+//!    [`decode`] first. A format name it does not know is
+//!    [`BitmapError::FormatNotSupported`].
 //!
 //! 2. [`Bitmap`] / [`BitmapImage`] — high-level accessors over a
 //!    parsed [`TagFile`], wrapping the `bitmaps[]` block + the
@@ -21,11 +18,10 @@
 //! per 4×4 pixel region. Mips smaller than 4×4 still cost one block.
 //! See [`BitmapFormat::level_bytes`].
 //!
-//! The on-disk pipeline for halo3_mcc / haloreach_mcc bitmaps is
-//! "everything inline" — every observed `.bitmap` carries non-empty
-//! `processed pixel data` and no populated `hardware textures`
-//! resource block. This module is built around that case; cache-paged
-//! bitmaps would need a different code path (out of scope here).
+//! PC/MCC bitmaps keep their pixels inline in `processed pixel data`.
+//! Xbox 360 builds keep them in each image's `hardware textures`
+//! resource instead; those are detiled and byte-swapped through
+//! [`xbox360`] into the same linear layout, whole mip chain included.
 
 use std::io::{Read, Write};
 
@@ -70,25 +66,30 @@ pub enum BitmapError {
     /// Bitmap type isn't 2D / cube / array — 3D textures aren't
     /// modeled yet.
     UnsupportedTextureType(String),
-    /// Phase 2 TIFF writer is 2D-only; cube / array / 3D layouts
-    /// land in Phase 4.
+    /// A bitmap type the TIFF writer has no layout for (3D textures; cube
+    /// maps go to a cross and arrays to a strip).
     TiffLayoutDeferred(String),
     /// Underlying `tiff` crate failure (carries the error string —
     /// we don't expose the crate's error enum publicly to keep our
     /// API surface stable across `tiff` versions).
     Tiff(String),
     Io(std::io::Error),
+    /// A cube face or mip level the image does not have: faces run 0-5,
+    /// levels up to `mipmap_levels() - 1`.
+    NoSuchSurface { face: u32, level: u32 },
 }
 
 impl std::fmt::Display for BitmapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotABitmapTag => write!(f, "tag is not a recognizable bitmap (missing `bitmaps` or `processed pixel data`)"),
-            Self::FormatNotSupported(name) => write!(f, "bitmap format `{name}` is not directly DDS-mappable (needs decoder)"),
+            Self::FormatNotSupported(name) => write!(f, "bitmap format `{name}` is not one this reader knows"),
             Self::PixelSliceOutOfBounds { offset, size, available } =>
                 write!(f, "pixels slice [{offset}..{}] exceeds processed pixel data ({available} bytes)", offset + size),
+            Self::NoSuchSurface { face, level } =>
+                write!(f, "the image has no cube face {face} at mip level {level}"),
             Self::UnsupportedTextureType(name) => write!(f, "bitmap type `{name}` is not supported (only `2D texture`, `cube map`, and `array`)"),
-            Self::TiffLayoutDeferred(kind) => write!(f, "TIFF emission for bitmap type `{kind}` is deferred to Phase 4 (cube cross / array strip layouts)"),
+            Self::TiffLayoutDeferred(kind) => write!(f, "TIFF has no layout for bitmap type `{kind}` (2D, cube maps and arrays are written)"),
             Self::Tiff(msg) => write!(f, "tiff error: {msg}"),
             Self::Io(e) => write!(f, "io error: {e}"),
         }
@@ -130,10 +131,8 @@ pub struct Bitmap<'a> {
     /// for X360, whose pixels are detiled and converted.
     per_image_pixels: Vec<std::borrow::Cow<'a, [u8]>>,
     /// Per-image override of the mipmap level count. `None` means
-    /// trust the tag's `mipmap count` field. `Some(n)` is used when
-    /// we synthesize a different mip layout — currently only set
-    /// for X360 bitmaps where we deliver just the base mip after
-    /// detiling.
+    /// trust the tag's `mipmap count` field. `Some(n)` is the level
+    /// count of the chain an X360 image was converted to.
     per_image_mip_override: Vec<Option<u32>>,
     /// Which engine's p8 palette to decode palettized-normal images with
     /// (Halo 1 and Halo 2 use different tables). Derived from the tag.
@@ -162,8 +161,6 @@ impl<'a> Bitmap<'a> {
     pub fn new(tag: &'a TagFile) -> Result<Self, BitmapError> {
         let root = tag.root();
 
-        let pc_bitmaps = root.field_path("bitmaps").and_then(|f| f.as_block());
-        let xenon_bitmaps = root.field_path("xenon bitmaps").and_then(|f| f.as_block());
         let hardware_textures = root.field_path("hardware textures").and_then(|f| f.as_block());
 
         let shared_pc_pixels = root
@@ -178,16 +175,9 @@ impl<'a> Bitmap<'a> {
         // Choose the metadata block (drives image count + format).
         // X360 mode kicks in when PC pixel data is empty and the
         // X360-specific blocks exist.
-        let use_x360 = shared_pc_pixels.is_empty() && xenon_bitmaps.is_some();
-        let (bitmaps, shared_pixels) = if use_x360 {
-            (xenon_bitmaps.unwrap(), shared_xenon_pixels)
-        } else if let Some(pb) = pc_bitmaps {
-            (pb, shared_pc_pixels)
-        } else if let Some(xb) = xenon_bitmaps {
-            (xb, shared_xenon_pixels)
-        } else {
-            return Err(BitmapError::NotABitmapTag);
-        };
+        let (bitmaps, from_xenon) = image_block(&root).ok_or(BitmapError::NotABitmapTag)?;
+        let use_x360 = from_xenon && shared_pc_pixels.is_empty();
+        let shared_pixels = if from_xenon { shared_xenon_pixels } else { shared_pc_pixels };
 
         let mut per_image_pixels = Vec::with_capacity(bitmaps.len());
         let mut per_image_mip_override: Vec<Option<u32>> = Vec::with_capacity(bitmaps.len());
@@ -550,8 +540,28 @@ fn flags_by_name<T: SchemaEnum, U: TagInt>(holder: &TagStruct<'_>, name: &str) -
     Flags::from_slice(&set)
 }
 
+/// The block that describes a tag's images: `bitmaps[]`, unless the PC
+/// pixel data is empty and there is a `xenon bitmaps[]` (a monolithic Xbox
+/// 360 tag) or there is no `bitmaps[]` at all. The flag is `true` for the
+/// Xbox 360 block. [`Bitmap::new`] and [`BitmapDefinition`] both choose
+/// with this, so the two views of one tag agree on how many images it has.
+fn image_block<'r>(root: &TagStruct<'r>) -> Option<(TagBlock<'r>, bool)> {
+    let pc = root.field_path("bitmaps").and_then(|f| f.as_block());
+    let xenon = root.field_path("xenon bitmaps").and_then(|f| f.as_block());
+    let pc_pixels_empty = root
+        .field_path("processed pixel data")
+        .and_then(|f| f.as_data())
+        .is_none_or(<[u8]>::is_empty);
+    match (pc, xenon) {
+        (_, Some(x)) if pc_pixels_empty => Some((x, true)),
+        (Some(p), _) => Some((p, false)),
+        (None, Some(x)) => Some((x, true)),
+        (None, None) => None,
+    }
+}
+
 fn read_image_defs(root: &TagStruct<'_>) -> Vec<BitmapImageDef> {
-    let Some(block) = root.field("bitmaps").and_then(|f| f.as_block()) else { return Vec::new() };
+    let Some((block, _)) = image_block(root) else { return Vec::new() };
     let mut out = Vec::with_capacity(block.len());
     for i in 0..block.len() {
         let Some(e) = block.element(i) else { continue };
@@ -610,8 +620,8 @@ fn read_usage_overrides(root: &TagStruct<'_>) -> Vec<BitmapUsageOverride> {
 /// Resolve one image's pixel byte slice plus an optional mip-count
 /// override. On X360 builds the bytes come from
 /// `hardware textures[i]/texture resource`, get detiled +
-/// byte-swapped, and the returned override pins the chain to a
-/// single base mip. On PC/MCC they're sliced from the shared
+/// byte-swapped, and the returned override is the level count of the
+/// whole chain converted. On PC/MCC they're sliced from the shared
 /// `processed pixel data` blob at this image's `pixels offset` and
 /// no override is set.
 fn resolve_image_pixels<'a>(
@@ -644,10 +654,10 @@ fn resolve_image_pixels<'a>(
 
 /// How the GPU swapped this format's bytes.
 ///
-/// By component, not by pixel. Every block format is a run of 16-bit words
-/// whatever its pixels are; an uncompressed format swaps by its own component
-/// width. A format with no `block_dims_and_size` cannot be reasoned about and
-/// is left alone.
+/// As the Xenos D3D format's endian field says: 8IN16 for 16-bit and block
+/// formats (every block format is a run of 16-bit words whatever its pixels
+/// are), 8IN32 for 32-bit texels such as `a8r8g8b8`. A format with no
+/// `block_dims_and_size` cannot be reasoned about and is left alone.
 pub fn endian_swap_for(format: BitmapFormat) -> EndianSwap {
     let Some((block_width, _, bytes_per_block)) = format.block_dims_and_size() else {
         return EndianSwap::None;
@@ -863,9 +873,31 @@ pub fn color_plate(tag: &TagFile) -> Result<Option<ColorPlate>, BitmapError> {
         .and_then(|n| n.checked_mul(4))
         .ok_or(BitmapError::PixelSliceOutOfBounds { offset: 0, size: u64::MAX, available: 0 })?;
 
-    // blob = [big-endian u32 uncompressed size][zlib stream].
-    let mut rgba = Vec::with_capacity(expected);
-    ZlibDecoder::new(&blob[4..])
+    let mut rgba = inflate_color_plate(blob, expected)?;
+
+    // Stored ARGB8888 (memory `[B, G, R, A]`) → straight RGBA8.
+    for px in rgba.as_chunks_mut::<4>().0.iter_mut() {
+        px.swap(0, 2);
+    }
+    Ok(Some(ColorPlate { width, height, rgba }))
+}
+
+/// Inflate a color plate blob, `[big-endian u32 uncompressed size][zlib
+/// stream]`, that must come to exactly `expected` bytes. The width and
+/// height are shorts, so `expected` can be gigabytes: room is reserved only
+/// when the stream's own size prefix agrees, and inflation stops one byte
+/// past `expected`, so a stream that would inflate further (a zlib bomb) is
+/// refused by the length check instead of filling memory.
+fn inflate_color_plate(blob: &[u8], expected: usize) -> Result<Vec<u8>, BitmapError> {
+    let (prefix, stream) = blob.split_first_chunk::<4>().ok_or(BitmapError::PixelSliceOutOfBounds {
+        offset: 0,
+        size: expected as u64,
+        available: blob.len() as u64,
+    })?;
+    let declared = u32::from_be_bytes(*prefix) as usize;
+    let mut rgba = Vec::with_capacity(if declared == expected { expected } else { 0 });
+    ZlibDecoder::new(stream)
+        .take(expected as u64 + 1)
         .read_to_end(&mut rgba)
         .map_err(BitmapError::Io)?;
     if rgba.len() != expected {
@@ -875,12 +907,7 @@ pub fn color_plate(tag: &TagFile) -> Result<Option<ColorPlate>, BitmapError> {
             available: rgba.len() as u64,
         });
     }
-
-    // Stored ARGB8888 (memory `[B, G, R, A]`) → straight RGBA8.
-    for px in rgba.as_chunks_mut::<4>().0.iter_mut() {
-        px.swap(0, 2);
-    }
-    Ok(Some(ColorPlate { width, height, rgba }))
+    Ok(rgba)
 }
 
 /// One element of `bitmaps[]` — metadata plus the slice of pixel
@@ -893,12 +920,12 @@ pub struct BitmapImage<'a> {
     pixels: &'a [u8],
     /// `Some(n)` overrides the schema-derived mip count. Set only
     /// when [`Bitmap::new`] synthesized a mip chain shorter than
-    /// what the tag declares (X360 single-mip case).
+    /// what the tag declares (an X360 image's converted chain).
     mip_override: Option<u32>,
     /// Engine p8 palette to use for palettized-normal decode (from the tag).
     p8_palette: P8Palette,
     /// `true` when these pixels came from the tag's Xbox 360 side.
-    /// See [`Bitmap::x360`] — it decides how `dxn` endpoints are read.
+    /// It decides how `dxn` endpoints are read.
     x360: bool,
 }
 
@@ -906,6 +933,15 @@ pub struct BitmapImage<'a> {
 /// Each level holds all six, as `bitmap_cube_map_address` reads them, in a ring
 /// around the Z-up world: `+X +Y -X -Y +Z -Z`.
 const CUBE_FACE_SLOTS: [u32; 6] = [0, 2, 1, 3, 4, 5];
+
+/// Where DirectX face `face` is stored. A face past the sixth is an error:
+/// read as its own slot it would land in the next level's faces.
+fn cube_face_slot(face: u32, level: u32) -> Result<u32, BitmapError> {
+    CUBE_FACE_SLOTS
+        .get(face as usize)
+        .copied()
+        .ok_or(BitmapError::NoSuchSurface { face, level })
+}
 
 /// How a multi-layer image's subresources follow one another in `processed
 /// pixel data`. One order per texture type, which every reader and writer in
@@ -972,7 +1008,7 @@ impl<'a> BitmapImage<'a> {
     /// Total mipmap levels including the base level. The schema's
     /// `mipmap count` excludes the base, so this is `that + 1` —
     /// unless [`Bitmap::new`] overrode the count, which happens
-    /// when we synthesize a shorter chain (e.g. X360 single-mip).
+    /// for the chain an X360 image was converted to.
     pub fn mipmap_levels(&self) -> u32 {
         if let Some(n) = self.mip_override {
             return n;
@@ -1088,7 +1124,7 @@ impl<'a> BitmapImage<'a> {
     /// `+X -X +Y -Y +Z -Z` whatever order the game stores them in.
     pub fn cube_face_bytes(&self, face: u32) -> Result<&'a [u8], BitmapError> {
         let stride = self.format()?.level_bytes(self.width(), self.height());
-        let slot = CUBE_FACE_SLOTS.get(face as usize).copied().unwrap_or(face);
+        let slot = cube_face_slot(face, 0)?;
         self.level_bytes_at(slot as u64 * stride)
     }
 
@@ -1096,13 +1132,16 @@ impl<'a> BitmapImage<'a> {
     /// other, with each level's six faces in [`Self::cube_face_bytes`]' order.
     pub fn cube_face_level_bytes(&self, level: u32, face: u32) -> Result<&'a [u8], BitmapError> {
         let format = self.format()?;
+        if level >= self.mipmap_levels() {
+            return Err(BitmapError::NoSuchSurface { face, level });
+        }
+        let slot = cube_face_slot(face, level)?;
         let side = format::mip_extent;
         let (width, height) = (self.width(), self.height());
         let before: u64 = (0..level)
             .map(|at| format.level_bytes(side(width, at), side(height, at)) * 6)
             .sum();
         let size = format.level_bytes(side(width, level), side(height, level));
-        let slot = CUBE_FACE_SLOTS.get(face as usize).copied().unwrap_or(face);
         let offset = before + slot as u64 * size;
         (offset as usize)
             .checked_add(size as usize)
@@ -1238,12 +1277,12 @@ impl<'a> BitmapImage<'a> {
         Ok(out)
     }
 
-    /// Write this image as a Tool-importable RGBA8 TIFF (Phase 2:
-    /// 2D textures only, mip 0). Decodes the source format to
-    /// straight-RGBA8 first; HDR formats are clamped to `[0, 1]`,
-    /// signed-normalmap formats are biased into the unsigned range.
-    /// Cube / array / 3D bitmaps and BC-compressed formats return
-    /// the appropriate "deferred" / "unsupported" error.
+    /// Write this image as a Tool-importable RGBA8 TIFF of mip 0.
+    /// Decodes the source format to straight-RGBA8 first; HDR formats
+    /// are clamped to `[0, 1]`, signed-normalmap formats are biased into
+    /// the unsigned range. Cube maps are laid out as a cross and arrays
+    /// as a strip; a 3D texture returns
+    /// [`BitmapError::TiffLayoutDeferred`].
     pub fn write_tiff(&self, out: &mut impl Write) -> Result<(), BitmapError> {
         tiff::write_image_tiff(self, out)
     }
@@ -1258,13 +1297,10 @@ impl<'a> BitmapImage<'a> {
     ) -> Result<(), BitmapError> {
         let needs_dx10 = is_array || format.requires_dxt10();
         if needs_dx10 {
-            // Cube + DXT10 uses miscFlag bit 2 + arraySize=6 — no
-            // observed corpus images need it, so we punt for now.
-            if is_cube {
-                return Err(BitmapError::UnsupportedTextureType(format!(
-                    "cube map of `{:?}` requires DXT10 cube + array support", format
-                )));
-            }
+            // `write_dds` decodes a cube whose format needs the DXT10
+            // header before it gets here, and a type is never both cube
+            // and array, so a DXT10 cube cannot arrive.
+            debug_assert!(!is_cube, "a DXT10 cube map reached the DXT10 writer");
             let layers = if is_array { self.layer_count() } else { 1 };
             write_dds_dx10(out, format, self.width(), self.height(), self.mipmap_levels(), layers, bytes)?;
         } else {
@@ -1277,6 +1313,32 @@ impl<'a> BitmapImage<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zlib_blob(declared: u32, payload: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(payload).unwrap();
+        let mut blob = declared.to_be_bytes().to_vec();
+        blob.extend_from_slice(&encoder.finish().unwrap());
+        blob
+    }
+
+    #[test]
+    fn a_seventh_cube_face_is_an_error_not_the_next_level() {
+        assert_eq!(cube_face_slot(2, 0).unwrap(), 1);
+        assert!(matches!(cube_face_slot(6, 1), Err(BitmapError::NoSuchSurface { face: 6, level: 1 })));
+    }
+
+    #[test]
+    fn a_color_plate_that_inflates_past_its_size_is_refused_without_inflating_it_all() {
+        assert_eq!(inflate_color_plate(&zlib_blob(8, &[7; 8]), 8).unwrap(), [7; 8]);
+        // A megabyte of zeros where 8 bytes were promised stops at 9.
+        let err = inflate_color_plate(&zlib_blob(8, &vec![0; 1 << 20]), 8).unwrap_err();
+        assert!(
+            matches!(err, BitmapError::PixelSliceOutOfBounds { size: 8, available: 9, .. }),
+            "{err:?}"
+        );
+        assert!(inflate_color_plate(&[0, 0], 8).is_err());
+    }
 
     /// What the DDS decode fallback writes under an A8R8G8B8 header: the
     /// decoder's RGBA as BGRA, so a pure-red texel stays red in a viewer.

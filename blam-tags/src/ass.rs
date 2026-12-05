@@ -50,6 +50,9 @@ use crate::math::{RealPlane3d, RealPoint3d, RealQuaternion, RealRgbColor, RealVe
 #[derive(Debug)]
 pub enum AssError {
     MissingField(&'static str),
+    /// An instance's bone-group list is not as long as its object's vertices
+    /// need, so Tool would read the following instance's lines as groups.
+    BoneGroupCount { instance: String, listed: usize, needed: usize },
     Io(io::Error),
 }
 
@@ -57,6 +60,10 @@ impl std::fmt::Display for AssError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingField(p) => write!(f, "scenario_structure_bsp is missing required field: {p}"),
+            Self::BoneGroupCount { instance, listed, needed } => write!(
+                f,
+                "instance `{instance}` lists {listed} bone groups, but its object's vertices use {needed}"
+            ),
             Self::Io(e) => write!(f, "ASS write failed: {e}"),
         }
     }
@@ -115,6 +122,27 @@ pub struct AssObject {
     pub xref_filepath: String,
     pub xref_objectname: String,
     pub payload: AssObjectPayload,
+}
+
+impl AssObject {
+    /// How many bone groups an instance of this object lists. A vertex's
+    /// node indices are local to the instance's list, so the list runs to
+    /// the highest index any vertex uses, plus one: Tool's mesh reader
+    /// (`intermediate_scene.cpp`) asserts
+    /// `node_count == maximum_node_index + 1` and then reads that many
+    /// instance node indices. The format
+    /// writes no count in front, so a reader works it out from the object.
+    pub fn bone_group_count(&self) -> usize {
+        let AssObjectPayload::Mesh { vertices, .. } = &self.payload else {
+            return 0;
+        };
+        vertices
+            .iter()
+            .flat_map(|vertex| &vertex.node_set)
+            .filter_map(|&(node, _)| usize::try_from(node).ok())
+            .max()
+            .map_or(0, |highest| highest + 1)
+    }
 }
 
 /// Per-class data carried inline on each ASS OBJECT.
@@ -314,7 +342,14 @@ impl AssFile {
     /// type = triangle strip` enum value.
     pub fn from_scenario_structure_bsp(tag: &TagFile) -> Result<Self, AssError> {
         let root = tag.root();
-        let materials = read_materials(&root)?;
+        // Materials grow as parts naming no sbsp material get the
+        // `default` fallback and as recompile-only categories (portals,
+        // weather, collision) need their own `+portal` / `+weather` /
+        // `@collision` marker materials so Tool.exe re-extracts them into
+        // the right tag blocks. A part's index is checked against the
+        // sbsp's own count, taken before any of those are appended.
+        let mut materials = read_materials(&root)?;
+        let sbsp_materials = materials.len();
 
         let clusters = root.field_path("clusters").and_then(|f| f.as_block())
             .ok_or(AssError::MissingField("clusters"))?;
@@ -380,7 +415,9 @@ impl AssFile {
             if (mesh_idx as usize) >= pmt.len() { continue; }
             let mesh_pmt = pmt.element(mesh_idx as usize).unwrap();
 
-            let object = build_cluster_object(&mesh, &mesh_pmt, &cluster_bounds, false)?;
+            let object = build_cluster_object(
+                &mesh, &mesh_pmt, &cluster_bounds, false, &mut materials, sbsp_materials,
+            )?;
             if object.vertices_len() == 0 { continue; }
             let object_index = objects.len() as i32;
             objects.push(object);
@@ -392,13 +429,6 @@ impl AssFile {
                 ..Default::default()
             });
         }
-        // From here on, materials may grow as we encounter
-        // recompile-only categories (portals, weather, collision)
-        // that need their own `+portal` / `+weather` / `@collision`
-        // marker materials so Tool.exe re-extracts them into the
-        // right tag blocks.
-        let mut materials = materials;
-
         // Cluster portals. Each portal is a convex polygon separating
         // two clusters. To round-trip through Tool.exe we emit each
         // portal as a `+portal`-named MESH so the compiler re-extracts
@@ -476,6 +506,11 @@ impl AssFile {
             } else {
                 -1
             };
+            let comp_count = root
+                .field_path("render geometry/compression info")
+                .and_then(|f| f.as_block())
+                .map(|b| b.len())
+                .unwrap_or(0);
             // `di` addresses the definition block and its object index in step.
             #[allow(clippy::needless_range_loop)]
             for di in 0..defs.len() {
@@ -504,11 +539,6 @@ impl AssFile {
                     // reading bounds out of an empty block hands back an
                     // inverted box, and an odd number of negative spans
                     // mirrors the geometry through the origin.
-                    let comp_count = root
-                        .field_path("render geometry/compression info")
-                        .and_then(|f| f.as_block())
-                        .map(|b| b.len())
-                        .unwrap_or(0);
                     let mesh = meshes.element(mesh_idx as usize).unwrap();
                     let bounds = if (mesh_idx as usize) >= comp_count {
                         CompressionBounds::identity()
@@ -525,7 +555,9 @@ impl AssFile {
                     // safety-net per the H3 Blender Toolset's decoder.
                     let flip_winding = compute_axis_flip(&bounds);
                     let mesh_pmt = pmt.element(mesh_idx as usize).unwrap();
-                    build_cluster_object(&mesh, &mesh_pmt, &bounds, flip_winding)?
+                    build_cluster_object(
+                        &mesh, &mesh_pmt, &bounds, flip_winding, &mut materials, sbsp_materials,
+                    )?
                 };
                 if object.vertices_len() == 0 { continue; }
                 let key = object_content_key(&object);
@@ -800,7 +832,15 @@ impl AssFile {
         // it in the top-level `collision bsp` block.
         if let Some(coll_block) = root.field_path("collision bsp").and_then(|f| f.as_block()) {
             let coll_mat_idx = ensure_special_material(&mut materials, "@collision_only") as i32;
-            let (verts, tris) = build_collision_mesh(&coll_block, coll_mat_idx);
+            // The same edge-ring walk as H3's, so the faces get the same
+            // ring-derived normals rather than all pointing up.
+            let mut verts = Vec::new();
+            let mut tris = Vec::new();
+            for ci in 0..coll_block.len() {
+                if let Some(bsp) = coll_block.element(ci) {
+                    append_collision_surfaces(&bsp, coll_mat_idx, &mut verts, &mut tris);
+                }
+            }
             if !verts.is_empty() {
                 let object_index = objects.len() as i32;
                 objects.push(AssObject {
@@ -1256,6 +1296,21 @@ impl AssFile {
             write_floats(w, &inst.pivot_rotation.to_array())?;
             write_floats(w, &inst.pivot_translation.to_array())?;
             writeln!(w, "{:.10}", inst.pivot_scale)?;
+            // A reader takes exactly as many bone groups as the object's
+            // vertices need, so a list of any other length would misread
+            // everything after it. The groups are instance indices; the
+            // vertices' local indices are no stand-in for them.
+            let needed = usize::try_from(inst.object_index)
+                .ok()
+                .and_then(|i| self.objects.get(i))
+                .map_or(0, AssObject::bone_group_count);
+            if inst.bone_groups.len() != needed {
+                return Err(AssError::BoneGroupCount {
+                    instance: inst.name.clone(),
+                    listed: inst.bone_groups.len(),
+                    needed,
+                });
+            }
             for node_index in &inst.bone_groups {
                 writeln!(w, "{node_index}")?;
             }
@@ -1456,11 +1511,18 @@ fn format_bm_lmres(res: f32) -> String {
     )
 }
 
+/// `sbsp_materials` is how many of `materials` are the sbsp's own. A part
+/// whose `render method index` is NONE or past them gets the `default`
+/// material, as the render_model path does: unchecked, it landed on the
+/// `+portal`, `+weather` or `@collision_only` marker appended after them
+/// and re-imported as that geometry.
 fn build_cluster_object(
     mesh: &TagStruct<'_>,
     mesh_pmt: &TagStruct<'_>,
     bounds: &CompressionBounds,
     flip_winding: bool,
+    materials: &mut Vec<AssMaterial>,
+    sbsp_materials: usize,
 ) -> Result<AssObject, AssError> {
     let raw_v = mesh_pmt.field("raw vertices").and_then(|f| f.as_block());
     let parts = mesh.field("parts").and_then(|f| f.as_block());
@@ -1492,7 +1554,11 @@ fn build_cluster_object(
     let mut tri_pool: Vec<(i32, u32, u32, u32)> = Vec::new();
     for pi in 0..parts.len() {
         let part = parts.element(pi).unwrap();
-        let material_index = part.read_int_any("render method index").unwrap_or(0) as i32;
+        let named = part.read_int_any("render method index").unwrap_or(0);
+        let material_index = match usize::try_from(named) {
+            Ok(i) if i < sbsp_materials => i as i32,
+            _ => ensure_special_material(materials, "default") as i32,
+        };
         // H3 and ODST declare these `short_integer`, so past 32,767 they
         // read back negative; unwrapped, as the index starts are.
         let sub_start = index_count(part.read_int_any("subpart start").unwrap_or(0));
@@ -1695,57 +1761,6 @@ fn build_h2_section_object(section: &TagStruct<'_>, materials_count: usize) -> A
         payload: AssObjectPayload::Mesh { vertices: verts, triangles: tris },
     }
 }
-
-/// Walk a collision-BSP block (one or more BSP elements, each with
-/// `surfaces`/`edges`/`vertices`) into a single merged MESH via the
-/// shared edge-ring walker. Vertices come out in centimeters. Shared
-/// by the H2 sbsp reader; the H3 reader has an equivalent inline walk.
-fn build_collision_mesh(
-    coll_block: &crate::api::TagBlock<'_>,
-    material_index: i32,
-) -> (Vec<AssVertex>, Vec<AssTriangle>) {
-    let mut verts: Vec<AssVertex> = Vec::new();
-    let mut tris: Vec<AssTriangle> = Vec::new();
-    let mut next_index: u32 = 0;
-    for ci in 0..coll_block.len() {
-        let bsp = coll_block.element(ci).unwrap();
-        let surfaces = match bsp.field("surfaces").and_then(|f| f.as_block()) { Some(b) => b, None => continue };
-        let edges = match bsp.field("edges").and_then(|f| f.as_block()) { Some(b) => b, None => continue };
-        let bsp_verts = match bsp.field("vertices").and_then(|f| f.as_block()) { Some(b) => b, None => continue };
-        let edge_cache = crate::geometry::read_edge_rows(&edges);
-        let bsp_points: Vec<RealPoint3d> = (0..bsp_verts.len()).map(|k| {
-            bsp_verts.element(k).unwrap().read_point3d("point") * SCALE
-        }).collect();
-        for si in 0..surfaces.len() {
-            let surface = surfaces.element(si).unwrap();
-            let first_edge = crate::geometry::index_field(&surface, "first edge");
-            if first_edge < 0 { continue; }
-            let polygon = crate::geometry::walk_surface_ring(si as i32, first_edge, &edge_cache);
-            if polygon.len() < 3 { continue; }
-            let base_for_fan = next_index;
-            for &vi in &polygon {
-                let pos = bsp_points.get(vi as usize).copied().unwrap_or(RealPoint3d::ZERO);
-                verts.push(AssVertex {
-                    position: pos,
-                    normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
-                    color: RealRgbColor::default(),
-                    node_set: Vec::new(),
-                    uvs: vec![RealPoint3d::ZERO],
-                });
-            }
-            let n = polygon.len() as u32;
-            for k in 1..n - 1 {
-                tris.push(AssTriangle {
-                    material: material_index,
-                    v: [base_for_fan, base_for_fan + k, base_for_fan + k + 1],
-                });
-            }
-            next_index += n;
-        }
-    }
-    (verts, tris)
-}
-
 
 /// Weather polyhedra → `+weather`-named MESHes. Each polyhedron is a convex
 /// region bounded by planes (`ax+by+cz+d=0`, normal outward, "inside" is
