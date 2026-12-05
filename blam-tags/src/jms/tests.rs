@@ -1,4 +1,4 @@
-use super::four_vector_run;
+use super::physics::four_vector_run;
 use super::ue::section_indices;
 use super::markers::marker_display_name;
 use super::material_slot;
@@ -187,10 +187,10 @@ fn kit_tags(var: &str) -> Option<std::path::PathBuf> {
 fn a_pill_with_no_height_anchors_below_its_centre() {
     use crate::math::RealVector3d;
     let centre = RealVector3d { i: 1.0, j: 2.0, k: 3.0 };
-    let tip = super::pill_anchor(centre, centre, 0.5);
+    let tip = super::physics::pill_anchor(centre, centre, 0.5);
     assert!((tip.i - 1.0).abs() < 1e-6 && (tip.j - 2.0).abs() < 1e-6 && (tip.k - 2.5).abs() < 1e-6, "{tip:?}");
     let top = RealVector3d { i: 1.0, j: 2.0, k: 5.0 };
-    let tip = super::pill_anchor(centre, top, 0.5);
+    let tip = super::physics::pill_anchor(centre, top, 0.5);
     assert!((tip.k - 2.5).abs() < 1e-6, "{tip:?}");
 }
 

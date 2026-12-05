@@ -170,7 +170,7 @@ fn pelican_collision_carries_a_posed_armature() {
 /// Built from the definitions rather than a shipped tag, so it runs anywhere.
 #[test]
 fn a_gen3_physics_sphere_exports_its_radius_and_its_centre() {
-    use super::read_phmo_spheres;
+    use super::physics::read_phmo_spheres;
     use crate::fields::TagFieldData;
     use crate::math::RealVector3d;
     use crate::TagFile;
@@ -239,9 +239,9 @@ fn a_shape_behind_a_list_takes_its_rigid_bodys_node() {
         assert!(try_set_option(&mut reference, "shape type", kind));
         reference.field_mut("shape").unwrap().set(TagFieldData::CustomShortBlockIndex(0)).unwrap();
     }
-    let lookup = super::build_phmo_parent_lookup(&tag.root());
-    assert_eq!(lookup.get(&(super::SHAPE_TYPE_POLYHEDRON, 0)), Some(&3));
-    assert_eq!(lookup.get(&(super::SHAPE_TYPE_LIST, 0)), Some(&3));
+    let lookup = super::physics::build_phmo_parent_lookup(&tag.root());
+    assert_eq!(lookup.get(&(super::physics::SHAPE_TYPE_POLYHEDRON, 0)), Some(&3));
+    assert_eq!(lookup.get(&(super::physics::SHAPE_TYPE_LIST, 0)), Some(&3));
 }
 
 /// H2's Tool builds a box from half the JMS dimensions and takes no
@@ -250,7 +250,7 @@ fn a_shape_behind_a_list_takes_its_rigid_bodys_node() {
 /// extents 0.6, 0.8, 0.1. The rotation columns read straight through.
 #[test]
 fn an_h2_box_exports_its_stored_size_without_a_radius() {
-    use super::read_phmo_h2_boxes;
+    use super::physics::read_phmo_h2_boxes;
     use crate::fields::TagFieldData;
     use crate::math::{RealQuaternion, RealVector3d};
     use crate::TagFile;
