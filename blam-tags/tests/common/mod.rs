@@ -111,18 +111,11 @@ pub fn walk(root: &Path, ext: &str) -> Vec<PathBuf> {
 /// missing, holds no `.jms` or more than one, or the file does not parse.
 pub fn source_jms(tag: &blam_tags::TagFile) -> Option<blam_tags::jms::JmsFile> {
     let info = tag.import_info()?;
-    let files = info.field("files").and_then(|f| f.as_block())?;
-    let mut found: Vec<Vec<u8>> = Vec::new();
-    for file in files.iter() {
-        if !file.read_string("path").unwrap_or_default().to_ascii_lowercase().ends_with(".jms") {
-            continue;
-        }
-        let Some(z) = file.field("zipped data").and_then(|f| f.as_data()) else { continue };
-        let mut out = Vec::new();
-        if std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(z), &mut out).is_ok() {
-            found.push(out);
-        }
-    }
+    let mut found: Vec<Vec<u8>> = blam_tags::import_info::files(&info)?
+        .iter()
+        .filter(|file| file.path.to_ascii_lowercase().ends_with(".jms"))
+        .filter_map(|file| file.decompress().ok())
+        .collect();
     if found.len() != 1 {
         return None;
     }
