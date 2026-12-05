@@ -157,15 +157,17 @@ fn the_validator_accepts_every_decoded_fixture_value() {
     assert!(checked > 0, "no decoded fixture value was validated");
 }
 
-/// Every modeled class tail in the fixtures decodes to values and writes the
-/// same bytes back. This is `roundtrip_tail`'s gate: the corpus example that
-/// ran it over every export is gone, and without this nothing called the
-/// models' writers at all, so a writer could drift from its reader unseen.
-#[test]
-fn every_fixture_modeled_tail_round_trips() {
+/// Call `f` with every fixture export whose class has a tail model and a
+/// non-empty tail: the fixture, export index, class, the tail's bytes and the
+/// model's outcome on `tail_of(original tail)`.
+///
+/// `tail_of` is how the disagreeing cases feed the same gate a damaged span.
+fn for_each_modeled_tail(
+    tail_of: impl Fn(&[u8]) -> Vec<u8>,
+    mut f: impl FnMut(&str, usize, &str, &[u8], &[u8], anyhow::Result<Vec<u8>>),
+) {
     use blam_tags::iostore::object::unversioned::{roundtrip_tail, TailContext};
     let (usmap, classes) = (usmap(), classes());
-    let mut modeled = 0;
     for name in FIXTURES {
         let pkg = load(name);
         for_each_export(&pkg, &usmap, &classes, |i, class, payload, flags, names| {
@@ -174,6 +176,7 @@ fn every_fixture_modeled_tail_round_trips() {
             if parts.tail.is_empty() {
                 return;
             }
+            let tail = tail_of(&parts.tail);
             let ctx = TailContext {
                 bulk_data: &[],
                 origin: payload.len() - parts.tail.len(),
@@ -181,13 +184,160 @@ fn every_fixture_modeled_tail_round_trips() {
                 resolver: None,
                 object_flags: flags,
             };
-            let Some(result) = roundtrip_tail(class, &parts.tail, names, block, ctx) else { return };
-            let out = result.unwrap_or_else(|e| panic!("{name}[{i}] {class}: tail model: {e:#}"));
-            assert_eq!(out, parts.tail, "{name}[{i}] {class}: modeled tail did not re-emit its bytes");
-            modeled += 1;
+            let Some(result) = roundtrip_tail(class, &tail, names, block, ctx) else { return };
+            f(name, i, class, &parts.tail, &tail, result);
         });
     }
-    assert!(modeled > 0, "no fixture export has a modeled tail, so this gate checks nothing");
+}
+
+/// Every modeled class tail in the fixtures decodes to values and writes the
+/// same bytes back. This is `roundtrip_tail`'s gate: the corpus example that
+/// ran it over every export is gone (see
+/// [`every_corpus_modeled_tail_round_trips`] for its replacement), and without
+/// this nothing called the models' writers at all, so a writer could drift
+/// from its reader unseen.
+///
+/// The fixtures reach only the models their classes use; the classes covered
+/// are printed so a run shows what it checked.
+#[test]
+fn every_fixture_modeled_tail_round_trips() {
+    let mut modeled = std::collections::BTreeMap::<String, usize>::new();
+    for_each_modeled_tail(<[u8]>::to_vec, |name, i, class, tail, _, result| {
+        let out = result.unwrap_or_else(|e| panic!("{name}[{i}] {class}: tail model: {e:#}"));
+        assert_eq!(out, tail, "{name}[{i}] {class}: modeled tail did not re-emit its bytes");
+        *modeled.entry(class.to_owned()).or_default() += 1;
+    });
+    eprintln!("modeled tails checked, by class: {modeled:?}");
+    assert!(!modeled.is_empty(), "no fixture export has a modeled tail, so this gate checks nothing");
+}
+
+/// The gate's disagreeing case: a modeled tail with one byte too many must
+/// not pass. A model has to account for every byte of its span, so the extra
+/// byte is either refused ("consumed N of N+1") or dropped from the output;
+/// a gate that let it through would pass a model that stops short.
+#[test]
+fn a_modeled_tail_with_a_trailing_byte_fails_the_gate() {
+    let mut refused = 0;
+    for_each_modeled_tail(
+        |t| {
+            let mut t = t.to_vec();
+            t.push(0x5A);
+            t
+        },
+        |name, i, class, _, damaged, result| {
+            assert!(
+                !matches!(&result, Ok(out) if out == damaged),
+                "{name}[{i}] {class}: a tail with a stray trailing byte still round-tripped"
+            );
+            refused += 1;
+        },
+    );
+    assert!(refused > 0, "no modeled fixture tail was damaged, so this case checks nothing");
+}
+
+/// The other disagreeing case: a modeled tail cut one byte short must not
+/// pass either. The last field cannot be read whole, so the model errors.
+#[test]
+fn a_truncated_modeled_tail_fails_the_gate() {
+    let mut refused = 0;
+    for_each_modeled_tail(
+        |t| t[..t.len() - 1].to_vec(),
+        |name, i, class, _, damaged, result| {
+            assert!(
+                !matches!(&result, Ok(out) if out == damaged),
+                "{name}[{i}] {class}: a tail one byte short still round-tripped"
+            );
+            refused += 1;
+        },
+    );
+    assert!(refused > 0, "no modeled fixture tail was damaged, so this case checks nothing");
+}
+
+/// [`every_fixture_modeled_tail_round_trips`] over a whole Campaign Evolved
+/// install: every export with a tail model and a non-empty tail must re-emit
+/// its tail exactly. The last recorded run (1110fa5) was 884,304 of 884,304.
+///
+/// Needs `CE_PAKS` set to the install's `Meteorite/Content/Paks`; without it
+/// the test says so and passes, because the corpus is 100+ GB and not in CI.
+/// Classes with no model are not counted (`roundtrip_tail` returns `None`).
+#[test]
+fn every_corpus_modeled_tail_round_trips() {
+    use blam_tags::iostore::object::unversioned::{has_schema, roundtrip_tail, TailContext};
+    use blam_tags::iostore::world::World;
+
+    let Some(paks) = std::env::var_os("CE_PAKS") else {
+        eprintln!("skipped: set CE_PAKS to a Campaign Evolved Meteorite/Content/Paks folder to run the corpus tail-model gate");
+        return;
+    };
+    let mut world = World::open(&paks, usmap()).expect("mount CE_PAKS");
+    // Exports of Blueprint-generated classes have no schema until these are
+    // registered, and would be skipped before being counted.
+    world.register_generated_classes();
+    let usmap = world.usmap();
+
+    let (mut checked, mut failed, mut failures) = (0u64, 0u64, Vec::<String>::new());
+    for archive in world.archives() {
+        for entry in archive.entries() {
+            let lower = entry.path.to_ascii_lowercase();
+            if !lower.ends_with(".uasset") && !lower.ends_with(".umap") {
+                continue;
+            }
+            let Ok(bytes) = archive.read(&entry.path) else { continue };
+            let Ok(h) = FZenPackageHeader::deserialize(&mut Cursor::new(&bytes), None, CV, HV, None)
+            else {
+                continue;
+            };
+            let Ok(payloads) = read_payloads(&h, &bytes) else { continue };
+            let names = h.name_map.copy_raw_names();
+            let bulk: Vec<(i64, i64)> =
+                h.bulk_data.iter().map(|x| (x.serial_offset, x.serial_size)).collect();
+            let resolver = world.resolver(&h, &bytes, &names);
+            for (i, ex) in h.export_map.iter().enumerate() {
+                let Some(class) = world.class_key(&h, ex.class_index) else { continue };
+                if !has_schema(&class, usmap) {
+                    continue;
+                }
+                let Ok(parts) = read_export(&payloads[i], &names, usmap, &class, ex.object_flags)
+                else {
+                    continue;
+                };
+                if parts.tail.is_empty() {
+                    continue;
+                }
+                // `URigVM` and `URigHierarchy` write no property block at all.
+                let empty = Default::default();
+                let block = parts.properties().unwrap_or(&empty);
+                let ctx = TailContext {
+                    bulk_data: &bulk,
+                    origin: payloads[i].len() - parts.tail.len(),
+                    usmap,
+                    resolver: Some(&resolver),
+                    object_flags: ex.object_flags,
+                };
+                let Some(result) = roundtrip_tail(&class, &parts.tail, &names, block, ctx) else {
+                    continue;
+                };
+                checked += 1;
+                let failure = match result {
+                    Ok(out) if out == parts.tail => continue,
+                    Ok(out) => format!("{} bytes out of {}", out.len(), parts.tail.len()),
+                    Err(e) => format!("{e:#}"),
+                };
+                failed += 1;
+                if failures.len() < 20 {
+                    failures.push(format!("{}[{i}] {class}: {failure}", h.package_name()));
+                }
+            }
+        }
+    }
+    eprintln!("{checked} modeled corpus tails checked");
+    assert!(checked > 0, "CE_PAKS held no modeled tail, so this gate checked nothing");
+    assert!(
+        failed == 0,
+        "{failed} of {checked} modeled tails did not round trip; the first {}:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 /// A package rebuilt from its own re-encoded exports must be byte-identical,
