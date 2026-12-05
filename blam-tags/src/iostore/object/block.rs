@@ -718,6 +718,56 @@ pub(super) fn zero_value(ty: &PropertyType) -> PropValue {
 }
 
 
+/// Parse an `FUnversionedHeader` from the start of an export's bytes, returning
+/// it and how many bytes it occupied.
+///
+/// The byte-slice form, so callers outside this layer need not know about the
+/// cursor. Note the header is the very first thing in every export that has a
+/// property block, so `bytes` is normally the export itself.
+pub fn parse_header(bytes: &[u8]) -> Result<(Header, usize)> {
+    let (h, used, _) = parse_header_walked(bytes)?;
+    Ok((h, used))
+}
+
+/// As [`parse_header`], also returning the flattened schema length the header
+/// walks over — see `read_header_walked`. `(header, bytes_used, schema_len)`.
+pub fn parse_header_walked(bytes: &[u8]) -> Result<(Header, usize, usize)> {
+    let mut r = Reader::new(bytes, &[]);
+    let (h, walked) = read_header_walked(&mut r)?;
+    Ok((h, r.o, walked))
+}
+
+/// Emit the `FUnversionedHeader` bytes for `header` against a class whose
+/// flattened schema has `schema_len` properties.
+///
+/// Inverse of [`parse_header`]: `emit_header(parse_header(x).0, len) == x` for
+/// every header `FUnversionedHeaderBuilder` produces, which was every
+/// Epic-built header in the shipped corpus when the since-removed
+/// `ce_header_roundtrip` measured it. Headers i343's tools split differently
+/// go through [`HeaderFragment`] instead.
+///
+/// Errors when the present entries are out of schema order or past its end:
+/// the builder walks the schema once, so it would drop them without a word.
+pub fn emit_header(header: &Header, schema_len: usize) -> Result<Vec<u8>> {
+    check_present(&header.present, schema_len)?;
+    Ok(write_header_inner(header, schema_len))
+}
+
+/// Check what [`write_header_inner`] assumes of a header's present entries.
+/// `HeaderBuilder` walks the schema in order, so the entries must be in it,
+/// strictly ascending and inside its length.
+fn check_present(present: &[(usize, bool)], schema_len: usize) -> Result<()> {
+    if present.windows(2).any(|w| w[0].0 >= w[1].0) {
+        bail!("property block entries are not in ascending schema order");
+    }
+    if let Some(&(index, _)) = present.last()
+        && index >= schema_len
+    {
+        bail!("property block entry {index} is past the schema's {schema_len} properties");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1111,56 +1161,6 @@ mod tests {
             props.get("Value")
         );
     }
-}
-
-/// Parse an `FUnversionedHeader` from the start of an export's bytes, returning
-/// it and how many bytes it occupied.
-///
-/// The byte-slice form, so callers outside this layer need not know about the
-/// cursor. Note the header is the very first thing in every export that has a
-/// property block, so `bytes` is normally the export itself.
-pub fn parse_header(bytes: &[u8]) -> Result<(Header, usize)> {
-    let (h, used, _) = parse_header_walked(bytes)?;
-    Ok((h, used))
-}
-
-/// As [`parse_header`], also returning the flattened schema length the header
-/// walks over — see `read_header_walked`. `(header, bytes_used, schema_len)`.
-pub fn parse_header_walked(bytes: &[u8]) -> Result<(Header, usize, usize)> {
-    let mut r = Reader::new(bytes, &[]);
-    let (h, walked) = read_header_walked(&mut r)?;
-    Ok((h, r.o, walked))
-}
-
-/// Emit the `FUnversionedHeader` bytes for `header` against a class whose
-/// flattened schema has `schema_len` properties.
-///
-/// Inverse of [`parse_header`]: `emit_header(parse_header(x).0, len) == x` for
-/// every header `FUnversionedHeaderBuilder` produces, which was every
-/// Epic-built header in the shipped corpus when the since-removed
-/// `ce_header_roundtrip` measured it. Headers i343's tools split differently
-/// go through [`HeaderFragment`] instead.
-///
-/// Errors when the present entries are out of schema order or past its end:
-/// the builder walks the schema once, so it would drop them without a word.
-pub fn emit_header(header: &Header, schema_len: usize) -> Result<Vec<u8>> {
-    check_present(&header.present, schema_len)?;
-    Ok(write_header_inner(header, schema_len))
-}
-
-/// Check what [`write_header_inner`] assumes of a header's present entries.
-/// `HeaderBuilder` walks the schema in order, so the entries must be in it,
-/// strictly ascending and inside its length.
-fn check_present(present: &[(usize, bool)], schema_len: usize) -> Result<()> {
-    if present.windows(2).any(|w| w[0].0 >= w[1].0) {
-        bail!("property block entries are not in ascending schema order");
-    }
-    if let Some(&(index, _)) = present.last()
-        && index >= schema_len
-    {
-        bail!("property block entry {index} is past the schema's {schema_len} properties");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
