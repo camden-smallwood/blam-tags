@@ -98,17 +98,22 @@ impl AnimationName {
         }
 
         // Damage: `… <damage_state> <direction> <region>`.
-        if tokens.len() > 2 && REGIONS.contains(&tokens[tokens.len() - 1].as_str()) {
-            let dir = &tokens[tokens.len() - 2];
-            let dmg = &tokens[tokens.len() - 3];
-            if DIRECTIONS.contains(&dir.as_str()) && DAMAGE_STATES.contains(&dmg.as_str()) {
+        let damage = match tokens.as_slice() {
+            [.., dmg, dir, region] if REGIONS.contains(&region.as_str()) => {
+                Some(DIRECTIONS.contains(&dir.as_str()) && DAMAGE_STATES.contains(&dmg.as_str()))
+            }
+            _ => None,
+        };
+        if let Some(is_damage) = damage {
+            if is_damage {
                 out.state_type = AnimationStateType::Damage;
                 tokens.pop(); // region
                 tokens.pop(); // direction
             }
-        } else if tokens.len() > 2 && tokens.iter().any(|t| t == "2") {
+        } else if tokens.len() > 2
+            && let Some(index_2) = tokens.iter().position(|t| t == "2")
+        {
             // Transition: a `2` separator with tokens on both sides.
-            let index_2 = tokens.iter().position(|t| t == "2").unwrap();
             if index_2 > 0 && index_2 < tokens.len() - 1 {
                 out.state_type = AnimationStateType::Transition;
                 tokens.pop(); // destination_state
@@ -187,18 +192,20 @@ pub fn base_state_candidates(state: &str) -> Vec<String> {
     const MOTION: &[&str] = &["move", "walk", "run", "jog", "locomote", "turn"];
     const DIR: &[&str] = &["front", "right", "left", "back"];
 
-    for index in 0..tokens.len() {
-        if !DIR.contains(&tokens[index]) {
+    for (index, token) in tokens.iter().enumerate() {
+        if !DIR.contains(token) {
             continue;
         }
         // Scan backwards for a motion verb starting the run.
         for start in (0..index).rev() {
-            if !MOTION.contains(&tokens[start]) {
+            let Some(run) = tokens.get(start..=index) else { continue };
+            let Some((&first, rest)) = run.split_first() else { continue };
+            if !MOTION.contains(&first) {
                 continue;
             }
-            add_family(&mut candidates, &tokens[start..=index].join("_"));
-            if tokens[start] == "locomote" && start + 1 < index {
-                add_family(&mut candidates, &tokens[start + 1..=index].join("_"));
+            add_family(&mut candidates, &run.join("_"));
+            if first == "locomote" && start + 1 < index {
+                add_family(&mut candidates, &rest.join("_"));
             }
         }
     }

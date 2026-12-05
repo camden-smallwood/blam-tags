@@ -293,8 +293,9 @@ impl Pose {
         // Trailing held frame — duplicate of the last codec frame's
         // pose, carrying the final accumulated movement (which now
         // includes the last codec frame's delta).
-        if kind.appends_held_frame() {
-            let last_frame = &self.frames[codec_count - 1];
+        if kind.appends_held_frame()
+            && let Some(last_frame) = self.frames.last()
+        {
             let composed = compose(last_frame, accumulated_translation, accumulated_rotation);
             write_frame(writer, skeleton, &composed, version)?;
         }
@@ -333,6 +334,7 @@ fn write_frame<W: std::io::Write>(
 /// Compose a frame of parent-relative transforms into object space, each node
 /// through its chain of parents. A node with no parent, or a parent outside
 /// the frame, is already in object space.
+#[allow(clippy::indexing_slicing, reason = "every index is a node checked to be below frame.len(), and resolved has frame.len() entries")]
 pub(crate) fn object_space_frame(skeleton: &Skeleton, frame: &[NodeTransform]) -> Vec<NodeTransform> {
     let mut resolved: Vec<Option<NodeTransform>> = vec![None; frame.len()];
     // One walk buffer for every node rather than one allocated per node,
@@ -345,7 +347,7 @@ pub(crate) fn object_space_frame(skeleton: &Skeleton, frame: &[NodeTransform]) -
         chain.clear();
         chain.push(index);
         while chain.len() <= frame.len() {
-            let node = *chain.last().unwrap();
+            let Some(&node) = chain.last() else { break };
             let parent = skeleton.nodes.get(node).map_or(-1, |n| n.parent);
             if parent < 0 || parent as usize >= frame.len() || resolved[parent as usize].is_some() {
                 break;

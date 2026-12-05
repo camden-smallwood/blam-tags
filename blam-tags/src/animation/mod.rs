@@ -17,6 +17,12 @@
 //! cumulative-sum) are described on [`SizeLayout`] and in [`codec`],
 //! with the binary references they were verified against.
 
+// Data reaches every reader here, so none of them may end the process on it:
+// a malformed file is an error. Tests may panic; that is how they say no. The
+// source scan in `crate::panic_scan` keeps the rule in the test suite too.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable)]
+#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable))]
+
 pub mod byte_order;
 pub mod classic;
 pub mod resource;
@@ -882,9 +888,9 @@ fn read_h2_data_sizes(anim: &TagStruct<'_>) -> Option<PackedDataSizes> {
         .or_else(|| anim.fields().find_map(|f| f.as_struct()))
     {
         let vals: Vec<i64> = s.fields().filter_map(|f| int_value(&f.value()?)).collect();
-        if vals.len() >= 7 {
-            let (static_flags, animated_flags, movement, pill, static_data, uncompressed, compressed) =
-                (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6]);
+        if let &[static_flags, animated_flags, movement, pill, static_data, uncompressed, compressed, ..] =
+            vals.as_slice()
+        {
             return Some(h2_positional_sizes(static_data, uncompressed, compressed,
                 static_flags, animated_flags, movement, pill));
         }
@@ -1210,5 +1216,15 @@ impl BitArray {
             }
         }
         count as usize
+    }
+}
+
+#[cfg(test)]
+mod never_panics_on_data {
+    /// Product code in this module reports malformed data instead of ending
+    /// the process; a site data cannot reach carries a `data-invariant:` note.
+    #[test]
+    fn nothing_in_this_module_panics_on_data() {
+        crate::panic_scan::assert_module_never_panics("animation", 9);
     }
 }
