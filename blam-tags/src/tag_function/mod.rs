@@ -1320,6 +1320,28 @@ impl BlobFunction {
         })
     }
 
+    /// A new function of `function_type`: a zeroed header (scalar, no flags,
+    /// output range 0..0) and the type's default graph, as
+    /// `c_function_definition_editor::set_function_type` lays one out over a
+    /// cleared definition.
+    pub(crate) fn new(function_type: FunctionType) -> Self {
+        let curve = FunctionCurve::default_for(function_type);
+        let header = TagFunctionHeader {
+            function_type,
+            flags: FunctionFlags(0),
+            color_graph_type: ColorGraphType::Scalar,
+            unused: 0,
+            union_words: [0; 4],
+            exclusion_min: 0.0,
+            exclusion_max: 0.0,
+            compact_size: curve.compact_to_bytes().len() as i32,
+        };
+        let mut function = Self { header, curve, ranged_second: None, editor_data: Vec::new(), raw: Vec::new(), dirty: true };
+        function.raw = function.to_bytes();
+        function.dirty = false;
+        function
+    }
+
     pub fn header(&self) -> &TagFunctionHeader { &self.header }
 
     /// The primary per-type curve (graph 0 / green). Consumers that read the raw
@@ -1566,16 +1588,12 @@ impl BlobFunction {
             return unpack(colors[0]);
         }
         let t = normalized_output.clamp(0.0, 1.0);
-        // Engine indexes the 4-slot m_colors array NON-consecutively: TwoColor
-        // interpolates [0]→[3]; ThreeColor uses [0],[1],[3] (skips [2]); FourColor
-        // [0..3]. A Scalar graph returns grayscale (n,n,n), NOT white.
-        let stops: &[usize] = match h.color_graph_type {
-            ColorGraphType::Scalar => return RealRgbColor { red: t, green: t, blue: t },
-            ColorGraphType::OneColor => &[0],
-            ColorGraphType::TwoColor => &[0, 3],
-            ColorGraphType::ThreeColor => &[0, 1, 3],
-            ColorGraphType::FourColor => &[0, 1, 2, 3],
-        };
+        // Engine indexes the 4-slot m_colors array NON-consecutively (see
+        // `COLOR_SLOTS`). A Scalar graph returns grayscale (n,n,n), NOT white.
+        if h.color_graph_type == ColorGraphType::Scalar {
+            return RealRgbColor { red: t, green: t, blue: t };
+        }
+        let stops = editor::color_slots(h.color_graph_type);
         if stops.len() == 1 {
             return unpack(colors[stops[0]]);
         }
@@ -1607,7 +1625,8 @@ impl BlobFunction {
     /// `header + compact(s) + editor-data trailer` (matching [`Self::parse`]).
     ///
     /// An unmodified function returns its original bytes verbatim (byte-exact
-    /// round-trip). After an edit it rebuilds the header + compact(s) and
+    /// round-trip), and one with only header edits those bytes under the
+    /// edited header. After any other edit it rebuilds the header + compact(s) and
     /// re-appends the editor trailer. For transition/periodic/exponent the
     /// editor mirrors the compact (unless EXCLUSION is set, when the editor
     /// keeps the authored amplitudes), so the trailer is regenerated from the
@@ -1615,7 +1634,15 @@ impl BlobFunction {
     /// maintained by [`crate::tag_function::editor::TagFunctionEditor`] and preserved verbatim here.
     pub fn to_bytes(&self) -> Vec<u8> {
         if !self.dirty && !self.raw.is_empty() {
-            return self.raw.clone();
+            // A header edit (output range, colors, color graph type) is
+            // written over the bytes as read, so the compacts and the
+            // trailer stay exactly as they were. An unedited header is the
+            // bytes it was read from.
+            let mut out = self.raw.clone();
+            if let Some(header) = out.get_mut(..32) {
+                header.copy_from_slice(&self.header.to_bytes());
+            }
+            return out;
         }
         let mut out = self.header.to_bytes().to_vec();
         self.curve.write(Endian::Le, &mut out);
@@ -1697,12 +1724,26 @@ impl BlobFunction {
     /// Set the output range `[min, max]`. A color graph has no output range
     /// (its colors share that storage), so this leaves one unchanged, as the
     /// engine's editor does.
+    ///
+    /// A header edit: the compacts and the trailer are written as read.
     pub fn set_clamp_range(&mut self, min: f32, max: f32) {
         if self.header().color_graph_type != ColorGraphType::Scalar {
             return;
         }
         self.header_mut().set_clamp_range(min, max);
-        self.mark_dirty();
+    }
+
+    /// `math:functions:rescale` (tool 0x140B5DFE0): the output range and both
+    /// exclusion bounds (bytes 4, 8, 20 and 24) times `by`. The tool scales
+    /// those words as floats whatever the graph type, and so does this. A
+    /// header edit, as [`Self::set_clamp_range`] is.
+    pub(crate) fn rescale(&mut self, by: f32) {
+        let header = self.header_mut();
+        let min = header.clamp_range_min() * by;
+        let max = header.clamp_range_max() * by;
+        header.set_clamp_range(min, max);
+        header.exclusion_min *= by;
+        header.exclusion_max *= by;
     }
 
     /// Set the constant scalar value.
@@ -1711,18 +1752,14 @@ impl BlobFunction {
         self.set_clamp_range(value, max);
     }
 
-    /// Set the color-graph type.
+    /// Set the color-graph type. A header edit.
     pub fn set_color_graph_type(&mut self, kind: ColorGraphType) {
         self.header_mut().color_graph_type = kind;
-        self.mark_dirty();
     }
 
-    /// Set one ARGB color slot (0..3).
+    /// Set one ARGB color slot (0..3). A header edit.
     pub fn set_color(&mut self, slot: usize, argb: u32) {
-        if slot < 4 {
-            self.header_mut().set_color(slot, argb);
-            self.mark_dirty();
-        }
+        self.header_mut().set_color(slot, argb);
     }
 
     /// Replace the function type, resetting to a default compact for the
@@ -2335,6 +2372,19 @@ mod tests {
         assert_eq!(swap_function_definition(&big), Some(data));
     }
 
+    /// A header edit writes the header over the bytes as read: an
+    /// over-allocated trailer a rebuild would cut stays as it was.
+    #[test]
+    fn a_header_edit_keeps_the_bytes_after_the_header() {
+        let mut data = linear_blob(0, &[(2.0, 0.5)]);
+        data.extend_from_slice(&[0xcd; 8]);
+        let mut f = BlobFunction::parse(&data).unwrap();
+        f.set_clamp_range(1.0, 3.0);
+        let written = f.to_bytes();
+        assert_eq!(&written[32..], &data[32..]);
+        assert_eq!(BlobFunction::parse(&written).unwrap().header().clamp_range_max(), 3.0);
+    }
+
     #[test]
     fn a_color_graph_keeps_its_stops_and_has_no_output_range() {
         let data = golden_ranged_periodic();
@@ -2376,6 +2426,8 @@ mod tests {
         assert_eq!(f.to_bytes(), data, "unranged periodic byte-exact");
         // Even after an edit the length holds (32+20+20).
         f.set_clamp_range(0.0, 1.0);
+        assert_eq!(f.to_bytes().len(), 72);
+        f.set_flag(FunctionFlags::CYCLIC, true); // and through a rebuild
         assert_eq!(f.to_bytes().len(), 72);
     }
 
@@ -2449,7 +2501,7 @@ mod tests {
         blob.extend(reals([0.0, 0.4, 1.0])); // compact: excluded amplitude
         blob.extend(reals([0.0, 1.0, 1.0])); // editor: authored amplitude
         let mut f = BlobFunction::parse(&blob).unwrap();
-        f.set_clamp_range(0.0, 2.0);
+        f.set_flag(FunctionFlags::CYCLIC, true); // forces the rebuild
         let written = f.to_bytes();
         assert_eq!(written.len(), blob.len());
         assert_eq!(&written[44..56], &reals([0.0, 1.0, 1.0])[..], "the editor is not overwritten by the compact");
@@ -2469,6 +2521,8 @@ mod tests {
         assert_eq!(f.to_bytes(), blob, "untouched, it is the original bytes");
 
         f.set_clamp_range(2.0, 3.0);
+        assert_eq!(&f.to_bytes()[32..], &[1, 2, 3, 4], "a header edit keeps the bytes after the header");
+        f.set_flag(FunctionFlags::CYCLIC, true); // forces the rebuild
         let written = f.to_bytes();
         assert_eq!(&written[32..36], &[1, 2, 3, 4], "the compact follows the header");
         assert_eq!(i32::from_le_bytes(written[28..32].try_into().unwrap()), 4);
@@ -2497,6 +2551,7 @@ mod tests {
         assert!(f.ranged_second.is_none(), "the second graph is inside the kept bytes");
 
         f.set_clamp_range(2.0, 3.0);
+        f.set_flag(FunctionFlags::CYCLIC, true); // forces the rebuild
         let written = f.to_bytes();
         assert_eq!(written.len(), 32 + 256);
         assert_eq!(&written[32..], &compact[..]);

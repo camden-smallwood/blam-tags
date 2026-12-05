@@ -42,16 +42,16 @@ pub const PERIODIC_FUNCTIONS: [&str; 12] = [
 /// Foundation's transition-function option table (numeric index → label).
 pub const TRANSITION_FUNCTIONS: [&str; 4] = ["linear", "early", "very early", "late"];
 
-/// Physical header color-slot mapping per color count (the non-contiguous
-/// layout `byte_140CDE670`): 1→[0], 2→[0,3], 3→[0,1,3], 4→[0,1,2,3].
+/// Which of the four stored colors each color index means, per color graph
+/// type: the non-contiguous layout of `byte_140CDE670` (tool's
+/// `byte_141E412B0`), 1→[0], 2→[0,3], 3→[0,1,3], 4→[0,1,2,3]. Past a type's
+/// color count the table holds zeros.
+const COLOR_SLOTS: [[usize; 4]; 5] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 3, 0, 0], [0, 1, 3, 0], [0, 1, 2, 3]];
+
+/// The physical header slots of a color graph type's colors, in index order
+/// (none for a scalar graph).
 pub(crate) fn color_slots(cgt: ColorGraphType) -> &'static [usize] {
-    match cgt {
-        ColorGraphType::Scalar => &[],
-        ColorGraphType::OneColor => &[0],
-        ColorGraphType::TwoColor => &[0, 3],
-        ColorGraphType::ThreeColor => &[0, 1, 3],
-        ColorGraphType::FourColor => &[0, 1, 2, 3],
-    }
+    &COLOR_SLOTS[cgt as usize][..cgt as usize]
 }
 
 /// Typed parameters of a Periodic graph.
@@ -449,6 +449,13 @@ impl TagFunctionEditor {
             TagFunction::Blob(f) => Some((f.header().clamp_range_min(), f.header().clamp_range_max())),
             TagFunction::H2(f) => Some((f.clamp_range_min(), f.clamp_range_max())),
         }
+    }
+
+    /// `math:functions:rescale`: the output range and both exclusion bounds
+    /// times `by` (see [`BlobFunction::rescale`]). Halo 2 functions refuse.
+    pub(crate) fn rescale(&mut self, by: f32) -> Result<(), FunctionEditError> {
+        self.blob_mut()?.rescale(by);
+        Ok(())
     }
 
     pub fn set_clamp_range(&mut self, min: f32, max: f32) -> Result<(), FunctionEditError> {

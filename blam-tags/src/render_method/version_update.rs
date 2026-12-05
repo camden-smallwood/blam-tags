@@ -9,9 +9,8 @@
 //! Each step falls through to the next, as the game's switch does. Only the
 //! `shader` group has the update; no other render method class runs one.
 
-use crate::tag_function::editor::{ExponentParams, FoundationMasterType, TagFunctionEditor};
-use crate::io::{Endian, slice};
-use crate::tag_function::TagFunction;
+use crate::tag_function::editor::{ExponentParams, FoundationMasterType, FunctionEditError, TagFunctionEditor};
+use crate::tag_function::{BlobFunction, ColorGraphType, FunctionType, TagFunction};
 
 use crate::typed_enums::Enum;
 
@@ -23,13 +22,24 @@ use super::types::{
 /// The version every step leads to.
 pub const SHADER_VERSION: u8 = 9;
 
+/// `function` after `edit` through the function editor; `None` when the
+/// editor refuses it.
+fn edited(
+    function: &TagFunction,
+    edit: impl FnOnce(&mut TagFunctionEditor) -> Result<(), FunctionEditError>,
+) -> Option<TagFunction> {
+    let mut editor = TagFunctionEditor::from_function(function.clone());
+    edit(&mut editor).ok()?;
+    Some(editor.into_function())
+}
+
 /// `c_function_definition_editor::set_function_type(constant)` then
 /// `set_constant(0, value)`: a constant function of `value`.
-fn constant(value: f32) -> Option<TagFunction> {
-    let mut bytes = [0u8; 32];
-    bytes[0] = 1;
-    bytes[4..8].copy_from_slice(&value.to_le_bytes());
-    TagFunction::parse(&bytes).ok()
+fn constant(value: f32) -> TagFunction {
+    let mut editor = TagFunctionEditor::from_function(BlobFunction::new(FunctionType::Constant).into());
+    // A new function is scalar, so it always has an output range to set.
+    let _ = editor.set_clamp_range(value, 0.0);
+    editor.into_function()
 }
 
 /// `c_function_definition::evaluate_scalar` with no inputs.
@@ -38,55 +48,43 @@ fn evaluate(function: &TagFunction) -> f32 {
 }
 
 /// `math:functions:rescale` (tool 0x140B5DFE0): the output range and both
-/// constants times `by`.
+/// exclusion bounds times `by`.
 fn rescaled(function: &TagFunction, by: f32) -> Option<TagFunction> {
-    let mut bytes = function.to_bytes();
-    for at in [4usize, 8, 20, 24] {
-        let value = slice::f32_at(&bytes, at, Endian::Le).ok()?;
-        bytes.get_mut(at..at + 4)?.copy_from_slice(&(value * by).to_le_bytes());
-    }
-    TagFunction::parse(&bytes).ok()
+    edited(function, |editor| editor.rescale(by))
 }
 
-/// `byte_141E412B0`: which of the four stored colors a color index means
-/// under each color graph type.
-const COLOR_SLOTS: [[usize; 4]; 5] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 3, 0, 0], [0, 1, 3, 0], [0, 1, 2, 3]];
-
-fn color(function: &TagFunction, index: usize) -> Option<u32> {
-    let bytes = function.to_bytes();
-    let slot = *COLOR_SLOTS.get(slice::u8_at(&bytes, 2).ok()? as usize)?.get(index)?;
-    slice::u32_at(&bytes, 4 + 4 * slot, Endian::Le).ok()
-}
-
-fn with_color(function: &TagFunction, index: usize, argb: u32) -> Option<TagFunction> {
-    let mut bytes = function.to_bytes();
-    let slot = *COLOR_SLOTS.get(slice::u8_at(&bytes, 2).ok()? as usize)?.get(index)?;
-    bytes.get_mut(4 + 4 * slot..8 + 4 * slot)?.copy_from_slice(&argb.to_le_bytes());
-    TagFunction::parse(&bytes).ok()
-}
-
-fn with_color_graph_type(function: &TagFunction, kind: u8) -> Option<TagFunction> {
-    let mut bytes = function.to_bytes();
-    *bytes.get_mut(2)? = kind;
-    TagFunction::parse(&bytes).ok()
-}
-
-fn function_type(function: &TagFunction) -> u8 {
-    function.to_bytes().first().copied().unwrap_or(0)
+/// The color `get_color(0)` reads: the first stored color under every color
+/// graph type (`byte_141E412B0` maps index 0 to slot 0 in every row, the
+/// scalar one included).
+fn first_color(function: &TagFunction) -> Option<u32> {
+    Some(function.as_blob()?.header().colors()[0])
 }
 
 /// `set_function_type(exponent)`, the function relaid as its editor does.
 fn as_exponent(function: &TagFunction) -> Option<TagFunction> {
-    let mut editor = TagFunctionEditor::from_function(function.clone());
-    editor.set_master_type(FoundationMasterType::Exponent).ok()?;
-    Some(editor.into_function())
+    edited(function, |editor| editor.set_master_type(FoundationMasterType::Exponent))
 }
 
 fn with_exponent(function: &TagFunction, exponent: f32) -> Option<TagFunction> {
-    let mut editor = TagFunctionEditor::from_function(function.clone());
-    let params = editor.exponent_params(0)?;
-    editor.set_exponent_params(0, ExponentParams { exponent: exponent.max(0.0), ..params }).ok()?;
-    Some(editor.into_function())
+    edited(function, |editor| {
+        let params = editor
+            .exponent_params(0)
+            .ok_or(FunctionEditError::InvalidOperation("not an exponent function"))?;
+        editor.set_exponent_params(0, ExponentParams { exponent: exponent.max(0.0), ..params })
+    })
+}
+
+/// The seed of a new `specular_color_by_angle`: a constant made an exponent,
+/// with two colors, both white.
+fn white_two_color_exponent() -> Option<TagFunction> {
+    edited(&constant(0.0), |editor| {
+        editor.set_master_type(FoundationMasterType::Exponent)?;
+        editor.set_color_graph_type(ColorGraphType::TwoColor)?;
+        for index in 0..2 {
+            editor.set_color(index, 0xFFFF_FFFF)?;
+        }
+        Ok(())
+    })
 }
 
 fn kind_of(kind: RenderMethodParameterType) -> Option<Enum<RenderMethodParameterType, i32>> {
@@ -219,7 +217,7 @@ impl RenderMethod {
                     let at = self.find_or_add("analytical_roughness", Real);
                     self.parameters[at].real_parameter = value;
                     self.parameters[at].animated_parameters =
-                        vec![animated(RenderMethodAnimatedParameterType::Value, constant(value))];
+                        vec![animated(RenderMethodAnimatedParameterType::Value, Some(constant(value)))];
                 }
             version = 4;
         }
@@ -233,7 +231,7 @@ impl RenderMethod {
                 let value = existing.as_ref().map_or(self.parameters[at].real_parameter * pi, evaluate);
                 let slot = self.first_function(at);
                 slot.parameter_type = Some(Enum::from_variant(RenderMethodAnimatedParameterType::Value));
-                slot.function = constant(value / pi);
+                slot.function = Some(constant(value / pi));
                 self.parameters[at].animated_parameters.truncate(1);
             }
             version = 5;
@@ -268,7 +266,7 @@ impl RenderMethod {
                     && self.parameters[at].animated_parameters.is_empty() {
                         let value = self.parameters[at].real_parameter;
                         self.parameters[at].animated_parameters =
-                            vec![animated(RenderMethodAnimatedParameterType::Value, constant(value))];
+                            vec![animated(RenderMethodAnimatedParameterType::Value, Some(constant(value)))];
                     }
             }
             version = SHADER_VERSION;
@@ -313,7 +311,7 @@ impl RenderMethod {
                     let at = self.clone_parameter(coefficient, name, Real);
                     if let Some(first) = self.parameters[at].animated_parameters.first_mut() {
                         first.parameter_type = Some(Enum::from_variant(RenderMethodAnimatedParameterType::Value));
-                        first.function = constant(default);
+                        first.function = Some(constant(default));
                     }
                     at
                 }
@@ -324,7 +322,7 @@ impl RenderMethod {
                 }
         }
         if let Some(first) = self.parameters[coefficient].animated_parameters.first_mut() {
-            first.function = constant(1.0);
+            first.function = Some(constant(1.0));
         }
     }
 
@@ -345,7 +343,7 @@ impl RenderMethod {
             let value = first.function.as_ref().map_or(0.0, evaluate);
             let value = if value.max(0.01) >= 2000.0 { 2000.0 } else if value <= 0.01 { 0.01 } else { value };
             let roughness = (value.powf(-0.4551) * 0.553_773).clamp(0.0, 1.0);
-            first.function = constant(roughness);
+            first.function = Some(constant(roughness));
         }
     }
 
@@ -374,21 +372,16 @@ impl RenderMethod {
             Some(at) => at,
             None => {
                 let at = self.find_or_add("specular_color_by_angle", Color);
-                let mut bytes = [0u8; 32];
-                bytes[0] = 1;
-                let seed = TagFunction::parse(&bytes).ok().and_then(|f| as_exponent(&f));
-                let seed = seed.and_then(|f| with_color_graph_type(&f, 2));
-                let seed = (0..4).try_fold(seed, |f, index| Some(f.and_then(|f| with_color(&f, index, 0xFFFF_FFFF))));
                 self.parameters[at].animated_parameters =
-                    vec![animated(RenderMethodAnimatedParameterType::Color, seed.flatten())];
+                    vec![animated(RenderMethodAnimatedParameterType::Color, white_two_color_exponent())];
                 at
             }
         };
         let Some(mut function) = self.parameters[target].animated_parameters.first().and_then(|a| a.function.clone()) else {
             return;
         };
-        let kind = function_type(&function);
-        if kind != 9 && kind != 0 {
+        let kind = function.function_type();
+        if kind != FunctionType::Exponent && kind != FunctionType::Identity {
             function = as_exponent(&function).unwrap_or(function);
         }
         for (index, source) in sources.into_iter().enumerate() {
@@ -397,16 +390,17 @@ impl RenderMethod {
             };
             match index {
                 0 | 1 => {
-                    function = with_color_graph_type(&function, 2).unwrap_or(function);
+                    function = edited(&function, |editor| editor.set_color_graph_type(ColorGraphType::TwoColor))
+                        .unwrap_or(function);
                     // Read only: `first_function` would add an empty
                     // animation to a tint that has none.
                     let color = self.parameters[source]
                         .animated_parameters
                         .first()
                         .and_then(|a| a.function.as_ref())
-                        .and_then(|f| color(f, 0));
+                        .and_then(first_color);
                     if let Some(argb) = color {
-                        function = with_color(&function, index, argb).unwrap_or(function);
+                        function = edited(&function, |editor| editor.set_color(index, argb)).unwrap_or(function);
                     }
                 }
                 _ => {
@@ -430,21 +424,25 @@ impl RenderMethod {
 mod tests {
     use super::*;
 
-    /// A color index past the four a function stores, or a color graph type
-    /// past the table, is no color rather than a panic.
+    /// A color index past a graph type's colors is refused rather than
+    /// written over another color.
     #[test]
-    fn a_color_index_or_graph_type_out_of_range_is_none() {
-        let function = constant(0.5).unwrap();
-        assert_eq!(color(&function, 0), Some(0.5f32.to_bits()));
-        assert_eq!(color(&function, 4), None);
-        assert!(with_color(&function, 4, 0).is_none());
-        let unknown_graph = with_color_graph_type(&function, 9);
-        assert!(unknown_graph.is_none_or(|function| color(&function, 0).is_none()));
+    fn a_color_index_out_of_range_is_refused() {
+        let function = constant(0.5);
+        assert_eq!(first_color(&function), Some(0.5f32.to_bits()));
+        assert!(edited(&function, |editor| editor.set_color(4, 0)).is_none());
+        let two = edited(&function, |editor| editor.set_color_graph_type(ColorGraphType::TwoColor)).unwrap();
+        assert!(edited(&two, |editor| editor.set_color(2, 0)).is_none());
     }
 
     #[test]
     fn a_constant_evaluates_to_its_value() {
-        assert!((evaluate(&constant(0.25).unwrap()) - 0.25).abs() < 1e-6);
-        assert!((evaluate(&rescaled(&constant(0.25).unwrap(), 4.0).unwrap()) - 1.0).abs() < 1e-6);
+        assert!((evaluate(&constant(0.25)) - 0.25).abs() < 1e-6);
+        assert!((evaluate(&rescaled(&constant(0.25), 4.0).unwrap()) - 1.0).abs() < 1e-6);
+        // Laid out as the editor lays a constant out: the value at bytes 4..8.
+        let mut bytes = vec![0u8; 32];
+        bytes[0] = FunctionType::Constant as u8;
+        bytes[4..8].copy_from_slice(&0.25f32.to_le_bytes());
+        assert_eq!(constant(0.25).to_bytes(), bytes);
     }
 }
