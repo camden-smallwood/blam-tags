@@ -2,6 +2,7 @@ use super::*;
 use crate::monolithic::MonolithicCache;
 
 mod conversion;
+mod catalog;
 mod routing;
 mod report;
 mod chain_sweep;
