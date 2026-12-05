@@ -28,6 +28,10 @@
 
 use anyhow::{Result, bail};
 
+use crate::io::limits::count_within;
+use crate::io::slice;
+use crate::io::Endian;
+
 /// How far into the tail the `[Stride][Count]` header is looked for.
 ///
 /// The preamble is not one fixed size: measured across C10, the header sits at
@@ -80,29 +84,22 @@ pub fn read_instance_transforms(tail: &[u8]) -> Result<Vec<InstanceTransform>> {
 /// The instance count declared at `offset`, if an `FMatrix` array header sits
 /// there and the array it describes fits in the tail.
 fn array_header_at(tail: &[u8], offset: usize) -> Option<usize> {
-    let stride = i32::from_le_bytes(tail.get(offset..offset + 4)?.try_into().ok()?);
-    let count = i32::from_le_bytes(tail.get(offset + 4..offset + 8)?.try_into().ok()?);
-    if stride as usize != MATRIX_STRIDE || count < 0 {
+    let stride = slice::i32_at(tail, offset, Endian::Le).ok()?;
+    let count = slice::i32_at(tail, offset.checked_add(4)?, Endian::Le).ok()?;
+    if stride as usize != MATRIX_STRIDE {
         return None;
     }
-    let count = count as usize;
-    let end = offset
-        .checked_add(8)?
-        .checked_add(count.checked_mul(MATRIX_STRIDE)?)?;
-    (end <= tail.len()).then_some(count)
+    count_within(i64::from(count), MATRIX_STRIDE, tail.len().checked_sub(offset + 8)?).ok()
 }
 
 /// Read `count` transforms starting at `at`, or `None` if any of them is not
 /// affine — which is what says these bytes are not the instance array.
 fn read_transforms_at(tail: &[u8], at: usize, count: usize) -> Option<Vec<InstanceTransform>> {
+    let array = slice::bytes(tail, at, count.checked_mul(MATRIX_STRIDE)?).ok()?;
     let mut transforms = Vec::with_capacity(count);
-    for index in 0..count {
-        let start = at + index * MATRIX_STRIDE;
-        let mut matrix = [0f64; 16];
-        for (element, slot) in matrix.iter_mut().enumerate() {
-            let element_at = start + element * 8;
-            *slot = f64::from_le_bytes(tail.get(element_at..element_at + 8)?.try_into().ok()?);
-        }
+    for bytes in array.as_chunks::<MATRIX_STRIDE>().0 {
+        let elements = bytes.as_chunks::<8>().0;
+        let matrix: InstanceTransform = std::array::from_fn(|element| f64::from_le_bytes(elements[element]));
         if !is_affine(&matrix) {
             return None;
         }
@@ -229,6 +226,15 @@ mod tests {
         let mut unscaled_w = placed_at(10.0, 20.0, 30.0);
         unscaled_w[15] = 2.0;
         assert!(read_instance_transforms(&tail_with(&[unscaled_w], &[])).is_err());
+    }
+
+    #[test]
+    fn a_tail_cut_short_at_any_length_is_an_error_not_a_panic() {
+        let tail = tail_with(&[placed_at(1.0, 2.0, 3.0), placed_at(4.0, 5.0, 6.0)], &[]);
+        assert_eq!(read_instance_transforms(&tail).unwrap().len(), 2);
+        for len in 0..tail.len() {
+            assert!(read_instance_transforms(&tail[..len]).is_err(), "cut at {len}");
+        }
     }
 
     #[test]

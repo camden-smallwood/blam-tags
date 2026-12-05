@@ -11,9 +11,11 @@
 
 use anyhow::{bail, Result};
 
+use crate::io::slice;
+use crate::io::Endian;
 use crate::iostore::object::ue_struct::MeshToMeshVertData;
 
-use super::static_mesh::{decode_normal, decode_uv};
+use super::vertex_buffers::{read_position_buffer, MeshReader, TangentUvBuffer};
 
 /// One bone of the mesh's reference skeleton.
 #[derive(Debug, Clone)]
@@ -71,79 +73,8 @@ pub struct SkeletalMesh {
     pub vertices: Vec<SkelVertex>,
 }
 
-struct R<'a> {
-    b: &'a [u8],
-    p: usize,
-}
-impl<'a> R<'a> {
-    fn new(b: &'a [u8], p: usize) -> Self {
-        Self { b, p }
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let s = self.p.checked_add(n).and_then(|end| self.b.get(self.p..end)).ok_or_else(|| {
-            anyhow::anyhow!("skeletal mesh: read past end at {} (+{n})", self.p)
-        })?;
-        self.p += n;
-        Ok(s)
-    }
-    /// A count word, refused when negative. The counts come from package
-    /// data, so a misread one must be an error, not a cast to a huge `usize`
-    /// that a reservation aborts on or a multiply wraps.
-    fn count(&mut self, what: &str) -> Result<usize> {
-        let n = self.i32()?;
-        usize::try_from(n).map_err(|_| anyhow::anyhow!("skeletal mesh: {what} is negative ({n})"))
-    }
-    /// `count` elements of `elem` bytes each, with the product checked.
-    fn take_n(&mut self, count: usize, elem: usize) -> Result<&'a [u8]> {
-        let n = count
-            .checked_mul(elem)
-            .ok_or_else(|| anyhow::anyhow!("skeletal mesh: element run overflows ({count} x {elem})"))?;
-        self.take(n)
-    }
-    /// Whether `count` elements of at least `elem` bytes could still follow:
-    /// the bound a reservation is checked against before it is made.
-    fn fits(&self, count: usize, elem: usize) -> Result<()> {
-        let left = self.b.len().saturating_sub(self.p);
-        if count.checked_mul(elem).is_none_or(|n| n > left) {
-            bail!("skeletal mesh: {count} elements of {elem} bytes do not fit the {left} left");
-        }
-        Ok(())
-    }
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-    fn i16(&mut self) -> Result<i16> {
-        Ok(i16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
-    fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
-    fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn f64(&mut self) -> Result<f64> {
-        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-    fn f32(&mut self) -> Result<f32> {
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    /// `FArchive` serializes `bool` as `int32`.
-    fn boolean(&mut self) -> Result<bool> {
-        Ok(self.i32()? != 0)
-    }
-    fn skip(&mut self, n: usize) -> Result<()> {
-        self.take(n)?;
-        Ok(())
-    }
-    fn peek_i32(&self, off: usize) -> Option<i32> {
-        self.b
-            .get(self.p + off..self.p + off + 4)
-            .map(|s| i32::from_le_bytes(s.try_into().unwrap()))
-    }
-}
+/// The name the reader's errors carry.
+const WHAT: &str = "skeletal mesh";
 
 /// The `USkeletalMesh` export's native tail, and where its `FReferenceSkeleton`
 /// starts inside it.
@@ -186,7 +117,7 @@ fn skeletal_mesh_tail(package_bytes: &[u8], names: &[String], header_size: usize
     let usmap = Usmap::meteorite_shared().ok_or_else(|| anyhow::anyhow!("bundled usmap"))?;
     let tail = read_export(payload, names, usmap, "SkeletalMesh", export.object_flags)?.tail;
 
-    let mut r = R::new(&tail, 0);
+    let mut r = MeshReader::new(&tail, 0, WHAT);
     r.skip(2)?; // FStripDataFlags
     r.skip(56)?; // ImportedBounds: FBoxSphereBounds, LWC doubles
     let materials = r.count("material count")?;
@@ -200,22 +131,23 @@ fn skeletal_mesh_tail(package_bytes: &[u8], names: &[String], header_size: usize
         }
         r.skip(24)?; // FMeshUVChannelInfo: two 32-bit bools and four floats
     }
-    let anchor = r.p;
+    let anchor = r.position();
     Ok((tail, anchor))
 }
 
-/// Decode a modern UE `FPackedNormal` component to `[-1, 1]`.
-///
-/// RenderingObjectVersion::IncreaseNormalPrecision stores the signed-normal
-/// bit pattern directly. Rebias the sign bit before treating it as UNORM;
-/// without this, CE normals point into unrelated octants and look inverted.
 impl SkeletalMesh {
     /// Parse the highest LOD from a `USkeletalMesh` export body. `names` is
     /// the package name map (`FZenPackageHeader::name_map.copy_raw_names()`);
     /// `header_size` is `FZenPackageSummary::header_size` (export data start).
     pub fn from_package(package_bytes: &[u8], names: &[String], header_size: usize) -> Result<Self> {
         let (tail, anchor) = skeletal_mesh_tail(package_bytes, names, header_size)?;
-        let mut r = R::new(&tail, anchor);
+        Self::read_render_data(&tail, anchor, names)
+    }
+
+    /// Read the `FReferenceSkeleton` at `anchor` in the export's native tail
+    /// and the highest LOD's render data after it.
+    fn read_render_data(tail: &[u8], anchor: usize, names: &[String]) -> Result<Self> {
+        let mut r = MeshReader::new(tail, anchor, WHAT);
 
         // FReferenceSkeleton: FMeshBoneInfo[], FTransform[] refpose, TMap.
         let nbones = r.count("bone count")?;
@@ -352,32 +284,9 @@ impl SkeletalMesh {
         }
         let _ = idx_elem;
 
-        // FPositionVertexBuffer
-        let _pos_stride = r.i32()?;
-        let _pos_numverts = r.i32()?;
-        let pos_elem = r.count("position element size")?;
-        let pos_count = r.count("position count")?;
-        if pos_elem != 12 {
-            bail!("unexpected position element size {pos_elem}");
-        }
-        let positions: Vec<[f32; 3]> = r
-            .take_n(pos_count, 12)?
-            .as_chunks::<12>().0.iter()
-            .map(|p| [0, 4, 8].map(|o| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]])))
-            .collect();
-
-        // FStaticMeshVertexBuffer (tangents + UVs)
-        r.skip(2)?; // FStripDataFlags
-        let num_uv = r.count("UV channel count")?;
-        let _vb_numverts = r.i32()?;
-        let _full_uv = r.boolean()?;
-        let high_tangent = r.boolean()?;
-        let tan_elem = r.count("tangent element size")?;
-        let tan_count = r.count("tangent count")?;
-        let tan_data = r.take_n(tan_count, tan_elem)?;
-        let uv_elem = r.count("UV element size")?;
-        let uv_count = r.count("UV count")?;
-        let uv_data = r.take_n(uv_count, uv_elem)?;
+        // FPositionVertexBuffer, then FStaticMeshVertexBuffer (tangents + UVs).
+        let positions = read_position_buffer(&mut r)?;
+        let tangents_uvs = TangentUvBuffer::read(&mut r)?;
 
         // FSkinWeightVertexBuffer
         r.skip(2)?; // FStripDataFlags
@@ -398,7 +307,7 @@ impl SkeletalMesh {
         let sw_data = r.take_n(sw_count, sw_elem)?;
 
         // Assemble vertices.
-        let nverts = pos_count;
+        let nverts = positions.len();
         let idx_bytes = if use16_idx { 2 } else { 1 };
         let wt_bytes = if use16_wt { 2 } else { 1 };
         let stride = sw_maxinfl.saturating_mul(idx_bytes + wt_bytes);
@@ -409,10 +318,13 @@ impl SkeletalMesh {
             // Normal from tangent Z (second FPackedNormal / FPackedRGBA16N),
             // and UV from the first set: both bounds-checked by the shared
             // decoders, so a short buffer is an error rather than a panic.
-            let normal = decode_normal(tan_data, v, tan_elem, high_tangent)
-                .ok_or_else(|| anyhow::anyhow!("skeletal mesh: vertex {v} past the tangent buffer"))?;
-            let uv = decode_uv(uv_data, v * num_uv, uv_elem)
-                .ok_or_else(|| anyhow::anyhow!("skeletal mesh: vertex {v} past the UV buffer"))?;
+            let normal = tangents_uvs
+                .normal(v)
+                .ok_or_else(|| anyhow::anyhow!("{WHAT}: vertex {v} past the tangent buffer"))?;
+            let uv = v
+                .checked_mul(tangents_uvs.num_uv)
+                .and_then(|item| tangents_uvs.uv(item))
+                .ok_or_else(|| anyhow::anyhow!("{WHAT}: vertex {v} past the UV buffer"))?;
             // Skin influences via the owning section's bone map.
             let sec = section_of(&sections, v as u32);
             let influences = decode_influences(
@@ -449,18 +361,14 @@ fn decode_influences(
     for i in 0..maxinfl {
         let idx_off = base.saturating_add(i.saturating_mul(idx_bytes));
         let wt_off = base.saturating_add(maxinfl.saturating_mul(idx_bytes)).saturating_add(i.saturating_mul(wt_bytes));
-        if wt_off.saturating_add(wt_bytes) > sw.len() || idx_off.saturating_add(idx_bytes) > sw.len() {
-            break;
-        }
-        let local = if idx_bytes == 2 {
-            u16::from_le_bytes([sw[idx_off], sw[idx_off + 1]])
-        } else {
-            sw[idx_off] as u16
-        };
+        let local = if idx_bytes == 2 { slice::u16_at(sw, idx_off, Endian::Le) } else { slice::u8_at(sw, idx_off).map(u16::from) };
         let raw_w = if wt_bytes == 2 {
-            u16::from_le_bytes([sw[wt_off], sw[wt_off + 1]]) as f32 / 65535.0
+            slice::u16_at(sw, wt_off, Endian::Le).map(|w| w as f32 / 65535.0)
         } else {
-            sw[wt_off] as f32 / 255.0
+            slice::u8_at(sw, wt_off).map(|w| w as f32 / 255.0)
+        };
+        let (Ok(local), Ok(raw_w)) = (local, raw_w) else {
+            break;
         };
         if raw_w <= 0.0 {
             continue;
@@ -489,27 +397,78 @@ mod tests {
         };
         assert!(section_of(std::slice::from_ref(&section), u32::MAX).is_some_and(|s| s.base_vertex == u32::MAX - 1));
         let bytes = (-5i32).to_le_bytes();
-        let mut r = R::new(&bytes, 0);
+        let mut r = MeshReader::new(&bytes, 0, WHAT);
         assert!(r.count("bone count").is_err());
-        let r = R::new(&[0u8; 8], 0);
+        let r = MeshReader::new(&[0u8; 8], 0, WHAT);
         assert!(r.fits(usize::MAX, 2).is_err());
         assert!(r.fits(4, 2).is_ok());
     }
 
+    /// A one-bone, one-triangle LOD in the layout `read_render_data` reads,
+    /// from the reference skeleton to the skin weights.
+    fn one_triangle_render_data() -> Vec<u8> {
+        let mut b = Vec::new();
+        let i32s = |b: &mut Vec<u8>, words: &[i32]| words.iter().for_each(|w| b.extend(w.to_le_bytes()));
+        let f32s = |b: &mut Vec<u8>, words: &[f32]| words.iter().for_each(|w| b.extend(w.to_le_bytes()));
+        // FReferenceSkeleton: one bone, one float FTransform, a one-entry map.
+        i32s(&mut b, &[1, 0, 0, -1, 1]);
+        f32s(&mut b, &[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 1.0, 1.0, 1.0]);
+        i32s(&mut b, &[1, 0, 0, 0]);
+        // bCooked, NumLODs, then LOD 0: strip flags, not cooked out, inlined,
+        // no required bones. (One would put the section count, 1, eighty
+        // bytes past the pose, where the reader would take the pose's
+        // transforms for double-precision ones.)
+        i32s(&mut b, &[0, 1]);
+        b.extend([0, 0]);
+        i32s(&mut b, &[0, 1, 0]);
+        // One section: rigid class (no duplicated-vertex arrays), material 0,
+        // one triangle over vertices 0..3, a one-slot bone map.
+        i32s(&mut b, &[1]);
+        b.extend([0, 1, 0, 0]);
+        i32s(&mut b, &[0, 1, 0]);
+        b.push(0);
+        i32s(&mut b, &[0, 0, 0, 0, 1]);
+        b.extend([0, 0]);
+        i32s(&mut b, &[3, 1]);
+        b.extend([0; 2 + 20]);
+        i32s(&mut b, &[0]);
+        // No active bones, buffer size, then the streamed data: 16-bit indices.
+        i32s(&mut b, &[0, 0]);
+        b.extend([0, 0, 2]);
+        i32s(&mut b, &[2, 3]);
+        [0u16, 1, 2].iter().for_each(|i| b.extend(i.to_le_bytes()));
+        // Positions.
+        i32s(&mut b, &[12, 3, 12, 3]);
+        f32s(&mut b, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        // Tangents (two packed normals each) and half-float UVs.
+        b.extend([0, 0]);
+        i32s(&mut b, &[1, 3, 0, 0, 8, 3]);
+        b.extend([0, 0, 0, 0, 0, 0, 0x7f, 0].repeat(3));
+        i32s(&mut b, &[4, 3]);
+        b.extend([0u8; 12]);
+        // Skin weights: one 8-bit influence per vertex, fully weighted.
+        b.extend([0, 0]);
+        i32s(&mut b, &[0, 1, 1, 3, 0, 0, 2, 3]);
+        b.extend([0, 255].repeat(3));
+        b
+    }
+
     #[test]
-    fn modern_packed_normals_rebase_the_signed_bit_pattern() {
-        let low_positive_x = [0, 0, 0, 0, 0x7f, 0, 0, 0];
-        let normal = decode_normal(&low_positive_x, 0, 8, false).unwrap();
-        assert!(normal[0] > 0.999);
-        assert!(normal[1].abs() < 0.01 && normal[2].abs() < 0.01);
-
-        let mut high_positive_x = [0u8; 16];
-        high_positive_x[8..10].copy_from_slice(&0x7fffu16.to_le_bytes());
-        let normal = decode_normal(&high_positive_x, 0, 16, true).unwrap();
-        assert!(normal[0] > 0.999);
-        assert!(normal[1].abs() < 0.001 && normal[2].abs() < 0.001);
-
-        let low_negative_x = [0, 0, 0, 0, 0x80, 0, 0, 0];
-        assert!(decode_normal(&low_negative_x, 0, 8, false).unwrap()[0] < -0.999);
+    fn a_skeletal_lod_cut_short_at_any_length_is_an_error_not_a_panic() {
+        let names = ["root".to_owned()];
+        let data = one_triangle_render_data();
+        let mesh = SkeletalMesh::read_render_data(&data, 0, &names).expect("the whole LOD reads");
+        assert_eq!(mesh.bones.len(), 1);
+        assert_eq!(mesh.bones[0].name, "root");
+        assert_eq!(mesh.bones[0].rest_translation, [1.0, 2.0, 3.0]);
+        assert_eq!(mesh.indices, [0, 1, 2]);
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.vertices[1].position, [1.0, 0.0, 0.0]);
+        assert!(mesh.vertices[0].normal[2] > 0.999, "{:?}", mesh.vertices[0].normal);
+        assert_eq!(mesh.vertices[2].influences.len(), 1);
+        assert_eq!(mesh.vertices[2].influences[0].weight, 1.0);
+        for len in 0..data.len() {
+            assert!(SkeletalMesh::read_render_data(&data[..len], 0, &names).is_err(), "cut at {len}");
+        }
     }
 }

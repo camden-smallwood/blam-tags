@@ -11,4 +11,5 @@ pub mod skeletal_mesh;
 pub mod static_mesh;
 pub mod tag_package;
 pub mod texture2d;
+mod vertex_buffers;
 pub mod wwise_event;

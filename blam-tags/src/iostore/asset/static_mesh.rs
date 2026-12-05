@@ -13,7 +13,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{bail, Result};
-use half::f16;
+
+use super::vertex_buffers::{read_position_buffer, MeshReader, TangentUvBuffer};
+use crate::io::slice;
+use crate::io::Endian;
 
 /// One vertex of a static render mesh.
 #[derive(Debug, Clone)]
@@ -33,53 +36,8 @@ pub struct StaticMesh {
     pub vertices: Vec<StaticVertex>,
 }
 
-struct R<'a> {
-    b: &'a [u8],
-    p: usize,
-}
-impl<'a> R<'a> {
-    fn new(b: &'a [u8], p: usize) -> Self {
-        Self { b, p }
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let s = self
-            .p
-            .checked_add(n)
-            .and_then(|end| self.b.get(self.p..end))
-            .ok_or_else(|| anyhow::anyhow!("static mesh: read past end at {} (+{n})", self.p))?;
-        self.p += n;
-        Ok(s)
-    }
-    /// A count word: the file's `int32`, refused when negative rather than
-    /// cast to a near-`usize::MAX` that a reservation or a multiply would
-    /// then act on.
-    fn count(&mut self, what: &str) -> Result<usize> {
-        let n = self.i32()?;
-        usize::try_from(n).map_err(|_| anyhow::anyhow!("static mesh: {what} is negative ({n})"))
-    }
-    /// `count` elements of `elem` bytes each, with the product checked.
-    fn take_n(&mut self, count: usize, elem: usize) -> Result<&'a [u8]> {
-        let n = count
-            .checked_mul(elem)
-            .ok_or_else(|| anyhow::anyhow!("static mesh: element run overflows ({count} x {elem})"))?;
-        self.take(n)
-    }
-
-    fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    /// `FArchive` serializes `bool` as `int32`.
-    fn boolean(&mut self) -> Result<bool> {
-        Ok(self.i32()? != 0)
-    }
-    fn skip(&mut self, n: usize) -> Result<()> {
-        self.take(n)?;
-        Ok(())
-    }
-}
-
 fn i32_at(b: &[u8], o: usize) -> Option<i32> {
-    b.get(o..o + 4).map(|s| i32::from_le_bytes(s.try_into().unwrap()))
+    slice::i32_at(b, o, Endian::Le).ok()
 }
 
 /// Find an `FPositionVertexBuffer` header: `[12][N][12][N]` with `N` a plausible
@@ -87,19 +45,17 @@ fn i32_at(b: &[u8], o: usize) -> Option<i32> {
 /// the offset of the `Stride` field (buffer start). Scans from `from`.
 fn find_position_buffer(b: &[u8], from: usize) -> Option<usize> {
     let mut o = from;
-    while o + 16 < b.len() {
+    while o.saturating_add(16) < b.len() {
         if i32_at(b, o) == Some(12) && i32_at(b, o + 8) == Some(12)
             && let (Some(n1), Some(n2)) = (i32_at(b, o + 4), i32_at(b, o + 12))
                 && n1 == n2 && (1..=4_000_000).contains(&n1) {
                     let n = n1 as usize;
                     // Need N*12 bytes of data after the 16-byte header.
-                    if o + 16 + n * 12 <= b.len() {
+                    if slice::table_end(o + 16, n, 12, b.len()).is_ok() {
                         // Sanity: first up-to-8 floats finite and within ±1e6.
                         let sane = (0..(n.min(8) * 3)).all(|i| {
-                            let f = f32::from_le_bytes(
-                                b[o + 16 + i * 4..o + 20 + i * 4].try_into().unwrap(),
-                            );
-                            f.is_finite() && f.abs() < 1.0e6
+                            slice::f32_at(b, o + 16 + i * 4, Endian::Le)
+                                .is_ok_and(|f| f.is_finite() && f.abs() < 1.0e6)
                         });
                         if sane {
                             return Some(o);
@@ -190,48 +146,24 @@ impl StaticMesh {
     }
 
     fn read_from(body: &[u8], anchor: usize) -> Result<Self> {
-        let mut r = R::new(body, anchor);
+        let mut r = MeshReader::new(body, anchor, "static mesh");
 
-        // FPositionVertexBuffer: Stride(=12), NumVertices, [elem=12, count, data].
-        let _stride = r.i32()?;
-        let _num = r.i32()?;
-        let pos_elem = r.count("position element size")?;
-        let pos_count = r.count("position count")?;
-        if pos_elem != 12 {
-            bail!("position element size {pos_elem} != 12");
-        }
-        // Taken whole first, so a misanchored count is refused by the bytes
-        // that are there rather than reserved for.
-        let positions: Vec<[f32; 3]> = r
-            .take_n(pos_count, 12)?
-            .as_chunks::<12>().0.iter()
-            .map(|p| [0, 4, 8].map(|o| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]])))
-            .collect();
-
-        // FStaticMeshVertexBuffer: strip(2) + numUV + numVerts + fullUV + highTangent
-        // + tangent bulk + UV bulk.
-        r.skip(2)?;
-        let num_uv = r.count("UV channel count")?;
-        let _vb_numverts = r.i32()?;
-        let _full_uv = r.boolean()?;
-        let high_tangent = r.boolean()?;
-        let tan_elem = r.count("tangent element size")?;
-        let tan_count = r.count("tangent count")?;
+        // FPositionVertexBuffer, then FStaticMeshVertexBuffer (tangents + UVs).
+        let positions = read_position_buffer(&mut r)?;
+        let pos_count = positions.len();
+        let tangents_uvs = TangentUvBuffer::read(&mut r)?;
         // The decoders read exactly these shapes: two FPackedNormals (8) or
         // two FPackedRGBA16Ns (16), and half or full float UVs. Anything else
         // is a false anchor, refused here so the caller tries the next one,
         // rather than decoded past the end of the buffer.
+        let TangentUvBuffer { num_uv, high_tangent, tan_elem, tan_count, uv_elem, uv_count, .. } = tangents_uvs;
         let want_tan_elem = if high_tangent { 16 } else { 8 };
         if tan_count != pos_count || tan_elem != want_tan_elem {
             bail!("tangent buffer mismatch (count {tan_count} vs {pos_count}, elem {tan_elem})");
         }
-        let tan_data = r.take_n(tan_count, tan_elem)?;
-        let uv_elem = r.count("UV element size")?;
-        let uv_count = r.count("UV count")?;
         if Some(uv_count) != pos_count.checked_mul(num_uv.max(1)) || !matches!(uv_elem, 4 | 8) {
             bail!("uv buffer mismatch (count {uv_count}, verts {pos_count}, numUV {num_uv})");
         }
-        let uv_data = r.take_n(uv_count, uv_elem)?;
 
         // FColorVertexBuffer: strip(2) + Stride + NumVertices; bulk only if non-empty.
         r.skip(2)?;
@@ -249,9 +181,12 @@ impl StaticMesh {
         // Assemble vertices.
         let mut vertices = Vec::with_capacity(pos_count);
         for (v, &position) in positions.iter().enumerate() {
-            let normal = decode_normal(tan_data, v, tan_elem, high_tangent)
+            let normal = tangents_uvs
+                .normal(v)
                 .ok_or_else(|| anyhow::anyhow!("vertex {v} past the tangent buffer"))?;
-            let uv = decode_uv(uv_data, v * num_uv.max(1), uv_elem)
+            let uv = v
+                .checked_mul(num_uv.max(1))
+                .and_then(|item| tangents_uvs.uv(item))
                 .ok_or_else(|| anyhow::anyhow!("vertex {v} past the UV buffer"))?;
             vertices.push(StaticVertex { position, normal, uv });
         }
@@ -739,7 +674,7 @@ fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u
 /// `FRawStaticIndexBuffer`: `bool b32Bit` (as `int32`) then the index storage
 /// as a raw byte bulk array `[ElementSize=1][Num=byteCount][bytes]`. Index width
 /// (2 or 4) comes from `b32Bit`; validated against the vertex count.
-fn read_index_buffer(r: &mut R, num_verts: usize) -> Result<Vec<u32>> {
+fn read_index_buffer(r: &mut MeshReader, num_verts: usize) -> Result<Vec<u32>> {
     let b32 = r.boolean()?;
     let elem = r.count("index element size")?;
     let count = r.count("index count")?;
@@ -750,107 +685,23 @@ fn read_index_buffer(r: &mut R, num_verts: usize) -> Result<Vec<u32>> {
     if total_bytes == 0 || total_bytes % (width * 3) != 0 || total_bytes > 240_000_000 {
         bail!("implausible index buffer (b32 {b32}, elem {elem}, count {count})");
     }
-    let num = total_bytes / width;
     let data = r.take(total_bytes)?;
-    let mut out = Vec::with_capacity(num);
-    for i in 0..num {
-        let idx = if width == 2 {
-            u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]) as u32
-        } else {
-            u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap())
-        };
-        if idx as usize >= num_verts {
-            bail!("index {idx} out of range (verts {num_verts})");
-        }
-        out.push(idx);
-    }
-    Ok(out)
-}
-
-fn packed_component(b: u8) -> f32 {
-    // Modern UE stores the SNORM bit pattern; rebias the sign bit before
-    // unpacking it as UNORM (RenderingObjectVersion::IncreaseNormalPrecision).
-    ((b ^ 0x80) as f32 / 127.5) - 1.0
-}
-
-/// Vertex `v`'s normal (tangent Z) from a static or skeletal mesh's tangent
-/// buffer of `elem`-byte entries, or `None` when the entry is not inside it.
-///
-/// Shared by both mesh readers. The entry is bounds-checked rather than
-/// indexed: the buffer is found by a heuristic anchor, and a false one must be
-/// an error the caller can retry past, not a panic.
-pub(super) fn decode_normal(tan: &[u8], v: usize, elem: usize, high: bool) -> Option<[f32; 3]> {
-    let base = v.checked_mul(elem)?;
-    if high {
-        // FPackedRGBA16N: TangentX(8) + TangentZ(8), each 4×u16 → [-1,1].
-        let z = tan.get(base.checked_add(8)?..base.checked_add(14)?)?;
-        let c = |o: usize| ((u16::from_le_bytes([z[o], z[o + 1]]) ^ 0x8000) as f32 / 32767.5) - 1.0;
-        Some(normalize([c(0), c(2), c(4)]))
+    // `total_bytes` is a whole number of triangles of `width`-byte indices,
+    // so the chunks cover the data exactly.
+    let indices: Vec<u32> = if width == 2 {
+        data.as_chunks::<2>().0.iter().map(|&b| u32::from(u16::from_le_bytes(b))).collect()
     } else {
-        // FPackedNormal: TangentX(4) + TangentZ(4), each 4×u8.
-        let z = tan.get(base.checked_add(4)?..base.checked_add(7)?)?;
-        Some(normalize([packed_component(z[0]), packed_component(z[1]), packed_component(z[2])]))
+        data.as_chunks::<4>().0.iter().map(|&b| u32::from_le_bytes(b)).collect()
+    };
+    if let Some(idx) = indices.iter().find(|&&idx| idx as usize >= num_verts) {
+        bail!("index {idx} out of range (verts {num_verts})");
     }
-}
-
-/// UV `item` from a buffer of `elem`-byte entries (4: two halves, otherwise
-/// two floats), or `None` when the entry is not inside it.
-pub(super) fn decode_uv(uv: &[u8], item: usize, elem: usize) -> Option<[f32; 2]> {
-    let base = item.checked_mul(elem)?;
-    if elem == 4 {
-        let b = uv.get(base..base.checked_add(4)?)?;
-        Some([f16::from_le_bytes([b[0], b[1]]).to_f32(), f16::from_le_bytes([b[2], b[3]]).to_f32()])
-    } else {
-        let b = uv.get(base..base.checked_add(8)?)?;
-        Some([
-            f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-        ])
-    }
-}
-
-fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 1e-6 {
-        [v[0] / len, v[1] / len, v[2] / len]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    Ok(indices)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn modern_packed_normals_rebase_the_signed_bit_pattern() {
-        let low_positive_x = [0, 0, 0, 0, 0x7f, 0, 0, 0];
-        let normal = decode_normal(&low_positive_x, 0, 8, false).unwrap();
-        assert!(normal[0] > 0.999);
-        assert!(normal[1].abs() < 0.01 && normal[2].abs() < 0.01);
-
-        let mut high_positive_x = [0u8; 16];
-        high_positive_x[8..10].copy_from_slice(&0x7fffu16.to_le_bytes());
-        let normal = decode_normal(&high_positive_x, 0, 16, true).unwrap();
-        assert!(normal[0] > 0.999);
-        assert!(normal[1].abs() < 0.001 && normal[2].abs() < 0.001);
-    }
-
-    /// A vertex whose tangent or UV entry is not inside its buffer is a
-    /// miss, not a slice past the end.
-    #[test]
-    fn a_vertex_past_its_buffers_decodes_to_none_not_a_panic() {
-        let tangents = [0u8; 8];
-        assert!(decode_normal(&tangents, 0, 8, false).is_some());
-        assert!(decode_normal(&tangents, 1, 8, false).is_none());
-        assert!(decode_normal(&tangents, 0, 4, false).is_some(), "the low path reads bytes 4..7");
-        assert!(decode_normal(&tangents, 0, 8, true).is_none(), "the high path needs 14 bytes");
-        assert!(decode_normal(&tangents, usize::MAX, 8, false).is_none());
-        let uvs = [0u8; 8];
-        assert!(decode_uv(&uvs, 1, 4).is_some());
-        assert!(decode_uv(&uvs, 2, 4).is_none());
-        assert!(decode_uv(&uvs, 1, 8).is_none());
-    }
 
     /// A misanchored buffer whose counts are negative is refused before
     /// anything is reserved or multiplied.
@@ -862,6 +713,40 @@ mod tests {
         }
         let error = StaticMesh::read_from(&body, 0).unwrap_err();
         assert!(error.to_string().contains("negative"), "{error}");
+    }
+
+    /// One triangle's `FStaticMeshLODResources` vertex and index buffers, in
+    /// the order `read_from` reads them from its anchor.
+    fn one_triangle_buffers() -> Vec<u8> {
+        let mut b = Vec::new();
+        let i32s = |b: &mut Vec<u8>, words: &[i32]| words.iter().for_each(|w| b.extend(w.to_le_bytes()));
+        i32s(&mut b, &[12, 3, 12, 3]);
+        for p in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            b.extend(p.to_le_bytes());
+        }
+        b.extend([0, 0]);
+        i32s(&mut b, &[1, 3, 0, 0, 8, 3]);
+        b.extend([0, 0, 0, 0, 0, 0, 0x7f, 0].repeat(3));
+        i32s(&mut b, &[4, 3]);
+        b.extend([0u8; 12]);
+        // An empty colour buffer, then 16-bit indices as a byte bulk array.
+        b.extend([0, 0]);
+        i32s(&mut b, &[0, 0, 0, 1, 6]);
+        [0u16, 1, 2].iter().for_each(|i| b.extend(i.to_le_bytes()));
+        b
+    }
+
+    #[test]
+    fn a_static_lod_cut_short_at_any_length_is_an_error_not_a_panic() {
+        let data = one_triangle_buffers();
+        let mesh = StaticMesh::from_package(&data, 0).expect("the whole LOD reads");
+        assert_eq!(mesh.indices, [0, 1, 2]);
+        assert_eq!(mesh.vertices[2].position, [0.0, 1.0, 0.0]);
+        assert!(mesh.vertices[0].normal[2] > 0.999, "{:?}", mesh.vertices[0].normal);
+        for len in 0..data.len() {
+            assert!(StaticMesh::read_from(&data[..len], 0).is_err(), "cut at {len}");
+            assert!(StaticMesh::from_package(&data[..len], 0).is_err(), "cut at {len}");
+        }
     }
 
     #[test]

@@ -545,6 +545,141 @@ pub(crate) mod slice {
         })
     }
 
+    /// The `N` bytes at `offset` in `data`, with every byte past the end (or
+    /// at an offset too large to add up) read as zero.
+    ///
+    /// For formats whose own reader over-reads by design, such as Nanite's
+    /// page decoder, which fetches whole dwords at a page's last bytes. Use
+    /// [`bytes_at`] everywhere a short read is an error.
+    #[inline]
+    pub(crate) fn bytes_at_zero_filled<const N: usize>(data: &[u8], offset: usize) -> [u8; N] {
+        let mut bytes = [0u8; N];
+        if let Some(tail) = data.get(offset..) {
+            let len = tail.len().min(N);
+            bytes[..len].copy_from_slice(&tail[..len]);
+        }
+        bytes
+    }
+
+    /// A read position in a byte slice, for formats laid out as a run of
+    /// fields rather than at fixed offsets. Every read is checked: one that
+    /// runs past the end is [`OutOfBounds`] and leaves the position where it
+    /// was.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Cursor<'a> {
+        data: &'a [u8],
+        at: usize,
+        endian: Endian,
+    }
+
+    impl<'a> Cursor<'a> {
+        /// A cursor at `at` in `data`, reading scalars in `endian`.
+        pub(crate) fn new(data: &'a [u8], at: usize, endian: Endian) -> Self {
+            Self { data, at, endian }
+        }
+
+        /// Where the next read starts.
+        pub(crate) fn position(&self) -> usize {
+            self.at
+        }
+
+        /// How many bytes are left after the position.
+        pub(crate) fn remaining(&self) -> usize {
+            self.data.len().saturating_sub(self.at)
+        }
+
+        /// The next `size` bytes.
+        #[inline]
+        pub(crate) fn take(&mut self, size: usize) -> Result<&'a [u8], OutOfBounds> {
+            let range = range(self.at, size, self.data.len())?;
+            self.at = range.end;
+            Ok(&self.data[range])
+        }
+
+        /// The next `count` entries of `stride` bytes, as one run.
+        pub(crate) fn take_table(&mut self, count: usize, stride: usize) -> Result<&'a [u8], OutOfBounds> {
+            let end = table_end(self.at, count, stride, self.data.len())?;
+            self.take(end - self.at)
+        }
+
+        /// Steps over the next `size` bytes.
+        pub(crate) fn skip(&mut self, size: usize) -> Result<(), OutOfBounds> {
+            self.take(size).map(drop)
+        }
+
+        /// The next `N` bytes.
+        #[inline]
+        pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], OutOfBounds> {
+            let bytes = bytes_at(self.data, self.at)?;
+            self.at += N;
+            Ok(bytes)
+        }
+
+        /// The next byte.
+        #[inline]
+        pub(crate) fn u8(&mut self) -> Result<u8, OutOfBounds> {
+            Ok(self.array::<1>()?[0])
+        }
+
+        /// The next `u16`.
+        #[inline]
+        pub(crate) fn u16(&mut self) -> Result<u16, OutOfBounds> {
+            let value = u16_at(self.data, self.at, self.endian)?;
+            self.at += 2;
+            Ok(value)
+        }
+
+        /// The next `i16`.
+        #[inline]
+        pub(crate) fn i16(&mut self) -> Result<i16, OutOfBounds> {
+            Ok(self.u16()? as i16)
+        }
+
+        /// The next `u32`.
+        #[inline]
+        pub(crate) fn u32(&mut self) -> Result<u32, OutOfBounds> {
+            let value = u32_at(self.data, self.at, self.endian)?;
+            self.at += 4;
+            Ok(value)
+        }
+
+        /// The next `i32`.
+        #[inline]
+        pub(crate) fn i32(&mut self) -> Result<i32, OutOfBounds> {
+            Ok(self.u32()? as i32)
+        }
+
+        /// The next `f32`.
+        #[inline]
+        pub(crate) fn f32(&mut self) -> Result<f32, OutOfBounds> {
+            Ok(f32::from_bits(self.u32()?))
+        }
+
+        /// The next `u64`.
+        #[inline]
+        pub(crate) fn u64(&mut self) -> Result<u64, OutOfBounds> {
+            let value = u64_at(self.data, self.at, self.endian)?;
+            self.at += 8;
+            Ok(value)
+        }
+
+        /// The next `f64`.
+        #[inline]
+        pub(crate) fn f64(&mut self) -> Result<f64, OutOfBounds> {
+            Ok(f64::from_bits(self.u64()?))
+        }
+
+        /// The `i32` `offset` bytes past the position, without moving it.
+        pub(crate) fn peek_i32(&self, offset: usize) -> Result<i32, OutOfBounds> {
+            let at = self.at.checked_add(offset).ok_or(OutOfBounds {
+                offset: usize::MAX,
+                size: 4,
+                length: self.data.len(),
+            })?;
+            i32_at(self.data, at, self.endian)
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -578,6 +713,41 @@ pub(crate) mod slice {
             assert_eq!(table_end(0, 2, 4, 8), Ok(8));
             assert_eq!(table_end(0, 3, 4, 8), Err(OutOfBounds { offset: 0, size: 12, length: 8 }));
             assert_eq!(table_end(0, usize::MAX, 4, 8), Err(OutOfBounds { offset: 0, size: usize::MAX, length: 8 }));
+        }
+
+        #[test]
+        fn zero_filled_reads_pad_past_the_end_instead_of_failing() {
+            let data = [1u8, 2, 3];
+            assert_eq!(bytes_at_zero_filled::<4>(&data, 0), [1, 2, 3, 0]);
+            assert_eq!(bytes_at_zero_filled::<4>(&data, 2), [3, 0, 0, 0]);
+            assert_eq!(bytes_at_zero_filled::<4>(&data, 3), [0; 4]);
+            assert_eq!(bytes_at_zero_filled::<2>(&data, usize::MAX), [0; 2]);
+        }
+
+        #[test]
+        fn a_cursor_reads_in_order_and_refuses_a_read_past_the_end_without_moving() {
+            let mut data = Vec::new();
+            data.push(7u8);
+            data.extend(0x1234u16.to_be_bytes());
+            data.extend((-2i32).to_be_bytes());
+            data.extend(1.5f32.to_be_bytes());
+            data.extend(0.25f64.to_be_bytes());
+            data.extend([9, 9]);
+            let mut cursor = Cursor::new(&data, 0, Endian::Be);
+            assert_eq!(cursor.u8(), Ok(7));
+            assert_eq!(cursor.peek_i32(2), Ok(-2));
+            assert_eq!(cursor.u16(), Ok(0x1234));
+            assert_eq!(cursor.i32(), Ok(-2));
+            assert_eq!(cursor.f32(), Ok(1.5));
+            assert_eq!(cursor.f64(), Ok(0.25));
+            assert_eq!(cursor.remaining(), 2);
+            assert_eq!(cursor.u32(), Err(OutOfBounds { offset: 19, size: 4, length: 21 }));
+            assert_eq!(cursor.position(), 19, "a failed read leaves the position");
+            assert_eq!(cursor.take_table(usize::MAX, 2).map(<[u8]>::len), Err(OutOfBounds { offset: 19, size: usize::MAX, length: 21 }));
+            assert_eq!(cursor.take_table(1, 2), Ok(&[9u8, 9][..]));
+            assert!(cursor.u8().is_err() && cursor.skip(1).is_err());
+            assert!(cursor.peek_i32(usize::MAX).is_err());
+            assert_eq!(cursor.skip(0), Ok(()));
         }
     }
 }
