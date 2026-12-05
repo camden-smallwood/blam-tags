@@ -272,6 +272,27 @@ struct Mesh {
     parts: Vec<(i16, Vec<[u32; 3]>)>,
 }
 
+/// A JMS vertex as the welder sees it, the importer's own conversion:
+/// positions times `scale` (the welder's tolerances are in world units), V
+/// flipped (here rather than at encode time, so the welder compares what
+/// the tag will store), and the influences the tag can hold (at most four,
+/// the heaviest, summing to 1, zero weights dropped; the welder makes them
+/// canonical as tool does).
+pub fn weld_vertex(v: &crate::jms::JmsVertex, scale: f32) -> WeldVertex {
+    WeldVertex {
+        position: RealPoint3d { x: v.position.x * scale, y: v.position.y * scale, z: v.position.z * scale },
+        normal: v.normal,
+        texcoords: v.uvs.iter().map(|t| RealPoint2d { x: t.x, y: 1.0 - t.y }).collect(),
+        influences: crate::render_model::heaviest_four_influences(
+            v.node_sets.iter().map(|&(node, weight)| (i32::from(node), weight)),
+        )
+        .into_iter()
+        .map(|(node, weight)| (i16::from(node), weight))
+        .collect(),
+        color: v.color,
+    }
+}
+
 /// Build a `render_model` tag from a JMS scene.
 pub fn render_model_from_jms(
     jms: &JmsFile,
@@ -366,30 +387,7 @@ pub fn render_model_from_jms(
     // ---- weld -------------------------------------------------------
     // Scale first: the tolerances are in world units.
     let s = opts.scale;
-    let source: Vec<WeldVertex> = copy_source
-        .iter()
-        .map(|&i| {
-            let v = &jms.vertices[i as usize];
-            WeldVertex {
-                position: RealPoint3d { x: v.position.x * s, y: v.position.y * s, z: v.position.z * s },
-                normal: v.normal,
-                // V is flipped on the way in, and it is flipped here rather
-                // than at encode time so the welder compares what the tag
-                // will actually store.
-                texcoords: v.uvs.iter().map(|t| RealPoint2d { x: t.x, y: 1.0 - t.y }).collect(),
-                // As the tag can hold them: at most four, the heaviest,
-                // summing to 1, with zero weights dropped. The welder makes
-                // them canonical as tool does.
-                influences: crate::render_model::heaviest_four_influences(
-                    v.node_sets.iter().map(|&(node, weight)| (i32::from(node), weight)),
-                )
-                .into_iter()
-                .map(|(node, weight)| (i16::from(node), weight))
-                .collect(),
-                color: v.color,
-            }
-        })
-        .collect();
+    let source: Vec<WeldVertex> = copy_source.iter().map(|&i| weld_vertex(&jms.vertices[i as usize], s)).collect();
 
     let extent = {
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
