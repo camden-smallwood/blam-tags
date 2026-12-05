@@ -2091,10 +2091,7 @@ fn write_nodes(tag: &mut TagFile, jms: &JmsFile) -> R<()> {
         for (i, node) in jms.nodes.iter().enumerate() {
             let idx = block.add_element();
             let mut el = block.element_mut(idx).expect("just added");
-            try_set(&mut el, "name", string_id(&node.name.to_ascii_lowercase()));
-            try_set(&mut el, "parent node", TagFieldData::ShortBlockIndex(node.parent));
-            try_set(&mut el, "next sibling node", TagFieldData::ShortBlockIndex(sibling[i]));
-            try_set(&mut el, "first child node", TagFieldData::ShortBlockIndex(first_child[i]));
+            crate::tag_writer::set_model_node_links(&mut el, node, i, &first_child, &sibling);
         }
         Ok(())
     })
