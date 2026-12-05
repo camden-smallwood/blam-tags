@@ -242,6 +242,8 @@ pub mod curve;
 pub mod editor;
 pub mod h2;
 pub use h2::{H2Function, H2FunctionError};
+#[cfg(test)]
+mod corpus_tests;
 
 // ---------------------------------------------------------------------------
 // Byte order
