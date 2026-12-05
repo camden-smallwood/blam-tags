@@ -1255,6 +1255,7 @@ mod tests {
             include_str!("tail_models/skeletal_mesh.rs"),
             include_str!("tail_models/audio.rs"),
             include_str!("tail_models/animation.rs"),
+            include_str!("tail_models/reflection.rs"),
         ] {
             check_citations(src, &["TailContext", "Result2", "TailPiece", "TailValue"]);
         }
