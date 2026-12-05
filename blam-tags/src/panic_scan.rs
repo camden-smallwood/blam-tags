@@ -10,9 +10,11 @@
 //!
 //! A site that data cannot reach says so with a `data-invariant:` comment on
 //! its line or the line above, naming where the value came from. Test code is
-//! exempt: everything after a file's first `#[cfg(test)]` line, files named
-//! `tests.rs`, `tests/` folders, and modules their parent declares under
-//! `#[cfg(test)]`.
+//! exempt: the item each `#[cfg(test)]` line marks (a `mod x;` declaration or
+//! a braced item, to its closing brace), files named `tests.rs`, `tests/`
+//! folders, and modules their parent declares under `#[cfg(test)]`. Product
+//! code after a test item is still read: cutting the file at its first
+//! `#[cfg(test)]` skipped everything below an early `mod corpus_tests;`.
 
 use std::path::Path;
 
@@ -90,9 +92,12 @@ fn scan_dir(root: &Path, dir: &Path, scan: &mut PanicScan) {
         }
         let source = std::fs::read_to_string(&path).expect("the source is readable");
         scan.files += 1;
-        let body = source.split("\n#[cfg(test)]").next().unwrap_or("");
-        let lines: Vec<&str> = body.lines().collect();
+        let lines: Vec<&str> = source.lines().collect();
+        let product = product_lines(&lines);
         for (index, line) in lines.iter().enumerate() {
+            if !product[index] {
+                continue;
+            }
             let code = line.split("//").next().unwrap_or("");
             let Some(pattern) = FORBIDDEN.iter().find(|p| code.contains(**p)) else {
                 continue;
@@ -110,6 +115,47 @@ fn scan_dir(root: &Path, dir: &Path, scan: &mut PanicScan) {
             }
         }
     }
+}
+
+/// Which of a file's lines are product code: every line except the items
+/// marked `#[cfg(test)]`. A marked item ends at its first line ending in `;`
+/// when no brace opened before it (a `mod tests;` declaration or a `use`),
+/// otherwise where its braces balance. An item whose braces never balance
+/// runs to the end of the file, as the old whole-tail cut did.
+fn product_lines(lines: &[&str]) -> Vec<bool> {
+    let mut product = vec![true; lines.len()];
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index].trim() != "#[cfg(test)]" {
+            index += 1;
+            continue;
+        }
+        let mut depth: i64 = 0;
+        let mut opened = false;
+        let mut end = lines.len();
+        for (offset, line) in lines[index..].iter().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for ch in code.chars() {
+                match ch {
+                    '{' => {
+                        depth += 1;
+                        opened = true;
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if offset > 0 && ((opened && depth <= 0) || (!opened && code.trim_end().ends_with(';'))) {
+                end = index + offset + 1;
+                break;
+            }
+        }
+        for flag in &mut product[index..end] {
+            *flag = false;
+        }
+        index = end;
+    }
+    product
 }
 
 #[cfg(test)]
@@ -144,5 +190,24 @@ mod tests {
         assert_eq!(scan.marked, 1);
         assert_eq!(scan.unmarked.len(), 1, "{:?}", scan.unmarked);
         assert!(scan.unmarked[0].contains("reader.rs:1: .unwrap()"), "{:?}", scan.unmarked);
+    }
+
+    /// Product code below a `#[cfg(test)]` item is still read. Cutting the
+    /// file at its first `#[cfg(test)]` (the old rule) passed both of these
+    /// unwraps, so this case disagrees with it.
+    #[test]
+    fn product_code_after_a_test_item_is_still_scanned() {
+        let lines: Vec<&str> = "#[cfg(test)]\n\
+             mod corpus_tests;\n\
+             fn a(x: Option<u8>) -> u8 { x.unwrap() }\n\
+             #[cfg(test)]\n\
+             mod tests {\n\
+                 fn d() { panic!() }\n\
+             }\n\
+             fn b(x: Option<u8>) -> u8 { x.unwrap() }\n"
+            .lines()
+            .collect();
+        let product = product_lines(&lines);
+        assert_eq!(product, [false, false, true, false, false, false, false, true]);
     }
 }
