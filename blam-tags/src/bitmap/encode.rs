@@ -16,66 +16,28 @@ use super::format::BitmapFormat;
 /// and anything with no fixed byte width. A caller that gets `None` has to keep
 /// the pixels in the format they arrived in and say so.
 pub fn pack_from_rgba8(format: BitmapFormat, rgba: &[u8]) -> Option<Vec<u8>> {
+    use super::decode::{
+        pack_a8, pack_a8r8g8b8, pack_a8y8, pack_ay8, pack_g8b8, pack_r8, pack_v8u8, pack_x8r8g8b8, pack_y8,
+    };
     use BitmapFormat::*;
-    let pixels = rgba.len() / 4;
-    let px = |i: usize| -> [u8; 4] {
-        let o = i * 4;
-        [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
-    };
-    // Rec. 601 luma, for an RGB colour going into one luminance channel. The
-    // weights sum to 256, so a decoded grey (`y, y, y`) packs back to `y`.
-    let luma = |p: [u8; 4]| -> u8 {
-        ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8
-    };
-    let mut out = Vec::with_capacity(pixels * 4);
-    match format {
-        A8 => out.extend((0..pixels).map(|i| px(i)[3])),
-        Y8 => out.extend((0..pixels).map(|i| luma(px(i)))),
-        // The decoder puts the byte in red alone.
-        R8 => out.extend((0..pixels).map(|i| px(i)[0])),
-        // One channel read as both luminance and alpha; the decoder writes it
-        // to all four, so any one of them recovers it.
-        Ay8 => out.extend((0..pixels).map(|i| px(i)[3])),
-        A8y8 => {
-            for i in 0..pixels {
-                let p = px(i);
-                out.push(luma(p));
-                out.push(p[3]);
-            }
-        }
-        // A signed two-channel normal map, memory `[U, V]`. The decoder maps
-        // -128..127 onto 0..255 and puts U in red, V in green, so this is the
-        // same shift back in memory order.
-        V8u8 => {
-            for i in 0..pixels {
-                let p = px(i);
-                out.push(p[0].wrapping_sub(128));
-                out.push(p[1].wrapping_sub(128));
-            }
-        }
-        // Unsigned, memory `[B, G]`; the decoder copies both unbiased.
-        G8b8 => {
-            for i in 0..pixels {
-                let p = px(i);
-                out.push(p[2]);
-                out.push(p[1]);
-            }
-        }
-        A8r8g8b8 => {
-            for i in 0..pixels {
-                let p = px(i);
-                out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
-            }
-        }
-        X8r8g8b8 => {
-            for i in 0..pixels {
-                let p = px(i);
-                out.extend_from_slice(&[p[2], p[1], p[0], 0xFF]);
-            }
-        }
+    Some(match format {
+        A8 => pack_pixels(rgba, pack_a8),
+        Y8 => pack_pixels(rgba, pack_y8),
+        R8 => pack_pixels(rgba, pack_r8),
+        Ay8 => pack_pixels(rgba, pack_ay8),
+        A8y8 => pack_pixels(rgba, pack_a8y8),
+        V8u8 => pack_pixels(rgba, pack_v8u8),
+        G8b8 => pack_pixels(rgba, pack_g8b8),
+        A8r8g8b8 => pack_pixels(rgba, pack_a8r8g8b8),
+        X8r8g8b8 => pack_pixels(rgba, pack_x8r8g8b8),
         _ => return None,
-    }
-    Some(out)
+    })
+}
+
+/// Pack every whole RGBA8 texel of `rgba` through `pack`, the inverse of the
+/// format's texel decoder in [`super::decode`].
+fn pack_pixels<const N: usize>(rgba: &[u8], pack: fn([u8; 4]) -> [u8; N]) -> Vec<u8> {
+    rgba.as_chunks::<4>().0.iter().flat_map(|texel| pack(*texel)).collect()
 }
 
 /// Re-pack one whole mip chain from `source` format into `target`.
@@ -144,6 +106,52 @@ mod tests {
             let packed = pack_from_rgba8(format, &rgba).unwrap_or_else(|| panic!("{format:?} packs"));
             assert_eq!(packed, stored, "{format:?} did not round-trip");
         }
+    }
+
+    /// Every format this packs, packed from a 4×4 gradient and decoded again,
+    /// gives back the gradient through the format's channel mask: the channels
+    /// it stores come back as they went in, and the ones it does not are the
+    /// decoder's documented constants. A packer that is not its decoder's
+    /// inverse (a swapped channel, a missing bias) fails here even where
+    /// `decode(pack(decode(bytes)))` cannot see it.
+    #[test]
+    fn decoding_a_packed_gradient_gives_back_its_masked_channels() {
+        use BitmapFormat::*;
+        let (width, height) = (4u32, 4u32);
+        let gradient: Vec<u8> = (0..width * height)
+            .flat_map(|i| {
+                let i = i as u8;
+                [i * 16, 255 - i * 16, i * 9 + 7, 255 - i * 5]
+            })
+            .collect();
+        let luma = |[r, g, b, _]: [u8; 4]| ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8;
+        let normal_z = |r: u8, g: u8| {
+            decode_to_rgba8(V8u8, 1, 1, &[r.wrapping_sub(128), g.wrapping_sub(128)], P8Palette::Halo2).unwrap()[2]
+        };
+        let masks: [(BitmapFormat, &dyn Fn([u8; 4]) -> [u8; 4]); 9] = [
+            (A8, &|[_, _, _, a]| [255, 255, 255, a]),
+            (Y8, &|p| { let y = luma(p); [y, y, y, 255] }),
+            (R8, &|[r, _, _, _]| [r, 0, 0, 255]),
+            (Ay8, &|[_, _, _, a]| [a, a, a, a]),
+            (A8y8, &|p| { let y = luma(p); [y, y, y, p[3]] }),
+            (V8u8, &|[r, g, _, _]| [r, g, normal_z(r, g), 255]),
+            (G8b8, &|[_, g, b, _]| [0, g, b, 255]),
+            (A8r8g8b8, &|p| p),
+            (X8r8g8b8, &|[r, g, b, _]| [r, g, b, 255]),
+        ];
+        for (format, mask) in masks {
+            let packed = pack_from_rgba8(format, &gradient).unwrap_or_else(|| panic!("{format:?} packs"));
+            assert_eq!(packed.len(), format.level_bytes(width, height) as usize, "{format:?}");
+            let decoded = decode_to_rgba8(format, width, height, &packed, P8Palette::Halo2).unwrap();
+            let expected: Vec<u8> = gradient.as_chunks::<4>().0.iter().flat_map(|p| mask(*p)).collect();
+            assert_eq!(decoded, expected, "{format:?}");
+        }
+        // Every format with a packer is in the list above.
+        let packable = crate::bitmap::decode::every_format()
+            .into_iter()
+            .filter(|format| pack_from_rgba8(*format, &gradient).is_some())
+            .count();
+        assert_eq!(packable, masks.len());
     }
 
     /// A cube is level-major, and its slices are cut that way: each face of

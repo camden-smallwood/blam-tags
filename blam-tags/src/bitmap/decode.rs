@@ -50,41 +50,41 @@ pub fn decode_to_rgba8(
     use BitmapFormat::*;
     match format {
         // 8-bit single-channel
-        A8 => decode_a8(input, &mut out),
-        Y8 => decode_y8(input, &mut out),
-        R8 => decode_r8(input, &mut out),
-        Ay8 => decode_ay8(input, &mut out),
+        A8 => decode_pixels(input, &mut out, a8),
+        Y8 => decode_pixels(input, &mut out, y8),
+        R8 => decode_pixels(input, &mut out, r8),
+        Ay8 => decode_pixels(input, &mut out, ay8),
 
         // Classic palettized 8-bit (fixed 256-entry palette).
         P8 | P8Bump => super::p8::decode_p8(input, &mut out, p8_palette),
 
         // 16-bit packed
-        A8y8 => decode_a8y8(input, &mut out),
-        R5g6b5 => decode_r5g6b5(input, &mut out),
-        A1r5g5b5 => decode_a1r5g5b5(input, &mut out),
-        A4r4g4b4 => decode_a4r4g4b4(input, &mut out),
+        A8y8 => decode_pixels(input, &mut out, a8y8),
+        R5g6b5 => decode_pixels(input, &mut out, r5g6b5),
+        A1r5g5b5 => decode_pixels(input, &mut out, a1r5g5b5),
+        A4r4g4b4 => decode_pixels(input, &mut out, a4r4g4b4),
         // The font variant has the plain format's 16-bit storage, which is how the
         // DDS writer already stores it (`B4G4R4A4`), so both read it one way.
-        A4r4g4b4Font => decode_a4r4g4b4(input, &mut out),
-        G8b8 => decode_g8b8(input, &mut out),
-        V8u8 => decode_v8u8(input, &mut out),
-        L16 => decode_l16(input, &mut out),
-        F16Mono => decode_f16_mono(input, &mut out),
-        F16Red => decode_f16_red(input, &mut out),
+        A4r4g4b4Font => decode_pixels(input, &mut out, a4r4g4b4),
+        G8b8 => decode_pixels(input, &mut out, g8b8),
+        V8u8 => decode_pixels(input, &mut out, v8u8),
+        L16 => decode_pixels(input, &mut out, l16),
+        F16Mono => decode_pixels(input, &mut out, f16_mono),
+        F16Red => decode_pixels(input, &mut out, f16_red),
 
         // 32-bit packed
-        X8r8g8b8 => decode_x8r8g8b8(input, &mut out),
-        A8r8g8b8 => decode_a8r8g8b8(input, &mut out),
-        Q8w8v8u8 => decode_q8w8v8u8(input, &mut out),
-        A2r10g10b10 => decode_a2r10g10b10(input, &mut out),
-        V16u16 => decode_v16u16(input, &mut out),
-        R16g16 => decode_r16g16(input, &mut out),
+        X8r8g8b8 => decode_pixels(input, &mut out, x8r8g8b8),
+        A8r8g8b8 => decode_pixels(input, &mut out, a8r8g8b8),
+        Q8w8v8u8 => decode_pixels(input, &mut out, q8w8v8u8),
+        A2r10g10b10 => decode_pixels(input, &mut out, a2r10g10b10),
+        V16u16 => decode_pixels(input, &mut out, v16u16),
+        R16g16 => decode_pixels(input, &mut out, r16g16),
 
         // 64-bit / 128-bit multi-cell
-        A16b16g16r16 => decode_a16b16g16r16(input, &mut out),
-        Signedr16g16b16a16 => decode_signedr16g16b16a16(input, &mut out),
-        Abgrfp16 => decode_abgrfp16(input, &mut out),
-        Abgrfp32 => decode_abgrfp32(input, &mut out),
+        A16b16g16r16 => decode_pixels(input, &mut out, a16b16g16r16),
+        Signedr16g16b16a16 => decode_pixels(input, &mut out, signedr16g16b16a16),
+        Abgrfp16 => decode_pixels(input, &mut out, abgrfp16),
+        Abgrfp32 => decode_pixels(input, &mut out, abgrfp32),
 
         // Block-compressed formats — bcdec_rs ports of bcdec.
         Dxt1 => decode_bc1(input, width, height, &mut out),
@@ -232,215 +232,217 @@ impl ChannelMask {
 }
 
 //================================================================================
-// Single-channel formats
+// Uncompressed formats: one texel at a time
 //================================================================================
+//
+// Each uncompressed format is a function from one stored pixel (`N` bytes) to
+// its RGBA8 texel, run over the level by `decode_pixels`. A format that
+// `super::encode::pack_from_rgba8` can write has its packer right after its
+// decoder, as that decoder's inverse.
+
+/// Decode an uncompressed level: each `N`-byte pixel of `input` becomes, through
+/// `texel`, one RGBA8 texel of `out`.
+pub(crate) fn decode_pixels<const N: usize>(input: &[u8], out: &mut [u8], texel: impl Fn([u8; N]) -> [u8; 4]) {
+    for (pixel, rgba) in input.as_chunks::<N>().0.iter().zip(out.as_chunks_mut::<4>().0) {
+        *rgba = texel(*pixel);
+    }
+}
+
+/// Rec. 601 luma, for an RGB colour going into one luminance channel. The
+/// weights sum to 256, so a decoded grey (`y, y, y`) packs back to `y`.
+fn luma([r, g, b, _]: [u8; 4]) -> u8 {
+    ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8
+}
+
+// --- 8-bit single channel ---
 
 /// `a8`: 1 byte = alpha. Expand as `(255, 255, 255, alpha)` so the
 /// alpha channel carries the data and viewers see white-on-alpha.
-fn decode_a8(input: &[u8], out: &mut [u8]) {
-    for (i, &a) in input.iter().enumerate() {
-        let p = i * 4;
-        out[p] = 255;
-        out[p + 1] = 255;
-        out[p + 2] = 255;
-        out[p + 3] = a;
-    }
-}
+fn a8([a]: [u8; 1]) -> [u8; 4] { [255, 255, 255, a] }
+
+/// The inverse of [`a8`]: alpha alone.
+pub(super) fn pack_a8([_, _, _, a]: [u8; 4]) -> [u8; 1] { [a] }
 
 /// `y8`: 1 byte = luminance. Replicate to RGB, full alpha.
-fn decode_y8(input: &[u8], out: &mut [u8]) {
-    for (i, &y) in input.iter().enumerate() {
-        let p = i * 4;
-        out[p] = y;
-        out[p + 1] = y;
-        out[p + 2] = y;
-        out[p + 3] = 255;
-    }
-}
+fn y8([y]: [u8; 1]) -> [u8; 4] { [y, y, y, 255] }
+
+/// The inverse of [`y8`]: the colour's luma.
+pub(super) fn pack_y8(rgba: [u8; 4]) -> [u8; 1] { [luma(rgba)] }
 
 /// `r8`: 1 byte = red. Other channels zero, full alpha.
-fn decode_r8(input: &[u8], out: &mut [u8]) {
-    for (i, &r) in input.iter().enumerate() {
-        let p = i * 4;
-        out[p] = r;
-        out[p + 1] = 0;
-        out[p + 2] = 0;
-        out[p + 3] = 255;
-    }
-}
+fn r8([r]: [u8; 1]) -> [u8; 4] { [r, 0, 0, 255] }
+
+/// The inverse of [`r8`]: red alone.
+pub(super) fn pack_r8([r, _, _, _]: [u8; 4]) -> [u8; 1] { [r] }
 
 /// `ay8`: 1 byte replicated to alpha *and* luminance. Output the byte
 /// in all four channels.
-fn decode_ay8(input: &[u8], out: &mut [u8]) {
-    for (i, &v) in input.iter().enumerate() {
-        let p = i * 4;
-        out[p] = v;
-        out[p + 1] = v;
-        out[p + 2] = v;
-        out[p + 3] = v;
-    }
-}
+fn ay8([v]: [u8; 1]) -> [u8; 4] { [v, v, v, v] }
 
-//================================================================================
-// 16-bit packed
-//================================================================================
+/// The inverse of [`ay8`]: the decoder writes the byte to all four channels,
+/// so alpha alone recovers it.
+pub(super) fn pack_ay8([_, _, _, a]: [u8; 4]) -> [u8; 1] { [a] }
+
+// --- 16-bit packed ---
 
 /// `a8y8`: u16 LE = `(A << 8) | Y`. Memory `[Y, A]`. Replicate Y to
 /// RGB; A goes to alpha.
-fn decode_a8y8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
-        let y = chunk[0];
-        let a = chunk[1];
-        let p = i * 4;
-        out[p] = y;
-        out[p + 1] = y;
-        out[p + 2] = y;
-        out[p + 3] = a;
-    }
+fn a8y8([y, a]: [u8; 2]) -> [u8; 4] { [y, y, y, a] }
+
+/// The inverse of [`a8y8`]: memory `[luma, A]`.
+pub(super) fn pack_a8y8(rgba: [u8; 4]) -> [u8; 2] { [luma(rgba), rgba[3]] }
+
+/// `r5g6b5`: u16 LE with bits `RRRRR GGGGGG BBBBB`. Bit-replication
+/// expansion (`r5 → r8 = (r5 << 3) | (r5 >> 2)`, etc.) matches what
+/// hardware samplers do.
+fn r5g6b5(pixel: [u8; 2]) -> [u8; 4] {
+    let v = u16::from_le_bytes(pixel);
+    let r = ((v >> 11) & 0x1F) as u8;
+    let g = ((v >> 5) & 0x3F) as u8;
+    let b = (v & 0x1F) as u8;
+    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), 255]
+}
+
+/// `a1r5g5b5`: u16 LE with bits `A RRRRR GGGGG BBBBB`. The single
+/// alpha bit expands to `0` or `255` (1 → fully opaque).
+fn a1r5g5b5(pixel: [u8; 2]) -> [u8; 4] {
+    let v = u16::from_le_bytes(pixel);
+    let a = ((v >> 15) & 0x1) as u8;
+    let r = ((v >> 10) & 0x1F) as u8;
+    let g = ((v >> 5) & 0x1F) as u8;
+    let b = (v & 0x1F) as u8;
+    [(r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 3) | (b >> 2), a * 0xFF]
 }
 
 /// `a4r4g4b4`: u16 LE with bits `AAAA RRRR GGGG BBBB`. Each 4-bit
 /// nibble expanded to 8 bits via `n * 0x11` (bit replication).
-fn decode_a4r4g4b4(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
-        let v = u16::from_le_bytes([chunk[0], chunk[1]]);
-        let a = ((v >> 12) & 0xF) as u8;
-        let r = ((v >> 8) & 0xF) as u8;
-        let g = ((v >> 4) & 0xF) as u8;
-        let b = (v & 0xF) as u8;
-        let p = i * 4;
-        out[p] = r * 0x11;
-        out[p + 1] = g * 0x11;
-        out[p + 2] = b * 0x11;
-        out[p + 3] = a * 0x11;
-    }
+fn a4r4g4b4(pixel: [u8; 2]) -> [u8; 4] {
+    let v = u16::from_le_bytes(pixel);
+    let a = ((v >> 12) & 0xF) as u8;
+    let r = ((v >> 8) & 0xF) as u8;
+    let g = ((v >> 4) & 0xF) as u8;
+    let b = (v & 0xF) as u8;
+    [r * 0x11, g * 0x11, b * 0x11, a * 0x11]
 }
+
+/// `g8b8`: unsigned 16-bit two-channel, u16 packed `G<<8 | B`, so
+/// memory `[B, G]` like the other packed formats (the last-named
+/// channel at byte 0), as the engine's CPU decoder reads it. Output
+/// `(0, G, B, 255)`.
+fn g8b8([b, g]: [u8; 2]) -> [u8; 4] { [0, g, b, 255] }
+
+/// The inverse of [`g8b8`]: memory `[B, G]`, both unbiased.
+pub(super) fn pack_g8b8([_, g, b, _]: [u8; 4]) -> [u8; 2] { [b, g] }
 
 /// `v8u8`: 16-bit signed normalmap. u16 packed `V<<8 | U` → memory
 /// `[U, V]` (V is the high byte). The engine uploads it as
 /// `R8G8_SNORM` and its CPU decoder puts the low byte in red, so U is
 /// red and V green. Bias by `+128` so signed bytes display as
 /// unsigned, then reconstruct Z from X and Y.
-fn decode_v8u8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
-        let u = chunk[0] as i8;
-        let v = chunk[1] as i8;
-        let p = i * 4;
-        let r = (u as i16 + 128) as u8;        // R = U
-        let g = (v as i16 + 128) as u8;        // G = V
-        out[p] = r;
-        out[p + 1] = g;
-        out[p + 2] = calculate_normal_z(r, g);
-        out[p + 3] = 255;
-    }
+fn v8u8([u, v]: [u8; 2]) -> [u8; 4] {
+    let r = (u as i8 as i16 + 128) as u8; // R = U
+    let g = (v as i8 as i16 + 128) as u8; // G = V
+    [r, g, calculate_normal_z(r, g), 255]
 }
 
-//================================================================================
-// 32-bit packed
-//================================================================================
+/// The inverse of [`v8u8`]: the decoder maps -128..127 onto 0..255 and puts U
+/// in red, V in green, so this is the same shift back in memory order.
+pub(super) fn pack_v8u8([r, g, _, _]: [u8; 4]) -> [u8; 2] { [r.wrapping_sub(128), g.wrapping_sub(128)] }
+
+/// `l16`: 16-bit unsigned luminance LE. Truncate to high byte and
+/// replicate into RGB; alpha = 255.
+fn l16(pixel: [u8; 2]) -> [u8; 4] {
+    let y = (u16::from_le_bytes(pixel) >> 8) as u8;
+    [y, y, y, 255]
+}
+
+/// `16f_mono`: single half-float per pixel. Clamp to `[0, 1]` and
+/// replicate into RGB; alpha = 255.
+fn f16_mono(pixel: [u8; 2]) -> [u8; 4] {
+    let v = clamp_unit_to_u8(half_to_f32(u16::from_le_bytes(pixel)));
+    [v, v, v, 255]
+}
+
+/// `16f_red`: single half-float per pixel routed to the red channel.
+/// Other channels zero; alpha = 255.
+fn f16_red(pixel: [u8; 2]) -> [u8; 4] {
+    [clamp_unit_to_u8(half_to_f32(u16::from_le_bytes(pixel))), 0, 0, 255]
+}
+
+// --- 32-bit packed ---
 
 /// `x8r8g8b8`: u32 LE bytes `[B, G, R, X]`. Output `(R, G, B, 255)`.
-fn decode_x8r8g8b8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
-        let p = i * 4;
-        out[p] = chunk[2];
-        out[p + 1] = chunk[1];
-        out[p + 2] = chunk[0];
-        out[p + 3] = 255;
-    }
-}
+fn x8r8g8b8([b, g, r, _]: [u8; 4]) -> [u8; 4] { [r, g, b, 255] }
+
+/// The inverse of [`x8r8g8b8`]: memory `[B, G, R, 0xFF]`.
+pub(super) fn pack_x8r8g8b8([r, g, b, _]: [u8; 4]) -> [u8; 4] { [b, g, r, 0xFF] }
 
 /// `a8r8g8b8`: u32 LE bytes `[B, G, R, A]`. Output `(R, G, B, A)`.
-fn decode_a8r8g8b8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
-        let p = i * 4;
-        out[p] = chunk[2];
-        out[p + 1] = chunk[1];
-        out[p + 2] = chunk[0];
-        out[p + 3] = chunk[3];
-    }
-}
+fn a8r8g8b8([b, g, r, a]: [u8; 4]) -> [u8; 4] { [r, g, b, a] }
+
+/// The inverse of [`a8r8g8b8`]: memory `[B, G, R, A]`.
+pub(super) fn pack_a8r8g8b8([r, g, b, a]: [u8; 4]) -> [u8; 4] { [b, g, r, a] }
 
 /// `q8w8v8u8`: u32 packed `Q<<24 | W<<16 | V<<8 | U` MSB-to-LSB.
 /// Memory `[U, V, W, Q]`. Per DXGI map, treats as
 /// `R8G8B8A8_SNORM` → `(U, V, W, Q)` in `(R, G, B, A)`. Bias each
 /// signed byte by `+128`.
-fn decode_q8w8v8u8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
-        let p = i * 4;
-        for c in 0..4 {
-            out[p + c] = ((chunk[c] as i8) as i16 + 128) as u8;
-        }
-    }
+fn q8w8v8u8(pixel: [u8; 4]) -> [u8; 4] { pixel.map(|c| (c as i8 as i16 + 128) as u8) }
+
+/// `a2r10g10b10`: u32 LE with bits `AA RRRRRRRRRR GGGGGGGGGG
+/// BBBBBBBBBB`. Top 8 bits of each 10-bit channel; alpha bit
+/// pair expands to `0/85/170/255`.
+fn a2r10g10b10(pixel: [u8; 4]) -> [u8; 4] {
+    let v = u32::from_le_bytes(pixel);
+    let a = ((v >> 30) & 0x3) as u8;
+    // Take the top 8 bits of each 10-bit channel.
+    let ten = |shift: u32| (((v >> shift) & 0x3FF) >> 2) as u8;
+    // 2-bit alpha: 0=0, 1=85, 2=170, 3=255 (= a * 85).
+    [ten(20), ten(10), ten(0), a * 85]
 }
 
-//================================================================================
-// 64-bit / 128-bit multi-cell
-//================================================================================
+/// `v16u16`: signed 32-bit two-channel normalmap. Memory `[U_lo, U_hi,
+/// V_lo, V_hi]` as two i16s. Bias by `+32768` and truncate to high
+/// byte; output `(U, V, z, 255)`, as the engine's `R16G16_SNORM`
+/// upload reads it (the first i16 is red), matching `v8u8`.
+fn v16u16([u0, u1, v0, v1]: [u8; 4]) -> [u8; 4] {
+    let r = ((i16::from_le_bytes([u0, u1]) as i32 + 32768) >> 8) as u8;
+    let g = ((i16::from_le_bytes([v0, v1]) as i32 + 32768) >> 8) as u8;
+    [r, g, calculate_normal_z(r, g), 255]
+}
+
+/// `r16g16`: unsigned 32-bit two-channel. Memory `[R_lo, R_hi, G_lo,
+/// G_hi]`. Truncate each to high byte; B = 0, alpha = 255.
+fn r16g16([_, r, _, g]: [u8; 4]) -> [u8; 4] { [r, g, 0, 255] }
+
+// --- 64-bit / 128-bit multi-cell ---
 
 /// `a16b16g16r16`: 4×u16 LE in memory order `[R, G, B, A]`. Truncate
 /// each u16 to its high byte (`>> 8`).
-fn decode_a16b16g16r16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<8>().0.iter().enumerate() {
-        let r = u16::from_le_bytes([chunk[0], chunk[1]]);
-        let g = u16::from_le_bytes([chunk[2], chunk[3]]);
-        let b = u16::from_le_bytes([chunk[4], chunk[5]]);
-        let a = u16::from_le_bytes([chunk[6], chunk[7]]);
-        let p = i * 4;
-        out[p] = (r >> 8) as u8;
-        out[p + 1] = (g >> 8) as u8;
-        out[p + 2] = (b >> 8) as u8;
-        out[p + 3] = (a >> 8) as u8;
-    }
-}
+fn a16b16g16r16([_, r, _, g, _, b, _, a]: [u8; 8]) -> [u8; 4] { [r, g, b, a] }
 
 /// `signedr16g16b16a16`: 4×i16 LE in memory order `[R, G, B, A]`.
 /// Bias by `+32768`, then truncate to high byte.
-fn decode_signedr16g16b16a16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<8>().0.iter().enumerate() {
-        let r = i16::from_le_bytes([chunk[0], chunk[1]]) as i32 + 32768;
-        let g = i16::from_le_bytes([chunk[2], chunk[3]]) as i32 + 32768;
-        let b = i16::from_le_bytes([chunk[4], chunk[5]]) as i32 + 32768;
-        let a = i16::from_le_bytes([chunk[6], chunk[7]]) as i32 + 32768;
-        let p = i * 4;
-        out[p] = (r >> 8) as u8;
-        out[p + 1] = (g >> 8) as u8;
-        out[p + 2] = (b >> 8) as u8;
-        out[p + 3] = (a >> 8) as u8;
-    }
+fn signedr16g16b16a16(pixel: [u8; 8]) -> [u8; 4] {
+    let channel = |at: usize| ((i16::from_le_bytes([pixel[at], pixel[at + 1]]) as i32 + 32768) >> 8) as u8;
+    [channel(0), channel(2), channel(4), channel(6)]
 }
 
 /// `abgrfp16`: 4×half-float in memory order `[R, G, B, A]`. Clamp
 /// `[0, 1]`, scale to 255. Lossy for HDR — float TIFF will skip
 /// this path.
-fn decode_abgrfp16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<8>().0.iter().enumerate() {
-        let r = half_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
-        let g = half_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
-        let b = half_to_f32(u16::from_le_bytes([chunk[4], chunk[5]]));
-        let a = half_to_f32(u16::from_le_bytes([chunk[6], chunk[7]]));
-        let p = i * 4;
-        out[p] = clamp_unit_to_u8(r);
-        out[p + 1] = clamp_unit_to_u8(g);
-        out[p + 2] = clamp_unit_to_u8(b);
-        out[p + 3] = clamp_unit_to_u8(a);
-    }
+fn abgrfp16(pixel: [u8; 8]) -> [u8; 4] {
+    let channel = |at: usize| clamp_unit_to_u8(half_to_f32(u16::from_le_bytes([pixel[at], pixel[at + 1]])));
+    [channel(0), channel(2), channel(4), channel(6)]
 }
 
 /// `abgrfp32`: 4×f32 in memory order `[R, G, B, A]`. Same clamp as
 /// `abgrfp16`.
-fn decode_abgrfp32(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<16>().0.iter().enumerate() {
-        let r = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let g = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        let b = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-        let a = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-        let p = i * 4;
-        out[p] = clamp_unit_to_u8(r);
-        out[p + 1] = clamp_unit_to_u8(g);
-        out[p + 2] = clamp_unit_to_u8(b);
-        out[p + 3] = clamp_unit_to_u8(a);
-    }
+fn abgrfp32(pixel: [u8; 16]) -> [u8; 4] {
+    let channel = |at: usize| {
+        clamp_unit_to_u8(f32::from_le_bytes([pixel[at], pixel[at + 1], pixel[at + 2], pixel[at + 3]]))
+    };
+    [channel(0), channel(4), channel(8), channel(12)]
 }
 
 //================================================================================
@@ -643,147 +645,6 @@ fn decode_dxn_mono_alpha_rgba(input: &[u8], width: u32, height: u32, out: &mut [
         },
         |(red, green), t| [red[t], red[t], red[t], green[t]],
     );
-}
-
-/// `r5g6b5`: u16 LE with bits `RRRRR GGGGGG BBBBB`. Bit-replication
-/// expansion (`r5 → r8 = (r5 << 3) | (r5 >> 2)`, etc.) matches what
-/// hardware samplers do.
-fn decode_r5g6b5(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
-        let v = u16::from_le_bytes([chunk[0], chunk[1]]);
-        let r = ((v >> 11) & 0x1F) as u8;
-        let g = ((v >> 5) & 0x3F) as u8;
-        let b = (v & 0x1F) as u8;
-        let p = i * 4;
-        out[p] = (r << 3) | (r >> 2);
-        out[p + 1] = (g << 2) | (g >> 4);
-        out[p + 2] = (b << 3) | (b >> 2);
-        out[p + 3] = 255;
-    }
-}
-
-/// `a1r5g5b5`: u16 LE with bits `A RRRRR GGGGG BBBBB`. The single
-/// alpha bit expands to `0` or `255` (1 → fully opaque).
-fn decode_a1r5g5b5(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
-        let v = u16::from_le_bytes([chunk[0], chunk[1]]);
-        let a = ((v >> 15) & 0x1) as u8;
-        let r = ((v >> 10) & 0x1F) as u8;
-        let g = ((v >> 5) & 0x1F) as u8;
-        let b = (v & 0x1F) as u8;
-        let p = i * 4;
-        out[p] = (r << 3) | (r >> 2);
-        out[p + 1] = (g << 3) | (g >> 2);
-        out[p + 2] = (b << 3) | (b >> 2);
-        out[p + 3] = a * 0xFF;
-    }
-}
-
-/// `g8b8`: unsigned 16-bit two-channel, u16 packed `G<<8 | B`, so
-/// memory `[B, G]` like the other packed formats (the last-named
-/// channel at byte 0), as the engine's CPU decoder reads it. Output
-/// `(0, G, B, 255)`.
-fn decode_g8b8(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
-        let p = i * 4;
-        out[p] = 0;
-        out[p + 1] = chunk[1];
-        out[p + 2] = chunk[0];
-        out[p + 3] = 255;
-    }
-}
-
-/// `l16`: 16-bit unsigned luminance LE. Truncate to high byte and
-/// replicate into RGB; alpha = 255.
-fn decode_l16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
-        let v = u16::from_le_bytes([chunk[0], chunk[1]]);
-        let y = (v >> 8) as u8;
-        let p = i * 4;
-        out[p] = y;
-        out[p + 1] = y;
-        out[p + 2] = y;
-        out[p + 3] = 255;
-    }
-}
-
-/// `16f_mono`: single half-float per pixel. Clamp to `[0, 1]` and
-/// replicate into RGB; alpha = 255.
-fn decode_f16_mono(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
-        let f = half_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
-        let v = clamp_unit_to_u8(f);
-        let p = i * 4;
-        out[p] = v;
-        out[p + 1] = v;
-        out[p + 2] = v;
-        out[p + 3] = 255;
-    }
-}
-
-/// `16f_red`: single half-float per pixel routed to the red channel.
-/// Other channels zero; alpha = 255.
-fn decode_f16_red(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<2>().0.iter().enumerate() {
-        let f = half_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
-        let p = i * 4;
-        out[p] = clamp_unit_to_u8(f);
-        out[p + 1] = 0;
-        out[p + 2] = 0;
-        out[p + 3] = 255;
-    }
-}
-
-/// `a2r10g10b10`: u32 LE with bits `AA RRRRRRRRRR GGGGGGGGGG
-/// BBBBBBBBBB`. Top 8 bits of each 10-bit channel; alpha bit
-/// pair expands to `0/85/170/255`.
-fn decode_a2r10g10b10(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
-        let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let a = ((v >> 30) & 0x3) as u8;
-        let r = ((v >> 20) & 0x3FF) as u16;
-        let g = ((v >> 10) & 0x3FF) as u16;
-        let b = (v & 0x3FF) as u16;
-        let p = i * 4;
-        // Take the top 8 bits of each 10-bit channel.
-        out[p] = (r >> 2) as u8;
-        out[p + 1] = (g >> 2) as u8;
-        out[p + 2] = (b >> 2) as u8;
-        // 2-bit alpha: 0=0, 1=85, 2=170, 3=255 (= a * 85).
-        out[p + 3] = a * 85;
-    }
-}
-
-/// `v16u16`: signed 32-bit two-channel normalmap. Memory `[U_lo, U_hi,
-/// V_lo, V_hi]` as two i16s. Bias by `+32768` and truncate to high
-/// byte; output `(U, V, z, 255)`, as the engine's `R16G16_SNORM`
-/// upload reads it (the first i16 is red), matching `v8u8`.
-fn decode_v16u16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
-        let u = i16::from_le_bytes([chunk[0], chunk[1]]) as i32 + 32768;
-        let v = i16::from_le_bytes([chunk[2], chunk[3]]) as i32 + 32768;
-        let p = i * 4;
-        let r = (u >> 8) as u8;
-        let g = (v >> 8) as u8;
-        out[p] = r;
-        out[p + 1] = g;
-        out[p + 2] = calculate_normal_z(r, g);
-        out[p + 3] = 255;
-    }
-}
-
-/// `r16g16`: unsigned 32-bit two-channel. Memory `[R_lo, R_hi, G_lo,
-/// G_hi]`. Truncate each to high byte; B = 0, alpha = 255.
-fn decode_r16g16(input: &[u8], out: &mut [u8]) {
-    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
-        let r = u16::from_le_bytes([chunk[0], chunk[1]]);
-        let g = u16::from_le_bytes([chunk[2], chunk[3]]);
-        let p = i * 4;
-        out[p] = (r >> 8) as u8;
-        out[p + 1] = (g >> 8) as u8;
-        out[p + 2] = 0;
-        out[p + 3] = 255;
-    }
 }
 
 /// `dxt3a`-family: 8-byte block carrying 16 × 4-bit alpha values.
@@ -1557,26 +1418,27 @@ mod tests {
 }
 
 #[cfg(test)]
+/// Every format the schema names, plus the SNORM `dxn` only the reader
+/// resolves. Shared by the bitmap tests that sweep every format.
+pub(super) fn every_format() -> Vec<BitmapFormat> {
+    let names = [
+        "a8", "y8", "ay8", "a8y8", "r8", "unused2", "r5g6b5", "unused3", "a1r5g5b5", "a4r4g4b4",
+        "x8r8g8b8", "a8r8g8b8", "unused4", "dxt5nm", "dxt1", "dxt3", "dxt5", "a4r4g4b4 font",
+        "unused7", "unused8", "software rgbfp32", "unused9", "v8u8", "g8b8", "abgrfp32",
+        "abgrfp16", "16f_mono", "16f_red", "q8w8v8u8", "a2r10g10b10", "a16b16g16r16", "v16u16",
+        "l16", "r16g16", "signedr16g16b16a16", "dxt3a", "dxt5a", "dxt3a_1111", "dxn", "ctx1",
+        "dxt3a_alpha", "dxt3a_mono", "dxt5a_alpha", "dxt5a_mono", "dxn_mono_alpha", "dxt5_red",
+        "dxt5_green", "dxt5_blue", "depth 24", "p8", "p8-bump", "bc7",
+    ];
+    let mut formats: Vec<_> = names.iter().map(|name| BitmapFormat::from_schema_name(name).unwrap()).collect();
+    formats.push(BitmapFormat::DxnSnorm);
+    formats
+}
+
+#[cfg(test)]
 mod truncation_tests {
     use super::*;
     use crate::bitmap::p8::P8Palette;
-
-    /// Every format the schema names, plus the SNORM `dxn` only the reader
-    /// resolves.
-    fn every_format() -> Vec<BitmapFormat> {
-        let names = [
-            "a8", "y8", "ay8", "a8y8", "r8", "unused2", "r5g6b5", "unused3", "a1r5g5b5", "a4r4g4b4",
-            "x8r8g8b8", "a8r8g8b8", "unused4", "dxt5nm", "dxt1", "dxt3", "dxt5", "a4r4g4b4 font",
-            "unused7", "unused8", "software rgbfp32", "unused9", "v8u8", "g8b8", "abgrfp32",
-            "abgrfp16", "16f_mono", "16f_red", "q8w8v8u8", "a2r10g10b10", "a16b16g16r16", "v16u16",
-            "l16", "r16g16", "signedr16g16b16a16", "dxt3a", "dxt5a", "dxt3a_1111", "dxn", "ctx1",
-            "dxt3a_alpha", "dxt3a_mono", "dxt5a_alpha", "dxt5a_mono", "dxn_mono_alpha", "dxt5_red",
-            "dxt5_green", "dxt5_blue", "depth 24", "p8", "p8-bump", "bc7",
-        ];
-        let mut formats: Vec<_> = names.iter().map(|name| BitmapFormat::from_schema_name(name).unwrap()).collect();
-        formats.push(BitmapFormat::DxnSnorm);
-        formats
-    }
 
     fn noise(length: usize) -> Vec<u8> {
         (0..length).map(|i| (i.wrapping_mul(131) ^ (i >> 3)) as u8).collect()
