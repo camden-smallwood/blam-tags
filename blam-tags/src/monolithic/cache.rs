@@ -109,7 +109,7 @@ impl MonolithicCache {
         walk_tgin(
             &mut reader,
             tgin_end,
-            0,
+            crate::io::limits::Depth::new(super::heap::MAX_CHUNK_NESTING),
             &mut tag_index,
             &mut tag_heap,
             &mut cache_heap,
@@ -597,15 +597,12 @@ fn tgin_chunk_name(signature: u32) -> &'static str {
 fn walk_tgin<R: Read + Seek>(
     reader: &mut std::io::BufReader<R>,
     end: u64,
-    depth: u32,
+    depth: crate::io::limits::Depth,
     tag_index: &mut Option<TagFileIndex>,
     tag_heap: &mut Option<PartitionHeap>,
     cache_heap: &mut Option<PartitionHeap>,
     tag_blocks: &mut Option<TagFileBlocks>,
 ) -> Result<(), TagReadError> {
-    if depth > super::heap::MAX_CHUNK_NESTING {
-        return Err(TagReadError::NestingTooDeep { limit: super::heap::MAX_CHUNK_NESTING });
-    }
     while reader.stream_position()? < end {
         let chunk = MonolithicChunk::read(reader)?;
         // Every chunk must sit inside its parent: an oversized unknown chunk
@@ -615,7 +612,8 @@ fn walk_tgin<R: Read + Seek>(
         crate::io::bounded_chunk_end(chunk.payload_start, chunk.payload_size, end, tgin_chunk_name(chunk.signature))?;
         match &chunk.signature.to_be_bytes() {
             b"mtfi" | b"mtag" => {
-                walk_tgin(reader, chunk.payload_end(), depth + 1, tag_index, tag_heap, cache_heap, tag_blocks)?;
+                walk_tgin(reader, chunk.payload_end(), depth.enter("monolithic tag index chunk")?,
+                    tag_index, tag_heap, cache_heap, tag_blocks)?;
             }
             b"indx" => {
                 *tag_index = Some(TagFileIndex::read(reader, chunk)?);

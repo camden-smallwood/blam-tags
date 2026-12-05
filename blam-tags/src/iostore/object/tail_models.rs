@@ -2314,7 +2314,7 @@ impl SoundWaveTail {
         };
         let mut cue_points = Vec::with_capacity(n.min(64));
         for _ in 0..n {
-            cue_points.push(read_struct(r, "SoundWaveCuePoint", ctx.usmap, 0)?);
+            cue_points.push(read_struct(r, "SoundWaveCuePoint", ctx.usmap, super::limits::TOP)?);
         }
         let compressed_data_guid = {
             let mut g = Guid::default();
@@ -2479,7 +2479,7 @@ impl SkeletonTail {
                 let m = r.i32()?;
                 super::limits::bounded(m, MAX_NATIVE_COUNT, "FReferencePose", r.o - 4)?
             };
-            let mut reference_pose = Vec::with_capacity(m.min(4096));
+            let mut reference_pose = Vec::with_capacity(crate::io::limits::prealloc(m));
             for _ in 0..m {
                 let mut t = Transform::default();
                 t.serialize(r, tsize)?;
@@ -2925,11 +2925,11 @@ fn read_pieces(
             TailPiece::U16 => TailValue::U16(r.u16()?),
             TailPiece::U8 => TailValue::U8(r.u8()?),
             TailPiece::Str => TailValue::Str(r.fstring()?),
-            TailPiece::Struct(name) => TailValue::Struct(read_struct(r, name, ctx.usmap, 0)?),
+            TailPiece::Struct(name) => TailValue::Struct(read_struct(r, name, ctx.usmap, super::limits::TOP)?),
             TailPiece::ObjectArray => TailValue::ObjectArray(read_i32_array(r, "object array")?),
             TailPiece::EnumNameArray => {
                 let n = bounded_count(r.i32()?, "Enum Names", r.o - 4)?;
-                let mut v = Vec::with_capacity(n.min(4096));
+                let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     v.push((r.fname()?, r.u64()? as i64));
                 }
@@ -2937,7 +2937,7 @@ fn read_pieces(
             }
             TailPiece::CollisionDisableArray => {
                 let n = bounded_count(r.i32()?, "CollisionDisableTable", r.o - 4)?;
-                let mut v = Vec::with_capacity(n.min(4096));
+                let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     v.push((r.i32()?, r.i32()?, r.u32()?));
                 }
@@ -2957,7 +2957,7 @@ fn read_pieces(
             TailPiece::OptI32 => TailValue::OptI32((r.u32()? != 0).then(|| r.i32()).transpose()?),
             TailPiece::U16PairMap => {
                 let n = bounded_count(r.i32()?, "uint16 map", r.o - 4)?;
-                let mut v = Vec::with_capacity(n.min(4096));
+                let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     v.push((r.u16()?, r.u16()?));
                 }
@@ -3351,7 +3351,7 @@ impl ManagedArrayCollection {
                         Transform::SIZE_FLOAT
                     };
                     let n = bounded_count(r.i32()?, ty, r.o - 4)?;
-                    let mut items = Vec::with_capacity(n.min(4096));
+                    let mut items = Vec::with_capacity(crate::io::limits::prealloc(n));
                     for _ in 0..n {
                         let mut t = Transform::default();
                         t.serialize(r, width)?;
@@ -4315,7 +4315,7 @@ pub struct AkAudioEventTail {
 impl AkAudioEventTail {
     pub fn read(r: &mut Reader, ctx: TailContext) -> Result<Self> {
         Ok(AkAudioEventTail {
-            cooked_data: read_struct(r, "WwiseLocalizedEventCookedData", ctx.usmap, 0)?,
+            cooked_data: read_struct(r, "WwiseLocalizedEventCookedData", ctx.usmap, super::limits::TOP)?,
             maximum_duration: r.f32()?,
             minimum_duration: r.f32()?,
             is_infinite: r.u32()?,
@@ -4917,7 +4917,7 @@ impl ReferenceSkeleton {
                 })
                 .context("could not size FTransform in FReferenceSkeleton")?
         };
-        let mut bone_pose = Vec::with_capacity(npose.min(4096));
+        let mut bone_pose = Vec::with_capacity(crate::io::limits::prealloc(npose));
         for _ in 0..npose {
             let mut t = Transform::default();
             t.serialize(r, transform_size)?;
@@ -6007,7 +6007,7 @@ impl InlineShaderMaps {
 /// four-byte "was it saved" flag that precedes it.
 fn read_flagged_struct(r: &mut Reader, name: &str, usmap: &Usmap) -> Result<Option<PropertyBlock>> {
     (r.u32()? != 0)
-        .then(|| read_struct(r, name, usmap, 0))
+        .then(|| read_struct(r, name, usmap, super::limits::TOP))
         .transpose()
 }
 
@@ -6625,7 +6625,7 @@ fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result
         let values: Vec<Vec<u8>> = match pcg_value_size(type_id) {
             Some(size) => {
                 let elem = pcg_array_element_size(type_id).unwrap_or(size);
-                let mut v = Vec::with_capacity(count.min(4096) + 1);
+                let mut v = Vec::with_capacity(crate::io::limits::prealloc(count) + 1);
                 for _ in 0..count {
                     v.push(r.take(elem)?.to_vec());
                 }
@@ -6633,7 +6633,7 @@ fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result
                 v
             }
             None if type_id == 9 => {
-                let mut v = Vec::with_capacity(count.min(4096) + 1);
+                let mut v = Vec::with_capacity(crate::io::limits::prealloc(count) + 1);
                 for _ in 0..=count {
                     let at = r.o;
                     r.fstring()?;
@@ -6642,7 +6642,7 @@ fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result
                 v
             }
             None if type_id == 13 || type_id == 14 => {
-                let mut v = Vec::with_capacity(count.min(4096) + 1);
+                let mut v = Vec::with_capacity(crate::io::limits::prealloc(count) + 1);
                 for _ in 0..=count {
                     let at = r.o;
                     r.take(16)?;
@@ -6720,10 +6720,10 @@ fn data_table_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<V
         let n = r.i32()?;
         super::limits::bounded(n, MAX_NATIVE_COUNT, "DataTable rows", r.o - 4)?
     };
-    let mut rows = Vec::with_capacity(n.min(4096));
+    let mut rows = Vec::with_capacity(crate::io::limits::prealloc(n));
     for i in 0..n {
         let key = r.fname()?;
-        let row = read_struct(&mut r, &row_struct, ctx.usmap, 0)
+        let row = read_struct(&mut r, &row_struct, ctx.usmap, super::limits::TOP)
             .with_context(|| format!("row {i}"))?;
         rows.push((key, row));
     }
@@ -6756,7 +6756,7 @@ fn string_table_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result
         let n = r.i32()?;
         super::limits::bounded(n, MAX_NATIVE_COUNT, "StringTable entries", r.o - 4)?
     };
-    let mut entries = Vec::with_capacity(n.min(4096));
+    let mut entries = Vec::with_capacity(crate::io::limits::prealloc(n));
     for _ in 0..n {
         entries.push((r.fstring()?, r.fstring()?));
     }
@@ -6764,7 +6764,7 @@ fn string_table_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result
         let n = r.i32()?;
         super::limits::bounded(n, MAX_NATIVE_COUNT, "meta-data keys", r.o - 4)?
     };
-    let mut meta = Vec::with_capacity(n.min(4096));
+    let mut meta = Vec::with_capacity(crate::io::limits::prealloc(n));
     for _ in 0..n {
         let key = r.fstring()?;
         let m = {
@@ -6831,7 +6831,7 @@ fn user_defined_struct_tail(tail: &[u8], names: &[String], input: &TailInput) ->
             "UserDefinedStruct default",
             &schema_of(&fields),
             ctx.usmap,
-            0,
+            super::limits::TOP,
         )?;
         Some((block, fields))
     };
@@ -7101,7 +7101,7 @@ fn niagara_system_tail(tail: &[u8], names: &[String], input: &TailInput) -> Resu
             &mut r,
             "NiagaraEmitterCompiledData",
             ctx.usmap,
-            0,
+            super::limits::TOP,
         )?);
     }
     consumed_all(&r, tail)?;

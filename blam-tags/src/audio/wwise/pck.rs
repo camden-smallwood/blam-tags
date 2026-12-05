@@ -34,12 +34,13 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::io::limits::count_within;
+use crate::io::slice::{bytes, u32_at};
+use crate::io::Endian::Le;
+
 const AKPK_MAGIC: &[u8; 4] = b"AKPK";
 const FILE_ENTRY_BYTES: usize = 20;
 
-fn rd_u32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
 
 /// One packaged file within a `.pck`: an embedded `.bnk` or a streamed `.wem`.
 #[derive(Debug, Clone)]
@@ -75,13 +76,14 @@ impl Pck {
         let mut fixed = [0u8; 28];
         file.read_exact(&mut fixed)
             .map_err(|e| format!("read AKPK header: {e}"))?;
-        if &fixed[0..4] != AKPK_MAGIC {
-            return Err(format!("not an AKPK package (magic {:02x?})", &fixed[0..4]));
+        let (magic, _) = fixed.split_first_chunk::<4>().ok_or("AKPK header too short")?;
+        if magic != AKPK_MAGIC {
+            return Err(format!("not an AKPK package (magic {magic:02x?})"));
         }
-        let header_len = rd_u32(&fixed, 4) as usize;
-        let languages_size = rd_u32(&fixed, 12) as usize;
-        let banks_size = rd_u32(&fixed, 16) as usize;
-        let streams_size = rd_u32(&fixed, 20) as usize;
+        let header_len = u32_at(&fixed, 4, Le)? as usize;
+        let languages_size = u32_at(&fixed, 12, Le)? as usize;
+        let banks_size = u32_at(&fixed, 16, Le)? as usize;
+        let streams_size = u32_at(&fixed, 20, Le)? as usize;
 
         // The header region spans from just after `headerLength` (offset 8) for
         // `header_len` bytes; the section sizes cover everything from offset 28.
@@ -102,12 +104,9 @@ impl Pck {
         file.read_exact(&mut sections)
             .map_err(|e| format!("read AKPK sections: {e}"))?;
 
-        let languages = parse_languages(&sections[..languages_size]);
-        let banks = parse_files(&sections[languages_size..languages_size + banks_size], &languages)?;
-        let streams = parse_files(
-            &sections[languages_size + banks_size..languages_size + banks_size + streams_size],
-            &languages,
-        )?;
+        let languages = parse_languages(bytes(&sections, 0, languages_size)?);
+        let banks = parse_files(bytes(&sections, languages_size, banks_size)?, &languages)?;
+        let streams = parse_files(bytes(&sections, languages_size + banks_size, streams_size)?, &languages)?;
 
         Ok(Self {
             path,
@@ -148,17 +147,15 @@ impl Pck {
 /// UTF-16LE at `nameOffset` from the section start.
 fn parse_languages(section: &[u8]) -> HashMap<u32, String> {
     let mut map = HashMap::new();
-    if section.len() < 4 {
+    let Ok(count) = u32_at(section, 0, Le) else {
         return map;
-    }
-    let count = rd_u32(section, 0) as usize;
+    };
     let mut p = 4;
     for _ in 0..count {
-        if p + 8 > section.len() {
+        let (Ok(name_off), Ok(id)) = (u32_at(section, p, Le), u32_at(section, p + 4, Le)) else {
             break;
-        }
-        let name_off = rd_u32(section, p) as usize;
-        let id = rd_u32(section, p + 4);
+        };
+        let name_off = name_off as usize;
         p += 8;
         map.insert(id, read_utf16z(section, name_off));
     }
@@ -167,24 +164,20 @@ fn parse_languages(section: &[u8]) -> HashMap<u32, String> {
 
 /// Parse a bank/stream file table: `count(u32)`, then `count` × 20-byte entry.
 fn parse_files(section: &[u8], languages: &HashMap<u32, String>) -> Result<Vec<PckEntry>, String> {
-    if section.len() < 4 {
+    let Ok(count) = u32_at(section, 0, Le) else {
         return Ok(Vec::new());
-    }
-    let count = rd_u32(section, 0) as usize;
-    if count > (section.len() - 4) / FILE_ENTRY_BYTES {
-        return Err("AKPK file table truncated".into());
-    }
+    };
+    const TRUNCATED: &str = "AKPK file table truncated";
+    let count = count_within(count.into(), FILE_ENTRY_BYTES, section.len() - 4).map_err(|_| TRUNCATED)?;
+    let at = |offset: usize| u32_at(section, offset, Le).map_err(|_| TRUNCATED);
     let mut entries = Vec::with_capacity(count);
     let mut p = 4;
     for _ in 0..count {
-        if p + FILE_ENTRY_BYTES > section.len() {
-            return Err("AKPK file table truncated".into());
-        }
-        let id = rd_u32(section, p);
-        let block_size = rd_u32(section, p + 4) as u64;
-        let file_size = rd_u32(section, p + 8) as u64;
-        let start_block = rd_u32(section, p + 12) as u64;
-        let lang_id = rd_u32(section, p + 16);
+        let id = at(p)?;
+        let block_size = at(p + 4)? as u64;
+        let file_size = at(p + 8)? as u64;
+        let start_block = at(p + 12)? as u64;
+        let lang_id = at(p + 16)?;
         p += FILE_ENTRY_BYTES;
         entries.push(PckEntry {
             id,
@@ -198,22 +191,55 @@ fn parse_files(section: &[u8], languages: &HashMap<u32, String>) -> Result<Vec<P
 
 /// Read a NUL-terminated UTF-16LE string starting at `off` within `buf`.
 fn read_utf16z(buf: &[u8], off: usize) -> String {
-    let mut units = Vec::new();
-    let mut p = off;
-    while p + 1 < buf.len() {
-        let u = u16::from_le_bytes([buf[p], buf[p + 1]]);
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-        p += 2;
-    }
+    let tail = buf.get(off..).unwrap_or_default();
+    let units: Vec<u16> = tail
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|&unit| unit != 0)
+        .collect();
     String::from_utf16_lossy(&units)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file table cut off anywhere, or whose count claims more entries than
+    /// its bytes hold, is refused; a language table cut off reads the entries
+    /// before the cut; a name with no terminator ends at the table's end.
+    #[test]
+    fn tables_cut_short_are_refused_or_read_short_never_a_panic() {
+        let mut files = 2u32.to_le_bytes().to_vec();
+        for (id, lang) in [(7u32, 0u32), (8, 0)] {
+            for v in [id, 16, 3, 2, lang] {
+                files.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let languages = HashMap::from([(0, "sfx".to_owned())]);
+        let whole = parse_files(&files, &languages).expect("whole table");
+        assert_eq!((whole[1].id, whole[1].offset, whole[1].size), (8, 32, 3));
+        for len in 4..files.len() {
+            let cut = parse_files(&files[..len], &languages).expect_err("a cut table");
+            assert!(cut.contains("truncated"), "{cut}");
+        }
+        let mut huge = files.clone();
+        huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_files(&huge, &languages).is_err());
+        assert!(parse_files(&files[..3], &languages).expect("no count").is_empty());
+
+        let mut table = 2u32.to_le_bytes().to_vec();
+        for (name_off, id) in [(20u32, 0u32), (20, 1)] {
+            table.extend_from_slice(&name_off.to_le_bytes());
+            table.extend_from_slice(&id.to_le_bytes());
+        }
+        table.extend_from_slice(&[b's', 0, b'f', 0, b'x']);
+        let read = parse_languages(&table);
+        assert_eq!(read.get(&1).map(String::as_str), Some("sf"), "an unterminated name ends with the table");
+        assert_eq!(parse_languages(&table[..12]).len(), 1, "a cut table reads the entries before the cut");
+        assert_eq!(read_utf16z(&table, 1000), "");
+    }
 
     /// Set `WWISE_PCK=/path/to/sfxbank.pck` to exercise against real data.
     fn pck_path() -> Option<PathBuf> {

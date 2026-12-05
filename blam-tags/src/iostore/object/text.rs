@@ -4,6 +4,7 @@
 //! lives with the other such shapes in [`super::hand_written`]. This is the
 //! entry point the property reader calls.
 
+use crate::io::limits::Depth;
 use anyhow::Result;
 
 use super::archive::Reader;
@@ -36,6 +37,6 @@ pub(crate) fn locator_fragment_payload(fragment_type: &str) -> Option<&'static s
 ///
 /// Unmodeled history types surface as an error naming the type number rather
 /// than silently mis-consuming the stream.
-pub(super) fn read_text(r: &mut Reader, depth: usize) -> Result<PropValue> {
+pub(super) fn read_text(r: &mut Reader, depth: Depth) -> Result<PropValue> {
     Ok(PropValue::HandWritten(HandWritten::Text(TextValue::read(r, depth)?)))
 }

@@ -1335,7 +1335,7 @@ mod agreement_tests {
                 let bytes = w.into_bytes();
 
                 let mut r = Reader::new(&bytes, &names);
-                let back = read_value(&mut r, ty, &usmap, 0, container).unwrap_or_else(|error| {
+                let back = read_value(&mut r, ty, &usmap, crate::iostore::object::limits::TOP, container).unwrap_or_else(|error| {
                     panic!("the default for {ty:?} ({depth}) did not read back: {error}")
                 });
 
@@ -1402,7 +1402,7 @@ mod agreement_tests {
         .expect("one enum element writes");
         let bytes = w.into_bytes();
         let mut r = Reader::new(&bytes, &names);
-        let back = read_value(&mut r, &array, &usmap, 0, false).expect("and reads back");
+        let back = read_value(&mut r, &array, &usmap, crate::iostore::object::limits::TOP, false).expect("and reads back");
         validate_value_for_type_in(&array, &back, false)
             .expect("and the validator agrees with the reader");
     }

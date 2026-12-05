@@ -34,6 +34,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::fnv::hash_name;
 
+use crate::io::slice::{bytes, u32_at, u8_at};
+use crate::io::Endian::Le;
+
 const T_SOUND: u8 = 2;
 const T_ACTION: u8 = 3;
 const T_EVENT: u8 = 4;
@@ -59,10 +62,6 @@ fn is_container(t: u8) -> bool {
 /// Types plausible as a container's children (used to score the heuristic).
 fn is_child_type(t: u8) -> bool {
     matches!(t, T_SOUND | T_RANSEQ | T_SWITCH | T_ACTOR_MIXER | T_BLEND)
-}
-
-fn rd_u32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
 /// A resolved media reference: the `.wem` source id and where it lives.
@@ -104,24 +103,24 @@ impl HircIndex {
     /// Merge one bank's raw `HIRC` chunk body into the index. `bank_version` is
     /// the owning bank's `BKHD` version, which selects the object layouts.
     pub fn add_hirc(&mut self, hirc: &[u8], bank_version: u32) {
-        if hirc.len() < 4 {
+        let Ok(count) = u32_at(hirc, 0, Le) else {
             return;
-        }
-        let count = rd_u32(hirc, 0);
+        };
         let mut p = 4usize;
         for _ in 0..count {
-            if p + 5 > hirc.len() {
+            let (Ok(obj_type), Ok(size)) = (u8_at(hirc, p), u32_at(hirc, p + 1, Le)) else {
                 break;
-            }
-            let obj_type = hirc[p];
-            let size = rd_u32(hirc, p + 1) as usize;
+            };
+            let size = size as usize;
             let body_start = p + 5;
             let body_end = body_start + size;
-            if body_end > hirc.len() || size < 4 {
+            // The body leads with the object's id, so it is at least 4 bytes.
+            if size < 4 {
                 break;
             }
-            let body = &hirc[body_start..body_end];
-            let id = rd_u32(body, 0);
+            let (Ok(body), Ok(id)) = (bytes(hirc, body_start, size), u32_at(hirc, body_start, Le)) else {
+                break;
+            };
             // A new object can be a container or a container's child, so any
             // earlier `finalize` is stale and must run again.
             self.finalized = false;
@@ -218,35 +217,37 @@ fn parse_object(obj_type: u8, body: &[u8], version: u32) -> Object {
     match obj_type {
         T_EVENT => {
             // `id, action_count, action_ids…` — only the count's width moved.
-            let (count, mut offset) = match (compact, body.len()) {
-                (true, n) if n >= 5 => (body[4] as usize, 5),
-                (false, n) if n >= 8 => (rd_u32(body, 4) as usize, 8),
-                _ => (0, 0),
-            };
+            let (count, mut offset) = match compact {
+                true => u8_at(body, 4).map(|count| (count as usize, 5)),
+                false => u32_at(body, 4, Le).map(|count| (count as usize, 8)),
+            }
+            .unwrap_or((0, 0));
             let mut actions = Vec::new();
             for _ in 0..count {
-                if offset + 4 > body.len() {
+                let Ok(action) = u32_at(body, offset, Le) else {
                     break;
-                }
-                actions.push(rd_u32(body, offset));
+                };
+                actions.push(action);
                 offset += 4;
             }
             Object::Event { actions }
         }
-        T_ACTION if body.len() >= 10 => Object::Action {
-            action_type: body[5],
-            target: rd_u32(body, 6),
+        T_ACTION => match (u8_at(body, 5), u32_at(body, 6, Le)) {
+            (Ok(action_type), Ok(target)) => Object::Action { action_type, target },
+            _ => Object::Other,
         },
         // `id, plugin_id, stream_type, source_id` — the stream type's width
         // moved, which shifts the source id with it.
-        T_SOUND if compact && body.len() >= 13 => Object::Sound {
-            streamed: body[8] != 0,
-            source_id: rd_u32(body, 9),
-        },
-        T_SOUND if !compact && body.len() >= 16 => Object::Sound {
-            streamed: rd_u32(body, 8) != 0,
-            source_id: rd_u32(body, 12),
-        },
+        T_SOUND => {
+            let fields = match compact {
+                true => u8_at(body, 8).map(u32::from).and_then(|stream| Ok((stream, u32_at(body, 9, Le)?))),
+                false => u32_at(body, 8, Le).and_then(|stream| Ok((stream, u32_at(body, 12, Le)?))),
+            };
+            match fields {
+                Ok((stream_type, source_id)) => Object::Sound { streamed: stream_type != 0, source_id },
+                Err(_) => Object::Other,
+            }
+        }
         t if is_container(t) => Object::Container {
             body: body.to_vec(),
         },
@@ -262,15 +263,16 @@ fn find_children(body: &[u8], ids: &HashSet<u32>, types: &HashMap<u32, u8>) -> V
     let mut best: Vec<u32> = Vec::new();
     let mut pos = 4;
     while pos + 4 <= n {
-        let count = rd_u32(body, pos) as usize;
-        if count == 0 || count > MAX_CHILDREN || pos + 4 + count * 4 > n {
+        let count = u32_at(body, pos, Le).map_or(0, |count| count as usize);
+        let list = (1..=MAX_CHILDREN).contains(&count).then(|| bytes(body, pos + 4, count * 4).ok());
+        let Some(Some(list)) = list else {
             pos += 1;
             continue;
-        }
+        };
         let mut ok = true;
         let mut run = Vec::with_capacity(count);
-        for i in 0..count {
-            let cid = rd_u32(body, pos + 4 + i * 4);
+        for child in list.as_chunks::<4>().0 {
+            let cid = u32::from_le_bytes(*child);
             if !ids.contains(&cid) || !is_child_type(types.get(&cid).copied().unwrap_or(0)) {
                 ok = false;
                 break;
@@ -425,6 +427,41 @@ mod tests {
         wrong.add_hirc(&hirc, 88);
         wrong.finalize();
         assert!(wrong.resolve_event_id(1).is_empty());
+    }
+
+    /// An object body cut short reads as an object with nothing to resolve,
+    /// in either layout, never a panic; a whole one still reads its fields.
+    #[test]
+    fn object_bodies_cut_short_read_as_nothing_never_a_panic() {
+        let mut sound = Vec::new();
+        for word in [100u32, 0x0004_0001, 1, 999] {
+            sound.extend_from_slice(&word.to_le_bytes());
+        }
+        let action = [50, 0, 0, 0, 3, ACTION_PLAY, 100, 0, 0, 0];
+        let event = [1, 0, 0, 0, 2, 0, 0, 0, 50, 0, 0, 0, 51, 0, 0];
+        for version in [88, 150] {
+            for (obj_type, body) in [(T_SOUND, &sound[..]), (T_ACTION, &action[..]), (T_EVENT, &event[..])] {
+                for len in 0..body.len() {
+                    let _ = parse_object(obj_type, &body[..len], version);
+                }
+            }
+        }
+        assert!(matches!(parse_object(T_SOUND, &sound, 88), Object::Sound { streamed: true, source_id: 999 }));
+        assert!(matches!(parse_object(T_SOUND, &sound[..15], 88), Object::Other));
+        assert!(matches!(parse_object(T_ACTION, &action[..9], 88), Object::Other));
+        let Object::Event { actions } = parse_object(T_EVENT, &event, 88) else { panic!("an event") };
+        assert_eq!(actions, [50], "the second action id is cut off");
+
+        // A HIRC chunk cut anywhere keeps the objects before the cut.
+        let mut hirc = 2u32.to_le_bytes().to_vec();
+        push_object(&mut hirc, T_SOUND, &sound);
+        push_object(&mut hirc, T_ACTION, &action);
+        for len in 0..hirc.len() {
+            HircIndex::new().add_hirc(&hirc[..len], 88);
+        }
+        let mut index = HircIndex::new();
+        index.add_hirc(&hirc[..hirc.len() - 1], 88);
+        assert_eq!(index.objects.len(), 1, "the cut action is dropped and the sound kept");
     }
 
     /// Scan a real `.pck`: how many events resolve to 1 vs multiple sources?

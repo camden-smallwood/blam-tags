@@ -16,6 +16,9 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use crate::io::slice::{bytes, bytes_at, u16_at, u32_at, u64_at, u8_at};
+use crate::io::Endian::Le;
+
 use lewton::audio::{read_audio_packet, PreviousWindowRight};
 use lewton::header::{read_header_ident, read_header_setup, IdentHeader, SetupHeader};
 
@@ -31,24 +34,21 @@ fn books() -> &'static HashMap<u32, &'static [u8]> {
     BOOKS.get_or_init(|| {
         let mut map = HashMap::new();
         let b = BOOKS_BLOB;
-        if b.len() < 8 || &b[0..4] != b"VBK1" {
+        let (Ok(b"VBK1"), Ok(count)) = (bytes_at::<4>(b, 0).as_ref(), u32_at(b, 4, Le)) else {
             log::error!("[audio] vorbis_books.bin: bad magic");
             return map;
-        }
-        let count = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+        };
         let mut pos = 8;
         for _ in 0..count {
-            if pos + 8 > b.len() {
+            let (Ok(hash), Ok(len)) = (u32_at(b, pos, Le), u32_at(b, pos + 4, Le)) else {
                 break;
-            }
-            let hash = u32::from_le_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]]);
-            let len =
-                u32::from_le_bytes([b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]]) as usize;
+            };
+            let len = len as usize;
             pos += 8;
-            if pos + len > b.len() {
+            let Ok(setup) = bytes(b, pos, len) else {
                 break;
-            }
-            map.insert(hash, &b[pos..pos + len]);
+            };
+            map.insert(hash, setup);
             pos += len;
         }
         map
@@ -140,17 +140,16 @@ pub fn decode_subsound(
     let mut packet_index = 0u64;
     let mut failed_packets = 0u64;
 
-    while pos + 2 <= data.len() {
-        let plen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+    while let Ok(plen) = u16_at(data, pos, Le) {
+        let plen = plen as usize;
         pos += 2;
         if plen == 0 {
             continue;
         }
-        if pos + plen > data.len() {
+        let Ok(packet) = bytes(data, pos, plen) else {
             // Truncated trailing packet; stop cleanly.
             break;
-        }
-        let packet = &data[pos..pos + plen];
+        };
         pos += plen;
 
         let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -373,9 +372,9 @@ pub(crate) fn trim_to_granule(samples: &mut Vec<i16>, length: u64, channels: usi
 fn final_granule(bytes: &[u8]) -> Option<u64> {
     let mut at = 0usize;
     let mut granule = None;
-    while bytes.len() >= at + 27 && &bytes[at..at + 4] == b"OggS" {
-        granule = Some(u64::from_le_bytes(bytes[at + 6..at + 14].try_into().ok()?));
-        let segments = usize::from(bytes[at + 26]);
+    while bytes.len() >= at + 27 && bytes_at::<4>(bytes, at).as_ref() == Ok(b"OggS") {
+        granule = Some(u64_at(bytes, at + 6, Le).ok()?);
+        let segments = usize::from(u8_at(bytes, at + 26).ok()?);
         let table = bytes.get(at + 27..at + 27 + segments)?;
         at += 27 + segments + table.iter().map(|&b| usize::from(b)).sum::<usize>();
     }

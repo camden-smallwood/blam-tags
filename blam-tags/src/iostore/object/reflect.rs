@@ -2,10 +2,11 @@
 //! `UStruct`-derived export's own `FField` chain, a `UDataTable`'s rows, and a
 //! `UFunction`'s Kismet bytecode.
 
+use crate::io::limits::Depth;
 use anyhow::{bail, Context, Result};
 
 use super::archive::{ExportContext, Reader};
-use super::limits::{bounded, MAX_DEPTH, MAX_FIELD_COUNT, PREALLOC_CAP};
+use super::limits::{bounded, MAX_FIELD_COUNT, TOP};
 use super::block::{flattened_schema, read_struct, read_struct_with_schema};
 use super::common::native_count;
 use super::export::read_uobject_trailer;
@@ -40,20 +41,17 @@ pub(super) fn deguid(name: &str) -> String {
 /// `(field_name, PropertyType, array_dim)`, or `None` for the `None`
 /// terminator/null field.
 pub(super) fn read_single_field(r: &mut Reader) -> Result<Option<(String, PropertyType, u8)>> {
-    read_single_field_at(r, 0)
+    read_single_field_at(r, TOP)
 }
 
-/// [`read_single_field`] for a field nested `depth` containers deep. Array,
+/// [`read_single_field`] for a field `depth` allows to nest further. Array,
 /// set, map and enum properties each carry a nested field, so a crafted chain
 /// of them would otherwise recurse until the stack overflows. UE nests these
-/// only a few levels, so anything past [`MAX_DEPTH`] is refused as corrupt.
+/// only a few levels, so anything past [`super::limits::MAX_DEPTH`] is refused as corrupt.
 fn read_single_field_at(
     r: &mut Reader,
-    depth: usize,
+    depth: Depth,
 ) -> Result<Option<(String, PropertyType, u8)>> {
-    if depth > MAX_DEPTH {
-        bail!("FField nesting deeper than {MAX_DEPTH} at offset {}", r.o);
-    }
     let type_name = r.name()?;
     if type_name == "None" {
         return Ok(None);
@@ -79,7 +77,7 @@ fn read_single_field_at(
 /// The `FProperty`-subclass-specific serialized tail, mapped to the [`PropertyType`]
 /// the unversioned value reader understands, for a field nested `depth`
 /// containers deep; the nested fields it reads are one level deeper.
-fn read_ffield_tail_at(r: &mut Reader, type_name: &str, depth: usize) -> Result<PropertyType> {
+fn read_ffield_tail_at(r: &mut Reader, type_name: &str, depth: Depth) -> Result<PropertyType> {
     Ok(match type_name {
         "BoolProperty" => {
             // FieldSize, ByteOffset, ByteMask, FieldMask, BoolSize, bIsNativeBool.
@@ -169,28 +167,28 @@ fn read_ffield_tail_at(r: &mut Reader, type_name: &str, depth: usize) -> Result<
             // editor uses it to list the enum's options.
             let idx = r.i32()?;
             let enum_name = r.resolver.and_then(|p| p.struct_name(idx)).unwrap_or_default();
-            let inner = read_single_field_at(r, depth + 1)?
+            let inner = read_single_field_at(r, depth.enter("FField")?)?
                 .map(|(_, t, _)| t)
                 .unwrap_or(PropertyType::Byte { enum_name: None });
             PropertyType::Enum { inner: Box::new(inner), enum_name }
         }
         "ArrayProperty" => {
-            let inner = read_single_field_at(r, depth + 1)?
+            let inner = read_single_field_at(r, depth.enter("FField")?)?
                 .map(|(_, t, _)| t)
                 .context("ArrayProperty inner missing")?;
             PropertyType::Array(Box::new(inner))
         }
         "SetProperty" => {
-            let elem = read_single_field_at(r, depth + 1)?
+            let elem = read_single_field_at(r, depth.enter("FField")?)?
                 .map(|(_, t, _)| t)
                 .context("SetProperty element missing")?;
             PropertyType::Set(Box::new(elem))
         }
         "MapProperty" => {
-            let key = read_single_field_at(r, depth + 1)?
+            let key = read_single_field_at(r, depth.enter("FField")?)?
                 .map(|(_, t, _)| t)
                 .context("MapProperty key missing")?;
-            let val = read_single_field_at(r, depth + 1)?
+            let val = read_single_field_at(r, depth.enter("FField")?)?
                 .map(|(_, t, _)| t)
                 .context("MapProperty value missing")?;
             PropertyType::Map(Box::new(key), Box::new(val))
@@ -250,7 +248,7 @@ pub fn read_ufunction_script(
     ctx: &ExportContext<'_>,
 ) -> Result<Vec<u8>> {
     let mut r = Reader::with_ctx(export, names, ctx);
-    read_struct(&mut r, "Function", usmap, 0).context("Function property block")?;
+    read_struct(&mut r, "Function", usmap, TOP).context("Function property block")?;
     read_uobject_trailer(&mut r, object_flags)?;
     Ok(super::tail_models::StructTail::read(&mut r)?.script)
 }
@@ -318,7 +316,7 @@ pub fn read_ustruct_layout(
     ctx: &ExportContext<'_>,
 ) -> Result<(i32, Vec<UsmapProperty>)> {
     let mut r = Reader::with_ctx(export, names, ctx);
-    read_struct(&mut r, class, usmap, 0)
+    read_struct(&mut r, class, usmap, TOP)
         .with_context(|| format!("{class} property block"))?;
     read_uobject_trailer(&mut r, object_flags)?;
     let super_struct = r.i32()?;
@@ -339,16 +337,16 @@ pub fn read_datatable(
 ) -> Result<Vec<(String, PropertyBlock)>> {
     let mut r = Reader::new(export, names);
     // The DataTable's own reflected block (RowStruct ref, import flags, …).
-    read_struct(&mut r, "DataTable", usmap, 0).context("DataTable header block")?;
+    read_struct(&mut r, "DataTable", usmap, TOP).context("DataTable header block")?;
     read_uobject_trailer(&mut r, object_flags)?;
     let flat = flattened_schema(row_struct, usmap)?;
     let num = native_count(&mut r, "DataTable rows")?;
     // The row count comes from the file, so the reservation is capped the way
     // every other speculative one is; the vector still grows to the real count.
-    let mut rows = Vec::with_capacity(num.min(PREALLOC_CAP));
+    let mut rows = Vec::with_capacity(crate::io::limits::prealloc(num));
     for i in 0..num {
         let key = r.name()?;
-        let row = read_struct_with_schema(&mut r, row_struct, &flat, usmap, 0)
+        let row = read_struct_with_schema(&mut r, row_struct, &flat, usmap, TOP)
             .with_context(|| format!("row {i} ({key})"))?;
         rows.push((key, row));
     }
@@ -406,7 +404,7 @@ mod tests {
         let names = names();
         let mut r = Reader::new(&bytes, &names);
         let err = read_single_field(&mut r).expect_err("nesting this deep is corrupt");
-        assert!(format!("{err:#}").contains("nesting"), "{err:#}");
+        assert!(format!("{err:#}").contains("FField nested deeper"), "{err:#}");
     }
 
     #[test]

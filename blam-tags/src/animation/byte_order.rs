@@ -15,6 +15,8 @@
 //! not convert.
 
 use super::codec::{Codec, curve_word_offsets};
+use crate::io::slice::{i16_at, u32_at, u8_at};
+use crate::io::Endian::Be;
 
 /// Why a blob could not be turned round.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,15 +165,6 @@ fn swap_sections(blob: &mut [u8], data_sizes: &[i32], frame_count: u16) -> Resul
     Ok(())
 }
 
-/// A big-endian word at `at`, read before it is turned round.
-fn be_u32(bytes: &[u8], at: usize) -> Option<usize> {
-    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
-}
-
-fn be_i16(bytes: &[u8], at: usize) -> Option<i16> {
-    Some(i16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
-}
-
 /// Turn round the `width`-byte values of `bytes[at..at + len]`, or refuse when
 /// the run leaves the section.
 fn swap_run(
@@ -203,9 +196,9 @@ fn swap_blend_screen(section: &mut [u8]) -> Result<(), SwapRefusal> {
     if section.len() < HEADER {
         return Err(truncated);
     }
-    let points = section[1] as usize;
-    let points_at = be_u32(section, 4).ok_or(truncated)?;
-    swap_words(&mut section[4..HEADER], 4);
+    let points = u8_at(section, 1).map_err(|_| truncated.clone())? as usize;
+    let points_at = u32_at(section, 4, Be).map_err(|_| truncated)? as usize;
+    swap_run(section, 4, HEADER - 4, 4, index)?;
     swap_run(section, points_at, points * 8, 4, index)
 }
 
@@ -221,10 +214,10 @@ fn swap_object_space_offsets(section: &mut [u8], frame_count: u16) -> Result<(),
     if section.len() < HEADER {
         return Err(truncated);
     }
-    let nodes = section[0] as usize;
-    let nodes_at = be_u32(section, 4).ok_or(truncated.clone())?;
-    let orientations_at = be_u32(section, 8).ok_or(truncated)?;
-    swap_words(&mut section[4..HEADER], 4);
+    let nodes = u8_at(section, 0).map_err(|_| truncated.clone())? as usize;
+    let nodes_at = u32_at(section, 4, Be).map_err(|_| truncated.clone())? as usize;
+    let orientations_at = u32_at(section, 8, Be).map_err(|_| truncated)? as usize;
+    swap_run(section, 4, HEADER - 4, 4, index)?;
     swap_run(section, nodes_at, nodes * 2, 2, index)?;
     swap_run(
         section,
@@ -273,17 +266,17 @@ fn swap_extended_block(
     if section.len() < HEADER {
         return Err(truncated);
     }
-    let codec = if force_curve { 1 } else { section[0] };
-    let count = section[1] as usize;
-    let frames_at = be_u32(section, 4).ok_or(truncated.clone())?;
-    let offsets_at = be_u32(section, 8).ok_or(truncated.clone())?;
+    let codec = if force_curve { 1 } else { u8_at(section, 0).map_err(|_| truncated.clone())? };
+    let count = u8_at(section, 1).map_err(|_| truncated.clone())? as usize;
+    let frames_at = u32_at(section, 4, Be).map_err(|_| truncated.clone())? as usize;
+    let offsets_at = u32_at(section, 8, Be).map_err(|_| truncated.clone())? as usize;
     let mut entries = Vec::with_capacity(count);
     for entry in 0..count {
-        let frames = be_i16(section, frames_at + 2 * entry).ok_or(truncated.clone())?;
-        let offset = be_u32(section, offsets_at + 4 * entry).ok_or(truncated.clone())?;
+        let frames = i16_at(section, frames_at + 2 * entry, Be).map_err(|_| truncated.clone())?;
+        let offset = u32_at(section, offsets_at + 4 * entry, Be).map_err(|_| truncated.clone())? as usize;
         entries.push((offset, frames.max(0) as usize));
     }
-    swap_words(&mut section[4..HEADER], 4);
+    swap_run(section, 4, HEADER - 4, 4, index)?;
     swap_run(section, frames_at, count * 2, 2, index)?;
     swap_run(section, offsets_at, count * 4, 4, index)?;
     match codec {
@@ -323,9 +316,9 @@ fn swap_fik_anchors(section: &mut [u8]) -> Result<(), SwapRefusal> {
     const SIGNATURE: i16 = 0x4649;
     let index = FIK_ANCHOR_DATA;
     let truncated = SwapRefusal::Truncated { section: index };
-    let count = be_i16(section, 0).ok_or(truncated.clone())?;
-    let signature = be_i16(section, 4).ok_or(truncated.clone())?;
-    let table = be_i16(section, 6).ok_or(truncated.clone())?;
+    let count = i16_at(section, 0, Be).map_err(|_| truncated.clone())?;
+    let signature = i16_at(section, 4, Be).map_err(|_| truncated.clone())?;
+    let table = i16_at(section, 6, Be).map_err(|_| truncated.clone())?;
     swap_run(section, 0, 8, 2, index)?;
     if signature != SIGNATURE {
         return Ok(());
@@ -333,8 +326,8 @@ fn swap_fik_anchors(section: &mut [u8]) -> Result<(), SwapRefusal> {
     let table = usize::try_from(table).map_err(|_| truncated.clone())?;
     for anchor in 0..count.max(0) as usize {
         let at = table + 6 * anchor;
-        let rotation = be_i16(section, at + 2).ok_or(truncated.clone())?;
-        let translation = be_i16(section, at + 4).ok_or(truncated.clone())?;
+        let rotation = i16_at(section, at + 2, Be).map_err(|_| truncated.clone())?;
+        let translation = i16_at(section, at + 4, Be).map_err(|_| truncated.clone())?;
         swap_run(section, at, 6, 2, index)?;
         let rotation = usize::try_from(rotation).map_err(|_| truncated.clone())?;
         let translation = usize::try_from(translation).map_err(|_| truncated.clone())?;
@@ -385,7 +378,7 @@ fn swap_packed_stream(
         return Err(SwapRefusal::UnreadableSection { index });
     }
     swap_run(section, at + 8, range_floats * 4, 4, index)?;
-    let count = be_i16(section, at + 2).ok_or(truncated.clone())?;
+    let count = i16_at(section, at + 2, Be).map_err(|_| truncated.clone())?;
     if count <= 0 {
         return Err(SwapRefusal::UnreadableSection { index });
     }
@@ -455,13 +448,15 @@ fn swap_fullframe(stream: &mut [u8], codec: Codec, frames: u16) -> Result<(), Sw
     if stream.len() < HEADER {
         return Err(SwapRefusal::UnreadableStream(codec));
     }
-    let counts = [stream[1] as usize, stream[2] as usize, stream[3] as usize];
+    let unreadable = SwapRefusal::UnreadableStream(codec);
+    let byte = |at: usize| u8_at(stream, at).map(usize::from).map_err(|_| unreadable.clone());
+    let counts = [byte(1)?, byte(2)?, byte(3)?];
     // Read before the header is turned round, because these are its own words.
-    let word = |at: usize| u32::from_be_bytes(stream[at..at + 4].try_into().unwrap()) as usize;
-    let translation_offset = word(12);
-    let scale_offset = word(16);
-    let strides = [word(20), word(24), word(28)];
-    swap_words(&mut stream[4..HEADER], 4);
+    let word = |at: usize| u32_at(stream, at, Be).map(|word| word as usize).map_err(|_| unreadable.clone());
+    let translation_offset = word(12)?;
+    let scale_offset = word(16)?;
+    let strides = [word(20)?, word(24)?, word(28)?];
+    swap_stream_run(stream, 4, HEADER, 4, codec)?;
 
     // A quaternion is four 16-bit values in the quantized codecs and four
     // floats in the raw ones; a translation is three floats and a scale one.
@@ -500,7 +495,7 @@ fn swap_fullframe(stream: &mut [u8], codec: Codec, frames: u16) -> Result<(), Sw
                 if !swapped.insert(at) {
                     continue;
                 }
-                swap_words(&mut stream[at..at + element[component]], width[component]);
+                swap_stream_run(stream, at, at + element[component], width[component], codec)?;
             }
         }
     }
@@ -518,11 +513,13 @@ fn swap_keyframe(
     if stream.len() < HEADER {
         return Err(SwapRefusal::UnreadableStream(codec));
     }
-    let counts = [stream[1] as usize, stream[2] as usize, stream[3] as usize];
-    let word = |at: usize| u32::from_be_bytes(stream[at..at + 4].try_into().unwrap()) as usize;
-    let time_starts = [word(20), word(24), word(28)];
-    let payload_starts = [word(32), word(36), word(40)];
-    swap_words(&mut stream[4..HEADER], 4);
+    let unreadable = SwapRefusal::UnreadableStream(codec);
+    let byte = |at: usize| u8_at(stream, at).map(usize::from).map_err(|_| unreadable.clone());
+    let counts = [byte(1)?, byte(2)?, byte(3)?];
+    let word = |at: usize| u32_at(stream, at, Be).map_err(|_| unreadable.clone());
+    let time_starts = [word(20)? as usize, word(24)? as usize, word(28)? as usize];
+    let payload_starts = [word(32)? as usize, word(36)? as usize, word(40)? as usize];
+    swap_stream_run(stream, 4, HEADER, 4, codec)?;
 
     let packed_count = counts.iter().sum::<usize>();
     let packed_end = HEADER + packed_count * 4;
@@ -535,13 +532,13 @@ fn swap_keyframe(
     for (component, count) in counts.iter().enumerate() {
         for _ in 0..*count {
             let at = HEADER + index * 4;
-            let packed = u32::from_be_bytes(stream[at..at + 4].try_into().unwrap());
+            let packed = u32_at(stream, at, Be).map_err(|_| SwapRefusal::UnreadableStream(codec))?;
             let end = (packed >> 12) as usize + (packed & 0xFFF) as usize;
             keys_end[component] = keys_end[component].max(end);
             index += 1;
         }
     }
-    swap_words(&mut stream[HEADER..packed_end], 4);
+    swap_stream_run(stream, HEADER, packed_end, 4, codec)?;
 
     let element = [8usize, 12, 4];
     let width = [2usize, 4, 4];
@@ -555,15 +552,22 @@ fn swap_keyframe(
             if end > stream.len() {
                 return Err(SwapRefusal::UnreadableStream(codec));
             }
-            swap_words(&mut stream[start..end], time_width);
+            swap_stream_run(stream, start, end, time_width, codec)?;
         }
         let start = payload_starts[component];
         let end = start + keys_end[component] * element[component];
         if end > stream.len() {
             return Err(SwapRefusal::UnreadableStream(codec));
         }
-        swap_words(&mut stream[start..end], width[component]);
+        swap_stream_run(stream, start, end, width[component], codec)?;
     }
+    Ok(())
+}
+
+/// Turn round the `width`-byte values of `stream[start..end]`, or refuse the
+/// codec stream when the run leaves it.
+fn swap_stream_run(stream: &mut [u8], start: usize, end: usize, width: usize, codec: Codec) -> Result<(), SwapRefusal> {
+    swap_words(stream.get_mut(start..end).ok_or(SwapRefusal::UnreadableStream(codec))?, width);
     Ok(())
 }
 
@@ -631,6 +635,47 @@ mod tests {
         }
         want.extend_from_slice(&[5, 6, 7, 8]);
         assert_eq!(blob, want);
+    }
+
+    /// Every section and codec walker, handed a section cut off anywhere,
+    /// refuses or turns what it holds; none reads or writes past the end.
+    #[test]
+    fn a_section_cut_off_anywhere_is_refused_never_a_panic() {
+        let mut blend = vec![0u8, 2, 1, 0];
+        blend.extend_from_slice(&12u32.to_be_bytes());
+        blend.extend_from_slice(&28u32.to_be_bytes());
+        blend.extend_from_slice(&[0x3F; 20]);
+        let mut fullframe = vec![Codec::UncompressedStatic as u8, 1, 1, 1];
+        fullframe.extend_from_slice(&[0; 8]);
+        for word in [40u32, 52, 0, 0, 0] {
+            fullframe.extend_from_slice(&word.to_be_bytes());
+        }
+        fullframe.extend_from_slice(&[0x11; 24]);
+        let mut keyframe = vec![Codec::WordKeyframeLightlyQuantized as u8, 1, 0, 0];
+        keyframe.extend_from_slice(&[0; 16]);
+        for word in [52u32, 0, 0, 56, 0, 0] {
+            keyframe.extend_from_slice(&word.to_be_bytes());
+        }
+        keyframe.extend_from_slice(&[0; 4]);
+        keyframe.extend_from_slice(&1u32.to_be_bytes());
+        keyframe.extend_from_slice(&[0x22; 12]);
+        let mut fik = 1i16.to_be_bytes().to_vec();
+        fik.extend_from_slice(&[0, 0, 0x46, 0x49, 0, 8, 0, 0, 0, 14, 0, 14]);
+        fik.extend_from_slice(&[b'T', 0, 0, 1, 1, 0]);
+        for len in 0..64 {
+            let cut = |bytes: &[u8]| bytes[..len.min(bytes.len())].to_vec();
+            let _ = swap_blend_screen(&mut cut(&blend));
+            let _ = swap_object_space_offsets(&mut cut(&blend), 2);
+            let _ = swap_extended_block(&mut cut(&blend), 0, Element::Point, false);
+            let _ = swap_extended_block(&mut cut(&blend), 0, Element::Orientation, true);
+            let _ = swap_fik_anchors(&mut cut(&fik));
+            let _ = swap_codec_stream(&mut cut(&fullframe), 2, false);
+            let _ = swap_codec_stream(&mut cut(&keyframe), 2, false);
+        }
+        assert!(swap_codec_stream(&mut fullframe.clone(), 1, true).is_ok());
+        assert!(swap_codec_stream(&mut fullframe[..fullframe.len() - 1].to_vec(), 1, true).is_err());
+        assert!(swap_codec_stream(&mut keyframe.clone(), 2, false).is_ok());
+        assert!(swap_blend_screen(&mut blend[..11].to_vec()).is_err());
     }
 
     #[test]

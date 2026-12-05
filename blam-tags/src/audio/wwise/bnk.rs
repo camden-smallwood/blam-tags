@@ -17,9 +17,8 @@
 //! loose `.wem` in `sfxstream.pck` instead. Resolution therefore spans every
 //! bank (see the parent module's `WwiseBanks`).
 
-fn rd_u32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
+use crate::io::slice::{bytes as bytes_at, u32_at};
+use crate::io::Endian::Le;
 
 /// One embedded-media entry from a `DIDX` chunk: `size` bytes at `offset`
 /// within the bank's `DATA` chunk body.
@@ -57,8 +56,8 @@ impl Bnk {
 
         let mut p = 0usize;
         while p + 8 <= bytes.len() {
-            let tag = &bytes[p..p + 4];
-            let size = rd_u32(&bytes, p + 4) as usize;
+            let tag = bytes_at(&bytes, p, 4)?;
+            let size = u32_at(&bytes, p + 4, Le)? as usize;
             let body = p + 8;
             let end = body.checked_add(size).filter(|&e| e <= bytes.len());
             let Some(end) = end else {
@@ -69,15 +68,15 @@ impl Bnk {
             };
             match tag {
                 b"BKHD" if size >= 8 => {
-                    version = rd_u32(&bytes, body);
-                    soundbank_id = rd_u32(&bytes, body + 4);
+                    version = u32_at(&bytes, body, Le)?;
+                    soundbank_id = u32_at(&bytes, body + 4, Le)?;
                 }
                 b"DIDX" => {
-                    for e in bytes[body..end].as_chunks::<12>().0.iter() {
+                    for e in bytes_at(&bytes, body, size)?.as_chunks::<12>().0.iter() {
                         didx.push(DidxEntry {
-                            id: rd_u32(e, 0),
-                            offset: rd_u32(e, 4),
-                            size: rd_u32(e, 8),
+                            id: u32_at(e, 0, Le)?,
+                            offset: u32_at(e, 4, Le)?,
+                            size: u32_at(e, 8, Le)?,
                         });
                     }
                 }
@@ -108,7 +107,7 @@ impl Bnk {
 
     /// The raw `HIRC` chunk body, if present (parsed by `hirc.rs`).
     pub fn hirc_bytes(&self) -> Option<&[u8]> {
-        self.hirc_range.map(|(a, b)| &self.bytes[a..b])
+        self.hirc_range.and_then(|(a, b)| self.bytes.get(a..b))
     }
 
     /// The absolute byte range of one DIDX entry inside this bank, or `None`
@@ -125,7 +124,7 @@ impl Bnk {
     /// Borrow an embedded `.wem` by its source id (via the DIDX → DATA map).
     pub fn embedded_wem(&self, id: u32) -> Option<&[u8]> {
         let e = self.didx.iter().find(|e| e.id == id)?;
-        self.didx_range(e).map(|r| &self.bytes[r])
+        self.didx_range(e).and_then(|r| self.bytes.get(r))
     }
 
     /// Embedded media as `(source_id, offset_within_bank, size)` — lets the
@@ -141,7 +140,7 @@ impl Bnk {
     pub fn embedded_wems(&self) -> impl Iterator<Item = (u32, &[u8])> {
         self.didx
             .iter()
-            .filter_map(move |e| self.didx_range(e).map(|r| (e.id, &self.bytes[r])))
+            .filter_map(move |e| Some((e.id, self.bytes.get(self.didx_range(e)?)?)))
     }
 }
 
@@ -155,6 +154,10 @@ mod tests {
     /// of `data_len` bytes followed by a trailing chunk standing in for the
     /// next bank's bytes.
     fn synthetic_bank(entries: &[(u32, u32, u32)], data_len: usize) -> Bnk {
+        Bnk::parse(synthetic_bank_bytes(entries, data_len)).expect("synthetic bank parses")
+    }
+
+    fn synthetic_bank_bytes(entries: &[(u32, u32, u32)], data_len: usize) -> Vec<u8> {
         let mut b = Vec::new();
         let chunk = |b: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
             b.extend_from_slice(tag);
@@ -174,7 +177,24 @@ mod tests {
         chunk(&mut b, b"DIDX", &didx);
         chunk(&mut b, b"DATA", &vec![0xAA; data_len]);
         chunk(&mut b, b"STID", &[0u8; 32]);
-        Bnk::parse(b).expect("synthetic bank parses")
+        b
+    }
+
+    /// A bank cut off anywhere is an error or the chunks before the cut,
+    /// never a panic: a cut inside a chunk's body overruns, and the whole
+    /// bank still reads its index.
+    #[test]
+    fn a_bank_cut_off_anywhere_is_refused_or_read_short_never_a_panic() {
+        let bytes = synthetic_bank_bytes(&[(1, 0, 8), (2, 8, 8)], 16);
+        for len in 0..bytes.len() {
+            let parsed = Bnk::parse(bytes[..len].to_vec());
+            if len > 8 && len < 16 {
+                assert!(parsed.is_err(), "a bank cut inside BKHD at {len} must be refused");
+            }
+        }
+        let cut_in_didx = Bnk::parse(bytes[..16 + 8 + 4].to_vec()).expect_err("DIDX overruns");
+        assert!(cut_in_didx.contains("overruns"), "{cut_in_didx}");
+        assert_eq!(Bnk::parse(bytes).expect("whole bank").didx.len(), 2);
     }
 
     #[test]

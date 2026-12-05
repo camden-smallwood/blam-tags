@@ -330,7 +330,7 @@ pub fn leaf_centres(
     // that recursion here is a stack overflow waiting for a big level.
     let mut stack = vec![(0i32, bounds, 0usize)];
     while let Some((at, box_, depth)) = stack.pop() {
-        if depth > 512 {
+        if depth > MAX_WALK_DEPTH {
             continue;
         }
         if at < 0 {

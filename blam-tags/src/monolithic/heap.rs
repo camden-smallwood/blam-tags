@@ -21,6 +21,7 @@
 use std::io::{Read, Seek};
 
 use crate::error::TagReadError;
+use crate::io::limits::Depth;
 use crate::io::{read_u32, read_u8_array, Endian};
 
 use super::chunk::MonolithicChunk;
@@ -409,7 +410,7 @@ impl PartitionHeap {
         chunk: MonolithicChunk,
     ) -> Result<Self, TagReadError> {
         let mut state = PartitionHeapState::default();
-        state.walk(reader, chunk.payload_end(), 0)?;
+        state.walk(reader, chunk.payload_end(), Depth::new(MAX_CHUNK_NESTING))?;
         Ok(Self { entries: state.entries, partitions: state.partitions })
     }
 
@@ -445,17 +446,14 @@ impl PartitionHeapState {
         &mut self,
         reader: &mut std::io::BufReader<R>,
         end: u64,
-        depth: u32,
+        depth: Depth,
     ) -> Result<(), TagReadError> {
-        if depth > MAX_CHUNK_NESTING {
-            return Err(TagReadError::NestingTooDeep { limit: MAX_CHUNK_NESTING });
-        }
         while reader.stream_position()? < end {
             let chunk = MonolithicChunk::read(reader)?;
             match &chunk.signature.to_be_bytes() {
                 // Pure containers — recurse into their contents.
                 b"mtag" | b"disk" | b"heap" | b"ptls" => {
-                    self.walk(reader, chunk.payload_end(), depth + 1)?;
+                    self.walk(reader, chunk.payload_end(), depth.enter("monolithic container chunk")?)?;
                 }
                 b"hpls" => {
                     self.read_hpls(reader, chunk.payload_end())?;
@@ -483,7 +481,7 @@ impl PartitionHeapState {
         // up front: reserve a little and let the reads bound the rest -- the
         // chunk's end as well as the file's, so a count too large does not
         // take the next chunk's bytes for entries.
-        self.entries.reserve((count as usize).min(4096));
+        self.entries.reserve(crate::io::limits::prealloc(count as usize));
         for _ in 0..count {
             self.entries.push(PartitionedHeapEntry::read(reader)?);
             stay_within(reader, "hpls", payload_end)?;

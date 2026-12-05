@@ -1171,7 +1171,7 @@ ue_structs!(
 pub fn read_vec<T: UeStruct, A: Ar>(ar: &mut A, what: &str, n: usize) -> Result<Vec<T>> {
     // `SIZE` bounds the allocation: a count is untrusted input, and reserving
     // from it is how a corrupt file turns into an out-of-memory abort.
-    let mut out = Vec::with_capacity(n.min(4096));
+    let mut out = Vec::with_capacity(crate::io::limits::prealloc(n));
     for _ in 0..n {
         let mut t = T::default();
         t.ser(ar).map_err(|e| e.context(format!("{what} element")))?;

@@ -17,6 +17,8 @@
 //! binary's `c_animation_data::get_animation_compression_codec`, cited
 //! where each is used.
 
+use crate::io::slice::{bytes, f32_at, i16_at, u16_at, u32_at, u8_at};
+use crate::io::Endian::Le;
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 use super::{
@@ -92,13 +94,13 @@ impl AnimationCodecHeader {
     const SIZE: usize = 20;
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < Self::SIZE { return None; }
+        let header = bytes.get(..Self::SIZE)?;
         Some(Self {
-            total_rotated_nodes: bytes[1],
-            total_translated_nodes: bytes[2],
-            total_scaled_nodes: bytes[3],
-            translation_offset: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-            scale_offset: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+            total_rotated_nodes: u8_at(header, 1).ok()?,
+            total_translated_nodes: u8_at(header, 2).ok()?,
+            total_scaled_nodes: u8_at(header, 3).ok()?,
+            translation_offset: u32_at(header, 12, Le).ok()?,
+            scale_offset: u32_at(header, 16, Le).ok()?,
         })
     }
 }
@@ -131,12 +133,12 @@ impl FullframeCodecHeader {
     }
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < Self::SIZE { return None; }
+        let header = bytes.get(..Self::SIZE)?;
         Some(Self {
-            base: AnimationCodecHeader::from_bytes(bytes)?,
-            rotation_stride: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
-            translation_stride: u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
-            scale_stride: u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            base: AnimationCodecHeader::from_bytes(header)?,
+            rotation_stride: u32_at(header, 20, Le).ok()?,
+            translation_stride: u32_at(header, 24, Le).ok()?,
+            scale_stride: u32_at(header, 28, Le).ok()?,
         })
     }
 }
@@ -160,15 +162,15 @@ impl KeyframeCodecHeader {
     const SIZE: usize = 48;
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < Self::SIZE { return None; }
+        let header = bytes.get(..Self::SIZE)?;
         Some(Self {
-            base: AnimationCodecHeader::from_bytes(bytes)?,
-            rotation_key_time_offset: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
-            translation_key_time_offset: u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
-            scale_key_time_offset: u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
-            rotation_key_payload_offset: u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
-            translation_key_payload_offset: u32::from_le_bytes(bytes[36..40].try_into().unwrap()),
-            scale_key_payload_offset: u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+            base: AnimationCodecHeader::from_bytes(header)?,
+            rotation_key_time_offset: u32_at(header, 20, Le).ok()?,
+            translation_key_time_offset: u32_at(header, 24, Le).ok()?,
+            scale_key_time_offset: u32_at(header, 28, Le).ok()?,
+            rotation_key_payload_offset: u32_at(header, 32, Le).ok()?,
+            translation_key_payload_offset: u32_at(header, 36, Le).ok()?,
+            scale_key_payload_offset: u32_at(header, 40, Le).ok()?,
             // bytes[44..48] is the trailing pad we don't need.
         })
     }
@@ -281,8 +283,9 @@ impl<'a> AnimationGroup<'a> {
             (None, AnimatedStreamStatus::NoAnimatedStream, None)
         } else {
             let anim_end = animated_offset.saturating_add(animated_blob_len).min(self.blob.len());
-            let anim_blob = &self.blob[animated_offset..anim_end];
-            let anim_byte = anim_blob[0];
+            // Not empty: `animated_offset` is inside the blob, checked above.
+            let anim_blob = self.blob.get(animated_offset..anim_end).unwrap_or_default();
+            let anim_byte = anim_blob.first().copied().unwrap_or_default();
             let (tracks, status) = match Codec::from_byte(anim_byte) {
                 None => (None, AnimatedStreamStatus::Unknown(anim_byte)),
                 Some(c @ Codec::EightByteQuantizedRotationOnly) =>
@@ -413,16 +416,15 @@ impl<'a> AnimationGroup<'a> {
         if cps > self.blob.len() { return Err(truncated(cps, self.blob.len())); }
         // `compressed_static_pose` is the last data_sizes section, so it
         // sits at the tail of the blob.
-        let s = &self.blob[self.blob.len() - cps..];
+        let s = bytes(self.blob, self.blob.len() - cps, cps).map_err(|_| truncated(cps, self.blob.len()))?;
         if s.first() != Some(&(Codec::SharedStatic as u8)) { return Ok(None); }
         if s.len() < 32 { return Err(truncated(32, s.len())); }
-        let (n_rot, n_trn, n_scl) = (s[1] as usize, s[2] as usize, s[3] as usize);
-        let word = |o: usize| u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]) as usize;
-        let (trn_off, scl_off) = (word(12), word(16));
+        let byte = |o: usize| u8_at(s, o).map(usize::from).map_err(|_| truncated(32, s.len()));
+        let word = |o: usize| u32_at(s, o, Le).map(|word| word as usize).map_err(|_| truncated(32, s.len()));
+        let (n_rot, n_trn, n_scl) = (byte(1)?, byte(2)?, byte(3)?);
+        let (trn_off, scl_off) = (word(12)?, word(16)?);
         let index = |o: usize| -> Result<i16, AnimationError> {
-            s.get(o..o + 2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]))
-                .ok_or_else(|| truncated(o.saturating_add(2), s.len()))
+            i16_at(s, o, Le).map_err(|_| truncated(o.saturating_add(2), s.len()))
         };
         let mut rotations = Vec::with_capacity(n_rot);
         for k in 0..n_rot {
@@ -476,26 +478,26 @@ fn read_movement_at(
         let off = offset + i * bpf;
         let f = match kind {
             MovementKind::DxDy => MovementFrame {
-                dx: f32_at(blob, off), dy: f32_at(blob, off + 4),
+                dx: f32_le(blob, off), dy: f32_le(blob, off + 4),
                 ..Default::default()
             },
             MovementKind::DxDyDyaw => MovementFrame {
-                dx: f32_at(blob, off), dy: f32_at(blob, off + 4),
-                rotation: RealQuaternion::from_yaw(f32_at(blob, off + 8)), dz: 0.0,
+                dx: f32_le(blob, off), dy: f32_le(blob, off + 4),
+                rotation: RealQuaternion::from_yaw(f32_le(blob, off + 8)), dz: 0.0,
             },
             MovementKind::DxDyDzDyaw => MovementFrame {
-                dx: f32_at(blob, off), dy: f32_at(blob, off + 4),
-                dz: f32_at(blob, off + 8), rotation: RealQuaternion::from_yaw(f32_at(blob, off + 12)),
+                dx: f32_le(blob, off), dy: f32_le(blob, off + 4),
+                dz: f32_le(blob, off + 8), rotation: RealQuaternion::from_yaw(f32_le(blob, off + 12)),
             },
             MovementKind::DxDyDzDangleAxis => MovementFrame {
-                dx: f32_at(blob, off), dy: f32_at(blob, off + 4), dz: f32_at(blob, off + 8),
+                dx: f32_le(blob, off), dy: f32_le(blob, off + 4), dz: f32_le(blob, off + 8),
                 rotation: angle_axis_quat(
-                    f32_at(blob, off + 12), f32_at(blob, off + 16), f32_at(blob, off + 20),
+                    f32_le(blob, off + 12), f32_le(blob, off + 16), f32_le(blob, off + 20),
                 ),
             },
             // Absolute root position, no rotation.
             MovementKind::XyzAbsolute => MovementFrame {
-                dx: f32_at(blob, off), dy: f32_at(blob, off + 4), dz: f32_at(blob, off + 8),
+                dx: f32_le(blob, off), dy: f32_le(blob, off + 4), dz: f32_le(blob, off + 8),
                 ..Default::default()
             },
             MovementKind::None => MovementFrame::default(),
@@ -538,16 +540,18 @@ fn read_node_flags(
     let static_per = static_total / 3;
     let animated_per = animated_total / 3;
     let mut out = NodeFlags::default();
+    let triplet = |start: usize, per: usize| -> Option<[BitArray; 3]> {
+        Some([
+            BitArray::from_bytes(bytes(blob, start, per).ok()?),
+            BitArray::from_bytes(bytes(blob, start + per, per).ok()?),
+            BitArray::from_bytes(bytes(blob, start + 2 * per, per).ok()?),
+        ])
+    };
     if static_per > 0 {
-        out.static_rotation = BitArray::from_bytes(&blob[static_off..static_off + static_per]);
-        out.static_translation = BitArray::from_bytes(&blob[static_off + static_per..static_off + 2 * static_per]);
-        out.static_scale = BitArray::from_bytes(&blob[static_off + 2 * static_per..static_end]);
+        [out.static_rotation, out.static_translation, out.static_scale] = triplet(static_off, static_per)?;
     }
     if animated_per > 0 {
-        let a = static_end;
-        out.animated_rotation = BitArray::from_bytes(&blob[a..a + animated_per]);
-        out.animated_translation = BitArray::from_bytes(&blob[a + animated_per..a + 2 * animated_per]);
-        out.animated_scale = BitArray::from_bytes(&blob[a + 2 * animated_per..animated_end]);
+        [out.animated_rotation, out.animated_translation, out.animated_scale] = triplet(static_end, animated_per)?;
     }
     Some(out)
 }
@@ -603,7 +607,7 @@ fn animated_codec_stream_size(blob: &[u8], codec: Codec, frame_count: u16) -> Op
                 (start..start + count)
                     .filter_map(|i| {
                         let off = 48 + i * 4;
-                        let pd = u32::from_le_bytes(blob.get(off..off + 4)?.try_into().ok()?);
+                        let pd = u32_at(blob, off, Le).ok()?;
                         Some((pd & 0xFFF) as usize)
                     })
                     .sum()
@@ -758,10 +762,10 @@ fn decode_fullframe(
                 }
             } else {
                 RealQuaternion {
-                    i: f32_at(blob, off),
-                    j: f32_at(blob, off + 4),
-                    k: f32_at(blob, off + 8),
-                    w: f32_at(blob, off + 12),
+                    i: f32_le(blob, off),
+                    j: f32_le(blob, off + 4),
+                    k: f32_le(blob, off + 8),
+                    w: f32_le(blob, off + 12),
                 }
             };
             frames_vec.push(q.normalized());
@@ -775,9 +779,9 @@ fn decode_fullframe(
         for f in 0..frames {
             let off = trans_start + node * trans_stride + f * 12;
             frames_vec.push(RealPoint3d {
-                x: f32_at(blob, off),
-                y: f32_at(blob, off + 4),
-                z: f32_at(blob, off + 8),
+                x: f32_le(blob, off),
+                y: f32_le(blob, off + 4),
+                z: f32_le(blob, off + 8),
             });
         }
         translations.push(frames_vec);
@@ -788,7 +792,7 @@ fn decode_fullframe(
         let mut frames_vec = Vec::with_capacity(frames);
         for f in 0..frames {
             let off = scale_start + node * scale_stride + f * 4;
-            frames_vec.push(f32_at(blob, off));
+            frames_vec.push(f32_le(blob, off));
         }
         scales.push(frames_vec);
     }
@@ -855,9 +859,9 @@ fn decode_keyframe(
         return Err(AnimationError::TruncatedPayload { codec, want_end: packed_end, blob_size: blob.len() });
     }
 
+    // Inside `packed_end`, checked above.
     let read_packed = |idx: usize| -> (u32, u32) {
-        let off = packed_start + idx * 4;
-        let pd = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
+        let pd = u32_at(blob, packed_start + idx * 4, Le).unwrap_or(0);
         (pd >> 12, pd & 0xFFF) // (time_offset, key_count)
     };
 
@@ -914,9 +918,10 @@ fn decode_keyframe(
             }
             let read_time = |i: usize| -> u32 {
                 let off = time_start + i * time_byte_size;
+                // Inside `time_end`, checked above.
                 match time_byte_size {
-                    1 => blob[off] as u32,
-                    2 => u16::from_le_bytes([blob[off], blob[off + 1]]) as u32,
+                    1 => u8_at(blob, off).map_or(0, u32::from),
+                    2 => u16_at(blob, off, Le).map_or(0, u32::from),
                     _ => unreachable!("time_byte_size must be 1 or 2"),
                 }
             };
@@ -991,7 +996,7 @@ fn decode_keyframe(
         trans_packs.into_iter(),
         RealPoint3d::default(),
         |b, off| RealPoint3d {
-            x: f32_at(b, off), y: f32_at(b, off + 4), z: f32_at(b, off + 8),
+            x: f32_le(b, off), y: f32_le(b, off + 4), z: f32_le(b, off + 8),
         },
         |a, b, t| RealPoint3d {
             x: a.x + (b.x - a.x) * t,
@@ -1008,7 +1013,7 @@ fn decode_keyframe(
         },
         scale_packs.into_iter(),
         1.0f32,
-        f32_at,
+        f32_le,
         |a, b, t| a + (b - a) * t,
     )?;
 
@@ -1060,9 +1065,7 @@ impl<'a> Cursor<'a> {
         else { self.pos = self.pos.saturating_sub((-delta) as usize); }
     }
     fn read_u8(&mut self) -> Result<u8, AnimationError> {
-        let v = *self.data.get(self.pos).ok_or(AnimationError::TruncatedPayload {
-            codec: Codec::Curve, want_end: self.pos + 1, blob_size: self.data.len(),
-        })?;
+        let v = u8_at(self.data, self.pos).map_err(|_| self.truncated(1))?;
         let at = self.pos;
         self.pos += 1;
         // Noted even though a single byte never needs turning round --
@@ -1072,14 +1075,13 @@ impl<'a> Cursor<'a> {
         self.note(at, 1);
         Ok(v)
     }
+    fn truncated(&self, size: usize) -> AnimationError {
+        AnimationError::TruncatedPayload {
+            codec: Codec::Curve, want_end: self.pos.saturating_add(size), blob_size: self.data.len(),
+        }
+    }
     fn read_u16(&mut self) -> Result<u16, AnimationError> {
-        let bs = self.data.get(self.pos..self.pos + 2).ok_or(AnimationError::TruncatedPayload {
-            codec: Codec::Curve, want_end: self.pos + 2, blob_size: self.data.len(),
-        })?;
-        let v = match self.endian {
-            crate::Endian::Le => u16::from_le_bytes([bs[0], bs[1]]),
-            crate::Endian::Be => u16::from_be_bytes([bs[0], bs[1]]),
-        };
+        let v = u16_at(self.data, self.pos, self.endian).map_err(|_| self.truncated(2))?;
         let at = self.pos;
         self.pos += 2;
         self.note(at, 2);
@@ -1089,13 +1091,7 @@ impl<'a> Cursor<'a> {
         Ok(self.read_u16()? as i16)
     }
     fn read_u32(&mut self) -> Result<u32, AnimationError> {
-        let bs = self.data.get(self.pos..self.pos + 4).ok_or(AnimationError::TruncatedPayload {
-            codec: Codec::Curve, want_end: self.pos + 4, blob_size: self.data.len(),
-        })?;
-        let v = match self.endian {
-            crate::Endian::Le => u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]]),
-            crate::Endian::Be => u32::from_be_bytes([bs[0], bs[1], bs[2], bs[3]]),
-        };
+        let v = u32_at(self.data, self.pos, self.endian).map_err(|_| self.truncated(4))?;
         let at = self.pos;
         self.pos += 4;
         self.note(at, 4);
@@ -1195,9 +1191,8 @@ fn decode_curve_inner(
     c.read_u32()?;
     c.read_u32()?; // reserved/unused
 
-    let n_rot = blob[1] as usize;
-    let n_trans = blob[2] as usize;
-    let n_scale = blob[3] as usize;
+    let count = |at: usize| u8_at(blob, at).map(usize::from).map_err(|_| AnimationError::TruncatedHeader { codec, want: 32, have: blob.len() });
+    let (n_rot, n_trans, n_scale) = (count(1)?, count(2)?, count(3)?);
     let frames = frame_count as usize;
 
     // Per-rotation-node u32 offsets array sits right after the 32-byte
@@ -1615,13 +1610,20 @@ fn h3_recorded_animated_size(sizes: &PackedDataSizes) -> Option<usize> {
 /// Decode an int16 component as `s / 32767.0`. Matches the H3 binary's
 /// `c_quantized_quaternion_8byte::decompress` (constant 0x38000100,
 /// approximately 1/32767).
+///
+/// The element readers below run inside per-frame loops whose callers have
+/// already checked the whole region against the blob, so a read past the end
+/// cannot happen there; should one, it reads zero rather than panicking.
+#[inline]
 fn i16_to_unit(blob: &[u8], off: usize) -> f32 {
-    let raw = i16::from_le_bytes([blob[off], blob[off + 1]]);
-    raw as f32 / i16::MAX as f32
+    i16_at(blob, off, Le).map_or(0.0, |raw| raw as f32 / i16::MAX as f32)
 }
 
-fn f32_at(blob: &[u8], off: usize) -> f32 {
-    f32::from_le_bytes(blob[off..off + 4].try_into().unwrap())
+/// A little-endian `f32` element; see [`i16_to_unit`] for why it reads zero
+/// past the end.
+#[inline]
+fn f32_le(blob: &[u8], off: usize) -> f32 {
+    f32_at(blob, off, Le).unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -2401,6 +2403,51 @@ mod tests {
         let blob = vec![0u8; 10]; // less than header
         let err = decode_uncompressed_static(&blob).unwrap_err();
         assert!(matches!(err, AnimationError::TruncatedHeader { .. }));
+    }
+
+    /// A codec stream cut off anywhere is an error or a short read, never a
+    /// panic, for the fullframe, keyframe, curve and extended-block readers;
+    /// the whole stream still decodes, and one byte short is refused.
+    #[test]
+    fn a_stream_cut_off_anywhere_is_an_error_never_a_panic() {
+        let codec = Codec::EightByteQuantizedRotationOnly;
+        let fullframe = build_animated_8byte(2, 1, 1, 3);
+        assert!(decode_fullframe(&fullframe, codec, 3, true).is_ok());
+        assert!(decode_fullframe(&fullframe[..fullframe.len() - 1], codec, 3, true).is_err());
+        for len in 0..fullframe.len() {
+            let _ = decode_fullframe(&fullframe[..len], codec, 3, true);
+            let _ = animated_codec_stream_size(&fullframe[..len], codec, 3);
+        }
+
+        let keyframe = build_keyframe_byte(
+            &[(0, 2)],
+            &[(0, [0, 0, 0, i16::MAX]), (4, [i16::MAX, 0, 0, 0])],
+            &[(0, 2)],
+            &[(0, [0.0, 0.0, 0.0]), (4, [4.0, 0.0, 0.0])],
+            &[(0, 1)],
+            &[(0, 1.0)],
+        );
+        let codec = Codec::ByteKeyframeLightlyQuantized;
+        assert!(decode_keyframe(&keyframe, codec, 5, 1).is_ok());
+        assert!(decode_keyframe(&keyframe[..keyframe.len() - 1], codec, 5, 1).is_err());
+        for len in 0..keyframe.len() {
+            let _ = decode_keyframe(&keyframe[..len], codec, 5, 1);
+            let _ = animated_codec_stream_size(&keyframe[..len], codec, 5);
+        }
+
+        // Arbitrary bytes behind a curve header and an extended-block header
+        // walk offsets the data names; cut short, they stop with an error.
+        let mut curve = vec![Codec::Curve as u8, 1, 1, 1];
+        curve.extend((4u8..96).map(|b| b % 7));
+        let mut block = vec![1u8, 2, 0, 0, 12, 0, 0, 0, 16, 0, 0, 0, 1, 0, 1, 0];
+        block.extend_from_slice(&[24, 0, 0, 0, 40, 0, 0, 0]);
+        block.extend((0u8..40).map(|b| if b % 16 == 0 { b'S' } else { b % 5 }));
+        for len in 0..curve.len().max(block.len()) {
+            let _ = decode_curve(Cursor::new(&curve[..len.min(curve.len())]), Codec::Curve, 4, false);
+            let _ = decode_curve(Cursor::new(&curve[..len.min(curve.len())]), Codec::RevisedCurve, 4, true);
+            let _ = decode_extended_block(&block[..len.min(block.len())]);
+        }
+        assert!(decode_extended_block(&block[..15]).is_err());
     }
 
     // (Quaternion `normalized()` behavior — including the

@@ -12,12 +12,8 @@
 use super::super::vorbis::{decode_ogg_vorbis, trim_to_granule, DecodedPcm};
 use super::ww_vorbis::WwiseVorbis;
 
-fn rd_u16(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-fn rd_u32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
+use crate::io::slice::{bytes, u16_at, u32_at, u8_at};
+use crate::io::Endian::Le;
 
 /// Located RIFF chunks within a `.wem` (offsets to chunk *bodies*).
 struct WemChunks {
@@ -26,16 +22,16 @@ struct WemChunks {
 }
 
 fn find_chunks(wem: &[u8]) -> Result<WemChunks, String> {
-    if wem.len() < 12 || &wem[0..4] != b"RIFF" || &wem[8..12] != b"WAVE" {
+    if bytes(wem, 0, 4) != Ok(&b"RIFF"[..]) || bytes(wem, 8, 4) != Ok(&b"WAVE"[..]) {
         return Err("not a RIFF/WAVE .wem".into());
     }
-    let riff_end = (rd_u32(wem, 4) as usize + 8).min(wem.len());
+    let riff_end = (u32_at(wem, 4, Le)? as usize + 8).min(wem.len());
     let mut fmt = None;
     let mut data = None;
     let mut p = 12;
     while p + 8 <= riff_end {
-        let id = &wem[p..p + 4];
-        let size = rd_u32(wem, p + 4) as usize;
+        let id = bytes(wem, p, 4)?;
+        let size = u32_at(wem, p + 4, Le)? as usize;
         let body = p + 8;
         let end = (body + size).min(wem.len());
         match id {
@@ -55,7 +51,7 @@ fn find_chunks(wem: &[u8]) -> Result<WemChunks, String> {
 pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
     let chunks = find_chunks(wem)?;
     let (fmt_start, fmt_end) = chunks.fmt;
-    let fmt = &wem[fmt_start..fmt_end];
+    let fmt = wem.get(fmt_start..fmt_end).ok_or("fmt chunk out of range")?;
     let fmt_size = fmt.len();
     // Everything read next is a `WAVEFORMATEX` field, and the smallest one that
     // exists is 16 bytes: codec, channels, rate, bytes-per-second, block align,
@@ -67,18 +63,18 @@ pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
             "truncated fmt chunk: {fmt_size} bytes, a WAVEFORMATEX header needs at least 16"
         ));
     }
-    let codec = rd_u16(fmt, 0);
-    let channels = rd_u16(fmt, 2) as u32;
+    let codec = u16_at(fmt, 0, Le)?;
+    let channels = u16_at(fmt, 2, Le)? as u32;
     // The rebuilt Vorbis identification header stores the count in a byte,
     // and the setup rebuild takes `ilog(channels - 1)`.
     if channels == 0 || channels > 255 {
         return Err(format!("unsupported channel count {channels}"));
     }
-    let sample_rate = rd_u32(fmt, 4);
-    let avg_bytes_per_second = rd_u32(fmt, 8);
+    let sample_rate = u32_at(fmt, 4, Le)?;
+    let avg_bytes_per_second = u32_at(fmt, 8, Le)?;
 
     let (data_start, data_end) = chunks.data;
-    let data = &wem[data_start..data_end];
+    let data = wem.get(data_start..data_end).ok_or("data chunk out of range")?;
 
     match codec {
         0xFFFF => {
@@ -90,13 +86,13 @@ pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
                 ));
             }
             let vorb = 0x18;
-            let mod_signal = rd_u32(fmt, vorb + 0x04);
+            let mod_signal = u32_at(fmt, vorb + 0x04, Le)?;
             let mod_packets =
                 !matches!(mod_signal, 0x4A | 0x4B | 0x69 | 0x70);
-            let setup_packet_offset = rd_u32(fmt, vorb + 0x10);
-            let first_audio_packet_offset = rd_u32(fmt, vorb + 0x14);
-            let blocksize_0_pow = fmt[vorb + 0x28];
-            let blocksize_1_pow = fmt[vorb + 0x29];
+            let setup_packet_offset = u32_at(fmt, vorb + 0x10, Le)?;
+            let first_audio_packet_offset = u32_at(fmt, vorb + 0x14, Le)?;
+            let blocksize_0_pow = u8_at(fmt, vorb + 0x28)?;
+            let blocksize_1_pow = u8_at(fmt, vorb + 0x29)?;
 
             let rebuilt = WwiseVorbis {
                 data,
@@ -114,19 +110,19 @@ pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
             // The rebuilt pages carry no granule, so the last packet's padding
             // survives the decode; the vorb block's sample count (ww2ogg's
             // `_sample_count`) is the stream's true length.
-            let sample_count = rd_u32(fmt, vorb);
+            let sample_count = u32_at(fmt, vorb, Le)?;
             trim_to_granule(&mut pcm.samples, u64::from(sample_count), usize::from(pcm.channels.max(1)));
             Ok(pcm)
         }
         0xFFFE => {
             // WAVEFORMATEXTENSIBLE PCM. bits==0 → assume 16-bit.
-            let bits = rd_u16(fmt, 14);
+            let bits = u16_at(fmt, 14, Le)?;
             if bits != 0 && bits != 16 {
                 return Err(format!("unsupported PCM bit depth {bits}"));
             }
             let mut samples = Vec::with_capacity(data.len() / 2);
             for s in data.as_chunks::<2>().0.iter() {
-                samples.push(i16::from_le_bytes([s[0], s[1]]));
+                samples.push(i16::from_le_bytes(*s));
             }
             Ok(DecodedPcm {
                 samples,
@@ -242,11 +238,11 @@ mod tests {
         let mut data_len = 0usize;
         while p + 8 <= wav.len() {
             let id = &wav[p..p + 4];
-            let size = rd_u32(wav, p + 4) as usize;
+            let size = u32_at(wav, p + 4, Le).unwrap() as usize;
             let body = p + 8;
             if id == b"fmt " {
-                channels = rd_u16(wav, body + 2) as usize;
-                bits = rd_u16(wav, body + 14) as usize;
+                channels = u16_at(wav, body + 2, Le).unwrap() as usize;
+                bits = u16_at(wav, body + 14, Le).unwrap() as usize;
             } else if id == b"data" {
                 data_len = size;
             }
@@ -319,6 +315,12 @@ mod tests {
         assert_eq!(pcm.samples, vec![300i16, -300]);
         assert_eq!(pcm.channels, 1);
         assert_eq!(pcm.sample_rate, 44100);
+
+        // Cut off anywhere, the same file is refused rather than read past.
+        for len in 0..wem.len() {
+            let _ = decode_wem(&wem[..len]);
+        }
+        assert!(decode_wem(&wem[..wem.len() - 1]).is_err(), "a fmt chunk one byte short decodes");
     }
 
     #[test]

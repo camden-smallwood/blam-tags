@@ -252,15 +252,6 @@ impl Writeable for f64 {
 }
 
 
-/// How many elements to reserve up front for a length read from a file.
-///
-/// A length is untrusted input. Reserving it directly turns a corrupt four-byte
-/// field into a multi-exabyte allocation, and an allocation failure **aborts** —
-/// it is not a panic a caller can catch. So reserve a sane amount and let the
-/// vector grow; a bogus length then fails on the first short read instead of at
-/// the allocator.
-pub const PREALLOC_CAP: usize = 4096;
-
 /// Read exactly `len` bytes without trusting `len` enough to allocate it up
 /// front.
 ///
@@ -279,8 +270,10 @@ pub fn read_array<S: Read, T, F>(len: usize, stream: &mut S, mut f: F) -> Result
 where
     F: FnMut(&mut S) -> Result<T>,
 {
-    // Not `with_capacity(len)`: see `PREALLOC_CAP`.
-    let mut array = Vec::with_capacity(len.min(PREALLOC_CAP));
+    // Not `with_capacity(len)`: a length is untrusted input, and an
+    // allocation failure aborts rather than panics. See
+    // `crate::io::limits::PREALLOC_CAP`.
+    let mut array = Vec::with_capacity(crate::io::limits::prealloc(len));
     for _ in 0..len {
         array.push(f(stream)?);
     }

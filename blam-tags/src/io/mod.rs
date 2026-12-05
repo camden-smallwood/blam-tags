@@ -25,6 +25,7 @@
 //! the target, flushed, synced and checked before it is committed.
 
 pub mod atomic;
+pub(crate) mod limits;
 
 use std::io::{self, BufReader, Read, Seek, Write};
 
@@ -428,9 +429,8 @@ pub(crate) fn check_chunk_end<R: Seek>(
 
 /// Checked reads from a byte slice at an offset, for formats read whole
 /// into memory rather than streamed.
-// Halo 5 is the only user so far, and is a feature; the other modules' own
-// slice readers move here next.
-#[cfg_attr(not(feature = "halo5"), allow(dead_code))]
+// Some readers are used only by feature-gated formats (Halo 5, audio).
+#[cfg_attr(not(all(feature = "halo5", feature = "audio")), allow(dead_code))]
 pub(crate) mod slice {
     use super::Endian;
 
@@ -456,7 +456,15 @@ pub(crate) mod slice {
 
     impl std::error::Error for OutOfBounds {}
 
+    /// For the readers whose errors are plain text (audio).
+    impl From<OutOfBounds> for String {
+        fn from(error: OutOfBounds) -> Self {
+            error.to_string()
+        }
+    }
+
     /// The range of `size` bytes at `offset`, if it lies within `length` bytes.
+    #[inline]
     pub(crate) fn range(offset: usize, size: usize, length: usize) -> Result<std::ops::Range<usize>, OutOfBounds> {
         match offset.checked_add(size) {
             Some(end) if end <= length => Ok(offset..end),
@@ -470,13 +478,27 @@ pub(crate) mod slice {
         Ok(range(start, count.saturating_mul(stride), length)?.end)
     }
 
+    /// The `size` bytes at `offset` in `data`.
+    #[inline]
+    pub(crate) fn bytes(data: &[u8], offset: usize, size: usize) -> Result<&[u8], OutOfBounds> {
+        Ok(&data[range(offset, size, data.len())?])
+    }
+
+    /// The byte at `offset` in `data`.
+    #[inline]
+    pub(crate) fn u8_at(data: &[u8], offset: usize) -> Result<u8, OutOfBounds> {
+        data.get(offset).copied().ok_or(OutOfBounds { offset, size: 1, length: data.len() })
+    }
+
     /// The `N` bytes at `offset` in `data`.
+    #[inline]
     pub(crate) fn bytes_at<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], OutOfBounds> {
         let bytes = &data[range(offset, N, data.len())?];
         Ok(bytes.try_into().expect("range is N bytes long"))
     }
 
     /// The `u16` at `offset` in `data`, in `endian`.
+    #[inline]
     pub(crate) fn u16_at(data: &[u8], offset: usize, endian: Endian) -> Result<u16, OutOfBounds> {
         let bytes = bytes_at(data, offset)?;
         Ok(match endian {
@@ -485,7 +507,14 @@ pub(crate) mod slice {
         })
     }
 
+    /// The `i16` at `offset` in `data`, in `endian`.
+    #[inline]
+    pub(crate) fn i16_at(data: &[u8], offset: usize, endian: Endian) -> Result<i16, OutOfBounds> {
+        Ok(u16_at(data, offset, endian)? as i16)
+    }
+
     /// The `u32` at `offset` in `data`, in `endian`.
+    #[inline]
     pub(crate) fn u32_at(data: &[u8], offset: usize, endian: Endian) -> Result<u32, OutOfBounds> {
         let bytes = bytes_at(data, offset)?;
         Ok(match endian {
@@ -495,11 +524,19 @@ pub(crate) mod slice {
     }
 
     /// The `i32` at `offset` in `data`, in `endian`.
+    #[inline]
     pub(crate) fn i32_at(data: &[u8], offset: usize, endian: Endian) -> Result<i32, OutOfBounds> {
         Ok(u32_at(data, offset, endian)? as i32)
     }
 
+    /// The `f32` at `offset` in `data`, in `endian`.
+    #[inline]
+    pub(crate) fn f32_at(data: &[u8], offset: usize, endian: Endian) -> Result<f32, OutOfBounds> {
+        Ok(f32::from_bits(u32_at(data, offset, endian)?))
+    }
+
     /// The `u64` at `offset` in `data`, in `endian`.
+    #[inline]
     pub(crate) fn u64_at(data: &[u8], offset: usize, endian: Endian) -> Result<u64, OutOfBounds> {
         let bytes = bytes_at(data, offset)?;
         Ok(match endian {
@@ -522,6 +559,10 @@ pub(crate) mod slice {
             assert_eq!(i32_at(&data, 5, Endian::Le), Ok(0x9988_7766u32 as i32));
             assert_eq!(u64_at(&data, 1, Endian::Le), Ok(0x9988_7766_5544_3322));
             assert_eq!(bytes_at::<2>(&data, 7), Ok([0x88, 0x99]));
+            assert_eq!(bytes(&data, 7, 2), Ok(&[0x88, 0x99][..]));
+            assert_eq!(u8_at(&data, 8), Ok(0x99));
+            assert_eq!(i16_at(&data, 0, Endian::Be), Ok(0x1122));
+            assert_eq!(f32_at(&1.5f32.to_be_bytes(), 0, Endian::Be), Ok(1.5));
         }
 
         #[test]
@@ -531,6 +572,9 @@ pub(crate) mod slice {
             assert_eq!(u32_at(&data, 5, Endian::Le), Err(OutOfBounds { offset: 5, size: 4, length: 8 }));
             assert_eq!(u64_at(&data, usize::MAX, Endian::Le), Err(OutOfBounds { offset: usize::MAX, size: 8, length: 8 }));
             assert_eq!(range(8, 0, 8), Ok(8..8));
+            assert_eq!(u8_at(&data, 8), Err(OutOfBounds { offset: 8, size: 1, length: 8 }));
+            assert_eq!(bytes(&data, 6, 3), Err(OutOfBounds { offset: 6, size: 3, length: 8 }));
+            assert!(f32_at(&data, 6, Endian::Le).is_err() && i16_at(&data, 7, Endian::Le).is_err());
             assert_eq!(table_end(0, 2, 4, 8), Ok(8));
             assert_eq!(table_end(0, 3, 4, 8), Err(OutOfBounds { offset: 0, size: 12, length: 8 }));
             assert_eq!(table_end(0, usize::MAX, 4, 8), Err(OutOfBounds { offset: 0, size: usize::MAX, length: 8 }));

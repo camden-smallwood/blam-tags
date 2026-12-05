@@ -6,12 +6,12 @@
 //! block can be *regenerated* rather than retained — verified byte-exact against
 //! every export in the shipped corpus.
 
+use crate::io::limits::Depth;
 use anyhow::{bail, Context, Result};
 use std::sync::Arc;
 
 use super::archive::{trace_enabled, Ar, Reader};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
-use super::limits::MAX_DEPTH;
 use super::value::{BlockLayout, FName, PropValue, PropertyBlock, PropertyEntry, SchemaSlot};
 use super::native_bool::{bool_is_known, is_native_bool};
 use super::property::{can_serialize_as_zero, read_value, should_save_as_zero, write_value};
@@ -398,10 +398,7 @@ pub(super) fn read_header_walked(r: &mut Reader) -> Result<(Header, usize)> {
 
 /// Read a full reflected struct/class instance (its unversioned property
 /// block) named `class`, returning present property name→value.
-pub(super) fn read_struct(r: &mut Reader, class: &str, usmap: &Usmap, depth: usize) -> Result<PropertyBlock> {
-    if depth > MAX_DEPTH {
-        bail!("unversioned struct nesting too deep at {class}");
-    }
+pub(super) fn read_struct(r: &mut Reader, class: &str, usmap: &Usmap, depth: Depth) -> Result<PropertyBlock> {
     // A `UUserDefinedStruct` used as a property type is in no `.usmap` under
     // any name; its layout has to come back out of the package that defines it.
     if usmap.get(class).is_none()
@@ -602,7 +599,7 @@ pub(super) fn read_struct_with_schema(
     label: &str,
     flat: &[(&UsmapProperty, u8, &str)],
     usmap: &Usmap,
-    depth: usize,
+    depth: Depth,
 ) -> Result<PropertyBlock> {
     let class = label;
     let header_start = r.o;
@@ -613,7 +610,7 @@ pub(super) fn read_struct_with_schema(
             "",
             r.o - header_start,
             header.present,
-            indent = depth * 2
+            indent = depth.level() as usize * 2
         );
     }
     let mut entries = Vec::with_capacity(header.present.len());
@@ -637,7 +634,7 @@ pub(super) fn read_struct_with_schema(
                 prop.ty,
                 r.o,
                 if non_zero { "" } else { " (zero-masked)" },
-                indent = depth * 2
+                indent = depth.level() as usize * 2
             );
         }
         // Each present schema index is its own entry, so a static array's slots
@@ -743,7 +740,7 @@ mod tests {
         let bytes = [0u8; 8];
         let names: Vec<String> = Vec::new();
         let mut r = Reader::with_ctx(&bytes, &names, &ctx);
-        let Err(error) = read_struct(&mut r, "/Game/Missing.NoSuchStruct", usmap, 0) else {
+        let Err(error) = read_struct(&mut r, "/Game/Missing.NoSuchStruct", usmap, crate::iostore::object::limits::TOP) else {
             panic!("an unknown struct decoded");
         };
         assert!(format!("{error:#}").contains("not mounted"), "{error:#}");
