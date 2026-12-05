@@ -187,13 +187,7 @@ impl CompressedEntry {
 /// Read a null-terminated UTF-8 (lossy) string starting at `offset`
 /// in the name buffer. Empty string for out-of-range or empty entries.
 fn name_at(buffer: &[u8], offset: usize) -> String {
-    if offset >= buffer.len() {
-        return String::new();
-    }
-    let end = buffer[offset..]
-        .iter()
-        .position(|&b| b == 0)
-        .map(|i| offset + i)
-        .unwrap_or(buffer.len());
-    String::from_utf8_lossy(&buffer[offset..end]).into_owned()
+    let rest = buffer.get(offset..).unwrap_or_default();
+    let name = rest.split(|&b| b == 0).next().unwrap_or_default();
+    String::from_utf8_lossy(name).into_owned()
 }

@@ -18,8 +18,9 @@
 
 use super::curve::{CurveGraph, CurvePointMode, CurveSegmentType, EDITOR_SIZE};
 use super::{
-    build_identity_multipart_bytes, BlobFunction, ColorGraphType, FunctionFlags, FunctionKind,
-    FunctionEncoding, FunctionType, H2Function, H2FunctionError, TagFunction, TagFunctionError,
+    build_default_variant, build_identity_multipart_bytes, BlobFunction, ColorGraphType, FunctionFlags,
+    FunctionKind, FunctionEncoding, FunctionType, H2Function, H2FunctionError, TagFunction,
+    TagFunctionError, TagFunctionHeader,
 };
 
 /// Foundation's periodic-function option table (numeric index → label).
@@ -376,18 +377,9 @@ impl TagFunctionEditor {
             (Vec::new(), Vec::new())
         };
 
-        header[28..32].copy_from_slice(&((compact.len() + range_compact.len()) as i32).to_le_bytes());
-        let mut bytes = Vec::with_capacity(32 + (compact.len() + editor.len()) * graphs);
-        bytes.extend_from_slice(&header);
-        bytes.extend_from_slice(&compact);
-        if ranged {
-            bytes.extend_from_slice(&range_compact);
-        }
-        bytes.extend_from_slice(&editor);
-        if ranged {
-            bytes.extend_from_slice(&range_editor);
-        }
-        self.func = TagFunction::parse(&bytes).map_err(FunctionEditError::Serialize)?;
+        let compacts = [compact.as_slice(), range_compact.as_slice()];
+        let editors = [editor.as_slice(), range_editor.as_slice()];
+        self.func = assemble(header, &compacts[..graphs], &editors[..graphs])?;
         Ok(())
     }
 
@@ -658,19 +650,9 @@ impl TagFunctionEditor {
         let mut flags = FunctionFlags(header[1]);
         flags.0 &= !FunctionFlags::OPTIMIZED;
         header[1] = flags.0;
-        let compact_total: usize = compacts.iter().map(Vec::len).sum();
-        header[28..32].copy_from_slice(&(compact_total as i32).to_le_bytes());
-
-        let mut blob = Vec::with_capacity(32 + 2 * compact_total);
-        blob.extend_from_slice(&header);
-        for c in &compacts {
-            blob.extend_from_slice(c);
-        }
+        let compacts: Vec<&[u8]> = compacts.iter().map(Vec::as_slice).collect();
         // Editor trailer mirrors the compacts for these types.
-        for c in &compacts {
-            blob.extend_from_slice(c);
-        }
-        self.func = TagFunction::parse(&blob).map_err(FunctionEditError::Serialize)?;
+        self.func = assemble(header, &compacts, &compacts)?;
         Ok(())
     }
 
@@ -710,12 +692,7 @@ impl TagFunctionEditor {
         let mut flags = FunctionFlags(header[1]);
         flags.0 &= !FunctionFlags::OPTIMIZED;
         header[1] = flags.0;
-        header[28..32].copy_from_slice(&(compact_region.len() as i32).to_le_bytes());
-        let mut blob = Vec::with_capacity(32 + compact_region.len() + editor_region.len());
-        blob.extend_from_slice(&header);
-        blob.extend_from_slice(&compact_region);
-        blob.extend_from_slice(&editor_region);
-        self.func = TagFunction::parse(&blob).map_err(FunctionEditError::Serialize)?;
+        self.func = assemble(header, &[&compact_region], &[&editor_region])?;
         Ok(())
     }
 
@@ -915,7 +892,7 @@ impl TagFunctionEditor {
         let graphs = if ranged { 2 } else { 1 };
 
         // Per-graph compact + editor bytes for the target type.
-        let (compact, editor): (Vec<u8>, Vec<u8>) = default_graph_bytes(ftype);
+        let (compact, editor): (Vec<u8>, Vec<u8>) = default_graph_bytes(ftype, self.blob()?.header());
 
         let mut compact_region = Vec::new();
         let mut editor_region = Vec::new();
@@ -938,49 +915,40 @@ impl TagFunctionEditor {
         flags.0 &= !FunctionFlags::OPTIMIZED;
         header[1] = flags.0;
         // Constant carries no color-graph gradient conversion here; keep byte 2.
-        let compact_total = compact_region.len() as i32;
-        header[28..32].copy_from_slice(&compact_total.to_le_bytes());
-
-        let mut blob = Vec::with_capacity(32 + compact_region.len() + editor_region.len());
-        blob.extend_from_slice(&header);
-        blob.extend_from_slice(&compact_region);
-        blob.extend_from_slice(&editor_region);
-
-        self.func = TagFunction::parse(&blob).map_err(FunctionEditError::Serialize)?;
+        self.func = assemble(header, &[&compact_region], &[&editor_region])?;
         Ok(())
     }
+}
+
+/// The blob an edit writes: `header`, with its compact size set to the
+/// compacts' total, then every graph's compact, then every graph's editor
+/// struct (the engine's layout), parsed back as the edited function. The
+/// caller has already set the header's type and flags.
+fn assemble(mut header: [u8; 32], compacts: &[&[u8]], editors: &[&[u8]]) -> Result<TagFunction, FunctionEditError> {
+    let compact_total: usize = compacts.iter().map(|compact| compact.len()).sum();
+    header[28..32].copy_from_slice(&(compact_total as i32).to_le_bytes());
+    let editor_total: usize = editors.iter().map(|editor| editor.len()).sum();
+    let mut blob = Vec::with_capacity(32 + compact_total + editor_total);
+    blob.extend_from_slice(&header);
+    for part in compacts.iter().chain(editors) {
+        blob.extend_from_slice(part);
+    }
+    TagFunction::parse(&blob).map_err(FunctionEditError::Serialize)
 }
 
 /// Default per-graph `(compact, editor)` byte pair for a target function
 /// type. For periodic/exponent/transition the editor mirrors the compact;
 /// for multi_part it is the 148-byte identity editor with its derived
 /// 20-byte compact; constant/identity carry neither.
-fn default_graph_bytes(ftype: FunctionType) -> (Vec<u8>, Vec<u8>) {
+///
+/// The typed defaults are [`build_default_variant`]'s, the same ones a type
+/// change on a parsed function builds, serialized rather than spelled out
+/// again as bytes. `header` only rides along: no default compact reads it.
+fn default_graph_bytes(ftype: FunctionType, header: &TagFunctionHeader) -> (Vec<u8>, Vec<u8>) {
     match ftype {
-        FunctionType::Constant | FunctionType::Identity => (Vec::new(), Vec::new()),
-        FunctionType::Periodic => {
-            // idx=0, freq=1, phase=0, amp_min=0, amp_max=1
-            let mut c = vec![0u8; 4];
-            c.extend_from_slice(&1.0f32.to_le_bytes());
-            c.extend_from_slice(&0.0f32.to_le_bytes());
-            c.extend_from_slice(&0.0f32.to_le_bytes());
-            c.extend_from_slice(&1.0f32.to_le_bytes());
-            (c.clone(), c)
-        }
-        FunctionType::Exponent => {
-            // amp_min=0, amp_max=1, exponent=1
-            let mut c = Vec::new();
-            c.extend_from_slice(&0.0f32.to_le_bytes());
-            c.extend_from_slice(&1.0f32.to_le_bytes());
-            c.extend_from_slice(&1.0f32.to_le_bytes());
-            (c.clone(), c)
-        }
-        FunctionType::Transition => {
-            // idx=0, amp_min=0, amp_max=1
-            let mut c = vec![0u8; 4];
-            c.extend_from_slice(&0.0f32.to_le_bytes());
-            c.extend_from_slice(&1.0f32.to_le_bytes());
-            (c.clone(), c)
+        FunctionType::Periodic | FunctionType::Exponent | FunctionType::Transition => {
+            let compact = build_default_variant(ftype, header.clone()).0.compact_to_bytes();
+            (compact.clone(), compact)
         }
         FunctionType::MultiSpline => build_identity_multipart_bytes(),
         // Legacy single types are not produced by the Foundation editor.
@@ -991,6 +959,26 @@ fn default_graph_bytes(ftype: FunctionType) -> (Vec<u8>, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The defaults a master-type change writes, pinned as bytes: index 0,
+    /// frequency 1, phase 0, amplitude 0..1 for periodic; amplitude 0..1 and
+    /// exponent 1 for exponent; index 0, amplitude 0..1 for transition. Each
+    /// editor struct mirrors its compact.
+    #[test]
+    fn a_master_type_change_writes_the_engine_defaults() {
+        let floats = |values: &[f32]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
+        let index_then = |values: &[f32]| [vec![0u8; 4], floats(values)].concat();
+        for (master, compact) in [
+            (FoundationMasterType::Periodic, index_then(&[1.0, 0.0, 0.0, 1.0])),
+            (FoundationMasterType::Exponent, floats(&[0.0, 1.0, 1.0])),
+            (FoundationMasterType::Transition, index_then(&[0.0, 1.0])),
+        ] {
+            let mut editor = TagFunctionEditor::parse(&super::super::default_function_definition_bytes(crate::io::Endian::Le)).unwrap();
+            editor.set_master_type(master).unwrap();
+            let bytes = editor.to_bytes();
+            assert_eq!(&bytes[32..], [compact.clone(), compact].concat(), "{master:?}");
+        }
+    }
 
     /// A scalar constant with output range [0, 1] and no CLAMPED flag, so a
     /// converted identity curve evaluates to `f(x) = x`.

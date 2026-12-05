@@ -155,11 +155,11 @@ pub struct H2Function {
 impl H2Function {
     /// Take ownership of a byte-block, checking only the header's type byte.
     pub fn parse(data: &[u8]) -> Result<Self, H2FunctionError> {
-        if data.len() < 4 {
+        let Some(&[function_type, flag_bits, ..]) = data.first_chunk::<4>() else {
             return Err(H2FunctionError::TooShort { len: data.len() });
-        }
-        FunctionType::from_byte(data[0]).ok_or(H2FunctionError::BadFunctionType { byte: data[0] })?;
-        let color_graph_type = data[1] >> flags::COLOR_GRAPH_TYPE_SHIFT;
+        };
+        FunctionType::from_byte(function_type).ok_or(H2FunctionError::BadFunctionType { byte: function_type })?;
+        let color_graph_type = flag_bits >> flags::COLOR_GRAPH_TYPE_SHIFT;
         ColorGraphType::from_byte(color_graph_type).ok_or(H2FunctionError::BadColorGraphType { value: color_graph_type })?;
         Ok(Self { data: data.to_vec() })
     }
@@ -230,11 +230,9 @@ impl H2Function {
         f32::from_bits(self.u32_at(offset))
     }
 
+    /// The u32 at byte `offset`; 0 past the end of a short block.
     fn u32_at(&self, offset: usize) -> u32 {
-        self.data
-            .get(offset..offset + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .unwrap_or(0)
+        crate::io::slice::u32_at(&self.data, offset, crate::io::Endian::Le).unwrap_or(0)
     }
 
     fn put_u32(&mut self, offset: usize, value: u32) {

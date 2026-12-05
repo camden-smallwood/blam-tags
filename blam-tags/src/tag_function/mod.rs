@@ -57,6 +57,7 @@
 //!   successor, irrelevant for H3 MCC tags.
 
 use crate::io::Endian;
+use crate::io::slice::{f32_at, i32_at, u32_at, u8_at};
 use crate::math::RealRgbColor;
 
 /// 11 function types defined in Halo's `e_function_type` enum
@@ -196,25 +197,24 @@ pub struct TagFunctionHeader {
 
 impl TagFunctionHeader {
     pub fn parse(data: &[u8]) -> Result<Self, TagFunctionError> {
+        let too_short = || TagFunctionError::TooShort { len: data.len() };
+        // Short before anything else: a cut blob has no type byte worth naming.
         if data.len() < 32 {
-            return Err(TagFunctionError::TooShort { len: data.len() });
+            return Err(too_short());
         }
-        let function_type = FunctionType::from_byte(data[0])
-            .ok_or(TagFunctionError::UnknownFunctionType { byte: data[0] })?;
-        let flags = FunctionFlags(data[1]);
-        let color_graph_type = ColorGraphType::from_byte(data[2])
-            .ok_or(TagFunctionError::UnknownColorGraphType { byte: data[2] })?;
-        let clamp_range_min = f32::from_le_bytes(data[4..8].try_into().unwrap());
-        let clamp_range_max = f32::from_le_bytes(data[8..12].try_into().unwrap());
-        let colors = [
-            u32::from_le_bytes(data[4..8].try_into().unwrap()),
-            u32::from_le_bytes(data[8..12].try_into().unwrap()),
-            u32::from_le_bytes(data[12..16].try_into().unwrap()),
-            u32::from_le_bytes(data[16..20].try_into().unwrap()),
-        ];
-        let exclusion_min = f32::from_le_bytes(data[20..24].try_into().unwrap());
-        let exclusion_max = f32::from_le_bytes(data[24..28].try_into().unwrap());
-        let compact_size = i32::from_le_bytes(data[28..32].try_into().unwrap());
+        let byte = |at| u8_at(data, at).map_err(|_| too_short());
+        let word = |at| u32_at(data, at, Endian::Le).map_err(|_| too_short());
+        let function_type = FunctionType::from_byte(byte(0)?)
+            .ok_or(TagFunctionError::UnknownFunctionType { byte: byte(0)? })?;
+        let flags = FunctionFlags(byte(1)?);
+        let color_graph_type = ColorGraphType::from_byte(byte(2)?)
+            .ok_or(TagFunctionError::UnknownColorGraphType { byte: byte(2)? })?;
+        let clamp_range_min = f32::from_bits(word(4)?);
+        let clamp_range_max = f32::from_bits(word(8)?);
+        let colors = [word(4)?, word(8)?, word(12)?, word(16)?];
+        let exclusion_min = f32::from_bits(word(20)?);
+        let exclusion_max = f32::from_bits(word(24)?);
+        let compact_size = word(28)? as i32;
         Ok(Self {
             function_type, flags, color_graph_type,
             clamp_range_min, clamp_range_max, colors,
@@ -280,7 +280,7 @@ fn index_then_pad(ftype: FunctionType) -> bool {
 /// Reversing whole words is its own inverse, and so is this.
 fn swap_function_words(bytes: &mut [u8], skip_first_word: bool) {
     let start = if skip_first_word && bytes.len() >= 4 { 4 } else { 0 };
-    swap_words(&mut bytes[start..]);
+    swap_words(bytes.get_mut(start..).unwrap_or_default());
 }
 
 /// Rewrite a big-endian `mapping_function` blob as a little-endian one.
@@ -307,11 +307,11 @@ pub fn swap_function_definition(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = data.to_vec();
     // Bytes 0..4 are four independent bytes -- type, flags, color graph type,
     // unused -- and have no order to swap.
-    swap_words(&mut out[4..32]);
+    swap_words(out.get_mut(4..32)?);
 
-    let ftype = FunctionType::from_byte(out[0])?;
-    let flags = FunctionFlags(out[1]);
-    let compact_total = i32::from_le_bytes(out[28..32].try_into().unwrap());
+    let ftype = FunctionType::from_byte(u8_at(&out, 0).ok()?)?;
+    let flags = FunctionFlags(u8_at(&out, 1).ok()?);
+    let compact_total = i32_at(&out, 28, Endian::Le).ok()?;
     if compact_total < 0 {
         return None;
     }
@@ -333,7 +333,7 @@ pub fn swap_function_definition(data: &[u8]) -> Option<Vec<u8>> {
     if ftype == FunctionType::MultiSpline {
         swap_multipart_compacts(&mut out, compact_end)?;
     } else {
-        swap_function_words(&mut out[32..compact_end], index_then_pad(ftype));
+        swap_function_words(out.get_mut(32..compact_end)?, index_then_pad(ftype));
     }
 
     // What follows the compact is the editor trailer: one fixed-size struct per
@@ -354,7 +354,7 @@ pub fn swap_function_definition(data: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         out.truncate(compact_end + wanted);
-        for chunk in out[compact_end..].chunks_exact_mut(each) {
+        for chunk in out.get_mut(compact_end..)?.chunks_exact_mut(each) {
             if ftype == FunctionType::MultiSpline {
                 swap_multipart_editor(chunk)?;
             } else {
@@ -406,20 +406,18 @@ fn editor_struct_size(ftype: FunctionType) -> Option<usize> {
 /// and a body whose size the type decides. The first word of a part is four
 /// independent bytes and must be left alone; everything else is a float.
 fn swap_multipart_compacts(out: &mut [u8], compact_end: usize) -> Option<()> {
+    let out = out.get_mut(..compact_end)?;
     let mut offset = 32usize;
     while offset + 4 <= compact_end {
-        out[offset..offset + 4].reverse();
-        let count = i32::from_le_bytes(out[offset..offset + 4].try_into().unwrap());
+        out.get_mut(offset..offset + 4)?.reverse();
+        let count = i32_at(out, offset, Endian::Le).ok()?;
         if count <= 0 || count > 16 {
             return None;
         }
         offset += 4;
         for _ in 0..count {
-            if offset + 8 > compact_end {
-                return None;
-            }
-            let part_type = out[offset];
-            out[offset + 4..offset + 8].reverse();
+            let part_type = u8_at(out, offset).ok()?;
+            out.get_mut(offset + 4..offset + 8)?.reverse();
             let body = offset + 8;
             let body_len = match FunctionType::from_byte(part_type) {
                 Some(FunctionType::Linear) => 8,   // slope, offset
@@ -428,10 +426,7 @@ fn swap_multipart_compacts(out: &mut [u8], compact_end: usize) -> Option<()> {
                 _ => return None,
             };
             let end = body.checked_add(body_len)?;
-            if end > compact_end {
-                return None;
-            }
-            swap_words(&mut out[body..end]);
+            swap_words(out.get_mut(body..end)?);
             offset = end;
         }
     }
@@ -443,13 +438,14 @@ fn swap_multipart_compacts(out: &mut [u8], compact_end: usize) -> Option<()> {
 /// `[count: i32][4 x 36-byte parts]`, each part `[type, corner_l, corner_r, pad]`
 /// followed by four `real_point2d`. Only that first word of each part is bytes.
 fn swap_multipart_editor(chunk: &mut [u8]) -> Option<()> {
-    if chunk.len() != 148 {
+    let (count, parts) = chunk.split_first_chunk_mut::<4>()?;
+    let (parts, []) = parts.as_chunks_mut::<36>() else { return None };
+    if parts.len() != 4 {
         return None;
     }
-    chunk[0..4].reverse();
-    for part in 0..4 {
-        let base = 4 + part * 36;
-        swap_words(&mut chunk[base + 4..base + 36]);
+    count.reverse();
+    for part in parts {
+        swap_words(part.get_mut(4..)?);
     }
     Some(())
 }
@@ -497,10 +493,9 @@ pub struct LinearCompact {
 
 impl LinearCompact {
     fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 8 { return None; }
         Some(Self {
-            slope:  f32::from_le_bytes(data[0..4].try_into().unwrap()),
-            offset: f32::from_le_bytes(data[4..8].try_into().unwrap()),
+            slope:  f32_at(data, 0, Endian::Le).ok()?,
+            offset: f32_at(data, 4, Endian::Le).ok()?,
         })
     }
     fn evaluate(self, input: f32) -> f32 {
@@ -521,12 +516,11 @@ pub struct SplineCompact {
 
 impl SplineCompact {
     fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 16 { return None; }
         Some(Self {
-            i: f32::from_le_bytes(data[0..4].try_into().unwrap()),
-            j: f32::from_le_bytes(data[4..8].try_into().unwrap()),
-            k: f32::from_le_bytes(data[8..12].try_into().unwrap()),
-            l: f32::from_le_bytes(data[12..16].try_into().unwrap()),
+            i: f32_at(data, 0, Endian::Le).ok()?,
+            j: f32_at(data, 4, Endian::Le).ok()?,
+            k: f32_at(data, 8, Endian::Le).ok()?,
+            l: f32_at(data, 12, Endian::Le).ok()?,
         })
     }
     fn evaluate(&self, input: f32) -> f32 {
@@ -554,11 +548,10 @@ pub struct Spline2Compact {
 
 impl Spline2Compact {
     fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 28 { return None; }
-        let spline = SplineCompact::parse(&data[0..16])?;
-        let left_x = f32::from_le_bytes(data[16..20].try_into().unwrap());
-        let width  = f32::from_le_bytes(data[20..24].try_into().unwrap());
-        let bias   = f32::from_le_bytes(data[24..28].try_into().unwrap());
+        let spline = SplineCompact::parse(data)?;
+        let left_x = f32_at(data, 16, Endian::Le).ok()?;
+        let width  = f32_at(data, 20, Endian::Le).ok()?;
+        let bias   = f32_at(data, 24, Endian::Le).ok()?;
         Some(Self { spline, left_x, width, bias })
     }
     fn evaluate(&self, input: f32) -> f32 {
@@ -592,12 +585,11 @@ pub struct TransitionCompact {
 
 impl TransitionCompact {
     fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 12 { return None; }
         Some(Self {
-            function_index: data[0],
+            function_index: u8_at(data, 0).ok()?,
             // bytes 1..4 unused / padding
-            amplitude_min: f32::from_le_bytes(data[4..8].try_into().unwrap()),
-            amplitude_max: f32::from_le_bytes(data[8..12].try_into().unwrap()),
+            amplitude_min: f32_at(data, 4, Endian::Le).ok()?,
+            amplitude_max: f32_at(data, 8, Endian::Le).ok()?,
         })
     }
     fn evaluate(&self, input: f32) -> f32 {
@@ -625,13 +617,12 @@ pub struct PeriodicCompact {
 
 impl PeriodicCompact {
     fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 20 { return None; }
         Some(Self {
-            function_index: data[0],
-            frequency:     f32::from_le_bytes(data[4..8].try_into().unwrap()),
-            phase:         f32::from_le_bytes(data[8..12].try_into().unwrap()),
-            amplitude_min: f32::from_le_bytes(data[12..16].try_into().unwrap()),
-            amplitude_max: f32::from_le_bytes(data[16..20].try_into().unwrap()),
+            function_index: u8_at(data, 0).ok()?,
+            frequency:     f32_at(data, 4, Endian::Le).ok()?,
+            phase:         f32_at(data, 8, Endian::Le).ok()?,
+            amplitude_min: f32_at(data, 12, Endian::Le).ok()?,
+            amplitude_max: f32_at(data, 16, Endian::Le).ok()?,
         })
     }
     fn evaluate(&self, input: f32) -> f32 {
@@ -664,22 +655,19 @@ pub struct LinearKeyCompact {
 
 impl LinearKeyCompact {
     fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 80 { return None; }
+        // Twenty floats: four (x, y) points, then three vectors of four.
+        let float = |at: usize| f32_at(data, at, Endian::Le).ok();
         let mut graph_points = [(0.0f32, 0.0f32); 4];
         for (i, point) in graph_points.iter_mut().enumerate() {
-            let off = i * 8;
-            *point = (
-                f32::from_le_bytes(data[off..off + 4].try_into().unwrap()),
-                f32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()),
-            );
+            *point = (float(i * 8)?, float(i * 8 + 4)?);
         }
         let mut times_vector = [0.0f32; 4];
         let mut increment_vector = [0.0f32; 4];
         let mut y_delta_vector = [0.0f32; 4];
         for i in 0..4 {
-            times_vector[i]     = f32::from_le_bytes(data[32 + i*4..32 + i*4 + 4].try_into().unwrap());
-            increment_vector[i] = f32::from_le_bytes(data[48 + i*4..48 + i*4 + 4].try_into().unwrap());
-            y_delta_vector[i]   = f32::from_le_bytes(data[64 + i*4..64 + i*4 + 4].try_into().unwrap());
+            times_vector[i]     = float(32 + i * 4)?;
+            increment_vector[i] = float(48 + i * 4)?;
+            y_delta_vector[i]   = float(64 + i * 4)?;
         }
         Some(Self { graph_points, times_vector, increment_vector, y_delta_vector })
     }
@@ -730,8 +718,7 @@ pub enum MultiPartSubFunction {
 
 impl MultiPartCompact {
     fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 4 { return None; }
-        let function_count = i32::from_le_bytes(data[0..4].try_into().unwrap());
+        let function_count = i32_at(data, 0, Endian::Le).ok()?;
         if function_count <= 0 || function_count > 16 {
             // sanity bound — engine has 4-segment max but we allow
             // some headroom for malformed/forward-compat tags.
@@ -740,10 +727,9 @@ impl MultiPartCompact {
         let mut parts = Vec::with_capacity(function_count as usize);
         let mut off = 4usize;
         for _ in 0..function_count {
-            if off + 8 > data.len() { return None; }
-            let part_type = data[off];
+            let part_type = u8_at(data, off).ok()?;
             // bytes [off+1..off+4] unused
-            let ending_x = f32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+            let ending_x = f32_at(data, off + 4, Endian::Le).ok()?;
             let body_off = off + 8;
             let function = match FunctionType::from_byte(part_type)? {
                 FunctionType::Linear => {
@@ -811,11 +797,10 @@ const EXPONENT_EPSILON: f32 = 1e-4;
 
 impl ExponentCompact {
     fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 12 { return None; }
         Some(Self {
-            amplitude_min: f32::from_le_bytes(data[0..4].try_into().unwrap()),
-            amplitude_max: f32::from_le_bytes(data[4..8].try_into().unwrap()),
-            exponent:      f32::from_le_bytes(data[8..12].try_into().unwrap()),
+            amplitude_min: f32_at(data, 0, Endian::Le).ok()?,
+            amplitude_max: f32_at(data, 4, Endian::Le).ok()?,
+            exponent:      f32_at(data, 8, Endian::Le).ok()?,
         })
     }
     fn evaluate(&self, input: f32) -> f32 {
@@ -3068,6 +3053,20 @@ mod byte_order_tests {
         blob
     }
 
+    /// A big-endian blob cut at any length is refused, except where the cut
+    /// leaves a whole header and compact with no trailer, which is a complete
+    /// (optimized) function. None of it panics.
+    #[test]
+    fn a_big_endian_blob_cut_at_any_length_is_refused_or_complete() {
+        let blob = big_endian_multipart_blob();
+        let compact_end = 32 + 20;
+        for length in 0..blob.len() {
+            let swapped = swap_function_definition(&blob[..length]);
+            assert_eq!(swapped.is_some(), length == compact_end, "cut at {length}");
+        }
+        assert!(swap_function_definition(&blob).is_some());
+    }
+
     /// A swapped curve is one this crate's own reader accepts.
     ///
     /// The stronger claim than "some bytes moved": the reader is little-endian
@@ -3277,5 +3276,115 @@ mod byte_order_tests {
             original.len(),
             "the padding should not have come with it"
         );
+    }
+}
+
+#[cfg(test)]
+mod truncation_tests {
+    use super::editor::{FoundationMasterType, TagFunctionEditor};
+    use super::*;
+
+    /// Read every way a caller reads a function, so a cut that parses is also
+    /// a cut that evaluates and writes back.
+    fn exercise(function: &TagFunction) {
+        for input in [0.0, 0.5, 1.0] {
+            let _ = function.evaluate(input, 0.5);
+            let _ = function.evaluate_legacy(input, 0.5);
+            let _ = function.evaluate_shape(input, 0.5);
+            let _ = function.evaluate_color(input, 0.5);
+        }
+        let _ = function.to_bytes();
+    }
+
+    /// A blob of every master type, plain and ranged, as the editor builds it
+    /// (header, compacts and editor trailer).
+    fn editor_blobs() -> Vec<Vec<u8>> {
+        let mut blobs = Vec::new();
+        for master in [
+            FoundationMasterType::Basic,
+            FoundationMasterType::Curve,
+            FoundationMasterType::Periodic,
+            FoundationMasterType::Exponent,
+            FoundationMasterType::Transition,
+        ] {
+            for ranged in [false, true] {
+                let mut editor = TagFunctionEditor::parse(&default_function_definition_bytes(Endian::Le)).unwrap();
+                editor.set_master_type(master).unwrap();
+                editor.set_ranged(ranged).unwrap();
+                blobs.push(editor.to_bytes());
+            }
+        }
+        blobs
+    }
+
+    /// The fixed-compact curve types the editor never writes: a header with
+    /// `size` bytes of compact after it.
+    fn fixed_compact_blob(function_type: FunctionType, size: usize) -> Vec<u8> {
+        let mut blob = vec![0u8; 32];
+        blob[0] = function_type as u8;
+        blob[28..32].copy_from_slice(&(size as i32).to_le_bytes());
+        blob.extend((0..size).map(|i| i as u8));
+        blob
+    }
+
+    /// Cut inside its header, a blob is too short; cut inside its compact or
+    /// trailer, it reads as whatever its bytes still hold (an unparsed compact
+    /// at worst). No cut panics, in the parse or in anything read from it.
+    #[test]
+    fn a_blob_of_every_type_cut_at_any_length_is_short_or_reads_what_is_there() {
+        let mut blobs = editor_blobs();
+        for (function_type, size) in [
+            (FunctionType::Linear, 8),
+            (FunctionType::Spline, 16),
+            (FunctionType::Spline2, 28),
+            (FunctionType::LinearKey, 80),
+            (FunctionType::MultiLinearKey, 128),
+        ] {
+            blobs.push(fixed_compact_blob(function_type, size));
+        }
+        for blob in &blobs {
+            exercise(&TagFunction::parse(blob).expect("the whole blob parses"));
+            for length in 0..blob.len() {
+                match TagFunction::parse(&blob[..length]) {
+                    Ok(function) => {
+                        assert!(length >= 32, "type {} cut at {length} parsed", blob[0]);
+                        exercise(&function);
+                    }
+                    Err(error) => assert!(
+                        length < 32 && matches!(error, TagFunctionError::TooShort { .. }),
+                        "type {} cut at {length}: {error}",
+                        blob[0]
+                    ),
+                }
+            }
+        }
+    }
+
+    /// A Halo 2 block of every type, cut at any length: too short inside the
+    /// 4-byte header, and otherwise read with its missing floats as zero.
+    #[test]
+    fn an_h2_block_of_every_type_cut_at_any_length_is_short_or_reads_zeros() {
+        for byte in 0..=10 {
+            let block = H2Function::new(FunctionType::from_byte(byte).unwrap()).to_bytes();
+            for length in 0..=block.len() {
+                match TagFunction::parse_encoded(FunctionEncoding::H2, &block[..length]) {
+                    Ok(function) => {
+                        assert!(length >= 4, "type {byte} cut at {length} parsed");
+                        exercise(&function);
+                    }
+                    Err(error) => assert!(length < 4, "type {byte} cut at {length}: {error}"),
+                }
+            }
+        }
+    }
+
+    /// A multi_part editor struct is all 148 bytes or none.
+    #[test]
+    fn a_curve_editor_struct_cut_at_any_length_is_refused() {
+        let (_, editor) = build_identity_multipart_bytes();
+        assert!(curve::CurveGraph::from_editor_bytes(&editor).is_some());
+        for length in 0..editor.len() {
+            assert!(curve::CurveGraph::from_editor_bytes(&editor[..length]).is_none(), "cut at {length}");
+        }
     }
 }
