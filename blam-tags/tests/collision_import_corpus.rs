@@ -3,9 +3,10 @@
 //!
 //! A wrong collision BSP does not look wrong and does not error — it
 //! drops the player through a floor. Counting blocks proves nothing. So
-//! this reads the tag **back**, decodes the packed bit fields with an
-//! implementation deliberately independent of the writer's, and walks the
-//! tree the way the runtime does:
+//! this reads the tag **back**, decodes the packed bit fields through
+//! [`blam_tags::collision_codec`] (whose unpackers are pinned to the
+//! packers by its round-trip tests, and to Tool's own tags by
+//! `collision_verify_corpus`), and walks the tree the way the runtime does:
 //!
 //! * every surface must be reachable — descend from a point just behind
 //!   its own face and the leaf you land in must reference it;
@@ -18,6 +19,7 @@ mod common;
 
 use std::path::PathBuf;
 
+use blam_tags::collision_codec::{ref_index, unpack_node3d, unpack_s15, NONE};
 use blam_tags::collision_import::{collision_model_from_jms, CollisionError, CollisionOptions};
 use blam_tags::jms::JmsFile;
 use blam_tags::TagFile;
@@ -62,35 +64,6 @@ struct Decoded {
     vertices: Vec<[f32; 3]>,
 }
 
-fn unpack_s15(s: i16) -> i32 {
-    let u = s as u16;
-    if u == 0xFFFF {
-        return -1;
-    }
-    let idx = (u & 0x7FFF) as i32;
-    if u & 0x8000 != 0 { (idx as u32 | 0x8000_0000) as i32 } else { idx }
-}
-
-/// The 24-bit child: `0xFFFFFF` is none, bit 23 marks a leaf.
-/// A node index we never emit, used as the "no child" marker so it
-/// cannot collide with a flagged leaf.
-const NO_CHILD: i32 = i32::MAX;
-
-fn unpack_child(v: u32) -> i32 {
-    if v == 0xFF_FFFF {
-        // "No child". It must NOT be i32::MIN — an unpacked leaf 0 is
-        // exactly 0x80000000, and using that as the absence sentinel
-        // makes every leaf-0 descent look like a dead end.
-        return NO_CHILD;
-    }
-    if v & 0x80_0000 != 0 {
-        // Flagged: a leaf. The flag moves from bit 23 back to bit 31; the
-        // low bits stay a plain index. NOT a bitwise complement.
-        return ((v & 0x7F_FFFF) | 0x8000_0000) as i32;
-    }
-    v as i32
-}
-
 fn decode(bsp: &blam_tags::TagStruct<'_>) -> Option<Decoded> {
     let blk = |n: &str| bsp.field(n).and_then(|f| f.as_block());
     let mut d = Decoded {
@@ -108,11 +81,8 @@ fn decode(bsp: &blam_tags::TagStruct<'_>) -> Option<Decoded> {
             Some(blam_tags::TagFieldData::Int64Integer(v)) => v as u64,
             _ => return None,
         };
-        d.nodes.push((
-            (w & 0xFFFF) as i32,
-            unpack_child(((w >> 16) & 0xFF_FFFF) as u32),
-            unpack_child(((w >> 40) & 0xFF_FFFF) as u32),
-        ));
+        let (plane, back, front) = unpack_node3d(w as i64);
+        d.nodes.push((plane as i32, back, front));
     }
     for e in blk("planes")?.iter() {
         let p = e.read_plane3d("plane");
@@ -172,7 +142,7 @@ fn decode(bsp: &blam_tags::TagStruct<'_>) -> Option<Decoded> {
 fn depth(d: &Decoded) -> usize {
     let mut memo: Vec<u32> = vec![u32::MAX; d.nodes.len()];
     let mut stack: Vec<(usize, bool)> = vec![(0, false)];
-    let child = |c: i32| (c >= 0 && c != NO_CHILD && (c as usize) < d.nodes.len()).then_some(c as usize);
+    let child = |c: i32| (c >= 0 && (c as usize) < d.nodes.len()).then_some(c as usize);
     while let Some((at, expanded)) = stack.pop() {
         let Some(&(_, back, front)) = d.nodes.get(at) else { continue };
         if !expanded {
@@ -200,11 +170,11 @@ fn descend(d: &Decoded, p: [f32; 3]) -> Option<usize> {
     }
     let mut cur = 0i32;
     for _ in 0..256 {
-        if cur == NO_CHILD {
+        if cur == NONE {
             return None;
         }
         if cur < 0 {
-            return Some((cur as u32 & 0x7FFF_FFFF) as usize);
+            return Some(ref_index(cur));
         }
         // A written node or plane index past its block is a writer bug, and
         // reads as "descends to nothing" so the caller names the tag.
@@ -226,7 +196,7 @@ fn collect_2d(d: &Decoded, node: i32, out: &mut Vec<usize>) {
     let mut stack = vec![node];
     while let Some(node) = stack.pop() {
         if node < 0 {
-            out.push((node as u32 & 0x7FFF_FFFF) as usize);
+            out.push(ref_index(node));
             continue;
         }
         let Some(&(_, l, r)) = d.nodes2d.get(node as usize) else { continue };
@@ -348,7 +318,7 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
 
                         // Reachability: a point just behind the face must
                         // land in a leaf that references this surface.
-                        let pi = (*plane as u32 & 0x7FFF_FFFF) as usize;
+                        let pi = ref_index(*plane);
                         if pi >= d.planes.len() {
                             bad_rings.push(format!(
                                 "{name}: surface {si} plane {pi} is past the {} written",
