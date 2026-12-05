@@ -97,10 +97,9 @@ fn the_verifier_passes_tools_own_collision_models() {
                     clean += 1;
                 } else {
                     bad.push(format!(
-                        "{name}: {} missed, {} wrong, {} phantom of {} rays — {}",
+                        "{name}: {} missed, {} wrong of {} rays — {}",
                         r.missed,
                         r.wrong_surface,
-                        r.phantom,
                         r.rays,
                         r.examples.first().cloned().unwrap_or_default()
                     ));
@@ -230,10 +229,9 @@ fn what_this_importer_builds_passes_the_same_check() {
                     clean += 1;
                 } else {
                     bad.push(format!(
-                        "{name}: {} missed, {} wrong, {} phantom of {} rays — {}",
+                        "{name}: {} missed, {} wrong of {} rays — {}",
                         r.missed,
                         r.wrong_surface,
-                        r.phantom,
                         r.rays,
                         r.examples.first().cloned().unwrap_or_default()
                     ));

@@ -485,17 +485,22 @@ mod tests {
     }
 
     /// `encode_ogg_vorbis` → `decode_ogg_vorbis` reproduces a sine (lossy) with
-    /// matching channels/rate and preserved energy.
+    /// matching channels/rate and preserved energy, channel by channel. Each
+    /// channel carries its own tone at its own level (the right a third of
+    /// the left), so a swap or a mix of the channels fails the per-channel
+    /// comparison where one RMS over every sample did not.
     #[test]
     fn ogg_vorbis_encode_decode_roundtrip() {
+        let level = |c: usize| 9000.0 / (1 + 2 * c) as f64;
         for (ch, rate) in [(1u16, 22_050u32), (2, 44_100)] {
+            let nch = usize::from(ch);
             let frames = rate as usize / 2; // 0.5 s
-            let mut input = Vec::with_capacity(frames * ch as usize);
+            let mut input = Vec::with_capacity(frames * nch);
             for i in 0..frames {
                 let t = i as f64 / rate as f64;
-                let s = ((2.0 * std::f64::consts::PI * 330.0 * t).sin() * 9000.0) as i16;
-                for _ in 0..ch {
-                    input.push(s);
+                for c in 0..nch {
+                    let tone = 330.0 * (c + 1) as f64;
+                    input.push(((2.0 * std::f64::consts::PI * tone * t).sin() * level(c)) as i16);
                 }
             }
             let ogg = encode_ogg_vorbis(&input, ch, rate).expect("encode");
@@ -503,11 +508,14 @@ mod tests {
             let pcm = decode_ogg_vorbis(&ogg).expect("decode");
             assert_eq!(pcm.channels, ch);
             assert_eq!(pcm.sample_rate, rate);
-            let rms = |s: &[i16]| {
-                (s.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / s.len().max(1) as f64).sqrt()
+            let channel_rms = |s: &[i16], c: usize| {
+                let samples: Vec<f64> = s.iter().skip(c).step_by(nch).map(|&x| f64::from(x)).collect();
+                (samples.iter().map(|x| x * x).sum::<f64>() / samples.len().max(1) as f64).sqrt()
             };
-            let (a, b) = (rms(&input), rms(&pcm.samples));
-            assert!(a > 0.0 && (a - b).abs() / a < 0.25, "ch{ch}: rms {a} vs {b}");
+            for c in 0..nch {
+                let (a, b) = (channel_rms(&input, c), channel_rms(&pcm.samples, c));
+                assert!(a > 0.0 && (a - b).abs() / a < 0.25, "ch{ch} channel {c}: rms {a} vs {b}");
+            }
         }
     }
 

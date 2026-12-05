@@ -267,6 +267,39 @@ def test_a_descended_handle_goes_stale_when_its_block_is_edited():
     _assert_stale("descended element", lambda: element.name)
 
 
+def test_an_edit_through_another_handle_to_the_block_still_stales_old_handles():
+    """The staleness record belongs to the tag, not to the handle the edit was
+    made through: a second, separately resolved handle to the same block
+    inserting an element must stale a field handle taken through the first."""
+    tag = _tag()
+    first = _seats(tag)
+    first.add()
+    first.add()
+    label = first[1].field("label")
+
+    second = tag.root().descend("unit").field("seats").as_block()
+    second.insert(0)
+
+    _assert_stale("field via the other handle", lambda: label.value)
+
+
+def test_a_handle_into_a_dropped_and_reattached_stream_goes_stale():
+    """Removing the dependency-list stream and adding a fresh one leaves a
+    struct at the same path, but not the one an old handle named."""
+    tag = _tag()
+    tag.add_dependency_list(SCHEMA)
+    old = tag.dependency_list()
+    name = old.field_names()[0]
+    field = old.field(name)
+
+    tag.remove_dependency_list()
+    tag.add_dependency_list(SCHEMA)
+
+    _assert_stale("dependency list root", lambda: old.name)
+    _assert_stale("dependency list field", lambda: field.value)
+    assert tag.dependency_list().field(name) is not None
+
+
 def test_a_descended_block_with_no_index_names_element_zero():
     """The resolver steps into element 0 of a block named with no `[n]`, so the
     handle is inside that element and must go stale when the block changes."""

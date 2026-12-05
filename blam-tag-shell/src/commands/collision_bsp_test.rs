@@ -74,13 +74,11 @@ pub fn run(input: &str, rays: Option<usize>, verbose: bool) -> Result<()> {
                     }
                 } else {
                     println!(
-                        "  FAIL {name}  {} of {} rays disagree ({} missed, {} wrong surface, \
-                         {} phantom)",
-                        r.missed + r.wrong_surface + r.phantom,
+                        "  FAIL {name}  {} of {} rays disagree ({} missed, {} wrong surface)",
+                        r.missed + r.wrong_surface,
                         r.rays,
                         r.missed,
-                        r.wrong_surface,
-                        r.phantom
+                        r.wrong_surface
                     );
                     for e in r.examples.iter().take(3) {
                         println!("         {e}");

@@ -39,6 +39,16 @@ def test_string_id_payload_round_trip():
     assert bt.StringIdData.from_bytes(s.to_bytes()).string == "my_string"
 
 
+def test_byte_payloads_come_back_as_bytes_and_go_in_as_either():
+    """PyO3 returns a Vec<u8> as bytes; the stubs say so, and a parameter takes
+    bytes or a list of ints."""
+    s = bt.StringIdData("x")
+    assert isinstance(s.to_bytes(), bytes)
+    assert isinstance(bt.ApiInteropData.reset().to_bytes(), bytes)
+    assert bt.StringIdData.from_bytes(b"x").string == "x"
+    assert bt.StringIdData.from_bytes([ord("x")]).string == "x"
+
+
 def test_tag_reference_round_trip():
     path = "objects\\characters\\masterchief"
     ref = bt.TagReferenceData((BIPD, path))

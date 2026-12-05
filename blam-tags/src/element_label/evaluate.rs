@@ -612,28 +612,24 @@ fn number(value: &Val<'_>) -> Option<f64> {
         Val::Text(t) => t.trim().parse().ok(),
         Val::Element { index, .. } => Some(*index as f64),
         Val::Unset => None,
-        Val::Field { field, .. } => Some(match field.value()? {
-            D::CharInteger(v) => v as f64,
-            D::ShortInteger(v) => v as f64,
-            D::LongInteger(v) => v as f64,
-            D::Int64Integer(v) => v as f64,
-            D::ByteInteger(v) => v as f64,
-            D::WordInteger(v) => v as f64,
-            D::DwordInteger(v) => v as f64,
-            D::QwordInteger(v) => v as f64,
-            D::Tag(v) => v as f64,
-            D::CharEnum { value, .. } => value as f64,
-            D::ShortEnum { value, .. } => value as f64,
-            D::LongEnum { value, .. } => value as f64,
-            D::ByteFlags { value, .. } => value as f64,
-            D::WordFlags { value, .. } => value as f64,
-            D::LongFlags { value, .. } => value as f64,
-            D::ByteBlockFlags(v) => v as f64,
-            D::WordBlockFlags(v) => v as f64,
-            D::LongBlockFlags(v) => v as f64,
-            D::Angle(v) | D::Real(v) | D::RealSlider(v) | D::RealFraction(v) => v as f64,
-            ref other => block_index_value(other)? as f64,
-        }),
+        Val::Field { field, .. } => {
+            let data = field.value()?;
+            // The same reading the label prints with, so `{x}` and `{x:3d}`,
+            // arithmetic and comparisons agree on a byte of 200.
+            if let Some(integer) = super::integer_value(&data) {
+                return Some(integer as f64);
+            }
+            Some(match data {
+                D::Int64Integer(v) => v as f64,
+                D::QwordInteger(v) => v as f64,
+                D::Tag(v) => v as f64,
+                D::CharEnum { value, .. } => value as f64,
+                D::ShortEnum { value, .. } => value as f64,
+                D::LongEnum { value, .. } => value as f64,
+                D::Angle(v) | D::Real(v) | D::RealSlider(v) | D::RealFraction(v) => v as f64,
+                ref other => block_index_value(other)? as f64,
+            })
+        }
     }
 }
 

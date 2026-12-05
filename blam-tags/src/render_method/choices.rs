@@ -18,8 +18,7 @@
 //! position. It is the canonical home for what protomorph previously did
 //! locally in its `CategoryChoices`.
 
-use std::str::FromStr;
-
+use super::bake::BlendDialect;
 use super::types::{AlphaBlendMode, RenderMethod, RenderMethodDefinition};
 
 /// One resolved category choice.
@@ -96,15 +95,49 @@ impl RenderMethodChoices {
     }
 
     /// Resolve the `blend_mode` category to the runtime [`AlphaBlendMode`]
-    /// **by name** (order- and drift-proof). Returns `None` when the rmdf
-    /// has no `blend_mode` category OR the option name is unrecognized;
-    /// the caller picks the appropriate default (transparent subclasses
-    /// typically fall back to `alpha_blend`, opaque ones to `opaque`).
-    pub fn blend_mode(&self) -> Option<AlphaBlendMode> {
-        AlphaBlendMode::from_str(self.get("blend_mode")?).ok()
+    /// **by name** (order- and drift-proof), by the same rule the bake uses
+    /// ([`BlendDialect::mode_index`]): the first table entry the name starts
+    /// with, so H3's `add_src_times_srcalpha_accum_alpha` is
+    /// `add_src_times_srcalpha` and Reach's `alpha_blend_constant` is
+    /// `alpha_blend`, and a name matching nothing is `opaque`, as the engine
+    /// reads it. Returns `None` when the rmdf has no `blend_mode` category, or
+    /// for Reach's own modes past Halo 3's thirteen (`minimum`,
+    /// `apply_shadow_into_shadow_mask`, ...), which [`AlphaBlendMode`] does
+    /// not hold.
+    pub fn blend_mode(&self, dialect: BlendDialect) -> Option<AlphaBlendMode> {
+        let index = dialect.mode_index(self.get("blend_mode")?);
+        AlphaBlendMode::from_index(index as i128)
     }
 
     pub fn is_empty(&self) -> bool {
         self.choices.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choosing(option: &str) -> RenderMethodChoices {
+        RenderMethodChoices {
+            choices: vec![RenderMethodCategoryChoice {
+                category_name: "blend_mode".to_owned(),
+                option_name: option.to_owned(),
+                option_index: 0,
+            }],
+        }
+    }
+
+    /// An exact-name match refused the names the engine reads by prefix.
+    #[test]
+    fn blend_mode_names_resolve_by_prefix_as_the_bake_reads_them() {
+        let accum = choosing("add_src_times_srcalpha_accum_alpha");
+        assert_eq!(accum.blend_mode(BlendDialect::Halo3), Some(AlphaBlendMode::AddSrcTimesSrcAlpha));
+        let constant = choosing("alpha_blend_constant");
+        assert_eq!(constant.blend_mode(BlendDialect::Reach), Some(AlphaBlendMode::AlphaBlend));
+        assert_eq!(choosing("minimum").blend_mode(BlendDialect::Reach), None);
+        assert_eq!(choosing("ADDITIVE").blend_mode(BlendDialect::Halo3), Some(AlphaBlendMode::Additive));
+        assert_eq!(choosing("ADDITIVE").blend_mode(BlendDialect::Reach), Some(AlphaBlendMode::Opaque));
+        assert_eq!(RenderMethodChoices { choices: Vec::new() }.blend_mode(BlendDialect::Halo3), None);
     }
 }

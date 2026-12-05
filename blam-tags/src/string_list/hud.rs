@@ -300,9 +300,12 @@ pub(super) fn write(tag: &mut TagFile, list: &StringList) -> Result<(), String> 
 /// Each message's text comes back as [`read_string_list`] holds it. The
 /// caller decodes the file's UTF-16.
 ///
-/// One difference from the tool: a name longer than [`MAX_NAME_LEN`] fails
-/// the file here, where tool.exe's import cuts it to fit. Cutting would let
-/// two names that differ only past the cut collapse into one without a word.
+/// A name longer than [`MAX_NAME_LEN`] bytes is cut to its first 31, as the
+/// tool's import copies it (`wcstombs(dest, name, 31)`, haloce_mcc_tool.exe
+/// `sub_42A7A0`). One difference from the tool: it has no duplicate-name check
+/// and stores both, where a repeated name, compared after the cut, fails the
+/// file here, since a tag holding one cannot be exported back or edited by
+/// name.
 pub fn parse_hud_messages_file(contents: &str, syntax: &TextSyntax) -> Result<Vec<(String, String)>, String> {
     if syntax.hud_tokens().is_empty() {
         return Err("This game has no HUD element names".into());
@@ -314,6 +317,9 @@ pub fn parse_hud_messages_file(contents: &str, syntax: &TextSyntax) -> Result<Ve
             continue;
         }
         let (name, text) = line.split_once('=').ok_or_else(|| format!("HMT line {} needs name=text", index + 1))?;
+        // ASCII, so the cut falls on a character boundary; a name that is not
+        // ASCII is refused by the check below, as the tool cannot convert it.
+        let name = if name.len() > MAX_NAME_LEN && name.is_ascii() { &name[..MAX_NAME_LEN] } else { name };
         validate_hud_name(name)?;
         if !seen.insert(name) {
             return Err(format!("Duplicate HUD message name: {name}"));

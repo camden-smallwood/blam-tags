@@ -228,7 +228,7 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                 if !r.clean() {
                     eprintln!(
                         "  {name}: TOOL'S OWN tree — {} of {} rays disagree ({})",
-                        r.missed + r.wrong_surface + r.phantom,
+                        r.missed + r.wrong_surface,
                         r.rays,
                         r.examples.first().cloned().unwrap_or_default()
                     );
@@ -379,7 +379,10 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                         if planarity.is_none() {
                             bad.push(format!("{name}: the collision rings could not be read for planarity"));
                         }
-                        if let Some((w, nbad, tot)) = planarity {
+                        if let Some((w, nbad, tot, no_plane)) = planarity {
+                            if no_plane > 0 {
+                                bad.push(format!("{name}: {no_plane} surfaces name no plane"));
+                            }
                             // A surface has to lie on the plane the tree
                             // routes by. It used to be able to miss it by
                             // two centimetres, which is collision absent
@@ -446,11 +449,17 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                                 ));
                             }
                         }
+                        // Both counts are per-leaf deduplicated surface
+                        // sets (the builder's per-leaf sets; the verifier
+                        // sorts and dedups each leaf's 2D-tree surfaces), so
+                        // a surface repeated across 2D leaves cannot inflate
+                        // either: a difference is pairs the writer dropped
+                        // or invented, collision missing from its cells.
                         if r.leaf_refs != report.collision_pairs {
-                            eprintln!(
-                                "  {name}: builder assigned {} leaf/surface pairs, the tag gives back {}",
+                            bad.push(format!(
+                                "{name}: builder assigned {} leaf/surface pairs, the tag gives back {}",
                                 report.collision_pairs, r.leaf_refs
-                            );
+                            ));
                         }
                         my_solid = my_solid.max(r.worst_solid_margin);
                         // Reported, not asserted. The structure collision
@@ -461,7 +470,7 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                         if !r.clean() {
                             coll_bad.push(format!(
                                 "{name}: {} of {} rays disagree ({})",
-                                r.missed + r.wrong_surface + r.phantom,
+                                r.missed + r.wrong_surface,
                                 r.rays,
                                 r.examples.first().cloned().unwrap_or_default()
                             ));

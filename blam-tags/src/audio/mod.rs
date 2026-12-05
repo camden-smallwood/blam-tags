@@ -23,7 +23,8 @@ pub mod wwise;
 pub use banks::SoundBanks;
 pub use wwise::WwiseBanks;
 pub use classic::{
-    decode_opus, decode_pcm, decode_xbox_adpcm, encode_opus, encode_pcm, encode_xbox_adpcm,
+    decode_opus, decode_pcm, decode_xbox_adpcm, encode_opus, encode_opus_chunks, encode_pcm,
+    encode_xbox_adpcm, H2_OPUS_CHUNK_PCM_BYTES, H2_OPUS_FRAME_SAMPLES,
 };
 pub use fsb5::{
     fmod_bank_subsound_id_hash, fmod_pitch_range_folder, sound_leaf_name, Fsb5, SubSound,

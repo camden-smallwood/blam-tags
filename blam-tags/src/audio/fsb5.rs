@@ -463,13 +463,18 @@ fn load_info_indexes(
         return (paths, ids);
     }
     let count = info.len() / FSB_INFO_RECORD_BYTES;
+    // Every shipped H3, ODST and Reach pair holds exactly one record per
+    // subsound, and records map to subsounds by position, so a count that
+    // differs means the sidecar belongs to another bank (a hand-copied or
+    // stale one) and every index it gives would name the wrong sound.
     if count != num_subsounds {
         log::warn!(
-            "[audio] {}: {count} records for {num_subsounds} subsounds; the sidecar may not match its bank",
+            "[audio] {}: {count} records for {num_subsounds} subsounds; the sidecar does not match its bank, looking sounds up by name",
             info_path.display()
         );
+        return (paths, ids);
     }
-    for i in 0..count.min(num_subsounds) {
+    for i in 0..count {
         let rec = &info[i * FSB_INFO_RECORD_BYTES..(i + 1) * FSB_INFO_RECORD_BYTES];
         // The subsound id hash is the record's leading u32.
         ids.insert(rd_u32(rec, 0), i);
@@ -602,6 +607,64 @@ mod tests {
             h("SOUND/dialog/combat/civilian_1/default/01_contact/ambush", None, "AMBUSH_1"),
             0x0a77_3133
         );
+    }
+
+    /// A bank whose header lies is refused by name before anything is
+    /// allocated from its numbers: a wrong magic, a file too short for the
+    /// header, regions claimed past the end, more subsounds than the header
+    /// region can describe.
+    #[test]
+    fn corrupt_bank_headers_are_errors_not_panics() {
+        let dir = std::env::temp_dir();
+        let open = |name: &str, bytes: &[u8]| {
+            let path = dir.join(format!("blamtags_fsb5_corrupt_{name}-{}.fsb", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let result = Fsb5::open(&path).map(|bank| bank.subsounds.len());
+            let _ = std::fs::remove_file(&path);
+            result
+        };
+        let header = |subsounds: u32, header_chunk: u32, names_chunk: u32| {
+            let mut bytes = vec![0u8; FSB5_HEADER_SIZE as usize];
+            bytes[..4].copy_from_slice(b"FSB5");
+            bytes[8..12].copy_from_slice(&subsounds.to_le_bytes());
+            bytes[12..16].copy_from_slice(&header_chunk.to_le_bytes());
+            bytes[16..20].copy_from_slice(&names_chunk.to_le_bytes());
+            bytes
+        };
+
+        let mut wrong_magic = header(0, 0, 0);
+        wrong_magic[..4].copy_from_slice(b"FSB4");
+        assert!(open("magic", &wrong_magic).unwrap_err().contains("not an FSB5"));
+        assert!(open("short", b"FSB5").unwrap_err().contains("read header"));
+        let past_end = header(1, 0x7fff_ffff, 0);
+        assert!(open("past_end", &past_end).unwrap_err().contains("run past"));
+        let mut crowded = header(4, 16, 0);
+        crowded.extend_from_slice(&[0u8; 16]);
+        assert!(open("crowded", &crowded).unwrap_err().contains("cannot fit"));
+    }
+
+    /// Records map to subsounds by position, so a sidecar with a different
+    /// record count belongs to another bank: it is ignored rather than
+    /// indexed, and lookups fall back to names.
+    #[test]
+    fn a_sidecar_whose_record_count_differs_from_the_bank_is_ignored() {
+        let path = std::env::temp_dir().join(format!(
+            "blamtags_fsb5_sidecar_count-{}.fsb.info",
+            std::process::id()
+        ));
+        let mut info = vec![0u8; FSB_INFO_RECORD_BYTES * 2];
+        for (i, record) in info.chunks_mut(FSB_INFO_RECORD_BYTES).enumerate() {
+            record[..4].copy_from_slice(&(0x1000 + i as u32).to_le_bytes());
+            let name = format!(r"data\sound\a{i}.aif");
+            record[24..24 + name.len()].copy_from_slice(name.as_bytes());
+        }
+        std::fs::write(&path, &info).unwrap();
+        let (paths, ids) = load_info_indexes(&path, 3);
+        let (matched_paths, matched_ids) = load_info_indexes(&path, 2);
+        let _ = std::fs::remove_file(&path);
+        assert!(paths.is_empty() && ids.is_empty(), "a mismatched sidecar must index nothing");
+        assert_eq!(matched_ids.get(&0x1001), Some(&1));
+        assert_eq!(matched_paths.len(), 2);
     }
 
     /// A bank header can claim any 27-bit offset, and `read_subsound_data`

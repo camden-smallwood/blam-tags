@@ -503,7 +503,8 @@ fn print_help(ctx: &CliContext) {
 
 /// Return `true` if the caller should proceed with the discarding
 /// operation (exit, open-new, close). Prompts the user if the loaded
-/// tag is dirty; treats non-interactive stdin (piped) as "proceed".
+/// tag is dirty; non-interactive stdin answers no, so piped scripts keep the
+/// edits.
 fn confirm_discard_dirty(ctx: &CliContext, action: &str) -> bool {
     let Some(loaded) = &ctx.loaded else { return true };
     if !loaded.dirty {

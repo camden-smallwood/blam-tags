@@ -314,9 +314,9 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
                 let mut queued = None;
                 if function.is_dynamic() {
                     let mut function = function.clone();
-                    if near_zero(function.time_period) {
-                        function.time_period = 1.0;
-                    }
+                    // Halo 4's bake stores a period of about zero as 1, as
+                    // the render-method bake does.
+                    function.time_period = crate::render_method::baked_time_period(function.time_period);
                     if !function.input_name.is_empty() || !function.range_name.is_empty() {
                         baked.flags |= postprocess_flags::MATERIAL_IS_VARIABLE;
                     }

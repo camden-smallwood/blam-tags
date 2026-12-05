@@ -49,14 +49,12 @@ fn truncated_tag_surfaces_io_error() {
     // payload.
     let truncated = &bytes[..bytes.len() / 2];
     let err = TagFile::read_from_bytes(truncated).expect_err("truncated tag must error");
-    // A chunk whose declared size runs past the cut is caught before its
-    // bytes are read, as SizeExceedsInput.
+    // The layout (`blay`) is most of a small tag, so the cut lands inside
+    // it: its declared size runs past the end and is caught before any of
+    // its bytes are read.
     assert!(
-        matches!(
-            err,
-            TagReadError::Io(_) | TagReadError::ChunkSizeMismatch { .. } | TagReadError::SizeExceedsInput { .. }
-        ),
-        "expected Io, ChunkSizeMismatch or SizeExceedsInput, got {err:?}",
+        matches!(err, TagReadError::SizeExceedsInput { chunk: "blay", .. }),
+        "expected SizeExceedsInput for blay, got {err:?}",
     );
 }
 
@@ -121,17 +119,12 @@ fn count_mismatch_on_str_chunk() {
     let bogus = original_size.wrapping_add(123);
     bytes[size_offset..size_offset + 4].copy_from_slice(&bogus.to_le_bytes());
     let err = TagFile::read_from_bytes(&bytes).expect_err("bad str* size must error");
-    // CountMismatch is what the str* size check produces (it's
-    // compared against header.string_data_size, treated as a count).
-    assert!(
-        matches!(
-            err,
-            TagReadError::CountMismatch { chunk: "str*", .. }
-                | TagReadError::Io(_)
-                | TagReadError::ChunkSizeMismatch { .. }
-        ),
-        "expected CountMismatch / Io / ChunkSizeMismatch, got {err:?}",
-    );
+    // The str* chunk's size is checked against the layout header's
+    // string_data_size before anything is read from it.
+    let TagReadError::CountMismatch { chunk: "str*", header_count, derived_count } = err else {
+        panic!("expected CountMismatch for str*, got {err:?}");
+    };
+    assert_eq!((header_count, derived_count), (original_size, bogus));
 }
 
 #[test]

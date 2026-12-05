@@ -7,7 +7,9 @@
 //!
 //! 1. a bad index gives `NONE` (−1) or `BAD` / `BAD: %d`;
 //! 2. a block (CE, H2) or struct (gen3) with a label callback uses that
-//!    callback's text, even when empty (the overlay, not yet here);
+//!    callback's text, and that text is final even when empty. The callbacks
+//!    are expressed as `_meta.json` `element_labels` entries, templates that
+//!    `evaluate.rs` renders; a null entry falls through to the `^` rule;
 //! 3. otherwise the first field whose raw name contains `^`, walking inline
 //!    structs and arrays, formatted by the generic value formatter;
 //! 4. otherwise `"%d. %s"` with the block's display name (CE, H2) or the
@@ -90,12 +92,15 @@ pub struct Context {
     pub group: Option<u32>,
 }
 
-/// Where a struct definition's first `^` field sits: its position among the
-/// struct's fields and its clean name, which must both match a loaded struct's
-/// field for it to count (a tag saved with an older layout may differ).
+/// Where a struct definition's first `^` field sits: its clean name and which
+/// occurrence of that name it is among the struct's fields, explanations left
+/// out. A tag saved with an older layout can drop fields or headings before it
+/// (H4's `equipmentAbilityDatum` lacks two later fields in older equipment), so
+/// a raw position would miss; name and occurrence still find it, as
+/// `string_editor`'s field editors are keyed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Marker {
-    ordinal: usize,
+    occurrence: usize,
     clean_name: String,
 }
 
@@ -274,6 +279,8 @@ struct StructNames {
 
 #[derive(Deserialize)]
 struct FieldNames {
+    #[serde(default, rename = "type")]
+    field_type: String,
     #[serde(default)]
     name: Option<String>,
 }
@@ -413,13 +420,18 @@ impl ElementLabels {
                     }
                     labels.entries_by_name.insert(key.clone(), entry);
                 }
-                let marker = structure.fields.iter().enumerate().find_map(|(ordinal, field)| {
-                    let name = field.name.as_deref()?;
-                    name.contains('^').then(|| Marker {
-                        ordinal,
-                        clean_name: crate::field_name::clean_field_name(name).into_owned(),
-                    })
-                });
+                let mut seen: HashMap<String, usize> = HashMap::new();
+                let marker = structure
+                    .fields
+                    .iter()
+                    .filter(|field| field.field_type != "explanation")
+                    .find_map(|field| {
+                        let name = field.name.as_deref().unwrap_or("");
+                        let clean_name = crate::field_name::clean_field_name(name).into_owned();
+                        let occurrence = seen.entry(clean_name.clone()).or_default();
+                        *occurrence += 1;
+                        name.contains('^').then(|| Marker { occurrence: *occurrence - 1, clean_name })
+                    });
                 if let Some(marker) = marker {
                     if let Some(guid) = guid {
                         push_unique(labels.markers_by_guid.entry(guid).or_default(), marker.clone());
@@ -718,27 +730,27 @@ impl ElementLabels {
             return " ".to_owned();
         };
         use TagFieldData as D;
+        let integer = integer_value(&value).unwrap_or_default();
         match value {
             D::String(text) | D::LongString(text) => text,
             D::StringId(id) | D::OldStringId(id) => id.string,
-            D::CharInteger(v) => v.to_string(),
-            D::ShortInteger(v) => v.to_string(),
-            D::LongInteger(v) => v.to_string(),
-            // Gen3 reads byte and word integers as signed.
-            D::ByteInteger(v) => (v as i8).to_string(),
-            D::WordInteger(v) => (v as i16).to_string(),
-            D::DwordInteger(v) => (v as i32).to_string(),
+            D::CharInteger(_)
+            | D::ShortInteger(_)
+            | D::LongInteger(_)
+            | D::ByteInteger(_)
+            | D::WordInteger(_)
+            | D::DwordInteger(_)
+            | D::ByteBlockFlags(_)
+            | D::WordBlockFlags(_)
+            | D::LongBlockFlags(_) => integer.to_string(),
             D::Int64Integer(_) | D::QwordInteger(_) => " ".to_owned(),
             D::Tag(tag) => tag.to_be_bytes().iter().map(|&b| b as char).collect(),
             D::CharEnum { name, .. } | D::ShortEnum { name, .. } | D::LongEnum { name, .. } => {
                 name.unwrap_or_else(|| " ".to_owned())
             }
-            D::ByteFlags { value, names } => self.flags(value as i64, names),
-            D::WordFlags { value, names } => self.flags(value as i16 as i64, names),
-            D::LongFlags { value, names } => self.flags(value as i64, names),
-            D::ByteBlockFlags(v) => v.to_string(),
-            D::WordBlockFlags(v) => (v as i16).to_string(),
-            D::LongBlockFlags(v) => v.to_string(),
+            D::ByteFlags { names, .. } | D::WordFlags { names, .. } | D::LongFlags { names, .. } => {
+                self.flags(integer, names)
+            }
             D::CharBlockIndex(v) | D::CustomCharBlockIndex(v) => self.block_index(ctx, chain, field, v as i64),
             D::ShortBlockIndex(v) | D::CustomShortBlockIndex(v) => self.block_index(ctx, chain, field, v as i64),
             D::LongBlockIndex(v) | D::CustomLongBlockIndex(v) => self.block_index(ctx, chain, field, v as i64),
@@ -782,9 +794,16 @@ impl ElementLabels {
     /// element) in declaration order, and the struct that holds it.
     fn find_marked_field<'a>(&self, holder: TagStruct<'a>) -> Option<(TagField<'a>, TagStruct<'a>)> {
         let marker = self.marker(holder);
-        for (ordinal, field) in holder.fields_all().enumerate() {
-            if marker.is_some_and(|m| m.ordinal == ordinal && m.clean_name == field.clean_name()) {
-                return Some((field, holder));
+        let mut seen = 0usize;
+        for field in holder.fields_all() {
+            if let Some(marker) = marker
+                && field.field_type() != TagFieldType::Explanation
+                && field.clean_name() == marker.clean_name
+            {
+                if seen == marker.occurrence {
+                    return Some((field, holder));
+                }
+                seen += 1;
             }
             let inner = match field.field_type() {
                 TagFieldType::Struct => field.as_struct(),
@@ -818,10 +837,12 @@ impl ElementLabels {
 
     /// The marker recorded for `holder`'s definition whose field it matches.
     fn marker(&self, holder: TagStruct<'_>) -> Option<&Marker> {
-        // Only the marker's own ordinal is compared, so look that one field up
-        // rather than collecting every field's name per struct the walk visits.
         let matches = |m: &&Marker| {
-            holder.fields_all().nth(m.ordinal).is_some_and(|field| field.clean_name() == m.clean_name)
+            holder
+                .fields_all()
+                .filter(|field| field.field_type() != TagFieldType::Explanation && field.clean_name() == m.clean_name)
+                .nth(m.occurrence)
+                .is_some()
         };
         let by_guid = self.markers_by_guid.get(&holder.definition().guid());
         by_guid
@@ -1015,9 +1036,45 @@ fn push_unique(markers: &mut Vec<Marker>, marker: Marker) {
     }
 }
 
+/// An integer, flags or block-flags field's value as the editors read it, so
+/// a label prints and compares one number. Byte, word and dword integers are
+/// signed (the H4-engine element formatter, `sub_140715E50` in
+/// halo2a_tag_test.exe, prints them through `int8`/`int16`/`int32` `%d`);
+/// byte flags are unsigned, word flags signed 16-bit and long flags signed
+/// 32-bit, as Guerilla reads them. `None` for anything else.
+pub(super) fn integer_value(value: &TagFieldData) -> Option<i64> {
+    use TagFieldData as D;
+    Some(match *value {
+        D::CharInteger(v) => v.into(),
+        D::ShortInteger(v) => v.into(),
+        D::LongInteger(v) => v.into(),
+        D::ByteInteger(v) => (v as i8).into(),
+        D::WordInteger(v) => (v as i16).into(),
+        D::DwordInteger(v) => (v as i32).into(),
+        D::ByteFlags { value, .. } | D::ByteBlockFlags(value) => value.into(),
+        D::WordFlags { value, .. } | D::WordBlockFlags(value) => (value as i16).into(),
+        D::LongFlags { value, .. } | D::LongBlockFlags(value) => value.into(),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The label printed a byte of 200 as -56 while `:format`, arithmetic and
+    /// comparisons read it as 200; both now read the one signed value.
+    #[test]
+    fn integer_fields_read_with_one_signedness_for_printing_and_arithmetic() {
+        use TagFieldData as D;
+        assert_eq!(integer_value(&D::ByteInteger(200)), Some(-56));
+        assert_eq!(integer_value(&D::WordInteger(0xFFFF)), Some(-1));
+        assert_eq!(integer_value(&D::DwordInteger(u32::MAX)), Some(-1));
+        assert_eq!(integer_value(&D::ByteFlags { value: 200, names: Vec::new() }), Some(200));
+        assert_eq!(integer_value(&D::WordBlockFlags(0x8000)), Some(-32768));
+        assert_eq!(integer_value(&D::LongBlockFlags(-2)), Some(-2));
+        assert_eq!(integer_value(&D::Real(1.0)), None);
+    }
 
     #[test]
     fn g6_matches_c() {
@@ -1473,6 +1530,72 @@ mod tests {
         // `label: null` defers to the generic rule.
         assert_eq!(label(plains, 0), "generic");
         assert_eq!(label(things, 99), "BAD: 99");
+    }
+
+    /// A tag saved with an older layout can lack fields that come before the
+    /// `^` field in today's definitions. Keyed by position, the marker missed
+    /// and the element fell back to `N. name`; keyed by clean name and
+    /// occurrence (explanations left out), it still finds the field.
+    #[test]
+    fn a_marker_is_found_in_a_layout_missing_earlier_fields() {
+        use crate::fields::TagFieldData as D;
+        let root = crate::test_kits::TempDir::new("element-label-older-layout");
+        let game = root.join("halo3_mcc");
+        let older = root.join("older");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::write(
+            game.join("_meta.json"),
+            r#"{"game":"halo3_mcc","tag_index":{"labo":"label_older"},"element_labels":{"callback":"struct","fallback_name":"struct","bad_index":"BAD: %d","flags":"names"}}"#,
+        )
+        .unwrap();
+        let schema = |row_size: usize, row_fields: &str| {
+            format!(
+                r##"{{
+          "name": "label_older", "tag": "labo", "version": 1, "flags": 0, "block": "label_older_block",
+          "blocks": {{
+            "label_older_block": {{"max_count": 1, "struct": "label_older_struct"}},
+            "row_block": {{"max_count": 8, "struct": "row_struct"}}
+          }},
+          "structs": {{
+            "label_older_struct": {{"guid": "00000000000000000000000000000011", "size": 12, "fields": [
+              {{"type": "block", "name": "rows", "definition": "row_block"}},
+              {{"type": "terminator", "name": null}}]}},
+            "row_struct": {{"guid": "00000000000000000000000000000012", "size": {row_size}, "fields": [{row_fields}
+              {{"type": "terminator", "name": null}}]}}
+          }}
+        }}"##
+            )
+        };
+        // Today's definitions: a heading and a count before the marked name.
+        std::fs::write(
+            game.join("label_older.json"),
+            schema(
+                36,
+                r#"{"type": "explanation", "name": "name", "definition": ""},
+              {"type": "long_integer", "name": "count"},
+              {"type": "string", "name": "name^"},"#,
+            ),
+        )
+        .unwrap();
+        // The older layout the tag was saved with: the name alone.
+        std::fs::write(
+            older.join("label_older.json"),
+            schema(32, r#"{"type": "string", "name": "name^"},"#),
+        )
+        .unwrap();
+        let mut tag = crate::TagFile::new(older.join("label_older.json")).unwrap();
+        {
+            let mut root_struct = tag.root_mut();
+            let mut rows = root_struct.field_mut("rows").unwrap();
+            let mut rows = rows.as_block_mut().unwrap();
+            rows.add_element();
+            let mut row = rows.element_mut(0).unwrap();
+            row.field_mut("name").unwrap().set(D::String("hello".into())).unwrap();
+        }
+        let rules = ElementLabels::load(&game).unwrap();
+        let rows = tag.root().field("rows").unwrap().as_block().unwrap();
+        assert_eq!(rules.label(&[tag.root()], rows, 0), "hello");
     }
 
     #[test]

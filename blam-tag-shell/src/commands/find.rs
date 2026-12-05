@@ -1,12 +1,15 @@
 //! `find` — deep value search across a directory of tags.
 //!
 //! Walks every tag under the given root (in parallel via rayon) and
-//! prints every field whose formatted value matches the query.
+//! prints every field whose formatted value matches the query. Data blobs
+//! and custom fields are skipped: their text is only their size
+//! (`data [N bytes]`), so a query like `bytes` would match every one of them
+//! and their content could never be found.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use blam_tags::TagField;
+use blam_tags::{TagField, TagFieldData};
 use rayon::prelude::*;
 use regex::Regex;
 use serde_json::json;
@@ -17,7 +20,8 @@ use crate::walk::{walk, FieldVisitor};
 
 /// Filters threaded into [`run`] from the `find` subcommand's clap
 /// args. Bundle so the function signature doesn't grow with every
-/// new flag.
+/// new flag. Whatever the filters, data and custom fields are never
+/// searched (see the module doc).
 pub struct FindFilters {
     /// Restrict the walk to tags of one group, by long name (`"weapon"`) or
     /// 4-character tag (`"weap"`), matched against the file extension.
@@ -148,6 +152,9 @@ impl<'a> FieldVisitor for FindVisitor<'a> {
                 return;
             }
         let Some(value) = field.value() else { return };
+        if is_blob(&value) {
+            return;
+        }
         let formatted = format_value(self.ctx, &value, false);
         let matched = match self.value_re {
             Some(re) => re.is_match(&formatted),
@@ -161,6 +168,11 @@ impl<'a> FieldVisitor for FindVisitor<'a> {
             });
         }
     }
+}
+
+/// A data blob or custom field, whose formatted text is only its size.
+fn is_blob(value: &TagFieldData) -> bool {
+    matches!(value, TagFieldData::Data(_) | TagFieldData::Custom(_))
 }
 
 fn crate_walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -181,4 +193,18 @@ fn crate_walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         out.push(path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A blob formats as `data [N bytes]`, so searching it matched every blob
+    /// for `bytes` and never its content; blobs are left out of the search.
+    #[test]
+    fn data_and_custom_fields_are_not_searched() {
+        assert!(is_blob(&TagFieldData::Data(vec![1, 2, 3])));
+        assert!(is_blob(&TagFieldData::Custom(vec![0; 4])));
+        assert!(!is_blob(&TagFieldData::String("bytes".to_owned())));
+    }
 }

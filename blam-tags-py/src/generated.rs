@@ -31,7 +31,8 @@ fn __seq_to_array<T, const N: usize>(v: Vec<T>) -> PyResult<[T; N]> {
 /// three named fields are convenience accessors over the common case.
 /// `endian` is the wire endian the payload was read in — needed to
 /// decode the `u32` accessors for X360 / BE tags.
-#[pyclass(name = "ApiInteropData", module = "blam_tags")]
+#[pyclass(name = "ApiInteropData", module = "blam_tags", eq)]
+#[derive(PartialEq)]
 pub struct PyApiInteropData(pub blam_tags::fields::ApiInteropData);
 
 #[pymethods]
@@ -56,6 +57,11 @@ impl PyApiInteropData {
     /// address=UINT_MAX, definition_address=0 }`. 12 bytes, LE.
     #[staticmethod]
     fn reset() -> PyApiInteropData { PyApiInteropData(blam_tags::fields::ApiInteropData::reset()) }
+    /// The bytes of [`Self::reset`] in `endian`: the one pattern every new
+    /// interop value starts from, whether a converter resets it or a new tag,
+    /// element or resource payload is built with it.
+    #[staticmethod]
+    fn reset_bytes(endian: PyEndian) -> Vec<u8> { blam_tags::fields::ApiInteropData::reset_bytes(blam_tags::io::Endian::from(endian)) }
     /// `descriptor` field (u32 at offset 0), if the payload has the
     /// canonical 12-byte shape.
     fn descriptor(&self) -> Option<u32> { self.0.descriptor() }
@@ -94,8 +100,8 @@ impl PyArgbColor {
 /// Detected once per file in [`crate::TagFile::read`] by peeking the
 /// fixed `BLAM` signature in both orientations, then threaded through
 /// the entire read tree. The value is also stored on the parsed
-/// [`crate::TagFile`] so writers (later) can round-trip the same
-/// endian.
+/// [`crate::TagFile`]: the classic writers keep it, while the MCC writer
+/// emits little-endian only and refuses a big-endian tag.
 #[pyclass(name = "Endian", module = "blam_tags", from_py_object, eq, eq_int, frozen)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PyEndian {
@@ -1079,7 +1085,8 @@ impl PyShortBounds {
 /// Parsed form of a `tgsi` string-id chunk payload. Used for both
 /// [`TagFieldType::StringId`] and [`TagFieldType::OldStringId`].
 /// Empty content represents `string_id::NONE`.
-#[pyclass(name = "StringIdData", module = "blam_tags")]
+#[pyclass(name = "StringIdData", module = "blam_tags", eq)]
+#[derive(PartialEq)]
 pub struct PyStringIdData(pub blam_tags::fields::StringIdData);
 
 #[pymethods]
@@ -1431,8 +1438,10 @@ impl PyTagFileHeader {
 /// A null reference (payload shorter than the 4-byte group tag) is
 /// represented as `None`; a resolved reference is `Some((group_tag,
 /// path))`, where `path` is the UTF-8 tag path relative to the tag
-/// root. No explicit terminator — the path fills the rest of the chunk.
-#[pyclass(name = "TagReferenceData", module = "blam_tags")]
+/// root. On disk the payload is the group (in the file's byte order), the
+/// path, and a NUL; the NUL is stripped from the path held here.
+#[pyclass(name = "TagReferenceData", module = "blam_tags", eq)]
+#[derive(PartialEq)]
 pub struct PyTagReferenceData(pub blam_tags::fields::TagReferenceData);
 
 #[pymethods]

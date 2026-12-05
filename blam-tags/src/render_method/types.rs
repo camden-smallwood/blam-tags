@@ -528,9 +528,10 @@ impl BitmapComparisonFunction {
 /// postprocess `blend mode` field.
 ///
 /// The strum names match the `blend_mode` render-method category's
-/// option names, so [`super::RenderMethodChoices::blend_mode`] resolves
-/// the authored choice to this same enum **by name** (drift-proof),
-/// while [`Self::from_index`] decodes the baked `i32`.
+/// option names exactly, but the engine reads an authored choice by
+/// prefix through a per-game table, so resolve one with
+/// [`super::RenderMethodChoices::blend_mode`] or [`super::BlendDialect`]
+/// rather than by exact name; [`Self::from_index`] decodes the baked `i32`.
 ///
 /// Value order cross-checked against the dllcache packed-state words:
 /// options 5 and 7 (`pre_multiplied_alpha`, `multiply_add`) share one
@@ -578,8 +579,7 @@ impl AlphaBlendMode {
     /// Decode the BAKED runtime index (rmt2 pass `alpha blend mode` /
     /// postprocess `blend mode` — plain integers, no embedded name).
     /// For the AUTHORED category choice, resolve by name via
-    /// [`std::str::FromStr`] / [`super::RenderMethodChoices::blend_mode`]
-    /// instead.
+    /// [`super::RenderMethodChoices::blend_mode`] instead.
     pub fn from_index(i: i128) -> Option<Self> {
         if !(0..Self::COUNT as i128).contains(&i) {
             return None;
@@ -807,7 +807,7 @@ pub struct RenderMethodLockedParameter {
     pub parameter_name: String,
     pub parameter_type: Option<Enum<RenderMethodParameterType, i32>>,
     /// `animated parameter flags`: bit `n` locks one part of the parameter, an
-    /// animated parameter type (`0..=8`) or a sampler field ([`LockedPart`]).
+    /// animated parameter type (`0..=8`) or a sampler field (`LockedPart`).
     pub animated_parameter_flags: u32,
 }
 
@@ -1433,8 +1433,13 @@ impl RenderMethodTemplate {
             pixel_shader_path: s.read_tag_ref_path("pixel shader")
                 .or_else(|| pc_platform.as_ref().and_then(|p| p.read_tag_ref_path("pixel shader")))
                 .unwrap_or_default(),
+            // Like the blocks: MCC Halo 3, ODST and Reach templates hold 0 at
+            // the top level and the real bits in `other platforms[0]`, and
+            // `try_read_flags` is `Some` whenever the field exists, so an empty
+            // top-level value has to fall through rather than win.
             available_entry_points: s.try_read_flags("available entry points")
                 .or_else(|| s.try_read_flags("available entry points*"))
+                .filter(|f: &Flags<EntryPointFlags, u32>| !f.is_empty())
                 .or_else(|| pc_platform.as_ref().and_then(|p| p.try_read_flags("available entry points")))
                 .or_else(|| pc_platform.as_ref().and_then(|p| p.try_read_flags("available entry points*")))
                 .unwrap_or_default(),

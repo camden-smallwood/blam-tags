@@ -232,7 +232,7 @@ pub fn render_import() {
 }
 
 pub fn render_method_bake() {
-    let _ = blam_tags::render_method::RenderMethod::bake as fn(&mut _, &_, &_, fn(&str) -> Option<_>, f32) -> _;
+    let _ = blam_tags::render_method::RenderMethod::bake as fn(&mut _, &_, &_, fn(&str) -> Option<_>, blam_tags::render_method::BlendDialect, f32) -> _;
     let _ = blam_tags::render_method::resolve_pixel_user_cbuffer;
     let _ = blam_tags::render_method::rebuild_cbuffer_bytes_at_time;
     use blam_tags::render_method::BakeError as _;

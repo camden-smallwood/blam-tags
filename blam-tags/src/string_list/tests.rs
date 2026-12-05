@@ -492,6 +492,31 @@ fn multilingual_edits_rebuild_the_blob_in_the_tools_order() {
     assert_eq!(data, b"One\0Two\0");
 }
 
+/// The HMT and CSV importers refuse a tag holding two rows with one id, so
+/// an edit may not make one: renaming onto a taken id, or inserting a row
+/// (or two in one insert) carrying it, is refused, case and all.
+#[test]
+fn an_edit_may_not_give_two_rows_one_string_id() {
+    let mut tag = new_tag("halo3_mcc", "multilingual_unicode_string_list");
+    apply_string_list_edits(&mut tag, None, &[StringListEdit::Insert { at: 0, entries: vec![entry("a", "A"), entry("b", "B")] }])
+        .unwrap();
+    let rename = apply_string_list_edits(&mut tag, None, &[StringListEdit::SetId { index: 1, id: "a".to_owned() }]);
+    assert!(rename.is_err_and(|error| error.contains("already used")));
+    let insert = apply_string_list_edits(&mut tag, None, &[StringListEdit::Insert { at: 2, entries: vec![entry("b", "B2")] }]);
+    assert!(insert.is_err());
+    let twins = [StringListEdit::Insert { at: 0, entries: vec![entry("c", "C"), entry("c", "C2")] }];
+    assert!(apply_string_list_edits(&mut tag, None, &twins).is_err());
+    // A row keeps its own id, and ids differing only in case are distinct.
+    apply_string_list_edits(&mut tag, None, &[StringListEdit::SetId { index: 0, id: "a".to_owned() }]).unwrap();
+    apply_string_list_edits(&mut tag, None, &[StringListEdit::SetId { index: 1, id: "A".to_owned() }]).unwrap();
+    // Removing a row first frees its id for the insert after it.
+    let moved = [
+        StringListEdit::Remove { indices: vec![0] },
+        StringListEdit::Insert { at: 1, entries: vec![entry("a", "A")] },
+    ];
+    apply_string_list_edits(&mut tag, None, &moved).unwrap();
+}
+
 fn entry_with_languages(id: &str, english: &str, languages: usize) -> StringEntry {
     let mut texts = vec![None; languages];
     texts[0] = Some(english.to_owned());
@@ -1085,6 +1110,19 @@ fn hud_native_source_and_editor_syntax_have_distinct_escaping() {
     assert!(parse_hud_messages_file("a=%action", &TextSyntax::plain()).is_err(), "no names, no native source");
     let tag = hud_tag(&hud_text("100%% complete"));
     assert!(hud_messages_file(&read_string_list(&tag).unwrap().entries, &syntax).is_err(), "native HMT cannot encode a literal percent");
+}
+
+/// tool.exe's hud-messages import cuts a name past 31 bytes rather than
+/// refusing the file, so the parser does the same; two names that meet once
+/// cut are a duplicate.
+#[test]
+fn a_long_hud_message_name_is_cut_to_31_bytes_as_the_tool_cuts_it() {
+    let syntax = hud_syntax();
+    let long = "a_message_name_well_past_the_31_byte_field";
+    let rows = parse_hud_messages_file(&format!("{long}=text"), &syntax).unwrap();
+    assert_eq!(rows[0].0, &long[..MAX_HUD_NAME_LEN]);
+    let collide = format!("{long}=one\n{}_other=two", &long[..MAX_HUD_NAME_LEN]);
+    assert!(parse_hud_messages_file(&collide, &syntax).unwrap_err().contains("Duplicate"));
 }
 
 #[test]

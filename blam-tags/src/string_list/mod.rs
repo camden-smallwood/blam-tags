@@ -575,6 +575,19 @@ pub fn rebuild_substitution_pairs(tag: &mut TagFile, list: &StringList) -> Resul
     Ok(())
 }
 
+/// Whether another row among `others` already has string ID (or HUD message
+/// name) `id`. Compared case and all, as the HMT and CSV importers compare;
+/// those importers refuse a tag holding duplicates, so an edit that made one
+/// would leave a tag they then reject. An empty id is not a name and never
+/// collides.
+fn id_taken<'a>(mut others: impl Iterator<Item = &'a StringEntry>, id: &str) -> bool {
+    !id.is_empty() && others.any(|entry| entry.id.as_deref() == Some(id))
+}
+
+fn already_used(id: &str) -> String {
+    format!("String ID \"{id}\" is already used")
+}
+
 fn edit_list(list: &mut StringList, edit: &StringListEdit) -> Result<String, String> {
     let count = list.entries.len();
     let out_of_range = |index: usize| format!("string {index} is out of range ({count} strings)");
@@ -597,8 +610,13 @@ fn edit_list(list: &mut StringList, edit: &StringListEdit) -> Result<String, Str
             if list.storage == Storage::Classic {
                 return Err("Halo CE strings have no ids".to_owned());
             }
-            let entry = list.entries.get_mut(*index).ok_or_else(|| out_of_range(*index))?;
-            entry.id = Some(id.clone());
+            if *index >= count {
+                return Err(out_of_range(*index));
+            }
+            if id_taken(list.entries.iter().enumerate().filter(|(at, _)| at != index).map(|(_, entry)| entry), id) {
+                return Err(already_used(id));
+            }
+            list.entries[*index].id = Some(id.clone());
             Ok(format!("Renamed string {index} to {id}"))
         }
         StringListEdit::Insert { at, entries } => {
@@ -607,6 +625,15 @@ fn edit_list(list: &mut StringList, edit: &StringListEdit) -> Result<String, Str
             }
             if entries.iter().flat_map(|entry| entry.texts.iter().flatten()).any(|text| too_long(text.as_str())) {
                 return Err(too_long_error());
+            }
+            if list.storage != Storage::Classic {
+                for (at, entry) in entries.iter().enumerate() {
+                    if let Some(id) = &entry.id
+                        && id_taken(list.entries.iter().chain(&entries[..at]), id)
+                    {
+                        return Err(already_used(id));
+                    }
+                }
             }
             let languages = list.languages.len();
             let fitted = entries.iter().cloned().map(|mut entry| {

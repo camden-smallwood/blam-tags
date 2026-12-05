@@ -289,6 +289,34 @@ fn find_children(body: &[u8], ids: &HashSet<u32>, types: &HashMap<u32, u8>) -> V
 mod tests {
     use super::*;
 
+    /// The child list is found by shape: a count followed by that many known
+    /// child-typed ids. The longest such run wins, and ids that are unknown or
+    /// of a type no container holds do not count.
+    #[test]
+    fn find_children_takes_the_longest_counted_run_of_known_child_ids() {
+        let types: HashMap<u32, u8> =
+            [(10, T_SOUND), (11, T_SOUND), (12, T_RANSEQ), (13, T_SWITCH), (99, 0)].into_iter().collect();
+        let ids: HashSet<u32> = types.keys().copied().collect();
+        let mut body = 7u32.to_le_bytes().to_vec(); // the container's own id
+        body.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // unaligned filler
+        for word in [1u32, 10, 3, 11, 12, 13, 0] {
+            body.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(find_children(&body, &ids, &types), [11, 12, 13]);
+
+        // An id of a type no container holds breaks the run.
+        let mut bad = 7u32.to_le_bytes().to_vec();
+        for word in [2u32, 10, 99] {
+            bad.extend_from_slice(&word.to_le_bytes());
+        }
+        assert!(find_children(&bad, &ids, &types).is_empty());
+        // A count claiming more ids than the body holds is passed over.
+        let mut short = 7u32.to_le_bytes().to_vec();
+        short.extend_from_slice(&5u32.to_le_bytes());
+        short.extend_from_slice(&10u32.to_le_bytes());
+        assert!(find_children(&short, &ids, &types).is_empty());
+    }
+
     #[test]
     fn adding_a_bank_after_finalize_marks_the_index_unfinalized() {
         let mut sound = Vec::new();

@@ -69,9 +69,12 @@ fn walk(root: &Path, ext: &str) -> (Vec<PathBuf>, Vec<String>) {
     (out, errors)
 }
 
-/// Which importer a source file belongs to, by the folder it sits in.
-fn role(path: &Path) -> Option<&'static str> {
-    for part in path.components() {
+/// Which importer a source file belongs to, by the folder it sits in under
+/// `data`. Only folders inside the data tree count: a kit installed under a
+/// folder named `render`, `physics` or `collision` would otherwise route every
+/// source to that importer.
+fn role(path: &Path, data: &Path) -> Option<&'static str> {
+    for part in path.strip_prefix(data).unwrap_or(path).components() {
         let s = part.as_os_str().to_string_lossy().to_ascii_lowercase();
         match s.as_str() {
             "render" => return Some("render"),
@@ -147,6 +150,14 @@ fn survives_a_round_trip(tag: &TagFile) -> Result<(), String> {
 }
 
 #[test]
+fn only_folders_inside_the_data_tree_choose_the_importer() {
+    let data = Path::new("/kits/physics/h3ek/data");
+    let model = data.join("objects/crate/render/crate.jms");
+    assert_eq!(role(&model, data), Some("render"));
+    assert_eq!(role(&data.join("objects/crate/crate.jms"), data), None);
+}
+
+#[test]
 fn every_source_file_in_the_kit_imports() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
     let (Some(mode), Some(coll), Some(phmo), Some(sbsp)) = (
@@ -170,7 +181,7 @@ fn every_source_file_in_the_kit_imports() {
     let (jms_files, mut walk_errors) = walk(&data, "jms");
     for path in jms_files {
         walked += 1;
-        let Some(role) = role(&path) else {
+        let Some(role) = role(&path, &data) else {
             unrouted += 1;
             continue;
         };

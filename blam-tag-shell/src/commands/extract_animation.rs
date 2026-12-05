@@ -40,7 +40,7 @@
 //!
 //! Output layout matches Tool's `model-animations` source-tree
 //! convention (`<source-directory>/animations/`) so the result drops
-//! straight into an H3EK source tree alongside `extract-jms`'s
+//! straight into an H3EK source tree alongside `extract-geometry`'s
 //! `render/` output. Files land as
 //! `<root>/<jmad_stem>/animations/<anim_name>.<EXT>`.
 //!
@@ -52,7 +52,7 @@
 //!   - any other path → that path becomes `<root>`.
 //!
 //! `--flat` flattens to `<root>/<tag_stem>.<anim_name>.<EXT>` (no
-//! nested subdirs), matching `extract-jms --flat`. Ignored when
+//! nested subdirs), matching `extract-geometry --flat`. Ignored when
 //! `--output` is an exact filename — that path is taken verbatim.
 
 use std::fs::{self, File};
@@ -405,7 +405,7 @@ fn resolve_destination(
     let nested_filename = default_filename(group, ext);
     // `--flat` prefixes the stem onto the filename (e.g. multiple
     // tags' anims dropped into the same dir don't collide), matching
-    // `extract-jms --flat`'s `<stem>.<kind>.jms` shape.
+    // `extract-geometry --flat`'s `<stem>.<kind>.jms` shape.
     let flat_filename = format!("{stem}.{nested_filename}");
     match (target, flat) {
         (OutputTarget::ExactFile(p), _) => p.clone(),
@@ -417,8 +417,9 @@ fn resolve_destination(
 }
 
 /// Bail with a clear listing if any two animations resolved to the
-/// same output path. Sanitization (non-alphanumerics → `_`) can fold
-/// distinct names together; rather than silently clobber, surface it.
+/// same output path. Sanitization (path separators and Windows-reserved
+/// characters become `_`, `:` becomes a space; `extract::sanitize_file_stem`)
+/// can fold distinct names together; rather than silently clobber, surface it.
 fn check_unique_destinations(
     paths: &[PathBuf],
     groups: &[&AnimationGroup<'_>],

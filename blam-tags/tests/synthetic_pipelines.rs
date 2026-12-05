@@ -495,6 +495,17 @@ fn a_refused_portal_stays_in_the_not_written_report() {
     );
 }
 
+/// A scene whose only mesh is placed twice has geometry, all of it
+/// instanced; it is refused for having no cluster, not as empty.
+#[test]
+fn a_scene_whose_every_mesh_is_instanced_is_refused_for_having_no_cluster() {
+    use blam_tags::sbsp_import::{structure_bsp_from_ass, SbspError};
+    let mut ass = box_ass();
+    ass.instances.push(AssInstance { object_index: 0, name: "box copy".into(), unique_id: 1, parent_id: -1, ..Default::default() });
+    let err = structure_bsp_from_ass(&ass, &schema("halo3_mcc", "scenario_structure_bsp")).unwrap_err();
+    assert_eq!(err, SbspError::NoClusters);
+}
+
 #[test]
 fn a_scene_without_render_geometry_is_refused() {
     use blam_tags::sbsp_import::{structure_bsp_from_ass, SbspError};
@@ -684,8 +695,9 @@ fn a_jms_box_becomes_a_collision_model_with_shared_edges() {
             assert!(is_box_corner([p[0] * 100.0, p[1] * 100.0, p[2] * 100.0], 1e-2), "{p:?}");
         }
     }
-    let (worst, _, _) = blam_tags::collision_verify::ring_planarity(&bsp).expect("planarity");
+    let (worst, _, _, no_plane) = blam_tags::collision_verify::ring_planarity(&bsp).expect("planarity");
     assert!(worst < 1e-4, "ring off its plane by {worst}");
+    assert_eq!(no_plane, 0);
     let (dangling, _, leaves) = blam_tags::collision_verify::dangling_leaf_refs(&bsp).expect("leaf refs");
     assert_eq!(dangling, 0);
     assert!(leaves > 0);

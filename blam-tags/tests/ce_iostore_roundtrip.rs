@@ -45,10 +45,10 @@ fn classes() -> HashMap<u64, String> {
         .collect()
 }
 
+/// The bundled mappings, editor-plugin classes included (`Usmap::meteorite`
+/// registers them).
 fn usmap() -> Usmap {
-    let mut u = Usmap::meteorite().expect("bundled usmap");
-    blam_tags::iostore::usmap::register_editor_plugin_classes(&mut u);
-    u
+    Usmap::meteorite().expect("bundled usmap")
 }
 
 /// Decode every export a fixture package holds, calling `f` for each one whose
@@ -124,6 +124,37 @@ fn every_fixture_export_round_trips() {
         });
         assert!(seen > 0, "{name}: no decodable exports, fixture is not testing anything");
     }
+}
+
+/// The editor's validator accepts every value the reader produces from real
+/// shipped data. Chimp validates every reflected block before it writes, so a
+/// disagreement here makes an *unedited* package refuse to save; hand-built
+/// values only show the shapes someone thought of, not the ones the reader
+/// actually returns.
+#[test]
+fn the_validator_accepts_every_decoded_fixture_value() {
+    use blam_tags::iostore::object::edit::{property_type_for_slot, validate_value_for_type};
+    let (usmap, classes) = (usmap(), classes());
+    let mut checked = 0;
+    for name in FIXTURES {
+        let pkg = load(name);
+        for_each_export(&pkg, &usmap, &classes, |i, class, payload, flags, names| {
+            let parts = read_export(payload, names, &usmap, class, flags)
+                .unwrap_or_else(|e| panic!("{name}[{i}] {class}: read_export: {e:#}"));
+            let Some(block) = parts.properties() else { return };
+            for entry in &block.entries {
+                let Some(slot) = entry.slot else { continue };
+                let ty = property_type_for_slot(class, slot, &usmap).unwrap_or_else(|e| {
+                    panic!("{name}[{i}] {class}.{}: no declared type: {e:#}", entry.name)
+                });
+                validate_value_for_type(&ty, &entry.value).unwrap_or_else(|e| {
+                    panic!("{name}[{i}] {class}.{}: decoded value refused: {e:#}", entry.name)
+                });
+                checked += 1;
+            }
+        });
+    }
+    assert!(checked > 0, "no decoded fixture value was validated");
 }
 
 /// Every modeled class tail in the fixtures decodes to values and writes the

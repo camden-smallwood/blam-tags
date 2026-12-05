@@ -979,14 +979,6 @@ pub enum FunctionKind {
     Periodic { header: TagFunctionHeader, compact: PeriodicCompact },
     Linear   { header: TagFunctionHeader, compact: LinearCompact },
     LinearKey { header: TagFunctionHeader, compact: LinearKeyCompact },
-    /// `MultiLinearKey` — multi-graph LinearKey (one graph per color channel).
-    /// NOTE: the engine `evaluate_legacy @0x1804F9390` has **no case 6** — type
-    /// 6 hits `default` and returns 0.0; it is a COLOR-only multi-graph type that
-    /// the cache-builder pre-splits into per-channel type-5 functions, so the
-    /// engine's scalar path never meaningfully sees it. We load loose (uncached)
-    /// tags, so we approximate by evaluating the FIRST graph as a LinearKey
-    /// (3-ramp-sum) — better than the engine's literal 0.0 for an animated color.
-    MultiLinearKey { header: TagFunctionHeader, compact: LinearKeyCompact },
     Spline   { header: TagFunctionHeader, compact: SplineCompact },
     Spline2  { header: TagFunctionHeader, compact: Spline2Compact },
     /// `MultiSpline` (a.k.a. `_function_type_multi_part`, enum value 8).
@@ -995,7 +987,11 @@ pub enum FunctionKind {
     MultiSpline { header: TagFunctionHeader, compact: MultiPartCompact },
     Exponent { header: TagFunctionHeader, compact: ExponentCompact },
     /// Function type recognized but its compact did not parse (truncated or
-    /// damaged). Its normalized value is 0.0, so `evaluate` returns the
+    /// damaged), or a `multi_linear_key` (type 6), which is never parsed: its
+    /// compact is 32 floats per graph (Ares `function_definitions.cpp`
+    /// `g_constant_count_by_function_type[6]`), not linear_key's 20, and the
+    /// game's `evaluate_legacy` has no case for it, so its bytes are kept
+    /// verbatim rather than read as something they are not. Its normalized value is 0.0, so `evaluate` returns the
     /// bottom of the output range; `as_constant()` returns None. `raw` is the unparsed
     /// compact alone (not the header, nor the second graph or the editor
     /// trailer after it), so the variant writes back as header + compact like
@@ -1084,10 +1080,12 @@ impl FunctionKind {
                 Some(c) => Self::LinearKey { header, compact: c },
                 None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
             },
-            FunctionType::MultiLinearKey => match LinearKeyCompact::parse(compact) {
-                Some(c) => Self::MultiLinearKey { header, compact: c },
-                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
-            },
+            // Kept whole: the compact's layout is not linear_key's (see
+            // `Unsupported`), and a ranged second graph is part of these
+            // bytes rather than something to look for after an 80-byte read.
+            FunctionType::MultiLinearKey => {
+                Self::Unsupported { raw: unparsed_compact(&header, compact), header }
+            }
             FunctionType::MultiSpline => match MultiPartCompact::parse(compact) {
                 Some(c) => Self::MultiSpline { header, compact: c },
                 None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
@@ -1103,7 +1101,6 @@ impl FunctionKind {
             | Self::Periodic { header, .. }
             | Self::Linear { header, .. }
             | Self::LinearKey { header, .. }
-            | Self::MultiLinearKey { header, .. }
             | Self::Spline { header, .. }
             | Self::Spline2 { header, .. }
             | Self::MultiSpline { header, .. }
@@ -1120,7 +1117,6 @@ impl FunctionKind {
             | Self::Periodic { header, .. }
             | Self::Linear { header, .. }
             | Self::LinearKey { header, .. }
-            | Self::MultiLinearKey { header, .. }
             | Self::Spline { header, .. }
             | Self::Spline2 { header, .. }
             | Self::MultiSpline { header, .. }
@@ -1137,9 +1133,7 @@ impl FunctionKind {
             Self::Transition { compact, .. } => compact.to_bytes().to_vec(),
             Self::Periodic { compact, .. } => compact.to_bytes().to_vec(),
             Self::Linear { compact, .. } => compact.to_bytes().to_vec(),
-            Self::LinearKey { compact, .. } | Self::MultiLinearKey { compact, .. } => {
-                compact.to_bytes().to_vec()
-            }
+            Self::LinearKey { compact, .. } => compact.to_bytes().to_vec(),
             Self::Spline { compact, .. } => compact.to_bytes().to_vec(),
             Self::Spline2 { compact, .. } => compact.to_bytes().to_vec(),
             Self::Exponent { compact, .. } => compact.to_bytes().to_vec(),
@@ -1178,7 +1172,6 @@ impl FunctionKind {
             Self::Periodic       { compact, .. } => compact.evaluate(input),
             Self::Linear         { compact, .. } => compact.evaluate(input),
             Self::LinearKey      { compact, .. } => compact.evaluate(input),
-            Self::MultiLinearKey { compact, .. } => compact.evaluate(input),
             Self::Spline         { compact, .. } => compact.evaluate(input),
             Self::Spline2        { compact, .. } => compact.evaluate(input),
             Self::MultiSpline    { compact, .. } => compact.evaluate(input),
@@ -1730,7 +1723,7 @@ impl BlobFunction {
     /// Number of active (non-padding) LinearKey graph points, else 0.
     pub fn active_linear_key_point_count(&self) -> usize {
         match &self.kind {
-            FunctionKind::LinearKey { compact, .. } | FunctionKind::MultiLinearKey { compact, .. } => {
+            FunctionKind::LinearKey { compact, .. } => {
                 active_lk_count(&compact.graph_points)
             }
             _ => 0,
@@ -1741,7 +1734,7 @@ impl BlobFunction {
     /// or `None` for non-LinearKey functions.
     pub fn linear_key_points(&self) -> Option<[(f32, f32); 4]> {
         match &self.kind {
-            FunctionKind::LinearKey { compact, .. } | FunctionKind::MultiLinearKey { compact, .. } => {
+            FunctionKind::LinearKey { compact, .. } => {
                 Some(compact.graph_points)
             }
             _ => None,
@@ -1752,7 +1745,7 @@ impl BlobFunction {
     pub fn set_linear_key_point(&mut self, i: usize, x: f32, y: f32) {
         // Dirty only once something changed: a dirty save rebuilds the blob,
         // and a no-op call on another type has no business doing that.
-        if let FunctionKind::LinearKey { compact, .. } | FunctionKind::MultiLinearKey { compact, .. } =
+        if let FunctionKind::LinearKey { compact, .. } =
             &mut self.kind
             && i < 4
         {
@@ -1765,7 +1758,7 @@ impl BlobFunction {
     /// Insert a LinearKey graph point in x-order (max 4). Returns its index.
     pub fn insert_linear_key_point(&mut self, x: f32, y: f32) -> Option<usize> {
         let compact = match &mut self.kind {
-            FunctionKind::LinearKey { compact, .. } | FunctionKind::MultiLinearKey { compact, .. } => {
+            FunctionKind::LinearKey { compact, .. } => {
                 compact
             }
             _ => return None,
@@ -1794,7 +1787,7 @@ impl BlobFunction {
     /// whether a point was removed.
     pub fn delete_linear_key_point(&mut self, i: usize) -> bool {
         let compact = match &mut self.kind {
-            FunctionKind::LinearKey { compact, .. } | FunctionKind::MultiLinearKey { compact, .. } => {
+            FunctionKind::LinearKey { compact, .. } => {
                 compact
             }
             _ => return false,
@@ -2044,7 +2037,7 @@ fn build_default_variant(target: FunctionType, header: TagFunctionHeader) -> (Fu
             FunctionKind::Linear { header, compact: LinearCompact { slope: 1.0, offset: 0.0 } },
             8,
         ),
-        FunctionType::LinearKey | FunctionType::MultiLinearKey => {
+        FunctionType::LinearKey => {
             let mut compact = LinearKeyCompact {
                 graph_points: [(0.0, 0.0), (1.0, 1.0), (1.0, 1.0), (1.0, 1.0)],
                 times_vector: [0.0; 4],
@@ -2052,12 +2045,14 @@ fn build_default_variant(target: FunctionType, header: TagFunctionHeader) -> (Fu
                 y_delta_vector: [0.0; 4],
             };
             compact.recompute_vectors();
-            let kind = if target == FunctionType::LinearKey {
-                FunctionKind::LinearKey { header, compact }
-            } else {
-                FunctionKind::MultiLinearKey { header, compact }
-            };
-            (kind, 80)
+            (FunctionKind::LinearKey { header, compact }, 80)
+        }
+        // One graph of 32 floats (Ares `g_constant_count_by_function_type[6]`),
+        // zeroed and kept as bytes: nothing reads or evaluates its layout.
+        FunctionType::MultiLinearKey => {
+            const MULTI_LINEAR_KEY_COMPACT: usize = 32 * 4;
+            let raw = vec![0; MULTI_LINEAR_KEY_COMPACT];
+            (FunctionKind::Unsupported { header, raw }, MULTI_LINEAR_KEY_COMPACT)
         }
         FunctionType::Transition => (
             FunctionKind::Transition {
@@ -2515,6 +2510,40 @@ mod tests {
         let mut untouched = BlobFunction::parse(&blob).unwrap();
         untouched.set_linear_key_point(0, 0.5, 0.5);
         assert_eq!(untouched.to_bytes(), blob);
+    }
+
+    /// A ranged multi_linear_key carries 32 floats per graph (256 bytes here),
+    /// not linear_key's 20. Read as a linear key, a dirty save cut it to 80
+    /// bytes; kept whole, every byte survives a header edit.
+    #[test]
+    fn a_ranged_multi_linear_key_keeps_its_whole_compact_through_a_dirty_save() {
+        let compact: Vec<u8> = (0..256u32).map(|i| (i % 251) as u8).collect();
+        let mut blob = vec![0u8; 32];
+        blob[0] = FunctionType::MultiLinearKey as u8;
+        blob[1] = FunctionFlags::RANGE;
+        blob[28..32].copy_from_slice(&256i32.to_le_bytes());
+        blob.extend_from_slice(&compact);
+        let mut f = BlobFunction::parse(&blob).unwrap();
+        assert!(matches!(&f.kind, FunctionKind::Unsupported { raw, .. } if raw == &compact));
+        assert!(f.ranged_second.is_none(), "the second graph is inside the kept bytes");
+
+        f.set_clamp_range(2.0, 3.0);
+        let written = f.to_bytes();
+        assert_eq!(written.len(), 32 + 256);
+        assert_eq!(&written[32..], &compact[..]);
+        assert_eq!(i32::from_le_bytes(written[28..32].try_into().unwrap()), 256);
+    }
+
+    /// Switching to multi_linear_key builds one zeroed 32-float graph, not a
+    /// linear key's 80 bytes.
+    #[test]
+    fn a_new_multi_linear_key_is_one_thirty_two_float_graph() {
+        let mut f = BlobFunction::parse(&linear_blob(0, &[(1.0, 0.0)])).unwrap();
+        f.set_function_type(FunctionType::MultiLinearKey);
+        assert_eq!(f.header().compact_size, 128);
+        let written = f.to_bytes();
+        assert_eq!(written.len(), 32 + 128);
+        assert!(written[32..].iter().all(|&b| b == 0));
     }
 
     /// grunt_armor.shader parameters[3] (`diffuse_coefficient`):

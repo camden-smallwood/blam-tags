@@ -41,6 +41,7 @@
 
 mod bake;
 mod cbuffer;
+pub(crate) use cbuffer::baked_time_period;
 mod choices;
 mod reference;
 pub use reference::LockedPart;
@@ -49,7 +50,8 @@ mod version_update;
 mod walker;
 
 pub use bake::{
-    resolve_blend_mode, resolve_reach_blend_mode, BakeError, BLEND_MODES, DEFAULT_BITMAP, REACH_BLEND_MODES,
+    resolve_blend_mode, resolve_reach_blend_mode, BakeError, BlendDialect, BLEND_MODES, DEFAULT_BITMAP,
+    REACH_BLEND_MODES,
 };
 pub use choices::{RenderMethodCategoryChoice, RenderMethodChoices};
 pub use cbuffer::{

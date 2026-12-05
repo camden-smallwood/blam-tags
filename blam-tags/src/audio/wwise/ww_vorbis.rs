@@ -118,8 +118,15 @@ impl OggWriter {
             self.payload.extend_from_slice(bytes);
             return;
         }
+        // Off a byte boundary (mod-packet mode stays there for the whole
+        // stream): each byte's low bits finish the byte being filled and its
+        // high bits start the next. `bits_stored` is 1..=7 here, so neither
+        // shift overflows.
+        let shift = self.bits_stored;
+        self.payload.reserve(bytes.len());
         for &byte in bytes {
-            self.write(byte as u32, 8);
+            self.payload.push(self.bit_buffer | (byte << shift));
+            self.bit_buffer = byte >> (8 - shift);
         }
     }
 
@@ -1055,6 +1062,28 @@ mod encode_feasibility {
 #[cfg(test)]
 mod tests {
     use super::{OggWriter, WwiseVorbis, book_maptype1_quantvals};
+
+    /// Unaligned bytes are copied shifted; the result has to be what writing
+    /// each byte as eight bits gives.
+    #[test]
+    fn unaligned_byte_runs_match_bit_by_bit_writes() {
+        let bytes: Vec<u8> = (0..=255u8).rev().chain(0..=40).collect();
+        for lead in 1..8u32 {
+            let mut fast = OggWriter::new();
+            let mut slow = OggWriter::new();
+            fast.write(0b101_1011, lead);
+            slow.write(0b101_1011, lead);
+            fast.write_bytes(&bytes);
+            for &byte in &bytes {
+                slow.write(u32::from(byte), 8);
+            }
+            fast.write(0b11, 2);
+            slow.write(0b11, 2);
+            fast.flush_bits();
+            slow.flush_bits();
+            assert_eq!(fast.payload, slow.payload, "after {lead} leading bits");
+        }
+    }
 
     #[test]
     fn an_empty_lookup_codebook_is_an_error_not_a_panic() {

@@ -16,8 +16,8 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use blam_tags::render_method::{
-    BitmapAddressMode, BitmapFilterMode, RenderMethod, RenderMethodDefinition, RenderMethodOption,
-    RenderMethodTemplate,
+    BitmapAddressMode, BitmapFilterMode, BlendDialect, RenderMethod, RenderMethodDefinition,
+    RenderMethodOption, RenderMethodTemplate,
 };
 use blam_tags::TagFile;
 
@@ -72,7 +72,7 @@ fn shrine_clouds_sandstorm_bake_matches_tagtool() {
         .expect("parse rmt2 for shrine_clouds_sandstorm");
 
     // Bake
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), 0.0)
+    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), BlendDialect::Halo3, 0.0)
         .expect("bake should succeed");
 
     let pp = rmsh
@@ -173,7 +173,7 @@ fn shrine_clouds_sandstorm_full_postprocess_diff() {
     let rmt2 = RenderMethodTemplate::from_tag(&load_tag(&tags.join(
         "shaders/shader_templates/_6_0_0_0_0_0_0_3_0_0_0_0_0.render_method_template",
     ))).unwrap();
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), 0.0).unwrap();
+    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), BlendDialect::Halo3, 0.0).unwrap();
     let pp = rmsh.postprocess_definition.as_ref().unwrap();
 
     // ─── Template path ────────────────────────────────────────────────
@@ -338,7 +338,7 @@ fn bake_for(tags: &Path, rmsh_rel: &str, rmt2_rel: &str) -> RenderMethod {
     let rmdf_rel = format!("{}.render_method_definition", rmsh.definition_path.replace('\\', "/"));
     let rmdf = RenderMethodDefinition::from_tag(&load_tag(&tags.join(&rmdf_rel))).unwrap();
     let rmt2 = RenderMethodTemplate::from_tag(&load_tag(&tags.join(rmt2_rel))).unwrap();
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(tags, p), 0.0).unwrap();
+    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(tags, p), BlendDialect::Halo3, 0.0).unwrap();
     rmsh
 }
 
@@ -595,14 +595,27 @@ fn bake_is_idempotent() {
     )))
     .unwrap();
 
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), 0.0).unwrap();
+    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), BlendDialect::Halo3, 0.0).unwrap();
     let first = rmsh.postprocess_definition.clone().unwrap();
 
     // Second bake call should be a no-op (idempotency guard).
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), 0.0).unwrap();
+    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), BlendDialect::Halo3, 0.0).unwrap();
     let second = rmsh.postprocess_definition.clone().unwrap();
 
     assert_eq!(first.real_constants, second.real_constants);
     assert_eq!(first.textures.len(), second.textures.len());
     assert_eq!(first.overlays.len(), second.overlays.len());
+}
+
+/// MCC templates keep `available entry points` at 0 at the top level and the
+/// real bits in `other platforms[0]`; reading the top level because the field
+/// exists gave every Halo 3 template no entry points.
+#[test]
+fn a_templates_entry_points_come_from_its_platform_data_when_the_top_level_is_empty() {
+    let Some(tags) = tags_root() else { return };
+    let rmt2 = RenderMethodTemplate::from_tag(&load_tag(
+        &tags.join("shaders/particle_templates/_5_3_0_0_0_1_0_1_0_0.render_method_template"),
+    ))
+    .expect("parse particle template");
+    assert!(!rmt2.available_entry_points.is_empty(), "no entry points read");
 }

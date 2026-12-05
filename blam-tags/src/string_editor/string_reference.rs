@@ -555,18 +555,14 @@ mod tests {
         }
     }
 
+    /// The game's string editors as they ship, `hud_message` included: Halo
+    /// 4's three roots (campaign, multiplayer, firefight) and H2A MP's one
+    /// multiplayer root. The fixture fills the multiplayer root, leaves the
+    /// campaign one dangling and the firefight one empty, and a root that
+    /// does not resolve contributes nothing while another does, so a wrong
+    /// root path in either shipped `_meta.json` fails these tests.
     fn collection_editors(game: &str) -> StringEditors {
-        let mut editors = StringEditors::load(root().join(game)).unwrap();
-        let chain = |mode: &str| serde_json::json!(["globals", {"ref": format!("interface tags[0]/{mode} ui globals")}, {"ref": "HUD globals"}]);
-        editors.specs.insert(
-            "hud_message".into(),
-            serde_json::from_value(serde_json::json!({
-                "builder": "string_list", "sources": [chain("singleplayer"), chain("multiplayer")],
-                "lists": {"block": "string references", "ref": "string list"}
-            }))
-            .unwrap(),
-        );
-        editors
+        StringEditors::load(root().join(game)).unwrap()
     }
     fn collection_strings(game: &str, rows: &[(&str, &str)]) -> TagFile {
         let mut tag = gen3_tag(game, "multilingual_unicode_string_list");

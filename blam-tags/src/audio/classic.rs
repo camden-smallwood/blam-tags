@@ -223,43 +223,70 @@ pub fn decode_pcm(
     })
 }
 
+/// Samples per channel in every Opus packet Halo 2 stores: 5 ms at 48 kHz. The
+/// H2 MCC tool's chunk encoder (`sub_71FDF0`) passes this frame size to
+/// `opus_encode`, and its decoder (`sub_71FB90`) calls `opus_decode(.., 240, 0)`
+/// and asserts every packet comes back at exactly this many samples, so a
+/// longer packet does not decode in the tool.
+pub const H2_OPUS_FRAME_SAMPLES: usize = 240;
+/// The largest packet the H2 tool lets `opus_encode` write (`sub_71FDF0`).
+const H2_OPUS_MAX_PACKET: usize = 3828;
+/// PCM bytes per stored chunk: the H2 tool cuts a permutation's 16-bit PCM into
+/// runs of this many bytes and encodes each as its own packet run ending in a
+/// negated length, carrying the encoder state across (`sub_7200D0`). It is a
+/// whole number of frames for mono and stereo alike.
+pub const H2_OPUS_CHUNK_PCM_BYTES: usize = 262_080;
+
 /// Encode interleaved 16-bit PCM to H2's length-prefixed Opus stream (inverse of
-/// [`decode_opus`]): `[i16 le len][opus packet]…`, 20 ms frames at 48 kHz, the
-/// last packet's length negated as H2's tool writes it. Input must already be
-/// 48 kHz (Opus is always 48 kHz; the extractor writes 48 kHz) and mono or
-/// stereo.
-pub fn encode_opus(samples: &[i16], channels: u16) -> Result<Vec<u8>, String> {
+/// [`decode_opus`]), cut into the chunks the H2 tool stores: each chunk is
+/// `[i16 le len][opus packet]…` over [`H2_OPUS_CHUNK_PCM_BYTES`] of PCM, in
+/// 240-sample (5 ms) frames, with its last packet's length negated. One encoder
+/// codes every chunk, so the chunks are slices of one continuous stream and
+/// decode back to back without a click at the cuts. A final partial frame is
+/// padded with silence, as the tool rounds a permutation up to whole frames.
+/// Input must already be 48 kHz (Opus is always 48 kHz; the extractor writes
+/// 48 kHz) and mono or stereo.
+pub fn encode_opus_chunks(samples: &[i16], channels: u16) -> Result<Vec<Vec<u8>>, String> {
     use opus::{Application, Encoder};
     let (opus_channels, nch) = opus_channels(channels)?;
+    if samples.is_empty() {
+        return Err("no samples to encode".to_owned());
+    }
     let mut encoder = Encoder::new(OPUS_SAMPLE_RATE, opus_channels, Application::Audio)
         .map_err(|e| format!("opus init: {e}"))?;
-    const FRAME: usize = 960; // 20 ms per channel @ 48 kHz
-    let frame_samples = FRAME * nch;
-    let mut out = Vec::new();
-    let mut packet = vec![0u8; 4000];
-    let mut last_prefix = None;
-    for chunk in samples.chunks(frame_samples) {
-        let frame: Vec<i16> = if chunk.len() == frame_samples {
-            chunk.to_vec()
-        } else {
-            let mut f = chunk.to_vec();
-            f.resize(frame_samples, 0); // pad the final short frame with silence
-            f
-        };
-        let n = encoder
-            .encode(&frame, &mut packet)
-            .map_err(|e| format!("opus encode: {e}"))?;
-        // The packet buffer is 4000 bytes, so a length always fits an `i16`.
-        let len = i16::try_from(n).map_err(|_| format!("opus packet of {n} bytes"))?;
-        last_prefix = Some((out.len(), len));
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&packet[..n]);
+    let frame_samples = H2_OPUS_FRAME_SAMPLES * nch;
+    let chunk_samples = H2_OPUS_CHUNK_PCM_BYTES / 2;
+    let mut packet = vec![0u8; H2_OPUS_MAX_PACKET];
+    let mut frame = vec![0i16; frame_samples];
+    let mut chunks = Vec::with_capacity(samples.len().div_ceil(chunk_samples));
+    for pcm in samples.chunks(chunk_samples) {
+        let mut out = Vec::new();
+        let mut last_prefix = None;
+        for run in pcm.chunks(frame_samples) {
+            frame[..run.len()].copy_from_slice(run);
+            frame[run.len()..].fill(0);
+            let n = encoder
+                .encode(&frame, &mut packet)
+                .map_err(|e| format!("opus encode: {e}"))?;
+            // The packet buffer is 3828 bytes, so a length always fits an `i16`.
+            let len = i16::try_from(n).map_err(|_| format!("opus packet of {n} bytes"))?;
+            last_prefix = Some((out.len(), len));
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&packet[..n]);
+        }
+        if let Some((at, len)) = last_prefix {
+            out[at..at + 2].copy_from_slice(&(-len).to_le_bytes());
+        }
+        chunks.push(out);
     }
-    let Some((at, len)) = last_prefix else {
-        return Err("no samples to encode".to_owned());
-    };
-    out[at..at + 2].copy_from_slice(&(-len).to_le_bytes());
-    Ok(out)
+    Ok(chunks)
+}
+
+/// Encode interleaved 16-bit PCM to H2's length-prefixed Opus stream: the
+/// chunks of [`encode_opus_chunks`] laid end to end, so every chunk's last
+/// packet length is negated, the stream's last one included.
+pub fn encode_opus(samples: &[i16], channels: u16) -> Result<Vec<u8>, String> {
+    Ok(encode_opus_chunks(samples, channels)?.concat())
 }
 
 /// Choose the IMA nibble for `sample` given the running predictor/step, then
@@ -682,7 +709,75 @@ mod tests {
         assert!(rest.iter().all(|&p| p > 0));
 
         let pcm = decode_opus(&encoded, 1).expect("decode");
-        assert_eq!(pcm.frame_count(), prefixes.len() * 960, "the negated last packet must still decode");
+        assert_eq!(
+            pcm.frame_count(),
+            prefixes.len() * H2_OPUS_FRAME_SAMPLES,
+            "the negated last packet must still decode"
+        );
+    }
+
+    /// The H2 tool's decoder hands `opus_decode` room for 240 samples per
+    /// channel and nothing more, so every packet the encoder writes has to
+    /// decode into exactly that, in mono and stereo, and fit the tool's
+    /// 3828-byte packet limit.
+    #[test]
+    fn every_opus_packet_decodes_at_the_h2_tools_240_samples() {
+        for channels in [1u16, 2] {
+            let nch = usize::from(channels);
+            let input: Vec<i16> = (0..4_800 * nch)
+                .map(|i| ((i as f64 * 0.03).sin() * 9000.0) as i16)
+                .collect();
+            let encoded = encode_opus(&input, channels).expect("encode");
+            let layout = if channels == 1 { opus::Channels::Mono } else { opus::Channels::Stereo };
+            let mut decoder = opus::Decoder::new(48_000, layout).expect("decoder");
+            let mut frame = vec![0i16; H2_OPUS_FRAME_SAMPLES * nch];
+            let mut pos = 0usize;
+            let mut packets = 0usize;
+            while pos + 2 <= encoded.len() {
+                let len = usize::from(i16::from_le_bytes([encoded[pos], encoded[pos + 1]]).unsigned_abs());
+                assert!(len <= H2_OPUS_MAX_PACKET, "packet {packets} is {len} bytes");
+                let packet = &encoded[pos + 2..pos + 2 + len];
+                let decoded = decoder.decode(packet, &mut frame, false).expect("a 240-sample decode");
+                assert_eq!(decoded, H2_OPUS_FRAME_SAMPLES, "packet {packets} ({channels} ch)");
+                pos += 2 + len;
+                packets += 1;
+            }
+            assert_eq!(packets, 4_800 / H2_OPUS_FRAME_SAMPLES);
+        }
+    }
+
+    /// The tool cuts a permutation's PCM into 262,080-byte chunks, each its own
+    /// packet run whose last length is negated. Two seconds of stereo is 384,000
+    /// bytes: one full chunk of 273 packets and a remainder of 127.
+    #[test]
+    fn opus_chunks_cut_the_pcm_where_the_h2_tool_does() {
+        let input: Vec<i16> = (0..96_000 * 2)
+            .map(|i| ((i as f64 * 0.02).sin() * 7000.0) as i16)
+            .collect();
+        let chunks = encode_opus_chunks(&input, 2).expect("encode");
+        let packet_lengths = |chunk: &[u8]| {
+            let mut pos = 0usize;
+            let mut lengths = Vec::new();
+            while pos + 2 <= chunk.len() {
+                let prefix = i16::from_le_bytes([chunk[pos], chunk[pos + 1]]);
+                lengths.push(prefix);
+                pos += 2 + usize::from(prefix.unsigned_abs());
+            }
+            assert_eq!(pos, chunk.len());
+            lengths
+        };
+        let counts: Vec<usize> = chunks
+            .iter()
+            .map(|chunk| {
+                let lengths = packet_lengths(chunk);
+                let (last, rest) = lengths.split_last().expect("packets");
+                assert!(*last < 0, "every chunk ends in a negated length");
+                assert!(rest.iter().all(|&p| p > 0));
+                lengths.len()
+            })
+            .collect();
+        assert_eq!(counts, [273, 127]);
+        assert_eq!(encode_opus(&input, 2).expect("encode"), chunks.concat());
     }
 
     #[test]

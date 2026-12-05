@@ -93,7 +93,13 @@ impl Menu {
 }
 
 /// .NET's `InvariantCultureIgnoreCase` for the ASCII names these menus hold.
+/// Case-insensitive equality: a byte compare for ASCII names, which is what
+/// menus hold and needs no allocation or folding per character; full Unicode
+/// lowercasing otherwise, so a non-ASCII name compares as before.
 fn eq_ignore_case(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
     a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
 }
 

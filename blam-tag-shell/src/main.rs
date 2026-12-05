@@ -273,6 +273,7 @@ enum Commands {
     },
 
     /// Search across a directory of tags for field values matching a query
+    /// (data and custom fields are skipped: only their size would match)
     Find {
         /// Directory to walk
         dir: String,

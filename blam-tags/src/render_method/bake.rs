@@ -544,6 +544,43 @@ pub const REACH_BLEND_MODES: [&str; 18] = [
 /// definition has no `blend_mode` category.
 const GROUP_SHADER_GLASS: u32 = u32::from_be_bytes(*b"rmgl");
 
+/// Which game's rule turns the chosen `blend_mode` option into a blend mode.
+/// Halo 3 and ODST compare against [`BLEND_MODES`] ignoring case; Reach
+/// compares against its longer [`REACH_BLEND_MODES`] case and all, and gives
+/// `shader_glass` alpha blend when its definition has no `blend_mode`
+/// category (ManagedBlam Reach `c_render_method::postprocess`, sub_1807F2490).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlendDialect {
+    #[default]
+    Halo3,
+    Reach,
+}
+
+impl BlendDialect {
+    /// The option name's index into this dialect's table: the first entry
+    /// the name starts with, or 0 (`opaque`) when none does.
+    pub fn mode_index(self, option_name: &str) -> usize {
+        match self {
+            Self::Halo3 => {
+                let name = option_name.to_ascii_lowercase();
+                BLEND_MODES.iter().position(|mode| name.starts_with(mode)).unwrap_or(0)
+            }
+            Self::Reach => REACH_BLEND_MODES
+                .iter()
+                .position(|mode| option_name.starts_with(mode))
+                .unwrap_or(0),
+        }
+    }
+
+    /// The blend mode `rmsh` bakes to under this dialect's rule.
+    pub fn resolve(self, rmsh: &RenderMethod, rmdf: &RenderMethodDefinition) -> i32 {
+        match self {
+            Self::Halo3 => resolve_blend_mode(rmsh, rmdf),
+            Self::Reach => resolve_reach_blend_mode(rmsh, rmdf),
+        }
+    }
+}
+
 /// Reach's blend mode as an index into [`REACH_BLEND_MODES`], as
 /// `c_render_method::postprocess` (0x141165700) works it out: each entry is
 /// compared as a prefix, case and all, and the first match wins, so
@@ -558,7 +595,7 @@ pub fn resolve_reach_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefiniti
     let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories[at].options.get(o)) else {
         return 0;
     };
-    REACH_BLEND_MODES.iter().position(|mode| option.option_name.starts_with(mode)).unwrap_or(0) as i32
+    BlendDialect::Reach.mode_index(&option.option_name) as i32
 }
 
 /// The chosen `blend_mode` option as an index into [`BLEND_MODES`], which is
@@ -572,8 +609,7 @@ pub fn resolve_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefinition) ->
     let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories[at].options.get(o)) else {
         return 0;
     };
-    let name = option.option_name.to_ascii_lowercase();
-    BLEND_MODES.iter().position(|mode| name.starts_with(mode)).unwrap_or(0) as i32
+    BlendDialect::Halo3.mode_index(&option.option_name) as i32
 }
 
 // =============================================================================
@@ -800,14 +836,18 @@ impl RenderMethod {
     /// Anchors:
     /// - `reference_tag_to_bake_render_method_2026_05_23` — full call graph
     /// - `reference_tool_exe_bake_vs_tagtool_2026_05_23` — per-type semantics
+    ///
+    /// `dialect` picks the game's `blend_mode` rule: Halo 3 and Reach resolve
+    /// the same option name to different modes.
     pub fn bake(
         &mut self,
         rmdf: &RenderMethodDefinition,
         rmt2: &RenderMethodTemplate,
         load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
+        dialect: BlendDialect,
         eval_time: f32,
     ) -> Result<(), BakeError> {
-        self.bake_with_ctx(rmdf, rmt2, load_rmop, &DefaultEvalContext { eval_time })
+        self.bake_with_ctx(rmdf, rmt2, load_rmop, dialect, &DefaultEvalContext { eval_time })
     }
 
     /// Like [`Self::bake`] but threads a caller-supplied
@@ -820,6 +860,7 @@ impl RenderMethod {
         rmdf: &RenderMethodDefinition,
         rmt2: &RenderMethodTemplate,
         load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
+        dialect: BlendDialect,
         ctx: &dyn RenderMethodEvalContext,
     ) -> Result<(), BakeError> {
         // Idempotency: bail if the rmsh already carries baked data. Skips
@@ -894,7 +935,7 @@ impl RenderMethod {
         }
 
         // Phase 8: blend_mode
-        let blend_mode = resolve_blend_mode(self, rmdf);
+        let blend_mode = dialect.resolve(self, rmdf);
 
         // Tool.exe rewrites the template_path during bake by padding
         // rmsh.options to rmdf.categories.len() and emitting the
@@ -1184,6 +1225,48 @@ locked_parameters: Vec::new(),
         assert_eq!(resolve_reach_blend_mode(&method(&[2]), &rmdf), 3, "alpha_blend comes first");
         assert_eq!(resolve_reach_blend_mode(&method(&[3]), &rmdf), 17);
         assert_eq!(resolve_reach_blend_mode(&method(&[4]), &rmdf), 5);
+    }
+
+    fn empty_template() -> RenderMethodTemplate {
+        RenderMethodTemplate {
+            vertex_shader_path: String::new(),
+            pixel_shader_path: String::new(),
+            available_entry_points: Default::default(),
+            entry_points: Vec::new(),
+            passes: Vec::new(),
+            routing_info: Vec::new(),
+            float_constants: Vec::new(),
+            int_constants: Vec::new(),
+            bool_constants: Vec::new(),
+            textures: Vec::new(),
+        }
+    }
+
+    fn baked_blend_mode(mut rmsh: RenderMethod, rmdf: &RenderMethodDefinition, dialect: BlendDialect) -> i32 {
+        rmsh.postprocess_definition = Some(RenderMethodPostprocessDefinition {
+            template_path: r"shaders\shader_templates\_0".to_owned(),
+            ..Default::default()
+        });
+        rmsh.bake(rmdf, &empty_template(), |_| None, dialect, 0.0).unwrap();
+        rmsh.postprocess_definition.unwrap().blend_mode
+    }
+
+    /// The bake used Halo 3's table whatever the game, so a Reach shader's
+    /// `minimum` or `apply_shadow_into_shadow_mask` baked as opaque and Reach
+    /// glass without a `blend_mode` category did not blend.
+    #[test]
+    fn a_reach_bake_uses_reachs_blend_table() {
+        let mut rmdf = definition(0, "", &[&["minimum", "apply_shadow_into_shadow_mask"]]);
+        rmdf.categories[0].category_name = "blend_mode".to_owned();
+        assert_eq!(baked_blend_mode(method(&[0]), &rmdf, BlendDialect::Reach), 17);
+        assert_eq!(baked_blend_mode(method(&[1]), &rmdf, BlendDialect::Reach), 13);
+        assert_eq!(baked_blend_mode(method(&[0]), &rmdf, BlendDialect::Halo3), 0);
+
+        let plain = definition(0, "", &[&["a"]]);
+        let mut glass = method(&[0]);
+        glass.group_tag = u32::from_be_bytes(*b"rmgl");
+        assert_eq!(baked_blend_mode(glass.clone(), &plain, BlendDialect::Reach), 3);
+        assert_eq!(baked_blend_mode(glass, &plain, BlendDialect::Halo3), 0);
     }
 
     #[test]

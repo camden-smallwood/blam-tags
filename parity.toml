@@ -389,7 +389,7 @@ shell_gap = "No command resolves a shader's parameters."
 python_gap = "Module `render_method` is not bound."
 
 [engine.render-method-bake]
-symbols = ["blam_tags::render_method::RenderMethod::bake as fn(&mut _, &_, &_, fn(&str) -> Option<_>, f32) -> _", "blam_tags::render_method::resolve_pixel_user_cbuffer", "blam_tags::render_method::rebuild_cbuffer_bytes_at_time", "blam_tags::render_method::BakeError"]
+symbols = ["blam_tags::render_method::RenderMethod::bake as fn(&mut _, &_, &_, fn(&str) -> Option<_>, blam_tags::render_method::BlendDialect, f32) -> _", "blam_tags::render_method::resolve_pixel_user_cbuffer", "blam_tags::render_method::rebuild_cbuffer_bytes_at_time", "blam_tags::render_method::BakeError"]
 shell_gap = "No command bakes a shader's constant buffers."
 python_gap = "Module `render_method` is not bound."
 

@@ -66,14 +66,23 @@ fn main() {
         let mut file_bad = 0.0f32;
         let mut links_reordered = false;
         let mut parents_from_links = vec![(-1i32, -1i32); nodes.len()];
+        // The 8200 layout: version, node-list checksum and node count, then
+        // five lines a node. Checked rather than assumed, so a writer that
+        // changes the header fails here by name instead of misreading lines.
+        const NODES_START: usize = 3;
+        const NODE_LINES: usize = 5;
+        let declared: Option<usize> = lines.get(NODES_START - 1).and_then(|l| l.parse().ok());
+        assert_eq!(declared, Some(nodes.len()), "{}: the 8200 node count is not on line 3", path.display());
         for i in 0..nodes.len() {
             let n = nodes.element(i).unwrap();
-            let base = 3 + i * 5;
-            let name = lines[base];
-            let child: i32 = lines[base + 1].parse().unwrap();
-            let sibling: i32 = lines[base + 2].parse().unwrap();
-            let q = floats(lines[base + 3]);
-            let t = floats(lines[base + 4]);
+            let base = NODES_START + i * NODE_LINES;
+            let Some(&[name, child, sibling, q, t]) = lines.get(base..base + NODE_LINES) else {
+                panic!("{}: node {i} runs past the end of the JMS", path.display());
+            };
+            let child: i32 = child.parse().unwrap();
+            let sibling: i32 = sibling.parse().unwrap();
+            let q = floats(q);
+            let t = floats(t);
             let tag_name = n.read_string("name").unwrap_or_default();
             let tag_child = n.read_int_any("first child node index").unwrap_or(-2) as i32;
             let tag_sibling = n.read_int_any("next sibling node index").unwrap_or(-2) as i32;

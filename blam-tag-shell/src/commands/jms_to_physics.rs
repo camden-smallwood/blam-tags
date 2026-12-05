@@ -65,8 +65,8 @@ pub fn run(
     let out: PathBuf = match output {
         Some(p) => PathBuf::from(p),
         None => {
-            // `.../physics/foo.JMS` is the source-tree layout, so name
-            // the tag after the model folder the way Tool would.
+            // Named after the JMS file stem: `.../physics/foo.JMS` gives
+            // `foo.physics_model`.
             let stem = std::path::Path::new(input)
                 .file_stem()
                 .and_then(|s| s.to_str())

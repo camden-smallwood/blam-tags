@@ -117,6 +117,17 @@ pub enum StrKind {
 }
 
 impl Mapped {
+    /// Every generated newtype wrapper this type holds, at any depth (mirror
+    /// enums are left out: they always derive `Clone`).
+    fn wrappers(&self) -> Vec<&str> {
+        match self {
+            Mapped::Wrapper(w) => vec![w.as_str()],
+            Mapped::Seq(inner, _) | Mapped::Opt(inner) | Mapped::Ref(inner) => inner.wrappers(),
+            Mapped::Tup(parts) => parts.iter().flat_map(Mapped::wrappers).collect(),
+            Mapped::Prim(_) | Mapped::Str(_) | Mapped::EnumWrapper { .. } | Mapped::Path => Vec::new(),
+        }
+    }
+
     /// The type as written in the generated `#[pymethods]` signature.
     pub fn rust_sig(&self) -> String {
         match self {
@@ -259,9 +270,24 @@ impl Mapped {
         }
     }
 
-    /// The Python type annotation for `.pyi` stubs.
+    /// The Python type annotation for `.pyi` stubs, for a value Python
+    /// receives (a return or a field read). PyO3 converts `Vec<u8>` and
+    /// `[u8; N]` to `bytes`, not a list.
     pub fn py_type(&self) -> String {
+        self.annotation(false)
+    }
+
+    /// The annotation for a value Python passes in (a parameter): a byte
+    /// sequence is taken from `bytes` or a list of ints alike.
+    pub fn py_param_type(&self) -> String {
+        self.annotation(true)
+    }
+
+    fn annotation(&self, param: bool) -> String {
         match self {
+            Mapped::Seq(inner, _) if matches!(&**inner, Mapped::Prim(p) if p == "u8") => {
+                if param { "bytes | list[int]".into() } else { "bytes".into() }
+            }
             Mapped::Prim(p) => match p.as_str() {
                 "bool" => "bool".into(),
                 "f32" | "f64" => "float".into(),
@@ -272,15 +298,15 @@ impl Mapped {
             Mapped::Str(_) => "str".into(),
             Mapped::Wrapper(w) => w.trim_start_matches("Py").to_string(),
             Mapped::EnumWrapper { wrapper, .. } => wrapper.trim_start_matches("Py").to_string(),
-            Mapped::Seq(inner, _) => format!("list[{}]", inner.py_type()),
-            Mapped::Opt(inner) => format!("{} | None", inner.py_type()),
+            Mapped::Seq(inner, _) => format!("list[{}]", inner.annotation(param)),
+            Mapped::Opt(inner) => format!("{} | None", inner.annotation(param)),
             Mapped::Tup(parts) if parts.is_empty() => "None".into(),
             Mapped::Tup(parts) => format!(
                 "tuple[{}]",
-                parts.iter().map(Mapped::py_type).collect::<Vec<_>>().join(", ")
+                parts.iter().map(|part| part.annotation(param)).collect::<Vec<_>>().join(", ")
             ),
             Mapped::Path => "str | os.PathLike".into(),
-            Mapped::Ref(inner) => inner.py_type(),
+            Mapped::Ref(inner) => inner.annotation(param),
         }
     }
 }
@@ -481,6 +507,10 @@ impl<'a> Emitter<'a> {
     /// `Copy` fields can be read directly; anything else has to be cloned,
     /// and a type that is neither `Copy` nor `Clone` cannot be exposed as a
     /// property at all.
+    ///
+    /// That holds at any depth: an `Option<W>`, `Vec<W>` or tuple holding a
+    /// wrapper that cannot be cloned is skipped too, rather than emitting a
+    /// `.clone()` that does not compile.
     fn field_access(&self, mapped: &Mapped, access: &str) -> Option<String> {
         match mapped {
             // Scalars are `Copy`; borrowed strings and fixed arrays copy as part
@@ -488,7 +518,11 @@ impl<'a> Emitter<'a> {
             // is cloned here: the one copy a getter needs.
             Mapped::Str(StrKind::Owned) => Some(format!("{access}.clone()")),
             Mapped::Prim(_) | Mapped::Str(_) => Some(access.to_string()),
-            Mapped::Seq(_, Some(_)) => Some(access.to_string()),
+            // A fixed array reads out by copy only when what it holds is `Copy`.
+            Mapped::Seq(_, Some(_)) if mapped.wrappers().iter().all(|w| self.wrapper_copy(w)) => {
+                Some(access.to_string())
+            }
+            Mapped::Seq(_, Some(_)) => self.wrappers_clonable(mapped).then(|| format!("{access}.clone()")),
             Mapped::Wrapper(w) | Mapped::EnumWrapper { wrapper: w, .. } => {
                 match self.wrapper_flags.get(w) {
                     Some((true, _)) => Some(access.to_string()),
@@ -496,7 +530,31 @@ impl<'a> Emitter<'a> {
                     _ => None,
                 }
             }
-            _ => Some(format!("{access}.clone()")),
+            _ => self.wrappers_clonable(mapped).then(|| format!("{access}.clone()")),
+        }
+    }
+
+    /// The wrapped type is `Copy`.
+    fn wrapper_copy(&self, wrapper: &str) -> bool {
+        self.wrapper_flags.get(wrapper).is_some_and(|(copy, _)| *copy)
+    }
+
+    /// Every wrapper `mapped` holds, at any depth, can be cloned (and so has
+    /// the `FromPyObject` a by-value parameter or setter needs).
+    fn wrappers_clonable(&self, mapped: &Mapped) -> bool {
+        mapped
+            .wrappers()
+            .iter()
+            .all(|w| self.wrapper_flags.get(*w).is_some_and(|(copy, clone)| *copy || *clone))
+    }
+
+    /// Python can hand this parameter over: a wrapper borrowed at the top
+    /// crosses as `&PyW`, and anything else is extracted by value, which a
+    /// wrapper that cannot be cloned does not support at any depth.
+    fn param_passable(&self, mapped: &Mapped) -> bool {
+        match mapped {
+            Mapped::Ref(inner) if matches!(**inner, Mapped::Wrapper(_)) => true,
+            other => self.wrappers_clonable(other),
         }
     }
 
@@ -809,9 +867,12 @@ impl<'a> Emitter<'a> {
             let mapped = self
                 .map_type_in(&input[1], &placeholder, &locals)
                 .ok_or_else(|| format!("parameter `{raw_name}` has no Python mapping"))?;
+            if !self.param_passable(&mapped) {
+                return Err(format!("parameter `{raw_name}` holds a type that cannot be cloned, so Python cannot pass it"));
+            }
             args.push(format!("{aname}: {}", mapped.rust_sig()));
             call.push(mapped.to_native(&aname));
-            stub_args.push(format!("{aname}: {}", mapped.py_type()));
+            stub_args.push(format!("{aname}: {}", mapped.py_param_type()));
         }
 
         let raw_out = &sig["output"];
@@ -1022,7 +1083,7 @@ impl<'a> Emitter<'a> {
                 Mapped::Wrapper(w) | Mapped::EnumWrapper { wrapper: w, .. } => {
                     self.wrapper_flags.get(w).map(|(_, c)| *c).unwrap_or(false)
                 }
-                _ => true,
+                other => self.wrappers_clonable(other),
             };
             if settable {
                 let _ = writeln!(rs, "    #[setter({py_field})]");
@@ -1097,7 +1158,7 @@ impl<'a> Emitter<'a> {
                     let m = self.map_type(t, target)?;
                     let name =
                         if is_tuple && fields.len() == 1 { "value".into() } else { n.clone() };
-                    Some(format!("{name}: {}", m.py_type()))
+                    Some(format!("{name}: {}", m.py_param_type()))
                 })
                 .collect();
             let _ = writeln!(pyi, "    def __init__(self, {}) -> None: ...", stub_args.join(", "));
@@ -1250,9 +1311,12 @@ impl<'a> Emitter<'a> {
             let mapped = self
                 .map_type_in(&input[1], target, &locals)
                 .ok_or_else(|| format!("parameter `{raw_name}` has no Python mapping"))?;
+            if !self.param_passable(&mapped) {
+                return Err(format!("parameter `{raw_name}` holds a type that cannot be cloned, so Python cannot pass it"));
+            }
             args.push(format!("{aname}: {}", mapped.rust_sig()));
             call.push(mapped.to_native(&aname));
-            stub_args.push(format!("{aname}: {}", mapped.py_type()));
+            stub_args.push(format!("{aname}: {}", mapped.py_param_type()));
         }
 
         // A `Result` return becomes a raising Python method: the error half
@@ -1435,7 +1499,7 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(
                     pyi,
                     "    def {dunder}(self, rhs: {}) -> {}: ...",
-                    rhs.py_type(),
+                    rhs.py_param_type(),
                     ret.py_type()
                 );
             } else {
@@ -1467,7 +1531,7 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(rs, "    }}");
                 let union = variants
                     .iter()
-                    .map(|(r, _, _)| r.py_type())
+                    .map(|(r, _, _)| r.py_param_type())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect::<Vec<_>>()
@@ -1763,4 +1827,43 @@ fn struct_has_stripped_fields(item: &Value) -> bool {
             .as_array()
             .map(|a| a.iter().any(Value::is_null))
             .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(len: Option<usize>) -> Mapped {
+        Mapped::Seq(Box::new(Mapped::Prim("u8".to_owned())), len)
+    }
+
+    /// PyO3 hands a `Vec<u8>` or `[u8; N]` back to Python as `bytes`, so the
+    /// stubs said `list[int]` for values that are not lists; going in, either
+    /// form is accepted.
+    #[test]
+    fn byte_sequences_are_bytes_out_and_bytes_or_lists_in() {
+        assert_eq!(bytes(None).py_type(), "bytes");
+        assert_eq!(bytes(Some(36)).py_type(), "bytes");
+        assert_eq!(bytes(None).py_param_type(), "bytes | list[int]");
+        assert_eq!(Mapped::Ref(Box::new(bytes(None))).py_param_type(), "bytes | list[int]");
+        assert_eq!(Mapped::Opt(Box::new(bytes(None))).py_type(), "bytes | None");
+        let words = Mapped::Seq(Box::new(Mapped::Prim("u16".to_owned())), None);
+        assert_eq!(words.py_type(), "list[int]");
+        assert_eq!(words.py_param_type(), "list[int]");
+    }
+
+    /// The Clone guards looked only at a bare wrapper; one nested in an
+    /// `Option`, `Vec`, tuple or borrow has to be seen too.
+    #[test]
+    fn wrappers_are_found_at_any_depth() {
+        let file = || Mapped::Wrapper("PyTagFile".to_owned());
+        let nested = Mapped::Tup(vec![
+            Mapped::Opt(Box::new(file())),
+            Mapped::Seq(Box::new(Mapped::Ref(Box::new(file()))), None),
+            Mapped::Prim("u8".to_owned()),
+        ]);
+        assert_eq!(nested.wrappers(), ["PyTagFile", "PyTagFile"]);
+        let mirror = Mapped::EnumWrapper { wrapper: "PyGame".to_owned(), rust_path: "Game".to_owned() };
+        assert!(Mapped::Opt(Box::new(mirror)).wrappers().is_empty());
+    }
 }
