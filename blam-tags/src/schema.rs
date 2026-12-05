@@ -1182,6 +1182,7 @@ fn build_layout_from_schema(
         })
         .collect();
 
+    let has_versioned_structs = struct_tags.iter().any(|tag| *tag != 0);
     let mut result = TagLayout {
         root_data_size: schema_root_size,
         guid: layout_guid,
@@ -1204,6 +1205,7 @@ fn build_layout_from_schema(
         struct_tags,
         struct_version_table,
         tmpl_holes: Vec::new(),
+        has_versioned_structs,
     };
     result.header = result.counted_header();
 
@@ -1585,6 +1587,7 @@ fn reemit_in_engine_order(layout: &mut TagLayout) {
     layout.struct_layouts = out.structs;
     layout.struct_tags = vec![0; struct_count];
     layout.struct_version_table = vec![None; struct_count];
+    layout.has_versioned_structs = false;
     layout.tmpl_holes = holes;
     layout.header = TagLayoutHeader { tag_group_block_index: new_root, ..layout.counted_header() };
 

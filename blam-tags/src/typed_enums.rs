@@ -249,12 +249,12 @@ pub enum EnumRead<T, U> {
 }
 
 impl<T: SchemaEnum, U: TagInt> EnumRead<T, U> {
-    /// Resolve a stored value and its option name (as the field decoder hands
-    /// them back) by name.
-    pub(crate) fn resolve(raw: i128, stored: Option<String>) -> Self {
-        match stored.as_deref().and_then(T::from_schema_name) {
+    /// Resolve a stored value and its option name (borrowed from the tag's
+    /// layout) by name. Only an unknown value copies its name, to keep it.
+    pub(crate) fn resolve(raw: i128, stored: Option<&str>) -> Self {
+        match stored.and_then(T::from_schema_name) {
             Some(variant) => EnumRead::Known(Enum::from_variant(variant)),
-            None => EnumRead::Unknown { raw, stored },
+            None => EnumRead::Unknown { raw, stored: stored.map(str::to_owned) },
         }
     }
 
@@ -506,9 +506,8 @@ impl<T: SchemaEnum, U: TagInt> Flags<T, U> {
         self.iter().map(|f| f.schema_name()).collect()
     }
 
-    /// Resolve a raw value + its embedded set-bit names into a typed
-    /// `Flags`. `names` are the embedded `(bit, name)` pairs of the SET
-    /// bits (from the decoder); each is mapped to its canonical `T`
+    /// Resolve the embedded set-bit names into a typed `Flags`. `names` are
+    /// the stored names of the SET bits (from the decoder); each is mapped to its canonical `T`
     /// discriminant and OR'd into `bits`, so wire bit-order drift is folded
     /// away at read time. A set bit with NO embedded name (past the schema's
     /// string list — a runtime/over-range bit) cannot be typed and is dropped,
@@ -516,9 +515,9 @@ impl<T: SchemaEnum, U: TagInt> Flags<T, U> {
     /// enums. So is a variant whose index is past `U::BITS`: the storage
     /// word has no bit for it, so it is refused here rather than truncated
     /// away when the word is narrowed.
-    pub(crate) fn resolve(names: &[(u32, String)]) -> Self {
+    pub(crate) fn resolve<'n>(names: impl IntoIterator<Item = &'n str>) -> Self {
         let mut bits = 0u64;
-        for (_bit, n) in names {
+        for n in names {
             if let Some(v) = T::from_schema_name(n) {
                 let index = v.to_index();
                 if index < U::BITS {
@@ -635,7 +634,7 @@ mod tests {
 
     #[test]
     fn enum_wrapper_resolves_and_keeps_raw() {
-        let e = EnumRead::<BeamProfileShape, i8>::resolve(2, Some("n-gon".into()))
+        let e = EnumRead::<BeamProfileShape, i8>::resolve(2, Some("n-gon"))
             .known()
             .expect("a known name resolves");
         assert_eq!(e.get(), BeamProfileShape::NGon);
@@ -651,7 +650,7 @@ mod tests {
     /// list with a fourth entry.
     #[test]
     fn a_value_with_no_variant_reads_as_unknown_and_keeps_what_was_stored() {
-        let unknown = EnumRead::<BeamProfileShape, i8>::resolve(9, Some("zorp".into()));
+        let unknown = EnumRead::<BeamProfileShape, i8>::resolve(9, Some("zorp"));
         assert!(
             matches!(&unknown, EnumRead::Unknown { raw: 9, stored: Some(name) } if name == "zorp"),
             "{unknown:?}"
@@ -681,8 +680,8 @@ mod tests {
     #[test]
     fn flags_resolve_by_name_and_repack() {
         // embedded order: say the tag put "additive" at bit 5, "double-sided" at bit 0.
-        let names = vec![(0u32, "double-sided".to_string()), (5u32, "additive".to_string())];
-        let f: Flags<ContentFlags, u16> = Flags::resolve(&names);
+        let names = ["double-sided", "additive"];
+        let f: Flags<ContentFlags, u16> = Flags::resolve(names);
         // typed queries — no raw integer in sight
         assert_eq!(f.get(), vec![ContentFlags::DoubleSided, ContentFlags::Additive]);
         assert!(f.contains(ContentFlags::DoubleSided));
@@ -710,11 +709,11 @@ mod tests {
     /// refused; the flags that fit are kept.
     #[test]
     fn flags_resolve_refuses_a_variant_past_the_storage_width() {
-        let names = vec![(1u32, "low".to_string()), (9u32, "wide".to_string())];
-        let narrow: Flags<WideFlags, u8> = Flags::resolve(&names);
+        let names = ["low", "wide"];
+        let narrow: Flags<WideFlags, u8> = Flags::resolve(names);
         assert_eq!(narrow.get(), vec![WideFlags::Low]);
         assert_eq!(narrow.canonical_bits(), 0b10);
-        let wide: Flags<WideFlags, u16> = Flags::resolve(&names);
+        let wide: Flags<WideFlags, u16> = Flags::resolve(names);
         assert_eq!(wide.get(), vec![WideFlags::Low, WideFlags::Wide]);
     }
 
@@ -736,7 +735,7 @@ mod tests {
 
     #[test]
     fn flags_empty_is_default() {
-        let f: Flags<ContentFlags, u16> = Flags::resolve(&[]);
+        let f: Flags<ContentFlags, u16> = Flags::resolve([]);
         assert!(f.is_empty());
         assert_eq!(f, Flags::<ContentFlags, u16>::default());
     }

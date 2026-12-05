@@ -358,7 +358,7 @@ impl TagFieldType {
 /// path))`, where `path` is the UTF-8 tag path relative to the tag
 /// root. On disk the payload is the group (in the file's byte order), the
 /// path, and a NUL; the NUL is stripped from the path held here.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TagReferenceData {
     pub group_tag_and_name: Option<(u32, String)>,
 }
@@ -426,7 +426,7 @@ impl TagReferenceData {
 /// three named fields are convenience accessors over the common case.
 /// `endian` is the wire endian the payload was read in — needed to
 /// decode the `u32` accessors for X360 / BE tags.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ApiInteropData {
     pub raw: Vec<u8>,
     pub endian: Endian,
@@ -502,7 +502,7 @@ impl ApiInteropData {
 /// Parsed form of a `tgsi` string-id chunk payload. Used for both
 /// [`TagFieldType::StringId`] and [`TagFieldType::OldStringId`].
 /// Empty content represents `string_id::NONE`.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StringIdData {
     pub string: String,
 }
@@ -541,7 +541,11 @@ impl StringIdData {
 /// **Sub-chunk-bearing variants** (string_id, old_string_id,
 /// tag_reference, data) carry their parsed payload. Sub-chunk
 /// outer-header handling stays in [`crate::data`].
-#[derive(Debug, PartialEq)]
+///
+/// `PartialEq` compares reals by value, so a value holding a NaN is not
+/// equal to itself; a caller asking whether an edit changes the stored bytes
+/// compares those instead.
+#[derive(Debug, Clone, PartialEq)]
 pub enum TagFieldData {
     // Strings (fixed-size, null-padded on the wire).
     /// 32-byte null-padded UTF-8 buffer.
@@ -960,13 +964,18 @@ pub(crate) fn checked_string_list_offsets<'a>(layout: &'a TagLayout, field: &Tag
     layout.string_offsets.get(list.first as usize..)?.get(..list.count as usize)
 }
 
-/// Resolve an enum value to its variant name via the layout's
-/// `string_lists[field.definition]`. Returns `None` if `value` is out
-/// of range or the string list / offset is missing.
-fn resolve_enum_name(layout: &TagLayout, field: &TagFieldLayout, value: i64) -> Option<String> {
+/// The stored option name of option `value` of an enum or flags field, via
+/// the layout's `string_lists[field.definition]`, borrowed from the layout.
+/// `None` if `value` is out of range or the string list / offset is missing.
+pub(crate) fn option_name<'a>(layout: &'a TagLayout, field: &TagFieldLayout, value: i64) -> Option<&'a str> {
     let offsets = checked_string_list_offsets(layout, field)?;
     let string_offset = *offsets.get(usize::try_from(value).ok()?)?;
-    layout.get_string(string_offset).map(str::to_string)
+    layout.get_string(string_offset)
+}
+
+/// Resolve an enum value to its variant name; [`option_name`], owned.
+fn resolve_enum_name(layout: &TagLayout, field: &TagFieldLayout, value: i64) -> Option<String> {
+    option_name(layout, field, value).map(str::to_string)
 }
 
 /// Reverse of the name-resolution step: the index of the option named
@@ -1172,28 +1181,78 @@ pub(crate) fn field_option_names<'a>(
     offsets.iter().map(|&offset| layout.get_string(offset).unwrap_or(""))
 }
 
-/// Resolve the names of the set bits of a flags value. Unset bits and
-/// bits past the string list's `count` are omitted — the raw value in
-/// `TagFieldData` preserves them regardless.
+/// The `(bit, name)` pairs of the set bits of a flags value, the names
+/// borrowed from the layout. Unset bits and bits past the string list's
+/// `count` are omitted — the raw value in `TagFieldData` preserves them
+/// regardless.
+pub(crate) fn set_flag_names<'a>(
+    layout: &'a TagLayout,
+    field: &TagFieldLayout,
+    value: u64,
+    total_bits: u32,
+) -> impl Iterator<Item = (u32, &'a str)> + 'a {
+    let offsets = checked_string_list_offsets(layout, field).unwrap_or_default();
+    (0..total_bits.min(u64::BITS))
+        .filter(move |bit| value & (1u64 << bit) != 0)
+        .filter_map(move |bit| Some((bit, layout.get_string(*offsets.get(bit as usize)?)?)))
+}
+
+/// Resolve the names of the set bits of a flags value; [`set_flag_names`],
+/// owned.
 fn resolve_flag_names(
     layout: &TagLayout,
     field: &TagFieldLayout,
     value: u64,
     total_bits: u32,
 ) -> Vec<(u32, String)> {
-    let mut names = Vec::new();
-    let Some(offsets) = checked_string_list_offsets(layout, field) else {
-        return names;
-    };
-    for bit in 0..total_bits {
-        if (value & (1u64 << bit)) == 0 {
-            continue;
-        }
-        let Some(&string_offset) = offsets.get(bit as usize) else { continue };
-        let Some(name) = layout.get_string(string_offset) else { continue };
-        names.push((bit, name.to_string()));
+    set_flag_names(layout, field, value, total_bits).map(|(bit, name)| (bit, name.to_string())).collect()
+}
+
+/// The width in bits of an enum-or-flags field's storage word: 8, 16 or
+/// 32 for the flags types, `None` for every other type (block flags
+/// included, which name no string list).
+pub(crate) fn flag_width(field_type: TagFieldType) -> Option<u32> {
+    match field_type {
+        TagFieldType::ByteFlags => Some(8),
+        TagFieldType::WordFlags => Some(16),
+        TagFieldType::LongFlags => Some(32),
+        _ => None,
     }
-    names
+}
+
+/// Whether a field's declared bytes lie inside `raw_struct`. A truncated
+/// (clamped) element stops short of its later fields, and a field past the
+/// on-disk tail reads as absent; see [`deserialize_field`].
+fn field_bytes_present(layout: &TagLayout, field: &TagFieldLayout, raw_struct: &[u8]) -> bool {
+    let declared = field.byte_width(layout);
+    let need = declared.max(field.field_type.inline_width().unwrap_or(0));
+    (field.offset as usize).checked_add(need).is_some_and(|end| end <= raw_struct.len())
+}
+
+/// The stored integer of an enum or (non-block) flags field, read without
+/// resolving any option name: an enum's sign-extended from its width, a
+/// flags field's zero-extended. `None` for any other field type, and when
+/// the field's bytes are not in `raw_struct`, exactly where
+/// [`deserialize_field`] would read the field as absent.
+pub(crate) fn read_option_value(
+    layout: &TagLayout,
+    field: &TagFieldLayout,
+    raw_struct: &[u8],
+    endian: Endian,
+) -> Option<i64> {
+    if !field_bytes_present(layout, field, raw_struct) {
+        return None;
+    }
+    let offset = field.offset as usize;
+    Some(match field.field_type {
+        TagFieldType::CharEnum => i64::from(read_i8(raw_struct, offset)),
+        TagFieldType::ShortEnum => i64::from(read_i16(raw_struct, offset, endian)),
+        TagFieldType::LongEnum => i64::from(read_i32(raw_struct, offset, endian)),
+        TagFieldType::ByteFlags => i64::from(read_u8(raw_struct, offset)),
+        TagFieldType::WordFlags => i64::from(read_u16(raw_struct, offset, endian)),
+        TagFieldType::LongFlags => i64::from(read_i32(raw_struct, offset, endian) as u32),
+        _ => return None,
+    })
 }
 
 //================================================================================
@@ -1234,9 +1293,7 @@ pub(crate) fn deserialize_field(
     // on-disk tail is genuinely absent; a consumer's `unwrap_or(default)`
     // then yields the same value the engine's zero-fill would. CE is
     // unaffected (headerless — element size always equals the schema).
-    let declared = field.byte_width(layout);
-    let need = declared.max(field.field_type.inline_width().unwrap_or(0));
-    if offset.checked_add(need).is_none_or(|end| end > raw_struct.len()) {
+    if !field_bytes_present(layout, field, raw_struct) {
         return None;
     }
 
@@ -1427,7 +1484,7 @@ pub(crate) fn deserialize_field(
 
         // Custom: variable-size opaque bytes. The width is the field's own
         // (`byte_width`: a `tmpl` hole's expansion size), not its type's 0.
-        TagFieldType::Custom => Some(TagFieldData::Custom(raw_struct[offset..offset + declared].to_vec())),
+        TagFieldType::Custom => Some(TagFieldData::Custom(raw_struct[offset..offset + field.byte_width(layout)].to_vec())),
 
         // Sub-chunk leaves. A missing sub-chunk returns `None` to
         // match the graceful fall-back the container accessors

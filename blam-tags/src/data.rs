@@ -517,6 +517,18 @@ impl TagStructData {
         deserialize_field(layout, &field, struct_raw, sub_chunk, endian)
     }
 
+    /// The stored integer of an enum or flags field, without its option
+    /// names; see [`crate::fields::read_option_value`].
+    pub(crate) fn option_value(
+        &self,
+        layout: &TagLayout,
+        struct_raw: &[u8],
+        field_index: usize,
+        endian: Endian,
+    ) -> Option<i64> {
+        crate::fields::read_option_value(layout, &self.placed_field(layout, field_index), struct_raw, endian)
+    }
+
     /// A field with `offset` where it really lies in this struct's bytes.
     fn placed_field(&self, layout: &TagLayout, field_index: usize) -> TagFieldLayout {
         TagFieldLayout { offset: self.field_offset(layout, field_index) as u32, ..layout.fields[field_index] }
@@ -539,7 +551,15 @@ impl TagStructData {
 
     /// How much further on the inline structs ahead of `field_index` end up
     /// than the layout has them.
+    ///
+    /// Only a tagged struct can be stored at another size than the layout
+    /// gives it (an untagged one is sized as its own `struct_index`, so it
+    /// adds only what its own inline structs add), so a layout with none
+    /// has no growth anywhere and skips the walk.
     fn inline_growth(&self, layout: &TagLayout, field_index: usize) -> isize {
+        if !layout.has_versioned_structs {
+            return 0;
+        }
         let mut growth = 0;
         for entry in &self.sub_chunks {
             let (Some(at), TagSubChunkContent::Struct(nested)) = (entry.field_index, &entry.content) else {
