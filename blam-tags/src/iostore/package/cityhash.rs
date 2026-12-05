@@ -14,6 +14,24 @@ pub fn container_id_from_name(name: &str) -> u64 {
     FIoContainerId::from_name(name).0
 }
 
+/// CityHash64 of `s` encoded as UTF-16LE, with no case folding: what UE
+/// hashes for an `FPackageObjectIndex` import path and a wide `FName`.
+pub(crate) fn utf16_cityhash(s: &str) -> u64 {
+    let bytes = s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    cityhash64(&bytes)
+}
+
+/// CityHash64 of the lowercased string encoded as UTF-16LE: `FPackageId` and
+/// `FIoContainerId::FromName`.
+///
+/// Lowercases ASCII only. UE 5's `TChar::ToLower` folds `A`-`Z` alone, so a
+/// non-ASCII letter keeps its case and hashes as written; a Unicode fold here
+/// would give a non-ASCII package or container name an id the game never
+/// computes.
+pub(crate) fn lower_utf16_cityhash(s: &str) -> u64 {
+    utf16_cityhash(&s.to_ascii_lowercase())
+}
+
 // --- CityHash64 (Google CityHash v1.1, the variant UE uses) ---
 
 const K0: u64 = 0xc3a5c85c97cb3127;
