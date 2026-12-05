@@ -12,11 +12,11 @@ use crate::iostore::container::writer::{
 };
 use crate::iostore::container::toc::Toc;
 use crate::iostore::container::writer::toc::{
-    ExistingTocReplacement, RETIRED_CHUNK_TYPE, TocTombstone, plan_toc_append,
+    ExistingTocReplacement, RETIRED_CHUNK_TYPE, TocTombstone,
 };
 use super::{
-    DuplicateFailurePoint, FreshToc, InPlaceTagDeletion, append_ucas_items, atomic_replace_file,
-    read_fresh_toc, restore_original_toc, serialize_aligned_container_header,
+    DuplicateFailurePoint, InPlaceTagDeletion, open_in_place_target,
+    serialize_aligned_container_header,
 };
 use super::validate::validate_delete_result;
 
@@ -214,9 +214,10 @@ pub(super) fn delete_tag_in_place_impl(
     request: &InPlaceTagDeletion<'_>,
     failure: Option<DuplicateFailurePoint>,
 ) -> Result<()> {
-    let FreshToc { toc, .. } = read_fresh_toc(archive, utoc_path)?;
+    let target = open_in_place_target(archive, utoc_path)?;
+    let toc = &target.toc;
 
-    let resolved = resolve_tag_deletion(archive, &toc, request)?;
+    let resolved = resolve_tag_deletion(archive, toc, request)?;
     if resolved.header_index == resolved.uasset_index || resolved.header_index == resolved.ubulk_index
     {
         return Err(IoStoreError::Package(
@@ -224,11 +225,7 @@ pub(super) fn delete_tag_in_place_impl(
         ));
     }
 
-    let ucas_path = utoc_path.with_extension("ucas");
-    let old_ucas_len = std::fs::metadata(&ucas_path)?.len();
-    let plan = plan_toc_append(
-        &toc,
-        old_ucas_len,
+    let plan = target.plan(
         Vec::new(),
         vec![ExistingTocReplacement {
             chunk_index: resolved.header_index,
@@ -244,34 +241,5 @@ pub(super) fn delete_tag_in_place_impl(
         ],
         &resolved.surviving_entries,
     )?;
-
-    append_ucas_items(&ucas_path, &plan.items)?;
-    if failure == Some(DuplicateFailurePoint::AfterAppend) {
-        return restore_original_toc(
-            utoc_path,
-            toc.bytes(),
-            IoStoreError::Package("injected post-append failure"),
-        );
-    }
-    if let Err(error) = atomic_replace_file(utoc_path, &plan.new_toc) {
-        return restore_original_toc(utoc_path, toc.bytes(), error);
-    }
-    if failure == Some(DuplicateFailurePoint::AfterTocWrite) {
-        return restore_original_toc(
-            utoc_path,
-            toc.bytes(),
-            IoStoreError::Package("injected post-TOC-write failure"),
-        );
-    }
-    if failure == Some(DuplicateFailurePoint::BeforeValidation) {
-        return restore_original_toc(
-            utoc_path,
-            toc.bytes(),
-            IoStoreError::Package("injected validation failure"),
-        );
-    }
-    if let Err(error) = validate_delete_result(utoc_path, &toc, &resolved, &plan) {
-        return restore_original_toc(utoc_path, toc.bytes(), error);
-    }
-    Ok(())
+    target.commit(&plan, failure, || validate_delete_result(utoc_path, toc, &resolved, &plan))
 }

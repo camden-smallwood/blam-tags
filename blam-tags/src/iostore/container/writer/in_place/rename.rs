@@ -12,11 +12,10 @@ use crate::iostore::container::writer::new_package::package_tail;
 use crate::iostore::container::toc::Toc;
 use crate::iostore::container::writer::toc::{
     ExistingTocReplacement, NewTocChunk, RETIRED_CHUNK_TYPE, TocTombstone,
-    plan_toc_append,
 };
 use super::{
-    DuplicateFailurePoint, FreshToc, InPlacePackageRename, append_ucas_items, atomic_replace_file,
-    read_fresh_toc, restore_original_toc, serialize_aligned_container_header,
+    DuplicateFailurePoint, InPlacePackageRename, open_in_place_target,
+    serialize_aligned_container_header,
 };
 use super::duplicate::valid_package_path;
 use super::validate::validate_rename_result;
@@ -558,9 +557,10 @@ pub(super) fn rename_package_in_place_impl(
     request: &InPlacePackageRename<'_>,
     failure: Option<DuplicateFailurePoint>,
 ) -> Result<()> {
-    let FreshToc { toc, .. } = read_fresh_toc(archive, utoc_path)?;
+    let target = open_in_place_target(archive, utoc_path)?;
+    let toc = &target.toc;
 
-    let resolved = resolve_package_rename(archive, &toc, request)?;
+    let resolved = resolve_package_rename(archive, toc, request)?;
 
     let additions: Vec<NewTocChunk> = resolved
         .members
@@ -579,11 +579,7 @@ pub(super) fn rename_package_in_place_impl(
         })
         .collect();
 
-    let ucas_path = utoc_path.with_extension("ucas");
-    let old_ucas_len = std::fs::metadata(&ucas_path)?.len();
-    let plan = plan_toc_append(
-        &toc,
-        old_ucas_len,
+    let plan = target.plan(
         additions,
         vec![ExistingTocReplacement {
             chunk_index: resolved.header_index,
@@ -592,34 +588,5 @@ pub(super) fn rename_package_in_place_impl(
         &tombstones,
         &resolved.surviving_entries,
     )?;
-
-    append_ucas_items(&ucas_path, &plan.items)?;
-    if failure == Some(DuplicateFailurePoint::AfterAppend) {
-        return restore_original_toc(
-            utoc_path,
-            toc.bytes(),
-            IoStoreError::Package("injected post-append failure"),
-        );
-    }
-    if let Err(error) = atomic_replace_file(utoc_path, &plan.new_toc) {
-        return restore_original_toc(utoc_path, toc.bytes(), error);
-    }
-    if failure == Some(DuplicateFailurePoint::AfterTocWrite) {
-        return restore_original_toc(
-            utoc_path,
-            toc.bytes(),
-            IoStoreError::Package("injected post-TOC-write failure"),
-        );
-    }
-    if failure == Some(DuplicateFailurePoint::BeforeValidation) {
-        return restore_original_toc(
-            utoc_path,
-            toc.bytes(),
-            IoStoreError::Package("injected validation failure"),
-        );
-    }
-    if let Err(error) = validate_rename_result(utoc_path, &toc, request, &resolved, &plan) {
-        return restore_original_toc(utoc_path, toc.bytes(), error);
-    }
-    Ok(())
+    target.commit(&plan, failure, || validate_rename_result(utoc_path, toc, request, &resolved, &plan))
 }

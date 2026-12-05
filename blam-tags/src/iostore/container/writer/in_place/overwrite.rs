@@ -9,7 +9,7 @@ use crate::iostore::container::writer::mod_container::{installed_store_entry, re
 use crate::iostore::container::writer::override_writer::patch_uasset_serial_size;
 use crate::iostore::container::toc::Toc;
 use crate::iostore::container::writer::toc::{ExistingTocReplacement, plan_toc_append};
-use super::{FreshToc, append_ucas_items, atomic_replace_file, read_fresh_toc, restore_original_toc};
+use super::{append_ucas_items, atomic_replace_file, open_in_place_target, restore_original_toc};
 
 /// One rebuilt package to install into its existing source container.
 pub struct PackageReplacement<'a> {
@@ -91,14 +91,15 @@ pub fn overwrite_packages_in_place_with(
 
     // The chunk indices above came from `archive`; refuse a handle that no
     // longer describes the file before anything is appended.
-    let FreshToc { toc, .. } = read_fresh_toc(archive, utoc_path)?;
+    let target = open_in_place_target(archive, utoc_path)?;
+    let toc = &target.toc;
     let original_toc = toc.bytes();
     let mut chunks: Vec<(FIoChunkId, Vec<u8>)> = packages
         .iter()
         .map(|(_, source_id, _, replacement)| (*source_id, replacement.rebuilt_bytes.to_vec()))
         .collect();
     chunks.push((header_id, header_bytes));
-    if let Err(error) = overwrite_chunks_from_toc(utoc_path, &toc, &chunks) {
+    if let Err(error) = overwrite_chunks_from_toc(utoc_path, toc, &chunks) {
         return restore_original_toc(utoc_path, original_toc, error);
     }
 
@@ -301,8 +302,8 @@ pub(in crate::iostore::container::writer) fn overwrite_chunks_with_handle(
     utoc_path: &std::path::Path,
     updates: &[(FIoChunkId, Vec<u8>)],
 ) -> Result<()> {
-    let FreshToc { toc, .. } = read_fresh_toc(archive, utoc_path)?;
-    overwrite_chunks_from_toc(utoc_path, &toc, updates)
+    let target = open_in_place_target(archive, utoc_path)?;
+    overwrite_chunks_from_toc(utoc_path, &target.toc, updates)
 }
 
 fn overwrite_chunks_from_toc(

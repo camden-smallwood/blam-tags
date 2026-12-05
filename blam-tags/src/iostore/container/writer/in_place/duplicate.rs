@@ -9,10 +9,10 @@ use std::path::Path;
 use crate::iostore::container::writer::{
     CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA, make_chunk_id,
 };
-use crate::iostore::container::writer::toc::{ExistingTocReplacement, NewTocChunk, plan_toc_append};
+use crate::iostore::container::writer::toc::{ExistingTocReplacement, NewTocChunk};
 use super::{
-    DuplicateFailurePoint, FreshToc, InPlaceTagDuplicate, append_ucas_items, atomic_replace_file,
-    read_fresh_toc, restore_original_toc, serialize_aligned_container_header,
+    DuplicateFailurePoint, InPlaceTarget, InPlaceTagDuplicate, open_in_place_target,
+    serialize_aligned_container_header,
 };
 use super::rename::set_sole_bulk_serial_size;
 use super::validate::validate_duplicate_result;
@@ -198,7 +198,8 @@ pub(super) fn duplicate_tag_in_place_impl(
     failure: Option<DuplicateFailurePoint>,
 ) -> Result<()> {
     let object_name = validate_destination_path_forms(request)?;
-    let FreshToc { toc, raw_ids } = read_fresh_toc(archive, utoc_path)?;
+    let target = open_in_place_target(archive, utoc_path)?;
+    let InPlaceTarget { toc, raw_ids, .. } = &target;
 
     let cloned = clone_tag_package(request, &object_name)?;
     if toc
@@ -317,54 +318,16 @@ pub(super) fn duplicate_tag_in_place_impl(
     {
         return Err(IoStoreError::Package("destination chunk id already exists"));
     }
-    let ucas_path = utoc_path.with_extension("ucas");
-    let old_ucas_len = std::fs::metadata(&ucas_path)?.len();
-    let plan = plan_toc_append(
-        &toc,
-        old_ucas_len,
-        additions,
-        replacements,
-        &[],
-        archive.entries(),
-    )?;
-
-    append_ucas_items(&ucas_path, &plan.items)?;
-    if failure == Some(DuplicateFailurePoint::AfterAppend) {
-        return restore_original_toc(
+    let plan = target.plan(additions, replacements, &[], archive.entries())?;
+    target.commit(&plan, failure, || {
+        validate_duplicate_result(
             utoc_path,
-            toc.bytes(),
-            IoStoreError::Package("injected post-append failure"),
-        );
-    }
-    if let Err(error) = atomic_replace_file(utoc_path, &plan.new_toc) {
-        return restore_original_toc(utoc_path, toc.bytes(), error);
-    }
-    if failure == Some(DuplicateFailurePoint::AfterTocWrite) {
-        return restore_original_toc(
-            utoc_path,
-            toc.bytes(),
-            IoStoreError::Package("injected post-TOC-write failure"),
-        );
-    }
-
-    if failure == Some(DuplicateFailurePoint::BeforeValidation) {
-        return restore_original_toc(
-            utoc_path,
-            toc.bytes(),
-            IoStoreError::Package("injected validation failure"),
-        );
-    }
-    let validation = validate_duplicate_result(
-        utoc_path,
-        &toc,
-        archive.entries(),
-        request,
-        &cloned,
-        header_id,
-        &plan,
-    );
-    if let Err(error) = validation {
-        return restore_original_toc(utoc_path, toc.bytes(), error);
-    }
-    Ok(())
+            toc,
+            archive.entries(),
+            request,
+            &cloned,
+            header_id,
+            &plan,
+        )
+    })
 }
