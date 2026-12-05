@@ -306,11 +306,7 @@ impl RenderMethodExtern {
     /// (including `emblem color background` at 20); everything above that is
     /// appended name-only space, which an index-only field never reaches.
     pub fn from_index(i: i128) -> Option<Self> {
-        if !(0..Self::COUNT as i128).contains(&i) {
-            return None;
-        }
-        // Safe: enum is `repr(u32)` with sequential discriminants from 0.
-        Some(unsafe { std::mem::transmute::<u32, Self>(i as u32) })
+        <Self as num_traits::FromPrimitive>::from_i128(i)
     }
 }
 
@@ -318,7 +314,7 @@ impl RenderMethodExtern {
 /// values — schema spells some with spaces, e.g., "vertex color
 /// lighting").
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, num_derive::FromPrimitive)]
 pub enum EntryPoint {
     Default                    = 0,
     Albedo                     = 1,
@@ -344,49 +340,7 @@ impl EntryPoint {
     pub const COUNT: usize = 18;
 
     pub fn from_index(i: i128) -> Option<Self> {
-        if !(0..Self::COUNT as i128).contains(&i) {
-            return None;
-        }
-        Some(unsafe { std::mem::transmute::<u32, Self>(i as u32) })
-    }
-}
-
-/// Vertex stream layout. Mirrors Ares `e_vertex_type` (22 H3 values).
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VertexType {
-    World            = 0,
-    Rigid            = 1,
-    Skinned          = 2,
-    ParticleModel    = 3,
-    FlatWorld        = 4,
-    FlatRigid        = 5,
-    FlatSkinned      = 6,
-    Screen           = 7,
-    Debug            = 8,
-    Transparent      = 9,
-    Particle         = 10,
-    Contrail         = 11,
-    LightVolume      = 12,
-    ChudSimple       = 13,
-    ChudFancy        = 14,
-    Decorator        = 15,
-    TinyPositionOnly = 16,
-    PatchyFog        = 17,
-    Water            = 18,
-    Ripple           = 19,
-    ImplicitGeometry = 20,
-    Beam             = 21,
-}
-
-impl VertexType {
-    pub const COUNT: usize = 22;
-
-    pub fn from_index(i: i128) -> Option<Self> {
-        if !(0..Self::COUNT as i128).contains(&i) {
-            return None;
-        }
-        Some(unsafe { std::mem::transmute::<u32, Self>(i as u32) })
+        <Self as num_traits::FromPrimitive>::from_i128(i)
     }
 }
 
@@ -581,11 +535,7 @@ impl AlphaBlendMode {
     /// For the AUTHORED category choice, resolve by name via
     /// [`super::RenderMethodChoices::blend_mode`] instead.
     pub fn from_index(i: i128) -> Option<Self> {
-        if !(0..Self::COUNT as i128).contains(&i) {
-            return None;
-        }
-        // Safe: enum is `repr(u32)` with sequential 0..13 discriminants.
-        Some(unsafe { std::mem::transmute::<u32, Self>(i as u32) })
+        <Self as num_traits::FromPrimitive>::from_i128(i)
     }
 }
 
