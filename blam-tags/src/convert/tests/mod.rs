@@ -2,6 +2,7 @@ use super::*;
 use crate::monolithic::MonolithicCache;
 
 mod conversion;
+mod resources;
 mod templates;
 mod fields;
 mod walk;
