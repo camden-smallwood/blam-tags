@@ -5110,39 +5110,20 @@ fn convert_struct(
             }
         }
     };
-    let mut reparented_fields = if context.group_name == "model_animation_graph"
-        && path.contains("animations")
-        && source
-            .fields()
-            .all(|field| !clean_field_key(field.name()).starts_with("shared animation data"))
-    {
-        convert_local_animation_payload(source, &mut target, path, context)
-    } else {
-        HashSet::new()
-    };
-    if root && context.group_name.eq_ignore_ascii_case("weapon") {
-        reparented_fields.extend(convert_weapon_melee_layout(source, &mut target, context));
-    }
-    if root && context.group_name.eq_ignore_ascii_case("effect") {
-        reparented_fields.extend(convert_effect_looping_sound_layout(
-            source,
-            &mut target,
-            context,
-        ));
-    }
-    reparented_fields.extend(report_legacy_explicit_function(source, &target, path, context));
-    if root && context.group_name.eq_ignore_ascii_case("vehicle") {
-        reparented_fields.extend(convert_vehicle_physics_types(source, &mut target, context));
-    }
-    if root && context.group_name.eq_ignore_ascii_case("damage_effect") {
-        match convert_h3_player_responses_to_reach_companions(source, &mut target, context) {
-            Ok(fields) => reparented_fields.extend(fields),
-            Err(error) => context.fatal_error = Some(error),
-        }
-    }
+    // The plan is schema only, so it is the same before and after the
+    // reparents below change the target's values.
     let plan = match_plan(source, target.as_ref(), source_guid, target_guid, same_guid, context);
-    let lifted = lift_unmatched_source_structs(source, &mut target, &plan, path, context);
-    reparented_fields.extend(lifted.consumed);
+    let mut reparents = ReparentCx {
+        source,
+        target: &mut target,
+        plan: &plan,
+        path,
+        context,
+        consumed: HashSet::new(),
+        filled: 0,
+    };
+    run_reparents(root, &mut reparents);
+    let ReparentCx { consumed: reparented_fields, filled: reparent_filled, .. } = reparents;
     let families = flag_families(source, target.as_ref(), &plan);
     let in_family: HashSet<usize> = families
         .iter()
@@ -5197,8 +5178,139 @@ fn convert_struct(
 
     context.report.tally_n(
         Tally::DefaultedTarget,
-        plan.defaulted.saturating_sub(lifted.filled + family_filled),
+        plan.defaulted.saturating_sub(reparent_filled + family_filled),
     );
+}
+
+/// A group-specific helper that fills part of the target from source fields
+/// the ordinary matcher cannot pair: a struct moved into a block, a block
+/// folded into a struct, a struct flattened into its parent.
+///
+/// Each runs from [`convert_struct`] before the main field loop, in [`REPARENTS`]
+/// order, and records in [`ReparentCx::consumed`] the source keys it placed or
+/// reported itself, so the loop does not also report them unmatched.
+struct Reparent {
+    /// The group it is for, or `None` for every group.
+    group: Option<&'static str>,
+    /// Runs only on the tag's root struct.
+    root_only: bool,
+    run: fn(&mut ReparentCx<'_, '_, '_, '_>) -> Result<(), String>,
+}
+
+/// What a [`Reparent`] works on, and what it reports back.
+struct ReparentCx<'r, 's, 't, 'c> {
+    source: TagStruct<'s>,
+    target: &'r mut TagStructMut<'t>,
+    /// The ordinary matcher's plan for this struct pair.
+    plan: &'r MatchPlan,
+    /// The struct's source path; issues are reported under it.
+    path: &'r str,
+    context: &'r mut ConversionContext<'c>,
+    /// Source keys a reparent placed or reported itself.
+    consumed: HashSet<String>,
+    /// Target fields a reparent filled that the plan counted as defaulted.
+    filled: usize,
+}
+
+const REPARENTS: &[Reparent] = &[
+    // Local animation payload.
+    Reparent {
+        group: Some("model_animation_graph"),
+        root_only: false,
+        run: |cx| {
+            if cx.path.contains("animations")
+                && cx
+                    .source
+                    .fields()
+                    .all(|field| !clean_field_key(field.name()).starts_with("shared animation data"))
+            {
+                let consumed = convert_local_animation_payload(cx.source, cx.target, cx.path, cx.context);
+                cx.consumed.extend(consumed);
+            }
+            Ok(())
+        },
+    },
+    // Weapon melee layout.
+    Reparent {
+        group: Some("weapon"),
+        root_only: true,
+        run: |cx| {
+            let consumed = convert_weapon_melee_layout(cx.source, cx.target, cx.context);
+            cx.consumed.extend(consumed);
+            Ok(())
+        },
+    },
+    // Effect looping sound layout.
+    Reparent {
+        group: Some("effect"),
+        root_only: true,
+        run: |cx| {
+            let consumed = convert_effect_looping_sound_layout(cx.source, cx.target, cx.context);
+            cx.consumed.extend(consumed);
+            Ok(())
+        },
+    },
+    // Legacy explicit function.
+    Reparent {
+        group: None,
+        root_only: false,
+        run: |cx| {
+            let consumed = report_legacy_explicit_function(cx.source, cx.target, cx.path, cx.context);
+            cx.consumed.extend(consumed);
+            Ok(())
+        },
+    },
+    // Vehicle physics types.
+    Reparent {
+        group: Some("vehicle"),
+        root_only: true,
+        run: |cx| {
+            let consumed = convert_vehicle_physics_types(cx.source, cx.target, cx.context);
+            cx.consumed.extend(consumed);
+            Ok(())
+        },
+    },
+    // H3 player responses to Reach companions.
+    Reparent {
+        group: Some("damage_effect"),
+        root_only: true,
+        run: |cx| {
+            let consumed =
+                convert_h3_player_responses_to_reach_companions(cx.source, cx.target, cx.context)?;
+            cx.consumed.extend(consumed);
+            Ok(())
+        },
+    },
+    // Last: it opens only source structs the plan left unmatched, and fills
+    // only target fields the plan left unmatched.
+    // Lift unmatched source structs.
+    Reparent {
+        group: None,
+        root_only: false,
+        run: |cx| {
+            let lifted = lift_unmatched_source_structs(cx.source, cx.target, cx.plan, cx.path, cx.context);
+            cx.consumed.extend(lifted.consumed);
+            cx.filled += lifted.filled;
+            Ok(())
+        },
+    },
+];
+
+/// Run every [`Reparent`] that applies to this struct. A refusal is the
+/// conversion's fatal error; the rest still run, as the walk does.
+fn run_reparents(root: bool, cx: &mut ReparentCx<'_, '_, '_, '_>) {
+    for reparent in REPARENTS {
+        if (reparent.root_only && !root)
+            || reparent
+                .group
+                .is_some_and(|group| !cx.context.group_name.eq_ignore_ascii_case(group))
+        {
+            continue;
+        }
+        if let Err(error) = (reparent.run)(cx) {
+            cx.context.fatal_error = Some(error);
+        }
+    }
 }
 
 /// What [`lift_unmatched_source_structs`] did.
