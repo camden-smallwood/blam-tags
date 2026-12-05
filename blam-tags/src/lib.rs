@@ -125,6 +125,8 @@ mod tag_writer;
 mod fast_hash;
 #[cfg(test)]
 pub(crate) mod test_kits;
+#[cfg(test)]
+mod panic_scan;
 
 // Both of these carry their own `//!` docs. An outer doc comment here would be
 // *merged* with those, and rustdoc then resolves the merged text against the
