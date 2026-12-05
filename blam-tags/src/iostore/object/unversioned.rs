@@ -18,7 +18,8 @@
 //! | [`super::property`] | one property value, by schema type |
 //! | [`super::structs`] | engine structs that serialize natively |
 //! | [`super::text`] | `FText` |
-//! | [`super::tails`] | each class's natively serialized tail |
+//! | [`super::tail_models`] | each class's natively serialized tail, as values |
+//! | [`super::tails`] | skip readers for the tail interiors no model writes |
 //! | [`super::export`] | a whole export, end to end |
 //! | [`super::reflect`] | schema recovered from package bytes |
 //! | [`crate::iostore::asset::mesh_sync`] | Campaign Evolved mesh-sync extraction |
@@ -30,8 +31,7 @@ pub use super::edit::{
 };
 pub use super::export::{
     read_export, read_export_in, read_export_struct, read_export_struct_len,
-    read_export_struct_len_in, read_export_with_trailer,
-    walk_export, TailStop, TailWalk,
+    read_export_struct_len_in,
     write_export, write_export_in, Export, ExportBlock, Trailer, UnreflectedBlock,
     NO_PROPERTY_BLOCK,
 };

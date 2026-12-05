@@ -25,7 +25,7 @@ around edits, and writes them into a mod container the game mounts.
 | `ce_package_rebuild` | package rebuilt from re-encoded exports | 103,867 / 103,867 |
 | `ce_edit_roundtrip` | an **edit** survives a rebuild | 32,742 / 32,742 |
 | `ce_insert_property` | an **absent** property added back | 58,575 / 58,575 |
-| `ce_tail_model_roundtrip` | a modeled tail reproduces its span | 126,158 / 126,158 |
+| `ce_tail_model_roundtrip` | a modeled tail reproduces its span | 126,158 / 126,158 (now the test `every_corpus_modeled_tail_round_trips`, run with `CE_PAKS` set) |
 | `ce_edit_to_container` | edit → package → `.utoc`/`.ucas`/`.pak` → read back | passes |
 
 All ten need a game install. `blam-tags/tests/ce_iostore_roundtrip.rs` runs the
@@ -472,7 +472,8 @@ Four deviations from §3 as written, each deliberate:
    directories. The helpers moved with their subsystem, but
    `read_class_native_tail` is still one 1,320-line `match`. Subdividing *that*
    means turning it into a dispatch table, which is a behaviour-adjacent change
-   and does not belong in a no-behaviour-change phase.
+   and does not belong in a no-behaviour-change phase. (Later removed outright:
+   it had no caller and duplicated `tail_models`.)
 4. **Two modules appeared that §3 did not predict**: `object/common.rs` (counts,
    bulk arrays, container-removal prefixes — shared by property values, native
    structs and tails alike) and `object/text.rs` (`FText`).
@@ -988,8 +989,8 @@ typed" they have to become real structs.
 ### 7.3 The unit of work is 64 arms, not 226 classes
 
 The inventory counts *classes with a tail*, which is the wrong unit for planning.
-A class contributes tail bytes only if `read_class_native_tail` has an arm for
-it; the default arm is `_ => {}`. So the 226 figure counts classes whose tails
+A class contributes tail bytes only if `read_class_native_tail` (since removed;
+`CLASSES_WITH_OWN_TAIL` keeps its list) had an arm for it; the default arm is `_ => {}`. So the 226 figure counts classes whose tails
 come from their **base** classes — a `StaticMeshActor` has a tail because
 `AActor` and `UObject` do, not because it has one of its own.
 

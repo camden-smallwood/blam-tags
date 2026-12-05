@@ -1,20 +1,21 @@
 //! Class tails as *models* rather than retained spans.
 //!
-//! [`super::tails`] already walks every tail exactly — that is what makes the
-//! coverage matrix account for all 1,153,838 exports — but it walks them as a
-//! *skipper*, keeping nothing. So an export round-trips only because its tail is
-//! copied through verbatim. This module is the other half: the same layout,
-//! decoded into values and written back out of them.
+//! An export round-trips because [`super::export`] keeps its tail verbatim.
+//! This module is the other half: the same bytes decoded into values and
+//! written back out of them. (A skip-only walker over the same layouts used to
+//! live in [`super::tails`]; it duplicated these models and had no caller, so
+//! it was removed and only the skip readers the models call remain there.)
 //!
 //! It is the same transformation Phase 1 applied to property values, and it is
 //! done **one class at a time, on demand**. Each conversion is verifiable in a
 //! way a new format model normally is not: the bytes it must reproduce are
 //! already there, so a model is checked against the span it would replace
 //! rather than against anyone's reading of the engine. The corpus counts quoted
-//! in this module come from the `ce_tail_model_roundtrip` example, which has
-//! since been removed: they are a historical measurement, not a gate that still
-//! runs. What runs is `every_fixture_modeled_tail_round_trips` in
-//! `tests/ce_iostore_roundtrip.rs`, over the committed fixtures.
+//! in this module come from the `ce_tail_model_roundtrip` example, since
+//! removed. Its gate is now `every_corpus_modeled_tail_round_trips` in
+//! `tests/ce_iostore_roundtrip.rs`, which runs when `CE_PAKS` names an install;
+//! in CI, `every_fixture_modeled_tail_round_trips` runs it over the committed
+//! fixtures, and two damaged-tail cases check that the gate can fail.
 //!
 //! `ce_tail_census` says where the bytes are, and two orderings fall out of it:
 //! a few classes hold most of the 4.77 GiB, while `StaticMeshComponent` and
@@ -26,7 +27,8 @@
 //! That conversion is finished, including the four this note used to name as
 //! outstanding — `StaticMesh` (Nanite), `SkeletalMesh`, `AnimSequence` (ACL)
 //! and `GeometryCollection`. The full set of modeled classes and families is
-//! the dispatch in `roundtrip_tail_exact` (with `COMPOSED_TAILS`); every one
+//! the dispatch tables `CLASS_TAILS`, `FAMILY_TAILS` and [`COMPOSED_TAILS`];
+//! every one
 //! reads its whole tail into a typed model and writes the same bytes back.
 //! [`MODELED_TAILS`] is a partial list of the headline classes, not that set.
 //!
@@ -95,9 +97,10 @@
 
 use anyhow::{Context, Result, bail};
 
-use super::archive::{Ar, Reader};
+use super::archive::{Ar, Reader, Writer};
 use super::block::{flattened_schema, read_struct, write_block};
 use super::common::{bulk_entry, read_bulk_array};
+pub use super::common::{BulkArray, WeightedRandomSampler};
 use super::limits::MAX_NATIVE_COUNT;
 use super::ue_struct::{
     Box3d, Box3f, BoxSphereBounds, BspSurf, ClothBufferIndexMapping, ClothingSectionData,
@@ -114,52 +117,6 @@ use super::ue_struct::{
 use super::usmap::Usmap;
 use super::value::{FName, FStr, PropValue, PropertyBlock};
 
-/// A `TArray` written with `BulkSerialize`: element size, count, then
-/// `count × size` blittable bytes.
-#[derive(Debug, Clone, PartialEq)]
-/// Mirrors `TArray::BulkSerialize` (Array.h).
-pub struct BulkArray {
-    pub element_size: i32,
-    pub data: Vec<u8>,
-}
-
-impl BulkArray {
-    fn read(r: &mut Reader, what: &str) -> Result<Self> {
-        let at = r.o;
-        let element_size =
-            r.b.get(at..at + 4)
-                .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
-        let count = read_bulk_array(r, what)?;
-        let element_size = element_size.unwrap_or(0);
-        // `read_bulk_array` has already validated and consumed the whole run;
-        // take the payload back out of the span it covered.
-        let data_start = at + 8;
-        let data_len = count * element_size.max(0) as usize;
-        Ok(BulkArray {
-            element_size,
-            data: r.b[data_start..data_start + data_len].to_vec(),
-        })
-    }
-
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        if self.element_size > 0 && !self.data.len().is_multiple_of(self.element_size as usize) {
-            bail!(
-                "bulk array of {}-byte elements has {} bytes, not a whole number of elements",
-                self.element_size,
-                self.data.len()
-            );
-        }
-        ar.i32(&mut self.element_size.to_owned())?;
-        let count = if self.element_size > 0 {
-            (self.data.len() / self.element_size as usize) as i32
-        } else {
-            0
-        };
-        ar.i32(&mut count.to_owned())?;
-        let n = self.data.len();
-        ar.put_bytes(&self.data, n)
-    }
-}
 
 /// An `FColorVertexBuffer` inside a component's per-LOD override colours.
 #[derive(Debug, Clone, PartialEq)]
@@ -334,8 +291,7 @@ pub struct StaticMeshComponentChainTail {
 }
 
 /// Whether `USceneComponent` writes anything, as far as the export's own
-/// property block can tell. Mirrors the condition in
-/// [`super::tails::read_class_native_tail`].
+/// property block can tell.
 ///
 /// A heuristic, not the engine's test. UE 5.5.4 `USceneComponent::Serialize`
 /// (SceneComponent.cpp:3573) gates on the live `bComputeBoundsOnceForGame`,
@@ -766,8 +722,7 @@ impl TailContext<'_> {
 }
 
 /// `UObject::IsTemplate()` on an export's raw `object_flags`:
-/// `RF_ClassDefaultObject | RF_ArchetypeObject`. Shared by the model and the
-/// tail walker, which both have to agree on which tails are conditional.
+/// `RF_ClassDefaultObject | RF_ArchetypeObject`.
 pub(super) fn is_template_flags(object_flags: u32) -> bool {
     const RF_CLASS_DEFAULT_OBJECT: u32 = 0x10;
     const RF_ARCHETYPE_OBJECT: u32 = 0x20;
@@ -1371,46 +1326,6 @@ impl VirtualTextureBuiltData {
     }
 }
 
-/// An `FWeightedRandomSampler`: two float arrays and a total weight.
-#[derive(Debug, Clone, PartialEq)]
-/// Mirrors `FWeightedRandomSampler` (WeightedRandomSampler.h).
-pub struct WeightedRandomSampler {
-    pub prob: Vec<f32>,
-    pub alias: Vec<i32>,
-    pub total_weight: f32,
-}
-
-impl WeightedRandomSampler {
-    fn read(r: &mut Reader) -> Result<Self> {
-        let n = {
-            let n = r.i32()?;
-            super::limits::bounded(n, MAX_NATIVE_COUNT, "sampler prob", r.o - 4)?
-        };
-        let prob = (0..n).map(|_| r.f32()).collect::<Result<Vec<_>>>()?;
-        let n = {
-            let n = r.i32()?;
-            super::limits::bounded(n, MAX_NATIVE_COUNT, "sampler alias", r.o - 4)?
-        };
-        let alias = (0..n).map(|_| r.i32()).collect::<Result<Vec<_>>>()?;
-        Ok(WeightedRandomSampler {
-            prob,
-            alias,
-            total_weight: r.f32()?,
-        })
-    }
-
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut (self.prob.len() as i32))?;
-        for v in &self.prob {
-            ar.f32(&mut v.to_owned())?;
-        }
-        ar.i32(&mut (self.alias.len() as i32))?;
-        for v in &self.alias {
-            ar.i32(&mut v.to_owned())?;
-        }
-        ar.f32(&mut self.total_weight.to_owned())
-    }
-}
 
 /// An `FRawStaticIndexBuffer`: a 32-bit flag, the indices as a bulk array, and
 /// the "should expand to 32 bit" flag.
@@ -3863,9 +3778,8 @@ impl ShaderMap {
             p.serialize(r)?;
             p
         };
-        // Bounded by the bytes actually left, as the walker bounds it: `take`
-        // slices before anything is copied, so a flat ceiling only made the
-        // model refuse images the walker accepts.
+        // Bounded by the bytes actually left: `take` slices before anything
+        // is copied, so a flat ceiling only refused images that are real.
         let n = {
             let n = r.i32()?;
             usize::try_from(n)
@@ -4932,7 +4846,7 @@ impl DnaAssetTail {
         let start = r.o;
         // The behaviour stream usually carries its own size. When it does not,
         // its end is wherever a *second* stream begins that closes the export
-        // exactly — the same search the walker does.
+        // exactly.
         let split = match dna_stream_end(r.b, r.o)? {
             Some(end) => end,
             None => {
@@ -6138,7 +6052,7 @@ pub struct MaterialChainTail {
 }
 
 /// Whether an instance writes inline shader maps, which only the property block
-/// knows. Mirrors the condition in [`super::tails::read_class_native_tail`].
+/// knows.
 fn has_static_permutation(block: &PropertyBlock) -> bool {
     matches!(
         block.get("bHasStaticPermutationResource"),
@@ -6268,10 +6182,11 @@ pub fn parse_texture_chain_tail(
 
 /// Headline classes whose whole tail chain this module models.
 ///
-/// Not the complete set: `roundtrip_tail_exact` also models `GeometryCollection`,
-/// the struct/class chains, the Niagara, PCG and sound classes and every
-/// `COMPOSED_TAILS` key, among others. A gate that enumerated only this list
-/// would skip them; derive the set from the dispatch instead.
+/// Not the complete set: the dispatch also models `GeometryCollection`, the
+/// struct/class chains, the Niagara, PCG and sound classes and every
+/// [`COMPOSED_TAILS`] key, among others (`CLASS_TAILS` and `FAMILY_TAILS`). A
+/// gate that enumerated only this list would skip them; ask [`roundtrip_tail`]
+/// instead. Every entry here is a `CLASS_TAILS` row (tested).
 pub const MODELED_TAILS: &[&str] = &[
     "StaticMeshComponent",
     "InstancedStaticMeshComponent",
@@ -6331,8 +6246,238 @@ pub fn roundtrip_tail(
     }
 }
 
-/// [`roundtrip_tail`] without the ancestor fallback: dispatch on this exact
-/// class name, then on its tail-owner family key.
+/// What a class tail is read and written against besides its own bytes.
+#[derive(Clone, Copy)]
+struct TailInput<'a> {
+    /// The class the dispatch matched: the export's own, or its nearest
+    /// tail-owning ancestor when [`roundtrip_tail`] falls back to it. Some
+    /// models branch on it (a texture's mip flag, a material instance).
+    class: &'a str,
+    /// The export's property block. Several tails' shapes depend on it.
+    block: &'a PropertyBlock,
+    ctx: TailContext<'a>,
+}
+
+/// A class tail decoded into a typed value that writes the same bytes back.
+///
+/// Implemented by each model whose read and write take the same inputs, so its
+/// row in [`CLASS_TAILS`]/[`FAMILY_TAILS`] is just `roundtrip::<Model>` and
+/// the read → check-every-byte-consumed → write sequence lives once, in
+/// [`roundtrip_with`].
+trait TailModel: Sized {
+    fn read_tail(r: &mut Reader, input: &TailInput) -> Result<Self>;
+    fn write_tail(&self, w: &mut Writer, input: &TailInput) -> Result<()>;
+}
+
+/// A model's round trip: decode `tail`, require that every byte was consumed,
+/// and write the value back.
+fn roundtrip<M: TailModel>(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    roundtrip_with(tail, names, input.ctx, |r| M::read_tail(r, input), |m, w| m.write_tail(w, input))
+}
+
+/// [`roundtrip`] with the read and write given directly, for a model whose
+/// read takes an argument the dispatch fixes per row.
+fn roundtrip_with<T>(
+    tail: &[u8],
+    names: &[String],
+    ctx: TailContext,
+    read: impl FnOnce(&mut Reader) -> Result<T>,
+    write: impl FnOnce(&T, &mut Writer) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut r = reader(tail, names, ctx);
+    let modeled = read(&mut r)?;
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    write(&modeled, &mut w)?;
+    Ok(w.into_bytes())
+}
+
+/// A model that stopped short of its span has not modeled the tail.
+fn consumed_all(r: &Reader, tail: &[u8]) -> Result<()> {
+    if r.o != tail.len() {
+        bail!("model consumed {} of {} tail bytes", r.o, tail.len());
+    }
+    Ok(())
+}
+
+/// A chain written base first: each class's tail follows its base's.
+impl<A: TailModel, B: TailModel> TailModel for (A, B) {
+    fn read_tail(r: &mut Reader, input: &TailInput) -> Result<Self> {
+        Ok((A::read_tail(r, input)?, B::read_tail(r, input)?))
+    }
+    fn write_tail(&self, w: &mut Writer, input: &TailInput) -> Result<()> {
+        self.0.write_tail(w, input)?;
+        self.1.write_tail(w, input)
+    }
+}
+
+impl<A: TailModel, B: TailModel, C: TailModel> TailModel for (A, B, C) {
+    fn read_tail(r: &mut Reader, input: &TailInput) -> Result<Self> {
+        Ok((A::read_tail(r, input)?, B::read_tail(r, input)?, C::read_tail(r, input)?))
+    }
+    fn write_tail(&self, w: &mut Writer, input: &TailInput) -> Result<()> {
+        self.0.write_tail(w, input)?;
+        self.1.write_tail(w, input)?;
+        self.2.write_tail(w, input)
+    }
+}
+
+/// `impl TailModel` for models whose read and write take the same few inputs.
+/// The two expressions see the reader or writer, the input and (for the
+/// write) the model under the names given.
+macro_rules! tail_model {
+    ($ty:ty, |$r:ident, $i:ident| $read:expr, |$m:ident, $w:ident, $wi:ident| $write:expr) => {
+        impl TailModel for $ty {
+            fn read_tail($r: &mut Reader, $i: &TailInput) -> Result<Self> {
+                $read
+            }
+            fn write_tail(&self, $w: &mut Writer, $wi: &TailInput) -> Result<()> {
+                let $m = self;
+                $write
+            }
+        }
+    };
+}
+
+tail_model!(StaticMeshComponentChainTail, |r, i| Self::read(r, i.block), |m, w, i| m.write(w, i.block));
+tail_model!(SceneComponentChainTail, |r, i| Self::read(r, i.block), |m, w, i| m.write(w, i.block));
+// Only the hierarchical classes write the cluster tree, so the class decides.
+tail_model!(
+    InstancedStaticMeshComponentChainTail,
+    |r, i| Self::read(r, i.block, is_hierarchical(i.class)),
+    |m, w, i| m.write(w, i.block)
+);
+// A `UMaterial` always writes inline shader maps; an instance writes its own
+// cache first and defers to the property block.
+tail_model!(
+    MaterialChainTail,
+    |r, i| Self::read(r, i.block, i.ctx, i.class != "Material"),
+    |m, w, i| m.write(w, i.block, i.ctx)
+);
+tail_model!(SkeletalMeshTail, |r, i| Self::read(r, i.block, i.ctx), |m, w, i| m.write(w, i.block));
+tail_model!(AkAudioEventTail, |r, i| Self::read(r, i.ctx), |m, w, i| m.write(w, i.ctx));
+tail_model!(SoundWaveTail, |r, i| Self::read(r, i.ctx), |m, w, i| m.write(w, i.ctx));
+tail_model!(StaticMeshTail, |r, i| Self::read(r, i.ctx), |m, w, _i| m.write(w));
+tail_model!(BodySetupTail, |r, i| Self::read(r, i.ctx), |m, w, _i| m.write(w));
+tail_model!(ActorTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(ModelTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(LevelTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(AnimSequenceChainTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(DnaAssetTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(MorphTargetTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(ModelComponentTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(SkeletonTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(StructTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(FunctionTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(ClassTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(BlueprintGeneratedClassTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+tail_model!(GeometryCollectionTail, |r, _i| Self::read(r), |m, w, _i| m.write(w));
+
+/// The texture chain. `UTexture2D` alone writes a `bSerializeMipData` flag;
+/// the other cooked texture shapes call the shared serializer directly.
+/// `UTextureLightProfile` *derives* from `UTexture2D`, so it writes the flag
+/// too — treating it as a sibling of `UTextureCube` desynced all 7 of them.
+fn texture_chain_tail<const DERIVES_FROM_TEXTURE_2D: bool>(
+    tail: &[u8],
+    names: &[String],
+    input: &TailInput,
+) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    roundtrip_with(
+        tail,
+        names,
+        ctx,
+        |r| TextureChainTail::read(r, ctx, DERIVES_FROM_TEXTURE_2D),
+        |m, w| m.write(w),
+    )
+}
+
+/// One row of the dispatch: a class name or family key, and its round trip.
+type TailRoundTrip = fn(&[u8], &[String], &TailInput) -> Result<Vec<u8>>;
+
+/// Tails matched by the class's own name, tried first.
+const CLASS_TAILS: &[(&str, TailRoundTrip)] = &[
+    ("AnimInstance", anim_instance_tail),
+    ("StaticMeshComponent", roundtrip::<StaticMeshComponentChainTail>),
+    ("InstancedStaticMeshComponent", roundtrip::<InstancedStaticMeshComponentChainTail>),
+    ("FoliageInstancedStaticMeshComponent", roundtrip::<InstancedStaticMeshComponentChainTail>),
+    ("HLODInstancedStaticMeshComponent", roundtrip::<InstancedStaticMeshComponentChainTail>),
+    ("HierarchicalInstancedStaticMeshComponent", roundtrip::<InstancedStaticMeshComponentChainTail>),
+    ("Texture2D", texture_chain_tail::<true>),
+    ("TextureLightProfile", texture_chain_tail::<true>),
+    ("TextureCube", texture_chain_tail::<false>),
+    ("VolumeTexture", texture_chain_tail::<false>),
+    ("Texture2DArray", texture_chain_tail::<false>),
+    // `MaterialInstance` is listed for the ancestor fallback: any instance
+    // class without its own name resolves to it, and the tail is the same.
+    ("Material", roundtrip::<MaterialChainTail>),
+    ("MaterialInstance", roundtrip::<MaterialChainTail>),
+    ("MaterialInstanceConstant", roundtrip::<MaterialChainTail>),
+    ("LandscapeMaterialInstanceConstant", roundtrip::<MaterialChainTail>),
+    ("MaterialInstanceDynamic", roundtrip::<MaterialChainTail>),
+    // `AStaticMeshActor` adds nothing of its own; its whole tail is `AActor`'s.
+    ("StaticMeshActor", roundtrip::<ActorTail>),
+    ("AkAudioEvent", roundtrip::<AkAudioEventTail>),
+    ("Model", roundtrip::<ModelTail>),
+    ("Level", roundtrip::<LevelTail>),
+    ("AnimSequence", roundtrip::<AnimSequenceChainTail>),
+    ("DNAAsset", roundtrip::<DnaAssetTail>),
+    ("SkeletalMesh", roundtrip::<SkeletalMeshTail>),
+    ("StaticMesh", roundtrip::<StaticMeshTail>),
+    ("RigVM", rigvm_span),
+    ("RigHierarchy", rig_hierarchy_span),
+    ("BodySetup", roundtrip::<BodySetupTail>),
+];
+
+/// Tails matched by *chain* rather than by name: the key is
+/// [`tail_owners`] joined with `+`, most-derived first. A class that appends
+/// nothing of its own has exactly its ancestors' tail, and most of the long
+/// tail is that — 49 actor subclasses and 42 scene-component subclasses in the
+/// corpus, 242,647 exports between them, none of which needs a row naming it.
+/// Keys not here are looked up in [`COMPOSED_TAILS`].
+const FAMILY_TAILS: &[(&str, TailRoundTrip)] = &[
+    ("LandscapeComponent+SceneComponent+ActorComponent", landscape_component_tail),
+    ("LandscapeHeightfieldCollisionComponent+SceneComponent+ActorComponent", landscape_collision_tail),
+    ("PCGMetadata", pcg_metadata_tail),
+    ("DataTable", data_table_tail),
+    ("StringTable", string_table_tail),
+    ("UserDefinedStruct+ScriptStruct+Struct", user_defined_struct_tail),
+    ("MorphTarget", roundtrip::<MorphTargetTail>),
+    ("SoundWave", roundtrip::<SoundWaveTail>),
+    ("ModelComponent+SceneComponent+ActorComponent", roundtrip::<(SceneComponentChainTail, ModelComponentTail)>),
+    ("Skeleton", roundtrip::<SkeletonTail>),
+    ("RecastNavMesh+Actor", recast_nav_mesh_tail),
+    ("PCGLandscapeCache", pcg_landscape_cache_tail),
+    ("InstancedFoliageActor+Actor", instanced_foliage_actor_tail),
+    ("ComputeGraph", compute_graph_tail),
+    ("DynamicMesh", dynamic_mesh_span),
+    ("Struct", roundtrip::<StructTail>),
+    ("Function+Struct", roundtrip::<(StructTail, FunctionTail)>),
+    ("ScriptStruct+Struct", script_struct_tail),
+    ("Class+Struct", roundtrip::<(StructTail, ClassTail)>),
+    (
+        "BlueprintGeneratedClass+Class+Struct",
+        roundtrip::<(StructTail, ClassTail, BlueprintGeneratedClassTail)>,
+    ),
+    ("ControlRigBlueprintGeneratedClass+BlueprintGeneratedClass+Class+Struct", control_rig_class_tail),
+    ("RigVMMemoryStorageGeneratorClass+Class+Struct", rigvm_memory_storage_class_tail),
+    // Subclasses of `UStaticMeshComponent` that add nothing of their own.
+    ("StaticMeshComponent+SceneComponent+ActorComponent", roundtrip::<StaticMeshComponentChainTail>),
+    ("GeometryCollection", roundtrip::<GeometryCollectionTail>),
+    ("NiagaraScript", niagara_script_tail),
+    ("NiagaraSystem", niagara_system_tail),
+    ("VectorFieldStatic", vector_field_static_tail),
+    ("WorldPartitionRuntimeCellData", world_partition_cell_data_tail),
+    // `USkeletalBodySetup` adds nothing over `UBodySetup`.
+    ("BodySetup", roundtrip::<BodySetupTail>),
+    ("Actor", roundtrip::<ActorTail>),
+    ("SceneComponent+ActorComponent", roundtrip::<SceneComponentChainTail>),
+    ("Texture2D+Texture", texture_chain_tail::<true>),
+];
+
+/// [`roundtrip_tail`] without the ancestor fallback: look the class up in
+/// [`CLASS_TAILS`], then its tail-owner family key in [`FAMILY_TAILS`] and
+/// [`COMPOSED_TAILS`].
 fn roundtrip_tail_exact(
     class: &str,
     tail: &[u8],
@@ -6340,960 +6485,656 @@ fn roundtrip_tail_exact(
     block: &PropertyBlock,
     ctx: TailContext,
 ) -> Option<Result<Vec<u8>>> {
-    match class {
-        // `UAnimInstance`'s CDO tail. See `UnknownSchemaTail` for what this is
-        // and, more usefully, what it is not.
-        "AnimInstance" => Some((|| {
-            let modeled = UnknownSchemaTail::read(tail)?;
-            let out = modeled.write();
-            if out.len() != tail.len() {
-                bail!("model produced {} of {} tail bytes", out.len(), tail.len());
-            }
-            Ok(out)
-        })()),
-        "StaticMeshComponent" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled = StaticMeshComponentChainTail::read(&mut r, block)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w, block)?;
-            Ok(w.into_bytes())
-        })()),
-        "InstancedStaticMeshComponent"
-        | "FoliageInstancedStaticMeshComponent"
-        | "HLODInstancedStaticMeshComponent"
-        | "HierarchicalInstancedStaticMeshComponent" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled =
-                InstancedStaticMeshComponentChainTail::read(&mut r, block, is_hierarchical(class))?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w, block)?;
-            Ok(w.into_bytes())
-        })()),
-        // `UTexture2D` alone writes a `bSerializeMipData` flag; the other cooked
-        // texture shapes call the shared serializer directly. `UTextureLightProfile`
-        // *derives* from `UTexture2D`, so it writes the flag too — treating it as
-        // a sibling of `UTextureCube` desynced all 7 of them.
-        "Texture2D"
-        | "TextureCube"
-        | "VolumeTexture"
-        | "Texture2DArray"
-        | "TextureLightProfile" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let derives_from_texture_2d = matches!(class, "Texture2D" | "TextureLightProfile");
-            let modeled = TextureChainTail::read(&mut r, ctx, derives_from_texture_2d)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w)?;
-            Ok(w.into_bytes())
-        })()),
-        // `UMaterial` always writes inline shader maps; a `UMaterialInstance`
-        // writes its own cache first and defers to the property block.
-        // `MaterialInstance` is listed for the ancestor fallback: any instance
-        // class without its own name resolves to it, and the tail is the same.
-        "Material"
-        | "MaterialInstance"
-        | "MaterialInstanceConstant"
-        | "LandscapeMaterialInstanceConstant"
-        | "MaterialInstanceDynamic" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let is_instance = class != "Material";
-            let modeled = MaterialChainTail::read(&mut r, block, ctx, is_instance)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w, block, ctx)?;
-            Ok(w.into_bytes())
-        })()),
-        // `AStaticMeshActor` adds nothing of its own; its whole tail is `AActor`'s.
-        "StaticMeshActor" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled = ActorTail::read(&mut r)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w)?;
-            Ok(w.into_bytes())
-        })()),
-        "AkAudioEvent" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled = AkAudioEventTail::read(&mut r, ctx)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w, ctx)?;
-            Ok(w.into_bytes())
-        })()),
-        "Model" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled = ModelTail::read(&mut r)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w)?;
-            Ok(w.into_bytes())
-        })()),
-        "Level" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled = LevelTail::read(&mut r)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w)?;
-            Ok(w.into_bytes())
-        })()),
-        "AnimSequence" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled = AnimSequenceChainTail::read(&mut r)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w)?;
-            Ok(w.into_bytes())
-        })()),
-        "DNAAsset" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled = DnaAssetTail::read(&mut r)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w)?;
-            Ok(w.into_bytes())
-        })()),
-        "SkeletalMesh" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled = SkeletalMeshTail::read(&mut r, block, ctx)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w, block)?;
-            Ok(w.into_bytes())
-        })()),
-        "StaticMesh" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled = StaticMeshTail::read(&mut r, ctx)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w)?;
-            Ok(w.into_bytes())
-        })()),
-        // `URigVM` and `URigHierarchy` override `Serialize` and deliberately do
-        // *not* call up, so their export is entirely their own format with no
-        // property block ahead of it. Both have a reader and neither has a
-        // writer, so the run stays whole — but it is now *checked*: the reader
-        // must land exactly on the end.
-        "RigVM" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            super::tails::read_rigvm(&mut r, ctx.usmap)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            Ok(tail.to_vec())
-        })()),
-        "RigHierarchy" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            super::tails::read_rig_hierarchy(&mut r)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            Ok(tail.to_vec())
-        })()),
-        "BodySetup" => Some((|| {
-            let mut r = reader(tail, names, ctx);
-            let modeled = BodySetupTail::read(&mut r, ctx)?;
-            if r.o != tail.len() {
-                bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-            }
-            let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-            modeled.write(&mut w)?;
-            Ok(w.into_bytes())
-        })()),
-        // Anything else: decide by *chain* rather than by name. A class that
-        // appends nothing of its own has exactly its ancestors' tail, and most
-        // of the long tail is that — 49 actor subclasses and 42 scene-component
-        // subclasses in this corpus, 242,647 exports between them, none of which
-        // needs a model naming it.
-        class => match owner_key(class, ctx.usmap).as_str() {
-            // A landscape component's own data sits after the scene-component
-            // layers, so the chain has to be read whole.
-            "LandscapeComponent+SceneComponent+ActorComponent" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let base = SceneComponentChainTail::read(&mut r, block)?;
-                let num_elements = r.i32()?;
-                let n = bounded_count(r.i32()?, "grass weight offsets", r.o - 4)?;
-                let grass_weight_offsets: Vec<GrassWeightOffset> =
-                    read_vec(&mut r, "grass weight offsets", n)?;
-                let n = {
-                    let n = r.i32()?;
-                    super::limits::bounded(n, MAX_NATIVE_COUNT, "HeightWeightData", r.o - 4)?
-                };
-                let own = LandscapeComponentTail {
-                    num_elements,
-                    grass_weight_offsets,
-                    height_weight_data: r.take(n)?.to_vec(),
-                    cooked: r.u32()?,
-                };
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                base.write(&mut w, block)?;
-                w.i32(&mut own.num_elements.to_owned())?;
-                write_vec(&mut w, &own.grass_weight_offsets)?;
-                w.i32(&mut (own.height_weight_data.len() as i32))?;
-                let n = own.height_weight_data.len();
-                w.put_bytes(&own.height_weight_data, n)?;
-                w.u32(&mut own.cooked.to_owned())?;
-                Ok(w.into_bytes())
-            })()),
-            "LandscapeHeightfieldCollisionComponent+SceneComponent+ActorComponent" => {
-                Some((|| {
-                    let mut r = reader(tail, names, ctx);
-                    let base = SceneComponentChainTail::read(&mut r, block)?;
-                    let own = LandscapeCollisionTail {
-                        cooked_collision_data: (r.u32()? != 0)
-                            .then(|| BulkArray::read(&mut r, "CookedCollisionData"))
-                            .transpose()?,
-                    };
-                    if r.o != tail.len() {
-                        bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                    }
-                    let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                    base.write(&mut w, block)?;
-                    match &own.cooked_collision_data {
-                        Some(d) => {
-                            w.u32(&mut 1)?;
-                            d.write(&mut w)?;
-                        }
-                        None => w.u32(&mut 0)?,
-                    }
-                    Ok(w.into_bytes())
-                })())
-            }
-            // `UPCGMetadata`: attributes whose value width is decided by an
-            // `EPCGMetadataTypes` id, with strings and soft paths carrying their
-            // own lengths. Note a soft path here goes through
-            // `FSoftObjectPath::Serialize` — two `FName`s and an `FString` — not
-            // the three-`FName` form the unversioned property reader uses.
-            "PCGMetadata" => Some((|| {
-                use super::tails::{pcg_array_element_size, pcg_value_size};
-                let mut r = reader(tail, names, ctx);
-                let n = {
-                    let n = r.i32()?;
-                    super::limits::bounded(n, MAX_NATIVE_COUNT, "PCG attributes", r.o - 4)?
-                };
-                let mut attrs = Vec::with_capacity(n.min(1024));
-                for _ in 0..n {
-                    let name = r.fname()?;
-                    let type_id = r.i32()?;
-                    let n = bounded_count(r.i32()?, "EntryToValueKeyMap", r.o - 4)?;
-                    let entries: Vec<EntryToValueKey> = read_vec(&mut r, "EntryToValueKeyMap", n)?;
-                    let parent = r.i32()?;
-                    let name2 = r.fname()?;
-                    let attribute_id = r.i32()?;
-                    let count = {
-                        let c = r.i32()?;
-                        super::limits::bounded(c, MAX_NATIVE_COUNT, "PCG values", r.o - 4)?
-                    };
-                    // `Values` then a single `DefaultValue`, both of that type.
-                    let values: Vec<Vec<u8>> = match pcg_value_size(type_id) {
-                        Some(size) => {
-                            let elem = pcg_array_element_size(type_id).unwrap_or(size);
-                            let mut v = Vec::with_capacity(count.min(4096) + 1);
-                            for _ in 0..count {
-                                v.push(r.take(elem)?.to_vec());
-                            }
-                            v.push(r.take(size)?.to_vec());
-                            v
-                        }
-                        None if type_id == 9 => {
-                            let mut v = Vec::with_capacity(count.min(4096) + 1);
-                            for _ in 0..=count {
-                                let at = r.o;
-                                r.fstring()?;
-                                v.push(r.b[at..r.o].to_vec());
-                            }
-                            v
-                        }
-                        None if type_id == 13 || type_id == 14 => {
-                            let mut v = Vec::with_capacity(count.min(4096) + 1);
-                            for _ in 0..=count {
-                                let at = r.o;
-                                r.take(16)?;
-                                r.fstring()?;
-                                v.push(r.b[at..r.o].to_vec());
-                            }
-                            v
-                        }
-                        None => bail!("unmodeled EPCGMetadataTypes id {type_id} @ {}", r.o),
-                    };
-                    attrs.push((
-                        name,
-                        type_id,
-                        entries,
-                        parent,
-                        name2,
-                        attribute_id,
-                        count,
-                        values,
-                    ));
-                }
-                // `ParentKeys` closes the metadata — an `int64` per entry.
-                // `FPCGMetadataEntryKey` is an `int64`.
-                let n = bounded_count(r.i32()?, "ParentKeys", r.o - 4)?;
-                let parent_keys: Vec<i64> = (0..n)
-                    .map(|_| r.u64().map(|v| v as i64))
-                    .collect::<Result<_>>()?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                w.i32(&mut (attrs.len() as i32))?;
-                for (name, type_id, entries, parent, name2, attribute_id, count, values) in &attrs {
-                    w.fname(&mut name.clone())?;
-                    w.i32(&mut type_id.to_owned())?;
-                    write_vec(&mut w, entries)?;
-                    w.i32(&mut parent.to_owned())?;
-                    w.fname(&mut name2.clone())?;
-                    w.i32(&mut attribute_id.to_owned())?;
-                    w.i32(&mut (*count as i32))?;
-                    for v in values {
-                        let n = v.len();
-                        w.put_bytes(v, n)?;
-                    }
-                }
-                w.i32(&mut (parent_keys.len() as i32))?;
-                for k in &parent_keys {
-                    w.u64(&mut (*k as u64))?;
-                }
-                Ok(w.into_bytes())
-            })()),
-            // A `UDataTable`'s rows are instances of a row struct named by a
-            // *property*, and that struct usually lives in another package —
-            // hence the resolver. Both directions need it.
-            "DataTable" => Some((|| {
-                let Some(resolver) = ctx.resolver else {
-                    bail!("a data table's row struct needs a package resolver")
-                };
-                let Some(PropValue::Object(row_ref)) = block.get("RowStruct") else {
-                    bail!("data table has no RowStruct property")
-                };
-                let row_struct = resolver
-                    .struct_name(*row_ref)
-                    .with_context(|| format!("cannot resolve RowStruct {row_ref}"))?;
-                let mut r = Reader::with_ctx(
-                    tail,
-                    names,
-                    &super::archive::ExportContext {
-                        bulk_data: &[],
-                        resolver: Some(resolver),
-                    },
-                );
-                let n = {
-                    let n = r.i32()?;
-                    super::limits::bounded(n, MAX_NATIVE_COUNT, "DataTable rows", r.o - 4)?
-                };
-                let mut rows = Vec::with_capacity(n.min(4096));
-                for i in 0..n {
-                    let key = r.fname()?;
-                    let row = read_struct(&mut r, &row_struct, ctx.usmap, 0)
-                        .with_context(|| format!("row {i}"))?;
-                    rows.push((key, row));
-                }
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                w.i32(&mut (rows.len() as i32))?;
-                // The rows were read here and are not needed afterwards, so
-                // they are moved into the writer rather than cloned per row.
-                let row_type = super::usmap::PropertyType::Struct(row_struct);
-                for (mut key, row) in rows {
-                    w.fname(&mut key)?;
-                    super::property::write_value(
-                        &mut w,
-                        &row_type,
-                        &PropValue::Struct(row),
-                        false,
-                        ctx.usmap,
-                    )?;
-                }
-                Ok(w.into_bytes())
-            })()),
-            "StringTable" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let mut namespace = r.fstring()?;
-                let n = {
-                    let n = r.i32()?;
-                    super::limits::bounded(n, MAX_NATIVE_COUNT, "StringTable entries", r.o - 4)?
-                };
-                let mut entries = Vec::with_capacity(n.min(4096));
-                for _ in 0..n {
-                    entries.push((r.fstring()?, r.fstring()?));
-                }
-                let n = {
-                    let n = r.i32()?;
-                    super::limits::bounded(n, MAX_NATIVE_COUNT, "meta-data keys", r.o - 4)?
-                };
-                let mut meta = Vec::with_capacity(n.min(4096));
-                for _ in 0..n {
-                    let key = r.fstring()?;
-                    let m = {
-                        let m = r.i32()?;
-                        super::limits::bounded(m, MAX_NATIVE_COUNT, "meta-data entries", r.o - 4)?
-                    };
-                    let mut vals = Vec::with_capacity(m.min(64));
-                    for _ in 0..m {
-                        vals.push((r.fname()?, r.fstring()?));
-                    }
-                    meta.push((key, vals));
-                }
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                w.fstring(&mut namespace)?;
-                w.i32(&mut (entries.len() as i32))?;
-                for (k, v) in &entries {
-                    w.fstring(&mut k.clone())?;
-                    w.fstring(&mut v.clone())?;
-                }
-                w.i32(&mut (meta.len() as i32))?;
-                for (k, vals) in &meta {
-                    w.fstring(&mut k.clone())?;
-                    w.i32(&mut (vals.len() as i32))?;
-                    for (id, v) in vals {
-                        w.fname(&mut id.clone())?;
-                        w.fstring(&mut v.clone())?;
-                    }
-                }
-                Ok(w.into_bytes())
-            })()),
-            // A `UUserDefinedStruct` writes its default values against the very
-            // field chain `UStruct` just read, so the two cannot be separated.
-            // A class-default object writes none at all, which shows up as the
-            // tail simply ending.
-            "UserDefinedStruct+ScriptStruct+Struct" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let base = StructTail::read(&mut r)?;
-                let script_struct_flag = r.u32()?;
-                // The field chain is kept as read, and the borrowed schema the
-                // block reader and writer take is rebuilt from it each way,
-                // rather than cloning every property into an owned copy.
-                fn schema_of(
-                    fields: &[super::usmap::UsmapProperty],
-                ) -> Vec<(&super::usmap::UsmapProperty, u8, &'static str)> {
-                    fields
-                        .iter()
-                        .flat_map(|f| {
-                            (0..f.array_dim.max(1)).map(move |i| (f, i, "UserDefinedStruct"))
-                        })
-                        .collect()
-                }
-                let fields = r.struct_fields.take();
-                let defaults = if r.o == tail.len() {
-                    None
-                } else {
-                    let Some(fields) = fields else {
-                        bail!("no field chain for a user-defined struct's defaults")
-                    };
-                    let block = super::block::read_struct_with_schema(
-                        &mut r,
-                        "UserDefinedStruct default",
-                        &schema_of(&fields),
-                        ctx.usmap,
-                        0,
-                    )?;
-                    Some((block, fields))
-                };
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                base.write(&mut w)?;
-                w.u32(&mut script_struct_flag.to_owned())?;
-                if let Some((blk, fields)) = &defaults {
-                    write_block(&mut w, blk, &schema_of(fields), ctx.usmap)?;
-                }
-                Ok(w.into_bytes())
-            })()),
-            "MorphTarget" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let m = MorphTargetTail::read(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                m.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            "SoundWave" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let m = SoundWaveTail::read(&mut r, ctx)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                m.write(&mut w, ctx)?;
-                Ok(w.into_bytes())
-            })()),
-            "ModelComponent+SceneComponent+ActorComponent" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let base = SceneComponentChainTail::read(&mut r, block)?;
-                let m = ModelComponentTail::read(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                base.write(&mut w, block)?;
-                m.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            "Skeleton" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let m = SkeletonTail::read(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                m.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            // `ARecastNavMesh` writes a version then a self-sized blob whose
-            // interior is Recast's own tile format.
-            "RecastNavMesh+Actor" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let actor = ActorTail::read(&mut r)?;
-                let version = r.u32()?;
-                // The size is measured from its *own* offset, so it includes the
-                // four bytes it occupies — the payload is `size - 4`.
-                let size = r.u32()? as usize;
-                let data = r
-                    .take(size.checked_sub(4).context("Recast blob size under 4")?)?
-                    .to_vec();
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                actor.write(&mut w)?;
-                w.u32(&mut version.to_owned())?;
-                w.u32(&mut ((data.len() + 4) as u32))?;
-                let n = data.len();
-                w.put_bytes(&data, n)?;
-                Ok(w.into_bytes())
-            })()),
-            "PCGLandscapeCache" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let n = {
-                    let n = r.i32()?;
-                    super::limits::bounded(n, MAX_NATIVE_COUNT, "PCG cache entries", r.o - 4)?
-                };
-                let mut entries = Vec::with_capacity(n.min(256));
-                for _ in 0..n {
-                    let key: Vec<u8> = r.take(24)?.to_vec(); // FGuid + FIntPoint
-                    let half_size: Vec<u8> = r.take(24)?.to_vec(); // FVector
-                    let stride = r.i32()?;
-                    let n = bounded_count(r.i32()?, "LayerDataNames", r.o - 4)?;
-                    let layer_names: Vec<FName> =
-                        (0..n).map(|_| r.fname()).collect::<Result<_>>()?;
-                    let bulk = InlineBulkPayload::read(&mut r, ctx, "landscape cache entry")?;
-                    entries.push((key, half_size, stride, layer_names, bulk));
-                }
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                w.i32(&mut (entries.len() as i32))?;
-                for (key, half, stride, layers, bulk) in &entries {
-                    w.put_bytes(key, 24)?;
-                    w.put_bytes(half, 24)?;
-                    w.i32(&mut stride.to_owned())?;
-                    w.i32(&mut (layers.len() as i32))?;
-                    for n in layers {
-                        w.fname(&mut n.clone())?;
-                    }
-                    bulk.write(&mut w)?;
-                }
-                Ok(w.into_bytes())
-            })()),
-            "InstancedFoliageActor+Actor" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let actor = ActorTail::read(&mut r)?;
-                let n = {
-                    let n = r.i32()?;
-                    super::limits::bounded(n, MAX_NATIVE_COUNT, "FoliageInfos", r.o - 4)?
-                };
-                let mut infos = Vec::with_capacity(n.min(256));
-                for _ in 0..n {
-                    let ty = r.i32()?;
-                    let impl_type = r.u8()?;
-                    let component = match impl_type {
-                        0 => None,
-                        1 => Some(r.i32()?),
-                        other => bail!("unmodeled EFoliageImplType {other}"),
-                    };
-                    infos.push((ty, impl_type, component));
-                }
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                actor.write(&mut w)?;
-                w.i32(&mut (infos.len() as i32))?;
-                for (ty, impl_type, component) in &infos {
-                    w.i32(&mut ty.to_owned())?;
-                    w.u8(&mut impl_type.to_owned())?;
-                    if let Some(c) = component {
-                        w.i32(&mut c.to_owned())?;
-                    }
-                }
-                Ok(w.into_bytes())
-            })()),
-            "ComputeGraph" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let n = {
-                    let n = r.i32()?;
-                    super::limits::bounded(n, MAX_NATIVE_COUNT, "compute kernels", r.o - 4)?
-                };
-                let mut kernels = Vec::with_capacity(n.min(64));
-                for _ in 0..n {
-                    let m = {
-                        let m = r.i32()?;
-                        super::limits::bounded(m, MAX_NATIVE_COUNT, "kernel resources", r.o - 4)?
-                    };
-                    let mut res = Vec::with_capacity(m.min(64));
-                    for _ in 0..m {
-                        let cooked = r.u32()? != 0;
-                        let map = cooked
-                            .then(|| -> Result<Option<Box<ShaderMap>>> {
-                                (r.u32()? != 0)
-                                    .then(|| ShaderMap::read(&mut r, false).map(Box::new))
-                                    .transpose()
-                            })
-                            .transpose()?;
-                        res.push((cooked, map));
-                    }
-                    kernels.push(res);
-                }
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                w.i32(&mut (kernels.len() as i32))?;
-                for res in &kernels {
-                    w.i32(&mut (res.len() as i32))?;
-                    for (cooked, map) in res {
-                        w.u32(&mut u32::from(*cooked))?;
-                        // The cooked flag decides whether a map slot follows,
-                        // so a model that disagrees with it is refused.
-                        match (*cooked, map) {
-                            (true, Some(Some(m))) => {
-                                w.u32(&mut 1)?;
-                                m.write(&mut w)?;
-                            }
-                            (true, Some(None)) => w.u32(&mut 0)?,
-                            (false, None) => {}
-                            _ => bail!("a compute kernel resource's shader map disagrees with its cooked flag"),
-                        }
-                    }
-                }
-                Ok(w.into_bytes())
-            })()),
-            // `UDynamicMesh`'s interior is its own recursive attribute-set
-            // format with no writer here, so the whole run stays a span.
-            "DynamicMesh" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                super::tails::read_dynamic_mesh(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                Ok(tail.to_vec())
-            })()),
-            "Struct" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let modeled = StructTail::read(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                modeled.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            "Function+Struct" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let base = StructTail::read(&mut r)?;
-                let own = FunctionTail::read(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                base.write(&mut w)?;
-                own.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            "ScriptStruct+Struct" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let base = StructTail::read(&mut r)?;
-                let flag = r.u32()?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                base.write(&mut w)?;
-                w.u32(&mut flag.to_owned())?;
-                Ok(w.into_bytes())
-            })()),
-            "Class+Struct" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let base = StructTail::read(&mut r)?;
-                let own = ClassTail::read(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                base.write(&mut w)?;
-                own.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            "BlueprintGeneratedClass+Class+Struct" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let base = StructTail::read(&mut r)?;
-                let cls = ClassTail::read(&mut r)?;
-                let bp = BlueprintGeneratedClassTail::read(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                base.write(&mut w)?;
-                cls.write(&mut w)?;
-                bp.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            // `UControlRigBlueprintGeneratedClass` appends a whole `URigVM`.
-            // That has its own reader and no writer, so it stays a span; the
-            // `PublicFunctions` count after it is a value.
-            "ControlRigBlueprintGeneratedClass+BlueprintGeneratedClass+Class+Struct" => {
-                Some((|| {
-                    let mut r = reader(tail, names, ctx);
-                    let base = StructTail::read(&mut r)?;
-                    let cls = ClassTail::read(&mut r)?;
-                    let bp = BlueprintGeneratedClassTail::read(&mut r)?;
-                    let at = r.o;
-                    super::tails::read_rigvm(&mut r, ctx.usmap)?;
-                    let rigvm = r.b[at..r.o].to_vec();
-                    let public_functions = r.i32()?;
-                    if r.o != tail.len() {
-                        bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                    }
-                    let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                    base.write(&mut w)?;
-                    cls.write(&mut w)?;
-                    bp.write(&mut w)?;
-                    let n = rigvm.len();
-                    w.put_bytes(&rigvm, n)?;
-                    w.i32(&mut public_functions.to_owned())?;
-                    Ok(w.into_bytes())
-                })())
-            }
-            // `URigVMMemoryStorageGeneratorClass` adds its property-path
-            // descriptions and the memory type.
-            "RigVMMemoryStorageGeneratorClass+Class+Struct" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let base = StructTail::read(&mut r)?;
-                let cls = ClassTail::read(&mut r)?;
-                let n = {
-                    let n = r.i32()?;
-                    super::limits::bounded(
-                        n,
-                        MAX_NATIVE_COUNT,
-                        "PropertyPathDescriptions",
-                        r.o - 4,
-                    )?
-                };
-                let mut paths = Vec::with_capacity(n.min(256));
-                for _ in 0..n {
-                    paths.push((r.i32()?, r.fstring()?, r.fstring()?));
-                }
-                let memory_type = r.u8()?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                base.write(&mut w)?;
-                cls.write(&mut w)?;
-                w.i32(&mut (paths.len() as i32))?;
-                for (idx, head, seg) in &paths {
-                    w.i32(&mut idx.to_owned())?;
-                    w.fstring(&mut head.clone())?;
-                    w.fstring(&mut seg.clone())?;
-                }
-                w.u8(&mut memory_type.to_owned())?;
-                Ok(w.into_bytes())
-            })()),
-            // Subclasses of `UStaticMeshComponent` that add nothing of their own.
-            "StaticMeshComponent+SceneComponent+ActorComponent" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let modeled = StaticMeshComponentChainTail::read(&mut r, block)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                modeled.write(&mut w, block)?;
-                Ok(w.into_bytes())
-            })()),
-            "GeometryCollection" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let modeled = GeometryCollectionTail::read(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                modeled.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            "NiagaraScript" => Some((|| {
-                // An empty tail is a script with no shader maps at all, not a
-                // resource count of zero.
-                if tail.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let mut r = reader(tail, names, ctx);
-                let modeled = NiagaraScriptTail::read(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                modeled.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            "NiagaraSystem" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let n = {
-                    let n = r.i32()?;
-                    super::limits::bounded(
-                        n,
-                        MAX_NATIVE_COUNT,
-                        "NiagaraEmitterCompiledData",
-                        r.o - 4,
-                    )?
-                };
-                let mut compiled = Vec::with_capacity(n.min(64));
-                for _ in 0..n {
-                    compiled.push(read_struct(
-                        &mut r,
-                        "NiagaraEmitterCompiledData",
-                        ctx.usmap,
-                        0,
-                    )?);
-                }
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                w.i32(&mut (compiled.len() as i32))?;
-                let flat = flattened_schema("NiagaraEmitterCompiledData", ctx.usmap)?;
-                for b in &compiled {
-                    write_block(&mut w, b, &flat, ctx.usmap)?;
-                }
-                Ok(w.into_bytes())
-            })()),
-            "VectorFieldStatic" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let modeled = InlineBulkPayload::read(&mut r, ctx, "VectorFieldStatic SourceData")?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                modeled.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            // `UWorldPartitionRuntimeCellData` writes its debug name.
-            "WorldPartitionRuntimeCellData" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let mut name = r.fstring()?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                w.fstring(&mut name)?;
-                Ok(w.into_bytes())
-            })()),
-            // `USkeletalBodySetup` adds nothing over `UBodySetup`.
-            "BodySetup" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let modeled = BodySetupTail::read(&mut r, ctx)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                modeled.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            "Actor" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let modeled = ActorTail::read(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                modeled.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            "SceneComponent+ActorComponent" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let modeled = SceneComponentChainTail::read(&mut r, block)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                modeled.write(&mut w, block)?;
-                Ok(w.into_bytes())
-            })()),
-            "Texture2D+Texture" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                let modeled = TextureChainTail::read(&mut r, ctx, true)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                modeled.write(&mut w)?;
-                Ok(w.into_bytes())
-            })()),
-            // Families declared as a piece sequence rather than a bespoke type.
-            key => COMPOSED_TAILS
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, pieces)| {
-                    (|| {
-                        let mut r = reader(tail, names, ctx);
-                        let values = read_pieces(&mut r, pieces, block, ctx)?;
-                        if r.o != tail.len() {
-                            bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                        }
-                        let mut w = super::archive::Writer::with_resolver(ctx.resolver);
-                        write_pieces(&mut w, &values, pieces, block, ctx)?;
-                        Ok(w.into_bytes())
-                    })()
-                }),
-        },
+    let input = TailInput { class, block, ctx };
+    if let Some((_, f)) = CLASS_TAILS.iter().find(|(k, _)| *k == class) {
+        return Some(f(tail, names, &input));
     }
+    let key = owner_key(class, ctx.usmap);
+    if let Some((_, f)) = FAMILY_TAILS.iter().find(|(k, _)| *k == key) {
+        return Some(f(tail, names, &input));
+    }
+    // Families declared as a piece sequence rather than a bespoke type.
+    let (_, pieces) = COMPOSED_TAILS.iter().find(|(k, _)| *k == key)?;
+    Some(roundtrip_with(
+        tail,
+        names,
+        ctx,
+        |r| read_pieces(r, pieces, block, ctx),
+        |values, w| write_pieces(w, values, pieces, block, ctx),
+    ))
+}
+
+/// `UAnimInstance`'s CDO tail. See `UnknownSchemaTail` for what this is
+/// and, more usefully, what it is not.
+fn anim_instance_tail(tail: &[u8], _names: &[String], _input: &TailInput) -> Result<Vec<u8>> {
+    let modeled = UnknownSchemaTail::read(tail)?;
+    let out = modeled.write();
+    if out.len() != tail.len() {
+        bail!("model produced {} of {} tail bytes", out.len(), tail.len());
+    }
+    Ok(out)
+}
+
+/// `URigVM` and `URigHierarchy` override `Serialize` and deliberately do
+/// *not* call up, so their export is entirely their own format with no
+/// property block ahead of it. Both have a reader and neither has a
+/// writer, so the run stays whole — but it is now *checked*: the reader
+/// must land exactly on the end.
+fn rigvm_span(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    super::tails::read_rigvm(&mut r, ctx.usmap)?;
+    consumed_all(&r, tail)?;
+    Ok(tail.to_vec())
+}
+
+/// `URigHierarchy`: like [`rigvm_span`], read to its end and kept whole.
+fn rig_hierarchy_span(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    super::tails::read_rig_hierarchy(&mut r)?;
+    consumed_all(&r, tail)?;
+    Ok(tail.to_vec())
+}
+
+/// A landscape component's own data sits after the scene-component
+/// layers, so the chain has to be read whole.
+fn landscape_component_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let block = input.block;
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let base = SceneComponentChainTail::read(&mut r, block)?;
+    let num_elements = r.i32()?;
+    let n = bounded_count(r.i32()?, "grass weight offsets", r.o - 4)?;
+    let grass_weight_offsets: Vec<GrassWeightOffset> =
+        read_vec(&mut r, "grass weight offsets", n)?;
+    let n = {
+        let n = r.i32()?;
+        super::limits::bounded(n, MAX_NATIVE_COUNT, "HeightWeightData", r.o - 4)?
+    };
+    let own = LandscapeComponentTail {
+        num_elements,
+        grass_weight_offsets,
+        height_weight_data: r.take(n)?.to_vec(),
+        cooked: r.u32()?,
+    };
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    base.write(&mut w, block)?;
+    w.i32(&mut own.num_elements.to_owned())?;
+    write_vec(&mut w, &own.grass_weight_offsets)?;
+    w.i32(&mut (own.height_weight_data.len() as i32))?;
+    let n = own.height_weight_data.len();
+    w.put_bytes(&own.height_weight_data, n)?;
+    w.u32(&mut own.cooked.to_owned())?;
+    Ok(w.into_bytes())
+}
+
+/// `ULandscapeHeightfieldCollisionComponent`: the scene-component chain, then
+/// its optional cooked collision data as a bulk array.
+fn landscape_collision_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let block = input.block;
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let base = SceneComponentChainTail::read(&mut r, block)?;
+    let own = LandscapeCollisionTail {
+        cooked_collision_data: (r.u32()? != 0)
+            .then(|| BulkArray::read(&mut r, "CookedCollisionData"))
+            .transpose()?,
+    };
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    base.write(&mut w, block)?;
+    match &own.cooked_collision_data {
+        Some(d) => {
+            w.u32(&mut 1)?;
+            d.write(&mut w)?;
+        }
+        None => w.u32(&mut 0)?,
+    }
+    Ok(w.into_bytes())
+}
+
+/// `UPCGMetadata`: attributes whose value width is decided by an
+/// `EPCGMetadataTypes` id, with strings and soft paths carrying their
+/// own lengths. Note a soft path here goes through
+/// `FSoftObjectPath::Serialize` — two `FName`s and an `FString` — not
+/// the three-`FName` form the unversioned property reader uses.
+fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    use super::tails::{pcg_array_element_size, pcg_value_size};
+    let mut r = reader(tail, names, ctx);
+    let n = {
+        let n = r.i32()?;
+        super::limits::bounded(n, MAX_NATIVE_COUNT, "PCG attributes", r.o - 4)?
+    };
+    let mut attrs = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        let name = r.fname()?;
+        let type_id = r.i32()?;
+        let n = bounded_count(r.i32()?, "EntryToValueKeyMap", r.o - 4)?;
+        let entries: Vec<EntryToValueKey> = read_vec(&mut r, "EntryToValueKeyMap", n)?;
+        let parent = r.i32()?;
+        let name2 = r.fname()?;
+        let attribute_id = r.i32()?;
+        let count = {
+            let c = r.i32()?;
+            super::limits::bounded(c, MAX_NATIVE_COUNT, "PCG values", r.o - 4)?
+        };
+        // `Values` then a single `DefaultValue`, both of that type.
+        let values: Vec<Vec<u8>> = match pcg_value_size(type_id) {
+            Some(size) => {
+                let elem = pcg_array_element_size(type_id).unwrap_or(size);
+                let mut v = Vec::with_capacity(count.min(4096) + 1);
+                for _ in 0..count {
+                    v.push(r.take(elem)?.to_vec());
+                }
+                v.push(r.take(size)?.to_vec());
+                v
+            }
+            None if type_id == 9 => {
+                let mut v = Vec::with_capacity(count.min(4096) + 1);
+                for _ in 0..=count {
+                    let at = r.o;
+                    r.fstring()?;
+                    v.push(r.b[at..r.o].to_vec());
+                }
+                v
+            }
+            None if type_id == 13 || type_id == 14 => {
+                let mut v = Vec::with_capacity(count.min(4096) + 1);
+                for _ in 0..=count {
+                    let at = r.o;
+                    r.take(16)?;
+                    r.fstring()?;
+                    v.push(r.b[at..r.o].to_vec());
+                }
+                v
+            }
+            None => bail!("unmodeled EPCGMetadataTypes id {type_id} @ {}", r.o),
+        };
+        attrs.push((
+            name,
+            type_id,
+            entries,
+            parent,
+            name2,
+            attribute_id,
+            count,
+            values,
+        ));
+    }
+    // `ParentKeys` closes the metadata — an `int64` per entry.
+    // `FPCGMetadataEntryKey` is an `int64`.
+    let n = bounded_count(r.i32()?, "ParentKeys", r.o - 4)?;
+    let parent_keys: Vec<i64> = (0..n)
+        .map(|_| r.u64().map(|v| v as i64))
+        .collect::<Result<_>>()?;
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    w.i32(&mut (attrs.len() as i32))?;
+    for (name, type_id, entries, parent, name2, attribute_id, count, values) in &attrs {
+        w.fname(&mut name.clone())?;
+        w.i32(&mut type_id.to_owned())?;
+        write_vec(&mut w, entries)?;
+        w.i32(&mut parent.to_owned())?;
+        w.fname(&mut name2.clone())?;
+        w.i32(&mut attribute_id.to_owned())?;
+        w.i32(&mut (*count as i32))?;
+        for v in values {
+            let n = v.len();
+            w.put_bytes(v, n)?;
+        }
+    }
+    w.i32(&mut (parent_keys.len() as i32))?;
+    for k in &parent_keys {
+        w.u64(&mut (*k as u64))?;
+    }
+    Ok(w.into_bytes())
+}
+
+/// A `UDataTable`'s rows are instances of a row struct named by a
+/// *property*, and that struct usually lives in another package —
+/// hence the resolver. Both directions need it.
+fn data_table_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let block = input.block;
+    let ctx = input.ctx;
+    let Some(resolver) = ctx.resolver else {
+        bail!("a data table's row struct needs a package resolver")
+    };
+    let Some(PropValue::Object(row_ref)) = block.get("RowStruct") else {
+        bail!("data table has no RowStruct property")
+    };
+    let row_struct = resolver
+        .struct_name(*row_ref)
+        .with_context(|| format!("cannot resolve RowStruct {row_ref}"))?;
+    let mut r = Reader::with_ctx(
+        tail,
+        names,
+        &super::archive::ExportContext {
+            bulk_data: &[],
+            resolver: Some(resolver),
+        },
+    );
+    let n = {
+        let n = r.i32()?;
+        super::limits::bounded(n, MAX_NATIVE_COUNT, "DataTable rows", r.o - 4)?
+    };
+    let mut rows = Vec::with_capacity(n.min(4096));
+    for i in 0..n {
+        let key = r.fname()?;
+        let row = read_struct(&mut r, &row_struct, ctx.usmap, 0)
+            .with_context(|| format!("row {i}"))?;
+        rows.push((key, row));
+    }
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    w.i32(&mut (rows.len() as i32))?;
+    // The rows were read here and are not needed afterwards, so
+    // they are moved into the writer rather than cloned per row.
+    let row_type = super::usmap::PropertyType::Struct(row_struct);
+    for (mut key, row) in rows {
+        w.fname(&mut key)?;
+        super::property::write_value(
+            &mut w,
+            &row_type,
+            &PropValue::Struct(row),
+            false,
+            ctx.usmap,
+        )?;
+    }
+    Ok(w.into_bytes())
+}
+
+/// `UStringTable`: the namespace, the key/string entries, then per-key
+/// meta-data.
+fn string_table_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let mut namespace = r.fstring()?;
+    let n = {
+        let n = r.i32()?;
+        super::limits::bounded(n, MAX_NATIVE_COUNT, "StringTable entries", r.o - 4)?
+    };
+    let mut entries = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        entries.push((r.fstring()?, r.fstring()?));
+    }
+    let n = {
+        let n = r.i32()?;
+        super::limits::bounded(n, MAX_NATIVE_COUNT, "meta-data keys", r.o - 4)?
+    };
+    let mut meta = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        let key = r.fstring()?;
+        let m = {
+            let m = r.i32()?;
+            super::limits::bounded(m, MAX_NATIVE_COUNT, "meta-data entries", r.o - 4)?
+        };
+        let mut vals = Vec::with_capacity(m.min(64));
+        for _ in 0..m {
+            vals.push((r.fname()?, r.fstring()?));
+        }
+        meta.push((key, vals));
+    }
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    w.fstring(&mut namespace)?;
+    w.i32(&mut (entries.len() as i32))?;
+    for (k, v) in &entries {
+        w.fstring(&mut k.clone())?;
+        w.fstring(&mut v.clone())?;
+    }
+    w.i32(&mut (meta.len() as i32))?;
+    for (k, vals) in &meta {
+        w.fstring(&mut k.clone())?;
+        w.i32(&mut (vals.len() as i32))?;
+        for (id, v) in vals {
+            w.fname(&mut id.clone())?;
+            w.fstring(&mut v.clone())?;
+        }
+    }
+    Ok(w.into_bytes())
+}
+
+/// A `UUserDefinedStruct` writes its default values against the very
+/// field chain `UStruct` just read, so the two cannot be separated.
+/// A class-default object writes none at all, which shows up as the
+/// tail simply ending.
+fn user_defined_struct_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let base = StructTail::read(&mut r)?;
+    let script_struct_flag = r.u32()?;
+    // The field chain is kept as read, and the borrowed schema the
+    // block reader and writer take is rebuilt from it each way,
+    // rather than cloning every property into an owned copy.
+    fn schema_of(
+        fields: &[super::usmap::UsmapProperty],
+    ) -> Vec<(&super::usmap::UsmapProperty, u8, &'static str)> {
+        fields
+            .iter()
+            .flat_map(|f| {
+                (0..f.array_dim.max(1)).map(move |i| (f, i, "UserDefinedStruct"))
+            })
+            .collect()
+    }
+    let fields = r.struct_fields.take();
+    let defaults = if r.o == tail.len() {
+        None
+    } else {
+        let Some(fields) = fields else {
+            bail!("no field chain for a user-defined struct's defaults")
+        };
+        let block = super::block::read_struct_with_schema(
+            &mut r,
+            "UserDefinedStruct default",
+            &schema_of(&fields),
+            ctx.usmap,
+            0,
+        )?;
+        Some((block, fields))
+    };
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    base.write(&mut w)?;
+    w.u32(&mut script_struct_flag.to_owned())?;
+    if let Some((blk, fields)) = &defaults {
+        write_block(&mut w, blk, &schema_of(fields), ctx.usmap)?;
+    }
+    Ok(w.into_bytes())
+}
+
+/// `ARecastNavMesh` writes a version then a self-sized blob whose
+/// interior is Recast's own tile format.
+fn recast_nav_mesh_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let actor = ActorTail::read(&mut r)?;
+    let version = r.u32()?;
+    // The size is measured from its *own* offset, so it includes the
+    // four bytes it occupies — the payload is `size - 4`.
+    let size = r.u32()? as usize;
+    let data = r
+        .take(size.checked_sub(4).context("Recast blob size under 4")?)?
+        .to_vec();
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    actor.write(&mut w)?;
+    w.u32(&mut version.to_owned())?;
+    w.u32(&mut ((data.len() + 4) as u32))?;
+    let n = data.len();
+    w.put_bytes(&data, n)?;
+    Ok(w.into_bytes())
+}
+
+/// `UPCGLandscapeCache`: its cache entries, each ending in an inline bulk
+/// payload.
+fn pcg_landscape_cache_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let n = {
+        let n = r.i32()?;
+        super::limits::bounded(n, MAX_NATIVE_COUNT, "PCG cache entries", r.o - 4)?
+    };
+    let mut entries = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        let key: Vec<u8> = r.take(24)?.to_vec(); // FGuid + FIntPoint
+        let half_size: Vec<u8> = r.take(24)?.to_vec(); // FVector
+        let stride = r.i32()?;
+        let n = bounded_count(r.i32()?, "LayerDataNames", r.o - 4)?;
+        let layer_names: Vec<FName> =
+            (0..n).map(|_| r.fname()).collect::<Result<_>>()?;
+        let bulk = InlineBulkPayload::read(&mut r, ctx, "landscape cache entry")?;
+        entries.push((key, half_size, stride, layer_names, bulk));
+    }
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    w.i32(&mut (entries.len() as i32))?;
+    for (key, half, stride, layers, bulk) in &entries {
+        w.put_bytes(key, 24)?;
+        w.put_bytes(half, 24)?;
+        w.i32(&mut stride.to_owned())?;
+        w.i32(&mut (layers.len() as i32))?;
+        for n in layers {
+            w.fname(&mut n.clone())?;
+        }
+        bulk.write(&mut w)?;
+    }
+    Ok(w.into_bytes())
+}
+
+/// `AInstancedFoliageActor`: the actor tail, then one foliage info per type.
+fn instanced_foliage_actor_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let actor = ActorTail::read(&mut r)?;
+    let n = {
+        let n = r.i32()?;
+        super::limits::bounded(n, MAX_NATIVE_COUNT, "FoliageInfos", r.o - 4)?
+    };
+    let mut infos = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        let ty = r.i32()?;
+        let impl_type = r.u8()?;
+        let component = match impl_type {
+            0 => None,
+            1 => Some(r.i32()?),
+            other => bail!("unmodeled EFoliageImplType {other}"),
+        };
+        infos.push((ty, impl_type, component));
+    }
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    actor.write(&mut w)?;
+    w.i32(&mut (infos.len() as i32))?;
+    for (ty, impl_type, component) in &infos {
+        w.i32(&mut ty.to_owned())?;
+        w.u8(&mut impl_type.to_owned())?;
+        if let Some(c) = component {
+            w.i32(&mut c.to_owned())?;
+        }
+    }
+    Ok(w.into_bytes())
+}
+
+/// `UComputeGraph`: per kernel, per resource, a cooked flag and the optional
+/// shader map it gates.
+fn compute_graph_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let n = {
+        let n = r.i32()?;
+        super::limits::bounded(n, MAX_NATIVE_COUNT, "compute kernels", r.o - 4)?
+    };
+    let mut kernels = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let m = {
+            let m = r.i32()?;
+            super::limits::bounded(m, MAX_NATIVE_COUNT, "kernel resources", r.o - 4)?
+        };
+        let mut res = Vec::with_capacity(m.min(64));
+        for _ in 0..m {
+            let cooked = r.u32()? != 0;
+            let map = cooked
+                .then(|| -> Result<Option<Box<ShaderMap>>> {
+                    (r.u32()? != 0)
+                        .then(|| ShaderMap::read(&mut r, false).map(Box::new))
+                        .transpose()
+                })
+                .transpose()?;
+            res.push((cooked, map));
+        }
+        kernels.push(res);
+    }
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    w.i32(&mut (kernels.len() as i32))?;
+    for res in &kernels {
+        w.i32(&mut (res.len() as i32))?;
+        for (cooked, map) in res {
+            w.u32(&mut u32::from(*cooked))?;
+            // The cooked flag decides whether a map slot follows,
+            // so a model that disagrees with it is refused.
+            match (*cooked, map) {
+                (true, Some(Some(m))) => {
+                    w.u32(&mut 1)?;
+                    m.write(&mut w)?;
+                }
+                (true, Some(None)) => w.u32(&mut 0)?,
+                (false, None) => {}
+                _ => bail!("a compute kernel resource's shader map disagrees with its cooked flag"),
+            }
+        }
+    }
+    Ok(w.into_bytes())
+}
+
+/// `UDynamicMesh`'s interior is its own recursive attribute-set
+/// format with no writer here, so the whole run stays a span.
+fn dynamic_mesh_span(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    super::tails::read_dynamic_mesh(&mut r)?;
+    consumed_all(&r, tail)?;
+    Ok(tail.to_vec())
+}
+
+/// `UScriptStruct`: the `UStruct` tail, then its struct flag word.
+fn script_struct_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let base = StructTail::read(&mut r)?;
+    let flag = r.u32()?;
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    base.write(&mut w)?;
+    w.u32(&mut flag.to_owned())?;
+    Ok(w.into_bytes())
+}
+
+/// `UControlRigBlueprintGeneratedClass` appends a whole `URigVM`.
+/// That has its own reader and no writer, so it stays a span; the
+/// `PublicFunctions` count after it is a value.
+fn control_rig_class_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let base = StructTail::read(&mut r)?;
+    let cls = ClassTail::read(&mut r)?;
+    let bp = BlueprintGeneratedClassTail::read(&mut r)?;
+    let at = r.o;
+    super::tails::read_rigvm(&mut r, ctx.usmap)?;
+    let rigvm = r.b[at..r.o].to_vec();
+    let public_functions = r.i32()?;
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    base.write(&mut w)?;
+    cls.write(&mut w)?;
+    bp.write(&mut w)?;
+    let n = rigvm.len();
+    w.put_bytes(&rigvm, n)?;
+    w.i32(&mut public_functions.to_owned())?;
+    Ok(w.into_bytes())
+}
+
+/// `URigVMMemoryStorageGeneratorClass` adds its property-path
+/// descriptions and the memory type.
+fn rigvm_memory_storage_class_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let base = StructTail::read(&mut r)?;
+    let cls = ClassTail::read(&mut r)?;
+    let n = {
+        let n = r.i32()?;
+        super::limits::bounded(
+            n,
+            MAX_NATIVE_COUNT,
+            "PropertyPathDescriptions",
+            r.o - 4,
+        )?
+    };
+    let mut paths = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        paths.push((r.i32()?, r.fstring()?, r.fstring()?));
+    }
+    let memory_type = r.u8()?;
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    base.write(&mut w)?;
+    cls.write(&mut w)?;
+    w.i32(&mut (paths.len() as i32))?;
+    for (idx, head, seg) in &paths {
+        w.i32(&mut idx.to_owned())?;
+        w.fstring(&mut head.clone())?;
+        w.fstring(&mut seg.clone())?;
+    }
+    w.u8(&mut memory_type.to_owned())?;
+    Ok(w.into_bytes())
+}
+
+/// `UNiagaraScript`: its shader maps.
+fn niagara_script_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    // An empty tail is a script with no shader maps at all, not a
+    // resource count of zero.
+    if tail.is_empty() {
+        return Ok(Vec::new());
+    }
+    roundtrip_with(tail, names, input.ctx, NiagaraScriptTail::read, |m, w| m.write(w))
+}
+
+/// `UNiagaraSystem`: its emitters' compiled data, each a reflected block.
+fn niagara_system_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let n = {
+        let n = r.i32()?;
+        super::limits::bounded(
+            n,
+            MAX_NATIVE_COUNT,
+            "NiagaraEmitterCompiledData",
+            r.o - 4,
+        )?
+    };
+    let mut compiled = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        compiled.push(read_struct(
+            &mut r,
+            "NiagaraEmitterCompiledData",
+            ctx.usmap,
+            0,
+        )?);
+    }
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    w.i32(&mut (compiled.len() as i32))?;
+    let flat = flattened_schema("NiagaraEmitterCompiledData", ctx.usmap)?;
+    for b in &compiled {
+        write_block(&mut w, b, &flat, ctx.usmap)?;
+    }
+    Ok(w.into_bytes())
+}
+
+/// `UVectorFieldStatic`: its source data as an inline bulk payload.
+fn vector_field_static_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    roundtrip_with(
+        tail,
+        names,
+        ctx,
+        |r| InlineBulkPayload::read(r, ctx, "VectorFieldStatic SourceData"),
+        |m, w| m.write(w),
+    )
+}
+
+/// `UWorldPartitionRuntimeCellData` writes its debug name.
+fn world_partition_cell_data_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
+    let ctx = input.ctx;
+    let mut r = reader(tail, names, ctx);
+    let mut name = r.fstring()?;
+    consumed_all(&r, tail)?;
+    let mut w = Writer::with_resolver(ctx.resolver);
+    w.fstring(&mut name)?;
+    Ok(w.into_bytes())
 }
 
 /// Read a `TArray<u16>` written with a bare count — bone indices and node
@@ -7410,6 +7251,67 @@ fn owner_key(class: &str, usmap: &Usmap) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every family key in the dispatch must be one [`owner_key`] can
+    /// produce: each `+` part a class with its own tail. A key naming a class
+    /// the list lacks is a row nothing can ever reach.
+    #[test]
+    fn every_family_key_is_made_of_classes_with_their_own_tail() {
+        let keys = FAMILY_TAILS.iter().map(|(k, _)| *k).chain(COMPOSED_TAILS.iter().map(|(k, _)| *k));
+        for key in keys {
+            for part in key.split('+') {
+                assert!(
+                    super::super::tails::CLASSES_WITH_OWN_TAIL.contains(&part),
+                    "{key}: {part} is not in CLASSES_WITH_OWN_TAIL, so no class's family key can match it"
+                );
+            }
+        }
+    }
+
+    /// Every class listed as appending a tail of its own is modeled: it is
+    /// part of a family key, or in the chain of a class matched by name (as
+    /// `MaterialInterface` is in `Material`'s). A class added to the list with
+    /// neither would send all its exports to "no model".
+    #[test]
+    fn every_class_with_its_own_tail_has_a_row() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let covered: Vec<String> = FAMILY_TAILS
+            .iter()
+            .map(|(k, _)| *k)
+            .chain(COMPOSED_TAILS.iter().map(|(k, _)| *k))
+            .flat_map(|k| k.split('+').map(str::to_owned))
+            .chain(CLASS_TAILS.iter().flat_map(|(k, _)| tail_owners(k, usmap)))
+            .collect();
+        let missing: Vec<&str> = super::super::tails::CLASSES_WITH_OWN_TAIL
+            .iter()
+            .copied()
+            .filter(|c| !covered.iter().any(|k| k == c))
+            .collect();
+        assert!(missing.is_empty(), "classes with their own tail but no dispatch row: {missing:?}");
+    }
+
+    /// A key listed twice in one table leaves the second row unreachable.
+    #[test]
+    fn no_dispatch_key_is_listed_twice() {
+        for table in [CLASS_TAILS, FAMILY_TAILS] {
+            let mut keys: Vec<&str> = table.iter().map(|(k, _)| *k).collect();
+            keys.sort_unstable();
+            let before = keys.len();
+            keys.dedup();
+            assert_eq!(keys.len(), before, "a dispatch key is listed twice");
+        }
+        let mut keys: Vec<&str> = COMPOSED_TAILS.iter().map(|(k, _)| *k).collect();
+        keys.retain(|k| FAMILY_TAILS.iter().any(|(f, _)| f == k));
+        assert!(keys.is_empty(), "composed keys shadowed by a family row: {keys:?}");
+    }
+
+    /// [`MODELED_TAILS`] promises its classes are modeled by name.
+    #[test]
+    fn every_headline_modeled_class_has_a_class_row() {
+        for class in MODELED_TAILS {
+            assert!(CLASS_TAILS.iter().any(|(k, _)| k == class), "{class} is in MODELED_TAILS but has no CLASS_TAILS row");
+        }
+    }
 
     #[test]
     fn a_material_instance_with_a_force_nanite_usage_flag_is_refused() {

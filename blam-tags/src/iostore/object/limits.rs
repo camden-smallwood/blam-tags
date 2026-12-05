@@ -40,10 +40,6 @@ pub(super) const MAX_FIELD_COUNT: i32 = 4096;
 /// desynced stream from recursing until the stack gives out.
 pub(super) const MAX_DEPTH: usize = 32;
 
-/// Longest class inheritance chain a tail walk follows. Real chains are a few
-/// dozen deep at most; this only stops a cyclic `super_name` in a bad schema.
-pub(super) const MAX_CHAIN_DEPTH: usize = 64;
-
 /// Cap on speculative `Vec::with_capacity`.
 ///
 /// A count is validated before it is *used*, but reserving for it beforehand
