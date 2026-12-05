@@ -1,4 +1,5 @@
 use super::*;
+use crate::iostore::zen::FZenPackageHeader;
 use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::PathBuf;

@@ -7,9 +7,8 @@ use crate::iostore::zen::FZenPackageHeader;
 use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::path::Path;
-use crate::iostore::container::writer::{
-    CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA, package_tail,
-};
+use crate::iostore::container::writer::{CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA};
+use crate::iostore::container::writer::new_package::package_tail;
 use crate::iostore::container::writer::toc::{
     ExistingTocReplacement, NewTocChunk, ParsedToc, RETIRED_CHUNK_TYPE, TocTombstone,
     plan_toc_append,
