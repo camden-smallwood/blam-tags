@@ -183,6 +183,58 @@ fn kit_tags(var: &str) -> Option<std::path::PathBuf> {
     Some(if root.join("tags").is_dir() { root.join("tags") } else { root })
 }
 
+/// Every sphere of a shipped Halo 3 physics_model exports with the radius its
+/// `sphere shape` holds and the centre its `translate shape` holds, not as a
+/// zero-radius point at the node origin.
+#[test]
+fn a_shipped_gen3_physics_sphere_keeps_its_radius_and_centre() {
+    use crate::fields::TagFieldData;
+    use crate::geometry::SCALE;
+    let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
+    let path = tags.join("objects/characters/ambient_life/seagull/seagull.physics_model");
+    let tag = crate::file::TagFile::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let jms = JmsFile::from_physics_model(&tag).expect("physics jms");
+    let root = tag.root();
+    let spheres = root.field_path("spheres").and_then(|f| f.as_block()).expect("a spheres block");
+    assert!(!spheres.is_empty(), "the seagull has no sphere to check");
+    assert_eq!(jms.spheres.len(), spheres.len());
+    for (i, sphere) in jms.spheres.iter().enumerate() {
+        let element = spheres.element(i).unwrap();
+        let Some(TagFieldData::Real(radius)) = element.field_path("sphere shape/radius").and_then(|f| f.value()) else {
+            panic!("sphere {i} has no `sphere shape/radius`");
+        };
+        let Some(TagFieldData::RealVector3d(centre)) = element.field_path("translate shape/translation").and_then(|f| f.value()) else {
+            panic!("sphere {i} has no `translate shape/translation`");
+        };
+        assert!(sphere.radius > 0.0, "sphere {i} exported with radius {}", sphere.radius);
+        assert!((sphere.radius - radius * SCALE).abs() < 1e-4, "sphere {i} radius {} is not the tag's {}", sphere.radius, radius * SCALE);
+        let want = [centre.i * SCALE, centre.j * SCALE, centre.k * SCALE];
+        let got = [sphere.translation.x, sphere.translation.y, sphere.translation.z];
+        assert!(want.iter().zip(got).all(|(w, g)| (w - g).abs() < 1e-4), "sphere {i} centre {got:?} is not the tag's {want:?}");
+    }
+}
+
+/// The Halo 2 masterchief physics_model exports, byte for byte, the JMS
+/// pinned in `tests/fixtures/jms`: its nine pills and one box with their
+/// names, parents, materials, transforms and sizes.
+#[test]
+fn the_h2_masterchief_physics_model_exports_its_pinned_jms() {
+    let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
+    let path = tags.join("objects/characters/masterchief/masterchief.physics_model");
+    let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/physics_model.json")).expect("layout");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let tag = crate::classic::read_classic_tag_file(&bytes, layout).expect("decode the H2 physics_model");
+    let mut text = Vec::new();
+    JmsFile::from_physics_model_h2(&tag).expect("physics jms").write(&mut text, 8210).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    let pinned = include_str!("../../tests/fixtures/jms/h2_masterchief_physics_model.jms");
+    if let Some((line, (got, want))) = text.lines().zip(pinned.lines()).enumerate().find(|(_, (g, w))| g != w) {
+        panic!("line {}: exported {got:?}, pinned {want:?}", line + 1);
+    }
+    assert_eq!(text.lines().count(), pinned.lines().count(), "line count differs from the pinned JMS");
+    assert_eq!(text, pinned);
+}
+
 #[test]
 fn a_pill_with_no_height_anchors_below_its_centre() {
     use crate::math::RealVector3d;
