@@ -24,6 +24,8 @@
 //! holding the per-buffer metadata plus the `TagData` reference to
 //! the actual bytes. We parse the descriptors here.
 
+use crate::io::Endian;
+use crate::io::slice;
 use crate::monolithic::{FixupAddress, FixupTier};
 
 /// One vertex buffer descriptor parsed from the resource's control
@@ -138,12 +140,8 @@ impl RenderGeometryResource {
 /// `None` on truncated input. The trailing 4 bytes (`pad`) are
 /// ignored.
 fn read_tag_block(bytes: &[u8], at: usize) -> Option<(u32, FixupAddress)> {
-    if at + 12 > bytes.len() {
-        return None;
-    }
-    let count = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-    let addr = u32::from_be_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]);
-    Some((count, FixupAddress(addr)))
+    let block = slice::bytes(bytes, at, 12).ok()?;
+    Some((read_be_u32(block, 0)?, FixupAddress(read_be_u32(block, 4)?)))
 }
 
 /// PC vertex buffers — each element is the schema's
@@ -166,15 +164,10 @@ fn read_vertex_buffers(
     let elem_size = 16;
     let mut out = Vec::with_capacity(capacity_for(count, control.len(), base, elem_size));
     for i in 0..count as usize {
-        let off = base + i * elem_size;
-        if off + elem_size > control.len() {
-            return None;
-        }
-        let decl = control[off];
-        let stride = control[off + 1];
-        let cnt = u32::from_be_bytes([
-            control[off + 4], control[off + 5], control[off + 6], control[off + 7],
-        ]);
+        let element = slice::bytes(control, base + i * elem_size, elem_size).ok()?;
+        let decl = slice::u8_at(element, 0).ok()?;
+        let stride = slice::u8_at(element, 1).ok()?;
+        let cnt = read_be_u32(element, 4)?;
         out.push(VertexBufferDescriptor {
             vertex_count: cnt,
             declaration: decl as u16,
@@ -210,14 +203,9 @@ fn read_index_buffers(
     let elem_size = 12;
     let mut out = Vec::with_capacity(capacity_for(count, control.len(), base, elem_size));
     for i in 0..count as usize {
-        let off = base + i * elem_size;
-        if off + elem_size > control.len() {
-            return None;
-        }
-        let stride = control[off + 1];
-        let cnt = u32::from_be_bytes([
-            control[off + 4], control[off + 5], control[off + 6], control[off + 7],
-        ]);
+        let element = slice::bytes(control, base + i * elem_size, elem_size).ok()?;
+        let stride = slice::u8_at(element, 1).ok()?;
+        let cnt = read_be_u32(element, 4)?;
         // The block stores an index count and its stride; the descriptor
         // carries bytes and the index width, as the Xenon one does.
         out.push(IndexBufferDescriptor {
@@ -315,13 +303,11 @@ fn read_xenon_index_buffers(
 /// fields: `vertex_count:u32, declaration:u16, stride:u16,
 /// vertices:TagData (20 bytes)`.
 fn parse_vertex_descriptor(control: &[u8], at: usize) -> Option<VertexBufferDescriptor> {
-    if at + 28 > control.len() {
-        return None;
-    }
-    let vertex_count = read_be_u32(control, at)?;
-    let declaration = read_be_u16(control, at + 4)?;
-    let stride = read_be_u16(control, at + 6)?;
-    let (data_size, data_address) = read_tag_data(control, at + 8)?;
+    let descriptor = slice::bytes(control, at, 28).ok()?;
+    let vertex_count = read_be_u32(descriptor, 0)?;
+    let declaration = slice::u16_at(descriptor, 4, Endian::Be).ok()?;
+    let stride = slice::u16_at(descriptor, 6, Endian::Be).ok()?;
+    let (data_size, data_address) = read_tag_data(descriptor, 8)?;
     Some(VertexBufferDescriptor {
         vertex_count,
         declaration,
@@ -335,12 +321,10 @@ fn parse_vertex_descriptor(control: &[u8], at: usize) -> Option<VertexBufferDesc
 /// fields: `primitive_type:u32, is_index32:u8, pad[3],
 /// index_data:TagData (20 bytes)`.
 fn parse_index_descriptor(control: &[u8], at: usize) -> Option<IndexBufferDescriptor> {
-    if at + 28 > control.len() {
-        return None;
-    }
-    let primitive_type = read_be_u32(control, at)?;
-    let is_index32 = control[at + 4] != 0;
-    let (data_size, data_address) = read_tag_data(control, at + 8)?;
+    let descriptor = slice::bytes(control, at, 28).ok()?;
+    let primitive_type = read_be_u32(descriptor, 0)?;
+    let is_index32 = slice::u8_at(descriptor, 4).ok()? != 0;
+    let (data_size, data_address) = read_tag_data(descriptor, 8)?;
     Some(IndexBufferDescriptor {
         primitive_type,
         is_index32,
@@ -353,21 +337,16 @@ fn parse_index_descriptor(control: &[u8], at: usize) -> Option<IndexBufferDescri
 /// `(size:u32, flags:u32, unused:u32, address:u32, unused:u32)`.
 /// Returns `(size, address)`.
 fn read_tag_data(bytes: &[u8], at: usize) -> Option<(u32, FixupAddress)> {
-    if at + 20 > bytes.len() {
-        return None;
-    }
-    let size = read_be_u32(bytes, at)?;
+    let data = slice::bytes(bytes, at, 20).ok()?;
+    let size = read_be_u32(data, 0)?;
     // bytes 4..12 are flags + unused — ignored.
-    let address = read_be_u32(bytes, at + 12)?;
+    let address = read_be_u32(data, 12)?;
     Some((size, FixupAddress(address)))
 }
 
+/// The big-endian `u32` at `at`, if it is all there.
 fn read_be_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    bytes.get(at..at + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn read_be_u16(bytes: &[u8], at: usize) -> Option<u16> {
-    bytes.get(at..at + 2).map(|s| u16::from_be_bytes([s[0], s[1]]))
+    slice::u32_at(bytes, at, Endian::Be).ok()
 }
 
 #[cfg(test)]
@@ -394,6 +373,45 @@ mod tests {
         let list = (2, FixupAddress(1 << 29));
         assert_eq!(read_xenon_vertex_buffers(&control, list).map(|v| v.len()), Some(2));
         assert_eq!(read_xenon_index_buffers(&control, list).map(|v| v.len()), Some(2));
+    }
+
+    /// A resource with one buffer in each of its four lists, every list and
+    /// descriptor where the root says. 156 bytes; the last four are the index
+    /// descriptor's trailing `TagData` word.
+    fn resource() -> Vec<u8> {
+        const C: u32 = 1 << 29;
+        let words = |out: &mut Vec<u8>, words: &[u32]| words.iter().for_each(|w| out.extend_from_slice(&w.to_be_bytes()));
+        let mut b = Vec::new();
+        words(&mut b, &[1, C | 48, 0, 1, C | 64, 0, 1, C | 76, 0, 1, C | 88, 0]);
+        b.extend_from_slice(&[3, 20, 0, 0]); // PC vertex: declaration, stride, pad
+        words(&mut b, &[7, 0, 0]); // count, format, view
+        b.extend_from_slice(&[0, 2, 0, 0]); // PC index: declaration, stride, pad
+        words(&mut b, &[9, 0]); // count, format
+        words(&mut b, &[C | 100, 0, 0, C | 128, 0, 0]); // Xenon wrappers
+        words(&mut b, &[5]);
+        b.extend_from_slice(&[0, 2, 0, 32]); // declaration, stride
+        words(&mut b, &[160, 0, 0, (2 << 29) | 16, 0]); // vertices
+        words(&mut b, &[3]);
+        b.extend_from_slice(&[1, 0, 0, 0]); // 32-bit, pad
+        words(&mut b, &[30, 0, 0, 2 << 29, 0]); // indices
+        b
+    }
+
+    #[test]
+    fn a_whole_resource_parses_and_one_cut_at_any_length_is_refused() {
+        let bytes = resource();
+        assert_eq!(bytes.len(), 156);
+        let parsed = RenderGeometryResource::parse(&bytes, FixupAddress(1 << 29)).unwrap();
+        assert_eq!((parsed.pc_vertex_buffers[0].vertex_count, parsed.pc_vertex_buffers[0].stride), (7, 20));
+        assert_eq!(parsed.pc_index_buffers[0].data_size, 18);
+        let vertices = &parsed.xenon_vertex_buffers[0];
+        assert_eq!((vertices.vertex_count, vertices.declaration, vertices.stride, vertices.data_size), (5, 2, 32, 160));
+        assert_eq!(vertices.data_address.offset(), 16);
+        let indices = &parsed.xenon_index_buffers[0];
+        assert_eq!((indices.primitive_type, indices.is_index32, indices.data_size), (3, true, 30));
+        for length in 0..bytes.len() {
+            assert!(RenderGeometryResource::parse(&bytes[..length], FixupAddress(1 << 29)).is_none(), "cut to {length}");
+        }
     }
 
     #[test]
