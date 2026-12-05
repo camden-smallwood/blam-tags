@@ -140,30 +140,56 @@ struct TagSchema {
     #[serde(default)] struct_versions: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-impl TagSchema {
-    /// Position of `name` in `self.structs` (alphabetical via
-    /// `BTreeMap` iteration order). Used by the schema importer to
-    /// translate name references in field `definition` slots into the
-    /// `u32` indexes the binary layout records.
-    fn struct_index(&self, name: &str) -> Option<u32> { index_of(&self.structs, name) }
-    fn block_index(&self, name: &str) -> Option<u32> { index_of(&self.blocks, name) }
+/// Each registry's names mapped to their positions (alphabetical, the
+/// `BTreeMap` iteration order), built once per layout build. The schema
+/// importer translates the name references in field `definition` slots into
+/// the `u32` indexes the binary layout records; a linear search per
+/// reference made the build quadratic in registry size.
+struct RegistryIndex<'a> {
+    structs: HashMap<&'a str, u32>,
+    blocks: HashMap<&'a str, u32>,
+    arrays: HashMap<&'a str, u32>,
+    enums_flags: HashMap<&'a str, u32>,
+    datas: HashMap<&'a str, u32>,
+    resources: HashMap<&'a str, u32>,
+    interops: HashMap<&'a str, u32>,
+}
+
+impl<'a> RegistryIndex<'a> {
+    fn new(schema: &'a TagSchema) -> Self {
+        Self {
+            structs: positions(&schema.structs),
+            blocks: positions(&schema.blocks),
+            arrays: positions(&schema.arrays),
+            enums_flags: positions(&schema.enums_flags),
+            datas: positions(&schema.datas),
+            resources: positions(&schema.resources),
+            interops: positions(&schema.interops),
+        }
+    }
+
+    /// Position of `name` in the schema's `structs`.
+    fn struct_index(&self, name: &str) -> Option<u32> { self.structs.get(name).copied() }
+    /// Position of `name` in the schema's `blocks`.
+    fn block_index(&self, name: &str) -> Option<u32> { self.blocks.get(name).copied() }
 
     /// Position of `name` in the registry `kind` names.
     fn index_of_kind(&self, kind: RegistryKind, name: &str) -> Option<u32> {
-        match kind {
-            RegistryKind::Struct => self.struct_index(name),
-            RegistryKind::Block => self.block_index(name),
-            RegistryKind::Array => index_of(&self.arrays, name),
-            RegistryKind::EnumFlags => index_of(&self.enums_flags, name),
-            RegistryKind::Data => index_of(&self.datas, name),
-            RegistryKind::Resource => index_of(&self.resources, name),
-            RegistryKind::Interop => index_of(&self.interops, name),
-        }
+        let map = match kind {
+            RegistryKind::Struct => &self.structs,
+            RegistryKind::Block => &self.blocks,
+            RegistryKind::Array => &self.arrays,
+            RegistryKind::EnumFlags => &self.enums_flags,
+            RegistryKind::Data => &self.datas,
+            RegistryKind::Resource => &self.resources,
+            RegistryKind::Interop => &self.interops,
+        };
+        map.get(name).copied()
     }
 }
 
-fn index_of<V>(map: &BTreeMap<String, V>, name: &str) -> Option<u32> {
-    map.keys().position(|k| k == name).map(|i| i as u32)
+fn positions<V>(map: &BTreeMap<String, V>) -> HashMap<&str, u32> {
+    map.keys().enumerate().map(|(i, k)| (k.as_str(), i as u32)).collect()
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -961,6 +987,7 @@ fn build_layout_from_schema(
     defs_dir: &Path,
 ) -> Result<TagLayout, TagSchemaError> {
     let _ = parse_group_tag(&schema.tag)?; // validate early
+    let registry = RegistryIndex::new(schema);
 
     let mut strings = StringTable::new();
 
@@ -1024,7 +1051,7 @@ fn build_layout_from_schema(
     // Helper for the four lookups below — array/resource/interop/block
     // each name a struct, and we want a uniform "unknown struct" error.
     let resolve_struct_name = |name: &str| -> Result<u32, TagSchemaError> {
-        schema
+        registry
             .struct_index(name)
             .ok_or_else(|| TagSchemaError::UnknownReference { kind: "struct", name: name.to_owned() })
     };
@@ -1150,7 +1177,7 @@ fn build_layout_from_schema(
                     }
                 }
             } else {
-                resolve_field_definition(field, json_ty, schema)?
+                resolve_field_definition(field, json_ty, &registry)?
             };
 
             fields.push(TagFieldLayout {
@@ -1174,7 +1201,7 @@ fn build_layout_from_schema(
 
     // The root block's index goes in the header. The layout-level guid and
     // root size are the ones an authored layout carries, set at the end.
-    let root_block_index = schema.block_index(&schema.block).ok_or_else(|| {
+    let root_block_index = registry.block_index(&schema.block).ok_or_else(|| {
         TagSchemaError::UnknownReference { kind: "block", name: schema.block.clone() }
     })?;
 
@@ -1202,7 +1229,7 @@ fn build_layout_from_schema(
         .keys()
         .map(|name| {
             let vmap = schema.struct_versions.get(name)?;
-            let base_idx = schema.struct_index(name)?;
+            let base_idx = registry.struct_index(name)?;
             let max_ver = vmap
                 .keys()
                 .filter_map(|k| k.parse::<usize>().ok())
@@ -1210,7 +1237,7 @@ fn build_layout_from_schema(
                 .unwrap_or(0);
             let mut v = vec![base_idx; max_ver + 1];
             for (ver_str, variant) in vmap {
-                if let (Ok(ver), Some(idx)) = (ver_str.parse::<usize>(), schema.struct_index(variant))
+                if let (Ok(ver), Some(idx)) = (ver_str.parse::<usize>(), registry.struct_index(variant))
                     && ver < v.len() {
                         v[ver] = idx;
                     }
@@ -1474,7 +1501,7 @@ fn new_layout_guid() -> [u8; 16] {
 fn resolve_field_definition(
     field: &TagFieldSchema,
     ty: TagFieldType,
-    schema: &TagSchema,
+    registry: &RegistryIndex<'_>,
 ) -> Result<u32, TagSchemaError> {
     let def = &field.definition;
 
@@ -1527,7 +1554,7 @@ fn resolve_field_definition(
         field: field.name.clone().unwrap_or_default(),
         ty: field.ty.clone(),
     })?;
-    schema.index_of_kind(kind, name).ok_or_else(|| TagSchemaError::UnknownReference {
+    registry.index_of_kind(kind, name).ok_or_else(|| TagSchemaError::UnknownReference {
         kind: kind.label(),
         name: name.to_owned(),
     })
