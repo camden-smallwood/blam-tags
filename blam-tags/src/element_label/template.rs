@@ -406,6 +406,21 @@ impl Parser {
 
     /// A number literal, if one starts here (and isn't a field name that
     /// begins with a digit).
+    /// A whole [`number`](Self::number). One with a fraction is not taken:
+    /// the parser stays where it was, so what follows reads it, or reports
+    /// it, from its start.
+    fn integer(&mut self) -> Option<i64> {
+        let start = self.at;
+        match self.number() {
+            Some(n) if n.fract() == 0.0 => Some(n as i64),
+            Some(_) => {
+                self.at = start;
+                None
+            }
+            None => None,
+        }
+    }
+
     fn number(&mut self) -> Option<f64> {
         let start = self.at;
         let mut end = start;
@@ -491,8 +506,8 @@ impl Parser {
             return Ok(Select::ThisIndex);
         } else if self.eat("*]") {
             return Ok(Select::All);
-        } else if let Some(n) = self.number().filter(|n| n.fract() == 0.0) {
-            Select::Literal(n as i64)
+        } else if let Some(n) = self.integer() {
+            Select::Literal(n)
         } else if self.peek() == Some('{') && self.slot_closes_bracket() {
             Select::Slot(Box::new(self.slot()?))
         } else {
@@ -554,7 +569,8 @@ impl Parser {
 
     fn unary(&mut self) -> Result<Cond, ParseError> {
         self.skip_spaces();
-        if self.eat("!") && self.peek() != Some('=') {
+        if self.peek() == Some('!') && self.peek_at(1) != Some('=') {
+            self.bump();
             return Ok(Cond::Not(Box::new(self.unary()?)));
         }
         if self.eat("(") {
@@ -591,10 +607,10 @@ impl Parser {
         if self.peek() == Some('&') && self.peek_at(1) != Some('&') {
             self.bump();
             self.skip_spaces();
-            let Some(mask) = self.number().filter(|n| n.fract() == 0.0) else {
+            let Some(mask) = self.integer() else {
                 return Err(self.error("`&` needs an integer mask"));
             };
-            return Ok(Cond::BitAnd(left, mask as i64));
+            return Ok(Cond::BitAnd(left, mask));
         }
         let op = [("==", CompareOp::Eq), ("!=", CompareOp::Ne), ("<=", CompareOp::Le),
                   (">=", CompareOp::Ge), ("<", CompareOp::Lt), (">", CompareOp::Gt)]
@@ -743,5 +759,8 @@ mod tests {
         assert!(parse_template("{type").is_err());
         assert!(parse_template("a } b").is_err());
         assert!(parse_condition("{a} == ").is_err());
+        // A fractional mask is reported where it starts, not past it.
+        let error = parse_condition("{a} & 1.5").unwrap_err();
+        assert_eq!(error.at, 6, "{}", error.message);
     }
 }
