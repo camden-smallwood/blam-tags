@@ -93,6 +93,25 @@ pub fn color_degamma(value: f32) -> f32 {
     value.clamp(0.0, 1.0).powf(2.2)
 }
 
+/// A color function's three lanes, red, green and blue, each through
+/// [`color_degamma`].
+pub(super) fn degamma_lanes(color: crate::math::RealRgbColor) -> [f32; 3] {
+    [color_degamma(color.red), color_degamma(color.green), color_degamma(color.blue)]
+}
+
+/// The lanes, from its register's first, that a scalar function of `kind`
+/// writes: by what it drives, and the first for a kind with no lane of its
+/// own (value, alpha, frame index). A color's are [`degamma_lanes`].
+pub(super) fn scalar_lanes(kind: MaterialFunctionType) -> &'static [usize] {
+    match kind {
+        MaterialFunctionType::ScaleUniform => &[0, 1],
+        MaterialFunctionType::ScaleV => &[1],
+        MaterialFunctionType::OffsetU => &[2],
+        MaterialFunctionType::OffsetV => &[3],
+        _ => &[0],
+    }
+}
+
 /// `EvaluateFunctionOutput`: write the function into `lanes`, which start at
 /// its register's lane. A colour fills three lanes; a scalar goes by what it
 /// drives, and a kind with no lane of its own (value, alpha, frame index)
@@ -107,21 +126,14 @@ pub fn evaluate_function_output(function: &MaterialFunctionParameter, context: &
     };
     if function.kind == MaterialFunctionType::Color {
         let color = curve.evaluate_color(value, range);
-        for (lane, channel) in [color.red, color.green, color.blue].into_iter().enumerate() {
-            write(lane, color_degamma(channel) * scale + offset);
+        for (lane, channel) in degamma_lanes(color).into_iter().enumerate() {
+            write(lane, channel * scale + offset);
         }
         return;
     }
     let value = curve.evaluate(value, range) * scale + offset;
-    match function.kind {
-        MaterialFunctionType::ScaleUniform => {
-            write(0, value);
-            write(1, value);
-        }
-        MaterialFunctionType::ScaleV => write(1, value),
-        MaterialFunctionType::OffsetU => write(2, value),
-        MaterialFunctionType::OffsetV => write(3, value),
-        _ => write(0, value),
+    for &lane in scalar_lanes(function.kind) {
+        write(lane, value);
     }
 }
 
