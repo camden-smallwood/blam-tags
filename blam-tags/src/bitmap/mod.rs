@@ -35,7 +35,7 @@ use flate2::read::ZlibDecoder;
 
 use crate::api::{TagBlock, TagStruct};
 use crate::file::TagFile;
-use crate::typed_enums::{Enum, Flags, SchemaEnum};
+use crate::typed_enums::{Enum, EnumRead, Flags, SchemaEnum};
 use xbox360::{EndianSwap, SurfaceDef, TextureType, level_data};
 
 pub mod dds;
@@ -493,7 +493,10 @@ pub const GPU_PARTICLE_MOST_FRAMES: usize = 15;
 pub struct BitmapDefinition {
     /// `usage_index` — how the bitmap is used (drives the cache-build format,
     /// e.g. [`BitmapUsage::WarpMap`] = EMBM distortion). Engine stores it raw.
-    pub usage: Enum<BitmapUsage, i32>,
+    /// `None` when the tag has no `Usage` or names an option
+    /// [`BitmapUsage`] lacks (CE's `default` and `height map`), rather
+    /// than a real usage it is not.
+    pub usage: Option<Enum<BitmapUsage, i32>>,
     pub flags: Flags<BitmapGroupFlags, u16>,
     /// `sprite spacing` as stored. Tool resolves 0 and negatives at import;
     /// the game reads the stored value (H3 `chud_draw.cpp`, `antenna.cpp`).
@@ -502,10 +505,13 @@ pub struct BitmapDefinition {
     pub bump_height: f32,
     /// `detail_fade_factor` — detail/illum-map mip fade, `[0,1]`.
     pub detail_fade_factor: f32,
-    pub curve_override: Enum<BitmapCurveOverride, i8>,
+    /// `curve mode`; `None` when absent or not an option this names.
+    pub curve_override: Option<Enum<BitmapCurveOverride, i8>>,
     /// `mipmap_limit` — max authored mip level (0 = usage default).
     pub mipmap_limit: i8,
-    pub force_format: Enum<BitmapForceFormat, i16>,
+    /// `force bitmap format`; `None` when absent or not an option this
+    /// names, never [`BitmapForceFormat::UseDefault`] in its place.
+    pub force_format: Option<Enum<BitmapForceFormat, i16>>,
     /// `usage_override` block — per-usage import overrides (authoring tooling).
     pub usage_overrides: Vec<BitmapUsageOverride>,
     /// `sequences[]`: what tool built, and what the game reads.
@@ -572,14 +578,14 @@ impl BitmapDefinition {
     pub fn from_tag(tag: &TagFile) -> Self {
         let root = tag.root();
         Self {
-            usage: root.enum_or_default("Usage"),
+            usage: root.enum_value("Usage").and_then(EnumRead::known),
             flags: root.flags_named("Flags").unwrap_or_default(),
             sprite_spacing: root.read_int_any("sprite spacing").unwrap_or(0) as i16,
             bump_height: root.read_real("bump map height").unwrap_or(0.0),
             detail_fade_factor: root.read_real("fade factor").unwrap_or(0.0),
-            curve_override: root.enum_or_default("curve mode"),
+            curve_override: root.enum_value("curve mode").and_then(EnumRead::known),
             mipmap_limit: root.read_int_any("max mipmap level").unwrap_or(0) as i8,
-            force_format: root.enum_or_default("force bitmap format"),
+            force_format: root.enum_value("force bitmap format").and_then(EnumRead::known),
             usage_overrides: read_usage_overrides(&root),
             sequences: read_sequence_block(root.field("sequences").and_then(|f| f.as_block()).as_ref()),
             manual_sequences: read_sequence_block(
@@ -1556,6 +1562,18 @@ mod tests {
     /// A Halo 3 bitmap tag holding `blob` as its pixel data and one `a8`
     /// image per `(type option, width, height, depth, mipmap count, pixels
     /// offset)`. Type option 0 is `2D texture`, 1 `3D texture`.
+    /// A usage the tag names reads as that usage; a value past the option
+    /// list reads as `None`, not as the default usage.
+    #[test]
+    fn an_unknown_usage_reads_as_none_not_the_default() {
+        use crate::fields::TagFieldData;
+        let mut tag = h3_bitmap(&[], &[]);
+        assert!(BitmapDefinition::from_tag(&tag).usage.is_some());
+        assert!(BitmapDefinition::from_tag(&tag).force_format.is_some());
+        tag.root_mut().field_mut("Usage").unwrap().set(TagFieldData::LongEnum { value: 999, name: None }).unwrap();
+        assert_eq!(BitmapDefinition::from_tag(&tag).usage, None);
+    }
+
     fn h3_bitmap(blob: &[u8], images: &[(i16, i16, i16, i8, i8, i32)]) -> TagFile {
         use crate::fields::TagFieldData;
         let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/bitmap.json")).unwrap();

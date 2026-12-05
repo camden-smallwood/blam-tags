@@ -581,9 +581,9 @@ pub enum BitmapMoreFlags {
 
 /// `bitmap_usage_format_def` — the "force bitmap format" / usage-override
 /// format override. Reserved/unused/separator slots kept so `FromPrimitive`
-/// is total and by-name decode is exact. An option this does not list reads
-/// back as the default (`UseDefault`) through the bitmap reader's by-name
-/// path, not as a raw value: `Enum` holds only resolved variants.
+/// is total and by-name decode is exact. `Enum` holds only resolved
+/// variants, so [`super::BitmapDefinition::force_format`] reads an option
+/// this does not list as `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default,
          num_derive::FromPrimitive, num_derive::ToPrimitive,
          strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
