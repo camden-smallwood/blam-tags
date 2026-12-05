@@ -1,6 +1,6 @@
 //! How does tool decide which cluster a leaf belongs to?
 //!
-//! Diagnostic. Run with `--ignored --nocapture`.
+//! Diagnostic. Run with `cargo run --release --example leaf_cluster_oracle`.
 //!
 //! The `leaves` block is one `char_integer` per leaf naming its cluster,
 //! and it is exactly parallel to the collision BSP's leaves — measured,
@@ -11,12 +11,11 @@
 //! This scores candidate rules against that key before any of them go
 //! into the importer.
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use blam_tags::TagFile;
 
-#[test]
-#[ignore = "diagnostic; run with --ignored"]
 fn how_tool_assigns_leaves_to_clusters() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
     let limit: usize =
@@ -274,4 +273,10 @@ fn how_tool_assigns_leaves_to_clusters() {
         100.0 * in_bounds_hit as f64 / total.max(1) as f64,
         100.0 * nearest_hit as f64 / total.max(1) as f64
     );
+}
+
+fn main() {
+    common::run_probes(&[
+        ("how_tool_assigns_leaves_to_clusters", how_tool_assigns_leaves_to_clusters),
+    ]);
 }

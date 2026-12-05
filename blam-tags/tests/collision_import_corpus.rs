@@ -3,10 +3,10 @@
 //!
 //! A wrong collision BSP does not look wrong and does not error — it
 //! drops the player through a floor. Counting blocks proves nothing. So
-//! this reads the tag **back**, decodes the packed bit fields through
-//! [`blam_tags::collision_codec`] (whose unpackers are pinned to the
-//! packers by its round-trip tests, and to Tool's own tags by
-//! `collision_verify_corpus`), and walks the tree the way the runtime does:
+//! this reads the tag **back**, decodes it through
+//! [`blam_tags::collision_verify::decode_bsp`] (the verifier's own decoder,
+//! independent of the writer's packer, and checked against Tool's own tags
+//! by `collision_verify_corpus`), and walks the tree the way the runtime does:
 //!
 //! * every surface must be reachable — descend from a point just behind
 //!   its own face and the leaf you land in must reference it;
@@ -21,147 +21,14 @@ use common::source_jms;
 
 use std::path::PathBuf;
 
-use blam_tags::collision_codec::{flagged, ref_index, unpack_node3d, unpack_s15, NONE};
 use blam_tags::collision_import::{collision_model_from_jms, CollisionError, CollisionOptions};
-use blam_tags::collision_verify::bsp3d_depth;
+use blam_tags::collision_verify::{decode_bsp, Unreached};
 use blam_tags::TagFile;
 
 fn schema() -> PathBuf {
     common::definitions("halo3_mcc").join("collision_model.json")
 }
 
-
-/// A decoded BSP, read back out of a written tag. Deliberately a separate
-/// decoder from the writer's packer — a shared one would agree with
-/// itself about a wrong layout.
-struct Decoded {
-    /// Each node's packed designator, for [`bsp3d_depth`].
-    packed: Vec<i64>,
-    nodes: Vec<(i32, i32, i32)>, // plane, back, front  (children: >=0 node, NONE none, else a flagged leaf)
-    planes: Vec<[f32; 4]>,
-    leaves: Vec<(i32, u16)>, // first ref, count
-    refs: Vec<(i32, i32)>,   // plane (bit31 = flipped), node (>=0 bsp2d, else a flagged surface)
-    nodes2d: Vec<([f32; 3], i32, i32)>,
-    surfaces: Vec<(i32, u16)>, // plane (bit31 = flipped), first edge
-    edges: Vec<(u16, u16, u16, u16, i16, i16)>,
-    vertices: Vec<[f32; 3]>,
-}
-
-fn decode(bsp: &blam_tags::TagStruct<'_>) -> Option<Decoded> {
-    let blk = |n: &str| bsp.field(n).and_then(|f| f.as_block());
-    let mut d = Decoded {
-        packed: Vec::new(),
-        nodes: Vec::new(),
-        planes: Vec::new(),
-        leaves: Vec::new(),
-        refs: Vec::new(),
-        nodes2d: Vec::new(),
-        surfaces: Vec::new(),
-        edges: Vec::new(),
-        vertices: Vec::new(),
-    };
-    for e in blk("bsp3d nodes")?.iter() {
-        let w = match e.field("node data designator").and_then(|f| f.value()) {
-            Some(blam_tags::TagFieldData::Int64Integer(v)) => v as u64,
-            _ => return None,
-        };
-        let (plane, back, front) = unpack_node3d(w as i64);
-        d.packed.push(w as i64);
-        d.nodes.push((plane as i32, back, front));
-    }
-    for e in blk("planes")?.iter() {
-        let p = e.read_plane3d("plane");
-        d.planes.push([p.i, p.j, p.k, p.d]);
-    }
-    for e in blk("leaves")?.iter() {
-        d.leaves.push((
-            e.read_int_any("first bsp2d reference").unwrap_or(-1) as i32,
-            e.read_int_any("bsp2d reference count").unwrap_or(0) as u16,
-        ));
-    }
-    for e in blk("bsp2d references")?.iter() {
-        d.refs.push((
-            unpack_s15(e.read_int_any("plane").unwrap_or(-1) as i16),
-            unpack_s15(e.read_int_any("bsp2d node").unwrap_or(-1) as i16),
-        ));
-    }
-    for e in blk("bsp2d nodes")?.iter() {
-        let p = match e.field("plane").and_then(|f| f.value()) {
-            Some(blam_tags::TagFieldData::RealPlane2d(v)) => v,
-            _ => blam_tags::math::RealPlane2d::default(),
-        };
-        d.nodes2d.push((
-            [p.i, p.j, p.d],
-            unpack_s15(e.read_int_any("left child").unwrap_or(-1) as i16),
-            unpack_s15(e.read_int_any("right child").unwrap_or(-1) as i16),
-        ));
-    }
-    for e in blk("surfaces")?.iter() {
-        d.surfaces.push((
-            unpack_s15(e.read_int_any("plane").unwrap_or(-1) as i16),
-            e.read_int_any("first edge").unwrap_or(0) as u16,
-        ));
-    }
-    for e in blk("edges")?.iter() {
-        d.edges.push((
-            e.read_int_any("start vertex").unwrap_or(0) as u16,
-            e.read_int_any("end vertex").unwrap_or(0) as u16,
-            e.read_int_any("forward edge").unwrap_or(0) as u16,
-            e.read_int_any("reverse edge").unwrap_or(0) as u16,
-            e.read_int_any("left surface").unwrap_or(-1) as i16,
-            e.read_int_any("right surface").unwrap_or(-1) as i16,
-        ));
-    }
-    for e in blk("vertices")?.iter() {
-        let p = e.read_point3d("point");
-        d.vertices.push([p.x, p.y, p.z]);
-    }
-    Some(d)
-}
-
-fn descend(d: &Decoded, p: [f32; 3]) -> Option<usize> {
-    if d.nodes.is_empty() {
-        return None;
-    }
-    let mut cur = 0i32;
-    for _ in 0..256 {
-        if cur == NONE {
-            return None;
-        }
-        if cur < 0 {
-            return Some(ref_index(cur));
-        }
-        // A written node or plane index past its block is a writer bug, and
-        // reads as "descends to nothing" so the caller names the tag.
-        let &(pl, b, f) = d.nodes.get(cur as usize)?;
-        let pd = *d.planes.get(pl as usize)?;
-        let s = pd[0] * p[0] + pd[1] * p[1] + pd[2] * p[2] - pd[3];
-        cur = if s >= 0.0 { f } else { b };
-    }
-    None
-}
-
-/// Every surface a bsp2d subtree can yield.
-/// Every surface (leaf) under 2d node `node`. Walked with a stack and a
-/// visited set: written child indices come from the importer under test, and
-/// a cycle among them would otherwise recurse until the stack overflowed and
-/// took the whole test binary down instead of naming the tag.
-fn collect_2d(d: &Decoded, node: i32, out: &mut Vec<usize>) {
-    let mut visited = vec![false; d.nodes2d.len()];
-    let mut stack = vec![node];
-    while let Some(node) = stack.pop() {
-        if node < 0 {
-            out.extend(flagged(node));
-            continue;
-        }
-        let Some(&(_, l, r)) = d.nodes2d.get(node as usize) else { continue };
-        if std::mem::replace(&mut visited[node as usize], true) {
-            continue;
-        }
-        stack.push(r);
-        stack.push(l);
-    }
-}
 
 #[test]
 fn every_surface_of_a_built_collision_model_is_reachable() {
@@ -234,136 +101,35 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
                         refused.push(format!("{name}: a bsps element has no bsp struct"));
                         continue;
                     };
-                    let Some(d) = decode(&bsp) else {
+                    let Some(d) = decode_bsp(&bsp) else {
                         refused.push(format!("{name}: could not decode a written BSP"));
                         continue;
                     };
                     bsps_decoded += 1;
-                    if d.nodes.is_empty() {
+                    if d.node_count() == 0 {
                         continue;
                     }
-                    let dep = bsp3d_depth(&d.packed);
+                    let dep = d.depth();
                     assert!(dep <= 128, "{name}: BSP is {dep} deep, over the 128 the game allows");
 
-                    for (si, (plane, first_edge)) in d.surfaces.iter().enumerate() {
+                    for si in 0..d.surface_count() {
                         // The ring must close in at most 8 steps.
-                        // An edge index past the block is a broken ring, not
-                        // a closed one.
-                        let mut e = *first_edge as usize;
-                        let mut n = 0usize;
-                        let mut closed = false;
-                        loop {
-                            n += 1;
-                            if n > 8 || e >= d.edges.len() {
-                                break;
-                            }
-                            let ed = d.edges[e];
-                            let next =
-                                if ed.4 == si as i16 { ed.2 as usize } else { ed.3 as usize };
-                            if next == *first_edge as usize {
-                                closed = true;
-                                break;
-                            }
-                            e = next;
-                        }
-                        if !closed {
-                            bad_rings.push(format!("{name}: surface {si} ring does not close"));
+                        let ring = d.ring(si).len();
+                        if ring == 0 || ring > 8 {
+                            bad_rings.push(format!("{name}: surface {si} ring does not close within 8"));
                             continue;
                         }
-
                         // Reachability: a point just behind the face must
                         // land in a leaf that references this surface.
-                        let pi = ref_index(*plane);
-                        if pi >= d.planes.len() {
-                            bad_rings.push(format!(
-                                "{name}: surface {si} plane {pi} is past the {} written",
-                                d.planes.len()
-                            ));
-                            continue;
-                        }
-                        let pl = d.planes[pi];
-                        let mut c = [0.0f32; 3];
-                        let mut e = *first_edge as usize;
-                        let mut cnt = 0.0f32;
-                        for _ in 0..8 {
-                            if e >= d.edges.len() {
-                                break;
+                        match d.reach(si) {
+                            Ok(()) => checked_surfaces += 1,
+                            Err(e @ (Unreached::OpenRing | Unreached::NoPlane)) => {
+                                bad_rings.push(format!("{name}: surface {si}: {e}"));
                             }
-                            let ed = d.edges[e];
-                            // The ring runs start->end for the edge's
-                            // LEFT surface and end->start for its right,
-                            // so which vertex this step contributes
-                            // depends on which side we are walking.
-                            let vi = if ed.4 == si as i16 { ed.0 } else { ed.1 };
-                            let Some(&v) = d.vertices.get(vi as usize) else {
-                                bad_rings.push(format!(
-                                    "{name}: surface {si} names vertex {vi}, past the {} written",
-                                    d.vertices.len()
-                                ));
-                                cnt = 0.0;
-                                break;
-                            };
-                            for k in 0..3 {
-                                c[k] += v[k];
+                            Err(e) => {
+                                checked_surfaces += 1;
+                                unreachable.push(format!("{name}: surface {si} {e}"));
                             }
-                            cnt += 1.0;
-                            let next =
-                                if ed.4 == si as i16 { ed.2 as usize } else { ed.3 as usize };
-                            if next == *first_edge as usize {
-                                break;
-                            }
-                            e = next;
-                        }
-                        if cnt == 0.0 {
-                            // A missing vertex was named above; a ring that
-                            // yields no vertex otherwise is its own failure.
-                            if !bad_rings.last().is_some_and(|b| b.starts_with(&format!("{name}: surface {si} names"))) {
-                                bad_rings.push(format!("{name}: surface {si} ring yields no vertex"));
-                            }
-                            continue;
-                        }
-                        for component in &mut c[..3] {
-                            *component /= cnt;
-                        }
-                        let dir = if *plane < 0 { 1.0f32 } else { -1.0 };
-                        let probe =
-                            [c[0] + pl[0] * dir * 1e-4, c[1] + pl[1] * dir * 1e-4, c[2] + pl[2] * dir * 1e-4];
-
-                        checked_surfaces += 1;
-                        let Some(leaf) = descend(&d, probe) else {
-                            unreachable.push(format!("{name}: surface {si} descends to nothing"));
-                            continue;
-                        };
-                        if leaf >= d.leaves.len() {
-                            unreachable.push(format!("{name}: surface {si} -> leaf {leaf} oob"));
-                            continue;
-                        }
-                        let (first, count) = d.leaves[leaf];
-                        // A leaf naming references must start at a real one:
-                        // NONE (-1) cast to usize would wrap or overflow.
-                        if first < 0 && count > 0 {
-                            unreachable.push(format!(
-                                "{name}: surface {si} -> leaf {leaf} has {count} references starting at {first}"
-                            ));
-                            continue;
-                        }
-                        let mut found = false;
-                        for r in 0..count as usize {
-                            let Some(&(_, node)) =
-                                usize::try_from(first).ok().and_then(|f| f.checked_add(r)).and_then(|at| d.refs.get(at))
-                            else {
-                                continue;
-                            };
-                            let mut list = Vec::new();
-                            collect_2d(&d, node, &mut list);
-                            if list.contains(&si) {
-                                found = true;
-                                break;
-                            }
-                        }
-                        if !found {
-                            unreachable
-                                .push(format!("{name}: surface {si} not in leaf {leaf}"));
                         }
                     }
                 }

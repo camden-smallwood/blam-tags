@@ -722,7 +722,7 @@ mod tests {
     /// two `tags` folders on the path the innermost is the one returned.
     #[test]
     fn the_tags_root_matches_any_case_and_takes_the_innermost_folder() {
-        let base = std::env::temp_dir().join(format!("blam-tags-root-{}", std::process::id()));
+        let base = crate::test_kits::TempDir::new("blam-tags-root");
         let file_dir = base.join("tags").join("kit").join("Tags").join("objects");
         std::fs::create_dir_all(&file_dir).expect("temp folders");
         let file = file_dir.join("crate.scenery");
@@ -732,8 +732,6 @@ mod tests {
         assert_eq!(root.file_name().and_then(|name| name.to_str()), Some("Tags"));
         assert_eq!(root.parent().and_then(|kit| kit.file_name()).and_then(|name| name.to_str()), Some("kit"));
         assert!(!root.to_string_lossy().starts_with(r"\\?\"), "no verbatim prefix: {}", root.display());
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

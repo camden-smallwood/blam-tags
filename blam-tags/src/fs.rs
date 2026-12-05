@@ -90,11 +90,8 @@ fn has_extension(name: &str, extensions: &[&str]) -> bool {
 mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("blam_tags_fs_walk_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> crate::test_kits::TempDir {
+        crate::test_kits::TempDir::new(&format!("blam_tags_fs_walk_{name}"))
     }
 
     #[test]
@@ -119,7 +116,6 @@ mod tests {
         let jms = walk_files(&dir, &WalkOptions { extensions: &["jms"] });
         assert_eq!(jms, vec![dir.join("a.JMS"), dir.join("b/c/z.jms")]);
         assert!(walk_files(&dir.join("missing"), &WalkOptions::default()).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A symlinked folder pointing back up the tree would make a walk that
@@ -134,6 +130,5 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("sub/t.jms"), dir.join("link.jms")).unwrap();
         let found = walk_files(&dir, &WalkOptions::default());
         assert_eq!(found, vec![dir.join("link.jms"), dir.join("sub/t.jms")]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

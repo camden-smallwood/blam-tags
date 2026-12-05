@@ -29,6 +29,9 @@ pub mod fsb5;
 pub mod vorbis;
 pub mod wwise;
 
+#[cfg(test)]
+mod test_support;
+
 pub use banks::SoundBanks;
 pub use wwise::WwiseBanks;
 pub use classic::{

@@ -23,6 +23,7 @@ mod common;
 use std::path::PathBuf;
 
 use blam_tags::ass::{AssFile, AssObjectPayload};
+use common::placed::{placed_scene, worst_point_distance};
 use blam_tags::TagFile;
 
 fn schema() -> PathBuf {
@@ -61,94 +62,6 @@ fn portal_rings(ass: &AssFile) -> Vec<Vec<[f32; 3]>> {
                 .map(|v| [v.position.x, v.position.y, v.position.z])
                 .collect(),
         );
-    }
-    out
-}
-
-/// The scene as placed: every instance, with its object's geometry
-/// carried through its own transform.
-///
-/// This is the invariant, not object-for-object equality. A level
-/// repeats a prop; the trip through world units quantises two
-/// near-identical copies onto the same values, and they merge into one
-/// definition placed twice. That is what instancing is for and the scene
-/// is unchanged — only the object count moved. Comparing placed geometry
-/// sees through that and still catches a prop that went missing or
-/// landed somewhere else.
-///
-/// Each placement also carries its texture coordinates and its triangles as
-/// `(corners, material name)`, the corners rotated to start at the smallest
-/// index so the order of a triangle's corners — its winding — survives the
-/// comparison while where its listing starts does not.
-struct Placed {
-    vertex_count: usize,
-    triangle_count: usize,
-    points: Vec<[f32; 3]>,
-    uvs: Vec<[f32; 2]>,
-    triangles: Vec<([u32; 3], String)>,
-}
-
-fn placed_scene(ass: &AssFile) -> Vec<Placed> {
-    use blam_tags::sbsp_import::{mesh_role, MeshRole};
-    let mut out = Vec::new();
-    for inst in &ass.instances {
-        if inst.object_index < 0 {
-            continue;
-        }
-        let Some(o) = ass.objects.get(inst.object_index as usize) else { continue };
-        let AssObjectPayload::Mesh { vertices, triangles } = &o.payload else { continue };
-        if vertices.is_empty() || triangles.is_empty() {
-            continue;
-        }
-        let role = mesh_role(ass, triangles);
-        if role != MeshRole::Render {
-            continue;
-        }
-        let q = &inst.local_rotation;
-        let (x, y, z, w) = (q.i, q.j, q.k, q.w);
-        let (xx, yy, zz) = (x * x, y * y, z * z);
-        let (xy, xz, yz) = (x * y, x * z, y * z);
-        let (wx, wy, wz) = (w * x, w * y, w * z);
-        let r = [
-            [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
-            [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
-            [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
-        ];
-        let (s, t) = (inst.local_scale, &inst.local_translation);
-        let mut pts = Vec::with_capacity(vertices.len());
-        for v in vertices {
-            let p = [v.position.x * s, v.position.y * s, v.position.z * s];
-            let mut c = [0.0f32; 3];
-            for a in 0..3 {
-                c[a] = r[a][0] * p[0] + r[a][1] * p[1] + r[a][2] * p[2] + [t.x, t.y, t.z][a];
-            }
-            pts.push(c);
-        }
-        let uvs = vertices
-            .iter()
-            .map(|v| v.uvs.first().map_or([0.0, 0.0], |uv| [uv.x, uv.y]))
-            .collect();
-        let mut tris: Vec<([u32; 3], String)> = triangles
-            .iter()
-            .map(|t| {
-                let at = (0..3).min_by_key(|&k| t.v[k]).unwrap_or(0);
-                let corners = [t.v[at], t.v[(at + 1) % 3], t.v[(at + 2) % 3]];
-                let material = ass
-                    .materials
-                    .get(t.material.max(0) as usize)
-                    .map(|m| m.name.clone())
-                    .unwrap_or_default();
-                (corners, material)
-            })
-            .collect();
-        tris.sort();
-        out.push(Placed {
-            vertex_count: vertices.len(),
-            triangle_count: triangles.len(),
-            points: pts,
-            uvs,
-            triangles: tris,
-        });
     }
     out
 }
@@ -289,9 +202,7 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                 if taken[j] || b.vertex_count != a.vertex_count || b.triangle_count != a.triangle_count {
                     continue;
                 }
-                let d = a.points.iter().zip(b.points.iter()).fold(0.0f32, |acc, (p, q)| {
-                    acc.max((p[0] - q[0]).abs()).max((p[1] - q[1]).abs()).max((p[2] - q[2]).abs())
-                });
+                let d = worst_point_distance(a, b);
                 if best.is_none_or(|(_, bd)| d < bd) {
                     best = Some((j, d));
                 }

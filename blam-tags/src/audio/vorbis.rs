@@ -548,16 +548,13 @@ mod tests {
         }
     }
 
-    /// Decode a real Halo CE inline Ogg blob (skip-if-absent). Extract with:
-    /// `blam-tag-shell extract-data --game haloce_mcc <tag> "pitch ranges[0]/permutations[0]/samples" --output /tmp/ce.ogg`
+    /// Decode a real Halo CE inline Ogg blob, named by `BLAM_TEST_CE_OGG`.
+    /// Extract one with:
+    /// `blam-tag-shell extract-data --game haloce_mcc <tag> "pitch ranges[0]/permutations[0]/samples" --output ce.ogg`
     #[test]
-    #[ignore]
+    #[ignore = "needs a Halo CE Ogg blob; set BLAM_TEST_CE_OGG"]
     fn decode_ce_inline_ogg() {
-        let path = std::env::var("CE_OGG").unwrap_or_else(|_| "/tmp/ce.ogg".to_owned());
-        if !std::path::Path::new(&path).exists() {
-            eprintln!("skip: no {path}");
-            return;
-        }
+        let Some(path) = crate::audio::test_support::extracted_file("BLAM_TEST_CE_OGG") else { return };
         let bytes = std::fs::read(&path).unwrap();
         let pcm = decode_ogg_vorbis(&bytes).expect("decode CE ogg");
         eprintln!(
@@ -569,7 +566,6 @@ mod tests {
         assert!(pcm.frame_count() > 0);
     }
     use crate::audio::banks::SoundBanks;
-    use std::path::PathBuf;
 
     /// A Vorbis 5.1 frame comes out in WAVE order: each distinct channel value
     /// lands in its WAVE slot. Before, the decoders returned Vorbis order and
@@ -634,28 +630,6 @@ mod tests {
         assert!(three[0] > 0);
     }
 
-    fn write_wav_i16(path: &str, samples: &[i16], channels: u16, rate: u32) {
-        use std::io::Write;
-        let data_len = (samples.len() * 2) as u32;
-        let block_align = channels as u32 * 2;
-        let mut f = std::fs::File::create(path).unwrap();
-        f.write_all(b"RIFF").unwrap();
-        f.write_all(&(36 + data_len).to_le_bytes()).unwrap();
-        f.write_all(b"WAVEfmt ").unwrap();
-        f.write_all(&16u32.to_le_bytes()).unwrap();
-        f.write_all(&1u16.to_le_bytes()).unwrap();
-        f.write_all(&channels.to_le_bytes()).unwrap();
-        f.write_all(&rate.to_le_bytes()).unwrap();
-        f.write_all(&(rate * block_align).to_le_bytes()).unwrap();
-        f.write_all(&(block_align as u16).to_le_bytes()).unwrap();
-        f.write_all(&16u16.to_le_bytes()).unwrap();
-        f.write_all(b"data").unwrap();
-        f.write_all(&data_len.to_le_bytes()).unwrap();
-        for s in samples {
-            f.write_all(&s.to_le_bytes()).unwrap();
-        }
-    }
-
     fn stats(samples: &[i16]) -> (f64, f64) {
         if samples.len() < 2 {
             return (0.0, 0.0);
@@ -675,15 +649,16 @@ mod tests {
 
     /// Decode the intro music + foley, assert the multichannel counts are
     /// detected correctly (regression for the FSB5 channel-count chunk), and
-    /// dump downmixed WAVs to /tmp for manual listening.
+    /// write downmixed WAVs to the temp folder for listening. Reads the
+    /// Halo 3 kit named by `BLAM_TEST_H3EK`.
     ///
     /// `010la_music_1_3` is 4-channel (quad) and `010la_foley_1_3` is
     /// 6-channel (5.1); both were previously mis-read as mono and decoded to
     /// noise. Per-channel output is bit-identical to vgmstream's reference.
     #[test]
-    #[ignore]
+    #[ignore = "needs the Halo 3 kit; set BLAM_TEST_H3EK"]
     fn render_intro_tracks() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("H3EK/tags");
+        let Some(root) = crate::test_kits::kit_tags("BLAM_TEST_H3EK") else { return };
         let banks = SoundBanks::open_pc(&root).expect("banks");
 
         for (label, path, expect_ch) in [
@@ -707,11 +682,13 @@ mod tests {
                 ch = 2;
             }
             let (rms, zcr) = stats(&samples);
-            let out = format!("/tmp/protomorph_{label}.wav");
-            write_wav_i16(&out, &samples, ch, pcm.sample_rate);
+            let frames = samples.len() / ch as usize;
+            let out = std::env::temp_dir().join(format!("protomorph_{label}.wav"));
+            let out = out.to_string_lossy();
+            crate::audio::test_support::write_wav(&out, &DecodedPcm { samples, channels: ch, sample_rate: pcm.sample_rate });
             println!(
-                "{label}: src {}ch -> stereo {}Hz frames={} rms={rms:.0} zcr={zcr:.4} -> {out}",
-                expect_ch, pcm.sample_rate, samples.len() / ch as usize
+                "{label}: src {}ch -> stereo {}Hz frames={frames} rms={rms:.0} zcr={zcr:.4} -> {out}",
+                expect_ch, pcm.sample_rate
             );
         }
     }
@@ -723,36 +700,13 @@ mod fmod_feasibility {
     //! only decodes setups it already has (mirrored in `vorbis_books.bin`). So
     //! FMOD re-encode needs our encoder's setup to byte-match one of those. This
     //! checks whether any (channels, rate) config reproduces a stored setup.
+    //! A probe: it prints what it finds and asserts nothing about it, so it
+    //! runs only when asked (`-- --ignored`).
     use super::*;
-
-    fn ogg_packets(data: &[u8]) -> Vec<Vec<u8>> {
-        let mut packets = Vec::new();
-        let mut cur = Vec::new();
-        let mut pos = 0usize;
-        while pos + 27 <= data.len() && &data[pos..pos + 4] == b"OggS" {
-            let nsegs = data[pos + 26] as usize;
-            if pos + 27 + nsegs > data.len() {
-                break;
-            }
-            let table = &data[pos + 27..pos + 27 + nsegs];
-            let mut body = pos + 27 + nsegs;
-            for &lace in table {
-                let l = lace as usize;
-                if body + l > data.len() {
-                    return packets;
-                }
-                cur.extend_from_slice(&data[body..body + l]);
-                body += l;
-                if lace < 255 {
-                    packets.push(std::mem::take(&mut cur));
-                }
-            }
-            pos = body;
-        }
-        packets
-    }
+    use crate::audio::test_support::ogg_packets;
 
     #[test]
+    #[ignore = "probe: prints whether an encoder setup matches a stored FMOD setup"]
     fn encoder_setup_vs_fmod_books() {
         let map = books();
         assert!(!map.is_empty(), "no FMOD setups loaded");

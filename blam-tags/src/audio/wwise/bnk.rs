@@ -148,7 +148,6 @@ impl Bnk {
 mod tests {
     use super::super::pck::Pck;
     use super::*;
-    use std::path::PathBuf;
 
     /// A minimal bank: BKHD, a DIDX with the given entries, and a DATA chunk
     /// of `data_len` bytes followed by a trailing chunk standing in for the
@@ -206,16 +205,9 @@ mod tests {
         assert!(bnk.embedded_wem(2).is_none());
     }
 
-    fn pck_path() -> Option<PathBuf> {
-        std::env::var_os("WWISE_PCK").map(PathBuf::from)
-    }
-
     #[test]
     fn parses_bank_and_extracts_wem() {
-        let Some(path) = pck_path() else {
-            eprintln!("WWISE_PCK unset; skipping");
-            return;
-        };
+        let Some(path) = crate::audio::test_support::h4_sfx_pck() else { return };
         let pck = Pck::open(&path).expect("open pck");
 
         let mut media_banks = 0;

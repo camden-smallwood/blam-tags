@@ -863,7 +863,10 @@ mod encode_feasibility {
     //! Lancer) emits the same codebooks Wwise references from the external aoTuV
     //! 6.03 library? If yes, re-encoding to Wwise-Vorbis is feasible (map each
     //! emitted codebook back to its library id). If no, it's a dead end.
+    //! A probe: it prints what it finds and asserts nothing about it, so it
+    //! runs only when asked (`-- --ignored`).
     use super::*;
+    use crate::audio::test_support::ogg_packets;
 
     /// A normalized codebook for identity comparison.
     #[derive(PartialEq, Eq, Hash, Debug)]
@@ -873,6 +876,24 @@ mod encode_feasibility {
         lengths: Vec<u8>,
         lookup: u8,
         lookup_values: Vec<u32>,
+    }
+
+    /// The codeword lengths of an *ordered* codebook: runs of one length,
+    /// each run's count in `ilog(entries left)` bits, the same in both forms.
+    fn ordered_lengths(bis: &mut BitReader, entries: u32) -> Result<Vec<u8>, String> {
+        let mut lengths = Vec::with_capacity(entries as usize);
+        let mut cur = 0u32;
+        let mut len = bis.read(5)? + 1;
+        while cur < entries {
+            let bits = ilog(entries - cur);
+            let num = bis.read(bits)?;
+            for _ in 0..num {
+                lengths.push(len as u8);
+            }
+            cur += num;
+            len += 1;
+        }
+        Ok(lengths)
     }
 
     /// Parse a *standard* Vorbis codebook (as emitted in a real setup header).
@@ -886,17 +907,7 @@ mod encode_feasibility {
         let ordered = bis.read(1)?;
         let mut lengths = Vec::with_capacity(entries as usize);
         if ordered != 0 {
-            let mut cur = 0u32;
-            let mut len = bis.read(5)? + 1;
-            while cur < entries {
-                let bits = ilog(entries - cur);
-                let num = bis.read(bits)?;
-                for _ in 0..num {
-                    lengths.push(len as u8);
-                }
-                cur += num;
-                len += 1;
-            }
+            lengths = ordered_lengths(bis, entries)?;
         } else {
             let sparse = bis.read(1)?;
             for _ in 0..entries {
@@ -932,17 +943,7 @@ mod encode_feasibility {
         let ordered = bis.read(1)?;
         let mut lengths = Vec::with_capacity(entries as usize);
         if ordered != 0 {
-            let mut cur = 0u32;
-            let mut len = bis.read(5)? + 1;
-            while cur < entries {
-                let bits = ilog(entries - cur);
-                let num = bis.read(bits)?;
-                for _ in 0..num {
-                    lengths.push(len as u8);
-                }
-                cur += num;
-                len += 1;
-            }
+            lengths = ordered_lengths(bis, entries)?;
         } else {
             let cll = bis.read(3)?;
             let sparse = bis.read(1)?;
@@ -966,35 +967,8 @@ mod encode_feasibility {
         Ok(Cb { dims, entries, lengths, lookup, lookup_values })
     }
 
-    /// Split an Ogg bitstream into its packets (segment-lacing).
-    fn ogg_packets(data: &[u8]) -> Vec<Vec<u8>> {
-        let mut packets = Vec::new();
-        let mut cur = Vec::new();
-        let mut pos = 0usize;
-        while pos + 27 <= data.len() && &data[pos..pos + 4] == b"OggS" {
-            let nsegs = data[pos + 26] as usize;
-            if pos + 27 + nsegs > data.len() {
-                break;
-            }
-            let table = &data[pos + 27..pos + 27 + nsegs];
-            let mut body = pos + 27 + nsegs;
-            for &lace in table {
-                let l = lace as usize;
-                if body + l > data.len() {
-                    return packets;
-                }
-                cur.extend_from_slice(&data[body..body + l]);
-                body += l;
-                if lace < 255 {
-                    packets.push(std::mem::take(&mut cur));
-                }
-            }
-            pos = body;
-        }
-        packets
-    }
-
     #[test]
+    #[ignore = "probe: prints how many encoder codebooks the aoTuV library holds"]
     fn encoder_codebooks_vs_aotuv_library() {
         // 1. Encode a real-ish signal with our Vorbis encoder.
         let pcm: Vec<i16> = (0..44_100 * 2)

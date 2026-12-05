@@ -22,8 +22,8 @@ use super::*;
 #[test]
 fn a_halo_2_scenario_converts_without_its_compiled_scripts() {
     let (Some(h2), Some(h3)) = (
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
+        kit_tags("BLAM_TEST_H2EK"),
+        kit_tags("BLAM_TEST_H3EK"),
     ) else {
         eprintln!("skipping: needs H2EK and H3EK");
         return;
@@ -132,8 +132,8 @@ fn a_halo_2_scenario_converts_without_its_compiled_scripts() {
 #[test]
 fn a_halo_ce_scenario_reaches_halo_2_despite_its_editor_blob() {
     let (Some(h1), Some(h2)) = (
-        kit_tags("BLAM_TEST_HCEEK", "HCEEK"),
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
+        kit_tags("BLAM_TEST_HCEEK"),
+        kit_tags("BLAM_TEST_H2EK"),
     ) else {
         eprintln!("skipping: needs HCEEK and H2EK");
         return;

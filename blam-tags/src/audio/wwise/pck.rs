@@ -241,17 +241,9 @@ mod tests {
         assert_eq!(read_utf16z(&table, 1000), "");
     }
 
-    /// Set `WWISE_PCK=/path/to/sfxbank.pck` to exercise against real data.
-    fn pck_path() -> Option<PathBuf> {
-        std::env::var_os("WWISE_PCK").map(PathBuf::from)
-    }
-
     #[test]
     fn parses_akpk_directory() {
-        let Some(path) = pck_path() else {
-            eprintln!("WWISE_PCK unset; skipping");
-            return;
-        };
+        let Some(path) = crate::audio::test_support::h4_sfx_pck() else { return };
         let pck = Pck::open(&path).expect("open pck");
         eprintln!(
             "{}: {} banks, {} streams",

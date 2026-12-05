@@ -106,7 +106,7 @@ fn references_in_json_are_spelled_as_in_text_and_unset_is_null() {
 /// The first game to name a group keeps it; Halo 5 only fills gaps.
 #[test]
 fn halo5_only_fills_gaps_in_the_shared_index() {
-    let root = std::env::temp_dir().join(format!("blam-tags-text-index-{}", std::process::id()));
+    let root = crate::test_kits::TempDir::new("blam-tags-text-index");
     let meta = |game: &str, json: &str| {
         std::fs::create_dir_all(root.join(game)).unwrap();
         std::fs::write(root.join(game).join("_meta.json"), json).unwrap();
@@ -115,7 +115,6 @@ fn halo5_only_fills_gaps_in_the_shared_index() {
     meta(HALO5_DEFINITIONS, r#"{"tag_index":{"weat":"weapon_attachment","wpfz":"only_in_halo5"}}"#);
     let index = TagNameIndex::load_from_definitions(&root);
     let halo5 = TagNameIndex::load_game_folder(&root, HALO5_DEFINITIONS).unwrap();
-    std::fs::remove_dir_all(&root).unwrap();
 
     let weat = u32::from_be_bytes(*b"weat");
     assert_eq!(index.name_for(weat), Some("weather_system"));

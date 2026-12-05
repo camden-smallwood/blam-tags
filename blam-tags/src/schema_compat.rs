@@ -2047,7 +2047,7 @@ mod tests {
     /// rather than overwriting the first.
     #[test]
     fn a_source_struct_paired_with_two_target_structs_is_refused() {
-        let dir = std::env::temp_dir().join(format!("schema-compat-reuse-{}", std::process::id()));
+        let dir = crate::test_kits::TempDir::new("schema-compat-reuse");
         let reused = two_struct_schema(&dir, "inner", "inner");
         let distinct = two_struct_schema(&dir, "inner_a", "inner_b");
         let error = struct_trees_are_wire_identical(
@@ -2063,7 +2063,6 @@ mod tests {
             reused.definitions().root_struct(),
         )
         .expect("two structs can translate to one");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A schema whose root holds one block, `entries`, of at most `maximum`

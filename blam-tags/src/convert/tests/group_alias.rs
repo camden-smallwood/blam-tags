@@ -15,8 +15,8 @@ use crate::convert::*;
 #[test]
 fn a_particle_converted_into_reach_keeps_an_initialised_version() {
     let (Some(h3), Some(reach)) = (
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
-        kit_tags("BLAM_TEST_HREK", "HREK"),
+        kit_tags("BLAM_TEST_H3EK"),
+        kit_tags("BLAM_TEST_HREK"),
     ) else {
         eprintln!("skipping: needs H3EK and HREK");
         return;
@@ -110,7 +110,7 @@ fn a_particle_converted_into_reach_keeps_an_initialised_version() {
 /// Halo 3 is the route that works.
 #[test]
 fn a_halo_2_bitmap_or_shader_is_refused_rather_than_written_unusable() {
-    let Some(h2) = kit_tags("BLAM_TEST_H2EK", "H2EK") else {
+    let Some(h2) = kit_tags("BLAM_TEST_H2EK") else {
         eprintln!("skipping: needs H2EK (set BLAM_TEST_H2EK)");
         return;
     };
@@ -177,8 +177,8 @@ fn a_halo_2_bitmap_or_shader_is_refused_rather_than_written_unusable() {
 #[test]
 fn an_h2_attachment_contrail_is_reported_rather_than_written_where_halo_3_refuses_it() {
     let (Some(h2), Some(h3)) = (
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
+        kit_tags("BLAM_TEST_H2EK"),
+        kit_tags("BLAM_TEST_H3EK"),
     ) else {
         eprintln!("skipping: needs H2EK and H3EK (set BLAM_TEST_H2EK / BLAM_TEST_H3EK)");
         return;
@@ -252,8 +252,8 @@ fn an_h2_attachment_contrail_is_reported_rather_than_written_where_halo_3_refuse
 #[test]
 fn a_reach_reference_to_a_contrail_system_lands_on_halo_4s_tracer_system() {
     let (Some(reach), Some(h4)) = (
-        kit_tags("BLAM_TEST_HREK", "HREK"),
-        kit_tags("BLAM_TEST_H4EK", "H4EK"),
+        kit_tags("BLAM_TEST_HREK"),
+        kit_tags("BLAM_TEST_H4EK"),
     ) else {
         eprintln!("skipping: needs HREK and H4EK");
         return;
@@ -271,6 +271,10 @@ fn a_reach_reference_to_a_contrail_system_lands_on_halo_4s_tracer_system() {
     let groups = GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
     let templates = NativeTemplateIndex::build(&h4, &groups);
     let mut checked = 0usize;
+    // A sample whose premise held but which the converter refused is the
+    // conversion under test failing: kept, so a converter that refuses them
+    // all fails here rather than skips.
+    let mut refused = Vec::new();
     for path in super::tags_with_extension(&reach, "effect").into_iter().take(400) {
         let Ok(source) = read_tag_for_conversion(
             &path,
@@ -288,15 +292,19 @@ fn a_reach_reference_to_a_contrail_system_lands_on_halo_4s_tracer_system() {
         if wanted.is_empty() {
             continue;
         }
-        let Ok(draft) = analyze(
+        let draft = match analyze(
             &source,
             "haloreach_mcc",
             "halo4_mcc",
             &definitions,
             Some(&templates),
             &ConversionOptions::default(),
-        ) else {
-            continue;
+        ) {
+            Ok(draft) => draft,
+            Err(error) => {
+                refused.push(format!("{}: {error}", path.display()));
+                continue;
+            }
         };
         let landed = references(&draft.tag);
         for tag_path in &wanted {
@@ -316,6 +324,10 @@ fn a_reach_reference_to_a_contrail_system_lands_on_halo_4s_tracer_system() {
         checked += 1;
         break;
     }
+    assert!(
+        checked > 0 || refused.is_empty(),
+        "every sampled effect that references a contrail_system was refused: {refused:#?}"
+    );
     if checked == 0 {
         eprintln!("skipping: no HREK effect in the sample references a contrail_system");
     }

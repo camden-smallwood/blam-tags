@@ -1,7 +1,7 @@
 //! Where a tag built from the definitions differs in *shape* from one the kit
 //! wrote, for the same game and group.
 //!
-//! Run with `--ignored`. Kept as a diagnostic rather than an assertion: it
+//! Run with `cargo run --release --example layout_structure_diff`. Kept as a diagnostic rather than an assertion: it
 //! measures how close the two shapes are, and the remaining gap is real.
 //!
 //! The editing kits walk their own field list against a tag's, so a field list
@@ -31,6 +31,7 @@
 //! descended into. Block element shapes are unmeasured, and for `effect` that is
 //! where the substance lives.
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use blam_tags::convert::clean_field_key;
@@ -105,8 +106,6 @@ fn compare(ours: TagStruct<'_>, theirs: TagStruct<'_>, path: &str, out: &mut Vec
     }
 }
 
-#[test]
-#[ignore = "diagnostic"]
 fn built_tag_against_kit_tag() {
     let Some(reach) = kit("HREK") else {
         eprintln!("skipping: needs HREK");
@@ -154,4 +153,10 @@ fn built_tag_against_kit_tag() {
             eprintln!("    {line}");
         }
     }
+}
+
+fn main() {
+    common::run_probes(&[
+        ("built_tag_against_kit_tag", built_tag_against_kit_tag),
+    ]);
 }

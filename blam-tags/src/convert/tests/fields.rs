@@ -38,7 +38,7 @@ fn target_default_count_excludes_layout_and_runtime_storage() {
 #[test]
 #[ignore = "diagnostic; needs the editing kits"]
 fn report_halo2_v0_mapping_function_shapes() {
-    let Some(h2) = kit_tags("BLAM_TEST_H2EK", "H2EK") else {
+    let Some(h2) = kit_tags("BLAM_TEST_H2EK") else {
         eprintln!("skipping: no H2EK");
         return;
     };

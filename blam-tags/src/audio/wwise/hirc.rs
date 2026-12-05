@@ -468,26 +468,13 @@ mod tests {
 
     /// Scan a real `.pck`: how many events resolve to 1 vs multiple sources?
     /// (Gauges the "sequence/layered event plays only its first part" risk.)
-    /// `WWISE_PCK=/path/to/sfxbank.pck`.
+    /// Reads the Halo 4 kit's `sound/pc/sfxbank.pck` (`BLAM_TEST_H4EK`).
     #[test]
-    #[ignore]
+    #[ignore = "probe: needs the Halo 4 kit; set BLAM_TEST_H4EK"]
     fn event_source_count_distribution() {
-        use super::super::bnk::Bnk;
-        use super::super::pck::Pck;
-        let Some(path) = std::env::var_os("WWISE_PCK").map(std::path::PathBuf::from) else {
-            eprintln!("WWISE_PCK unset; skipping");
-            return;
-        };
-        let pck = Pck::open(&path).expect("open pck");
-        let mut index = HircIndex::new();
-        for entry in &pck.banks {
-            let bytes = pck.read_entry(entry).expect("read bank");
-            let Ok(bnk) = Bnk::parse(bytes) else { continue };
-            if let Some(hirc) = bnk.hirc_bytes() {
-                index.add_hirc(hirc, bnk.version);
-            }
-        }
-        index.finalize();
+        use crate::audio::test_support::{h4_sfx_pck, hirc_index};
+        let Some(path) = h4_sfx_pck() else { return };
+        let index = hirc_index(&super::super::pck::Pck::open(&path).expect("open pck"));
 
         let event_ids: Vec<u32> = index
             .objects
@@ -525,27 +512,13 @@ mod tests {
     }
 
     /// Build the index from a real `.pck` and resolve a known event.
-    /// `WWISE_PCK=/path/to/sfxbank.pck`.
+    /// Reads the Halo 4 kit's `sound/pc/sfxbank.pck` (`BLAM_TEST_H4EK`).
     #[test]
-    #[ignore]
+    #[ignore = "needs the Halo 4 kit; set BLAM_TEST_H4EK"]
     fn resolves_real_event() {
-        use super::super::bnk::Bnk;
-        use super::super::pck::Pck;
-
-        let Some(path) = std::env::var_os("WWISE_PCK").map(std::path::PathBuf::from) else {
-            eprintln!("WWISE_PCK unset; skipping");
-            return;
-        };
-        let pck = Pck::open(&path).expect("open pck");
-        let mut index = HircIndex::new();
-        for entry in &pck.banks {
-            let bytes = pck.read_entry(entry).expect("read bank");
-            let Ok(bnk) = Bnk::parse(bytes) else { continue };
-            if let Some(hirc) = bnk.hirc_bytes() {
-                index.add_hirc(hirc, bnk.version);
-            }
-        }
-        index.finalize();
+        use crate::audio::test_support::{h4_sfx_pck, hirc_index};
+        let Some(path) = h4_sfx_pck() else { return };
+        let index = hirc_index(&super::super::pck::Pck::open(&path).expect("open pck"));
 
         let sources = index.resolve_event("play_m30_a_60_sfx");
         eprintln!("play_m30_a_60_sfx -> {sources:?}");

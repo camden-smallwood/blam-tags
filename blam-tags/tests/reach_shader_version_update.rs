@@ -25,9 +25,13 @@ impl Kit {
         RenderMethod::from_tag(&TagFile::read(self.tags.join(path)).unwrap()).unwrap()
     }
 
-    fn misc(&self, shader: &RenderMethod) -> i16 {
+    /// The name of the `misc` option `shader` has chosen, as the definition
+    /// lists it; `None` when it is unset (-1).
+    fn misc(&self, shader: &RenderMethod) -> Option<&str> {
         let index = self.definition.categories.iter().position(|c| c.category_name == "misc").unwrap();
-        shader.options[index]
+        let option = usize::try_from(shader.options[index]).ok()?;
+        let options = &self.definition.categories[index].options;
+        Some(&options.get(option).unwrap_or_else(|| panic!("misc option {option} of {}", options.len())).option_name)
     }
 }
 
@@ -41,9 +45,9 @@ fn value(shader: &RenderMethod, name: &str) -> Option<f32> {
     })
 }
 
-/// The Spartan helmets and their template are version 6 with `misc` 1,
-/// `rotating_bitmaps_super_slow`, which the update turns off; the Scorpion's
-/// wheels are version 9, rotating on purpose, and keep it.
+/// The Spartan helmets and their template are version 6 with `misc`
+/// `rotating_bitmaps_super_slow`, which the update turns off (`default`); the
+/// Scorpion's wheels are version 9, rotating on purpose, and keep it.
 #[test]
 fn old_misc_options_turn_off_and_current_ones_stay() {
     let Some(kit) = Kit::open() else {
@@ -55,12 +59,12 @@ fn old_misc_options_turn_off_and_current_ones_stay() {
         "objects/characters/spartans/shaders/templates/spartan_armor_template.shader",
     ] {
         let mut shader = kit.shader(path);
-        assert_eq!((shader.version, kit.misc(&shader)), (6, 1), "{path} as authored");
+        assert_eq!((shader.version, kit.misc(&shader)), (6, Some("rotating_bitmaps_super_slow")), "{path} as authored");
         shader.version_update(&kit.definition);
-        assert_eq!((shader.version, kit.misc(&shader)), (SHADER_VERSION, 0), "{path} updated");
+        assert_eq!((shader.version, kit.misc(&shader)), (SHADER_VERSION, Some("default")), "{path} updated");
     }
     let mut wheels = kit.shader("objects/vehicles/human/scorpion/shaders/scorpion_wheels_left.shader");
-    assert_eq!((wheels.version, kit.misc(&wheels)), (9, 1));
+    assert_eq!((wheels.version, kit.misc(&wheels)), (9, Some("rotating_bitmaps_super_slow")));
     let before = format!("{:?}", wheels.options);
     wheels.version_update(&kit.definition);
     assert_eq!(format!("{:?}", wheels.options), before, "a current tag is left alone");
@@ -147,5 +151,9 @@ fn the_oldest_shader_comes_up_to_date() {
         }
     }
     // Versions 6-7: `misc` ends unset, off or the old option 3's new 1.
-    assert!((-1..=1).contains(&kit.misc(&shader)), "misc {}", kit.misc(&shader));
+    assert!(
+        matches!(kit.misc(&shader), None | Some("default" | "rotating_bitmaps_super_slow")),
+        "misc {:?}",
+        kit.misc(&shader)
+    );
 }

@@ -636,7 +636,6 @@ mod malformed {
     //! an abort or a misleading error.
     use super::{MonolithicCache, PartitionKey};
     use crate::error::TagReadError;
-    use std::path::PathBuf;
 
     const BANG: u32 = 0x2140_2324; // `!@#$`
     const DFT: u32 = 0x6440_6674; // `d@ft`
@@ -695,9 +694,8 @@ mod malformed {
         vec![indx(0, 0, &[]), chunk(*b"tags", &[]), chunk(*b"cash", &[]), blok(4, &[0])]
     }
 
-    fn open(name: &str, bytes: &[u8]) -> (Result<MonolithicCache, TagReadError>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("blam-tags-monolithic-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn open(name: &str, bytes: &[u8]) -> (Result<MonolithicCache, TagReadError>, crate::test_kits::TempDir) {
+        let dir = crate::test_kits::TempDir::new(&format!("blam-tags-monolithic-{name}"));
         std::fs::create_dir_all(dir.join("blobs")).unwrap();
         std::fs::write(dir.join("blob_index.dat"), bytes).unwrap();
         (MonolithicCache::open(&dir), dir)
@@ -705,11 +703,10 @@ mod malformed {
 
     #[test]
     fn a_minimal_cache_opens_and_a_missing_tag_is_not_found() {
-        let (cache, dir) = open("minimal", &blob_index(&minimal()));
+        let (cache, _dir) = open("minimal", &blob_index(&minimal()));
         let cache = cache.expect("minimal cache");
         assert_eq!(cache.len(), 0);
         let result = cache.read_tag_by_name(u32::from_be_bytes(*b"bipd"), "objects/missing");
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(&result, Err(TagReadError::TagNotFound { group, name }) if group == b"bipd" && name == "objects/missing"),
             "{:?}",
@@ -721,8 +718,7 @@ mod malformed {
     fn a_cache_without_a_block_table_says_so() {
         let mut children = minimal();
         children.pop();
-        let (cache, dir) = open("no-blok", &blob_index(&children));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (cache, _dir) = open("no-blok", &blob_index(&children));
         assert!(
             matches!(cache, Err(TagReadError::MissingChunk { signature, .. }) if &signature == b"blok"),
             "{:?}",
@@ -735,8 +731,7 @@ mod malformed {
     fn a_negative_tag_count_is_refused() {
         let mut children = minimal();
         children[0] = indx(-1, 0, &[]);
-        let (cache, dir) = open("negative", &blob_index(&children));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (cache, _dir) = open("negative", &blob_index(&children));
         assert!(matches!(cache, Err(TagReadError::NegativeCount { .. })), "{:?}", cache.err());
     }
 
@@ -744,8 +739,7 @@ mod malformed {
     fn a_name_buffer_larger_than_its_chunk_is_refused() {
         let mut children = minimal();
         children[0] = indx(0, 0x7fff_0000, &[]);
-        let (cache, dir) = open("names", &blob_index(&children));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (cache, _dir) = open("names", &blob_index(&children));
         assert!(matches!(cache, Err(TagReadError::SizeExceedsInput { .. })), "{:?}", cache.err());
     }
 
@@ -754,8 +748,7 @@ mod malformed {
     fn a_datum_past_the_maximum_count_is_refused() {
         let mut children = minimal();
         children[3] = blok(2, &[5]);
-        let (cache, dir) = open("datum", &blob_index(&children));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (cache, _dir) = open("datum", &blob_index(&children));
         assert!(matches!(cache, Err(TagReadError::DatumIndexOutOfRange { .. })), "{:?}", cache.err());
     }
 
@@ -768,8 +761,7 @@ mod malformed {
         part.extend_from_slice(&be(&[3, 0, 1, 0, 0, 0, 0, BANG, DFT]));
         let mut children = minimal();
         children[1] = chunk(*b"tags", &chunk(*b"part", &part));
-        let (cache, dir) = open("part", &blob_index(&children));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (cache, _dir) = open("part", &blob_index(&children));
         assert!(matches!(cache, Err(TagReadError::DatumIndexOutOfRange { .. })), "{:?}", cache.err());
     }
 
@@ -780,8 +772,7 @@ mod malformed {
     fn a_huge_maximum_count_allocates_only_addressable_slots() {
         let mut children = minimal();
         children[3] = blok(u32::MAX, &[0]);
-        let (cache, dir) = open("huge-max", &blob_index(&children));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (cache, _dir) = open("huge-max", &blob_index(&children));
         let cache = cache.expect("huge maximum count");
         assert!(cache.tag_blocks.partitions.len() <= 1, "{} slots built", cache.tag_blocks.partitions.len());
     }
@@ -796,8 +787,7 @@ mod malformed {
         unknown.extend_from_slice(&0x0100_0000u32.to_be_bytes());
         let mut children = vec![unknown];
         children.extend(minimal());
-        let (cache, dir) = open("oversized-unknown", &blob_index(&children));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (cache, _dir) = open("oversized-unknown", &blob_index(&children));
         assert!(matches!(cache, Err(TagReadError::SizeExceedsInput { .. })), "{:?}", cache.err());
     }
 
@@ -806,8 +796,7 @@ mod malformed {
     fn a_truncated_index_file_names_the_overrun() {
         let mut bytes = blob_index(&minimal());
         bytes.truncate(bytes.len() - 8);
-        let (cache, dir) = open("truncated-tgin", &bytes);
-        let _ = std::fs::remove_dir_all(&dir);
+        let (cache, _dir) = open("truncated-tgin", &bytes);
         assert!(
             matches!(cache, Err(TagReadError::SizeExceedsInput { chunk: "tgin", .. })),
             "{:?}",
@@ -822,8 +811,7 @@ mod malformed {
         for _ in 0..100_000 {
             nested = chunk(*b"mtag", &nested);
         }
-        let (cache, dir) = open("nested", &blob_index(&[nested]));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (cache, _dir) = open("nested", &blob_index(&[nested]));
         assert!(matches!(cache, Err(TagReadError::NestingTooDeep { .. })), "{:?}", cache.err());
     }
 
@@ -919,7 +907,6 @@ mod malformed {
             assert!(cache.resolve_tag_block(&other_partition).is_none());
             Ok::<(), TagReadError>(())
         })();
-        let _ = std::fs::remove_dir_all(&dir);
         result.expect("the synthetic cache reads back");
     }
 
@@ -931,7 +918,6 @@ mod malformed {
         std::fs::write(dir.join("blobs/tags_0"), [0u8; 64]).unwrap();
         let huge = cache.read_partition_bytes(PartitionKey::Tags(0), 0, 1 << 40);
         let fits = cache.read_partition_bytes(PartitionKey::Tags(0), 32, 32);
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(huge, Err(TagReadError::SizeExceedsInput { .. })), "{:?}", huge.err());
         assert_eq!(fits.expect("in range").len(), 32);
     }

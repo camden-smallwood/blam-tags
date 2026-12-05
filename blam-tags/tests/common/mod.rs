@@ -6,9 +6,35 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod placed;
+pub mod render;
 pub mod synthetic;
 #[cfg(feature = "iostore")]
 pub mod ce;
+
+/// A diagnostic example's `main`: runs each probe named on the command line
+/// (`cargo run --release --example <file> -- <probe>…`), or every probe when
+/// none is named. A name that is not a probe is refused with the list.
+///
+/// The examples are the investigations that print what they measure rather
+/// than assert it; kept out of the test targets so `cargo test -- --ignored`
+/// runs only gated tests. They share this module through `#[path]`.
+pub fn run_probes(probes: &[(&str, fn())]) {
+    let wanted: Vec<String> = std::env::args().skip(1).collect();
+    for name in &wanted {
+        if !probes.iter().any(|(probe, _)| probe == name) {
+            let names: Vec<&str> = probes.iter().map(|(probe, _)| *probe).collect();
+            eprintln!("no probe named {name}; there are: {}", names.join(", "));
+            std::process::exit(2);
+        }
+    }
+    for (name, probe) in probes {
+        if wanted.is_empty() || wanted.iter().any(|w| w == name) {
+            eprintln!("== {name}");
+            probe();
+        }
+    }
+}
 
 /// The `definitions/` submodule at the workspace root.
 pub fn definitions_root() -> PathBuf {
@@ -218,19 +244,10 @@ pub fn source_matches_tag(tag: &blam_tags::TagFile, jms: &blam_tags::jms::JmsFil
     let p1 = first.read_point3d("position bounds 1");
     let pairs = [(p0.x, p0.y), (p0.z, p1.x), (p1.y, p1.z)];
 
-    let s = blam_tags::render_import::JMS_TO_WORLD;
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for v in &jms.vertices {
-        for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
-            lo[a] = lo[a].min(c * s);
-            hi[a] = hi[a].max(c * s);
-        }
-    }
-    // No vertices leaves the bounds at their starting extremes, which are
-    // finite, so test for the empty source itself.
-    if jms.vertices.is_empty() {
+    // An empty source matches nothing.
+    let Some((lo, hi)) = blam_tags::render_import::world_bounds(jms, blam_tags::render_import::JMS_TO_WORLD) else {
         return false;
-    }
+    };
     // Scaled by the extent so large models are not judged by absolutes.
     let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a])).max(1e-6);
     (0..3).all(|a| {

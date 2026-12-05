@@ -149,17 +149,8 @@ mod tests {
     use super::*;
 
     /// A folder of its own, so "nothing was left behind" can be said of it.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "blam-tags-atomic-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.subsec_nanos())
-                .unwrap_or(0),
-        ));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        dir
+    fn scratch(name: &str) -> crate::test_kits::TempDir {
+        crate::test_kits::TempDir::new(&format!("blam-tags-atomic-{name}"))
     }
 
     fn entries(dir: &Path) -> Vec<String> {
@@ -205,7 +196,6 @@ mod tests {
             replace_file_with_bytes(&path, b"new contents", commit).expect("the replace succeeds");
             assert_eq!(std::fs::read(&path).unwrap(), b"new contents", "{commit:?}");
             assert_eq!(entries(&dir), ["target.bin"], "{commit:?}");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -219,7 +209,6 @@ mod tests {
         create_parent_dir(&path).expect("the folders are created");
         replace_file_with_bytes(&path, b"x", Commit::Rename).expect("the replace succeeds");
         assert_eq!(std::fs::read(&path).unwrap(), b"x");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A failed write or a refused check leaves the target alone, for both
@@ -261,7 +250,6 @@ mod tests {
             assert_eq!(checked.as_deref(), Some(&b"bad"[..]));
             assert_eq!(std::fs::read(&path).unwrap(), b"original", "{commit:?}");
             assert_eq!(entries(&dir), ["target.bin"], "{commit:?}");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -272,12 +260,11 @@ mod tests {
         let dir = scratch("name");
         let (temp, file) = create_temp_sibling(&dir.join("x.model")).expect("a temp file");
         drop(file);
-        assert_eq!(temp.parent(), Some(dir.as_path()));
+        assert_eq!(temp.parent(), Some(&*dir));
         let name = temp.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with(".x.model."), "{name}");
         assert!(name.contains(&format!(".blam-save-{}-", std::process::id())), "{name}");
         let (second, _) = create_temp_sibling(&dir.join("x.model")).expect("a second temp file");
         assert_ne!(temp, second, "two writers never share a temp file");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

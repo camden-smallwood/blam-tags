@@ -1,8 +1,9 @@
 //! What a Halo 2 scenario's script payload actually is, and whether Halo 3 can
 //! take it.
 //!
-//! Diagnostic. Run with `--ignored --nocapture` against real kits.
+//! Diagnostic. Run against real kits with `cargo run --release --example h2_scenario_script_data`.
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use std::collections::BTreeMap;
@@ -103,8 +104,6 @@ fn data_definition_names(tag: &TagFile) -> BTreeMap<String, String> {
     out
 }
 
-#[test]
-#[ignore = "diagnostic; needs H2EK and H3EK"]
 fn report_what_a_halo_2_scenario_keeps_its_scripts_in() {
     let (Some(h2), Some(h3)) = (kit("H2EK"), kit("H3EK")) else {
         eprintln!("skipping: needs H2EK and H3EK");
@@ -188,8 +187,6 @@ fn report_what_a_halo_2_scenario_keeps_its_scripts_in() {
 }
 
 /// Try the conversion the user tried, and say exactly what stopped it.
-#[test]
-#[ignore = "diagnostic; needs H2EK and H3EK"]
 fn report_halo_2_scenario_conversion_attempts() {
     let (Some(h2), Some(h3)) = (kit("H2EK"), kit("H3EK")) else {
         eprintln!("skipping: needs H2EK and H3EK");
@@ -241,8 +238,6 @@ fn report_halo_2_scenario_conversion_attempts() {
 /// The question a `payload_aliases` rule turns on: is the Halo 2 string table
 /// still *indexed* by anything once it lands in Halo 3? A string table nothing
 /// points at is not data carried, it is ballast.
-#[test]
-#[ignore = "diagnostic; needs the definitions"]
 fn report_every_script_field_on_both_sides() {
     let definitions = definitions();
     for game in ["haloce_mcc", "halo2_mcc", "halo3_mcc", "halo3odst_mcc", "haloreach_mcc"] {
@@ -268,8 +263,6 @@ fn report_every_script_field_on_both_sides() {
 ///
 /// If the syntax table is always empty then the string table indexes nothing
 /// even in Halo 2, and the question of carrying it answers itself.
-#[test]
-#[ignore = "diagnostic; needs H2EK"]
 fn report_whether_halo_2_scenarios_carry_compiled_syntax() {
     let Some(h2) = kit("H2EK") else {
         eprintln!("skipping: needs H2EK");
@@ -327,8 +320,6 @@ fn report_whether_halo_2_scenarios_carry_compiled_syntax() {
 /// strings leaves a table nothing reads. Either way the two have to agree, so
 /// this measures what actually happens to the block before anything is decided
 /// about the blob.
-#[test]
-#[ignore = "diagnostic; needs H2EK and H3EK"]
 fn report_whether_compiled_script_datums_cross() {
     let (Some(h2), Some(h3)) = (kit("H2EK"), kit("H3EK")) else {
         eprintln!("skipping: needs H2EK and H3EK");
@@ -417,8 +408,6 @@ fn report_whether_compiled_script_datums_cross() {
 }
 
 /// Every scenario pair along the chain, not just the one that was reported.
-#[test]
-#[ignore = "diagnostic; needs the kits"]
 fn report_scenario_conversions_across_the_chain() {
     let group_tag = u32::from_be_bytes(*b"scnr");
     let definitions = definitions();
@@ -475,8 +464,6 @@ fn report_scenario_conversions_across_the_chain() {
 /// `material responses[0]/angular noise` in a Halo 2 projectile. If the field was
 /// simply being read from the wrong offset, that NaN was never in the tag and the
 /// guard has nothing left to catch here.
-#[test]
-#[ignore = "diagnostic; needs H2EK"]
 fn report_non_finite_numbers_left_in_halo_2() {
     let Some(h2) = kit("H2EK") else {
         eprintln!("skipping: needs H2EK");
@@ -545,8 +532,6 @@ fn walk_reals(value: TagStruct<'_>, prefix: &str, out: &mut Vec<String>) {
 }
 
 /// How common the audited-loss refusal actually is, and where.
-#[test]
-#[ignore = "diagnostic; needs H3EK and HREK"]
 fn report_how_many_h3_lights_are_refused_for_audited_loss() {
     let (Some(h3), Some(reach)) = (kit("H3EK"), kit("HREK")) else {
         eprintln!("skipping: needs H3EK and HREK");
@@ -600,8 +585,6 @@ fn report_how_many_h3_lights_are_refused_for_audited_loss() {
 /// the first whose header carries a source revision, stopping after
 /// `NATIVE_TEMPLATE_SCAN_LIMIT`. If Halo 4's particles are sparse in that order
 /// the cap is the difference between a native layout and a generated one.
-#[test]
-#[ignore = "diagnostic; needs H4EK"]
 fn report_where_halo_4_particle_templates_sit() {
     let Some(h4) = kit("H4EK") else {
         eprintln!("skipping: needs H4EK");
@@ -634,8 +617,6 @@ fn report_where_halo_4_particle_templates_sit() {
 /// 4's mod tools. Structure first: root size, field list, and the render method,
 /// because a tag the tools refuse to open is usually one whose layout they
 /// cannot walk.
-#[test]
-#[ignore = "diagnostic; needs HREK and H4EK"]
 fn report_a_converted_reach_particle_beside_a_native_halo_4_one() {
     let (Some(reach), Some(h4)) = (kit("HREK"), kit("H4EK")) else {
         eprintln!("skipping: needs HREK and H4EK");
@@ -738,8 +719,6 @@ fn report_a_converted_reach_particle_beside_a_native_halo_4_one() {
 }
 
 /// Inside the two template-backed structs of a particle: converted vs native.
-#[test]
-#[ignore = "diagnostic; needs HREK and H4EK"]
 fn report_inside_a_converted_halo_4_particle_shader_structs() {
     let (Some(reach), Some(h4)) = (kit("HREK"), kit("H4EK")) else {
         eprintln!("skipping: needs HREK and H4EK");
@@ -823,8 +802,6 @@ fn report_inside_a_converted_halo_4_particle_shader_structs() {
 /// `material shader`, and a render method whose `options` count disagrees with
 /// what its `rmdf` declares. Both are measured here rather than guessed, because
 /// the fix differs completely.
-#[test]
-#[ignore = "diagnostic; needs H4EK"]
 fn report_what_halo_4_particles_put_in_their_material_and_shader() {
     let Some(h4) = kit("H4EK") else {
         eprintln!("skipping: needs H4EK");
@@ -906,8 +883,6 @@ fn report_what_halo_4_particles_put_in_their_material_and_shader() {
 /// the count is fixed by the rmdf and the *meaning* of slot N is whatever
 /// category N is. Whether Reach's nine can be copied into Halo 4's ten depends
 /// entirely on whether the names line up.
-#[test]
-#[ignore = "diagnostic; needs HREK and H4EK"]
 fn report_particle_rmdf_categories_on_both_sides() {
     let mut listing: Vec<(String, Vec<String>)> = Vec::new();
     for (label, kit_name) in [("reach", "HREK"), ("halo4", "H4EK")] {
@@ -962,8 +937,6 @@ fn report_particle_rmdf_categories_on_both_sides() {
 }
 
 /// Where the tenth render-method option goes between Reach and Halo 4.
-#[test]
-#[ignore = "diagnostic; needs HREK and H4EK"]
 fn report_where_the_tenth_particle_option_goes() {
     let (Some(reach), Some(h4)) = (kit("HREK"), kit("H4EK")) else {
         eprintln!("skipping: needs HREK and H4EK");
@@ -1063,8 +1036,6 @@ fn report_where_the_tenth_particle_option_goes() {
 }
 
 /// What the tenth category's options are, and what H4 particles pick for it.
-#[test]
-#[ignore = "diagnostic; needs H4EK"]
 fn report_the_tenth_particle_option_category() {
     let Some(h4) = kit("H4EK") else {
         eprintln!("skipping: needs H4EK");
@@ -1141,8 +1112,6 @@ fn report_the_tenth_particle_option_category() {
 }
 
 /// Every converted Reach fx tag carries the option count Halo 4 requires.
-#[test]
-#[ignore = "diagnostic; needs HREK and H4EK"]
 fn report_reach_to_halo_4_fx_option_counts() {
     let (Some(reach), Some(h4)) = (kit("HREK"), kit("H4EK")) else {
         eprintln!("skipping: needs HREK and H4EK");
@@ -1210,8 +1179,6 @@ fn report_reach_to_halo_4_fx_option_counts() {
 /// have? If their render method is populated, a converted particle matches a
 /// configuration the game ships, and the null material is a look to reconnect
 /// rather than a broken tag.
-#[test]
-#[ignore = "diagnostic; needs H4EK"]
 fn report_shipped_halo_4_particles_with_no_material_shader() {
     let Some(h4) = kit("H4EK") else {
         eprintln!("skipping: needs H4EK");
@@ -1259,8 +1226,6 @@ fn report_shipped_halo_4_particles_with_no_material_shader() {
 /// by the destination rather than by the source. This finds every block that is
 /// constant across the shipped corpus and checks converted output against it, so
 /// a second instance shows up as data rather than as another bug report.
-#[test]
-#[ignore = "diagnostic; needs HREK and H4EK"]
 fn report_blocks_halo_4_fixes_that_conversion_gets_wrong() {
     let (Some(reach), Some(h4)) = (kit("HREK"), kit("H4EK")) else {
         eprintln!("skipping: needs HREK and H4EK");
@@ -1340,8 +1305,6 @@ fn report_blocks_halo_4_fixes_that_conversion_gets_wrong() {
 }
 
 /// Is Halo 4's `tracer_system` the same tag as Reach's `contrail_system`?
-#[test]
-#[ignore = "diagnostic; needs the definitions"]
 fn report_contrail_against_tracer() {
     let definitions = definitions();
     let describe = |game: &str, group: &str| -> Option<(usize, Vec<String>)> {
@@ -1421,8 +1384,6 @@ fn report_contrail_against_tracer() {
 }
 
 /// A Reach contrail entry beside a Halo 4 tracer entry.
-#[test]
-#[ignore = "diagnostic; needs HREK and H4EK"]
 fn report_contrail_entry_against_tracer_entry() {
     let (Some(reach), Some(h4)) = (kit("HREK"), kit("H4EK")) else {
         eprintln!("skipping: needs HREK and H4EK");
@@ -1479,8 +1440,6 @@ fn report_contrail_entry_against_tracer_entry() {
 }
 
 /// Does a Reach contrail_system actually reach Halo 4 as a tracer_system?
-#[test]
-#[ignore = "diagnostic; needs HREK and H4EK"]
 fn report_contrail_to_tracer_conversions() {
     let (Some(reach), Some(h4)) = (kit("HREK"), kit("H4EK")) else {
         eprintln!("skipping: needs HREK and H4EK");
@@ -1533,8 +1492,6 @@ fn report_contrail_to_tracer_conversions() {
 }
 
 /// What Halo 4 tracers draw with, and what a converted one is left holding.
-#[test]
-#[ignore = "diagnostic; needs HREK and H4EK"]
 fn report_tracer_entry_materials() {
     let (Some(reach), Some(h4)) = (kit("HREK"), kit("H4EK")) else {
         eprintln!("skipping: needs HREK and H4EK");
@@ -1588,4 +1545,31 @@ fn report_tracer_entry_materials() {
         for name in shaders_in(&draft.tag) { *converted.entry(name).or_default() += 1; }
     }
     eprintln!("\nconverted tracer entry materials: {converted:?}");
+}
+
+fn main() {
+    common::run_probes(&[
+        ("report_what_a_halo_2_scenario_keeps_its_scripts_in", report_what_a_halo_2_scenario_keeps_its_scripts_in),
+        ("report_halo_2_scenario_conversion_attempts", report_halo_2_scenario_conversion_attempts),
+        ("report_every_script_field_on_both_sides", report_every_script_field_on_both_sides),
+        ("report_whether_halo_2_scenarios_carry_compiled_syntax", report_whether_halo_2_scenarios_carry_compiled_syntax),
+        ("report_whether_compiled_script_datums_cross", report_whether_compiled_script_datums_cross),
+        ("report_scenario_conversions_across_the_chain", report_scenario_conversions_across_the_chain),
+        ("report_non_finite_numbers_left_in_halo_2", report_non_finite_numbers_left_in_halo_2),
+        ("report_how_many_h3_lights_are_refused_for_audited_loss", report_how_many_h3_lights_are_refused_for_audited_loss),
+        ("report_where_halo_4_particle_templates_sit", report_where_halo_4_particle_templates_sit),
+        ("report_a_converted_reach_particle_beside_a_native_halo_4_one", report_a_converted_reach_particle_beside_a_native_halo_4_one),
+        ("report_inside_a_converted_halo_4_particle_shader_structs", report_inside_a_converted_halo_4_particle_shader_structs),
+        ("report_what_halo_4_particles_put_in_their_material_and_shader", report_what_halo_4_particles_put_in_their_material_and_shader),
+        ("report_particle_rmdf_categories_on_both_sides", report_particle_rmdf_categories_on_both_sides),
+        ("report_where_the_tenth_particle_option_goes", report_where_the_tenth_particle_option_goes),
+        ("report_the_tenth_particle_option_category", report_the_tenth_particle_option_category),
+        ("report_reach_to_halo_4_fx_option_counts", report_reach_to_halo_4_fx_option_counts),
+        ("report_shipped_halo_4_particles_with_no_material_shader", report_shipped_halo_4_particles_with_no_material_shader),
+        ("report_blocks_halo_4_fixes_that_conversion_gets_wrong", report_blocks_halo_4_fixes_that_conversion_gets_wrong),
+        ("report_contrail_against_tracer", report_contrail_against_tracer),
+        ("report_contrail_entry_against_tracer_entry", report_contrail_entry_against_tracer_entry),
+        ("report_contrail_to_tracer_conversions", report_contrail_to_tracer_conversions),
+        ("report_tracer_entry_materials", report_tracer_entry_materials),
+    ]);
 }

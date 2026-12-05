@@ -1133,8 +1133,8 @@ fn two_node_jmad() -> TagFile {
         a.field_mut("name").unwrap().set(sid("combat:idle")).unwrap();
         a.field_mut("node count").unwrap().set(D::CharInteger(2)).unwrap();
         a.field_mut("frame count").unwrap().set(D::ShortInteger(ANIM_FRAMES as i16)).unwrap();
-        a.field_mut("animation type").unwrap().set(D::CharEnum { value: 0, name: None }).unwrap();
-        a.field_mut("frame info type").unwrap().set(D::CharEnum { value: 0, name: None }).unwrap();
+        a.field_mut("animation type").unwrap().set_option("base").unwrap();
+        a.field_mut("frame info type").unwrap().set_option("none").unwrap();
         a.field_mut("node list checksum").unwrap().set(D::LongInteger(0x1234_5678)).unwrap();
         a.field_mut("resource_group").unwrap().set(D::ShortInteger(0)).unwrap();
         a.field_mut("resource_group_member").unwrap().set(D::ShortInteger(0)).unwrap();

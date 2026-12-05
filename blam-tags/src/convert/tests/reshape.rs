@@ -183,8 +183,8 @@ fn halo3_lens_flare_occlusion_enum_maps_to_reach_scale() {
 #[test]
 fn a_real_halo2_vehicles_speed_reaches_halo3s_physics_block() {
     let (Some(h2), Some(h3)) = (
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
+        kit_tags("BLAM_TEST_H2EK"),
+        kit_tags("BLAM_TEST_H3EK"),
     ) else {
         eprintln!("skipping: needs both H2EK and H3EK");
         return;
@@ -198,6 +198,8 @@ fn a_real_halo2_vehicles_speed_reaches_halo3s_physics_block() {
     // Any vehicle whose forward speed is authored will do; take the first so
     // the test does not depend on one tag surviving a kit update.
     let mut checked = 0usize;
+    // Refusals are kept so a failure says why no vehicle converted.
+    let mut refused = Vec::new();
     for path in tags_with_extension(&h2, "vehicle").iter().take(40) {
         let Ok(source) = read_tag_for_conversion(
             path,
@@ -213,14 +215,18 @@ fn a_real_halo2_vehicles_speed_reaches_halo3s_physics_block() {
         if speed == 0.0 {
             continue;
         }
-        let Ok(draft) = analyze_with_kit(
+        let draft = match analyze_with_kit(
             &source,
             "halo2_mcc",
             "halo3_mcc",
             &definitions,
             Some(h3.as_path()),
-        ) else {
-            continue;
+        ) {
+            Ok(draft) => draft,
+            Err(error) => {
+                refused.push(format!("{}: {error}", path.display()));
+                continue;
+            }
         };
         // The value must be reachable under `physics types`, not merely
         // present somewhere in the tag.
@@ -264,7 +270,10 @@ fn a_real_halo2_vehicles_speed_reaches_halo3s_physics_block() {
         checked += 1;
         break;
     }
-    assert_eq!(checked, 1, "no Halo 2 vehicle with an authored forward speed was converted");
+    assert_eq!(
+        checked, 1,
+        "no Halo 2 vehicle with an authored forward speed was converted; refused: {refused:#?}"
+    );
 }
 
 /// A target field a reshape fills is not also counted as left at defaults.

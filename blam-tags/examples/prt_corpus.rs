@@ -7,8 +7,9 @@
 //! `per mesh prt data` is a separate block whose contents are opaque
 //! bytes.
 //!
-//! Diagnostic. Run with `--ignored --nocapture`.
+//! Diagnostic. Run with `cargo run --release --example prt_corpus`.
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use common::{source_jms, source_matches_tag};
@@ -30,8 +31,6 @@ fn prt_type(mesh: &blam_tags::TagStruct<'_>) -> Option<usize> {
 
 
 
-#[test]
-#[ignore = "measures the shipped corpus; run with --ignored"]
 fn what_prt_do_shipped_render_models_carry() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
 
@@ -220,9 +219,7 @@ fn what_prt_do_shipped_render_models_carry() {
 /// only the mean would hide a solver that is right on average and wrong
 /// everywhere, so this looks at the whole curve.
 ///
-/// Diagnostic. Run with `--ignored --nocapture`.
-#[test]
-#[ignore = "compares against the shipped corpus; run with --ignored"]
+/// Diagnostic. Run with `cargo run --release --example prt_corpus`.
 fn ambient_transfer_against_tools_own_values() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
     let deciles = |mut v: Vec<f32>| -> Vec<f32> {
@@ -270,15 +267,10 @@ fn ambient_transfer_against_tools_own_values() {
             .collect();
 
         // Ours, on the same source.
-        let s = blam_tags::render_import::JMS_TO_WORLD;
         let positions: Vec<blam_tags::math::RealPoint3d> = jms
             .vertices
             .iter()
-            .map(|v| blam_tags::math::RealPoint3d {
-                x: v.position.x * s,
-                y: v.position.y * s,
-                z: v.position.z * s,
-            })
+            .map(|v| blam_tags::render_import::world_position(v, blam_tags::render_import::JMS_TO_WORLD))
             .collect();
         let normals: Vec<blam_tags::math::RealVector3d> =
             jms.vertices.iter().map(|v| v.normal).collect();
@@ -334,9 +326,7 @@ fn ambient_transfer_against_tools_own_values() {
 /// vertex should read `0.4886 * 2/3 = 0.3257` on one l=1 axis and about
 /// zero on the other two, with `Y00 = 0.2821` alongside it.
 ///
-/// Diagnostic. Run with `--ignored --nocapture`.
-#[test]
-#[ignore = "measures the shipped corpus; run with --ignored"]
+/// Diagnostic. Run with `cargo run --release --example prt_corpus`.
 fn what_frame_are_the_linear_coefficients_in() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
 
@@ -405,9 +395,7 @@ fn what_frame_are_the_linear_coefficients_in() {
 /// pinned near 0.3257 instead of spread about zero, and the deciles
 /// would separate immediately.
 ///
-/// Diagnostic. Run with `--ignored --nocapture`.
-#[test]
-#[ignore = "compares against the shipped corpus; run with --ignored"]
+/// Diagnostic. Run with `cargo run --release --example prt_corpus`.
 fn linear_transfer_against_tools_own_values() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
 
@@ -444,15 +432,10 @@ fn linear_transfer_against_tools_own_values() {
             continue;
         }
 
-        let s = blam_tags::render_import::JMS_TO_WORLD;
         let positions: Vec<blam_tags::math::RealPoint3d> = jms
             .vertices
             .iter()
-            .map(|v| blam_tags::math::RealPoint3d {
-                x: v.position.x * s,
-                y: v.position.y * s,
-                z: v.position.z * s,
-            })
+            .map(|v| blam_tags::render_import::world_position(v, blam_tags::render_import::JMS_TO_WORLD))
             .collect();
         let normals: Vec<blam_tags::math::RealVector3d> =
             jms.vertices.iter().map(|v| v.normal).collect();
@@ -508,4 +491,13 @@ fn linear_transfer_against_tools_own_values() {
             gaps[gaps.len() - 1]
         );
     }
+}
+
+fn main() {
+    common::run_probes(&[
+        ("what_prt_do_shipped_render_models_carry", what_prt_do_shipped_render_models_carry),
+        ("ambient_transfer_against_tools_own_values", ambient_transfer_against_tools_own_values),
+        ("what_frame_are_the_linear_coefficients_in", what_frame_are_the_linear_coefficients_in),
+        ("linear_transfer_against_tools_own_values", linear_transfer_against_tools_own_values),
+    ]);
 }

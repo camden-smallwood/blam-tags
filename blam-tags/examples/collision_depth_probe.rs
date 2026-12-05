@@ -6,15 +6,14 @@
 //! range as Tool's on the same model. This measures both, from the
 //! shipped `coll` tags and the JMS baked into their `info` stream.
 //!
-//! Diagnostic, not an assertion — run it with `--nocapture`.
+//! Diagnostic, not an assertion — run it with `cargo run --release --example collision_depth_probe`.
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use blam_tags::collision_verify::bsp3d_depth;
 use blam_tags::TagFile;
 
-#[test]
-#[ignore = "measures the shipped corpus; run with --ignored"]
 fn how_deep_are_tools_own_collision_trees() {
     let Some(ek) = common::kit("BLAM_TEST_H3EK") else { return };
 
@@ -80,8 +79,6 @@ fn how_deep_are_tools_own_collision_trees() {
 /// following each edge's forward or reverse link depending on which side
 /// this surface sits. If Tool merged coplanar neighbours the rings will
 /// be longer than three.
-#[test]
-#[ignore = "measures the shipped corpus; run with --ignored"]
 fn are_tools_collision_surfaces_triangles() {
     let Some(ek) = common::kit("BLAM_TEST_H3EK") else { return };
 
@@ -180,8 +177,6 @@ fn are_tools_collision_surfaces_triangles() {
 /// a path can be no longer than the planes below it. If Tool's plane
 /// count per surface is well under one, its dedup is looser than
 /// matching normals to 0.9999 and offsets to 1e-5.
-#[test]
-#[ignore = "measures the shipped corpus; run with --ignored"]
 fn how_many_planes_does_tool_keep() {
     let Some(ek) = common::kit("BLAM_TEST_H3EK") else { return };
     let mut rows: Vec<(String, usize, usize, usize)> = Vec::new();
@@ -237,8 +232,6 @@ fn how_many_planes_does_tool_keep() {
 /// skinned character gets one per bone. If Tool instead writes a single
 /// BSP per permutation then that grouping is wrong, and the thin
 /// scattered bands it produces are what the tree is choking on.
-#[test]
-#[ignore = "measures the shipped corpus; run with --ignored"]
 fn how_many_bsps_per_permutation() {
     let Some(ek) = common::kit("BLAM_TEST_H3EK") else { return };
     let mut hist: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
@@ -279,8 +272,6 @@ fn how_many_bsps_per_permutation() {
 /// guardian's 180-triangle shield. Stopping at a convex cell and letting
 /// one leaf hold the lot fixes the depth, but only if leaves that size
 /// are something the format and the runtime actually see.
-#[test]
-#[ignore = "measures the shipped corpus; run with --ignored"]
 fn how_big_do_tools_leaves_get() {
     let Some(ek) = common::kit("BLAM_TEST_H3EK") else { return };
     let mut hist: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
@@ -346,4 +337,14 @@ fn how_big_do_tools_leaves_get() {
     for (n, name) in biggest.iter().take(10) {
         println!("  {n:>5} references  {name}");
     }
+}
+
+fn main() {
+    common::run_probes(&[
+        ("how_deep_are_tools_own_collision_trees", how_deep_are_tools_own_collision_trees),
+        ("are_tools_collision_surfaces_triangles", are_tools_collision_surfaces_triangles),
+        ("how_many_planes_does_tool_keep", how_many_planes_does_tool_keep),
+        ("how_many_bsps_per_permutation", how_many_bsps_per_permutation),
+        ("how_big_do_tools_leaves_get", how_big_do_tools_leaves_get),
+    ]);
 }

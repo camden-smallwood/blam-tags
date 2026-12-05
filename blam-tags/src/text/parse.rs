@@ -292,6 +292,84 @@ mod tests {
         assert_eq!(narrow::<u8, i64>(0xFF, "8-bit flags").unwrap(), 0xFF);
     }
 
+    /// Each integer, flags, enum and block-index field takes exactly its
+    /// type's range through [`parse_value`], the ends included, and refuses
+    /// one past either end rather than wrapping.
+    #[test]
+    fn parse_value_takes_each_fields_range_and_refuses_one_past_it() {
+        let dir = crate::test_kits::TempDir::new("blam-tags-parse-ranges");
+        let kinds = [
+            "char_integer", "short_integer", "long_integer", "byte_integer", "word_integer", "dword_integer",
+            "byte_flags", "word_flags", "long_flags", "char_enum", "short_enum", "char_block_index",
+            "short_block_index",
+        ];
+        let fields: Vec<serde_json::Value> = kinds
+            .iter()
+            .map(|kind| match *kind {
+                "byte_flags" | "word_flags" | "long_flags" | "char_enum" | "short_enum" => {
+                    serde_json::json!({"type": kind, "name": kind, "definition": "options"})
+                }
+                "char_block_index" | "short_block_index" => {
+                    serde_json::json!({"type": kind, "name": kind, "definition": "root_block"})
+                }
+                _ => serde_json::json!({"type": kind, "name": kind}),
+            })
+            .chain([serde_json::json!({"type": "terminator", "name": null})])
+            .collect();
+        let size: usize = kinds
+            .iter()
+            .map(|kind| match *kind {
+                "char_integer" | "byte_integer" | "byte_flags" | "char_enum" | "char_block_index" => 1,
+                "short_integer" | "word_integer" | "word_flags" | "short_enum" | "short_block_index" => 2,
+                _ => 4,
+            })
+            .sum();
+        let schema = serde_json::json!({
+            "name": "range_probe",
+            "tag": "rngp",
+            "version": 1,
+            "flags": 0,
+            "block": "root_block",
+            "blocks": {"root_block": {"max_count": 1, "max_count_string": "1", "struct": "root"}},
+            "structs": {"root": {"guid": format!("{:032x}", 1), "size": size, "size_string": "", "flags": 0, "fields": fields}},
+            "enums_flags": {"options": {"options": ["a", "b"]}},
+        });
+        let path = dir.join("range_probe.json");
+        std::fs::write(&path, serde_json::to_vec(&schema).unwrap()).unwrap();
+        let tag = crate::TagFile::new(&path).unwrap_or_else(|error| panic!("build {}: {error}", path.display()));
+        let index = TagNameIndex::default();
+        let parse = |name: &str, input: &str| {
+            let root = tag.root();
+            let field = root.field(name).unwrap_or_else(|| panic!("no {name}"));
+            parse_value(&index, &field, input)
+        };
+        for (name, low, high, below, above) in [
+            ("char_integer", "-128", "127", "-129", "128"),
+            ("short_integer", "-32768", "32767", "-32769", "32768"),
+            ("long_integer", "-2147483648", "2147483647", "-2147483649", "2147483648"),
+            ("byte_integer", "0", "255", "-1", "256"),
+            ("word_integer", "0", "65535", "-1", "65536"),
+            ("dword_integer", "0", "4294967295", "-1", "4294967296"),
+            ("byte_flags", "0", "0xFF", "-1", "0x100"),
+            ("word_flags", "0", "0xFFFF", "-1", "0x10000"),
+            ("long_flags", "-2147483648", "0xFFFFFFFF", "-2147483649", "0x100000000"),
+            ("char_enum", "-128", "127", "-129", "128"),
+            ("short_enum", "-32768", "32767", "-32769", "32768"),
+            ("char_block_index", "-128", "127", "-129", "128"),
+            ("short_block_index", "-32768", "32767", "-32769", "32768"),
+        ] {
+            for input in [low, high] {
+                assert!(parse(name, input).is_ok(), "{name} refused {input}");
+            }
+            for input in [below, above] {
+                assert!(parse(name, input).is_err(), "{name} took {input}");
+            }
+        }
+        assert_eq!(parse("short_block_index", "none").unwrap(), TagFieldData::ShortBlockIndex(-1));
+        assert_eq!(parse("word_flags", "0xFFFF").unwrap(), TagFieldData::WordFlags { value: u16::MAX, names: Vec::new() });
+        assert_eq!(parse("long_flags", "0xFFFFFFFF").unwrap(), TagFieldData::LongFlags { value: -1, names: Vec::new() });
+    }
+
     #[test]
     fn a_long_mask_takes_its_bit_pattern_or_its_signed_value() {
         assert_eq!(long_mask(0xFFFF_FFFF).unwrap(), -1);

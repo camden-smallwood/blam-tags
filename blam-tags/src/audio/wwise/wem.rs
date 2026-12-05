@@ -140,17 +140,16 @@ pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::test_support::{extracted_file, h4_sfx_pck};
     use std::path::PathBuf;
 
-    /// Set `WWISE_WEM=/path/to/file.wem` (extract with the pck/bnk readers or
-    /// dump from a .pck). Optionally `WWISE_WEM_REF=/path/ref.wav` (a
+    /// Set `BLAM_TEST_WEM=/path/to/file.wem` (extract with the pck/bnk readers
+    /// or dump from a .pck). Optionally `BLAM_TEST_WEM_REF=/path/ref.wav` (a
     /// `vgmstream-cli -o ref.wav file.wem`) to check sample parity.
     #[test]
+    #[ignore = "needs a .wem; set BLAM_TEST_WEM"]
     fn decodes_wwise_vorbis_wem() {
-        let Some(path) = std::env::var_os("WWISE_WEM").map(PathBuf::from) else {
-            eprintln!("WWISE_WEM unset; skipping");
-            return;
-        };
+        let Some(path) = extracted_file("BLAM_TEST_WEM") else { return };
         let wem = std::fs::read(&path).expect("read wem");
         let pcm = decode_wem(&wem).expect("decode wem");
         eprintln!(
@@ -163,7 +162,7 @@ mod tests {
         );
         assert!(pcm.frame_count() > 0);
 
-        if let Some(refpath) = std::env::var_os("WWISE_WEM_REF").map(PathBuf::from) {
+        if let Some(refpath) = std::env::var_os("BLAM_TEST_WEM_REF").map(PathBuf::from) {
             let wav = std::fs::read(&refpath).expect("read ref wav");
             let ref_frames = ref_wav_frames(&wav);
             let diff = (pcm.frame_count() as i64 - ref_frames as i64).abs();
@@ -175,7 +174,7 @@ mod tests {
 
     /// Sweep every `.wem` in a `.pck` (embedded bank media *and* streamed) and
     /// decode it, tallying hard errors vs zero-frame results by codec.
-    /// `WWISE_PCK=/path/to/sfxbank.pck` (or sfxstream.pck). This is the broad
+    /// Reads the Halo 4 kit's `sound/pc/sfxbank.pck` (`BLAM_TEST_H4EK`). This is the broad
     /// coverage check: does the bundled codebook library decode every
     /// codebook-id variant the game uses, with no parse/rebuild errors?
     ///
@@ -184,16 +183,13 @@ mod tests {
     /// produce overlap-add output; even ww2ogg's own Ogg behaves the same. So
     /// the assertion is "no hard errors", not "every wem has frames".
     #[test]
-    #[ignore]
+    #[ignore = "needs the Halo 4 kit; set BLAM_TEST_H4EK"]
     fn sweep_all_embedded_wems() {
         use super::super::bnk::Bnk;
         use super::super::pck::Pck;
         use std::collections::BTreeMap;
 
-        let Some(path) = std::env::var_os("WWISE_PCK").map(PathBuf::from) else {
-            eprintln!("WWISE_PCK unset; skipping");
-            return;
-        };
+        let Some(path) = h4_sfx_pck() else { return };
         let pck = Pck::open(&path).expect("open pck");
         let mut ok = 0usize;
         let mut zero_frame = 0usize;

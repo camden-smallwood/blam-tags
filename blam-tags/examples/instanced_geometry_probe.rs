@@ -1,12 +1,13 @@
 //! What happens to instanced geometry across the trip.
 //!
-//! Diagnostic. Run with `--ignored --nocapture`.
+//! Diagnostic. Run with `cargo run --release --example instanced_geometry_probe`.
 //!
 //! The round-trip test keeps `instanced_geometry` off because the
 //! geometry does not come back unchanged with it on. This one turns it
 //! on and asks what specifically differs, which is the thing that has to
 //! be known before it can be fixed.
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use std::path::PathBuf;
@@ -14,12 +15,14 @@ use std::path::PathBuf;
 use blam_tags::ass::{AssFile, AssObjectPayload};
 use blam_tags::sbsp_import::{mesh_role, MeshRole, SbspOptions};
 use blam_tags::TagFile;
+use common::placed::{placed_scene, worst_point_distance};
 
 fn schema() -> PathBuf {
     common::definitions("halo3_mcc").join("scenario_structure_bsp.json")
 }
 
-type Mesh<'a> = (&'a Vec<blam_tags::ass::AssVertex>, &'a Vec<blam_tags::ass::AssTriangle>);
+/// A render mesh: its vertices and triangles.
+type Mesh<'a> = (&'a [blam_tags::ass::AssVertex], &'a [blam_tags::ass::AssTriangle]);
 
 fn render_meshes(ass: &AssFile) -> Vec<Mesh<'_>> {
     ass.objects
@@ -29,7 +32,7 @@ fn render_meshes(ass: &AssFile) -> Vec<Mesh<'_>> {
                 if !vertices.is_empty() && !triangles.is_empty() =>
             {
                 let role = mesh_role(ass, triangles);
-                (role == MeshRole::Render).then_some((vertices, triangles))
+                (role == MeshRole::Render).then_some((vertices.as_slice(), triangles.as_slice()))
             }
             _ => None,
         })
@@ -53,59 +56,6 @@ fn render_object_indices(ass: &AssFile) -> Vec<usize> {
         .collect()
 }
 
-/// The whole scene as placed: every instance, with its object's geometry
-/// carried through its own transform.
-///
-/// This is the invariant that actually holds. Object-for-object equality
-/// does not: a level repeats a prop, the trip through world units
-/// quantises two near-identical copies onto the same values, and the
-/// exporter merges them into one definition placed twice. That is what
-/// instancing is for, and the scene is unchanged — only the object count
-/// moved. Comparing placed geometry sees through that, and still catches
-/// a prop that genuinely went missing or landed somewhere else.
-fn placed_scene(ass: &AssFile) -> Vec<(usize, usize, Vec<[f32; 3]>, usize)> {
-    let mut out = Vec::new();
-    for inst in ass.instances.iter() {
-        if inst.object_index < 0 {
-            continue;
-        }
-        let Some(o) = ass.objects.get(inst.object_index as usize) else { continue };
-        let AssObjectPayload::Mesh { vertices, triangles } = &o.payload else { continue };
-        if vertices.is_empty() || triangles.is_empty() {
-            continue;
-        }
-        let role = mesh_role(ass, triangles);
-        if role != MeshRole::Render {
-            continue;
-        }
-
-        let q = &inst.local_rotation;
-        let (x, y, z, w) = (q.i, q.j, q.k, q.w);
-        let (xx, yy, zz) = (x * x, y * y, z * z);
-        let (xy, xz, yz) = (x * y, x * z, y * z);
-        let (wx, wy, wz) = (w * x, w * y, w * z);
-        let r = [
-            [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
-            [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
-            [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
-        ];
-        let s = inst.local_scale;
-        let t = &inst.local_translation;
-
-        let mut pts: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
-        for v in vertices {
-            let p = [v.position.x * s, v.position.y * s, v.position.z * s];
-            let mut q = [0.0f32; 3];
-            for a in 0..3 {
-                q[a] = r[a][0] * p[0] + r[a][1] * p[1] + r[a][2] * p[2] + [t.x, t.y, t.z][a];
-            }
-            pts.push(q);
-        }
-        out.push((vertices.len(), triangles.len(), pts, inst.unique_id.max(0) as usize));
-    }
-    out
-}
-
 /// A mesh's shape, independent of where it sits: vertex and triangle
 /// counts, and its extent. Enough to pair a mesh with itself across the
 /// trip without assuming the order held.
@@ -120,8 +70,6 @@ fn centre(m: &Mesh<'_>) -> [f32; 3] {
     })
 }
 
-#[test]
-#[ignore = "diagnostic; run with --ignored"]
 fn what_differs_about_instanced_geometry() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
     let schema = schema();
@@ -271,15 +219,13 @@ fn what_differs_about_instanced_geometry() {
         let mut taken = vec![false; pb.len()];
         let mut worst = 0.0f32;
         let mut unplaced = 0usize;
-        for (vc, tc, a_pts, uid) in &ps {
+        for placed in &ps {
             let mut best: Option<(usize, f32)> = None;
-            for (j, (vc2, tc2, b_pts, _)) in pb.iter().enumerate() {
-                if taken[j] || vc2 != vc || tc2 != tc {
+            for (j, b) in pb.iter().enumerate() {
+                if taken[j] || b.vertex_count != placed.vertex_count || b.triangle_count != placed.triangle_count {
                     continue;
                 }
-                let d = a_pts.iter().zip(b_pts.iter()).fold(0.0f32, |acc, (p, q)| {
-                    acc.max((p[0] - q[0]).abs()).max((p[1] - q[1]).abs()).max((p[2] - q[2]).abs())
-                });
+                let d = worst_point_distance(placed, b);
                 if best.is_none_or(|(_, bd)| d < bd) {
                     best = Some((j, d));
                 }
@@ -292,13 +238,13 @@ fn what_differs_about_instanced_geometry() {
                 None => {
                     unplaced += 1;
                     if let Some(inst) =
-                        source.instances.iter().find(|i| i.unique_id.max(0) as usize == *uid)
+                        source.instances.iter().find(|i| i.unique_id.max(0) as usize == placed.unique_id)
                     {
                         let q = &inst.local_rotation;
                         let t = &inst.local_translation;
                         eprintln!(
-                            "    unplaced: object {} shape {vc}v/{tc}t scale {:.4} quat ({:.4},{:.4},{:.4},{:.4}) pos ({:.1},{:.1},{:.1})",
-                            inst.object_index, inst.local_scale, q.i, q.j, q.k, q.w, t.x, t.y, t.z
+                            "    unplaced: object {} shape {}v/{}t scale {:.4} quat ({:.4},{:.4},{:.4},{:.4}) pos ({:.1},{:.1},{:.1})",
+                            inst.object_index, placed.vertex_count, placed.triangle_count, inst.local_scale, q.i, q.j, q.k, q.w, t.x, t.y, t.z
                         );
                     }
                 }
@@ -311,4 +257,10 @@ fn what_differs_about_instanced_geometry() {
         );
         eprintln!("  {unpaired} source meshes did not come back; {unmatched_returned} returned meshes matched nothing");
     }
+}
+
+fn main() {
+    common::run_probes(&[
+        ("what_differs_about_instanced_geometry", what_differs_about_instanced_geometry),
+    ]);
 }

@@ -46,8 +46,8 @@ fn rigid_triangle() -> TagFile {
     };
     let (tag, _) = blam_tags::render_import::render_model_from_jms(&jms, &schema(), &Default::default())
         .expect("render import");
-    let vertex_type = tag.root().field_path("render geometry/meshes[0]/vertex type").and_then(|f| f.value());
-    assert!(matches!(vertex_type, Some(TagFieldData::CharEnum { value: 1, .. })), "{vertex_type:?}");
+    let vertex_type = tag.root().field_path("render geometry/meshes[0]/vertex type").expect("vertex type");
+    assert!(vertex_type.enum_is("rigid"), "{:?}", vertex_type.value());
     tag
 }
 

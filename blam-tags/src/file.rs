@@ -1104,15 +1104,7 @@ mod big_endian_write {
         let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json"))
             .expect("a new Halo 3 tag");
         tag.endian = Endian::Be;
-        let dir = std::env::temp_dir().join(format!(
-            "blam-tags-big-endian-write-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.subsec_nanos())
-                .unwrap_or(0),
-        ));
-        std::fs::create_dir_all(&dir).expect("a directory to write into");
+        let dir = crate::test_kits::TempDir::new("blam-tags-big-endian-write");
         let path = dir.join("collision.model");
         let original = b"what was already on disk".to_vec();
         std::fs::write(&path, &original).expect("seed the destination");
@@ -1120,7 +1112,6 @@ mod big_endian_write {
         let error = tag.write(&path).expect_err("the write is refused");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read(&path).unwrap(), original, "the refused write changed the file");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Both saves replace an existing tag through a temp file beside it, and
@@ -1129,15 +1120,7 @@ mod big_endian_write {
     fn both_saves_replace_an_existing_tag_and_leave_only_it() {
         let tag = TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json"))
             .expect("a new Halo 3 tag");
-        let dir = std::env::temp_dir().join(format!(
-            "blam-tags-save-replaces-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.subsec_nanos())
-                .unwrap_or(0),
-        ));
-        std::fs::create_dir_all(&dir).expect("a directory to save into");
+        let dir = crate::test_kits::TempDir::new("blam-tags-save-replaces");
         let path = dir.join("collision.model");
         type Save = fn(&TagFile, &std::path::Path) -> std::io::Result<()>;
         let saves: [(&str, Save); 2] =
@@ -1153,7 +1136,6 @@ mod big_endian_write {
                 .collect();
             assert_eq!(entries, ["collision.model"], "{name} left something behind");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1164,15 +1146,7 @@ mod big_endian_write {
 
         // Its own directory: the point of the last assertion is that nothing was
         // left behind, and that can only be said about a folder this test made.
-        let dir = std::env::temp_dir().join(format!(
-            "blam-tags-big-endian-save-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.subsec_nanos())
-                .unwrap_or(0),
-        ));
-        std::fs::create_dir_all(&dir).expect("a directory to save into");
+        let dir = crate::test_kits::TempDir::new("blam-tags-big-endian-save");
         let path = dir.join("collision.model");
         let original = b"what was already on disk".to_vec();
         std::fs::write(&path, &original).expect("seed the destination");
@@ -1187,8 +1161,6 @@ mod big_endian_write {
             .filter(|name| name != "collision.model")
             .collect();
         assert!(left_behind.is_empty(), "a temp file was written before the refusal: {left_behind:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
