@@ -67,13 +67,13 @@ type R<T> = Result<T, AssParseError>;
 
 /// One token: either a bare run of non-space characters or the inside of
 /// a quoted string.
-struct Lexer {
-    toks: Vec<String>,
+struct Lexer<'a> {
+    toks: Vec<&'a str>,
     at: usize,
 }
 
-impl Lexer {
-    fn new(src: &str) -> Self {
+impl<'a> Lexer<'a> {
+    fn new(src: &'a str) -> Self {
         let mut toks = Vec::new();
         for line in src.lines() {
             // A comment runs from a `;` outside quotes to the end of the
@@ -108,11 +108,11 @@ impl Lexer {
                     });
                     match close.map(|(i, _)| i) {
                         Some(end) => {
-                            toks.push(after[..end].to_owned());
+                            toks.push(&after[..end]);
                             rest = &after[end + 1..];
                         }
                         None => {
-                            toks.push(after.to_owned());
+                            toks.push(after);
                             break;
                         }
                     }
@@ -120,7 +120,7 @@ impl Lexer {
                     let end = trimmed
                         .find(|c: char| c.is_whitespace() || c == ';')
                         .unwrap_or(trimmed.len());
-                    toks.push(trimmed[..end].to_owned());
+                    toks.push(&trimmed[..end]);
                     rest = &trimmed[end..];
                 }
             }
@@ -128,8 +128,8 @@ impl Lexer {
         Self { toks, at: 0 }
     }
 
-    fn next(&mut self, what: &'static str) -> R<&str> {
-        let t = self.toks.get(self.at).ok_or(AssParseError::Truncated { what })?;
+    fn next(&mut self, what: &'static str) -> R<&'a str> {
+        let t = *self.toks.get(self.at).ok_or(AssParseError::Truncated { what })?;
         self.at += 1;
         Ok(t)
     }
