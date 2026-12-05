@@ -100,25 +100,8 @@ pub fn kit_classic_tag(env: &str, game: &str, group: &str, rel: &str) -> Option<
 /// to case (`.JMS` and `.jms` both ship), sorted so a run is repeatable.
 /// Matched on the name rather than `Path::extension`, which reads the two
 /// kit files named exactly `.JMS` as having none. A missing `root` yields
-/// nothing.
+/// nothing. The engine's [`blam_tags::fs::walk_files`], so a symlinked folder
+/// is not entered.
 pub fn walk(root: &Path, ext: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-                name.len() > ext.len()
-                    && name.as_bytes()[name.len() - ext.len() - 1] == b'.'
-                    && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
-            }) {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    out
+    blam_tags::fs::walk_files(root, &blam_tags::fs::WalkOptions { extensions: &[ext] })
 }

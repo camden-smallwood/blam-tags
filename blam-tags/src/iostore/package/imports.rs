@@ -1866,9 +1866,9 @@ mod new_package_corpus {
                     continue;
                 }
                 let key = (
-                    i32::from_le_bytes(bytes[36..40].try_into().unwrap()),
-                    i32::from_le_bytes(bytes[40..44].try_into().unwrap()),
-                    u32::from_le_bytes(bytes[44..48].try_into().unwrap()),
+                    crate::io::slice::i32_at(&bytes, 36, crate::io::Endian::Le).unwrap(),
+                    crate::io::slice::i32_at(&bytes, 40, crate::io::Endian::Le).unwrap(),
+                    crate::io::slice::u32_at(&bytes, 44, crate::io::Endian::Le).unwrap(),
                 );
                 *census.entry(key).or_default() += 1;
                 let group = lower

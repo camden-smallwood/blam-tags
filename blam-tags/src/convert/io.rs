@@ -2,31 +2,13 @@
 
 use super::*;
 
-/// Every file beneath `root`, symlinks not followed.
-///
-/// Stands in for the editor's `walkdir` dependency, which the engine has no other
-/// use for. An unreadable directory is skipped rather than fatal: a kit walk is a
-/// best-effort survey of someone else's install, and one locked folder should not
-/// fail a conversion.
+/// Every file beneath `root`, sorted: [`crate::fs::walk_files`] with no
+/// extension filter. A symlinked folder is not entered, an unreadable folder
+/// is skipped rather than fatal (a kit walk is a best-effort survey of
+/// someone else's install), a symlink to a file is kept like the file, and
+/// macOS's `.DS_Store` is never a result.
 pub fn walk_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            // `DirEntry::file_type` does not follow the link, which is what
-            // `follow_links(false)` bought.
-            let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file() {
-                out.push(entry.path());
-            }
-        }
-    }
-    out
+    crate::fs::walk_files(root, &crate::fs::WalkOptions::default())
 }
 
 /// Read a tag from disk, honoring the classic (Halo CE / Halo 2) formats.

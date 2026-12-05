@@ -15,7 +15,7 @@ fn function(kind: MaterialFunctionType, curve: TagFunction) -> MaterialFunctionP
         kind,
         input_name: String::new(),
         range_name: String::new(),
-        output_modifier: 0,
+        output_modifier: MaterialOutputModifier::None,
         output_modifier_input: String::new(),
         time_period: 0.0,
         function: Some(curve),
@@ -48,7 +48,7 @@ fn parameter(name: &str, kind: MaterialParameterType) -> MaterialParameter {
         register_index: 0,
         register_offset: 0,
         register_count: 0,
-        register_set: 0,
+        register_set: RegisterSet::Bool,
     }
 }
 
@@ -59,7 +59,7 @@ fn real(name: &str, register: u8, offset: u8, count: u8, values: [f32; 4]) -> Ma
         register_index: register,
         register_offset: offset,
         register_count: count,
-        register_set: 2,
+        register_set: RegisterSet::Float,
         ..parameter(name, MaterialParameterType::Real)
     }
 }
@@ -70,7 +70,7 @@ fn sampler(name: &str, register: u8, scale: [f32; 4]) -> MaterialParameter {
         vector: [scale[1], scale[2], scale[3]],
         register_index: register,
         register_count: 1,
-        register_set: 3,
+        register_set: RegisterSet::Sampler,
         ..parameter(name, MaterialParameterType::Bitmap)
     }
 }
@@ -117,7 +117,7 @@ fn colors_degamma_and_keep_alpha_only_in_a_fourth_lane() {
     let color = |name: &str, register: u8, count: u8| MaterialParameter {
         register_index: register,
         register_count: count,
-        register_set: 2,
+        register_set: RegisterSet::Float,
         ..parameter(name, MaterialParameterType::Color)
     };
     let shader = shader(vec![color("rgb", 160, 3), color("rgba", 161, 4)]);
@@ -223,7 +223,7 @@ fn bitmap_flags_override_sampler_state() {
 fn dynamic_functions_are_queued_and_constant_ones_are_not() {
     let shader = shader(vec![real("a", 160, 0, 1, [0.0; 4]), real("b", 160, 1, 1, [0.0; 4])]);
     let mut modified = function(MaterialFunctionType::Value, constant(1.0));
-    modified.output_modifier = 2;
+    modified.output_modifier = MaterialOutputModifier::Multiply;
     modified.output_modifier_input = "shield_vitality".to_owned();
     let a = MaterialParameter { functions: vec![modified], ..parameter("a", MaterialParameterType::Real) };
     let b = MaterialParameter { functions: vec![function(MaterialFunctionType::Value, constant(1.0))], ..parameter("b", MaterialParameterType::Real) };
@@ -435,12 +435,12 @@ fn a_function_reads_its_objects_value_or_else_the_clock() {
 fn an_output_modifier_scales_or_offsets_the_mapped_value() {
     let mut scaled = function(MaterialFunctionType::Value, ramp(0.0, 10.0));
     scaled.input_name = "a".to_owned();
-    scaled.output_modifier = 2;
+    scaled.output_modifier = MaterialOutputModifier::Multiply;
     scaled.output_modifier_input = "b".to_owned();
     scaled.time_period = 1.0;
     let object = Object { values: vec![("a", 0.5), ("b", 0.5)], time: 0.0 };
     assert_eq!(run(&scaled, &object)[0], 2.5);
-    scaled.output_modifier = 1;
+    scaled.output_modifier = MaterialOutputModifier::Add;
     assert_eq!(run(&scaled, &object)[0], 5.5);
 }
 
@@ -532,4 +532,20 @@ fn a_flipbook_frame_index_does_not_overwrite_its_samplers_scale() {
     let mut transforms = [[1.0, 1.0, 0.0, 0.0]; 12];
     assert_eq!(update_constants(&baked, 0, TEXTURE_TRANSFORM_REGISTERS, &mut transforms, &object), 1);
     assert_eq!(transforms[0], [1.0, 1.0, 5.0, 0.0], "the scale stays; only the scroll lands");
+}
+
+/// The output modifier and register set resolve by the definitions' option
+/// names, the modifier's blank first option included, and a name neither
+/// has is refused rather than read as a position.
+#[test]
+fn output_modifier_and_register_set_resolve_by_option_name() {
+    use crate::typed_enums::SchemaEnum;
+    assert_eq!(MaterialOutputModifier::from_schema_name(" "), Some(MaterialOutputModifier::None));
+    assert_eq!(MaterialOutputModifier::from_schema_name("Add"), Some(MaterialOutputModifier::Add));
+    assert_eq!(MaterialOutputModifier::from_schema_name("Multiply"), Some(MaterialOutputModifier::Multiply));
+    assert_eq!(MaterialOutputModifier::from_schema_name("Subtract"), None);
+    assert_eq!(RegisterSet::from_schema_name("sampler"), Some(RegisterSet::Sampler));
+    assert_eq!(RegisterSet::from_schema_name("vertex_float"), Some(RegisterSet::VertexFloat));
+    assert_eq!(RegisterSet::from_schema_name("texture"), None);
+    assert!(RegisterSet::VertexBool.is_vertex() && !RegisterSet::Sampler.is_vertex());
 }

@@ -7,7 +7,7 @@
 //! its input lambda 0x83B06B48. MCC `halo4_tag_test`: 0x1408CAE80 and
 //! 0x1408C9E60, which agree.
 
-use super::{BakedMaterial, MaterialFunctionParameter, MaterialFunctionType, MaterialParameterType};
+use super::{BakedMaterial, MaterialFunctionParameter, MaterialFunctionType, MaterialOutputModifier, MaterialParameterType};
 use crate::tag_function::FunctionType;
 
 /// What a material's functions read: the drawn object's function values by
@@ -67,7 +67,7 @@ fn evaluate(function: &MaterialFunctionParameter, context: &impl FunctionContext
     let mut value = input(function, &function.input_name, context);
     let mut range = input(function, &function.range_name, context);
     let (mut scale, mut offset) = (1.0, 0.0);
-    if function.output_modifier != 0 {
+    if function.output_modifier != MaterialOutputModifier::None {
         let modifier = if !function.output_modifier_input.is_empty() {
             Some((input(function, &function.output_modifier_input, context), false))
         } else if curve.is_ranged() {
@@ -78,11 +78,11 @@ fn evaluate(function: &MaterialFunctionParameter, context: &impl FunctionContext
             None
         };
         match (function.output_modifier, modifier) {
-            (1, Some((by, true))) => value += by,
-            (1, Some((by, false))) => offset = by,
-            (2, Some((by, true))) => value *= by,
-            (2, Some((by, false))) => scale = by,
-            _ => {}
+            (MaterialOutputModifier::Add, Some((by, true))) => value += by,
+            (MaterialOutputModifier::Add, Some((by, false))) => offset = by,
+            (MaterialOutputModifier::Multiply, Some((by, true))) => value *= by,
+            (MaterialOutputModifier::Multiply, Some((by, false))) => scale = by,
+            (MaterialOutputModifier::None, _) | (_, None) => {}
         }
     }
     Some((value, range, scale, offset))

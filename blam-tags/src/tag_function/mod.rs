@@ -2459,7 +2459,7 @@ mod tests {
         f.set_flag(FunctionFlags::CYCLIC, true); // forces the rebuild
         let written = f.to_bytes();
         assert_eq!(&written[32..36], &[1, 2, 3, 4], "the compact follows the header");
-        assert_eq!(i32::from_le_bytes(written[28..32].try_into().unwrap()), 4);
+        assert_eq!(crate::io::slice::i32_at(&written, 28, crate::io::Endian::Le).unwrap(), 4);
         let back = BlobFunction::parse(&written).unwrap();
         assert_eq!(back.evaluate(0.0, 0.0), 2.0, "the header edit was written");
 
@@ -2489,7 +2489,7 @@ mod tests {
         let written = f.to_bytes();
         assert_eq!(written.len(), 32 + 256);
         assert_eq!(&written[32..], &compact[..]);
-        assert_eq!(i32::from_le_bytes(written[28..32].try_into().unwrap()), 256);
+        assert_eq!(crate::io::slice::i32_at(&written, 28, crate::io::Endian::Le).unwrap(), 256);
     }
 
     /// Switching to multi_linear_key builds one zeroed 32-float graph, not a
@@ -3103,7 +3103,7 @@ mod byte_order_tests {
         assert_eq!(&swapped[33..36], &[0, 0, 0], "padding moved into the index");
         assert_eq!(&swapped[53..56], &[0, 0, 0], "padding moved into the trailer index");
         assert_eq!(
-            f32::from_le_bytes(swapped[36..40].try_into().unwrap()),
+            crate::io::slice::f32_at(&swapped, 36, crate::io::Endian::Le).unwrap(),
             2.0,
             "the reals beside the index did not get swapped",
         );
@@ -3138,23 +3138,23 @@ mod byte_order_tests {
         assert_eq!(&swapped[0..4], &original[0..4]);
         // `compact_size` is a word and must have moved.
         assert_eq!(
-            i32::from_le_bytes(swapped[28..32].try_into().unwrap()),
-            i32::from_be_bytes(original[28..32].try_into().unwrap()),
+            crate::io::slice::i32_at(&swapped, 28, crate::io::Endian::Le).unwrap(),
+            crate::io::slice::i32_at(&original, 28, crate::io::Endian::Be).unwrap(),
         );
         // The compact's part-type byte stays where it is: it is one of four
         // independent bytes sharing a word with padding.
         assert_eq!(swapped[36], original[36], "the part type moved");
         // Its `ending_x` is a float and must have moved.
         assert_eq!(
-            f32::from_le_bytes(swapped[40..44].try_into().unwrap()),
-            f32::from_be_bytes(original[40..44].try_into().unwrap()),
+            crate::io::slice::f32_at(&swapped, 40, crate::io::Endian::Le).unwrap(),
+            crate::io::slice::f32_at(&original, 40, crate::io::Endian::Be).unwrap(),
         );
         // The editor trailer after the 20-byte compact: its count is a word,
         // each part's type byte stays first in its word, and the points are
         // floats.
-        assert_eq!(i32::from_le_bytes(swapped[52..56].try_into().unwrap()), 1, "editor count");
+        assert_eq!(crate::io::slice::i32_at(&swapped, 52, crate::io::Endian::Le).unwrap(), 1, "editor count");
         assert_eq!(swapped[56], 4, "the editor part type moved");
-        assert_eq!(f32::from_le_bytes(swapped[68..72].try_into().unwrap()), 1.0, "editor p1.x");
+        assert_eq!(crate::io::slice::f32_at(&swapped, 68, crate::io::Endian::Le).unwrap(), 1.0, "editor p1.x");
     }
 
     #[test]

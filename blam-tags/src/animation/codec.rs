@@ -2010,12 +2010,12 @@ mod tests {
         // A 16-byte gap of 9.0s between the rotations and the stored
         // translation offset, so a reader that starts translations right
         // after the rotations reads the gap, not the values.
-        let implicit = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
+        let implicit = crate::io::slice::u32_at(&blob, 12, crate::io::Endian::Le).unwrap() as usize;
         let gap: Vec<u8> = (0..4).flat_map(|_| 9.0f32.to_le_bytes()).collect();
         blob.splice(implicit..implicit, gap);
         let trans_off = implicit + 16;
         blob[12..16].copy_from_slice(&(trans_off as u32).to_le_bytes());
-        let scale_off = u32::from_le_bytes(blob[16..20].try_into().unwrap()) + 16;
+        let scale_off = crate::io::slice::u32_at(&blob, 16, crate::io::Endian::Le).unwrap() + 16;
         blob[16..20].copy_from_slice(&scale_off.to_le_bytes());
         blob[trans_off..trans_off + 4].copy_from_slice(&1.5f32.to_le_bytes());
         blob[trans_off + 4..trans_off + 8].copy_from_slice(&(-2.0f32).to_le_bytes());
@@ -2034,8 +2034,8 @@ mod tests {
     fn a_fullframe_stream_is_read_node_major_for_every_component() {
         let frames = 3usize;
         let mut blob = build_animated_8byte(2, 2, 2, frames as u16);
-        let trans_start = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
-        let scale_start = u32::from_le_bytes(blob[16..20].try_into().unwrap()) as usize;
+        let trans_start = crate::io::slice::u32_at(&blob, 12, crate::io::Endian::Le).unwrap() as usize;
+        let scale_start = crate::io::slice::u32_at(&blob, 16, crate::io::Endian::Le).unwrap() as usize;
         // A value naming (node, frame): 1..=6 for the two nodes' three frames.
         let tag = |node: usize, frame: usize| (node * frames + frame + 1) as f32;
         for node in 0..2 {
