@@ -525,6 +525,7 @@ struct ReassembledMip {
 
 /// Which mip of which layer [`virtual_texture_mip`] reassembles, and its size
 /// and stored pixel format.
+#[derive(Clone, Copy)]
 struct VirtualMip<'p> {
     layer: usize,
     level: usize,

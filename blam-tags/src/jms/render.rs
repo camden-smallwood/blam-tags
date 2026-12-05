@@ -144,7 +144,7 @@ fn build_geometry(
             let part = parts.element(pi).unwrap();
             let material_index = part_material_map.get(&(mi, pi)).copied().unwrap_or(0);
             let Some(part_indices) = part_index_range(&indices, &part) else { continue };
-            let out = TriangleSink { vertices: &mut vertices, triangles: &mut triangles };
+            let out = &mut TriangleSink { vertices: &mut vertices, triangles: &mut triangles };
             emit_part_triangles(part_indices, is_strip, &mut decoded, material_index, false, out, |jv| {
                 if let Some(node) = rigid_node {
                     jv.node_sets = vec![(node, 1.0)];
@@ -262,7 +262,7 @@ fn append_instance_geometry(
             material_name: format!("({}) {}", slot, name),
         });
 
-        let out = TriangleSink { vertices: &mut *vertices, triangles: &mut *triangles };
+        let out = &mut TriangleSink { vertices: &mut *vertices, triangles: &mut *triangles };
         emit_part_triangles(part_indices, is_strip, &mut decoded, material_index, mirrored, out, |jv| {
             // Transform vertex by placement basis. Foundry packs
             // `(forward, left, up)` as columns of the 3×3 rotation,
@@ -310,7 +310,7 @@ fn emit_part_triangles(
     decoded: &mut DecodedVertices<'_, '_>,
     material: i32,
     mirrored: bool,
-    out: TriangleSink<'_>,
+    out: &mut TriangleSink<'_>,
     mut map_vertex: impl FnMut(&mut JmsVertex),
 ) {
     let tris: Vec<(u32, u32, u32)> = if is_strip {

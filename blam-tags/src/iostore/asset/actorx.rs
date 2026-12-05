@@ -279,6 +279,7 @@ pub fn static_mesh_to_jms(mesh: &StaticMesh, material_names: &[String]) -> JmsFi
 
 /// A mesh's per-wedge vertex streams (parallel, one entry per wedge) and its
 /// triangle-list indices, as [`write_common`] takes them.
+#[derive(Clone, Copy)]
 struct VertexStreams<'a> {
     positions: &'a [[f32; 3]],
     normals: &'a [[f32; 3]],
