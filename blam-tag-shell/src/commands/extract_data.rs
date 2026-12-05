@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use crate::context::CliContext;
 use crate::suggest::suggest_field_path;
 
-pub fn run(ctx: &mut CliContext, path: &str, output: Option<&str>) -> Result<()> {
+pub fn run(ctx: &CliContext, path: &str, output: Option<&str>) -> Result<()> {
     let resolved = ctx.resolve_path(path);
     let loaded = ctx.loaded("extract-data")?;
     let root = loaded.tag.root();

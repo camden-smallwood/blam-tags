@@ -72,12 +72,6 @@ fn refuse_classic(tag: &blam_tags::TagFile, command: &str) -> Result<()> {
     Ok(())
 }
 
-fn report_commit(commit: Option<crate::context::Commit>) {
-    if let Some(commit) = commit.filter(|commit| commit.redirected) {
-        println!("saved to {}", commit.target.display());
-    }
-}
-
 /// Attach an empty stream, unless one is already there (left as it is,
 /// and nothing is written).
 fn add_stream(ctx: &mut CliContext, output: Option<&str>, stream: Stream, command: &str) -> Result<()> {
@@ -97,7 +91,7 @@ fn add_stream(ctx: &mut CliContext, output: Option<&str>, stream: Stream, comman
     added.map_err(|e| anyhow!("{command} failed: {e}"))?;
     let commit = loaded.persist(output.map(Path::new))?;
     println!("attached empty {} stream", stream.label());
-    report_commit(commit);
+    crate::context::report_saved_to(commit);
     Ok(())
 }
 
@@ -115,7 +109,7 @@ fn remove_stream(ctx: &mut CliContext, output: Option<&str>, stream: Stream, com
     }
     let commit = loaded.persist(output.map(Path::new))?;
     println!("removed {} stream", stream.label());
-    report_commit(commit);
+    crate::context::report_saved_to(commit);
     Ok(())
 }
 
@@ -149,7 +143,7 @@ pub fn rebuild_dependency_list(ctx: &mut CliContext, output: Option<&str>) -> Re
         .unwrap_or(0);
     let commit = loaded.persist(output.map(Path::new))?;
     println!("rebuilt dependency-list ({} entries)", count);
-    report_commit(commit);
+    crate::context::report_saved_to(commit);
     Ok(())
 }
 

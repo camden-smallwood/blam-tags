@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::context::CliContext;
 
-pub fn run(ctx: &mut CliContext, json_output: bool) -> Result<()> {
+pub fn run(ctx: &CliContext, json_output: bool) -> Result<()> {
     let loaded = ctx.loaded("header")?;
     // A `--cache` tag's path is relative to the cache, with no file behind
     // it, so its size is unknown rather than an error.

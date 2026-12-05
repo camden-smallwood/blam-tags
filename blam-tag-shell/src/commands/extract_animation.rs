@@ -86,7 +86,7 @@ pub enum Format {
 }
 
 pub fn run(
-    ctx: &mut CliContext,
+    ctx: &CliContext,
     anim: Option<&str>,
     output: Option<&str>,
     flat: bool,

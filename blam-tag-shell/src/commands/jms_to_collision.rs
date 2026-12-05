@@ -34,15 +34,7 @@ pub fn run(
     scale: Option<f32>,
     overwrite: bool,
 ) -> Result<()> {
-    let game = ctx.require_game("jms-to-collision")?;
-    let schema = crate::context::CliContext::definitions_path(game, "collision_model.json");
-    if !schema.exists() {
-        return Err(anyhow!(
-            "schema not found: {} (run from the workspace root, or check `definitions/{}/`)",
-            schema.display(),
-            game,
-        ));
-    }
+    let schema = ctx.require_schema("jms-to-collision", "collision_model")?;
 
     let text = std::fs::read_to_string(input).with_context(|| format!("read {input}"))?;
     let (jms, version) = JmsFile::parse(&text).map_err(|e| anyhow!("{input}: {e}"))?;

@@ -8,7 +8,7 @@
 //! to emit through the flat visitor protocol.
 
 use anyhow::{Context, Result};
-use blam_tags::{TagArray, TagBlock, TagField, TagResource, TagResourceKind, TagStruct};
+use blam_tags::{TagArray, TagBlock, TagField, TagResource, TagStruct};
 use serde_json::{json, Value};
 
 use crate::context::CliContext;
@@ -47,7 +47,7 @@ impl InspectFilters {
 }
 
 pub fn run(
-    ctx: &mut CliContext,
+    ctx: &CliContext,
     path: Option<&str>,
     show_all: bool,
     full: bool,
@@ -277,7 +277,6 @@ impl<'a> FieldVisitor for InspectText<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn print_block(ctx: &CliContext, block: TagBlock<'_>, label: &str, json_output: bool, filters: &InspectFilters, show_all: bool, full: bool) -> Result<()> {
     if json_output {
         if full {
@@ -302,7 +301,6 @@ fn print_block(ctx: &CliContext, block: TagBlock<'_>, label: &str, json_output: 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn print_resource(ctx: &CliContext, resource: TagResource<'_>, label: &str, json_output: bool, filters: &InspectFilters, show_all: bool, full: bool) -> Result<()> {
     // Resources walk as their header struct (Exploded only) — same
     // dispatch shape as `as_struct`. Null and Xsync just print the
@@ -310,11 +308,7 @@ fn print_resource(ctx: &CliContext, resource: TagResource<'_>, label: &str, json
     if json_output {
         let mut obj = serde_json::Map::new();
         obj.insert("kind".into(), json!("pageable_resource"));
-        obj.insert("resource_kind".into(), json!(match resource.kind() {
-            TagResourceKind::Null => "null",
-            TagResourceKind::Exploded => "exploded",
-            TagResourceKind::Xsync => "xsync",
-        }));
+        obj.insert("resource_kind".into(), json!(resource.kind().as_str()));
         if let Some(payload) = resource.exploded_payload() {
             obj.insert("payload_bytes".into(), json!(payload.len()));
         }
@@ -336,7 +330,6 @@ fn print_resource(ctx: &CliContext, resource: TagResource<'_>, label: &str, json
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn print_array(ctx: &CliContext, array: TagArray<'_>, label: &str, json_output: bool, filters: &InspectFilters, show_all: bool, full: bool) -> Result<()> {
     // Arrays are fixed-count from the schema, so they're always
     // expanded regardless of `--full`.
@@ -402,7 +395,7 @@ fn field_to_json(ctx: &CliContext, field: TagField<'_>, filters: &InspectFilters
         obj.insert("elements".into(), json!(elements));
     } else if let Some(resource) = field.as_resource() {
         obj.insert("kind".into(), json!("pageable_resource"));
-        obj.insert("resource_kind".into(), json!(resource_kind_str(resource.kind())));
+        obj.insert("resource_kind".into(), json!(resource.kind().as_str()));
         if let Some(payload) = resource.exploded_payload() {
             obj.insert("payload_bytes".into(), json!(payload.len()));
         }
@@ -425,16 +418,8 @@ fn field_to_json(ctx: &CliContext, field: TagField<'_>, filters: &InspectFilters
     Some(Value::Object(obj))
 }
 
-fn resource_kind_str(kind: TagResourceKind) -> &'static str {
-    match kind {
-        TagResourceKind::Null => "null",
-        TagResourceKind::Exploded => "exploded",
-        TagResourceKind::Xsync => "xsync",
-    }
-}
-
 fn format_resource_summary(resource: TagResource<'_>) -> String {
-    let kind = resource_kind_str(resource.kind());
+    let kind = resource.kind().as_str();
     if let Some(payload) = resource.exploded_payload() {
         format!("{kind}, payload {} bytes", payload.len())
     } else if let Some(payload) = resource.xsync_payload() {

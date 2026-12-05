@@ -9,7 +9,7 @@ use serde_json::json;
 use crate::context::CliContext;
 use crate::suggest::suggest_field_path;
 
-pub fn run(ctx: &mut CliContext, path: &str, raw_mode: bool, json_output: bool, hex_mode: bool) -> Result<()> {
+pub fn run(ctx: &CliContext, path: &str, raw_mode: bool, json_output: bool, hex_mode: bool) -> Result<()> {
     let resolved = ctx.resolve_path(path);
     let loaded = ctx.loaded("get")?;
     let root = loaded.tag.root();
@@ -70,11 +70,7 @@ fn container_summary(field: &blam_tags::TagField<'_>) -> Option<String> {
         return Some(format!("array [{} elements]", array.len()));
     }
     if let Some(resource) = field.as_resource() {
-        let kind = match resource.kind() {
-            blam_tags::TagResourceKind::Null => "null",
-            blam_tags::TagResourceKind::Exploded => "exploded",
-            blam_tags::TagResourceKind::Xsync => "xsync",
-        };
+        let kind = resource.kind().as_str();
         return Some(format!("pageable_resource [{kind}]"));
     }
     None

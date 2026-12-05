@@ -1,10 +1,10 @@
 //! Subcommand implementations.
 //!
 //! One module per CLI verb. Each exposes a `pub fn run(...)` invoked
-//! from `main::dispatch`. Tag-bound commands take `&mut CliContext`
-//! (the tag is loaded into `ctx.loaded` before dispatch); read-only
-//! commands that work on raw paths (`list`, `layout_diff`) take their
-//! arguments directly.
+//! from `main::dispatch`. Tag-bound commands find the tag already loaded
+//! into `ctx.loaded`; those that edit it take `&mut CliContext`, the rest
+//! `&CliContext`. Commands that work on raw paths (`layout_diff`) take
+//! their arguments directly.
 
 pub mod block;
 pub mod check;

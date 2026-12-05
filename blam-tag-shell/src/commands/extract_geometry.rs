@@ -63,7 +63,7 @@ impl Kind {
 pub enum Force { Jms, Ass }
 
 pub fn run(
-    ctx: &mut CliContext,
+    ctx: &CliContext,
     kinds: &[String],
     output: Option<&str>,
     flat: bool,
@@ -179,7 +179,7 @@ fn read_physics_jms(tag: &TagFile, skeleton: &[blam_tags::JmsNode], game: blam_t
 }
 
 fn run_hlmt(
-    ctx: &mut CliContext,
+    ctx: &CliContext,
     kinds: &[String],
     output: Option<&str>,
     flat: bool,
@@ -255,10 +255,16 @@ fn run_hlmt(
                 };
                 match render_format.unwrap_or(Force::Jms) {
                     Force::Jms => {
-                        let jms = render_jms.clone()
-                            .map(Ok)
-                            .unwrap_or_else(|| read_render_jms(rt, game))
-                            .context("build render_model JMS")?;
+                        // Written from the JMS already built for the skeleton,
+                        // not a clone of it.
+                        let built;
+                        let jms = match render_jms.as_ref() {
+                            Some(jms) => jms,
+                            None => {
+                                built = read_render_jms(rt, game).context("build render_model JMS")?;
+                                &built
+                            }
+                        };
                         let path = output_path_for(&out_root, &stem, kind, flat, "jms");
                         write_to(&path, |w| Ok(jms.write(w, jms_version)?))?;
                         emitted.push((kind, path, format!("[render: JMS]  {}", jms_summary(&jms))));
@@ -368,7 +374,7 @@ fn ass_summary(ass: &AssFile) -> String {
 /// [`blam_tags::extract::geometry`] orchestration. Output layout:
 /// - default: `<DIR>/<scenario_stem>/structure/<bsp_stem>.ASS`
 /// - `--flat`: `<DIR>/<scenario_stem>.<bsp_stem>.ass`
-fn run_scenario(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Result<()> {
+fn run_scenario(ctx: &CliContext, output: Option<&str>, flat: bool) -> Result<()> {
     let loaded = ctx.loaded("extract-geometry")?;
     let scenario_stem = tag_stem(&loaded.path, "scenario");
     let out_root = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -394,19 +400,34 @@ fn run_scenario(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Resul
     Ok(())
 }
 
+/// Write the JMS a single-tag extraction built to `<output>/<stem>` (in the
+/// `kind` folder unless `flat`) and print its one-line summary under `label`.
+/// The shared tail of the direct `gbxmodel`/`mode`/`coll`/`phmo` paths.
+fn emit_jms(
+    jms: &JmsFile,
+    game: blam_tags::game::Game,
+    stem: &str,
+    kind: Kind,
+    label: &str,
+    output: Option<&str>,
+    flat: bool,
+) -> Result<()> {
+    let out_root = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let path = output_path_for(&out_root, stem, kind, flat, "jms");
+    write_to(&path, |w| Ok(jms.write(w, game.jms_version())?))?;
+    println!("{}: [{label}] {}", path.display(), jms_summary(jms));
+    Ok(())
+}
+
 /// Halo CE direct `gbxmodel` → render JMS (8200). CE has no `.model`
 /// wrapper and no instance/physics in the gbxmodel itself, so this emits
 /// a single render JMS.
-fn run_gbxmodel(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Result<()> {
+fn run_gbxmodel(ctx: &CliContext, output: Option<&str>, flat: bool) -> Result<()> {
     let loaded = ctx.loaded("extract-geometry")?;
     let game = blam_tags::game::Game::of(&loaded.tag);
     let jms = JmsFile::from_gbxmodel(&loaded.tag).context("build gbxmodel JMS")?;
     let stem = tag_stem(&loaded.path, "gbxmodel");
-    let out_root = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let path = output_path_for(&out_root, &stem, Kind::Render, flat, "jms");
-    write_to(&path, |w| Ok(jms.write(w, game.jms_version())?))?;
-    println!("{}: [render: JMS] {}", path.display(), jms_summary(&jms));
-    Ok(())
+    emit_jms(&jms, game, &stem, Kind::Render, "render: JMS", output, flat)
 }
 
 /// Direct `mode` input → render JMS. H2/H3 store render geometry in a
@@ -414,16 +435,12 @@ fn run_gbxmodel(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Resul
 /// this dumps it directly (engine-dispatched reader) without skeleton
 /// composition beyond the model's own nodes. Instance-placement ASS
 /// output stays hlmt-only.
-fn run_render_model(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Result<()> {
+fn run_render_model(ctx: &CliContext, output: Option<&str>, flat: bool) -> Result<()> {
     let loaded = ctx.loaded("extract-geometry")?;
     let game = blam_tags::game::Game::of(&loaded.tag);
     let jms = read_render_jms(&loaded.tag, game).context("build render_model JMS")?;
     let stem = tag_stem(&loaded.path, "render_model");
-    let out_root = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let path = output_path_for(&out_root, &stem, Kind::Render, flat, "jms");
-    write_to(&path, |w| Ok(jms.write(w, game.jms_version())?))?;
-    println!("{}: [render: JMS] {}", path.display(), jms_summary(&jms));
-    Ok(())
+    emit_jms(&jms, game, &stem, Kind::Render, "render: JMS", output, flat)
 }
 
 /// Direct `coll` input → render-less collision JMS. Dispatches on
@@ -431,7 +448,7 @@ fn run_render_model(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> R
 /// (no region/permutation nesting), H2/H3's `collision_model` stores
 /// them per region/permutation. Vertices stay in their tag-local space
 /// (no skeleton to compose against on a standalone collision tag).
-fn run_collision(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Result<()> {
+fn run_collision(ctx: &CliContext, output: Option<&str>, flat: bool) -> Result<()> {
     use blam_tags::game::Game;
     let loaded = ctx.loaded("extract-geometry")?;
     let game = Game::of(&loaded.tag);
@@ -442,28 +459,20 @@ fn run_collision(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Resu
             .context("build collision_model JMS")?,
     };
     let stem = tag_stem(&loaded.path, "collision_model");
-    let out_root = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let path = output_path_for(&out_root, &stem, Kind::Collision, flat, "jms");
-    write_to(&path, |w| Ok(jms.write(w, game.jms_version())?))?;
-    println!("{}: [collision] {}", path.display(), jms_summary(&jms));
-    Ok(())
+    emit_jms(&jms, game, &stem, Kind::Collision, "collision", output, flat)
 }
 
 /// Direct `phmo` input → physics JMS shapes. Dispatches on engine (H2
 /// flat shapes vs H3 nested). No skeleton on a standalone tag, so shape
 /// transforms stay node-local; pass the parent `.model` for world-space
 /// composition against the render skeleton.
-fn run_physics(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Result<()> {
+fn run_physics(ctx: &CliContext, output: Option<&str>, flat: bool) -> Result<()> {
     use blam_tags::game::Game;
     let loaded = ctx.loaded("extract-geometry")?;
     let game = Game::of(&loaded.tag);
     let jms = read_physics_jms(&loaded.tag, &[], game).context("build physics_model JMS")?;
     let stem = tag_stem(&loaded.path, "physics_model");
-    let out_root = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let path = output_path_for(&out_root, &stem, Kind::Physics, flat, "jms");
-    write_to(&path, |w| Ok(jms.write(w, game.jms_version())?))?;
-    println!("{}: [physics] {}", path.display(), jms_summary(&jms));
-    Ok(())
+    emit_jms(&jms, game, &stem, Kind::Physics, "physics", output, flat)
 }
 
 /// Direct `particle_model` input → `.jmi` manifest + one JMS per
@@ -472,7 +481,7 @@ fn run_physics(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Result
 /// Halo 2's `PRTM` recovers the shipped object names from its
 /// `models[].model name` string_ids; the gen3 `pmdf` tag stores none,
 /// so names are synthesized from the tag stem and that is reported.
-fn run_particle_model(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Result<()> {
+fn run_particle_model(ctx: &CliContext, output: Option<&str>, flat: bool) -> Result<()> {
     use blam_tags::extract::particle_model::particle_model_geometry;
 
     let loaded = ctx.loaded("extract-geometry")?;
@@ -501,7 +510,7 @@ fn run_particle_model(ctx: &mut CliContext, output: Option<&str>, flat: bool) ->
 /// GENERIC_LIGHT objects. Use `.scenario` input if you need lights.
 ///
 /// Output: `<output_or_cwd>/<sbsp_stem>.ASS` (no nesting — single file).
-fn run_sbsp(ctx: &mut CliContext, output: Option<&str>) -> Result<()> {
+fn run_sbsp(ctx: &CliContext, output: Option<&str>) -> Result<()> {
     use blam_tags::game::Game;
     let loaded = ctx.loaded("extract-geometry")?;
     let stem = tag_stem(&loaded.path, "bsp");

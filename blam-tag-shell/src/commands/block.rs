@@ -218,9 +218,7 @@ pub fn run(ctx: &mut CliContext, request: BlockRequest<'_>) -> Result<()> {
     if rewritten > 0 {
         println!("updated {rewritten} block reference(s) to match");
     }
-    if let Some(commit) = commit.filter(|commit| commit.redirected) {
-        println!("saved to {}", commit.target.display());
-    }
+    crate::context::report_saved_to(commit);
     // The REPL's nav may sit inside an element that just moved or went.
     if let Some(remap) = &remap
         && let Some(note) = follow_nav(&mut ctx.nav, &resolved, remap)
