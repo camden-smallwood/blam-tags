@@ -162,16 +162,17 @@ fn read_struct_at(
         .as_ref()
         .definition()
         .fields()
-        .map(|field| {
+        .enumerate()
+        .map(|(declared_index, field)| {
             let ordinal = next_ordinal;
             if !field.is_padding() {
                 next_ordinal += 1;
             }
-            // The declared name carries the schema's own markers -- a trailing
-            // `*`, a `{alias}`, a `!` -- and an error wants the name a reader
-            // sees.
+            // Only an error needs the field's name, so the walk keeps its
+            // declaration index and looks the name up then, instead of
+            // building a String for every field of every struct.
             (
-                crate::field_name::clean_field_name(field.name()).into_owned(),
+                declared_index,
                 ordinal,
                 field.offset() as usize,
                 field.field_type(),
@@ -182,20 +183,26 @@ fn read_struct_at(
             )
         })
         .collect();
-    for (name, ordinal, offset, field_type, block_shape, array_element_size) in declared {
+    for (declared_index, ordinal, offset, field_type, block_shape, array_element_size) in declared {
         match field_type {
             TagFieldType::Block => {
                 let Some((element_size, limit)) = block_shape else { continue };
-                let name = name.as_str();
                 let (count, address) = read_tag_block(here, at + offset)?;
                 if count == 0 {
                     continue;
                 }
                 if limit > 0 && count > limit {
-                    return Err(ControlReadError::ImplausibleCount {
-                        field: name.to_owned(),
-                        count,
-                    });
+                    // The declared name carries the schema's own markers --
+                    // a trailing `*`, a `{alias}`, a `!` -- and an error wants
+                    // the name a reader sees.
+                    let field = target
+                        .as_ref()
+                        .definition()
+                        .fields()
+                        .nth(declared_index)
+                        .map(|field| crate::field_name::clean_field_name(field.name()).into_owned())
+                        .unwrap_or_default();
+                    return Err(ControlReadError::ImplausibleCount { field, count });
                 }
                 let elements = buffer_for(address, control, primary)?;
                 let base = address.offset() as usize;
