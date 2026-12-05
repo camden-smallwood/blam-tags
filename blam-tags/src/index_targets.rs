@@ -121,7 +121,7 @@ impl IndexTargets {
                             .into_owned();
                     let occurrence = occurrences.entry(clean.clone()).or_default();
                     if let Some(rule) = field.index_target {
-                        if !crate::schema::schema_field_type(&field.kind).is_some_and(takes_index_target) {
+                        if !TagFieldType::from_json_name(&field.kind).is_some_and(takes_index_target) {
                             return Err(format!(
                                 "{}: {name}/{clean}: index_target requires a block index or flags field",
                                 path.display()
@@ -946,7 +946,7 @@ mod tests {
 
     #[test]
     fn only_block_index_and_block_flags_kinds_take_an_index_target() {
-        let takes = |kind: &str| crate::schema::schema_field_type(kind).is_some_and(takes_index_target);
+        let takes = |kind: &str| TagFieldType::from_json_name(kind).is_some_and(takes_index_target);
         for kind in ["short_block_index", "custom_long_block_index", "byte_block_flags", "long_block_flags"] {
             assert!(takes(kind), "{kind}");
         }

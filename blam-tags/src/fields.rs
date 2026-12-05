@@ -104,7 +104,150 @@ pub enum TagFieldType {
     NonCacheRuntimeValue,
 }
 
+/// Which schema registry a field's `definition` names: the table a JSON
+/// definition's name is looked up in, and the one a layout field's
+/// `definition` index points into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RegistryKind {
+    Struct,
+    Block,
+    Array,
+    EnumFlags,
+    Data,
+    Resource,
+    Interop,
+}
+
+/// One field type's facts. Every per-type table reads [`FIELD_TYPES`].
+struct FieldTypeRow {
+    ty: TagFieldType,
+    /// The definitions JSON `"type"` string (snake case, as the dumper writes
+    /// it). Empty for [`TagFieldType::Unknown`], which no JSON names.
+    json: &'static str,
+    /// The name a layout's `string_data` stores.
+    canonical: &'static str,
+    /// The size a `tgft` registry entry declares for the type.
+    size: u32,
+    /// The `tgft` entry's `needs_sub_chunk`.
+    needs_sub_chunk: bool,
+    /// Whether the value codec reads `size` bytes from the element itself
+    /// (see [`TagFieldType::inline_width`]).
+    inline: bool,
+    registry: Option<RegistryKind>,
+}
+
+const fn row(
+    ty: TagFieldType,
+    json: &'static str,
+    canonical: &'static str,
+    size: u32,
+    needs_sub_chunk: bool,
+    inline: bool,
+    registry: Option<RegistryKind>,
+) -> FieldTypeRow {
+    FieldTypeRow { ty, json, canonical, size, needs_sub_chunk, inline, registry }
+}
+
+/// Every field type, in [`TagFieldType`]'s declaration order, so a type's row
+/// is `FIELD_TYPES[ty as usize]` (checked at compile time below).
+///
+/// Columns: type, JSON name, canonical name, `tgft` size, `needs_sub_chunk`,
+/// inline codec width, registry. The sizes and `needs_sub_chunk` values match
+/// what the engine packs into each blay's `tgft` registry.
+const FIELD_TYPES: &[FieldTypeRow] = {
+    use RegistryKind as R;
+    use TagFieldType as T;
+    const INLINE: bool = true;
+    const LAYOUT: bool = false;
+    &[
+        row(T::Unknown,                "",                          "unknown",                   0,    false,  LAYOUT,  None),
+        row(T::String,                 "string",                    "string",                    32,   false,  INLINE,  None),
+        row(T::LongString,             "long_string",               "long string",               256,  false,  INLINE,  None),
+        row(T::StringId,               "string_id",                 "string id",                 4,    true,   LAYOUT,  None),
+        row(T::OldStringId,            "old_string_id",             "old string id",             4,    true,   LAYOUT,  None),
+        row(T::CharInteger,            "char_integer",              "char integer",              1,    false,  INLINE,  None),
+        row(T::ShortInteger,           "short_integer",             "short integer",             2,    false,  INLINE,  None),
+        row(T::LongInteger,            "long_integer",              "long integer",              4,    false,  INLINE,  None),
+        row(T::Int64Integer,           "int64_integer",             "int64 integer",             8,    false,  INLINE,  None),
+        row(T::ByteInteger,            "byte_integer",              "byte integer",              1,    false,  INLINE,  None),
+        row(T::WordInteger,            "word_integer",              "word integer",              2,    false,  INLINE,  None),
+        row(T::DwordInteger,           "dword_integer",             "dword integer",             4,    false,  INLINE,  None),
+        row(T::QwordInteger,           "qword_integer",             "qword integer",             8,    false,  INLINE,  None),
+        row(T::Angle,                  "angle",                     "angle",                     4,    false,  INLINE,  None),
+        row(T::Tag,                    "tag",                       "tag",                       4,    false,  INLINE,  None),
+        row(T::CharEnum,               "char_enum",                 "char enum",                 1,    false,  INLINE,  Some(R::EnumFlags)),
+        row(T::ShortEnum,              "short_enum",                "short enum",                2,    false,  INLINE,  Some(R::EnumFlags)),
+        row(T::LongEnum,               "long_enum",                 "long enum",                 4,    false,  INLINE,  Some(R::EnumFlags)),
+        row(T::LongFlags,              "long_flags",                "long flags",                4,    false,  INLINE,  Some(R::EnumFlags)),
+        row(T::WordFlags,              "word_flags",                "word flags",                2,    false,  INLINE,  Some(R::EnumFlags)),
+        row(T::ByteFlags,              "byte_flags",                "byte flags",                1,    false,  INLINE,  Some(R::EnumFlags)),
+        row(T::Point2d,                "point_2d",                  "point 2d",                  4,    false,  INLINE,  None),
+        row(T::Rectangle2d,            "rectangle_2d",              "rectangle 2d",              8,    false,  INLINE,  None),
+        row(T::RgbColor,               "rgb_color",                 "rgb color",                 4,    false,  INLINE,  None),
+        row(T::ArgbColor,              "argb_color",                "argb color",                4,    false,  INLINE,  None),
+        row(T::Real,                   "real",                      "real",                      4,    false,  INLINE,  None),
+        row(T::RealSlider,             "real_slider",               "real slider",               4,    false,  INLINE,  None),
+        row(T::RealFraction,           "real_fraction",             "real fraction",             4,    false,  INLINE,  None),
+        row(T::RealPoint2d,            "real_point_2d",             "real point 2d",             8,    false,  INLINE,  None),
+        row(T::RealPoint3d,            "real_point_3d",             "real point 3d",             12,   false,  INLINE,  None),
+        row(T::RealVector2d,           "real_vector_2d",            "real vector 2d",            8,    false,  INLINE,  None),
+        row(T::RealVector3d,           "real_vector_3d",            "real vector 3d",            12,   false,  INLINE,  None),
+        row(T::RealQuaternion,         "real_quaternion",           "real quaternion",           16,   false,  INLINE,  None),
+        row(T::RealEulerAngles2d,      "real_euler_angles_2d",      "real euler angles 2d",      8,    false,  INLINE,  None),
+        row(T::RealEulerAngles3d,      "real_euler_angles_3d",      "real euler angles 3d",      12,   false,  INLINE,  None),
+        row(T::RealPlane2d,            "real_plane_2d",             "real plane 2d",             12,   false,  INLINE,  None),
+        row(T::RealPlane3d,            "real_plane_3d",             "real plane 3d",             16,   false,  INLINE,  None),
+        row(T::RealRgbColor,           "real_rgb_color",            "real rgb color",            12,   false,  INLINE,  None),
+        row(T::RealArgbColor,          "real_argb_color",           "real argb color",           16,   false,  INLINE,  None),
+        row(T::RealHsvColor,           "real_hsv_color",            "real hsv color",            12,   false,  INLINE,  None),
+        row(T::RealAhsvColor,          "real_ahsv_color",           "real ahsv color",           16,   false,  INLINE,  None),
+        row(T::ShortIntegerBounds,     "short_bounds",              "short integer bounds",      4,    false,  INLINE,  None),
+        row(T::AngleBounds,            "angle_bounds",              "angle bounds",              8,    false,  INLINE,  None),
+        row(T::RealBounds,             "real_bounds",               "real bounds",               8,    false,  INLINE,  None),
+        row(T::FractionBounds,         "fraction_bounds",           "fraction bounds",           8,    false,  INLINE,  None),
+        row(T::TagReference,           "tag_reference",             "tag reference",             16,   true,   LAYOUT,  None),
+        row(T::Block,                  "block",                     "block",                     12,   true,   LAYOUT,  Some(R::Block)),
+        row(T::LongBlockFlags,         "long_block_flags",          "long block flags",          4,    false,  INLINE,  Some(R::Block)),
+        row(T::WordBlockFlags,         "word_block_flags",          "word block flags",          2,    false,  INLINE,  Some(R::Block)),
+        row(T::ByteBlockFlags,         "byte_block_flags",          "byte block flags",          1,    false,  INLINE,  Some(R::Block)),
+        row(T::CharBlockIndex,         "char_block_index",          "char block index",          1,    false,  INLINE,  Some(R::Block)),
+        row(T::CustomCharBlockIndex,   "custom_char_block_index",   "custom char block index",   1,    false,  INLINE,  None),
+        row(T::ShortBlockIndex,        "short_block_index",         "short block index",         2,    false,  INLINE,  Some(R::Block)),
+        row(T::CustomShortBlockIndex,  "custom_short_block_index",  "custom short block index",  2,    false,  INLINE,  None),
+        row(T::LongBlockIndex,         "long_block_index",          "long block index",          4,    false,  INLINE,  Some(R::Block)),
+        row(T::CustomLongBlockIndex,   "custom_long_block_index",   "custom long block index",   4,    false,  INLINE,  None),
+        row(T::Data,                   "data",                      "data",                      20,   true,   LAYOUT,  Some(R::Data)),
+        row(T::VertexBuffer,           "vertex_buffer",             "vertex buffer",             32,   false,  LAYOUT,  None),
+        row(T::Pointer,                "pointer",                   "pointer",                   4,    false,  LAYOUT,  None),
+        row(T::RealMatrix3x3,          "real_matrix_3x3",           "real matrix 3x3",           36,   false,  LAYOUT,  None),
+        row(T::Pad,                    "pad",                       "pad",                       0,    false,  LAYOUT,  None),
+        row(T::UselessPad,             "useless_pad",               "useless pad",               0,    false,  LAYOUT,  None),
+        row(T::Skip,                   "skip",                      "skip",                      0,    false,  LAYOUT,  None),
+        row(T::Explanation,            "explanation",               "explanation",               0,    false,  LAYOUT,  None),
+        row(T::Custom,                 "custom",                    "custom",                    0,    false,  LAYOUT,  None),
+        row(T::Struct,                 "struct",                    "struct",                    0,    true,   LAYOUT,  Some(R::Struct)),
+        row(T::Array,                  "array",                     "array",                     0,    false,  LAYOUT,  Some(R::Array)),
+        row(T::PageableResource,       "tag_resource",              "pageable resource",         8,    true,   LAYOUT,  Some(R::Resource)),
+        row(T::ApiInterop,             "tag_interop",               "api interop",               12,   true,   LAYOUT,  Some(R::Interop)),
+        row(T::Terminator,             "terminator",                "terminator X",              0,    false,  LAYOUT,  None),
+        row(T::NonCacheRuntimeValue,   "non_cache_runtime_value",   "non-cache runtime value",   4,    false,  LAYOUT,  None),
+    ]
+};
+
+const _: () = {
+    assert!(FIELD_TYPES.len() == TagFieldType::NonCacheRuntimeValue as usize + 1);
+    let mut i = 0;
+    while i < FIELD_TYPES.len() {
+        assert!(FIELD_TYPES[i].ty as usize == i, "FIELD_TYPES is out of declaration order");
+        i += 1;
+    }
+};
+
 impl TagFieldType {
+    fn row(self) -> &'static FieldTypeRow {
+        &FIELD_TYPES[self as usize]
+    }
+
     /// How many bytes the value codec reads or writes in the element itself,
     /// for a type whose width is the type's own rather than the layout's.
     ///
@@ -115,58 +258,8 @@ impl TagFieldType {
     /// codec bounds itself by the larger of the two rather than trusting the
     /// file's number.
     pub fn inline_width(self) -> Option<usize> {
-        use TagFieldType as T;
-        Some(match self {
-            T::String => 32,
-            T::LongString => 256,
-            T::CharInteger
-            | T::ByteInteger
-            | T::CharEnum
-            | T::ByteFlags
-            | T::ByteBlockFlags
-            | T::CharBlockIndex
-            | T::CustomCharBlockIndex => 1,
-            T::ShortInteger
-            | T::WordInteger
-            | T::ShortEnum
-            | T::WordFlags
-            | T::WordBlockFlags
-            | T::ShortBlockIndex
-            | T::CustomShortBlockIndex => 2,
-            T::LongInteger
-            | T::DwordInteger
-            | T::Tag
-            | T::LongEnum
-            | T::LongFlags
-            | T::LongBlockFlags
-            | T::LongBlockIndex
-            | T::CustomLongBlockIndex
-            | T::Angle
-            | T::Real
-            | T::RealSlider
-            | T::RealFraction
-            | T::RgbColor
-            | T::ArgbColor
-            | T::Point2d
-            | T::ShortIntegerBounds => 4,
-            T::Int64Integer
-            | T::QwordInteger
-            | T::Rectangle2d
-            | T::RealPoint2d
-            | T::RealVector2d
-            | T::RealEulerAngles2d
-            | T::AngleBounds
-            | T::RealBounds
-            | T::FractionBounds => 8,
-            T::RealPoint3d
-            | T::RealVector3d
-            | T::RealEulerAngles3d
-            | T::RealPlane2d
-            | T::RealRgbColor
-            | T::RealHsvColor => 12,
-            T::RealQuaternion | T::RealPlane3d | T::RealArgbColor | T::RealAhsvColor => 16,
-            _ => return None,
-        })
+        let row = self.row();
+        row.inline.then_some(row.size as usize)
     }
 
     /// Parse a field-type name string (as stored in the layout's
@@ -174,158 +267,38 @@ impl TagFieldType {
     /// tolerated and returned as [`TagFieldType::Unknown`] — this is
     /// how we detect new or unhandled type names without panicking.
     pub fn from_name(name: &str) -> Self {
-        match name {
-            "string" => Self::String,
-            "long string" => Self::LongString,
-            "string id" => Self::StringId,
-            "old string id" => Self::OldStringId,
-            "char integer" => Self::CharInteger,
-            "short integer" => Self::ShortInteger,
-            "long integer" => Self::LongInteger,
-            "int64 integer" => Self::Int64Integer,
-            "byte integer" => Self::ByteInteger,
-            "word integer" => Self::WordInteger,
-            "dword integer" => Self::DwordInteger,
-            "qword integer" => Self::QwordInteger,
-            "angle" => Self::Angle,
-            "tag" => Self::Tag,
-            "char enum" => Self::CharEnum,
-            "short enum" => Self::ShortEnum,
-            "long enum" => Self::LongEnum,
-            "long flags" => Self::LongFlags,
-            "word flags" => Self::WordFlags,
-            "byte flags" => Self::ByteFlags,
-            "point 2d" => Self::Point2d,
-            "rectangle 2d" => Self::Rectangle2d,
-            "rgb color" => Self::RgbColor,
-            "argb color" => Self::ArgbColor,
-            "real" => Self::Real,
-            "real slider" => Self::RealSlider,
-            "real fraction" => Self::RealFraction,
-            "real point 2d" => Self::RealPoint2d,
-            "real point 3d" => Self::RealPoint3d,
-            "real vector 2d" => Self::RealVector2d,
-            "real vector 3d" => Self::RealVector3d,
-            "real quaternion" => Self::RealQuaternion,
-            "real euler angles 2d" => Self::RealEulerAngles2d,
-            "real euler angles 3d" => Self::RealEulerAngles3d,
-            "real plane 2d" => Self::RealPlane2d,
-            "real plane 3d" => Self::RealPlane3d,
-            "real rgb color" => Self::RealRgbColor,
-            "real argb color" => Self::RealArgbColor,
-            "real hsv color" => Self::RealHsvColor,
-            "real ahsv color" => Self::RealAhsvColor,
-            "short integer bounds" => Self::ShortIntegerBounds,
-            "angle bounds" => Self::AngleBounds,
-            "real bounds" => Self::RealBounds,
-            "fraction bounds" => Self::FractionBounds,
-            "tag reference" => Self::TagReference,
-            "block" => Self::Block,
-            "long block flags" => Self::LongBlockFlags,
-            "word block flags" => Self::WordBlockFlags,
-            "byte block flags" => Self::ByteBlockFlags,
-            "char block index" => Self::CharBlockIndex,
-            "custom char block index" => Self::CustomCharBlockIndex,
-            "short block index" => Self::ShortBlockIndex,
-            "custom short block index" => Self::CustomShortBlockIndex,
-            "long block index" => Self::LongBlockIndex,
-            "custom long block index" => Self::CustomLongBlockIndex,
-            "data" => Self::Data,
-            "vertex buffer" => Self::VertexBuffer,
-            "pointer" => Self::Pointer,
-            "real matrix 3x3" => Self::RealMatrix3x3,
-            "pad" => Self::Pad,
-            "useless pad" => Self::UselessPad,
-            "skip" => Self::Skip,
-            "explanation" => Self::Explanation,
-            "custom" => Self::Custom,
-            "struct" => Self::Struct,
-            "array" => Self::Array,
-            "pageable resource" => Self::PageableResource,
-            "api interop" => Self::ApiInterop,
-            "terminator X" => Self::Terminator,
-            "non-cache runtime value" => Self::NonCacheRuntimeValue,
-            _ => Self::Unknown,
-        }
+        FIELD_TYPES[1..].iter().find(|row| row.canonical == name).map_or(Self::Unknown, |row| row.ty)
     }
 
     /// The field-type name as the layout's `string_data` stores it — the
     /// inverse of [`Self::from_name`]. [`TagFieldType::Unknown`] reads as
     /// `"unknown"`.
     pub fn name(self) -> &'static str {
-        match self {
-            Self::String => "string",
-            Self::LongString => "long string",
-            Self::StringId => "string id",
-            Self::OldStringId => "old string id",
-            Self::CharInteger => "char integer",
-            Self::ShortInteger => "short integer",
-            Self::LongInteger => "long integer",
-            Self::Int64Integer => "int64 integer",
-            Self::ByteInteger => "byte integer",
-            Self::WordInteger => "word integer",
-            Self::DwordInteger => "dword integer",
-            Self::QwordInteger => "qword integer",
-            Self::Angle => "angle",
-            Self::Tag => "tag",
-            Self::CharEnum => "char enum",
-            Self::ShortEnum => "short enum",
-            Self::LongEnum => "long enum",
-            Self::LongFlags => "long flags",
-            Self::WordFlags => "word flags",
-            Self::ByteFlags => "byte flags",
-            Self::Point2d => "point 2d",
-            Self::Rectangle2d => "rectangle 2d",
-            Self::RgbColor => "rgb color",
-            Self::ArgbColor => "argb color",
-            Self::Real => "real",
-            Self::RealSlider => "real slider",
-            Self::RealFraction => "real fraction",
-            Self::RealPoint2d => "real point 2d",
-            Self::RealPoint3d => "real point 3d",
-            Self::RealVector2d => "real vector 2d",
-            Self::RealVector3d => "real vector 3d",
-            Self::RealQuaternion => "real quaternion",
-            Self::RealEulerAngles2d => "real euler angles 2d",
-            Self::RealEulerAngles3d => "real euler angles 3d",
-            Self::RealPlane2d => "real plane 2d",
-            Self::RealPlane3d => "real plane 3d",
-            Self::RealRgbColor => "real rgb color",
-            Self::RealArgbColor => "real argb color",
-            Self::RealHsvColor => "real hsv color",
-            Self::RealAhsvColor => "real ahsv color",
-            Self::ShortIntegerBounds => "short integer bounds",
-            Self::AngleBounds => "angle bounds",
-            Self::RealBounds => "real bounds",
-            Self::FractionBounds => "fraction bounds",
-            Self::TagReference => "tag reference",
-            Self::Block => "block",
-            Self::LongBlockFlags => "long block flags",
-            Self::WordBlockFlags => "word block flags",
-            Self::ByteBlockFlags => "byte block flags",
-            Self::CharBlockIndex => "char block index",
-            Self::CustomCharBlockIndex => "custom char block index",
-            Self::ShortBlockIndex => "short block index",
-            Self::CustomShortBlockIndex => "custom short block index",
-            Self::LongBlockIndex => "long block index",
-            Self::CustomLongBlockIndex => "custom long block index",
-            Self::Data => "data",
-            Self::VertexBuffer => "vertex buffer",
-            Self::Pointer => "pointer",
-            Self::RealMatrix3x3 => "real matrix 3x3",
-            Self::Pad => "pad",
-            Self::UselessPad => "useless pad",
-            Self::Skip => "skip",
-            Self::Explanation => "explanation",
-            Self::Custom => "custom",
-            Self::Struct => "struct",
-            Self::Array => "array",
-            Self::PageableResource => "pageable resource",
-            Self::ApiInterop => "api interop",
-            Self::Terminator => "terminator X",
-            Self::NonCacheRuntimeValue => "non-cache runtime value",
-            Self::Unknown => "unknown",
-        }
+        self.row().canonical
+    }
+
+    /// The type a definitions JSON `"type"` string names, or `None` for a name
+    /// the schema loader does not know.
+    pub(crate) fn from_json_name(json: &str) -> Option<Self> {
+        FIELD_TYPES[1..].iter().find(|row| row.json == json).map(|row| row.ty)
+    }
+
+    /// The size a built layout's `tgft` entry declares for this type.
+    pub(crate) fn default_size(self) -> u32 {
+        self.row().size
+    }
+
+    /// Whether a built layout's `tgft` entry marks this type as emitting a
+    /// sub-chunk.
+    pub(crate) fn needs_sub_chunk(self) -> bool {
+        self.row().needs_sub_chunk
+    }
+
+    /// The registry this type's `definition` names, or `None` for a type whose
+    /// definition is not a registry reference. The custom block indices are
+    /// `None`: their definition is a search name, not a block.
+    pub(crate) fn registry_kind(self) -> Option<RegistryKind> {
+        self.row().registry
     }
 }
 
@@ -1686,6 +1659,31 @@ pub(crate) fn serialize_field(
 mod tests {
     use super::*;
 
+    #[test]
+    fn every_field_type_round_trips_through_its_names() {
+        for row in FIELD_TYPES {
+            let ty = row.ty;
+            if ty == TagFieldType::Unknown {
+                assert_eq!(TagFieldType::from_name(ty.name()), ty);
+                continue;
+            }
+            assert_eq!(TagFieldType::from_name(ty.name()), ty, "{ty:?}");
+            assert_eq!(TagFieldType::from_json_name(row.json), Some(ty), "{ty:?}");
+            // A sub-chunk type never has an inline width, and an inline type's
+            // width is its declared size.
+            if let Some(width) = ty.inline_width() {
+                assert!(!ty.needs_sub_chunk(), "{ty:?}");
+                assert_eq!(width, ty.default_size() as usize, "{ty:?}");
+            }
+        }
+        // Disagreeing cases: names no table knows.
+        assert_eq!(TagFieldType::from_name("long_integer"), TagFieldType::Unknown);
+        assert_eq!(TagFieldType::from_name("not a type"), TagFieldType::Unknown);
+        assert_eq!(TagFieldType::from_json_name("long integer"), None);
+        assert_eq!(TagFieldType::from_json_name(""), None);
+        assert_eq!(TagFieldType::from_json_name("unknown"), None);
+    }
+
     /// A long flags mask with bit 31 set printed negative in JSON while the
     /// byte and word masks and the text output are unsigned.
     #[test]
@@ -1939,3 +1937,4 @@ mod tests {
         }
     }
 }
+
