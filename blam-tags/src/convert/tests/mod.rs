@@ -2,6 +2,7 @@ use super::*;
 use crate::monolithic::MonolithicCache;
 
 mod conversion;
+mod report;
 mod chain_sweep;
 mod group_alias;
 mod per_game_group_names;
