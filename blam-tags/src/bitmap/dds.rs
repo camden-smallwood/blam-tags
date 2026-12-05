@@ -418,15 +418,6 @@ pub fn write_dds_dxgi(
     out.write_all(pixel_bytes)
 }
 
-/// Map an Unreal `EPixelFormat` name to its `DXGI_FORMAT` (see
-/// [`super::unreal::UePixelFormat::dxgi_format`]).
-///
-/// Returns `None` for a format with no DDS expression, so a caller can say what
-/// it could not export rather than writing a file that lies about its contents.
-pub fn ue_dxgi_format(format: &str) -> Option<u32> {
-    super::unreal::UePixelFormat::parse(format).dxgi_format()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -31,7 +31,7 @@ pub struct TextureSurface {
     /// The format of `data`, which is normally the layer's format but falls back
     /// to `PF_B8G8R8A8`-style RGBA8 when a virtual tile layout cannot be
     /// reassembled while still compressed.
-    pub pixel_format: String,
+    pub pixel_format: UePixelFormat,
     pub data: Result<Vec<u8>, String>,
     /// Tile cells at this level that carry no data, as `(tile_x, tile_y)`.
     ///
@@ -99,7 +99,7 @@ impl TextureSurface {
 pub struct TextureLayerSurfaces {
     /// The layer's declared pixel format. Individual mips may differ when a
     /// fallback was needed — always read [`TextureSurface::pixel_format`].
-    pub pixel_format: String,
+    pub pixel_format: UePixelFormat,
     /// Mip 0 first, largest to smallest.
     pub mips: Vec<TextureSurface>,
 }
@@ -179,7 +179,7 @@ impl Texture2dSurfaces {
 pub struct Texture2dPreview {
     pub width: u32,
     pub height: u32,
-    pub pixel_format: String,
+    pub pixel_format: UePixelFormat,
     pub mip_level: usize,
     pub rgba8: Vec<u8>,
 }
@@ -205,7 +205,7 @@ pub fn decode_texture2d_surfaces(
         if format.mips.is_empty() {
             continue;
         }
-        let pixel_format = format.pixel_format.to_string();
+        let pixel_format = UePixelFormat::parse(format.pixel_format.as_str());
         let mips = format
             .mips
             .iter()
@@ -238,7 +238,7 @@ pub fn decode_texture2d_surfaces(
 
 fn read_stored_mip(
     mip: &crate::iostore::object::tail_models::TextureMip,
-    pixel_format: &str,
+    pixel_format: &UePixelFormat,
     width: u32,
     height: u32,
     external_payload: &mut impl FnMut(i32) -> Result<Vec<u8>>,
@@ -254,7 +254,7 @@ fn read_stored_mip(
     // Length is checked exactly, not as a lower bound. An over-long payload
     // means the wrong bytes were fetched, and block decoders happily turn those
     // into noise that looks like a decoding bug rather than a read bug.
-    let expected = ue_surface_len(pixel_format, width, height)
+    let expected = pixel_format.surface_len(width, height)
         .with_context(|| format!("Unreal pixel format {pixel_format} has no known block size"))?;
     if payload.len() != expected {
         bail!(
@@ -321,8 +321,8 @@ fn virtual_texture_surfaces(
             let pixel_format = texture
                 .layer_types
                 .get(layer)
-                .map(ToString::to_string)
-                .unwrap_or_default();
+                .map(|name| UePixelFormat::parse(name.as_str()))
+                .unwrap_or_else(|| UePixelFormat::Unknown(String::new()));
             let mips = (0..texture.num_mips as usize)
                 .map(|level| {
                     let width = (texture.width >> level.min(31)).max(1);
@@ -508,7 +508,7 @@ fn virtual_tile_location(
 type CachedChunk = Option<std::rc::Rc<Result<Vec<u8>, String>>>;
 
 /// A reassembled mip: its pixel format, its bytes, and the tiles that were missing.
-type ReassembledMip = (String, Vec<u8>, Vec<(u32, u32)>);
+type ReassembledMip = (UePixelFormat, Vec<u8>, Vec<(u32, u32)>);
 
 /// Reassemble one mip of one layer, keeping the stored pixel format when the
 /// tile geometry allows it.
@@ -519,7 +519,7 @@ fn virtual_texture_mip(
     level: usize,
     width: u32,
     height: u32,
-    pixel_format: &str,
+    pixel_format: &UePixelFormat,
     chunk_cache: &mut [CachedChunk],
     external_payload: &mut impl FnMut(i32) -> Result<Vec<u8>>,
 ) -> Result<ReassembledMip> {
@@ -534,9 +534,11 @@ fn virtual_texture_mip(
         )
         .context("virtual texture physical tile size overflows")?;
 
-    let (block_x, block_y, block_bytes) = ue_format_info(pixel_format)
+    let (block_x, block_y, block_bytes) = pixel_format
+        .block_info()
         .with_context(|| format!("Unreal pixel format {pixel_format} has no known block size"))?;
-    let tile_payload_len = ue_surface_len(pixel_format, physical, physical)
+    let tile_payload_len = pixel_format
+        .surface_len(physical, physical)
         .context("virtual texture tile size overflows")?;
 
     // Cropping the duplicated border in block space keeps the surface
@@ -582,7 +584,7 @@ fn virtual_texture_mip(
         };
     let (out_format, out_stride, out_len) = if block_aligned {
         (
-            pixel_format.to_owned(),
+            pixel_format.clone(),
             block_bytes as usize,
             surface_w
                 .checked_mul(surface_h)
@@ -591,7 +593,7 @@ fn virtual_texture_mip(
         )
     } else {
         (
-            "PF_R8G8B8A8".to_owned(),
+            UePixelFormat::R8G8B8A8,
             4,
             checked_surface_len(width, height, 4)?,
         )
@@ -759,30 +761,18 @@ fn reverse_morton_code_2(mut value: u32) -> u32 {
 
 /// Decode one surface through [`UePixelFormat::decode_to_rgba8`], saying in
 /// this module's terms why a surface could not be.
-fn decode_pixel_format(format: &str, width: u32, height: u32, input: &[u8]) -> Result<Vec<u8>> {
-    let parsed = UePixelFormat::parse(format);
-    if let Some(needed) = parsed.surface_len(width, height)
+fn decode_pixel_format(format: &UePixelFormat, width: u32, height: u32, input: &[u8]) -> Result<Vec<u8>> {
+    if let Some(needed) = format.surface_len(width, height)
         && input.len() < needed
     {
         bail!("texture mip is truncated: need {needed} bytes, found {}", input.len());
     }
-    match parsed.decode_to_rgba8(width, height, input) {
+    match format.decode_to_rgba8(width, height, input) {
         Err(BitmapError::FormatNotSupported(_)) => {
             bail!("Unreal pixel format {format} is not supported for preview")
         }
         decoded => Ok(decoded?),
     }
-}
-
-/// Block geometry for an Unreal pixel format: see [`UePixelFormat::block_info`].
-pub fn ue_format_info(format: &str) -> Option<(u32, u32, u32)> {
-    UePixelFormat::parse(format).block_info()
-}
-
-/// Exact byte length of one `width` x `height` surface in `format`: see
-/// [`UePixelFormat::surface_len`].
-pub fn ue_surface_len(format: &str, width: u32, height: u32) -> Option<usize> {
-    UePixelFormat::parse(format).surface_len(width, height)
 }
 
 fn checked_surface_len(width: u32, height: u32, channels: usize) -> Result<usize> {
@@ -961,7 +951,7 @@ mod tests {
         assert!(!surfaces.is_udim());
         let surface = &surfaces.layers[0].mips[0];
         // The tiles stay in PF_DXT1, so the border crop happened in block space.
-        assert_eq!(surface.pixel_format, "PF_DXT1");
+        assert_eq!(surface.pixel_format, UePixelFormat::Dxt1);
         let decoded = surface.to_rgba8().expect("expand tiles");
         assert_eq!(&decoded[0..4], &[255, 0, 0, 255]);
         assert_eq!(&decoded[4 * 4..5 * 4], &[0, 255, 0, 255]);
@@ -1020,8 +1010,8 @@ mod tests {
         let surfaces =
             virtual_texture_surfaces(&texture, &mut |_| bail!("no external chunk")).unwrap();
         assert_eq!(surfaces.layers.len(), 2);
-        assert_eq!(surfaces.layers[0].pixel_format, "PF_DXT1");
-        assert_eq!(surfaces.layers[1].pixel_format, "PF_DXT5");
+        assert_eq!(surfaces.layers[0].pixel_format, UePixelFormat::Dxt1);
+        assert_eq!(surfaces.layers[1].pixel_format, UePixelFormat::Dxt5);
         assert_eq!(&surfaces.layers[0].mips[0].to_rgba8().unwrap()[0..4], &[255, 0, 0, 255]);
         assert_eq!(&surfaces.layers[1].mips[0].to_rgba8().unwrap()[0..4], &[0, 255, 0, 255]);
     }
@@ -1046,7 +1036,7 @@ mod tests {
             virtual_texture_surfaces(&texture, &mut |_| bail!("no external chunk")).unwrap();
         let surface = &surfaces.layers[0].mips[0];
         // A constant has no compressed expression, so the surface drops to RGBA8.
-        assert_eq!(surface.pixel_format, "PF_R8G8B8A8");
+        assert_eq!(surface.pixel_format, UePixelFormat::R8G8B8A8);
         assert_eq!(&surface.data.as_ref().unwrap()[0..4], &[128, 128, 255, 255]);
     }
 
@@ -1474,7 +1464,7 @@ mod tests {
                     for (level, mip) in format.mips.iter().enumerate() {
                         let width = mip.size_x.max(0) as u32;
                         let height = mip.size_y.max(0) as u32;
-                        let expected = ue_surface_len(format.pixel_format.as_str(), width, height);
+                        let expected = UePixelFormat::parse(format.pixel_format.as_str()).surface_len(width, height);
                         let (source, actual, detail) = match &mip.payload {
                             Some(payload) => ("inline".to_owned(), Some(payload.len()), String::new()),
                             None => {
@@ -1731,14 +1721,14 @@ mod tests {
     fn signed_bc4_and_bc5_blocks_decode_zero_endpoints_to_mid_grey() {
         // An all-zero block has both endpoints at zero. Read as SNORM that is
         // the middle of the range, so it lands on 128; read as UNORM it is 0.
-        let bc4 = decode_pixel_format("PF_BC4_SNORM", 4, 4, &[0; 8]).unwrap();
+        let bc4 = decode_pixel_format(&UePixelFormat::parse("PF_BC4_SNORM"), 4, 4, &[0; 8]).unwrap();
         assert_eq!(&bc4[..4], &[128, 128, 128, 255]);
-        let bc4_unsigned = decode_pixel_format("PF_BC4", 4, 4, &[0; 8]).unwrap();
+        let bc4_unsigned = decode_pixel_format(&UePixelFormat::parse("PF_BC4"), 4, 4, &[0; 8]).unwrap();
         assert_eq!(&bc4_unsigned[..4], &[0, 0, 0, 255]);
 
-        let bc5 = decode_pixel_format("PF_BC5_SNORM", 4, 4, &[0; 16]).unwrap();
+        let bc5 = decode_pixel_format(&UePixelFormat::parse("PF_BC5_SNORM"), 4, 4, &[0; 16]).unwrap();
         assert_eq!(&bc5[..2], &[128, 128]);
-        let bc5_unsigned = decode_pixel_format("PF_BC5", 4, 4, &[0; 16]).unwrap();
+        let bc5_unsigned = decode_pixel_format(&UePixelFormat::parse("PF_BC5"), 4, 4, &[0; 16]).unwrap();
         assert_eq!(&bc5_unsigned[..2], &[0, 0]);
     }
 }
