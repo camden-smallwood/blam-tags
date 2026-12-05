@@ -6,8 +6,8 @@
 //! replaces the stored compressed bytes, so package round trips remain lossless.
 
 use anyhow::{Context, Result, bail};
-use crate::bitmap::decode::bias_signed;
-use crate::math::{clamp_unit_to_u8, half_to_f32};
+use crate::bitmap::BitmapError;
+use crate::bitmap::unreal::UePixelFormat;
 
 use crate::iostore::object::tail_models::{
     TextureChainTail, VirtualTextureBuiltData, VirtualTextureTileOffsetData,
@@ -757,138 +757,32 @@ fn reverse_morton_code_2(mut value: u32) -> u32 {
     value
 }
 
+/// Decode one surface through [`UePixelFormat::decode_to_rgba8`], saying in
+/// this module's terms why a surface could not be.
 fn decode_pixel_format(format: &str, width: u32, height: u32, input: &[u8]) -> Result<Vec<u8>> {
-    let normalized = format.trim().to_ascii_uppercase();
-    match normalized.as_str() {
-        "PF_DXT1" | "PF_BC1" => decode_blocks(width, height, input, 8, |block, out| {
-            bcdec_rs::bc1(block, out, 16)
-        }),
-        "PF_DXT3" | "PF_BC2" => decode_blocks(width, height, input, 16, |block, out| {
-            bcdec_rs::bc2(block, out, 16)
-        }),
-        "PF_DXT5" | "PF_BC3" => decode_blocks(width, height, input, 16, |block, out| {
-            bcdec_rs::bc3(block, out, 16)
-        }),
-        "PF_BC4" => decode_single_channel_blocks(width, height, input, false),
-        "PF_BC4_SNORM" => decode_single_channel_blocks(width, height, input, true),
-        "PF_BC5" => decode_bc5(width, height, input, false),
-        "PF_BC5_SNORM" => decode_bc5(width, height, input, true),
-        "PF_BC7" => decode_blocks(width, height, input, 16, |block, out| {
-            bcdec_rs::bc7(block, out, 16)
-        }),
-        // BC6H is HDR. Tone mapping is a viewer decision, so clamp to [0,1] the
-        // same way the classic bitmap decoders do rather than invent a curve.
-        "PF_BC6H" => decode_blocks(width, height, input, 16, |block, out| {
-            let mut rgb = [0.0f32; 4 * 4 * 3];
-            bcdec_rs::bc6h_float(block, &mut rgb, 4 * 3, false);
-            for pixel in 0..16 {
-                out[pixel * 4] = clamp_unit_to_u8(rgb[pixel * 3]);
-                out[pixel * 4 + 1] = clamp_unit_to_u8(rgb[pixel * 3 + 1]);
-                out[pixel * 4 + 2] = clamp_unit_to_u8(rgb[pixel * 3 + 2]);
-                out[pixel * 4 + 3] = 255;
-            }
-        }),
-        "PF_FLOATRGBA" => decode_uncompressed(width, height, input, 8, |pixel| {
-            [
-                clamp_unit_to_u8(half_to_f32(u16::from_le_bytes([pixel[0], pixel[1]]))),
-                clamp_unit_to_u8(half_to_f32(u16::from_le_bytes([pixel[2], pixel[3]]))),
-                clamp_unit_to_u8(half_to_f32(u16::from_le_bytes([pixel[4], pixel[5]]))),
-                clamp_unit_to_u8(half_to_f32(u16::from_le_bytes([pixel[6], pixel[7]]))),
-            ]
-        }),
-        "PF_A32B32G32R32F" => decode_uncompressed(width, height, input, 16, |pixel| {
-            let channel = |at: usize| {
-                clamp_unit_to_u8(f32::from_le_bytes([
-                    pixel[at],
-                    pixel[at + 1],
-                    pixel[at + 2],
-                    pixel[at + 3],
-                ]))
-            };
-            [channel(0), channel(4), channel(8), channel(12)]
-        }),
-        "PF_R16F" | "PF_R16F_FILTER" => decode_uncompressed(width, height, input, 2, |pixel| {
-            let value = clamp_unit_to_u8(half_to_f32(u16::from_le_bytes([pixel[0], pixel[1]])));
-            [value, value, value, 255]
-        }),
-        "PF_G16" => decode_uncompressed(width, height, input, 2, |pixel| {
-            let value = pixel[1];
-            [value, value, value, 255]
-        }),
-        "PF_A16B16G16R16" | "PF_R16G16B16A16_UNORM" => {
-            decode_uncompressed(width, height, input, 8, |pixel| {
-                [pixel[1], pixel[3], pixel[5], pixel[7]]
-            })
+    let parsed = UePixelFormat::parse(format);
+    if let Some(needed) = parsed.surface_len(width, height)
+        && input.len() < needed
+    {
+        bail!("texture mip is truncated: need {needed} bytes, found {}", input.len());
+    }
+    match parsed.decode_to_rgba8(width, height, input) {
+        Err(BitmapError::FormatNotSupported(_)) => {
+            bail!("Unreal pixel format {format} is not supported for preview")
         }
-        "PF_G16R16" => decode_uncompressed(width, height, input, 4, |pixel| {
-            [pixel[1], pixel[3], 0, 255]
-        }),
-        "PF_A2B10G10R10" => decode_uncompressed(width, height, input, 4, |pixel| {
-            let packed = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
-            let ten = |shift: u32| (((packed >> shift) & 0x3ff) >> 2) as u8;
-            let alpha = ((packed >> 30) & 0x3) as u8;
-            [ten(0), ten(10), ten(20), alpha * 85]
-        }),
-        "PF_R5G6B5_UNORM" => decode_uncompressed(width, height, input, 2, |pixel| {
-            let packed = u16::from_le_bytes([pixel[0], pixel[1]]);
-            let red = ((packed >> 11) & 0x1f) as u8;
-            let green = ((packed >> 5) & 0x3f) as u8;
-            let blue = (packed & 0x1f) as u8;
-            [red << 3 | red >> 2, green << 2 | green >> 4, blue << 3 | blue >> 2, 255]
-        }),
-        "PF_B8G8R8A8" => decode_uncompressed(width, height, input, 4, |pixel| {
-            [pixel[2], pixel[1], pixel[0], pixel[3]]
-        }),
-        "PF_R8G8B8A8" => decode_uncompressed(width, height, input, 4, |pixel| {
-            [pixel[0], pixel[1], pixel[2], pixel[3]]
-        }),
-        "PF_G8" | "PF_R8" => decode_uncompressed(width, height, input, 1, |pixel| {
-            [pixel[0], pixel[0], pixel[0], 255]
-        }),
-        "PF_A8" => decode_uncompressed(width, height, input, 1, |pixel| [255, 255, 255, pixel[0]]),
-        _ => bail!("Unreal pixel format {format} is not supported for preview"),
+        decoded => Ok(decoded?),
     }
 }
 
-/// Block geometry for an Unreal pixel format: `(block width, block height,
-/// bytes per block)`. Uncompressed formats report a 1x1 block whose size is the
-/// per-pixel stride, so callers can size every surface with one formula.
-///
-/// Returns `None` for a format this module cannot measure — which is also every
-/// format it cannot decode, so a `None` here is the honest "unsupported" answer
-/// rather than a guess that silently mis-sizes a mip.
+/// Block geometry for an Unreal pixel format: see [`UePixelFormat::block_info`].
 pub fn ue_format_info(format: &str) -> Option<(u32, u32, u32)> {
-    let normalized = format.trim().to_ascii_uppercase();
-    Some(match normalized.as_str() {
-        "PF_DXT1" | "PF_BC1" | "PF_BC4" | "PF_BC4_SNORM" => (4, 4, 8),
-        "PF_DXT3" | "PF_BC2" | "PF_DXT5" | "PF_BC3" | "PF_BC5" | "PF_BC5_SNORM" | "PF_BC6H"
-        | "PF_BC7" => (4, 4, 16),
-        "PF_G8" | "PF_R8" | "PF_A8" | "PF_L8" => (1, 1, 1),
-        "PF_G16" | "PF_R16F" | "PF_R16F_FILTER" | "PF_R16_UINT" | "PF_R16_SINT"
-        | "PF_R5G6B5_UNORM" | "PF_B5G5R5A1_UNORM" => (1, 1, 2),
-        "PF_B8G8R8A8" | "PF_R8G8B8A8" | "PF_A8R8G8B8" | "PF_R8G8B8A8_SNORM"
-        | "PF_R8G8B8A8_UINT" | "PF_A2B10G10R10" | "PF_G16R16" | "PF_G16R16_SNORM"
-        | "PF_R16G16_UINT" | "PF_R32_FLOAT" | "PF_R32_UINT" | "PF_R32_SINT" | "PF_FLOATR11G11B10"
-        | "PF_FLOATRGB" => (1, 1, 4),
-        "PF_FLOATRGBA" | "PF_A16B16G16R16" | "PF_R16G16B16A16_UNORM"
-        | "PF_R16G16B16A16_SNORM" | "PF_R16G16B16A16_UINT" | "PF_G32R32F" => (1, 1, 8),
-        "PF_A32B32G32R32F" => (1, 1, 16),
-        _ => return None,
-    })
+    UePixelFormat::parse(format).block_info()
 }
 
-/// Exact byte length of one `width` x `height` surface in `format`.
-///
-/// This is the length a stored mip must have. Accepting anything longer is how
-/// a wrong-chunk read reaches a block decoder and comes out as noise, so every
-/// caller compares against this rather than against a lower bound.
+/// Exact byte length of one `width` x `height` surface in `format`: see
+/// [`UePixelFormat::surface_len`].
 pub fn ue_surface_len(format: &str, width: u32, height: u32) -> Option<usize> {
-    let (block_x, block_y, block_bytes) = ue_format_info(format)?;
-    let blocks_x = width.div_ceil(block_x) as usize;
-    let blocks_y = height.div_ceil(block_y) as usize;
-    blocks_x
-        .checked_mul(blocks_y)?
-        .checked_mul(block_bytes as usize)
+    UePixelFormat::parse(format).surface_len(width, height)
 }
 
 fn checked_surface_len(width: u32, height: u32, channels: usize) -> Result<usize> {
@@ -898,193 +792,6 @@ fn checked_surface_len(width: u32, height: u32, channels: usize) -> Result<usize
     pixels
         .checked_mul(channels)
         .context("texture byte length overflows")
-}
-
-fn decode_uncompressed(
-    width: u32,
-    height: u32,
-    input: &[u8],
-    stride: usize,
-    convert: impl Fn(&[u8]) -> [u8; 4],
-) -> Result<Vec<u8>> {
-    let needed = checked_surface_len(width, height, stride)?;
-    if input.len() < needed {
-        bail!(
-            "texture mip is truncated: need {needed} bytes, found {}",
-            input.len()
-        );
-    }
-    let mut out = Vec::with_capacity(checked_surface_len(width, height, 4)?);
-    for pixel in input[..needed].chunks_exact(stride) {
-        out.extend_from_slice(&convert(pixel));
-    }
-    Ok(out)
-}
-
-fn decode_blocks(
-    width: u32,
-    height: u32,
-    input: &[u8],
-    block_bytes: usize,
-    decode: impl Fn(&[u8], &mut [u8]),
-) -> Result<Vec<u8>> {
-    let blocks_x = width.div_ceil(4) as usize;
-    let blocks_y = height.div_ceil(4) as usize;
-    let needed = blocks_x
-        .checked_mul(blocks_y)
-        .and_then(|blocks| blocks.checked_mul(block_bytes))
-        .context("compressed texture byte length overflows")?;
-    if input.len() < needed {
-        bail!(
-            "compressed texture mip is truncated: need {needed} bytes, found {}",
-            input.len()
-        );
-    }
-    let mut out = vec![0; checked_surface_len(width, height, 4)?];
-    let width_usize = width as usize;
-    let height_usize = height as usize;
-    let mut decoded = [0u8; 64];
-    for block_y in 0..blocks_y {
-        for block_x in 0..blocks_x {
-            let block = block_y * blocks_x + block_x;
-            let start = block * block_bytes;
-            decoded.fill(0);
-            decode(&input[start..start + block_bytes], &mut decoded);
-            for local_y in 0..4 {
-                let y = block_y * 4 + local_y;
-                if y >= height_usize {
-                    continue;
-                }
-                for local_x in 0..4 {
-                    let x = block_x * 4 + local_x;
-                    if x >= width_usize {
-                        continue;
-                    }
-                    let source = (local_y * 4 + local_x) * 4;
-                    let target = (y * width_usize + x) * 4;
-                    out[target..target + 4].copy_from_slice(&decoded[source..source + 4]);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn decode_single_channel_blocks(
-    width: u32,
-    height: u32,
-    input: &[u8],
-    signed: bool,
-) -> Result<Vec<u8>> {
-    let blocks_x = width.div_ceil(4) as usize;
-    let blocks_y = height.div_ceil(4) as usize;
-    let needed = blocks_x
-        .checked_mul(blocks_y)
-        .and_then(|blocks| blocks.checked_mul(8))
-        .context("BC4 texture byte length overflows")?;
-    if input.len() < needed {
-        bail!(
-            "BC4 texture mip is truncated: need {needed} bytes, found {}",
-            input.len()
-        );
-    }
-    let mut out = vec![0; checked_surface_len(width, height, 4)?];
-    let mut decoded = [0u8; 16];
-    for block_y in 0..blocks_y {
-        for block_x in 0..blocks_x {
-            let block = block_y * blocks_x + block_x;
-            decoded.fill(0);
-            bcdec_rs::bc4(&input[block * 8..block * 8 + 8], &mut decoded, 4, signed);
-            if signed {
-                // Signed endpoints come back as two's-complement bytes, so
-                // shift them into the unsigned range the RGBA8 output uses.
-                for value in &mut decoded {
-                    *value = bias_signed(*value);
-                }
-            }
-            copy_single_channel_block(width, height, block_x, block_y, &decoded, &mut out);
-        }
-    }
-    Ok(out)
-}
-
-fn copy_single_channel_block(
-    width: u32,
-    height: u32,
-    block_x: usize,
-    block_y: usize,
-    decoded: &[u8; 16],
-    out: &mut [u8],
-) {
-    let width = width as usize;
-    let height = height as usize;
-    for local_y in 0..4 {
-        let y = block_y * 4 + local_y;
-        if y >= height {
-            continue;
-        }
-        for local_x in 0..4 {
-            let x = block_x * 4 + local_x;
-            if x >= width {
-                continue;
-            }
-            let value = decoded[local_y * 4 + local_x];
-            let target = (y * width + x) * 4;
-            out[target..target + 4].copy_from_slice(&[value, value, value, 255]);
-        }
-    }
-}
-
-fn decode_bc5(width: u32, height: u32, input: &[u8], signed: bool) -> Result<Vec<u8>> {
-    let blocks_x = width.div_ceil(4) as usize;
-    let blocks_y = height.div_ceil(4) as usize;
-    let needed = blocks_x
-        .checked_mul(blocks_y)
-        .and_then(|blocks| blocks.checked_mul(16))
-        .context("BC5 texture byte length overflows")?;
-    if input.len() < needed {
-        bail!(
-            "BC5 texture mip is truncated: need {needed} bytes, found {}",
-            input.len()
-        );
-    }
-    let mut out = vec![0; checked_surface_len(width, height, 4)?];
-    let width_usize = width as usize;
-    let height_usize = height as usize;
-    let mut decoded = [0u8; 32];
-    for block_y in 0..blocks_y {
-        for block_x in 0..blocks_x {
-            let block = block_y * blocks_x + block_x;
-            decoded.fill(0);
-            bcdec_rs::bc5(&input[block * 16..block * 16 + 16], &mut decoded, 8, signed);
-            if signed {
-                for value in &mut decoded {
-                    *value = bias_signed(*value);
-                }
-            }
-            for local_y in 0..4 {
-                let y = block_y * 4 + local_y;
-                if y >= height_usize {
-                    continue;
-                }
-                for local_x in 0..4 {
-                    let x = block_x * 4 + local_x;
-                    if x >= width_usize {
-                        continue;
-                    }
-                    let source = (local_y * 4 + local_x) * 2;
-                    let red = decoded[source];
-                    let green = decoded[source + 1];
-                    let nx = red as f32 / 127.5 - 1.0;
-                    let ny = green as f32 / 127.5 - 1.0;
-                    let blue = ((1.0 - nx * nx - ny * ny).max(0.0).sqrt() * 0.5 + 0.5) * 255.0;
-                    let target = (y * width_usize + x) * 4;
-                    out[target..target + 4].copy_from_slice(&[red, green, blue.round() as u8, 255]);
-                }
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Supplies the bulk-data payloads [`decode_texture2d_surfaces`] asks for, from

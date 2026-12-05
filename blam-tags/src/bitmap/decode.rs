@@ -589,6 +589,47 @@ fn decode_bc4_rgba(
     );
 }
 
+/// Signed BC4 (Unreal's `PF_BC4_SNORM`; no Halo format stores it): the
+/// single channel's two's-complement values re-biased by [`bias_signed`] and
+/// splatted to grey, opaque, as unsigned BC4 reads through
+/// [`ChannelMask::MONO`].
+pub(crate) fn decode_bc4_snorm_mono(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
+    decode_blocks::<8, _>(
+        input,
+        width,
+        height,
+        out,
+        |block| {
+            let mut texels = [0u8; 16];
+            bcdec_rs::bc4(block, &mut texels, 4, true);
+            texels
+        },
+        |texels, t| {
+            let v = bias_signed(texels[t]);
+            [v, v, v, 255]
+        },
+    );
+}
+
+/// BC6H (Unreal's `PF_BC6H`, unsigned; no Halo format stores it). It is HDR,
+/// and tone mapping is a viewer's decision, so each channel is clamped to
+/// `[0, 1]` the way the float formats above are rather than put through an
+/// invented curve. Opaque.
+pub(crate) fn decode_bc6h(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
+    decode_blocks::<16, _>(
+        input,
+        width,
+        height,
+        out,
+        |block| {
+            let mut rgb = [0.0f32; 4 * 4 * 3];
+            bcdec_rs::bc6h_float(block, &mut rgb, 4 * 3, false);
+            rgb
+        },
+        |rgb, t| [clamp_unit_to_u8(rgb[t * 3]), clamp_unit_to_u8(rgb[t * 3 + 1]), clamp_unit_to_u8(rgb[t * 3 + 2]), 255],
+    );
+}
+
 /// `dxn` → BC5 (two-channel normal map). Output `(X, Y, Z, 255)` with
 /// Z reconstructed from X and Y, as `ctx1` and `dxt5nm` already do —
 /// the two channels are a unit normal's tangent components, so the

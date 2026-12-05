@@ -65,44 +65,44 @@ const fn pf_masks(flags: u32, rgb_bit_count: u32, [r_mask, g_mask, b_mask, a_mas
     PixelFormat { flags, fourcc: 0, rgb_bit_count, r_mask, g_mask, b_mask, a_mask }
 }
 
-const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
-const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
-const DXGI_FORMAT_R16G16B16A16_UNORM: u32 = 11;
-const DXGI_FORMAT_R16G16B16A16_UINT: u32 = 12;
-const DXGI_FORMAT_R16G16B16A16_SNORM: u32 = 13;
-const DXGI_FORMAT_R32G32_FLOAT: u32 = 16;
-const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
-const DXGI_FORMAT_R11G11B10_FLOAT: u32 = 26;
-const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
-const DXGI_FORMAT_R8G8B8A8_UINT: u32 = 30;
-const DXGI_FORMAT_R8G8B8A8_SNORM: u32 = 31;
-const DXGI_FORMAT_R16G16_UNORM: u32 = 35;
-const DXGI_FORMAT_R16G16_UINT: u32 = 36;
-const DXGI_FORMAT_R16G16_SNORM: u32 = 37;
-const DXGI_FORMAT_R32_FLOAT: u32 = 41;
-const DXGI_FORMAT_R32_UINT: u32 = 42;
-const DXGI_FORMAT_R32_SINT: u32 = 43;
-const DXGI_FORMAT_R8G8_SNORM: u32 = 51;
-const DXGI_FORMAT_R16_FLOAT: u32 = 54;
-const DXGI_FORMAT_R16_UNORM: u32 = 56;
-const DXGI_FORMAT_R16_UINT: u32 = 57;
-const DXGI_FORMAT_R16_SINT: u32 = 59;
-const DXGI_FORMAT_R8_UNORM: u32 = 61;
-const DXGI_FORMAT_A8_UNORM: u32 = 65;
-const DXGI_FORMAT_BC1_UNORM: u32 = 71;
-const DXGI_FORMAT_BC2_UNORM: u32 = 74;
-const DXGI_FORMAT_BC3_UNORM: u32 = 77;
-const DXGI_FORMAT_BC4_UNORM: u32 = 80;
-const DXGI_FORMAT_BC4_SNORM: u32 = 81;
-const DXGI_FORMAT_BC5_UNORM: u32 = 83;
-const DXGI_FORMAT_BC5_SNORM: u32 = 84;
-const DXGI_FORMAT_B5G6R5_UNORM: u32 = 85;
-const DXGI_FORMAT_B5G5R5A1_UNORM: u32 = 86;
-const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
-const DXGI_FORMAT_B8G8R8X8_UNORM: u32 = 88;
-const DXGI_FORMAT_BC6H_UF16: u32 = 95;
-const DXGI_FORMAT_BC7_UNORM: u32 = 98;
-const DXGI_FORMAT_B4G4R4A4_UNORM: u32 = 115;
+pub(super) const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
+pub(super) const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
+pub(super) const DXGI_FORMAT_R16G16B16A16_UNORM: u32 = 11;
+pub(super) const DXGI_FORMAT_R16G16B16A16_UINT: u32 = 12;
+pub(super) const DXGI_FORMAT_R16G16B16A16_SNORM: u32 = 13;
+pub(super) const DXGI_FORMAT_R32G32_FLOAT: u32 = 16;
+pub(super) const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
+pub(super) const DXGI_FORMAT_R11G11B10_FLOAT: u32 = 26;
+pub(super) const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+pub(super) const DXGI_FORMAT_R8G8B8A8_UINT: u32 = 30;
+pub(super) const DXGI_FORMAT_R8G8B8A8_SNORM: u32 = 31;
+pub(super) const DXGI_FORMAT_R16G16_UNORM: u32 = 35;
+pub(super) const DXGI_FORMAT_R16G16_UINT: u32 = 36;
+pub(super) const DXGI_FORMAT_R16G16_SNORM: u32 = 37;
+pub(super) const DXGI_FORMAT_R32_FLOAT: u32 = 41;
+pub(super) const DXGI_FORMAT_R32_UINT: u32 = 42;
+pub(super) const DXGI_FORMAT_R32_SINT: u32 = 43;
+pub(super) const DXGI_FORMAT_R8G8_SNORM: u32 = 51;
+pub(super) const DXGI_FORMAT_R16_FLOAT: u32 = 54;
+pub(super) const DXGI_FORMAT_R16_UNORM: u32 = 56;
+pub(super) const DXGI_FORMAT_R16_UINT: u32 = 57;
+pub(super) const DXGI_FORMAT_R16_SINT: u32 = 59;
+pub(super) const DXGI_FORMAT_R8_UNORM: u32 = 61;
+pub(super) const DXGI_FORMAT_A8_UNORM: u32 = 65;
+pub(super) const DXGI_FORMAT_BC1_UNORM: u32 = 71;
+pub(super) const DXGI_FORMAT_BC2_UNORM: u32 = 74;
+pub(super) const DXGI_FORMAT_BC3_UNORM: u32 = 77;
+pub(super) const DXGI_FORMAT_BC4_UNORM: u32 = 80;
+pub(super) const DXGI_FORMAT_BC4_SNORM: u32 = 81;
+pub(super) const DXGI_FORMAT_BC5_UNORM: u32 = 83;
+pub(super) const DXGI_FORMAT_BC5_SNORM: u32 = 84;
+pub(super) const DXGI_FORMAT_B5G6R5_UNORM: u32 = 85;
+pub(super) const DXGI_FORMAT_B5G5R5A1_UNORM: u32 = 86;
+pub(super) const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+pub(super) const DXGI_FORMAT_B8G8R8X8_UNORM: u32 = 88;
+pub(super) const DXGI_FORMAT_BC6H_UF16: u32 = 95;
+pub(super) const DXGI_FORMAT_BC7_UNORM: u32 = 98;
+pub(super) const DXGI_FORMAT_B4G4R4A4_UNORM: u32 = 115;
 
 const D3D10_RESOURCE_DIMENSION_TEXTURE2D: u32 = 3;
 
@@ -418,50 +418,13 @@ pub fn write_dds_dxgi(
     out.write_all(pixel_bytes)
 }
 
-/// Map an Unreal `EPixelFormat` name to its `DXGI_FORMAT`.
+/// Map an Unreal `EPixelFormat` name to its `DXGI_FORMAT` (see
+/// [`super::unreal::UePixelFormat::dxgi_format`]).
 ///
 /// Returns `None` for a format with no DDS expression, so a caller can say what
 /// it could not export rather than writing a file that lies about its contents.
 pub fn ue_dxgi_format(format: &str) -> Option<u32> {
-    let normalized = format.trim().to_ascii_uppercase();
-    Some(match normalized.as_str() {
-        "PF_DXT1" | "PF_BC1" => DXGI_FORMAT_BC1_UNORM,
-        "PF_DXT3" | "PF_BC2" => DXGI_FORMAT_BC2_UNORM,
-        "PF_DXT5" | "PF_BC3" => DXGI_FORMAT_BC3_UNORM,
-        "PF_BC4" => DXGI_FORMAT_BC4_UNORM,
-        "PF_BC4_SNORM" => DXGI_FORMAT_BC4_SNORM,
-        "PF_BC5" => DXGI_FORMAT_BC5_UNORM,
-        "PF_BC5_SNORM" => DXGI_FORMAT_BC5_SNORM,
-        "PF_BC6H" => DXGI_FORMAT_BC6H_UF16,
-        "PF_BC7" => DXGI_FORMAT_BC7_UNORM,
-        "PF_B8G8R8A8" => DXGI_FORMAT_B8G8R8A8_UNORM,
-        "PF_R8G8B8A8" => DXGI_FORMAT_R8G8B8A8_UNORM,
-        "PF_R8G8B8A8_SNORM" => DXGI_FORMAT_R8G8B8A8_SNORM,
-        "PF_G8" | "PF_R8" | "PF_L8" => DXGI_FORMAT_R8_UNORM,
-        "PF_A8" => DXGI_FORMAT_A8_UNORM,
-        "PF_G16" => DXGI_FORMAT_R16_UNORM,
-        "PF_R16F" | "PF_R16F_FILTER" => DXGI_FORMAT_R16_FLOAT,
-        "PF_R32_FLOAT" => DXGI_FORMAT_R32_FLOAT,
-        "PF_G16R16" => DXGI_FORMAT_R16G16_UNORM,
-        "PF_A2B10G10R10" => DXGI_FORMAT_R10G10B10A2_UNORM,
-        "PF_R5G6B5_UNORM" => DXGI_FORMAT_B5G6R5_UNORM,
-        "PF_B5G5R5A1_UNORM" => DXGI_FORMAT_B5G5R5A1_UNORM,
-        "PF_FLOATR11G11B10" | "PF_FLOATRGB" => DXGI_FORMAT_R11G11B10_FLOAT,
-        "PF_G16R16_SNORM" => DXGI_FORMAT_R16G16_SNORM,
-        "PF_R16G16B16A16_SNORM" => DXGI_FORMAT_R16G16B16A16_SNORM,
-        "PF_G32R32F" => DXGI_FORMAT_R32G32_FLOAT,
-        "PF_R16_UINT" => DXGI_FORMAT_R16_UINT,
-        "PF_R16_SINT" => DXGI_FORMAT_R16_SINT,
-        "PF_R8G8B8A8_UINT" => DXGI_FORMAT_R8G8B8A8_UINT,
-        "PF_R16G16_UINT" => DXGI_FORMAT_R16G16_UINT,
-        "PF_R32_UINT" => DXGI_FORMAT_R32_UINT,
-        "PF_R32_SINT" => DXGI_FORMAT_R32_SINT,
-        "PF_R16G16B16A16_UINT" => DXGI_FORMAT_R16G16B16A16_UINT,
-        "PF_FLOATRGBA" => DXGI_FORMAT_R16G16B16A16_FLOAT,
-        "PF_A16B16G16R16" | "PF_R16G16B16A16_UNORM" => DXGI_FORMAT_R16G16B16A16_UNORM,
-        "PF_A32B32G32R32F" => DXGI_FORMAT_R32G32B32A32_FLOAT,
-        _ => return None,
-    })
+    super::unreal::UePixelFormat::parse(format).dxgi_format()
 }
 
 #[cfg(test)]
@@ -559,22 +522,6 @@ mod tests {
         assert!(needs_decode_for_dds(Dxt5a, false));
         assert!(needs_decode_for_dds(Dxt5a, true));
         assert_eq!(dds_formats(Q8w8v8u8).dxgi, Some(31), "R8G8B8A8_SNORM, not _SINT");
-    }
-
-    /// Every Unreal format the texture reader sizes and DXGI can name maps
-    /// to a DXGI format, so its textures are not refused for DDS export.
-    #[test]
-    fn every_sized_unreal_format_with_a_dxgi_form_has_one() {
-        for format in [
-            "PF_FloatR11G11B10", "PF_FloatRGB", "PF_B5G5R5A1_UNORM", "PF_G16R16_SNORM",
-            "PF_R16G16B16A16_SNORM", "PF_G32R32F", "PF_L8", "PF_R16_UINT", "PF_R16_SINT",
-            "PF_R8G8B8A8_UINT", "PF_R16G16_UINT", "PF_R32_UINT", "PF_R32_SINT",
-            "PF_R16G16B16A16_UINT",
-        ] {
-            assert!(ue_dxgi_format(format).is_some(), "{format}");
-        }
-        assert_eq!(ue_dxgi_format("PF_FloatRGB"), Some(26));
-        assert_eq!(ue_dxgi_format("PF_R8G8B8A8_SNORM"), Some(31));
     }
 
     /// The legacy header's pitch is a row of the format's bytes, including
