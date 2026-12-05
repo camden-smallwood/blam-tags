@@ -200,15 +200,8 @@ impl<'a> TagFieldDefinition<'a> {
     /// `true` for pad / useless_pad / skip / explanation / unknown /
     /// terminator fields. These have no user-visible value.
     pub fn is_padding(&self) -> bool {
-        matches!(
-            self.field_type(),
-            TagFieldType::Pad
-                | TagFieldType::UselessPad
-                | TagFieldType::Skip
-                | TagFieldType::Explanation
-                | TagFieldType::Unknown
-                | TagFieldType::Terminator,
-        )
+        let ty = self.field_type();
+        ty.is_hidden() || ty == TagFieldType::Terminator
     }
 
     /// For a `Data` field, the name of the data definition it references

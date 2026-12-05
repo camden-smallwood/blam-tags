@@ -221,11 +221,7 @@ impl<'a> TagStruct<'a> {
         let start = definition.first_field_index as usize;
         (start..)
             .take_while(move |&i| layout.fields[i].field_type != TagFieldType::Terminator)
-            .filter(move |&i| !matches!(
-                layout.fields[i].field_type,
-                TagFieldType::Pad | TagFieldType::UselessPad | TagFieldType::Skip
-                    | TagFieldType::Explanation | TagFieldType::Unknown,
-            ))
+            .filter(move |&i| !layout.fields[i].field_type.is_hidden())
             .map(move |i| TagField { layout, struct_data, struct_raw, field_index: i, endian })
     }
 
@@ -321,7 +317,8 @@ impl<'a> TagStruct<'a> {
 
     /// Resolve a `/`-separated field path. Accepts optional
     /// `Type:name` filter and `[N]` block/array index per segment —
-    /// same grammar as `crate::path::lookup`.
+    /// same grammar as `crate::path::lookup_from_struct`, documented on
+    /// the `crate::path` module.
     pub fn field_path(&self, path: &str) -> Option<TagField<'a>> {
         let cursor = crate::path::lookup_from_struct(
             self.layout, self.struct_data, self.struct_raw, path,
@@ -507,134 +504,134 @@ impl<'a> TagStruct<'a> {
     /// type: a tag's own layout decides field types, and an older one can
     /// give the name to a different type.
     pub fn read_quat(&self, name: &str) -> crate::math::RealQuaternion {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::RealQuaternion(q)) => q,
-            None => crate::math::RealQuaternion::IDENTITY,
-            Some(other) => type_mismatch(name, "RealQuaternion", &other, crate::math::RealQuaternion::IDENTITY),
-        }
+        self.read_math(name, crate::math::RealQuaternion::IDENTITY, |data| match data {
+            TagFieldData::RealQuaternion(q) => Some(q),
+            _ => None,
+        })
     }
 
     /// Read a `real_point_3d` field. Returns [`crate::math::RealPoint3d::ZERO`]
     /// when the field is missing or has another math type — for `real_vector_3d`
     /// use [`Self::read_vec3`].
     pub fn read_point3d(&self, name: &str) -> crate::math::RealPoint3d {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::RealPoint3d(p)) => p,
-            None => crate::math::RealPoint3d::ZERO,
-            Some(other) => type_mismatch(name, "RealPoint3d", &other, crate::math::RealPoint3d::ZERO),
-        }
+        self.read_math(name, crate::math::RealPoint3d::ZERO, |data| match data {
+            TagFieldData::RealPoint3d(p) => Some(p),
+            _ => None,
+        })
     }
 
     /// Read a `real_vector_3d` field. Returns [`crate::math::RealVector3d::ZERO`]
     /// when the field is missing. A field of another type reads as missing — see
     /// [`Self::read_point3d`].
     pub fn read_vec3(&self, name: &str) -> crate::math::RealVector3d {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::RealVector3d(v)) => v,
-            None => crate::math::RealVector3d::ZERO,
-            Some(other) => type_mismatch(name, "RealVector3d", &other, crate::math::RealVector3d::ZERO),
-        }
+        self.read_math(name, crate::math::RealVector3d::ZERO, |data| match data {
+            TagFieldData::RealVector3d(v) => Some(v),
+            _ => None,
+        })
     }
 
     /// Read a `real_point_2d` field. Returns [`crate::math::RealPoint2d::ZERO`]
     /// when the field is missing. A field of another type reads as missing.
     pub fn read_point2d(&self, name: &str) -> crate::math::RealPoint2d {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::RealPoint2d(p)) => p,
-            None => crate::math::RealPoint2d::ZERO,
-            Some(other) => type_mismatch(name, "RealPoint2d", &other, crate::math::RealPoint2d::ZERO),
-        }
+        self.read_math(name, crate::math::RealPoint2d::ZERO, |data| match data {
+            TagFieldData::RealPoint2d(p) => Some(p),
+            _ => None,
+        })
     }
 
     /// Read a `real_vector_2d` field. Returns the default (zero) when
     /// missing. A field of another type reads as missing.
     pub fn read_vec2(&self, name: &str) -> crate::math::RealVector2d {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::RealVector2d(v)) => v,
-            None => crate::math::RealVector2d::default(),
-            Some(other) => type_mismatch(name, "RealVector2d", &other, crate::math::RealVector2d::default()),
-        }
+        self.read_math(name, crate::math::RealVector2d::default(), |data| match data {
+            TagFieldData::RealVector2d(v) => Some(v),
+            _ => None,
+        })
     }
 
     /// Read a `real_plane_3d` field. Returns the default (zero
     /// normal, zero offset) when missing. A field of another type reads as missing.
     pub fn read_plane3d(&self, name: &str) -> crate::math::RealPlane3d {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::RealPlane3d(p)) => p,
-            None => crate::math::RealPlane3d::default(),
-            Some(other) => type_mismatch(name, "RealPlane3d", &other, crate::math::RealPlane3d::default()),
-        }
+        self.read_math(name, crate::math::RealPlane3d::default(), |data| match data {
+            TagFieldData::RealPlane3d(p) => Some(p),
+            _ => None,
+        })
     }
 
     /// Read a `real_rgb_color` field. Returns the default (all
     /// zeros) when missing. A field of another type reads as missing.
     pub fn read_rgb(&self, name: &str) -> crate::math::RealRgbColor {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::RealRgbColor(c)) => c,
-            None => crate::math::RealRgbColor::default(),
-            Some(other) => type_mismatch(name, "RealRgbColor", &other, crate::math::RealRgbColor::default()),
-        }
+        self.read_math(name, crate::math::RealRgbColor::default(), |data| match data {
+            TagFieldData::RealRgbColor(c) => Some(c),
+            _ => None,
+        })
     }
 
     /// Read a `real_bounds` field. Returns the default (`lower = 0`,
     /// `upper = 0`) when missing. A field of another type reads as missing.
     pub fn read_real_bounds(&self, name: &str) -> crate::math::RealBounds {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::RealBounds(b)) => b,
-            None => crate::math::RealBounds::default(),
-            Some(other) => type_mismatch(name, "RealBounds", &other, crate::math::RealBounds::default()),
-        }
+        self.read_math(name, crate::math::RealBounds::default(), |data| match data {
+            TagFieldData::RealBounds(b) => Some(b),
+            _ => None,
+        })
     }
 
     /// Read a `short_integer_bounds` field. Returns the default
     /// (`lower = 0`, `upper = 0`) when missing. A field of another type reads as missing.
     pub fn read_short_bounds(&self, name: &str) -> crate::math::ShortBounds {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::ShortIntegerBounds(b)) => b,
-            None => crate::math::ShortBounds::default(),
-            Some(other) => type_mismatch(name, "ShortBounds", &other, crate::math::ShortBounds::default()),
-        }
+        self.read_math(name, crate::math::ShortBounds::default(), |data| match data {
+            TagFieldData::ShortIntegerBounds(b) => Some(b),
+            _ => None,
+        })
     }
 
     /// Read a `fraction_bounds` field (two `[0,1]`-range floats).
     /// Returns the default (zero bounds) when missing. A field of another type reads as missing.
     pub fn read_fraction_bounds(&self, name: &str) -> crate::math::FractionBounds {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::FractionBounds(b)) => b,
-            None => crate::math::FractionBounds::default(),
-            Some(other) => type_mismatch(name, "FractionBounds", &other, crate::math::FractionBounds::default()),
-        }
+        self.read_math(name, crate::math::FractionBounds::default(), |data| match data {
+            TagFieldData::FractionBounds(b) => Some(b),
+            _ => None,
+        })
     }
 
     /// Read an `angle_bounds` field (two radian-angle floats).
     /// Returns the default (zero bounds) when missing. A field of another type reads as missing.
     pub fn read_angle_bounds(&self, name: &str) -> crate::math::AngleBounds {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::AngleBounds(b)) => b,
-            None => crate::math::AngleBounds::default(),
-            Some(other) => type_mismatch(name, "AngleBounds", &other, crate::math::AngleBounds::default()),
-        }
+        self.read_math(name, crate::math::AngleBounds::default(), |data| match data {
+            TagFieldData::AngleBounds(b) => Some(b),
+            _ => None,
+        })
     }
 
     /// Read a `real_euler_angles_3d` field (yaw/pitch/roll in radians
     /// per Halo convention). Returns the default (all zeros) when
     /// missing. A field of another type reads as missing.
     pub fn read_euler3d(&self, name: &str) -> crate::math::RealEulerAngles3d {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::RealEulerAngles3d(a)) => a,
-            None => crate::math::RealEulerAngles3d::default(),
-            Some(other) => type_mismatch(name, "RealEulerAngles3d", &other, crate::math::RealEulerAngles3d::default()),
-        }
+        self.read_math(name, crate::math::RealEulerAngles3d::default(), |data| match data {
+            TagFieldData::RealEulerAngles3d(a) => Some(a),
+            _ => None,
+        })
     }
 
     /// Read a `real_euler_angles_2d` field (yaw/pitch in radians).
     /// Returns the default (zeros) when missing. A field of another type reads as missing.
     pub fn read_euler2d(&self, name: &str) -> crate::math::RealEulerAngles2d {
-        match self.field(name).and_then(|f| f.value()) {
-            Some(TagFieldData::RealEulerAngles2d(a)) => a,
-            None => crate::math::RealEulerAngles2d::default(),
-            Some(other) => type_mismatch(name, "RealEulerAngles2d", &other, crate::math::RealEulerAngles2d::default()),
-        }
+        self.read_math(name, crate::math::RealEulerAngles2d::default(), |data| match data {
+            TagFieldData::RealEulerAngles2d(a) => Some(a),
+            _ => None,
+        })
+    }
+
+    /// The shared body of the typed math readers: the field's value when
+    /// `pick` accepts it, else `fallback`.
+    ///
+    /// A named field that exists with a different type than the reader asks
+    /// for reads as `fallback` too, not a panic: for an MCC tag the field
+    /// types come from the tag's own `blay`, so a tag saved under an older
+    /// layout where a field of the same name had another type is data, and a
+    /// panic here takes a preview or an extraction down with it. The value
+    /// read is the same one a tag without the field gets.
+    fn read_math<T>(&self, name: &str, fallback: T, pick: impl FnOnce(TagFieldData) -> Option<T>) -> T {
+        self.field(name).and_then(|f| f.value()).and_then(pick).unwrap_or(fallback)
     }
 
     /// Read a block-index field as `i16` with `-1` (none) default.
@@ -643,18 +640,6 @@ impl<'a> TagStruct<'a> {
     pub fn read_block_index(&self, name: &str) -> i16 {
         self.read_int_any(name).map(|v| v as i16).unwrap_or(-1)
     }
-}
-
-/// A named math field that exists with a different type than the reader asks
-/// for. Answered with the reader's own default for a missing field, not a
-/// panic: for an MCC tag the field types come from the tag's own `blay`, so a
-/// tag saved under an older layout where a field of the same name had another
-/// type is data, and a panic here takes a preview or an extraction down with
-/// it. The value read is the same one a tag without the field gets.
-#[cold]
-fn type_mismatch<T>(field: &str, expected: &str, actual: &TagFieldData, fallback: T) -> T {
-    let _ = (field, expected, actual);
-    fallback
 }
 
 /// A resolved field within a [`TagStruct`]. Carries the field's
@@ -691,6 +676,10 @@ impl<'a> TagField<'a> {
     /// unambiguous positional identity — pass it as the `#N` token in a field
     /// path (`name#N`) to target this exact field even when siblings share its
     /// name/type (Foundation-style `tagFields[fieldIndex]` addressing).
+    ///
+    /// Padding, skips and explanations count. So this is not the position
+    /// [`TagStructMut::field_at_mut`] takes, which counts only the fields
+    /// [`TagStruct::fields`] yields.
     pub fn ordinal(&self) -> usize {
         let first =
             self.layout.struct_layouts[self.struct_data.struct_index as usize].first_field_index;
@@ -702,8 +691,7 @@ impl<'a> TagField<'a> {
     /// addressable name use [`clean_name`](Self::clean_name); for the name to
     /// show a user use [`display_name`](Self::display_name).
     pub fn name(&self) -> &'a str {
-        let field = &self.layout.fields[self.field_index];
-        self.layout.get_string(field.name_offset).unwrap_or("")
+        self.definition().name()
     }
 
     /// The bare, addressable field name — Guerilla markup (`:units`, `#help`,
@@ -726,8 +714,12 @@ impl<'a> TagField<'a> {
     }
 
     /// For an `explanation` field, its body text (the schema `definition`
-    /// string), or `None` for non-explanation fields / empty bodies. The body
-    /// is interned into `string_data`, so this is a cheap lookup.
+    /// string), or `None` for non-explanation fields / empty bodies.
+    ///
+    /// No layout the engine builds or reads holds an `explanation` field
+    /// today: the JSON importer turns each one into an unnamed zero-width
+    /// `custom` with `definition = 0`, and kit layouts write `custom` there
+    /// too. So this returns `None` for every field in practice.
     pub fn explanation(&self) -> Option<&'a str> {
         let field = &self.layout.fields[self.field_index];
         if field.field_type != TagFieldType::Explanation {
@@ -740,9 +732,7 @@ impl<'a> TagField<'a> {
 
     /// The schema type's display name (e.g. `"short_integer"`).
     pub fn type_name(&self) -> &'a str {
-        let field = &self.layout.fields[self.field_index];
-        let type_name_offset = self.layout.field_types[field.type_index as usize].name_offset;
-        self.layout.get_string(type_name_offset).unwrap_or("")
+        self.definition().type_name()
     }
 
     /// The field's schema type — callers dispatch on this when they
@@ -823,9 +813,10 @@ impl<'a> TagField<'a> {
     /// Typed step-in accessors for container fields. Each returns
     /// `None` either when this field isn't that specific container
     /// shape OR when the schema says it is but the sub-chunk is
-    /// missing on this tag instance. Real-world tags ship with
-    /// null-sized `tgst` chunks whose array / block / struct fields
-    /// have no corresponding entries; callers walking many tags
+    /// missing on this tag instance. The reader scaffolds a null-sized
+    /// `tgst` with default entries (an empty block, a default struct), so
+    /// a missing entry means a struct whose sub-chunks were left empty,
+    /// such as a monolithic hydration's; callers walking many tags
     /// shouldn't crash on that.
     pub fn as_struct(&self) -> Option<TagStruct<'a>> {
         if self.layout.fields[self.field_index].field_type != TagFieldType::Struct {
@@ -925,14 +916,7 @@ impl<'a> TagField<'a> {
     /// meant to hold one", which is the question a UI has to ask before it can
     /// offer to author a function that does not exist yet.
     pub fn data_definition_name(&self) -> Option<&'a str> {
-        let field = &self.layout.fields[self.field_index];
-        if field.field_type != TagFieldType::Data {
-            return None;
-        }
-        self.layout
-            .data_definition_name_offsets
-            .get(field.definition as usize)
-            .and_then(|offset| self.layout.get_string(*offset))
+        self.definition().data_definition_name()
     }
 
     /// Whether this field is declared to hold a `mapping_function`, whatever its
@@ -1287,8 +1271,9 @@ fn element_struct_size(layout: &TagLayout, array_layout_index: u32) -> usize {
 /// Three byte regions coexist:
 ///
 /// - The **inline 8 bytes** in the enclosing struct's raw region at
-///   this field's offset. The `tag_resource` field type always
-///   occupies 8 inline bytes — typically a runtime handle stub the
+///   this field's offset. The `tag_resource` field type occupies 8
+///   inline bytes in every game but Halo 5, whose definitions declare
+///   16; this view holds only the first 8 there. Typically a runtime handle stub the
 ///   engine fills in at load time; on disk it's frequently zeros or
 ///   leftover memory state. Exposed via [`TagResource::inline_bytes`].
 /// - The **resource header struct** — schema described by the
@@ -1333,8 +1318,9 @@ impl<'a> TagResource<'a> {
         crate::TagResourceDefinition::new(self.layout, resource_layout_index)
     }
 
-    /// The 8 inline bytes for this `tag_resource` field as they
-    /// appear in the enclosing struct's raw region. These are
+    /// The first 8 inline bytes for this `tag_resource` field as they
+    /// appear in the enclosing struct's raw region (the whole field in
+    /// every game but Halo 5, which declares 16). These are
     /// preserved verbatim through roundtrip; their interpretation is
     /// engine-internal (typically a runtime handle). Empty when a
     /// truncated element does not carry them.
@@ -1508,9 +1494,12 @@ impl TagResourceKind {
 
 /// Enum or flags option set, as surfaced to the CLI `options`
 /// command and to "did you mean?" value parsing.
+#[derive(Debug, Clone)]
 pub enum TagOptions<'a> {
     /// Enum field — a single integer value picked from a named set.
-    /// `current` is the stored value (or `None` if it didn't resolve);
+    /// `current` is the stored value, `None` only when the field holds no
+    /// value at all (an unresolved value is still `Some`; see
+    /// `TagFieldData`'s enum arms for whether it named an option);
     /// `names` lists every variant name in declaration order.
     Enum { names: Vec<&'a str>, current: Option<i64> },
     /// Flags field — one entry per named bit with its current state.
@@ -1674,42 +1663,23 @@ impl<'a> TagStructMut<'a> {
         })
     }
 
-    /// Resolve the `ordinal`-th field in [`TagStruct::fields`] order (same
+    /// Resolve the field at `position` in [`TagStruct::fields`] order (same
     /// padding/terminator filtering) for mutation. The only way to reach an
     /// **unnamed** field — e.g. Halo 2's inline sound `data` blobs, which carry
     /// no field name and so can't be addressed via [`Self::field_mut`].
-    pub fn field_at_mut(&mut self, ordinal: usize) -> Option<TagFieldMut<'_>> {
-        let struct_index = self.struct_data.struct_index as usize;
-        let start = self.layout.struct_layouts[struct_index].first_field_index as usize;
-        let mut i = start;
-        let mut seen = 0usize;
-        loop {
-            let ft = self.layout.fields[i].field_type;
-            if ft == TagFieldType::Terminator {
-                return None;
-            }
-            let is_padding = matches!(
-                ft,
-                TagFieldType::Pad
-                    | TagFieldType::UselessPad
-                    | TagFieldType::Skip
-                    | TagFieldType::Explanation
-                    | TagFieldType::Unknown,
-            );
-            if !is_padding {
-                if seen == ordinal {
-                    return Some(TagFieldMut {
-                        layout: self.layout,
-                        struct_data: &mut *self.struct_data,
-                        struct_raw: &mut *self.struct_raw,
-                        field_index: i,
-                        endian: self.endian,
-                    });
-                }
-                seen += 1;
-            }
-            i += 1;
-        }
+    ///
+    /// `position` counts only the fields [`TagStruct::fields`] yields, so it
+    /// is **not** [`TagField::ordinal`], which counts padding too: pass
+    /// `fields().position(..)`, never `field.ordinal()`.
+    pub fn field_at_mut(&mut self, position: usize) -> Option<TagFieldMut<'_>> {
+        let field_index = self.as_ref().fields().nth(position)?.field_index;
+        Some(TagFieldMut {
+            layout: self.layout,
+            struct_data: &mut *self.struct_data,
+            struct_raw: &mut *self.struct_raw,
+            field_index,
+            endian: self.endian,
+        })
     }
 
     /// Resolve a `/`-separated field path. Mirrors
@@ -1757,12 +1727,7 @@ impl<'a> TagStructMut<'a> {
             if ft == TagFieldType::Terminator {
                 break;
             }
-            let is_padding = matches!(
-                ft,
-                TagFieldType::Pad | TagFieldType::UselessPad | TagFieldType::Skip
-                    | TagFieldType::Explanation | TagFieldType::Unknown,
-            );
-            if !is_padding {
+            if !ft.is_hidden() {
                 f(TagFieldMut {
                     layout,
                     struct_data: &mut *self.struct_data,
@@ -2735,10 +2700,12 @@ mod resource_copy_tests {
         );
     }
 
-    /// `layout_matches` is the same question asked without paying for the copy,
-    /// so it has to give the same answer.
+    /// `layout_matches` answers whether two games lay a resource out the same
+    /// way: Reach and Campaign Evolved agree, Reach and Halo 3 do not. It
+    /// does not run `copy_resource_from`, whose other refusals (endian, xsync,
+    /// nested resources) `layout_matches` does not model.
     #[test]
-    fn layout_matches_agrees_with_the_copy() {
+    fn layout_matches_compares_resource_layouts_across_games() {
         let reach = with_seeded_resource(jmad("haloreach_mcc"), &[1, 2, 3]);
         let root = reach.root();
         let source = root

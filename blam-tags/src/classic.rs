@@ -1194,15 +1194,6 @@ pub(crate) fn write_classic_body(
     out
 }
 
-#[inline]
-fn wr_u32(raw: &mut [u8], off: usize, v: u32, endian: Endian) {
-    let b = match endian {
-        Endian::Le => v.to_le_bytes(),
-        Endian::Be => v.to_be_bytes(),
-    };
-    raw[off..off + 4].copy_from_slice(&b);
-}
-
 /// Rewrite one element's inline count/length slots from the live model.
 /// Thin wrapper over [`sync_fixed_counts`] for the block encoder.
 fn sync_fixed_counts_element(
@@ -1274,12 +1265,12 @@ fn sync_fixed_counts(
                 // the trailing block we emit (in particular its zero/
                 // non-zero state gates the empty-block decode), so sync it.
                 if !engine.is_halo2() || b.classic_structural_dirty {
-                    wr_u32(raw, *off, b.elements.len() as u32, endian);
+                    slice::put_u32(raw, *off, b.elements.len() as u32, endian);
                 }
             }
             (TagFieldType::Data, Some(TagSubChunkContent::Data(blob))) => {
                 // size(i32) + 4 runtime words; rewrite only the size.
-                wr_u32(raw, *off, blob.len() as u32, endian);
+                slice::put_u32(raw, *off, blob.len() as u32, endian);
             }
             (TagFieldType::TagReference, Some(TagSubChunkContent::TagReference(p))) => {
                 // 16-byte inline header: group(4) + ptr(4) + length(4) +
@@ -1292,7 +1283,7 @@ fn sync_fixed_counts(
                     // group + path + NUL.
                     raw[*off..*off + 4].copy_from_slice(&p[0..4]);
                     let path_len = p.len() - 5; // minus 4 group + 1 NUL
-                    wr_u32(raw, *off + 8, path_len as u32, endian);
+                    slice::put_u32(raw, *off + 8, path_len as u32, endian);
                 } else if p.len() == 4 {
                     // A null reference read from disk keeps its 4-byte
                     // (group-only) payload and its original length field (H2
@@ -1324,7 +1315,7 @@ fn sync_fixed_counts(
                     // Write a canonical null: group = -1 and length = 0, which
                     // the decoder treats as NONE for both CE and H2.
                     raw[*off..*off + 4].copy_from_slice(&[0xFF; 4]);
-                    wr_u32(raw, *off + 8, 0, endian);
+                    slice::put_u32(raw, *off + 8, 0, endian);
                 }
             }
             (

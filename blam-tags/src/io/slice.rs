@@ -114,6 +114,31 @@ pub(crate) fn u64_at(data: &[u8], offset: usize, endian: Endian) -> Result<u64, 
     })
 }
 
+/// Write `value` at `offset` in `data`, in `endian`. Panics when the two
+/// bytes are not all inside `data`: for writers whose offset the caller
+/// has already bounded against the element.
+#[inline]
+pub(crate) fn put_u16(data: &mut [u8], offset: usize, value: u16, endian: Endian) {
+    let bytes = match endian { Endian::Le => value.to_le_bytes(), Endian::Be => value.to_be_bytes() };
+    data[offset..offset + 2].copy_from_slice(&bytes);
+}
+
+/// Write `value` at `offset` in `data`, in `endian`. Panics when out of
+/// bounds, as [`put_u16`] does.
+#[inline]
+pub(crate) fn put_u32(data: &mut [u8], offset: usize, value: u32, endian: Endian) {
+    let bytes = match endian { Endian::Le => value.to_le_bytes(), Endian::Be => value.to_be_bytes() };
+    data[offset..offset + 4].copy_from_slice(&bytes);
+}
+
+/// Write `value` at `offset` in `data`, in `endian`. Panics when out of
+/// bounds, as [`put_u16`] does.
+#[inline]
+pub(crate) fn put_u64(data: &mut [u8], offset: usize, value: u64, endian: Endian) {
+    let bytes = match endian { Endian::Le => value.to_le_bytes(), Endian::Be => value.to_be_bytes() };
+    data[offset..offset + 8].copy_from_slice(&bytes);
+}
+
 /// The `N` bytes at `offset` in `data`, with every byte past the end (or
 /// at an offset too large to add up) read as zero.
 ///
