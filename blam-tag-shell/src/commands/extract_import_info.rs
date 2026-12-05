@@ -18,9 +18,10 @@
 //! crc32) without writing anything — useful for verifying which source
 //! files Bungie's importer recorded before deciding what to extract.
 //!
-//! Tag must have an `info` stream — `add-import-info` creates an empty
-//! one but you'd be unzipping nothing in that case. MCC-shipped tags
-//! routinely carry these.
+//! Tag must have an `info` stream, or for a classic Halo 2 tag a root
+//! `import info` block — `add-import-info` creates an empty stream but
+//! you'd be unzipping nothing in that case. MCC-shipped tags routinely
+//! carry these.
 //!
 //! `MAXIMUM_TAG_IMPORT_FILE_ZIPPED_DATA_SIZE_IN_BYTES` from the schema
 //! is 160 MiB, so a single source file can be very large; the engine
@@ -36,7 +37,7 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Context, Result};
 
 use crate::context::CliContext;
-use blam_tags::import_info::{files as import_files, ImportInfoHeader};
+use blam_tags::import_info::{files as import_files, import_info_struct, ImportInfoHeader};
 use blam_tags::paths::tag_stem;
 
 pub fn run(
@@ -46,12 +47,12 @@ pub fn run(
 ) -> Result<()> {
     let loaded = ctx.loaded("extract-import-info")?;
 
-    let import_info = loaded
-        .tag
-        .import_info()
+    // Gen3+ tags keep it in the `info` stream, classic Halo 2 tags in a root
+    // `import info` block; the engine reads either.
+    let import_info = import_info_struct(&loaded.tag)
         .ok_or_else(|| anyhow!(
-            "tag has no `info` stream — nothing to extract. \
-             Use `add-import-info` to attach an empty one if you \
+            "tag has no `info` stream or `import info` block — nothing to \
+             extract. Use `add-import-info` to attach an empty one if you \
              intended to author a tag from scratch."
         ))?;
 
