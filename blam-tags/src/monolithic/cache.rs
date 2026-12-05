@@ -455,7 +455,7 @@ fn hydrate_struct(
                 hydrate_resource_chunk(chunk, cache_bytes)?;
                 // After hydration the resource may have its own
                 // nested struct_data to recurse into.
-                if let TagResourceChunk::Exploded { struct_data, .. } = chunk {
+                if let TagResourceChunk::Exploded { struct_data, .. } = &mut **chunk {
                     hydrate_struct(struct_data, cache_bytes)?;
                 }
             }
@@ -537,7 +537,7 @@ fn hydrate_resource_chunk(
     // `TagResource::exploded_payload()`.
     let struct_data = TagStructData {
         struct_index: 0,
-        sub_chunks: Vec::new(),
+        sub_chunks: Box::default(),
         classic_struct_header: None,
     };
 

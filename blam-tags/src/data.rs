@@ -31,13 +31,16 @@ pub(crate) struct TagStructData {
     /// Classic **Halo 2** only: the 16-byte block-style header that
     /// precedes a tag'd inline struct's fields on disk (e.g. `MAPP`).
     /// `None` for MCC, Halo CE, and untagged H2 structs. Preserved
-    /// verbatim for byte-exact write.
-    pub(crate) classic_struct_header: Option<Vec<u8>>,
+    /// verbatim for byte-exact write. Boxed so the struct holds one
+    /// pointer, not a whole `Vec`, for what almost no struct has.
+    pub(crate) classic_struct_header: Option<Box<Vec<u8>>>,
     /// Sub-chunks emitted inside this struct's `tgst` chunk, in
     /// emission order. Only populated for fields whose type needs a
     /// sub-chunk. The tgst chunk itself has no raw bytes of its
-    /// own — the parent block's `raw_data` carries them.
-    pub(crate) sub_chunks: Vec<TagSubChunkEntry>,
+    /// own — the parent block's `raw_data` carries them. A boxed slice:
+    /// the list is built whole and almost never grows afterwards (see
+    /// [`Self::push_sub_chunk`]).
+    pub(crate) sub_chunks: Box<[TagSubChunkEntry]>,
 }
 
 /// One entry in a `tgst` chunk's sub-chunk list. Pairs an owning
@@ -58,6 +61,10 @@ pub(crate) struct TagSubChunkEntry {
 /// Per-shape payload for a `tgst` sub-chunk entry. The variant
 /// reflects the on-disk chunk signature; bytes for primitive leaves
 /// are preserved verbatim so writes are byte-exact.
+///
+/// A large tag holds millions of these, so the rare big variants are
+/// boxed: a block, an array's elements and a resource each cost a pointer
+/// here rather than their whole size in every entry.
 #[derive(Debug, Clone)]
 pub(crate) enum TagSubChunkContent {
     /// Nested struct field. Its raw bytes live in the enclosing
@@ -66,12 +73,12 @@ pub(crate) enum TagSubChunkContent {
     Struct(TagStructData),
     /// Nested block field. Starts a new byte region — the block
     /// carries its own `raw_data`.
-    Block(TagBlockData),
+    Block(Box<TagBlockData>),
     /// Inline fixed-count array. Each element's raw bytes live in the
     /// enclosing block's `raw_data` at `field.offset + i *
     /// element_size`. The vector length equals the schema-declared
     /// array count.
-    Array(Vec<TagStructData>),
+    Array(Box<[TagStructData]>),
     /// `tgrf` chunk payload (4-byte group_tag + null-terminated path).
     /// Header is implicit — signature and size are reconstructible on
     /// write.
@@ -93,7 +100,7 @@ pub(crate) enum TagSubChunkContent {
     /// Pageable resource. Signature distinguishes between concrete
     /// resource chunk shapes. Only the two observed in Halo 3 / Reach
     /// tags are modeled.
-    Resource(TagResourceChunk),
+    Resource(Box<TagResourceChunk>),
     /// An empty `tgst` chunk (size=0) that doesn't correspond to any
     /// layout field: the chunk of a zero-byte struct that the writer
     /// emits from the code layout although the persisted layout records
@@ -197,13 +204,13 @@ pub(crate) fn retarget_struct_data(
                 TagSubChunkContent::Struct(retarget_struct_data(nested, map, target_layout)?)
             }
             TagSubChunkContent::Block(block) => {
-                TagSubChunkContent::Block(retarget_block_data(block, map, target_layout)?)
+                TagSubChunkContent::Block(Box::new(retarget_block_data(block, map, target_layout)?))
             }
             TagSubChunkContent::Array(elements) => TagSubChunkContent::Array(
                 elements
                     .iter()
                     .map(|element| retarget_struct_data(element, map, target_layout))
-                    .collect::<Result<Vec<_>, _>>()?,
+                    .collect::<Result<_, _>>()?,
             ),
             // Layout-independent payloads: a tag reference is a group tag plus a
             // path, string ids are utf-8, and a `data` payload is opaque bytes
@@ -225,7 +232,7 @@ pub(crate) fn retarget_struct_data(
         sub_chunks.push(TagSubChunkEntry { field_index, content });
     }
 
-    Ok(TagStructData { struct_index, classic_struct_header: None, sub_chunks })
+    Ok(TagStructData { struct_index, classic_struct_header: None, sub_chunks: sub_chunks.into_boxed_slice() })
 }
 
 fn retarget_block_data(
@@ -371,6 +378,15 @@ impl TagStructData {
             .sum::<u64>()
     }
 
+    /// Append an entry to [`Self::sub_chunks`]. The list is a boxed slice, so
+    /// this reallocates it; only an edit that gives a field a chunk it was
+    /// read without comes here.
+    pub(crate) fn push_sub_chunk(&mut self, entry: TagSubChunkEntry) {
+        let mut sub_chunks = std::mem::take(&mut self.sub_chunks).into_vec();
+        sub_chunks.push(entry);
+        self.sub_chunks = sub_chunks.into_boxed_slice();
+    }
+
     /// Whether this tree holds only the scaffolding its layout implies —
     /// nested structs and arrays, each scaffolding too — and nothing an
     /// element could differ by: no leaf chunk, block, resource, orphan
@@ -500,10 +516,9 @@ impl TagStructData {
                 }
             }
 
-            // Trailing placeholders grew the list past the capacity
-            // `read_sub_chunks` sized it to.
-            sub_chunks.shrink_to_fit();
-            sub_chunks
+            // Boxing drops what trailing placeholders grew the list past
+            // the capacity `read_sub_chunks` sized it to.
+            sub_chunks.into_boxed_slice()
         } else {
             // Empty tgst (size=0): no sub-chunk bytes on disk, but the
             // struct may still hold fixed-size containers (Array,
@@ -710,7 +725,7 @@ impl TagStructData {
                 )),
                 TagFieldType::Block => {
                     let block_layout = &layout.block_layouts[field.definition as usize];
-                    Some(TagSubChunkContent::Block(TagBlockData {
+                    Some(TagSubChunkContent::Block(Box::new(TagBlockData {
                         block_index: block_layout.index,
                         flags: 0,
                         raw_data: Vec::new(),
@@ -719,7 +734,7 @@ impl TagStructData {
                         classic_block_header: None,
                         classic_structural_dirty: false,
                         classic_trailing: None,
-                    }))
+                    })))
                 }
                 TagFieldType::Array => {
                     let array_layout = &layout.array_layouts[field.definition as usize];
@@ -731,7 +746,7 @@ impl TagStructData {
                             endian,
                         ));
                     }
-                    Some(TagSubChunkContent::Array(elements))
+                    Some(TagSubChunkContent::Array(elements.into_boxed_slice()))
                 }
                 TagFieldType::TagReference => Some(TagSubChunkContent::TagReference(Vec::new())),
                 TagFieldType::StringId => Some(TagSubChunkContent::StringId(Vec::new())),
@@ -756,7 +771,7 @@ impl TagStructData {
                     Some(TagSubChunkContent::ApiInterop(vec![0u8; 12]))
                 }
                 TagFieldType::PageableResource => {
-                    Some(TagSubChunkContent::Resource(TagResourceChunk::Null))
+                    Some(TagSubChunkContent::Resource(Box::new(TagResourceChunk::Null)))
                 }
                 _ => None,
             };
@@ -771,11 +786,10 @@ impl TagStructData {
             field_index += 1;
         }
 
-        // Held for as long as the element lives, so no growth slack.
-        sub_chunks.shrink_to_fit();
+        // Boxed: held for as long as the element lives, with no growth slack.
         Self {
             struct_index: struct_layout.index,
-            sub_chunks,
+            sub_chunks: sub_chunks.into_boxed_slice(),
             classic_struct_header: None,
         }
     }
@@ -973,8 +987,8 @@ fn read_sub_chunks<R: Seek + Read>(
     cache: &mut ReadCache,
 ) -> Result<Vec<TagSubChunkEntry>, TagReadError> {
     // One entry per chunk-writing field; only an orphan placeholder (see
-    // `absorb_empty_tgsts`) grows it past that, and the list is trimmed back
-    // below. Millions of these lists stay alive for as long as the tag does,
+    // `absorb_empty_tgsts`) grows it past that, and the caller boxes the
+    // list, which trims it back. Millions of these lists stay alive for as long as the tag does,
     // so growth slack here was a sixth of a large tag's heap.
     let mut sub_chunks = Vec::with_capacity(cache.entry_count(layout, definition.index as usize));
     let mut field_index = definition.first_field_index as usize;
@@ -1018,14 +1032,14 @@ fn read_sub_chunks<R: Seek + Read>(
 
                     elements.push(TagStructData {
                         struct_index: element_definition.index,
-                        sub_chunks: element_sub_chunks,
+                        sub_chunks: element_sub_chunks.into_boxed_slice(),
                         classic_struct_header: None,
                     });
                 }
 
                 sub_chunks.push(TagSubChunkEntry {
                     field_index: Some(field_index as u32),
-                    content: TagSubChunkContent::Array(elements),
+                    content: TagSubChunkContent::Array(elements.into_boxed_slice()),
                 });
             }
 
@@ -1036,7 +1050,7 @@ fn read_sub_chunks<R: Seek + Read>(
 
                 sub_chunks.push(TagSubChunkEntry {
                     field_index: Some(field_index as u32),
-                    content: TagSubChunkContent::Block(block_data),
+                    content: TagSubChunkContent::Block(Box::new(block_data)),
                 });
             }
 
@@ -1155,7 +1169,7 @@ fn read_sub_chunks<R: Seek + Read>(
 
                 sub_chunks.push(TagSubChunkEntry {
                     field_index: Some(field_index as u32),
-                    content: TagSubChunkContent::Resource(resource),
+                    content: TagSubChunkContent::Resource(Box::new(resource)),
                 });
             }
 
@@ -1177,7 +1191,6 @@ fn read_sub_chunks<R: Seek + Read>(
         field_index += 1;
     }
 
-    sub_chunks.shrink_to_fit();
     Ok(sub_chunks)
 }
 
@@ -1308,20 +1321,22 @@ fn write_sub_chunks(
                 write_tag_chunk_content(writer, u32::from_be_bytes(signature), 0, content)?;
             }
 
-            TagSubChunkContent::Resource(TagResourceChunk::Null) => {
-                write_tag_chunk_header(writer, u32::from_be_bytes(*b"tg\0c"), 0, 0)?;
-            }
+            TagSubChunkContent::Resource(resource) => match &**resource {
+                TagResourceChunk::Null => {
+                    write_tag_chunk_header(writer, u32::from_be_bytes(*b"tg\0c"), 0, 0)?;
+                }
 
-            TagSubChunkContent::Resource(TagResourceChunk::Exploded { exploded, struct_data, .. }) => {
-                let start = begin_tag_chunk(writer, u32::from_be_bytes(*b"tgrc"), 0);
-                write_tag_chunk_content(writer, u32::from_be_bytes(*b"tgdt"), 0, exploded)?;
-                struct_data.write(layout, writer)?;
-                end_tag_chunk(writer, start);
-            }
+                TagResourceChunk::Exploded { exploded, struct_data, .. } => {
+                    let start = begin_tag_chunk(writer, u32::from_be_bytes(*b"tgrc"), 0);
+                    write_tag_chunk_content(writer, u32::from_be_bytes(*b"tgdt"), 0, exploded)?;
+                    struct_data.write(layout, writer)?;
+                    end_tag_chunk(writer, start);
+                }
 
-            TagSubChunkContent::Resource(TagResourceChunk::Xsync { version, payload }) => {
-                write_tag_chunk_content(writer, u32::from_be_bytes(*b"tgxc"), *version, payload)?;
-            }
+                TagResourceChunk::Xsync { version, payload } => {
+                    write_tag_chunk_content(writer, u32::from_be_bytes(*b"tgxc"), *version, payload)?;
+                }
+            },
         }
     }
     Ok(())
@@ -2559,5 +2574,22 @@ mod function_seeding_tests {
         let after = shimmer_function(&TagFile::read_from_bytes(&bytes).expect("and reads back"));
         assert_eq!(after, before, "the seeded function changed across a save");
         assert_eq!(after.len(), 32, "and it is still a whole function");
+    }
+}
+/// A large tag holds tens of millions of struct records and sub-chunk
+/// entries, so their sizes are the tag's memory: a structure bsp went from
+/// 56- and 120-byte records to these. Growing one is a choice to make on
+/// purpose, not by adding a field.
+#[cfg(test)]
+mod record_size_tests {
+    use super::{TagBlockElements, TagStructData, TagSubChunkContent, TagSubChunkEntry};
+    use std::mem::size_of;
+
+    #[test]
+    fn the_per_element_records_stay_small() {
+        assert_eq!(size_of::<TagStructData>(), 32);
+        assert_eq!(size_of::<TagSubChunkContent>(), 40);
+        assert_eq!(size_of::<TagSubChunkEntry>(), 48);
+        assert_eq!(size_of::<TagBlockElements>(), 24);
     }
 }

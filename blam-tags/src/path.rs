@@ -519,9 +519,10 @@ fn descend_resource<'a>(
 ) -> Option<(&'a TagStructData, &'a [u8])> {
     // A resource hydrated from a monolithic cache (with an xsync state) holds
     // a raw buffer, not a header struct.
-    let TagSubChunkContent::Resource(TagResourceChunk::Exploded { struct_data, exploded, xsync_state: None }) =
-        sub_chunk(struct_data, field_index)?
-    else {
+    let TagSubChunkContent::Resource(resource) = sub_chunk(struct_data, field_index)? else {
+        return None;
+    };
+    let TagResourceChunk::Exploded { struct_data, exploded, xsync_state: None } = &**resource else {
         return None;
     };
     let struct_size = layout.struct_layouts[struct_data.struct_index as usize].size;
@@ -534,9 +535,10 @@ fn descend_resource_mut<'a>(
     struct_data: &'a mut TagStructData,
     field_index: usize,
 ) -> Option<(&'a mut TagStructData, &'a mut [u8])> {
-    let TagSubChunkContent::Resource(TagResourceChunk::Exploded { struct_data, exploded, xsync_state: None }) =
-        sub_chunk_mut(struct_data, field_index)?
-    else {
+    let TagSubChunkContent::Resource(resource) = sub_chunk_mut(struct_data, field_index)? else {
+        return None;
+    };
+    let TagResourceChunk::Exploded { struct_data, exploded, xsync_state: None } = &mut **resource else {
         return None;
     };
     let struct_size = layout.struct_layouts[struct_data.struct_index as usize].size;
