@@ -50,7 +50,7 @@ pub enum TailPiece {
 #[derive(Debug, Clone)]
 pub enum TailValue {
     UcsProperties(Vec<UcsModifiedProperty>),
-    SceneBounds(Option<Option<[u8; 56]>>),
+    SceneBounds(Option<Option<BoxSphereBounds>>),
     OptStr(Option<FStr>),
     Bytes(Vec<u8>),
     Guid(Guid),
@@ -172,15 +172,7 @@ pub(super) fn read_pieces(
                 TailValue::UcsProperties(read_vec(r, "UCSModifiedProperties", n)?)
             }
             TailPiece::SceneBounds => {
-                TailValue::SceneBounds(if scene_component_writes_bounds(block) {
-                    Some(if r.u32()? != 0 {
-                        Some(r.array::<56>()?)
-                    } else {
-                        None
-                    })
-                } else {
-                    None
-                })
+                TailValue::SceneBounds(read_scene_bounds(r, block)?)
             }
             TailPiece::OptStr => {
                 TailValue::OptStr((r.u32()? != 0).then(|| r.fstring()).transpose()?)
@@ -255,17 +247,7 @@ pub(super) fn write_pieces(
             }
             (TailValue::Absent, TailPiece::GuidUnlessTemplate) if ctx.is_template() => {}
             (TailValue::SceneBounds(b), TailPiece::SceneBounds) => {
-                match (b, scene_component_writes_bounds(block)) {
-                    (Some(b), true) => match b {
-                        Some(bounds) => {
-                            ar.put_u32(1)?;
-                            ar.put_bytes(bounds, 56)?;
-                        }
-                        None => ar.put_u32(0)?,
-                    },
-                    (None, false) => {}
-                    _ => bail!("scene component bounds disagree with the property block"),
-                }
+                write_scene_bounds(ar, block, b)?;
             }
             (TailValue::OptStr(s), TailPiece::OptStr) => match s {
                 Some(s) => {

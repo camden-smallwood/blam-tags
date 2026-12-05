@@ -70,10 +70,7 @@
 //! | `TailValue::Bytes` | a dispatch-table piece read as raw bytes |
 //! | `UnknownSchemaTail::zero_mask`, `values` | a property block whose schema is missing, so its meaning is unknown |
 //!
-//! Fixed-size byte arrays not typed yet: `SceneComponentTail::bounds` and
-//! `TailValue::SceneBounds` (`[u8; 56]`, an `FBoxSphereBounds`),
-//! `StaticMeshComponentLodInfo::map_build_data` (`[u8; 32]`, two `FGuid`s),
-//! `StaticMeshLodBuffers::Streamed`'s
+//! Fixed-size byte arrays not typed yet: `StaticMeshLodBuffers::Streamed`'s
 //! `depth_only_and_flags` and `buffer_metadata` (`[u8; 8]`, `[u8; 72]`) and
 //! `RayTracingProxyLod::sections` (`[u8; 40]` each).
 //!

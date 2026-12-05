@@ -21,7 +21,7 @@ pub struct StaticMeshComponentLodInfo {
     pub strip: StripDataFlags,
     /// `MapBuildDataId` then `OriginalMapBuildDataId`, written only when
     /// audio-visual data was not stripped (global strip bit 1).
-    pub map_build_data: Option<[u8; 32]>,
+    pub map_build_data: Option<[Guid; 2]>,
     /// Three states, and they are genuinely distinct on the wire:
     /// `None` — the class strip flags say override colours are gone, so not
     /// even a flag byte is written; `Some(None)` — the flag is written and
@@ -71,7 +71,7 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
     let strip = StripDataFlags::read(r)?;
     // Bit 1 = audio/visual data stripped.
     let map_build_data = if !strip.audio_visual_stripped() {
-        Some(r.array::<32>()?)
+        Some([read_one::<Guid>(r)?, read_one::<Guid>(r)?])
     } else {
         None
     };
@@ -105,7 +105,11 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
 fn write_lod_info(ar: &mut impl Put, lod: &StaticMeshComponentLodInfo) -> Result<()> {
     lod.strip.write(ar)?;
     match (&lod.map_build_data, !lod.strip.audio_visual_stripped()) {
-        (Some(id), true) => ar.put_bytes(id, 32)?,
+        (Some(ids), true) => {
+            for id in ids {
+                id.clone().serialize(ar)?;
+            }
+        }
         (None, false) => {}
         // The strip flags decide whether these bytes exist, so a model that
         // disagrees with its own flags would write a different length than it
@@ -151,7 +155,46 @@ pub struct ActorComponentTail {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `USceneComponent::Serialize` (SceneComponent.cpp).
 pub struct SceneComponentTail {
-    pub bounds: Option<Option<[u8; 56]>>,
+    pub bounds: Option<Option<BoxSphereBounds>>,
+}
+
+/// Read `USceneComponent`'s bounds: nothing at all unless the property block
+/// says they are written, then a four-byte present flag and the bounds.
+pub(super) fn read_scene_bounds(
+    r: &mut Reader,
+    block: &PropertyBlock,
+) -> Result<Option<Option<BoxSphereBounds>>> {
+    Ok(if scene_component_writes_bounds(block) {
+        Some(if r.u32()? != 0 {
+            Some(read_one::<BoxSphereBounds>(r)?)
+        } else {
+            None
+        })
+    } else {
+        None
+    })
+}
+
+/// Write what [`read_scene_bounds`] read. The property block decides whether
+/// these bytes exist, so a model that disagrees with it would change the
+/// tail's length and is refused.
+pub(super) fn write_scene_bounds(
+    ar: &mut impl Put,
+    block: &PropertyBlock,
+    bounds: &Option<Option<BoxSphereBounds>>,
+) -> Result<()> {
+    match (bounds, scene_component_writes_bounds(block)) {
+        (Some(b), true) => match b {
+            Some(bounds) => {
+                ar.put_u32(1)?;
+                bounds.clone().serialize(ar)?;
+            }
+            None => ar.put_u32(0)?,
+        },
+        (None, false) => {}
+        _ => bail!("scene component bounds disagree with the property block"),
+    }
+    Ok(())
 }
 
 /// The whole tail of a `UStaticMeshComponent` export, chain and all.
@@ -198,15 +241,7 @@ impl SceneComponentChainTail {
         let n = native_count(r, "UCSModifiedProperties")?;
         let ucs_modified_properties: Vec<UcsModifiedProperty> =
             read_vec(r, "UCSModifiedProperties", n)?;
-        let bounds = if scene_component_writes_bounds(block) {
-            Some(if r.u32()? != 0 {
-                Some(r.array::<56>()?)
-            } else {
-                None
-            })
-        } else {
-            None
-        };
+        let bounds = read_scene_bounds(r, block)?;
         Ok(SceneComponentChainTail {
             actor_component: ActorComponentTail {
                 ucs_modified_properties,
@@ -230,20 +265,7 @@ fn write_scene_chain(
     scene_component: &SceneComponentTail,
 ) -> Result<()> {
     write_vec(ar, &actor_component.ucs_modified_properties)?;
-    // The property block decides whether these bytes exist, so a model that
-    // disagrees with it would change the tail's length.
-    match (&scene_component.bounds, scene_component_writes_bounds(block)) {
-        (Some(b), true) => match b {
-            Some(bounds) => {
-                ar.put_u32(1)?;
-                ar.put_bytes(bounds, 56)?;
-            }
-            None => ar.put_u32(0)?,
-        },
-        (None, false) => {}
-        _ => bail!("scene component bounds disagree with the property block"),
-    }
-    Ok(())
+    write_scene_bounds(ar, block, &scene_component.bounds)
 }
 
 impl StaticMeshComponentChainTail {
@@ -555,5 +577,32 @@ impl ActorTail {
         }
         self.actor_guid.clone().serialize(ar)?;
         self.actor_instance_guid.clone().serialize(ar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `MapBuildDataId` then `OriginalMapBuildDataId`, each an `FGuid`, and
+    /// the tail writes back the bytes it read.
+    #[test]
+    fn a_lod_info_reads_its_map_build_data_as_two_guids_in_order() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // LODData count
+        bytes.extend_from_slice(&[0, 0]); // strip flags: nothing stripped
+        bytes.extend((0u8..32).collect::<Vec<_>>());
+        bytes.push(0); // no override vertex colours
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // no mesh paint texture
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(&bytes, &names);
+        let tail = StaticMeshComponentTail::read(&mut r).unwrap();
+        assert_eq!(r.o, bytes.len());
+        let [first, second] = tail.lod_data[0].map_build_data.expect("not stripped");
+        assert_eq!(first.0[0], i32::from_le_bytes([0, 1, 2, 3]));
+        assert_eq!(second.0[0], i32::from_le_bytes([16, 17, 18, 19]));
+        let mut w = Writer::new();
+        tail.write(&mut w).unwrap();
+        assert_eq!(w.into_bytes(), bytes);
     }
 }
