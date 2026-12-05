@@ -981,7 +981,8 @@ impl RenderMethod {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::types::{RenderMethodBitmapExternMode, RenderMethodDefinitionCategoryOption};
+    use super::super::fixtures::{self, method};
+    use super::super::types::RenderMethodBitmapExternMode;
 
     fn option_parameter(name: &str, kind: RenderMethodParameterType) -> RenderMethodOptionParameter {
         RenderMethodOptionParameter {
@@ -1058,54 +1059,8 @@ mod tests {
         assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0.25);
     }
 
-    fn method(options: &[i16]) -> RenderMethod {
-        RenderMethod {
-            definition_path: String::new(),
-            version: 9,
-            reference: None,
-            is_template: false,
-locked_options: 0,
-locked_parameters: Vec::new(),
-            options: options.to_vec(),
-            parameters: Vec::new(),
-            postprocess_definition: None,
-            flags: Default::default(),
-            sort_layer: Default::default(),
-            runtime_flags: Default::default(),
-            custom_fog_setting_index: 0,
-            prediction_atom_index: 0,
-            group_tag: 0,
-            class: Default::default(),
-            material_names: Vec::new(),
-        }
-    }
-
     fn definition(flags: u32, global: &str, options: &[&[&str]]) -> RenderMethodDefinition {
-        RenderMethodDefinition {
-            global_options_path: global.to_owned(),
-            categories: options
-                .iter()
-                .enumerate()
-                .map(|(at, paths)| RenderMethodDefinitionCategory {
-                    category_name: format!("category{at}"),
-                    vertex_function: String::new(),
-                    pixel_function: String::new(),
-                    options: paths
-                        .iter()
-                        .map(|path| RenderMethodDefinitionCategoryOption {
-                            option_name: path.to_string(),
-                            option_path: path.to_string(),
-                            vertex_function: String::new(),
-                            pixel_function: String::new(),
-                        })
-                        .collect(),
-                })
-                .collect(),
-            shared_pixel_shaders_path: String::new(),
-            shared_vertex_shaders_path: String::new(),
-            flags,
-            version: 0,
-        }
+        RenderMethodDefinition { global_options_path: global.to_owned(), flags, ..fixtures::definition(options) }
     }
 
     /// Each path stands for an option declaring one real of that name.

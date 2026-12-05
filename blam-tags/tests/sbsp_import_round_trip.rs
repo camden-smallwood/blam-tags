@@ -35,18 +35,14 @@ fn schema() -> PathBuf {
 /// vertices in first-use order are the ring it came from — which is what
 /// makes a portal comparable across the trip rather than merely present.
 fn portal_rings(ass: &AssFile) -> Vec<Vec<[f32; 3]>> {
-    use blam_tags::sbsp_import::{role_of_material, MeshRole};
+    use blam_tags::sbsp_import::{mesh_role, MeshRole};
     let mut out = Vec::new();
     for o in &ass.objects {
         let AssObjectPayload::Mesh { vertices, triangles } = &o.payload else { continue };
         if vertices.is_empty() || triangles.is_empty() {
             continue;
         }
-        let role = triangles
-            .first()
-            .and_then(|t| ass.materials.get(t.material.max(0) as usize))
-            .map(|m| role_of_material(&m.name))
-            .unwrap_or(MeshRole::Render);
+        let role = mesh_role(ass, triangles);
         if role != MeshRole::Portal {
             continue;
         }
@@ -93,7 +89,7 @@ struct Placed {
 }
 
 fn placed_scene(ass: &AssFile) -> Vec<Placed> {
-    use blam_tags::sbsp_import::{role_of_material, MeshRole};
+    use blam_tags::sbsp_import::{mesh_role, MeshRole};
     let mut out = Vec::new();
     for inst in &ass.instances {
         if inst.object_index < 0 {
@@ -104,11 +100,7 @@ fn placed_scene(ass: &AssFile) -> Vec<Placed> {
         if vertices.is_empty() || triangles.is_empty() {
             continue;
         }
-        let role = triangles
-            .first()
-            .and_then(|t| ass.materials.get(t.material.max(0) as usize))
-            .map(|m| role_of_material(&m.name))
-            .unwrap_or(MeshRole::Render);
+        let role = mesh_role(ass, triangles);
         if role != MeshRole::Render {
             continue;
         }

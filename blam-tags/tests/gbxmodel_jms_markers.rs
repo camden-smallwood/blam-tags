@@ -5,16 +5,15 @@
 
 mod common;
 
-use blam_tags::classic::read_classic_tag_file;
 use blam_tags::jms::JmsFile;
-use blam_tags::layout::TagLayout;
 
 #[test]
 fn a_gbxmodel_jms_keeps_its_markers_in_the_jms_convention() {
-    let Some(kit) = common::kit("BLAM_TEST_HCEEK") else { return };
-    let bytes = std::fs::read(kit.tags().join("characters/cyborg/cyborg.gbxmodel")).unwrap();
-    let layout = TagLayout::from_json(common::definitions("haloce_mcc").join("gbxmodel.json")).unwrap();
-    let tag = read_classic_tag_file(&bytes, layout).unwrap();
+    let Some(tag) =
+        common::kit_classic_tag("BLAM_TEST_HCEEK", "haloce_mcc", "gbxmodel", "characters/cyborg/cyborg.gbxmodel")
+    else {
+        return;
+    };
     let jms = JmsFile::from_gbxmodel(&tag).unwrap();
 
     let names: Vec<_> = jms.markers.iter().map(|marker| marker.name.as_str()).collect();

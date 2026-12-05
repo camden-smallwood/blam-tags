@@ -259,6 +259,22 @@ impl RealOrientation {
         scale: 1.0,
     };
 
+    /// Does this orientation move what it places, past `tolerance` on any
+    /// component: a scale off 1, a translation off 0, or a rotation off
+    /// identity (either sign of `w`)?
+    pub fn moves(&self, tolerance: f32) -> bool {
+        let q = &self.rotation;
+        let t = &self.translation;
+        (self.scale - 1.0).abs() > tolerance
+            || t.x.abs() > tolerance
+            || t.y.abs() > tolerance
+            || t.z.abs() > tolerance
+            || q.i.abs() > tolerance
+            || q.j.abs() > tolerance
+            || q.k.abs() > tolerance
+            || (q.w.abs() - 1.0).abs() > tolerance
+    }
+
     /// `self` applied after `child`: the orientation of something placed
     /// at `child` relative to a frame that sits at `self`. Rotations
     /// multiply with `self` on the left, scales multiply, and the child's

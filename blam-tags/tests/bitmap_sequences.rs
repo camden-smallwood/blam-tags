@@ -13,10 +13,7 @@ use blam_tags::file::TagFile;
 use blam_tags::layout::TagLayout;
 
 fn load_halo_ce(rel: &str) -> Option<TagFile> {
-    let tags = common::kit("BLAM_TEST_HCEEK")?.tags();
-    let bytes = std::fs::read(tags.join(rel)).unwrap();
-    let layout = TagLayout::from_json(common::definitions("haloce_mcc").join("bitmap.json")).unwrap();
-    Some(read_classic_tag_file(&bytes, layout).unwrap())
+    common::kit_classic_tag("BLAM_TEST_HCEEK", "haloce_mcc", "bitmap", rel)
 }
 
 fn load_halo_3(rel: &str) -> Option<TagFile> {

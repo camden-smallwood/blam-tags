@@ -40,6 +40,30 @@ fn pack_pixels<const N: usize>(rgba: &[u8], pack: fn([u8; 4]) -> [u8; N]) -> Vec
     rgba.as_chunks::<4>().0.iter().flat_map(|texel| pack(*texel)).collect()
 }
 
+/// The extent of one image's subresources: its base size, mip levels and
+/// layers (cube faces or array slices), and the order they are stored in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceDims {
+    pub width: u32,
+    pub height: u32,
+    pub levels: u32,
+    pub layers: u32,
+    pub order: super::SubresourceOrder,
+}
+
+impl SurfaceDims {
+    /// `image`'s own extent, as its `bitmaps` element declares it.
+    pub fn of(image: &super::BitmapImage<'_>) -> Self {
+        Self {
+            width: image.width(),
+            height: image.height(),
+            levels: image.mipmap_levels(),
+            layers: image.layer_count(),
+            order: image.subresource_order(),
+        }
+    }
+}
+
 /// Re-pack one whole mip chain from `source` format into `target`.
 ///
 /// Levels are walked with the source's own sizes and written with the target's,
@@ -50,18 +74,14 @@ fn pack_pixels<const N: usize>(rgba: &[u8], pack: fn([u8; 4]) -> [u8; N]) -> Vec
 /// ([`super::BitmapImage::subresource_order`]): a cube is level-major, and
 /// walking it chain-major cut its slices across faces, garbling everything
 /// after face 0's base level.
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_levels(
     source: BitmapFormat,
     target: BitmapFormat,
-    width: u32,
-    height: u32,
-    levels: u32,
-    layers: u32,
-    order: super::SubresourceOrder,
+    dims: SurfaceDims,
     data: &[u8],
     p8_palette: super::p8::P8Palette,
 ) -> Result<Vec<u8>, BitmapError> {
+    let SurfaceDims { width, height, levels, layers, order } = dims;
     let mut out = Vec::with_capacity(data.len() * 2);
     let mut offset = 0usize;
     {
@@ -182,11 +202,7 @@ mod tests {
         let out = transcode_levels(
             BitmapFormat::Dxt1,
             BitmapFormat::A8r8g8b8,
-            width,
-            height,
-            levels,
-            layers,
-            SubresourceOrder::LevelMajor,
+            SurfaceDims { width, height, levels, layers, order: SubresourceOrder::LevelMajor },
             &data,
             P8Palette::Halo2,
         )

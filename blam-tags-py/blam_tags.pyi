@@ -222,6 +222,8 @@ class RealOrientation:
     scale: float
     def __init__(self, rotation: RealQuaternion, translation: RealPoint3d, scale: float) -> None: ...
     IDENTITY: RealOrientation
+    def moves(self, tolerance: float) -> bool:
+        """Does this orientation move what it places, past `tolerance` on any component: a scale off 1, a translation off 0, or a rotation off identity (either sign of `w`)?"""
     def multiply(self, child: RealOrientation) -> RealOrientation:
         """`self` applied after `child`: the orientation of something placed at `child` relative to a frame that sits at `self`. Rotations multiply with `self` on the left, scales multiply, and the child's translation is turned and scaled by `self` before `self`'s own is added. This is the engine's orientation product as tool uses it to chain an ASS instance onto its parent and its pivot onto it."""
     def __repr__(self) -> str: ...

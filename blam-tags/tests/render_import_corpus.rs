@@ -668,25 +668,8 @@ fn what_splits_vertices_tool_keeps() {
         }
 
         let scale = blam_tags::render_import::JMS_TO_WORLD;
-        let source: Vec<WeldVertex> = jms
-            .vertices
-            .iter()
-            .map(|v| WeldVertex {
-                position: blam_tags::math::RealPoint3d {
-                    x: v.position.x * scale,
-                    y: v.position.y * scale,
-                    z: v.position.z * scale,
-                },
-                normal: v.normal,
-                texcoords: v
-                    .uvs
-                    .iter()
-                    .map(|t| blam_tags::math::RealPoint2d { x: t.x, y: 1.0 - t.y })
-                    .collect(),
-                influences: v.node_sets.clone(),
-                color: v.color,
-            })
-            .collect();
+        let source: Vec<WeldVertex> =
+            jms.vertices.iter().map(|v| blam_tags::render_import::weld_vertex(v, scale)).collect();
 
         // Tool's own total, where it is known, else whatever the tag says.
         let theirs = if tool_verts > 0 {
@@ -806,25 +789,8 @@ fn fit_weld_tolerances_against_tool() {
         }
 
         let scale = blam_tags::render_import::JMS_TO_WORLD;
-        let source: Vec<WeldVertex> = jms
-            .vertices
-            .iter()
-            .map(|v| WeldVertex {
-                position: blam_tags::math::RealPoint3d {
-                    x: v.position.x * scale,
-                    y: v.position.y * scale,
-                    z: v.position.z * scale,
-                },
-                normal: v.normal,
-                texcoords: v
-                    .uvs
-                    .iter()
-                    .map(|t| blam_tags::math::RealPoint2d { x: t.x, y: 1.0 - t.y })
-                    .collect(),
-                influences: v.node_sets.clone(),
-                color: v.color,
-            })
-            .collect();
+        let source: Vec<WeldVertex> =
+            jms.vertices.iter().map(|v| blam_tags::render_import::weld_vertex(v, scale)).collect();
         if source.is_empty() {
             continue;
         }
@@ -982,17 +948,7 @@ fn does_tool_split_on_tangents_or_colour() {
                     }
                     _ => {}
                 }
-                WeldVertex {
-                    position: blam_tags::math::RealPoint3d {
-                        x: v.position.x * scale,
-                        y: v.position.y * scale,
-                        z: v.position.z * scale,
-                    },
-                    normal: v.normal,
-                    texcoords,
-                    influences: v.node_sets.clone(),
-                    color: v.color,
-                }
+                WeldVertex { texcoords, ..blam_tags::render_import::weld_vertex(v, scale) }
             })
             .collect()
     };

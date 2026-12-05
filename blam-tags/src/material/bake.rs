@@ -2,7 +2,7 @@
 //! `s_material_postprocess_definition::UpdateRelatedPostprocessProperties`,
 //! as MCC's tag_test runs them at load (0x140881FD0 and 0x140881B90).
 
-use super::submit::color_degamma;
+use super::submit::{color_degamma, degamma_lanes, scalar_lanes};
 use super::{
     Material, MaterialFunctionParameter, MaterialFunctionType, MaterialParameter, MaterialParameterType, MaterialShader,
     shader_flags,
@@ -348,10 +348,9 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
                             }
                         };
                         if function.kind == MaterialFunctionType::Color {
-                            let color = curve.evaluate_color(0.0, 0.0);
-                            write(0, color_degamma(color.red));
-                            write(1, color_degamma(color.green));
-                            write(2, color_degamma(color.blue));
+                            for (lane, channel) in degamma_lanes(curve.evaluate_color(0.0, 0.0)).into_iter().enumerate() {
+                                write(lane, channel);
+                            }
                         } else {
                             write_static(function.kind, curve.evaluate(0.0, 0.0), &mut write);
                         }
@@ -368,10 +367,8 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
                         }
                         let lanes = &mut baked.texture_constants[slot];
                         if function.kind == MaterialFunctionType::Color {
-                            let color = curve.evaluate_color(0.0, 0.0);
-                            lanes[0] = color_degamma(color.red);
-                            lanes[1] = color_degamma(color.green);
-                            lanes[2] = color_degamma(color.blue);
+                            let [red, green, blue] = degamma_lanes(curve.evaluate_color(0.0, 0.0));
+                            [lanes[0], lanes[1], lanes[2]] = [red, green, blue];
                         } else {
                             write_static(function.kind, curve.evaluate(0.0, 0.0), &mut |lane, value| lanes[lane] = value);
                         }
@@ -413,18 +410,14 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
     baked
 }
 
-/// A scalar function's lane, by what it drives.
+/// A scalar function's lanes ([`scalar_lanes`]); a frame index or a color
+/// writes none here.
 fn write_static(kind: MaterialFunctionType, value: f32, write: &mut impl FnMut(usize, f32)) {
-    match kind {
-        MaterialFunctionType::ScaleUniform => {
-            write(1, value);
-            write(0, value);
-        }
-        MaterialFunctionType::ScaleV => write(1, value),
-        MaterialFunctionType::OffsetU => write(2, value),
-        MaterialFunctionType::OffsetV => write(3, value),
-        MaterialFunctionType::FrameIndex | MaterialFunctionType::Color => {}
-        MaterialFunctionType::Value | MaterialFunctionType::ScaleU | MaterialFunctionType::Alpha => write(0, value),
+    if matches!(kind, MaterialFunctionType::FrameIndex | MaterialFunctionType::Color) {
+        return;
+    }
+    for &lane in scalar_lanes(kind) {
+        write(lane, value);
     }
 }
 

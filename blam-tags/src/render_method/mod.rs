@@ -50,6 +50,8 @@ mod bake;
 mod cbuffer;
 pub(crate) use cbuffer::baked_time_period;
 mod choices;
+#[cfg(test)]
+mod fixtures;
 mod reference;
 pub use reference::LockedPart;
 mod types;

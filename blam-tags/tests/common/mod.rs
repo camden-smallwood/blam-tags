@@ -85,15 +85,19 @@ pub fn kit_tag(env: &str, rel: &str) -> Option<blam_tags::file::TagFile> {
 /// A classic (Halo CE / Halo 2) tag from the kit named by `env`, read against
 /// `definitions/<game>/<group>.json`, on the same terms as [`kit_tag`].
 pub fn kit_classic_tag(env: &str, game: &str, group: &str, rel: &str) -> Option<blam_tags::file::TagFile> {
-    let path = kit(env)?.tags().join(rel);
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{env}: read {}: {e}", path.display()));
+    Some(read_classic(game, group, &kit(env)?.tags().join(rel)))
+}
+
+/// The classic (Halo CE / Halo 2) tag at `path`, read against
+/// `definitions/<game>/<group>.json`. Panics, naming the file, when either
+/// will not load: a classic tag carries no layout of its own.
+pub fn read_classic(game: &str, group: &str, path: &Path) -> blam_tags::file::TagFile {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let definition = definitions(game).join(format!("{group}.json"));
     let layout = blam_tags::layout::TagLayout::from_json(&definition)
         .unwrap_or_else(|e| panic!("load {}: {e}", definition.display()));
-    Some(
-        blam_tags::classic::read_classic_tag_file(&bytes, layout)
-            .unwrap_or_else(|e| panic!("{env}: decode {}: {e}", path.display())),
-    )
+    blam_tags::classic::read_classic_tag_file(&bytes, layout)
+        .unwrap_or_else(|e| panic!("decode {}: {e}", path.display()))
 }
 
 /// Every file under `root` whose name ends in `.ext`, compared without regard
@@ -106,23 +110,28 @@ pub fn walk(root: &Path, ext: &str) -> Vec<PathBuf> {
     blam_tags::fs::walk_files(root, &blam_tags::fs::WalkOptions { extensions: &[ext] })
 }
 
+/// [`walk`], and a line for every folder it could not read, for a suite to
+/// whom a skipped folder is a count silently short.
+pub fn walk_reporting(root: &Path, ext: &str) -> (Vec<PathBuf>, Vec<String>) {
+    let (files, unreadable) =
+        blam_tags::fs::walk_files_reporting(root, &blam_tags::fs::WalkOptions { extensions: &[ext] });
+    let errors = unreadable
+        .into_iter()
+        .map(|(dir, error)| format!("{}: cannot be listed — {error}", dir.display()))
+        .collect();
+    (files, errors)
+}
+
 /// The one `.jms` an MCC tag's `import_info` stream carries, inflated and
 /// parsed: the source Tool built the tag from. `None` when the stream is
 /// missing, holds no `.jms` or more than one, or the file does not parse.
 pub fn source_jms(tag: &blam_tags::TagFile) -> Option<blam_tags::jms::JmsFile> {
     let info = tag.import_info()?;
-    let files = info.field("files").and_then(|f| f.as_block())?;
-    let mut found: Vec<Vec<u8>> = Vec::new();
-    for file in files.iter() {
-        if !file.read_string("path").unwrap_or_default().to_ascii_lowercase().ends_with(".jms") {
-            continue;
-        }
-        let Some(z) = file.field("zipped data").and_then(|f| f.as_data()) else { continue };
-        let mut out = Vec::new();
-        if std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(z), &mut out).is_ok() {
-            found.push(out);
-        }
-    }
+    let mut found: Vec<Vec<u8>> = blam_tags::import_info::files(&info)?
+        .iter()
+        .filter(|file| file.path.to_ascii_lowercase().ends_with(".jms"))
+        .filter_map(|file| file.decompress().ok())
+        .collect();
     if found.len() != 1 {
         return None;
     }

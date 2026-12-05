@@ -67,7 +67,7 @@ use blam_tags::animation::OptionName;
 use blam_tags::extract::animation::{
     additional_node_data_is_object_space, build_defaults, halo_bone_reorientation, jma_extension_for,
     anim_filename, ce_skeleton, display_name, resolve_animation_inputs, resolve_ce_animation_graph,
-    write_ce_group_jma, write_group_jma, CE_NO_SKELETON,
+    write_ce_group_jma, write_group_jma, JmaOutput, CE_NO_SKELETON,
 };
 use blam_tags::{Animation, AnimationGraph, AnimationGroup, JmaKind, Skeleton, TagFile};
 
@@ -214,9 +214,11 @@ pub fn run(
                     &skeleton,
                     &defaults,
                     reorient.as_deref(),
-                    &stem,
-                    &destinations[i],
-                    blam_tags::game::Game::of(jmad_tag).jma_version(),
+                    JmaOutput {
+                        actor_name: &stem,
+                        dest: &destinations[i],
+                        version: blam_tags::game::Game::of(jmad_tag).jma_version(),
+                    },
                 )?;
                 println!(
                     "{}: {} frames ({}+1) × {} bones [{}]  movement={:?}",
@@ -327,7 +329,13 @@ fn run_ce(
 
         // Base kinds pose against the rest defaults; overlay/replacement
         // compose deltas onto the rest pose (CE base resolution is N/A).
-        write_ce_group_jma(group, &clip, &skeleton, &defaults, &stem, &dest, blam_tags::game::Game::Halo1.jma_version())?;
+        write_ce_group_jma(
+            group,
+            &clip,
+            &skeleton,
+            &defaults,
+            JmaOutput { actor_name: &stem, dest: &dest, version: blam_tags::game::Game::Halo1.jma_version() },
+        )?;
         println!("{}: {} frames × {} bones [{}]  movement={:?}",
             dest.display(), clip.frame_count, skeleton.len(), kind.extension(), clip.movement.kind);
     }
@@ -509,4 +517,23 @@ fn pick_animation<'a, 'b>(
     animation.find(anim).ok_or_else(|| {
         anyhow::anyhow!("no animation named '{anim}' (use `list-animations` to see names)")
     })
+}
+
+#[cfg(test)]
+mod output_target_tests {
+    use super::*;
+
+    /// `--output` names an exact file only by a JMA-family or `.json`
+    /// extension (any case); a trailing separator, another extension or none
+    /// is a source-tree root, and no `--output` is the default root.
+    #[test]
+    fn the_output_argument_names_a_file_only_by_its_extension() {
+        assert!(matches!(OutputTarget::from_args(None), OutputTarget::Default));
+        for file in ["no_such_folder_s6e2/run.JMA", "no_such_folder_s6e2/aim.jmo", "no_such_folder_s6e2/clip.json"] {
+            assert!(matches!(OutputTarget::from_args(Some(file)), OutputTarget::ExactFile(_)), "{file}");
+        }
+        for root in ["no_such_folder_s6e2/", "no_such_folder_s6e2/out", "no_such_folder_s6e2/notes.txt", "no_such_folder_s6e2/run.jma/"] {
+            assert!(matches!(OutputTarget::from_args(Some(root)), OutputTarget::Root(_)), "{root}");
+        }
+    }
 }

@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use blam_tags::hull::{convex_hull, HullError};
 use blam_tags::jms::JmsFile;
 use blam_tags::TagFile;
-use flate2::read::ZlibDecoder;
 
 /// Every convex shape in every shipped physics JMS must produce a hull,
 /// and every input point must lie inside it.
@@ -145,25 +144,7 @@ fn our_hull_agrees_with_havoks_on_shipped_physics_models() {
         // Recover the source JMS this tag was built from: the `info`
         // stream holds each original file zlib-compressed, so the
         // comparison really is against the bytes Havok consumed.
-        let Some(info) = tag.import_info() else { continue };
-        let Some(files) = info.field("files").and_then(|f| f.as_block()) else { continue };
-        let mut sources: Vec<Vec<u8>> = Vec::new();
-        for file in files.iter() {
-            let path = file.read_string("path").unwrap_or_default();
-            if !path.to_ascii_lowercase().ends_with(".jms") {
-                continue;
-            }
-            let Some(zipped) = file.field("zipped data").and_then(|f| f.as_data()) else { continue };
-            let mut out = Vec::new();
-            if std::io::Read::read_to_end(&mut ZlibDecoder::new(zipped), &mut out).is_ok() {
-                sources.push(out);
-            }
-        }
-        if sources.len() != 1 {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(sources.remove(0)) else { continue };
-        let Ok((jms, _)) = JmsFile::parse(&text) else { continue };
+        let Some(jms) = common::source_jms(&tag) else { continue };
 
         // `tool` drops any primitive named `null`, case-insensitively.
         let live: Vec<_> = jms
@@ -314,25 +295,7 @@ fn fit_hull_tolerances_against_havok() {
         if polys == 0 {
             continue;
         }
-        let Some(info) = tag.import_info() else { continue };
-        let Some(files) = info.field("files").and_then(|f| f.as_block()) else { continue };
-        let mut sources: Vec<Vec<u8>> = Vec::new();
-        for file in files.iter() {
-            if !file.read_string("path").unwrap_or_default().to_ascii_lowercase().ends_with(".jms")
-            {
-                continue;
-            }
-            let Some(z) = file.field("zipped data").and_then(|f| f.as_data()) else { continue };
-            let mut out = Vec::new();
-            if std::io::Read::read_to_end(&mut ZlibDecoder::new(z), &mut out).is_ok() {
-                sources.push(out);
-            }
-        }
-        if sources.len() != 1 {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(sources.remove(0)) else { continue };
-        let Ok((jms, _)) = JmsFile::parse(&text) else { continue };
+        let Some(jms) = common::source_jms(&tag) else { continue };
         let live: Vec<_> = jms
             .convex_shapes
             .iter()

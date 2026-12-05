@@ -233,57 +233,26 @@ fn cloned_animation(animation: &RenderMethodAnimatedParameter) -> RenderMethodAn
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render_method::fixtures;
     use crate::render_method::types::{
         BitmapAddressMode, BitmapComparisonFunction, BitmapFilterMode, RenderMethodAnimatedParameterType,
-        RenderMethodDefinitionCategory, RenderMethodDefinitionCategoryOption,
     };
 
     fn definition(option_counts: &[usize]) -> RenderMethodDefinition {
-        RenderMethodDefinition {
-            global_options_path: String::new(),
-            categories: option_counts
-                .iter()
-                .enumerate()
-                .map(|(at, count)| RenderMethodDefinitionCategory {
-                    category_name: format!("category{at}"),
-                    vertex_function: String::new(),
-                    pixel_function: String::new(),
-                    options: (0..*count)
-                        .map(|option| RenderMethodDefinitionCategoryOption {
-                            option_name: format!("option{option}"),
-                            option_path: String::new(),
-                            vertex_function: String::new(),
-                            pixel_function: String::new(),
-                        })
-                        .collect(),
-                })
-                .collect(),
-            shared_pixel_shaders_path: String::new(),
-            shared_vertex_shaders_path: String::new(),
-            flags: 0,
-            version: 0,
-        }
+        let categories = option_counts.iter().enumerate().map(|(at, count)| {
+            let names: Vec<String> = (0..*count).map(|option| format!("option{option}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            fixtures::category(&format!("category{at}"), &names)
+        });
+        RenderMethodDefinition { categories: categories.collect(), ..Default::default() }
     }
 
     fn shader(options: &[i16], template: bool, parameters: Vec<RenderMethodParameter>) -> RenderMethod {
         RenderMethod {
             definition_path: "shaders\\shader".to_owned(),
-            version: 9,
-            reference: None,
             is_template: template,
-            locked_options: 0,
-            locked_parameters: Vec::new(),
-            options: options.to_vec(),
             parameters,
-            postprocess_definition: None,
-            flags: Default::default(),
-            sort_layer: Default::default(),
-            runtime_flags: Default::default(),
-            custom_fog_setting_index: 0,
-            prediction_atom_index: 0,
-            group_tag: 0,
-            class: Default::default(),
-            material_names: Vec::new(),
+            ..fixtures::method(options)
         }
     }
 

@@ -477,12 +477,15 @@ impl AnimationClip {
     /// entry per skeleton bone for the canonical render_model defaults
     /// (matches TagTool's `AnimationDefaultNodeHelper` behavior).
     pub fn pose(&self, skeleton: &Skeleton, defaults: Option<&[NodeTransform]>) -> Pose {
-        let frames_n = self.frame_count.max(1) as usize;
         let resolutions = self.bone_resolutions(skeleton);
-        let frames = (0..frames_n)
-            .map(|f| self.posed_frame(&resolutions, defaults, f))
-            .collect();
-        Pose { frames }
+        self.compose(|f| self.posed_frame(&resolutions, defaults, f))
+    }
+
+    /// The clip's frames (at least one), each built by `row`: the frames x
+    /// bones loop every whole-clip pose shares.
+    fn compose(&self, row: impl FnMut(usize) -> Vec<NodeTransform>) -> Pose {
+        let frames_n = self.frame_count.max(1) as usize;
+        Pose { frames: (0..frames_n).map(row).collect() }
     }
 
     /// One frame of [`Self::pose`], without building the others: frame `f`
@@ -555,9 +558,6 @@ impl AnimationClip {
         skeleton: &Skeleton,
         base: &[NodeTransform],
     ) -> (Vec<NodeTransform>, Pose) {
-        let bones = skeleton.len();
-        let frames_n = self.frame_count.max(1) as usize;
-
         let resolutions = self.bone_resolutions(skeleton);
 
         // Per-bone reference: static value where static-flagged, else the
@@ -584,9 +584,8 @@ impl AnimationClip {
             })
             .collect();
 
-        let mut frames = Vec::with_capacity(frames_n);
-        for f in 0..frames_n {
-            let mut row = Vec::with_capacity(bones);
+        let pose = self.compose(|f| {
+            let mut row = Vec::with_capacity(resolutions.len());
             for (b, res) in resolutions.iter().enumerate() {
                 let r = reference.get(b).copied().unwrap_or(NodeTransform::IDENTITY);
                 let rotation = match res.rotation {
@@ -598,7 +597,7 @@ impl AnimationClip {
                 let translation = match res.translation {
                     TrackSource::Animated(_) => {
                         let d = pick_translation(self, res, f).unwrap_or_default();
-                        RealPoint3d { x: r.translation.x + d.x, y: r.translation.y + d.y, z: r.translation.z + d.z }
+                        r.translation + d.as_vector()
                     }
                     _ => r.translation,
                 };
@@ -608,10 +607,10 @@ impl AnimationClip {
                 };
                 row.push(NodeTransform { rotation, translation, scale });
             }
-            frames.push(row);
-        }
+            row
+        });
 
-        (reference, Pose { frames })
+        (reference, pose)
     }
 
     /// An overlay's own values, frame by frame and node by node, for the
@@ -648,9 +647,8 @@ impl AnimationClip {
     /// values as its reference the way an exported JMO does, this is the
     /// pose the game shows.
     pub fn runtime_overlay_pose(&self, skeleton: &Skeleton, base: &[NodeTransform]) -> Pose {
-        let frames_n = self.frame_count.max(1) as usize;
         let resolutions = self.bone_resolutions(skeleton);
-        Pose { frames: (0..frames_n).map(|f| self.runtime_overlay_row(&resolutions, base, f)).collect() }
+        self.compose(|f| self.runtime_overlay_row(&resolutions, base, f))
     }
 
     /// One frame of [`runtime_overlay_pose`](Self::runtime_overlay_pose),
@@ -672,8 +670,7 @@ impl AnimationClip {
             }
             if let TrackSource::Animated(_) = res.translation {
                 let d = pick_translation(self, res, f).unwrap_or_default();
-                let t = transform.translation;
-                transform.translation = RealPoint3d { x: t.x + d.x, y: t.y + d.y, z: t.z + d.z };
+                transform.translation = transform.translation + d.as_vector();
             }
             if let TrackSource::Animated(_) = res.scale {
                 transform.scale *= pick_scale(self, res, f).unwrap_or(1.0);
@@ -742,11 +739,7 @@ impl AnimationClip {
                     t.rotation = c.rotation * t.rotation;
                 }
                 if components.translation && matches!(res.translation, TrackSource::Animated(_)) {
-                    t.translation = RealPoint3d {
-                        x: t.translation.x + c.translation.x,
-                        y: t.translation.y + c.translation.y,
-                        z: t.translation.z + c.translation.z,
-                    };
+                    t.translation = t.translation + c.translation.as_vector();
                 }
                 if components.scale && matches!(res.scale, TrackSource::Animated(_)) {
                     t.scale *= c.scale;
@@ -768,9 +761,8 @@ impl AnimationClip {
     /// condition on the animated flag alone), so this deliberately does
     /// NOT read [`pose`](Self::pose)'s static-first track value.
     pub fn replacement_pose(&self, skeleton: &Skeleton, base: &[NodeTransform]) -> Pose {
-        let frames_n = self.frame_count.max(1) as usize;
         let resolutions = self.bone_resolutions(skeleton);
-        Pose { frames: (0..frames_n).map(|f| self.replacement_row(&resolutions, base, f)).collect() }
+        self.compose(|f| self.replacement_row(&resolutions, base, f))
     }
 
     /// One frame of [`replacement_pose`](Self::replacement_pose), without

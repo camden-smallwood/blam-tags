@@ -41,29 +41,13 @@ fn kit_tags(env_var: &str) -> Option<PathBuf> {
 }
 
 fn definitions() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../definitions")
+    common::definitions_root()
 }
 
-/// First tag with `extension` anywhere under `tags`, searched depth-first so the
-/// same kit always yields the same tag.
+/// The first tag with `extension` under `tags`, in [`common::walk`]'s sorted
+/// order, so the same kit always yields the same tag.
 fn find_one(tags: &Path, extension: &str) -> Option<PathBuf> {
-    let mut stack = vec![tags.to_path_buf()];
-    let mut best: Option<PathBuf> = None;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        names.sort();
-        for path in names {
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|e| e.to_str()) == Some(extension)
-                && best.as_ref().is_none_or(|b| &path < b)
-            {
-                best = Some(path);
-            }
-        }
-    }
-    best
+    common::walk(tags, extension).into_iter().next()
 }
 
 /// Halo Reach's own particle layout leaves the render method unnamed.
@@ -101,24 +85,6 @@ fn a_shipped_reach_particle_keeps_its_render_method_in_an_unnamed_slot() {
     assert_eq!(tag.root().definition().size(), 496, "{}", path.display());
 }
 
-/// Every `.particle` under `tags`, depth-first.
-fn find_all(tags: &Path, extension: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![tags.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for path in entries.flatten().map(|e| e.path()) {
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|e| e.to_str()) == Some(extension) {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
 /// A kit ships one group at several layout revisions, so "the" shipped size is
 /// not a single number.
 ///
@@ -134,7 +100,7 @@ fn find_all(tags: &Path, extension: &str) -> Vec<PathBuf> {
 #[test]
 fn h3ek_ships_particles_at_several_root_sizes_and_the_dump_matches_one() {
     let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
-    let paths = find_all(&tags, "particle");
+    let paths = common::walk(&tags, "particle");
     if paths.is_empty() {
         eprintln!("skipping: H3EK has no .particle tag under {}", tags.display());
         return;

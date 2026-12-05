@@ -16,6 +16,18 @@ use common::{source_jms, source_matches_tag};
 
 use blam_tags::TagFile;
 
+/// `mesh_transfer_vertex_type_definition`'s options, in order.
+const NAMES: [&str; 4] = ["No PRT", "PRT Ambient", "PRT Linear", "PRT Quadratic"];
+const PRT_AMBIENT: usize = 1;
+const PRT_LINEAR: usize = 2;
+
+/// A mesh's `PRT vertex type` as its index in [`NAMES`], by option name;
+/// `None` when the field is missing or names none of them.
+fn prt_type(mesh: &blam_tags::TagStruct<'_>) -> Option<usize> {
+    let name = mesh.read_enum_option("PRT vertex type")?;
+    NAMES.iter().position(|option| *option == name)
+}
+
 
 
 #[test]
@@ -23,8 +35,8 @@ use blam_tags::TagFile;
 fn what_prt_do_shipped_render_models_carry() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
 
-    const NAMES: [&str; 4] = ["No PRT", "PRT Ambient", "PRT Linear", "PRT Quadratic"];
-    let mut by_type = [0usize; 8];
+    // One slot per option, and a last for a value that names none.
+    let mut by_type = [0usize; NAMES.len() + 1];
     let (mut meshes, mut models) = (0usize, 0usize);
     // Models that claim PRT, and whether their prt data block holds
     // anything.
@@ -40,10 +52,10 @@ fn what_prt_do_shipped_render_models_carry() {
             continue;
         };
         models += 1;
-        let mut model_types: Vec<i64> = Vec::new();
+        let mut model_types: Vec<usize> = Vec::new();
         for m in ms.iter() {
-            let t = m.read_int_any("PRT vertex type").unwrap_or(0) as i64;
-            by_type[(t.clamp(0, 7)) as usize] += 1;
+            let t = prt_type(&m).unwrap_or(NAMES.len());
+            by_type[t] += 1;
             meshes += 1;
             model_types.push(t);
         }
@@ -65,7 +77,7 @@ fn what_prt_do_shipped_render_models_carry() {
         // coefficients are laid out.
         if let Some(pd) = &pd {
             for (i, m) in ms.iter().enumerate() {
-                let t = m.read_int_any("PRT vertex type").unwrap_or(0) as usize;
+                let Some(t) = prt_type(&m) else { continue };
                 if t == 0 || i >= pd.len() {
                     continue;
                 }
@@ -105,10 +117,8 @@ fn what_prt_do_shipped_render_models_carry() {
             );
         }
     }
-    for (i, c) in by_type.iter().enumerate().skip(4) {
-        if *c > 0 {
-            println!("  type {i:<10} {c:6} meshes (outside the enum)");
-        }
+    if by_type[NAMES.len()] > 0 {
+        println!("  {:<14} {:6} meshes (outside the enum)", "no option", by_type[NAMES.len()]);
     }
     println!("{with_prt_data} models carry per-mesh pca data, {prt_data_bytes} bytes total");
     for e in &examples {
@@ -134,7 +144,7 @@ fn what_prt_do_shipped_render_models_carry() {
                 continue;
             };
             for (i, m) in ms.iter().enumerate() {
-                if m.read_int_any("PRT vertex type").unwrap_or(0) != 1 {
+                if prt_type(&m) != Some(PRT_AMBIENT) {
                     continue;
                 }
                 let Some(el) = pd.iter().nth(i) else { continue };
@@ -237,7 +247,7 @@ fn ambient_transfer_against_tools_own_values() {
             continue;
         }
         let Some(mesh) = ms.iter().next() else { continue };
-        if mesh.read_int_any("PRT vertex type").unwrap_or(0) != 1 {
+        if prt_type(&mesh) != Some(PRT_AMBIENT) {
             continue;
         }
         let Some(jms) = source_jms(&tag) else { continue };
@@ -343,7 +353,7 @@ fn what_frame_are_the_linear_coefficients_in() {
             continue;
         };
         for (i, m) in ms.iter().enumerate() {
-            if m.read_int_any("PRT vertex type").unwrap_or(0) != 2 {
+            if prt_type(&m) != Some(PRT_LINEAR) {
                 continue;
             }
             let Some(el) = pd.iter().nth(i) else { continue };
@@ -421,7 +431,7 @@ fn linear_transfer_against_tools_own_values() {
             continue;
         }
         let Some(mesh) = ms.iter().next() else { continue };
-        if mesh.read_int_any("PRT vertex type").unwrap_or(0) != 2 {
+        if prt_type(&mesh) != Some(PRT_LINEAR) {
             continue;
         }
         let Some(jms) = source_jms(&tag) else { continue };

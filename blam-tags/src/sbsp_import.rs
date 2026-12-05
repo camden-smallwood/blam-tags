@@ -143,6 +143,17 @@ pub enum MeshRole {
     Collision,
 }
 
+/// A mesh's role: its first triangle's material's ([`role_of_material`]),
+/// and plain render geometry when it has no triangles or that triangle no
+/// material (-1, which is not material 0's role) or one past the list.
+pub fn mesh_role(ass: &AssFile, triangles: &[crate::ass::AssTriangle]) -> MeshRole {
+    triangles
+        .first()
+        .and_then(|t| usize::try_from(t.material).ok().and_then(|m| ass.materials.get(m)))
+        .map(|m| role_of_material(&m.name))
+        .unwrap_or(MeshRole::Render)
+}
+
 /// Which role a material name marks.
 ///
 /// All three are prefixes, matched as written: `+portal` and `+weather`
@@ -290,13 +301,7 @@ pub fn structure_bsp_from_ass_with(
         with_geometry += 1;
         // A mesh's role is its material's, and a marker material means
         // the geometry belongs somewhere other than the render path.
-        let role = triangles
-            .first()
-            // No material (-1) is plain render geometry, not material 0's role.
-            .and_then(|t| usize::try_from(t.material).ok().and_then(|m| ass.materials.get(m)))
-            .map(|m| role_of_material(&m.name))
-            .unwrap_or(MeshRole::Render);
-        match role {
+        match mesh_role(ass, triangles) {
             MeshRole::Render => meshes.push((i, vertices, triangles)),
             MeshRole::Portal => {
                 report.portals += 1;
@@ -881,7 +886,7 @@ impl Placement {
     /// `None` when the orientation does not move anything, so the common
     /// case copies no vertices.
     fn of(o: &RealOrientation) -> Option<Self> {
-        if !moves(o, 1e-6) {
+        if !o.moves(1e-6) {
             return None;
         }
         let q = &o.rotation;
@@ -1029,23 +1034,10 @@ fn instance_world_orientations(ass: &AssFile) -> Vec<RealOrientation> {
         .collect()
 }
 
-/// Does this orientation move what it places, past `tolerance`?
-fn moves(o: &RealOrientation, tolerance: f32) -> bool {
-    let q = &o.rotation;
-    let t = &o.translation;
-    (o.scale - 1.0).abs() > tolerance
-        || t.x.abs() > tolerance
-        || t.y.abs() > tolerance
-        || t.z.abs() > tolerance
-        || q.i.abs() > tolerance
-        || q.j.abs() > tolerance
-        || q.k.abs() > tolerance
-        || (q.w.abs() - 1.0).abs() > tolerance
-}
 
 /// Does any of these placements move its object?
 fn moves_it(world: &[RealOrientation], list: &[usize]) -> bool {
-    list.iter().any(|&i| world.get(i).is_some_and(|o| moves(o, 1e-5)))
+    list.iter().any(|&i| world.get(i).is_some_and(|o| o.moves(1e-5)))
 }
 
 /// Each of `objects` where its instances put it: one copy per placement,

@@ -598,6 +598,10 @@ impl PyRealOrientation {
     #[classattr]
     #[allow(non_snake_case)]
     fn IDENTITY() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::RealOrientation::IDENTITY))?.into_any())) }
+    /// Does this orientation move what it places, past `tolerance` on any
+    /// component: a scale off 1, a translation off 0, or a rotation off
+    /// identity (either sign of `w`)?
+    fn moves(&self, tolerance: f32) -> bool { self.0.moves(tolerance) }
     /// `self` applied after `child`: the orientation of something placed
     /// at `child` relative to a frame that sits at `self`. Rotations
     /// multiply with `self` on the left, scales multiply, and the child's
