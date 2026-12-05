@@ -1,4 +1,7 @@
 use super::*;
+use crate::iostore::IoStoreArchive;
+use crate::iostore::container::header::FIoContainerHeader;
+use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::zen::FZenPackageHeader;
 use std::collections::HashSet;
 use std::io::Cursor;

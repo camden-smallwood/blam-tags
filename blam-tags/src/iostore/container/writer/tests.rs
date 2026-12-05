@@ -1,6 +1,9 @@
 use super::*;
-use crate::iostore::zen::FZenPackageHeader;
+use crate::iostore::{IoStoreArchive, IoStoreError};
+use crate::iostore::container::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
+use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::Entry;
+use crate::iostore::zen::FZenPackageHeader;
 use std::io::Cursor;
 use super::directory_index::{encode_directory_fstring, serialize_directory_index};
 use super::in_place::{
@@ -18,6 +21,11 @@ use super::in_place::rename::{
     set_sole_bulk_serial_size, split_package_path,
 };
 use super::in_place::validate::toc_overflow_contains;
+use super::mod_container::{
+    PackageOverride, TagOverride, installed_store_entry, read_store_header,
+    write_combined_mod_container, write_new_tag_container, write_package_mod_container,
+    write_tag_override,
+};
 use super::new_package::{NewPackage, WrapperOrigin, add_new_package_to_writer, package_tail};
 use super::override_writer::{OverrideContainerWriter, empty_pak_stub, patch_uasset_serial_size};
 use super::toc::{

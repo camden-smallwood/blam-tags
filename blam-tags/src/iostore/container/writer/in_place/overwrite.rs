@@ -4,9 +4,8 @@ use crate::iostore::{IoStoreArchive, IoStoreError, Result};
 use crate::iostore::container::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
 use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::zen::FZenPackageHeader;
-use crate::iostore::container::writer::{
-    CHUNK_TYPE_EXPORT_BUNDLE_DATA, installed_store_entry, read_store_header,
-};
+use crate::iostore::container::writer::CHUNK_TYPE_EXPORT_BUNDLE_DATA;
+use crate::iostore::container::writer::mod_container::{installed_store_entry, read_store_header};
 use crate::iostore::container::writer::override_writer::patch_uasset_serial_size;
 use crate::iostore::container::writer::toc::{ExistingTocReplacement, parse_toc, plan_toc_append};
 use super::{FreshToc, append_ucas_items, atomic_replace_file, read_fresh_toc, restore_original_toc};
