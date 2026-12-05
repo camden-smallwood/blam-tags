@@ -85,8 +85,9 @@ fn a_renamed_entry_path_keeps_its_extension_and_folder() {
         ),
         "Meteorite/Content/Props/Broken/SM_Warthog.uasset"
     );
-    // A chunk that is not where its package says it is has to be refused
-    // rather than guessed at.
+    // A chunk whose file is not the package's leaf has to be refused rather
+    // than guessed at. (The leaf check refuses this one, before any folder
+    // is looked at; the folder guard has its own test below.)
     assert!(
         rename_entry_path(
             "Meteorite/Content/Elsewhere/Other.uasset",
@@ -95,6 +96,31 @@ fn a_renamed_entry_path_keeps_its_extension_and_folder() {
         )
         .is_err()
     );
+}
+
+/// A folder move refuses a chunk whose leaf matches but whose folder is not
+/// the one the package path names. The leaf check passes in each case, so
+/// only the folder guard can refuse them.
+#[test]
+fn a_folder_move_refuses_a_chunk_outside_the_named_folder() {
+    let refusal = |entry: &str, old: &str, new: &str| {
+        rename_entry_path(entry, old, new)
+            .expect_err("a chunk outside its package's folder must be refused")
+            .to_string()
+    };
+    let wrong_folder = refusal(
+        "Meteorite/Content/Elsewhere/SM_Warthog.uasset",
+        "/Game/Vehicles/SM_Warthog",
+        "/Game/Props/SM_Warthog",
+    );
+    assert!(wrong_folder.contains("not under the folder its path names"), "{wrong_folder}");
+    // `MyTags/ai` ends in `Tags/ai` but is not under `Tags`.
+    let suffix_only = refusal(
+        "Meteorite/Content/MyTags/ai/squad.uasset",
+        "/Game/Tags/ai/squad",
+        "/Game/Tags/other/squad",
+    );
+    assert!(suffix_only.contains("not under the folder its path names"), "{suffix_only}");
 }
 
 fn rename_request<'a>(old: &'a str, new: &'a str) -> InPlacePackageRename<'a> {

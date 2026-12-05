@@ -176,10 +176,7 @@ impl LevelTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
         let actors = read_i32_array(r, "Actors")?;
         let url_strings = [r.fstring()?, r.fstring()?, r.fstring()?, r.fstring()?];
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "URL options", r.o - 4)?
-        };
+        let n = native_count(r, "URL options")?;
         let url_options = (0..n).map(|_| r.fstring()).collect::<Result<Vec<_>>>()?;
         let port = r.i32()?;
         let url_valid = r.u32()?;
@@ -194,27 +191,18 @@ impl LevelTail {
         let visibility_cell_size_z = r.f32()?;
         let visibility_cell_bucket_size_xy = r.i32()?;
         let visibility_num_cell_buckets = r.i32()?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "visibility buckets", r.o - 4)?
-        };
+        let n = native_count(r, "visibility buckets")?;
         let mut visibility_buckets = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             let cell_data_size = r.i32()?;
             let n = bounded_count(r.i32()?, "visibility cells", r.o - 4)?;
             let cells: Vec<PrecomputedVisibilityCell> = read_vec(r, "visibility cells", n)?;
-            let m = {
-                let m = r.i32()?;
-                super::super::limits::bounded(m, MAX_NATIVE_COUNT, "visibility chunks", r.o - 4)?
-            };
+            let m = native_count(r, "visibility chunks")?;
             let mut chunks = Vec::with_capacity(m.min(64));
             for _ in 0..m {
                 let compressed = r.u32()?;
                 let uncompressed_size = r.i32()?;
-                let bytes = {
-                    let b = r.i32()?;
-                    super::super::limits::bounded(b, MAX_NATIVE_COUNT, "visibility chunk data", r.o - 4)?
-                };
+                let bytes = native_count(r, "visibility chunk data")?;
                 chunks.push(VisibilityChunk {
                     compressed,
                     uncompressed_size,

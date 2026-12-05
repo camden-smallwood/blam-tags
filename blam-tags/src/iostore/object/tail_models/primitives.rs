@@ -101,10 +101,7 @@ pub(super) fn check_managed_width(element_size: i32, len: usize, expect: usize) 
 /// then the elements, with no element size. Distinct from [`BulkArray`], which
 /// is what `BulkSerialize` writes.
 pub(super) fn read_u32_array(r: &mut Reader, what: &str) -> Result<Vec<u32>> {
-    let n = {
-        let n = r.i32()?;
-        super::super::limits::bounded(n, MAX_NATIVE_COUNT, what, r.o - 4)?
-    };
+    let n = native_count(r, what)?;
     (0..n).map(|_| r.u32()).collect()
 }
 

@@ -35,6 +35,9 @@ use crate::iostore::package::builder::write_package;
 use crate::iostore::package::name_map::{EMappedNameType, FNameMap};
 use crate::iostore::package::ue_types::FPackageObjectIndex;
 use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, MEASURED_UE5_VERSION};
+use crate::iostore::package::imports::{
+    PKG_COOKED, PKG_COOK_GENERATED, PKG_FILTER_EDITOR_ONLY, PKG_UNVERSIONED_PROPERTIES,
+};
 use crate::iostore::package::zen::{
     EExportCommandType, EObjectFlags, EExportFilterFlags, EZenPackageVersion, FBulkDataMapEntry,
     FDependencyBundleHeader, FExportBundleEntry, FExportMapEntry, FPackageFileVersion,
@@ -47,15 +50,9 @@ const BLAM_MODULE: &str = "/Script/BlamSynchronization";
 /// The container header version Campaign Evolved's packages are written for.
 const HV: EIoContainerHeaderVersion = CE_CONTAINER_HEADER_VERSION;
 
-/// `PKG_Cooked`.
-const PKG_COOKED: u32 = 0x0000_0200;
-/// `PKG_UnversionedProperties`.
-const PKG_UNVERSIONED_PROPERTIES: u32 = 0x0000_2000;
-/// `PKG_CookGenerated`: set on the packages of generated groups.
-const PKG_COOK_GENERATED: u32 = 0x0800_0000;
-/// `PKG_FilterEditorOnly`.
-const PKG_FILTER_EDITOR_ONLY: u32 = 0x8000_0000;
-/// The package flags every shipped tag package carries (`0x8000_2200`).
+/// The package flags every shipped tag package carries (`0x8000_2200`); a
+/// generated group's add `PKG_CookGenerated`. The same bits
+/// `imports::tag_package_flags` gives.
 const TAG_PACKAGE_FLAGS: u32 = PKG_FILTER_EDITOR_ONLY | PKG_UNVERSIONED_PROPERTIES | PKG_COOKED;
 
 /// A generated group's export flags: `RF_Public` (`0x1`).

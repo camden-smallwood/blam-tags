@@ -161,10 +161,7 @@ impl BodySetupTail {
             });
         }
         let has_cooked_data = Some(r.u32()? != 0);
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "CookedFormatData", r.o - 4)?
-        };
+        let n = native_count(r, "CookedFormatData")?;
         let mut formats = Vec::with_capacity(n.min(16));
         for _ in 0..n {
             let format = r.fname()?;

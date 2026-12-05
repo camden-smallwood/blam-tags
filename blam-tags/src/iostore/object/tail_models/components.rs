@@ -40,10 +40,7 @@ pub struct StaticMeshComponentTail {
 
 impl StaticMeshComponentTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "LODData", r.o - 4)?
-        };
+        let n = native_count(r, "LODData")?;
         let mut lod_data = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             lod_data.push(read_lod_info(r)?);
@@ -219,25 +216,34 @@ impl SceneComponentChainTail {
     }
 
     pub fn write(&self, ar: &mut impl Put, block: &PropertyBlock) -> Result<()> {
-        write_vec(ar, &self.actor_component.ucs_modified_properties)?;
-        // The property block decides whether these bytes exist, so a model that
-        // disagrees with it would change the tail's length.
-        match (
-            &self.scene_component.bounds,
-            scene_component_writes_bounds(block),
-        ) {
-            (Some(b), true) => match b {
-                Some(bounds) => {
-                    ar.put_u32(1)?;
-                    ar.put_bytes(bounds, 56)?;
-                }
-                None => ar.put_u32(0)?,
-            },
-            (None, false) => {}
-            _ => bail!("scene component bounds disagree with the property block"),
-        }
-        Ok(())
+        write_scene_chain(ar, block, &self.actor_component, &self.scene_component)
     }
+}
+
+/// The `UActorComponent` and `USceneComponent` layers every component chain
+/// tail starts with: the UCS-modified properties, then the bounds the property
+/// block says are there.
+fn write_scene_chain(
+    ar: &mut impl Put,
+    block: &PropertyBlock,
+    actor_component: &ActorComponentTail,
+    scene_component: &SceneComponentTail,
+) -> Result<()> {
+    write_vec(ar, &actor_component.ucs_modified_properties)?;
+    // The property block decides whether these bytes exist, so a model that
+    // disagrees with it would change the tail's length.
+    match (&scene_component.bounds, scene_component_writes_bounds(block)) {
+        (Some(b), true) => match b {
+            Some(bounds) => {
+                ar.put_u32(1)?;
+                ar.put_bytes(bounds, 56)?;
+            }
+            None => ar.put_u32(0)?,
+        },
+        (None, false) => {}
+        _ => bail!("scene component bounds disagree with the property block"),
+    }
+    Ok(())
 }
 
 impl StaticMeshComponentChainTail {
@@ -251,25 +257,7 @@ impl StaticMeshComponentChainTail {
     }
 
     pub fn write(&self, ar: &mut impl Put, block: &PropertyBlock) -> Result<()> {
-        write_vec(ar, &self.actor_component.ucs_modified_properties)?;
-
-        // The property block decides whether these bytes exist at all, so a
-        // model that disagrees with it would change the tail's length.
-        match (
-            &self.scene_component.bounds,
-            scene_component_writes_bounds(block),
-        ) {
-            (Some(b), true) => match b {
-                Some(bounds) => {
-                    ar.put_u32(1)?;
-                    ar.put_bytes(bounds, 56)?;
-                }
-                None => ar.put_u32(0)?,
-            },
-            (None, false) => {}
-            _ => bail!("scene component bounds disagree with the property block"),
-        }
-
+        write_scene_chain(ar, block, &self.actor_component, &self.scene_component)?;
         self.static_mesh_component.write(ar)
     }
 }
@@ -458,12 +446,8 @@ impl InstancedStaticMeshComponentChainTail {
     }
 
     pub fn write(&self, ar: &mut impl Put, block: &PropertyBlock) -> Result<()> {
-        StaticMeshComponentChainTail {
-            actor_component: self.actor_component.clone(),
-            scene_component: self.scene_component.clone(),
-            static_mesh_component: self.static_mesh_component.clone(),
-        }
-        .write(ar, block)?;
+        write_scene_chain(ar, block, &self.actor_component, &self.scene_component)?;
+        self.static_mesh_component.write(ar)?;
         self.instanced.write(ar)?;
         if let Some(h) = &self.hierarchical {
             h.cluster_tree.write(ar, |n| n.write())?;
@@ -504,10 +488,7 @@ pub struct ModelComponentTail {
 impl ModelComponentTail {
     pub(super) fn read(r: &mut Reader) -> Result<Self> {
         let model = r.i32()?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "model elements", r.o - 4)?
-        };
+        let n = native_count(r, "model elements")?;
         let mut elements = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             elements.push(ModelElement {

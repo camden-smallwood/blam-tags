@@ -99,7 +99,7 @@ use anyhow::{Context, Result, bail};
 
 use super::archive::{Ar, Put, Reader, Writer};
 use super::block::{flattened_schema, read_struct, write_block};
-use super::common::{bulk_entry, read_bulk_array, write_i32_array};
+use super::common::{bulk_entry, native_count, read_bulk_array, write_i32_array};
 pub use super::common::{BulkArray, WeightedRandomSampler};
 use super::limits::MAX_NATIVE_COUNT;
 use super::ue_struct::{

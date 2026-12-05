@@ -198,11 +198,6 @@ impl FPackageObjectIndex {
         let import_hash = Self::generate_import_hash_from_verse_path(verse_path);
         Self::create(FPackageObjectIndexType::ScriptImport, import_hash)
     }
-    // Function to create a legacy UE4 zen package import from the full, lower-case name of the imported/exported object using / as a separator
-    pub fn create_legacy_package_import_from_path(object_path: &str) -> Self {
-        let import_hash = Self::generate_import_hash_from_object_path(object_path);
-        Self::create(FPackageObjectIndexType::PackageImport, import_hash)
-    }
     pub fn raw_index(self) -> u64 {
         self.type_and_id & Self::INDEX_MASK
     }
