@@ -12,13 +12,35 @@ use crate::TagStruct;
 /// Find the `tags/` ancestor of `path` and return everything up to
 /// and including it. Returns `None` if `path` doesn't canonicalize
 /// or no `tags/` component is found.
+///
+/// The folder name is matched without regard to ASCII case, since a kit
+/// on a case-insensitive disk may spell it `Tags`. When the path holds
+/// more than one, the innermost (last) wins: a kit kept under some other
+/// `tags` folder still roots at its own. On Windows the canonical path's
+/// verbatim `\\?\` prefix is dropped, so the root compares equal to (and
+/// joins like) the ordinary paths callers build.
 pub fn derive_tags_root(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+
     let abs = path.canonicalize().ok()?;
     let mut acc = PathBuf::new();
     let mut found = None;
     for component in abs.components() {
-        acc.push(component);
-        if matches!(component, std::path::Component::Normal(s) if s == "tags") {
+        match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::VerbatimDisk(letter) => acc.push(format!("{}:", char::from(letter))),
+                Prefix::VerbatimUNC(server, share) => {
+                    let mut unc = std::ffi::OsString::from(r"\\");
+                    unc.push(server);
+                    unc.push(r"\");
+                    unc.push(share);
+                    acc.push(unc);
+                }
+                _ => acc.push(component),
+            },
+            _ => acc.push(component),
+        }
+        if matches!(component, Component::Normal(s) if s.eq_ignore_ascii_case("tags")) {
             found = Some(acc.clone());
         }
     }
@@ -605,6 +627,24 @@ pub fn group_tag_to_extension(group: u32) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kit whose folder is spelled `Tags` still has a tags root, and of
+    /// two `tags` folders on the path the innermost is the one returned.
+    #[test]
+    fn the_tags_root_matches_any_case_and_takes_the_innermost_folder() {
+        let base = std::env::temp_dir().join(format!("blam-tags-root-{}", std::process::id()));
+        let file_dir = base.join("tags").join("kit").join("Tags").join("objects");
+        std::fs::create_dir_all(&file_dir).expect("temp folders");
+        let file = file_dir.join("crate.scenery");
+        std::fs::write(&file, b"").expect("temp file");
+
+        let root = derive_tags_root(&file).expect("a tags root");
+        assert_eq!(root.file_name().and_then(|name| name.to_str()), Some("Tags"));
+        assert_eq!(root.parent().and_then(|kit| kit.file_name()).and_then(|name| name.to_str()), Some("kit"));
+        assert!(!root.to_string_lossy().starts_with(r"\\?\"), "no verbatim prefix: {}", root.display());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn tag_paths_and_disk_paths_convert_both_ways() {

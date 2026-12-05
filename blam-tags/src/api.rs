@@ -33,7 +33,7 @@
 //! tag.root_mut()
 //!     .field_path_mut("unit/flags").unwrap()
 //!     .flag_mut("has_hull").unwrap()
-//!     .toggle();
+//!     .toggle().unwrap();
 //!
 //! // Delete element 3 of a block.
 //! tag.root_mut()
@@ -175,16 +175,17 @@ impl<'a> TagStruct<'a> {
     /// For reading a struct that is not part of a tag's chunk tree -- a
     /// monolithic build's control data holds the engine's own memory image,
     /// where the bytes are the schema's struct laid out in the source's byte
-    /// order and every pointer is an address rather than a sub-chunk. Fields
-    /// that live in the bytes read normally; fields that would need a sub-chunk
-    /// read as absent, which is the honest answer, because in that image they
-    /// are somewhere else entirely.
-    pub fn over_raw(&self, raw: &'a [u8]) -> TagStruct<'a> {
+    /// order (`endian`) and every pointer is an address rather than a
+    /// sub-chunk. Fields that live in the bytes read normally. Fields that
+    /// would need a sub-chunk still read *this* struct's sub-chunks, not
+    /// anything in `raw`: in that image they are somewhere else entirely, so
+    /// a caller reads only the fields that live in the bytes through the view.
+    pub fn over_raw(&self, raw: &'a [u8], endian: Endian) -> TagStruct<'a> {
         TagStruct {
             layout: self.layout,
             struct_data: self.struct_data,
             struct_raw: raw,
-            endian: Endian::Be,
+            endian,
         }
     }
 
@@ -470,9 +471,9 @@ impl<'a> TagStruct<'a> {
     }
 
     /// Read a flags field, resolving each set bit by schema NAME into the
-    /// canonical typed set. Panics if the field is absent, or if a set
-    /// named bit can't be resolved to a `T`. (A set bit past the
-    /// schema's name list is preserved in the raw value but not typed.)
+    /// canonical typed set. Panics if the field is absent. A set bit past
+    /// the schema's name list, or one whose name `T` has no variant for, is
+    /// dropped.
     /// Use [`Self::try_read_flags`] for optional fields.
     #[deprecated(note = "panics when the field is absent; use `try_read_flags`")]
     pub fn read_flags<T, U>(&self, name: &str) -> crate::typed_enums::Flags<T, U>
@@ -480,10 +481,10 @@ impl<'a> TagStruct<'a> {
         T: crate::typed_enums::SchemaEnum + PartialEq,
         U: crate::typed_enums::TagInt,
     {
-        let (raw, names) = self.flags_raw_and_names(name).unwrap_or_else(|| {
+        let (_, names) = self.flags_raw_and_names(name).unwrap_or_else(|| {
             panic!("flags field {name:?}: absent or not a flags field")
         });
-        crate::typed_enums::Flags::resolve(name, U::from_i128(raw), &names)
+        crate::typed_enums::Flags::resolve(&names)
     }
 
     /// Like [`Self::read_flags`] but returns `None` if the field is
@@ -493,12 +494,8 @@ impl<'a> TagStruct<'a> {
         T: crate::typed_enums::SchemaEnum + PartialEq,
         U: crate::typed_enums::TagInt,
     {
-        let (raw, names) = self.flags_raw_and_names(name)?;
-        Some(crate::typed_enums::Flags::resolve(
-            name,
-            U::from_i128(raw),
-            &names,
-        ))
+        let (_, names) = self.flags_raw_and_names(name)?;
+        Some(crate::typed_enums::Flags::resolve(&names))
     }
 
     /// Read a `tag_reference` field's relative path. Returns `None`
@@ -737,11 +734,7 @@ impl<'a> TagField<'a> {
     /// The name to show a user: an `&` override or the authored label with
     /// literal bracket annotations, falling back to the clean name.
     pub fn display_name(&self) -> std::borrow::Cow<'a, str> {
-        let info = crate::field_name::parse_field_name(self.name());
-        match info.display_name {
-            Some(display) => std::borrow::Cow::Borrowed(display),
-            None => info.clean_name,
-        }
+        crate::field_name::parse_field_name(self.name()).into_display()
     }
 
     /// Full markup decomposition of the raw name (clean name + units / range /
@@ -917,10 +910,15 @@ impl<'a> TagField<'a> {
                 TagSubChunkContent::Resource(r) => Some(r),
                 _ => None,
             })?;
+        // Where this struct really keeps the field (a versioned inline
+        // struct before it can move it), and empty when a truncated element
+        // stops short of the eight bytes.
+        let start = self.struct_data.field_offset(self.layout, self.field_index);
+        let inline = self.struct_raw.get(start..start + 8).unwrap_or(&[]);
         Some(TagResource {
             layout: self.layout,
             chunk,
-            parent_raw: self.struct_raw,
+            inline,
             field_index: self.field_index,
             endian: self.endian,
         })
@@ -1278,9 +1276,9 @@ fn element_struct_size(layout: &TagLayout, array_layout_index: u32) -> usize {
 pub struct TagResource<'a> {
     layout: &'a TagLayout,
     chunk: &'a TagResourceChunk,
-    /// The enclosing element's raw region — used to surface the 8
-    /// inline bytes at this field's offset.
-    parent_raw: &'a [u8],
+    /// The 8 inline bytes at this field's offset in the enclosing
+    /// element, or empty when the element was stored too short to hold them.
+    inline: &'a [u8],
     field_index: usize,
     endian: Endian,
 }
@@ -1308,11 +1306,10 @@ impl<'a> TagResource<'a> {
     /// The 8 inline bytes for this `tag_resource` field as they
     /// appear in the enclosing struct's raw region. These are
     /// preserved verbatim through roundtrip; their interpretation is
-    /// engine-internal (typically a runtime handle).
+    /// engine-internal (typically a runtime handle). Empty when a
+    /// truncated element does not carry them.
     pub fn inline_bytes(&self) -> &'a [u8] {
-        let offset = self.layout.fields[self.field_index].offset as usize;
-        // tag_resource is always 8 inline bytes per the schema.
-        &self.parent_raw[offset..offset + 8]
+        self.inline
     }
 
     /// The resource header as a walkable struct. Returns `Some` only
@@ -1481,7 +1478,8 @@ pub enum TagOptions<'a> {
 /// One named bit in a flags field's declaration.
 #[derive(Debug, Clone, Copy)]
 pub struct TagFlagOption<'a> {
-    /// Display name of this bit.
+    /// This bit's stored option name, markup included (see
+    /// [`crate::field_name::option_display_name`] for the name to show).
     pub name: &'a str,
     /// Bit position (0-based).
     pub bit: u32,
@@ -1496,7 +1494,8 @@ pub struct TagFlag<'a> {
 }
 
 impl<'a> TagFlag<'a> {
-    /// Display name of this bit.
+    /// This bit's stored option name, markup included (see
+    /// [`crate::field_name::option_display_name`] for the name to show).
     pub fn name(&self) -> &'a str { self.field.flag_from_bit(self.bit) }
 
     /// Bit position (0-based) within the flags field.
@@ -1544,7 +1543,7 @@ impl<'a> TagFlag<'a> {
 pub(crate) fn default_new_element_fields(mut element: TagStructMut<'_>) {
     element.for_each_field_mut(|mut field| match field.as_ref().field_type() {
         TagFieldType::TagReference => {
-            let offset = field.layout.fields[field.field_index].offset as usize;
+            let offset = field.struct_data.field_offset(field.layout, field.field_index);
             if let Some(reference) = field.struct_raw.get_mut(offset..offset + 16) {
                 reference[0..4].copy_from_slice(&[0xFF; 4]);
                 reference[12..16].copy_from_slice(&[0xFF; 4]);
@@ -1751,16 +1750,16 @@ impl<'a> TagFieldMut<'a> {
         } else {
             match self.coerce_integer(&value) {
                 Some(coerced) => coerced,
+                // The coercion reads the current value to learn the field's
+                // integer type; when the bytes are not there, that is the
+                // reason, not the type.
+                None if self.as_ref().value().is_none() => return Err(TagSetError::Absent),
                 None => {
                     return Err(TagSetError::TypeMismatch { expected: ft.name(), got: got.name() });
                 }
             }
         };
-        let size = self
-            .layout
-            .field_types
-            .get(field.type_index as usize)
-            .map_or(0, |field_type| field_type.size as usize);
+        let size = field.byte_width(self.layout);
         if let TagFieldData::Custom(bytes) = &value
             && bytes.len() != size
         {
@@ -1781,7 +1780,10 @@ impl<'a> TagFieldMut<'a> {
         let number = value.integer()?;
         let current = self.as_ref().value()?;
         current.integer()?;
-        let coerced = current.with_int(i64::try_from(number).ok()?)?;
+        // The low 64 bits, as a bit-cast: a `qword` above `i64::MAX` is still
+        // the same eight bytes an `int64` holds, and the width test below
+        // accepts it. Any value an integer field holds fits in 64 bits.
+        let coerced = current.with_int(number as i64)?;
         let fits = coerced.integer() == Some(number);
         let same_width = integer_width(value) == integer_width(&coerced);
         (fits || same_width).then_some(coerced)
@@ -1857,7 +1859,14 @@ impl<'a> TagFieldMut<'a> {
                 TagSubChunkContent::Array(elements) => Some(elements.as_mut_slice()),
                 _ => None,
             })?;
-        let end = start + elements.len() * element_size;
+        // Clamp against a truncated parent element exactly as `as_array`
+        // does: a Halo 2 element stored shorter than its layout can end
+        // part-way through the array, and the element accessors below
+        // bounds-check against this shorter slice.
+        if start >= self.struct_raw.len() {
+            return None;
+        }
+        let end = (start + elements.len() * element_size).min(self.struct_raw.len());
         let array_raw = &mut self.struct_raw[start..end];
         Some(TagArrayMut {
             layout: self.layout,
@@ -1946,9 +1955,11 @@ impl<'a> TagFieldMut<'a> {
         // The eight inline bytes at the field's own offset are a runtime handle
         // stub the engine refills at load. Carrying them is the more faithful
         // reading of "move this resource" than zeroing them, and either is safe.
-        let start = self.layout.fields[self.field_index].offset as usize;
-        let width = source.inline_bytes().len().min(self.struct_raw.len() - start);
-        self.struct_raw[start..start + width].copy_from_slice(&source.inline_bytes()[..width]);
+        let start = self.struct_data.field_offset(self.layout, self.field_index);
+        let width = source.inline_bytes().len().min(self.struct_raw.len().saturating_sub(start));
+        if let Some(inline) = self.struct_raw.get_mut(start..start + width) {
+            inline.copy_from_slice(&source.inline_bytes()[..width]);
+        }
 
         self.set_sub_chunk(TagSubChunkContent::Resource(TagResourceChunk::Exploded {
             exploded: exploded.clone(),
@@ -2022,8 +2033,10 @@ impl<'a> TagFieldMut<'a> {
             .ok_or(TagResourceCopyError::NotAResourceField)?
             .struct_index as usize;
         let struct_size = self.layout.struct_layouts[struct_index].size;
+        // In the tag's own byte order, as the header struct reached through
+        // `as_resource_struct_mut` is read and written.
         let struct_data =
-            crate::data::TagStructData::new_default(self.layout, struct_index, Endian::Le);
+            crate::data::TagStructData::new_default(self.layout, struct_index, self.endian);
         self.set_sub_chunk(TagSubChunkContent::Resource(TagResourceChunk::Exploded {
             exploded: vec![0u8; struct_size],
             struct_data,
@@ -2272,8 +2285,14 @@ impl<'a> TagArrayMut<'a> {
         }
         let size = element_struct_size(self.layout, self.array_layout_index);
         let start = index * size;
+        // Clamp against a truncated parent (array_raw may be short), as
+        // `TagArray::element` does.
+        if start >= self.array_raw.len() {
+            return None;
+        }
+        let end = (start + size).min(self.array_raw.len());
         let struct_data = &mut self.elements[index];
-        let struct_raw = &mut self.array_raw[start..start + size];
+        let struct_raw = &mut self.array_raw[start..end];
         Some(TagStructMut { layout: self.layout, struct_data, struct_raw, endian: self.endian })
     }
 
@@ -2290,11 +2309,16 @@ impl<'a> TagArrayMut<'a> {
         if i == j {
             return Ok(());
         }
-        self.elements.swap(i, j);
         let size = element_struct_size(self.layout, self.array_layout_index);
         let (lo, hi) = if i < j { (i, j) } else { (j, i) };
         let lo_start = lo * size;
         let hi_start = hi * size;
+        // A truncated parent does not carry every element's bytes; moving
+        // a partial element would mix two elements' fields.
+        if hi_start + size > self.array_raw.len() {
+            return Err(TagIndexError::OutOfRange { index: hi, len: self.array_raw.len() / size.max(1) });
+        }
+        self.elements.swap(i, j);
         let mut buf = vec![0u8; size];
         buf.copy_from_slice(&self.array_raw[lo_start..lo_start + size]);
         self.array_raw.copy_within(hi_start..hi_start + size, lo_start);
@@ -2331,7 +2355,11 @@ impl<'a> TagArrayMut<'a> {
             return Err(TagPasteError::Incompatible);
         }
         let start = index * size;
-        self.array_raw[start..start + size].copy_from_slice(&element.raw);
+        // A truncated parent may not carry this element's bytes at all.
+        let Some(raw) = self.array_raw.get_mut(start..start + size) else {
+            return Err(TagPasteError::OutOfRange { index, len });
+        };
+        raw.copy_from_slice(&element.raw);
         self.elements[index] = element.data.clone();
         Ok(())
     }
@@ -2348,9 +2376,11 @@ impl<'a> TagArrayMut<'a> {
         let endian = self.endian;
         let count = self.elements.len();
         for i in 0..count {
-            let start = i * size;
+            // Clamp against a truncated parent, as `TagArray::iter` does.
+            let start = (i * size).min(self.array_raw.len());
+            let end = (start + size).min(self.array_raw.len());
             let struct_data = &mut self.elements[i];
-            let struct_raw = &mut self.array_raw[start..start + size];
+            let struct_raw = &mut self.array_raw[start..end];
             f(TagStructMut { layout, struct_data, struct_raw, endian });
         }
     }
@@ -2363,7 +2393,8 @@ pub struct TagFlagMut<'a> {
 }
 
 impl<'a> TagFlagMut<'a> {
-    /// Display name of this bit.
+    /// This bit's stored option name, markup included (see
+    /// [`crate::field_name::option_display_name`] for the name to show).
     pub fn name(&self) -> &str {
         self.field.as_ref().flag_from_bit(self.bit)
     }
@@ -2376,19 +2407,22 @@ impl<'a> TagFlagMut<'a> {
         self.field.as_ref().value().and_then(|v| v.flag_bit(self.bit)).unwrap_or(false)
     }
 
-    /// Set or clear this bit.
-    pub fn set(&mut self, on: bool) {
-        let Some(mut value) = self.field.as_ref().value() else { return };
-        if value.set_flag_bit(self.bit, on) {
-            let _ = self.field.set(value);
+    /// Set or clear this bit. [`TagSetError::Absent`] when the field's bytes
+    /// are not in this element, or when the field's value is not a flags
+    /// value at all.
+    pub fn set(&mut self, on: bool) -> Result<(), TagSetError> {
+        let mut value = self.field.as_ref().value().ok_or(TagSetError::Absent)?;
+        if !value.set_flag_bit(self.bit, on) {
+            return Err(TagSetError::Absent);
         }
+        self.field.set(value)
     }
 
     /// Toggle and return the new state.
-    pub fn toggle(&mut self) -> bool {
+    pub fn toggle(&mut self) -> Result<bool, TagSetError> {
         let new_state = !self.is_set();
-        self.set(new_state);
-        new_state
+        self.set(new_state)?;
+        Ok(new_state)
     }
 }
 
@@ -2980,6 +3014,113 @@ mod element_paste_tests {
         let mut field = root.field_path_mut(SEATS).expect("seats");
         let mut block = field.as_block_mut().expect("block");
         assert_eq!(block.paste_element(0, &snapshot), Err(TagPasteError::Incompatible));
+    }
+
+    /// A parent element stored shorter than its layout (a truncated Halo 2
+    /// element) can end part-way through an inline array. The mutable view
+    /// clamps to the bytes present, as the read-only one does, instead of
+    /// slicing past the end.
+    #[test]
+    fn a_mutable_array_view_clamps_to_a_truncated_parent() {
+        let mut tag = TagFile::new("../definitions/halo3_mcc/model.json").expect("H3 model schema");
+        let name = tag
+            .root()
+            .fields()
+            .find(|f| f.field_type() == TagFieldType::Array)
+            .map(|f| crate::clean_field_name(f.name()).into_owned())
+            .expect("the model root has an inline array");
+        let stream = &mut tag.tag_stream;
+        let layout = &stream.layout;
+        let block = &mut stream.data;
+        let endian = block.endian;
+        let struct_data = block.elements.first_mut().expect("root element");
+        let first = layout.struct_layouts[struct_data.struct_index as usize].first_field_index as usize;
+        let field_index = (first..layout.fields.len())
+            .find(|&i| layout.fields[i].field_type == TagFieldType::Array)
+            .expect("the array's field index");
+        let start = struct_data.field_offset(layout, field_index);
+        // One byte of the array survives.
+        let struct_raw = &mut block.raw_data[0..start + 1];
+        let mut root = TagStructMut { layout, struct_data, struct_raw, endian };
+        let mut field = root.field_mut(&name).expect("the array field");
+        let mut array = field.as_array_mut().expect("a partly present array is still an array");
+        assert!(array.len() > 1, "the array must have more than one element to straddle");
+        assert!(array.element_mut(1).is_none(), "an absent element is None, not a panic");
+        let mut visited = 0;
+        array.for_each_element_mut(|_| visited += 1);
+        assert_eq!(visited, array.len());
+    }
+
+    /// A reference whose inline length word was cut off by a truncated
+    /// element cannot take a path: the classic writer would emit the path
+    /// with no length to find it by, so the setter refuses it.
+    #[test]
+    fn a_reference_whose_length_word_is_cut_off_refuses_a_path() {
+        let mut tag = TagFile::new("../definitions/halo3_mcc/model.json").expect("H3 model schema");
+        let stream = &mut tag.tag_stream;
+        let layout = &stream.layout;
+        let block = &mut stream.data;
+        let endian = block.endian;
+        let struct_data = block.elements.first_mut().expect("root element");
+        let first = layout.struct_layouts[struct_data.struct_index as usize].first_field_index as usize;
+        let field_index = (first..layout.fields.len())
+            .find(|&i| layout.fields[i].field_type == TagFieldType::TagReference)
+            .expect("the model root has a tag reference");
+        let name = crate::clean_field_name(layout.get_string(layout.fields[field_index].name_offset).unwrap_or_default()).into_owned();
+        let start = struct_data.field_offset(layout, field_index);
+        // The group survives; the length word does not.
+        let struct_raw = &mut block.raw_data[0..start + 4];
+        let mut root = TagStructMut { layout, struct_data, struct_raw, endian };
+        let mut field = root.field_mut(&name).expect("the reference field");
+        let value = TagFieldData::TagReference(crate::fields::TagReferenceData {
+            group_tag_and_name: Some((u32::from_be_bytes(*b"mode"), "objects\\x\\x".to_owned())),
+        });
+        assert!(matches!(field.set(value), Err(TagSetError::Absent)));
+    }
+
+    /// A flag bit whose field's bytes were cut off by a truncated element
+    /// says so rather than quietly doing nothing.
+    #[test]
+    fn setting_a_flag_whose_bytes_are_absent_is_an_error() {
+        let mut tag = TagFile::new("../definitions/halo3_mcc/model.json").expect("H3 model schema");
+        let stream = &mut tag.tag_stream;
+        let layout = &stream.layout;
+        let block = &mut stream.data;
+        let endian = block.endian;
+        let struct_data = block.elements.first_mut().expect("root element");
+        let first = layout.struct_layouts[struct_data.struct_index as usize].first_field_index as usize;
+        let field_index = (first..layout.fields.len())
+            .take_while(|&i| layout.fields[i].field_type != TagFieldType::Terminator)
+            .find(|&i| matches!(
+                layout.fields[i].field_type,
+                TagFieldType::ByteFlags | TagFieldType::WordFlags | TagFieldType::LongFlags,
+            ))
+            .expect("the model root has a flags field");
+        let name = crate::clean_field_name(layout.get_string(layout.fields[field_index].name_offset).unwrap_or_default()).into_owned();
+        let flag = field_option_names(layout, &layout.fields[field_index])
+            .next()
+            .expect("the flags field names a bit");
+        let start = struct_data.field_offset(layout, field_index);
+        let struct_raw = &mut block.raw_data[0..start];
+        let mut root = TagStructMut { layout, struct_data, struct_raw, endian };
+        let mut field = root.field_mut(&name).expect("the flags field");
+        let mut bit = field.flag_mut(flag).expect("the first bit");
+        assert!(matches!(bit.set(true), Err(TagSetError::Absent)));
+    }
+
+    /// A same-width integer is accepted whatever its value: a `qword` above
+    /// `i64::MAX` is the same eight bytes an `int64` field holds.
+    #[test]
+    fn a_qword_above_the_signed_range_sets_an_int64_field_bit_for_bit() {
+        let mut tag = TagFile::new("../definitions/halo3_mcc/bitmap.json").expect("H3 bitmap schema");
+        let mut root = tag.root_mut();
+        let mut field = root.field_mut("bitmaps").expect("bitmaps");
+        let mut block = field.as_block_mut().expect("a block");
+        block.add_element();
+        let mut image = block.element_mut(0).expect("the image");
+        let mut address = image.field_mut("runtime tag base address").expect("an int64 field");
+        address.set(TagFieldData::QwordInteger(u64::MAX)).expect("same width is accepted");
+        assert!(matches!(address.as_ref().value(), Some(TagFieldData::Int64Integer(-1))));
     }
 
     /// A named math field that exists with another type reads as missing,

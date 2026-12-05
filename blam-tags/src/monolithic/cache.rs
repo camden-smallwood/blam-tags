@@ -11,8 +11,9 @@
 //!   tag, sliced out of a `tags_N` partition.
 //! - [`MonolithicCache::read_tag`] — fully parsed [`TagFile`].
 //!
-//! Pageable-resource payloads (the `cache_N` partitions) aren't wired
-//! up yet — that's Phase 4.
+//! Pageable-resource payloads come from the `cache_N` partitions:
+//! [`MonolithicCache::read_tag`] hydrates each resource it can into the
+//! loose-tag shape. The `mreg` / `mtdp` chunks are not read.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -56,11 +57,12 @@ pub struct MonolithicCache {
     /// payloads).
     pub cache_heap: PartitionHeap,
     /// Lookup table from `(group_tag, name)` → entry index. Built
-    /// once at open.
-    by_group_and_name: HashMap<(u32, String), usize>,
-    /// LRU-shaped file-handle cache for partition blobs. Most reads
-    /// hit the same handful of `tags_N`s repeatedly; we keep them
-    /// open behind a mutex so the call-site stays `&self`.
+    /// once at open. Keyed by group, then name, so a lookup borrows the
+    /// name it is given instead of allocating a key.
+    by_group_and_name: HashMap<u32, HashMap<Box<str>, usize>>,
+    /// File-handle cache for partition blobs: every partition opened
+    /// stays open (there are few, and most reads hit the same handful
+    /// of `tags_N`s), behind a mutex so the call-site stays `&self`.
     partition_files: Mutex<HashMap<PartitionKey, BufReader<File>>>,
 }
 
@@ -78,6 +80,7 @@ impl MonolithicCache {
         let root = tag_cache_dir.as_ref().to_path_buf();
         let index_path = root.join("blob_index.dat");
         let file = File::open(&index_path)?;
+        let file_len = file.metadata()?.len();
         let mut reader = BufReader::with_capacity(256 * 1024, file);
 
         let mut session_guid = [0u8; 16];
@@ -92,6 +95,10 @@ impl MonolithicCache {
             });
         }
 
+        // A partial copy of the index must fail here, naming the chunk,
+        // rather than running the walk into a bare end-of-file error.
+        let tgin_end = crate::io::bounded_chunk_end(tgin.payload_start, tgin.payload_size, file_len, "tgin")?;
+
         let mut tag_index: Option<TagFileIndex> = None;
         let mut tag_heap: Option<PartitionHeap> = None;
         let mut cache_heap: Option<PartitionHeap> = None;
@@ -99,7 +106,7 @@ impl MonolithicCache {
 
         walk_tgin(
             &mut reader,
-            tgin.payload_end(),
+            tgin_end,
             0,
             &mut tag_index,
             &mut tag_heap,
@@ -125,9 +132,9 @@ impl MonolithicCache {
         })?;
 
         // Build (group, name) → index lookup.
-        let mut by_group_and_name = HashMap::with_capacity(tag_index.entries.len());
+        let mut by_group_and_name: HashMap<u32, HashMap<Box<str>, usize>> = HashMap::new();
         for (i, entry) in tag_index.entries.iter().enumerate() {
-            by_group_and_name.insert((entry.group_tag, entry.name.clone()), i);
+            by_group_and_name.entry(entry.group_tag).or_default().insert(entry.name.as_str().into(), i);
         }
 
         Ok(Self {
@@ -160,7 +167,7 @@ impl MonolithicCache {
     /// Look up a tag entry by `(group_tag, name)`. Group tag is the
     /// BE-packed `u32` form (e.g. `u32::from_be_bytes(*b"bipd")`).
     pub fn find_tag(&self, group_tag: u32, name: &str) -> Option<&TagFileEntry> {
-        let i = self.by_group_and_name.get(&(group_tag, name.to_string()))?;
+        let i = self.by_group_and_name.get(&group_tag)?.get(name)?;
         Some(&self.tag_index.entries[*i])
     }
 
@@ -279,9 +286,9 @@ impl MonolithicCache {
         self.read_tag(entry)
     }
 
-    /// Read a byte range from a `cache_N` partition. Used by Phase 4
-    /// pageable-resource handling; exposed early so callers can probe
-    /// resource layout.
+    /// Read a byte range from a `cache_N` partition: the resource
+    /// payloads [`Self::read_tag`] hydrates, also exposed so callers can
+    /// probe resource layout.
     pub fn read_cache_bytes(
         &self,
         block: PartitionBlock,
@@ -308,7 +315,12 @@ impl MonolithicCache {
         let reader = match handles.get_mut(&key) {
             Some(r) => r,
             None => {
-                let file = File::open(&path)?;
+                // Name the partition: a cache copied without its large
+                // `cache_N` blobs otherwise fails every bitmap and geometry
+                // tag with a bare "No such file or directory".
+                let file = File::open(&path).map_err(|error| {
+                    std::io::Error::new(error.kind(), format!("partition {}: {error}", path.display()))
+                })?;
                 handles.insert(key, BufReader::with_capacity(64 * 1024, file));
                 handles.get_mut(&key).unwrap()
             }
@@ -344,11 +356,14 @@ fn keep_hydrate_failure(
 /// bytes (4 BE signature + 4 BE version + 4 BE size).
 fn actual_tag_size(bytes: &[u8], group_tag: u32) -> Result<usize, TagReadError> {
     const HEADER_SIZE: usize = 64;
+    // A block too short for the file header is a short read, said as one:
+    // no signature was read, so none can be reported as wrong.
     if bytes.len() < HEADER_SIZE {
-        return Err(TagReadError::BadChunkSignature {
-            offset: 0,
-            expected: *b"BLAM",
-            got: [0; 4],
+        return Err(TagReadError::ChunkSizeMismatch {
+            chunk: "monolithic tag header",
+            started_at: 0,
+            ended_at: bytes.len() as u64,
+            expected_end: HEADER_SIZE as u64,
         });
     }
 
@@ -554,10 +569,26 @@ fn slice_or_revert(cache_bytes: &[u8], offset: u32, size: u32) -> Result<&[u8], 
     Ok(&cache_bytes[off..end])
 }
 
+/// The chunk name an extent error reports: the known `tgin` children by
+/// signature, anything else generically.
+fn tgin_chunk_name(signature: u32) -> &'static str {
+    match &signature.to_be_bytes() {
+        b"mtfi" => "mtfi",
+        b"mtag" => "mtag",
+        b"indx" => "indx",
+        b"tags" => "tags",
+        b"cash" => "cash",
+        b"blok" => "blok",
+        b"mtdp" => "mtdp",
+        b"mreg" => "mreg",
+        _ => "tgin child",
+    }
+}
+
 /// Internal: recursive walk of `tgin → mtfi → mtag → {indx, tags,
 /// cash, blok}`. Unknown / unhandled chunks (`id#6`, `mtdp`, `mreg`)
-/// are skipped at this layer; `mreg` will be wired up in Phase 4
-/// once we plumb embedded layouts through.
+/// are skipped at this layer; `mreg` would need embedded layouts
+/// plumbed through to be read.
 fn walk_tgin<R: Read + Seek>(
     reader: &mut std::io::BufReader<R>,
     end: u64,
@@ -572,6 +603,11 @@ fn walk_tgin<R: Read + Seek>(
     }
     while reader.stream_position()? < end {
         let chunk = MonolithicChunk::read(reader)?;
+        // Every chunk must sit inside its parent: an oversized unknown chunk
+        // would otherwise skip past the siblings after it (which then read
+        // as missing), and an oversized container would claim its parent's
+        // siblings as its own children.
+        crate::io::bounded_chunk_end(chunk.payload_start, chunk.payload_size, end, tgin_chunk_name(chunk.signature))?;
         match &chunk.signature.to_be_bytes() {
             b"mtfi" | b"mtag" => {
                 walk_tgin(reader, chunk.payload_end(), depth + 1, tag_index, tag_heap, cache_heap, tag_blocks)?;
@@ -755,6 +791,35 @@ mod malformed {
         assert!(cache.tag_blocks.partitions.len() <= 1, "{} slots built", cache.tag_blocks.partitions.len());
     }
 
+    /// An unknown chunk claiming more bytes than its parent holds, placed
+    /// before the index: the walk must name the overrun instead of skipping
+    /// past `indx` and reporting it missing.
+    #[test]
+    fn an_oversized_unknown_chunk_is_refused_rather_than_hiding_its_siblings() {
+        let mut unknown = b"mtdp".to_vec();
+        unknown.extend_from_slice(&0u32.to_be_bytes());
+        unknown.extend_from_slice(&0x0100_0000u32.to_be_bytes());
+        let mut children = vec![unknown];
+        children.extend(minimal());
+        let (cache, dir) = open("oversized-unknown", &blob_index(&children));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(cache, Err(TagReadError::SizeExceedsInput { .. })), "{:?}", cache.err());
+    }
+
+    /// A `tgin` claiming more than the file holds (a partial copy).
+    #[test]
+    fn a_truncated_index_file_names_the_overrun() {
+        let mut bytes = blob_index(&minimal());
+        bytes.truncate(bytes.len() - 8);
+        let (cache, dir) = open("truncated-tgin", &bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(cache, Err(TagReadError::SizeExceedsInput { chunk: "tgin", .. })),
+            "{:?}",
+            cache.err()
+        );
+    }
+
     /// Container chunks nested a hundred thousand deep, twelve bytes each.
     #[test]
     fn containers_nested_past_any_real_cache_are_refused() {
@@ -874,6 +939,23 @@ mod malformed {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(huge, Err(TagReadError::SizeExceedsInput { .. })), "{:?}", huge.err());
         assert_eq!(fits.expect("in range").len(), 32);
+    }
+}
+
+#[cfg(test)]
+mod tag_size_tests {
+    use super::actual_tag_size;
+    use crate::error::TagReadError;
+
+    /// A partition block shorter than the file header is reported as short,
+    /// not as a `BLAM` signature that was never read.
+    #[test]
+    fn a_block_shorter_than_the_header_is_a_short_read() {
+        let outcome = actual_tag_size(&[0u8; 10], 0);
+        assert!(
+            matches!(outcome, Err(TagReadError::ChunkSizeMismatch { ended_at: 10, expected_end: 64, .. })),
+            "{outcome:?}"
+        );
     }
 }
 

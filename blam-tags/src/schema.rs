@@ -357,15 +357,7 @@ fn parse_group_tag(s: &str) -> Result<u32, TagSchemaError> {
 }
 
 fn parse_guid(s: &str) -> Result<[u8; 16], TagSchemaError> {
-    if s.len() != 32 {
-        return Err(TagSchemaError::BadGuid(s.to_owned()));
-    }
-    let mut out = [0u8; 16];
-    for i in 0..16 {
-        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
-            .map_err(|_| TagSchemaError::BadGuid(s.to_owned()))?;
-    }
-    Ok(out)
+    crate::io::parse_guid_hex(s).ok_or_else(|| TagSchemaError::BadGuid(s.to_owned()))
 }
 
 /// Group-level metadata extracted from a schema JSON file. Not part
@@ -641,7 +633,14 @@ fn fold_template_bases(schema: &mut TagSchema, defs_dir: &Path) {
             }
             let qualifier = ancestor.tag.clone();
             let renames = qualify_colliding_definitions(schema, &mut ancestor, &qualifier);
-            let root_struct = &ancestor.structs[&root_struct_name];
+            // The root struct itself can be re-keyed when the schema already
+            // holds a different struct under its name; follow its renames
+            // rather than indexing by the old name.
+            let root_struct_name = renames
+                .iter()
+                .filter(|(kind, _, _)| *kind == RegistryKind::Struct)
+                .fold(root_struct_name, |name, (_, old, new)| if *old == name { new.clone() } else { name });
+            let Some(root_struct) = ancestor.structs.get(&root_struct_name) else { continue };
             base_size = base_size.saturating_add(root_struct.size);
             // Renamed per ancestor, before joining the accumulated prefix: two
             // ancestors' rename maps are keyed by the same names, so a second
@@ -1062,7 +1061,12 @@ fn build_layout_from_schema(
     for (name, resource) in &schema.resources {
         resource_layouts.push(TagResourceLayout {
             name_offset: strings.intern(definition_display_name(name)),
-            unknown: resource.flags as u32,
+            // The layout stores the flags in 32 bits; a wider value is a
+            // malformed definition, not something to truncate quietly.
+            unknown: u32::try_from(resource.flags).map_err(|_| TagSchemaError::BadFieldDefinition {
+                field: name.clone(),
+                ty: format!("pageable_resource flags {:#x}", resource.flags),
+            })?,
             struct_index: resolve_struct_name(&resource.struct_name)?,
         });
     }
@@ -1214,14 +1218,17 @@ fn build_layout_from_schema(
 
     // Classic Halo 2 inline-struct tags (0 = no on-disk header), parallel
     // to struct_layouts order.
+    // A tag that does not parse is refused rather than read as 0: 0 means
+    // "no header", and the classic reader would then miss the struct's
+    // 16-byte header and read every later field from the wrong place.
     let struct_tags: Vec<u32> = schema
         .structs
         .values()
         .map(|s| match &s.tag {
-            Some(t) => crate::fields::parse_group_tag(t).unwrap_or(0),
-            None => 0,
+            Some(t) => crate::fields::parse_group_tag(t).ok_or_else(|| TagSchemaError::BadGroupTag(t.clone())),
+            None => Ok(0),
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     // Classic Halo 2 per-version struct variant table, parallel to
     // struct_layouts order. `Some(v)` only for a base (multi-version)
@@ -1332,35 +1339,49 @@ fn build_layout_from_schema(
 
     // Cross-check computed sizes against the schema's stated sizes.
     // If declared > computed and this struct has tmpl customs, apply
-    // their expansion (Reach-style: parent-chain inlined here) and
-    // recompute. If declared still doesn't match — or we're > declared
-    // — it's a genuine mismatch.
-    for (i, (name, struct_schema)) in schema.structs.iter().enumerate() {
-        let computed = result.struct_layouts[i].size;
-        let declared = struct_schema.size as usize;
-        if computed == declared {
+    // their expansion (Reach-style: parent-chain inlined here). Every
+    // struct is then sized again, not only the one holding the hole: a
+    // struct that holds it inline (a `struct` field, an `array` of it)
+    // cached its size in the first pass and would keep the short one.
+    // If declared still doesn't match -- or we're > declared -- it's a
+    // genuine mismatch.
+    let mut expanded_any = false;
+    for (i, struct_schema) in schema.structs.values().enumerate() {
+        if result.struct_layouts[i].size >= struct_schema.size as usize {
             continue;
         }
-        if computed < declared {
-            // Try tmpl expansion for this struct's fields.
-            let first = result.struct_layouts[i].first_field_index as usize;
-            let mut field_idx = first;
-            let mut applied = 0usize;
-            while result.fields[field_idx].field_type != TagFieldType::Terminator {
-                if let Some(&(_, exp)) = tmpl_expansions.iter().find(|&&(fi, _)| fi == field_idx) {
-                    result.fields[field_idx].definition = exp;
-                    applied += exp as usize;
-                }
-                field_idx += 1;
+        let first = result.struct_layouts[i].first_field_index as usize;
+        let mut field_idx = first;
+        while result.fields[field_idx].field_type != TagFieldType::Terminator {
+            if let Some(&(_, exp)) = tmpl_expansions.iter().find(|&&(fi, _)| fi == field_idx) {
+                result.fields[field_idx].definition = exp;
+                expanded_any |= exp > 0;
             }
-            if applied > 0 {
-                // Reset the struct's size so compute_struct_layout runs again.
-                result.struct_layouts[i].size = 0;
-                result.compute_struct_layout(i);
-            }
+            field_idx += 1;
         }
+    }
+    if expanded_any {
+        for layout in &mut result.struct_layouts {
+            layout.size = 0;
+        }
+        for i in 0..result.struct_layouts.len() {
+            result.compute_struct_layout(i);
+        }
+    }
+    // A hole's recorded size is the width it really took: an expansion is
+    // applied only where the owning struct fell short of its declared size,
+    // so a hole in a struct that already matched stays zero bytes wide.
+    let hole_widths: Vec<u32> = result
+        .tmpl_holes
+        .iter()
+        .map(|hole| result.fields.get(hole.field_index as usize).map_or(0, |field| field.definition))
+        .collect();
+    for (hole, width) in result.tmpl_holes.iter_mut().zip(hole_widths) {
+        hole.size = width;
+    }
+    for (i, (name, struct_schema)) in schema.structs.iter().enumerate() {
         let computed = result.struct_layouts[i].size;
-        if computed != declared {
+        if computed != struct_schema.size as usize {
             return Err(TagSchemaError::StructSizeMismatch {
                 name: name.clone(),
                 schema: struct_schema.size,
@@ -1392,6 +1413,14 @@ fn build_layout_from_schema(
     Ok(result)
 }
 
+/// Whether `defs_dir` holds a classic game's definitions (Halo CE or Halo 2),
+/// whose tags are read and written without a `blay`.
+fn is_classic_game(defs_dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(defs_dir.join("_meta.json")) else { return false };
+    let Ok(meta): Result<serde_json::Value, _> = serde_json::from_slice(&bytes) else { return false };
+    matches!(meta.get("game").and_then(|value| value.as_str()), Some("haloce_mcc") | Some("halo2_mcc"))
+}
+
 /// Which `blay` payload version the engine of this profile writes.
 ///
 /// Not in the schema — it is a constant in each engine's layout writer
@@ -1405,14 +1434,6 @@ fn build_layout_from_schema(
 /// this importer emitted for every group before, every engine from Halo 3 on
 /// reads it, and the two differ only in whether `stv4`'s per-struct version
 /// field is present.
-/// Whether `defs_dir` holds a classic game's definitions (Halo CE or Halo 2),
-/// whose tags are read and written without a `blay`.
-fn is_classic_game(defs_dir: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(defs_dir.join("_meta.json")) else { return false };
-    let Ok(meta): Result<serde_json::Value, _> = serde_json::from_slice(&bytes) else { return false };
-    matches!(meta.get("game").and_then(|value| value.as_str()), Some("haloce_mcc") | Some("halo2_mcc"))
-}
-
 fn persist_layout_version(defs_dir: &Path) -> u32 {
     let Ok(bytes) = std::fs::read(defs_dir.join("_meta.json")) else { return 3 };
     let Ok(meta): Result<serde_json::Value, _> = serde_json::from_slice(&bytes) else { return 3 };
@@ -2159,6 +2180,48 @@ const ENGINE_INTEROP_NAME: &str = "blah";
 mod tests {
     use super::*;
     use crate::layout::TagLayout;
+
+    /// A `tmpl` hole reports the width it really takes in the layout, after
+    /// the engine-order re-emit as well as before it.
+    #[test]
+    fn a_template_holes_size_is_the_width_its_field_takes() {
+        for (game, group) in [("haloreach_mcc", "particle"), ("halo4_mcc", "particle"), ("halo3_mcc", "particle")] {
+            let layout = TagLayout::from_json(format!("../definitions/{game}/{group}.json")).unwrap();
+            for hole in &layout.tmpl_holes {
+                assert_eq!(
+                    hole.size,
+                    layout.fields[hole.field_index as usize].definition,
+                    "{game}/{group}: hole at field {}",
+                    hole.field_index
+                );
+            }
+        }
+    }
+
+    /// A classic struct tag that cannot be a group tag is refused. Read as 0
+    /// it meant "no header", and the reader then took the struct's 16-byte
+    /// header for its first fields.
+    #[test]
+    fn a_malformed_classic_struct_tag_is_refused_rather_than_read_as_no_header() {
+        let path = Path::new("../definitions/halo2_mcc/biped.json");
+        let defs_dir = path.parent().expect("definitions folder");
+        let mut schema: TagSchema =
+            serde_json::from_slice(&std::fs::read(path).expect("H2 biped definition")).expect("schema JSON");
+        merge_parent_schemas(&mut schema, defs_dir);
+        fold_template_bases(&mut schema, defs_dir);
+        assert!(build_layout_from_schema(&schema, defs_dir).is_ok(), "the untouched schema builds");
+
+        let tagged = schema
+            .structs
+            .values_mut()
+            .find(|s| s.tag.is_some())
+            .expect("a Halo 2 struct with a classic tag");
+        tagged.tag = Some("too long".to_owned());
+        assert!(matches!(
+            build_layout_from_schema(&schema, defs_dir),
+            Err(TagSchemaError::BadGroupTag(tag)) if tag == "too long"
+        ));
+    }
 
     /// The size and field list a group's `tmpl` template struct comes out with,
     /// plus the width the `tmpl` custom that introduces it occupies.

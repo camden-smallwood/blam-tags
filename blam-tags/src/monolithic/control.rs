@@ -69,6 +69,9 @@ pub struct ControlReadTally {
     /// the corpus; counted so a build that has one says so instead of writing a
     /// silent zero.
     pub skipped: usize,
+    /// Values read but refused by the target field (a width or type the
+    /// target does not take). Counted for the same reason as `skipped`.
+    pub set_failed: usize,
 }
 
 /// Copy one struct out of the control data into `target`.
@@ -107,26 +110,27 @@ fn read_struct_at(
         .ok_or(ControlReadError::OutOfRange { at, size, available: here.len() })?;
     tally.structs += 1;
 
-    // Scalars first, straight off the raw bytes in the source's order. A view
-    // with no sub-chunk tree reads exactly the fields that live in the bytes
-    // and returns nothing for the ones that do not, which is the split this
-    // needs anyway.
-    let names: Vec<String> = target.as_ref().field_names().map(str::to_owned).collect();
-    // Each value is paired with its name's index rather than a second copy of
-    // the name: this runs for every element of every block.
+    // Scalars first, straight off the raw bytes in the source's order (the
+    // control image is always big-endian). The view keeps the target's own
+    // sub-chunk tree, so a sub-chunk field reads back the target's freshly
+    // defaulted value and is set to itself; the fields that do not live in
+    // the bytes are filled from their addresses below.
+    //
+    // Fields are addressed by position, never by name: a struct can declare
+    // two fields with the same clean name, and a name lookup finds the first
+    // for both, reading it twice and writing the second's value over it.
     let values: Vec<(usize, crate::fields::TagFieldData)> = {
-        let view = target.as_ref().over_raw(raw);
-        names
-            .iter()
+        let view = target.as_ref().over_raw(raw, crate::io::Endian::Be);
+        view.fields()
             .enumerate()
-            .filter_map(|(index, name)| {
-                view.field(name).and_then(|field| field.value()).map(|value| (index, value))
-            })
+            .filter_map(|(ordinal, field)| field.value().map(|value| (ordinal, value)))
             .collect()
     };
-    for (index, value) in values {
-        if let Some(mut field) = target.field_mut(&names[index]) {
-            let _ = field.set(value);
+    for (ordinal, value) in values {
+        if let Some(mut field) = target.field_at_mut(ordinal)
+            && field.set(value).is_err()
+        {
+            tally.set_failed += 1;
         }
     }
 
@@ -139,16 +143,26 @@ fn read_struct_at(
     // pass -- an element's size and a block's limit included -- so the loop
     // below never goes back to the definition for the n-th field, which made
     // every struct quadratic in its field count.
+    //
+    // Each field also gets its position among the non-padding fields, which
+    // is how `field_at_mut` addresses it (see the scalar pass for why not by
+    // name). Padding never needs one: it has no value to fill.
+    let mut next_ordinal = 0usize;
     let declared: Vec<_> = target
         .as_ref()
         .definition()
         .fields()
         .map(|field| {
+            let ordinal = next_ordinal;
+            if !field.is_padding() {
+                next_ordinal += 1;
+            }
             // The declared name carries the schema's own markers -- a trailing
-            // `*`, a `{alias}`, a `!` -- and a lookup wants the name a reader
+            // `*`, a `{alias}`, a `!` -- and an error wants the name a reader
             // sees.
             (
                 crate::field_name::clean_field_name(field.name()).into_owned(),
+                ordinal,
                 field.offset() as usize,
                 field.field_type(),
                 field
@@ -158,7 +172,7 @@ fn read_struct_at(
             )
         })
         .collect();
-    for (name, offset, field_type, block_shape, array_element_size) in declared {
+    for (name, ordinal, offset, field_type, block_shape, array_element_size) in declared {
         match field_type {
             TagFieldType::Block => {
                 let Some((element_size, limit)) = block_shape else { continue };
@@ -175,7 +189,7 @@ fn read_struct_at(
                 }
                 let elements = buffer_for(address, control, primary)?;
                 let base = address.offset() as usize;
-                let Some(mut field) = target.field_mut(name) else { continue };
+                let Some(mut field) = target.field_at_mut(ordinal) else { continue };
                 let Some(mut block) = field.as_block_mut() else { continue };
                 block.clear();
                 for element in 0..count as usize {
@@ -194,13 +208,13 @@ fn read_struct_at(
                 }
             }
             TagFieldType::Struct => {
-                let Some(mut field) = target.field_mut(&name) else { continue };
+                let Some(mut field) = target.field_at_mut(ordinal) else { continue };
                 let Some(mut nested) = field.as_struct_mut() else { continue };
                 read_struct_at(control, primary, here, at + offset, &mut nested, tally, depth + 1)?;
             }
             TagFieldType::Array => {
                 let Some(element_size) = array_element_size else { continue };
-                let Some(mut field) = target.field_mut(&name) else { continue };
+                let Some(mut field) = target.field_at_mut(ordinal) else { continue };
                 let Some(mut array) = field.as_array_mut() else { continue };
                 for element in 0..array.len() {
                     let Some(mut element_target) = array.element_mut(element) else { continue };
@@ -232,8 +246,10 @@ fn read_struct_at(
                         .to_vec()
                 };
                 tally.data_bytes += bytes.len();
-                if let Some(mut field) = target.field_mut(&name) {
-                    let _ = field.set(crate::fields::TagFieldData::Data(bytes));
+                if let Some(mut field) = target.field_at_mut(ordinal)
+                    && field.set(crate::fields::TagFieldData::Data(bytes)).is_err()
+                {
+                    tally.set_failed += 1;
                 }
             }
             // Nothing in the observed corpus, and a wrong guess would be worse

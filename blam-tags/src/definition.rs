@@ -172,7 +172,9 @@ impl<'a> TagFieldDefinition<'a> {
         self.field_index
     }
 
-    /// Bytes this field occupies in its containing struct's raw region.
+    /// Bytes this field's *type* occupies in its containing struct's raw
+    /// region. 0 for `pad`, `skip` and `custom`, whose width lives in the
+    /// field's own definition slot ([`crate::layout::TagFieldLayout::byte_width`]).
     ///
     /// Read from the field *type* table rather than inferred from the type
     /// name, so `long integer` and `dword integer` — the same four bytes under

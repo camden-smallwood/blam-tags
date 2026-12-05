@@ -62,6 +62,10 @@ pub struct ResolvedAnimation {
     /// its JMA export needs [`halo_bone_reorientation`]. Every other game leaves
     /// this `false`.
     pub campaign_evolved: bool,
+    /// What resolving the inputs could not load but did without: a
+    /// referenced render_model that is missing or will not parse, in which
+    /// case the rest pose comes from the jmad's own node data.
+    pub warnings: Vec<String>,
 }
 
 /// Extract every animation in `input` to `<out_dir>/<actor_name>/animations/`.
@@ -120,7 +124,7 @@ pub fn animations_to_dir(
     let graph = AnimationGraph::from_tag(jmad_tag);
 
     let dir = out_dir.join(actor_name).join("animations");
-    let mut summary = AnimSummary::default();
+    let mut summary = AnimSummary { warnings: resolved.warnings, ..AnimSummary::default() };
     let mut seen: HashMap<PathBuf, ()> = HashMap::new();
 
     for group in animation.iter() {
@@ -138,7 +142,7 @@ pub fn animations_to_dir(
 
         let filename = anim_filename(group.name.as_deref(), group.index, jma_extension_for(group));
         let dest = dir.join(&filename);
-        if seen.insert(dest.clone(), ()).is_some() {
+        if seen.insert(super::output_collision_key(&dest), ()).is_some() {
             summary.warnings.push(format!(
                 "skipped '{}' — output path collides with an earlier animation: {}",
                 display_name(group),
@@ -148,7 +152,17 @@ pub fn animations_to_dir(
             continue;
         }
 
-        let clip = group.decode()?;
+        // One animation whose codec will not decode is a note, like a
+        // composite one above: the rest of the graph still exports, and the
+        // summary says which animation was skipped and why.
+        let clip = match group.decode() {
+            Ok(clip) => clip,
+            Err(error) => {
+                summary.skipped += 1;
+                summary.warnings.push(format!("skipped '{}' — {error}", display_name(group)));
+                continue;
+            }
+        };
         write_group_jma(
             group, &clip, &animation, &graph, &skeleton, &defaults, reorient.as_deref(),
             actor_name, &dest, version,
@@ -198,10 +212,11 @@ fn ce_animations_to_dir(
         let name = group
             .name
             .clone()
+            .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("anim_{}", group.index));
-        let filename = format!("{}.{}", sanitize(&name), kind.extension());
+        let filename = anim_filename(group.name.as_deref(), group.index, kind.extension());
         let dest = dir.join(&filename);
-        if seen.insert(dest.clone(), ()).is_some() {
+        if seen.insert(super::output_collision_key(&dest), ()).is_some() {
             summary.warnings.push(format!(
                 "skipped '{name}' — output path collides with an earlier animation: {}",
                 dest.display(),
@@ -233,6 +248,7 @@ pub fn resolve_animation_inputs(
             jmad: None,
             render_model: None,
             campaign_evolved: false,
+            warnings: Vec::new(),
         }),
         b"hlmt" => resolve_from_model(input, resolver),
         _ => {
@@ -275,10 +291,20 @@ fn resolve_from_model(
     // render_model — the tag-intrinsic signal that the rig is MetaHuman-convention.
     let campaign_evolved = render_ref.is_none() && skel_ref.is_some();
 
+    let mut warnings = Vec::new();
     let render_model = match render_ref {
-        Some(render_rel) => {
-            Some(resolver.resolve(&render_rel, "render_model", u32::from_be_bytes(*b"mode"))?)
-        }
+        // A render_model that does not load is the case the jmad's
+        // `additional node data` fallback exists for: export with that rest
+        // pose and say so, as a missing skeleton_model is tolerated below.
+        Some(render_rel) => match resolver.resolve(&render_rel, "render_model", u32::from_be_bytes(*b"mode")) {
+            Ok(render_model) => Some(render_model),
+            Err(error) => {
+                warnings.push(format!(
+                    "render model `{render_rel}` did not load ({error}); the rest pose comes from the animation graph's own node data"
+                ));
+                None
+            }
+        },
         // CE has no render_model; use the skeleton_model rest pose if present.
         // Tolerant (`.ok()`): a missing skel is just no overlay, not a failure.
         None => skel_ref
@@ -289,6 +315,7 @@ fn resolve_from_model(
         jmad: Some(jmad),
         render_model,
         campaign_evolved,
+        warnings,
     })
 }
 
@@ -746,8 +773,11 @@ pub fn write_ce_group_jma(
 
 /// `<sanitized_name_or_anim_index>.<ext>` for an animation group.
 fn anim_filename(name: Option<&str>, index: usize, ext: &str) -> String {
+    // An empty name (a Halo CE `string32` reads back as `Some("")`) or one
+    // with nothing usable left falls back like a missing one, rather than
+    // writing `.JMA`.
     let base = name
-        .map(sanitize)
+        .and_then(super::sanitize_file_stem)
         .unwrap_or_else(|| format!("anim_{index}"));
     format!("{base}.{ext}")
 }
@@ -767,14 +797,7 @@ fn display_name(group: &AnimationGroup<'_>) -> String {
 /// with a space and keeps underscores. Only genuinely path-/filename-illegal
 /// characters are scrubbed to `_`.
 pub fn sanitize(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            ':' => ' ',
-            '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect()
+    super::sanitize_file_stem(name).unwrap_or_else(|| "_".to_owned())
 }
 
 fn ensure_parent_dir(path: &Path) -> Result<(), ExtractError> {
@@ -786,4 +809,19 @@ fn ensure_parent_dir(path: &Path) -> Result<(), ExtractError> {
     }
     fs::create_dir_all(parent)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::anim_filename;
+
+    /// An empty animation name (a Halo CE `string32` reads back as `Some("")`)
+    /// gets the generated name, not a hidden `.JMA` with no stem.
+    #[test]
+    fn an_empty_animation_name_falls_back_to_a_generated_one() {
+        assert_eq!(anim_filename(Some(""), 3, "JMA"), "anim_3.JMA");
+        assert_eq!(anim_filename(Some(".."), 4, "JMM"), "anim_4.JMM");
+        assert_eq!(anim_filename(None, 5, "JMO"), "anim_5.JMO");
+        assert_eq!(anim_filename(Some("idle:var1"), 6, "JMA"), "idle var1.JMA");
+    }
 }

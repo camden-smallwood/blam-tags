@@ -343,7 +343,8 @@ impl TagFieldType {
 /// A null reference (payload shorter than the 4-byte group tag) is
 /// represented as `None`; a resolved reference is `Some((group_tag,
 /// path))`, where `path` is the UTF-8 tag path relative to the tag
-/// root. No explicit terminator — the path fills the rest of the chunk.
+/// root. On disk the payload is the group (in the file's byte order), the
+/// path, and a NUL; the NUL is stripped from the path held here.
 #[derive(Debug)]
 pub struct TagReferenceData {
     pub group_tag_and_name: Option<(u32, String)>,
@@ -433,11 +434,21 @@ impl ApiInteropData {
     /// Reset pattern BCS writes on save: `{ descriptor=0,
     /// address=UINT_MAX, definition_address=0 }`. 12 bytes, LE.
     pub fn reset() -> Self {
+        Self { raw: Self::reset_bytes(Endian::Le), endian: Endian::Le }
+    }
+
+    /// The bytes of [`Self::reset`] in `endian`: the one pattern every new
+    /// interop value starts from, whether a converter resets it or a new tag,
+    /// element or resource payload is built with it.
+    pub fn reset_bytes(endian: Endian) -> Vec<u8> {
         let mut raw = Vec::with_capacity(12);
-        raw.extend_from_slice(&0u32.to_le_bytes());
-        raw.extend_from_slice(&u32::MAX.to_le_bytes());
-        raw.extend_from_slice(&0u32.to_le_bytes());
-        Self { raw, endian: Endian::Le }
+        for word in [0u32, u32::MAX, 0] {
+            raw.extend_from_slice(&match endian {
+                Endian::Le => word.to_le_bytes(),
+                Endian::Be => word.to_be_bytes(),
+            });
+        }
+        raw
     }
 
     /// `descriptor` field (u32 at offset 0), if the payload has the
@@ -507,7 +518,8 @@ impl StringIdData {
 /// navigated via the raw-data + sub-chunks tree directly, since
 /// materializing them here would duplicate subtree storage.
 /// `deserialize_field` returns `None` for container / pad / skip /
-/// explanation / terminator / api_interop / vertex_buffer fields.
+/// explanation / terminator / vertex_buffer fields; an api_interop field
+/// reads as [`TagFieldData::ApiInterop`].
 ///
 /// **Enum and flags variants** carry the raw integer *and* resolved
 /// name(s). Names are informational only — `serialize_field` writes
@@ -909,7 +921,28 @@ pub(crate) fn encode_null_padded_string(s: &str, dest: &mut [u8]) {
 
 /// Validate the declared list before indexing or iterating it. Malformed
 /// layouts can overflow `first + count`, or claim billions of missing names.
+///
+/// Only an enum or a plain flags field names a string list. The block-shaped
+/// relatives -- `*_block_flags`, `*_block_index` -- put a *block* index in the
+/// same slot, and their options are that block's elements at runtime, which
+/// a layout cannot know. Reading `string_lists` at a block index returns
+/// whichever list happens to sit there: `manual bsp flags` came back with
+/// the fifteen options of `scenario_type_enum`, and a cross-game comparison
+/// that pairs options by name then reported every one of them lost. Every
+/// name lookup comes through here, so the guard is here once.
 pub(crate) fn checked_string_list_offsets<'a>(layout: &'a TagLayout, field: &TagFieldLayout) -> Option<&'a [u32]> {
+    let names_a_string_list = matches!(
+        field.field_type,
+        TagFieldType::CharEnum
+            | TagFieldType::ShortEnum
+            | TagFieldType::LongEnum
+            | TagFieldType::LongFlags
+            | TagFieldType::WordFlags
+            | TagFieldType::ByteFlags,
+    );
+    if !names_a_string_list {
+        return None;
+    }
     let list = layout.string_lists.get(field.definition as usize)?;
     layout.string_offsets.get(list.first as usize..)?.get(..list.count as usize)
 }
@@ -1087,26 +1120,8 @@ pub(crate) fn field_option_names<'a>(
     layout: &'a TagLayout,
     field: &TagFieldLayout,
 ) -> impl Iterator<Item = &'a str> + 'a {
-    // Only an enum or a plain flags field names a string list. The block-shaped
-    // relatives — `*_block_flags`, `*_block_index` — put a *block* index in the
-    // same slot, and their options are that block's elements at runtime, which
-    // a layout cannot know. Reading `string_lists` at a block index returns
-    // whichever list happens to sit there: `manual bsp flags` came back with
-    // the fifteen options of `scenario_type_enum`, and a cross-game comparison
-    // that pairs options by name then reported every one of them lost.
-    let names_a_string_list = matches!(
-        field.field_type,
-        TagFieldType::CharEnum
-            | TagFieldType::ShortEnum
-            | TagFieldType::LongEnum
-            | TagFieldType::LongFlags
-            | TagFieldType::WordFlags
-            | TagFieldType::ByteFlags,
-    );
-    let offsets = names_a_string_list
-        .then(|| checked_string_list_offsets(layout, field))
-        .flatten()
-        .unwrap_or_default();
+    // Block-shaped fields name no list; `checked_string_list_offsets` says why.
+    let offsets = checked_string_list_offsets(layout, field).unwrap_or_default();
     offsets.iter().map(|&offset| layout.get_string(offset).unwrap_or(""))
 }
 
@@ -1149,8 +1164,8 @@ fn resolve_flag_names(
 ///
 /// Returns `None` for field types that don't carry a value
 /// (pad/skip/explanation/terminator, container types handled via
-/// sub-chunks navigation, and the not-yet-modeled api_interop /
-/// vertex_buffer). Container fields live in the sub-chunks tree
+/// sub-chunks navigation, and the not-yet-modeled vertex_buffer).
+/// Container fields live in the sub-chunks tree
 /// already — the caller walks them directly.
 pub(crate) fn deserialize_field(
     layout: &TagLayout,
@@ -1172,7 +1187,7 @@ pub(crate) fn deserialize_field(
     // on-disk tail is genuinely absent; a consumer's `unwrap_or(default)`
     // then yields the same value the engine's zero-fill would. CE is
     // unaffected (headerless — element size always equals the schema).
-    let declared = layout.field_types.get(field.type_index as usize).map_or(0, |t| t.size as usize);
+    let declared = field.byte_width(layout);
     let need = declared.max(field.field_type.inline_width().unwrap_or(0));
     if offset.checked_add(need).is_none_or(|end| end > raw_struct.len()) {
         return None;
@@ -1363,8 +1378,8 @@ pub(crate) fn deserialize_field(
             upper: read_f32(raw_struct, offset + 4, endian),
         })),
 
-        // Custom: variable-size opaque bytes. Size comes from the
-        // field_type's declared `size`.
+        // Custom: variable-size opaque bytes. The width is the field's own
+        // (`byte_width`: a `tmpl` hole's expansion size), not its type's 0.
         TagFieldType::Custom => Some(TagFieldData::Custom(raw_struct[offset..offset + declared].to_vec())),
 
         // Sub-chunk leaves. A missing sub-chunk returns `None` to
@@ -1429,8 +1444,10 @@ pub(crate) fn deserialize_field(
 /// struct's `sub_chunks`. Names in enum/flag variants are ignored —
 /// only the raw value is written.
 ///
-/// Panics if `value`'s variant doesn't match `field.field_type` — the
-/// caller is responsible for only passing compatible pairs.
+/// The bytes written are the *value's* own width, whatever the field's
+/// type: the caller is responsible for passing a value that fits the field
+/// (`TagFieldMut::set` checks the type and that the bytes are present).
+/// A slice past `raw_struct`'s end panics.
 pub(crate) fn serialize_field(
     field: &TagFieldLayout,
     value: &TagFieldData,
@@ -1700,6 +1717,24 @@ mod tests {
         assert_eq!(resolve_enum_name(&layout, &field, (1i64 << 32) + 1), None);
         assert_eq!(find_option_index(&layout, &field, "second"), Some(1));
         assert_eq!(field_option_names(&layout, &field).collect::<Vec<_>>(), ["first", "second"]);
+    }
+
+    /// A block-flags field's definition slot is a block index; read as a
+    /// string-list index it names some unrelated enum's options, so the
+    /// name lookups refuse it as the option list already did.
+    #[test]
+    fn a_block_flags_field_names_no_options_even_where_its_index_is_a_list() {
+        let mut layout = TagLayout::from_json("../definitions/halo4_mcc/device_control.json").unwrap();
+        layout.string_data = b"first\0second\0".to_vec();
+        layout.string_offsets = vec![0, 6];
+        layout.string_lists = vec![crate::layout::TagStringList { offset: 0, first: 0, count: 2 }];
+        let field = TagFieldLayout {
+            name_offset: 0, type_index: 0, definition: 0,
+            field_type: TagFieldType::WordBlockFlags, offset: 0,
+        };
+        assert_eq!(find_option_index(&layout, &field, "second"), None);
+        assert_eq!(checked_string_list_offsets(&layout, &field), None);
+        assert_eq!(field_option_names(&layout, &field).count(), 0);
     }
 
     /// A flag is found by its stored name or, failing that, by the name the

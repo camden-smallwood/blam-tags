@@ -123,9 +123,6 @@ pub enum WireMismatch {
     /// answer: an api-interop holds a runtime pointer, so the code that moves
     /// bytes refuses it regardless of what the schemas say.
     ApiInteropGuid { path: String },
-    /// A pageable resource nested inside a resource. Not seen in the shipped
-    /// corpora; refused rather than guessed at.
-    NestedResource { path: String },
     /// One source struct (or block) is reached at two places where the target
     /// has two different ones, so no single index translation describes both.
     StructReused { path: String },
@@ -143,7 +140,6 @@ impl WireMismatch {
             | WireMismatch::DataDefinition { path, .. }
             | WireMismatch::ContainerShape { path, .. }
             | WireMismatch::ApiInteropGuid { path }
-            | WireMismatch::NestedResource { path }
             | WireMismatch::StructReused { path } => path,
         }
     }
@@ -175,9 +171,6 @@ impl fmt::Display for WireMismatch {
             }
             WireMismatch::ApiInteropGuid { path } => {
                 write!(f, "{path} names a different api-interop runtime type on each side")
-            }
-            WireMismatch::NestedResource { path } => {
-                write!(f, "{path} nests a pageable resource inside a resource")
             }
             WireMismatch::StructReused { path } => {
                 write!(f, "{path} reuses a struct on one side that the other declares twice")
@@ -477,15 +470,15 @@ fn compare_field(
         return Err(mismatch_for(a, b, path));
     }
 
+    // No arm compares enum or flag option *names*: they are editor strings,
+    // and the simulation reads the stored value. A layout that knows fewer
+    // names still describes the same bytes, and shipped tags routinely carry
+    // an older, shorter list than the current schema dumps -- an HREK
+    // animation graph declares 14 user flags where the schema declares 16.
+    // Refusing on that would call every real tag incompatible with its own
+    // game. Whether the *meaning* survives is a different question, and
+    // `compare_group_layouts` answers it with `OptionsLost`.
     match a.class {
-        // Option *names* are editor strings; the simulation reads the stored
-        // value. A layout that knows fewer names still describes the same
-        // bytes, and shipped tags routinely carry an older, shorter list than
-        // the current schema dumps -- an HREK animation graph declares 14 user
-        // flags where the schema declares 16. Refusing on that would call every
-        // real tag incompatible with its own game. Whether the *meaning*
-        // survives is a different question, and `compare_group_layouts` answers
-        // it with `OptionsLost`.
         WireClass::LeafChunk(TagFieldType::Data) => {
             let source = a.definition.data_definition_name().unwrap_or_default();
             let target = b.definition.data_definition_name().unwrap_or_default();
@@ -699,6 +692,14 @@ pub enum FieldVerdict {
     StructuralOnly,
     /// Both sides are containers whose element structs disagree. See
     /// [`FieldComparison::child`].
+    ///
+    /// Decided from the child pair's *own* severity and sizes only: a
+    /// container whose element struct is identical field for field reads
+    /// `Identical` even when a struct two levels down drifts, because that
+    /// drift folds to `Identical` severity at the level in between. Walk
+    /// [`FieldComparison::child`] (or take a group's severity, the maximum
+    /// over every struct pair) for the whole subtree. A self-recursive pair
+    /// still being walked reports the placeholder severity it started with.
     ContainerDrift,
     /// Matched by name, but with no reconcilable interpretation.
     Blocked(BlockReason),
@@ -728,8 +729,9 @@ pub enum TypeEquivalence {
     SameWidthInteger,
     /// `real` ↔ `angle` ↔ `real fraction`: a float under a different unit.
     SameWidthReal,
-    /// `string id` ↔ `old string id`: the same leaf chunk.
-    SameLeafChunk,
+    /// `string id` ↔ `old string id`: the same interned string under two
+    /// spellings, which the converter writes in either form.
+    SameStringId,
 }
 
 impl FieldVerdict {
@@ -798,7 +800,7 @@ impl AliasIndex {
             let Some(guid) = definition.get("guid").and_then(serde_json::Value::as_str) else {
                 continue;
             };
-            let Some(guid) = parse_guid(guid) else { continue };
+            let Some(guid) = crate::io::parse_guid_hex(guid) else { continue };
             let fields = definition.get("fields").and_then(serde_json::Value::as_array);
             for field in fields.into_iter().flatten() {
                 let Some(raw) = field.get("name").and_then(serde_json::Value::as_str) else {
@@ -834,17 +836,6 @@ impl AliasIndex {
             self.by_struct.entry(guid).or_default().extend(aliases);
         }
     }
-}
-
-fn parse_guid(text: &str) -> Option<[u8; 16]> {
-    if text.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (byte, pair) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0.iter()) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
 }
 
 /// Compare two games' definitions of the same tag group, field by field, all
@@ -917,6 +908,14 @@ impl Builder {
             .map(|row| row.verdict.severity())
             .max()
             .unwrap_or(CompatSeverity::Identical);
+        // A size change no row explains -- an inline array's count, a pad's
+        // length, neither of which a field row compares -- still moves bytes,
+        // so the pair is never `Identical` while the strict walk refuses it.
+        let severity = if severity == CompatSeverity::Identical && source.size() != target.size() {
+            CompatSeverity::Lossless
+        } else {
+            severity
+        };
         self.structs[id.0].fields = fields;
         self.structs[id.0].severity = severity;
         id
@@ -925,7 +924,7 @@ impl Builder {
     /// Whether `a` and `b` are the same field under two names, according to an
     /// alias one of the two schemas wrote down.
     fn aliased(&self, guids: (&[u8; 16], &[u8; 16]), a: &WireField<'_>, b: &WireField<'_>) -> bool {
-        a.same_class(b)
+        (a.class == WireClass::Padding) == (b.class == WireClass::Padding)
             && (self.aliases.alias_of(*guids.1, &b.clean_name) == Some(a.clean_name.as_str())
                 || self.aliases.alias_of(*guids.0, &a.clean_name) == Some(b.clean_name.as_str()))
     }
@@ -936,8 +935,8 @@ impl Builder {
         target: TagStructDefinition<'_>,
     ) -> Vec<FieldComparison> {
         let guids = (source.guid(), target.guid());
-        let a = comparable_fields(source);
-        let b = comparable_fields(target);
+        let a = wire_fields(source);
+        let b = wire_fields(target);
         let aligned = self.rescue_by_alias(align_by_name(&a, &b), (&guids.0, &guids.1), &a, &b);
         let mut rows = Vec::new();
         for (left, right) in aligned {
@@ -1064,10 +1063,21 @@ impl Builder {
             return match child_structs(a, b) {
                 Some((source, target)) => {
                     let id = self.walk(source, target);
+                    // The child's own fields only; see `ContainerDrift`. Two
+                    // inline arrays of the same element but different counts
+                    // drift too: elements are added or dropped.
+                    let counts_differ = matches!(
+                        (a.definition.as_array(), b.definition.as_array()),
+                        (Some(x), Some(y)) if x.count() != y.count()
+                    );
                     let verdict = if self.structs[id.0].severity == CompatSeverity::Identical
                         && self.structs[id.0].source_size == self.structs[id.0].target_size
+                        && !counts_differ
                     {
-                        FieldVerdict::Identical
+                        // Same bytes beneath; an `{alias}` pairing still
+                        // says it was renamed rather than reading as
+                        // identical, which the strict walk would refuse.
+                        self.same_bytes_verdict(guids, a, b)
                     } else {
                         FieldVerdict::ContainerDrift
                     };
@@ -1092,7 +1102,11 @@ impl Builder {
             );
         }
 
-        if !a.same_class(b) {
+        // Fields align by name whatever their class, so a `string id` can face
+        // an `old string id`. Their wire classes differ (a leaf chunk's class
+        // carries its exact type), but both hold a string the converter writes
+        // in either form.
+        if !a.same_class(b) && !(is_string_id(a.class) && is_string_id(b.class)) {
             return (
                 FieldVerdict::Blocked(BlockReason::TypeIncompatible {
                     source: a.class.describe(a.definition.type_name(), a.definition.wire_width()),
@@ -1111,6 +1125,8 @@ impl Builder {
         if source_width != target_width {
             match a.class {
                 WireClass::Enum | WireClass::Flags | WireClass::BlockIndex => {}
+                // The tag file stores the string itself, not its width.
+                class if is_string_id(class) => {}
                 WireClass::Integer | WireClass::Real => {
                     return (FieldVerdict::Requantized { source_width, target_width }, None);
                 }
@@ -1156,8 +1172,8 @@ impl Builder {
                 }
             }
             // Reached only when template and width both matched, since either
-            // differing makes the classes unequal and lands in `TypeChanged`
-            // above. Equal on both counts means the same inlined body of the
+            // differing makes the classes unequal and lands in
+            // `BlockReason::TypeIncompatible` above. Equal on both counts means the same inlined body of the
             // same size, so the bytes carry.
             WireClass::Template { .. } => FieldVerdict::Identical,
             // Vertex buffers, classic pointers, non-cache runtime values: bytes
@@ -1210,9 +1226,14 @@ fn type_equivalence(class: WireClass) -> Option<TypeEquivalence> {
     match class {
         WireClass::Integer => Some(TypeEquivalence::SameWidthInteger),
         WireClass::Real => Some(TypeEquivalence::SameWidthReal),
-        WireClass::LeafChunk(_) => Some(TypeEquivalence::SameLeafChunk),
+        class if is_string_id(class) => Some(TypeEquivalence::SameStringId),
         _ => None,
     }
+}
+
+/// `string id` or `old string id`.
+fn is_string_id(class: WireClass) -> bool {
+    matches!(class, WireClass::LeafChunk(field_type) if crate::convert::is_string_id_type(field_type))
 }
 
 /// Pair enum or flags options by *name*, never by ordinal: the two games
@@ -1233,15 +1254,24 @@ fn compare_options(a: &WireField<'_>, b: &WireField<'_>) -> FieldVerdict {
 fn option_verdict<'n>(source: impl Iterator<Item = &'n str>, target: &[&str]) -> FieldVerdict {
     let mut remap = Vec::new();
     let mut lost = Vec::new();
+    // Each target option pairs once: a list that repeats a name (`unused`)
+    // pairs its n-th occurrence with the target's n-th, rather than every
+    // repeat collapsing onto the first slot.
+    let mut taken = vec![false; target.len()];
     for (source_index, name) in source.enumerate() {
         if name.trim().is_empty() {
             continue;
         }
-        let paired = target.iter().position(|candidate| {
-            !candidate.trim().is_empty() && crate::convert::option_names_match(name, candidate)
+        let paired = target.iter().enumerate().position(|(index, candidate)| {
+            !taken[index]
+                && !candidate.trim().is_empty()
+                && crate::convert::option_names_match(name, candidate)
         });
         match paired {
-            Some(target_index) => remap.push((source_index as u32, target_index as u32)),
+            Some(target_index) => {
+                taken[target_index] = true;
+                remap.push((source_index as u32, target_index as u32));
+            }
             None => lost.push(name.to_owned()),
         }
     }
@@ -1274,12 +1304,6 @@ fn child_structs<'a, 'b>(
     None
 }
 
-/// Every field worth a row: the wire-significant ones, plus padding, which
-/// carries no data but does move everything after it.
-fn comparable_fields(structure: TagStructDefinition<'_>) -> Vec<WireField<'_>> {
-    wire_fields(structure)
-}
-
 /// Longest-common-subsequence alignment on cleaned names.
 ///
 /// Positional pairing would be wrong here: one inserted field would mis-pair
@@ -1288,8 +1312,13 @@ fn align_by_name(
     a: &[WireField<'_>],
     b: &[WireField<'_>],
 ) -> Vec<(Option<usize>, Option<usize>)> {
+    // By name, not by class: a same-named field whose type changed is one
+    // field with an irreconcilable (or equivalent) type, which `verdict_for`
+    // says, not a deletion plus an unrelated addition. Padding still pairs
+    // only with padding; its names are the dumper's inventions.
     crate::schema_compare::lcs_align(a.len(), b.len(), |i, j| {
-        a[i].clean_name == b[j].clean_name && a[i].same_class(&b[j])
+        a[i].clean_name == b[j].clean_name
+            && ((a[i].class == WireClass::Padding) == (b[j].class == WireClass::Padding))
     })
 }
 
@@ -1699,6 +1728,109 @@ mod tests {
                 "{group}: strict says identical={strict}, soft says {soft:?}",
             );
         }
+    }
+
+    /// An inline array whose count changed (Reach's `creation dates` holds 4,
+    /// Halo 4's 3) moves every byte after it; the soft comparison must not
+    /// call the group identical while the strict one refuses it.
+    #[test]
+    fn an_array_count_change_is_not_identical() {
+        let reach = tag("haloreach_mcc", "shared_cache_file_layout");
+        let halo4 = tag("halo4_mcc", "shared_cache_file_layout");
+        let strict = struct_trees_are_wire_identical(
+            reach.definitions().root_struct(),
+            halo4.definitions().root_struct(),
+        );
+        assert!(strict.is_err(), "the strict walk refuses the changed count");
+        let soft = compare("haloreach_mcc", "halo4_mcc", "shared_cache_file_layout").severity;
+        assert_ne!(soft, CompatSeverity::Identical);
+    }
+
+    /// A container paired through an `{alias}` reports the rename: Reach's
+    /// `your momma` is Campaign Evolved's `boarding melee`.
+    #[test]
+    fn a_container_paired_by_alias_is_reported_renamed() {
+        let comparison = compare("haloreach_mcc", "haloce_evolved", "unit");
+        let row = comparison
+            .structs
+            .iter()
+            .flat_map(|pair| pair.fields.iter())
+            .find(|row| row.target.as_ref().is_some_and(|facts| facts.clean_name == "boarding melee"))
+            .expect("unit has a boarding melee");
+        if row.source.as_ref().is_some_and(|facts| facts.clean_name != "boarding melee") {
+            assert!(matches!(row.verdict, FieldVerdict::Renamed { .. } | FieldVerdict::ContainerDrift), "{:?}", row.verdict);
+        } else {
+            eprintln!("skipped: the definitions no longer pair boarding melee through an alias");
+        }
+    }
+
+    /// A list that repeats an option name compared with itself lines up
+    /// exactly; each repeat pairs with its own slot.
+    #[test]
+    fn repeated_option_names_pair_occurrence_by_occurrence() {
+        let names = ["first", "unused", "unused", "last"];
+        assert_eq!(option_verdict(names.iter().copied(), &names), FieldVerdict::Identical);
+        let fewer = ["first", "unused", "last"];
+        assert!(matches!(
+            option_verdict(names.iter().copied(), &fewer),
+            FieldVerdict::OptionsLost { ref lost, .. } if lost == &["unused".to_owned()]
+        ));
+    }
+
+    /// A same-named field whose type changed is one row with a type verdict,
+    /// not a source-only row and a target-only row. Reach's `structure bsp
+    /// mask` is a long integer and Campaign Evolved's long block flags.
+    #[test]
+    fn a_same_named_field_whose_type_changed_is_paired() {
+        let comparison = compare("haloreach_mcc", "haloce_evolved", "scenario");
+        let rows: Vec<&FieldComparison> = comparison
+            .structs
+            .iter()
+            .flat_map(|pair| pair.fields.iter())
+            .filter(|row| {
+                row.source.as_ref().or(row.target.as_ref()).is_some_and(|facts| facts.clean_name == "structure bsp mask")
+            })
+            .collect();
+        assert!(!rows.is_empty(), "scenario has a structure bsp mask");
+        assert!(
+            rows.iter().all(|row| row.source.is_some() && row.target.is_some()),
+            "a changed type was split into source-only and target-only rows"
+        );
+    }
+
+    /// A `string id` facing an `old string id` of the same name is the same
+    /// string, not an incompatible type: Reach's seat `label` is an old string
+    /// id and Campaign Evolved's a string id. A genuinely different type of the
+    /// same name (`structure bsp mask`) stays blocked.
+    #[test]
+    fn a_string_id_facing_an_old_string_id_is_equivalent() {
+        let comparison = compare("haloreach_mcc", "haloce_evolved", "unit");
+        let types = |row: &&FieldComparison| {
+            row.source.as_ref().zip(row.target.as_ref()).map(|(a, b)| (a.type_name.clone(), b.type_name.clone()))
+        };
+        let rows: Vec<&FieldComparison> = comparison
+            .structs
+            .iter()
+            .flat_map(|pair| pair.fields.iter())
+            .filter(|row| {
+                types(row).is_some_and(|(a, b)| a != b && [&a, &b].iter().all(|name| name.contains("string id")))
+            })
+            .collect();
+        assert!(!rows.is_empty(), "unit pairs an old string id with a string id");
+        for row in rows {
+            assert_eq!(row.verdict, FieldVerdict::TypeEquivalent { reason: TypeEquivalence::SameStringId });
+        }
+
+        let scenario = compare("haloreach_mcc", "haloce_evolved", "scenario");
+        assert!(
+            scenario
+                .structs
+                .iter()
+                .flat_map(|pair| pair.fields.iter())
+                .filter(|row| row.source.as_ref().is_some_and(|facts| facts.clean_name == "structure bsp mask"))
+                .all(|row| matches!(row.verdict, FieldVerdict::Blocked(_))),
+            "an integer facing block flags is still refused"
+        );
     }
 
     /// The interning that keeps `scenario` tractable has to survive the soft

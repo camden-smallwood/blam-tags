@@ -94,16 +94,31 @@ pub struct FieldNameInfo<'a> {
     pub is_block_label: bool,
 }
 
+/// The `&` override if there is one, else the clean name with the `\\` that
+/// addressing put in place of `/` turned back.
+fn shown_name<'b>(display_name: Option<&'b str>, clean: &'b str) -> Cow<'b, str> {
+    match display_name {
+        Some(display) => Cow::Borrowed(display),
+        None if clean.contains('\\') => Cow::Owned(clean.replace('\\', "/")),
+        None => Cow::Borrowed(clean),
+    }
+}
+
 impl<'a> FieldNameInfo<'a> {
     /// The name to display in a grid/tree: the `&` override if present, else the
     /// clean name as it was written. Foundation turns `/` into `\` only in the
     /// name a field is addressed by, so a path can't split on it, and shows
     /// `left/right bleed`; the definitions have no name with a `\` of its own.
     pub fn display(&self) -> Cow<'_, str> {
-        match self.display_name {
-            Some(display) => Cow::Borrowed(display),
-            None if self.clean_name.contains('\\') => Cow::Owned(self.clean_name.replace('\\', "/")),
-            None => Cow::Borrowed(&self.clean_name),
+        shown_name(self.display_name, &self.clean_name)
+    }
+
+    /// [`Self::display`], consuming the info so a borrowed name keeps the
+    /// raw name's lifetime.
+    pub fn into_display(self) -> Cow<'a, str> {
+        match self.clean_name {
+            Cow::Borrowed(clean) => shown_name(self.display_name, clean),
+            Cow::Owned(clean) => Cow::Owned(shown_name(self.display_name, &clean).into_owned()),
         }
     }
 
@@ -148,8 +163,12 @@ pub fn parse_field_name(raw: &str) -> FieldNameInfo<'_> {
 
     FieldNameInfo {
         clean_name: clean_name_cow(raw),
-        // `&display` runs from `&` up to the `:units` marker (or end of head).
-        display_name: between(head, '&', &[':'])
+        // `&display` runs from `&` up to the `:units` marker, an `{alias}`
+        // or the end of head, without the presence markers (`*`, `!`, `^`)
+        // that may trail it: Halo 5's `optix job size class&Optix Job Size!`
+        // shows `Optix Job Size`.
+        display_name: between(head, '&', &[':', '{'])
+            .and_then(|display| non_empty(display.trim_end_matches(['*', '!', '^']).trim_end()))
             .or_else(|| literal_brackets.then(|| head[..label_end].trim_end())),
         // `:units` runs from `:` to the end of head, with the range excised.
         units: units_slot(head, range),
@@ -182,8 +201,12 @@ fn between<'a>(text: &'a str, start: char, stops: &[char]) -> Option<&'a str> {
 /// `[range]` substring (if it falls inside) removed. `None` if absent/empty.
 /// Handles the range sitting before (`:[0.1-1]seconds`), after (`:seconds[..]`),
 /// or being the whole slot (`:[0,255]` → no unit).
+///
+/// A `:` inside an `{alias}` is the alias's own (`skip fraction{playback:skip
+/// fraction}`), not the units marker, so aliases are stepped over as
+/// `range_hint` does.
 fn units_slot<'a>(head: &'a str, range: Option<&str>) -> Option<&'a str> {
-    let from = head.find(':')? + 1;
+    let from = units_colon(head)? + 1;
     let slot = head[from..].trim();
     let unit = match range.and_then(|r| slot.find(r).map(|p| (p, r.len()))) {
         Some((pos, len)) => {
@@ -195,6 +218,19 @@ fn units_slot<'a>(head: &'a str, range: Option<&str>) -> Option<&'a str> {
     non_empty(unit)
 }
 
+/// Where the `:units` marker is in `head`, skipping any `{alias}`.
+fn units_colon(head: &str) -> Option<usize> {
+    let mut offset = 0;
+    while offset < head.len() {
+        match head.as_bytes()[offset] {
+            b'{' => offset += head[offset..].find('}')? + 1,
+            b':' => return Some(offset),
+            _ => offset += 1,
+        }
+    }
+    None
+}
+
 /// An enum or flags option's name as the editors show it: the same markup
 /// as a field's (`#help`, `!`, `*`, `{alias}`, an `&` override) parsed the
 /// same way, as Foundation's `TagValueEnumItem` / `TagValueFlagItem` do.
@@ -202,12 +238,7 @@ fn units_slot<'a>(head: &'a str, range: Option<&str>) -> Option<&'a str> {
 /// written as the user sees it.
 pub fn option_display_name(raw: &str) -> Cow<'_, str> {
     // `FieldNameInfo::display`, kept borrowing from `raw`.
-    let info = parse_field_name(raw);
-    match (info.display_name, info.clean_name) {
-        (Some(display), _) => Cow::Borrowed(display),
-        (None, clean) if clean.contains('\\') => Cow::Owned(clean.replace('\\', "/")),
-        (None, clean) => clean,
-    }
+    parse_field_name(raw).into_display()
 }
 
 /// The bare addressable name for `raw` — markup stripped. Borrows when possible.
@@ -305,6 +336,35 @@ fn range_hint(raw: &str, mut offset: usize) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `:` inside an `{alias}` is not the units marker.
+    #[test]
+    fn a_colon_inside_an_alias_is_not_read_as_units() {
+        let info = parse_field_name("skip fraction{playback:skip fraction}#how much to skip");
+        assert_eq!(info.units, None);
+        assert_eq!(info.alias, Some("playback:skip fraction"));
+        let info = parse_field_name("amplitude{old amplitude:Mapping}:seconds");
+        assert_eq!(info.units, Some("seconds"));
+    }
+
+    /// Presence markers after an `&` override are flags, not part of the label.
+    #[test]
+    fn markers_trailing_a_display_override_are_not_shown() {
+        let info = parse_field_name("optix job size class&Optix Job Size!");
+        assert_eq!(info.display_name, Some("Optix Job Size"));
+        assert!(info.hidden);
+        assert_eq!(parse_field_name("speed&Speed*:wu/s").display_name, Some("Speed"));
+    }
+
+    /// The consuming form shows the slash the addressable name replaced,
+    /// as the borrowing one does; `TagField::display_name` goes through it.
+    #[test]
+    fn a_slash_in_a_name_is_shown_as_a_slash_by_both_display_forms() {
+        let info = parse_field_name("left/right bleed:[0 = no bleed");
+        assert_eq!(info.clean_name, "left\\right bleed");
+        assert_eq!(info.display(), "left/right bleed");
+        assert_eq!(info.into_display(), "left/right bleed");
+    }
 
     #[test]
     fn literal_brackets_are_display_labels_not_ranges() {

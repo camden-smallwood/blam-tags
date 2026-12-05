@@ -222,6 +222,9 @@ pub(super) fn convert_h3_player_responses_to_reach_companions(
         .as_block_mut()
         .ok_or_else(|| "Reach damage response classes is not a block".to_owned())?;
     classes.clear();
+    // Rumble companions are pushed per class as they are generated; counting
+    // them lets the summary name only the tags that were really made.
+    let companions_before = context.companion_tags.len();
     let count = responses
         .len()
         .min(classes.definition().max_count() as usize);
@@ -232,7 +235,9 @@ pub(super) fn convert_h3_player_responses_to_reach_companions(
                 "Could not allocate Reach player response class {index}"
             ));
         };
-        let source_response = responses.element(index).unwrap();
+        let Some(source_response) = responses.element(index) else {
+            return Err(format!("H3 player response {index} is unavailable"));
+        };
         populate_response_class(source_response, &mut class, index, has_camera, context)?;
     }
     if responses.len() > count {
@@ -246,17 +251,22 @@ pub(super) fn convert_h3_player_responses_to_reach_companions(
             ),
         });
     }
+    let rumbles = context.companion_tags.len() - companions_before;
     record_companion_layout(&response, context);
 
     set_companion_reference(target, "damage response", "response", context)?;
     context.companion_tags.push(response);
+    let made_camera = camera.is_some();
     if let Some(camera) = camera.take() {
         context.companion_tags.push(camera);
     }
     context.report.issues.push(ConversionIssue {
         kind: ConversionIssueKind::Warning,
         path: "player responses".to_owned(),
-        message: "Generated Reach damage-response, rumble, and camera-shake companion tags from H3 inline player response data".to_owned(),
+        message: format!(
+            "Generated Reach {} from H3 inline player response data",
+            generated_companions_phrase(rumbles > 0, made_camera)
+        ),
     });
 
     Ok(HashSet::from([
@@ -275,6 +285,18 @@ pub(super) fn convert_h3_player_responses_to_reach_companions(
         "wobble function period".to_owned(),
         "wobble weight".to_owned(),
     ]))
+}
+
+/// The companion tags a player-response conversion made, as the summary
+/// names them: the damage response always, rumble and camera shake only when
+/// they were generated.
+fn generated_companions_phrase(rumble: bool, camera: bool) -> &'static str {
+    match (rumble, camera) {
+        (true, true) => "damage-response, rumble, and camera-shake companion tags",
+        (true, false) => "damage-response and rumble companion tags",
+        (false, true) => "damage-response and camera-shake companion tags",
+        (false, false) => "damage-response companion tag",
+    }
 }
 
 fn populate_response_class(
@@ -484,4 +506,22 @@ fn record_companion_layout(draft: &CompanionTagDraft, context: &mut ConversionCo
                 .to_owned(),
         },
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generated_companions_phrase;
+
+    /// The summary names only the companions that were made: a response with
+    /// no rumble and no camera shake does not claim either.
+    #[test]
+    fn the_companion_summary_names_only_the_tags_that_were_generated() {
+        assert_eq!(generated_companions_phrase(false, false), "damage-response companion tag");
+        assert!(!generated_companions_phrase(false, true).contains("rumble"));
+        assert!(!generated_companions_phrase(true, false).contains("camera"));
+        assert_eq!(
+            generated_companions_phrase(true, true),
+            "damage-response, rumble, and camera-shake companion tags"
+        );
+    }
 }

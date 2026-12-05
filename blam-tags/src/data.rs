@@ -2,9 +2,10 @@
 //!
 //! Byte ownership is **per block**. Each `TagBlockData` owns a single
 //! `raw_data` buffer holding all of its elements' bytes laid out
-//! contiguously. Nested structs, inline arrays, and exploded
-//! pageable-resource payloads are *offset regions* inside their
-//! enclosing block's `raw_data` — they don't own bytes of their own.
+//! contiguously. Nested structs and inline arrays are *offset regions*
+//! inside their enclosing block's `raw_data` — they don't own bytes of
+//! their own. A block owns its bytes, and so does an exploded
+//! pageable resource: its payload, header struct first.
 //! Navigating into a sub-block starts a fresh byte region (the
 //! sub-block's own `raw_data`).
 //!
@@ -81,7 +82,8 @@ pub(crate) enum TagSubChunkContent {
     OldStringId(Vec<u8>),
     /// `tgda` chunk payload.
     Data(Vec<u8>),
-    /// `[]it` chunk payload for an `api_interop` field. In the
+    /// `ti][` chunk payload for an `api_interop` field (`][it` on disk in
+    /// a little-endian tag). In the
     /// observed corpus the payload is a fixed 12 bytes matching BCS's
     /// `s_tag_interop { descriptor: u32, address: u32,
     /// definition_address: u32 }`, but we preserve the raw bytes
@@ -114,9 +116,9 @@ pub(crate) enum TagResourceChunk {
     /// `tg\0c` — empty null resource.
     Null,
     /// `tgrc` — exploded/control resource. Wraps a nested `tgdt`
-    /// payload blob and the resource's own struct tree. The resource
-    /// struct's raw bytes (typically 8 inline bytes) live in the
-    /// enclosing block's `raw_data` at the resource field's offset.
+    /// payload blob and the resource's own struct tree. The header
+    /// struct is the first `struct_size` bytes of `exploded`; the
+    /// enclosing block holds only the field's 8-byte inline stub.
     ///
     /// Also the post-hydration shape for monolithic-cache xsync
     /// resources — see [`xsync_state`](Self::Exploded::xsync_state).
@@ -128,10 +130,10 @@ pub(crate) enum TagResourceChunk {
         struct_data: TagStructData,
         /// For resources synthesized by the monolithic-cache
         /// hydration pass (`tgxc` → `Exploded`), the parsed xsync
-        /// state — control_data (with fixups already applied via
-        /// [`XSyncState::apply_control_fixups`] at hydration time is
-        /// up to the consumer), root_address, pageable/optional
-        /// fixups, and interop GUIDs. `None` for native MCC `tgrc`
+        /// state: the control data (whether to apply its fixups with
+        /// [`XSyncState::apply_control_fixups`] is up to the consumer),
+        /// the root address, the pageable and optional fixups, and the
+        /// interop GUIDs. `None` for native MCC `tgrc`
         /// resources whose definition lives directly in
         /// `exploded[..struct_size]`. Not written back to disk —
         /// hydrated form serializes back as plain `tgrc`.
@@ -748,7 +750,7 @@ impl TagStructData {
         endian: Endian,
     ) -> Result<(), TagSetError> {
         let field = &self.placed_field(layout, field_index);
-        let size = layout.field_types.get(field.type_index as usize).map_or(0, |t| t.size as usize);
+        let size = field.byte_width(layout);
         // A classic legacy `old string id` is 32 inline bytes with no
         // sub-chunk (see `deserialize_field`).
         let inline_old_string_id = field.field_type == TagFieldType::OldStringId && size == 32;
@@ -763,8 +765,12 @@ impl TagStructData {
             );
         // The encoder writes the value's own width, which a doctored layout
         // can declare smaller than it is: bound by the larger of the two.
+        // A sub-chunk field still needs its inline header: the classic
+        // writer stores a reference's path length and a data field's size
+        // there, so a value set where those words were cut off by a
+        // truncated element would be emitted with no length to find it by.
         let width = size.max(value.field_type().inline_width().unwrap_or(0));
-        if !in_sub_chunk && (field.offset as usize).checked_add(width).is_none_or(|end| end > struct_raw.len()) {
+        if (field.offset as usize).checked_add(width).is_none_or(|end| end > struct_raw.len()) {
             return Err(TagSetError::Absent);
         }
         if inline_old_string_id {
@@ -862,10 +868,9 @@ impl TagStructData {
                     Some(TagSubChunkContent::Data(Self::default_data_bytes(layout, field, endian)))
                 }
                 TagFieldType::ApiInterop => {
-                    // 12 zero bytes matches BCS's reset pattern except
-                    // for `address` (which BCS sets to `UINT_MAX`). A
-                    // freshly-defaulted interop won't reach a runtime
-                    // that cares, so plain zeroes are safe.
+                    // What a new interop payload should hold is not settled:
+                    // the tools nest a chunk here, and no shipped tag carries
+                    // one to compare against. Kept as it was until it is.
                     Some(TagSubChunkContent::ApiInterop(vec![0u8; 12]))
                 }
                 TagFieldType::PageableResource => {
@@ -1404,15 +1409,15 @@ pub(crate) struct TagBlockData {
     /// are preserved verbatim for roundtrip.
     pub(crate) flags: u32,
     /// Concatenated element bytes. Resized atomically by the block
-    /// operations (`add_element`, `insert_at`, `duplicate_at`,
-    /// `delete_at`, `clear`). Held in **source-wire order** — for an
+    /// operations (`add_element`, `insert_element`, `duplicate_element`,
+    /// `remove_element`, `clear`). Held in **source-wire order** — for an
     /// Xbox 360 / BE-loaded tag the integers/floats within these
     /// bytes are big-endian. Field readers in [`crate::fields`]
     /// dispatch on [`Self::endian`] when slicing.
     pub(crate) raw_data: Vec<u8>,
     /// Source byte order of [`Self::raw_data`]. Propagated from the
-    /// file's wire endian during [`Self::read`]; new blocks default
-    /// to [`Endian::Le`] since we only emit LE on write.
+    /// file's wire endian during [`Self::read`]; a new block takes its
+    /// parent's.
     pub(crate) endian: Endian,
     /// Per-element struct trees. Each element's raw bytes live in
     /// `raw_data` at index `i * element_size`. Simple-block elements
@@ -1737,7 +1742,7 @@ mod new_function_default_tests {
     /// Add one element to the hologram block of a fresh `equipment` tag — the
     /// exact case from the report — and return the tag.
     fn equipment_with_a_hologram() -> TagFile {
-        let mut tag = TagFile::new(definition("haloreach_mcc", "equipment")).expect("CE schema");
+        let mut tag = TagFile::new(definition("haloreach_mcc", "equipment")).expect("Reach schema");
         let mut root = tag.root_mut();
         let mut field = root
             .field_path_mut("hologram")
@@ -1830,16 +1835,30 @@ mod new_function_default_tests {
     /// started matching here would corrupt those two games silently.
     #[test]
     fn the_classic_games_have_no_function_blob_to_seed() {
-        for (game, group) in [("halo2_mcc", "weapon"), ("haloce_mcc", "weapon")] {
-            let tag = TagFile::new(definition(game, group))
-                .unwrap_or_else(|e| panic!("{game}/{group}: {e}"));
-            let mut found = Vec::new();
-            function_data(tag.root(), "", "", &mut found);
-            assert!(
-                found.is_empty(),
-                "{game} models functions as typed structs, but found blobs: {:?}",
-                found.iter().map(|(p, b)| (p, b.len())).collect::<Vec<_>>()
-            );
+        // The property itself, over every group: what a new `data` field is
+        // seeded with. A scan of one layout's fields could only ever find
+        // that it had none.
+        for game in ["halo2_mcc", "haloce_mcc"] {
+            let folder = std::path::Path::new("../definitions").join(game);
+            let mut data_fields = 0usize;
+            for entry in std::fs::read_dir(&folder).unwrap_or_else(|e| panic!("{game}: {e}")) {
+                let path = entry.expect("a directory entry").path();
+                let is_group = path.extension().is_some_and(|ext| ext == "json")
+                    && path.file_name().is_some_and(|name| name != "_meta.json");
+                if !is_group {
+                    continue;
+                }
+                let Ok(layout) = crate::layout::TagLayout::from_json(&path) else { continue };
+                for field in layout.fields.iter().filter(|field| field.field_type == TagFieldType::Data) {
+                    data_fields += 1;
+                    assert!(
+                        super::TagStructData::default_data_bytes(&layout, field, crate::io::Endian::Le).is_empty(),
+                        "{}: a {game} data field is seeded",
+                        path.display()
+                    );
+                }
+            }
+            assert!(data_fields > 0 || game == "haloce_mcc", "{game} has data fields to check");
         }
     }
 }

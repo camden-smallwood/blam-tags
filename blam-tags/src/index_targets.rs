@@ -259,7 +259,7 @@ impl IndexTargets {
         field_path: &str,
         depth: usize,
     ) -> Option<IndexTarget> {
-        if depth > 16 {
+        if depth > MAX_SELECTOR_DEPTH {
             return None;
         }
         let (holder_path, _) = field_path.rsplit_once('/').unwrap_or(("", field_path));
@@ -416,15 +416,9 @@ fn merge(existing: &mut Vec<Annotation>, incoming: &[Annotation]) -> Result<(), 
     Ok(())
 }
 
+/// An all-zero GUID names no struct here.
 fn parse_guid(text: &str) -> Option<[u8; 16]> {
-    if text.len() != 32 {
-        return None;
-    }
-    let mut guid = [0; 16];
-    for (byte, pair) in guid.iter_mut().zip(text.as_bytes().as_chunks::<2>().0.iter()) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    (guid != [0; 16]).then_some(guid)
+    crate::io::parse_guid_hex(text).filter(|guid| *guid != [0; 16])
 }
 
 fn join(base: &str, path: &str) -> String {
@@ -481,6 +475,11 @@ fn block_at(root: TagStruct<'_>, path: &str) -> Option<IndexTarget> {
     }
     None
 }
+
+/// How many selector hops one target may chain through before resolution
+/// gives up: a guard against a rule that selects through itself, far past any
+/// chain a schema declares.
+const MAX_SELECTOR_DEPTH: usize = 16;
 
 fn index_value(field: TagField<'_>) -> Option<i64> {
     match field.value()? {

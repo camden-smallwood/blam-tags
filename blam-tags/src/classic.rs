@@ -184,7 +184,8 @@ pub struct ClassicHeader {
     pub group_tag: [u8; 4],
     /// Logical engine signature (e.g. `b"blam"`, `b"BLM!"`), un-reversed.
     pub engine: [u8; 4],
-    /// Tag-file format version word at offset 56.
+    /// The group version, at offset 56. The classic container has no
+    /// separate tag-file format version.
     pub version: u16,
     /// Stored body checksum (offset 40). `0xFFFFFFFF` is the
     /// "unchecksummed" sentinel some HEK tags ship with.
@@ -287,9 +288,25 @@ impl<'a> Cursor<'a> {
             .get(self.pos..)
             .and_then(|rest| rest.get(..=len))
             .is_some_and(|bytes| {
-                bytes[len] == 0 && bytes[..len].iter().all(|byte| (0x20..0x7f).contains(byte))
+                bytes[len] == 0 && is_printable_path(&bytes[..len])
             })
     }
+}
+
+/// Whether a stored path is the printable ASCII the reader takes as a path
+/// after a `NONE` group (see `Cursor::holds_path`).
+fn is_printable_path(path: &[u8]) -> bool {
+    path.iter().all(|byte| (0x20..0x7f).contains(byte))
+}
+
+/// Whether a reference payload (`group + path + NUL`) puts its path on disk.
+/// The reader only takes a path after a `NONE` group when it is printable,
+/// so the writer must agree: a `NONE` reference with any other path is
+/// written as a canonical null, or the reader would skip bytes the writer
+/// wrote and read everything after from the wrong place.
+fn reference_path_is_written(payload: &[u8]) -> bool {
+    payload.len() > 5
+        && (payload[0..4] != [0xFF; 4] || is_printable_path(&payload[4..payload.len() - 1]))
 }
 
 fn rd_u32(raw: &[u8], off: usize, endian: Endian) -> u32 {
@@ -1261,7 +1278,10 @@ fn sync_fixed_counts(
                 // 16-byte inline header: group(4) + ptr(4) + length(4) +
                 // tag_id(4). Payload is `group(4) + path + NUL`. Sync the
                 // group + the path length (excluding the NUL).
-                if p.len() > 5 {
+                // The setter refuses a value whose inline header is cut
+                // off, so the length word is present here; the bound only
+                // keeps a hand-built element from panicking the save.
+                if reference_path_is_written(p) && *off + 12 <= raw.len() {
                     // group + path + NUL.
                     raw[*off..*off + 4].copy_from_slice(&p[0..4]);
                     let path_len = p.len() - 5; // minus 4 group + 1 NUL
@@ -1366,7 +1386,7 @@ fn encode_struct_trailing(
                         // encodes as a canonical null. Emitting its NUL here
                         // would put a byte on disk that the decoder does not
                         // read, desyncing everything after it.
-                        if p.len() > 5 {
+                        if reference_path_is_written(p) {
                             out.extend_from_slice(&p[4..]);
                         }
                     }
@@ -1420,8 +1440,16 @@ fn encode_block(layout: &TagLayout, block: &TagBlockData, engine: ClassicEngine,
     // at offset 8; the legacy 12-byte (`ambl`) header stores it as an LE
     // i16 at offset 6. An empty H2 block carries no trailing header/data,
     // even if a now-deleted edit left a synthesized header behind.
-    if engine.is_halo2() && elem_count == 0 {
-        // Empty H2 blocks carry no trailing header/data.
+    // An empty H2 block emitted no header once an edit emptied it (or it
+    // never had one). An unmodified block read with a count-0 header keeps
+    // it: its inline count word is preserved as read, possibly nonzero
+    // garbage, and a reader seeing that word reads the next bytes as this
+    // header.
+    if engine.is_halo2()
+        && elem_count == 0
+        && (block.classic_structural_dirty || block.classic_block_header.is_none())
+    {
+        // No trailing header/data.
     } else if let Some(hdr) = canonical_h2_block_header(layout, block, elem_count, sz, engine) {
         out.extend_from_slice(&hdr);
     }
@@ -1859,6 +1887,80 @@ mod tests {
         assert_eq!(tag.root().read_int_any("flags"), Some(5));
         // The body byte for byte; the header gains its checksum.
         assert_eq!(tag.write_to_bytes().unwrap()[64..], bytes[64..]);
+    }
+
+    /// A Halo 2 block whose inline count word is nonzero but whose header
+    /// declares no elements writes back as it was read: dropping the header
+    /// while keeping the word made the next read take the bytes after it for
+    /// a header.
+    #[test]
+    fn an_empty_halo_2_block_behind_a_nonzero_count_word_round_trips() {
+        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/particle_physics.json")
+            .expect("H2 particle_physics layout");
+        let mut bytes = vec![0u8; 64];
+        bytes[36..40].copy_from_slice(b"vomp");
+        bytes[60..64].copy_from_slice(b"!MLB");
+        bytes.extend_from_slice(b"dfbt");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&32u32.to_le_bytes());
+        // `template`: a null reference; `flags`; then `movements` with an
+        // inline count word of 1.
+        bytes.extend_from_slice(&[0xFF; 4]);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xFF; 4]);
+        bytes.extend_from_slice(&5u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        // The movements header: no elements.
+        bytes.extend_from_slice(b"dfbt");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+
+        let tag = super::read_classic_tag_file(&bytes, layout).expect("read");
+        assert_eq!(tag.write_to_bytes().unwrap()[64..], bytes[64..]);
+    }
+
+    /// A NONE reference given a path the reader would not take (a tab, a
+    /// non-ASCII byte) is written as a canonical null, so writer and reader
+    /// agree and the fields after it still read where they are.
+    #[test]
+    fn a_none_reference_with_an_unreadable_path_is_written_as_null() {
+        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/particle_physics.json")
+            .expect("H2 particle_physics layout");
+        let mut bytes = vec![0u8; 64];
+        bytes[36..40].copy_from_slice(b"vomp");
+        bytes[60..64].copy_from_slice(b"!MLB");
+        bytes.extend_from_slice(b"dfbt");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&32u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xFF; 4]);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xFF; 4]);
+        bytes.extend_from_slice(&5u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 12]);
+
+        let mut tag = super::read_classic_tag_file(&bytes, layout).expect("read");
+        tag.root_mut()
+            .field_mut("template")
+            .expect("template")
+            .set(crate::TagFieldData::TagReference(crate::fields::TagReferenceData {
+                group_tag_and_name: Some((u32::MAX, "effects\\fire\tbad".to_owned())),
+            }))
+            .expect("set the reference");
+        let written = tag.write_to_bytes().expect("write");
+        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/particle_physics.json").unwrap();
+        let read = super::read_classic_tag_file(&written, layout).expect("read back");
+        assert_eq!(read.root().read_int_any("flags"), Some(5));
+        let template = read.root().field("template").and_then(|field| field.value());
+        let Some(crate::TagFieldData::TagReference(reference)) = template else {
+            panic!("not a reference: {template:?}");
+        };
+        assert!(reference.group_tag_and_name.as_ref().is_none_or(|(_, path)| path.is_empty()), "{reference:?}");
     }
 
     /// A block that gains its first element is saved with a header in its

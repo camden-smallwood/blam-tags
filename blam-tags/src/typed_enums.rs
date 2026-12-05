@@ -163,17 +163,27 @@ pub trait TagInt: Copy + 'static + fmt::Debug + Eq {
     const ZERO: Self;
 }
 
+// `to_u64` goes through the unsigned type of the same width, so a signed
+// storage word zero-extends: an `i8` holding discriminant 200 stores -56,
+// and sign-extending that back gave a value no variant has.
 macro_rules! impl_tag_int {
-    ($($t:ty),*) => {$(
+    ($($t:ty => $unsigned:ty),*) => {$(
         impl TagInt for $t {
             #[inline] fn from_i128(v: i128) -> Self { v as $t }
-            #[inline] fn to_u64(self) -> u64 { self as u64 }
+            #[inline] fn to_u64(self) -> u64 { self as $unsigned as u64 }
             const BITS: u32 = <$t>::BITS;
             const ZERO: Self = 0;
         }
     )*};
 }
-impl_tag_int!(i8, i16, i32, u8, u16, u32);
+impl_tag_int!(i8 => u8, i16 => u16, i32 => u32, u8 => u8, u16 => u16, u32 => u32);
+
+/// The mask for flag bit `index`, or 0 when the index is past 64 bits (no
+/// storage word is that wide, so such a flag can never be set).
+#[inline]
+fn flag_mask(index: u64) -> u64 {
+    u32::try_from(index).ok().and_then(|index| 1u64.checked_shl(index)).unwrap_or(0)
+}
 
 // ---------------------------------------------------------------------------
 // Enum<T, U> — a single-choice enum field.
@@ -331,13 +341,13 @@ impl<T: FromPrimitive + ToPrimitive + Copy + PartialEq, U: TagInt> PartialEq<T> 
 
 // ---------------------------------------------------------------------------
 // Flags<T, U> — a bitfield. Stored as the resolved set of canonical
-// variants plus the raw authored value (so unknown/over-range bits are
-// preserved for round-tripping).
+// variants only: bits with no schema name, or a name `T` has no variant
+// for, are dropped at read time.
 // ---------------------------------------------------------------------------
 
 /// A decoded flags field: the set of canonical variants whose bits are
-/// set, re-expressed in `T`'s canonical bit order. The raw authored
-/// value is retained for round-tripping / diagnostics.
+/// set, re-expressed in `T`'s canonical bit order. The raw authored value
+/// is not retained, so this is a reading, not a round-trip form.
 ///
 /// Stores ONLY the canonical bit pattern (bits at `T` discriminant
 /// positions). `#[repr(transparent)]` over the storage int, so it is `Copy`,
@@ -367,7 +377,7 @@ impl<T: FromPrimitive + ToPrimitive + Copy, U: TagInt> Flags<T, U> {
     /// Is `flag` set?
     #[inline]
     pub fn contains(&self, flag: T) -> bool {
-        self.bits.to_u64() & (1u64 << discriminant(flag)) != 0
+        self.bits.to_u64() & flag_mask(discriminant(flag)) != 0
     }
     /// Are ALL of `flags` set?
     pub fn test(&self, flags: &[T]) -> bool {
@@ -379,7 +389,7 @@ impl<T: FromPrimitive + ToPrimitive + Copy, U: TagInt> Flags<T, U> {
     }
     /// Set or clear a flag.
     pub fn set(&mut self, flag: T, on: bool) {
-        let mask = 1u64 << discriminant(flag);
+        let mask = flag_mask(discriminant(flag));
         let bits = if on {
             self.bits.to_u64() | mask
         } else {
@@ -488,13 +498,14 @@ impl<T: SchemaEnum, U: TagInt> Flags<T, U> {
     /// bits (from the decoder); each is mapped to its canonical `T`
     /// discriminant and OR'd into `bits`, so wire bit-order drift is folded
     /// away at read time. A set bit with NO embedded name (past the schema's
-    /// string list — a runtime/over-range bit) cannot be typed and is dropped;
-    /// that is tolerated, unlike enums.
-    pub(crate) fn resolve(_field: &str, _raw: U, names: &[(u32, String)]) -> Self {
+    /// string list — a runtime/over-range bit) cannot be typed and is dropped,
+    /// as is a named bit `T` has no variant for; that is tolerated, unlike
+    /// enums.
+    pub(crate) fn resolve(names: &[(u32, String)]) -> Self {
         let mut bits = 0u64;
         for (_bit, n) in names {
             if let Some(v) = T::from_schema_name(n) {
-                bits |= 1u64 << v.to_index();
+                bits |= flag_mask(u64::from(v.to_index()));
             }
         }
         Flags {
@@ -541,6 +552,24 @@ impl<T, U: fmt::UpperHex> fmt::UpperHex for Flags<T, U> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, num_derive::FromPrimitive, num_derive::ToPrimitive)]
+    #[repr(u8)]
+    enum WideOption {
+        Low = 0,
+        High = 200,
+    }
+
+    /// A discriminant above 127 in signed byte storage reads back as itself.
+    /// Sign-extending the stored -56 asked for a variant 0xFFFF_FFFF_FFFF_FFC8
+    /// that does not exist, and `get` panicked.
+    #[test]
+    fn a_discriminant_above_the_signed_range_round_trips_through_signed_storage() {
+        let value = Enum::<WideOption, i8>::from_variant(WideOption::High);
+        assert_eq!(value.get(), WideOption::High);
+        let low = Enum::<WideOption, i8>::from_variant(WideOption::Low);
+        assert_eq!(low.get(), WideOption::Low);
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug,
              num_derive::FromPrimitive, num_derive::ToPrimitive,
@@ -641,7 +670,7 @@ mod tests {
     fn flags_resolve_by_name_and_repack() {
         // embedded order: say the tag put "additive" at bit 5, "double-sided" at bit 0.
         let names = vec![(0u32, "double-sided".to_string()), (5u32, "additive".to_string())];
-        let f: Flags<ContentFlags, u16> = Flags::resolve("flags", 0b100001, &names);
+        let f: Flags<ContentFlags, u16> = Flags::resolve(&names);
         // typed queries — no raw integer in sight
         assert_eq!(f.get(), vec![ContentFlags::DoubleSided, ContentFlags::Additive]);
         assert!(f.contains(ContentFlags::DoubleSided));
@@ -673,7 +702,7 @@ mod tests {
 
     #[test]
     fn flags_empty_is_default() {
-        let f: Flags<ContentFlags, u16> = Flags::resolve("flags", 0, &[]);
+        let f: Flags<ContentFlags, u16> = Flags::resolve(&[]);
         assert!(f.is_empty());
         assert_eq!(f, Flags::<ContentFlags, u16>::default());
     }

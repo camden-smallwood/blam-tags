@@ -93,7 +93,7 @@ pub struct TagFileEntry {
     /// Offset into the name buffer of this entry's null-terminated
     /// name string. Resolved into [`Self::name`] at parse time.
     pub name_offset: u32,
-    /// UTF-8 tag-relative path (e.g. `"objects/elite/elite"`). Empty
+    /// UTF-8 tag-relative path (e.g. `objects\elite\elite`). Empty
     /// for entries whose name string is the zero byte at offset 0
     /// (which the format uses as "no name" / placeholder).
     pub name: String,

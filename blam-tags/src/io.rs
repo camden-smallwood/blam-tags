@@ -32,8 +32,8 @@ use crate::error::TagReadError;
 /// Detected once per file in [`crate::TagFile::read`] by peeking the
 /// fixed `BLAM` signature in both orientations, then threaded through
 /// the entire read tree. The value is also stored on the parsed
-/// [`crate::TagFile`] so writers (later) can round-trip the same
-/// endian.
+/// [`crate::TagFile`]: the classic writers keep it, while the MCC writer
+/// emits little-endian only and refuses a big-endian tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endian {
     /// Little-endian (PC / MCC). The common case.
@@ -43,42 +43,42 @@ pub enum Endian {
 }
 
 /// Read a 2-byte big-endian `u16`. Prefer the dispatching [`read_u16`].
-pub fn read_u16_be<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u16> {
+fn read_u16_be<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u16> {
     let mut buffer = [0u8; size_of::<u16>()];
     reader.read_exact(&mut buffer)?;
     Ok(u16::from_be_bytes(buffer))
 }
 
 /// Read a 2-byte little-endian `u16`. Prefer the dispatching [`read_u16`].
-pub fn read_u16_le<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u16> {
+fn read_u16_le<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u16> {
     let mut buffer = [0u8; size_of::<u16>()];
     reader.read_exact(&mut buffer)?;
     Ok(u16::from_le_bytes(buffer))
 }
 
 /// Read a 4-byte big-endian `u32`. Prefer the dispatching [`read_u32`].
-pub fn read_u32_be<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u32> {
+fn read_u32_be<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u32> {
     let mut buffer = [0u8; size_of::<u32>()];
     reader.read_exact(&mut buffer)?;
     Ok(u32::from_be_bytes(buffer))
 }
 
 /// Read a 4-byte little-endian `u32`. Prefer the dispatching [`read_u32`].
-pub fn read_u32_le<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u32> {
+fn read_u32_le<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u32> {
     let mut buffer = [0u8; size_of::<u32>()];
     reader.read_exact(&mut buffer)?;
     Ok(u32::from_le_bytes(buffer))
 }
 
 /// Read an 8-byte big-endian `u64`. Prefer the dispatching [`read_u64`].
-pub fn read_u64_be<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u64> {
+fn read_u64_be<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u64> {
     let mut buffer = [0u8; size_of::<u64>()];
     reader.read_exact(&mut buffer)?;
     Ok(u64::from_be_bytes(buffer))
 }
 
 /// Read an 8-byte little-endian `u64`. Prefer the dispatching [`read_u64`].
-pub fn read_u64_le<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u64> {
+fn read_u64_le<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u64> {
     let mut buffer = [0u8; size_of::<u64>()];
     reader.read_exact(&mut buffer)?;
     Ok(u64::from_le_bytes(buffer))
@@ -143,9 +143,28 @@ pub fn read_guid<R: Read>(
     Ok(guid)
 }
 
+/// Parse a struct GUID written as 32 hex digits, as the definitions JSON
+/// writes them. `None` for any other length or a non-hex character; the
+/// digits are read as bytes, so a non-ASCII string is refused instead of
+/// being sliced at a character boundary. Whether an all-zero GUID means
+/// "none" is the caller's call.
+pub fn parse_guid_hex(text: &str) -> Option<[u8; 16]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    let mut guid = [0u8; 16];
+    for (out, pair) in guid.iter_mut().zip(bytes.as_chunks::<2>().0.iter()) {
+        *out = u8::try_from(digit(pair[0])? * 16 + digit(pair[1])?).ok()?;
+    }
+    Some(guid)
+}
+
 /// 12-byte on-disk header that prefixes every tag chunk.
 ///
-/// The layout is three little-endian `u32`s: signature, version, size.
+/// The layout is three `u32`s, signature, version and size, in the file's
+/// byte order (read through [`Endian`]).
 /// Each of the live writer paths uses dedicated helpers rather than
 /// constructing this struct — it's what the reader produces.
 #[derive(Debug)]
@@ -162,20 +181,8 @@ pub struct TagChunkHeader {
     pub size: u32,
 }
 
-/// Read a 12-byte chunk header. Pair with `write_tag_chunk_header`.
-pub fn read_tag_chunk_header<R: Read>(
-    reader: &mut std::io::BufReader<R>,
-    endian: Endian,
-) -> io::Result<TagChunkHeader> {
-    Ok(TagChunkHeader {
-        signature: read_u32(reader, endian)?,
-        version: read_u32(reader, endian)?,
-        size: read_u32(reader, endian)?,
-    })
-}
-
 /// Write a 12-byte chunk header: signature (4 bytes LE) + version (4 bytes LE) +
-/// size (4 bytes LE). Mirrors `read_tag_chunk_header`.
+/// size (4 bytes LE). Mirrors `read_chunk_header`.
 pub fn write_tag_chunk_header<W: Write>(
     writer: &mut W,
     signature: u32,
@@ -189,7 +196,8 @@ pub fn write_tag_chunk_header<W: Write>(
 }
 
 /// Write a chunk header followed by its payload bytes. Size is taken from
-/// `content.len()`. Mirrors `read_tag_chunk_content`.
+/// `content.len()`. The read side is `read_leaf_chunk`, for chunks whose
+/// payload is carried verbatim.
 pub fn write_tag_chunk_content<W: Write>(
     writer: &mut W,
     signature: u32,
@@ -522,5 +530,20 @@ pub(crate) mod slice {
             assert_eq!(table_end(0, 3, 4, 8), Err(OutOfBounds { offset: 0, size: 12, length: 8 }));
             assert_eq!(table_end(0, usize::MAX, 4, 8), Err(OutOfBounds { offset: 0, size: usize::MAX, length: 8 }));
         }
+    }
+}
+
+#[cfg(test)]
+mod guid_text_tests {
+    use super::parse_guid_hex;
+
+    #[test]
+    fn a_guid_with_non_ascii_or_signed_digits_is_refused_rather_than_sliced() {
+        assert_eq!(parse_guid_hex(&"é".repeat(16)), None);
+        assert_eq!(parse_guid_hex(&format!("+1{}", "0".repeat(30))), None);
+        assert_eq!(parse_guid_hex(&"0".repeat(31)), None);
+        let guid = parse_guid_hex("411d27e578471259100c498a81d58751").expect("hex");
+        assert_eq!(guid[0], 0x41);
+        assert_eq!(guid[15], 0x51);
     }
 }

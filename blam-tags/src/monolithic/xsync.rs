@@ -12,14 +12,15 @@
 //! │   optional_location_offset, optional_location_size,
 //! │   control_alignment_bits, control_data_size,
 //! │   control_fixup_count, interop_usage_count,
-//! │   root_address (8 bytes: type+offset)
+//! │   root_address (4 bytes: packed tier + offset)
 //! └── chunked body (xsrc / inrc / inus / ctrl / data / page / opti)
 //! ```
 //!
 //! For just resolving the primary-data byte range in `cache_N`, we
-//! only need the cache_location offset / size from the header — the
-//! chunked body is required to materialize the full control data
-//! with fixups applied (deferred to a later phase). The version-0
+//! only need the cache_location offset / size from the header. The
+//! chunked body materializes the control data with its fixups applied
+//! ([`XSyncState::apply_control_fixups`]), which
+//! [`crate::monolithic::read_struct_into`] then walks into a tag's blocks. The version-0
 //! header (without the 8-byte prefix) is also defined here for
 //! completeness, even though our corpus is exclusively v3.
 
@@ -31,15 +32,15 @@ use super::heap::MAX_CHUNK_NESTING;
 /// valid offset (into the control data or primary/optional buffer).
 ///
 /// On disk: `block_offset` (BE u32) followed by `address` (BE u32).
-/// The high 2 bits of `address` carry the tier hint
-/// ([`FixupAddress::tier`]); the low 30 bits are the byte offset
+/// The high 3 bits of `address` carry the tier hint
+/// ([`FixupAddress::tier`]); the low 29 bits are the byte offset
 /// within that tier.
 #[derive(Debug, Clone, Copy)]
 pub struct ControlFixup {
     /// Byte offset within the control_data where the address word
     /// gets written.
     pub block_offset: u32,
-    /// Packed `(tier << 30) | offset` value to write at that offset.
+    /// Packed `(tier << 29) | offset` value to write at that offset.
     pub address: FixupAddress,
 }
 
@@ -197,7 +198,10 @@ impl XSyncState {
             // v0 has the same header minus the 8-byte unknown prefix.
             // Our X360 corpus is exclusively v3, but we accept v0
             // defensively in case a different build uses it.
-            _ => Self::parse_v0(payload),
+            0 => Self::parse_v0(payload),
+            // Any other version has a header nobody has seen; reading it as
+            // v0 would take its fields from guessed offsets.
+            _ => Err(TagReadError::BadChunkVersion { chunk: "tgxc", version }),
         }
     }
 
@@ -255,7 +259,7 @@ impl XSyncState {
     ///
     /// After this, addresses inside the control data are valid as
     /// [`FixupAddress`]es: each was originally a stub (zero), and is
-    /// now `(tier << 30) | offset`. Callers should pair the result
+    /// now `(tier << 29) | offset`. Callers should pair the result
     /// with `header.root_address` and the cache-block primary /
     /// secondary buffers when walking the resource struct.
     pub fn apply_control_fixups(&self) -> Vec<u8> {
@@ -364,20 +368,19 @@ fn walk_body(
     Ok(())
 }
 
+/// Up to `count` fixups, as many as `bytes` holds. The count comes from the
+/// header and can claim billions; walking the bytes rather than the count
+/// stops where the data does.
 fn read_fixups(bytes: &[u8], count: usize) -> Vec<ControlFixup> {
-    (0..count)
-        .filter_map(|i| {
-            let off = i * 8;
-            if off + 8 > bytes.len() {
-                return None;
-            }
-            let block_offset = u32::from_be_bytes([
-                bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3],
-            ]);
-            let address = u32::from_be_bytes([
-                bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7],
-            ]);
-            Some(ControlFixup { block_offset, address: FixupAddress(address) })
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .take(count)
+        .map(|record| {
+            let block_offset = u32::from_be_bytes([record[0], record[1], record[2], record[3]]);
+            let address = u32::from_be_bytes([record[4], record[5], record[6], record[7]]);
+            ControlFixup { block_offset, address: FixupAddress(address) }
         })
         .collect()
 }
@@ -412,6 +415,32 @@ fn be_u32(bytes: &[u8], at: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A header claiming more fixups than the bytes hold reads what is there
+    /// and stops, instead of counting up to the claim.
+    #[test]
+    fn a_fixup_count_past_the_bytes_reads_only_what_is_there() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.extend_from_slice(&[0xAB; 5]); // a partial record
+        let fixups = read_fixups(&bytes, usize::MAX);
+        assert_eq!(fixups.len(), 1);
+        assert_eq!(fixups[0].block_offset, 1);
+        assert_eq!(read_fixups(&bytes, 0).len(), 0);
+    }
+
+    /// Only the two versions with a known header parse.
+    #[test]
+    fn an_unknown_tgxc_version_is_refused_rather_than_read_as_v0() {
+        // A v0 header with every count and size zero, and no body.
+        let payload = vec![0u8; 36];
+        assert!(XSyncState::parse(&payload, 0).is_ok());
+        assert!(matches!(
+            XSyncState::parse(&payload, 2),
+            Err(TagReadError::BadChunkVersion { chunk: "tgxc", version: 2 })
+        ));
+    }
 
     /// A `tgxc` body of one hundred thousand `xsrc` headers, twelve bytes apiece:
     /// each names the rest as its content, so the walk descends once per header.

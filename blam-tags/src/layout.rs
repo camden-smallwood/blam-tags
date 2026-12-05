@@ -81,6 +81,21 @@ pub struct TagFieldLayout {
     pub offset: u32,
 }
 
+impl TagFieldLayout {
+    /// Bytes a leaf field occupies in its struct. A `pad`, `skip` or `custom`
+    /// field keeps its width in [`Self::definition`] -- a `tmpl` custom holds
+    /// its expansion size there, as [`TagLayout::compute_struct_layout`]
+    /// reads it -- because its type's own size is 0. Every other leaf takes
+    /// its type's size. Not meaningful for struct, block or array fields,
+    /// whose width comes from the definition they index.
+    pub fn byte_width(&self, layout: &TagLayout) -> usize {
+        match self.field_type {
+            TagFieldType::Pad | TagFieldType::Skip | TagFieldType::Custom => self.definition as usize,
+            _ => layout.field_types.get(self.type_index as usize).map_or(0, |t| t.size as usize),
+        }
+    }
+}
+
 /// A `blv2` entry (v2/v3) or half of a v1 `agro` record: names a block
 /// whose elements are instances of a struct.
 #[derive(Debug, Clone, Copy)]
@@ -245,14 +260,15 @@ pub struct TagLayout {
     pub struct_version_table: Vec<Option<Vec<u32>>>,
     /// Which template group each `tmpl` custom field stands in for.
     ///
-    /// A `custom` field tagged `tmpl` is a fixed-size *hole* in a struct: the
-    /// bytes of another group's render method, inlined without a field list.
-    /// Halo 3 spells that method out by name; Reach onward hide the same ~100
-    /// bytes behind the hole. The size already reaches
-    /// [`TagFieldLayout::definition`] because the layout arithmetic needs it —
-    /// what it does not say is *which* template those bytes belong to, and
-    /// without that a comparison can only skip them and a converter can only
-    /// guess whether two holes hold the same thing.
+    /// A `custom` field tagged `tmpl` is a *hole* in a struct where another
+    /// group's render method stands, inlined without a field list. The size
+    /// recorded is the width the field really takes in the layout, which is
+    /// 0 where the struct reaches its declared size without it (Halo 3 and
+    /// Reach `particle`, Reach `beam_system` and `decal_system` name their
+    /// render method in the struct that follows). What the hole does not say
+    /// is *which* template stands there, and without that a comparison can
+    /// only skip it and a converter can only guess whether two holes hold
+    /// the same thing.
     ///
     /// Sparse and sorted by `field_index`, in the manner of [`Self::struct_tags`].
     /// **Empty for a layout parsed from a tag's own `blay`**: a shipped layout
@@ -1376,5 +1392,32 @@ impl TagLayout {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `custom` field's width is its definition slot, as struct sizing
+    /// reads it, not its type's 0: the value API decoded a `tmpl` hole as
+    /// zero bytes and refused any value for it.
+    #[test]
+    fn a_custom_fields_width_is_its_definition_not_its_types() {
+        let layout = TagLayout::from_json("../definitions/halo3_mcc/biped.json").expect("H3 biped layout");
+        let index = layout
+            .fields
+            .iter()
+            .position(|field| field.field_type == TagFieldType::Custom)
+            .expect("a custom field");
+        let mut custom = layout.fields[index];
+        custom.definition = 12;
+        assert_eq!(custom.byte_width(&layout), 12);
+        let integer = layout
+            .fields
+            .iter()
+            .find(|field| field.field_type == TagFieldType::LongInteger)
+            .expect("a long integer");
+        assert_eq!(integer.byte_width(&layout), 4);
     }
 }

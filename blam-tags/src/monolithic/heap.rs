@@ -147,7 +147,7 @@ impl DataArrayHeader {
         })
     }
 
-    /// Display name with trailing NULs / spaces stripped.
+    /// Display name: the bytes up to the first NUL.
     pub fn display_name(&self) -> String {
         let end = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
         String::from_utf8_lossy(&self.name[..end]).into_owned()
@@ -318,15 +318,16 @@ impl LruvCache {
             let block = LruvBlock::read(reader)?;
             let footer = read_u32(reader, Endian::Be)?;
             if footer != FOOTER_BANG {
-                return Err(unexpected_footer("LruvBlock", FOOTER_BANG, footer));
+                return Err(unexpected_footer(reader, "LruvBlock", FOOTER_BANG, footer));
             }
+            stay_within(reader, "part", payload_end)?;
             let handle = DatumHandle(datum_index);
             place(&mut blocks, blocks_header.slot(handle, "LruvCache blocks")?, (handle.salt(), block));
         }
 
         let arr_footer = read_u32(reader, Endian::Be)?;
         if arr_footer != FOOTER_DFT {
-            return Err(unexpected_footer("LruvCache blocks", FOOTER_DFT, arr_footer));
+            return Err(unexpected_footer(reader, "LruvCache blocks", FOOTER_DFT, arr_footer));
         }
 
         // Trailing `lvft` after the blocks array — verified by
@@ -336,7 +337,7 @@ impl LruvCache {
         if reader.stream_position()? + 4 <= payload_end {
             let tag = read_u32(reader, Endian::Be)?;
             if tag != lvft_sig {
-                return Err(unexpected_footer("LruvCache trailer (lvft)", lvft_sig, tag));
+                return Err(unexpected_footer(reader, "LruvCache trailer (lvft)", lvft_sig, tag));
             }
         }
 
@@ -457,7 +458,7 @@ impl PartitionHeapState {
                     self.walk(reader, chunk.payload_end(), depth + 1)?;
                 }
                 b"hpls" => {
-                    self.read_hpls(reader)?;
+                    self.read_hpls(reader, chunk.payload_end())?;
                     reader.seek(std::io::SeekFrom::Start(chunk.payload_end()))?;
                 }
                 b"part" => {
@@ -474,14 +475,18 @@ impl PartitionHeapState {
     fn read_hpls<R: Read + Seek>(
         &mut self,
         reader: &mut std::io::BufReader<R>,
+        payload_end: u64,
     ) -> Result<(), TagReadError> {
         let count = read_u32(reader, Endian::Be)?;
         let _maximum_count = read_u32(reader, Endian::Be)?;
         // Each entry is read from the file, so the count need not be trusted
-        // up front: reserve a little and let the reads bound the rest.
+        // up front: reserve a little and let the reads bound the rest -- the
+        // chunk's end as well as the file's, so a count too large does not
+        // take the next chunk's bytes for entries.
         self.entries.reserve((count as usize).min(4096));
         for _ in 0..count {
             self.entries.push(PartitionedHeapEntry::read(reader)?);
+            stay_within(reader, "hpls", payload_end)?;
         }
         Ok(())
     }
@@ -529,8 +534,9 @@ impl TagFileBlocks {
     /// `payload_start`).
     pub fn read<R: Read + Seek>(
         reader: &mut std::io::BufReader<R>,
-        _chunk: MonolithicChunk,
+        chunk: MonolithicChunk,
     ) -> Result<Self, TagReadError> {
+        let payload_end = chunk.payload_end();
         let wide_header = WideDataArrayHeader::read(reader)?;
         let partitions_header = DataArrayHeader::read(reader)?;
 
@@ -548,16 +554,18 @@ impl TagFileBlocks {
                 let block = TagFileBlock::read(reader)?;
                 let footer = read_u32(reader, Endian::Be)?;
                 if footer != FOOTER_BANG {
-                    return Err(unexpected_footer("TagFileBlock", FOOTER_BANG, footer));
+                    return Err(unexpected_footer(reader, "TagFileBlock", FOOTER_BANG, footer));
                 }
                 let h = DatumHandle(inner_datum_index);
                 place(&mut blocks, inner_header.slot(h, "TagFileBlocks inner array")?, (h.salt(), block));
+                stay_within(reader, "blok", payload_end)?;
             }
 
             // Inner array footer: `d@ft` + `!@#$`.
             let arr_footer = read_u32(reader, Endian::Be)?;
             if arr_footer != FOOTER_DFT {
                 return Err(unexpected_footer(
+                    reader,
                     "TagFileBlocks inner array",
                     FOOTER_DFT,
                     arr_footer,
@@ -566,6 +574,7 @@ impl TagFileBlocks {
             let outer_elem_footer = read_u32(reader, Endian::Be)?;
             if outer_elem_footer != FOOTER_BANG {
                 return Err(unexpected_footer(
+                    reader,
                     "TagFileBlocks outer element",
                     FOOTER_BANG,
                     outer_elem_footer,
@@ -583,6 +592,7 @@ impl TagFileBlocks {
         let outer_arr_footer = read_u32(reader, Endian::Be)?;
         if outer_arr_footer != FOOTER_DFT {
             return Err(unexpected_footer(
+                reader,
                 "TagFileBlocks outer array",
                 FOOTER_DFT,
                 outer_arr_footer,
@@ -591,7 +601,7 @@ impl TagFileBlocks {
         let load_sig = u32::from_be_bytes(*b"load");
         let load_footer = read_u32(reader, Endian::Be)?;
         if load_footer != load_sig {
-            return Err(unexpected_footer("TagFileBlocks `load` trailer", load_sig, load_footer));
+            return Err(unexpected_footer(reader, "TagFileBlocks `load` trailer", load_sig, load_footer));
         }
 
         Ok(Self { wide_header, partitions_header, partitions })
@@ -626,10 +636,76 @@ impl TagFileBlocks {
 // Helpers
 //================================================================================
 
-fn unexpected_footer(_chunk: &'static str, expected: u32, got: u32) -> TagReadError {
-    TagReadError::BadChunkSignature {
-        offset: 0,
+/// Fail once a count-driven read has gone past its chunk's end: the count
+/// claimed more records than the chunk holds, and what follows is the next
+/// chunk's bytes, not entries.
+fn stay_within<R: Seek>(reader: &mut R, chunk: &'static str, payload_end: u64) -> Result<(), TagReadError> {
+    let ended_at = reader.stream_position()?;
+    if ended_at > payload_end {
+        return Err(TagReadError::ChunkSizeMismatch {
+            chunk,
+            started_at: 0,
+            ended_at,
+            expected_end: payload_end,
+        });
+    }
+    Ok(())
+}
+
+/// The error for a footer word that is not the one expected, naming which
+/// array or trailer it closed and where the word sat (the reader has just
+/// read it, so it starts four bytes back).
+fn unexpected_footer<R: Seek>(reader: &mut R, context: &'static str, expected: u32, got: u32) -> TagReadError {
+    let offset = reader.stream_position().map_or(0, |end| end.saturating_sub(4));
+    TagReadError::UnexpectedFooter {
+        context,
+        offset,
         expected: expected.to_be_bytes(),
         got: got.to_be_bytes(),
+    }
+}
+
+#[cfg(test)]
+mod chunk_bound_tests {
+    use super::*;
+
+    /// A wrong footer names the array it closed and the offset of the word,
+    /// rather than a generic signature error at offset 0.
+    #[test]
+    fn a_wrong_footer_names_its_array_and_offset() {
+        let mut reader = std::io::Cursor::new(vec![0u8; 12]);
+        reader.set_position(12);
+        let error = unexpected_footer(&mut reader, "LruvCache blocks", FOOTER_DFT, 0);
+        assert!(
+            matches!(error, TagReadError::UnexpectedFooter { context: "LruvCache blocks", offset: 8, .. }),
+            "{error:?}"
+        );
+    }
+
+    /// An `hpls` count larger than its chunk holds is refused at the chunk's
+    /// end instead of reading the next chunk's bytes as entries.
+    #[test]
+    fn a_heap_entry_count_past_its_chunk_is_refused() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2u32.to_be_bytes()); // count
+        bytes.extend_from_slice(&2u32.to_be_bytes()); // maximum count
+        bytes.extend_from_slice(&[0u8; 8]); // one 8-byte entry
+        let payload_end = bytes.len() as u64;
+        bytes.extend_from_slice(&[0xEE; 8]); // the next chunk's bytes
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
+
+        let mut state = PartitionHeapState::default();
+        let outcome = state.read_hpls(&mut reader, payload_end);
+        assert!(matches!(outcome, Err(TagReadError::ChunkSizeMismatch { chunk: "hpls", .. })), "{outcome:?}");
+
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new({
+            let mut exact = 1u32.to_be_bytes().to_vec();
+            exact.extend_from_slice(&1u32.to_be_bytes());
+            exact.extend_from_slice(&[0u8; 8]);
+            exact
+        }));
+        let mut state = PartitionHeapState::default();
+        assert!(state.read_hpls(&mut reader, 16).is_ok());
+        assert_eq!(state.entries.len(), 1);
     }
 }

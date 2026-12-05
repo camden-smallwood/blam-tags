@@ -112,9 +112,9 @@ pub fn compare_root_layout(expected: &TagFile, actual: &TagFile) -> LayoutCompar
     let root_size_match = expected_root_size == actual_root_size;
     let field_count_match = expected_field_count == actual_field_count;
 
-    // Only walk the (relatively expensive) field alignment when the
-    // coarse checks already agree on shape; when sizes/counts differ we
-    // still want the aligned diff to explain *why*.
+    // The field alignment always runs: when the coarse checks agree it is
+    // the only evidence of drift, and when sizes or counts differ it is what
+    // explains *why*.
     let field_diffs = diff_fields(exp_root, act_root);
 
     let severity = if !group_match {
@@ -394,18 +394,45 @@ fn pair_moved_fields<'a>(
         };
         drop.push(index);
         let child_path = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
-        if let (Some(a), Some(b)) = (old.as_struct(), new.as_struct()) {
-            nested.push((a, b, child_path));
-        } else if let (Some(a), Some(b)) = (old.as_block(), new.as_block()) {
-            nested.push((a.struct_definition(), b.struct_definition(), child_path));
-        } else if let (Some(a), Some(b)) = (old.as_array(), new.as_array()) {
-            nested.push((a.struct_definition(), b.struct_definition(), child_path));
+        // A field that moved can also have changed size; that is reported
+        // after the move, as the main loop reports it for a field in place.
+        if let Some(kind) = compare_paired(old, new, child_path, nested) {
+            changes.push(FieldChange { name: name.clone(), kind, offset: from, current_offset: to });
         }
     }
     drop.sort_unstable();
     for index in drop.into_iter().rev() {
         changes.remove(index);
     }
+}
+
+/// Two fields paired as the same field: queues their element structs for
+/// the nested diff (struct, block, array or resource) and returns the size
+/// change a block's maximum or an array's count shows, if any. Shared by the
+/// in-place pairing and the moved one, so a field that moved reports the
+/// same changes as one that stayed.
+fn compare_paired<'a>(
+    old: TagFieldDefinition<'a>,
+    new: TagFieldDefinition<'a>,
+    child_path: String,
+    nested: &mut Vec<(TagStructDefinition<'a>, TagStructDefinition<'a>, String)>,
+) -> Option<FieldChangeKind> {
+    if let (Some(a), Some(b)) = (old.as_struct(), new.as_struct()) {
+        nested.push((a, b, child_path));
+    } else if let (Some(a), Some(b)) = (old.as_block(), new.as_block()) {
+        nested.push((a.struct_definition(), b.struct_definition(), child_path));
+        if a.max_count() != b.max_count() {
+            return Some(FieldChangeKind::BlockMaximum { from: a.max_count(), to: b.max_count() });
+        }
+    } else if let (Some(a), Some(b)) = (old.as_array(), new.as_array()) {
+        nested.push((a.struct_definition(), b.struct_definition(), child_path));
+        if a.count() != b.count() {
+            return Some(FieldChangeKind::ArrayLength { from: a.count(), to: b.count() });
+        }
+    } else if let (Some(a), Some(b)) = (old.as_resource(), new.as_resource()) {
+        nested.push((a.struct_definition(), b.struct_definition(), child_path));
+    }
+    None
 }
 
 /// A struct definition's identity, for reporting each pair of structs once.
@@ -488,20 +515,8 @@ fn diff_struct_pair(
                     continue;
                 }
                 let child_path = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
-                if let (Some(a), Some(b)) = (old.as_struct(), new.as_struct()) {
-                    nested.push((a, b, child_path));
-                } else if let (Some(a), Some(b)) = (old.as_block(), new.as_block()) {
-                    if a.max_count() != b.max_count() {
-                        changes.push(change(FieldChangeKind::BlockMaximum { from: a.max_count(), to: b.max_count() }));
-                    }
-                    nested.push((a.struct_definition(), b.struct_definition(), child_path));
-                } else if let (Some(a), Some(b)) = (old.as_array(), new.as_array()) {
-                    if a.count() != b.count() {
-                        changes.push(change(FieldChangeKind::ArrayLength { from: a.count(), to: b.count() }));
-                    }
-                    nested.push((a.struct_definition(), b.struct_definition(), child_path));
-                } else if let (Some(a), Some(b)) = (old.as_resource(), new.as_resource()) {
-                    nested.push((a.struct_definition(), b.struct_definition(), child_path));
+                if let Some(kind) = compare_paired(*old, *new, child_path, &mut nested) {
+                    changes.push(change(kind));
                 }
             }
             (None, None) => {}

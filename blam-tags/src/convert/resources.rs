@@ -302,18 +302,37 @@ pub(super) fn swap_geometry_user_data(
     if !byte_order_upgrade {
         return;
     }
-    let mut swapped = 0usize;
-    swap_user_data_in(&mut target.root_mut(), &mut swapped);
-    if swapped > 0 {
+    let mut counts = UserDataSwaps::default();
+    swap_user_data_in(&mut target.root_mut(), &mut counts);
+    if counts.swapped > 0 {
         context.report.issues.push(ConversionIssue {
             kind: ConversionIssueKind::Warning,
             path: String::new(),
-            message: format!("{swapped} geometry user-data blob(s) were byte-swapped for the target"),
+            message: format!("{} geometry user-data blob(s) were byte-swapped for the target", counts.swapped),
+        });
+    }
+    if counts.left_big_endian > 0 {
+        context.report.issues.push(ConversionIssue {
+            kind: ConversionIssueKind::Warning,
+            path: String::new(),
+            message: format!(
+                "{} PRT Info user-data blob(s) are not whole 32-bit words, so they were left in the source's byte order",
+                counts.left_big_endian
+            ),
         });
     }
 }
 
-fn swap_user_data_in(value: &mut TagStructMut<'_>, swapped: &mut usize) {
+/// What [`swap_user_data_in`] did: blobs turned round, and `PRT Info` blobs
+/// it could not turn round because they are not whole words (or would not
+/// take the swapped bytes back), which stay big-endian and are reported.
+#[derive(Default)]
+struct UserDataSwaps {
+    swapped: usize,
+    left_big_endian: usize,
+}
+
+fn swap_user_data_in(value: &mut TagStructMut<'_>, counts: &mut UserDataSwaps) {
     for_each_struct_mut(value, false, &mut |value| {
         let is_word_payload = {
             let view = value.as_ref();
@@ -326,17 +345,33 @@ fn swap_user_data_in(value: &mut TagStructMut<'_>, swapped: &mut usize) {
             && let Some(mut field) = value.field_mut("user data")
         {
             let payload = field.as_ref().as_data().map(<[u8]>::to_vec);
-            if let Some(mut bytes) = payload
-                && bytes.len() % 4 == 0
-            {
-                for word in bytes.as_chunks_mut::<4>().0.iter_mut() {
-                    word.reverse();
+            if let Some(mut bytes) = payload {
+                if bytes.len() % 4 == 0 {
+                    for word in bytes.as_chunks_mut::<4>().0.iter_mut() {
+                        word.reverse();
+                    }
+                    if field.set(TagFieldData::Data(bytes)).is_ok() {
+                        counts.swapped += 1;
+                    } else {
+                        counts.left_big_endian += 1;
+                    }
+                } else {
+                    counts.left_big_endian += 1;
                 }
-                let _ = field.set(TagFieldData::Data(bytes));
-                *swapped += 1;
             }
         }
     });
+}
+
+/// The primary region of a hydrated 360 resource's payload.
+///
+/// Hydration lays the payload out as `secondary ‖ primary` (the high-res
+/// region first, for consumers that read a bitmap base level first), while a
+/// primary-tier fixup offset counts from the start of the primary region. A
+/// resource with a secondary region would otherwise have every primary-tier
+/// read land `optional_location_size` bytes early.
+fn xsync_primary(payload: &[u8], optional_location_size: u32) -> &[u8] {
+    payload.get(optional_location_size as usize..).unwrap_or(&[])
 }
 
 /// Bring a structure BSP's resource interface inline.
@@ -368,12 +403,26 @@ pub(super) fn carry_structure_resources(
     else {
         return;
     };
+    // A resource the build never paged in is still its `tgxc` stub, which has
+    // no state either but is not "already in shape": the BSP would be written
+    // still saying its definitions are in a resource that is not there.
+    if matches!(resource.kind(), TagResourceKind::Xsync) {
+        record_unsupported(
+            context,
+            "resource interface/tag_resources".to_owned(),
+            "The Xbox 360 build has no resident structure data for this BSP: its tag resource was \
+             never paged into the cache, so its instanced geometry has nothing to point at"
+                .to_owned(),
+        );
+        return;
+    }
     let Some(state) = resource.xsync_state() else {
-        // Already in the destination's shape, or empty.
+        // Already in the destination's shape (an exploded resource that was
+        // never a 360 one), or empty.
         return;
     };
     let control = state.apply_control_fixups();
-    let primary = resource.exploded_payload().unwrap_or(&[]);
+    let primary = xsync_primary(resource.exploded_payload().unwrap_or(&[]), state.header.optional_location_size);
     let address = FixupAddress(state.header.root_address);
     if address.tier() != FixupTier::Control {
         record_unsupported(
@@ -446,6 +495,19 @@ pub(super) fn carry_structure_resources(
     }
 
     let counted = tally;
+    // What the walk could not place: fields with no reading, and values the
+    // target refused. Zero in the corpus so far; said aloud if a build has any.
+    if counted.skipped > 0 || counted.set_failed > 0 {
+        context.report.issues.push(ConversionIssue {
+            kind: ConversionIssueKind::Warning,
+            path: "resource interface/tag_resources".to_owned(),
+            message: format!(
+                "Reading the Xbox 360 structure resource left {} field(s) of an unread shape and \
+                 {} value(s) the target refused at their defaults",
+                counted.skipped, counted.set_failed
+            ),
+        });
+    }
     forgive_resources(
         context,
         |path| clean_path_key(path) == clean_path_key("resource interface/tag_resources"),
@@ -522,7 +584,7 @@ pub(super) fn carry_animation_resources(
             carried.push(Vec::new());
             continue;
         };
-        let primary = resource.exploded_payload().unwrap_or(&[]);
+        let primary = xsync_primary(resource.exploded_payload().unwrap_or(&[]), state.header.optional_location_size);
         let Some(mut members) = crate::animation::resource::read_members(state, primary) else {
             record_unsupported(
                 context,
@@ -537,20 +599,6 @@ pub(super) fn carry_animation_resources(
         // its stream should be -- one vehicle has two of twenty-three like that,
         // and the whole graph was being refused over them.
         //
-        // An animation the build described and kept no bytes for. The cache is
-        // an LRU of what was resident when it was captured, not an archive.
-        //
-        // The graph is refused rather than patched around, because both ways of
-        // patching it are wrong and the second was tried: dropping the member
-        // moves every member after it, and a member is found by its position --
-        // `#5 is not a valid model_animation_tag_resource_member index in
-        // [#0, #4)` is what that costs. Emptying it in place keeps the indices
-        // but invents a member with no stream, and no member of the 1,429 in a
-        // shipped kit graph is like that, so there is no reason to think the
-        // engine takes one.
-        //
-        // It costs ten graphs of the 3,212 in the build -- 37 members of 23,513
-        // -- and the alternative is a tag that loads and halts later.
         // Emptied where it stands, never dropped. A member is found by its
         // position in the group -- the `animation_index` it also carries is not
         // what indexes it -- so removing one moves every member after it and
@@ -980,7 +1028,7 @@ pub(super) fn convert_x360_bitmap_pixels(
     let mut target_root = target.root_mut();
     // A tag that described its images only in the 360 mirror has nowhere to
     // record what was just detiled, so give it the block a kit tag would have.
-    describe_images_from_mirror(source, &mut target_root);
+    let described = describe_images_from_mirror(source, &mut target_root);
     let Some(mut bitmaps_field) = target_root.field_mut("bitmaps") else {
         record_unsupported(
             context,
@@ -992,6 +1040,18 @@ pub(super) fn convert_x360_bitmap_pixels(
     let Some(mut bitmaps) = bitmaps_field.as_block_mut() else {
         return;
     };
+    if bitmaps.is_empty() && described == 0 {
+        // Not a count disagreement: neither block describes any image.
+        record_unsupported(
+            context,
+            "bitmaps".to_owned(),
+            format!(
+                "The target has no PC image description for the source's {images} image(s), and \
+                 the source has no 360 mirror to build one from; the pixels were not written"
+            ),
+        );
+        return;
+    }
     if bitmaps.len() != images {
         let carried = bitmaps.len();
         record_unsupported(
@@ -1142,8 +1202,9 @@ fn bsp_payload_lives_outside_the_tag(path: &str) -> bool {
 ///
 /// What this cannot do is bring the audio with it. The tag lands complete in
 /// every other respect and finds its samples by name in the destination kit's
-/// banks, exactly as a stock tag there does; a sound the kit has no bank for is
-/// silent, and the report says so.
+/// banks, exactly as a stock tag there does. Whether the kit's banks hold
+/// them is not checked here (that needs the kit's bank index), so the report
+/// says the samples are found outside the tag, not that they were found.
 pub(super) fn forgive_externally_stored_payload(
     byte_order_upgrade: bool,
     target: &mut TagFile,
@@ -1382,11 +1443,14 @@ fn copy_fields_by_name(source: &TagStruct<'_>, target: &mut TagStructMut<'_>) {
             set_int_field(target, name, number as i64);
             continue;
         }
+        // Same kind of value on both sides, or a target with no value to
+        // compare against (its bytes absent, which `set` then refuses). A
+        // refused set leaves the target's own value, as a type mismatch does.
         if let Some(mut field) = target.field_mut(name)
-            && std::mem::discriminant(&value)
-                == field.as_ref().value().map(|v| std::mem::discriminant(&v)).unwrap_or_else(
-                    || std::mem::discriminant(&value),
-                )
+            && field
+                .as_ref()
+                .value()
+                .is_none_or(|current| std::mem::discriminant(&current) == std::mem::discriminant(&value))
         {
             let _ = field.set(value);
         }
@@ -1466,9 +1530,11 @@ fn set_int_field(elem: &mut TagStructMut<'_>, name: &str, value: i64) {
 /// Take every left-behind resource `matches` accepts off the lost list, leaving a
 /// warning on the report in place of the refusal.
 ///
-/// Shared by the two passes that make a resource unnecessary rather than
-/// carrying it. Neither deletes the issue: somebody comparing this tag against a
-/// kit-authored one should still be told the resource is gone, and why.
+/// Shared by every post-walk pass that either carried a resource some other
+/// way (the structure, animation and bitmap passes) or showed it is not
+/// needed. Callers must forgive only paths they actually handled. None deletes
+/// the issue: somebody comparing this tag against a kit-authored one should
+/// still be told what happened to the resource, and why.
 fn forgive_resources(
     context: &mut ConversionContext<'_>,
     matches: impl Fn(&str) -> bool,
@@ -1486,14 +1552,19 @@ fn forgive_resources(
     context
         .resources_left_behind
         .retain(|path| !forgiven.contains(path));
+    // Each rewritten issue was counted in `unsupported_source` when it was
+    // recorded; it is a warning now, so it comes out of that count too.
+    let mut rewritten = 0usize;
     for path in forgiven {
         for issue in &mut context.report.issues {
             if issue.path == path && issue.kind == ConversionIssueKind::Unsupported {
                 issue.kind = ConversionIssueKind::Warning;
                 issue.message = message(&path);
+                rewritten += 1;
             }
         }
     }
+    context.report.unsupported_source = context.report.unsupported_source.saturating_sub(rewritten);
 }
 
 #[cfg(test)]
@@ -1608,6 +1679,48 @@ mod processed_flag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A primary-tier offset counts from the primary region, which hydration
+    /// places after the secondary one.
+    #[test]
+    fn the_primary_region_starts_after_the_secondary_one() {
+        let payload = [1u8, 1, 1, 2, 2];
+        assert_eq!(xsync_primary(&payload, 3), &[2, 2]);
+        assert_eq!(xsync_primary(&payload, 0), &payload);
+        assert!(xsync_primary(&payload, 9).is_empty());
+    }
+
+    /// A `PRT Info` blob that is not whole words cannot be swapped; it is
+    /// counted so the conversion says so, rather than left big-endian quietly.
+    #[test]
+    fn a_prt_info_blob_that_is_not_whole_words_is_counted_as_left_unswapped() {
+        let schema = locate_definitions_root().join("haloreach_mcc").join("render_model.json");
+        let mut tag = TagFile::new(&schema).expect("Reach render_model schema");
+        let mut root = tag.root_mut();
+        {
+            let mut field = root.field_path_mut("render geometry/user data").expect("user data block");
+            let mut block = field.as_block_mut().expect("a block");
+            block.add_element();
+            let mut element = block.element_mut(0).expect("the new element");
+            {
+                let mut header = element.field_mut("user data header").expect("header");
+                let mut header = header.as_struct_mut().expect("header struct");
+                header
+                    .field_mut("data type")
+                    .expect("data type")
+                    .set(TagFieldData::CharEnum { value: 0, name: None })
+                    .expect("PRT Info is option 0");
+            }
+            element
+                .field_mut("user data")
+                .expect("user data")
+                .set(TagFieldData::Data(vec![1, 2, 3, 4, 5, 6]))
+                .expect("a blob");
+        }
+        let mut counts = UserDataSwaps::default();
+        swap_user_data_in(&mut root, &mut counts);
+        assert_eq!((counts.swapped, counts.left_big_endian), (0, 1));
+    }
 
     #[test]
     fn a_bsp_forgives_neither_its_structure_resource_nor_a_geometry_resource_here() {

@@ -79,6 +79,10 @@ pub fn scenario_geometry(
     }
 
     let mut summary = GeomSummary::default();
+    // Output stems already written, without case (NTFS and APFS ignore it):
+    // two BSPs in different folders can share a leaf name, and the second
+    // would otherwise overwrite the first while both are reported emitted.
+    let mut used_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for bi in 0..bsps_block.len() {
         let entry = bsps_block.element(bi).unwrap();
@@ -106,7 +110,9 @@ pub fn scenario_geometry(
             }
         };
 
-        let bsp_stem = bsp_rel.rsplit('\\').next().unwrap_or("bsp").to_owned();
+        let leaf = bsp_rel.rsplit('\\').next().unwrap_or("bsp");
+        let leaf = super::sanitize_file_stem(leaf).unwrap_or_else(|| format!("bsp_{bi}"));
+        let bsp_stem = unique_bsp_stem(leaf, bi, &mut used_stems, &mut summary.warnings);
 
         // Halo CE: emit render + collision JMS per BSP (no ASS, no stli).
         if is_ce {
@@ -217,9 +223,7 @@ pub fn scenario_geometry(
     }
 
     if summary.emitted.is_empty() {
-        return Err(ExtractError::msg(
-            "no geometry emitted — all structure_bsps entries failed to load",
-        ));
+        return Err(ExtractError::msg(no_geometry_message(&summary.warnings)));
     }
     Ok(summary)
 }
@@ -235,12 +239,15 @@ pub fn emit_ce_bsp_jms(
     let version = Game::Halo1.jms_version();
     let mut items = Vec::new();
 
+    // Both are built before either is written, so a collision build that
+    // fails leaves no render file on disk that the summary does not list.
     let render = JmsFile::from_scenario_structure_bsp_ce(tag)?;
+    let coll = JmsFile::from_scenario_structure_bsp_ce_collision(tag)?;
+
     let rpath = ce_output_path(out_root, stem, "render", flat, "jms");
     write_jms(&rpath, &render, version)?;
     items.push((rpath, format!("[render: JMS] {}", jms_summary(&render))));
 
-    let coll = JmsFile::from_scenario_structure_bsp_ce_collision(tag)?;
     let cpath = ce_output_path(out_root, stem, "collision", flat, "jms");
     write_jms(&cpath, &coll, version)?;
     items.push((cpath, format!("[collision] {}", jms_summary(&coll))));
@@ -310,4 +317,64 @@ fn jms_summary(jms: &JmsFile) -> String {
         parts.push(format!("{} hinges", jms.hinges.len()));
     }
     parts.join(", ")
+}
+
+/// Why nothing was emitted: the per-BSP notes are the only record of the
+/// causes (a missing reference, an unreadable tag, a build that failed), so
+/// they go into the error rather than being dropped with the summary.
+fn no_geometry_message(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        "no geometry emitted from any structure_bsps entry".to_owned()
+    } else {
+        format!("no geometry emitted from any structure_bsps entry:\n{}", warnings.join("\n"))
+    }
+}
+
+/// `leaf` if no earlier BSP of this scenario wrote that stem (compared
+/// without case), else `<leaf>_<index>` with a warning naming the clash.
+fn unique_bsp_stem(
+    leaf: String,
+    index: usize,
+    used: &mut std::collections::HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> String {
+    if used.insert(leaf.to_lowercase()) {
+        return leaf;
+    }
+    let mut stem = format!("{leaf}_{index}");
+    while !used.insert(stem.to_lowercase()) {
+        stem.push('_');
+    }
+    warnings.push(format!(
+        "structure_bsps[{index}]: another BSP is also named `{leaf}`; written as `{stem}`"
+    ));
+    stem
+}
+
+#[cfg(test)]
+mod stem_tests {
+    use super::{no_geometry_message, unique_bsp_stem};
+
+    /// When every BSP fails, the error carries each one's cause.
+    #[test]
+    fn the_all_failed_error_names_each_bsps_cause() {
+        let message = no_geometry_message(&[
+            "structure_bsps[0]: read `a` failed — missing".to_owned(),
+            "structure_bsps[1]: no lighting_info ref".to_owned(),
+        ]);
+        assert!(message.contains("structure_bsps[0]: read `a` failed"));
+        assert!(message.contains("structure_bsps[1]"));
+    }
+
+    /// Two BSPs sharing a leaf name (in any case) get distinct stems, so the
+    /// second does not overwrite the first.
+    #[test]
+    fn bsps_sharing_a_leaf_name_get_distinct_output_stems() {
+        let mut used = std::collections::HashSet::new();
+        let mut warnings = Vec::new();
+        assert_eq!(unique_bsp_stem("level_a".to_owned(), 0, &mut used, &mut warnings), "level_a");
+        assert_eq!(unique_bsp_stem("Level_A".to_owned(), 1, &mut used, &mut warnings), "Level_A_1");
+        assert_eq!(unique_bsp_stem("level_b".to_owned(), 2, &mut used, &mut warnings), "level_b");
+        assert_eq!(warnings.len(), 1);
+    }
 }

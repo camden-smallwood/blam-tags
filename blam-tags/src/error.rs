@@ -40,9 +40,23 @@ pub enum TagReadError {
         got: [u8; 4],
     },
 
-    /// A chunk's version number was outside what this lib supports.
-    /// All known chunks except `tgly` use version 0; `tgly` carries
-    /// the layout's payload version (1..=4).
+    /// An array or trailer in a monolithic index ended in a word other
+    /// than its footer.
+    UnexpectedFooter {
+        /// Which array or trailer the footer closes.
+        context: &'static str,
+        /// Byte offset of the footer word.
+        offset: u64,
+        /// Footer expected (ASCII bytes).
+        expected: [u8; 4],
+        /// Word actually found.
+        got: [u8; 4],
+    },
+
+    /// A chunk's version number was not one this reader accepts for that
+    /// chunk. Most chunks are version 0; among the exceptions, `tgly`
+    /// carries the layout's payload version (1..=4), `bdat` is 1, `tgxc`
+    /// is 0 or 3, and a `tgst` carries its size in the version slot.
     BadChunkVersion {
         /// Chunk name (e.g. `"blay"`, `"tgft"`, `"blv2"`).
         chunk: &'static str,
@@ -79,6 +93,10 @@ pub enum TagReadError {
     UnsupportedLayoutVersion(u32),
 
     /// Block-layout sub-version was outside 2..=4.
+    ///
+    /// Never raised: the layout reader reports any bad layout version as
+    /// [`Self::UnsupportedLayoutVersion`]. Kept until the next breaking release.
+    #[deprecated(note = "never raised; a bad block-layout version is reported as UnsupportedLayoutVersion")]
     UnsupportedBlockLayoutVersion(u32),
 
     /// A field carried a type-name string the lib doesn't know how
@@ -90,6 +108,10 @@ pub enum TagReadError {
     /// A field type that requires a sub-chunk payload (string_id,
     /// tag_reference, data, api_interop, etc.) was missing one in
     /// the on-disk data.
+    ///
+    /// Never raised: a missing leaf sub-chunk decodes as an absent value
+    /// (`None`) rather than an error. Kept until the next breaking release.
+    #[deprecated(note = "never raised; a missing leaf sub-chunk decodes as an absent value")]
     MissingSubChunk {
         /// Field-type name as it appears in the layout's
         /// `string_data` table.
@@ -127,6 +149,10 @@ pub enum TagReadError {
     },
 
     /// A `string_data` offset pointed past end-of-table.
+    ///
+    /// Never raised: a string lookup past the table returns `None`. Kept until
+    /// the next breaking release.
+    #[deprecated(note = "never raised; a string lookup past the table returns None")]
     StringOffsetOutOfBounds {
         /// Offset that was requested.
         offset: u32,
@@ -154,6 +180,11 @@ pub enum TagReadError {
     },
 
     /// File ended before all expected bytes had been read.
+    ///
+    /// Never raised: end of file surfaces as [`Self::Io`] with
+    /// `ErrorKind::UnexpectedEof`, or as [`Self::SizeExceedsInput`] where a
+    /// size is checked first. Kept until the next breaking release.
+    #[deprecated(note = "never raised; end of file surfaces as Io(UnexpectedEof) or SizeExceedsInput")]
     UnexpectedEof {
         chunk: &'static str,
     },
@@ -220,6 +251,8 @@ pub enum TagReadError {
     },
 }
 
+// The deprecated variants still need a message while they exist.
+#[allow(deprecated)]
 impl fmt::Display for TagReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -229,6 +262,12 @@ impl fmt::Display for TagReadError {
                 "bad chunk signature at offset 0x{offset:X}: expected {}, got {}",
                 show_sig(*expected),
                 show_sig(*got),
+            ),
+            Self::UnexpectedFooter { context, offset, expected, got } => write!(
+                f,
+                "{context} ends at offset 0x{offset:X} in {} where {} was expected",
+                show_sig(*got),
+                show_sig(*expected),
             ),
             Self::BadChunkVersion { chunk, version } => {
                 write!(f, "{chunk:?} chunk has unsupported version {version}")

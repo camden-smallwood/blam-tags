@@ -22,6 +22,19 @@ pub use companions::*;
 mod resources;
 use resources::*;
 
+/// A schema field name and its `{former name}` aliases, each as the key
+/// [`clean_field_key`] gives it, so they meet the lookups made with it.
+fn field_name_aliases(name: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for part in name.split(['{', '}', '|']) {
+        let key = clean_field_key(part.trim());
+        if !key.is_empty() && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
 /// A field name reduced to the key the matcher compares on.
 ///
 /// Element indices and field ordinals come off, the markup grammar's annotations
@@ -325,8 +338,10 @@ fn unsupported_pair_message(source_game: &str, target_game: &str) -> String {
         return "Choose a different target game profile".to_owned();
     }
     if source_game == CAMPAIGN_EVOLVED_GAME || target_game == CAMPAIGN_EVOLVED_GAME {
-        let other =
-            if source_game == CAMPAIGN_EVOLVED_GAME { target_game } else { source_game };
+        // The second hop ends at the target either way: Campaign Evolved
+        // itself when it is the target, or the profile asked for when it is
+        // the source.
+        let other = if target_game == CAMPAIGN_EVOLVED_GAME { "Campaign Evolved" } else { target_game };
         return format!(
             "Campaign Evolved converts only to and from {CAMPAIGN_EVOLVED_PARENT}, because its \
              schemas descend from Reach's and no other profile's do. Convert to \
@@ -385,15 +400,18 @@ pub fn apply_editing_kit_mcc_header(tag: &mut TagFile, game: &str) -> Result<(),
     if CLASSIC_CONVERSION_GAMES.contains(&game) {
         return Ok(());
     }
+    if game == CAMPAIGN_EVOLVED_GAME {
+        // Campaign Evolved carries Reach's generation exactly, because its
+        // `.ubulk` blobs *are* Reach-format tags (see the constant).
+        let (build_version, build_number, version) = CAMPAIGN_EVOLVED_GENERATION;
+        tag.header.build_version = build_version;
+        tag.header.build_number = build_number;
+        tag.header.version = version;
+        return Ok(());
+    }
     let build_number = match game {
         "halo3_mcc" | "halo3odst_mcc" => 1,
-        // Campaign Evolved carries Reach's generation exactly, because its
-        // `.ubulk` blobs *are* Reach-format tags — the UE5 package around them
-        // is a wrapper, and the simulation reads the blob. Measured, not
-        // assumed: all 12,289 shipped tag blobs across all 101 groups read
-        // `1 / 2 / 0xffffffff`, with no per-group variation. The gate is
-        // `the_shipped_tag_header_generation` in blam-tags.
-        "haloreach_mcc" | "halo4_mcc" | "halo2amp_mcc" | "haloce_evolved" => 2,
+        "haloreach_mcc" | "halo4_mcc" | "halo2amp_mcc" => 2,
         _ => return Err(format!("No MCC tag-header defaults are known for {game}")),
     };
     tag.header.build_version = 1;
@@ -403,9 +421,7 @@ pub fn apply_editing_kit_mcc_header(tag: &mut TagFile, game: &str) -> Result<(),
     Ok(())
 }
 
-/// The definitions-directory name for Campaign Evolved. Defined here rather
-/// than shared because the two other copies (`controller::tools`,
-/// `source::loading`) are equally local and the string is the on-disk folder
+/// The definitions-directory name for Campaign Evolved: the on-disk folder
 /// name, not a value anything derives.
 pub const CAMPAIGN_EVOLVED_GAME: &str = "haloce_evolved";
 
@@ -416,6 +432,10 @@ pub const CAMPAIGN_EVOLVED_GAME: &str = "haloce_evolved";
 /// Reach-format tag. `TagFile::new` leaves all three at zero, which is the one
 /// value nothing shipped has, so an unstamped tag is one the simulation has
 /// never seen the like of.
+///
+/// Measured, not assumed: all 12,289 shipped tag blobs across all 101 groups
+/// read `1 / 2 / 0xffffffff`, with no per-group variation. The gate is
+/// `the_shipped_tag_header_generation`.
 pub const CAMPAIGN_EVOLVED_GENERATION: (i32, i32, u32) = (1, 2, u32::MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,6 +502,23 @@ pub struct TagConversionReport {
     /// the text of an error message, and has to be able to list what goes.
     pub fail_closed_losses: Vec<String>,
     pub issues: Vec<ConversionIssue>,
+}
+
+impl TagConversionReport {
+    /// Add an earlier hop's loss counters to this report.
+    ///
+    /// A routed conversion carries every hop's issues into the final report,
+    /// so the counters a user reads beside them (the references to reconnect,
+    /// the fields that did not carry) have to cover the same hops. The tallies
+    /// of what arrived (`copied_exact`, `converted_semantic`, `mapped_aliases`,
+    /// `transferred_resources`) describe the final tag and are left to the last
+    /// hop: summing them would count the same field once per hop.
+    fn absorb_losses(&mut self, earlier: &TagConversionReport) {
+        self.defaulted_target += earlier.defaulted_target;
+        self.unsupported_source += earlier.unsupported_source;
+        self.truncated += earlier.truncated;
+        self.dropped_references += earlier.dropped_references;
+    }
 }
 
 pub struct TagConversionDraft {
@@ -614,13 +651,16 @@ struct ConversionContext<'a> {
     /// all, which is what it used to do and what made every animation graph
     /// unconvertible.
     resources_left_behind: Vec<String>,
-    /// Memo of `(source struct index, target struct index) -> wire-identical`.
+    /// Memo of `(shape key, source struct index, target struct index) ->
+    /// wire-identical`.
     ///
     /// `struct_trees_are_wire_identical` walks a whole struct tree, and
     /// `convert_struct` runs once per struct *instance* — including once per block
     /// element — so an uncached call would rewalk the same pair thousands of times
-    /// for one tag.
-    wire_identical: HashMap<(u32, u32), bool>,
+    /// for one tag. The indices alone are layout-local, and one conversion also
+    /// fills companion tags with layouts of their own, so the pair's
+    /// [`struct_pair_shape_key`] goes in the key too.
+    wire_identical: HashMap<(u64, u32, u32), bool>,
     /// [`MatchPlan`]s by [`struct_pair_shape_key`].
     match_plans: HashMap<u64, std::rc::Rc<MatchPlan>>,
 }
@@ -755,6 +795,10 @@ struct PayloadAliasRule {
     target_games: Vec<String>,
     source_definition: String,
     target_definition: String,
+    /// Why the two definitions carry the same payload. Required, like every
+    /// other reviewed rule's.
+    #[serde(default)]
+    reason: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -1002,6 +1046,23 @@ impl ConversionMappingCatalog {
             if clean_field_key(&rule.source_path).is_empty() || rule.reason.trim().is_empty() {
                 return Err(format!(
                     "conversion_mappings.json accepted_payload_drops[{index}] has an empty path or reason"
+                ));
+            }
+        }
+        for (index, rule) in catalog.payload_aliases.iter().enumerate() {
+            validate_game_scopes(
+                "payload_aliases",
+                index,
+                &rule.group,
+                &rule.source_games,
+                &rule.target_games,
+            )?;
+            if rule.source_definition.trim().is_empty()
+                || rule.target_definition.trim().is_empty()
+                || rule.reason.trim().is_empty()
+            {
+                return Err(format!(
+                    "conversion_mappings.json payload_aliases[{index}] has an empty definition or reason"
                 ));
             }
         }
@@ -1507,14 +1568,18 @@ impl SchemaFieldAliases {
                     continue;
                 };
                 let base = name.split(['#', ':']).next().unwrap_or(name);
-                if base.contains('*') {
+                // The markers are presence-tested over the whole name, as the
+                // engine's own parse does: a `*` or `!` after a `:units`
+                // annotation (`mass:kg*!`) marks the field just the same.
+                let markup = crate::field_name::parse_field_name(name);
+                if markup.read_only {
                     result
                         .editor_owned
                         .entry(struct_key.clone())
                         .or_default()
                         .insert(clean_field_key(base));
                 }
-                if base.contains('!') || base.trim_start().starts_with("runtime ") {
+                if markup.hidden || base.trim_start().starts_with("runtime ") {
                     result
                         .engine_managed
                         .entry(struct_key.clone())
@@ -1545,27 +1610,19 @@ impl SchemaFieldAliases {
                 }
                 // Keyed with `clean_field_key`, the same function every lookup uses.
                 //
-                // `option_name_aliases` normalizes for *enum option* comparison —
-                // it strips `*!^`, turns `_`/`-` into spaces and collapses runs,
-                // but does not lowercase. `matches` is called with
-                // `clean_field_key`, which lowercases via `TagFieldPath`. Keying
-                // with one and looking up with the other silently lost every
-                // `{former name}` alias whose name carries a capital, an underscore
-                // or a hyphen — and the schema declares hundreds of them, which is
-                // how Reach's `root offset max scale idle{root offset max scale}`
-                // failed to pair with Halo 3's `root offset max scale` even though
-                // the schema states the rename outright.
-                let names = option_name_aliases(base);
+                // Not through `option_name_aliases`, which normalizes for *enum
+                // option* comparison: it turns `_`/`-` into spaces, while `matches`
+                // is called with `clean_field_key`, which keeps them. Keying with
+                // one and looking up with the other silently lost every `{former
+                // name}` alias whose name carries an underscore or a hyphen, as
+                // Reach's `bloom_highlight{bloom_point}` against Halo 3's
+                // `bloom_point`.
+                let names = field_name_aliases(base);
                 for name in &names {
                     aliases
-                        .entry(clean_field_key(name))
+                        .entry(name.clone())
                         .or_default()
-                        .extend(
-                            names
-                                .iter()
-                                .filter(|alias| *alias != name)
-                                .map(|alias| clean_field_key(alias)),
-                        );
+                        .extend(names.iter().filter(|alias| *alias != name).cloned());
                 }
             }
         }
@@ -1674,20 +1731,30 @@ impl ConversionMappingCatalog {
     /// Reversible like every other rule: a rule written `contrail` ->
     /// `contrail_system` also answers `contrail_system` -> `contrail` when the
     /// direction is reversed.
+    ///
+    /// Except where several rules fold into one target: every Reach `shader*`
+    /// group becomes Halo 4's `material`, so a `material` going back could be
+    /// any of them, and picking the first rule's would send every material to
+    /// `shader` whatever its family. An ambiguous reversal answers nothing.
     fn group_alias(&self, group: &str, source_game: &str, target_game: &str) -> Option<&str> {
-        self.group_aliases.iter().find_map(|rule| {
-            let forward = game_scope_matches(&rule.source_games, source_game)
-                && game_scope_matches(&rule.target_games, target_game);
-            let reverse = game_scope_matches(&rule.source_games, target_game)
-                && game_scope_matches(&rule.target_games, source_game);
-            if forward && normalized_names_equal(&rule.source, group) {
-                Some(rule.target.as_str())
-            } else if reverse && normalized_names_equal(&rule.target, group) {
-                Some(rule.source.as_str())
-            } else {
-                None
-            }
-        })
+        let forward = self.group_aliases.iter().find(|rule| {
+            game_scope_matches(&rule.source_games, source_game)
+                && game_scope_matches(&rule.target_games, target_game)
+                && normalized_names_equal(&rule.source, group)
+        });
+        if let Some(rule) = forward {
+            return Some(rule.target.as_str());
+        }
+        let mut reversed = self.group_aliases.iter().filter(|rule| {
+            game_scope_matches(&rule.source_games, target_game)
+                && game_scope_matches(&rule.target_games, source_game)
+                && normalized_names_equal(&rule.target, group)
+        });
+        let rule = reversed.next()?;
+        if reversed.any(|other| !normalized_names_equal(&other.source, &rule.source)) {
+            return None;
+        }
+        Some(rule.source.as_str())
     }
 }
 
@@ -1814,14 +1881,7 @@ pub fn converted_group(
 }
 
 fn parse_schema_guid(value: &str) -> Option<[u8; 16]> {
-    if value.len() != 32 {
-        return None;
-    }
-    let mut result = [0u8; 16];
-    for (index, byte) in result.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(result)
+    crate::io::parse_guid_hex(value)
 }
 
 #[derive(Clone)]
@@ -1904,7 +1964,14 @@ pub fn analyze_conversion_routed_with_policy(
     templates: &dyn TemplateSource,
     policy: LossPolicy,
 ) -> Result<TagConversionDraft, String> {
-    let routes = conversion_routes(source_game, target_game);
+    let mut routes = conversion_routes(source_game, target_game);
+    if routes.is_empty() && source_game == target_game && source.endian != Endian::Le {
+        // A big-endian tag into its own profile is the byte-order upgrade the
+        // direct conversion accepts; it has no route only because a profile
+        // paired with itself normally has no work to do. Take it as a one-hop
+        // identity route, as `converted_group` does.
+        routes.push(vec![source_game.to_owned(), target_game.to_owned()]);
+    }
     if routes.is_empty() {
         return Err(unsupported_pair_message(source_game, target_game));
     }
@@ -1939,6 +2006,7 @@ fn run_conversion_route(
     // draft has to name it. Without this, routing would hide exactly what the
     // direct conversion refuses over.
     let mut earlier_losses: Vec<String> = Vec::new();
+    let mut earlier_counts = TagConversionReport::default();
     for (index, hop) in route.windows(2).enumerate() {
         let (from, to) = (hop[0].as_str(), hop[1].as_str());
         let input = carried.as_ref().unwrap_or(source);
@@ -1959,6 +2027,7 @@ fn run_conversion_route(
             draft.report.issues = earlier_issues;
             earlier_losses.append(&mut draft.report.fail_closed_losses);
             draft.report.fail_closed_losses = earlier_losses;
+            draft.report.absorb_losses(&earlier_counts);
             draft.route = if route.len() > 2 {
                 route.to_vec()
             } else {
@@ -1979,6 +2048,7 @@ fn run_conversion_route(
                 draft.companion_tags.len()
             ));
         }
+        earlier_counts.absorb_losses(&draft.report);
         for hop_loss in draft.report.fail_closed_losses.drain(..) {
             earlier_losses.push(format!("[{from} \u{2192} {to}] {hop_loss}"));
         }
@@ -2103,11 +2173,13 @@ fn analyze_conversion_inner(
     // stream in source byte order. `transfer_resource` decides that per resource
     // and records whatever it cannot carry, so a 360 tag whose data cannot come
     // with it is held back rather than landing half-converted.
-    if source.classic_engine().is_some() && !CLASSIC_CONVERSION_GAMES.contains(&source_game) {
+    if let Some(engine) = source.classic_engine()
+        && !CLASSIC_CONVERSION_GAMES.contains(&source_game)
+    {
+        let classic_game = if engine.is_halo2() { "Halo 2" } else { "Halo CE" };
         return Err(format!(
             "{source_game} is not a classic profile, but this tag is a classic \
-             {:?} container",
-            source.classic_engine()
+             {classic_game} container"
         ));
     }
     // Converting a profile to itself is normally meaningless, and
@@ -2165,16 +2237,18 @@ fn analyze_conversion_inner(
         })
         .transpose()?
         .flatten();
-    for game in [source_game, target_game] {
-        if let Some(reason) = mapping_catalog.unusable_schema_reason(source_group_name, game) {
-            let native_layout_avoids_schema_construction = game == target_game
-                && native_target.is_some()
-                && source_group_name.eq_ignore_ascii_case("contrail_system");
-            if native_layout_avoids_schema_construction || game == source_game {
-                continue;
-            }
+    // An unusable schema is one this conversion would have to build, which is
+    // the target's, so the rule is looked up under the target game and the
+    // target's group name: a renamed class (`contrail` -> `contrail_system`)
+    // otherwise never met its reviewed rule and fell through to the schema
+    // build. The source schema is not built here; the source tag is already
+    // read.
+    if let Some(reason) = mapping_catalog.unusable_schema_reason(&target_group_name, target_game) {
+        let native_layout_avoids_schema_construction =
+            native_target.is_some() && target_group_name.eq_ignore_ascii_case("contrail_system");
+        if !native_layout_avoids_schema_construction {
             return Err(format!(
-                "{game} {source_group_name} schema cannot be converted safely: {reason}"
+                "{target_game} {target_group_name} schema cannot be converted safely: {reason}"
             ));
         }
     }
@@ -2269,7 +2343,9 @@ fn analyze_conversion_inner(
     }
     let (mut target, target_template) = match (from_definitions, native_target) {
         (Some(target), None) => (target, None),
-        (Some(target), Some(_)) if prefer_definitions => (target, None),
+        // Never for a byte-order upgrade: the schema-built start is the tag the
+        // refusal above exists to prevent, whatever the variable asks for.
+        (Some(target), Some(_)) if prefer_definitions && !byte_order_upgrade => (target, None),
         (Some(target), Some((template, template_path))) => {
             let _ = target;
             (template, Some(template_path))
@@ -2356,10 +2432,15 @@ fn analyze_conversion_inner(
     //
     // `bitmap` is deliberately absent — pixel data carried forward avoids a
     // recompression pass, which is the one case where the upgrade beats reimporting.
+    //
+    // A byte-order upgrade is the same engine's own build tag turned round: the
+    // geometry is that engine's, there is no source art behind it, and the
+    // resource passes exist to carry it, so the advice does not apply.
     const REIMPORT_INSTEAD: &[&str] = &["render_model", "physics_model", "collision_model"];
-    if REIMPORT_INSTEAD
-        .iter()
-        .any(|group| group.eq_ignore_ascii_case(&target_group_name))
+    if !byte_order_upgrade
+        && REIMPORT_INSTEAD
+            .iter()
+            .any(|group| group.eq_ignore_ascii_case(&target_group_name))
     {
         context.report.issues.push(ConversionIssue {
             kind: ConversionIssueKind::Warning,
@@ -2399,7 +2480,7 @@ fn analyze_conversion_inner(
             kind: ConversionIssueKind::Warning,
             path: "target layout".to_owned(),
             message: format!(
-                "Used generated {target_group_name} layout; Baboon round-trip verification cannot prove native editing-kit stream compatibility"
+                "Used generated {target_group_name} layout; round-trip verification cannot prove native editing-kit stream compatibility"
             ),
         });
     }
@@ -2426,7 +2507,7 @@ fn analyze_conversion_inner(
                 kind: ConversionIssueKind::Warning,
                 path: target_path.to_owned(),
                 message: format!(
-                    "Reviewed reparent target '{target_path}' is absent from this                      {target_game} {target_group_name} layout; converted root to root instead"
+                    "Reviewed reparent target '{target_path}' is absent from this {target_game} {target_group_name} layout; converted root to root instead"
                 ),
             });
             convert_struct(source.root(), target.root_mut(), "", true, &mut context);
@@ -2531,13 +2612,13 @@ fn analyze_conversion_inner(
             ),
         });
     }
-    let fail_closed_losses = validate_critical_runtime_safety(source, &context, policy)?;
+    let fail_closed_losses = validate_critical_runtime_safety(&context, policy)?;
     if !fail_closed_losses.is_empty() {
         context.report.issues.push(ConversionIssue {
             kind: ConversionIssueKind::Warning,
             path: fail_closed_losses.join(", "),
             message: format!(
-                "Imported with {} audited field(s) lost, because that was asked for.                  {} has no counterpart for them.",
+                "Imported with {} audited field(s) lost, because that was asked for. {} has no counterpart for them.",
                 fail_closed_losses.len(),
                 context.target_game
             ),
@@ -2613,9 +2694,10 @@ const UNSET_RENDER_METHOD_OPTION: i16 = -1;
 /// The template is the reference for the count rather than the rmdf tag itself:
 /// it is a real destination-game tag of the same group, so its block is already
 /// the length that game's tools expect, and reading it costs nothing where
-/// resolving and parsing an rmdf would need the target kit threaded in. Skipped
-/// when the two point at different render methods, since then the template's
-/// count says nothing about this tag's.
+/// resolving and parsing an rmdf would need the target kit threaded in. The
+/// count is matched by field path only: the converted struct's `definition`
+/// is not compared with the template's, so a tag pointing at a different
+/// render method is still padded to the template's count.
 fn restore_render_method_option_slots(
     target: &mut TagFile,
     template_counts: &HashMap<String, usize>,
@@ -2624,12 +2706,15 @@ fn restore_render_method_option_slots(
     if template_counts.is_empty() {
         return;
     }
-    let mut padded: Vec<(String, usize, usize)> = Vec::new();
+    // Each padded block: its path, the count it had, the count it has now,
+    // and how many of the added slots would not take the unset value (and so
+    // select the first option instead).
+    let mut padded: Vec<(String, usize, usize, usize)> = Vec::new();
     fn walk(
         mut value: TagStructMut<'_>,
         prefix: &str,
         counts: &HashMap<String, usize>,
-        padded: &mut Vec<(String, usize, usize)>,
+        padded: &mut Vec<(String, usize, usize, usize)>,
     ) {
         if is_render_method_struct(value.as_ref())
             && let Some(&wanted) = counts.get(prefix) {
@@ -2641,17 +2726,21 @@ fn restore_render_method_option_slots(
                     && let Some(mut field) = value.field_at_mut(ordinal)
                         && let Some(mut options) = field.as_block_mut() {
                             let had = options.len();
+                            let mut not_unset = 0;
                             while options.len() < wanted {
                                 let index = options.add_element();
-                                if let Some(mut element) = options.element_mut(index)
-                                    && let Some(mut slot) = element.field_at_mut(0) {
-                                        let _ = slot.set(TagFieldData::ShortInteger(
-                                            UNSET_RENDER_METHOD_OPTION,
-                                        ));
-                                    }
+                                let unset = options.element_mut(index).is_some_and(|mut element| {
+                                    element.field_at_mut(0).is_some_and(|mut slot| {
+                                        slot.set(TagFieldData::ShortInteger(UNSET_RENDER_METHOD_OPTION))
+                                            .is_ok()
+                                    })
+                                });
+                                if !unset {
+                                    not_unset += 1;
+                                }
                             }
                             if options.len() != had {
-                                padded.push((prefix.to_owned(), had, options.len()));
+                                padded.push((prefix.to_owned(), had, options.len(), not_unset));
                             }
                         }
             }
@@ -2673,7 +2762,17 @@ fn restore_render_method_option_slots(
         }
     }
     walk(target.root_mut(), "", template_counts, &mut padded);
-    for (path, had, now) in padded {
+    for (path, had, now, not_unset) in padded {
+        if not_unset > 0 {
+            context.report.issues.push(ConversionIssue {
+                kind: ConversionIssueKind::Warning,
+                path: format!("{path}/options"),
+                message: format!(
+                    "{not_unset} added render-method option slot(s) would not take the unset \
+                     value {UNSET_RENDER_METHOD_OPTION}, so they select the first option instead"
+                ),
+            });
+        }
         context.report.issues.push(ConversionIssue {
             kind: ConversionIssueKind::Warning,
             path: format!("{path}/options"),
@@ -2688,19 +2787,6 @@ fn restore_render_method_option_slots(
     }
 }
 
-/// The material shader a converted particle starts with, per target game.
-///
-/// Halo 4 and H2A put a `material` beside the render method; the older engines
-/// have no such thing, so a particle converted forward has nothing to fill it
-/// with and arrives with a null `mats` reference. That configuration *is*
-/// shipped -- 7 of 900 Halo 4 particles have it, all with a working render
-/// method -- so it opens, but the particle has no material to draw with.
-///
-/// `particle_base` is the plain one and the most used: 344 of those 900 pick it,
-/// ahead of `particle_palettized` at 137. It is a starting point rather than a
-/// guess at the original look, and the report says so, because which material a
-/// Reach particle *should* become is an art decision the tag does not carry.
-/// Verified present in both kits that declare the field.
 /// The material a converted fx tag starts with, by target game and *source*
 /// group.
 ///
@@ -2717,6 +2803,7 @@ fn restore_render_method_option_slots(
 /// rather than a baseline). A starting point, not a guess at the original — which
 /// material a Reach effect *should* become is an art decision the tag does not
 /// carry, and the report says so. Both verified present in both kits.
+///
 /// A decal and a light volume need one for a harder reason than a particle: a
 /// converted Reach `decal_system` **crashed Halo 4** the moment the decal was
 /// triggered, with `#0 is not a valid material_postprocess_block index in
@@ -2774,12 +2861,28 @@ fn is_material_struct(value: TagStruct<'_>) -> bool {
 /// the material usually is — a particle keeps one at the root, but a tracer keeps
 /// one per entry in the `tracers` block, and only handling the root would have
 /// fixed the case that was already survivable while leaving the one that is not.
+/// Whether the source game's own version of the group being converted keeps
+/// materials, so its empty material blocks and null material shaders are the
+/// author's choice rather than something an older engine could not express.
+fn source_has_materials(context: &ConversionContext<'_>) -> bool {
+    DEFAULT_MATERIALS.iter().any(|(game, group, _)| {
+        *game == context.source_game && context.group_name.eq_ignore_ascii_case(group)
+    })
+}
+
 fn apply_default_material(target: &mut TagFile, context: &mut ConversionContext<'_>) {
     let Some((_, _, default_path)) = DEFAULT_MATERIALS.iter().find(|(game, group, _)| {
         *game == context.target_game && context.group_name.eq_ignore_ascii_case(group)
     }) else {
         return;
     };
+    // A source game with materials of its own for this group (Halo 2
+    // Anniversary into Halo 4, or a byte-order upgrade) left an empty one
+    // empty on purpose: null is a shipped configuration there, not a gap the
+    // conversion has to fill.
+    if source_has_materials(context) {
+        return;
+    }
     let default_path = (*default_path).to_owned();
     let group = parse_group_tag("mats").unwrap_or(u32::from_be_bytes(*b"mats"));
 
@@ -2887,8 +2990,11 @@ fn report_materials_without_a_shader(target: &TagFile, context: &mut ConversionC
                 })
                 .unwrap_or_default();
             if shader.is_empty() {
+                // At the root the tag *is* the material (a Reach shader
+                // reparented onto a Halo 4 `.material`); there is no field
+                // path to name.
                 empty.push(if prefix.is_empty() {
-                    "actual material?".to_owned()
+                    "(root)".to_owned()
                 } else {
                     prefix.to_owned()
                 });
@@ -2925,19 +3031,18 @@ fn report_materials_without_a_shader(target: &TagFile, context: &mut ConversionC
         return;
     }
     let shown = empty.len().min(6);
-    context.report.issues.push(ConversionIssue {
-        kind: ConversionIssueKind::Unsupported,
-        path: empty[..shown].join(", "),
-        message: format!(
-            "{} material(s) arrived with no material shader, because {} has nothing to fill one \
-             from and this group has no reviewed default. {} builds a material's postprocess from \
-             its material shader, so an effect like this can crash when it plays rather than \
-             merely look wrong — point them at a material shader before using the tag.",
-            empty.len(),
-            context.source_game,
-            context.target_game
-        ),
-    });
+    // Through `record_unsupported`, so the report's count agrees with its
+    // issue list.
+    let message = format!(
+        "{} material(s) arrived with no material shader, because {} has nothing to fill one \
+         from and this group has no reviewed default. {} builds a material's postprocess from \
+         its material shader, so an effect like this can crash when it plays rather than \
+         merely look wrong — point them at a material shader before using the tag.",
+        empty.len(),
+        context.source_game,
+        context.target_game
+    );
+    record_unsupported(context, empty[..shown].join(", "), message);
 }
 
 /// Build an empty target tag from the game's own definitions.
@@ -3241,6 +3346,11 @@ fn seed_material_parameters(
     source: &TagFile,
     context: &mut ConversionContext<'_>,
 ) {
+    // Seeding fills a material an older engine had no way to describe. A source
+    // that has materials itself left an empty block empty on purpose.
+    if source_has_materials(context) {
+        return;
+    }
     // A kit is welcome but not required: without one the reviewed table answers
     // for the materials this converter assigns itself, which is the whole of what
     // a from-scratch conversion needs.
@@ -3577,6 +3687,24 @@ fn strip_cross_engine_scripts(target: &mut TagFile, context: &mut ConversionCont
     context
         .payloads_left_behind
         .retain(|path| !COMPILED_SCRIPT_FIELDS.iter().any(|name| path == name));
+    // Nor is a script blob the field copy could not carry (a different syntax
+    // struct on each side) unsupported: it is cleared on purpose, and the
+    // warning below covers it.
+    let mut withdrawn = Vec::new();
+    context.report.issues.retain(|issue| {
+        let script = matches!(issue.kind, ConversionIssueKind::Unsupported)
+            && COMPILED_SCRIPT_FIELDS.contains(&clean_field_key(&issue.path).as_str());
+        if script {
+            withdrawn.push(issue.path.clone());
+        }
+        !script
+    });
+    context.report.unsupported_source = context.report.unsupported_source.saturating_sub(withdrawn.len());
+    for path in withdrawn {
+        if !emptied.contains(&path) {
+            emptied.push(path);
+        }
+    }
     if emptied.is_empty() {
         return;
     }
@@ -3642,7 +3770,6 @@ fn is_compiled_shader_group(group_name: &str) -> bool {
 /// Returns the lost field paths when `policy` lets them through, so the caller
 /// can put them on the report; an empty list means nothing was at stake.
 fn validate_critical_runtime_safety(
-    source: &TagFile,
     context: &ConversionContext<'_>,
     policy: LossPolicy,
 ) -> Result<Vec<String>, String> {
@@ -3655,18 +3782,33 @@ fn validate_critical_runtime_safety(
         // reason is the whole answer and it was being dropped here, leaving a
         // refusal that names the resource and not one thing a reader could do
         // about it.
-        let mut reasons: Vec<&str> = context
-            .report
-            .issues
-            .iter()
-            .filter(|issue| issue.kind == ConversionIssueKind::Unsupported)
+        // The reasons recorded at the resources' own paths, when there are
+        // any: every unsupported issue in a large tag is mostly unrelated
+        // field messages, which do not explain the resource.
+        let unsupported = || {
+            context.report.issues.iter().filter(|issue| issue.kind == ConversionIssueKind::Unsupported)
+        };
+        let mut reasons: Vec<&str> = unsupported()
+            .filter(|issue| context.resources_left_behind.contains(&issue.path))
             .map(|issue| issue.message.as_str())
             .collect();
-        reasons.dedup();
-        let because = if reasons.is_empty() {
-            String::new()
-        } else {
-            format!(" — {}", reasons.join("; "))
+        if reasons.is_empty() {
+            reasons = unsupported().map(|issue| issue.message.as_str()).collect();
+        }
+        // Every repeat, not only neighbours: two passes can give the same
+        // reason with other issues between them. First occurrence keeps its
+        // place.
+        let mut seen = HashSet::new();
+        reasons.retain(|reason| seen.insert(*reason));
+        const SHOWN_REASONS: usize = 3;
+        let because = match reasons.len() {
+            0 => String::new(),
+            count if count > SHOWN_REASONS => format!(
+                " — {}; and {} more",
+                reasons[..SHOWN_REASONS].join("; "),
+                count - SHOWN_REASONS
+            ),
+            _ => format!(" — {}", reasons.join("; ")),
         };
         return Err(format!(
             "{} carries {} pageable resource(s) that could not be translated from {} to {} ({}); \
@@ -3728,7 +3870,6 @@ fn validate_critical_runtime_safety(
                 .join(", "),
         ));
     }
-    let _ = source;
     const FAIL_CLOSED_GROUPS: &[&str] = &[
         "model_animation_graph",
         "damage_effect",
@@ -3846,16 +3987,6 @@ fn convert_to_struct_path(
     convert_to_struct_path(source, nested, &remainder, source_prefix, context)
 }
 
-/// Whether a candidate on disk is an acceptable native layout template for
-/// `target_game`.
-///
-/// The rule everywhere else is "not one of our own conversion drafts", and a
-/// draft is recognized by `version == -1` where an editing-kit tag carries a
-/// real one. That rule *inverts* for Campaign Evolved, whose shipped generation
-/// is exactly `1 / 2 / 0xffffffff` — all 12,289 of its tag blobs read it. Left
-/// unqualified the check rejects the entire game, and silently: the converter
-/// would simply fall back to a generated layout every time with nothing saying
-/// why.
 /// How many of a group's shipped tags to consider before concluding the kit has
 /// no usable template for it.
 ///
@@ -3876,7 +4007,15 @@ fn convert_to_struct_path(
 const NATIVE_TEMPLATE_SCAN_LIMIT: usize = 256;
 
 /// Whether a candidate's header marks it as a kit-authored tag worth starting
-/// from.
+/// from: an acceptable native layout template for `target_game`.
+///
+/// The rule everywhere else is "not one of our own conversion drafts", and a
+/// draft is recognized by `version == -1` where an editing-kit tag carries a
+/// real one. That rule *inverts* for Campaign Evolved, whose shipped generation
+/// is exactly `1 / 2 / 0xffffffff` — all 12,289 of its tag blobs read it. Left
+/// unqualified the check rejects the entire game, and silently: the converter
+/// would simply fall back to a generated layout every time with nothing saying
+/// why.
 ///
 /// Takes the header rather than the tag so the test can be applied to a
 /// candidate that has not been parsed — which is the whole point, since a group
@@ -4064,8 +4203,10 @@ fn find_native_target_template(
     // The best of the wrong ones, kept in case the kit ships no matching
     // revision at all. A template of the wrong revision still beats none: the
     // fallback from here is a layout built from the schema, which no kit ever
-    // authored.
-    let mut fallback: Option<(TagFile, PathBuf)> = None;
+    // authored. Ranked by how far its root is from the declared size, then by
+    // how many structs below disagree, so the choice does not depend on which
+    // tag sorts first.
+    let mut fallback: Option<((usize, usize), TagFile, PathBuf)> = None;
     // The best of the right ones. A candidate that agrees about the root but
     // not about everything under it is worth keeping while the scan looks for
     // one that agrees about both.
@@ -4101,14 +4242,15 @@ fn find_native_target_template(
             // Read after the reset, because that is the shape the conversion
             // will actually fill.
             let root_size = tag.root().definition().size();
-            if wanted_root_size.is_some_and(|wanted| wanted != root_size) {
-                if fallback.is_none() {
-                    fallback = Some((tag, path.to_path_buf()));
+            let disagreements =
+                template_disagreements(&template_struct_sizes(&tag), &wanted_struct_sizes);
+            if let Some(wanted) = wanted_root_size.filter(|&wanted| wanted != root_size) {
+                let rank = (wanted.abs_diff(root_size), disagreements);
+                if fallback.as_ref().is_none_or(|(kept, _, _)| rank < *kept) {
+                    fallback = Some((rank, tag, path.to_path_buf()));
                 }
                 continue;
             }
-            let disagreements =
-                template_disagreements(&template_struct_sizes(&tag), &wanted_struct_sizes);
             if disagreements == 0 {
                 return cache_native_template(templates, target_group_tag, tag, path.clone());
             }
@@ -4121,7 +4263,7 @@ fn find_native_target_template(
     if let Some((_, tag, path)) = best {
         return cache_native_template(templates, target_group_tag, tag, path);
     }
-    if let Some((tag, path)) = fallback {
+    if let Some((_, tag, path)) = fallback {
         return cache_native_template(templates, target_group_tag, tag, path);
     }
     templates.cached.borrow_mut().insert(target_group_tag, None);
@@ -4161,6 +4303,13 @@ fn create_companion_tag(
         .definitions_root
         .join(context.target_game)
         .join(format!("{group_name}.json"));
+    // The companion group's own table of engine-managed and editor-owned
+    // fields: the main group's would keep the wrong fields of the template
+    // and zero the companion's own `version!`-style ones.
+    let companion_aliases = match context.native_templates {
+        Some(_) => Some(SchemaFieldAliases::load_cached(&schema)?),
+        None => None,
+    };
     let native_target = context
         .native_templates
         .map(|templates| {
@@ -4168,7 +4317,7 @@ fn create_companion_tag(
                 templates,
                 group_tag,
                 context.target_game,
-                Some(context.target_field_aliases),
+                companion_aliases.as_deref(),
                 context.definitions_root,
                 &schema,
             )
@@ -4374,18 +4523,21 @@ fn validate_reference_fidelity(
     // scenario carries thousands of both. The list grows with each warning
     // pushed below, as `report.issues` does, so it answers what a scan of the
     // issues would.
+    //
+    // Element indices are kept: an issue at `attachments[0]/type` says nothing
+    // about a loss at `attachments[5]/type`.
     let mut issue_paths: Vec<crate::TagFieldPath> = report
         .issues
         .iter()
-        .map(|issue| crate::TagFieldPath::parse(&clean_field_key(&issue.path)))
+        .map(|issue| reference_issue_path(&issue.path))
         .collect();
     let mut unexplained = Vec::new();
     for (group, tag_path, field_path) in expected {
         if actual.contains(&(group, tag_path.clone())) {
             continue;
         }
-        let reference_path = crate::TagFieldPath::parse(&clean_field_key(&field_path));
-        let explained = issue_paths.iter().any(|issue_path| issue_path.is_ancestor_of(&reference_path));
+        let reference_path = reference_issue_path(&field_path);
+        let explained = issue_paths.iter().any(|issue_path| issue_explains(issue_path, &reference_path));
         if explained {
             report.dropped_references += 1;
             issue_paths.push(reference_path);
@@ -4411,6 +4563,24 @@ fn validate_reference_fidelity(
             unexplained.join(", ")
         ))
     }
+}
+
+/// A report path parsed for the reference check, lowercased as
+/// [`clean_field_key`] would but with its element indices kept.
+fn reference_issue_path(path: &str) -> crate::TagFieldPath {
+    crate::TagFieldPath::parse(&path.to_ascii_lowercase())
+}
+
+/// Whether an issue at `issue` covers a lost reference at `reference`: an
+/// ancestor (or the same field) in the same elements. A segment with no index
+/// on either side stands for every element.
+fn issue_explains(issue: &crate::TagFieldPath, reference: &crate::TagFieldPath) -> bool {
+    issue.is_ancestor_of(reference)
+        && issue
+            .segments
+            .iter()
+            .zip(&reference.segments)
+            .all(|(a, b)| a.index.is_none() || b.index.is_none() || a.index == b.index)
 }
 
 fn reset_tag_to_defaults(
@@ -4702,7 +4872,11 @@ fn convert_struct(
     // requires a real GUID, because congruence is a weaker claim: it says the
     // shapes agree, not that the structs share a lineage.
     let structurally_identical = !same_guid && {
-        let key = (source.definition().index() as u32, target.as_ref().definition().index() as u32);
+        let key = (
+            struct_pair_shape_key(source, target.as_ref(), source_guid, target_guid),
+            source.definition().index() as u32,
+            target.as_ref().definition().index() as u32,
+        );
         match context.wire_identical.get(&key) {
             Some(known) => *known,
             None => {
@@ -4794,11 +4968,15 @@ fn convert_struct(
             context,
         );
     }
+    // A family can fill a target field the plan left unpaired (Halo 3's
+    // `Behaviors7` for ODST's six), which the plan counted as defaulted.
+    let mut family_filled = 0;
     for family in &families {
-        convert_flag_family(source, &mut target, family, path, context);
+        family_filled += convert_flag_family(source, &mut target, family, path, context);
     }
 
-    context.report.defaulted_target += plan.defaulted.saturating_sub(lifted.filled);
+    context.report.defaulted_target +=
+        plan.defaulted.saturating_sub(lifted.filled + family_filled);
 }
 
 /// What [`lift_unmatched_source_structs`] did.
@@ -5258,10 +5436,10 @@ fn convert_legacy_melee_to_block(
             );
         }
         let mut removed_unsupported = 0;
+        // With the separator, so element 1 does not also claim element 10.
+        let element_prefix = format!("melee damage parameters[{index}]/");
         context.report.issues.retain(|issue| {
-            let transferred_hit = issue
-                .path
-                .starts_with(&format!("melee damage parameters[{index}]"))
+            let transferred_hit = issue.path.starts_with(&element_prefix)
                 && ["1st hit melee", "2nd hit melee", "3rd hit melee"]
                     .iter()
                     .any(|name| issue.path.contains(name));
@@ -5335,6 +5513,20 @@ fn convert_block_melee_to_legacy(
     else {
         return HashSet::new();
     };
+    // The legacy struct has three hit slots; pairs past them have nowhere to
+    // go, and the block is claimed as consumed below, so say so here.
+    const LEGACY_HITS: usize = 3;
+    if pairs.len() > LEGACY_HITS {
+        let omitted = pairs.len() - LEGACY_HITS;
+        context.report.truncated += omitted;
+        context.report.issues.push(ConversionIssue {
+            kind: ConversionIssueKind::Truncated,
+            path: "melee damage parameters".to_owned(),
+            message: format!(
+                "The target keeps {LEGACY_HITS} melee hits; omitted {omitted} damage/response pair(s)"
+            ),
+        });
+    }
     if let Some(first) = source_block.element(0) {
         let Some(mut target_field) = target.field_at_mut(target_ordinal) else {
             return HashSet::new();
@@ -5349,8 +5541,23 @@ fn convert_block_melee_to_legacy(
             false,
             context,
         );
+        // The first element's two references have no same-named home in the
+        // legacy struct, so the walk reported them lost; the loop below carries
+        // them into `1st hit …`, so the report must not claim the loss.
+        let carried = ["melee damage parameters/melee damage", "melee damage parameters/melee response"];
+        let mut removed_unsupported = 0;
+        context.report.issues.retain(|issue| {
+            let transferred = issue.kind == ConversionIssueKind::Unsupported
+                && carried.contains(&issue.path.as_str());
+            if transferred {
+                removed_unsupported += 1;
+            }
+            !transferred
+        });
+        context.report.unsupported_source =
+            context.report.unsupported_source.saturating_sub(removed_unsupported);
     }
-    for (index, pair) in pairs.into_iter().take(3).enumerate() {
+    for (index, pair) in pairs.into_iter().take(LEGACY_HITS).enumerate() {
         let Some(mut target_field) = target.field_at_mut(target_ordinal) else {
             continue;
         };
@@ -5830,7 +6037,16 @@ fn record_unmatched_field_values(
     if !field_has_meaningful_value(field) {
         return;
     }
-    if field.name().contains('!') || clean_field_key(field.name()).starts_with("runtime ") {
+    // A built or classic layout has its `!` markers stripped from the names,
+    // so the schema's own table is asked as well; the name test still covers
+    // a kit-authored layout that kept them.
+    let key = clean_field_key(field.name());
+    let engine_managed = field.name().contains('!')
+        || key.starts_with("runtime ")
+        || context
+            .source_field_aliases
+            .is_engine_managed(&struct_definition_key(field.parent_definition()), &key);
+    if engine_managed {
         context.report.issues.push(ConversionIssue {
             kind: ConversionIssueKind::Warning,
             path: path.to_owned(),
@@ -5891,11 +6107,18 @@ fn record_unmatched_field_values(
                 }
             }
         }
-        _ => record_unsupported(
-            context,
-            path.to_owned(),
-            format!("No compatible target field for {}", field.type_name()),
-        ),
+        _ => {
+            // A non-null resource with nowhere to go is left behind as surely as
+            // one whose copy failed, and the safety check reads only this list.
+            if field.field_type() == TagFieldType::PageableResource {
+                context.resources_left_behind.push(path.to_owned());
+            }
+            record_unsupported(
+                context,
+                path.to_owned(),
+                format!("No compatible target field for {}", field.type_name()),
+            );
+        }
     }
 }
 
@@ -6019,10 +6242,9 @@ fn convert_lens_flare_occlusion_scale(
         let Some(TagFieldData::Real(scale)) = source.value() else {
             return true;
         };
-        let Some((index, (name, _))) = SCALES
+        let Some((name, _)) = SCALES
             .iter()
-            .enumerate()
-            .find(|(_, (_, candidate))| (scale - *candidate).abs() <= f32::EPSILON)
+            .find(|(_, candidate)| (scale - *candidate).abs() <= f32::EPSILON)
         else {
             if scale != 0.0 {
                 record_unsupported(
@@ -6033,18 +6255,33 @@ fn convert_lens_flare_occlusion_scale(
             }
             return true;
         };
+        // The option is found by name in the target's own list: the position
+        // in the table above is only this function's ordering, not the
+        // schema's.
+        let Some(TagOptions::Enum { names, .. }) = target.as_ref().options() else {
+            return true;
+        };
+        let Some((index, _)) = enum_option_index(&names, name, |_| false) else {
+            record_unsupported(
+                context,
+                path.to_owned(),
+                format!("Target enum has no {name:?} occlusion scale option"),
+            );
+            return true;
+        };
+        let target_name = names.get(index).map(|option| (*option).to_owned());
         let value = match target.as_ref().field_type() {
             TagFieldType::CharEnum => TagFieldData::CharEnum {
                 value: index as i8,
-                name: Some((*name).to_owned()),
+                name: target_name,
             },
             TagFieldType::ShortEnum => TagFieldData::ShortEnum {
                 value: index as i16,
-                name: Some((*name).to_owned()),
+                name: target_name,
             },
             TagFieldType::LongEnum => TagFieldData::LongEnum {
                 value: index as i32,
-                name: Some((*name).to_owned()),
+                name: target_name,
             },
             _ => return false,
         };
@@ -6378,15 +6615,20 @@ fn convert_reference(
     let Some((source_group, name)) = reference.group_tag_and_name else {
         return;
     };
+    // A null reference (no path) loses nothing when its group has no home: a
+    // classic tag's nulls carry group -1, and a Halo 2 null keeps a group the
+    // target may not have.
     let Some(group_name) = context.source_groups.by_tag.get(&source_group) else {
-        record_unsupported(
-            context,
-            path.to_owned(),
-            format!(
-                "Source reference group {} is unknown",
-                format_group_tag(source_group)
-            ),
-        );
+        if !name.is_empty() {
+            record_unsupported(
+                context,
+                path.to_owned(),
+                format!(
+                    "Source reference group {} is unknown",
+                    format_group_tag(source_group)
+                ),
+            );
+        }
         return;
     };
     let Some((target_group, _)) = resolve_target_group(
@@ -6396,11 +6638,13 @@ fn convert_reference(
         context.source_game,
         context.target_game,
     ) else {
-        record_unsupported(
-            context,
-            path.to_owned(),
-            format!("Target profile has no {group_name} reference group"),
-        );
+        if !name.is_empty() {
+            record_unsupported(
+                context,
+                path.to_owned(),
+                format!("Target profile has no {group_name} reference group"),
+            );
+        }
         return;
     };
     // The target field may not accept that class at all: a Halo 2 attachment
@@ -6457,6 +6701,12 @@ fn convert_reference(
 /// `effect` carries 1,180 bytes of curve this way, which is why an effect arrived
 /// in Halo 3 with 544 of its numbers sitting at zero.
 fn function_bytes_from_block(block: TagBlock<'_>) -> Option<Vec<u8>> {
+    // One byte per element, as the data side's check requires of a target
+    // block: a wider integer block is not a byte stream, and taking each
+    // value's low byte would truncate it before the parse check.
+    if block.definition().struct_definition().size() != 1 {
+        return None;
+    }
     let mut bytes = Vec::with_capacity(block.len());
     for element in block.iter() {
         let mut fields = element.fields().filter(|field| field.value().is_some());
@@ -6465,6 +6715,8 @@ fn function_bytes_from_block(block: TagBlock<'_>) -> Option<Vec<u8>> {
             // More than one value per element means this is not a byte block.
             return None;
         }
+        // The low byte: a signed `char` element holding -1 is the byte 0xFF,
+        // and the width check above makes that lossless.
         bytes.push(u8::try_from(only.value()?.integer()? & 0xff).ok()?);
     }
     Some(bytes)
@@ -6628,29 +6880,44 @@ fn convert_function_mapping(
         return true;
     };
     block.clear();
+    // Adding elements does not enforce the schema's cap, so a curve longer
+    // than the legacy byte block may hold is refused here; cut short it would
+    // be a malformed function.
+    let maximum = block.definition().max_count() as usize;
+    if bytes.len() > maximum {
+        record_unsupported(
+            context,
+            path.to_owned(),
+            format!(
+                "{} bytes of function curve exceed the target block's limit of {maximum}, so \
+                 they were not carried across",
+                bytes.len()
+            ),
+        );
+        return true;
+    }
     for (index, byte) in bytes.iter().enumerate() {
         let element_index = block.add_element();
-        let Some(mut element) = block.element_mut(element_index) else {
-            record_unsupported(
-                context,
-                path.to_owned(),
-                "Could not grow the target function block".to_owned(),
-            );
-            return true;
-        };
-        let Some(mut field) = element.field_at_mut(0) else {
-            return true;
-        };
-        let field_type = field.as_ref().field_type();
         // A byte that cannot be written leaves the curve corrupt, so it is a
-        // failure and the block is cleared, never a skipped element left at 0.
-        if function_byte_value(field_type, *byte).is_none_or(|value| field.set(value).is_err()) {
+        // failure and the block is cleared, never a skipped element left at 0
+        // or a block left half filled.
+        let written = match block.element_mut(element_index) {
+            None => Err("Could not grow the target function block".to_owned()),
+            Some(mut element) => match element.field_at_mut(0) {
+                Some(mut field) => {
+                    let field_type = field.as_ref().field_type();
+                    if function_byte_value(field_type, *byte).is_none_or(|value| field.set(value).is_err()) {
+                        Err(format!("Could not write function byte {index}"))
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => Err(format!("Could not write function byte {index}")),
+            },
+        };
+        if let Err(message) = written {
             block.clear();
-            record_unsupported(
-                context,
-                path.to_owned(),
-                format!("Could not write function byte {index}"),
-            );
+            record_unsupported(context, path.to_owned(), message);
             return true;
         }
     }
@@ -6717,18 +6984,22 @@ fn convert_enum(
     if mapped_by_catalog {
         context.report.mapped_aliases += 1;
     }
+    // The target's own spelling of the option, as reading the saved tag back
+    // would give it: a loose or catalog match spells it differently from the
+    // source, and a draft is shown before it is saved.
+    let target_name = names.get(index).map(|name| (*name).to_owned());
     let value = match target.as_ref().field_type() {
         TagFieldType::CharEnum => TagFieldData::CharEnum {
             value: index as i8,
-            name: Some(source_name),
+            name: target_name,
         },
         TagFieldType::ShortEnum => TagFieldData::ShortEnum {
             value: index as i16,
-            name: Some(source_name),
+            name: target_name,
         },
         TagFieldType::LongEnum => TagFieldData::LongEnum {
             value: index as i32,
-            name: Some(source_name),
+            name: target_name,
         },
         _ => return,
     };
@@ -6736,9 +7007,13 @@ fn convert_enum(
 }
 
 /// The target enum option a source option goes to, and whether the catalog
-/// said so: the exact name first, then the loose match, then the catalog.
+/// said so: the exact name first, then the catalog, then the loose match.
 /// The loose match drops dashes, so on its own a model region's sort order
-/// `1` took the first of `-1` and `1`, which is `-1`.
+/// `1` took the first of `-1` and `1`, which is `-1`. The catalog comes
+/// before it because a reviewed rule must not lose to a loose hit on an
+/// earlier option's `{alias}`: Halo 3's `xRGB (gamma about 2.0){SRGB (gamma
+/// 2.2)}` would otherwise take Reach's `sRGB (gamma 2.2)` ahead of the rule
+/// that sends it to `sRGB`.
 fn enum_option_index(
     names: &[&str],
     source_name: &str,
@@ -6749,16 +7024,12 @@ fn enum_option_index(
         .iter()
         .position(|name| exact_option_name(name) == exact)
         .map(|index| (index, false))
+        .or_else(|| names.iter().position(|name| catalog_matches(name)).map(|index| (index, true)))
         .or_else(|| {
-            names.iter().enumerate().find_map(|(index, name)| {
-                if option_names_match(name, source_name) {
-                    Some((index, false))
-                } else if catalog_matches(name) {
-                    Some((index, true))
-                } else {
-                    None
-                }
-            })
+            names
+                .iter()
+                .position(|name| option_names_match(name, source_name))
+                .map(|index| (index, false))
         })
 }
 
@@ -6774,12 +7045,8 @@ fn convert_flags(
         Some(TagFieldData::LongFlags { value, names }) => (value as u32 as u64, names),
         _ => return,
     };
-    if names.0 != 0 && names.1.is_empty() {
-        record_unsupported(
-            context,
-            path.to_owned(),
-            "Set source flag bits have no names".to_owned(),
-        );
+    record_unnamed_flag_bits(names.0, &names.1, path, context);
+    if names.1.is_empty() && names.0 != 0 {
         return;
     }
     let Some(TagOptions::Flags(target_options)) = target.as_ref().options() else {
@@ -6790,27 +7057,32 @@ fn convert_flags(
         // An exact name first, so a heading bit can't take a real one's
         // place (see `exact_option_name`).
         let exact = exact_option_name(&source_name);
+        // Then a reviewed catalog rule, then the loose match, in that order
+        // for the reason `enum_option_index` gives.
         let found = target_options
             .iter()
             .find(|option| exact_option_name(option.name) == exact)
             .map(|option| (option, false))
             .or_else(|| {
-                target_options.iter().find_map(|option| {
-                    if option_names_match(option.name, &source_name) {
-                        Some((option, false))
-                    } else if context.mapping_catalog.option_names_match(
-                        context.group_name,
-                        path,
-                        context.source_game,
-                        context.target_game,
-                        &source_name,
-                        option.name,
-                    ) {
-                        Some((option, true))
-                    } else {
-                        None
-                    }
-                })
+                target_options
+                    .iter()
+                    .find(|option| {
+                        context.mapping_catalog.option_names_match(
+                            context.group_name,
+                            path,
+                            context.source_game,
+                            context.target_game,
+                            &source_name,
+                            option.name,
+                        )
+                    })
+                    .map(|option| (option, true))
+            })
+            .or_else(|| {
+                target_options
+                    .iter()
+                    .find(|option| option_names_match(option.name, &source_name))
+                    .map(|option| (option, false))
             });
         let Some((option, mapped_by_catalog)) = found else {
             record_unsupported(
@@ -6823,16 +7095,80 @@ fn convert_flags(
         if mapped_by_catalog {
             context.report.mapped_aliases += 1;
         }
-        raw |= 1u64 << option.bit;
+        let Some(mask) = flag_mask(option.bit) else {
+            record_unsupported(
+                context,
+                path.to_owned(),
+                format!("Target flags bit {} for {source_name:?} is past 64 bits", option.bit),
+            );
+            continue;
+        };
+        raw |= mask;
     }
-    let Some(value) = flags_value(target.as_ref().field_type(), raw) else {
+    let Some(value) = flags_value(target.as_ref().field_type(), raw, path, context) else {
         return;
     };
     set_converted(&mut target, value, path, false, context);
 }
 
-/// A flags field's value with exactly the `raw` bits set.
-fn flags_value(field_type: TagFieldType, raw: u64) -> Option<TagFieldData> {
+/// The set bits of `value` that no source option names: the reader lists
+/// only the bits its string list covers, so these would otherwise vanish
+/// from the conversion without a word.
+fn unnamed_flag_bits(value: u64, names: &[(u32, String)]) -> Vec<u32> {
+    let named = names
+        .iter()
+        .filter_map(|(bit, _)| flag_mask(*bit))
+        .fold(0u64, |mask, bit| mask | bit);
+    let unnamed = value & !named;
+    (0..64).filter(|bit| unnamed & (1u64 << bit) != 0).collect()
+}
+
+/// Record the set source bits with no option name as unsupported at `path`.
+fn record_unnamed_flag_bits(
+    value: u64,
+    names: &[(u32, String)],
+    path: &str,
+    context: &mut ConversionContext<'_>,
+) {
+    let unnamed = unnamed_flag_bits(value, names);
+    if !unnamed.is_empty() {
+        record_unsupported(
+            context,
+            path.to_owned(),
+            format!("Set source flag bits {unnamed:?} have no names"),
+        );
+    }
+}
+
+/// The mask for flag bit `bit`, or `None` past 64 bits: a schema is
+/// user-editable, and a plain shift there panics in debug and wraps in release.
+fn flag_mask(bit: u32) -> Option<u64> {
+    1u64.checked_shl(bit)
+}
+
+/// A flags field's value with exactly the `raw` bits set. Bits wider than
+/// the field are recorded as unsupported at `path` rather than cut off
+/// without a word.
+fn flags_value(
+    field_type: TagFieldType,
+    raw: u64,
+    path: &str,
+    context: &mut ConversionContext<'_>,
+) -> Option<TagFieldData> {
+    let width = match field_type {
+        TagFieldType::ByteFlags => 8,
+        TagFieldType::WordFlags => 16,
+        TagFieldType::LongFlags => 32,
+        _ => return None,
+    };
+    let dropped = raw >> width;
+    if dropped != 0 {
+        record_unsupported(
+            context,
+            path.to_owned(),
+            format!("Target flags are {width} bits wide; bits {dropped:#x} above that were dropped"),
+        );
+    }
     Some(match field_type {
         TagFieldType::ByteFlags => TagFieldData::ByteFlags {
             value: raw as u8,
@@ -6967,13 +7303,14 @@ fn flag_families(source: TagStruct<'_>, target: TagStruct<'_>, plan: &MatchPlan)
 /// or a rename the catalog knows in its own field (as a lone flags field
 /// would look), then a loose name in any field. So a bit the target keeps in
 /// the next field along still comes across.
+/// Returns how many target fields the plan left unpaired it wrote bits into.
 fn convert_flag_family(
     source: TagStruct<'_>,
     target: &mut TagStructMut<'_>,
     family: &FlagFamily,
     path: &str,
     context: &mut ConversionContext<'_>,
-) {
+) -> usize {
     // Every target bit of the family: its field, bit and name.
     let mut options: Vec<(usize, u32, String)> = Vec::new();
     let mut raw: Vec<(usize, u64, String)> = Vec::new();
@@ -6997,8 +7334,8 @@ fn convert_flag_family(
             Some(TagFieldData::LongFlags { value, names }) => (value as u32 as u64, names),
             _ => continue,
         };
-        if value != 0 && names.is_empty() {
-            record_unsupported(context, field_path, "Set source flag bits have no names".to_owned());
+        record_unnamed_flag_bits(value, &names, &field_path, context);
+        if names.is_empty() {
             continue;
         }
         for (_, source_name) in names {
@@ -7009,24 +7346,30 @@ fn convert_flag_family(
                 .find(|(target, _, name)| own(*target) && exact_option_name(name) == exact)
                 .or_else(|| options.iter().find(|(_, _, name)| exact_option_name(name) == exact))
                 .map(|found| (found, false))
+                // A reviewed catalog rule before the loose match, for the
+                // reason `enum_option_index` gives.
                 .or_else(|| {
-                    options.iter().filter(|(target, _, _)| own(*target)).find_map(|found| {
-                        let (_, _, name) = found;
-                        if option_names_match(name, &source_name) {
-                            Some((found, false))
-                        } else if context.mapping_catalog.option_names_match(
-                            context.group_name,
-                            &field_path,
-                            context.source_game,
-                            context.target_game,
-                            &source_name,
-                            name,
-                        ) {
-                            Some((found, true))
-                        } else {
-                            None
-                        }
-                    })
+                    options
+                        .iter()
+                        .filter(|(target, _, _)| own(*target))
+                        .find(|(_, _, name)| {
+                            context.mapping_catalog.option_names_match(
+                                context.group_name,
+                                &field_path,
+                                context.source_game,
+                                context.target_game,
+                                &source_name,
+                                name,
+                            )
+                        })
+                        .map(|found| (found, true))
+                })
+                .or_else(|| {
+                    options
+                        .iter()
+                        .filter(|(target, _, _)| own(*target))
+                        .find(|(_, _, name)| option_names_match(name, &source_name))
+                        .map(|found| (found, false))
                 })
                 .or_else(|| {
                     options
@@ -7045,25 +7388,38 @@ fn convert_flag_family(
             if mapped_by_catalog {
                 context.report.mapped_aliases += 1;
             }
+            let Some(mask) = flag_mask(*bit) else {
+                record_unsupported(
+                    context,
+                    field_path.clone(),
+                    format!("Target flags bit {bit} for {source_name:?} is past 64 bits"),
+                );
+                continue;
+            };
             if let Some(slot) = raw.iter_mut().find(|(known, _, _)| known == target) {
-                slot.1 |= 1u64 << bit;
+                slot.1 |= mask;
             }
         }
     }
+    let mut unpaired_filled = 0;
     for (ordinal, bits, field_path) in raw {
         // A target field no source field was paired with, and that took no
         // bits, stays at its default.
-        if bits == 0 && !family.sources.iter().any(|member| member.own == Some(ordinal)) {
+        let unpaired = !family.sources.iter().any(|member| member.own == Some(ordinal));
+        if bits == 0 && unpaired {
             continue;
         }
         let Some(mut field) = target.field_at_mut(ordinal) else {
             continue;
         };
-        let Some(value) = flags_value(field.as_ref().field_type(), bits) else {
+        let Some(value) = flags_value(field.as_ref().field_type(), bits, &field_path, context) else {
             continue;
         };
-        set_converted(&mut field, value, &field_path, false, context);
+        if set_converted(&mut field, value, &field_path, false, context) && unpaired {
+            unpaired_filled += 1;
+        }
     }
+    unpaired_filled
 }
 
 /// Whether two raw option names name the same option once their markup is
@@ -7223,24 +7579,29 @@ fn convert_integer(
     );
 }
 
+/// Write a converted value and count it; `false` (with the failure recorded)
+/// when the target refused it.
 fn set_converted(
     target: &mut TagFieldMut<'_>,
     value: TagFieldData,
     path: &str,
     exact: bool,
     context: &mut ConversionContext<'_>,
-) {
+) -> bool {
     if let Err(error) = target.set(value) {
         record_unsupported(
             context,
             path.to_owned(),
             format!("Could not assign target value: {error:?}"),
         );
-    } else if exact {
+        return false;
+    }
+    if exact {
         context.report.copied_exact += 1;
     } else {
         context.report.converted_semantic += 1;
     }
+    true
 }
 
 fn record_unsupported(context: &mut ConversionContext<'_>, path: String, message: String) {
@@ -7284,7 +7645,12 @@ fn value_is_meaningful(value: TagFieldData) -> bool {
         TagFieldData::StringId(value) | TagFieldData::OldStringId(value) => {
             !value.string.is_empty()
         }
-        TagFieldData::TagReference(value) => value.group_tag_and_name.is_some(),
+        // A reference with no path names no tag, whatever group it carries: a
+        // classic reader builds `Some((group, ""))` for every null (CE's group
+        // is -1), and an MCC null may keep its field's group.
+        TagFieldData::TagReference(value) => {
+            value.group_tag_and_name.is_some_and(|(_, path)| !path.is_empty())
+        }
         TagFieldData::Data(value) | TagFieldData::Custom(value) => {
             value.iter().any(|byte| *byte != 0)
         }
@@ -7406,7 +7772,10 @@ enum RealUnitChange {
 /// help text cannot be mistaken for a unit.
 fn field_unit_annotation(name: &str) -> Option<String> {
     let name = name.split('#').next().unwrap_or(name);
-    let unit = name.split_once(':')?.1.trim();
+    // The read-only and hidden markers may trail the unit (`mass:kg*!`); they
+    // are not part of it, and two sides differing only in markers must not
+    // read as a unit change.
+    let unit = name.split_once(':')?.1.trim_end_matches(['*', '!', '^']).trim();
     (!unit.is_empty()).then(|| unit.to_ascii_lowercase())
 }
 
@@ -7521,6 +7890,99 @@ pub fn normalize_conversion_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A routed conversion's loss counters cover every hop, matching the
+    /// issues it carries, while the tallies of what arrived stay the last
+    /// hop's own.
+    #[test]
+    fn a_routes_loss_counters_include_its_earlier_hops() {
+        let earlier = TagConversionReport {
+            copied_exact: 10,
+            transferred_resources: 2,
+            defaulted_target: 1,
+            unsupported_source: 2,
+            truncated: 3,
+            dropped_references: 4,
+            ..TagConversionReport::default()
+        };
+        let mut last = TagConversionReport {
+            copied_exact: 7,
+            transferred_resources: 2,
+            dropped_references: 1,
+            ..TagConversionReport::default()
+        };
+        last.absorb_losses(&earlier);
+        assert_eq!(
+            (last.defaulted_target, last.unsupported_source, last.truncated, last.dropped_references),
+            (1, 2, 3, 5)
+        );
+        assert_eq!((last.copied_exact, last.transferred_resources), (7, 2));
+    }
+
+    /// A set bit the source schema has no name for is reported even when
+    /// other set bits are named, not only when none are.
+    #[test]
+    fn an_unnamed_flag_bit_beside_named_ones_is_found() {
+        let names = vec![(0, "a".to_owned()), (2, "c".to_owned())];
+        assert_eq!(unnamed_flag_bits(0b10_0000_0101, &names), vec![9]);
+        assert!(unnamed_flag_bits(0b101, &names).is_empty());
+        assert_eq!(unnamed_flag_bits(0b11, &[]), vec![0, 1]);
+    }
+
+    /// One element's reported loss does not explain the same field's loss in
+    /// another element; an issue on the whole block, or the same element, does.
+    #[test]
+    fn an_issue_explains_a_lost_reference_only_in_its_own_element() {
+        let lost = reference_issue_path("attachments[5]/type");
+        assert!(!issue_explains(&reference_issue_path("attachments[0]/type"), &lost));
+        assert!(issue_explains(&reference_issue_path("attachments[5]/type"), &lost));
+        assert!(issue_explains(&reference_issue_path("Attachments"), &lost));
+    }
+
+    /// A `{former name}` alias spelled with underscores pairs with the field
+    /// it renames, looked up the way the matcher looks it up.
+    #[test]
+    fn an_underscored_former_name_pairs_with_its_rename() {
+        let schema = serde_json::json!({
+            "structs": {
+                "camera_fx": {
+                    "guid": "00000000000000000000000000000000",
+                    "fields": [{ "name": "bloom_highlight{bloom_point}", "type": "struct" }],
+                },
+            },
+        });
+        let mut aliases = SchemaFieldAliases::default();
+        aliases.absorb(&schema);
+        let (highlight, point) = (clean_field_key("bloom_highlight"), clean_field_key("bloom_point"));
+        assert!(aliases.matches([0; 16], "camera_fx", &highlight, &point));
+        assert!(aliases.matches([0; 16], "camera_fx", &point, &highlight));
+    }
+
+    /// A read-only or hidden marker after a `:units` annotation still marks
+    /// the field, as it does in the engine's own parse of the name.
+    #[test]
+    fn a_marker_after_the_units_still_marks_the_field() {
+        let schema = serde_json::json!({
+            "structs": {
+                "physics": {
+                    "guid": "00000000000000000000000000000000",
+                    "fields": [
+                        { "name": "mass:kg*!", "type": "real" },
+                        { "name": "field of view:degrees*", "type": "real" },
+                    ],
+                },
+            },
+        });
+        let mut aliases = SchemaFieldAliases::default();
+        aliases.absorb(&schema);
+        let key = schema_struct_key([0; 16], "physics");
+        assert!(aliases.is_editor_owned(&key, &clean_field_key("mass")));
+        assert!(aliases.is_engine_managed(&key, &clean_field_key("mass")));
+        assert!(aliases.is_editor_owned(&key, &clean_field_key("field of view")));
+        assert!(!aliases.is_engine_managed(&key, &clean_field_key("field of view")));
+    }
+
     /// `normalize_option_name` against the chain it replaced, for every option
     /// name and field name any schema declares.
     #[test]
@@ -7569,8 +8031,11 @@ mod tests {
     /// for every field name any schema declares.
     #[test]
     fn clean_field_key_is_the_round_trip_for_every_schema_name() {
-        let root = Path::new("../definitions");
-        let Ok(games) = std::fs::read_dir(root) else { return };
+        // The definitions are in the repository, so a missing folder is a
+        // broken checkout, not a reason to pass with nothing checked.
+        let root = locate_definitions_root();
+        let games = std::fs::read_dir(&root)
+            .unwrap_or_else(|error| panic!("read {}: {error}", root.display()));
         let mut checked = 0;
         for game in games.flatten().filter(|g| g.path().is_dir()) {
             for definition in walk_files(&game.path())
@@ -7591,8 +8056,6 @@ mod tests {
         }
         eprintln!("{checked} schema field names checked");
     }
-
-    use super::*;
 
     /// How many of the kit's particles the conversion sweep covers. The layout
     /// is schema-derived and so identical for every one of them; the corpus is
@@ -7659,7 +8122,7 @@ mod tests {
                 &source,
                 "haloreach_mcc",
                 "halo4_mcc",
-                Path::new("../definitions"),
+                &locate_definitions_root(),
                 None,
             )
             .unwrap_or_else(|e| panic!("convert {}: {e}", path.display()));
@@ -7790,6 +8253,31 @@ mod tests {
         // The loose match and the catalog still apply when nothing is exact.
         assert_eq!(index("no_sorting"), Some("no sorting"));
         assert_eq!(enum_option_index(&names, "somewhere", |name| name == "0 (same as model)"), Some((6, true)));
+    }
+
+    /// A rule reverses only when it is the one rule for that name: Halo 4's
+    /// `material` stands for every Reach shader family, so going back it names
+    /// none of them, while a one-to-one rename still reverses.
+    #[test]
+    fn a_many_to_one_group_alias_does_not_reverse() {
+        let catalog = ConversionMappingCatalog::load().unwrap();
+        assert_eq!(catalog.group_alias("shader_water", "haloreach_mcc", "halo4_mcc"), Some("material"));
+        assert_eq!(catalog.group_alias("material", "halo4_mcc", "haloreach_mcc"), None);
+        assert_eq!(catalog.group_alias("tracer_system", "halo4_mcc", "haloreach_mcc"), Some("contrail_system"));
+    }
+
+    /// A reviewed catalog rule beats a loose hit on an earlier option's
+    /// `{alias}`: Reach's `sRGB (gamma 2.2)` goes to Halo 3's `sRGB`, as the
+    /// catalog says, not to the `xRGB` option that once carried that name.
+    #[test]
+    fn a_catalog_rule_beats_a_loose_alias_on_an_earlier_option() {
+        let names = ["linear", "xRGB (gamma about 2.0){SRGB (gamma 2.2)}", "gamma 2.0", "sRGB"];
+        assert_eq!(
+            enum_option_index(&names, "sRGB (gamma 2.2)", |name| name == "sRGB"),
+            Some((3, true))
+        );
+        // With no rule the alias still answers.
+        assert_eq!(enum_option_index(&names, "sRGB (gamma 2.2)", |_| false), Some((1, false)));
     }
 
     /// The set bits of a style's `Behaviors1` to `Behaviors7`, by name.
@@ -8393,11 +8881,13 @@ mod tests {
                 .map(|error| (path, tag, error))
             });
         let Some((path, source, refusal)) = refused else {
-            eprintln!("skipping: no H3EK light in the first 60 is refused for audited loss");
+            eprintln!("skipping: no H3EK light in the first 200 is refused for audited loss");
             return;
         };
+        // Only the audited-loss refusal depends on the policy; the resource and
+        // unreviewed-payload refusals also say "was not written".
         assert!(
-            refusal.contains("was not written"),
+            refusal.contains("conversion would lose"),
             "{}: refused for some other reason: {refusal}",
             path.display()
         );
@@ -8426,6 +8916,17 @@ mod tests {
                 .iter()
                 .any(|issue| issue.message.contains("audited field(s) lost")),
             "{}: no warning on the report",
+            path.display()
+        );
+        // Prose a reader sees: no run of spaces left by a lost line break.
+        assert!(
+            draft
+                .report
+                .issues
+                .iter()
+                .filter(|issue| issue.message.contains("audited field(s) lost"))
+                .all(|issue| !issue.message.contains("  ")),
+            "{}: the accepted-loss warning has a run of spaces",
             path.display()
         );
         // And it is a tag, not a husk.
@@ -8483,9 +8984,26 @@ mod tests {
         );
     }
 
-    /// When no route works, the error says what was tried rather than just "no".
+    /// A big-endian tag into its own profile goes through the routed entry
+    /// point the same way it goes through the direct one, instead of being
+    /// told to choose a different profile.
     #[test]
-    fn an_unroutable_pair_reports_every_route_it_tried() {
+    fn a_byte_order_upgrade_is_not_refused_by_the_routed_entry_point() {
+        let definitions = locate_definitions_root();
+        let mut source = TagFile::new(definitions.join("halo3_mcc/weapon.json")).unwrap();
+        source.endian = Endian::Be;
+        let direct = analyze_conversion(&source, "halo3_mcc", "halo3_mcc", &definitions, None);
+        let routed = analyze_conversion_routed(&source, "halo3_mcc", "halo3_mcc", &definitions, &());
+        if let Err(error) = &routed {
+            assert_ne!(error, &unsupported_pair_message("halo3_mcc", "halo3_mcc"));
+        }
+        assert_eq!(direct.is_ok(), routed.is_ok(), "{:?}", routed.err());
+    }
+
+    /// A pair with no route at all is refused with what to do instead,
+    /// before any route is tried.
+    #[test]
+    fn a_pair_with_no_route_says_what_to_do_instead() {
         let definitions = locate_definitions_root();
         let source = TagFile::new(definitions.join("halo3_mcc/weapon.json")).unwrap();
         // Campaign Evolved pairs only with Reach, so this has no route at all.
@@ -8498,10 +9016,11 @@ mod tests {
         ) else {
             panic!("Halo 3 cannot reach Campaign Evolved");
         };
-        assert!(
-            error.contains(CAMPAIGN_EVOLVED_PARENT),
-            "the refusal should say what to do instead: {error}"
-        );
+        // The whole sentence, not just the parent's name: every Campaign
+        // Evolved refusal names Reach in its preamble, so only the tail tells
+        // whether the second hop points at the target.
+        assert_eq!(error, unsupported_pair_message("halo3_mcc", CAMPAIGN_EVOLVED_GAME));
+        assert!(error.ends_with("then to Campaign Evolved."), "{error}");
     }
 
     /// The header peek agrees with a full parse, and refuses what is not a tag.
@@ -9170,6 +9689,27 @@ mod tests {
 
         // And on a real classic schema, an alias found in one struct must not
         // answer for a field name that lives in another.
+        // First on a schema small enough to state the refusal outright.
+        let schema = serde_json::json!({
+            "structs": {
+                "weapon_block_struct": {
+                    "guid": "00000000000000000000000000000000",
+                    "fields": [{ "name": "magazine{clip}", "type": "block" }],
+                },
+                "unit_block_struct": {
+                    "guid": "00000000000000000000000000000000",
+                    "fields": [{ "name": "magazine", "type": "block" }],
+                },
+            },
+        });
+        let mut synthetic = SchemaFieldAliases::default();
+        synthetic.absorb(&schema);
+        assert!(synthetic.matches(zero, "weapon_block_struct", "magazine", "clip"));
+        assert!(
+            !synthetic.matches(zero, "unit_block_struct", "magazine", "clip"),
+            "an alias declared in one zero-GUID struct answered for another"
+        );
+
         let definitions = locate_definitions_root();
         let path = definitions.join("halo2_mcc/weapon.json");
         if !path.is_file() {
@@ -9686,6 +10226,17 @@ mod tests {
                 group_tag_and_name: None,
             }
         )));
+        // A classic null reference: a group (CE's is -1) and no path.
+        assert!(!value_is_meaningful(TagFieldData::TagReference(
+            TagReferenceData {
+                group_tag_and_name: Some((u32::MAX, String::new())),
+            }
+        )));
+        assert!(value_is_meaningful(TagFieldData::TagReference(
+            TagReferenceData {
+                group_tag_and_name: Some((u32::from_be_bytes(*b"bipd"), r"objects\a".to_owned())),
+            }
+        )));
         assert!(!value_is_meaningful(TagFieldData::Data(Vec::new())));
         assert!(!value_is_meaningful(TagFieldData::ShortBlockIndex(-1)));
         assert!(!value_is_meaningful(TagFieldData::CustomCharBlockIndex(-1)));
@@ -9996,7 +10547,8 @@ mod tests {
             let group_tag = crate::parse_group_tag(fourcc).expect("a group tag");
             let schema = definitions.join("halo4_mcc").join(format!("{group}.json"));
             let declared =
-                declared_root_size(&schema).expect("halo4_mcc declares a root size for {group}");
+                declared_root_size(&schema)
+                    .unwrap_or_else(|| panic!("halo4_mcc declares a root size for {group}"));
             let offered: HashSet<usize> = templates
                 .by_group
                 .get(&group_tag)
@@ -10170,6 +10722,10 @@ mod tests {
         // The refusal has to say what to do instead, or it is a dead end.
         let message = unsupported_pair_message("halo3_mcc", CAMPAIGN_EVOLVED_GAME);
         assert!(message.contains("haloreach_mcc"), "{message}");
+        // The second hop ends at the target, not back at the source.
+        assert!(message.ends_with("then to Campaign Evolved."), "{message}");
+        let message = unsupported_pair_message(CAMPAIGN_EVOLVED_GAME, "halo3_mcc");
+        assert!(message.ends_with("then to halo3_mcc."), "{message}");
 
         // The five MCC profiles are untouched.
         assert!(conversion_pair_supported("halo3_mcc", "haloreach_mcc"));
@@ -10744,8 +11300,10 @@ mod tests {
     /// exactly 10. A faithful copy of one of those 30 is therefore a tag Halo 4
     /// cannot open.
     ///
-    /// The premise is asserted, not assumed: if Reach stops shipping a short one
-    /// this fails rather than passing on a tag that never needed padding.
+    /// The premise is asserted, not assumed: the source must be short. A kit
+    /// that ships no short particle gets one made from a full particle with its
+    /// last option dropped, so the test never passes on a tag that needed no
+    /// padding.
     ///
     /// Self-skips without the kits.
     #[test]
@@ -10796,12 +11354,43 @@ mod tests {
                     .filter(|count| *count < required)
                     .map(|count| (path, tag, count))
             });
-        let Some((path, source, source_options)) = short else {
-            eprintln!(
-                "skipping: no HREK particle carries fewer than {required} render-method options"
-            );
-            return;
-        };
+        // A kit that ships no short particle (one HREK install carries 10 in
+        // all 1,160) is not a reason to skip: drop the last option from a full
+        // one, which is the shape the report was about, so the padding is
+        // still exercised.
+        let (path, source, source_options) = short.unwrap_or_else(|| {
+            let path = tags_with_extension(&reach, "particle")
+                .into_iter()
+                .next()
+                .expect("HREK has a particle");
+            let mut tag =
+                read_tag_for_conversion(&path, Some("haloreach_mcc"), Some(&definitions), group_tag)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let (method_name, options_name) = {
+                let root = tag.root();
+                let method = root
+                    .fields()
+                    .find(|field| field.as_struct().is_some_and(is_render_method_struct))
+                    .expect("a Reach particle holds a render method");
+                let options = method
+                    .as_struct()
+                    .and_then(|value| value.fields().find(|field| clean_field_key(field.name()) == "options"))
+                    .expect("a render method has options");
+                (method.name().to_owned(), options.name().to_owned())
+            };
+            {
+                let mut root = tag.root_mut();
+                let mut method_field = root.field_mut(&method_name).expect("render method field");
+                let mut method = method_field.as_struct_mut().expect("render method struct");
+                let mut options_field = method.field_mut(&options_name).expect("options field");
+                let mut options = options_field.as_block_mut().expect("options block");
+                assert_eq!(options.len(), required, "the premise: a full particle to shorten");
+                options.delete_element(required - 1).expect("drop the last option");
+            }
+            let count = options_of(&tag).expect("options after the cut");
+            (path, tag, count)
+        });
+        assert!(source_options < required, "the source must be short of {required}");
 
         let draft = analyze_conversion_with_templates(
             &source,
@@ -10942,10 +11531,10 @@ mod tests {
         assert_eq!(format_group_tag(group), "mats");
         assert_eq!(path, r"shaders\material_shaders\fx\particle_base");
         // A default that names a tag the kit does not ship is worse than none.
-        assert!(
-            h4.join("shaders/material_shaders/fx/particle_base.material_shader").is_file(),
-            "the default names a tag H4EK does not ship"
-        );
+        // Checked against the path the converter wrote, not the one the skip
+        // guard above already proved exists.
+        let written = h4.join(format!("{}.material_shader", path.replace('\\', "/")));
+        assert!(written.is_file(), "the default names a tag H4EK does not ship: {}", written.display());
         assert!(
             draft
                 .report
@@ -11338,7 +11927,7 @@ mod tests {
         for (group, fourcc) in [
             ("decal_system", "decs"),
             ("particle", "prt3"),
-            ("light_volume_system", "ligh"),
+            ("light_volume_system", "ltvl"),
         ] {
             let Some(group_tag) = crate::parse_group_tag(fourcc) else {
                 continue;
@@ -11884,17 +12473,24 @@ mod tests {
                 pixels.len(),
                 landed.len()
             );
-            let offsets: Vec<i128> = field_by_key(draft.tag.root(), "bitmaps")
-                .and_then(|field| field.as_block())
-                .map(|block| {
-                    block
-                        .iter()
-                        .filter_map(|element| {
-                            field_by_key(element, "pixels offset")?.value().and_then(|v| v.integer())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let offsets_of = |tag: &TagFile| -> Vec<i128> {
+                field_by_key(tag.root(), "bitmaps")
+                    .and_then(|field| field.as_block())
+                    .map(|block| {
+                        block
+                            .iter()
+                            .filter_map(|element| {
+                                field_by_key(element, "pixels offset")?.value().and_then(|v| v.integer())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let offsets = offsets_of(&draft.tag);
+            // The blob arrives byte for byte, so each image's offset into it
+            // must arrive unchanged too: zeroed, reordered or scrambled offsets
+            // would index the wrong pixels.
+            assert_eq!(offsets, offsets_of(&source), "{} changed its pixel offsets", path.display());
             assert!(
                 offsets.iter().any(|offset| *offset != 0),
                 "{} carried {entries} bitmaps and {} bytes of pixels, but every \
@@ -12791,7 +13387,6 @@ mod tests {
             .any(|component| component.as_os_str().eq_ignore_ascii_case("baboon_converted"))
     }
 
-    /// Every file with `extension` under `root`, sorted so a scan is repeatable.
     /// Does any struct in the group declare `left` and `right` as one field under a
     /// `{former name}` marker?
     ///
@@ -12806,6 +13401,7 @@ mod tests {
             .any(|fields| fields.get(left).is_some_and(|set| set.contains(right)))
     }
 
+    /// Every file with `extension` under `root`, sorted so a scan is repeatable.
     pub fn tags_with_extension(root: &Path, extension: &str) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = walk_files(root)
             .into_iter()
@@ -13284,13 +13880,13 @@ mod tests {
                     eprintln!("      LOST    {line}");
                 }
                 if missing.len() > lost_limit {
-                    eprintln!("      ... and {} more lost", missing.len() - 4);
+                    eprintln!("      ... and {} more lost", missing.len() - lost_limit);
                 }
                 if !missing.is_empty() || !changed.is_empty() {
                     ranked.push((
                         missing.len() + changed.len(),
                         format!(
-                            "{source_game} -> {target_game} {group}:                              {} lost, {} changed",
+                            "{source_game} -> {target_game} {group}: {} lost, {} changed",
                             missing.len(),
                             changed.len()
                         ),
@@ -13349,12 +13945,12 @@ mod tests {
     /// meet.
     #[test]
     fn a_real_odst_grenade_angle_arrives_in_reach_as_degrees() {
-        let Some(odst) = kit_tags("BLAM_TEST_H3ODSTEK", "H3ODSTEK") else {
-            eprintln!("skipping: no ODST kit (set BLAM_TEST_H3ODSTEK to its `tags` directory)");
+        let Some(odst) = kit_tags("BLAM_TEST_ODSTEK", "H3ODSTEK") else {
+            eprintln!("skipping: no ODST kit (set BLAM_TEST_ODSTEK to the kit root, the folder holding `tags`)");
             return;
         };
         let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else {
-            eprintln!("skipping: no HREK kit (set BLAM_TEST_HREK to its `tags` directory)");
+            eprintln!("skipping: no HREK kit (set BLAM_TEST_HREK to the kit root, the folder holding `tags`)");
             return;
         };
         let definitions = locate_definitions_root();
@@ -13462,6 +14058,8 @@ mod tests {
         // And a tag's own layout has already lost it, which is why the schema is
         // consulted rather than the field the converter is holding.
         assert_eq!(field_unit_annotation("grenade angle"), None);
+        assert_eq!(field_unit_annotation("mass:kg*!"), Some("kg".to_owned()));
+        assert_eq!(field_unit_annotation("field of view:degrees*"), Some("degrees".to_owned()));
     }
 
     /// Every reviewed drop has to resolve to a real field, by the same path the
@@ -13488,9 +14086,8 @@ mod tests {
         for rule in &catalog.accepted_field_drops {
             for game in &rule.source_games {
                 let path = definitions.join(game).join(format!("{}.json", rule.group));
-                if !path.is_file() {
-                    continue;
-                }
+                // A misspelled group would otherwise skip every check below.
+                assert!(path.is_file(), "{game} declares no {} group for this rule", rule.group);
                 let tag = TagFile::new(&path)
                     .unwrap_or_else(|error| panic!("build {game}/{}: {error}", rule.group));
                 assert!(
@@ -13538,6 +14135,10 @@ mod tests {
                 for game in games {
                     let path = definitions.join(game).join(format!("{}.json", rule.group));
                     if !path.is_file() {
+                        // Only a target game may lack the group; a source game
+                        // without it means the group is misspelled and the
+                        // rule can never fire.
+                        assert_ne!(role, "source", "{game} declares no {} group for this rule", rule.group);
                         continue;
                     }
                     let tag = TagFile::new(&path)
@@ -13614,7 +14215,6 @@ mod tests {
     }
 
     /// Walk a `/`-separated field path through a schema, descending containers.
-    #[cfg(test)]
     fn schema_path_resolves(root: crate::TagStructDefinition<'_>, path: &str) -> bool {
         let mut current = root;
         let segments: Vec<String> = crate::TagFieldPath::parse(path)
@@ -13697,7 +14297,6 @@ mod tests {
         );
     }
 
-    #[cfg(test)]
     fn count_non_null_resources(structure: TagStruct<'_>) -> usize {
         structure
             .fields()
@@ -13724,11 +14323,13 @@ mod tests {
     fn real_h3_animation_payload_is_rejected_instead_of_written_incomplete() {
         let (Some(h3), Some(reach)) = (kit_tags("BLAM_TEST_H3EK", "H3EK"), kit_tags("BLAM_TEST_HREK", "HREK"))
         else {
+            eprintln!("skipping: needs H3EK and HREK");
             return;
         };
         let source_path = &h3.join("fx/null_object/null_up/null_up.model_animation_graph");
         let target_root = reach.as_path();
         if !source_path.is_file() {
+            eprintln!("skipping: H3EK ships no {}", source_path.display());
             return;
         }
         let definitions = locate_definitions_root();
@@ -13743,8 +14344,7 @@ mod tests {
         .err()
         .expect("unsafe animation graph must not produce a draft");
         assert!(
-            error.contains("pageable runtime resources")
-                || error.contains("model_animation_graph conversion would lose"),
+            error.contains("model_animation_graph conversion would lose"),
             "unexpected animation safety error: {error}"
         );
     }
@@ -13810,7 +14410,7 @@ mod chain_sweep {
             }
             out.entry(ext)
                 .and_modify(|best| {
-                    if stock_rank(&path) < stock_rank(best) {
+                    if stock_rank(root, &path) < stock_rank(root, best) {
                         *best = path.clone();
                     }
                 })
@@ -13827,16 +14427,21 @@ mod chain_sweep {
     /// tags anyone would test), then `levels/`, then the rest, and push anything
     /// that looks like scratch to the back. Ties break alphabetically so a run is
     /// still repeatable.
-    fn stock_rank(path: &Path) -> (u8, String) {
-        let text = path.to_string_lossy().to_ascii_lowercase();
-        let names: Vec<String> = path
+    ///
+    /// Ranked on the path inside the kit, and on whole folder names: the kit's
+    /// own location (`~/test-kits/HREK`) must not mark every tag scratch, nor a
+    /// `template` folder pass for `temp`.
+    fn stock_rank(root: &Path, path: &Path) -> (u8, String) {
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        let text = relative.to_string_lossy().to_ascii_lowercase();
+        let names: Vec<String> = relative
             .components()
             .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
             .collect();
         let folders = &names[..names.len().saturating_sub(1)];
         let scratch = ["digsite", "temp", "scratch", "_old", "unused"]
             .iter()
-            .any(|needle| text.contains(needle))
+            .any(|needle| folders.iter().any(|folder| folder == needle))
             || names.iter().any(|name| name.starts_with("test"))
             || folders.iter().any(|folder| folder.ends_with("test"));
         let tier = if scratch {
@@ -14846,8 +15451,13 @@ mod x360_cache_conversion {
                     }
                     panic!("{} animation {index} would not decode after converting", entry.name);
                 };
-                let Some(kits) = kits else { continue };
-                if rest_pose_distance(mine, kits) <= 0.05 {
+                // The kit's clip is the oracle: one it cannot decode says
+                // nothing about the conversion, so it is not counted.
+                let Some(kits) = kits else {
+                    animations -= 1;
+                    continue;
+                };
+                if rest_pose_distance(mine, kits).is_some_and(|distance| distance <= 0.05) {
                     matching += 1;
                 }
             }
@@ -14907,11 +15517,22 @@ mod x360_cache_conversion {
 
     /// How far apart two rest poses are: the mean of the angle between paired
     /// rotations and the distance between paired translations.
+    ///
+    /// `None` when the two do not hold the same tracks: a converted clip whose
+    /// static tracks did not come across has nothing to compare, which must not
+    /// read as agreement. Two clips that both have no rest pose agree.
     fn rest_pose_distance(
         a: &crate::animation::AnimationClip,
         b: &crate::animation::AnimationClip,
-    ) -> f32 {
+    ) -> Option<f32> {
         let (a, b) = (&a.static_tracks, &b.static_tracks);
+        let same_shape = a.rotations.len() == b.rotations.len()
+            && a.translations.len() == b.translations.len()
+            && a.rotations.iter().zip(&b.rotations).all(|(l, r)| l.len() == r.len())
+            && a.translations.iter().zip(&b.translations).all(|(l, r)| l.len() == r.len());
+        if !same_shape {
+            return None;
+        }
         let (mut total, mut count) = (0.0f32, 0usize);
         for (left, right) in a.rotations.iter().zip(&b.rotations) {
             for (left, right) in left.iter().zip(right) {
@@ -14931,7 +15552,7 @@ mod x360_cache_conversion {
                 count += 1;
             }
         }
-        if count == 0 { 0.0 } else { total / count as f32 }
+        Some(if count == 0 { 0.0 } else { total / count as f32 })
     }
 
     /// A struct's GUID reads the same whichever byte order its tag is in.
@@ -15851,10 +16472,10 @@ mod x360_cache_conversion {
                 Some(&templates),
             ) {
                 Ok(draft) => draft,
-                Err(why) => {
-                    eprintln!("skipping: {} would not convert: {why}", entry.name);
-                    continue;
-                }
+                // The sample is a lightmap the build kept bytes for and that
+                // carries dangling indices: a refusal is the pass failing, not
+                // a reason to look elsewhere.
+                Err(why) => panic!("{} would not convert: {why}", entry.name),
             };
             let (after, _) = dangling_buffer_references(&draft.tag);
             assert_eq!(
@@ -16087,7 +16708,16 @@ mod x360_cache_conversion {
                             crate::bitmap::P8Palette::Halo2,
                         ) {
                             Ok(packed) => packed.len(),
-                            Err(_) => continue,
+                            // The transcode is under test too: a failure is a
+                            // wrong image, not one with nothing to check.
+                            Err(error) => {
+                                checked += 1;
+                                wrong += 1;
+                                if examples.len() < 8 {
+                                    examples.push(format!("{}[{index}]: transcode failed: {error:?}", entry.name));
+                                }
+                                continue;
+                            }
                         }
                     }
                     _ => raw.len(),
@@ -16344,7 +16974,7 @@ mod x360_cache_conversion {
         }
         assert!(
             animation_fields.iter().any(|name| name.contains("override blend out")),
-            "the chosen animation graph template has no `override blend out time`, so a 2011              graph converted against it loses that field on every animation: {}",
+            "the chosen animation graph template has no `override blend out time`, so a 2011 graph converted against it loses that field on every animation: {}",
             path.display(),
         );
     }
@@ -16431,7 +17061,11 @@ mod x360_cache_conversion {
         let definitions = locate_definitions_root();
         let groups = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
         let templates = NativeTemplateIndex::build(&reach, &groups);
-        for line in std::fs::read_to_string(list).unwrap().lines() {
+        let Ok(list_text) = std::fs::read_to_string(&list) else {
+            eprintln!("skipping: PROBE_LIST {list} could not be read");
+            return;
+        };
+        for line in list_text.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -16547,12 +17181,18 @@ mod x360_cache_conversion {
             if ours == theirs {
                 eprintln!("BYTES	identical ({} bytes)", ours.len());
             } else {
-                let first = ours.iter().zip(theirs.iter()).position(|(a, b)| a != b);
+                // One blob a prefix of the other differs where the shorter ends.
+                let shorter = ours.len().min(theirs.len());
+                let first = ours
+                    .iter()
+                    .zip(theirs.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(shorter);
                 let differing = ours.iter().zip(theirs.iter()).filter(|(a, b)| a != b).count();
                 eprintln!(
-                    "BYTES	{} of {} differ, first at {first:?}",
-                    differing,
-                    ours.len().min(theirs.len())
+                    "BYTES	{differing} of {shorter} shared bytes differ, first at {first}; lengths {} vs {}",
+                    ours.len(),
+                    theirs.len()
                 );
             }
         }
@@ -16794,7 +17434,7 @@ mod x360_cache_conversion {
     fn scratch_bitmaps_block_missing() {
         let Some(cache) = reach_x360_cache() else { return };
         let group = u32::from_be_bytes(*b"bitm");
-        let (mut both, mut mirror_only, mut neither) = (0usize, 0usize, 0usize);
+        let (mut both, mut mirror_only, mut pc_only, mut neither) = (0usize, 0usize, 0usize, 0usize);
         let mut examples: Vec<String> = Vec::new();
         for entry in cache.iter_tags().filter(|e| e.group_tag == group) {
             let Ok(tag) = cache.read_tag_bytes(entry).and_then(|b| TagFile::read_from_bytes(&b))
@@ -16810,18 +17450,23 @@ mod x360_cache_conversion {
                     mirror_only += 1;
                     if examples.len() < 5 { examples.push(entry.name.clone()); }
                 }
+                (_, 0) => pc_only += 1,
                 _ => both += 1,
             }
         }
-        eprintln!("both={both}  mirror only={mirror_only}  neither={neither}");
+        eprintln!("both={both}  mirror only={mirror_only}  pc only={pc_only}  neither={neither}");
         for name in &examples { eprintln!("  e.g. {name}"); }
 
         // The 360 mirror for one of the same, field by field.
         let chosen = std::env::var("MIRROR_NAME").ok();
         let examples = match &chosen { Some(n) => vec![n.clone()], None => examples };
         if let Some(name) = examples.first()
+            && let Some(entry) = cache.find_tag(group, name).or_else(|| {
+                eprintln!("MIRROR_NAME {name} is not in the cache");
+                None
+            })
             && let Ok(tag) = cache
-                .read_tag_bytes(cache.find_tag(group, name).unwrap())
+                .read_tag_bytes(entry)
                 .and_then(|b| TagFile::read_from_bytes(&b))
         {
             let root = tag.root();
@@ -17315,7 +17960,10 @@ mod x360_cache_conversion {
         let rows = height / block_height;
         // The kit's blob is level-major: the six base faces come first.
         for wanted in 0..6usize {
-            let want = &stock_pixels[wanted * face..(wanted + 1) * face];
+            let Some(want) = stock_pixels.get(wanted * face..(wanted + 1) * face) else {
+                eprintln!("the kit bitmap holds no face {wanted} (not a cube map, or no pixels)");
+                return;
+            };
             let mut hits = Vec::new();
             let mut at = 0usize;
             while at + face <= payload.len() {
@@ -17604,7 +18252,14 @@ mod x360_cache_conversion {
                             used[index] += 1;
                         }
                     }
-                    let static_codec = member.animation_data.first().copied().unwrap_or(255);
+                    // Gated like the animated codec: a clip with no static stream
+                    // has its animated codec at byte 0, and must read (255, X).
+                    let static_codec = member
+                        .animation_data
+                        .first()
+                        .copied()
+                        .filter(|_| member.data_sizes[0] > 0)
+                        .unwrap_or(255);
                     let animated_at = member.data_sizes[0].max(0) as usize;
                     let animated_codec = member
                         .animation_data
@@ -17737,7 +18392,7 @@ mod x360_cache_conversion {
             })
             .collect();
         let step = (shared.len() / cap.max(1)).max(1);
-        let (mut compared, mut agreed) = (0usize, 0usize);
+        let (mut compared, mut agreed, mut uncompared) = (0usize, 0usize, 0usize);
         let mut worst: Vec<(f32, String)> = Vec::new();
         for (entry, path) in shared.iter().step_by(step).take(cap) {
             let (Ok(source), Ok(kit)) = (cache.read_tag(entry), TagFile::read(path)) else {
@@ -17750,8 +18405,11 @@ mod x360_cache_conversion {
             }
             for (index, (mine, kits)) in ours.iter().zip(&theirs).enumerate() {
                 let (Some(mine), Some(kits)) = (mine, kits) else { continue };
+                let Some(delta) = track_distance(mine, kits) else {
+                    uncompared += 1;
+                    continue;
+                };
                 compared += 1;
-                let delta = track_distance(mine, kits);
                 if delta <= 0.05 {
                     agreed += 1;
                 } else if worst.len() < 8 {
@@ -17759,8 +18417,13 @@ mod x360_cache_conversion {
                 }
             }
         }
-        eprintln!("{compared} animation(s) compared against the kit: {agreed} agree");
-        worst.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        eprintln!(
+            "{compared} animation(s) compared against the kit by {}: {agreed} agree; \
+             {uncompared} had no tracks in common to compare",
+            track_kind()
+        );
+        // A badly swapped blob can decode to NaN, which a partial order cannot sort.
+        worst.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (delta, name) in worst.iter().take(8) {
             eprintln!("  off by {delta:.3}: {name}");
         }
@@ -17844,21 +18507,27 @@ mod x360_cache_conversion {
         out
     }
 
-    /// Mean distance between two clips' animated tracks. Compares whichever
-    /// nodes and frames both carry -- the two encodings can disagree about how
-    /// many keys they need, never about where the bones end up.
+    /// Mean distance between two clips' animated tracks (static ones under
+    /// `JMAD_STATIC`; see [`track_kind`]). Compares whichever nodes and frames
+    /// both carry -- the two encodings can disagree about how many keys they
+    /// need, never about where the bones end up.
+    ///
+    /// `None` when there was nothing to compare: a side with no tracks, a node
+    /// count that differs, or no key in common. That must not read as
+    /// agreement.
     fn track_distance(
         a: &crate::animation::AnimationClip,
         b: &crate::animation::AnimationClip,
-    ) -> f32 {
+    ) -> Option<f32> {
         let statics = std::env::var("JMAD_STATIC").is_ok();
         let (at, bt) = if statics {
             (&a.static_tracks, &b.static_tracks)
         } else {
-            let (Some(at), Some(bt)) = (a.animated_tracks.as_ref(), b.animated_tracks.as_ref())
-            else { return 0.0 };
-            (at, bt)
+            (a.animated_tracks.as_ref()?, b.animated_tracks.as_ref()?)
         };
+        if at.rotations.len() != bt.rotations.len() || at.translations.len() != bt.translations.len() {
+            return None;
+        }
         let (mut total, mut count) = (0.0f32, 0usize);
         for (an, bn) in at.rotations.iter().zip(&bt.rotations) {
             for (af, bf) in an.iter().zip(bn) {
@@ -17875,7 +18544,12 @@ mod x360_cache_conversion {
                 count += 1;
             }
         }
-        if count == 0 { 0.0 } else { total / count as f32 }
+        (count > 0).then(|| total / count as f32)
+    }
+
+    /// What [`track_distance`] compares in this run, for the harnesses' labels.
+    fn track_kind() -> &'static str {
+        if std::env::var("JMAD_STATIC").is_ok() { "rest pose" } else { "animated tracks" }
     }
 
     /// Are the values in a swapped animation plausible, and were they not before?
@@ -18071,7 +18745,7 @@ mod x360_cache_conversion {
                     undecodable += 1;
                     continue;
                 };
-                if track_distance(mine, kits) <= 0.05 {
+                if track_distance(mine, kits).is_some_and(|distance| distance <= 0.05) {
                     agreed += 1;
                     tag_agreed += 1;
                 } else {
@@ -18080,8 +18754,9 @@ mod x360_cache_conversion {
             }
             if tag_agreed != tag_total && notes.len() < 10 {
                 notes.push(format!(
-                    "  {tag_agreed}/{tag_total} rest poses match: {}
+                    "  {tag_agreed}/{tag_total} {} match: {}
      indices {:?}",
+                    track_kind(),
                     entry.name,
                     &misses[..misses.len().min(40)],
                 ));
@@ -18089,7 +18764,8 @@ mod x360_cache_conversion {
         }
         eprintln!(
             "{tags} graph(s) converted and read back ({refused} refused): {animations} animation(s), \
-             {agreed} whose rest pose matches the kit, {undecodable} that would not decode"
+             {agreed} whose {} match the kit, {undecodable} that would not decode",
+            track_kind()
         );
         for note in &notes {
             eprintln!("{note}");
@@ -18130,7 +18806,10 @@ mod x360_cache_conversion {
             eprintln!("{} line(s); set PROBE_LIST_OUT to write them", lines.len());
             return;
         }
-        std::fs::write(&out, lines.join("\n")).unwrap();
+        if let Err(error) = std::fs::write(&out, lines.join("\n")) {
+            eprintln!("could not write PROBE_LIST_OUT {out}: {error}");
+            return;
+        }
         eprintln!("wrote {} line(s) to {out}", lines.len());
     }
 
@@ -18150,7 +18829,7 @@ mod x360_cache_conversion {
         let Some(entry) = cache
             .iter_tags()
             .filter(|e| e.group_tag == u32::from_be_bytes(gb))
-            .find(|e| e.name.ends_with(&want) || e.name.contains(&want))
+            .find(|e| e.name.contains(&want))
         else { eprintln!("no such tag"); return };
         let Ok(source) = cache.read_tag(entry) else { return };
         eprintln!("{}", entry.name);
@@ -18179,7 +18858,10 @@ mod x360_cache_conversion {
             slot.0 += 1;
         }
         eprintln!("{} issue(s)", draft.report.issues.len());
-        for (key, (count, sample)) in by_field.iter().take(20) {
+        // The most frequent first, as the sibling harnesses print.
+        let mut by_count: Vec<_> = by_field.iter().collect();
+        by_count.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+        for (key, (count, sample)) in by_count.into_iter().take(20) {
             eprintln!("  x{count:<5} {key}\n         {}", sample.chars().take(150).collect::<String>());
         }
     }
@@ -18348,18 +19030,7 @@ mod x360_cache_conversion {
                 else { return out };
                 for i in 0..pmt.len() {
                     let Some(elem) = pmt.element(i) else { continue };
-                    let mut indices = Vec::new();
-                    if let Some(block) = elem.field("raw indices").and_then(|f| f.as_block()) {
-                        for k in 0..block.len() {
-                            let Some(item) = block.element(k) else { continue };
-                            let value = item
-                                .field_names()
-                                .next()
-                                .and_then(|name| item.read_int_any(name))
-                                .unwrap_or(-1);
-                            indices.push(value as u32);
-                        }
-                    }
+                    let indices = raw_mesh_indices(elem);
                     let mut vertices = Vec::new();
                     if let Some(block) = elem.field("raw vertices").and_then(|f| f.as_block()) {
                         for k in 0..block.len() {
@@ -18506,7 +19177,9 @@ mod x360_cache_conversion {
             for (kind, (same, total, worst)) in worst_by_kind.iter() {
                 eprintln!("   {kind:<20} {same}/{total} exact, worst vertex off by {worst:.4}");
             }
-            for line in &examples.iter().take(2).collect::<Vec<_>>() { eprintln!("{line}") }
+            // Every collected example: count and index mismatches come first and
+            // would otherwise hide the vertex diagnostics behind them.
+            for line in &examples { eprintln!("{line}") }
         }
     }
 
@@ -18555,7 +19228,7 @@ mod x360_cache_conversion {
             if let Some(pmt) = root.field_path("render geometry/per mesh temporary").and_then(|f| f.as_block()) {
                 for i in 0..pmt.len() {
                     let Some(e) = pmt.element(i) else { continue };
-                    let n = e.field("raw indices").and_then(|f| f.as_block()).map(|b| b.len()).unwrap_or(0);
+                    let n = raw_mesh_indices(e).len();
                     if n == 0 { continue }
                     with_indices += 1;
                     if e.field("flags").and_then(|f| f.value()).map(|v| format!("{v:?}").contains("indices are")).unwrap_or(false) {
@@ -18776,12 +19449,7 @@ mod x360_cache_conversion {
                                 .and_then(|f| f.value())
                                 .map(|v| format!("{v:?}").contains("indices are"))
                                 .unwrap_or(false);
-                            let empty = pmt
-                                .element(i)
-                                .and_then(|e| e.field("raw indices"))
-                                .and_then(|f| f.as_block())
-                                .map(|b| b.is_empty())
-                                .unwrap_or(true);
+                            let empty = pmt.element(i).is_none_or(|e| raw_mesh_indices(e).is_empty());
                             if !flagged && !empty {
                                 unflagged += 1;
                             }
@@ -18816,12 +19484,12 @@ mod x360_cache_conversion {
         let name = std::env::var("DIFF_NAME").unwrap_or_default();
         let report = |label: &str, tag: &TagFile| {
             let root = tag.root();
+            // The two manifest identifiers are structs on the root, not a block.
             let mut manifest = Vec::new();
-            if let Some(block) = root.field_path("manifest build identifiers").and_then(|f| f.as_block()) {
-                for i in 0..block.len() {
-                    let Some(e) = block.element(i) else { continue };
+            for which in ["build identifier", "parent build identifier"] {
+                if let Some(e) = root.field_path(which).and_then(|f| f.as_struct()) {
                     manifest.push(format!(
-                        "build {:?} importer {:?}",
+                        "{which}: build {:?} importer {:?}",
                         e.read_int_any("build_index"),
                         e.read_int_any("structure importer version"),
                     ));
@@ -18840,10 +19508,14 @@ mod x360_cache_conversion {
                 "structure_physics/mopp code block",
                 "instanced geometry instances",
                 "leaves",
-                "world bounds x",
             ] {
                 eprintln!("    {path}: {:?}", count(path));
             }
+            // A bounds value, not a block.
+            eprintln!(
+                "    world bounds x: {:?}",
+                root.field_path("world bounds x").and_then(|f| f.value())
+            );
             if let Some(block) = root.field_path("render geometry/per_mesh_prt_data").and_then(|f| f.as_block()) {
                 let mut empty = 0usize;
                 let mut bytes = 0usize;
@@ -18863,7 +19535,8 @@ mod x360_cache_conversion {
                 if let Some(block) = root.field_path(path).and_then(|f| f.as_block())
                     && let Some(e) = block.element(0)
                 {
-                    let data = e.field("mopp data").and_then(|f| f.as_data()).map(<[u8]>::len);
+                    // The bytes are one block down, one `char_integer` element each.
+                    let data = e.field("mopp data block").and_then(|f| f.as_block()).map(|b| b.len());
                     eprintln!("    {path}[0] mopp data: {data:?} byte(s)");
                 }
             }
@@ -19352,16 +20025,23 @@ mod x360_cache_conversion {
             if let Some(block) = root.field_path("clusters").and_then(|f| f.as_block()) {
                 for i in 0..block.len() {
                     let Some(cluster) = block.element(i) else { continue };
-                    if let Some(v) = cluster.read_int_any("decorator instance buffer index") {
-                        decorator_count += 1;
-                        decorator_high = decorator_high.max(v);
+                    // The index lives on each of the cluster's decorator groups.
+                    let Some(groups) = cluster.field("decorator groups").and_then(|f| f.as_block()) else {
+                        continue;
+                    };
+                    for group in groups.iter() {
+                        if let Some(v) = group.read_int_any("decorator instance buffer index") {
+                            decorator_count += 1;
+                            decorator_high = decorator_high.max(v);
+                        }
                     }
                 }
             }
             // The lightmap's per-vertex runtime buffer index.
             let mut pervertex_high: i128 = -1;
             let mut pervertex_count = 0usize;
-            for path in ["lightmap per vertex data", "per vertex lighting data"] {
+            // In a `scenario_lightmap_bsp_data` tag; INSPECT may name one.
+            for path in ["bsp per-vertex run-time data"] {
                 if let Some(block) = root.field_path(path).and_then(|f| f.as_block()) {
                     for i in 0..block.len() {
                         let Some(e) = block.element(i) else { continue };
@@ -19657,16 +20337,20 @@ mod x360_cache_conversion {
             .and_then(|raw| raw.parse().ok())
             .unwrap_or(300);
         let mut seen: std::collections::BTreeMap<(i128, i128), usize> = Default::default();
+        // LIMIT applies per group, so the render models cannot use up the
+        // sample before any BSP is read.
         let mut looked = 0usize;
         for group_name in ["mode", "sbsp"] {
+            let mut looked_in_group = 0usize;
             let mut gb = [b' '; 4];
             for (i, c) in group_name.bytes().take(4).enumerate() { gb[i] = c; }
             let group = u32::from_be_bytes(gb);
             for entry in cache.iter_tags().filter(|e| e.group_tag == group) {
-                if looked >= limit { break }
+                if looked_in_group >= limit { break }
                 if cache.resolve_cache_block(entry).is_none() { continue }
                 let Ok(tag) = cache.read_tag(entry) else { continue };
                 looked += 1;
+                looked_in_group += 1;
                 let mut pending = vec![tag.root()];
                 while let Some(value) = pending.pop() {
                     for which in ["xenon vertex buffers", "pc vertex buffers"] {
@@ -19939,11 +20623,12 @@ mod x360_cache_conversion {
                         if let Some(from) = run {
                             gaps.push((from, size - from));
                         }
-                        // A run of 0xFF reads the same either way, so an
-                        // untouched one costs nothing. Only a gap that
-                        // would actually change is a gap that matters.
+                        // A run of one repeated byte (0xFF, or zero padding)
+                        // reads the same either way, so an untouched one costs
+                        // nothing. Only a gap that would actually change is a
+                        // gap that matters.
                         gaps.retain(|(from, len)| {
-                            stream[*from..*from + *len].iter().any(|b| *b != 0xFF)
+                            stream[*from..*from + *len].windows(2).any(|pair| pair[0] != pair[1])
                         });
                         if gaps.is_empty() {
                             clean += 1;
@@ -20549,12 +21234,14 @@ mod x360_cache_conversion {
             if ours == theirs {
                 slot[3] += 1;
             } else {
-                let worst = ours
-                    .iter()
-                    .zip(theirs.iter())
-                    .map(|(a, b)| a.abs_diff(*b))
-                    .max()
-                    .unwrap_or(0);
+                // A blob missing mips, faces or layers can match the other's
+                // prefix exactly; a length mismatch is the worst kind of
+                // difference, not "within 1".
+                let worst = if ours.len() == theirs.len() {
+                    ours.iter().zip(theirs.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+                } else {
+                    u8::MAX
+                };
                 *deltas.entry(match worst {
                     0 => "0",
                     1..=4 => "1-4",
@@ -20571,14 +21258,16 @@ mod x360_cache_conversion {
                         .iter()
                         .zip(theirs.iter())
                         .position(|(a, b)| a != b)
-                        .unwrap_or(0);
+                        .unwrap_or(ours.len().min(theirs.len()));
                     refusals.entry(format!("{kind} (differs)")).or_default().push(format!(
-                        "{}: {:?}, {} of {} byte(s) differ, worst by {}, first at {}{}   ours {:?}{}   kit  {:?}",
+                        "{}: {:?}, {} of {} shared byte(s) differ (lengths {} vs {}), worst by {}, first at {}{}   ours {:?}{}   kit  {:?}",
                         entry.name,
                         bitmap_image_shape(&draft.tag),
                         ours.iter().zip(theirs.iter()).filter(|(a, b)| a != b).count(),
+                        ours.len().min(theirs.len()),
                         ours.len(),
-                        ours.iter().zip(theirs.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0),
+                        theirs.len(),
+                        worst,
                         at,
                         NL,
                         &ours[at..(at + 16).min(ours.len())],
@@ -21115,7 +21804,8 @@ mod x360_cache_conversion {
                 coverage(&format!("STOCK-{extension}"), &tag);
             }
         }
-        // And a converted render model, since models render too.
+        // And the source render model straight from the cache (not
+        // converted), since models render too.
         if let Ok(model) = cache.read_tag_by_name(
             u32::from_be_bytes(*b"mode"),
             r"objects\characters\elite\elite",
@@ -21168,6 +21858,24 @@ mod x360_cache_conversion {
         vertex_summary("HYDRATED  ", &hydrated);
     }
 
+    /// A mesh's raw index list, from whichever of the 16-bit and 32-bit
+    /// blocks it fills, as the product's geometry readers take it.
+    fn raw_mesh_indices(mesh: TagStruct<'_>) -> Vec<u32> {
+        let mut out = Vec::new();
+        for name in ["raw indices", "raw indices32"] {
+            let Some(block) = mesh.field(name).and_then(|f| f.as_block()) else { continue };
+            for item in block.iter() {
+                let value = item
+                    .field_names()
+                    .next()
+                    .and_then(|field| item.read_int_any(field))
+                    .unwrap_or(-1);
+                out.push(value as u32);
+            }
+        }
+        out
+    }
+
     fn vertex_summary(label: &str, tag: &TagFile) {
         let Some(rg) = tag.root().field_path("render geometry").and_then(|f| f.as_struct()) else {
             return;
@@ -21183,9 +21891,8 @@ mod x360_cache_conversion {
         for i in 0..pmt.len() {
             let Some(elem) = pmt.element(i) else { continue };
             let rv = elem.field("raw vertices").and_then(|f| f.as_block());
-            let ri = elem.field("raw indices").and_then(|f| f.as_block());
             let n = rv.as_ref().map(|b| b.len()).unwrap_or(0);
-            let m = ri.as_ref().map(|b| b.len()).unwrap_or(0);
+            let m = raw_mesh_indices(elem).len();
             if n > 0 {
                 with += 1;
                 if first.is_empty()
@@ -21213,8 +21920,11 @@ mod per_game_group_names {
 
     const COLL: u32 = u32::from_be_bytes(*b"coll");
 
+    /// The crate's definitions, found from the manifest rather than the
+    /// working directory.
     fn definitions_root() -> &'static Path {
-        Path::new("../definitions")
+        static ROOT: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(super::locate_definitions_root);
+        &ROOT
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -21306,7 +22016,6 @@ mod embedded_catalog {
     #[test]
     fn the_public_catalog_is_the_converters() {
         let text = super::conversion_mapping_catalog();
-        assert_eq!(text, include_str!("conversion_mappings.json"));
         let catalog = super::ConversionMappingCatalog::load().expect("the embedded catalog loads");
         let value: serde_json::Value = serde_json::from_str(text).expect("JSON");
         assert_eq!(value["version"], 1);

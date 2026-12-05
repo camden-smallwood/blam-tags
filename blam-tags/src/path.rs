@@ -17,7 +17,8 @@
 //!   struct (`field_index - first_field_index`). When present, resolution
 //!   targets that exact field (Foundation-style positional addressing),
 //!   unambiguous even when several fields share a name/type. A stale
-//!   ordinal self-heals by falling back to name resolution. See
+//!   ordinal falls back to name resolution only when the name picks out a
+//!   single field; otherwise the segment does not resolve. See
 //!   `TagField::ordinal` for building these.
 //! - `[index]` — block / array element index. Ignored on the final
 //!   segment (the caller decides what to do with it).
@@ -55,6 +56,15 @@ pub(crate) struct TagFieldCursorMut<'a> {
     pub field_index: usize,
 }
 
+/// The `/`-separated segments of `path`, with empty ones dropped as
+/// [`descend_from_struct`] drops them. An empty segment would otherwise go
+/// to the name lookup, where an empty query matches the first unnamed field
+/// (a custom, explanation or pad), so `""` or `"block[0]/"` would land on
+/// that field instead of nothing.
+fn path_segments(path: &str) -> Vec<&str> {
+    path.split('/').filter(|s| !s.is_empty()).collect()
+}
+
 /// Resolve `path` against a starting struct + raw slice and return a
 /// [`TagFieldCursor`] at the final field. Used by the facade's
 /// [`crate::api::TagStruct::field_path`]; callers at the tag root
@@ -65,7 +75,7 @@ pub(crate) fn lookup_from_struct<'a>(
     start_raw: &'a [u8],
     path: &str,
 ) -> Option<TagFieldCursor<'a>> {
-    let segments: Vec<&str> = path.split('/').collect();
+    let segments = path_segments(path);
     let (final_segment, preceding) = segments.split_last()?;
     let (struct_data, struct_raw) =
         descend_segments(layout, start_struct, start_raw, preceding.iter().copied())?;
@@ -99,7 +109,7 @@ pub(crate) fn lookup_mut_from_struct<'a>(
     start_raw: &'a mut [u8],
     path: &str,
 ) -> Option<TagFieldCursorMut<'a>> {
-    let segments: Vec<&str> = path.split('/').collect();
+    let segments = path_segments(path);
     let (final_segment, preceding) = segments.split_last()?;
 
     let mut current_raw: &mut [u8] = start_raw;
@@ -263,8 +273,8 @@ fn final_field(layout: &TagLayout, struct_data: &TagStructData, segment: &str) -
 /// - `#ordinal` — optional 0-based field position within the containing struct
 ///   (`field_index - first_field_index`). When present, resolution targets that
 ///   exact field (Foundation-style positional addressing) — ambiguity-free even
-///   when several fields share a name/type. A stale ordinal self-heals by
-///   falling back to name resolution.
+///   when several fields share a name/type. A stale ordinal falls back to
+///   name resolution only when the name picks out a single field.
 /// - `[index]` — optional block/array element index.
 ///
 /// **`name` is returned raw** (markup and all); [`find_field_in_struct`] matches
@@ -342,6 +352,12 @@ fn is_container_field(field_type: TagFieldType) -> bool {
     )
 }
 
+/// Whether `field`'s type is named `filter` (a path's `Type:` token).
+fn field_type_is(layout: &TagLayout, field: &crate::layout::TagFieldLayout, filter: &str) -> bool {
+    let type_name_offset = layout.field_types[field.type_index as usize].name_offset;
+    layout.get_string(type_name_offset).unwrap_or("").eq_ignore_ascii_case(filter)
+}
+
 fn find_field_in_struct(
     layout: &TagLayout,
     struct_data: &TagStructData,
@@ -357,8 +373,8 @@ fn find_field_in_struct(
     // token pins the exact field regardless of duplicate names/types. We
     // soft-verify the field's name and (for intermediate segments) container-ness
     // so a stale ordinal — e.g. a path built against a different layout — falls
-    // through to name resolution and self-heals rather than editing the wrong
-    // field.
+    // through to name resolution (when the name is unambiguous) rather than
+    // editing the wrong field.
     if let Some(ord) = ordinal {
         let idx = first_field_index.saturating_add(ord);
         // An ordinal past this struct's terminator lands in the next struct's
@@ -374,11 +390,33 @@ fn find_field_in_struct(
             let name_ok = field.field_type != TagFieldType::Terminator
                 && crate::data::field_name_matches(layout.get_string(field.name_offset), name);
             let container_ok = !require_container || is_container_field(field.field_type);
-            if name_ok && container_ok {
+            // A `Type:` filter pins the type too: a stale ordinal landing on
+            // a same-named field of another type falls through like any
+            // other stale ordinal.
+            let type_ok = type_filter.is_none_or(|filter| field_type_is(layout, field, filter));
+            if name_ok && container_ok && type_ok {
                 return Some(idx);
             }
         }
-        // else: fall through to name resolution below.
+        // A stale ordinal falls back to name resolution only when the name
+        // picks out one field: an unnamed field (whose segment is just `#N`)
+        // or a name the struct repeats would otherwise resolve to the first
+        // of them, and a write would edit a different field than the path
+        // was built for.
+        let clean_name = crate::field_name::clean_field_name(name);
+        let candidates = (first_field_index..layout.fields.len())
+            .take_while(|&index| layout.fields[index].field_type != TagFieldType::Terminator)
+            .filter(|&index| {
+                let field = &layout.fields[index];
+                crate::data::layout_field_name_matches(layout, field.name_offset, &clean_name)
+                    && type_filter.is_none_or(|filter| field_type_is(layout, field, filter))
+                    && (!require_container || is_container_field(field.field_type))
+            })
+            .take(2)
+            .count();
+        if clean_name.is_empty() || candidates != 1 {
+            return None;
+        }
     }
 
     // Fast path: unfiltered final-segment lookup → first name match.
@@ -402,16 +440,7 @@ fn find_field_in_struct(
             return None;
         }
         if crate::data::layout_field_name_matches(layout, field.name_offset, &clean_name) {
-            let type_ok = match type_filter {
-                Some(filter) => {
-                    let type_name_offset = layout.field_types[field.type_index as usize].name_offset;
-                    layout
-                        .get_string(type_name_offset)
-                        .unwrap_or("")
-                        .eq_ignore_ascii_case(filter)
-                }
-                None => true,
-            };
+            let type_ok = type_filter.is_none_or(|filter| field_type_is(layout, field, filter));
             if type_ok && (!require_container || is_container_field(field.field_type)) {
                 return Some(field_index);
             }
@@ -539,6 +568,72 @@ mod tests {
         );
     }
 
+    /// A `Type:` filter holds on the positional path too: an ordinal that
+    /// lands on a same-named field of another type does not resolve to it.
+    #[test]
+    fn a_positional_segment_still_honours_its_type_filter() {
+        let layout = crate::layout::TagLayout::from_json("../definitions/halo3_mcc/biped.json").unwrap();
+        let struct_index = layout.block_layouts[0].struct_index as usize;
+        let start = layout.struct_layouts[struct_index].first_field_index as usize;
+        // The first named field, and its ordinal.
+        let first = (start..layout.fields.len())
+            .take_while(|&i| layout.fields[i].field_type != crate::fields::TagFieldType::Terminator)
+            .find(|&i| layout.get_string(layout.fields[i].name_offset).is_some_and(|name| !name.is_empty()))
+            .expect("a named field");
+        let ordinal = first - start;
+        let field = &layout.fields[first];
+        let name = layout.get_string(field.name_offset).unwrap_or_default().to_owned();
+        let type_name = layout
+            .get_string(layout.field_types[field.type_index as usize].name_offset)
+            .unwrap_or_default();
+        let other = if type_name.eq_ignore_ascii_case("block") { "struct" } else { "block" };
+        let data = crate::data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
+
+        let typed = super::find_field_in_struct(&layout, &data, &name, Some(type_name), Some(ordinal), false);
+        assert_eq!(typed, Some(first), "the matching type resolves");
+        let mismatched = super::find_field_in_struct(&layout, &data, &name, Some(other), Some(ordinal), false);
+        assert_ne!(mismatched, Some(first), "{other}:{name}#{ordinal} resolved to a {type_name}");
+    }
+
+    /// An empty path, or one ending in `/`, names no field: it must not fall
+    /// through to the first unnamed field (a custom or pad) of the struct.
+    #[test]
+    fn an_empty_or_slash_terminated_path_resolves_to_nothing() {
+        let layout = crate::layout::TagLayout::from_json("../definitions/halo3_mcc/biped.json").unwrap();
+        let struct_index = layout.block_layouts[0].struct_index as usize;
+        let mut data = crate::data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
+        let mut raw = vec![0u8; layout.struct_layouts[struct_index].size];
+        for path in ["", "/", "unit/"] {
+            assert!(super::lookup_from_struct(&layout, &data, &raw, path).is_none(), "{path:?} resolved");
+            assert!(super::lookup_mut_from_struct(&layout, &mut data, &mut raw, path).is_none(), "{path:?} resolved");
+        }
+        assert_eq!(super::path_segments("a//b/"), ["a", "b"]);
+    }
+
+    /// A stale ordinal on an unnamed field (a segment that is only `#N`)
+    /// resolves to nothing rather than to the first unnamed field.
+    #[test]
+    fn a_stale_ordinal_on_an_unnamed_field_does_not_resolve() {
+        use crate::fields::TagFieldType;
+        let layout = crate::layout::TagLayout::from_json("../definitions/halo2_mcc/weapon.json").unwrap();
+        let padding = |t: TagFieldType| {
+            matches!(t, TagFieldType::Pad | TagFieldType::UselessPad | TagFieldType::Skip | TagFieldType::Explanation | TagFieldType::Custom | TagFieldType::Unknown)
+        };
+        let struct_index = (0..layout.struct_layouts.len())
+            .find(|&index| {
+                let first = layout.struct_layouts[index].first_field_index as usize;
+                (first..layout.fields.len())
+                    .take_while(|&field| layout.fields[field].field_type != TagFieldType::Terminator)
+                    .any(|field| {
+                        !padding(layout.fields[field].field_type)
+                            && layout.get_string(layout.fields[field].name_offset).is_none_or(str::is_empty)
+                    })
+            })
+            .expect("a Halo 2 weapon struct with an unnamed field");
+        let data = crate::data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
+        assert_eq!(super::find_field_in_struct(&layout, &data, "", None, Some(9_999), false), None);
+    }
+
     #[test]
     fn parse_segment_parses_type_name_ordinal_and_index() {
         // Plain name.
@@ -641,7 +736,7 @@ mod tests {
         assert!(root.field_path(&path).is_some(), "positional path {path} failed");
         // Plain path resolves too (require_container fallback).
         assert!(root.field_path("color/Mapping/Function Type").is_some());
-        // A stale ordinal self-heals via name fallback.
+        // A stale ordinal falls back by name, the name picking out one container.
         assert!(root.field_path("color#99/Mapping#99/Function Type").is_some());
 
         // The reported bug, on real tag data: a segment carrying field-name

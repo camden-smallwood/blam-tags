@@ -1,7 +1,8 @@
 //! # blam-tags
 //!
 //! A standalone Rust library for reading, writing, and manipulating
-//! Halo 3 / Reach tag files. No ManagedBlam.dll, no .NET, no engine
+//! Halo tag files: Halo CE and Halo 2 classic tags, the MCC games from Halo 3
+//! to Halo 4 and H2A, Campaign Evolved, and Halo 5's extracted tags. No ManagedBlam.dll, no .NET, no engine
 //! required. Built around a byte-exact roundtrip read/write path
 //! with a concept-oriented facade layered on top.
 //!
@@ -23,7 +24,7 @@
 //! tag.root_mut()
 //!     .field_path_mut("unit/flags").unwrap()
 //!     .flag_mut("has_hull").unwrap()
-//!     .toggle();
+//!     .toggle().unwrap();
 //!
 //! tag.write("masterchief.biped.edited").unwrap();
 //! ```
@@ -57,7 +58,7 @@
 //!   point, plus internal helpers shared by the read-side modules.
 //! - [`data`] — per-tag instance data storage (opaque; driven through
 //!   the [`api`] facade).
-//! - [`path`] — `/`-separated path navigation (crate-internal).
+//! - `path` — `/`-separated path navigation (crate-internal).
 //! - [`stream`] — the `tag!` / `want` / `info` outer stream chunks.
 //! - [`io`] — primitive readers/writers + 12-byte chunk header helpers.
 //! - [`math`] — bounds, colors, vectors, points, euler angles.
@@ -82,7 +83,7 @@ pub mod prt;
 pub mod convert;
 pub mod data;
 pub mod data_text;
-pub mod path;
+pub(crate) mod path;
 pub mod field_path;
 pub mod stream;
 pub mod tangent;
@@ -120,6 +121,8 @@ pub mod typed_enums;
 pub mod weld;
 mod tag_writer;
 mod fast_hash;
+#[cfg(test)]
+pub(crate) mod test_kits;
 
 // Both of these carry their own `//!` docs. An outer doc comment here would be
 // *merged* with those, and rustdoc then resolves the merged text against the

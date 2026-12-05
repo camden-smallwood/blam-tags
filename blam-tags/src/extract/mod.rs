@@ -31,7 +31,35 @@ pub mod particle_model;
 
 pub use error::ExtractError;
 
+use std::path::{Path, PathBuf};
+
 use crate::TagFile;
+
+/// A name read from a tag, made safe to use as one file or folder name:
+/// path separators and characters Windows refuses become `_`, a `:` a
+/// space. `None` when nothing usable is left -- an empty name, or one of
+/// only dots and spaces, which as a path component is a hidden file with
+/// no stem, the folder itself, or its parent -- so the caller can fall back
+/// to a generated name.
+pub(crate) fn sanitize_file_stem(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            ':' => ' ',
+            '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    (!cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace()).is_empty()).then_some(cleaned)
+}
+
+/// The key two output paths collide under. NTFS and APFS ignore letter
+/// case by default, so `Idle.JMA` and `idle.JMA` are one file there and the
+/// second write would replace the first.
+pub(crate) fn output_collision_key(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
 
 /// Resolves a tag_reference (relative path + group) to a fully-read
 /// [`TagFile`]. Callers own the resolution strategy: filesystem under a
@@ -49,4 +77,25 @@ pub trait TagResolver {
         group_ext: &str,
         group_tag: u32,
     ) -> Result<TagFile, ExtractError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tag name cannot climb out of the output folder or vanish into a
+    /// dotfile: separators are replaced, and a name of only dots is no name.
+    #[test]
+    fn a_tag_name_used_as_a_path_component_cannot_climb_or_hide() {
+        assert_eq!(sanitize_file_stem(r"..\..\evil").as_deref(), Some(".._.._evil"));
+        assert_eq!(sanitize_file_stem("a/b").as_deref(), Some("a_b"));
+        assert_eq!(sanitize_file_stem(".."), None);
+        assert_eq!(sanitize_file_stem(""), None);
+        assert_eq!(sanitize_file_stem(" . "), None);
+        assert_eq!(sanitize_file_stem("idle").as_deref(), Some("idle"));
+        assert_eq!(
+            output_collision_key(Path::new("out/Idle.JMA")),
+            output_collision_key(Path::new("out/idle.jma"))
+        );
+    }
 }

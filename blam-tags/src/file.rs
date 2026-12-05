@@ -212,8 +212,9 @@ impl TagFile {
     /// has:
     ///
     /// - A header with `group_tag` / `group_version` pulled from the
-    ///   schema, `signature = b"BLAM"`, and everything else zeroed
-    ///   (pad, build_version, build_number, version, checksum).
+    ///   schema, `signature = b"BLAM"`, `build_version` / `build_number` /
+    ///   `version` set to the profile's editing-kit generation where it is
+    ///   known (zero otherwise), and the pad and checksum zeroed.
     /// - A `tag!` stream whose layout matches the schema and whose
     ///   root block contains one default element (nested blocks empty,
     ///   block indices and tag_references NONE, string_ids empty,
@@ -405,10 +406,9 @@ impl TagFile {
         Ok(None)
     }
 
-    /// Parse a complete tag file from any [`Read`] + [`Seek`] source —
-    /// wrapped in a [`std::io::BufReader`] internally if not already
-    /// one. Useful for fuzzing, in-memory tag manipulation, and
-    /// embedding tag bytes in archives.
+    /// Parse a complete tag file from an in-memory byte slice. Useful for
+    /// fuzzing, in-memory tag manipulation, and embedding tag bytes in
+    /// archives.
     pub fn read_from_bytes(bytes: &[u8]) -> Result<Self, TagReadError> {
         Self::read_from(std::io::BufReader::new(std::io::Cursor::new(bytes)))
     }
@@ -515,6 +515,12 @@ impl TagFile {
     /// Write to a temporary file, verify it can be parsed again, then replace
     /// `path` only once verification succeeds. Leaves the original untouched on
     /// any failure (a bad encode never clobbers the tag already on disk).
+    ///
+    /// Unlike [`Self::write`] and [`Self::write_to_bytes`], an MCC tag saved
+    /// here gets the live-reload checksum at header offset 56: a CRC over the
+    /// written `tag!` stream, which the running game compares to notice an
+    /// edited tag. The other two keep [`Self::header`]`.checksum` as it is, so
+    /// a read and write round-trips byte for byte.
     pub fn write_atomic<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
         let path = path.as_ref();
         let (temp_path, file) = create_save_temp_file(path)?;
@@ -588,8 +594,9 @@ impl TagFile {
             return self.write_to_bytes();
         }
         self.refuse_big_endian()?;
-        // Same bytes as `write_to_bytes`, with the checksum taken over the
-        // `tag!` stream where it lands rather than over a second serialization.
+        // The bytes `write_to_bytes` would give, except that the header
+        // checksum is replaced by the live-reload CRC, taken over the `tag!`
+        // stream where it lands rather than over a second serialization.
         let mut bytes = Vec::new();
         let main_stream = self.write_mcc_into(&mut bytes)?;
         patch_live_reload_checksum(&mut bytes, main_stream);
@@ -768,8 +775,12 @@ impl TagFile {
     }
 
     /// Placeholder for the engine's file-header checksum. Currently a
-    /// no-op — writes out whatever value is already in
-    /// [`Self::header`]`.checksum` (zero for freshly-created tags).
+    /// no-op: it leaves [`Self::header`]`.checksum` as it is (zero for
+    /// freshly-created tags), and [`Self::write`] / [`Self::write_to_bytes`]
+    /// write that value. [`Self::write_atomic`] is the exception: for an MCC
+    /// tag it writes a CRC over the `tag!` stream at offset 56, which is what
+    /// the running game checks for a live reload, though it is not the value
+    /// shipped tags carry.
     ///
     /// We've confirmed from reverse-engineering Reach's Xbox 360
     /// debug build that the algorithm is a reflected CRC32 (poly
@@ -968,17 +979,14 @@ fn save_temp_location(path: &Path) -> std::io::Result<(PathBuf, String)> {
     Ok((parent, format!(".{}", file_name.to_string_lossy())))
 }
 
-/// The profile a schema path belongs to — the directory name that holds it,
-/// confirmed against the `_meta.json` sitting beside it so a path that merely
-/// looks like `<something>/<group>.json` cannot be mistaken for a kit profile.
+/// The definitions folder, and `_meta.json` game, of Halo 5 Guardians.
+const HALO5_GAME: &str = "halo5_guardians";
+
 /// The profile names a schema may answer to, most specific first: the
 /// definitions folder it sits in (what every profile table is keyed by),
 /// then the `game` its `_meta.json` declares. The two agree for every game
 /// but Campaign Evolved, whose folder is `haloce_evolved` and whose meta says
 /// `halocampaignevolved`.
-/// The definitions folder, and `_meta.json` game, of Halo 5 Guardians.
-const HALO5_GAME: &str = "halo5_guardians";
-
 fn schema_profile_names(schema_path: &Path) -> Vec<String> {
     let Some(directory) = schema_path.parent() else { return Vec::new() };
     let mut names: Vec<String> =
@@ -1004,37 +1012,16 @@ fn patch_live_reload_checksum(bytes: &mut [u8], main_stream: std::ops::Range<usi
     bytes[CHECKSUM_OFFSET..CHECKSUM_END].copy_from_slice(&checksum.to_le_bytes());
 }
 
+/// Copies the verified temp file over `to`, then removes the temp file.
+///
+/// `std::fs::copy` overwrites an existing target on every platform (on
+/// Windows it is `CopyFileExW` with no fail-if-exists flag, the call this
+/// once made by hand). The temp file's removal is best effort: the tag is
+/// already saved, and a leftover `.blam-save-*.tmp` beside it is harmless.
 fn commit_temp_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    copy_file_overwrite(from, to)?;
+    std::fs::copy(from, to)?;
     let _ = std::fs::remove_file(from);
     Ok(())
-}
-
-#[cfg(windows)]
-fn copy_file_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    unsafe extern "system" {
-        fn CopyFileW(
-            lpExistingFileName: *const u16,
-            lpNewFileName: *const u16,
-            bFailIfExists: i32,
-        ) -> i32;
-    }
-
-    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    let ok = unsafe { CopyFileW(from_w.as_ptr(), to_w.as_ptr(), 0) };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn copy_file_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::copy(from, to).map(|_| ())
 }
 
 #[cfg(test)]
