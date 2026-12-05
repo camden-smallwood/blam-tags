@@ -7,9 +7,8 @@ use crate::iostore::zen::FZenPackageHeader;
 use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::path::Path;
-use crate::iostore::container::writer::toc::{
-    ParsedToc, TOC_META_SIZE, TocAppendPlan, parse_toc, retire_chunk_id, toc_overflow_indices,
-};
+use crate::iostore::container::toc::{TOC_META_SIZE, Toc};
+use crate::iostore::container::writer::toc::{TocAppendPlan, retire_chunk_id, toc_overflow_indices};
 use super::{InPlacePackageRename, InPlaceTagDuplicate};
 use super::delete::ResolvedTagDeletion;
 use super::duplicate::ClonedTagPackage;
@@ -23,27 +22,26 @@ use super::rename::ResolvedPackageRename;
 /// ones resolve, and the store entry moved.
 pub(in crate::iostore::container::writer) fn validate_rename_result(
     utoc_path: &Path,
-    original_toc: &ParsedToc,
+    original_toc: &Toc,
     request: &InPlacePackageRename<'_>,
     resolved: &ResolvedPackageRename,
     plan: &TocAppendPlan,
 ) -> Result<()> {
-    let saved_toc_bytes = std::fs::read(utoc_path)?;
-    let saved_toc = parse_toc(&saved_toc_bytes)?;
+    let saved_toc = Toc::parse_editable(std::fs::read(utoc_path)?)?;
 
-    if saved_toc.entry_count != original_toc.entry_count + resolved.members.len() as u32 {
+    if saved_toc.entry_count() != original_toc.entry_count() + resolved.members.len() as u32 {
         return Err(IoStoreError::Package(
             "rename did not add exactly one chunk per member",
         ));
     }
     validate_perfect_hash_result(original_toc, &saved_toc, plan)?;
-    if saved_toc.partition_size != original_toc.partition_size
-        || saved_toc.container_id != original_toc.container_id
-        || saved_toc.block_size != original_toc.block_size
+    if saved_toc.partition_size() != original_toc.partition_size()
+        || saved_toc.container_id() != original_toc.container_id()
+        || saved_toc.block_size() != original_toc.block_size()
     {
         return Err(IoStoreError::Package("rename changed TOC header fields"));
     }
-    if saved_toc.blocks.get(..original_toc.blocks.len()) != Some(original_toc.blocks.as_slice()) {
+    if saved_toc.block_slots().get(..original_toc.block_slots().len()) != Some(original_toc.block_slots()) {
         return Err(IoStoreError::Package(
             "rename rewrote existing compression blocks",
         ));
@@ -54,13 +52,13 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
     // untouched.
     for member in &resolved.members {
         let slot = member.old_index as usize;
-        let retired = retire_chunk_id(original_toc.chunk_ids[slot]);
-        if saved_toc.chunk_ids.get(slot) != Some(&retired) {
+        let retired = retire_chunk_id(FIoChunkId(original_toc.chunk_id_slots()[slot]));
+        if saved_toc.chunk_id(slot as u32) != Some(retired) {
             return Err(IoStoreError::Package(
                 "a renamed chunk's old slot was not retired",
             ));
         }
-        if saved_toc.offset_lengths.get(slot) != Some(&[0u8; 10]) {
+        if saved_toc.offset_length_slots().get(slot) != Some(&[0u8; 10]) {
             return Err(IoStoreError::Package(
                 "a retired slot still points at payload",
             ));
@@ -75,7 +73,7 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
             ));
         }
         if reopened
-            .find_chunk(&original_toc.chunk_ids[member.old_index as usize])
+            .find_chunk(&FIoChunkId(original_toc.chunk_id_slots()[member.old_index as usize]))
             .is_some()
         {
             return Err(IoStoreError::Package(
@@ -87,7 +85,7 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
     // Paths are only meaningful where a directory index exists. An indexless
     // overlay reconstructs them, and comparing against that would roll back
     // correct writes over recovered casing.
-    if saved_toc.directory_index_size != 0 {
+    if saved_toc.has_directory_index() {
         for member in &resolved.members {
             let Some(path) = &member.new_path else { continue };
             if !reopened
@@ -139,27 +137,26 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
 
 pub(super) fn validate_delete_result(
     utoc_path: &Path,
-    original_toc: &ParsedToc,
+    original_toc: &Toc,
     resolved: &ResolvedTagDeletion,
     plan: &TocAppendPlan,
 ) -> Result<()> {
-    let saved_toc_bytes = std::fs::read(utoc_path)?;
-    let saved_toc = parse_toc(&saved_toc_bytes)?;
+    let saved_toc = Toc::parse_editable(std::fs::read(utoc_path)?)?;
 
     // The assertion the whole design rests on. A shrinking chunk count would
     // change the perfect hash's modulo base for chunks nobody asked to touch.
-    if saved_toc.entry_count != original_toc.entry_count {
+    if saved_toc.entry_count() != original_toc.entry_count() {
         return Err(IoStoreError::Package("deletion changed the TOC chunk count"));
     }
     validate_perfect_hash_result(original_toc, &saved_toc, plan)?;
-    if saved_toc.partition_size != original_toc.partition_size
-        || saved_toc.container_id != original_toc.container_id
-        || saved_toc.block_size != original_toc.block_size
-        || saved_toc.compression_methods != original_toc.compression_methods
+    if saved_toc.partition_size() != original_toc.partition_size()
+        || saved_toc.container_id() != original_toc.container_id()
+        || saved_toc.block_size() != original_toc.block_size()
+        || saved_toc.compression_methods_raw() != original_toc.compression_methods_raw()
     {
         return Err(IoStoreError::Package("deletion changed TOC header fields"));
     }
-    if saved_toc.blocks.get(..original_toc.blocks.len()) != Some(original_toc.blocks.as_slice()) {
+    if saved_toc.block_slots().get(..original_toc.block_slots().len()) != Some(original_toc.block_slots()) {
         return Err(IoStoreError::Package(
             "deletion rewrote existing compression blocks",
         ));
@@ -168,14 +165,13 @@ pub(super) fn validate_delete_result(
     let retired = [resolved.uasset_index, resolved.ubulk_index];
     for index in retired {
         let original_id = original_toc
-            .chunk_ids
-            .get(index as usize)
+            .chunk_id(index)
             .ok_or(IoStoreError::Package("retired chunk index out of range"))?;
-        if saved_toc.chunk_ids.get(index as usize) != Some(&retire_chunk_id(*original_id)) {
+        if saved_toc.chunk_id(index) != Some(retire_chunk_id(original_id)) {
             return Err(IoStoreError::Package("a retired chunk kept its id"));
         }
-        if saved_toc.offset_lengths[index as usize] != [0; 10]
-            || saved_toc.metas[index as usize] != [0; TOC_META_SIZE]
+        if saved_toc.offset_length_slots()[index as usize] != [0; 10]
+            || saved_toc.meta_slots()[index as usize] != [0; TOC_META_SIZE]
         {
             return Err(IoStoreError::Package("a retired chunk kept its payload"));
         }
@@ -185,7 +181,7 @@ pub(super) fn validate_delete_result(
     validate_untouched_chunks(original_toc, &saved_toc, &touched)?;
 
     let reopened = IoStoreArchive::open(utoc_path)?;
-    if reopened.chunk_count() != original_toc.entry_count {
+    if reopened.chunk_count() != original_toc.entry_count() {
         return Err(IoStoreError::Package("reopened chunk count is incorrect"));
     }
     if reopened.find_chunk(&resolved.uasset_id).is_some()
@@ -195,7 +191,7 @@ pub(super) fn validate_delete_result(
             "the deleted package is still resolvable",
         ));
     }
-    let indexed = original_toc.directory_index_size != 0;
+    let indexed = original_toc.has_directory_index();
     if indexed != reopened.has_directory_index() {
         return Err(IoStoreError::Package("directory-index mode changed"));
     }
@@ -205,12 +201,11 @@ pub(super) fn validate_delete_result(
     if indexed {
         for entry in &resolved.surviving_entries {
             let expected = original_toc
-                .chunk_ids
-                .get(entry.chunk_index as usize)
+                .chunk_id(entry.chunk_index)
                 .ok_or(IoStoreError::Package(
                     "a surviving directory entry has a bad chunk index",
                 ))?;
-            if reopened.chunk_id_for(&entry.path)? != *expected {
+            if reopened.chunk_id_for(&entry.path)? != expected {
                 return Err(IoStoreError::Package("a surviving directory entry changed"));
             }
         }
@@ -230,7 +225,7 @@ pub(super) fn validate_delete_result(
         None,
     )
     .map_err(|e| IoStoreError::package_because("saved ContainerHeader did not parse", e))?;
-    if saved_header.container_id.0 != original_toc.container_id
+    if saved_header.container_id.0 != original_toc.container_id()
         || saved_header.get_store_entry(resolved.package_id).is_some()
     {
         return Err(IoStoreError::Package(
@@ -247,19 +242,18 @@ pub(super) fn validate_delete_result(
 
 pub(super) fn validate_duplicate_result(
     utoc_path: &Path,
-    original_toc: &ParsedToc,
+    original_toc: &Toc,
     old_entries: &[Entry],
     request: &InPlaceTagDuplicate<'_>,
     cloned: &ClonedTagPackage,
     header_id: FIoChunkId,
     plan: &TocAppendPlan,
 ) -> Result<()> {
-    let saved_toc_bytes = std::fs::read(utoc_path)?;
-    let saved_toc = parse_toc(&saved_toc_bytes)?;
+    let saved_toc = Toc::parse_editable(std::fs::read(utoc_path)?)?;
     validate_perfect_hash_result(original_toc, &saved_toc, plan)?;
     if !plan.dropped_perfect_hash {
         for index in &plan.new_chunk_indices {
-            if !toc_overflow_contains(&saved_toc.chunks_without_perfect_hash, *index) {
+            if !toc_overflow_contains(saved_toc.overflow_bytes(), *index) {
                 return Err(IoStoreError::Package(
                     "new chunk is absent from TOC overflow lookup",
                 ));
@@ -268,10 +262,10 @@ pub(super) fn validate_duplicate_result(
     }
 
     let reopened = IoStoreArchive::open(utoc_path)?;
-    if reopened.chunk_count() != original_toc.entry_count + plan.new_chunk_indices.len() as u32 {
+    if reopened.chunk_count() != original_toc.entry_count() + plan.new_chunk_indices.len() as u32 {
         return Err(IoStoreError::Package("reopened chunk count is incorrect"));
     }
-    let indexed = original_toc.directory_index_size != 0;
+    let indexed = original_toc.has_directory_index();
 
     let touched: Vec<u32> = plan.items.iter().map(|item| item.chunk_index).collect();
     validate_untouched_chunks(original_toc, &saved_toc, &touched)?;
@@ -299,12 +293,11 @@ pub(super) fn validate_duplicate_result(
     if indexed {
         for old_entry in old_entries {
             let id = original_toc
-                .chunk_ids
-                .get(old_entry.chunk_index as usize)
+                .chunk_id(old_entry.chunk_index)
                 .ok_or(IoStoreError::Package(
                     "old directory entry has a bad chunk index",
                 ))?;
-            if reopened.chunk_id_for(&old_entry.path)? != *id {
+            if reopened.chunk_id_for(&old_entry.path)? != id {
                 return Err(IoStoreError::Package("an existing directory entry changed"));
             }
         }
@@ -334,7 +327,7 @@ pub(super) fn validate_duplicate_result(
         None,
     )
     .map_err(|e| IoStoreError::package_because("saved ContainerHeader did not parse", e))?;
-    if saved_header.container_id.0 != original_toc.container_id
+    if saved_header.container_id.0 != original_toc.container_id()
         || saved_header.get_store_entry(cloned.package_id) != Some(cloned.store.clone())
     {
         return Err(IoStoreError::Package(
@@ -357,31 +350,31 @@ pub(super) fn validate_duplicate_result(
 /// byte-identical input, whether or not this crate happens to be able to
 /// decompress it.
 fn validate_untouched_chunks(
-    original_toc: &ParsedToc,
-    saved_toc: &ParsedToc,
+    original_toc: &Toc,
+    saved_toc: &Toc,
     touched: &[u32],
 ) -> Result<()> {
-    for (index, original_id) in original_toc.chunk_ids.iter().enumerate() {
+    for (index, original_id) in original_toc.chunk_ids().enumerate() {
         if touched.contains(&(index as u32)) {
             continue;
         }
-        if saved_toc.chunk_ids.get(index) != Some(original_id) {
+        if saved_toc.chunk_id(index as u32) != Some(original_id) {
             return Err(IoStoreError::Package("an existing chunk id changed"));
         }
-        if saved_toc.offset_lengths.get(index) != Some(&original_toc.offset_lengths[index]) {
+        if saved_toc.offset_length_slots().get(index) != Some(&original_toc.offset_length_slots()[index]) {
             return Err(IoStoreError::Package("an existing chunk moved"));
         }
-        if saved_toc.metas.get(index) != Some(&original_toc.metas[index]) {
+        if saved_toc.meta_slots().get(index) != Some(&original_toc.meta_slots()[index]) {
             return Err(IoStoreError::Package("an existing chunk's metadata changed"));
         }
     }
-    if saved_toc.blocks.get(..original_toc.blocks.len()) != Some(original_toc.blocks.as_slice()) {
+    if saved_toc.block_slots().get(..original_toc.block_slots().len()) != Some(original_toc.block_slots()) {
         return Err(IoStoreError::Package(
             "existing compression blocks were rewritten",
         ));
     }
-    if saved_toc.block_size != original_toc.block_size
-        || saved_toc.compression_methods != original_toc.compression_methods
+    if saved_toc.block_size() != original_toc.block_size()
+        || saved_toc.compression_methods_raw() != original_toc.compression_methods_raw()
     {
         return Err(IoStoreError::Package("compression parameters changed"));
     }
@@ -398,13 +391,13 @@ fn validate_untouched_chunks(
 /// it would happily confirm every chunk in a container whose hash table no
 /// longer addresses them — the failure is invisible until the game mounts it.
 fn validate_perfect_hash_result(
-    original_toc: &ParsedToc,
-    saved_toc: &ParsedToc,
+    original_toc: &Toc,
+    saved_toc: &Toc,
     plan: &TocAppendPlan,
 ) -> Result<()> {
     if plan.dropped_perfect_hash {
-        if !saved_toc.perfect_hash_seeds.is_empty()
-            || !saved_toc.chunks_without_perfect_hash.is_empty()
+        if !saved_toc.perfect_hash_seeds().is_empty()
+            || !saved_toc.overflow_bytes().is_empty()
         {
             return Err(IoStoreError::Package(
                 "perfect-hash table was not dropped as planned",
@@ -412,12 +405,12 @@ fn validate_perfect_hash_result(
         }
         return Ok(());
     }
-    if saved_toc.perfect_hash_seeds != original_toc.perfect_hash_seeds {
+    if saved_toc.perfect_hash_seeds() != original_toc.perfect_hash_seeds() {
         return Err(IoStoreError::Package("perfect-hash seeds changed"));
     }
-    let mut expected = toc_overflow_indices(&original_toc.chunks_without_perfect_hash)?;
+    let mut expected = toc_overflow_indices(original_toc.overflow_bytes())?;
     expected.retain(|index| !plan.retired_chunk_indices.contains(&(*index as u32)));
-    let saved = toc_overflow_indices(&saved_toc.chunks_without_perfect_hash)?;
+    let saved = toc_overflow_indices(saved_toc.overflow_bytes())?;
     if saved.get(..expected.len()) != Some(expected.as_slice()) {
         return Err(IoStoreError::Package(
             "existing perfect-hash overflow changed",

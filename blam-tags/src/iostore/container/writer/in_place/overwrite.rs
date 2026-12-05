@@ -7,7 +7,8 @@ use crate::iostore::zen::FZenPackageHeader;
 use crate::iostore::container::writer::CHUNK_TYPE_EXPORT_BUNDLE_DATA;
 use crate::iostore::container::writer::mod_container::{installed_store_entry, read_store_header};
 use crate::iostore::container::writer::override_writer::patch_uasset_serial_size;
-use crate::iostore::container::writer::toc::{ExistingTocReplacement, parse_toc, plan_toc_append};
+use crate::iostore::container::toc::Toc;
+use crate::iostore::container::writer::toc::{ExistingTocReplacement, plan_toc_append};
 use super::{FreshToc, append_ucas_items, atomic_replace_file, read_fresh_toc, restore_original_toc};
 
 /// One rebuilt package to install into its existing source container.
@@ -91,14 +92,15 @@ pub fn overwrite_packages_in_place_with(
 
     // The chunk indices above came from `archive`; refuse a handle that no
     // longer describes the file before anything is appended.
-    let FreshToc { original_toc_bytes: original_toc, .. } = read_fresh_toc(archive, utoc_path)?;
+    let FreshToc { toc, .. } = read_fresh_toc(archive, utoc_path)?;
+    let original_toc = toc.bytes();
     let mut chunks: Vec<(u32, Vec<u8>)> = packages
         .iter()
         .map(|(chunk, _, _, replacement)| (*chunk, replacement.rebuilt_bytes.to_vec()))
         .collect();
     chunks.push((header_chunk, header_bytes));
-    if let Err(error) = overwrite_chunks_from_toc(utoc_path, &original_toc, &chunks) {
-        return restore_original_toc(utoc_path, &original_toc, error);
+    if let Err(error) = overwrite_chunks_from_toc(utoc_path, &toc, &chunks) {
+        return restore_original_toc(utoc_path, original_toc, error);
     }
 
     let validation = (|| -> Result<()> {
@@ -137,7 +139,7 @@ pub fn overwrite_packages_in_place_with(
         Ok(())
     })();
     if let Err(error) = validation {
-        return restore_original_toc(utoc_path, &original_toc, error);
+        return restore_original_toc(utoc_path, original_toc, error);
     }
     Ok(())
 }
@@ -260,7 +262,7 @@ pub fn plan_tag_overwrite_with(
 /// nothing. The `.utoc` goes through the same atomic replace the other in-place
 /// edits use, and the `.ucas` is flushed and synced before it.
 ///
-/// The TOC is parsed by [`parse_toc`], like every other edit in this module. That
+/// The TOC is parsed by `Toc::parse_editable`, like every other edit in this module. That
 /// matters most here, because this rewrites a game's own container, and the
 /// hand-rolled walk it replaces read three things wrong:
 ///
@@ -279,8 +281,8 @@ pub fn overwrite_chunks_in_place(
     utoc_path: &std::path::Path,
     updates: &[(u32, Vec<u8>)],
 ) -> Result<()> {
-    let original = std::fs::read(utoc_path)?;
-    overwrite_chunks_from_toc(utoc_path, &original, updates)
+    let toc = Toc::parse_editable(std::fs::read(utoc_path)?)?;
+    overwrite_chunks_from_toc(utoc_path, &toc, updates)
 }
 
 /// [`overwrite_chunks_in_place`] for chunk indices resolved against `archive`.
@@ -294,16 +296,15 @@ pub(in crate::iostore::container::writer) fn overwrite_chunks_with_handle(
     utoc_path: &std::path::Path,
     updates: &[(u32, Vec<u8>)],
 ) -> Result<()> {
-    let FreshToc { original_toc_bytes, .. } = read_fresh_toc(archive, utoc_path)?;
-    overwrite_chunks_from_toc(utoc_path, &original_toc_bytes, updates)
+    let FreshToc { toc, .. } = read_fresh_toc(archive, utoc_path)?;
+    overwrite_chunks_from_toc(utoc_path, &toc, updates)
 }
 
 fn overwrite_chunks_from_toc(
     utoc_path: &std::path::Path,
-    original: &[u8],
+    toc: &Toc,
     updates: &[(u32, Vec<u8>)],
 ) -> Result<()> {
-    let toc = parse_toc(original)?;
     let ucas_path = utoc_path.with_extension("ucas");
     let old_ucas_len = std::fs::metadata(&ucas_path)?.len();
     let replacements = updates
@@ -313,7 +314,7 @@ fn overwrite_chunks_from_toc(
             bytes: bytes.clone(),
         })
         .collect();
-    let plan = plan_toc_append(&toc, old_ucas_len, Vec::new(), replacements, &[], &[])?;
+    let plan = plan_toc_append(toc, old_ucas_len, Vec::new(), replacements, &[], &[])?;
     append_ucas_items(&ucas_path, &plan.items)?;
     atomic_replace_file(utoc_path, &plan.new_toc)
 }

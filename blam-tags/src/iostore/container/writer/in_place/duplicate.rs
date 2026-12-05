@@ -198,13 +198,12 @@ pub(super) fn duplicate_tag_in_place_impl(
     failure: Option<DuplicateFailurePoint>,
 ) -> Result<()> {
     let object_name = validate_destination_path_forms(request)?;
-    let FreshToc { original_toc_bytes, toc, raw_ids } = read_fresh_toc(archive, utoc_path)?;
+    let FreshToc { toc, raw_ids } = read_fresh_toc(archive, utoc_path)?;
 
     let cloned = clone_tag_package(request, &object_name)?;
     if toc
-        .chunk_ids
-        .iter()
-        .any(|id| *id == cloned.uasset_id || *id == cloned.ubulk_id)
+        .chunk_ids()
+        .any(|id| id == cloned.uasset_id || id == cloned.ubulk_id)
     {
         return Err(IoStoreError::Package("destination chunk id already exists"));
     }
@@ -216,8 +215,7 @@ pub(super) fn duplicate_tag_in_place_impl(
     }
 
     let header_indices: Vec<u32> = toc
-        .chunk_ids
-        .iter()
+        .chunk_ids()
         .enumerate()
         .filter_map(|(index, id)| {
             (id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER).then_some(index as u32)
@@ -228,12 +226,12 @@ pub(super) fn duplicate_tag_in_place_impl(
             "target has multiple ContainerHeader chunks",
         ));
     }
-    let new_header_id = make_chunk_id(toc.container_id, 0, CHUNK_TYPE_CONTAINER_HEADER);
+    let new_header_id = make_chunk_id(toc.container_id(), 0, CHUNK_TYPE_CONTAINER_HEADER);
     let (header_id, header_bytes, header_replacement) = if let Some(&header_index) =
         header_indices.first()
     {
-        let header_id = toc.chunk_ids[header_index as usize];
-        if header_id.package_id() != toc.container_id.to_le_bytes() {
+        let header_id = FIoChunkId(toc.chunk_id_slots()[header_index as usize]);
+        if header_id.package_id() != toc.container_id().to_le_bytes() {
             return Err(IoStoreError::Package(
                 "ContainerHeader id does not match container id",
             ));
@@ -241,7 +239,7 @@ pub(super) fn duplicate_tag_in_place_impl(
         let old_header_bytes = archive.read_chunk(header_index)?;
         let mut header = FIoContainerHeader::deserialize(&mut Cursor::new(old_header_bytes), None)
             .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
-        if header.container_id.0 != toc.container_id {
+        if header.container_id.0 != toc.container_id() {
             return Err(IoStoreError::Package(
                 "ContainerHeader payload id does not match TOC",
             ));
@@ -267,7 +265,7 @@ pub(super) fn duplicate_tag_in_place_impl(
             }),
         )
     } else {
-        if toc.chunk_ids.contains(&new_header_id) {
+        if toc.chunk_index_of(&new_header_id).is_some() {
             return Err(IoStoreError::Package(
                 "ContainerHeader chunk id already exists",
             ));
@@ -278,7 +276,7 @@ pub(super) fn duplicate_tag_in_place_impl(
         .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
         let mut header = FIoContainerHeader::new(
             crate::iostore::compat::CE_CONTAINER_HEADER_VERSION,
-            FIoContainerId(toc.container_id),
+            FIoContainerId(toc.container_id()),
         );
         header.add_package(cloned.package_id, cloned.store.clone());
         let bytes = serialize_aligned_container_header(&header)?;
@@ -330,17 +328,17 @@ pub(super) fn duplicate_tag_in_place_impl(
     if failure == Some(DuplicateFailurePoint::AfterAppend) {
         return restore_original_toc(
             utoc_path,
-            &original_toc_bytes,
+            toc.bytes(),
             IoStoreError::Package("injected post-append failure"),
         );
     }
     if let Err(error) = atomic_replace_file(utoc_path, &plan.new_toc) {
-        return restore_original_toc(utoc_path, &original_toc_bytes, error);
+        return restore_original_toc(utoc_path, toc.bytes(), error);
     }
     if failure == Some(DuplicateFailurePoint::AfterTocWrite) {
         return restore_original_toc(
             utoc_path,
-            &original_toc_bytes,
+            toc.bytes(),
             IoStoreError::Package("injected post-TOC-write failure"),
         );
     }
@@ -348,7 +346,7 @@ pub(super) fn duplicate_tag_in_place_impl(
     if failure == Some(DuplicateFailurePoint::BeforeValidation) {
         return restore_original_toc(
             utoc_path,
-            &original_toc_bytes,
+            toc.bytes(),
             IoStoreError::Package("injected validation failure"),
         );
     }
@@ -362,7 +360,7 @@ pub(super) fn duplicate_tag_in_place_impl(
         &plan,
     );
     if let Err(error) = validation {
-        return restore_original_toc(utoc_path, &original_toc_bytes, error);
+        return restore_original_toc(utoc_path, toc.bytes(), error);
     }
     Ok(())
 }

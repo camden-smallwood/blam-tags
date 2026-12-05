@@ -9,8 +9,9 @@ use std::io::Cursor;
 use std::path::Path;
 use crate::iostore::container::writer::{CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA};
 use crate::iostore::container::writer::new_package::package_tail;
+use crate::iostore::container::toc::Toc;
 use crate::iostore::container::writer::toc::{
-    ExistingTocReplacement, NewTocChunk, ParsedToc, RETIRED_CHUNK_TYPE, TocTombstone,
+    ExistingTocReplacement, NewTocChunk, RETIRED_CHUNK_TYPE, TocTombstone,
     plan_toc_append,
 };
 use super::{
@@ -276,7 +277,7 @@ pub(in crate::iostore::container::writer) struct ResolvedPackageRename {
 /// written.
 fn resolve_package_rename(
     archive: &IoStoreArchive,
-    toc: &ParsedToc,
+    toc: &Toc,
     request: &InPlacePackageRename<'_>,
 ) -> Result<ResolvedPackageRename> {
     if request.old_package_path.is_empty() || request.new_package_path.is_empty() {
@@ -305,8 +306,7 @@ fn resolve_package_rename(
     // neither payload to move nor a shape to refuse -- counting them as members
     // made every second rename fail on the member-type gate.
     let member_indices: Vec<u32> = toc
-        .chunk_ids
-        .iter()
+        .chunk_ids()
         .enumerate()
         .filter(|(_, id)| id.package_id() == old_key && id.chunk_type() != RETIRED_CHUNK_TYPE)
         .map(|(index, _)| index as u32)
@@ -327,7 +327,7 @@ fn resolve_package_rename(
     let bundles: Vec<u32> = member_indices
         .iter()
         .copied()
-        .filter(|index| toc.chunk_ids[*index as usize].chunk_type() == CHUNK_TYPE_EXPORT_BUNDLE_DATA)
+        .filter(|index| FIoChunkId(toc.chunk_id_slots()[*index as usize]).chunk_type() == CHUNK_TYPE_EXPORT_BUNDLE_DATA)
         .collect();
     if bundles.len() != 1 {
         return Err(IoStoreError::Package(
@@ -336,7 +336,7 @@ fn resolve_package_rename(
     }
     let bundle_index = bundles[0];
     for index in &member_indices {
-        let kind = toc.chunk_ids[*index as usize].chunk_type();
+        let kind = FIoChunkId(toc.chunk_id_slots()[*index as usize]).chunk_type();
         // Anything else sharing the identity is a shape this cannot move, and
         // moving only part of a package is worse than refusing.
         if *index != bundle_index
@@ -385,7 +385,7 @@ fn resolve_package_rename(
             let bulk: Vec<u32> = member_indices
                 .iter()
                 .copied()
-                .filter(|index| toc.chunk_ids[*index as usize].chunk_type() == CHUNK_TYPE_BULK_DATA)
+                .filter(|index| FIoChunkId(toc.chunk_id_slots()[*index as usize]).chunk_type() == CHUNK_TYPE_BULK_DATA)
                 .collect();
             if bulk.len() != 1 {
                 return Err(IoStoreError::Package(
@@ -402,7 +402,7 @@ fn resolve_package_rename(
         None => None,
     };
 
-    let indexed = toc.directory_index_size != 0;
+    let indexed = toc.has_directory_index();
     let mut members = Vec::new();
     let mut moved_indices = BTreeSet::new();
     for index in &member_indices {
@@ -439,7 +439,7 @@ fn resolve_package_rename(
         };
         members.push(RenamedMember {
             old_index: *index,
-            new_id: retarget_chunk_id(toc.chunk_ids[*index as usize], new_id),
+            new_id: retarget_chunk_id(FIoChunkId(toc.chunk_id_slots()[*index as usize]), new_id),
             bytes,
             new_path,
         });
@@ -450,7 +450,7 @@ fn resolve_package_rename(
     // and pad bytes, so a tombstone keeps the package id it was retired from --
     // it just holds no payload and can never be resolved. Treating one as an
     // occupant would make every name single-use for the life of the container.
-    if toc.chunk_ids.iter().any(|id| {
+    if toc.chunk_ids().any(|id| {
         id.chunk_type() != RETIRED_CHUNK_TYPE && id.package_id() == new_id.0.to_le_bytes()
     }) {
         return Err(IoStoreError::Package(
@@ -476,8 +476,7 @@ fn resolve_package_rename(
     }
 
     let header_indices: Vec<u32> = toc
-        .chunk_ids
-        .iter()
+        .chunk_ids()
         .enumerate()
         .filter_map(|(index, id)| {
             (id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER).then_some(index as u32)
@@ -497,7 +496,7 @@ fn resolve_package_rename(
     let mut container_header =
         FIoContainerHeader::deserialize(&mut Cursor::new(archive.read_chunk(header_index)?), None)
             .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
-    if container_header.container_id.0 != toc.container_id {
+    if container_header.container_id.0 != toc.container_id() {
         return Err(IoStoreError::Package(
             "ContainerHeader payload id does not match TOC",
         ));
@@ -567,7 +566,7 @@ pub(super) fn rename_package_in_place_impl(
     request: &InPlacePackageRename<'_>,
     failure: Option<DuplicateFailurePoint>,
 ) -> Result<()> {
-    let FreshToc { original_toc_bytes, toc, .. } = read_fresh_toc(archive, utoc_path)?;
+    let FreshToc { toc, .. } = read_fresh_toc(archive, utoc_path)?;
 
     let resolved = resolve_package_rename(archive, &toc, request)?;
 
@@ -606,29 +605,29 @@ pub(super) fn rename_package_in_place_impl(
     if failure == Some(DuplicateFailurePoint::AfterAppend) {
         return restore_original_toc(
             utoc_path,
-            &original_toc_bytes,
+            toc.bytes(),
             IoStoreError::Package("injected post-append failure"),
         );
     }
     if let Err(error) = atomic_replace_file(utoc_path, &plan.new_toc) {
-        return restore_original_toc(utoc_path, &original_toc_bytes, error);
+        return restore_original_toc(utoc_path, toc.bytes(), error);
     }
     if failure == Some(DuplicateFailurePoint::AfterTocWrite) {
         return restore_original_toc(
             utoc_path,
-            &original_toc_bytes,
+            toc.bytes(),
             IoStoreError::Package("injected post-TOC-write failure"),
         );
     }
     if failure == Some(DuplicateFailurePoint::BeforeValidation) {
         return restore_original_toc(
             utoc_path,
-            &original_toc_bytes,
+            toc.bytes(),
             IoStoreError::Package("injected validation failure"),
         );
     }
     if let Err(error) = validate_rename_result(utoc_path, &toc, request, &resolved, &plan) {
-        return restore_original_toc(utoc_path, &original_toc_bytes, error);
+        return restore_original_toc(utoc_path, toc.bytes(), error);
     }
     Ok(())
 }

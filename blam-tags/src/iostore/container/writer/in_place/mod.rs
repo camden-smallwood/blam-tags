@@ -16,7 +16,8 @@ use std::path::Path;
 use delete::delete_tag_in_place_impl;
 use duplicate::duplicate_tag_in_place_impl;
 use rename::rename_package_in_place_impl;
-use super::toc::{ParsedToc, RETIRED_CHUNK_TYPE, TocAppendItem, parse_toc};
+use crate::iostore::container::toc::Toc;
+use super::toc::{RETIRED_CHUNK_TYPE, TocAppendItem};
 pub use overwrite::{
     PackageReplacement, overwrite_chunks_in_place, overwrite_package_in_place_with,
     overwrite_packages_in_place_with, overwrite_tag_in_place, overwrite_tag_in_place_with,
@@ -272,8 +273,8 @@ pub(super) fn delete_tag_in_place_with_failure_for_test(
 /// The target `.utoc` as it is on disk now, proven to be the container
 /// `archive` was opened from, byte for byte.
 pub(super) struct FreshToc {
-    pub(super) original_toc_bytes: Vec<u8>,
-    pub(super) toc: ParsedToc,
+    /// The TOC as it is on disk; [`Toc::bytes`] is what a rollback restores.
+    pub(super) toc: Toc,
     /// Every live chunk id, for collision checks against additions.
     pub(super) raw_ids: BTreeSet<[u8; 12]>,
 }
@@ -294,24 +295,24 @@ pub(super) fn read_fresh_toc(archive: &IoStoreArchive, utoc_path: &Path) -> Resu
             "archive handle is stale or targets another container",
         ));
     }
-    let toc = parse_toc(&original_toc_bytes)?;
-    if archive.chunk_count() != toc.entry_count {
+    let toc = Toc::parse_editable(original_toc_bytes)?;
+    if archive.chunk_count() != toc.entry_count() {
         return Err(IoStoreError::Package("archive handle chunk count is stale"));
     }
-    for (index, expected_id) in toc.chunk_ids.iter().enumerate() {
-        if archive.chunk_id(index as u32)? != *expected_id {
+    for (index, expected_id) in toc.chunk_ids().enumerate() {
+        if archive.chunk_id(index as u32)? != expected_id {
             return Err(IoStoreError::Package("archive handle chunk ids are stale"));
         }
     }
     let mut raw_ids = BTreeSet::new();
-    for id in toc.chunk_ids.iter().filter(|id| id.chunk_type() != RETIRED_CHUNK_TYPE) {
+    for id in toc.chunk_ids().filter(|id| id.chunk_type() != RETIRED_CHUNK_TYPE) {
         if !raw_ids.insert(id.0) {
             return Err(IoStoreError::Package(
                 "target TOC contains a duplicate chunk id",
             ));
         }
     }
-    Ok(FreshToc { original_toc_bytes, toc, raw_ids })
+    Ok(FreshToc { toc, raw_ids })
 }
 
 pub(super) fn serialize_aligned_container_header(header: &FIoContainerHeader) -> Result<Vec<u8>> {

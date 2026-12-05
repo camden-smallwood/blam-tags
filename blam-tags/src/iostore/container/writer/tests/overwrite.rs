@@ -341,43 +341,18 @@ fn an_in_place_overwrite_refuses_a_signed_or_encrypted_container() {
 /// A TOC carrying a perfect-hash table and an overflow list — the shape a
 /// game container has and an override container never does. Built directly,
 /// because nothing in this module writes one.
-fn synthetic_toc_with_seeds() -> ParsedToc {
-    let mut original = vec![0u8; TOC_HEADER_SIZE];
-    original[..16].copy_from_slice(TOC_MAGIC_BYTES);
-    original[16] = 8;
-    for (offset, value) in [
-        (20usize, TOC_HEADER_SIZE as u32),
-        (24, 2),
-        (28, 2),
-        (32, 12),
-        (44, 65536),
-        (52, 1),
-        (84, 1),
-        (96, 1),
-    ] {
-        original[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-    ParsedToc {
-        original,
-        entry_count: 2,
-        block_count: 2,
-        block_size: 65536,
-        directory_index_size: 0,
-        container_id: 0x2222,
-        partition_size: u64::MAX,
-        chunk_ids: vec![
-            make_chunk_id(0x2222, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
-            make_chunk_id(0x2222, 0, CHUNK_TYPE_BULK_DATA),
-        ],
-        offset_lengths: vec![[0u8; 10], [0u8; 10]],
-        perfect_hash_seeds: vec![9, 8, 7, 6],
-        chunks_without_perfect_hash: 1i32.to_le_bytes().to_vec(),
-        blocks: vec![[1u8; 12], [2u8; 12]],
-        compression_methods: Vec::new(),
-        directory_index: Vec::new(),
-        metas: vec![[0u8; TOC_META_SIZE], [0u8; TOC_META_SIZE]],
-        trailing: Vec::new(),
-    }
+fn synthetic_toc_with_seeds() -> Toc {
+    let mut sections = TocSections::new(0x2222, 65536);
+    sections.chunk_ids = vec![
+        make_chunk_id(0x2222, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
+        make_chunk_id(0x2222, 0, CHUNK_TYPE_BULK_DATA),
+    ];
+    sections.offset_lengths = vec![[0u8; 10], [0u8; 10]];
+    sections.perfect_hash_seeds = vec![9, 8, 7, 6];
+    sections.overflow = 1i32.to_le_bytes().to_vec();
+    sections.blocks = vec![[1u8; 12], [2u8; 12]];
+    sections.metas = vec![[0u8; TOC_META_SIZE], [0u8; TOC_META_SIZE]];
+    Toc::parse(sections.to_bytes().expect("serialize")).expect("parse")
 }
 
 /// A plan that only rewrites existing slots keeps `entry_count` and every

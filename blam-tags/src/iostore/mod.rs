@@ -56,17 +56,10 @@ use std::path::{Path, PathBuf};
 use memmap2::Mmap;
 
 use container::oodle::{OodleCodec, OodleError};
+use container::toc::{Toc, TocBlock};
 
-/// IoStore TOC magic: `-==--==--==--==-`.
-const TOC_MAGIC: &[u8; 16] = b"-==--==--==--==-";
-/// Header is a fixed 144 bytes across all versions we target.
-const HEADER_SIZE: usize = 144;
 /// Lowest IoStore version we parse (`ReplaceIoChunkHashWithIoHash`).
-const MIN_VERSION: u8 = 8;
-
-/// `EIoContainerFlags` bits we care about.
-const FLAG_ENCRYPTED: u32 = 0x02;
-const FLAG_SIGNED: u32 = 0x04;
+const MIN_VERSION: u8 = container::toc::MIN_TOC_VERSION;
 
 /// Errors from opening or reading an IoStore container.
 #[derive(Debug)]
@@ -238,23 +231,10 @@ fn infer_content_prefix(bases: &[&IoStoreArchive]) -> Option<String> {
     None
 }
 
-/// A parsed compression-block entry (12 bytes, bit-packed).
-#[derive(Clone, Copy)]
-struct Block {
-    /// Physical byte offset into the partition (`.ucas`).
-    offset: u64,
-    /// Compressed (on-disk) size.
-    comp_size: u32,
-    /// Uncompressed size.
-    raw_size: u32,
-    /// 0 = stored uncompressed; else 1-based index into method names.
-    method: u8,
-}
-
 /// An opened IoStore container, backed by an mmap of its `.ucas`.
 pub struct IoStoreArchive {
-    /// The `.utoc` bytes, kept resident (tens of MB) for offset/block lookups.
-    toc: Vec<u8>,
+    /// The parsed `.utoc`, kept resident (tens of MB) for offset/block lookups.
+    toc: Toc,
     /// Memory-mapped `.ucas` partition (may be tens of GB — never read whole).
     ///
     /// `None` only while the mapping has been deliberately released by
@@ -266,18 +246,6 @@ pub struct IoStoreArchive {
     /// Where the partition was mapped from, so it can be mapped again.
     ucas_path: PathBuf,
     codec: Box<dyn OodleCodec>,
-
-    // Header-derived cursors into `toc`.
-    entry_count: u32,
-    diridx_size: usize,
-    chunkid_off: usize,
-    offlen_off: usize,
-    cblock_off: usize,
-    /// How many compression-block entries the table holds. A chunk whose
-    /// offset and length reach past it would otherwise read the TOC sections
-    /// that follow as block entries.
-    cblock_count: usize,
-    cblock_size: u64,
     /// The TOC's compression method names, indexed by a block's method - 1.
     compression_methods: Vec<String>,
 
@@ -349,90 +317,17 @@ impl IoStoreArchive {
         codec: Box<dyn OodleCodec>,
     ) -> Result<Self> {
         let utoc_path = utoc_path.as_ref();
-        let toc = std::fs::read(utoc_path)?;
-        if toc.len() < HEADER_SIZE || &toc[..16] != TOC_MAGIC {
-            return Err(IoStoreError::BadMagic);
-        }
-        let version = toc[16];
-        if version < MIN_VERSION {
-            return Err(IoStoreError::UnsupportedVersion(version));
-        }
-
-        // Header fields (all little-endian). See module docs for the layout.
-        let rd_u32 = |off: usize| u32::from_le_bytes(toc[off..off + 4].try_into().unwrap());
-
-        let entry_count = rd_u32(24);
-        let cblock_count = rd_u32(28);
-        let cmeth_count = rd_u32(36);
-        let cmeth_len = rd_u32(40);
-        let cblock_size = rd_u32(44) as u64;
-        // Every chunk read divides by the block size, and a block's raw size
-        // is a 24-bit field, so anything outside that range is not a TOC this
-        // reader can address.
-        if cblock_size == 0 || cblock_size > (1 << 24) - 1 {
-            return Err(IoStoreError::Truncated("compression block size out of range"));
-        }
-        let diridx_size = rd_u32(48) as usize;
-        let partition_count = rd_u32(52);
-        let flags = rd_u32(80);
-        let perfhash_seed_count = rd_u32(84);
-        let without_hash_count = rd_u32(96);
-
-        if flags & FLAG_ENCRYPTED != 0 {
-            return Err(IoStoreError::Encrypted);
-        }
-        if partition_count != 1 {
-            return Err(IoStoreError::MultiPartition(partition_count));
-        }
-
-        // Walk the body cursors in serialized order. Every count is the
-        // file's word, so each step is checked to stay inside the TOC: the
-        // tables found here are indexed directly later, and an unchecked sum
-        // can wrap past the bounds check in a release build.
-        let len = toc.len() as u64;
-        let mut p = HEADER_SIZE as u64;
-        let mut advance = |count: u64, size: u64, what: &'static str| -> Result<usize> {
-            let start = p;
-            p = count
-                .checked_mul(size)
-                .and_then(|bytes| p.checked_add(bytes))
-                .filter(|&end| end <= len)
-                .ok_or(IoStoreError::Truncated(what))?;
-            Ok(start as usize)
-        };
-        let chunkid_off = advance(entry_count as u64, 12, "chunk ids")?; // FIoChunkId[]
-        let offlen_off = advance(entry_count as u64, 10, "offsets and lengths")?; // FIoOffsetAndLength[]
-        advance(perfhash_seed_count as u64, 4, "perfect-hash seeds")?; // i32[]
-        advance(without_hash_count as u64, 4, "chunks without perfect hash")?; // i32[]
-        let cblock_off = advance(cblock_count as u64, 12, "compression blocks")?; // FIoStoreTocCompressedBlockEntry[]
-        let cmeth_off = advance(cmeth_count as u64, cmeth_len as u64, "compression method names")?;
-        // Fixed-width, NUL-padded names; a block's method is a 1-based index
-        // into them, with 0 meaning stored.
-        let compression_methods = (0..cmeth_count as usize)
-            .map(|i| {
-                let at = cmeth_off + i * cmeth_len as usize;
-                let raw = &toc[at..at + cmeth_len as usize];
-                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                String::from_utf8_lossy(&raw[..end]).into_owned()
-            })
-            .collect();
-        if flags & FLAG_SIGNED != 0 {
-            // int32 hashSize, tocSig[hashSize], blockSig[hashSize], FSHAHash[cblock_count]
-            let at = advance(1, 4, "signature header")?;
-            let hash_size = i32::from_le_bytes(toc[at..at + 4].try_into().unwrap());
-            let hash_size =
-                u64::try_from(hash_size).map_err(|_| IoStoreError::Truncated("negative signature hash size"))?;
-            advance(hash_size, 2, "signatures")?;
-            advance(cblock_count as u64, 20, "block hashes")?;
-        }
-        let diridx_off = advance(1, diridx_size as u64, "directory index")?;
+        // One parser for every TOC this crate touches: it checks each section
+        // fits inside the file, so the tables below are indexed directly.
+        let toc = Toc::parse(std::fs::read(utoc_path)?)?;
+        let compression_methods = toc.compression_method_names();
 
         // Override containers carry no directory index (chunks are addressed by
         // id, not path); tolerate an absent one.
-        let entries = if diridx_size == 0 {
-            Vec::new()
+        let entries = if toc.has_directory_index() {
+            parse_directory_index(toc.directory_index())?
         } else {
-            parse_directory_index(&toc[diridx_off..diridx_off + diridx_size])?
+            Vec::new()
         };
         let by_path = entries
             .iter()
@@ -452,13 +347,6 @@ impl IoStoreArchive {
             ucas: Some(ucas),
             ucas_path,
             codec,
-            entry_count,
-            diridx_size,
-            chunkid_off,
-            offlen_off,
-            cblock_off,
-            cblock_count: cblock_count as usize,
-            cblock_size,
             compression_methods,
             entries,
             by_path,
@@ -472,12 +360,12 @@ impl IoStoreArchive {
 
     /// The exact `.utoc` bytes this handle parsed at open time.
     pub(crate) fn toc_bytes(&self) -> &[u8] {
-        &self.toc
+        self.toc.bytes()
     }
 
     /// Whether the target TOC carries a serialized directory index.
     pub(crate) fn has_directory_index(&self) -> bool {
-        self.diridx_size != 0
+        self.toc.has_directory_index()
     }
 
     /// Whether `utoc_path` names this handle's sibling `.ucas`.
@@ -542,11 +430,11 @@ impl IoStoreArchive {
             }
         }
 
-        let mut paths: Vec<Option<String>> = vec![None; self.entry_count as usize];
+        let mut paths: Vec<Option<String>> = vec![None; self.chunk_count() as usize];
         // Package id -> the `.uasset` path naming it, so bulk chunks can follow.
         let mut packages: HashMap<[u8; 8], String> = HashMap::new();
 
-        for i in 0..self.entry_count {
+        for i in 0..self.chunk_count() {
             let Ok(id) = self.chunk_id(i) else { continue };
             let path = match known.get(&id.0) {
                 Some(path) => Some((*path).to_string()),
@@ -563,7 +451,7 @@ impl IoStoreArchive {
         }
 
         // Bulk chunks that no base knew about follow their package.
-        for i in 0..self.entry_count {
+        for i in 0..self.chunk_count() {
             if paths[i as usize].is_some() {
                 continue;
             }
@@ -619,7 +507,7 @@ impl IoStoreArchive {
 
     /// Number of chunks in the TOC (works even without a directory index).
     pub fn chunk_count(&self) -> u32 {
-        self.entry_count
+        self.toc.entry_count()
     }
 
     /// Iterate only the `.ubulk` entries (the Reach tag payloads).
@@ -642,17 +530,15 @@ impl IoStoreArchive {
     /// The raw 12-byte `FIoChunkId` for a TOC chunk index. Used to reuse an
     /// original chunk's id when authoring an override container.
     pub fn chunk_id(&self, chunk_index: u32) -> Result<FIoChunkId> {
-        if chunk_index >= self.entry_count {
-            // A missing chunk, not a short file.
-            return Err(IoStoreError::NotFound(format!(
-                "chunk index {chunk_index} (the container has {})",
-                self.entry_count
-            )));
-        }
-        let o = self.chunkid_off + chunk_index as usize * 12;
-        let mut id = [0u8; 12];
-        id.copy_from_slice(&self.toc[o..o + 12]);
-        Ok(FIoChunkId(id))
+        // A missing chunk, not a short file.
+        self.toc.chunk_id(chunk_index).ok_or_else(|| self.missing_chunk(chunk_index))
+    }
+
+    fn missing_chunk(&self, chunk_index: u32) -> IoStoreError {
+        IoStoreError::NotFound(format!(
+            "chunk index {chunk_index} (the container has {})",
+            self.chunk_count()
+        ))
     }
 
     /// The `FIoChunkId` for a directory-index path.
@@ -691,10 +577,7 @@ impl IoStoreArchive {
 
     /// Find a chunk's TOC index by its raw `FIoChunkId` (linear scan).
     pub fn find_chunk(&self, id: &FIoChunkId) -> Option<u32> {
-        (0..self.entry_count).find(|&i| {
-            let o = self.chunkid_off + i as usize * 12;
-            self.toc[o..o + 12] == id.0
-        })
+        self.toc.chunk_index_of(id)
     }
 
     /// The sibling **bulk-data** (`.ubulk`) chunk for a package chunk index, if
@@ -753,7 +636,7 @@ impl IoStoreArchive {
     /// blocks that decode short the same way, rather than one of them quietly
     /// returning fewer bytes than the TOC promised.
     fn read_window(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
-        let cbs = self.cblock_size;
+        let cbs = self.toc.block_size();
         let (first, last, capacity) = self.covering_blocks(offset, length)?;
         let mut out: Vec<u8> = Vec::with_capacity(capacity);
         for bi in first..=last {
@@ -784,16 +667,7 @@ impl IoStoreArchive {
     /// `(offset, length)` for a chunk from the FIoOffsetAndLength array
     /// (5-byte big-endian fields).
     fn offset_length(&self, chunk_index: u32) -> Result<(u64, u64)> {
-        if chunk_index >= self.entry_count {
-            // A missing chunk, not a short file.
-            return Err(IoStoreError::NotFound(format!(
-                "chunk index {chunk_index} (the container has {})",
-                self.entry_count
-            )));
-        }
-        let o = self.offlen_off + chunk_index as usize * 10;
-        let b = &self.toc[o..o + 10];
-        Ok((be40(&b[0..5]), be40(&b[5..10])))
+        self.toc.offset_length(chunk_index).ok_or_else(|| self.missing_chunk(chunk_index))
     }
 
     /// The first and last compression blocks covering `length` (non-zero)
@@ -804,7 +678,7 @@ impl IoStoreArchive {
     /// more than the table that describes it, rather than a terabyte
     /// allocation that aborts the process.
     fn covering_blocks(&self, offset: u64, length: u64) -> Result<(u64, u64, usize)> {
-        let cbs = self.cblock_size;
+        let cbs = self.toc.block_size();
         let first = offset / cbs;
         let last = (offset + length - 1) / cbs;
         self.block(usize::try_from(last).map_err(|_| IoStoreError::Truncated("compression block index out of range"))?)?;
@@ -812,23 +686,12 @@ impl IoStoreArchive {
         Ok((first, last, usize::try_from(capacity).unwrap_or(usize::MAX)))
     }
 
-    /// Unpack a compression-block entry.
-    fn block(&self, i: usize) -> Result<Block> {
-        if i >= self.cblock_count {
-            return Err(IoStoreError::Truncated("compression block index out of range"));
-        }
-        let o = i.checked_mul(12).and_then(|at| at.checked_add(self.cblock_off)).unwrap_or(usize::MAX);
-        if o.saturating_add(12) > self.toc.len() {
-            return Err(IoStoreError::Truncated("compression block index out of range"));
-        }
-        let v = u64::from_le_bytes(self.toc[o..o + 8].try_into().unwrap());
-        let u = u32::from_le_bytes(self.toc[o + 8..o + 12].try_into().unwrap());
-        Ok(Block {
-            offset: v & ((1u64 << 40) - 1),
-            comp_size: ((v >> 40) & ((1u64 << 24) - 1)) as u32,
-            raw_size: u & ((1u32 << 24) - 1),
-            method: (u >> 24) as u8,
-        })
+    /// A compression-block entry. A chunk whose offset and length reach past
+    /// the table would otherwise read the TOC sections that follow as blocks.
+    fn block(&self, i: usize) -> Result<TocBlock> {
+        self.toc
+            .block(i)
+            .ok_or(IoStoreError::Truncated("compression block index out of range"))
     }
 }
 
@@ -840,15 +703,6 @@ fn check_compression_method(methods: &[String], method: u8) -> Result<()> {
         Some(name) => Err(IoStoreError::UnsupportedCompression(name.clone())),
         None => Err(IoStoreError::Truncated("compression method index out of range")),
     }
-}
-
-/// Read a 40-bit big-endian integer from a 5-byte slice.
-fn be40(b: &[u8]) -> u64 {
-    (b[0] as u64) << 32
-        | (b[1] as u64) << 24
-        | (b[2] as u64) << 16
-        | (b[3] as u64) << 8
-        | (b[4] as u64)
 }
 
 /// `foo.utoc` -> `foo.ucas`.
@@ -1137,6 +991,7 @@ mod malformed {
     //! Crafted `.utoc` headers and directory indices. Each was a panic, an
     //! overflow, a hang or a runaway allocation; each must now be an error.
     use super::*;
+    use crate::iostore::container::toc::{FLAG_TOC_SIGNED as FLAG_SIGNED, TOC_HEADER_SIZE, TOC_MAGIC};
     use crate::iostore::package::name_map::FMappedName;
     use crate::iostore::package::ser::ReadExt;
     use crate::iostore::package::zen::FExternalDependencyArc;
@@ -1144,9 +999,11 @@ mod malformed {
     /// A version-8, single-partition TOC header and nothing else, with
     /// `fill` given a chance to set fields.
     fn toc(fill: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-        let mut toc = vec![0u8; HEADER_SIZE];
+        let mut toc = vec![0u8; TOC_HEADER_SIZE];
         toc[..16].copy_from_slice(TOC_MAGIC);
         toc[16] = MIN_VERSION;
+        toc[20..24].copy_from_slice(&(TOC_HEADER_SIZE as u32).to_le_bytes());
+        toc[32..36].copy_from_slice(&12u32.to_le_bytes());
         toc[44..48].copy_from_slice(&0x10000u32.to_le_bytes());
         toc[52..56].copy_from_slice(&1u32.to_le_bytes());
         fill(&mut toc);
@@ -1227,7 +1084,7 @@ mod malformed {
         writer.write(&utoc).expect("write container");
         let archive = IoStoreArchive::open(&utoc).expect("open container");
         let first = archive.block(0);
-        let past = archive.block(archive.cblock_count);
+        let past = archive.block(archive.toc.block_count() as usize);
         drop(archive);
         for extension in ["utoc", "ucas"] {
             let _ = std::fs::remove_file(utoc.with_extension(extension));

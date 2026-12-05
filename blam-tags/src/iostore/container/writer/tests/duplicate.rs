@@ -92,28 +92,28 @@ fn duplicate_tag_indexed_existing_header_preserves_package_and_directory() {
     // modulo base every seeded lookup in the container depends on. There is
     // no seed generator here to rebuild the table with, so it is dropped and
     // the runtime falls back to indexing chunk ids directly.
-    assert!(!original.perfect_hash_seeds.is_empty());
-    assert!(saved.perfect_hash_seeds.is_empty());
-    assert!(saved.chunks_without_perfect_hash.is_empty());
+    assert!(!original.perfect_hash_seeds().is_empty());
+    assert!(saved.perfect_hash_seeds().is_empty());
+    assert!(saved.overflow_bytes().is_empty());
     assert_eq!(
-        &saved.blocks[..original.blocks.len()],
-        &original.blocks,
+        &saved.block_slots()[..original.block_slots().len()],
+        original.block_slots(),
         "existing compression blocks are preserved"
     );
     assert_eq!(
-        &saved.metas[..original.metas.len() - 1],
-        &original.metas[..original.metas.len() - 1],
+        &saved.meta_slots()[..original.meta_slots().len() - 1],
+        &original.meta_slots()[..original.meta_slots().len() - 1],
         "unchanged chunk metadata is preserved"
     );
     assert_eq!(
-        &saved.offset_lengths[..original.offset_lengths.len() - 1],
-        &original.offset_lengths[..original.offset_lengths.len() - 1],
+        &saved.offset_length_slots()[..original.offset_length_slots().len() - 1],
+        &original.offset_length_slots()[..original.offset_length_slots().len() - 1],
         "unchanged chunk offsets are preserved"
     );
-    assert_eq!(saved.compression_methods, original.compression_methods);
+    assert_eq!(saved.compression_methods_raw(), original.compression_methods_raw());
     assert_eq!(
-        &saved.chunk_ids[..original.entry_count as usize],
-        &original.chunk_ids
+        &saved.chunk_id_slots()[..original.entry_count() as usize],
+        original.chunk_id_slots()
     );
     // With the seed table gone the overflow list is empty (asserted above),
     // so the appended chunks resolve through the id index instead — which
@@ -135,7 +135,7 @@ fn duplicate_tag_indexed_existing_header_preserves_package_and_directory() {
     );
     let header_index = reopened
         .find_chunk(&make_chunk_id(
-            saved.container_id,
+            saved.container_id(),
             0,
             CHUNK_TYPE_CONTAINER_HEADER,
         ))
@@ -263,16 +263,15 @@ fn duplicate_tag_indexless_headerless_overlay_recovers_new_paths() {
     assert_eq!(reopened.read(&old_ubulk_path).unwrap(), old_bulk);
     assert_eq!(reopened.read(destination_ubulk).unwrap(), vec![0x53; 91]);
     let saved = parse_toc(&std::fs::read(&utoc).expect("saved TOC")).expect("parse saved TOC");
-    assert_eq!(saved.entry_count, 5);
+    assert_eq!(saved.entry_count(), 5);
     assert!(
         saved
-            .chunk_ids
-            .iter()
+            .chunk_ids()
             .any(|id| id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER)
     );
-    assert!(toc_overflow_contains(&saved.chunks_without_perfect_hash, 2));
-    assert!(toc_overflow_contains(&saved.chunks_without_perfect_hash, 3));
-    assert!(toc_overflow_contains(&saved.chunks_without_perfect_hash, 4));
+    assert!(toc_overflow_contains(saved.overflow_bytes(), 2));
+    assert!(toc_overflow_contains(saved.overflow_bytes(), 3));
+    assert!(toc_overflow_contains(saved.overflow_bytes(), 4));
     remove_duplicate_fixture(&utoc);
 }
 
@@ -509,8 +508,8 @@ fn duplicate_tag_preserves_finite_partition_size_and_rejects_boundary_crossing()
     duplicate_tag_in_place_with(&archive, &utoc, &request).expect("finite partition append");
     let saved = parse_toc(&std::fs::read(&utoc).expect("saved finite-partition TOC"))
         .expect("parse saved finite-partition TOC");
-    assert_eq!(saved.partition_size, finite_partition_size);
-    assert_eq!(&saved.original[88..96], &original_toc[88..96]);
+    assert_eq!(saved.partition_size(), finite_partition_size);
+    assert_eq!(&saved.bytes()[88..96], &original_toc[88..96]);
     remove_duplicate_fixture(&utoc);
 
     let (utoc, source_uasset, _source_header, _old_uasset_path, _old_ubulk_path, _old_bulk) =

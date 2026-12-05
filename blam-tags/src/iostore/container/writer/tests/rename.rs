@@ -140,7 +140,7 @@ fn rename_moves_every_chunk_and_retires_the_old_slots() {
 
     let reopened = IoStoreArchive::open(&utoc).expect("reopen");
     // One new slot per member; the old ones stay put, retired.
-    assert_eq!(reopened.chunk_count(), original.entry_count + 2);
+    assert_eq!(reopened.chunk_count(), original.entry_count() + 2);
     for kind in [CHUNK_TYPE_EXPORT_BUNDLE_DATA, CHUNK_TYPE_BULK_DATA] {
         assert!(
             reopened
