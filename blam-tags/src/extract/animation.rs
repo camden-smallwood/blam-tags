@@ -15,8 +15,6 @@
 //! that used to live in `blam-tag-shell`'s `extract-animation` command.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::animation::classic::{CeAnimation, CeAnimations};
@@ -702,20 +700,18 @@ pub fn write_group_jma(
         apply_reorientation(&mut leading, skeleton, corr);
     }
 
-    ensure_parent_dir(dest)?;
-    let mut writer = BufWriter::new(File::create(dest)?);
-    pose.write_jma(
-        &mut writer,
-        skeleton,
-        &leading,
-        group.node_list_checksum,
-        kind,
-        actor_name,
-        Some(&clip.movement),
-        version,
-    )?;
-    writer.flush()?;
-    Ok(())
+    super::write_file(dest, |writer| {
+        Ok(pose.write_jma(
+            writer,
+            skeleton,
+            &leading,
+            group.node_list_checksum,
+            kind,
+            actor_name,
+            Some(&clip.movement),
+            version,
+        )?)
+    })
 }
 
 /// Compose and write one Halo CE animation group as a JMA-family file.
@@ -753,22 +749,18 @@ pub fn write_ce_group_jma(
         apply_reorientation(&mut leading, skeleton, corr);
     }
 
-    ensure_parent_dir(dest)?;
-    let mut writer = BufWriter::new(File::create(dest)?);
-    pose.write_jma(
-        &mut writer,
-        skeleton,
-        &leading,
-        group.node_list_checksum,
-        kind,
-        actor_name,
-        Some(&clip.movement),
-        version,
-    )?;
-    // Dropping a `BufWriter` flushes but swallows the error, so the last
-    // buffered bytes could be lost with the export reported as written.
-    writer.flush()?;
-    Ok(())
+    super::write_file(dest, |writer| {
+        Ok(pose.write_jma(
+            writer,
+            skeleton,
+            &leading,
+            group.node_list_checksum,
+            kind,
+            actor_name,
+            Some(&clip.movement),
+            version,
+        )?)
+    })
 }
 
 /// `<sanitized_name_or_anim_index>.<ext>` for an animation group.
@@ -798,17 +790,6 @@ fn display_name(group: &AnimationGroup<'_>) -> String {
 /// characters are scrubbed to `_`.
 pub fn sanitize(name: &str) -> String {
     super::sanitize_file_stem(name).unwrap_or_else(|| "_".to_owned())
-}
-
-fn ensure_parent_dir(path: &Path) -> Result<(), ExtractError> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(parent)?;
-    Ok(())
 }
 
 #[cfg(test)]

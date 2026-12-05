@@ -6,10 +6,11 @@
 
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::TagReadError;
 use crate::io::*;
+use crate::io::atomic::{create_parent_dir, replace_file, replace_file_with_bytes, Commit};
 use crate::layout::TagLayout;
 use crate::classic::ClassicEngine;
 use crate::stream::TagStream;
@@ -501,15 +502,17 @@ impl TagFile {
     /// header, then `tag!` stream, then any attached `want`, `info`,
     /// `assd` streams in that fixed order.
     ///
-    /// The whole file is encoded before `path` is opened, so an encode that
-    /// fails (a big-endian tag, a value that will not serialize) leaves what was
-    /// there alone. Opening first truncated it: the failure left a 0-byte tag.
-    /// A failure *while writing* (a full disk) can still leave a partial file;
-    /// to replace a tag that matters, use [`Self::write_atomic`], which writes
-    /// a temp file, reads it back, and only then replaces `path`.
+    /// The whole file is encoded first, then written to a temp file beside
+    /// `path`, flushed and synced, and only then committed over `path`
+    /// ([`crate::io::atomic::replace_file`], copying over as the tag save
+    /// always has: see [`Commit::CopyOver`]). An encode that fails (a
+    /// big-endian tag, a value that will not serialize) or a write that fails
+    /// (a full disk) leaves what was there alone. Unlike
+    /// [`Self::write_atomic`], the temp file is not read back first, and the
+    /// header checksum is written as it is held.
     pub fn write<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
         let bytes = self.write_to_bytes()?;
-        std::fs::write(path, bytes)
+        replace_file_with_bytes(path.as_ref(), &bytes, Commit::CopyOver)
     }
 
     /// Write to a temporary file, verify it can be parsed again, then replace
@@ -522,54 +525,55 @@ impl TagFile {
     /// edited tag. The other two keep [`Self::header`]`.checksum` as it is, so
     /// a read and write round-trips byte for byte.
     pub fn write_atomic<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
-        let path = path.as_ref();
-        let (temp_path, file) = create_save_temp_file(path)?;
-        let result = (|| {
-            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-            writer.write_all(&self.write_atomic_bytes()?)?;
-            writer.flush()?;
-            let file = writer.into_inner().map_err(|error| error.into_error())?;
-            file.sync_all()?;
-            // Verify the freshly-written TEMP file parses before replacing the
-            // original. A bad encode must never clobber the user's tag on disk,
-            // so the commit happens only after verification succeeds.
-            if let TagContainer::Classic { engine, .. } = self.container {
-                let bytes = std::fs::read(&temp_path)?;
-                crate::classic::ClassicHeader::parse(&bytes).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "saved classic tag failed verification: invalid classic header",
-                    )
-                })?;
-                crate::classic::read_classic_body(&bytes[64..], &self.tag_stream.layout, engine)
-                    .map_err(|error| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("saved classic tag failed verification: {error}"),
-                        )
-                    })?;
-            } else if self.is_halo5() {
-                #[cfg(feature = "halo5")]
-                crate::halo5::read_halo5_tag_file(
-                    &std::fs::read(&temp_path)?,
-                    self.tag_stream.layout.clone(),
-                    self.header.group_tag,
+        // Encoded before the temp file exists, so a refused encode leaves
+        // nothing behind.
+        let bytes = self.write_atomic_bytes()?;
+        create_parent_dir(path.as_ref())?;
+        // The freshly written temp file must parse before it replaces the
+        // original: a bad encode must never clobber the user's tag on disk.
+        replace_file(
+            path.as_ref(),
+            Commit::CopyOver,
+            |writer| writer.write_all(&bytes),
+            |temp_path| self.verify_saved(temp_path),
+        )
+    }
+
+    /// Read a just-saved file back the way it will be read next time, and
+    /// refuse it if that fails.
+    fn verify_saved(&self, temp_path: &Path) -> std::io::Result<()> {
+        if let TagContainer::Classic { engine, .. } = self.container {
+            let bytes = std::fs::read(temp_path)?;
+            crate::classic::ClassicHeader::parse(&bytes).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "saved classic tag failed verification: invalid classic header",
                 )
-                .map_err(std::io::Error::other)?;
-            } else {
-                Self::read(&temp_path).map_err(|error| {
+            })?;
+            crate::classic::read_classic_body(&bytes[64..], &self.tag_stream.layout, engine)
+                .map_err(|error| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!("saved tag failed verification: {error}"),
+                        format!("saved classic tag failed verification: {error}"),
                     )
                 })?;
-            }
-            commit_temp_file(&temp_path, path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp_path);
+        } else if self.is_halo5() {
+            #[cfg(feature = "halo5")]
+            crate::halo5::read_halo5_tag_file(
+                &std::fs::read(temp_path)?,
+                self.tag_stream.layout.clone(),
+                self.header.group_tag,
+            )
+            .map_err(std::io::Error::other)?;
+        } else {
+            Self::read(temp_path).map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("saved tag failed verification: {error}"),
+                )
+            })?;
         }
-        result
+        Ok(())
     }
 
     /// The MCC writer emits little-endian chunk headers and copies field bytes as
@@ -943,42 +947,6 @@ fn collect_from_field(f: &crate::TagField<'_>, out: &mut Vec<(u32, String)>) {
     }
 }
 
-fn create_save_temp_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
-    let (parent, base_name) = save_temp_location(path)?;
-    std::fs::create_dir_all(&parent)?;
-    let pid = std::process::id();
-    for attempt in 0..1000u32 {
-        let temp_path = parent.join(format!("{base_name}.blam-save-{pid}-{attempt}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(file) => return Ok((temp_path, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate a unique temp save path",
-    ))
-}
-
-fn save_temp_location(path: &Path) -> std::io::Result<(PathBuf, String)> {
-    let parent = path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let file_name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "save path has no file name",
-        )
-    })?;
-    Ok((parent, format!(".{}", file_name.to_string_lossy())))
-}
-
 /// The definitions folder, and `_meta.json` game, of Halo 5 Guardians.
 const HALO5_GAME: &str = "halo5_guardians";
 
@@ -1010,18 +978,6 @@ fn patch_live_reload_checksum(bytes: &mut [u8], main_stream: std::ops::Range<usi
     // Same CRC as the classic header's: reflected, init all-ones, no final XOR.
     let checksum = crate::classic::classic_checksum(main_stream);
     bytes[CHECKSUM_OFFSET..CHECKSUM_END].copy_from_slice(&checksum.to_le_bytes());
-}
-
-/// Copies the verified temp file over `to`, then removes the temp file.
-///
-/// `std::fs::copy` overwrites an existing target on every platform (on
-/// Windows it is `CopyFileExW` with no fail-if-exists flag, the call this
-/// once made by hand). The temp file's removal is best effort: the tag is
-/// already saved, and a leftover `.blam-save-*.tmp` beside it is harmless.
-fn commit_temp_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::copy(from, to)?;
-    let _ = std::fs::remove_file(from);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1127,6 +1083,39 @@ mod big_endian_write {
         let error = tag.write(&path).expect_err("the write is refused");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read(&path).unwrap(), original, "the refused write changed the file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Both saves replace an existing tag through a temp file beside it, and
+    /// leave nothing but the tag behind.
+    #[test]
+    fn both_saves_replace_an_existing_tag_and_leave_only_it() {
+        let tag = TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json"))
+            .expect("a new Halo 3 tag");
+        let dir = std::env::temp_dir().join(format!(
+            "blam-tags-save-replaces-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.subsec_nanos())
+                .unwrap_or(0),
+        ));
+        std::fs::create_dir_all(&dir).expect("a directory to save into");
+        let path = dir.join("collision.model");
+        type Save = fn(&TagFile, &std::path::Path) -> std::io::Result<()>;
+        let saves: [(&str, Save); 2] =
+            [("write", |tag, path| tag.write(path)), ("write_atomic", |tag, path| tag.write_atomic(path))];
+        for (name, save) in saves {
+            std::fs::write(&path, b"what was already on disk").expect("seed the destination");
+            save(&tag, &path).unwrap_or_else(|error| panic!("{name}: {error}"));
+            TagFile::read(&path).unwrap_or_else(|error| panic!("{name} wrote a tag that reads back: {error}"));
+            let entries: Vec<String> = std::fs::read_dir(&dir)
+                .expect("the folder is still there")
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, ["collision.model"], "{name} left something behind");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

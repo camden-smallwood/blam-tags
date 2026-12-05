@@ -10,6 +10,7 @@ use std::fmt;
 
 use crate::animation::AnimationError;
 use crate::ass::AssError;
+use crate::jmi::JmiError;
 use crate::jms::JmsError;
 
 /// A failure while extracting animations or geometry to a directory.
@@ -23,6 +24,8 @@ pub enum ExtractError {
     Ass(AssError),
     /// JMS build/write failure.
     Jms(JmsError),
+    /// JMI (particle-model manifest) write failure.
+    Jmi(JmiError),
     /// A [`TagResolver`](super::TagResolver) could not produce a
     /// referenced tag (path missing, read failed, cache miss, …).
     Resolve(String),
@@ -50,13 +53,29 @@ impl fmt::Display for ExtractError {
             Self::Animation(e) => write!(f, "{e}"),
             Self::Ass(e) => write!(f, "{e}"),
             Self::Jms(e) => write!(f, "{e}"),
+            Self::Jmi(e) => write!(f, "{e}"),
             Self::Resolve(m) => write!(f, "{m}"),
             Self::Message(m) => write!(f, "{m}"),
         }
     }
 }
 
-impl std::error::Error for ExtractError {}
+/// The wrapping variants are transparent: their message is the wrapped
+/// error's own (see `Display`), so the chain continues from the wrapped
+/// error's source rather than repeating it, and `{:#}` in an `anyhow` chain
+/// prints each cause once.
+impl std::error::Error for ExtractError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => e.source(),
+            Self::Animation(e) => e.source(),
+            Self::Ass(e) => e.source(),
+            Self::Jms(e) => e.source(),
+            Self::Jmi(e) => e.source(),
+            Self::Resolve(_) | Self::Message(_) => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for ExtractError {
     fn from(e: std::io::Error) -> Self {
@@ -67,6 +86,12 @@ impl From<std::io::Error> for ExtractError {
 impl From<AnimationError> for ExtractError {
     fn from(e: AnimationError) -> Self {
         Self::Animation(e)
+    }
+}
+
+impl From<JmiError> for ExtractError {
+    fn from(e: JmiError) -> Self {
+        Self::Jmi(e)
     }
 }
 

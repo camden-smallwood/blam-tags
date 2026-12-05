@@ -11,8 +11,6 @@
 //!
 //! Mirrors `blam-tag-shell`'s `extract-geometry` scenario path.
 
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::game::Game;
@@ -193,12 +191,7 @@ pub fn scenario_geometry(
                 .join("structure")
                 .join(format!("{bsp_stem}.ASS"))
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut writer = BufWriter::new(File::create(&path)?);
-        ass.write_version(&mut writer, ass_version)?;
-        writer.flush()?;
+        super::write_file(&path, |writer| Ok(ass.write_version(writer, ass_version)?))?;
 
         let total_verts: usize = ass.objects.iter().map(|o| o.vertices_len()).sum();
         let total_tris: usize = ass.objects.iter().map(|o| o.triangles_len()).sum();
@@ -270,15 +263,7 @@ fn ce_output_path(out_root: &Path, stem: &str, kind: &str, flat: bool, ext: &str
 }
 
 fn write_jms(path: &Path, jms: &JmsFile, version: u16) -> Result<(), ExtractError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut writer = BufWriter::new(File::create(path)?);
-    jms.write(&mut writer, version)?;
-    // Flushed explicitly: a `BufWriter`'s drop swallows the error, and the
-    // last buffered bytes of the file could be lost with `Ok` returned.
-    writer.flush()?;
-    Ok(())
+    super::write_file(path, |writer| Ok(jms.write(writer, version)?))
 }
 
 fn jms_summary(jms: &JmsFile) -> String {

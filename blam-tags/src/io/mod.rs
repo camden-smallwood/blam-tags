@@ -20,6 +20,11 @@
 //! `to_be_bytes` writes the ASCII bytes directly. Either way, reading
 //! with the matching endian recovers the same BE-packed u32 — so
 //! downstream signature comparisons work regardless of file endian.
+//!
+//! **Replacing files** on disk goes through [`atomic`]: a temp file beside
+//! the target, flushed, synced and checked before it is committed.
+
+pub mod atomic;
 
 use std::io::{self, BufReader, Read, Seek, Write};
 
