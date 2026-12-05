@@ -375,56 +375,8 @@ pub fn collision_model_from_jms(
     let welded = weld_jms(jms, opts)?;
 
     // ---- group triangles into BSPs ----------------------------------
-    // A BSP is keyed by (region, permutation, node): each carries its own
-    // `node_index` and they all collide, so several per permutation is
-    // both legal and how multi-part objects work.
-    let labels: Vec<MaterialLabel> =
-        jms.materials.iter().map(|m| MaterialLabel::parse(&m.material_name)).collect();
     let materials = CollisionMaterials::from_jms(jms);
-    // Each material's (region, permutation) pair, numbered once, so that a
-    // triangle's group key is two integers rather than two cloned strings.
-    let mut sections: Vec<(String, String)> = Vec::new();
-    let section_of: Vec<usize> = labels
-        .iter()
-        .map(|l| {
-            sections
-                .iter()
-                .position(|(r, p)| *r == l.region && *p == l.permutation)
-                .unwrap_or_else(|| {
-                    sections.push((l.region.clone(), l.permutation.clone()));
-                    sections.len() - 1
-                })
-        })
-        .collect();
-    let mut groups: BTreeMap<(usize, i16), Vec<usize>> = BTreeMap::new();
-    let mut order: Vec<(usize, i16)> = Vec::new();
-    let mut dropped = 0usize;
-    let mut not_collidable = 0usize;
-    for (i, tri) in jms.triangles.iter().enumerate() {
-        let material = usize::try_from(tri.material).unwrap_or(usize::MAX);
-        let Some(&section) = section_of.get(material) else {
-            dropped += 1;
-            continue;
-        };
-        // A render-only material (`!`, `;` or `'` among its symbols)
-        // builds no collision surface at all, the way Tool's builder skips
-        // a material without its collision flag.
-        if materials.of_jms.get(material).copied().flatten().is_none() {
-            not_collidable += 1;
-            continue;
-        }
-        // The node a triangle belongs to is its vertices' shared binding.
-        let node = jms
-            .vertices
-            .get(tri.v[0] as usize)
-            .and_then(|v| v.node_sets.first().map(|(n, _)| *n))
-            .unwrap_or(0);
-        let key = (section, node);
-        if !groups.contains_key(&key) {
-            order.push(key);
-        }
-        groups.entry(key).or_default().push(i);
-    }
+    let TriangleGroups { sections, groups, order, dropped, not_collidable } = group_triangles(jms, &materials);
     if dropped > 0 {
         report.skipped.push(format!("{dropped} triangle(s) with an invalid material index"));
     }
@@ -2425,6 +2377,69 @@ fn write_regions(
     })
 }
 
+/// A JMS's triangles grouped into the BSPs they build.
+struct TriangleGroups {
+    /// Each distinct (region, permutation), numbered in first-use order.
+    sections: Vec<(String, String)>,
+    /// (section, node) to its triangles, in JMS order.
+    groups: BTreeMap<(usize, i16), Vec<usize>>,
+    /// The group keys in first-use order: the order the BSPs are built in.
+    order: Vec<(usize, i16)>,
+    /// Triangles with a material index past the list.
+    dropped: usize,
+    /// Triangles on render-only materials.
+    not_collidable: usize,
+}
+
+/// Group a JMS's triangles into BSPs. A BSP is keyed by (region,
+/// permutation, node): each carries its own `node_index` and they all
+/// collide, so several per permutation is both legal and how multi-part
+/// objects work.
+fn group_triangles(jms: &JmsFile, materials: &CollisionMaterials) -> TriangleGroups {
+    // Each material's (region, permutation) pair, numbered once, so that a
+    // triangle's group key is two integers rather than two cloned strings.
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let section_of: Vec<usize> = jms
+        .materials
+        .iter()
+        .map(|m| {
+            let l = MaterialLabel::parse(&m.material_name);
+            sections.iter().position(|(r, p)| *r == l.region && *p == l.permutation).unwrap_or_else(|| {
+                sections.push((l.region.clone(), l.permutation.clone()));
+                sections.len() - 1
+            })
+        })
+        .collect();
+    let mut grouped =
+        TriangleGroups { sections, groups: BTreeMap::new(), order: Vec::new(), dropped: 0, not_collidable: 0 };
+    for (i, tri) in jms.triangles.iter().enumerate() {
+        let material = usize::try_from(tri.material).unwrap_or(usize::MAX);
+        let Some(&section) = section_of.get(material) else {
+            grouped.dropped += 1;
+            continue;
+        };
+        // A render-only material (`!`, `;` or `'` among its symbols)
+        // builds no collision surface at all, the way Tool's builder skips
+        // a material without its collision flag.
+        if materials.of_jms.get(material).copied().flatten().is_none() {
+            grouped.not_collidable += 1;
+            continue;
+        }
+        // The node a triangle belongs to is its vertices' shared binding.
+        let node = jms
+            .vertices
+            .get(tri.v[0] as usize)
+            .and_then(|v| v.node_sets.first().map(|(n, _)| *n))
+            .unwrap_or(0);
+        let key = (section, node);
+        if !grouped.groups.contains_key(&key) {
+            grouped.order.push(key);
+        }
+        grouped.groups.entry(key).or_default().push(i);
+    }
+    grouped
+}
+
 /// A built collision BSP, ready to write.
 ///
 /// Opaque on purpose: the packing of a bsp3d node and the s15 transport
@@ -3155,8 +3170,8 @@ mod tests {
 mod build_tests {
     use super::*;
 
-    /// A closed box as 12 triangles, built directly into a `Bsp` so the
-    /// tree can be exercised without going through JMS.
+    /// A closed box as 12 triangles, built into a `Bsp` without going
+    /// through JMS so the tree can be exercised alone.
     pub(super) fn box_bsp() -> Bsp {
         let c = [
             [0.0f32, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0],
@@ -3166,50 +3181,12 @@ mod build_tests {
             [0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4],
             [2, 3, 7, 6], [1, 2, 6, 5], [3, 0, 4, 7],
         ];
-        let mut bsp = Bsp::default();
-        for p in c {
-            bsp.vertices.push(RealPoint3d { x: p[0], y: p[1], z: p[2] });
-        }
-        let mut rings: Vec<[u32; 3]> = Vec::new();
-        for q in quads {
-            rings.push([q[0], q[1], q[2]]);
-            rings.push([q[0], q[2], q[3]]);
-        }
-        let mut keys: Vec<(V3, f64)> = Vec::new();
-        for r in &rings {
-            let p: Vec<V3> = r.iter().map(|&i| pt(&bsp.vertices[i as usize])).collect();
-            let n = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
-            let l = len3(n);
-            let n = [n[0] / l, n[1] / l, n[2] / l];
-            let d = -dot3(n, p[0]);
-            let mut found = None;
-            for (pi, (pn, pd)) in keys.iter().enumerate() {
-                if dot3(*pn, n) > 0.9999 && (pd - d).abs() < 1e-5 {
-                    found = Some((pi, false));
-                    break;
-                }
-                if dot3(*pn, n) < -0.9999 && (pd + d).abs() < 1e-5 {
-                    found = Some((pi, true));
-                    break;
-                }
-            }
-            let (plane, flipped) = found.unwrap_or_else(|| {
-                keys.push((n, d));
-                bsp.planes.push(RealPlane3d {
-                    i: n[0] as f32, j: n[1] as f32, k: n[2] as f32, d: -d as f32,
-                });
-                (keys.len() - 1, false)
-            });
-            bsp.surfaces.push(Surface {
-                ring: r.to_vec(),
-                plane: plane as u32,
-                flipped,
-                material: 0,
-                first_edge: 0,
-            });
-        }
-        build_edges(&mut bsp).expect("edges");
-        bsp
+        let positions: Vec<RealPoint3d> = c.iter().map(|p| RealPoint3d { x: p[0], y: p[1], z: p[2] }).collect();
+        let tris: Vec<([u32; 3], i16)> =
+            quads.iter().flat_map(|q| [([q[0], q[1], q[2]], 0), ([q[0], q[2], q[3]], 0)]).collect();
+        // The importer's own builder, unmerged so each triangle stays a
+        // surface: planes deduplicated and edges built as an import does.
+        build_geometry_from_with(&positions, &tris, 0, false).expect("a box builds")
     }
 
     #[test]
@@ -3356,25 +3333,16 @@ mod real_geometry_tests {
         opts: &CollisionOptions,
     ) -> (crate::weld::Welded, WeldedGroups) {
         let welded = weld_jms(jms, opts).expect("the weld converges");
-
-        let labels: Vec<MaterialLabel> =
-            jms.materials.iter().map(|m| MaterialLabel::parse(&m.material_name)).collect();
-        let mut groups: BTreeMap<(String, String, i16), Vec<usize>> = BTreeMap::new();
-        for (i, tri) in jms.triangles.iter().enumerate() {
-            let Some(label) = labels.get(usize::try_from(tri.material).unwrap_or(usize::MAX))
-            else {
-                continue;
-            };
-            let node = jms
-                .vertices
-                .get(tri.v[0] as usize)
-                .and_then(|v| v.node_sets.first().map(|(n, _)| *n))
-                .unwrap_or(0);
-            groups
-                .entry((label.region.clone(), label.permutation.clone(), node))
-                .or_default()
-                .push(i);
-        }
+        // The importer's own grouping, keyed by name for the tests.
+        let grouped = group_triangles(jms, &CollisionMaterials::from_jms(jms));
+        let groups = grouped
+            .groups
+            .into_iter()
+            .map(|((section, node), tris)| {
+                let (region, permutation) = grouped.sections[section].clone();
+                ((region, permutation, node), tris)
+            })
+            .collect();
         (welded, groups)
     }
 
