@@ -2619,7 +2619,7 @@ mod split_tests {
             header_machine: "test".into(),
             materials: vec![AssMaterial {
                 name: "default".into(),
-                lightmap_variant: String::new(),
+                material_name: String::new(),
                 bm_strings: Vec::new(),
             }],
             objects: vec![AssObject {
@@ -2705,7 +2705,7 @@ mod split_tests {
             t.material = k as i32;
         }
         ass.materials = (0..300)
-            .map(|k| AssMaterial { name: format!("m{k}"), lightmap_variant: String::new(), bm_strings: Vec::new() })
+            .map(|k| AssMaterial { name: format!("m{k}"), material_name: String::new(), bm_strings: Vec::new() })
             .collect();
         let Err(error) = structure_bsp_from_ass(
             &ass,

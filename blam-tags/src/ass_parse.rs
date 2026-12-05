@@ -14,7 +14,7 @@
 //!
 //! ```text
 //! ;### HEADER ###      version, then four quoted strings
-//! ;### MATERIALS ###   count, then name + lightmap variant + BM strings
+//! ;### MATERIALS ###   count, then shader name + material name + BM strings
 //! ;### OBJECTS ###     count, then a class line and a per-class payload
 //! ;### INSTANCES ###   count, then a placement per instance
 //! ```
@@ -217,7 +217,7 @@ pub fn parse(src: &str) -> R<(AssFile, u32)> {
     let mut materials = Vec::with_capacity(lx.hint(count, 2));
     for _ in 0..count {
         let name = lx.string("a material name")?;
-        let lightmap_variant = lx.string("a lightmap variant")?;
+        let material_name = lx.string("a material name")?;
         let mut bm_strings = Vec::new();
         if version >= 4 {
             let n = lx.usize("a BM string count")?;
@@ -225,7 +225,7 @@ pub fn parse(src: &str) -> R<(AssFile, u32)> {
                 bm_strings.push(lx.string("a BM string")?);
             }
         }
-        materials.push(AssMaterial { name, lightmap_variant, bm_strings });
+        materials.push(AssMaterial { name, material_name, bm_strings });
     }
 
     // ---- objects ----------------------------------------------------
@@ -443,9 +443,9 @@ mod tests {
 ";
         let (ass, _) = parse(src).expect("parse");
         assert_eq!(ass.materials[0].name, "shader with spaces");
-        assert_eq!(ass.materials[0].lightmap_variant, "lightmap one");
+        assert_eq!(ass.materials[0].material_name, "lightmap one");
         assert_eq!(ass.materials[1].name, "second");
-        assert_eq!(ass.materials[1].lightmap_variant, "");
+        assert_eq!(ass.materials[1].material_name, "");
     }
 
     /// A name may contain a quote, and the kit's own content does.

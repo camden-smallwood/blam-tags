@@ -294,6 +294,22 @@ impl RealOrientation {
             scale: self.scale * child.scale,
         }
     }
+
+    /// The orientation that undoes this one: `self.multiply(self.inverse())`
+    /// is identity. The rotation is conjugated (a unit quaternion's
+    /// inverse), the scale inverted, and the translation turned back and
+    /// scaled down.
+    pub fn inverse(self) -> Self {
+        let rotation = self.rotation.conjugate();
+        let scale = if self.scale == 0.0 { 0.0 } else { self.scale.recip() };
+        let t = self.translation;
+        let back = rotation.rotate(RealVector3d { i: t.x, j: t.y, k: t.z });
+        RealOrientation {
+            rotation,
+            translation: RealPoint3d { x: -scale * back.i, y: -scale * back.j, z: -scale * back.k },
+            scale,
+        }
+    }
 }
 
 impl Default for RealOrientation {

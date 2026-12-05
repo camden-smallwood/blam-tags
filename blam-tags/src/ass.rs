@@ -42,7 +42,7 @@ use crate::geometry::{
     read_mesh_indices, read_mesh_indices_for, strip_to_list_u32, write_floats, CompressionBounds,
     SCALE,
 };
-use crate::math::{RealPlane3d, RealPoint3d, RealQuaternion, RealRgbColor, RealVector3d};
+use crate::math::{RealOrientation, RealPlane3d, RealPoint3d, RealQuaternion, RealRgbColor, RealVector3d};
 
 // SCALE constant lives in crate::geometry (re-exported above).
 
@@ -75,9 +75,13 @@ impl From<io::Error> for AssError {
     fn from(e: io::Error) -> Self { Self::Io(e) }
 }
 
-/// ASS material entry. The `lightmap_variant` is the artist-assigned
-/// lightmap-resolution group label (e.g. `"lm5"`); we leave it empty
-/// since the tag doesn't carry it. `bm_strings` are the per-material
+/// ASS material entry: `name` is the material's shader and `material_name`
+/// the second string tool reads, its "material name" (H3 MCC tool.exe ASS
+/// reader `sub_1400F1BF0`: material shader at +0, material name at +256).
+/// For a render model that name is the cell, `"[lN] <permutation> <region>"`
+/// (tool's MAX material-name parser `sub_14010FE80` takes the first two
+/// tokens after an optional LOD as permutation and region, and fails on a
+/// single token once any material name has a space). `bm_strings` are the per-material
 /// metadata lines: every material gets a `BM_FLAGS` placeholder + a
 /// real `BM_LMRES` line carrying the lightmap resolution from the
 /// sbsp material's `properties[type=0]`. Emissive materials gain
@@ -87,7 +91,7 @@ impl From<io::Error> for AssError {
 #[derive(Debug, Clone)]
 pub struct AssMaterial {
     pub name: String,
-    pub lightmap_variant: String,
+    pub material_name: String,
     pub bm_strings: Vec<String>,
 }
 
@@ -822,9 +826,19 @@ impl AssFile {
     ///   re-extracts back into `instance placements[]` on recompile.**
     ///
     /// A material is one `(shader, cell)` pair: its `name` is the shader's
-    /// tag basename and its `lightmap_variant` the cell label, `"<perm>
-    /// <region>"` for a region/permutation mesh and `"instance_mesh"` for
-    /// the instance mesh. No `(slot)` number is written.
+    /// tag basename and its `material_name` the cell, `"<perm> <region>"`,
+    /// the two tokens tool's material-name parser reads; the instance mesh,
+    /// which no region names, takes [`crate::geometry::INSTANCE_MESH_CELL`].
+    /// No `(slot)` prefix is written: tool parses none on the ASS path. An
+    /// instance placement's INSTANCE is named `"(<perm> <region>) <placement
+    /// name>"`, the form tool takes a placement's cell and name from
+    /// (`sub_140112240`).
+    ///
+    /// A rigid mesh's INSTANCE is parented to its rigid node's bone, so its
+    /// unweighted vertices bind to that node, with a pivot that cancels the
+    /// bone's bind transform: tool moves an instance's vertices by its world
+    /// times pivot (relative to the model root, Scene Root here), and
+    /// render_model vertices are already in model space.
     pub fn from_render_model(tag: &TagFile) -> Result<Self, AssError> {
         let root = tag.root();
 
@@ -842,6 +856,9 @@ impl AssFile {
         // placements + markers) can parent themselves to the right bone.
         let nodes = read_rm_nodes_local(&root)?;
         let mut node_to_instance: Vec<i32> = vec![-1; nodes.len()];
+        // Each node's bind transform relative to the model, in ASS units, as
+        // tool chains the bone INSTANCEs below.
+        let mut node_world: Vec<RealOrientation> = Vec::with_capacity(nodes.len());
         for (i, n) in nodes.iter().enumerate() {
             // Parent INSTANCE: Scene Root (0) for root nodes; otherwise
             // the bone's parent's INSTANCE. The render_model nodes block
@@ -868,6 +885,12 @@ impl AssFile {
                 bone_groups: Vec::new(),
             });
             node_to_instance[i] = inst_idx;
+            let local = RealOrientation { rotation: n.rotation, translation: n.translation * SCALE, scale: 1.0 };
+            let world = usize::try_from(n.parent)
+                .ok()
+                .and_then(|parent| node_world.get(parent).copied())
+                .map_or(local, |parent| parent.multiply(local));
+            node_world.push(world);
         }
 
         // Cache geometry blocks once.
@@ -918,15 +941,23 @@ impl AssFile {
                     // there; otherwise hang it off Scene Root.
                     let rigid_node = mesh.read_int_any("rigid node index")
                         .map(|v| v as i32).filter(|&v| v >= 0);
-                    let parent_inst = rigid_node
-                        .and_then(|n| node_to_instance.get(n as usize).copied())
-                        .filter(|&v| v >= 0)
-                        .unwrap_or(0);
+                    let bone = rigid_node
+                        .and_then(|n| Some((node_to_instance.get(n as usize).copied()?, node_world.get(n as usize)?)))
+                        .filter(|&(v, _)| v >= 0);
+                    let parent_inst = bone.map_or(0, |(v, _)| v);
+                    // Tool places the vertices at the bone's world times the
+                    // pivot; the vertices are model space already, so the
+                    // pivot undoes the bone (the model root is Scene Root,
+                    // at identity).
+                    let pivot = bone.map_or(RealOrientation::IDENTITY, |(_, world)| rigid_mesh_pivot(world));
                     instances.push(AssInstance {
                         object_index,
                         name: format!("{}:{}", region_name, perm_name),
                         unique_id: instances.len() as i32,
                         parent_id: parent_inst,
+                        pivot_rotation: pivot.rotation,
+                        pivot_translation: pivot.translation,
+                        pivot_scale: pivot.scale,
                         ..Default::default()
                     });
                 }
@@ -955,7 +986,7 @@ impl AssFile {
                     for ii in 0..placements.len() {
                         let object = build_render_model_object(
                             &mesh, &mesh_pmt, &mats_block, &bounds.for_mesh(&mesh), &mut materials,
-                            "instance_mesh", Some(ii),
+                            crate::geometry::INSTANCE_MESH_CELL, Some(ii),
                         )?;
                         // A placement whose subpart holds nothing draws
                         // nothing, so it has nothing to place.
@@ -970,8 +1001,11 @@ impl AssFile {
                             });
 
                         let placement = placements.element(ii).unwrap();
-                        let name = placement.read_string_id("name")
+                        let placement_name = placement.read_string_id("name")
                             .unwrap_or_else(|| format!("instance_{ii}"));
+                        // Tool takes the placement's cell from the
+                        // parentheses and string-ids the rest as its name.
+                        let name = format!("({}) {placement_name}", crate::geometry::INSTANCE_MESH_CELL);
                         let node_idx = placement.read_int_any("node_index")
                             .map(|v| v as i32).unwrap_or(-1);
                         let scale = placement.read_real("scale").unwrap_or(1.0);
@@ -1075,7 +1109,7 @@ impl AssFile {
     /// Write the ASS in the given format version. Halo 2 emits version
     /// 2, Halo 3 version 7. The format deltas (from the H3 Blender
     /// Toolset's `file_ass/build_asset.py`) are gated below:
-    /// material `lightmap_variant`-lighting strings appear at `>= 4`,
+    /// the material BM strings (`BM_FLAGS`, `BM_LMRES`, lighting) appear at `>= 4`,
     /// per-vertex color at `>= 6`, the `index\tweight` node form at
     /// `>= 3` (older writes them on two lines), the 3-component UV at
     /// `>= 5` (older is 2-component), and the inline triangle form at
@@ -1095,7 +1129,7 @@ impl AssFile {
             writeln!(w)?;
             writeln!(w, ";MATERIAL {i}")?;
             writeln!(w, "\"{}\"", m.name)?;
-            writeln!(w, "\"{}\"", m.lightmap_variant)?;
+            writeln!(w, "\"{}\"", m.material_name)?;
             if version >= 4 {
                 writeln!(w, "{}", m.bm_strings.len())?;
                 for s in &m.bm_strings {
@@ -1393,7 +1427,7 @@ fn read_materials(root: &TagStruct<'_>) -> Result<Vec<AssMaterial>, AssError> {
         }
         out.push(AssMaterial {
             name: shader_name,
-            lightmap_variant: String::new(),
+            material_name: String::new(),
             bm_strings: vec![
                 "BM_FLAGS 0000000000000000000000".to_owned(),
                 format_bm_lmres(lightmap_res),
@@ -1586,7 +1620,7 @@ fn read_materials_h2(root: &TagStruct<'_>) -> Result<Vec<AssMaterial>, AssError>
             .or_else(|| m.read_tag_ref_path("old shader"))
             .unwrap_or_default();
         let name = crate::geometry::shader_basename(&path);
-        out.push(AssMaterial { name, lightmap_variant: String::new(), bm_strings: Vec::new() });
+        out.push(AssMaterial { name, material_name: String::new(), bm_strings: Vec::new() });
     }
     Ok(out)
 }
@@ -2083,7 +2117,7 @@ fn ensure_special_material(materials: &mut Vec<AssMaterial>, marker: &str) -> us
     }
     materials.push(AssMaterial {
         name: marker.to_owned(),
-        lightmap_variant: String::new(),
+        material_name: String::new(),
         bm_strings: vec![
             "BM_FLAGS 0000000000000000000000".to_owned(),
             "BM_LMRES 1.0000000000 1 0.0000000000 0.0000000000 0.0000000000 0 0.0000000000 0.0000000000 0.0000000000 0 0".to_owned(),
@@ -2190,6 +2224,14 @@ struct RmNode {
     translation: RealPoint3d,
 }
 
+/// The pivot of a rigid mesh's INSTANCE parented to a bone at `bone_world`:
+/// `inverse(root world) * bone world * pivot` is identity with the model root
+/// (Scene Root) at identity, so tool leaves the model-space vertices where
+/// they are (H3 MCC tool.exe `sub_140112240`).
+fn rigid_mesh_pivot(bone_world: &RealOrientation) -> RealOrientation {
+    bone_world.inverse()
+}
+
 fn read_rm_nodes_local(root: &TagStruct<'_>) -> Result<Vec<RmNode>, AssError> {
     let block = root.field_path("nodes").and_then(|f| f.as_block())
         .ok_or(AssError::MissingField("nodes"))?;
@@ -2198,12 +2240,10 @@ fn read_rm_nodes_local(root: &TagStruct<'_>) -> Result<Vec<RmNode>, AssError> {
         let n = block.element(i).unwrap();
         let name = n.read_string_id("name").unwrap_or_default();
         let parent = n.read_block_index("parent node") as i32;
-        let default = n.field("default").and_then(|f| f.as_struct());
-        let (rotation, translation) = if let Some(d) = default {
-            (d.read_quat("rotation"), d.read_point3d("translation"))
-        } else {
-            (RealQuaternion::IDENTITY, RealPoint3d::ZERO)
-        };
+        // The node's own `default rotation` / `default translation`, in world
+        // units: the caller scales the translation when it writes it.
+        let rotation = n.read_quat("default rotation");
+        let translation = n.read_point3d("default translation");
         out.push(RmNode { name, parent, rotation, translation });
     }
     Ok(out)
@@ -2215,9 +2255,10 @@ fn read_rm_nodes_local(root: &TagStruct<'_>) -> Result<Vec<RmNode>, AssError> {
 /// emits ASS vertices/triangles into a single object instead of a
 /// global pool.
 ///
-/// `cell_label` is stored as each material's `lightmap_variant`, beside
+/// `cell_label` is stored as each material's `material_name`, beside
 /// the shader basename in its `name`: `"<perm> <region>"` for a
-/// region/permutation cell, `"instance_mesh"` for the instance mesh.
+/// region/permutation cell, [`crate::geometry::INSTANCE_MESH_CELL`] for the
+/// instance mesh.
 ///
 /// `only_subpart` narrows the object to one subpart of the mesh. The
 /// instance mesh needs it: the game draws `subparts[i]` at
@@ -2275,13 +2316,13 @@ fn build_render_model_object(
         // Material lookup / append: same dedup rule as the JMS path —
         // `(shader_name, cell_label)` cells share a material slot.
         let material_index = match materials.iter().position(|m|
-            m.name == shader_name && m.lightmap_variant == cell_label
+            m.name == shader_name && m.material_name == cell_label
         ) {
             Some(idx) => idx as i32,
             None => {
                 materials.push(AssMaterial {
                     name: shader_name,
-                    lightmap_variant: cell_label.to_owned(),
+                    material_name: cell_label.to_owned(),
                     bm_strings: Vec::new(),
                 });
                 (materials.len() - 1) as i32
@@ -2443,6 +2484,74 @@ mod tests {
         assert_eq!(names, vec!["leaf_spawner", "marker_1"]);
     }
 
+    /// A two-bone render model whose one rigid mesh hangs off the second
+    /// bone, which sits 1 unit along X and turned 90 degrees about Z.
+    fn rigid_on_a_turned_bone() -> TagFile {
+        use crate::jms::{JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex};
+        use crate::math::RealPoint2d;
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let turned = RealQuaternion { i: 0.0, j: 0.0, k: half, w: half };
+        let vertex = |x: f32, y: f32| JmsVertex {
+            position: RealPoint3d { x, y, z: 0.0 },
+            normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            tangent: None,
+            binormal: None,
+            node_sets: vec![(1, 1.0)],
+            uvs: vec![RealPoint2d { x: x / 100.0, y: y / 100.0 }],
+            color: None,
+        };
+        let jms = JmsFile {
+            nodes: vec![
+                JmsNode { name: "root".into(), parent: -1, rotation: RealQuaternion::IDENTITY, translation: RealPoint3d::ZERO },
+                JmsNode { name: "arm".into(), parent: 0, rotation: turned, translation: RealPoint3d { x: 100.0, y: 0.0, z: 0.0 } },
+            ],
+            materials: vec![JmsMaterial { name: "metal".into(), material_name: "(1) base body".into() }],
+            vertices: vec![vertex(100.0, 0.0), vertex(110.0, 0.0), vertex(100.0, 10.0)],
+            triangles: vec![JmsTriangle { material: 0, v: [0, 1, 2], region: 0 }],
+            ..Default::default()
+        };
+        let opts = crate::render_import::RenderOptions { prt_samples: None, ..Default::default() };
+        let schema = crate::test_kits::definition("halo3_mcc/render_model.json");
+        crate::render_import::render_model_from_jms(&jms, &schema, &opts).expect("imports").0
+    }
+
+    /// E04a-54: a bone INSTANCE carries the node's `default rotation` /
+    /// `default translation` (in ASS units), not identity.
+    #[test]
+    fn bone_instances_carry_the_nodes_bind_transform() {
+        let ass = AssFile::from_render_model(&rigid_on_a_turned_bone()).expect("ass");
+        let arm = ass.instances.iter().find(|i| i.name == "arm").expect("the arm bone");
+        assert!((arm.local_translation.x - 100.0).abs() < 1e-3, "{:?}", arm.local_translation);
+        assert!((arm.local_rotation.k.abs() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4, "{:?}", arm.local_rotation);
+    }
+
+    /// E04a-S1-06: a rigid mesh's INSTANCE stays on its bone, and its bone's
+    /// world times its pivot is identity, so tool leaves the model-space
+    /// vertices where they are. E04a-14: its material name is the two-token
+    /// cell.
+    #[test]
+    fn a_rigid_mesh_instance_cancels_its_bone() {
+        let ass = AssFile::from_render_model(&rigid_on_a_turned_bone()).expect("ass");
+        let arm = ass.instances.iter().position(|i| i.name == "arm").expect("the arm bone") as i32;
+        let mesh = ass.instances.iter().find(|i| i.object_index >= 0).expect("the mesh instance");
+        assert_eq!(mesh.parent_id, arm, "unweighted vertices bind to the rigid node");
+        let world = |index: i32| {
+            let mut chain = Vec::new();
+            let mut at = index;
+            while at >= 0 {
+                let inst = &ass.instances[at as usize];
+                chain.push(RealOrientation { rotation: inst.local_rotation, translation: inst.local_translation, scale: inst.local_scale });
+                at = inst.parent_id;
+            }
+            chain.into_iter().rev().fold(RealOrientation::IDENTITY, RealOrientation::multiply)
+        };
+        let pivot = RealOrientation { rotation: mesh.pivot_rotation, translation: mesh.pivot_translation, scale: mesh.pivot_scale };
+        let placed = world(mesh.parent_id).multiply(pivot);
+        assert!(!placed.moves(1e-3), "the bone is not cancelled: {placed:?}");
+        assert!(world(mesh.parent_id).moves(1e-3), "the fixture's bone must move");
+        assert_eq!(ass.materials[0].material_name, "base body");
+    }
+
     /// A mirrored basis comes out as a proper rotation with the mirror in a
     /// negative scale.
     #[test]
@@ -2473,6 +2582,7 @@ mod tests {
             let block = root.field("instance placements").and_then(|f| f.as_block()).expect("placements");
             (0..block.len())
                 .map(|i| block.element(i).and_then(|p| p.read_string_id("name")).unwrap_or_default())
+                .map(|name| format!("({}) {name}", crate::geometry::INSTANCE_MESH_CELL))
                 .collect()
         };
         assert!(placement_names.len() > 1, "the helmet places more than one piece");

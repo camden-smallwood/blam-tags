@@ -123,7 +123,7 @@ fn box_ass() -> AssFile {
         header_machine: "test".into(),
         materials: vec![AssMaterial {
             name: "box_mat".into(),
-            lightmap_variant: String::new(),
+            material_name: String::new(),
             bm_strings: Vec::new(),
         }],
         objects: vec![AssObject {
@@ -453,7 +453,7 @@ fn a_refused_portal_stays_in_the_not_written_report() {
     let mut ass = box_ass();
     ass.materials.push(AssMaterial {
         name: "+portal".into(),
-        lightmap_variant: String::new(),
+        material_name: String::new(),
         bm_strings: Vec::new(),
     });
     let corner = |x: f32| AssVertex {

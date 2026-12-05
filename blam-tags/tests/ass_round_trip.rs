@@ -33,7 +33,7 @@ fn differ(a: &AssFile, b: &AssFile) -> Option<String> {
         if x.name != y.name {
             return Some(format!("material {i} name {:?} against {:?}", x.name, y.name));
         }
-        if x.lightmap_variant != y.lightmap_variant {
+        if x.material_name != y.material_name {
             return Some(format!("material {i} lightmap variant"));
         }
         if x.bm_strings != y.bm_strings {

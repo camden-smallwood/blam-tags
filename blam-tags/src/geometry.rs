@@ -41,6 +41,13 @@ pub(crate) const SCALE: f32 = 100.0;
 /// The inverse: JMS / ASS centimeters → world units, for the importers.
 pub const JMS_TO_WORLD: f32 = 1.0 / SCALE;
 
+/// The `"<permutation> <region>"` cell the exporters give a render model's
+/// instance mesh. No region or permutation names that mesh in the tag
+/// (`instance mesh index` is outside every region), so the cell it was
+/// authored in is lost; tool's material-name parser needs two tokens
+/// (`sub_14010FE80`), and `default default` is its legacy single-region cell.
+pub(crate) const INSTANCE_MESH_CELL: &str = "default default";
+
 //================================================================================
 // Per-mesh vertex limits
 //================================================================================
