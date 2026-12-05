@@ -2226,14 +2226,12 @@ mod tests {
 
     #[test]
     fn a_gltf_reads_an_external_bin_beside_it() {
-        let dir = std::env::temp_dir().join(format!("blam_tags_gltf_external_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_kits::TempDir::new("blam_tags_gltf_external");
         let points = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let bin = triangle_bytes(points);
         std::fs::write(dir.join("mesh data.bin"), &bin).unwrap();
         let doc = triangle_doc_with_buffer(Some("mesh%20data.bin"), bin.len());
-        let result = jms_from_gltf(&serde_json::to_vec(&doc).unwrap(), Some(&dir), &GltfOptions::default());
-        let _ = std::fs::remove_dir_all(&dir);
+        let result = jms_from_gltf(&serde_json::to_vec(&doc).unwrap(), Some(&*dir), &GltfOptions::default());
         let jms = result.unwrap();
         assert!((jms.vertices[1].position.x - 4.0).abs() < 1e-6, "{:?}", jms.vertices[1].position);
         assert!((jms.vertices[2].position.z - 1.0).abs() < 1e-6, "{:?}", jms.vertices[2].position);

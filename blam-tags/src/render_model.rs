@@ -3682,12 +3682,7 @@ mod tests {
         assert_eq!(named.len(), 2);
     }
 
-    /// A kit's `tags` directory from its env var (the kit root or its `tags`).
-    fn kit_tags(env_var: &str) -> Option<std::path::PathBuf> {
-        let path = std::path::PathBuf::from(std::env::var(env_var).ok()?);
-        let tags = path.join("tags");
-        Some(if tags.is_dir() { tags } else { path })
-    }
+    use crate::test_kits::kit_tags;
 
     fn read_kit_tag(tags: &std::path::Path, game: &str, relative: &str, group: &str) -> TagFile {
         let path = tags.join(relative);

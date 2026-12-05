@@ -2394,8 +2394,7 @@ mod tests {
     /// A cached layout is rebuilt once its definition changes on disk.
     #[test]
     fn an_edited_definition_is_not_served_from_the_layout_cache() {
-        let dir = std::env::temp_dir().join(format!("blam_layout_cache_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_kits::TempDir::new("blam_layout_cache");
         let source = std::fs::read_to_string(crate::test_kits::definition("haloce_mcc/color_table.json")).unwrap();
         std::fs::copy(crate::test_kits::definition("haloce_mcc/_meta.json"), dir.join("_meta.json")).unwrap();
         let path = dir.join("color_table.json");
@@ -2404,7 +2403,6 @@ mod tests {
         let (_, before) = TagLayout::from_json_with_meta(&path).unwrap();
         std::fs::write(&path, source.replacen("\"version\": 1,", "\"version\": 22,", 1)).unwrap();
         let (_, after) = TagLayout::from_json_with_meta(&path).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(before.version, 1);
         assert_eq!(after.version, 22, "the edit (and its size change) is seen");

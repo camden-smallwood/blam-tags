@@ -173,15 +173,7 @@ fn halo_ce_collision_triangles_name_a_region_the_file_lists() {
     assert_eq!(collision.regions, [super::collision::CE_UNNAMED_REGION]);
 }
 
-/// A kit's tags folder from the environment variable `var` (a kit root,
-/// or its `tags` folder), or `None` with a note that the test skipped.
-fn kit_tags(var: &str) -> Option<std::path::PathBuf> {
-    let Some(root) = std::env::var_os(var).map(std::path::PathBuf::from) else {
-        eprintln!("skipping: set {var}");
-        return None;
-    };
-    Some(if root.join("tags").is_dir() { root.join("tags") } else { root })
-}
+use crate::test_kits::kit_tags;
 
 /// Every sphere of a shipped Halo 3 physics_model exports with the radius its
 /// `sphere shape` holds and the centre its `translate shape` holds, not as a
