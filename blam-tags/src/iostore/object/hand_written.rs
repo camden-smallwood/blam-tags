@@ -1536,7 +1536,7 @@ fn f64_bits_eq(a: &[f64], b: &[f64]) -> bool {
 }
 
 impl HandWritten {
-    /// Whether `name` is a struct [`HandWritten::read`] decodes to this
+    /// Whether `name` is a struct `HandWritten::read` decodes to this
     /// variant, so the value can be written under it.
     ///
     /// Mirrors the name arms of `read` (and `Text`, which the property layer

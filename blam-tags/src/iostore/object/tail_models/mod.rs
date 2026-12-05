@@ -92,7 +92,7 @@
 //! `USceneComponent` writes its baked bounds only when `bComputeBoundsOnceForGame`
 //! is set on the live object, so the tail cannot be written without the property
 //! block — the two are not independent, and any tail model has to take the block
-//! as an input. See [`scene_component_writes_bounds`] for how far the block alone
+//! as an input. See `scene_component_writes_bounds` for how far the block alone
 //! can answer that.
 
 use anyhow::{Context, Result, bail};
