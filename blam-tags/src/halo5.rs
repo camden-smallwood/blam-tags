@@ -576,13 +576,20 @@ impl NativeTag {
     }
     pub(crate) fn write(&self, tag: &TagFile) -> std::io::Result<Vec<u8>> {
         let mut output = self.bytes.clone();
-        self.patch(tag.root(), &mut String::new(), &mut output)
+        self.patch(tag.root(), &mut String::new(), Some(output.as_mut_slice()))
             .map_err(std::io::Error::other)?;
         Ok(output)
     }
-    /// Write `value`'s bound fields over `output`; `path` is `value`'s own
-    /// binding path, extended and truncated back in place as the walk goes.
-    fn patch(&self, value: TagStruct<'_>, path: &mut String, output: &mut [u8]) -> Result<()> {
+    /// What [`Self::write`] would refuse, found by the same walk without
+    /// copying or patching the native bytes.
+    pub(crate) fn check(&self, tag: &TagFile) -> std::io::Result<()> {
+        self.patch(tag.root(), &mut String::new(), None).map_err(std::io::Error::other)
+    }
+    /// Write `value`'s bound fields over `output`, or with `None` only check
+    /// that they can be; `path` is `value`'s own binding path, extended and
+    /// truncated back in place as the walk goes. `output` is always a copy of
+    /// the native bytes, so their length bounds every region.
+    fn patch(&self, value: TagStruct<'_>, path: &mut String, mut output: Option<&mut [u8]>) -> Result<()> {
         let prefix_len = path.len();
         for f in value.fields_all() {
             path.truncate(prefix_len);
@@ -599,8 +606,10 @@ impl NativeTag {
                             data.len() == *len,
                             "Halo 5 data resizing requires rebuilding native relocations"
                         );
-                        let region = range(b.offset, *len, output.len())?;
-                        output[region].copy_from_slice(data);
+                        let region = range(b.offset, *len, self.bytes.len())?;
+                        if let Some(output) = output.as_deref_mut() {
+                            output[region].copy_from_slice(data);
+                        }
                     }
                     BindingKind::Reference(original) => {
                         let Some(TagFieldData::TagReference(r)) = f.value() else {
@@ -640,28 +649,29 @@ impl NativeTag {
                         let width = f.definition().wire_width() as usize;
                         if width > 0 {
                             ensure!(width == b.size, "field width changed");
-                            let region = range(b.offset, width, output.len())?;
-                            output[region].copy_from_slice(
-                                &value.raw()[range(off, width, value.raw().len())?],
-                            );
+                            let region = range(b.offset, width, self.bytes.len())?;
+                            let source = &value.raw()[range(off, width, value.raw().len())?];
+                            if let Some(output) = output.as_deref_mut() {
+                                output[region].copy_from_slice(source);
+                            }
                         }
                     }
                 }
             }
             if let Some(child) = f.as_struct() {
-                self.patch(child, path, output)?;
+                self.patch(child, path, output.as_deref_mut())?;
             } else if let Some(block) = f.as_block() {
                 let field_len = path.len();
                 for (i, child) in block.iter().enumerate() {
                     push_element_segment(path, i);
-                    self.patch(child, path, output)?;
+                    self.patch(child, path, output.as_deref_mut())?;
                     path.truncate(field_len);
                 }
             } else if let Some(array) = f.as_array() {
                 let field_len = path.len();
                 for (i, child) in array.iter().enumerate() {
                     push_element_segment(path, i);
-                    self.patch(child, path, output)?;
+                    self.patch(child, path, output.as_deref_mut())?;
                     path.truncate(field_len);
                 }
             }
@@ -1047,6 +1057,7 @@ mod tests {
     fn a_cloned_halo5_tag_shares_its_native_file() {
         let (bytes, layout, group) = bitmap_with_one_image();
         let tag = read_halo5_tag_file(&bytes, layout, group).unwrap();
+        assert!(tag.check_writable().is_ok(), "an untouched Halo 5 tag writes");
         let copy = tag.clone();
         let (TagContainer::Halo5(original), TagContainer::Halo5(cloned)) = (&tag.container, &copy.container) else {
             panic!("a Halo 5 tag has a Halo 5 container");
@@ -1075,6 +1086,8 @@ mod tests {
             panic!("a Halo 5 resource edit was written without its payload");
         };
         assert!(error.to_string().contains("resource"), "{error}");
+        let checked = tag.check_writable().expect_err("the check refuses what the save refuses");
+        assert_eq!(checked.to_string(), error.to_string());
     }
 
     #[test]

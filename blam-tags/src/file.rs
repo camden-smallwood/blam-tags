@@ -678,6 +678,28 @@ impl TagFile {
         None
     }
 
+    /// Whether [`TagFile::write_to_bytes`] would succeed, asked without
+    /// serializing the tag: `Ok` exactly when it would, otherwise the error it
+    /// would return.
+    ///
+    /// The refusals are the encoder's own: a big-endian MCC tag (the MCC
+    /// writer emits little-endian chunks only), and a Halo 5 tag edited in a
+    /// way its native file cannot take (a block or data field resized, a
+    /// reference, string id or resource changed). Classic tags always encode.
+    /// This is about the bytes, not about saving: a tag from a monolithic build
+    /// encodes but is never saved, which [`TagFile::unsaveable_reason`]
+    /// answers.
+    pub fn check_writable(&self) -> std::io::Result<()> {
+        #[cfg(feature = "halo5")]
+        if let TagContainer::Halo5(native) = &self.container {
+            return native.check(self);
+        }
+        if matches!(self.container, TagContainer::Classic { .. }) {
+            return Ok(());
+        }
+        self.refuse_big_endian()
+    }
+
     /// Serialize this tag to a `Vec<u8>`. Mirrors [`TagFile::write`];
     /// useful for fuzzing roundtrips and in-memory tag pipelines.
     pub fn write_to_bytes(&self) -> std::io::Result<Vec<u8>> {
@@ -1059,9 +1081,13 @@ mod big_endian_write {
         let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json"))
             .expect("a new Halo 3 tag");
         assert!(tag.write_to_bytes().is_ok(), "a little-endian tag writes");
+        assert!(tag.check_writable().is_ok(), "the check agrees a little-endian tag writes");
         tag.endian = Endian::Be;
         let error = tag.write_to_bytes().expect_err("a big-endian MCC tag is refused");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let checked = tag.check_writable().expect_err("the check refuses what the encoder refuses");
+        assert_eq!(checked.kind(), error.kind());
+        assert_eq!(checked.to_string(), error.to_string());
     }
 
     /// The refusal has to cover the atomic path too, because that is the one the
