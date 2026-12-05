@@ -64,6 +64,9 @@ use std::rc::Rc;
 
 use serde_json::Value;
 
+use crate::io::Endian;
+use crate::io::slice;
+
 use crate::jms::{JmsFile, JmsMarker, JmsMaterial, JmsNode, JmsTriangle, JmsVertex};
 use crate::math::{RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
 
@@ -184,27 +187,30 @@ const SUPPORTED_REQUIRED_EXTENSIONS: &[&str] = &["KHR_mesh_quantization"];
 impl Document {
     fn load(bytes: &[u8], base_dir: Option<&Path>) -> R<Self> {
         // GLB: 'glTF', version, total length, then length-tagged chunks.
-        let (json_bytes, glb_bin) = if bytes.len() >= 12 && &bytes[0..4] == b"glTF" {
-            let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let (json_bytes, glb_bin) = if bytes.len() >= 12 && slice::bytes(bytes, 0, 4) == Ok(b"glTF") {
+            let version = slice::u32_at(bytes, 4, Endian::Le).map_err(|_| bad("GLB header cut short"))?;
             if version != 2 {
                 return Err(GltfError::Unsupported(format!("GLB version {version}, expected 2")));
             }
             let mut json = None;
             let mut bin = None;
             let mut at = 12usize;
-            while at + 8 <= bytes.len() {
-                let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-                let kind = &bytes[at + 4..at + 8];
+            // A chunk header: its length and its kind.
+            while let (Ok(len), Ok(kind)) = (slice::u32_at(bytes, at, Endian::Le), slice::bytes(bytes, at + 4, 4)) {
                 let start = at + 8;
-                let end = start.checked_add(len).ok_or_else(|| bad("GLB chunk overflows"))?;
-                if end > bytes.len() {
-                    return Err(bad("GLB chunk runs past end of file"));
-                }
+                let content = slice::bytes(bytes, start, len as usize).map_err(|_| {
+                    if start.checked_add(len as usize).is_none() {
+                        bad("GLB chunk overflows")
+                    } else {
+                        bad("GLB chunk runs past end of file")
+                    }
+                })?;
                 match kind {
-                    b"JSON" => json = Some(bytes[start..end].to_vec()),
-                    b"BIN\0" => bin = Some(Rc::<[u8]>::from(&bytes[start..end])),
+                    b"JSON" => json = Some(content.to_vec()),
+                    b"BIN\0" => bin = Some(Rc::<[u8]>::from(content)),
                     _ => {} // unknown chunks are skippable by spec
                 }
+                let end = start + content.len();
                 at = end + (4 - end % 4) % 4;
             }
             (json.ok_or_else(|| bad("GLB has no JSON chunk"))?, bin)
@@ -308,9 +314,8 @@ impl Document {
             let at = base + i * stride;
             for (c, slot) in row.iter_mut().enumerate().take(comps) {
                 let o = at + c * size;
-                let raw = data
-                    .get(o..o + size)
-                    .ok_or_else(|| bad(format!("accessor {index} reads past its buffer view")))?;
+                let raw = slice::bytes(data, o, size)
+                    .map_err(|_| bad(format!("accessor {index} reads past its buffer view")))?;
                 *slot = decode_component(ctype, raw, normalized)?;
             }
         }
@@ -340,15 +345,15 @@ impl Document {
             let at = base + i * stride;
             for c in 0..comps {
                 let o = at + c * size;
-                let raw = data
-                    .get(o..o + size)
-                    .ok_or_else(|| bad(format!("accessor {index} reads past its buffer view")))?;
+                let raw = slice::bytes(data, o, size)
+                    .map_err(|_| bad(format!("accessor {index} reads past its buffer view")))?;
+                let short = |_| bad(format!("accessor {index} reads past its buffer view"));
                 out[i * comps + c] = match ctype {
-                    5120 => i8::from_le_bytes([raw[0]]).max(0) as u32,
-                    5121 => raw[0] as u32,
-                    5122 => i16::from_le_bytes([raw[0], raw[1]]).max(0) as u32,
-                    5123 => u16::from_le_bytes([raw[0], raw[1]]) as u32,
-                    5125 => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                    5120 => (slice::u8_at(raw, 0).map_err(short)? as i8).max(0) as u32,
+                    5121 => slice::u8_at(raw, 0).map_err(short)? as u32,
+                    5122 => slice::i16_at(raw, 0, Endian::Le).map_err(short)?.max(0) as u32,
+                    5123 => slice::u16_at(raw, 0, Endian::Le).map_err(short)? as u32,
+                    5125 => slice::u32_at(raw, 0, Endian::Le).map_err(short)?,
                     other => return Err(bad(format!("componentType {other} is not an integer"))),
                 };
             }
@@ -452,25 +457,26 @@ fn component_size(ctype: u32) -> R<usize> {
 }
 
 fn decode_component(ctype: u32, raw: &[u8], normalized: bool) -> R<f32> {
+    let short = |_| bad("accessor component cut short");
     Ok(match ctype {
-        5126 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        5126 => slice::f32_at(raw, 0, Endian::Le).map_err(short)?,
         5121 => {
-            let v = raw[0] as f32;
+            let v = slice::u8_at(raw, 0).map_err(short)? as f32;
             if normalized { v / 255.0 } else { v }
         }
         5120 => {
-            let v = i8::from_le_bytes([raw[0]]) as f32;
+            let v = slice::u8_at(raw, 0).map_err(short)? as i8 as f32;
             if normalized { (v / 127.0).max(-1.0) } else { v }
         }
         5123 => {
-            let v = u16::from_le_bytes([raw[0], raw[1]]) as f32;
+            let v = slice::u16_at(raw, 0, Endian::Le).map_err(short)? as f32;
             if normalized { v / 65535.0 } else { v }
         }
         5122 => {
-            let v = i16::from_le_bytes([raw[0], raw[1]]) as f32;
+            let v = slice::i16_at(raw, 0, Endian::Le).map_err(short)? as f32;
             if normalized { (v / 32767.0).max(-1.0) } else { v }
         }
-        5125 => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f32,
+        5125 => slice::u32_at(raw, 0, Endian::Le).map_err(short)? as f32,
         other => return Err(bad(format!("unknown componentType {other}"))),
     })
 }
@@ -1231,9 +1237,8 @@ impl Document {
             let at = base + i * stride;
             for c in 0..comps {
                 let o = at + c * size;
-                let raw = data
-                    .get(o..o + size)
-                    .ok_or_else(|| bad(format!("accessor {index} reads past its buffer view")))?;
+                let raw = slice::bytes(data, o, size)
+                    .map_err(|_| bad(format!("accessor {index} reads past its buffer view")))?;
                 out[i * comps + c] = decode_component(ctype, raw, false)?;
             }
         }
@@ -1436,6 +1441,31 @@ mod tests {
             "buffers": [{"byteLength": bin.len(), "uri": format!("data:application/octet-stream;base64,{b64}")}]
         });
         serde_json::to_vec(&doc).unwrap()
+    }
+
+    /// The one-triangle glTF as a GLB: header, then its JSON as one chunk
+    /// (padded to four bytes) and nothing else.
+    fn one_triangle_glb() -> Vec<u8> {
+        let mut json = one_triangle([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut glb = b"glTF".to_vec();
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(12 + 8 + json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json);
+        glb
+    }
+
+    /// A GLB cut at any length is refused, never read past its end.
+    #[test]
+    fn a_glb_cut_at_any_length_is_refused() {
+        let glb = one_triangle_glb();
+        let opts = GltfOptions::default();
+        assert_eq!(jms_from_gltf(&glb, None, &opts).unwrap().triangles.len(), 1);
+        for length in 0..glb.len() {
+            assert!(jms_from_gltf(&glb[..length], None, &opts).is_err(), "cut to {length}");
+        }
     }
 
     /// Every other importer in this crate flips V coming in, because glTF puts
