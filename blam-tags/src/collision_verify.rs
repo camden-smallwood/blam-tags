@@ -406,6 +406,95 @@ pub fn dangling_leaf_refs(bsp: &crate::TagStruct<'_>) -> Option<(usize, usize, u
     Some((dangling, worst, d.leaf_surfaces.len()))
 }
 
+/// One collision BSP read out of a tag for checking, by this module's own
+/// decoder rather than the writer's packer, so it cannot agree with a
+/// wrong layout the writer shares. [`decode_bsp`] makes one.
+pub struct DecodedBsp(Decoded);
+
+/// Why a surface cannot be reached through its BSP, as [`DecodedBsp::reach`]
+/// finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreached {
+    /// Its edge ring does not close (see [`DecodedBsp::ring`]).
+    OpenRing,
+    /// Its plane index names no plane, so it has no back to stand behind.
+    NoPlane,
+    /// The descent from just behind it reached no leaf.
+    NoLeaf,
+    /// The descent reached a leaf past the end of the leaf block.
+    LeafPastBlock { leaf: usize },
+    /// The descent reached a leaf whose references do not name it.
+    NotIndexed { leaf: usize },
+}
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OpenRing => write!(f, "its edge ring does not close"),
+            Self::NoPlane => write!(f, "its plane is past the planes written"),
+            Self::NoLeaf => write!(f, "descends to nothing"),
+            Self::LeafPastBlock { leaf } => write!(f, "descends to leaf {leaf}, past the leaves written"),
+            Self::NotIndexed { leaf } => write!(f, "is not in leaf {leaf}"),
+        }
+    }
+}
+
+/// Decode a BSP-shaped struct (see [`test_collision_bsp`] for where each
+/// group keeps one), or `None` when a block it needs is missing or its
+/// nodes are in a layout this module does not decode.
+pub fn decode_bsp(bsp: &crate::TagStruct<'_>) -> Option<DecodedBsp> {
+    decode(bsp).map(DecodedBsp)
+}
+
+impl DecodedBsp {
+    /// How many bsp3d nodes the tree has.
+    pub fn node_count(&self) -> usize {
+        self.0.nodes.len()
+    }
+
+    /// How many surfaces the BSP has.
+    pub fn surface_count(&self) -> usize {
+        self.0.rings.len()
+    }
+
+    /// The deepest root-to-leaf path ([`bsp3d_depth`]).
+    pub fn depth(&self) -> usize {
+        self.0.max_depth
+    }
+
+    /// Surface `surface`'s vertex ring, walked through the winged edges;
+    /// empty when the ring is broken or does not close within 64 steps.
+    pub fn ring(&self, surface: usize) -> &[u32] {
+        self.0.rings.get(surface).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the runtime can reach `surface`: descending the tree from a
+    /// point just behind its face, at its ring's centre, must land in a
+    /// leaf whose bsp2d references name it.
+    pub fn reach(&self, surface: usize) -> Result<(), Unreached> {
+        let d = &self.0;
+        let poly = *d.polys.get(surface).ok_or(Unreached::OpenRing)?;
+        if poly.count == 0 {
+            return Err(Unreached::OpenRing);
+        }
+        if !poly.tag_plane {
+            return Err(Unreached::NoPlane);
+        }
+        let ring = &d.flat[poly.first as usize..][..poly.count as usize];
+        let mut centre = [0.0f32; 3];
+        for p in ring {
+            for k in 0..3 {
+                centre[k] += p[k];
+            }
+        }
+        let n = poly.count as f32;
+        let behind = |k: usize| centre[k] / n - poly.normal[k] * 1e-4;
+        let leaf = flagged(descend_point(d, [behind(0), behind(1), behind(2)])).ok_or(Unreached::NoLeaf)?;
+        let surfaces = d.leaf_surfaces.get(leaf).ok_or(Unreached::LeafPastBlock { leaf })?;
+        if surfaces.contains(&(surface as u32)) { Ok(()) } else { Err(Unreached::NotIndexed { leaf }) }
+    }
+}
+
 /// Check one BSP-shaped struct.
 ///
 /// A `collision_model` wraps each in a `bsp` struct under
@@ -1588,5 +1677,29 @@ mod tests {
         assert_eq!(report.unreachable_surfaces, 1, "{report:#?}");
         // Both floors were aimed at: the unreachable count is out of two.
         assert_eq!(report.surfaces_aimed, 2, "{report:#?}");
+    }
+
+    /// A surface is reached when the descent from just behind it lands in a
+    /// leaf that names it, and not when the leaf names another, the
+    /// descent ends nowhere, its plane is missing or its ring is open.
+    #[test]
+    fn a_surface_is_reached_only_through_a_leaf_that_names_it() {
+        let both = DecodedBsp(floors(&[300.0, 301.0], vec![0, 1], BOTH_LEAF_0));
+        assert_eq!((both.reach(0), both.reach(1)), (Ok(()), Ok(())));
+        let roof = DecodedBsp(floors(&[300.0, 301.0], vec![1], BOTH_LEAF_0));
+        assert_eq!(roof.reach(0), Err(Unreached::NotIndexed { leaf: 0 }));
+        assert_eq!(roof.reach(1), Ok(()));
+        // The root names itself as both children: no leaf.
+        assert_eq!(DecodedBsp(floors(&[300.0], vec![0], 0)).reach(0), Err(Unreached::NoLeaf));
+        let mut no_leaves = floors(&[300.0], vec![0], BOTH_LEAF_0);
+        no_leaves.leaf_surfaces.clear();
+        assert_eq!(DecodedBsp(no_leaves).reach(0), Err(Unreached::LeafPastBlock { leaf: 0 }));
+        let mut no_plane = floors(&[300.0], vec![0], BOTH_LEAF_0);
+        no_plane.polys[0].tag_plane = false;
+        assert_eq!(DecodedBsp(no_plane).reach(0), Err(Unreached::NoPlane));
+        let mut open = floors(&[300.0], vec![0], BOTH_LEAF_0);
+        open.polys[0].count = 0;
+        assert_eq!(DecodedBsp(open).reach(0), Err(Unreached::OpenRing));
+        assert_eq!(both.reach(2), Err(Unreached::OpenRing), "a surface past the block");
     }
 }
