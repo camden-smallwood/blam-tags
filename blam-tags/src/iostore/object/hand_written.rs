@@ -671,7 +671,7 @@ pub enum TimeWarpVariant {
     /// A `uint8 EMovieSceneTimeWarpType` and that type's payload: `Custom`
     /// writes an object reference, `FixedPlayRate` nothing at all, and the rest
     /// an ordinary block for their own small struct.
-    Typed { kind: u8, object: Option<i32>, payload: Option<PropertyBlock> },
+    Typed { kind: TimeWarpType, object: Option<i32>, payload: Option<PropertyBlock> },
 }
 
 impl TimeWarpVariant {
@@ -679,25 +679,79 @@ impl TimeWarpVariant {
     /// by its kind; `None` for a literal or a kind that writes no block.
     pub fn payload_struct(&self) -> Option<&'static str> {
         match self {
-            TimeWarpVariant::Typed { kind, .. } => time_warp_struct(*kind),
+            TimeWarpVariant::Typed { kind, .. } => kind.payload_struct(),
             TimeWarpVariant::Literal(_) => Option::None,
         }
     }
 }
 
-/// The small struct an `EMovieSceneTimeWarpType` writes as its payload, for
-/// the kinds that write one (`Custom` writes an object reference instead, and
-/// `FixedPlayRate` nothing).
-fn time_warp_struct(kind: u8) -> Option<&'static str> {
-    Some(match kind {
-        2 => "MovieSceneTimeWarpFixedFrame",
-        3 => "FrameRate",
-        4 => "MovieSceneTimeWarpLoop",
-        5 => "MovieSceneTimeWarpClamp",
-        6 => "MovieSceneTimeWarpLoopFloat",
-        7 => "MovieSceneTimeWarpClampFloat",
-        _ => return Option::None,
-    })
+/// `EMovieSceneTimeWarpType` (MovieSceneTimeWarpVariant.h), the byte that
+/// picks a typed time-warp variant's payload.
+///
+/// `Unknown` keeps a byte the engine doesn't define (it supports at most
+/// eight), so a value still carries what was read; [`Self::from_u8`] only
+/// produces it for bytes 8 and up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeWarpType {
+    FixedPlayRate,
+    Custom,
+    FixedTime,
+    FrameRate,
+    Loop,
+    Clamp,
+    LoopFloat,
+    ClampFloat,
+    Unknown(u8),
+}
+
+impl TimeWarpType {
+    /// The type a kind byte names.
+    pub fn from_u8(value: u8) -> Self {
+        use TimeWarpType::*;
+        match value {
+            0 => FixedPlayRate,
+            1 => Custom,
+            2 => FixedTime,
+            3 => FrameRate,
+            4 => Loop,
+            5 => Clamp,
+            6 => LoopFloat,
+            7 => ClampFloat,
+            other => Unknown(other),
+        }
+    }
+
+    /// The byte the writer emits.
+    pub fn to_u8(self) -> u8 {
+        use TimeWarpType::*;
+        match self {
+            FixedPlayRate => 0,
+            Custom => 1,
+            FixedTime => 2,
+            FrameRate => 3,
+            Loop => 4,
+            Clamp => 5,
+            LoopFloat => 6,
+            ClampFloat => 7,
+            Unknown(other) => other,
+        }
+    }
+
+    /// The small struct this type writes as its payload, for the types that
+    /// write one (`Custom` writes an object reference instead, and
+    /// `FixedPlayRate` nothing).
+    pub fn payload_struct(self) -> Option<&'static str> {
+        use TimeWarpType::*;
+        Some(match self {
+            FixedTime => "MovieSceneTimeWarpFixedFrame",
+            FrameRate => "FrameRate",
+            Loop => "MovieSceneTimeWarpLoop",
+            Clamp => "MovieSceneTimeWarpClamp",
+            LoopFloat => "MovieSceneTimeWarpLoopFloat",
+            ClampFloat => "MovieSceneTimeWarpClampFloat",
+            FixedPlayRate | Custom | Unknown(_) => return Option::None,
+        })
+    }
 }
 
 /// The payload struct a universal-object-locator fragment type serializes, by
@@ -849,6 +903,42 @@ pub enum TextHistory {
     /// bytes are read back by a generator registered at runtime, so the engine
     /// itself keeps them as a `TArray<uint8>`.
     TextGenerator { generator_type_id: FName, contents: Option<Vec<u8>> },
+}
+
+/// `EFormatArgumentType` (Text.h), the byte that leads a format argument.
+/// [`TextFormatArgument`] carries the type as its variant; this names the
+/// values its reader and writer compare the byte with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i8)]
+enum FormatArgumentType {
+    Int = 0,
+    UInt = 1,
+    Float = 2,
+    Double = 3,
+    Text = 4,
+    Gender = 5,
+}
+
+impl FormatArgumentType {
+    /// The type an argument byte names, or `None` for one the engine doesn't
+    /// define.
+    fn from_i8(value: i8) -> Option<Self> {
+        use FormatArgumentType::*;
+        Some(match value {
+            0 => Int,
+            1 => UInt,
+            2 => Float,
+            3 => Double,
+            4 => Text,
+            5 => Gender,
+            _ => return Option::None,
+        })
+    }
+
+    /// The byte the writer emits.
+    fn byte(self) -> u8 {
+        self as i8 as u8
+    }
 }
 
 /// `FFormatArgumentValue`.
@@ -1107,40 +1197,44 @@ impl ShaderValueType {
 impl TextFormatArgument {
     fn read(r: &mut Reader, depth: Depth) -> Result<Self> {
         let ty = r.u8()? as i8;
-        Ok(match ty {
-            0 => TextFormatArgument::Int(r.u64()? as i64),
-            1 => TextFormatArgument::UInt(r.u64()?),
-            2 => TextFormatArgument::Float(r.f32()?),
-            3 => TextFormatArgument::Double(r.f64()?),
-            4 => TextFormatArgument::Text(Box::new(TextValue::read(r, depth.enter("FText")?)?)),
-            5 => TextFormatArgument::Gender(r.u64()?),
-            other => anyhow::bail!("FText format argument type {other} not modeled (@ {})", r.o - 1),
+        let Some(kind) = FormatArgumentType::from_i8(ty) else {
+            anyhow::bail!("FText format argument type {ty} not modeled (@ {})", r.o - 1);
+        };
+        Ok(match kind {
+            FormatArgumentType::Int => TextFormatArgument::Int(r.u64()? as i64),
+            FormatArgumentType::UInt => TextFormatArgument::UInt(r.u64()?),
+            FormatArgumentType::Float => TextFormatArgument::Float(r.f32()?),
+            FormatArgumentType::Double => TextFormatArgument::Double(r.f64()?),
+            FormatArgumentType::Text => {
+                TextFormatArgument::Text(Box::new(TextValue::read(r, depth.enter("FText")?)?))
+            }
+            FormatArgumentType::Gender => TextFormatArgument::Gender(r.u64()?),
         })
     }
     fn write(&self, ar: &mut impl Put) -> Result<()> {
         match self {
             TextFormatArgument::Int(v) => {
-                ar.put_u8(0)?;
+                ar.put_u8(FormatArgumentType::Int.byte())?;
                 ar.put_u64(*v as u64)
             }
             TextFormatArgument::UInt(v) => {
-                ar.put_u8(1)?;
+                ar.put_u8(FormatArgumentType::UInt.byte())?;
                 ar.put_u64(*v)
             }
             TextFormatArgument::Float(v) => {
-                ar.put_u8(2)?;
+                ar.put_u8(FormatArgumentType::Float.byte())?;
                 ar.put_f32(*v)
             }
             TextFormatArgument::Double(v) => {
-                ar.put_u8(3)?;
+                ar.put_u8(FormatArgumentType::Double.byte())?;
                 ar.put_f64(*v)
             }
             TextFormatArgument::Text(t) => {
-                ar.put_u8(4)?;
+                ar.put_u8(FormatArgumentType::Text.byte())?;
                 t.write(ar)
             }
             TextFormatArgument::Gender(v) => {
-                ar.put_u8(5)?;
+                ar.put_u8(FormatArgumentType::Gender.byte())?;
                 ar.put_u64(*v)
             }
         }
@@ -1153,14 +1247,18 @@ impl TextFormatArgument {
     /// either with the eight-byte value codec loses the stream's position.
     fn read_data(r: &mut Reader, depth: Depth) -> Result<Self> {
         let ty = r.u8()? as i8;
-        Ok(match ty {
-            0 => TextFormatArgument::Int(r.u64()? as i64),
-            1 => TextFormatArgument::UInt(0),
-            2 => TextFormatArgument::Float(r.f32()?),
-            3 => TextFormatArgument::Double(r.f64()?),
-            4 => TextFormatArgument::Text(Box::new(TextValue::read(r, depth.enter("FText")?)?)),
-            5 => TextFormatArgument::Gender(u64::from(r.u8()?)),
-            other => anyhow::bail!("FText format argument type {other} not modeled (@ {})", r.o - 1),
+        let Some(kind) = FormatArgumentType::from_i8(ty) else {
+            anyhow::bail!("FText format argument type {ty} not modeled (@ {})", r.o - 1);
+        };
+        Ok(match kind {
+            FormatArgumentType::Int => TextFormatArgument::Int(r.u64()? as i64),
+            FormatArgumentType::UInt => TextFormatArgument::UInt(0),
+            FormatArgumentType::Float => TextFormatArgument::Float(r.f32()?),
+            FormatArgumentType::Double => TextFormatArgument::Double(r.f64()?),
+            FormatArgumentType::Text => {
+                TextFormatArgument::Text(Box::new(TextValue::read(r, depth.enter("FText")?)?))
+            }
+            FormatArgumentType::Gender => TextFormatArgument::Gender(u64::from(r.u8()?)),
         })
     }
     /// Write in the `FFormatArgumentData` encoding (see [`Self::read_data`]).
@@ -1174,13 +1272,13 @@ impl TextFormatArgument {
                          the engine writes no value for that type"
                     );
                 }
-                ar.put_u8(1)
+                ar.put_u8(FormatArgumentType::UInt.byte())
             }
             TextFormatArgument::Gender(v) => {
                 let Ok(byte) = u8::try_from(*v) else {
                     anyhow::bail!("gender argument {v} does not fit the one byte ArgumentDataFormat stores");
                 };
-                ar.put_u8(5)?;
+                ar.put_u8(FormatArgumentType::Gender.byte())?;
                 ar.put_u8(byte)
             }
             other => other.write(ar),
@@ -1829,13 +1927,13 @@ impl HandWritten {
                 if r.u32()? != 0 {
                     TimeWarpVariant::Literal(f64::from_bits(r.u64()?))
                 } else {
-                    let kind = r.u8()?;
+                    let kind = TimeWarpType::from_u8(r.u8()?);
                     let (object, payload) = match kind {
-                        0 => (Option::None, Option::None),
-                        1 => (Some(r.i32()?), Option::None),
+                        TimeWarpType::FixedPlayRate => (Option::None, Option::None),
+                        TimeWarpType::Custom => (Some(r.i32()?), Option::None),
                         _ => {
-                            let Some(s) = time_warp_struct(kind) else {
-                                anyhow::bail!("unknown EMovieSceneTimeWarpType {kind}");
+                            let Some(s) = kind.payload_struct() else {
+                                anyhow::bail!("unknown EMovieSceneTimeWarpType {}", kind.to_u8());
                             };
                             (Option::None, Some(read_struct(r, s, usmap, depth.enter("unversioned struct")?)?))
                         }
@@ -2122,17 +2220,21 @@ impl HandWritten {
                     // before writing: anything else is bytes the reader cannot
                     // read back.
                     let schema = match (*kind, object, payload) {
-                        (0, Option::None, Option::None) | (1, Some(_), Option::None) => Option::None,
-                        (kind, Option::None, Some(_)) => match time_warp_struct(kind) {
+                        (TimeWarpType::FixedPlayRate, Option::None, Option::None)
+                        | (TimeWarpType::Custom, Some(_), Option::None) => Option::None,
+                        (kind, Option::None, Some(_)) => match kind.payload_struct() {
                             Some(s) => Some(s),
-                            Option::None => anyhow::bail!("unknown EMovieSceneTimeWarpType {kind}"),
+                            Option::None => {
+                                anyhow::bail!("unknown EMovieSceneTimeWarpType {}", kind.to_u8())
+                            }
                         },
                         (kind, _, _) => anyhow::bail!(
-                            "EMovieSceneTimeWarpType {kind} does not match its object and payload"
+                            "EMovieSceneTimeWarpType {} does not match its object and payload",
+                            kind.to_u8()
                         ),
                     };
                     ar.put_u32(0)?;
-                    ar.put_u8(*kind)?;
+                    ar.put_u8(kind.to_u8())?;
                     if let Some(o) = object {
                         ar.put_i32(*o)?;
                     }
@@ -2326,7 +2428,7 @@ impl HandWritten {
                     TimeWarpVariant::Typed { kind: k1, object: o1, payload: p1 },
                     TimeWarpVariant::Typed { kind: k2, object: o2, payload: p2 },
                 ) => {
-                    k1 == k2
+                    k1.to_u8() == k2.to_u8()
                         && o1 == o2
                         && match (p1, p2) {
                             (Some(x), Some(y)) => x.semantic_eq(y),
@@ -2400,7 +2502,7 @@ mod tests {
         assert_eq!(inline.payload_struct(), Some("MovieSceneEventSectionTemplate"));
         let empty = MovieSceneInlineValue { type_name: FStr::from(""), payload: Option::None };
         assert_eq!(empty.payload_struct(), Option::None);
-        let warp = TimeWarpVariant::Typed { kind: 4, object: Option::None, payload: Option::None };
+        let warp = TimeWarpVariant::Typed { kind: TimeWarpType::Loop, object: Option::None, payload: Option::None };
         assert_eq!(warp.payload_struct(), Some("MovieSceneTimeWarpLoop"));
         assert_eq!(TimeWarpVariant::Literal(1.0).payload_struct(), Option::None);
         let fragment = LocatorFragment { fragment_type: FName::new(0, 0, "subobj"), payload: Option::None };
@@ -2460,14 +2562,33 @@ mod tests {
         parts.concat()
     }
 
+    /// Every kind byte comes back as itself, the engine's eight by name and
+    /// the rest as `Unknown`, and an argument type byte the engine defines
+    /// names the type it is written as.
+    #[test]
+    fn time_warp_and_format_argument_types_keep_their_bytes() {
+        for byte in 0..=u8::MAX {
+            let kind = TimeWarpType::from_u8(byte);
+            assert_eq!(kind.to_u8(), byte);
+            assert_eq!(matches!(kind, TimeWarpType::Unknown(_)), byte >= 8);
+        }
+        assert_eq!(TimeWarpType::from_u8(3).payload_struct(), Some("FrameRate"));
+        assert_eq!(TimeWarpType::Custom.payload_struct(), Option::None);
+        for byte in 0..6i8 {
+            assert_eq!(FormatArgumentType::from_i8(byte).map(FormatArgumentType::byte), Some(byte as u8));
+        }
+        assert_eq!(FormatArgumentType::from_i8(6), Option::None);
+        assert_eq!(FormatArgumentType::from_i8(-1), Option::None);
+    }
+
     #[test]
     fn a_time_warp_kind_paired_with_the_wrong_payload_is_refused_before_writing() {
         let usmap = Usmap::meteorite_shared().expect("bundled usmap");
         for variant in [
-            TimeWarpVariant::Typed { kind: 1, object: Option::None, payload: Option::None },
-            TimeWarpVariant::Typed { kind: 2, object: Option::None, payload: Option::None },
-            TimeWarpVariant::Typed { kind: 0, object: Option::None, payload: Some(PropertyBlock::default()) },
-            TimeWarpVariant::Typed { kind: 9, object: Option::None, payload: Some(PropertyBlock::default()) },
+            TimeWarpVariant::Typed { kind: TimeWarpType::Custom, object: Option::None, payload: Option::None },
+            TimeWarpVariant::Typed { kind: TimeWarpType::FixedTime, object: Option::None, payload: Option::None },
+            TimeWarpVariant::Typed { kind: TimeWarpType::FixedPlayRate, object: Option::None, payload: Some(PropertyBlock::default()) },
+            TimeWarpVariant::Typed { kind: TimeWarpType::Unknown(9), object: Option::None, payload: Some(PropertyBlock::default()) },
         ] {
             let mut w = Writer::new();
             let value = HandWritten::TimeWarpVariant(variant);
