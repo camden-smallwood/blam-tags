@@ -25,6 +25,7 @@
 //! the target, flushed, synced and checked before it is committed.
 
 pub mod atomic;
+pub(crate) mod limits;
 
 use std::io::{self, BufReader, Read, Seek, Write};
 

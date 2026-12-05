@@ -12,6 +12,8 @@
 
 use anyhow::{bail, Result};
 
+use crate::io::limits::Depth;
+
 /// Elements in a `TArray`/`TSet`/`TMap` inside a property block.
 ///
 /// Property-block containers are gameplay data, not geometry; the largest in the
@@ -38,15 +40,18 @@ pub(super) const MAX_FIELD_COUNT: i32 = 4096;
 ///
 /// UE's own property graph is far shallower; this only has to stop a cyclic or
 /// desynced stream from recursing until the stack gives out.
-pub(super) const MAX_DEPTH: usize = 32;
+pub(super) const MAX_DEPTH: u32 = 32;
 
-/// Cap on speculative `Vec::with_capacity`.
-///
-/// A count is validated before it is *used*, but reserving for it beforehand
-/// would let a bogus one allocate gigabytes before the check runs. Reserving a
-/// bounded amount and letting the vector grow costs nothing on real data, where
-/// counts are small.
-pub(super) const PREALLOC_CAP: usize = 4096;
+/// The top of a reflected-struct, `FField` or `.usmap` type walk, which may
+/// nest [`MAX_DEPTH`] deep.
+pub(super) const TOP: Depth = Depth::new(MAX_DEPTH);
+
+/// Nesting depth for an `FText` (a format's arguments and sources are texts
+/// themselves), counted on its own from the property that holds it.
+pub(super) const MAX_TEXT_DEPTH: u32 = 16;
+
+/// The top of an `FText` walk, which may nest [`MAX_TEXT_DEPTH`] deep.
+pub(super) const TEXT_TOP: Depth = Depth::new(MAX_TEXT_DEPTH);
 
 /// Validate a count read from the stream and widen it to `usize`.
 ///

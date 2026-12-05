@@ -2,11 +2,11 @@
 //! than a property block. Fixed-size ones are a size table; the rest have a
 //! hand-written reader each, cited to the engine source it was read from.
 
+use crate::io::limits::Depth;
 use anyhow::Result;
 
 use super::archive::Reader;
 use super::common::native_count;
-use super::limits::PREALLOC_CAP;
 use super::usmap::Usmap;
 use super::value::{PropValue, SoftObjectPath};
 
@@ -250,7 +250,7 @@ pub(super) fn read_native_variable_struct(
     r: &mut Reader,
     name: &str,
     usmap: &Usmap,
-    depth: usize,
+    depth: Depth,
 ) -> Result<Option<PropValue>> {
     if let Some(typed) = super::hand_written::HandWritten::read(r, name, usmap, depth)? {
         return Ok(Some(PropValue::HandWritten(typed)));
@@ -260,7 +260,7 @@ pub(super) fn read_native_variable_struct(
         // just its tag `FName`.
         "GameplayTagContainer" => {
             let n = native_count(r, "GameplayTags")?;
-            let mut tags = Vec::with_capacity(n.min(PREALLOC_CAP));
+            let mut tags = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 tags.push(PropValue::Name(r.fname()?));
             }

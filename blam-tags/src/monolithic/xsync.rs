@@ -26,6 +26,7 @@
 
 use crate::error::TagReadError;
 use super::heap::MAX_CHUNK_NESTING;
+use crate::io::limits::Depth;
 
 /// 8-byte fixup record from the `ctrl` chunk: patches a 4-byte
 /// address in the control data so that what was a stub becomes a
@@ -293,11 +294,11 @@ struct ParsedBody {
 /// platforms.
 fn parse_body(body: &[u8], header: &XSyncStateHeader) -> Result<ParsedBody, TagReadError> {
     let mut out = ParsedBody::default();
-    walk_body(body, header, &mut out, 0)?;
+    walk_body(body, header, &mut out, Depth::new(MAX_CHUNK_NESTING))?;
     Ok(out)
 }
 
-/// `depth` counts the containers this walk has descended through. A nested
+/// `depth` is how much deeper this walk may descend into containers. A nested
 /// `xsrc` costs 12 bytes, so a `tgxc` of a little over a megabyte can be made of
 /// nothing but container headers, and the recursion runs as deep as they are
 /// stacked. That is a stack overflow, which aborts: `catch_unwind` around a
@@ -308,11 +309,8 @@ fn walk_body(
     body: &[u8],
     header: &XSyncStateHeader,
     out: &mut ParsedBody,
-    depth: u32,
+    depth: Depth,
 ) -> Result<(), TagReadError> {
-    if depth > MAX_CHUNK_NESTING {
-        return Err(TagReadError::NestingTooDeep { limit: MAX_CHUNK_NESTING });
-    }
     let mut cursor = 0usize;
     while cursor + 12 <= body.len() {
         let sig = [body[cursor], body[cursor + 1], body[cursor + 2], body[cursor + 3]];
@@ -327,7 +325,7 @@ fn walk_body(
 
         match &sig {
             // Container chunks — walk their inner content recursively.
-            b"xsrc" | b"inrc" => walk_body(content, header, out, depth + 1)?,
+            b"xsrc" | b"inrc" => walk_body(content, header, out, depth.enter("xsync container chunk")?)?,
 
             b"inus" => {
                 let n = header.interop_usage_count.max(0) as usize;

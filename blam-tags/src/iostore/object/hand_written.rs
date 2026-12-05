@@ -12,6 +12,7 @@
 //! The round trip is held to that by the unit tests below and by
 //! `tests/ce_iostore_roundtrip.rs` over the shipped corpus.
 
+use crate::io::limits::Depth;
 use anyhow::{Context, Result};
 
 use super::archive::{Ar, Reader};
@@ -982,19 +983,16 @@ impl TreeEntry {
 }
 
 impl ShaderValueType {
-    fn read(r: &mut Reader, depth: usize) -> Result<Self> {
-        if depth > super::limits::MAX_DEPTH {
-            anyhow::bail!("shader value type nested too deep");
-        }
+    fn read(r: &mut Reader, depth: Depth) -> Result<Self> {
         const STRUCT: u8 = 4;
         let kind = r.u8()?;
         let is_dynamic_array = r.u32()? != 0;
         let body = if kind == STRUCT {
             let name = r.fname()?;
             let n = count(r, "shader value type struct elements")?;
-            let mut elements = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+            let mut elements = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
-                elements.push((r.fname()?, ShaderValueType::read(r, depth + 1)?));
+                elements.push((r.fname()?, ShaderValueType::read(r, depth.enter("shader value type")?)?));
             }
             ShaderValueTypeBody::Struct { name, elements }
         } else {
@@ -1038,14 +1036,14 @@ impl ShaderValueType {
 }
 
 impl TextFormatArgument {
-    fn read(r: &mut Reader, depth: usize) -> Result<Self> {
+    fn read(r: &mut Reader, depth: Depth) -> Result<Self> {
         let ty = r.u8()? as i8;
         Ok(match ty {
             0 => TextFormatArgument::Int(r.u64()? as i64),
             1 => TextFormatArgument::UInt(r.u64()?),
             2 => TextFormatArgument::Float(r.f32()?),
             3 => TextFormatArgument::Double(r.f64()?),
-            4 => TextFormatArgument::Text(Box::new(TextValue::read(r, depth + 1)?)),
+            4 => TextFormatArgument::Text(Box::new(TextValue::read(r, depth.enter("FText")?)?)),
             5 => TextFormatArgument::Gender(r.u64()?),
             other => anyhow::bail!("FText format argument type {other} not modeled (@ {})", r.o - 1),
         })
@@ -1084,14 +1082,14 @@ impl TextFormatArgument {
     /// (Text.cpp) writes a gender as a single `uint8` and has no case for
     /// `UInt`, so an unsigned argument carries no payload at all. Reading
     /// either with the eight-byte value codec loses the stream's position.
-    fn read_data(r: &mut Reader, depth: usize) -> Result<Self> {
+    fn read_data(r: &mut Reader, depth: Depth) -> Result<Self> {
         let ty = r.u8()? as i8;
         Ok(match ty {
             0 => TextFormatArgument::Int(r.u64()? as i64),
             1 => TextFormatArgument::UInt(0),
             2 => TextFormatArgument::Float(r.f32()?),
             3 => TextFormatArgument::Double(r.f64()?),
-            4 => TextFormatArgument::Text(Box::new(TextValue::read(r, depth + 1)?)),
+            4 => TextFormatArgument::Text(Box::new(TextValue::read(r, depth.enter("FText")?)?)),
             5 => TextFormatArgument::Gender(u64::from(r.u8()?)),
             other => anyhow::bail!("FText format argument type {other} not modeled (@ {})", r.o - 1),
         })
@@ -1134,10 +1132,7 @@ impl TextFormatArgument {
 }
 
 impl TextValue {
-    pub(super) fn read(r: &mut Reader, depth: usize) -> Result<Self> {
-        if depth > 16 {
-            anyhow::bail!("FText nesting too deep @ {}", r.o);
-        }
+    pub(super) fn read(r: &mut Reader, depth: Depth) -> Result<Self> {
         let flags = r.u32()?;
         let kind = r.u8()? as i8;
         let history = match kind {
@@ -1151,24 +1146,24 @@ impl TextValue {
             },
             11 => TextHistory::StringTableEntry { table_id: r.fname()?, key: r.fstring()? },
             2 => {
-                let source_fmt = Box::new(TextValue::read(r, depth + 1)?);
+                let source_fmt = Box::new(TextValue::read(r, depth.enter("FText")?)?);
                 let n = count(r, "FText ordered arguments")?;
-                let mut arguments = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                let mut arguments = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
-                    arguments.push(TextFormatArgument::read(r, depth + 1)?);
+                    arguments.push(TextFormatArgument::read(r, depth.enter("FText")?)?);
                 }
                 TextHistory::OrderedFormat { source_fmt, arguments }
             }
             1 | 3 => {
-                let source_fmt = Box::new(TextValue::read(r, depth + 1)?);
+                let source_fmt = Box::new(TextValue::read(r, depth.enter("FText")?)?);
                 let n = count(r, "FText arguments")?;
-                let mut arguments = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                let mut arguments = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     let name = r.fstring()?;
                     let value = if kind == 3 {
-                        TextFormatArgument::read_data(r, depth + 1)?
+                        TextFormatArgument::read_data(r, depth.enter("FText")?)?
                     } else {
-                        TextFormatArgument::read(r, depth + 1)?
+                        TextFormatArgument::read(r, depth.enter("FText")?)?
                     };
                     arguments.push((name, value));
                 }
@@ -1176,7 +1171,7 @@ impl TextValue {
             }
             4..=6 => {
                 let currency_code = if kind == 6 { Some(r.fstring()?) } else { None };
-                let source_value = TextFormatArgument::read(r, depth + 1)?;
+                let source_value = TextFormatArgument::read(r, depth.enter("FText")?)?;
                 let options = if r.u32()? != 0 {
                     Some(NumberFormattingOptions {
                         always_sign: r.u32()? != 0,
@@ -1217,7 +1212,7 @@ impl TextValue {
                 }
             }
             10 => TextHistory::Transform {
-                source_text: Box::new(TextValue::read(r, depth + 1)?),
+                source_text: Box::new(TextValue::read(r, depth.enter("FText")?)?),
                 transform_type: r.u8()?,
             },
             12 => {
@@ -1450,14 +1445,14 @@ impl NiagaraGeneratedFunction {
         let definition_name = r.fname()?;
         let instance_name = r.fstring()?;
         let n = count(r, "Specifiers")?;
-        let mut specifiers = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+        let mut specifiers = Vec::with_capacity(crate::io::limits::prealloc(n));
         for _ in 0..n {
             specifiers.push((r.fname()?, r.fname()?));
         }
         let mut refs = [Vec::new(), Vec::new()];
         for slot in refs.iter_mut() {
             let n = count(r, "variadic references")?;
-            slot.reserve(n.min(super::limits::PREALLOC_CAP));
+            slot.reserve(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 slot.push(NiagaraVariableCommonReference {
                     name: r.fname()?,
@@ -1510,7 +1505,7 @@ fn count(r: &mut Reader, what: &str) -> Result<usize> {
 
 fn read_i32_array(r: &mut Reader, what: &str) -> Result<Vec<i32>> {
     let n = count(r, what)?;
-    let mut v = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+    let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
     for _ in 0..n {
         v.push(r.i32()?);
     }
@@ -1617,13 +1612,13 @@ impl HandWritten {
         r: &mut Reader,
         name: &str,
         usmap: &Usmap,
-        depth: usize,
+        depth: Depth,
     ) -> Result<Option<Self>> {
         Ok(match name {
             "NiagaraVariableBase" | "NiagaraVariable" | "NiagaraVariableWithOffset"
             | "NiagaraDataChannelVariable" => {
                 let var_name = r.fname()?;
-                let type_def = read_struct(r, "NiagaraTypeDefinition", usmap, depth + 1)?;
+                let type_def = read_struct(r, "NiagaraTypeDefinition", usmap, depth.enter("unversioned struct")?)?;
                 let payload = match name {
                     "NiagaraVariableWithOffset" => NiagaraPayload::Offset(r.i32()?),
                     "NiagaraVariable" => {
@@ -1682,7 +1677,7 @@ impl HandWritten {
                     Option::None
                 } else {
                     let short = inline_value_struct(&type_name).unwrap_or(&type_name).to_string();
-                    Some(read_struct(r, &short, usmap, depth + 1)?)
+                    Some(read_struct(r, &short, usmap, depth.enter("unversioned struct")?)?)
                 };
                 Some(HandWritten::MovieSceneInlineValue(MovieSceneInlineValue {
                     type_name,
@@ -1692,22 +1687,22 @@ impl HandWritten {
             "MovieSceneEvaluationFieldEntityTree" | "MovieSceneSubSequenceTree" => {
                 let root = TreeNode::read(r)?;
                 let n = count(r, "child node entries")?;
-                let mut child_entries = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                let mut child_entries = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     child_entries.push(TreeEntry::read(r)?);
                 }
                 let n = count(r, "child nodes")?;
-                let mut child_nodes = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                let mut child_nodes = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     child_nodes.push(TreeNode::read(r)?);
                 }
                 let n = count(r, "data entries")?;
-                let mut data_entries = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                let mut data_entries = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     data_entries.push(TreeEntry::read(r)?);
                 }
                 let n = count(r, "data items")?;
-                let mut items = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                let mut items = Vec::with_capacity(crate::io::limits::prealloc(n));
                 let sub = name == "MovieSceneSubSequenceTree";
                 for _ in 0..n {
                     items.push(if sub {
@@ -1731,7 +1726,7 @@ impl HandWritten {
                 let cooked = r.u32()? != 0;
                 let default_bits = r.i32()?;
                 let n = count(r, "PerQuality overrides")?;
-                let mut overrides = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                let mut overrides = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     overrides.push((r.i32()?, r.i32()?));
                 }
@@ -1767,7 +1762,7 @@ impl HandWritten {
                 Some(HandWritten::MaterialOverrideNanite(MaterialOverrideNanite {
                     cooked,
                     override_material,
-                    properties: read_struct(r, name, usmap, depth + 1)?,
+                    properties: read_struct(r, name, usmap, depth.enter("unversioned struct")?)?,
                 }))
             }
             "MovieSceneTimeWarpVariant" => Some(HandWritten::TimeWarpVariant(
@@ -1782,7 +1777,7 @@ impl HandWritten {
                             let Some(s) = time_warp_struct(kind) else {
                                 anyhow::bail!("unknown EMovieSceneTimeWarpType {kind}");
                             };
-                            (Option::None, Some(read_struct(r, s, usmap, depth + 1)?))
+                            (Option::None, Some(read_struct(r, s, usmap, depth.enter("unversioned struct")?)?))
                         }
                     };
                     TimeWarpVariant::Typed { kind, object, payload }
@@ -1792,7 +1787,7 @@ impl HandWritten {
                 let fragment_type = r.fname()?;
                 let payload = match super::text::locator_fragment_payload(&fragment_type) {
                     Some("") => Option::None,
-                    Some(s) => Some(read_struct(r, s, usmap, depth + 1)?),
+                    Some(s) => Some(read_struct(r, s, usmap, depth.enter("unversioned struct")?)?),
                     Option::None => anyhow::bail!(
                         "unmapped universal object locator fragment type '{fragment_type}'"
                     ),
@@ -1802,7 +1797,7 @@ impl HandWritten {
             "InstancedPropertyBag" => {
                 let (descriptors, serial_size, values) = if r.u32()? != 0 {
                     let n = count(r, "property bag descriptors")?;
-                    let mut descs = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                    let mut descs = Vec::with_capacity(crate::io::limits::prealloc(n));
                     for _ in 0..n {
                         let value_type_object = r.i32()?;
                         let mut id = super::ue_struct::Guid::default();
@@ -1834,7 +1829,7 @@ impl HandWritten {
                     let slots: Vec<(&UsmapProperty, u8, &str)> =
                         schema.iter().map(|p| (p, 0u8, "PropertyBag")).collect();
                     let values =
-                        super::block::read_struct_with_schema(r, "PropertyBag", &slots, usmap, depth + 1)?;
+                        super::block::read_struct_with_schema(r, "PropertyBag", &slots, usmap, depth.enter("unversioned struct")?)?;
                     if r.o - at != serial.max(0) as usize {
                         anyhow::bail!(
                             "property bag block consumed {} bytes, the file declares {serial}",
@@ -1853,12 +1848,12 @@ impl HandWritten {
             }
             "MaterialLayersFunctionsTree" => {
                 let n = count(r, "layer tree nodes")?;
-                let mut nodes = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                let mut nodes = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     nodes.push([r.i32()?, r.i32()?, r.i32()?, r.i32()?]);
                 }
                 let n = count(r, "layer tree payloads")?;
-                let mut payloads = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                let mut payloads = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     payloads.push([r.i32()?, r.i32()?]);
                 }
@@ -1872,7 +1867,7 @@ impl HandWritten {
                 let hlsl_symbol = r.fstring()?;
                 let di_class_name = r.fstring()?;
                 let n = count(r, "GeneratedFunctions")?;
-                let mut generated_functions = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
+                let mut generated_functions = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     generated_functions.push(NiagaraGeneratedFunction::read(r)?);
                 }
@@ -2393,7 +2388,7 @@ mod tests {
     fn assert_text_round_trips(text: &TextValue, names: &[String]) {
         let bytes = write_text(text);
         let mut r = Reader::new(&bytes, names);
-        let back = TextValue::read(&mut r, 0).expect("reads back");
+        let back = TextValue::read(&mut r, crate::iostore::object::limits::TEXT_TOP).expect("reads back");
         assert_eq!(r.o, bytes.len(), "{:?} left bytes unread", text.history);
         assert!(text.semantic_eq(&back), "{:?} changed to {:?}", text.history, back.history);
         assert_eq!(write_text(&back), bytes, "{:?} re-wrote differently", text.history);
@@ -2405,7 +2400,7 @@ mod tests {
         let usmap = Usmap::meteorite_shared().expect("bundled usmap");
         let names: Vec<String> = Vec::new();
         let mut r = Reader::new(bytes, &names);
-        let value = HandWritten::read(&mut r, name, usmap, 0)
+        let value = HandWritten::read(&mut r, name, usmap, crate::iostore::object::limits::TOP)
             .unwrap_or_else(|e| panic!("{name}: {e:#}"))
             .unwrap_or_else(|| panic!("{name} is not modeled"));
         assert_eq!(r.o, bytes.len(), "{name} left bytes unread");
@@ -2705,7 +2700,7 @@ mod tests {
         bytes.extend_from_slice(&7u64.to_le_bytes());
 
         let mut r = Reader::new(&bytes, &[]);
-        let text = TextValue::read(&mut r, 0).expect("reads");
+        let text = TextValue::read(&mut r, crate::iostore::object::limits::TEXT_TOP).expect("reads");
         assert_eq!(r.o, bytes.len(), "the arguments lost the stream's position");
         let TextHistory::NamedFormat { kind: 3, arguments, .. } = &text.history else {
             panic!("expected an ArgumentDataFormat, got {:?}", text.history);
@@ -2814,7 +2809,7 @@ mod tests {
         let bytes = string_bag_bytes("ab", None);
         let mut r = Reader::new(&bytes, &names);
         let Some(mut bag) =
-            HandWritten::read(&mut r, "InstancedPropertyBag", &usmap, 0).expect("reads")
+            HandWritten::read(&mut r, "InstancedPropertyBag", &usmap, crate::iostore::object::limits::TOP).expect("reads")
         else {
             panic!("the bag is modeled");
         };
@@ -2830,7 +2825,7 @@ mod tests {
         assert_eq!(written, string_bag_bytes("a much longer label", None));
 
         let mut r = Reader::new(&written, &names);
-        let back = HandWritten::read(&mut r, "InstancedPropertyBag", &usmap, 0)
+        let back = HandWritten::read(&mut r, "InstancedPropertyBag", &usmap, crate::iostore::object::limits::TOP)
             .expect("the edited bag reads back")
             .expect("modeled");
         assert!(bag.semantic_eq(&back));
@@ -2842,6 +2837,6 @@ mod tests {
         let names = vec!["Label".to_string()];
         let bytes = string_bag_bytes("ab", Some(99));
         let mut r = Reader::new(&bytes, &names);
-        assert!(HandWritten::read(&mut r, "InstancedPropertyBag", &usmap, 0).is_err());
+        assert!(HandWritten::read(&mut r, "InstancedPropertyBag", &usmap, crate::iostore::object::limits::TOP).is_err());
     }
 }

@@ -14,13 +14,14 @@
 //! payload holding: a name table, an enum table, and a struct/schema table.
 //! See [`Usmap::parse`].
 
+use crate::io::limits::Depth;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
 use anyhow::{bail, Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
 
-use super::limits::{MAX_DEPTH, PREALLOC_CAP};
+use super::limits::TOP;
 
 /// The Campaign Evolved (UE 5.5.4) mappings, bundled so CE mesh extraction
 /// needs no external `.usmap`. Build-specific — the emitter regenerates it
@@ -347,7 +348,7 @@ impl Usmap {
 
         // Names
         let n = c.read_u32::<LittleEndian>()? as usize;
-        let mut names = Vec::with_capacity(n.min(PREALLOC_CAP));
+        let mut names = Vec::with_capacity(crate::io::limits::prealloc(n));
         for _ in 0..n {
             let len = if version >= V_LONG_FNAME {
                 c.read_u16::<LittleEndian>()? as usize
@@ -361,7 +362,7 @@ impl Usmap {
 
         // Enums
         let ec = c.read_u32::<LittleEndian>()? as usize;
-        let mut enums = Vec::with_capacity(ec.min(PREALLOC_CAP));
+        let mut enums = Vec::with_capacity(crate::io::limits::prealloc(ec));
         for _ in 0..ec {
             let name = usmap_name(c.read_i32::<LittleEndian>()?, &names)?.unwrap_or_default();
             let vc = if version >= V_LARGE_ENUMS {
@@ -384,8 +385,8 @@ impl Usmap {
 
         // Structs
         let sc = c.read_u32::<LittleEndian>()? as usize;
-        let mut structs = Vec::with_capacity(sc.min(PREALLOC_CAP));
-        let mut by_name = HashMap::with_capacity(sc.min(PREALLOC_CAP));
+        let mut structs = Vec::with_capacity(crate::io::limits::prealloc(sc));
+        let mut by_name = HashMap::with_capacity(crate::io::limits::prealloc(sc));
         for _ in 0..sc {
             let name = usmap_name(c.read_i32::<LittleEndian>()?, &names)?.unwrap_or_default();
             let super_name = usmap_name(c.read_i32::<LittleEndian>()?, &names)?;
@@ -396,7 +397,7 @@ impl Usmap {
                 let schema_index = c.read_u16::<LittleEndian>()?;
                 let array_dim = c.read_u8()?;
                 let pname = usmap_name(c.read_i32::<LittleEndian>()?, &names)?.unwrap_or_default();
-                let ty = read_property_type(&mut c, &names, 0)?;
+                let ty = read_property_type(&mut c, &names, TOP)?;
                 properties.push(UsmapProperty { schema_index, array_dim, name: pname, ty });
             }
             by_name.insert(name.clone(), structs.len());
@@ -450,7 +451,7 @@ fn decompress(method: u8, payload: &[u8], decomp_size: usize) -> Result<Vec<u8>>
         COMP_ZSTD => {
             let mut dec = ruzstd::StreamingDecoder::new(payload)
                 .map_err(|e| anyhow::anyhow!("zstd init: {e}"))?;
-            let mut out = Vec::with_capacity(decomp_size.min(PREALLOC_CAP));
+            let mut out = Vec::with_capacity(crate::io::limits::prealloc(decomp_size));
             // Bounded one byte past the declared size: that is enough for the
             // caller's size check to fire, without inflating a crafted stream
             // without limit first.
@@ -480,13 +481,10 @@ fn usmap_name(idx: i32, names: &[String]) -> Result<Option<String>> {
         .with_context(|| format!("usmap name index {idx} out of range ({} names)", names.len()))
 }
 
-/// One property type, recursing into its inner types `depth` levels down. A
+/// One property type, recursing into its inner types while `depth` allows. A
 /// crafted file could nest them until the stack overflows, and UE nests only a
-/// few levels, so anything past [`MAX_DEPTH`] is refused.
-fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String], depth: usize) -> Result<PropertyType> {
-    if depth > MAX_DEPTH {
-        bail!("usmap property type nested deeper than {MAX_DEPTH}");
-    }
+/// few levels, so anything past [`super::limits::MAX_DEPTH`] is refused.
+fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String], depth: Depth) -> Result<PropertyType> {
     let t = c.read_u8()?;
     Ok(match t {
         // ByteProperty carries no trailing data in this format; an
@@ -499,7 +497,7 @@ fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String], depth: usize) -> 
         5 => PropertyType::Name,
         6 => PropertyType::Delegate,
         7 => PropertyType::Double,
-        8 => PropertyType::Array(Box::new(read_property_type(c, names, depth + 1)?)),
+        8 => PropertyType::Array(Box::new(read_property_type(c, names, depth.enter("usmap property type")?)?)),
         9 => PropertyType::Struct(usmap_name(c.read_i32::<LittleEndian>()?, names)?.unwrap_or_default()),
         10 => PropertyType::Str,
         11 => PropertyType::Text,
@@ -516,18 +514,18 @@ fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String], depth: usize) -> 
         22 => PropertyType::Int16,
         23 => PropertyType::Int8,
         24 => {
-            let k = read_property_type(c, names, depth + 1)?;
-            let v = read_property_type(c, names, depth + 1)?;
+            let k = read_property_type(c, names, depth.enter("usmap property type")?)?;
+            let v = read_property_type(c, names, depth.enter("usmap property type")?)?;
             PropertyType::Map(Box::new(k), Box::new(v))
         }
-        25 => PropertyType::Set(Box::new(read_property_type(c, names, depth + 1)?)),
+        25 => PropertyType::Set(Box::new(read_property_type(c, names, depth.enter("usmap property type")?)?)),
         26 => {
-            let inner = read_property_type(c, names, depth + 1)?;
+            let inner = read_property_type(c, names, depth.enter("usmap property type")?)?;
             let enum_name = usmap_name(c.read_i32::<LittleEndian>()?, names)?.unwrap_or_default();
             PropertyType::Enum { inner: Box::new(inner), enum_name }
         }
         27 => PropertyType::FieldPath,
-        28 => PropertyType::Optional(Box::new(read_property_type(c, names, depth + 1)?)),
+        28 => PropertyType::Optional(Box::new(read_property_type(c, names, depth.enter("usmap property type")?)?)),
         29 => PropertyType::Utf8Str,
         30 => PropertyType::AnsiStr,
         other => PropertyType::Unknown(other),
@@ -629,7 +627,7 @@ mod tests {
         // 100,000 `ArrayProperty` tags, each naming another as its inner type.
         let bytes = vec![8u8; 100_000];
         let mut c = Cursor::new(&bytes[..]);
-        let error = read_property_type(&mut c, &[], 0).unwrap_err();
+        let error = read_property_type(&mut c, &[], TOP).unwrap_err();
         assert!(format!("{error:#}").contains("nested"), "{error:#}");
     }
 

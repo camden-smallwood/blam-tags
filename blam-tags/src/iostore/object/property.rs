@@ -3,6 +3,7 @@
 //! `in_container` distinguishes the two ways UE reaches a value, which matters
 //! for enums and only for enums — see `read_value`.
 
+use crate::io::limits::Depth;
 use anyhow::{bail, Context, Result};
 
 use super::archive::{Ar, Reader, Writer};
@@ -10,7 +11,7 @@ use super::block::{flattened_schema, read_struct, write_block};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
 use super::value::{BlockLayout, FStr, PropValue, SoftObjectPath};
 use super::common::{read_container_removals, with_removals};
-use super::limits::{bounded, MAX_CONTAINER_ELEMENTS, PREALLOC_CAP};
+use super::limits::{bounded, MAX_CONTAINER_ELEMENTS};
 use super::native::NativeStruct;
 use super::structs::{custom_struct, native_struct_size, read_native_variable_struct};
 use super::text::read_text;
@@ -132,7 +133,7 @@ pub(super) fn read_value(
     r: &mut Reader,
     ty: &PropertyType,
     usmap: &Usmap,
-    depth: usize,
+    depth: Depth,
     in_container: bool,
 ) -> Result<PropValue> {
     Ok(match ty {
@@ -184,13 +185,13 @@ pub(super) fn read_value(
             } else if let Some(v) = read_native_variable_struct(r, name, usmap, depth)? {
                 v
             } else {
-                PropValue::Struct(read_struct(r, name, usmap, depth + 1)?)
+                PropValue::Struct(read_struct(r, name, usmap, depth.enter("unversioned struct")?)?)
             }
         }
         PropertyType::Array(inner) => {
             let n = r.i32()?;
             let n = bounded(n, MAX_CONTAINER_ELEMENTS, "array", r.o - 4)?;
-            let mut v = Vec::with_capacity(n.min(PREALLOC_CAP));
+            let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 v.push(read_value(r, inner, usmap, depth, true)?);
             }
@@ -207,7 +208,7 @@ pub(super) fn read_value(
                 read_container_removals(r, "set", |r| read_value(r, inner, usmap, depth, true))?;
             let n = r.i32()?;
             let n = bounded(n, MAX_CONTAINER_ELEMENTS, "set", r.o - 4)?;
-            let mut v = Vec::with_capacity(n.min(PREALLOC_CAP));
+            let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 v.push(read_value(r, inner, usmap, depth, true)?);
             }
@@ -223,7 +224,7 @@ pub(super) fn read_value(
                 read_container_removals(r, "map", |r| read_value(r, k, usmap, depth, true))?;
             let n = r.i32()?;
             let n = bounded(n, MAX_CONTAINER_ELEMENTS, "map", r.o - 4)?;
-            let mut m = Vec::with_capacity(n.min(PREALLOC_CAP));
+            let mut m = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 let key = read_value(r, k, usmap, depth, true)?;
                 let value = read_value(r, val, usmap, depth, true)?;
@@ -243,7 +244,7 @@ pub(super) fn read_value(
         PropertyType::MulticastDelegate => {
             let n = r.i32()?;
             let n = bounded(n, MAX_CONTAINER_ELEMENTS, "multicast delegate", r.o - 4)?;
-            let mut list = Vec::with_capacity(n.min(PREALLOC_CAP));
+            let mut list = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 let object = r.i32()?;
                 let function = r.fname()?;
@@ -255,14 +256,14 @@ pub(super) fn read_value(
         PropertyType::FieldPath => {
             let n = r.i32()?;
             let n = bounded(n, MAX_CONTAINER_ELEMENTS, "field path", r.o - 4)?;
-            let mut path = Vec::with_capacity(n.min(PREALLOC_CAP));
+            let mut path = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 path.push(r.fname()?);
             }
             let owner = r.i32()?;
             PropValue::FieldPath { path, owner }
         }
-        PropertyType::Text => read_text(r, 0)?,
+        PropertyType::Text => read_text(r, super::limits::TEXT_TOP)?,
         // `FOptionalProperty::SerializeItem` (PropertyOptional.cpp:203) encodes
         // "is set" through `TryEnterField`, i.e. an `FArchive` bool — **four**
         // bytes — and then, when set, the inner value through its own
@@ -684,7 +685,7 @@ mod tests {
         let first = w.into_bytes();
 
         let mut r = Reader::new(&first, names);
-        let back = read_value(&mut r, ty, &usmap, 0, in_container).expect("read back");
+        let back = read_value(&mut r, ty, &usmap, crate::iostore::object::limits::TOP, in_container).expect("read back");
         assert_eq!(r.o, first.len(), "reader consumed {} of {} bytes for {ty:?}", r.o, first.len());
 
         let mut w2 = Writer::new();
@@ -739,7 +740,7 @@ mod tests {
             (PropertyType::UInt16, vec![0xFF, 0xFF], 65535),
         ] {
             let mut r = Reader::new(&bytes, &names);
-            let got = read_value(&mut r, &ty, &usmap, 0, false).expect("read");
+            let got = read_value(&mut r, &ty, &usmap, crate::iostore::object::limits::TOP, false).expect("read");
             let PropValue::Int(n) = got else {
                 panic!("{ty:?} did not read as an integer: {got:?}");
             };
@@ -756,7 +757,7 @@ mod tests {
         for bits in [0x7f80_0001u32, 0xffc0_1234, 0x8000_0000, 0x0000_0001, 0x7f80_0000] {
             let bytes = bits.to_le_bytes();
             let mut r = Reader::new(&bytes, &names);
-            let value = read_value(&mut r, &PropertyType::Float, &usmap, 0, false).expect("read");
+            let value = read_value(&mut r, &PropertyType::Float, &usmap, crate::iostore::object::limits::TOP, false).expect("read");
             let out = emit_value(&PropertyType::Float, &value, &usmap).expect("write");
             assert_eq!(out, bytes, "{bits:#010x}");
         }
@@ -780,13 +781,13 @@ mod tests {
             (PropertyType::AnsiStr, ansi, "a\u{e9}z".to_owned()),
         ] {
             let mut r = Reader::new(&bytes, &names);
-            let value = read_value(&mut r, &ty, &usmap, 0, false).expect("read");
+            let value = read_value(&mut r, &ty, &usmap, crate::iostore::object::limits::TOP, false).expect("read");
             assert_eq!(r.o, bytes.len(), "{ty:?} read past its bytes");
             assert_eq!(value.as_str(), Some(text.as_str()), "{ty:?}");
             assert_eq!(emit_value(&ty, &value, &usmap).expect("write"), bytes, "{ty:?}");
         }
         let negative = (-2i32).to_le_bytes();
-        assert!(read_value(&mut Reader::new(&negative, &names), &PropertyType::Utf8Str, &usmap, 0, false).is_err());
+        assert!(read_value(&mut Reader::new(&negative, &names), &PropertyType::Utf8Str, &usmap, crate::iostore::object::limits::TOP, false).is_err());
         let wide = PropValue::Str(FStr::new("\u{263a}", false));
         assert!(emit_value(&PropertyType::AnsiStr, &wide, &usmap).is_err());
     }
@@ -912,7 +913,7 @@ mod tests {
             .expect("write");
         let bytes = w.into_bytes();
         let mut r = Reader::new(&bytes, &[]);
-        let back = read_value(&mut r, &ty, &usmap, 0, false).expect("read");
+        let back = read_value(&mut r, &ty, &usmap, crate::iostore::object::limits::TOP, false).expect("read");
         assert!(
             matches!(back, PropValue::Set(ref a) if a.len() == 1),
             "an empty prefix should not produce a wrapper: {back:?}"
@@ -930,7 +931,7 @@ mod tests {
         let bytes = w.into_bytes();
         assert_eq!(bytes, [0, 0, 0, 0]);
         let mut r = Reader::new(&bytes, &names);
-        assert!(matches!(read_value(&mut r, &ty, &usmap, 0, false).unwrap(), PropValue::Unset));
+        assert!(matches!(read_value(&mut r, &ty, &usmap, crate::iostore::object::limits::TOP, false).unwrap(), PropValue::Unset));
     }
 
     /// A nested reflected struct now writes a real block rather than refusing.
@@ -1031,9 +1032,9 @@ mod tests {
         }
         bytes.extend(77i32.to_le_bytes());
         let mut r = Reader::new(&bytes, &[]);
-        let lazy = read_value(&mut r, &PropertyType::LazyObject, &usmap, 0, false).expect("lazy pointer");
+        let lazy = read_value(&mut r, &PropertyType::LazyObject, &usmap, crate::iostore::object::limits::TOP, false).expect("lazy pointer");
         assert!(matches!(lazy, PropValue::Native(NativeStruct::Guid([1, 2, 3, 4]))), "{lazy:?}");
-        assert!(matches!(read_value(&mut r, &PropertyType::Int, &usmap, 0, false).unwrap(), PropValue::Int(77)));
+        assert!(matches!(read_value(&mut r, &PropertyType::Int, &usmap, crate::iostore::object::limits::TOP, false).unwrap(), PropValue::Int(77)));
         round_trip(&PropertyType::LazyObject, &lazy, false, &[]);
         let zero = super::super::block::zero_value(&PropertyType::LazyObject);
         super::super::edit::validate_value_for_type(&PropertyType::LazyObject, &zero).expect("the zero is valid");

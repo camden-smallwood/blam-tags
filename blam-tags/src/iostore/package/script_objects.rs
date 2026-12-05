@@ -14,6 +14,7 @@
 //! `FScriptObjectEntry` — `FMappedName object_name`, and the `global_index`,
 //! `outer_index` and `cdo_class_index` as `FPackageObjectIndex`es.
 
+use crate::io::limits::Depth;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
@@ -87,7 +88,7 @@ impl ScriptObjects {
             .collect();
         let mut by_hash = HashMap::with_capacity(entries.len());
         for entry in &entries {
-            if let Some(path) = resolve_path(entry, &entries, &by_index, &names, 0) {
+            if let Some(path) = resolve_path(entry, &entries, &by_index, &names, OUTER_CHAIN_TOP) {
                 by_hash.insert(entry.global_index.raw_index(), path);
             }
         }
@@ -132,24 +133,25 @@ impl ScriptObjects {
     }
 }
 
+/// How far [`resolve_path`] follows an outer chain: real ones are a few
+/// levels long, and a chain past this is a cycle or corrupt.
+const OUTER_CHAIN_TOP: Depth = Depth::new(16);
+
 /// Build `outer.name` / `outer:name` by walking the outer chain to its package.
 fn resolve_path(
     entry: &ScriptObjectEntry,
     entries: &[ScriptObjectEntry],
     by_index: &HashMap<u64, usize>,
     names: &FNameMap,
-    depth: usize,
+    depth: Depth,
 ) -> Option<String> {
-    if depth > 16 {
-        return None;
-    }
     let name = names.get(entry.object_name).into_owned();
     let Some(outer) = by_index.get(&entry.outer_index.raw_index()) else {
         // No outer: this is a root, i.e. the `/Script/Module` package itself.
         return Some(name);
     };
     let outer_entry = &entries[*outer];
-    let parent = resolve_path(outer_entry, entries, by_index, names, depth + 1)?;
+    let parent = resolve_path(outer_entry, entries, by_index, names, depth.enter("script object outer").ok()?)?;
     // `UObjectBaseUtility::GetPathName`: `:` only when the outer is not a
     // package but the outer's outer is, so a package's children and anything
     // two or more levels below them take `.`, and only the level between
@@ -189,7 +191,7 @@ mod tests {
         let entries = vec![entry(0, None, 0), entry(1, Some(0), 1), entry(2, Some(1), 2), entry(3, Some(2), 3)];
         let by_index: HashMap<u64, usize> =
             entries.iter().enumerate().map(|(i, e)| (e.global_index.raw_index(), i)).collect();
-        let path = resolve_path(&entries[3], &entries, &by_index, &names, 0);
+        let path = resolve_path(&entries[3], &entries, &by_index, &names, OUTER_CHAIN_TOP);
         assert_eq!(path.as_deref(), Some("/Script/M.Default__X:Comp.Sub"));
     }
 }

@@ -310,7 +310,7 @@ pub(super) fn read_rigvm(r: &mut Reader, usmap: &Usmap) -> Result<()> {
     // `FRigVMMemoryStorageStruct::Serialize` (RigVMMemoryStorageStruct.cpp:39)
     // is `FInstancedPropertyBag`'s, then the memory type and property paths.
     for _ in 0..3 {
-        read_native_variable_struct(r, "InstancedPropertyBag", usmap, 0)?;
+        read_native_variable_struct(r, "InstancedPropertyBag", usmap, super::limits::TOP)?;
         r.u8()?; // MemoryType
         read_rigvm_property_paths(r)?;
     }
@@ -656,7 +656,7 @@ pub(super) fn read_dynamic_mesh(r: &mut Reader) -> Result<()> {
 pub(super) fn read_rig_hierarchy(r: &mut Reader) -> Result<()> {
     let t = tail_why();
     let count = native_count(r, "rig elements")?;
-    let mut types = Vec::with_capacity(count.min(super::limits::PREALLOC_CAP));
+    let mut types = Vec::with_capacity(crate::io::limits::prealloc(count));
     for _ in 0..count {
         let ty = r.name()?;
         r.name()?; // the element's own name

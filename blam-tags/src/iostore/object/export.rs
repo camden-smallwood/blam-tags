@@ -52,7 +52,7 @@ pub fn read_export_struct_len_in(
     ctx: &ExportContext<'_>,
 ) -> Result<(PropertyBlock, usize)> {
     let mut r = Reader::with_ctx(export, names, ctx);
-    let props = read_struct(&mut r, class, usmap, 0)?;
+    let props = read_struct(&mut r, class, usmap, super::limits::TOP)?;
     Ok((props, r.o))
 }
 
@@ -230,7 +230,7 @@ pub fn read_export_in(
         });
     }
     let mut r = Reader::with_ctx(export, names, ctx);
-    let block = read_struct(&mut r, class, usmap, 0)?;
+    let block = read_struct(&mut r, class, usmap, super::limits::TOP)?;
     let mut trailer = Trailer::Absent;
     if export.len() >= r.o + 4 {
         let at = r.o;
