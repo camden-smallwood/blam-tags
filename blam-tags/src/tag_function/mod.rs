@@ -465,15 +465,9 @@ fn swap_multipart_editor(chunk: &mut [u8]) -> Option<()> {
 /// (control points + corner flags), matching
 /// `c_multi_part_function_editor::convert_old_function_identity @0x82e9c3b8`.
 pub(crate) fn build_identity_multipart_bytes() -> (Vec<u8>, Vec<u8>) {
-    // Compact: count=1, one Linear part (type 4), ending_x = FLT_MAX,
-    // slope=1, offset=0.
+    // Compact: count=1, one Linear part, ending_x = FLT_MAX, slope=1, offset=0.
     let mut compact = Vec::with_capacity(20);
-    compact.extend_from_slice(&1i32.to_le_bytes()); // function_count
-    compact.push(4); // part type = Linear
-    compact.extend_from_slice(&[0, 0, 0]); // pad
-    compact.extend_from_slice(&f32::MAX.to_le_bytes()); // ending_x (last segment)
-    compact.extend_from_slice(&1.0f32.to_le_bytes()); // slope
-    compact.extend_from_slice(&0.0f32.to_le_bytes()); // offset
+    MultiPartCompact::default().write(Endian::Le, &mut compact);
 
     // Editor: 148 bytes = [count:i32][4 × 36-byte parts]. Part =
     // [type, corner_l, corner_r, pad][4 × real_point2d]. Segment 0 is a
@@ -492,6 +486,34 @@ pub(crate) fn build_identity_multipart_bytes() -> (Vec<u8>, Vec<u8>) {
 // Per-type compact data structures
 // ---------------------------------------------------------------------------
 
+/// Append `value` to `out` in `endian`.
+fn put_u32(out: &mut Vec<u8>, value: u32, endian: Endian) {
+    out.extend_from_slice(&match endian {
+        Endian::Le => value.to_le_bytes(),
+        Endian::Be => value.to_be_bytes(),
+    });
+}
+
+/// Append `value` to `out` in `endian`.
+fn put_f32(out: &mut Vec<u8>, value: f32, endian: Endian) {
+    put_u32(out, value.to_bits(), endian);
+}
+
+/// One graph's compact struct, read and written field by field in either
+/// byte order.
+///
+/// The layout is the only thing that says which bytes are a byte and which
+/// are a word, so it is the one place that reads and writes them: an edit
+/// writes the struct, and a byte swap is a parse in one order and a write in
+/// the other. `Default` is the struct a new graph of the type starts with.
+pub(crate) trait Compact: Sized + Default {
+    /// The struct at the front of `data`, in `endian`; `None` when `data` is
+    /// too short to hold it or holds something it cannot be.
+    fn parse(data: &[u8], endian: Endian) -> Option<Self>;
+    /// Append the struct to `out` in `endian`.
+    fn write(&self, endian: Endian, out: &mut Vec<u8>);
+}
+
 /// `c_linear_function_compact` — 8 bytes. `evaluate(x) = slope*x + offset`
 /// per `function_definitions.cpp:823`.
 #[derive(Debug, Clone, Copy)]
@@ -501,14 +523,27 @@ pub struct LinearCompact {
 }
 
 impl LinearCompact {
-    fn parse(data: &[u8]) -> Option<Self> {
-        Some(Self {
-            slope:  f32_at(data, 0, Endian::Le).ok()?,
-            offset: f32_at(data, 4, Endian::Le).ok()?,
-        })
-    }
     fn evaluate(self, input: f32) -> f32 {
         input * self.slope + self.offset
+    }
+}
+
+impl Default for LinearCompact {
+    fn default() -> Self {
+        Self { slope: 1.0, offset: 0.0 }
+    }
+}
+
+impl Compact for LinearCompact {
+    fn parse(data: &[u8], endian: Endian) -> Option<Self> {
+        Some(Self {
+            slope: f32_at(data, 0, endian).ok()?,
+            offset: f32_at(data, 4, endian).ok()?,
+        })
+    }
+    fn write(&self, endian: Endian, out: &mut Vec<u8>) {
+        put_f32(out, self.slope, endian);
+        put_f32(out, self.offset, endian);
     }
 }
 
@@ -524,18 +559,33 @@ pub struct SplineCompact {
 }
 
 impl SplineCompact {
-    fn parse(data: &[u8]) -> Option<Self> {
-        Some(Self {
-            i: f32_at(data, 0, Endian::Le).ok()?,
-            j: f32_at(data, 4, Endian::Le).ok()?,
-            k: f32_at(data, 8, Endian::Le).ok()?,
-            l: f32_at(data, 12, Endian::Le).ok()?,
-        })
-    }
     fn evaluate(&self, input: f32) -> f32 {
         let x2 = input * input;
         let x3 = x2 * input;
         self.i * x3 + self.j * x2 + self.k * input + self.l
+    }
+}
+
+impl Default for SplineCompact {
+    /// `f(x) = x`.
+    fn default() -> Self {
+        Self { i: 0.0, j: 0.0, k: 1.0, l: 0.0 }
+    }
+}
+
+impl Compact for SplineCompact {
+    fn parse(data: &[u8], endian: Endian) -> Option<Self> {
+        Some(Self {
+            i: f32_at(data, 0, endian).ok()?,
+            j: f32_at(data, 4, endian).ok()?,
+            k: f32_at(data, 8, endian).ok()?,
+            l: f32_at(data, 12, endian).ok()?,
+        })
+    }
+    fn write(&self, endian: Endian, out: &mut Vec<u8>) {
+        for value in [self.i, self.j, self.k, self.l] {
+            put_f32(out, value, endian);
+        }
     }
 }
 
@@ -556,13 +606,6 @@ pub struct Spline2Compact {
 }
 
 impl Spline2Compact {
-    fn parse(data: &[u8]) -> Option<Self> {
-        let spline = SplineCompact::parse(data)?;
-        let left_x = f32_at(data, 16, Endian::Le).ok()?;
-        let width  = f32_at(data, 20, Endian::Le).ok()?;
-        let bias   = f32_at(data, 24, Endian::Le).ok()?;
-        Some(Self { spline, left_x, width, bias })
-    }
     fn evaluate(&self, input: f32) -> f32 {
         // `c_spline2_function_compact::evaluate @0x1804FBD40`:
         //   u  = (input - left_x) / width            (NOT clamped)
@@ -581,6 +624,30 @@ impl Spline2Compact {
     }
 }
 
+impl Default for Spline2Compact {
+    /// `f(x) = x` over `[0, 1]`.
+    fn default() -> Self {
+        Self { spline: SplineCompact::default(), left_x: 0.0, width: 1.0, bias: 1.0 }
+    }
+}
+
+impl Compact for Spline2Compact {
+    fn parse(data: &[u8], endian: Endian) -> Option<Self> {
+        Some(Self {
+            spline: SplineCompact::parse(data, endian)?,
+            left_x: f32_at(data, 16, endian).ok()?,
+            width: f32_at(data, 20, endian).ok()?,
+            bias: f32_at(data, 24, endian).ok()?,
+        })
+    }
+    fn write(&self, endian: Endian, out: &mut Vec<u8>) {
+        self.spline.write(endian, out);
+        for value in [self.left_x, self.width, self.bias] {
+            put_f32(out, value, endian);
+        }
+    }
+}
+
 /// `c_transition_function_compact` — 12 bytes. Per
 /// `function_definitions.cpp:1094`:
 /// `f(x) = (amp_max - amp_min) * transition_function_evaluate(idx, x)
@@ -593,18 +660,33 @@ pub struct TransitionCompact {
 }
 
 impl TransitionCompact {
-    fn parse(data: &[u8]) -> Option<Self> {
-        Some(Self {
-            function_index: u8_at(data, 0).ok()?,
-            // bytes 1..4 unused / padding
-            amplitude_min: f32_at(data, 4, Endian::Le).ok()?,
-            amplitude_max: f32_at(data, 8, Endian::Le).ok()?,
-        })
-    }
     fn evaluate(&self, input: f32) -> f32 {
         (self.amplitude_max - self.amplitude_min)
             * transition_function_evaluate(self.function_index, input)
             + self.amplitude_min
+    }
+}
+
+impl Default for TransitionCompact {
+    fn default() -> Self {
+        Self { function_index: 0, amplitude_min: 0.0, amplitude_max: 1.0 }
+    }
+}
+
+impl Compact for TransitionCompact {
+    fn parse(data: &[u8], endian: Endian) -> Option<Self> {
+        Some(Self {
+            // The engine's `long function_index`, stored as one byte and
+            // three bytes of padding.
+            function_index: u8_at(data, 0).ok()?,
+            amplitude_min: f32_at(data, 4, endian).ok()?,
+            amplitude_max: f32_at(data, 8, endian).ok()?,
+        })
+    }
+    fn write(&self, endian: Endian, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[self.function_index, 0, 0, 0]);
+        put_f32(out, self.amplitude_min, endian);
+        put_f32(out, self.amplitude_max, endian);
     }
 }
 
@@ -625,19 +707,35 @@ pub struct PeriodicCompact {
 }
 
 impl PeriodicCompact {
-    fn parse(data: &[u8]) -> Option<Self> {
-        Some(Self {
-            function_index: u8_at(data, 0).ok()?,
-            frequency:     f32_at(data, 4, Endian::Le).ok()?,
-            phase:         f32_at(data, 8, Endian::Le).ok()?,
-            amplitude_min: f32_at(data, 12, Endian::Le).ok()?,
-            amplitude_max: f32_at(data, 16, Endian::Le).ok()?,
-        })
-    }
     fn evaluate(&self, input: f32) -> f32 {
         let adjusted = input * self.frequency + self.phase;
         let v = periodic_function_evaluate(self.function_index, adjusted);
         (self.amplitude_max - self.amplitude_min) * v + self.amplitude_min
+    }
+}
+
+impl Default for PeriodicCompact {
+    fn default() -> Self {
+        Self { function_index: 0, frequency: 1.0, phase: 0.0, amplitude_min: 0.0, amplitude_max: 1.0 }
+    }
+}
+
+impl Compact for PeriodicCompact {
+    fn parse(data: &[u8], endian: Endian) -> Option<Self> {
+        Some(Self {
+            // One byte and three of padding, as in the transition compact.
+            function_index: u8_at(data, 0).ok()?,
+            frequency: f32_at(data, 4, endian).ok()?,
+            phase: f32_at(data, 8, endian).ok()?,
+            amplitude_min: f32_at(data, 12, endian).ok()?,
+            amplitude_max: f32_at(data, 16, endian).ok()?,
+        })
+    }
+    fn write(&self, endian: Endian, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[self.function_index, 0, 0, 0]);
+        for value in [self.frequency, self.phase, self.amplitude_min, self.amplitude_max] {
+            put_f32(out, value, endian);
+        }
     }
 }
 
@@ -663,9 +761,67 @@ pub struct LinearKeyCompact {
 }
 
 impl LinearKeyCompact {
-    fn parse(data: &[u8]) -> Option<Self> {
+    fn evaluate(&self, input: f32) -> f32 {
+        // Engine `c_linear_key_function::evaluate @0x1804FBAF0`: sum of three
+        // clamped ramps over the cached vectors (NOT a graph_points search).
+        let ramp = |k: usize| {
+            ((input - self.times_vector[k]) * self.increment_vector[k]).clamp(0.0, 1.0)
+        };
+        self.y_delta_vector[0]
+            + ramp(1) * self.y_delta_vector[1]
+            + ramp(2) * self.y_delta_vector[2]
+            + ramp(3) * self.y_delta_vector[3]
+    }
+
+    /// Rebuild the engine's cached `times`/`increment`/`y_delta` vectors
+    /// from `graph_points` after an edit. The runtime evaluator reads only
+    /// these caches, so this MUST be called after any `graph_points` change.
+    ///
+    /// `c_linear_key_function::postprocess`'s caches, as the engine lays them
+    /// out for its evaluator: slot 0 is the base (`y_delta[0]` is the first
+    /// key's y, taken whole), and slots 1..3 are the three ramps, each its
+    /// start x, reciprocal width and rise. Each key's x is taken at least
+    /// 0.001 past the one before, as postprocess forces it.
+    ///
+    /// The separation is applied to the caches only. Postprocess also writes
+    /// it back into the keys, but the editor marks unused trailing keys by
+    /// repeating the last one, and moving them apart here would turn every
+    /// function into a four-key one; tool separates them again when it
+    /// postprocesses the tag, to the same caches.
+    fn recompute_vectors(&mut self) {
+        const SEPARATION: f32 = 0.001;
+        let mut keys = self.graph_points;
+        for i in 1..4 {
+            let floor = keys[i - 1].0 + SEPARATION;
+            if floor > keys[i].0 {
+                keys[i].0 = floor;
+            }
+        }
+        let [(x0, y0), (x1, y1), (x2, y2), (x3, y3)] = keys;
+        self.times_vector = [-1.0, 0.0, x1, x2];
+        self.increment_vector = [1.0, 1.0 / (x1 - x0), 1.0 / (x2 - x1), 1.0 / (x3 - x2)];
+        self.y_delta_vector = [y0, y1 - y0, y2 - y1, y3 - y2];
+    }
+}
+
+impl Default for LinearKeyCompact {
+    /// Keys (0,0), (1,1), (1,1), (1,1): an identity ramp, caches laid out.
+    fn default() -> Self {
+        let mut compact = Self {
+            graph_points: [(0.0, 0.0), (1.0, 1.0), (1.0, 1.0), (1.0, 1.0)],
+            times_vector: [0.0; 4],
+            increment_vector: [0.0; 4],
+            y_delta_vector: [0.0; 4],
+        };
+        compact.recompute_vectors();
+        compact
+    }
+}
+
+impl Compact for LinearKeyCompact {
+    fn parse(data: &[u8], endian: Endian) -> Option<Self> {
         // Twenty floats: four (x, y) points, then three vectors of four.
-        let float = |at: usize| f32_at(data, at, Endian::Le).ok();
+        let float = |at: usize| f32_at(data, at, endian).ok();
         let mut graph_points = [(0.0f32, 0.0f32); 4];
         for (i, point) in graph_points.iter_mut().enumerate() {
             *point = (float(i * 8)?, float(i * 8 + 4)?);
@@ -680,16 +836,16 @@ impl LinearKeyCompact {
         }
         Some(Self { graph_points, times_vector, increment_vector, y_delta_vector })
     }
-    fn evaluate(&self, input: f32) -> f32 {
-        // Engine `c_linear_key_function::evaluate @0x1804FBAF0`: sum of three
-        // clamped ramps over the cached vectors (NOT a graph_points search).
-        let ramp = |k: usize| {
-            ((input - self.times_vector[k]) * self.increment_vector[k]).clamp(0.0, 1.0)
-        };
-        self.y_delta_vector[0]
-            + ramp(1) * self.y_delta_vector[1]
-            + ramp(2) * self.y_delta_vector[2]
-            + ramp(3) * self.y_delta_vector[3]
+    fn write(&self, endian: Endian, out: &mut Vec<u8>) {
+        for (x, y) in self.graph_points {
+            put_f32(out, x, endian);
+            put_f32(out, y, endian);
+        }
+        for vector in [self.times_vector, self.increment_vector, self.y_delta_vector] {
+            for value in vector {
+                put_f32(out, value, endian);
+            }
+        }
     }
 }
 
@@ -725,43 +881,18 @@ pub enum MultiPartSubFunction {
     Spline2(Spline2Compact),
 }
 
-impl MultiPartCompact {
-    fn parse(data: &[u8]) -> Option<Self> {
-        let function_count = i32_at(data, 0, Endian::Le).ok()?;
-        if function_count <= 0 || function_count > 16 {
-            // sanity bound — engine has 4-segment max but we allow
-            // some headroom for malformed/forward-compat tags.
-            return None;
+impl MultiPartSubFunction {
+    /// The function type its part header names.
+    fn function_type(&self) -> FunctionType {
+        match self {
+            Self::Linear(_) => FunctionType::Linear,
+            Self::Spline(_) => FunctionType::Spline,
+            Self::Spline2(_) => FunctionType::Spline2,
         }
-        let mut parts = Vec::with_capacity(function_count as usize);
-        let mut off = 4usize;
-        for _ in 0..function_count {
-            let part_type = u8_at(data, off).ok()?;
-            // bytes [off+1..off+4] unused
-            let ending_x = f32_at(data, off + 4, Endian::Le).ok()?;
-            let body_off = off + 8;
-            let function = match FunctionType::from_byte(part_type)? {
-                FunctionType::Linear => {
-                    let c = LinearCompact::parse(data.get(body_off..)?)?;
-                    off = body_off + 8;
-                    MultiPartSubFunction::Linear(c)
-                }
-                FunctionType::Spline => {
-                    let c = SplineCompact::parse(data.get(body_off..)?)?;
-                    off = body_off + 16;
-                    MultiPartSubFunction::Spline(c)
-                }
-                FunctionType::Spline2 => {
-                    let c = Spline2Compact::parse(data.get(body_off..)?)?;
-                    off = body_off + 28;
-                    MultiPartSubFunction::Spline2(c)
-                }
-                _ => return None,
-            };
-            parts.push(MultiPartSegment { ending_x, function });
-        }
-        Some(Self { parts })
     }
+}
+
+impl MultiPartCompact {
     fn evaluate(&self, input: f32) -> f32 {
         if self.parts.is_empty() { return 0.0; }
         // Find the first part whose ending_x ≥ input. The engine's
@@ -780,6 +911,60 @@ impl MultiPartCompact {
         // inside an accepted `input <= ending_x` branch; no match → 0.0). We do
         // NOT extrapolate the last part.
         0.0
+    }
+}
+
+impl Default for MultiPartCompact {
+    /// One linear part `f(x) = x` running to `FLT_MAX`: the compact
+    /// `c_multi_part_function_editor::convert_old_function_identity` derives.
+    /// (An empty part list is not a compact: the parser refuses a count of 0.)
+    fn default() -> Self {
+        Self {
+            parts: vec![MultiPartSegment {
+                ending_x: f32::MAX,
+                function: MultiPartSubFunction::Linear(LinearCompact::default()),
+            }],
+        }
+    }
+}
+
+impl Compact for MultiPartCompact {
+    fn parse(data: &[u8], endian: Endian) -> Option<Self> {
+        let function_count = i32_at(data, 0, endian).ok()?;
+        if function_count <= 0 || function_count > 16 {
+            // sanity bound — engine has 4-segment max but we allow
+            // some headroom for malformed/forward-compat tags.
+            return None;
+        }
+        let mut parts = Vec::with_capacity(function_count as usize);
+        let mut off = 4usize;
+        for _ in 0..function_count {
+            let part_type = u8_at(data, off).ok()?;
+            // bytes [off+1..off+4] unused
+            let ending_x = f32_at(data, off + 4, endian).ok()?;
+            let body = data.get(off + 8..)?;
+            let (function, body_len) = match FunctionType::from_byte(part_type)? {
+                FunctionType::Linear => (MultiPartSubFunction::Linear(LinearCompact::parse(body, endian)?), 8),
+                FunctionType::Spline => (MultiPartSubFunction::Spline(SplineCompact::parse(body, endian)?), 16),
+                FunctionType::Spline2 => (MultiPartSubFunction::Spline2(Spline2Compact::parse(body, endian)?), 28),
+                _ => return None,
+            };
+            off += 8 + body_len;
+            parts.push(MultiPartSegment { ending_x, function });
+        }
+        Some(Self { parts })
+    }
+    fn write(&self, endian: Endian, out: &mut Vec<u8>) {
+        put_u32(out, self.parts.len() as u32, endian);
+        for part in &self.parts {
+            out.extend_from_slice(&[part.function.function_type() as u8, 0, 0, 0]);
+            put_f32(out, part.ending_x, endian);
+            match &part.function {
+                MultiPartSubFunction::Linear(c) => c.write(endian, out),
+                MultiPartSubFunction::Spline(c) => c.write(endian, out),
+                MultiPartSubFunction::Spline2(c) => c.write(endian, out),
+            }
+        }
     }
 }
 
@@ -805,13 +990,6 @@ pub struct ExponentCompact {
 const EXPONENT_EPSILON: f32 = 1e-4;
 
 impl ExponentCompact {
-    fn parse(data: &[u8]) -> Option<Self> {
-        Some(Self {
-            amplitude_min: f32_at(data, 0, Endian::Le).ok()?,
-            amplitude_max: f32_at(data, 4, Endian::Le).ok()?,
-            exponent:      f32_at(data, 8, Endian::Le).ok()?,
-        })
-    }
     fn evaluate(&self, input: f32) -> f32 {
         if self.exponent.abs() < EXPONENT_EPSILON
             || (self.exponent < 0.0 && input.abs() < EXPONENT_EPSILON)
@@ -823,11 +1001,26 @@ impl ExponentCompact {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Serializers — used by the editing API to round-trip a modified curve back
-// to its raw `mapping_function` `data` blob. The compact structs are
-// byte-identical to their on-disk form, so these mirror the `parse`s above.
-// ---------------------------------------------------------------------------
+impl Default for ExponentCompact {
+    fn default() -> Self {
+        Self { amplitude_min: 0.0, amplitude_max: 1.0, exponent: 1.0 }
+    }
+}
+
+impl Compact for ExponentCompact {
+    fn parse(data: &[u8], endian: Endian) -> Option<Self> {
+        Some(Self {
+            amplitude_min: f32_at(data, 0, endian).ok()?,
+            amplitude_max: f32_at(data, 4, endian).ok()?,
+            exponent: f32_at(data, 8, endian).ok()?,
+        })
+    }
+    fn write(&self, endian: Endian, out: &mut Vec<u8>) {
+        for value in [self.amplitude_min, self.amplitude_max, self.exponent] {
+            put_f32(out, value, endian);
+        }
+    }
+}
 
 impl TagFunctionHeader {
     pub fn to_bytes(&self) -> [u8; 32] {
@@ -845,170 +1038,160 @@ impl TagFunctionHeader {
     }
 }
 
-impl LinearCompact {
-    fn to_bytes(self) -> [u8; 8] {
-        let mut out = [0u8; 8];
-        out[0..4].copy_from_slice(&self.slope.to_le_bytes());
-        out[4..8].copy_from_slice(&self.offset.to_le_bytes());
-        out
-    }
-}
-
-impl SplineCompact {
-    fn to_bytes(self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&self.i.to_le_bytes());
-        out[4..8].copy_from_slice(&self.j.to_le_bytes());
-        out[8..12].copy_from_slice(&self.k.to_le_bytes());
-        out[12..16].copy_from_slice(&self.l.to_le_bytes());
-        out
-    }
-}
-
-impl Spline2Compact {
-    fn to_bytes(self) -> [u8; 28] {
-        let mut out = [0u8; 28];
-        out[0..16].copy_from_slice(&self.spline.to_bytes());
-        out[16..20].copy_from_slice(&self.left_x.to_le_bytes());
-        out[20..24].copy_from_slice(&self.width.to_le_bytes());
-        out[24..28].copy_from_slice(&self.bias.to_le_bytes());
-        out
-    }
-}
-
-impl TransitionCompact {
-    fn to_bytes(self) -> [u8; 12] {
-        let mut out = [0u8; 12];
-        out[0] = self.function_index;
-        out[4..8].copy_from_slice(&self.amplitude_min.to_le_bytes());
-        out[8..12].copy_from_slice(&self.amplitude_max.to_le_bytes());
-        out
-    }
-}
-
-impl PeriodicCompact {
-    fn to_bytes(self) -> [u8; 20] {
-        let mut out = [0u8; 20];
-        out[0] = self.function_index;
-        out[4..8].copy_from_slice(&self.frequency.to_le_bytes());
-        out[8..12].copy_from_slice(&self.phase.to_le_bytes());
-        out[12..16].copy_from_slice(&self.amplitude_min.to_le_bytes());
-        out[16..20].copy_from_slice(&self.amplitude_max.to_le_bytes());
-        out
-    }
-}
-
-impl LinearKeyCompact {
-    /// Rebuild the engine's cached `times`/`increment`/`y_delta` vectors
-    /// from `graph_points` after an edit. The runtime evaluator reads only
-    /// these caches, so this MUST be called after any `graph_points` change.
-    ///
-    /// `c_linear_key_function::postprocess`'s caches, as the engine lays them
-    /// out for its evaluator: slot 0 is the base (`y_delta[0]` is the first
-    /// key's y, taken whole), and slots 1..3 are the three ramps, each its
-    /// start x, reciprocal width and rise. Each key's x is taken at least
-    /// 0.001 past the one before, as postprocess forces it.
-    ///
-    /// The separation is applied to the caches only. Postprocess also writes
-    /// it back into the keys, but the editor marks unused trailing keys by
-    /// repeating the last one, and moving them apart here would turn every
-    /// function into a four-key one; tool separates them again when it
-    /// postprocesses the tag, to the same caches.
-    fn recompute_vectors(&mut self) {
-        const SEPARATION: f32 = 0.001;
-        let mut keys = self.graph_points;
-        for i in 1..4 {
-            let floor = keys[i - 1].0 + SEPARATION;
-            if floor > keys[i].0 {
-                keys[i].0 = floor;
-            }
-        }
-        let [(x0, y0), (x1, y1), (x2, y2), (x3, y3)] = keys;
-        self.times_vector = [-1.0, 0.0, x1, x2];
-        self.increment_vector = [1.0, 1.0 / (x1 - x0), 1.0 / (x2 - x1), 1.0 / (x3 - x2)];
-        self.y_delta_vector = [y0, y1 - y0, y2 - y1, y3 - y2];
-    }
-
-    fn to_bytes(self) -> [u8; 80] {
-        let mut out = [0u8; 80];
-        for (i, (x, y)) in self.graph_points.iter().enumerate() {
-            let off = i * 8;
-            out[off..off + 4].copy_from_slice(&x.to_le_bytes());
-            out[off + 4..off + 8].copy_from_slice(&y.to_le_bytes());
-        }
-        for i in 0..4 {
-            out[32 + i * 4..32 + i * 4 + 4].copy_from_slice(&self.times_vector[i].to_le_bytes());
-            out[48 + i * 4..48 + i * 4 + 4]
-                .copy_from_slice(&self.increment_vector[i].to_le_bytes());
-            out[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&self.y_delta_vector[i].to_le_bytes());
-        }
-        out
-    }
-}
-
-impl MultiPartCompact {
-    fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + self.parts.len() * 16);
-        out.extend_from_slice(&(self.parts.len() as i32).to_le_bytes());
-        for part in &self.parts {
-            let (part_type, body): (u8, Vec<u8>) = match &part.function {
-                MultiPartSubFunction::Linear(c) => (FunctionType::Linear as u8, c.to_bytes().to_vec()),
-                MultiPartSubFunction::Spline(c) => (FunctionType::Spline as u8, c.to_bytes().to_vec()),
-                MultiPartSubFunction::Spline2(c) => (FunctionType::Spline2 as u8, c.to_bytes().to_vec()),
-            };
-            out.push(part_type);
-            out.extend_from_slice(&[0, 0, 0]);
-            out.extend_from_slice(&part.ending_x.to_le_bytes());
-            out.extend_from_slice(&body);
-        }
-        out
-    }
-}
-
-impl ExponentCompact {
-    fn to_bytes(self) -> [u8; 12] {
-        let mut out = [0u8; 12];
-        out[0..4].copy_from_slice(&self.amplitude_min.to_le_bytes());
-        out[4..8].copy_from_slice(&self.amplitude_max.to_le_bytes());
-        out[8..12].copy_from_slice(&self.exponent.to_le_bytes());
-        out
-    }
-}
-
 // ---------------------------------------------------------------------------
-// TagFunction enum
+// FunctionCurve
 // ---------------------------------------------------------------------------
 
-/// Decoded per-type function curve. All 11 function types parse +
-/// evaluate. This is the internal curve representation; the public
-/// [`BlobFunction`] wraps one (or two, for RANGE-flagged functions).
+/// One graph of a function: its type's compact, decoded. All 11 function
+/// types parse and evaluate. The type itself lives in the function's header,
+/// which [`BlobFunction`] holds once for both graphs.
 #[derive(Debug, Clone)]
-pub enum FunctionKind {
-    Identity { header: TagFunctionHeader },
-    Constant { header: TagFunctionHeader },
-    Transition { header: TagFunctionHeader, compact: TransitionCompact },
-    Periodic { header: TagFunctionHeader, compact: PeriodicCompact },
-    Linear   { header: TagFunctionHeader, compact: LinearCompact },
-    LinearKey { header: TagFunctionHeader, compact: LinearKeyCompact },
-    Spline   { header: TagFunctionHeader, compact: SplineCompact },
-    Spline2  { header: TagFunctionHeader, compact: Spline2Compact },
+pub enum FunctionCurve {
+    Identity,
+    Constant,
+    Transition(TransitionCompact),
+    Periodic(PeriodicCompact),
+    Linear(LinearCompact),
+    LinearKey(LinearKeyCompact),
+    Spline(SplineCompact),
+    Spline2(Spline2Compact),
     /// `MultiSpline` (a.k.a. `_function_type_multi_part`, enum value 8).
     /// Variable-size sequence of (Linear | Spline | Spline2) parts each
     /// covering an `[ending_x[i-1], ending_x[i]]` sub-domain.
-    MultiSpline { header: TagFunctionHeader, compact: MultiPartCompact },
-    Exponent { header: TagFunctionHeader, compact: ExponentCompact },
-    /// Function type recognized but its compact did not parse (truncated or
-    /// damaged), or a `multi_linear_key` (type 6), which is never parsed: its
-    /// compact is 32 floats per graph (Ares `function_definitions.cpp`
+    MultiSpline(MultiPartCompact),
+    Exponent(ExponentCompact),
+    /// A compact that did not parse (truncated or damaged), or a
+    /// `multi_linear_key` (type 6), which is never parsed: its compact is 32
+    /// floats per graph (Ares `function_definitions.cpp`
     /// `g_constant_count_by_function_type[6]`), not linear_key's 20, and the
     /// game's `evaluate_legacy` has no case for it, so its bytes are kept
-    /// verbatim rather than read as something they are not. Its normalized value is 0.0, so `evaluate` returns the
-    /// bottom of the output range; `as_constant()` returns None. `raw` is the unparsed
-    /// compact alone (not the header, nor the second graph or the editor
-    /// trailer after it), so the variant writes back as header + compact like
-    /// every other: header edits survive, and a dirty save does not append a
-    /// second copy of the trailer.
-    Unsupported { header: TagFunctionHeader, raw: Vec<u8> },
+    /// verbatim rather than read as something they are not. Its normalized
+    /// value is 0.0, so `evaluate` returns the bottom of the output range;
+    /// `as_constant()` returns None.
+    ///
+    /// The bytes are the unparsed compact alone (not the header, nor the
+    /// second graph or the editor trailer after it), in little-endian order,
+    /// so the curve writes back as header + compact like every other: header
+    /// edits survive, and a dirty save does not append a second copy of the
+    /// trailer.
+    Unparsed(Vec<u8>),
+}
+
+impl FunctionCurve {
+    /// The `ftype` curve at the front of `data`, in `endian`. One that does
+    /// not parse keeps the first `unparsed_len` bytes of `data` (all of them
+    /// when there are fewer).
+    fn parse(ftype: FunctionType, data: &[u8], unparsed_len: usize, endian: Endian) -> Self {
+        fn typed<C: Compact>(data: &[u8], endian: Endian, curve: fn(C) -> FunctionCurve) -> Option<FunctionCurve> {
+            C::parse(data, endian).map(curve)
+        }
+        let parsed = match ftype {
+            FunctionType::Identity => Some(Self::Identity),
+            FunctionType::Constant => Some(Self::Constant),
+            FunctionType::Transition => typed(data, endian, Self::Transition),
+            FunctionType::Periodic => typed(data, endian, Self::Periodic),
+            FunctionType::Linear => typed(data, endian, Self::Linear),
+            FunctionType::Spline => typed(data, endian, Self::Spline),
+            FunctionType::Spline2 => typed(data, endian, Self::Spline2),
+            FunctionType::Exponent => typed(data, endian, Self::Exponent),
+            FunctionType::LinearKey => typed(data, endian, Self::LinearKey),
+            FunctionType::MultiSpline => typed(data, endian, Self::MultiSpline),
+            // Kept whole: the compact's layout is not linear_key's (see
+            // `Unparsed`), and a ranged second graph is part of these
+            // bytes rather than something to look for after an 80-byte read.
+            FunctionType::MultiLinearKey => None,
+        };
+        parsed.unwrap_or_else(|| {
+            let mut bytes = data.get(..unparsed_len).unwrap_or(data).to_vec();
+            if endian == Endian::Be {
+                swap_words(&mut bytes);
+            }
+            Self::Unparsed(bytes)
+        })
+    }
+
+    /// The curve a new graph of `ftype` starts with: each compact's
+    /// [`Default`], and one zeroed graph of 32 floats for multi_linear_key,
+    /// whose layout nothing reads.
+    fn default_for(ftype: FunctionType) -> Self {
+        match ftype {
+            FunctionType::Identity => Self::Identity,
+            FunctionType::Constant => Self::Constant,
+            FunctionType::Transition => Self::Transition(TransitionCompact::default()),
+            FunctionType::Periodic => Self::Periodic(PeriodicCompact::default()),
+            FunctionType::Linear => Self::Linear(LinearCompact::default()),
+            FunctionType::LinearKey => Self::LinearKey(LinearKeyCompact::default()),
+            FunctionType::Spline => Self::Spline(SplineCompact::default()),
+            FunctionType::Spline2 => Self::Spline2(Spline2Compact::default()),
+            FunctionType::MultiSpline => Self::MultiSpline(MultiPartCompact::default()),
+            FunctionType::Exponent => Self::Exponent(ExponentCompact::default()),
+            FunctionType::MultiLinearKey => {
+                const MULTI_LINEAR_KEY_COMPACT: usize = 32 * 4;
+                Self::Unparsed(vec![0; MULTI_LINEAR_KEY_COMPACT])
+            }
+        }
+    }
+
+    /// Append the compact (nothing for Identity/Constant) in `endian`.
+    fn write(&self, endian: Endian, out: &mut Vec<u8>) {
+        match self {
+            Self::Identity | Self::Constant => {}
+            Self::Transition(c) => c.write(endian, out),
+            Self::Periodic(c) => c.write(endian, out),
+            Self::Linear(c) => c.write(endian, out),
+            Self::LinearKey(c) => c.write(endian, out),
+            Self::Spline(c) => c.write(endian, out),
+            Self::Spline2(c) => c.write(endian, out),
+            Self::Exponent(c) => c.write(endian, out),
+            Self::MultiSpline(c) => c.write(endian, out),
+            Self::Unparsed(raw) => {
+                let start = out.len();
+                out.extend_from_slice(raw);
+                if endian == Endian::Be {
+                    swap_words(&mut out[start..]);
+                }
+            }
+        }
+    }
+
+    /// The compact in on-disk (little-endian) form.
+    fn compact_to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write(Endian::Le, &mut out);
+        out
+    }
+
+    /// The raw per-type curve value at `(input, range)` BEFORE exclusion
+    /// re-expansion and BEFORE output-range remapping. This is the body of
+    /// the engine `c_function_definition::evaluate_legacy @0x1804F9390`
+    /// per-type `switch`; `ranged` is the header's RANGE flag. The exclusion
+    /// + range-lerp steps are applied by the public
+    /// [`BlobFunction::evaluate_legacy`].
+    fn eval_legacy(&self, ranged: bool, input: f32, range: f32) -> f32 {
+        match self {
+            Self::Identity => input,
+            Self::Constant => {
+                if ranged { range } else { 0.0 }
+            }
+            // Compact-data evaluators output the function's value
+            // directly; map_to_output_range_legacy is then applied by
+            // the caller (`evaluate`). The compacts already encode
+            // amplitude_min/max for types that need them
+            // (Exponent), so the outer map is a no-op for those when
+            // clamp_range = (0, 1). For Linear / Spline / Spline2,
+            // the engine applies clamp_range as the [out_min, out_max]
+            // interpretation per `map_to_output_range_legacy`.
+            Self::Transition(c) => c.evaluate(input),
+            Self::Periodic(c) => c.evaluate(input),
+            Self::Linear(c) => c.evaluate(input),
+            Self::LinearKey(c) => c.evaluate(input),
+            Self::Spline(c) => c.evaluate(input),
+            Self::Spline2(c) => c.evaluate(input),
+            Self::MultiSpline(c) => c.evaluate(input),
+            Self::Exponent(c) => c.evaluate(input),
+            Self::Unparsed(_) => 0.0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1033,180 +1216,22 @@ impl std::fmt::Display for TagFunctionError {
 
 impl std::error::Error for TagFunctionError {}
 
-/// The compact a curve whose type did not parse occupies: `compact_size`
-/// bytes from where it starts, or what is left when the blob is shorter.
-fn unparsed_compact(header: &TagFunctionHeader, compact: &[u8]) -> Vec<u8> {
-    let size = usize::try_from(header.compact_size).unwrap_or(0);
-    compact.get(..size).unwrap_or(compact).to_vec()
-}
-
-impl FunctionKind {
-    /// Parse a single per-type curve from a `mapping_function` blob:
-    /// the 32-byte header followed by the per-type compact at offset 32.
-    pub fn parse(data: &[u8]) -> Result<Self, TagFunctionError> {
-        Self::parse_at(data, 32)
-    }
-
-    /// Parse a single per-type curve, reading the 32-byte header at the
-    /// start of `data` but taking the compact block from `compact_offset`.
-    /// For unranged / first-curve parsing this is the usual offset 32; for
-    /// the second curve of a RANGE-flagged function it is 32 plus the first
-    /// curve's own compact length (the two compacts sit back-to-back, both
-    /// described by the single shared header, whose `compact_size` is their
-    /// total).
-    fn parse_at(data: &[u8], compact_offset: usize) -> Result<Self, TagFunctionError> {
-        let header = TagFunctionHeader::parse(data)?;
-        // The compact runs from `compact_offset` to the end of the blob; each
-        // type's parser takes the fixed bytes it needs from the front, and
-        // `compact_size` is consulted only to size an unparsed compact.
-        let compact = data.get(compact_offset..).unwrap_or(&[]);
-        Ok(match header.function_type {
-            FunctionType::Identity => Self::Identity { header },
-            FunctionType::Constant => Self::Constant { header },
-            FunctionType::Transition => match TransitionCompact::parse(compact) {
-                Some(c) => Self::Transition { header, compact: c },
-                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
-            },
-            FunctionType::Periodic => match PeriodicCompact::parse(compact) {
-                Some(c) => Self::Periodic { header, compact: c },
-                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
-            },
-            FunctionType::Linear => match LinearCompact::parse(compact) {
-                Some(c) => Self::Linear { header, compact: c },
-                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
-            },
-            FunctionType::Spline => match SplineCompact::parse(compact) {
-                Some(c) => Self::Spline { header, compact: c },
-                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
-            },
-            FunctionType::Spline2 => match Spline2Compact::parse(compact) {
-                Some(c) => Self::Spline2 { header, compact: c },
-                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
-            },
-            FunctionType::Exponent => match ExponentCompact::parse(compact) {
-                Some(c) => Self::Exponent { header, compact: c },
-                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
-            },
-            FunctionType::LinearKey => match LinearKeyCompact::parse(compact) {
-                Some(c) => Self::LinearKey { header, compact: c },
-                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
-            },
-            // Kept whole: the compact's layout is not linear_key's (see
-            // `Unsupported`), and a ranged second graph is part of these
-            // bytes rather than something to look for after an 80-byte read.
-            FunctionType::MultiLinearKey => {
-                Self::Unsupported { raw: unparsed_compact(&header, compact), header }
-            }
-            FunctionType::MultiSpline => match MultiPartCompact::parse(compact) {
-                Some(c) => Self::MultiSpline { header, compact: c },
-                None => Self::Unsupported { raw: unparsed_compact(&header, compact), header },
-            },
-        })
-    }
-
-    pub fn header(&self) -> &TagFunctionHeader {
-        match self {
-            Self::Identity { header }
-            | Self::Constant { header }
-            | Self::Transition { header, .. }
-            | Self::Periodic { header, .. }
-            | Self::Linear { header, .. }
-            | Self::LinearKey { header, .. }
-            | Self::Spline { header, .. }
-            | Self::Spline2 { header, .. }
-            | Self::MultiSpline { header, .. }
-            | Self::Exponent { header, .. }
-            | Self::Unsupported { header, .. } => header,
-        }
-    }
-
-    fn header_mut(&mut self) -> &mut TagFunctionHeader {
-        match self {
-            Self::Identity { header }
-            | Self::Constant { header }
-            | Self::Transition { header, .. }
-            | Self::Periodic { header, .. }
-            | Self::Linear { header, .. }
-            | Self::LinearKey { header, .. }
-            | Self::Spline { header, .. }
-            | Self::Spline2 { header, .. }
-            | Self::MultiSpline { header, .. }
-            | Self::Exponent { header, .. }
-            | Self::Unsupported { header, .. } => header,
-        }
-    }
-
-    /// Just the per-type compact block (no header), in on-disk form. Empty
-    /// for Identity/Constant; for Unsupported, the bytes after the header.
-    fn compact_to_bytes(&self) -> Vec<u8> {
-        match self {
-            Self::Identity { .. } | Self::Constant { .. } => Vec::new(),
-            Self::Transition { compact, .. } => compact.to_bytes().to_vec(),
-            Self::Periodic { compact, .. } => compact.to_bytes().to_vec(),
-            Self::Linear { compact, .. } => compact.to_bytes().to_vec(),
-            Self::LinearKey { compact, .. } => compact.to_bytes().to_vec(),
-            Self::Spline { compact, .. } => compact.to_bytes().to_vec(),
-            Self::Spline2 { compact, .. } => compact.to_bytes().to_vec(),
-            Self::Exponent { compact, .. } => compact.to_bytes().to_vec(),
-            Self::MultiSpline { compact, .. } => compact.to_bytes(),
-            Self::Unsupported { raw, .. } => raw.clone(),
-        }
-    }
-
-    /// Serialize this single curve (header + compact) to its raw blob.
-    fn to_bytes(&self) -> Vec<u8> {
-        let mut out = self.header().to_bytes().to_vec();
-        out.extend_from_slice(&self.compact_to_bytes());
-        out
-    }
-
-    /// The raw per-type curve value at `(input, range)` BEFORE exclusion
-    /// re-expansion and BEFORE output-range remapping. This is the body of
-    /// the engine `c_function_definition::evaluate_legacy @0x1804F9390`
-    /// per-type `switch`. The exclusion + range-lerp steps are applied by
-    /// the public [`BlobFunction::evaluate_legacy`].
-    fn eval_legacy(&self, input: f32, range: f32) -> f32 {
-        match self {
-            Self::Identity { .. } => input,
-            Self::Constant { header } => {
-                if header.flags.is_ranged() { range } else { 0.0 }
-            }
-            // Compact-data evaluators output the function's value
-            // directly; map_to_output_range_legacy is then applied by
-            // the caller (`evaluate`). The compacts already encode
-            // amplitude_min/max for types that need them
-            // (Exponent), so the outer map is a no-op for those when
-            // clamp_range = (0, 1). For Linear / Spline / Spline2,
-            // the engine applies clamp_range as the [out_min, out_max]
-            // interpretation per `map_to_output_range_legacy`.
-            Self::Transition     { compact, .. } => compact.evaluate(input),
-            Self::Periodic       { compact, .. } => compact.evaluate(input),
-            Self::Linear         { compact, .. } => compact.evaluate(input),
-            Self::LinearKey      { compact, .. } => compact.evaluate(input),
-            Self::Spline         { compact, .. } => compact.evaluate(input),
-            Self::Spline2        { compact, .. } => compact.evaluate(input),
-            Self::MultiSpline    { compact, .. } => compact.evaluate(input),
-            Self::Exponent       { compact, .. } => compact.evaluate(input),
-            Self::Unsupported { .. } => 0.0,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // BlobFunction — the H3+ blob encoding (single curve, or two for RANGE-flagged)
 // ---------------------------------------------------------------------------
 
 /// A `mapping_function` in the H3+ blob encoding (32-byte header + typed
-/// compacts; see the module docs). Wraps the primary [`FunctionKind`]
-/// curve plus, for RANGE-flagged non-Constant functions, an optional
-/// second curve of the same type — the engine blends the two by the
-/// `range` argument (`first + (second - first) * range`).
+/// compacts; see the module docs). Holds the header once and the primary
+/// [`FunctionCurve`] plus, for RANGE-flagged non-Constant functions, an
+/// optional second curve of the same type — the engine blends the two by
+/// the `range` argument (`first + (second - first) * range`).
 #[derive(Debug, Clone)]
 pub struct BlobFunction {
-    kind: FunctionKind,
+    header: TagFunctionHeader,
+    curve: FunctionCurve,
     /// Second back-to-back compact for RANGE-flagged non-Constant
-    /// functions; `None` otherwise. Boxed to keep `BlobFunction` small.
-    ranged_second: Option<Box<FunctionKind>>,
+    /// functions; `None` otherwise.
+    ranged_second: Option<FunctionCurve>,
     /// Raw **editor-data trailer**: the bytes that follow the compact
     /// region on-disk. Only transition, periodic, exponent and multi_part
     /// carry one (see `has_trailer`); every other type's is empty. Layout
@@ -1235,35 +1260,28 @@ impl BlobFunction {
     /// A RANGE-flagged non-Constant function holds two compacts back-to-back;
     /// the second begins right after the first graph's compact.
     pub fn parse(data: &[u8]) -> Result<Self, TagFunctionError> {
-        let kind = FunctionKind::parse(data)?;
-        let header = kind.header();
+        let header = TagFunctionHeader::parse(data)?;
         let compact_total = header.compact_size.max(0) as usize;
         let ftype = header.function_type;
+        // Each type's parser takes the fixed bytes it needs from the front of
+        // the compact region; `compact_size` only sizes an unparsed compact.
+        let compact = data.get(32..).unwrap_or(&[]);
+        let curve = FunctionCurve::parse(ftype, compact, compact_total, Endian::Le);
         // A first graph that did not parse holds the whole compact region
         // (`compact_size` covers both graphs), so there is no second graph
         // left to find after it.
         let ranged = header.flags.is_ranged()
-            && ftype != FunctionType::Constant
-            && ftype != FunctionType::Identity
-            && !matches!(kind, FunctionKind::Unsupported { .. });
+            && type_has_compact(ftype)
+            && !matches!(curve, FunctionCurve::Unparsed(_));
         // The second graph's compact starts right after the first graph's
         // compact (self-delimiting size, not `compact_size`, which is the
-        // total across both graphs).
-        let first_len = kind.compact_to_bytes().len();
-        let ranged_second = if ranged {
-            FunctionKind::parse_at(data, 32 + first_len)
-                .ok()
-                .map(|mut second| {
-                    // An unparsed second graph is what is left of the compact
-                    // region, not `compact_size` (the total) from its start.
-                    if let FunctionKind::Unsupported { raw, .. } = &mut second {
-                        raw.truncate(compact_total.saturating_sub(first_len));
-                    }
-                    Box::new(second)
-                })
-        } else {
-            None
-        };
+        // total across both graphs). Unparsed, it is what is left of the
+        // compact region.
+        let first_len = curve.compact_to_bytes().len();
+        let ranged_second = ranged.then(|| {
+            let second = data.get(32 + first_len..).unwrap_or(&[]);
+            FunctionCurve::parse(ftype, second, compact_total.saturating_sub(first_len), Endian::Le)
+        });
         // Editor trailer follows the whole compact region — but only
         // transition/periodic/exponent/multi_part carry one (and only when
         // not OPTIMIZED). Other types (identity/constant, and the legacy
@@ -1282,7 +1300,8 @@ impl BlobFunction {
             Vec::new()
         };
         Ok(Self {
-            kind,
+            header,
+            curve,
             ranged_second,
             editor_data,
             raw: data.to_vec(),
@@ -1290,19 +1309,19 @@ impl BlobFunction {
         })
     }
 
-    pub fn header(&self) -> &TagFunctionHeader { self.kind.header() }
+    pub fn header(&self) -> &TagFunctionHeader { &self.header }
 
     /// The primary per-type curve (graph 0 / green). Consumers that read the raw
     /// compact (e.g. the GPU particle property compiler) match on this. For the
     /// RANGE second curve (graph 1 / red) see [`Self::ranged_second`].
-    pub fn kind(&self) -> &FunctionKind { &self.kind }
+    pub fn curve(&self) -> &FunctionCurve { &self.curve }
 
     /// The RANGE second curve — the engine's `function_array[1]` that
     /// `c_function_definition::get_gpu_data(array_index = 1)` bakes as the red
     /// graph, and that scalar `evaluate_scalar_ranged` interpolates toward.
     /// `None` for unranged or Constant functions.
-    pub fn ranged_second(&self) -> Option<&FunctionKind> {
-        self.ranged_second.as_deref()
+    pub fn ranged_second(&self) -> Option<&FunctionCurve> {
+        self.ranged_second.as_ref()
     }
 
     pub fn function_type(&self)    -> FunctionType    { self.header().function_type }
@@ -1338,10 +1357,10 @@ impl BlobFunction {
 
     /// Internal per-slot access to the decoded curve (0 = primary, 1 = ranged
     /// second). Used by [`TagFunctionEditor`] to edit both graphs uniformly.
-    pub(crate) fn graph(&self, slot: usize) -> Option<&FunctionKind> {
+    pub(crate) fn graph(&self, slot: usize) -> Option<&FunctionCurve> {
         match slot {
-            0 => Some(&self.kind),
-            1 => self.ranged_second.as_deref(),
+            0 => Some(&self.curve),
+            1 => self.ranged_second.as_ref(),
             _ => None,
         }
     }
@@ -1414,12 +1433,13 @@ impl BlobFunction {
     /// the RANGE second-curve lerp, then exclusion re-expansion, then the
     /// CLAMPED pin to [0, 1].
     pub fn evaluate_legacy(&self, input: f32, range: f32) -> f32 {
-        let v = self.kind.eval_legacy(input, range);
+        let ranged = self.header.flags.is_ranged();
+        let v = self.curve.eval_legacy(ranged, input, range);
         // Engine RANGE branch: when a second compact is present, blend the
         // two curves by `range`: first + (second - first) * range.
         let v = match &self.ranged_second {
             Some(second) => {
-                let s = second.eval_legacy(input, range);
+                let s = second.eval_legacy(ranged, input, range);
                 v + (s - v) * range
             }
             None => v,
@@ -1479,18 +1499,18 @@ impl BlobFunction {
         // This only decides whether the curve is flat; the value itself comes
         // from `evaluate`, so exclusion re-expansion and the output map are
         // applied exactly as they are for an animated read.
-        let constant = match &self.kind {
-            FunctionKind::Constant { header } => !header.flags.is_ranged(),
+        let constant = match &self.curve {
+            FunctionCurve::Constant => !self.header.flags.is_ranged(),
             // A linear function with slope=0 is constant at `offset`. Same
             // idea for other types whose compact data trivially collapses.
-            FunctionKind::Linear { compact, .. } => compact.slope == 0.0,
-            FunctionKind::Spline { compact, .. } => {
+            FunctionCurve::Linear(compact) => compact.slope == 0.0,
+            FunctionCurve::Spline(compact) => {
                 compact.i == 0.0 && compact.j == 0.0 && compact.k == 0.0
             }
             // Equal amplitudes flatten the curve only for a positive exponent:
             // a negative one returns 1.0 at input 0 (the evaluator's guard)
             // and the amplitude elsewhere.
-            FunctionKind::Exponent { compact, .. } => {
+            FunctionCurve::Exponent(compact) => {
                 compact.exponent.abs() < EXPONENT_EPSILON
                     || (compact.amplitude_min == compact.amplitude_max && compact.exponent > 0.0)
             }
@@ -1570,7 +1590,7 @@ impl BlobFunction {
     // -- Editing API -------------------------------------------------------
 
     fn header_mut(&mut self) -> &mut TagFunctionHeader {
-        self.kind.header_mut()
+        &mut self.header
     }
 
     /// The normalized curve shape before output-range remapping. Alias for
@@ -1593,9 +1613,10 @@ impl BlobFunction {
         if !self.dirty && !self.raw.is_empty() {
             return self.raw.clone();
         }
-        let mut out = self.kind.to_bytes();
+        let mut out = self.header.to_bytes().to_vec();
+        self.curve.write(Endian::Le, &mut out);
         if let Some(second) = &self.ranged_second {
-            out.extend_from_slice(&second.compact_to_bytes());
+            second.write(Endian::Le, &mut out);
         }
         // Recompute the total compact size in the serialized header so the
         // editor trailer offset stays correct after an edit changed the type.
@@ -1628,9 +1649,9 @@ impl BlobFunction {
                 if self.header().flags.has_exclusion() && self.editor_data.len() == expected {
                     return self.editor_data.clone();
                 }
-                let mut t = self.kind.compact_to_bytes();
+                let mut t = self.curve.compact_to_bytes();
                 if let Some(second) = &self.ranged_second {
-                    t.extend_from_slice(&second.compact_to_bytes());
+                    second.write(Endian::Le, &mut t);
                 }
                 t
             }
@@ -1711,7 +1732,7 @@ impl BlobFunction {
         if self.function_type() == target {
             return;
         }
-        let mut header = self.header().clone();
+        let header = &mut self.header;
         header.function_type = target;
         // The second graph is dropped below, so a type with a compact can no
         // longer claim RANGE (the engine would size the blob for two graphs).
@@ -1719,10 +1740,8 @@ impl BlobFunction {
         if type_has_compact(target) {
             header.flags.0 &= !FunctionFlags::RANGE;
         }
-        let (kind, compact_len) = build_default_variant(target, header.clone());
-        header.compact_size = compact_len as i32;
-        self.kind = kind;
-        *self.kind.header_mut() = header;
+        self.curve = FunctionCurve::default_for(target);
+        self.header.compact_size = self.curve.compact_to_bytes().len() as i32;
         self.ranged_second = None;
         self.editor_data.clear();
         self.mark_dirty();
@@ -1730,8 +1749,8 @@ impl BlobFunction {
 
     /// Number of active (non-padding) LinearKey graph points, else 0.
     pub fn active_linear_key_point_count(&self) -> usize {
-        match &self.kind {
-            FunctionKind::LinearKey { compact, .. } => {
+        match &self.curve {
+            FunctionCurve::LinearKey(compact) => {
                 active_lk_count(&compact.graph_points)
             }
             _ => 0,
@@ -1741,8 +1760,8 @@ impl BlobFunction {
     /// The 4 LinearKey graph points (padding-filled past the active count),
     /// or `None` for non-LinearKey functions.
     pub fn linear_key_points(&self) -> Option<[(f32, f32); 4]> {
-        match &self.kind {
-            FunctionKind::LinearKey { compact, .. } => {
+        match &self.curve {
+            FunctionCurve::LinearKey(compact) => {
                 Some(compact.graph_points)
             }
             _ => None,
@@ -1753,8 +1772,8 @@ impl BlobFunction {
     pub fn set_linear_key_point(&mut self, i: usize, x: f32, y: f32) {
         // Dirty only once something changed: a dirty save rebuilds the blob,
         // and a no-op call on another type has no business doing that.
-        if let FunctionKind::LinearKey { compact, .. } =
-            &mut self.kind
+        if let FunctionCurve::LinearKey(compact) =
+            &mut self.curve
             && i < 4
         {
             compact.graph_points[i] = (x, y);
@@ -1765,8 +1784,8 @@ impl BlobFunction {
 
     /// Insert a LinearKey graph point in x-order (max 4). Returns its index.
     pub fn insert_linear_key_point(&mut self, x: f32, y: f32) -> Option<usize> {
-        let compact = match &mut self.kind {
-            FunctionKind::LinearKey { compact, .. } => {
+        let compact = match &mut self.curve {
+            FunctionCurve::LinearKey(compact) => {
                 compact
             }
             _ => return None,
@@ -1794,8 +1813,8 @@ impl BlobFunction {
     /// Delete LinearKey graph point `i` (keeps a minimum of 2). Returns
     /// whether a point was removed.
     pub fn delete_linear_key_point(&mut self, i: usize) -> bool {
-        let compact = match &mut self.kind {
-            FunctionKind::LinearKey { compact, .. } => {
+        let compact = match &mut self.curve {
+            FunctionCurve::LinearKey(compact) => {
                 compact
             }
             _ => return false,
@@ -2033,86 +2052,6 @@ fn active_lk_count(pts: &[(f32, f32); 4]) -> usize {
         }
     }
     n
-}
-
-/// Build a default [`FunctionKind`] for `target` with the given header,
-/// returning the kind and its compact byte length.
-fn build_default_variant(target: FunctionType, header: TagFunctionHeader) -> (FunctionKind, usize) {
-    match target {
-        FunctionType::Identity => (FunctionKind::Identity { header }, 0),
-        FunctionType::Constant => (FunctionKind::Constant { header }, 0),
-        FunctionType::Linear => (
-            FunctionKind::Linear { header, compact: LinearCompact { slope: 1.0, offset: 0.0 } },
-            8,
-        ),
-        FunctionType::LinearKey => {
-            let mut compact = LinearKeyCompact {
-                graph_points: [(0.0, 0.0), (1.0, 1.0), (1.0, 1.0), (1.0, 1.0)],
-                times_vector: [0.0; 4],
-                increment_vector: [0.0; 4],
-                y_delta_vector: [0.0; 4],
-            };
-            compact.recompute_vectors();
-            (FunctionKind::LinearKey { header, compact }, 80)
-        }
-        // One graph of 32 floats (Ares `g_constant_count_by_function_type[6]`),
-        // zeroed and kept as bytes: nothing reads or evaluates its layout.
-        FunctionType::MultiLinearKey => {
-            const MULTI_LINEAR_KEY_COMPACT: usize = 32 * 4;
-            let raw = vec![0; MULTI_LINEAR_KEY_COMPACT];
-            (FunctionKind::Unsupported { header, raw }, MULTI_LINEAR_KEY_COMPACT)
-        }
-        FunctionType::Transition => (
-            FunctionKind::Transition {
-                header,
-                compact: TransitionCompact { function_index: 0, amplitude_min: 0.0, amplitude_max: 1.0 },
-            },
-            12,
-        ),
-        FunctionType::Periodic => (
-            FunctionKind::Periodic {
-                header,
-                compact: PeriodicCompact {
-                    function_index: 0,
-                    frequency: 1.0,
-                    phase: 0.0,
-                    amplitude_min: 0.0,
-                    amplitude_max: 1.0,
-                },
-            },
-            20,
-        ),
-        FunctionType::Spline => (
-            FunctionKind::Spline {
-                header,
-                compact: SplineCompact { i: 0.0, j: 0.0, k: 1.0, l: 0.0 },
-            },
-            16,
-        ),
-        FunctionType::Spline2 => (
-            FunctionKind::Spline2 {
-                header,
-                compact: Spline2Compact {
-                    spline: SplineCompact { i: 0.0, j: 0.0, k: 1.0, l: 0.0 },
-                    left_x: 0.0,
-                    width: 1.0,
-                    bias: 1.0,
-                },
-            },
-            28,
-        ),
-        FunctionType::Exponent => (
-            FunctionKind::Exponent {
-                header,
-                compact: ExponentCompact { amplitude_min: 0.0, amplitude_max: 1.0, exponent: 1.0 },
-            },
-            12,
-        ),
-        FunctionType::MultiSpline => (
-            FunctionKind::MultiSpline { header, compact: MultiPartCompact { parts: Vec::new() } },
-            4,
-        ),
-    }
 }
 
 /// The `data` blob a freshly-created `mapping_function` starts life with.
@@ -2449,10 +2388,10 @@ mod tests {
 
     #[test]
     fn linear_key_edit_reflects_in_evaluation() {
-        let mut header = TagFunctionHeader::parse(&[0u8; 32]).unwrap();
-        header.function_type = FunctionType::LinearKey;
-        let (kind, len) = build_default_variant(FunctionType::LinearKey, header);
-        let mut blob = kind.to_bytes();
+        let mut blob = vec![0u8; 32];
+        blob[0] = FunctionType::LinearKey as u8;
+        FunctionCurve::default_for(FunctionType::LinearKey).write(Endian::Le, &mut blob);
+        let len = blob.len() - 32;
         assert_eq!(len, 80);
         blob[28..32].copy_from_slice(&(len as i32).to_le_bytes());
         let mut f = BlobFunction::parse(&blob).unwrap();
@@ -2504,7 +2443,7 @@ mod tests {
         blob[28..32].copy_from_slice(&4i32.to_le_bytes());
         blob.extend_from_slice(&[1, 2, 3, 4]);
         let mut f = BlobFunction::parse(&blob).unwrap();
-        assert!(matches!(&f.kind, FunctionKind::Unsupported { raw, .. } if raw == &[1, 2, 3, 4]));
+        assert!(matches!(&f.curve, FunctionCurve::Unparsed(raw) if raw == &[1, 2, 3, 4]));
         assert_eq!(f.to_bytes(), blob, "untouched, it is the original bytes");
 
         f.set_clamp_range(2.0, 3.0);
@@ -2532,7 +2471,7 @@ mod tests {
         blob[28..32].copy_from_slice(&256i32.to_le_bytes());
         blob.extend_from_slice(&compact);
         let mut f = BlobFunction::parse(&blob).unwrap();
-        assert!(matches!(&f.kind, FunctionKind::Unsupported { raw, .. } if raw == &compact));
+        assert!(matches!(&f.curve, FunctionCurve::Unparsed(raw) if raw == &compact));
         assert!(f.ranged_second.is_none(), "the second graph is inside the kept bytes");
 
         f.set_clamp_range(2.0, 3.0);
@@ -3129,8 +3068,8 @@ mod byte_order_tests {
             swap_function_definition(&big_endian_periodic_blob(3)).expect("a real function swaps");
 
         let parsed = BlobFunction::parse(&swapped).expect("and then reads");
-        let &FunctionKind::Periodic { compact, .. } = parsed.kind() else {
-            panic!("a periodic function did not parse as one: {:?}", parsed.kind());
+        let &FunctionCurve::Periodic(compact) = parsed.curve() else {
+            panic!("a periodic function did not parse as one: {:?}", parsed.curve());
         };
         assert_eq!(compact.function_index, 3, "the index byte was swapped away");
         assert_eq!(compact.frequency, 2.0);

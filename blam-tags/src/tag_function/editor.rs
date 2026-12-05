@@ -18,9 +18,8 @@
 
 use super::curve::{CurveGraph, CurvePointMode, CurveSegmentType, EDITOR_SIZE};
 use super::{
-    build_default_variant, build_identity_multipart_bytes, BlobFunction, ColorGraphType, FunctionFlags,
-    FunctionKind, FunctionEncoding, FunctionType, H2Function, H2FunctionError, TagFunction,
-    TagFunctionError, TagFunctionHeader,
+    build_identity_multipart_bytes, BlobFunction, ColorGraphType, FunctionCurve, FunctionEncoding,
+    FunctionFlags, FunctionType, H2Function, H2FunctionError, TagFunction, TagFunctionError,
 };
 
 /// Foundation's periodic-function option table (numeric index → label).
@@ -538,7 +537,7 @@ impl TagFunctionEditor {
             });
         }
         match self.func.as_blob()?.graph(slot)? {
-            FunctionKind::Periodic { compact, .. } => Some(PeriodicParams {
+            FunctionCurve::Periodic(compact) => Some(PeriodicParams {
                 function_index: compact.function_index,
                 frequency: compact.frequency,
                 phase: compact.phase,
@@ -572,7 +571,7 @@ impl TagFunctionEditor {
             return Some(ExponentParams { exponent: f.exponent(slot)?, amplitude_min, amplitude_max });
         }
         match self.func.as_blob()?.graph(slot)? {
-            FunctionKind::Exponent { compact, .. } => Some(ExponentParams {
+            FunctionCurve::Exponent(compact) => Some(ExponentParams {
                 exponent: compact.exponent,
                 amplitude_min: compact.amplitude_min,
                 amplitude_max: compact.amplitude_max,
@@ -601,7 +600,7 @@ impl TagFunctionEditor {
             return Some(TransitionParams { function_index: f.function_index(slot), amplitude_min, amplitude_max });
         }
         match self.func.as_blob()?.graph(slot)? {
-            FunctionKind::Transition { compact, .. } => Some(TransitionParams {
+            FunctionCurve::Transition(compact) => Some(TransitionParams {
                 function_index: compact.function_index,
                 amplitude_min: compact.amplitude_min,
                 amplitude_max: compact.amplitude_max,
@@ -892,7 +891,7 @@ impl TagFunctionEditor {
         let graphs = if ranged { 2 } else { 1 };
 
         // Per-graph compact + editor bytes for the target type.
-        let (compact, editor): (Vec<u8>, Vec<u8>) = default_graph_bytes(ftype, self.blob()?.header());
+        let (compact, editor): (Vec<u8>, Vec<u8>) = default_graph_bytes(ftype);
 
         let mut compact_region = Vec::new();
         let mut editor_region = Vec::new();
@@ -941,13 +940,13 @@ fn assemble(mut header: [u8; 32], compacts: &[&[u8]], editors: &[&[u8]]) -> Resu
 /// for multi_part it is the 148-byte identity editor with its derived
 /// 20-byte compact; constant/identity carry neither.
 ///
-/// The typed defaults are [`build_default_variant`]'s, the same ones a type
+/// The typed defaults are each compact's `Default`, the same ones a type
 /// change on a parsed function builds, serialized rather than spelled out
-/// again as bytes. `header` only rides along: no default compact reads it.
-fn default_graph_bytes(ftype: FunctionType, header: &TagFunctionHeader) -> (Vec<u8>, Vec<u8>) {
+/// again as bytes.
+fn default_graph_bytes(ftype: FunctionType) -> (Vec<u8>, Vec<u8>) {
     match ftype {
         FunctionType::Periodic | FunctionType::Exponent | FunctionType::Transition => {
-            let compact = build_default_variant(ftype, header.clone()).0.compact_to_bytes();
+            let compact = FunctionCurve::default_for(ftype).compact_to_bytes();
             (compact.clone(), compact)
         }
         FunctionType::MultiSpline => build_identity_multipart_bytes(),
