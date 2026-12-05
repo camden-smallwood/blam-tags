@@ -997,22 +997,9 @@ impl TreeEntry {
     }
 }
 
-/// `EShaderFundamentalType::Struct`: the kind whose body is a struct.
-const SHADER_VALUE_STRUCT: u8 = 4;
-
-/// How many `uint8` counts follow an `EShaderFundamentalDimensionType`:
-/// Vector 1 and Matrix 2 carry that many, Scalar and anything else none.
-fn shader_dimension_counts(dimension: u8) -> usize {
-    match dimension {
-        1 => 1,
-        2 => 2,
-        _ => 0,
-    }
-}
-
 impl ShaderValueType {
     fn read(r: &mut Reader, depth: Depth) -> Result<Self> {
-        const STRUCT: u8 = SHADER_VALUE_STRUCT;
+        const STRUCT: u8 = 4;
         let kind = r.u8()?;
         let is_dynamic_array = r.u32()? != 0;
         let body = if kind == STRUCT {
@@ -1027,7 +1014,11 @@ impl ShaderValueType {
             // EShaderFundamentalDimensionType: Scalar 0, Vector 1, Matrix 2 —
             // each implying how many `uint8` counts follow.
             let dimension = r.u8()?;
-            let n = shader_dimension_counts(dimension);
+            let n = match dimension {
+                1 => 1,
+                2 => 2,
+                _ => 0,
+            };
             let mut counts = Vec::with_capacity(n);
             for _ in 0..n {
                 counts.push(r.u8()?);
@@ -1037,21 +1028,6 @@ impl ShaderValueType {
         Ok(ShaderValueType { kind, is_dynamic_array, body })
     }
     fn write(&self, ar: &mut impl Put) -> Result<()> {
-        // The reader takes the body from the kind and the count of counts
-        // from the dimension, so a model that disagrees with itself would
-        // write bytes it reads back as something else.
-        match &self.body {
-            ShaderValueTypeBody::Struct { .. } if self.kind != SHADER_VALUE_STRUCT => {
-                anyhow::bail!("shader value type of kind {} has a struct body", self.kind)
-            }
-            ShaderValueTypeBody::Dimension { .. } if self.kind == SHADER_VALUE_STRUCT => {
-                anyhow::bail!("shader value type of the struct kind has a dimension body")
-            }
-            ShaderValueTypeBody::Dimension { dimension, counts } if counts.len() != shader_dimension_counts(*dimension) => {
-                anyhow::bail!("shader dimension {dimension} carries {} counts, not {}", counts.len(), shader_dimension_counts(*dimension))
-            }
-            _ => {}
-        }
         ar.put_u8(self.kind)?;
         ar.put_u32(self.is_dynamic_array as u32)?;
         match &self.body {
@@ -1307,11 +1283,6 @@ impl TextValue {
                 }
             }
             TextHistory::NamedFormat { kind, source_fmt, arguments } => {
-                // The kind byte is the history type the reader dispatches on:
-                // any other value would read back as a different history.
-                if !matches!(*kind, 1 | 3) {
-                    anyhow::bail!("NamedFormat history type {kind} is not 1 or 3");
-                }
                 ar.put_u8(*kind as u8)?;
                 source_fmt.write(ar)?;
                 ar.put_i32(arguments.len() as i32)?;
@@ -1331,9 +1302,6 @@ impl TextValue {
                 options,
                 target_culture,
             } => {
-                if !(4..=6).contains(kind) {
-                    anyhow::bail!("AsNumber history type {kind} is not 4, 5 or 6");
-                }
                 ar.put_u8(*kind as u8)?;
                 // Only `AsCurrency` carries one, so the pairing is checked
                 // rather than assumed.
@@ -1371,9 +1339,6 @@ impl TextValue {
                 time_zone,
                 target_culture,
             } => {
-                if !(7..=9).contains(kind) {
-                    anyhow::bail!("AsDateTime history type {kind} is not 7, 8 or 9");
-                }
                 ar.put_u8(*kind as u8)?;
                 ar.put_u64(*source_date_time as u64)?;
                 // Which styles exist is decided by the history type, so a model
@@ -2194,21 +2159,12 @@ impl HandWritten {
                 ar.put_i32(t.root)
             }
             HandWritten::LocatorFragment(f) => {
-                // The reader refuses an unmapped type and expects a payload
-                // exactly when the type maps to a struct, so the two must
-                // agree here.
-                let Some(mapped) = locator_fragment_payload(&f.fragment_type) else {
-                    anyhow::bail!("unmapped locator fragment type '{}'", f.fragment_type.as_str());
-                };
                 ar.put_fname(&f.fragment_type)?;
-                match (&f.payload, mapped) {
-                    (None, "") => {}
-                    (Some(_), "") => anyhow::bail!("locator fragment type '{}' carries no payload", f.fragment_type.as_str()),
-                    (Some(b), s) => {
-                        let flat = flattened_schema(s, usmap)?;
-                        write_block(ar, b, &flat, usmap)?;
-                    }
-                    (None, s) => anyhow::bail!("locator fragment type '{}' needs a {s} payload", f.fragment_type.as_str()),
+                if let Some(b) = &f.payload {
+                    let s = locator_fragment_payload(&f.fragment_type)
+                        .ok_or_else(|| anyhow::anyhow!("unmapped locator fragment"))?;
+                    let flat = flattened_schema(s, usmap)?;
+                    write_block(ar, b, &flat, usmap)?;
                 }
                 Ok(())
             }
