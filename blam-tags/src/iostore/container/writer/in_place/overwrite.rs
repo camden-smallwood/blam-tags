@@ -214,7 +214,7 @@ pub fn plan_tag_overwrite(
 }
 
 /// As [`plan_tag_overwrite`], optionally replacing the paired `.uasset` with a
-/// rebuilt one -- see [`TagOverride::uasset_bytes`].
+/// rebuilt one -- see [`TagOverride::uasset_bytes`](crate::iostore::writer::TagOverride::uasset_bytes).
 pub fn plan_tag_overwrite_with(
     archive: &IoStoreArchive,
     ubulk_rel_path: &str,

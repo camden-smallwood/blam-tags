@@ -17,7 +17,6 @@
 //! *encoder* is needed. Layout matches [`crate::iostore::IoStoreArchive`] exactly and is
 //! validated by round-tripping through it.
 
-
 use crate::iostore::FIoChunkId;
 pub use crate::iostore::package::cityhash::{cityhash64, container_id_from_name};
 
@@ -51,7 +50,7 @@ const CHUNK_TYPE_CONTAINER_HEADER: u8 = 6;
 /// Build a 12-byte `FIoChunkId`: `[package_id u64 LE][index u16 BE][0][type]`.
 ///
 /// The index is big-endian because UE's `CreateIoChunkId` stores it in network
-/// order; [`IoStoreArchive::read_bulk_for`] looks a bulk chunk up the same way.
+/// order; [`IoStoreArchive::read_bulk_for`](crate::iostore::IoStoreArchive::read_bulk_for) looks a bulk chunk up the same way.
 pub fn make_chunk_id(package_id: u64, index: u16, chunk_type: u8) -> FIoChunkId {
     let mut b = [0u8; 12];
     b[0..8].copy_from_slice(&package_id.to_le_bytes());
