@@ -172,7 +172,7 @@ impl MonolithicCache {
     /// BE-packed `u32` form (e.g. `u32::from_be_bytes(*b"bipd")`).
     pub fn find_tag(&self, group_tag: u32, name: &str) -> Option<&TagFileEntry> {
         let i = self.by_group_and_name.get(&group_tag)?.get(name)?;
-        Some(&self.tag_index.entries[*i])
+        self.tag_index.entries.get(*i)
     }
 
     /// Resolve a tag entry's tag-heap partition block. `None` when

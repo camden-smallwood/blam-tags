@@ -105,7 +105,9 @@ fn place<T>(slots: &mut Vec<Option<T>>, index: usize, value: T) {
     if slots.len() <= index {
         slots.resize_with(index + 1, || None);
     }
-    slots[index] = Some(value);
+    if let Some(slot) = slots.get_mut(index) {
+        *slot = Some(value);
+    }
 }
 
 /// How many deep the chunk walkers follow container chunks. Real caches nest
@@ -150,8 +152,8 @@ impl DataArrayHeader {
 
     /// Display name: the bytes up to the first NUL.
     pub fn display_name(&self) -> String {
-        let end = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
-        String::from_utf8_lossy(&self.name[..end]).into_owned()
+        let name = self.name.split(|&b| b == 0).next().unwrap_or_default();
+        String::from_utf8_lossy(name).into_owned()
     }
 }
 
