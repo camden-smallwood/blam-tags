@@ -27,6 +27,7 @@ use crate::{
     Animation, AnimationClip, AnimationGraph, AnimationGroup, JmaKind, NodeTransform, Pose,
     Skeleton, TagFieldData, TagFile,
 };
+use crate::animation::{JmaHeader, JMA_FRAME_RATE};
 
 use super::{ExtractError, TagResolver};
 
@@ -634,29 +635,24 @@ pub struct JmaOutput<'a> {
     pub version: u16,
 }
 
+impl<'a> JmaOutput<'a> {
+    /// The JMA header for an animation written here.
+    fn header(&self, node_list_checksum: i32, kind: JmaKind, frame_rate: u32) -> JmaHeader<'a> {
+        JmaHeader { node_list_checksum, kind, actor_name: self.actor_name, frame_rate, version: self.version }
+    }
+}
+
 /// Write a composed `pose`, `leading` its reference frame, to `out`: the
 /// tail every JMA export shares.
 fn finish_jma(
     pose: &Pose,
     leading: &[NodeTransform],
     skeleton: &Skeleton,
-    node_list_checksum: i32,
-    kind: JmaKind,
+    header: &JmaHeader<'_>,
     clip: &AnimationClip,
-    out: JmaOutput<'_>,
+    dest: &Path,
 ) -> Result<(), ExtractError> {
-    super::write_file(out.dest, |writer| {
-        Ok(pose.write_jma(
-            writer,
-            skeleton,
-            leading,
-            node_list_checksum,
-            kind,
-            out.actor_name,
-            Some(&clip.movement),
-            out.version,
-        )?)
-    })
+    super::write_file(dest, |writer| Ok(pose.write_jma(writer, skeleton, leading, header, Some(&clip.movement))?))
 }
 
 /// Compose and write one gen3 animation group as a JMA-family file at
@@ -718,7 +714,8 @@ pub fn write_group_jma(
         apply_reorientation(&mut leading, skeleton, corr);
     }
 
-    finish_jma(&pose, &leading, skeleton, group.node_list_checksum, kind, clip, out)
+    let header = out.header(group.node_list_checksum, kind, JMA_FRAME_RATE);
+    finish_jma(&pose, &leading, skeleton, &header, clip, out.dest)
 }
 
 /// Compose and write one Halo CE animation group as a JMA-family file.
@@ -744,7 +741,8 @@ pub fn write_ce_group_jma(
         _ => (clip.pose(skeleton, Some(defaults)), defaults.to_vec()),
     };
 
-    finish_jma(&pose, &leading, skeleton, group.node_list_checksum, kind, clip, out)
+    let header = out.header(group.node_list_checksum, kind, group.frame_rate);
+    finish_jma(&pose, &leading, skeleton, &header, clip, out.dest)
 }
 
 /// `<sanitized_name_or_anim_index>.<ext>` for an animation group: the name

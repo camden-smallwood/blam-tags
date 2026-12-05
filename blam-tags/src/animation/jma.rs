@@ -193,18 +193,15 @@ impl Pose {
     /// quaternions as they are — read off Halo 2 MCC tool.exe's
     /// `intermediate_animation.cpp`, which turns each node back into its
     /// parent's space with `inverse(parent) * node` after reading.
-    #[allow(clippy::too_many_arguments)] // each arg is load-bearing; bundling adds a builder type for one call site
     pub fn write_jma<W: std::io::Write>(
         &self,
         writer: &mut W,
         skeleton: &Skeleton,
         defaults: &[NodeTransform],
-        node_list_checksum: i32,
-        kind: JmaKind,
-        actor_name: &str,
+        header: &JmaHeader<'_>,
         movement: Option<&MovementData>,
-        version: u16,
     ) -> std::io::Result<()> {
+        let JmaHeader { node_list_checksum, kind, actor_name, frame_rate, version } = *header;
         let codec_count = self.frames.len();
         // The header promises one transform per skeleton node in every
         // frame, so a frame (or a rest pose that will be written) of any
@@ -234,7 +231,7 @@ impl Pose {
             writeln!(writer, "{node_list_checksum}")?;
         }
         writeln!(writer, "{total_frames}")?;
-        writeln!(writer, "30")?;
+        writeln!(writer, "{frame_rate}")?;
         writeln!(writer, "1")?;
         writeln!(writer, "{actor_name}")?;
         writeln!(writer, "{}", skeleton.len())?;
@@ -329,6 +326,23 @@ impl Pose {
 /// least version 16394"), and Halo CE MCC tool.exe accepts nothing newer than
 /// 16393.
 pub const JMA_ABSOLUTE_VERSION: u16 = 16394;
+
+/// The frame rate a JMA header gives when the animation names none: 30.
+pub const JMA_FRAME_RATE: u32 = 30;
+
+/// What a JMA header says beside the frames: the node list checksum, the
+/// kind, the actor, the frame rate and the file version.
+#[derive(Debug, Clone, Copy)]
+pub struct JmaHeader<'a> {
+    pub node_list_checksum: i32,
+    pub kind: JmaKind,
+    pub actor_name: &'a str,
+    /// Frames per second: [`JMA_FRAME_RATE`], or 25 for a Halo CE
+    /// animation flagged `25Hz (PAL)`.
+    pub frame_rate: u32,
+    /// The on-disk layout ([`crate::game::Game::jma_version`]).
+    pub version: u16,
+}
 
 /// The buffers [`write_frame`] works in, kept across the frames of one
 /// animation.
@@ -527,11 +541,30 @@ mod tests {
         (skeleton, frame)
     }
 
+    fn header(kind: JmaKind, version: u16) -> JmaHeader<'static> {
+        JmaHeader { node_list_checksum: 1234, kind, actor_name: "actor", frame_rate: JMA_FRAME_RATE, version }
+    }
+
+    /// The header's frame-rate line is the animation's, so a Halo CE PAL
+    /// animation says 25, not 30.
+    #[test]
+    fn the_frame_rate_line_is_the_animations() {
+        let (skeleton, frame) = arm();
+        let pose = Pose { frames: vec![frame.clone()] };
+        let mut out = Vec::new();
+        let pal = JmaHeader { frame_rate: 25, ..header(JmaKind::Jmm, 16392) };
+        pose.write_jma(&mut out, &skeleton, &frame, &pal, None).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        // 16392: version, frame count, frame rate.
+        assert_eq!(text.lines().nth(2), Some("25"), "{text}");
+        assert_eq!(write(16392).lines().nth(2), Some("30"));
+    }
+
     fn write(version: u16) -> String {
         let (skeleton, frame) = arm();
         let pose = Pose { frames: vec![frame.clone()] };
         let mut out = Vec::new();
-        pose.write_jma(&mut out, &skeleton, &frame, 1234, JmaKind::Jmm, "actor", None, version)
+        pose.write_jma(&mut out, &skeleton, &frame, &header(JmaKind::Jmm, version), None)
             .unwrap();
         String::from_utf8(out).unwrap()
     }
@@ -542,13 +575,13 @@ mod tests {
         let pose = Pose { frames: vec![frame[..1].to_vec()] };
         let mut out = Vec::new();
         let err = pose
-            .write_jma(&mut out, &skeleton, &frame, 1234, JmaKind::Jmm, "actor", None, 16392)
+            .write_jma(&mut out, &skeleton, &frame, &header(JmaKind::Jmm, 16392), None)
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
         let pose = Pose { frames: vec![frame.clone()] };
         let err = pose
-            .write_jma(&mut out, &skeleton, &frame[..1], 1234, JmaKind::Jmr, "actor", None, 16392)
+            .write_jma(&mut out, &skeleton, &frame[..1], &header(JmaKind::Jmr, 16392), None)
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
@@ -691,7 +724,7 @@ mod tests {
         let at = |x: f32| MovementFrame { dx: x, ..MovementFrame::default() };
         let movement = MovementData { kind: MovementKind::XyzAbsolute, frames: vec![at(2.0), at(5.0)] };
         let mut out = Vec::new();
-        pose.write_jma(&mut out, &skeleton, &[rest], 1234, JmaKind::Jmz, "actor", Some(&movement), 16392).unwrap();
+        pose.write_jma(&mut out, &skeleton, &[rest], &header(JmaKind::Jmz, 16392), Some(&movement)).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         // Header (7) + one node (3), then three lines per frame.

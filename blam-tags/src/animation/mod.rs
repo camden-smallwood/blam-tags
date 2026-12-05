@@ -38,7 +38,7 @@ pub use graph::{
     GraphTransitionDestination,
     GraphWeaponClass, GraphWeaponType,
 };
-pub use jma::{JmaKind, JMA_ABSOLUTE_VERSION};
+pub use jma::{JmaHeader, JmaKind, JMA_ABSOLUTE_VERSION, JMA_FRAME_RATE};
 pub use name::{base_state_candidates, AnimationName, AnimationStateType};
 pub use pose::{NodeTransform, OverlayDelta, Pose, Skeleton, SkeletonNode};
 

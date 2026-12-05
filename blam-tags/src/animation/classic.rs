@@ -57,6 +57,9 @@ pub struct CeAnimation<'a> {
     pub frame_info_type: Option<OptionName<MovementKind>>,
     /// `flags / world relative` (bit 1) — selects JMW for base animations.
     pub world_relative: bool,
+    /// Frames per second: 25 when `flags / 25Hz (PAL)` is set, else
+    /// [`super::JMA_FRAME_RATE`].
+    pub frame_rate: u32,
     pub frame_count: u16,
     /// `loop frame index`: the frame a looping animation continues from
     /// after its last. The game restarts at frame 0 when it is 0.
@@ -115,6 +118,7 @@ impl<'a> CeAnimations<'a> {
                 animation_type: e.read_enum_name("type").map(OptionName::parse),
                 frame_info_type: e.read_enum_name("frame info type").map(OptionName::parse),
                 world_relative: super::flag_set(&e, "flags", "world relative"),
+                frame_rate: if super::flag_set(&e, "flags", "25Hz (PAL)") { 25 } else { super::JMA_FRAME_RATE },
                 frame_count: e.read_int_any("frame count").unwrap_or(0).max(0) as u16,
                 loop_frame_index: e.read_int_any("loop frame index").unwrap_or(0).max(0) as u16,
                 node_count,
@@ -709,6 +713,7 @@ mod tests {
             animation_type: None,
             frame_info_type: None,
             world_relative: false,
+            frame_rate: crate::animation::JMA_FRAME_RATE,
             frame_count: frames,
             loop_frame_index: 0,
             node_count: 1,
