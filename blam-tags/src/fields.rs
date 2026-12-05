@@ -358,7 +358,7 @@ impl TagFieldType {
 /// path))`, where `path` is the UTF-8 tag path relative to the tag
 /// root. On disk the payload is the group (in the file's byte order), the
 /// path, and a NUL; the NUL is stripped from the path held here.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TagReferenceData {
     pub group_tag_and_name: Option<(u32, String)>,
 }
@@ -426,7 +426,7 @@ impl TagReferenceData {
 /// three named fields are convenience accessors over the common case.
 /// `endian` is the wire endian the payload was read in — needed to
 /// decode the `u32` accessors for X360 / BE tags.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ApiInteropData {
     pub raw: Vec<u8>,
     pub endian: Endian,
@@ -502,7 +502,7 @@ impl ApiInteropData {
 /// Parsed form of a `tgsi` string-id chunk payload. Used for both
 /// [`TagFieldType::StringId`] and [`TagFieldType::OldStringId`].
 /// Empty content represents `string_id::NONE`.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StringIdData {
     pub string: String,
 }
@@ -541,7 +541,11 @@ impl StringIdData {
 /// **Sub-chunk-bearing variants** (string_id, old_string_id,
 /// tag_reference, data) carry their parsed payload. Sub-chunk
 /// outer-header handling stays in [`crate::data`].
-#[derive(Debug, PartialEq)]
+///
+/// `PartialEq` compares reals by value, so a value holding a NaN is not
+/// equal to itself; a caller asking whether an edit changes the stored bytes
+/// compares those instead.
+#[derive(Debug, Clone, PartialEq)]
 pub enum TagFieldData {
     // Strings (fixed-size, null-padded on the wire).
     /// 32-byte null-padded UTF-8 buffer.
