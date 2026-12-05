@@ -10,8 +10,9 @@
 //!
 //! A site that data cannot reach says so with a `data-invariant:` comment on
 //! its line or the line above, naming where the value came from. Test code is
-//! exempt: everything after a file's first `#[cfg(test)]` line, and files named
-//! `tests.rs`.
+//! exempt: everything after a file's first `#[cfg(test)]` line, files named
+//! `tests.rs`, `tests/` folders, and modules their parent declares under
+//! `#[cfg(test)]`.
 
 use std::path::Path;
 
@@ -49,20 +50,42 @@ pub(crate) fn assert_module_never_panics(module: &str, least_files: usize) -> Pa
     scan
 }
 
+/// The child modules a folder's `mod.rs` (or the `<folder>.rs` beside it)
+/// declares under `#[cfg(test)]`.
+fn test_only_children(dir: &Path) -> Vec<String> {
+    let parent = [dir.join("mod.rs"), dir.with_extension("rs")];
+    let Some(source) = parent.iter().find_map(|path| std::fs::read_to_string(path).ok()) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = source.lines().map(str::trim).collect();
+    lines
+        .windows(2)
+        .filter(|pair| pair[0] == "#[cfg(test)]")
+        .filter_map(|pair| {
+            let declaration = pair[1].strip_suffix(';')?;
+            let name = declaration.rsplit(' ').next()?;
+            declaration.contains("mod ").then(|| name.to_owned())
+        })
+        .collect()
+}
+
 fn scan_dir(root: &Path, dir: &Path, scan: &mut PanicScan) {
+    let test_only = test_only_children(dir);
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .unwrap_or_else(|error| panic!("{} is readable: {error}", dir.display()))
         .map(|entry| entry.expect("a directory entry").path())
         .collect();
     entries.sort();
     for path in entries {
+        let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+        if stem == "tests" || test_only.iter().any(|name| name == stem) {
+            continue;
+        }
         if path.is_dir() {
             scan_dir(root, &path, scan);
             continue;
         }
-        if path.extension().and_then(|e| e.to_str()) != Some("rs")
-            || path.file_name().and_then(|n| n.to_str()) == Some("tests.rs")
-        {
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
         let source = std::fs::read_to_string(&path).expect("the source is readable");
@@ -112,10 +135,12 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("tests.rs"), "fn e() { unreachable!() }\n").unwrap();
+        std::fs::write(dir.join("mod.rs"), "mod inner;\n#[cfg(test)]\nmod probe;\n").unwrap();
+        std::fs::write(dir.join("probe.rs"), "fn f() { panic!() }\n").unwrap();
         let mut scan = PanicScan::default();
         scan_dir(&dir, &dir, &mut scan);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(scan.files, 1);
+        assert_eq!(scan.files, 2, "inner/reader.rs and mod.rs; probe.rs and tests.rs are test code");
         assert_eq!(scan.marked, 1);
         assert_eq!(scan.unmarked.len(), 1, "{:?}", scan.unmarked);
         assert!(scan.unmarked[0].contains("reader.rs:1: .unwrap()"), "{:?}", scan.unmarked);
