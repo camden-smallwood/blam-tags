@@ -77,6 +77,10 @@ reason = "57 data-carrying variants; shape depends on the api facade, bound with
 strategy = "skip"
 reason = "primitive readers/writers; Python has `struct`"
 
+[module.text]
+strategy = "skip"
+reason = "front-end text rendering of values; Python formats values itself"
+
 [module.block_remap]
 strategy = "skip"
 reason = "runs inside the block element operations, which keep indices pointing at their elements; nothing to call from Python"

@@ -119,6 +119,7 @@ pub mod render_method;
 pub mod material;
 pub mod paths;
 pub mod typed_enums;
+pub mod text;
 pub mod weld;
 mod sort;
 mod tag_writer;
