@@ -7,6 +7,10 @@ use super::in_place::{
     rename_package_in_place_with, rename_package_in_place_with_failure_for_test,
     rename_tag_in_place_with, restore_original_toc,
 };
+use super::in_place::rename::{
+    content_relative, imported_by_another_package, rename_entry_path, retarget_chunk_id,
+    set_sole_bulk_serial_size, split_package_path,
+};
 use super::override_writer::{OverrideContainerWriter, empty_pak_stub, patch_uasset_serial_size};
 use super::toc::{
     ExistingTocReplacement, FLAG_TOC_ENCRYPTED, FLAG_TOC_SIGNED, NewTocChunk, ParsedToc,
