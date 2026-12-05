@@ -1391,17 +1391,6 @@ impl BlobFunction {
         1 + self.is_ranged() as usize
     }
 
-    /// The function type of graph `slot` (0 = primary, 1 = ranged second).
-    /// Both graphs always share the header type; returns `None` for an
-    /// out-of-range slot or a slot-1 query on an unranged function.
-    pub fn graph_kind(&self, slot: usize) -> Option<FunctionType> {
-        match slot {
-            0 => Some(self.function_type()),
-            1 if self.ranged_second.is_some() => Some(self.function_type()),
-            _ => None,
-        }
-    }
-
     /// Internal per-slot access to the decoded curve (0 = primary, 1 = ranged
     /// second). Used by [`TagFunctionEditor`] to edit both graphs uniformly.
     pub(crate) fn graph(&self, slot: usize) -> Option<&FunctionCurve> {
@@ -1581,10 +1570,8 @@ impl BlobFunction {
     /// map an ALREADY-evaluated normalized scalar to an RGB color through the
     /// `m_colors[4]` ARGB gradient. Unlike [`Self::evaluate_color`] this does
     /// NOT re-run the scalar curve — `normalized_output` is used directly as the
-    /// gradient position. Callers that pre-evaluate the property (e.g. particle
-    /// tint, where the engine passes `property.evaluate(states)` in) need this
-    /// to avoid double-evaluating.
-    pub fn map_to_color_range_legacy(&self, normalized_output: f32) -> RealRgbColor {
+    /// gradient position.
+    fn map_to_color_range_legacy(&self, normalized_output: f32) -> RealRgbColor {
         let h = self.header();
         let colors = h.colors();
         let unpack = |c: u32| RealRgbColor {
@@ -1798,33 +1785,6 @@ impl BlobFunction {
         self.editor_data.clear();
         self.mark_dirty();
     }
-
-    /// The 4 LinearKey graph points (padding-filled past the active count),
-    /// or `None` for non-LinearKey functions.
-    #[cfg(test)]
-    pub(crate) fn linear_key_points(&self) -> Option<[(f32, f32); 4]> {
-        match &self.curve {
-            FunctionCurve::LinearKey(compact) => {
-                Some(compact.graph_points)
-            }
-            _ => None,
-        }
-    }
-
-    /// Overwrite LinearKey graph point `i` and recompute the eval caches.
-    #[cfg(test)]
-    pub(crate) fn set_linear_key_point(&mut self, i: usize, x: f32, y: f32) {
-        // Dirty only once something changed: a dirty save rebuilds the blob,
-        // and a no-op call on another type has no business doing that.
-        if let FunctionCurve::LinearKey(compact) =
-            &mut self.curve
-            && i < 4
-        {
-            compact.graph_points[i] = (x, y);
-            compact.recompute_vectors();
-            self.dirty = true;
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1847,7 +1807,7 @@ pub enum FunctionEncoding {
 /// A decoded `mapping_function`, in its game's encoding.
 ///
 /// The read/evaluate surface is shared and dispatches per encoding. Editing,
-/// and the blob's own structure (header, compacts, linear-key points), are
+/// and the blob's own structure (header, compacts), are
 /// reached through [`Self::as_blob`] / [`Self::as_blob_mut`].
 #[derive(Debug, Clone)]
 pub enum TagFunction {
@@ -1943,14 +1903,6 @@ impl TagFunction {
     /// Number of graph slots: 2 when ranged, else 1.
     pub fn graph_count(&self) -> usize {
         1 + self.is_ranged() as usize
-    }
-
-    /// The function type of graph `slot` (0 = primary, 1 = ranged second).
-    pub fn graph_kind(&self, slot: usize) -> Option<FunctionType> {
-        match self {
-            Self::Blob(f) => f.graph_kind(slot),
-            Self::H2(f) => (slot < self.graph_count()).then(|| f.function_type()),
-        }
     }
 
     /// Number of populated color slots (0 = scalar).
@@ -2141,7 +2093,6 @@ mod tests {
         assert_eq!(f.as_constant(), None);
         assert!((f.evaluate(0.0, 0.5) - 0.5).abs() < 1e-6);
         assert_eq!(f.graph_count(), 2);
-        assert_eq!(f.graph_kind(1), Some(FunctionType::Constant));
 
         // Two colors: the color graph type is the flags' high nibble.
         let f = TagFunction::parse_encoded(FunctionEncoding::H2, &h2_block(1, 2 << 4, 0, [0.0, 0.0], &[1.0, 1.0])).unwrap();
@@ -2328,7 +2279,7 @@ mod tests {
     }
 
     #[test]
-    fn linear_key_edit_reflects_in_evaluation() {
+    fn a_default_linear_key_is_an_identity_ramp() {
         let mut blob = vec![0u8; 32];
         blob[0] = FunctionType::LinearKey as u8;
         FunctionCurve::default_for(FunctionType::LinearKey).write(Endian::Le, &mut blob);
@@ -2340,18 +2291,14 @@ mod tests {
         // once the caches are laid out the way the engine reads them.
         assert!((f.evaluate_legacy(0.5, 0.0) - 0.5).abs() < 1e-4, "{}", f.evaluate_legacy(0.5, 0.0));
         assert!((f.evaluate_legacy(0.25, 0.0) - 0.25).abs() < 1e-4);
-
-        // Move the second key down to y=0; the ramp up to it is now flat.
-        f.set_linear_key_point(1, 1.0, 0.0);
-        assert_eq!(f.linear_key_points().unwrap()[1], (1.0, 0.0));
-        assert!(f.evaluate_legacy(0.5, 0.0).abs() < 1e-4, "{}", f.evaluate_legacy(0.5, 0.0));
         // Coincident keys ramp over the 0.001 postprocess keeps between them,
-        // so just past the second key the curve is back at the third key's y.
+        // so past the second key the curve holds at its y.
         assert!((f.evaluate_legacy(1.0025, 0.0) - 1.0).abs() < 1e-3, "{}", f.evaluate_legacy(1.0025, 0.0));
-        // Round-trips, and what it wrote evaluates the same way.
+        // A rebuild round-trips, and what it wrote evaluates the same way.
+        f.set_flag(FunctionFlags::CYCLIC, false); // already clear: only forces the rebuild
         let back = BlobFunction::parse(&f.to_bytes()).unwrap();
         assert_eq!(back.function_type(), FunctionType::LinearKey);
-        assert!(back.evaluate_legacy(0.5, 0.0).abs() < 1e-4);
+        assert!((back.evaluate_legacy(0.5, 0.0) - 0.5).abs() < 1e-4);
     }
 
     /// With EXCLUSION set, the editor holds the authored amplitudes and the
@@ -2395,11 +2342,6 @@ mod tests {
         assert_eq!(crate::io::slice::i32_at(&written, 28, crate::io::Endian::Le).unwrap(), 4);
         let back = BlobFunction::parse(&written).unwrap();
         assert_eq!(back.evaluate(0.0, 0.0), 2.0, "the header edit was written");
-
-        // A linear-key edit on another type changes nothing and dirties nothing.
-        let mut untouched = BlobFunction::parse(&blob).unwrap();
-        untouched.set_linear_key_point(0, 0.5, 0.5);
-        assert_eq!(untouched.to_bytes(), blob);
     }
 
     /// A ranged multi_linear_key carries 32 floats per graph (256 bytes here),
