@@ -267,10 +267,6 @@ reason = "JSON schema import; reached through TagFile.new"
 strategy = "skip"
 reason = "outer `tag!`/`want`/`info` chunks; reached through TagFile"
 
-[module.path]
-strategy = "skip"
-reason = "crate-internal path navigation"
-
 [module.field_path]
 strategy = "skip"
 reason = "the path handles take field paths as strings"
