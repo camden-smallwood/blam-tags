@@ -328,7 +328,7 @@ python_gap = "Module `schema_compat` is not bound."
 # --- conversion --------------------------------------------------------------
 
 [engine.conversion]
-symbols = ["blam_tags::convert::analyze_routed", "blam_tags::convert::analyze", "blam_tags::convert::ConversionOptions", "blam_tags::convert::conversion_routes", "blam_tags::convert::conversion_targets_for", "blam_tags::convert::read_tag_for_conversion", "blam_tags::convert::TagConversionReport", "blam_tags::convert::LossPolicy", "blam_tags::convert::prepare_companion_outputs", "blam_tags::convert::CompanionTagDraft"]
+symbols = ["blam_tags::convert::analyze_routed", "blam_tags::convert::analyze", "blam_tags::convert::ConversionOptions", "blam_tags::convert::conversion_routes", "blam_tags::convert::conversion_targets_for", "blam_tags::convert::read_tag_for_conversion", "blam_tags::convert::TagConversionReport", "blam_tags::convert::LossPolicy", "blam_tags::convert::prepare_conversion_outputs", "blam_tags::convert::CompanionTagDraft"]
 shell_gap = "No command converts a tag between games."
 python_gap = "Module `convert` is not bound."
 
