@@ -368,7 +368,7 @@ Re-measure after each fix and add a row to the log at the bottom.
       hash of both structs' guids, names, field names and types), reused for
       every element and every same-shaped struct. Keyed by content, not
       layout address, because companion tags are built on the stack and
-      moved. `BLAM_DEBUG_FIELD` bypasses it.
+      moved. `ConversionOptions::trace_field` bypasses it.
     - `normalize_option_name` in one pass; checked against the old chain on
       301,610 schema option and field names.
     - `SchemaFieldAliases::load_cached` (process-wide, same stamp check as the

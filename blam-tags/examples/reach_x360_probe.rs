@@ -524,8 +524,9 @@ fn scratch_bsp_geometry() {
         return;
     };
     report_geometry("SOURCE", &source);
-    match analyze_conversion_with_templates(
+    match analyze(
         &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+        &ConversionOptions::default(),
     ) {
         Ok(draft) => report_geometry("CONVERTED", &draft.tag),
         Err(e) => eprintln!("CONVERTED\trefused: {e}"),
@@ -563,8 +564,9 @@ fn scratch_diff_against_kit() {
     let definitions = locate_definitions_root();
     let groups = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
     let templates = NativeTemplateIndex::build(&reach, &groups);
-    let draft = match analyze_conversion_with_templates(
+    let draft = match analyze(
         &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+        &ConversionOptions::default(),
     ) {
         Ok(d) => d,
         Err(e) => { eprintln!("refused: {e}"); return; }
@@ -751,8 +753,9 @@ fn scratch_bitmap_failures() {
     let mut reasons: std::collections::BTreeMap<String, (usize, String)> = Default::default();
     for entry in entries.iter().step_by(step).take(cap) {
         let Ok(source) = cache.read_tag(entry) else { continue };
-        match analyze_conversion_with_templates(
+        match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(_) => ok += 1,
             Err(e) => {
@@ -902,8 +905,9 @@ fn scratch_bulk_diff_against_kit() {
             unreadable += 1;
             continue;
         };
-        let draft = match analyze_conversion_with_templates(
+        let draft = match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -1030,8 +1034,9 @@ fn scratch_pixel_fidelity() {
         let (Ok(source), Ok(stock)) = (cache.read_tag(entry), TagFile::read(path)) else {
             continue;
         };
-        let Ok(draft) = analyze_conversion_with_templates(
+        let Ok(draft) = analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) else {
             continue;
         };
@@ -1445,8 +1450,9 @@ fn scratch_lbsp_convert() {
                 continue;
             }
         };
-        match analyze_conversion_with_templates(
+        match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(_) => ok += 1,
             Err(e) => {
@@ -1492,8 +1498,9 @@ fn scratch_group_failures() {
                 continue;
             }
         };
-        match analyze_conversion_with_templates(
+        match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => {
                 ok += 1;
@@ -1863,8 +1870,9 @@ fn scratch_jmad_round_trip() {
         let (Ok(source), Ok(kit)) = (cache.read_tag(entry), TagFile::read(path)) else {
             continue;
         };
-        let draft = match analyze_conversion_with_templates(
+        let draft = match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => draft,
             Err(why) => {
@@ -2111,8 +2119,9 @@ fn scratch_bsp_index_compare() {
         let (Ok(source), Ok(kit)) = (cache.read_tag(entry), TagFile::read(path)) else {
             continue;
         };
-        let Ok(draft) = analyze_conversion_with_templates(
+        let Ok(draft) = analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) else { continue };
         // Each part's mesh and part index, its indices and its positions.
 type Parts = Vec<(usize, usize, Vec<u32>, Vec<[f32; 3]>)>;
@@ -2360,8 +2369,9 @@ fn scratch_bsp_resource_interface() {
     let Ok(source) = cache.read_tag(entry) else { return };
     let kit_path = blam_tags::paths::resolve_tag_path(&reach, &name, "scenario_structure_bsp");
     let Ok(kit) = TagFile::read(&kit_path) else { eprintln!("no kit copy"); return };
-    let Ok(draft) = analyze_conversion_with_templates(
+    let Ok(draft) = analyze(
         &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+        &ConversionOptions::default(),
     ) else { eprintln!("refused"); return };
     if let Some(resource) = source.root()
         .field_path("resource interface/tag_resources")
@@ -2483,8 +2493,9 @@ fn scratch_folder_bsps() {
             eprintln!("{}: unreadable from the cache", entry.name);
             continue;
         };
-        match analyze_conversion_with_templates(
+        match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Err(why) => {
                 eprintln!("{}: REFUSED {}", entry.name, why.chars().take(140).collect::<String>());
@@ -2639,8 +2650,9 @@ fn scratch_bsp_load_metadata() {
     else { eprintln!("no such bsp"); return };
     let Ok(source) = cache.read_tag(entry) else { return };
     report("SOURCE", &source);
-    if let Ok(draft) = analyze_conversion_with_templates(
+    if let Ok(draft) = analyze(
         &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+        &ConversionOptions::default(),
     ) {
         report("CONVERTED", &draft.tag);
     }
@@ -3028,8 +3040,9 @@ fn scratch_convert_one() {
             continue;
         };
         eprintln!("{} [{group_name}]", entry.name);
-        match analyze_conversion_with_templates(
+        match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => {
                 eprintln!(
@@ -3600,8 +3613,9 @@ fn scratch_bitmap_types() {
         let kind = bitmap_texture_type(&source);
         let slot = tally.entry(kind.clone()).or_insert([0; 5]);
         slot[0] += 1;
-        let draft = match analyze_conversion_with_templates(
+        let draft = match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => {
                 slot[1] += 1;
@@ -3759,8 +3773,9 @@ fn scratch_pixel_format_histogram() {
         // What we would write, not what the build holds: several of
         // the 360 formats are already transcoded on the way, and the
         // question is which are not.
-        let Ok(draft) = analyze_conversion_with_templates(
+        let Ok(draft) = analyze(
             &tag, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) else {
             refused += 1;
             continue;
@@ -3840,8 +3855,9 @@ fn scratch_shader_survey() {
         *counted.entry(group_name.to_owned()).or_insert(0) += 1;
         let slot = tally.entry(group_name.to_owned()).or_insert([0; 5]);
         slot[0] += 1;
-        let draft = match analyze_conversion_with_templates(
+        let draft = match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => {
                 slot[1] += 1;
@@ -3979,8 +3995,9 @@ fn scratch_jmad_resource_shape() {
                 }
             }
         }
-        match analyze_conversion_with_templates(
+        match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => {
                 let target_groups = draft
@@ -4038,8 +4055,9 @@ fn scratch_bsp_block_counts() {
     let templates = NativeTemplateIndex::build(&reach, &groups);
     let name = r"levels\multi\archive\70_boneyard_v2\70_boneyard_v2_000";
     let Ok(source) = cache.read_tag_by_name(u32::from_be_bytes(*b"sbsp"), name) else { return };
-    let Ok(draft) = analyze_conversion_with_templates(
+    let Ok(draft) = analyze(
         &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+        &ConversionOptions::default(),
     ) else {
         eprintln!("refused");
         return;

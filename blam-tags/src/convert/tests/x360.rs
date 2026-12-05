@@ -14,12 +14,13 @@ fn convert_into_reach(
 ) -> Result<TagConversionDraft, String> {
     let groups = GameTagIndex::load(definitions, "haloreach_mcc")?;
     let templates = NativeTemplateIndex::build(reach, &groups);
-    analyze_conversion_with_templates(
+    analyze(
         source,
         "haloreach_mcc",
         "haloreach_mcc",
         definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
 }
 
@@ -250,12 +251,13 @@ fn a_360_animation_graph_arrives_with_its_animations() {
         let (Ok(source), Ok(kit)) = (cache.read_tag(entry), TagFile::read(path)) else {
             continue;
         };
-        let Ok(draft) = analyze_conversion_with_templates(
+        let Ok(draft) = analyze(
             &source,
             "haloreach_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) else {
             // A graph can still refuse for reasons of its own -- the two
             // profiles disagree about some animation flags -- and that is a
@@ -471,12 +473,13 @@ fn a_360_lighting_resource_converts_though_its_root_is_empty() {
     let mut converted = 0usize;
     for entry in cache.iter_tags().filter(|entry| entry.group_tag == group).take(8) {
         let Ok(source) = cache.read_tag(entry) else { continue };
-        match analyze_conversion_with_templates(
+        match analyze(
             &source,
             "haloreach_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(_) => converted += 1,
             Err(why) => panic!("{} would not convert: {why}", entry.name),
@@ -569,12 +572,13 @@ fn a_360_bitmap_arrives_with_the_kits_own_pixels() {
         let (Ok(source), Ok(stock)) = (cache.read_tag(entry), TagFile::read(path)) else {
             continue;
         };
-        let Ok(draft) = analyze_conversion_with_templates(
+        let Ok(draft) = analyze(
             &source,
             "haloreach_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) else {
             continue;
         };
@@ -666,12 +670,13 @@ fn a_360_model_with_compressed_skinning_arrives_with_its_meshes() {
             "{} did not hydrate its geometry",
             entry.name,
         );
-        if let Err(why) = analyze_conversion_with_templates(
+        if let Err(why) = analyze(
             &source,
             "haloreach_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) {
             panic!("{} would not convert: {why}", entry.name);
         }
@@ -735,12 +740,13 @@ fn a_360_graph_missing_its_data_keeps_every_member_in_place() {
     let templates = NativeTemplateIndex::build(&reach, &groups);
     let group = u32::from_be_bytes(*b"jmad");
     let convert = |source: &TagFile| {
-        analyze_conversion_with_templates(
+        analyze(
             source,
             "haloreach_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         )
     };
 
@@ -1298,12 +1304,13 @@ fn a_360_tag_names_no_buffer_it_did_not_bring() {
             continue;
         }
         checked += 1;
-        let draft = match analyze_conversion_with_templates(
+        let draft = match analyze(
             &source,
             "haloreach_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => draft,
             // The sample is a lightmap the build kept bytes for and that
@@ -1432,12 +1439,13 @@ fn a_360_bsp_arrives_described_as_uncompiled() {
         return;
     };
     let Ok(source) = cache.read_tag(entry) else { return };
-    let draft = match analyze_conversion_with_templates(
+    let draft = match analyze(
         &source,
         "haloreach_mcc",
         "haloreach_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     ) {
         Ok(draft) => draft,
         Err(why) => {
@@ -1700,12 +1708,13 @@ fn every_class_in_a_360_build_reports_whether_it_converts() {
                 }
                 continue;
             };
-            match analyze_conversion_with_templates(
+            match analyze(
                 &source,
                 "haloreach_mcc",
                 "haloreach_mcc",
                 &definitions,
                 Some(&templates),
+                &ConversionOptions::default(),
             ) {
                 Ok(_) => ok += 1,
                 Err(error) if refusal.is_empty() => {
@@ -1962,12 +1971,13 @@ fn convert_the_tags_a_probe_list_names() {
             eprintln!("NOTINCACHE\t{line}");
             continue;
         };
-        match analyze_conversion_with_templates(
+        match analyze(
             &source,
             "haloreach_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => {
                 let path = crate::paths::resolve_tag_path(&out, &name, &draft.target_extension);
@@ -2144,7 +2154,7 @@ fn scratch_lost_fields() {
     eprintln!("{}", entry.name);
     let draft = match analyze_conversion_inner(
         &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
-        LossPolicy::Accept,
+        &ConversionOptions { loss: LossPolicy::Accept, ..ConversionOptions::default() },
     ) {
         Ok(d) => d,
         Err(e) => { eprintln!("refused even with Accept: {e}"); return }
@@ -2314,8 +2324,9 @@ fn scratch_lbsp_settled() {
         };
         eprintln!("{group_name} {want}");
         eprintln!("   source:    {:?} dangling {:?}", count(&source), dangling_buffer_references(&source));
-        match analyze_conversion_with_templates(
+        match analyze(
             &source, "haloreach_mcc", "haloreach_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => eprintln!("   converted: {:?} dangling {:?}", count(&draft.tag), dangling_buffer_references(&draft.tag)),
             Err(why) => eprintln!("   refused: {}", why.chars().take(120).collect::<String>()),

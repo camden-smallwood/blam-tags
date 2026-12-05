@@ -777,6 +777,8 @@ struct ConversionContext<'a> {
     wire_identical: HashMap<(u64, u32, u32), bool>,
     /// [`MatchPlan`]s by [`struct_pair_shape_key`].
     match_plans: HashMap<u64, std::rc::Rc<MatchPlan>>,
+    /// [`ConversionOptions::trace_field`].
+    trace_field: Option<&'a str>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2144,36 +2146,18 @@ impl TemplateSource for HashMap<String, NativeTemplateIndex> {
 ///
 /// Every hop's issues are kept, tagged with the hop that raised them. A routed
 /// conversion loses more than a direct one and the report has to show where.
-pub fn analyze_conversion_routed(
-    source: &TagFile,
-    source_game: &str,
-    target_game: &str,
-    definitions_root: &Path,
-    templates: &dyn TemplateSource,
-) -> Result<TagConversionDraft, String> {
-    analyze_conversion_routed_with_policy(
-        source,
-        source_game,
-        target_game,
-        definitions_root,
-        templates,
-        LossPolicy::default(),
-    )
-}
-
-/// [`analyze_conversion_routed`] under an explicit loss policy.
 ///
-/// The policy applies to every hop. A route exists to get a tag somewhere the
+/// The options apply to every hop. A route exists to get a tag somewhere the
 /// direct pair could not take it, and accepting a loss on the last hop while
 /// refusing one on the first would mean the answer depended on which engine the
 /// field happened to go missing in.
-pub fn analyze_conversion_routed_with_policy(
+pub fn analyze_routed(
     source: &TagFile,
     source_game: &str,
     target_game: &str,
     definitions_root: &Path,
     templates: &dyn TemplateSource,
-    policy: LossPolicy,
+    options: &ConversionOptions,
 ) -> Result<TagConversionDraft, String> {
     let mut routes = conversion_routes(source_game, target_game);
     if routes.is_empty() && source_game == target_game && source.endian != Endian::Le {
@@ -2188,7 +2172,7 @@ pub fn analyze_conversion_routed_with_policy(
     }
     let mut refusals = Vec::new();
     for route in &routes {
-        match run_conversion_route(source, route, definitions_root, templates, policy) {
+        match run_conversion_route(source, route, definitions_root, templates, options) {
             Ok(draft) => return Ok(draft),
             Err(error) => refusals.push(format!("{}: {error}", route.join(" \u{2192} "))),
         }
@@ -2203,13 +2187,52 @@ pub fn analyze_conversion_routed_with_policy(
     ))
 }
 
+/// [`analyze_routed`] with the default options.
+#[deprecated(note = "use `analyze_routed` with `ConversionOptions::default()`")]
+pub fn analyze_conversion_routed(
+    source: &TagFile,
+    source_game: &str,
+    target_game: &str,
+    definitions_root: &Path,
+    templates: &dyn TemplateSource,
+) -> Result<TagConversionDraft, String> {
+    analyze_routed(
+        source,
+        source_game,
+        target_game,
+        definitions_root,
+        templates,
+        &ConversionOptions::default(),
+    )
+}
+
+/// [`analyze_routed`] under an explicit loss policy.
+#[deprecated(note = "use `analyze_routed` with `ConversionOptions { loss, .. }`")]
+pub fn analyze_conversion_routed_with_policy(
+    source: &TagFile,
+    source_game: &str,
+    target_game: &str,
+    definitions_root: &Path,
+    templates: &dyn TemplateSource,
+    policy: LossPolicy,
+) -> Result<TagConversionDraft, String> {
+    analyze_routed(
+        source,
+        source_game,
+        target_game,
+        definitions_root,
+        templates,
+        &ConversionOptions { loss: policy, ..ConversionOptions::default() },
+    )
+}
+
 /// Run one route end to end, or fail saying which hop broke.
 fn run_conversion_route(
     source: &TagFile,
     route: &[String],
     definitions_root: &Path,
     templates: &dyn TemplateSource,
-    policy: LossPolicy,
+    options: &ConversionOptions,
 ) -> Result<TagConversionDraft, String> {
     let mut carried: Option<TagFile> = None;
     let mut earlier_issues: Vec<ConversionIssue> = Vec::new();
@@ -2221,14 +2244,7 @@ fn run_conversion_route(
     for (index, hop) in route.windows(2).enumerate() {
         let (from, to) = (hop[0].as_str(), hop[1].as_str());
         let input = carried.as_ref().unwrap_or(source);
-        let mut draft = analyze_conversion_with_policy(
-            input,
-            from,
-            to,
-            definitions_root,
-            templates.templates_for(to),
-            policy,
-        )
+        let mut draft = analyze(input, from, to, definitions_root, templates.templates_for(to), options)
         .map_err(|error| format!("{from} \u{2192} {to} failed: {error}"))?;
 
         let final_hop = index + 2 == route.len();
@@ -2305,6 +2321,59 @@ fn reparse_intermediate(
     TagFile::read_from_bytes(bytes).map_err(|error| error.to_string())
 }
 
+/// How a conversion runs.
+///
+/// Everything that changes a conversion's output is here, passed in, rather
+/// than read from the environment: the same input and options give the same
+/// tag. The default fails closed, starts from a kit template when there is one,
+/// and traces nothing.
+#[derive(Clone, Debug, Default)]
+pub struct ConversionOptions {
+    /// Whether a tag that loses audited data may be written.
+    pub loss: LossPolicy,
+    /// Build the target from the target game's own definitions even when the
+    /// kit has a template to start from.
+    ///
+    /// This is the better design and the one the converter is heading for:
+    /// nothing reaches the tag except what the source gave it, and the result
+    /// does not depend on what a user has installed. It is not the default yet,
+    /// because effects and particles built this way were reported failing to
+    /// open, and crashing, in Halo 4's own tools, where kit-seeded ones opened.
+    /// Never applied to a byte-order upgrade, which refuses a schema-built
+    /// start whatever this says.
+    pub prefer_definitions: bool,
+    /// One cleaned source field name to trace through the matcher. Every target
+    /// candidate considered for it is written to the report as a
+    /// [`ConversionIssueKind::Warning`] at path `trace`, with each half of the
+    /// match condition evaluated separately.
+    pub trace_field: Option<String>,
+}
+
+/// Convert `source` from `source_game` into `target_game`.
+///
+/// `native_templates` is the target kit's tags, which a conversion starts from
+/// when it holds a tag of the right group; without one, the target is built
+/// from the target game's definitions where that is possible.
+pub fn analyze(
+    source: &TagFile,
+    source_game: &str,
+    target_game: &str,
+    definitions_root: &Path,
+    native_templates: Option<&NativeTemplateIndex>,
+    options: &ConversionOptions,
+) -> Result<TagConversionDraft, String> {
+    analyze_conversion_inner(
+        source,
+        source_game,
+        target_game,
+        definitions_root,
+        native_templates,
+        options,
+    )
+}
+
+/// [`analyze`] with the default options, indexing the target kit's tags
+/// folder for templates on every call.
 pub fn analyze_conversion(
     source: &TagFile,
     source_game: &str,
@@ -2315,20 +2384,18 @@ pub fn analyze_conversion(
     let target_groups = GameTagIndex::load_cached(definitions_root, target_game)?;
     let native_templates =
         target_tags_root.map(|root| NativeTemplateIndex::build(root, &target_groups));
-    analyze_conversion_with_templates(
+    analyze(
         source,
         source_game,
         target_game,
         definitions_root,
         native_templates.as_ref(),
+        &ConversionOptions::default(),
     )
 }
 
-/// [`analyze_conversion_with_templates`] under an explicit loss policy.
-///
-/// The plain form fails closed, which is right for anything unattended. This one
-/// exists for a caller that has shown the user what would be lost and been told
-/// to go ahead.
+/// [`analyze`] under an explicit loss policy.
+#[deprecated(note = "use `analyze` with `ConversionOptions { loss, .. }`")]
 pub fn analyze_conversion_with_policy(
     source: &TagFile,
     source_game: &str,
@@ -2337,16 +2404,18 @@ pub fn analyze_conversion_with_policy(
     native_templates: Option<&NativeTemplateIndex>,
     policy: LossPolicy,
 ) -> Result<TagConversionDraft, String> {
-    analyze_conversion_inner(
+    analyze(
         source,
         source_game,
         target_game,
         definitions_root,
         native_templates,
-        policy,
+        &ConversionOptions { loss: policy, ..ConversionOptions::default() },
     )
 }
 
+/// [`analyze`] with the default options.
+#[deprecated(note = "use `analyze` with `ConversionOptions::default()`")]
 pub fn analyze_conversion_with_templates(
     source: &TagFile,
     source_game: &str,
@@ -2354,13 +2423,13 @@ pub fn analyze_conversion_with_templates(
     definitions_root: &Path,
     native_templates: Option<&NativeTemplateIndex>,
 ) -> Result<TagConversionDraft, String> {
-    analyze_conversion_inner(
+    analyze(
         source,
         source_game,
         target_game,
         definitions_root,
         native_templates,
-        LossPolicy::default(),
+        &ConversionOptions::default(),
     )
 }
 
@@ -2370,7 +2439,7 @@ fn analyze_conversion_inner(
     target_game: &str,
     definitions_root: &Path,
     native_templates: Option<&NativeTemplateIndex>,
-    policy: LossPolicy,
+    options: &ConversionOptions,
 ) -> Result<TagConversionDraft, String> {
     // Byte order is not a barrier in either container. Reading dispatches on
     // `TagFile::endian` all the way down (see `crate::fields`), and the target is
@@ -2497,7 +2566,7 @@ fn analyze_conversion_inner(
     //
     // A user with an *empty* kit gets the definitions either way, which is the
     // case that started this: it is a fallback, not a preference.
-    let prefer_definitions = std::env::var_os("BLAM_BUILD_FROM_DEFINITIONS").is_some();
+    let prefer_definitions = options.prefer_definitions;
     // Built only when it can win: with a kit template and no preference for
     // the definitions, the template is used and a schema build (a layout parse,
     // a fresh tag and every default element, once per tag in a folder run)
@@ -2556,7 +2625,7 @@ fn analyze_conversion_inner(
     let (mut target, target_template) = match (from_definitions, native_target) {
         (Some(target), None) => (target, None),
         // Never for a byte-order upgrade: the schema-built start is the tag the
-        // refusal above exists to prevent, whatever the variable asks for.
+        // refusal above exists to prevent, whatever the options ask for.
         (Some(target), Some(_)) if prefer_definitions && !byte_order_upgrade => (target, None),
         (Some(target), Some((template, template_path))) => {
             let _ = target;
@@ -2630,6 +2699,7 @@ fn analyze_conversion_inner(
         match_plans: HashMap::new(),
         payloads_left_behind: Vec::new(),
         resources_left_behind: Vec::new(),
+        trace_field: options.trace_field.as_deref(),
     };
     // Groups whose substance is compiled geometry, not authored fields.
     //
@@ -2783,7 +2853,7 @@ fn analyze_conversion_inner(
             target: &mut target,
             context: &mut context,
             template_option_counts: &template_option_counts,
-            policy,
+            policy: options.loss,
         },
     )?;
 
@@ -5014,14 +5084,6 @@ fn default_field_value(value: TagFieldData) -> Option<TagFieldData> {
     })
 }
 
-/// One cleaned field name to trace through the matcher, from `BLAM_DEBUG_FIELD`.
-///
-/// A field that fails to map is the converter's characteristic failure, and its
-/// four match clauses can each look satisfied in isolation while the whole
-/// condition does not hold. This prints what the matcher sees instead.
-static DEBUG_FIELD: std::sync::LazyLock<Option<String>> =
-    std::sync::LazyLock::new(|| std::env::var("BLAM_DEBUG_FIELD").ok());
-
 fn convert_struct(
     source: TagStruct<'_>,
     mut target: TagStructMut<'_>,
@@ -5409,8 +5471,8 @@ fn match_plan(
     same_guid: bool,
     context: &mut ConversionContext<'_>,
 ) -> std::rc::Rc<MatchPlan> {
-    // `BLAM_DEBUG_FIELD` prints from inside the matcher, so it has to run.
-    if DEBUG_FIELD.is_some() {
+    // A trace is written from inside the matcher, so it has to run.
+    if context.trace_field.is_some() {
         return std::rc::Rc::new(build_match_plan(source, target, source_guid, target_guid, same_guid, context));
     }
     let key = struct_pair_shape_key(source, target, source_guid, target_guid);
@@ -5450,7 +5512,7 @@ fn build_match_plan(
     source_guid: [u8; 16],
     target_guid: [u8; 16],
     same_guid: bool,
-    context: &ConversionContext<'_>,
+    context: &mut ConversionContext<'_>,
 ) -> MatchPlan {
     let source_struct_name = source.definition().name().to_owned();
     let target_struct_name = target.definition().name().to_owned();
@@ -5469,14 +5531,14 @@ fn build_match_plan(
 
     for source_field in source.fields() {
         let key = clean_field_key(source_field.name());
-        // `BLAM_DEBUG_FIELD=<cleaned source name>` dumps every target candidate for
-        // that one field with each half of the match condition evaluated separately.
-        // Reasoning about the clauses in isolation proved every precondition true
-        // while the match still did not fire, so print what the matcher itself sees
-        // rather than what the schemas say it should. Read once — this is the
-        // matcher's inner loop, once per source field per struct element.
-        if DEBUG_FIELD.as_deref() == Some(key.as_str()) {
-            eprintln!(
+        // `ConversionOptions::trace_field` names one cleaned source field, and
+        // every target candidate for it is written to the report with each half
+        // of the match condition evaluated separately. Reasoning about the
+        // clauses in isolation proved every precondition true while the match
+        // still did not fire, so the trace shows what the matcher itself sees
+        // rather than what the schemas say it should.
+        if context.trace_field.as_deref() == Some(key.as_str()) {
+            let mut lines = vec![format!(
                 "DEBUG {key:?}: source struct {source_struct_name:?} -> target struct \
                  {target_struct_name:?} (target guid {}), {} candidate(s)",
                 target_guid
@@ -5484,9 +5546,9 @@ fn build_match_plan(
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>(),
                 target_fields.len(),
-            );
+            )];
             for (index, candidate) in target_fields.iter().enumerate() {
-                eprintln!(
+                lines.push(format!(
                     "   cand[{index}] used={} name={:?} key={:?} name_match={} alias_target={} \
                      alias_source={} shape={}",
                     used[index],
@@ -5506,7 +5568,14 @@ fn build_match_plan(
                         &candidate.key,
                     ),
                     compatible_field_shapes(source_field.field_type(), candidate.field_type),
-                );
+                ));
+            }
+            for message in lines {
+                context.report.issues.push(ConversionIssue {
+                    kind: ConversionIssueKind::Warning,
+                    path: "trace".to_owned(),
+                    message,
+                });
             }
         }
         let pair = StructPair {
