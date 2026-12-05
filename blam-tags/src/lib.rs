@@ -192,7 +192,7 @@ pub use render_model::{
     RenderModel, RenderModelError, RenderVertex, Subpart,
 };
 pub use tag_function::{
-    BlobFunction, ColorGraphType, FunctionEncoding, FunctionFlags, FunctionKind, FunctionType,
+    BlobFunction, ColorGraphType, FunctionCurve, FunctionEncoding, FunctionFlags, FunctionType,
     H2Function, H2FunctionError, TagFunction, TagFunctionError, TagFunctionHeader,
     default_function_definition_bytes,
 };

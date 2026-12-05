@@ -18,9 +18,8 @@
 
 use super::curve::{CurveGraph, CurvePointMode, CurveSegmentType, EDITOR_SIZE};
 use super::{
-    build_default_variant, build_identity_multipart_bytes, BlobFunction, ColorGraphType, FunctionFlags,
-    FunctionKind, FunctionEncoding, FunctionType, H2Function, H2FunctionError, TagFunction,
-    TagFunctionError, TagFunctionHeader,
+    build_identity_multipart_bytes, BlobFunction, ColorGraphType, FunctionCurve, FunctionEncoding,
+    FunctionFlags, FunctionType, H2Function, H2FunctionError, TagFunction, TagFunctionError,
 };
 
 /// Foundation's periodic-function option table (numeric index → label).
@@ -43,16 +42,16 @@ pub const PERIODIC_FUNCTIONS: [&str; 12] = [
 /// Foundation's transition-function option table (numeric index → label).
 pub const TRANSITION_FUNCTIONS: [&str; 4] = ["linear", "early", "very early", "late"];
 
-/// Physical header color-slot mapping per color count (the non-contiguous
-/// layout `byte_140CDE670`): 1→[0], 2→[0,3], 3→[0,1,3], 4→[0,1,2,3].
+/// Which of the four stored colors each color index means, per color graph
+/// type: the non-contiguous layout of `byte_140CDE670` (tool's
+/// `byte_141E412B0`), 1→[0], 2→[0,3], 3→[0,1,3], 4→[0,1,2,3]. Past a type's
+/// color count the table holds zeros.
+const COLOR_SLOTS: [[usize; 4]; 5] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 3, 0, 0], [0, 1, 3, 0], [0, 1, 2, 3]];
+
+/// The physical header slots of a color graph type's colors, in index order
+/// (none for a scalar graph).
 pub(crate) fn color_slots(cgt: ColorGraphType) -> &'static [usize] {
-    match cgt {
-        ColorGraphType::Scalar => &[],
-        ColorGraphType::OneColor => &[0],
-        ColorGraphType::TwoColor => &[0, 3],
-        ColorGraphType::ThreeColor => &[0, 1, 3],
-        ColorGraphType::FourColor => &[0, 1, 2, 3],
-    }
+    &COLOR_SLOTS[cgt as usize][..cgt as usize]
 }
 
 /// Typed parameters of a Periodic graph.
@@ -341,18 +340,6 @@ impl TagFunctionEditor {
         }
 
         let graphs = if ranged { 2 } else { 1 };
-        let mut header = blob.header_bytes();
-        let mut flags = FunctionFlags(header[1]);
-        if ranged {
-            flags.0 |= FunctionFlags::RANGE;
-        } else {
-            flags.0 &= !FunctionFlags::RANGE;
-        }
-        if editor_len > 0 {
-            // The trailer is written, so the blob is not optimized.
-            flags.0 &= !FunctionFlags::OPTIMIZED;
-        }
-        header[1] = flags.0;
 
         // The range graph starts at the type's defaults, as the editors add
         // one; only graph 0 is the authored one to keep. Taken from a default
@@ -379,7 +366,7 @@ impl TagFunctionEditor {
 
         let compacts = [compact.as_slice(), range_compact.as_slice()];
         let editors = [editor.as_slice(), range_editor.as_slice()];
-        self.func = assemble(header, &compacts[..graphs], &editors[..graphs])?;
+        self.func = self.assemble(None, Some(ranged), &compacts[..graphs], &editors[..graphs])?;
         Ok(())
     }
 
@@ -459,9 +446,16 @@ impl TagFunctionEditor {
             return None;
         }
         match &self.func {
-            TagFunction::Blob(f) => Some((f.header().clamp_range_min, f.header().clamp_range_max)),
+            TagFunction::Blob(f) => Some((f.header().clamp_range_min(), f.header().clamp_range_max())),
             TagFunction::H2(f) => Some((f.clamp_range_min(), f.clamp_range_max())),
         }
+    }
+
+    /// `math:functions:rescale`: the output range and both exclusion bounds
+    /// times `by` (see [`BlobFunction::rescale`]). Halo 2 functions refuse.
+    pub(crate) fn rescale(&mut self, by: f32) -> Result<(), FunctionEditError> {
+        self.blob_mut()?.rescale(by);
+        Ok(())
     }
 
     pub fn set_clamp_range(&mut self, min: f32, max: f32) -> Result<(), FunctionEditError> {
@@ -495,7 +489,7 @@ impl TagFunctionEditor {
             return f.color(index);
         }
         let slot = *color_slots(self.color_graph_type()).get(index)?;
-        Some(self.func.as_blob()?.header().colors[slot])
+        Some(self.func.as_blob()?.header().colors()[slot])
     }
 
     /// Set the color at logical index `index`, preserving all untouched color
@@ -538,7 +532,7 @@ impl TagFunctionEditor {
             });
         }
         match self.func.as_blob()?.graph(slot)? {
-            FunctionKind::Periodic { compact, .. } => Some(PeriodicParams {
+            FunctionCurve::Periodic(compact) => Some(PeriodicParams {
                 function_index: compact.function_index,
                 frequency: compact.frequency,
                 phase: compact.phase,
@@ -572,7 +566,7 @@ impl TagFunctionEditor {
             return Some(ExponentParams { exponent: f.exponent(slot)?, amplitude_min, amplitude_max });
         }
         match self.func.as_blob()?.graph(slot)? {
-            FunctionKind::Exponent { compact, .. } => Some(ExponentParams {
+            FunctionCurve::Exponent(compact) => Some(ExponentParams {
                 exponent: compact.exponent,
                 amplitude_min: compact.amplitude_min,
                 amplitude_max: compact.amplitude_max,
@@ -601,7 +595,7 @@ impl TagFunctionEditor {
             return Some(TransitionParams { function_index: f.function_index(slot), amplitude_min, amplitude_max });
         }
         match self.func.as_blob()?.graph(slot)? {
-            FunctionKind::Transition { compact, .. } => Some(TransitionParams {
+            FunctionCurve::Transition(compact) => Some(TransitionParams {
                 function_index: compact.function_index,
                 amplitude_min: compact.amplitude_min,
                 amplitude_max: compact.amplitude_max,
@@ -646,13 +640,9 @@ impl TagFunctionEditor {
             .collect();
         compacts[slot] = new_compact;
 
-        let mut header = func.header_bytes();
-        let mut flags = FunctionFlags(header[1]);
-        flags.0 &= !FunctionFlags::OPTIMIZED;
-        header[1] = flags.0;
         let compacts: Vec<&[u8]> = compacts.iter().map(Vec::as_slice).collect();
         // Editor trailer mirrors the compacts for these types.
-        self.func = assemble(header, &compacts, &compacts)?;
+        self.func = self.assemble(None, None, &compacts, &compacts)?;
         Ok(())
     }
 
@@ -687,12 +677,7 @@ impl TagFunctionEditor {
             compact_region.extend_from_slice(&compact);
             editor_region.extend_from_slice(&g.to_editor_bytes());
         }
-        let mut header = self.blob()?.header_bytes();
-        header[0] = FunctionType::MultiSpline as u8;
-        let mut flags = FunctionFlags(header[1]);
-        flags.0 &= !FunctionFlags::OPTIMIZED;
-        header[1] = flags.0;
-        self.func = assemble(header, &[&compact_region], &[&editor_region])?;
+        self.func = self.assemble(Some(FunctionType::MultiSpline), None, &[&compact_region], &[&editor_region])?;
         Ok(())
     }
 
@@ -786,19 +771,11 @@ impl TagFunctionEditor {
             f.set_control_point_y(graph, point, value.1)?;
             return Ok(());
         }
-        let mut graphs = self
-            .curve_graphs()
-            .ok_or(FunctionEditError::InvalidOperation("not a curve"))?;
-        let g = graphs
-            .get_mut(graph)
-            .ok_or(FunctionEditError::InvalidOperation("graph slot out of range"))?;
-        // Refuse rather than rebuild: a rebuild re-postprocesses every graph,
-        // so even a no-op would rewrite the blob.
-        if g.get_control_point(point).is_none() {
-            return Err(FunctionEditError::InvalidOperation("no such control point"));
-        }
-        g.set_control_point(point, value.0, value.1);
-        self.apply_curve_graphs(graphs)
+        self.edit_curve(graph, |g| {
+            g.get_control_point(point).ok_or("no such control point")?;
+            g.set_control_point(point, value.0, value.1);
+            Ok(())
+        })
     }
 
     /// Convert a segment to Linear/Spline/Spline2.
@@ -808,49 +785,27 @@ impl TagFunctionEditor {
         segment: usize,
         kind: CurveSegmentType,
     ) -> Result<(), FunctionEditError> {
-        let mut graphs = self
-            .curve_graphs()
-            .ok_or(FunctionEditError::InvalidOperation("not a curve"))?;
-        let g = graphs
-            .get_mut(graph)
-            .ok_or(FunctionEditError::InvalidOperation("graph slot out of range"))?;
-        if segment >= g.segment_count() {
-            return Err(FunctionEditError::InvalidOperation("no such segment"));
-        }
-        g.set_segment_type(segment, kind);
-        self.apply_curve_graphs(graphs)
+        self.edit_curve(graph, |g| {
+            if segment >= g.segment_count() {
+                return Err("no such segment");
+            }
+            g.set_segment_type(segment, kind);
+            Ok(())
+        })
     }
 
     /// Insert a graph point at normalized `x` (splits a segment; max 4).
     pub fn insert_curve_point(&mut self, graph: usize, x: f32) -> Result<(), FunctionEditError> {
-        let mut graphs = self
-            .curve_graphs()
-            .ok_or(FunctionEditError::InvalidOperation("not a curve"))?;
-        let g = graphs
-            .get_mut(graph)
-            .ok_or(FunctionEditError::InvalidOperation("graph slot out of range"))?;
-        if !g.insert_point(x) {
-            return Err(FunctionEditError::InvalidOperation(
-                "cannot insert point (max segments or out of range)",
-            ));
-        }
-        self.apply_curve_graphs(graphs)
+        self.edit_curve(graph, |g| {
+            g.insert_point(x).then_some(()).ok_or("cannot insert point (max segments or out of range)")
+        })
     }
 
     /// Delete the graph point `point` (merges adjacent segments; min 1).
     pub fn delete_curve_point(&mut self, graph: usize, point: usize) -> Result<(), FunctionEditError> {
-        let mut graphs = self
-            .curve_graphs()
-            .ok_or(FunctionEditError::InvalidOperation("not a curve"))?;
-        let g = graphs
-            .get_mut(graph)
-            .ok_or(FunctionEditError::InvalidOperation("graph slot out of range"))?;
-        if !g.delete_point(point) {
-            return Err(FunctionEditError::InvalidOperation(
-                "cannot delete point (endpoint or last segment)",
-            ));
-        }
-        self.apply_curve_graphs(graphs)
+        self.edit_curve(graph, |g| {
+            g.delete_point(point).then_some(()).ok_or("cannot delete point (endpoint or last segment)")
+        })
     }
 
     /// Corner/smooth mode of the join to the left of `segment`.
@@ -866,19 +821,15 @@ impl TagFunctionEditor {
         segment: usize,
         mode: CurvePointMode,
     ) -> Result<(), FunctionEditError> {
-        let mut graphs = self
-            .curve_graphs()
-            .ok_or(FunctionEditError::InvalidOperation("not a curve"))?;
-        let g = graphs
-            .get_mut(graph)
-            .ok_or(FunctionEditError::InvalidOperation("graph slot out of range"))?;
-        // Join `segment` sits between segments `segment - 1` and `segment`,
-        // so the last valid one is the curve's right end.
-        if segment > g.segment_count() {
-            return Err(FunctionEditError::InvalidOperation("no such join"));
-        }
-        g.set_join_mode(segment, mode);
-        self.apply_curve_graphs(graphs)
+        self.edit_curve(graph, |g| {
+            // Join `segment` sits between segments `segment - 1` and `segment`,
+            // so the last valid one is the curve's right end.
+            if segment > g.segment_count() {
+                return Err("no such join");
+            }
+            g.set_join_mode(segment, mode);
+            Ok(())
+        })
     }
 
     /// Rebuild the blob for `target` with `ranged` graph count, preserving the
@@ -892,7 +843,7 @@ impl TagFunctionEditor {
         let graphs = if ranged { 2 } else { 1 };
 
         // Per-graph compact + editor bytes for the target type.
-        let (compact, editor): (Vec<u8>, Vec<u8>) = default_graph_bytes(ftype, self.blob()?.header());
+        let (compact, editor): (Vec<u8>, Vec<u8>) = default_graph_bytes(ftype);
 
         let mut compact_region = Vec::new();
         let mut editor_region = Vec::new();
@@ -901,39 +852,68 @@ impl TagFunctionEditor {
             editor_region.extend_from_slice(&editor);
         }
 
-        // Header: preserve everything, override type/flags/compact_size.
-        let mut header = self.blob()?.header_bytes(); // 32-byte snapshot
-        header[0] = ftype as u8;
-        // RANGE flag reflects graph count; OPTIMIZED cleared (we write a
-        // trailer), matching c_function_definition_editor::postprocess.
-        let mut flags = FunctionFlags(header[1]);
-        if ranged {
-            flags.0 |= FunctionFlags::RANGE;
-        } else {
-            flags.0 &= !FunctionFlags::RANGE;
-        }
-        flags.0 &= !FunctionFlags::OPTIMIZED;
-        header[1] = flags.0;
-        // Constant carries no color-graph gradient conversion here; keep byte 2.
-        self.func = assemble(header, &[&compact_region], &[&editor_region])?;
+        // The header keeps everything else, the color graph type included.
+        self.func = self.assemble(Some(ftype), Some(ranged), &[&compact_region], &[&editor_region])?;
         Ok(())
     }
-}
 
-/// The blob an edit writes: `header`, with its compact size set to the
-/// compacts' total, then every graph's compact, then every graph's editor
-/// struct (the engine's layout), parsed back as the edited function. The
-/// caller has already set the header's type and flags.
-fn assemble(mut header: [u8; 32], compacts: &[&[u8]], editors: &[&[u8]]) -> Result<TagFunction, FunctionEditError> {
-    let compact_total: usize = compacts.iter().map(|compact| compact.len()).sum();
-    header[28..32].copy_from_slice(&(compact_total as i32).to_le_bytes());
-    let editor_total: usize = editors.iter().map(|editor| editor.len()).sum();
-    let mut blob = Vec::with_capacity(32 + compact_total + editor_total);
-    blob.extend_from_slice(&header);
-    for part in compacts.iter().chain(editors) {
-        blob.extend_from_slice(part);
+    /// The blob an edit writes, parsed back as the edited function: this
+    /// function's header, then every graph's compact, then every graph's
+    /// editor struct (the engine's layout).
+    ///
+    /// The header keeps everything but what the edit decides: the type
+    /// becomes `ftype` and RANGE follows `ranged` where they are given, the
+    /// compact size is the compacts' total, and OPTIMIZED is cleared when the
+    /// type changes or a trailer is written, as
+    /// `c_function_definition_editor::postprocess` leaves it.
+    fn assemble(
+        &self,
+        ftype: Option<FunctionType>,
+        ranged: Option<bool>,
+        compacts: &[&[u8]],
+        editors: &[&[u8]],
+    ) -> Result<TagFunction, FunctionEditError> {
+        let mut header = self.blob()?.header().clone();
+        if let Some(ftype) = ftype {
+            header.function_type = ftype;
+        }
+        match ranged {
+            Some(true) => header.flags.0 |= FunctionFlags::RANGE,
+            Some(false) => header.flags.0 &= !FunctionFlags::RANGE,
+            None => {}
+        }
+        let editor_total: usize = editors.iter().map(|editor| editor.len()).sum();
+        if ftype.is_some() || editor_total > 0 {
+            header.flags.0 &= !FunctionFlags::OPTIMIZED;
+        }
+        let compact_total: usize = compacts.iter().map(|compact| compact.len()).sum();
+        header.compact_size = compact_total as i32;
+        let mut blob = Vec::with_capacity(32 + compact_total + editor_total);
+        blob.extend_from_slice(&header.to_bytes());
+        for part in compacts.iter().chain(editors) {
+            blob.extend_from_slice(part);
+        }
+        TagFunction::parse(&blob).map_err(FunctionEditError::Serialize)
     }
-    TagFunction::parse(&blob).map_err(FunctionEditError::Serialize)
+
+    /// Run `edit` on curve `graph` and rebuild the blob from the edited
+    /// graphs. An edit that refuses (with its reason) leaves the function as
+    /// it was: a rebuild re-postprocesses every graph, so even a no-op would
+    /// rewrite the blob.
+    fn edit_curve(
+        &mut self,
+        graph: usize,
+        edit: impl FnOnce(&mut CurveGraph) -> Result<(), &'static str>,
+    ) -> Result<(), FunctionEditError> {
+        let mut graphs = self
+            .curve_graphs()
+            .ok_or(FunctionEditError::InvalidOperation("not a curve"))?;
+        let g = graphs
+            .get_mut(graph)
+            .ok_or(FunctionEditError::InvalidOperation("graph slot out of range"))?;
+        edit(g).map_err(FunctionEditError::InvalidOperation)?;
+        self.apply_curve_graphs(graphs)
+    }
 }
 
 /// Default per-graph `(compact, editor)` byte pair for a target function
@@ -941,13 +921,13 @@ fn assemble(mut header: [u8; 32], compacts: &[&[u8]], editors: &[&[u8]]) -> Resu
 /// for multi_part it is the 148-byte identity editor with its derived
 /// 20-byte compact; constant/identity carry neither.
 ///
-/// The typed defaults are [`build_default_variant`]'s, the same ones a type
+/// The typed defaults are each compact's `Default`, the same ones a type
 /// change on a parsed function builds, serialized rather than spelled out
-/// again as bytes. `header` only rides along: no default compact reads it.
-fn default_graph_bytes(ftype: FunctionType, header: &TagFunctionHeader) -> (Vec<u8>, Vec<u8>) {
+/// again as bytes.
+fn default_graph_bytes(ftype: FunctionType) -> (Vec<u8>, Vec<u8>) {
     match ftype {
         FunctionType::Periodic | FunctionType::Exponent | FunctionType::Transition => {
-            let compact = build_default_variant(ftype, header.clone()).0.compact_to_bytes();
+            let compact = FunctionCurve::default_for(ftype).compact_to_bytes();
             (compact.clone(), compact)
         }
         FunctionType::MultiSpline => build_identity_multipart_bytes(),
@@ -1112,9 +1092,9 @@ mod tests {
 
         e.set_master_type(FoundationMasterType::Periodic).unwrap();
         let h = e.function().as_blob().unwrap().header();
-        assert_eq!(h.clamp_range_min, 0.25);
-        assert_eq!(h.clamp_range_max, 0.75);
-        assert_eq!(h.colors[3], 0xAABBCCDD);
+        assert_eq!(h.clamp_range_min(), 0.25);
+        assert_eq!(h.clamp_range_max(), 0.75);
+        assert_eq!(h.colors()[3], 0xAABBCCDD);
         assert_eq!(h.color_graph_type, ColorGraphType::TwoColor);
     }
 
@@ -1286,8 +1266,8 @@ mod tests {
         assert_eq!(e.get_color(0), Some(0x00112233));
         assert_eq!(e.get_color(1), Some(0x00AABBCC));
         let h = e.function().as_blob().unwrap().header();
-        assert_eq!(h.colors[0], 0x00112233); // physical slot 0
-        assert_eq!(h.colors[3], 0x00AABBCC); // physical slot 3
+        assert_eq!(h.colors()[0], 0x00112233); // physical slot 0
+        assert_eq!(h.colors()[3], 0x00AABBCC); // physical slot 3
         // Round-trips, both logical colors preserved.
         let re = TagFunctionEditor::parse(&e.to_bytes()).unwrap();
         assert_eq!(re.get_color(0), Some(0x00112233));
@@ -1374,7 +1354,7 @@ mod tests {
             // Physical slots line up with the mapping.
             let h = re.function().as_blob().unwrap().header();
             for (i, &slot) in slots.iter().enumerate() {
-                assert_eq!(h.colors[slot], colors[i]);
+                assert_eq!(h.colors()[slot], colors[i]);
             }
         }
     }
