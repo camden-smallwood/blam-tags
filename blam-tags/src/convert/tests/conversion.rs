@@ -412,8 +412,11 @@ fn set_style_behaviors(tag: &mut TagFile, wanted: &[&str]) {
 #[test]
 fn a_flag_bit_goes_to_its_own_name_before_a_heading_that_reads_the_same() {
     assert!(option_names_match("------ENGAGE------", "engage"), "the loose match can't tell them apart");
-    assert_ne!(exact_option_name("------ENGAGE------"), exact_option_name("engage"));
-    assert_eq!(exact_option_name(" Engage*# comment"), exact_option_name("engage"));
+    assert!(!names_match("------ENGAGE------", "engage", NameTier::Stored));
+    assert!(names_match(" Engage*# comment", "engage", NameTier::Stored));
+    // The tiered search refuses the heading for the real bit.
+    let names = ["------ENGAGE------", "engage"];
+    assert_eq!(find_option(names, "Engage", STRICT_OPTION_TIERS), Some((1, NameTier::Stored)));
     assert_eq!(numbered_stem("behaviors7"), Some("behaviors"));
     assert_eq!(numbered_stem("behaviors"), None);
     assert_eq!(numbered_stem("7"), None);

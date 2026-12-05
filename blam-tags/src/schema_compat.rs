@@ -808,7 +808,7 @@ impl FieldVerdict {
 
 /// Former field names, keyed by containing struct GUID and current clean name.
 ///
-/// Layouts do not carry aliases. `clean_blay_field_name` strips `{alias}` when
+/// Layouts do not carry aliases. `crate::field_name::blay_field_name` strips `{alias}` when
 /// `TagLayout::from_json` builds a layout, deliberately, because that is what
 /// the toolset itself writes into a shipped tag's embedded layout. So the
 /// annotation survives only in the JSON schema, and only a caller who read the
@@ -1353,7 +1353,7 @@ fn option_verdict<'n>(source: impl Iterator<Item = &'n str>, target: &[&str]) ->
         let paired = target.iter().enumerate().position(|(index, candidate)| {
             !taken[index]
                 && !candidate.trim().is_empty()
-                && crate::convert::option_names_match(name, candidate)
+                && crate::field_name::option_names_match(name, candidate)
         });
         match paired {
             Some(target_index) => {

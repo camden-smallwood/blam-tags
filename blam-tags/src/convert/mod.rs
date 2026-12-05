@@ -8,7 +8,7 @@ use crate::classic::{ClassicHeader, read_classic_tag_file};
 use crate::file::TagFileHeader;
 use crate::{
     ApiInteropData, Endian, FunctionFlags, FunctionType, StringIdData, TagBlock, TagField,
-    TagFieldData, TagFieldMut, TagFieldPath, TagFieldType, TagFile, TagLayout, TagOptions,
+    TagFieldData, TagFieldMut, TagFieldType, TagFile, TagLayout, TagOptions,
     TagReferenceData, TagResourceKind, TagStruct, TagStructMut, format_group_tag, parse_group_tag,
 };
 use serde_json::Value;
@@ -35,35 +35,11 @@ fn field_name_aliases(name: &str) -> Vec<String> {
     keys
 }
 
-/// A field name reduced to the key the matcher compares on.
-///
-/// Element indices and field ordinals come off, the markup grammar's annotations
-/// are already gone by the time a tag carries the name, and the result is
-/// lowercased so two schemas that disagree only on capitalisation still pair. The
-/// editor has its own copy for display purposes; this one is the converter's, and
-/// every alias table in here is keyed with it — keying with anything else silently
-/// loses every rename whose name carries a capital, an underscore or a hyphen.
-pub fn clean_field_key(name: &str) -> String {
-    // A plain field name — no path syntax, no markup — comes back from the
-    // parse/strip/render round trip trimmed at the end and nothing else. Nearly
-    // every name the converter keys is one, and it keys them per field per
-    // element, so skip the half-dozen allocations the round trip costs.
-    // `clean_field_key_is_the_round_trip_for_every_schema_name` holds the two
-    // together.
-    if !name.bytes().any(|b| {
-        matches!(b, b'/' | b':' | b'#' | b'[' | b']' | b'&' | b'{' | b'*' | b'!' | b'^' | b'|')
-    }) {
-        return name.trim_end().to_ascii_lowercase();
-    }
-    clean_field_key_round_trip(name)
-}
-
-fn clean_field_key_round_trip(name: &str) -> String {
-    TagFieldPath::parse(name)
-        .strip_node_indices()
-        .to_string()
-        .to_ascii_lowercase()
-}
+pub use crate::field_name::field_key as clean_field_key;
+use crate::field_name::{
+    NameTier, field_key_round_trip as clean_field_key_round_trip, find_option, names_match,
+    option_names_match,
+};
 
 /// Whether the blobs a conversion carries verbatim (curves, PRT data) are in
 /// the opposite byte order to the target's, so the byte-swap passes must run.
@@ -1218,7 +1194,7 @@ impl ConversionMappingCatalog {
             .unwrap_or(field_path);
         self.option_aliases.iter().any(|rule| {
             rule.group.eq_ignore_ascii_case(group)
-                && normalize_option_name(&rule.field) == normalize_option_name(field)
+                && normalized_names_equal(&rule.field, field)
                 && mapping_rule_direction_matches(
                     RuleGames {
                         source_games: &rule.source_games,
@@ -1510,8 +1486,15 @@ fn game_scope_matches(games: &[String], game: &str) -> bool {
     games.is_empty() || games.iter().any(|candidate| candidate == game)
 }
 
+/// Whether a reviewed rule's name and a schema's name are the same name
+/// ([`NameTier::Loose`]).
 fn normalized_names_equal(left: &str, right: &str) -> bool {
-    normalize_option_name(left) == normalize_option_name(right)
+    names_match(left, right, NameTier::Loose)
+}
+
+/// A rule's name as [`NameTier::Loose`] keys it, for the empty-name checks.
+fn normalize_option_name(name: &str) -> std::borrow::Cow<'_, str> {
+    crate::field_name::option_key(name, NameTier::Loose)
 }
 
 fn guid_rule_matches(
@@ -1560,7 +1543,7 @@ struct SchemaFieldAliases {
     by_struct: HashMap<String, HashMap<String, HashSet<String>>>,
     /// Cleaned field key -> the `:units` annotation the *schema* gives it.
     ///
-    /// A tag's own layout stores the display name only — `clean_blay_field_name`
+    /// A tag's own layout stores the display name only — `crate::field_name::blay_field_name`
     /// cuts at `:` and `#` — so by the time the converter sees a field, its unit
     /// is gone. The schema is the only place left that says whether `grenade
     /// angle` is degrees, and that is what decides an `angle`/`real` rescale.
@@ -1710,7 +1693,7 @@ impl SchemaFieldAliases {
                 }
                 // Keyed with `clean_field_key`, the same function every lookup uses.
                 //
-                // Not through `option_name_aliases`, which normalizes for *enum
+                // Not through `NameTier::Alias`, which normalizes for *enum
                 // option* comparison: it turns `_`/`-` into spaces, while `matches`
                 // is called with `clean_field_key`, which keeps them. Keying with
                 // one and looking up with the other silently lost every `{former
@@ -6305,12 +6288,10 @@ fn field_names_match(left: &str, right: &str) -> bool {
     // `|ABCDCC` and similar suffixes are editor presentation/order metadata,
     // not alternate field names. Including them made unrelated blocks with
     // the same suffix appear compatible.
-    let aliases =
-        |name: &str| option_name_aliases(name.split(['#', ':', '|']).next().unwrap_or(name));
-    let left = aliases(left);
-    let right = aliases(right);
-    left.iter()
-        .any(|left| right.iter().any(|right| left == right))
+    fn aliases(name: &str) -> &str {
+        name.split(['#', ':', '|']).next().unwrap_or(name)
+    }
+    names_match(aliases(left), aliases(right), NameTier::Alias)
 }
 
 fn compatible_field_shapes(source: TagFieldType, target: TagFieldType) -> bool {
@@ -7185,24 +7166,33 @@ fn convert_enum(
 /// earlier option's `{alias}`: Halo 3's `xRGB (gamma about 2.0){SRGB (gamma
 /// 2.2)}` would otherwise take Reach's `sRGB (gamma 2.2)` ahead of the rule
 /// that sends it to `sRGB`.
+///
+/// Each step goes through [`find_option`], so within the stored and the loose
+/// steps a name two options answer to is refused rather than given to the
+/// first of them.
 fn enum_option_index(
     names: &[&str],
     source_name: &str,
     catalog_matches: impl Fn(&str) -> bool,
 ) -> Option<(usize, bool)> {
-    let exact = exact_option_name(source_name);
-    names
-        .iter()
-        .position(|name| exact_option_name(name) == exact)
-        .map(|index| (index, false))
+    find_option(names.iter().copied(), source_name, STRICT_OPTION_TIERS)
+        .map(|(index, _)| (index, false))
         .or_else(|| names.iter().position(|name| catalog_matches(name)).map(|index| (index, true)))
         .or_else(|| {
-            names
-                .iter()
-                .position(|name| option_names_match(name, source_name))
-                .map(|index| (index, false))
+            find_option(names.iter().copied(), source_name, LOOSE_OPTION_TIERS)
+                .map(|(index, _)| (index, false))
         })
 }
+
+/// The tiers a source option is matched at before the catalog is asked: the
+/// name as written, without its markup or comment. The loose tiers drop
+/// dashes and underscores, so on their own a heading bit such as
+/// `------ENGAGE------` and the real `engage` bit read the same: a style's
+/// `engage`, `search`, `retreat`, `alert` and `idle` landed on their headings.
+const STRICT_OPTION_TIERS: &[NameTier] = &[NameTier::Exact, NameTier::Stored];
+
+/// The tiers a source option is matched at after the catalog.
+const LOOSE_OPTION_TIERS: &[NameTier] = &[NameTier::Loose, NameTier::Alias];
 
 fn convert_flags(
     source: TagField<'_>,
@@ -7224,16 +7214,14 @@ fn convert_flags(
         return;
     };
     let mut raw = 0u64;
+    let option_names = || target_options.iter().map(|option| option.name);
     for (_, source_name) in names.1 {
         // An exact name first, so a heading bit can't take a real one's
-        // place (see `exact_option_name`).
-        let exact = exact_option_name(&source_name);
-        // Then a reviewed catalog rule, then the loose match, in that order
-        // for the reason `enum_option_index` gives.
-        let found = target_options
-            .iter()
-            .find(|option| exact_option_name(option.name) == exact)
-            .map(|option| (option, false))
+        // place (see `STRICT_OPTION_TIERS`). Then a reviewed catalog rule,
+        // then the loose match, in that order for the reason
+        // `enum_option_index` gives.
+        let found = find_option(option_names(), &source_name, STRICT_OPTION_TIERS)
+            .map(|(index, _)| (&target_options[index], false))
             .or_else(|| {
                 target_options
                     .iter()
@@ -7250,10 +7238,8 @@ fn convert_flags(
                     .map(|option| (option, true))
             })
             .or_else(|| {
-                target_options
-                    .iter()
-                    .find(|option| option_names_match(option.name, &source_name))
-                    .map(|option| (option, false))
+                find_option(option_names(), &source_name, LOOSE_OPTION_TIERS)
+                    .map(|(index, _)| (&target_options[index], false))
             });
         let Some((option, mapped_by_catalog)) = found else {
             record_unsupported(
@@ -7355,22 +7341,6 @@ fn flags_value(
         },
         _ => return None,
     })
-}
-
-/// An option name as written, without its markup or comment, for the exact
-/// match tried before [`option_names_match`]. The loose match drops dashes and
-/// underscores, so a heading bit such as `------ENGAGE------` and the real
-/// `engage` bit read the same to it, and whichever came first won: a style's
-/// `engage`, `search`, `retreat`, `alert` and `idle` landed on their headings.
-fn exact_option_name(name: &str) -> String {
-    name.split('#')
-        .next()
-        .unwrap_or(name)
-        .chars()
-        .filter(|character| !matches!(character, '*' | '!' | '^'))
-        .collect::<String>()
-        .trim()
-        .to_ascii_lowercase()
 }
 
 /// A numbered flags list split across fields, such as a style's
@@ -7510,12 +7480,12 @@ fn convert_flag_family(
             continue;
         }
         for (_, source_name) in names {
-            let exact = exact_option_name(&source_name);
+            let exact = |name: &str| names_match(name, &source_name, NameTier::Stored);
             let own = |target: usize| member.own == Some(target);
             let found = options
                 .iter()
-                .find(|(target, _, name)| own(*target) && exact_option_name(name) == exact)
-                .or_else(|| options.iter().find(|(_, _, name)| exact_option_name(name) == exact))
+                .find(|(target, _, name)| own(*target) && exact(name))
+                .or_else(|| options.iter().find(|(_, _, name)| exact(name)))
                 .map(|found| (found, false))
                 // A reviewed catalog rule before the loose match, for the
                 // reason `enum_option_index` gives.
@@ -7591,71 +7561,6 @@ fn convert_flag_family(
         }
     }
     unpaired_filled
-}
-
-/// Whether two raw option names name the same option once their markup is
-/// set aside. The schema comparison uses it too, so the two agree on what a
-/// lost option is.
-pub(crate) fn option_names_match(left: &str, right: &str) -> bool {
-    if left.trim().is_empty() || right.trim().is_empty() {
-        return left.trim().is_empty() && right.trim().is_empty();
-    }
-    let left = option_name_aliases(left);
-    let right = option_name_aliases(right);
-    left.iter()
-        .any(|left| right.iter().any(|right| left == right))
-}
-
-fn option_name_aliases(name: &str) -> Vec<String> {
-    let mut aliases = Vec::new();
-    let mut current = String::new();
-    for character in name.chars() {
-        match character {
-            '{' | '}' | '|' => {
-                let normalized = normalize_option_name(&current);
-                if !normalized.is_empty() && !aliases.contains(&normalized) {
-                    aliases.push(normalized);
-                }
-                current.clear();
-            }
-            _ => current.push(character),
-        }
-    }
-    let normalized = normalize_option_name(&current);
-    if !normalized.is_empty() && !aliases.contains(&normalized) {
-        aliases.push(normalized);
-    }
-    aliases
-}
-
-/// An option name reduced to what two schemas can agree on: up to any `#`,
-/// without the `*`/`!`/`^` flags, `_` and `-` read as spaces, whitespace runs
-/// collapsed to one space and trimmed, ASCII-lowercased.
-///
-/// One pass into one string. Enum and flag values are matched option by
-/// option, so this runs for every option of every value converted; the chain
-/// of `replace`/`split`/`join`/`to_lowercase` it replaces allocated six times.
-fn normalize_option_name(name: &str) -> String {
-    let head = name.split('#').next().unwrap_or(name);
-    let mut out = String::with_capacity(head.len());
-    let mut pending_space = false;
-    for character in head.chars() {
-        let character = match character {
-            '*' | '!' | '^' => continue,
-            '_' | '-' => ' ',
-            other => other,
-        };
-        if character.is_whitespace() {
-            pending_space = !out.is_empty();
-        } else {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(character.to_ascii_lowercase());
-        }
-    }
-    out
 }
 
 /// Byte width of an integer field type, or `None` if it is not one.
