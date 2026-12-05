@@ -263,7 +263,8 @@ pub struct WeldVertex {
     pub position: RealPoint3d,
     pub normal: RealVector3d,
     pub texcoords: Vec<RealPoint2d>,
-    /// `(node index, weight)`, already normalised.
+    /// `(node index, weight)`. The welder compares weights as given; the
+    /// render importer hands them over normalised, at most four.
     pub influences: Vec<(i16, f32)>,
     pub color: Option<RealPoint3d>,
 }

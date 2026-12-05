@@ -684,8 +684,46 @@ fn build_geometry_from_with(
         }
     }
 
+    compact_unused_vertices(&mut bsp);
     build_edges(&mut bsp)?;
     Ok(bsp)
+}
+
+/// Drop the vertices no surface uses (those only a degenerate or zero-area
+/// triangle named), keeping the rest in their order, and renumber the rings.
+///
+/// Tool leaves no such vertex either: its degenerate-triangle pass (H3
+/// `tool.exe` `sub_1401055C0`, `connected_geometry.cpp`) deletes each
+/// rejected triangle, a vertex that loses its last triangle with it, and a
+/// point left with no vertices; `sub_140100D70` then compacts the point
+/// array, survivors renumbered in order. Kept, such a vertex was written
+/// with a first edge that does not touch it.
+fn compact_unused_vertices(bsp: &mut Bsp) {
+    let mut used = vec![false; bsp.vertices.len()];
+    for s in &bsp.surfaces {
+        for &v in &s.ring {
+            if let Some(slot) = used.get_mut(v as usize) {
+                *slot = true;
+            }
+        }
+    }
+    if used.iter().all(|&u| u) {
+        return;
+    }
+    let mut remap = vec![u32::MAX; used.len()];
+    let mut kept = Vec::with_capacity(used.len());
+    for (old, (&keep, vertex)) in used.iter().zip(&bsp.vertices).enumerate() {
+        if keep {
+            remap[old] = kept.len() as u32;
+            kept.push(*vertex);
+        }
+    }
+    bsp.vertices = kept;
+    for s in &mut bsp.surfaces {
+        for v in &mut s.ring {
+            *v = remap[*v as usize];
+        }
+    }
 }
 
 fn pt(p: &RealPoint3d) -> V3 {
@@ -2992,28 +3030,26 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
             let i = b.add_element();
             let mut e = b.element_mut(i).expect("just added");
             set_required(&mut e, "point", TagFieldData::RealPoint3d(*v))?;
-            set_required(&mut e, "first edge", TagFieldData::ShortInteger(first as i16))?;
+            // -1 is "no edge", as Tool's own collision vertex reads it.
+            let first = first.map_or(-1, |edge| edge as i16);
+            set_required(&mut e, "first edge", TagFieldData::ShortInteger(first))?;
         }
         Ok(())
     })?;
     Ok(())
 }
 
-/// The lowest-numbered edge that starts or ends at each vertex (0 for a
-/// vertex no edge touches), found in one pass over the edges rather than a
-/// search of them per vertex.
-fn first_edge_of_each_vertex(vertex_count: usize, edges: &[Edge]) -> Vec<usize> {
-    let mut first = vec![usize::MAX; vertex_count];
+/// The lowest-numbered edge that starts or ends at each vertex (`None` for
+/// a vertex no edge touches, which [`compact_unused_vertices`] leaves none
+/// of in a built BSP), found in one pass over the edges rather than a search
+/// of them per vertex.
+fn first_edge_of_each_vertex(vertex_count: usize, edges: &[Edge]) -> Vec<Option<usize>> {
+    let mut first: Vec<Option<usize>> = vec![None; vertex_count];
     for (i, ed) in edges.iter().enumerate() {
         for v in [ed.start as usize, ed.end as usize] {
             if let Some(slot) = first.get_mut(v) {
-                *slot = (*slot).min(i);
+                *slot = Some(slot.map_or(i, |at| at.min(i)));
             }
-        }
-    }
-    for slot in &mut first {
-        if *slot == usize::MAX {
-            *slot = 0;
         }
     }
     first
@@ -3148,12 +3184,26 @@ mod tests {
     }
 
     /// Each vertex's first edge is the lowest-numbered edge touching it,
-    /// and a vertex no edge touches gets 0.
+    /// and a vertex no edge touches has none.
     #[test]
     fn each_vertex_names_the_first_edge_that_touches_it() {
         let edge = |start, end| Edge { start, end, forward: 0, reverse: 0, left: -1, right: -1 };
         let edges = [edge(1, 2), edge(2, 0), edge(0, 1)];
-        assert_eq!(first_edge_of_each_vertex(4, &edges), vec![1, 0, 0, 0]);
+        assert_eq!(first_edge_of_each_vertex(4, &edges), vec![Some(1), Some(0), Some(0), None]);
+    }
+
+    /// A vertex only a degenerate triangle used is dropped, the others keep
+    /// their order and the rings are renumbered, so every vertex written
+    /// has an edge.
+    #[test]
+    fn a_vertex_only_a_degenerate_triangle_used_is_dropped() {
+        let p = |x: f32, y: f32| RealPoint3d { x, y, z: 0.0 };
+        let positions = [p(0.0, 0.0), p(5.0, 5.0), p(1.0, 0.0), p(6.0, 6.0), p(0.0, 1.0)];
+        let bsp = build_geometry_from_with(&positions, &[([0, 2, 4], 0), ([1, 1, 3], 0)], 0, true).unwrap();
+        assert_eq!(bsp.vertices, vec![positions[0], positions[2], positions[4]]);
+        assert_eq!(bsp.surfaces[0].ring, vec![0, 1, 2]);
+        let first = first_edge_of_each_vertex(bsp.vertices.len(), &bsp.edges);
+        assert!(first.iter().all(Option::is_some), "{first:?}");
     }
 
     /// A 2D tree with more nodes than fifteen bits can name is refused
@@ -3471,7 +3521,7 @@ mod real_geometry_tests {
     /// [`collision_verify`](crate::collision_verify)'s question, which the
     /// corpus tests ask.
     #[test]
-    fn a_real_collision_jms_builds_a_reachable_tree() {
+    fn a_real_collision_jms_builds_trees_within_the_depth_limit() {
         let Some(kit) = h3ek() else { return };
         let Some(path) = a_collision_jms(&kit) else {
             eprintln!("skipping: no collision JMS");

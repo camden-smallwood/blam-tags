@@ -29,6 +29,7 @@ pub mod pose;
 pub use codec::{decode_extended_block, Codec, ExtendedChannel};
 pub use graph::{
     AnimationGraph, GraphAction, GraphActionAnimation, GraphMode, GraphSet, GraphTransition,
+    GraphTransitionDestination,
     GraphWeaponClass, GraphWeaponType,
 };
 pub use jma::{JmaKind, JMA_ABSOLUTE_VERSION};
@@ -683,9 +684,7 @@ impl<'a> Animation<'a> {
             let Ok(base_clip) = base_group.decode() else { continue };
             // Frame 0 of the base, posed against the rest defaults.
             // Movement is irrelevant to frame 0 (it accumulates from 0).
-            if let Some(first) = base_clip.pose(skeleton, Some(defaults)).frames.into_iter().next() {
-                return Some(first);
-            }
+            return Some(base_clip.pose_frame(skeleton, Some(defaults), 0));
         }
         None
     }

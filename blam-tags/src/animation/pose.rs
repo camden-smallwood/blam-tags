@@ -467,19 +467,41 @@ impl AnimationClip {
     /// entry per skeleton bone for the canonical render_model defaults
     /// (matches TagTool's `AnimationDefaultNodeHelper` behavior).
     pub fn pose(&self, skeleton: &Skeleton, defaults: Option<&[NodeTransform]>) -> Pose {
-        let bones = skeleton.len();
         let frames_n = self.frame_count.max(1) as usize;
-        let mut frames = Vec::with_capacity(frames_n);
-
-        // Pre-resolve every bone's source: which codec stream owns each
-        // component, and what the codec_node_index is.
-        let resolutions: Vec<BoneResolution> = (0..bones)
-            .map(|b| BoneResolution::for_bone(b, self.node_flags.as_ref()))
+        let resolutions = self.bone_resolutions(skeleton);
+        let frames = (0..frames_n)
+            .map(|f| self.posed_frame(&resolutions, defaults, f))
             .collect();
+        Pose { frames }
+    }
 
-        for f in 0..frames_n {
-            let mut row = Vec::with_capacity(bones);
-            for (b, res) in resolutions.iter().enumerate() {
+    /// One frame of [`Self::pose`], without building the others: frame `f`
+    /// (clamped to the last) of every skeleton bone.
+    pub fn pose_frame(&self, skeleton: &Skeleton, defaults: Option<&[NodeTransform]>, f: usize) -> Vec<NodeTransform> {
+        let last = self.frame_count.max(1) as usize - 1;
+        self.posed_frame(&self.bone_resolutions(skeleton), defaults, f.min(last))
+    }
+
+    /// Every bone's source: which codec stream owns each component, and
+    /// what the codec_node_index is.
+    fn bone_resolutions(&self, skeleton: &Skeleton) -> Vec<BoneResolution> {
+        (0..skeleton.len())
+            .map(|b| BoneResolution::for_bone(b, self.node_flags.as_ref()))
+            .collect()
+    }
+
+    /// Frame `f` of every bone, each component from its track or else the
+    /// bone's default.
+    fn posed_frame(
+        &self,
+        resolutions: &[BoneResolution],
+        defaults: Option<&[NodeTransform]>,
+        f: usize,
+    ) -> Vec<NodeTransform> {
+        resolutions
+            .iter()
+            .enumerate()
+            .map(|(b, res)| {
                 let default = defaults
                     .and_then(|d| d.get(b))
                     .copied()
@@ -487,11 +509,9 @@ impl AnimationClip {
                 let rotation = pick_rotation(self, res, f).unwrap_or(default.rotation);
                 let translation = pick_translation(self, res, f).unwrap_or(default.translation);
                 let scale = pick_scale(self, res, f).unwrap_or(default.scale);
-                row.push(NodeTransform { rotation, translation, scale });
-            }
-            frames.push(row);
-        }
-        Pose { frames }
+                NodeTransform { rotation, translation, scale }
+            })
+            .collect()
     }
 
     /// Compose an **overlay** (delta) animation onto a base/rest pose,
@@ -635,11 +655,6 @@ impl AnimationClip {
     /// length squared.
     pub fn runtime_overlay_frame(&self, skeleton: &Skeleton, base: &[NodeTransform], frame: usize) -> Vec<NodeTransform> {
         self.runtime_overlay_row(&self.bone_resolutions(skeleton), base, frame)
-    }
-
-    /// Where each of the skeleton's bones reads its tracks from.
-    fn bone_resolutions(&self, skeleton: &Skeleton) -> Vec<BoneResolution> {
-        (0..skeleton.len()).map(|b| BoneResolution::for_bone(b, self.node_flags.as_ref())).collect()
     }
 
     fn runtime_overlay_row(&self, resolutions: &[BoneResolution], base: &[NodeTransform], f: usize) -> Vec<NodeTransform> {

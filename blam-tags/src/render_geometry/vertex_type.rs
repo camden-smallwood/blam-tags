@@ -9,7 +9,7 @@
 //! 1. Read the integer enum value off the mesh (`mesh.vertex_type`).
 //! 2. Look up that value in the layout's enum-option string table
 //!    (handled by [`crate::api::TagStruct::read_enum_name`]).
-//! 3. Pass the resolved string to [`MeshVertexType::from_schema_name`].
+//! 3. Pass the resolved string to `MeshVertexType::from_schema_name`.
 //!
 //! Step #2 is what makes the resolution robust to per-build index
 //! shuffling: we always go through the schema's name table.

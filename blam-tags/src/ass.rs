@@ -910,11 +910,10 @@ impl AssFile {
     ///   `node_index`. **This is the round-trip-critical bit Tool
     ///   re-extracts back into `instance placements[]` on recompile.**
     ///
-    /// Materials carry `(slot) <perm> <region>` labels (same convention
-    /// as the JMS path / H3 Blender exporter); the slot is a 1-based
-    /// counter. The instance-mesh material gets `(slot) <placement_name>`
-    /// per-placement so each piece is independently identifiable in
-    /// the artist scene.
+    /// A material is one `(shader, cell)` pair: its `name` is the shader's
+    /// tag basename and its `lightmap_variant` the cell label, `"<perm>
+    /// <region>"` for a region/permutation mesh and `"instance_mesh"` for
+    /// the instance mesh. No `(slot)` number is written.
     pub fn from_render_model(tag: &TagFile) -> Result<Self, AssError> {
         let root = tag.root();
 
@@ -2243,9 +2242,9 @@ fn read_rm_nodes_local(root: &TagStruct<'_>) -> Result<Vec<RmNode>, AssError> {
 /// emits ASS vertices/triangles into a single object instead of a
 /// global pool.
 ///
-/// `cell_label` becomes the "(slot) <label>" material_name suffix —
-/// for region/permutation cells we pass `"<perm> <region>"`; for the
-/// instance mesh we pass a placement-derived label.
+/// `cell_label` is stored as each material's `lightmap_variant`, beside
+/// the shader basename in its `name`: `"<perm> <region>"` for a
+/// region/permutation cell, `"instance_mesh"` for the instance mesh.
 ///
 /// `only_subpart` narrows the object to one subpart of the mesh. The
 /// instance mesh needs it: the game draws `subparts[i]` at
@@ -2307,7 +2306,6 @@ fn build_render_model_object(
         ) {
             Some(idx) => idx as i32,
             None => {
-                let _slot = materials.len() + 1;
                 materials.push(AssMaterial {
                     name: shader_name,
                     lightmap_variant: cell_label.to_owned(),

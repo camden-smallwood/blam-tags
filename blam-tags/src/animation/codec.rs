@@ -21,7 +21,7 @@ use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 use super::{
     AnimatedStreamStatus, AnimationClip, AnimationError, AnimationGroup, AnimationTracks,
-    BitArray, MovementData, MovementFrame, MovementKind, NodeFlags, SizeLayout,
+    BitArray, MovementData, MovementFrame, MovementKind, NodeFlags, PackedDataSizes, SizeLayout,
 };
 
 //================================================================================
@@ -303,14 +303,19 @@ impl<'a> AnimationGroup<'a> {
             };
             // For Reach, the animated codec size is recorded
             // explicitly at positional index 1 in `data sizes`. For
-            // H3 we infer it from the codec header / payload extents.
+            // H3 we infer it from the codec header / payload extents,
+            // and fall back to the size the struct records for a stream
+            // that did not decode: the node flags and movement sit after
+            // it either way, and without a size the flags were dropped
+            // and movement read from inside the codec bytes.
             let size = match layout {
                 SizeLayout::Reach | SizeLayout::Halo2 => self.data_sizes.as_ref()
                     .and_then(|d| d.fields.get(1))
                     .map(|(_, v)| *v as usize),
                 SizeLayout::H3 => matches!(status, AnimatedStreamStatus::Decoded)
                     .then(|| Codec::from_byte(anim_byte).and_then(|c| animated_codec_stream_size(anim_blob, c, frame_count)))
-                    .flatten(),
+                    .flatten()
+                    .or_else(|| self.data_sizes.as_ref().and_then(h3_recorded_animated_size)),
             };
             (tracks, status, size)
         };
@@ -351,8 +356,16 @@ impl<'a> AnimationGroup<'a> {
                     let m = d.get("movement_data") as usize;
                     let static_total = d.get("static_node_flags") as usize;
                     let animated_total = d.get("animated_node_flags") as usize;
+                    // The same size the node flags were found with: an
+                    // animated stream whose size is unknown leaves the
+                    // movement unplaced rather than read from offset 0 of it.
+                    let animated_size = match (&animated_tracks, animated_codec_size) {
+                        (_, Some(size)) => size,
+                        (None, None) if matches!(animated_status, AnimatedStreamStatus::NoAnimatedStream) => 0,
+                        _ => return MovementData::default(),
+                    };
                     let off = static_size
-                        .saturating_add(animated_codec_size.unwrap_or(0))
+                        .saturating_add(animated_size)
                         .saturating_add(static_total)
                         .saturating_add(animated_total);
                     (off, m)
@@ -1588,6 +1601,17 @@ fn nlerp_short_arc(a: &RealQuaternion, b: &RealQuaternion, t: f32) -> RealQuater
     a.nlerp(*b, t)
 }
 
+/// The animated codec stream's size as an H3 `data sizes` struct records
+/// it: `compressed_data`, the stream right after the static one, or
+/// `uncompressed_data` where an animation has no compressed stream.
+/// `None` when neither is set.
+fn h3_recorded_animated_size(sizes: &PackedDataSizes) -> Option<usize> {
+    [sizes.get("compressed_data"), sizes.get("uncompressed_data")]
+        .into_iter()
+        .find(|&size| size > 0)
+        .map(|size| size as usize)
+}
+
 /// Decode an int16 component as `s / 32767.0`. Matches the H3 binary's
 /// `c_quantized_quaternion_8byte::decompress` (constant 0x38000100,
 /// approximately 1/32767).
@@ -1651,6 +1675,54 @@ mod tests {
             }
             other => panic!("a negative size was decoded through: {:?}", other.map(|_| ())),
         }
+    }
+
+    /// An H3 animated stream that does not decode still has its size in
+    /// `compressed_data`, so the node flags after it are found rather than
+    /// dropped.
+    #[test]
+    fn an_h3_stream_that_does_not_decode_still_places_its_node_flags() {
+        let mut blob = build_static(1, 0, 0);
+        let static_len = blob.len();
+        // An animated stream in a codec byte no decoder knows.
+        blob.extend_from_slice(&[0xEE; 8]);
+        // Static flags (node 0 rotation), then animated flags (none).
+        blob.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        blob.extend_from_slice(&[0; 12]);
+        let group = AnimationGroup {
+            index: 0,
+            name: None,
+            animation_type: None,
+            frame_info_type: None,
+            frame_count: 1,
+            loop_frame_index: 0,
+            node_count: 1,
+            node_list_checksum: 0,
+            resource_group: 0,
+            resource_group_member: 0,
+            checksum: None,
+            codec_frame_count: None,
+            movement_type: None,
+            data_sizes: Some(super::super::PackedDataSizes {
+                fields: vec![
+                    ("static_node_flags".into(), 12),
+                    ("animated_node_flags".into(), 12),
+                    ("movement_data".into(), 0),
+                    ("pill_offset_data".into(), 0),
+                    ("default_data".into(), static_len as i64),
+                    ("uncompressed_data".into(), 0),
+                    ("compressed_data".into(), 8),
+                ],
+            }),
+            codec_byte: Some(blob[0]),
+            blob: &blob,
+            world_relative: false,
+            object_space_parents: Vec::new(),
+            shared_static: None,
+        };
+        let clip = group.decode().expect("decodes");
+        assert!(matches!(clip.animated_status, AnimatedStreamStatus::Unknown(0xEE)), "{:?}", clip.animated_status);
+        assert!(clip.node_flags.is_some(), "the flags after an undecoded stream were dropped");
     }
 
     /// H3's static codec size is `default_data`, not its first field (the

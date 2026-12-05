@@ -66,6 +66,10 @@ struct Poly {
     d: f32,
     lo: [f32; 3],
     hi: [f32; 3],
+    /// Whether `normal` and `d` are the surface's own plane from the tag;
+    /// `false` when its plane index named no plane and they were derived
+    /// from the ring's first corners instead.
+    tag_plane: bool,
 }
 
 /// What a ray found.
@@ -145,26 +149,31 @@ pub struct VerifyReport {
     pub agreed: usize,
     /// The tree found nothing where the surfaces were hit.
     pub missed: usize,
-    /// The tree found a different surface than the nearest one.
+    /// The tree found a different surface than the nearest one, or one
+    /// where the surfaces had none.
     pub wrong_surface: usize,
-    /// The tree reported a hit where the surfaces had none.
-    pub phantom: usize,
     /// Of the surfaces aimed at (every surface, or an even stride of about
     /// `SURFACE_SAMPLE` of them in a larger BSP), those a ray at their own
     /// centre could not reach through the tree — collision that is present
     /// in the list but unreachable.
     pub unreachable_surfaces: usize,
+    /// How many surfaces a ray was aimed at, the sample
+    /// [`Self::unreachable_surfaces`] counts within: a clean count says
+    /// nothing about the surfaces outside it.
+    pub surfaces_aimed: usize,
     /// Deepest root-to-leaf path.
     pub max_depth: usize,
     /// Leaves, and how many surface references they hold between them —
     /// a tree whose leaves index nothing cannot find anything.
     pub leaves: usize,
     pub leaf_refs: usize,
-    /// Rings that did not close, so their polygon is not the surface.
+    /// Rings that did not close (or walked onto an edge that is not the
+    /// surface's), so they have no polygon to test, plus rings shorter than
+    /// three corners.
     pub open_rings: usize,
     /// Distinct planes the tree carries.
     pub planes: usize,
-    /// Of the missed rays, how many struck within [`GRAZE`] (a millimetre,
+    /// Of the missed rays, how many struck within `GRAZE` (a millimetre,
     /// in world units) of a polygon edge — grazing, where the tree may
     /// legitimately have filed that sliver with the neighbour.
     pub missed_grazing: usize,
@@ -184,7 +193,6 @@ impl VerifyReport {
     pub fn clean(&self) -> bool {
         self.missed == 0
             && self.wrong_surface == 0
-            && self.phantom == 0
             && self.unreachable_surfaces == 0
     }
 }
@@ -231,36 +239,45 @@ pub fn test_collision_model(
 /// walk reconstructs a different polygon than the builder placed — a
 /// mis-linked edge on a merged ring, say — the checker would be firing
 /// at geometry the tree was never told about, and the disagreement would
-/// look like a tree defect. Returns the worst deviation and how many
-/// surfaces are off by more than a millimetre.
-pub fn ring_planarity(bsp: &crate::TagStruct<'_>) -> Option<(f32, usize, usize)> {
-    let d = decode(bsp)?;
+/// look like a tree defect.
+///
+/// Every corner is measured against the surface's plane as the tag stores
+/// it (`n·p = d`, flipped with the surface), so a ring that sits wholly off
+/// its plane shows, not only one that bends. Returns `(worst deviation,
+/// surfaces off by more than a millimetre, the most corners among those,
+/// surfaces whose plane index names no plane)`; the last are not measured,
+/// since a plane derived from their own corners would agree with them by
+/// construction.
+pub fn ring_planarity(bsp: &crate::TagStruct<'_>) -> Option<(f32, usize, usize, usize)> {
+    Some(planarity_of(&decode(bsp)?))
+}
+
+/// [`ring_planarity`] over decoded rings.
+fn planarity_of(d: &Decoded) -> (f32, usize, usize, usize) {
     let mut worst = 0.0f32;
     let mut bad = 0usize;
     let mut worst_ring = 0usize;
-    for si in 0..d.polys.len() {
-        let poly = d.polys[si];
+    let mut no_plane = 0usize;
+    for poly in &d.polys {
         if poly.count < 3 {
             continue;
         }
-        let nrm = poly.normal;
-        if dot(nrm, nrm) <= 0.0 {
+        if !poly.tag_plane {
+            no_plane += 1;
             continue;
         }
+        let nrm = poly.normal;
         let base = poly.first as usize;
-        let first = d.flat[base];
-        let plane_d = dot(nrm, first);
-        let mut off = 0.0f32;
-        for k in 1..poly.count as usize {
-            off = off.max((dot(nrm, d.flat[base + k]) - plane_d).abs());
-        }
+        let off = (0..poly.count as usize)
+            .map(|k| (dot(nrm, d.flat[base + k]) - poly.d).abs())
+            .fold(0.0f32, f32::max);
         worst = worst.max(off);
         if off > 1e-3 {
             bad += 1;
             worst_ring = worst_ring.max(poly.count as usize);
         }
     }
-    Some((worst, bad, worst_ring))
+    (worst, bad, worst_ring, no_plane)
 }
 
 /// Each surface's polygon as the checker walks it out of the tag.
@@ -536,6 +553,48 @@ pub fn bsp2d_misroutes(bsp: &crate::TagStruct<'_>) -> Option<(usize, usize)> {
 
 // ------------------------------------------------------------- decoding
 
+/// One winged edge as `decode` reads it: start vertex, end vertex, forward
+/// edge, reverse edge, left surface, right surface.
+type WingedEdge = (i32, i32, i32, i32, i32, i32);
+
+/// Surface `surface`'s vertex ring, walked from `first` through the winged
+/// edges, or an empty ring when the walk does not come back to `first`.
+///
+/// The ring runs start->end along an edge whose left surface is this one
+/// and end->start along one whose right surface is, as
+/// `geometry::walk_surface_ring` reads it. An edge that names this surface
+/// on neither side, a link or vertex out of range, or a walk past 64 steps
+/// is a broken ring: kept, its corners so far would close with a chord into
+/// a polygon that is not the surface and be tested as if it were. Empty, it
+/// counts as an open ring and is left out of the polygons.
+fn walk_ring(surface: i32, first: i32, edges: &[WingedEdge], vertex_count: usize) -> Vec<u32> {
+    let mut ring = Vec::new();
+    let mut at = first;
+    for _ in 0..64 {
+        let Some(&(start, end, forward, reverse, left, right)) =
+            usize::try_from(at).ok().and_then(|i| edges.get(i))
+        else {
+            return Vec::new();
+        };
+        let (v, next) = if left == surface {
+            (start, forward)
+        } else if right == surface {
+            (end, reverse)
+        } else {
+            return Vec::new();
+        };
+        if v < 0 || v as usize >= vertex_count {
+            return Vec::new();
+        }
+        ring.push(v as u32);
+        at = next;
+        if at == first {
+            return ring;
+        }
+    }
+    Vec::new()
+}
+
 fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
     let blk = |name: &str| bsp.field(name).and_then(|f| f.as_block());
 
@@ -607,26 +666,7 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
         // where narrowing to a word wrapped edge 65,536 back to edge 0.
         // `index_field` already reads NONE as -1.
         let first = crate::geometry::index_field(&sf, "first edge");
-        let mut ring = Vec::new();
-        let mut at = first;
-        for _ in 0..64 {
-            if at < 0 || at as usize >= edges.len() {
-                break;
-            }
-            let e = edges[at as usize];
-            // The ring runs start->end for the edge's left surface and
-            // end->start for its right.
-            let (v, next) = if e.4 == si as i32 { (e.0, e.2) } else { (e.1, e.3) };
-            if v < 0 || v as usize >= vertices.len() {
-                break;
-            }
-            ring.push(v as u32);
-            at = next;
-            if at == first {
-                break;
-            }
-        }
-        rings.push(ring);
+        rings.push(walk_ring(si as i32, first, &edges, vertices.len()));
     }
 
     // Which surfaces each leaf indexes. A bsp2d node's children are
@@ -702,7 +742,7 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
                 hi[a] = hi[a].max(p[a]);
             }
         }
-        let (normal, d) = if count >= 3 {
+        let (normal, d, tag_plane) = if count >= 3 {
             let p0 = flat[first as usize];
             // The surface's own plane, flipped when it faces the back.
             let (pi, flipped) = facing[polys.len()];
@@ -710,7 +750,7 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
                 Some(pl) => {
                     let s = if flipped { -1.0 } else { 1.0 };
                     let u = [pl[0] * s, pl[1] * s, pl[2] * s];
-                    (u, pl[3] * s)
+                    (u, pl[3] * s, true)
                 }
                 None => {
                     let p1 = flat[first as usize + 1];
@@ -719,16 +759,16 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
                     let l = dot(nn, nn).sqrt();
                     if l > 0.0 {
                         let u = [nn[0] / l, nn[1] / l, nn[2] / l];
-                        (u, dot(u, p0))
+                        (u, dot(u, p0), false)
                     } else {
-                        ([0.0; 3], 0.0)
+                        ([0.0; 3], 0.0, false)
                     }
                 }
             }
         } else {
-            ([0.0; 3], 0.0)
+            ([0.0; 3], 0.0, false)
         };
-        polys.push(Poly { first, count, normal, d, lo, hi });
+        polys.push(Poly { first, count, normal, d, lo, hi, tag_plane });
     }
 
     let mut d =
@@ -1156,6 +1196,7 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
         if dot(n, n) <= 0.0 {
             continue;
         }
+        report.surfaces_aimed += 1;
         // Fired from just in front of the surface, not from outside the
         // model: from outside, any surface facing the same way in front of
         // it (a roof over a floor, an outer shell over an inner face)
@@ -1293,8 +1334,11 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                     ));
                 }
             }
+            // The tree's candidates are a subset of the surfaces the brute
+            // force scans with the same test, so a tree hit with no surface
+            // hit cannot happen; were it to, it is a disagreement.
             (None, Some(b)) => {
-                report.phantom += 1;
+                report.wrong_surface += 1;
                 if report.examples.len() < 8 {
                     report.examples
                         .push(format!("surface {si}: tree invented {} at {:.5}", b.surface, b.t));
@@ -1368,7 +1412,8 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                     ));
                 }
             }
-            (None, Some(_)) => report.phantom += 1,
+            // Cannot happen (see the per-surface pass); a disagreement if it did.
+            (None, Some(_)) => report.wrong_surface += 1,
             (None, None) => report.agreed += 1,
         }
     }
@@ -1428,6 +1473,40 @@ mod bsp2d_routing_tests {
 mod tests {
     use super::*;
 
+    /// A triangle's three edges, surface 0 on the left of each, walk to its
+    /// ring; an edge that names neither side as surface 0, or a walk that
+    /// never returns to its first edge, is an open (empty) ring rather than
+    /// a polygon closed by a chord.
+    #[test]
+    fn a_ring_that_does_not_close_or_strays_onto_another_surface_is_open() {
+        // Edges 0: 0->1, 1: 1->2, 2: 2->0, each continuing to the next.
+        let edges: Vec<WingedEdge> = vec![(0, 1, 1, -1, 0, -1), (1, 2, 2, -1, 0, -1), (2, 0, 0, -1, 0, -1)];
+        assert_eq!(walk_ring(0, 0, &edges, 3), vec![0, 1, 2]);
+        // Edge 1 names surfaces 5 and 6, not 0.
+        let mut mislinked = edges.clone();
+        mislinked[1] = (1, 2, 2, -1, 5, 6);
+        assert!(walk_ring(0, 0, &mislinked, 3).is_empty());
+        // Edge 2 leads off the end instead of back to edge 0.
+        let mut broken = edges;
+        broken[2] = (2, 0, 7, -1, 0, -1);
+        assert!(walk_ring(0, 0, &broken, 3).is_empty());
+    }
+
+    /// A ring lying flat but a centimetre off the plane the tag gives its
+    /// surface is reported, though it bends nowhere; one with no plane is
+    /// counted apart rather than measured against its own corners.
+    #[test]
+    fn a_ring_wholly_off_its_plane_is_measured_against_the_tags_plane() {
+        let mut d = floors(&[1.0], vec![0], 0);
+        assert_eq!(planarity_of(&d), (0.0, 0, 0, 0));
+        d.polys[0].d = 1.01;
+        let (worst, bad, corners, _) = planarity_of(&d);
+        assert!((worst - 0.01).abs() < 1e-5, "{worst}");
+        assert_eq!((bad, corners), (1, 4));
+        d.polys[0].tag_plane = false;
+        assert_eq!(planarity_of(&d).3, 1);
+    }
+
     /// Square floors over x, y in `[290, 310]`, one per height, facing +z,
     /// under a one-node tree whose leaf 0 indexes `leaf`.
     fn floors(zs: &[f32], leaf: Vec<u32>, packed_root: i64) -> Decoded {
@@ -1448,6 +1527,7 @@ mod tests {
                 d: z,
                 lo: [290.0, 290.0, z],
                 hi: [310.0, 310.0, z],
+                tag_plane: true,
             });
             flat.extend_from_slice(&corners);
             planes.push([0.0, 0.0, 1.0, z]);
@@ -1518,5 +1598,7 @@ mod tests {
         let mut report = VerifyReport::default();
         check(&d, 0, &mut report);
         assert_eq!(report.unreachable_surfaces, 1, "{report:#?}");
+        // Both floors were aimed at: the unreachable count is out of two.
+        assert_eq!(report.surfaces_aimed, 2, "{report:#?}");
     }
 }

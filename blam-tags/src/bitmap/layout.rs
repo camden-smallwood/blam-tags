@@ -1,7 +1,7 @@
-//! Compose multi-layer bitmaps (cube maps, 2D arrays, 3D volumes)
-//! into a single Tool-importable RGBA8 layout.
+//! Compose multi-layer bitmaps (cube maps and 2D arrays) into a
+//! single Tool-importable RGBA8 layout.
 //!
-//! Three layouts:
+//! Two layouts, and what happens to the third type:
 //!
 //! - **Cube map** → 4×3 horizontal cross, Bungie color-plate
 //!   convention. Six faces arranged with `+Y` on top, `-Y` on
@@ -15,9 +15,9 @@
 //!   `width × (height × depth)` with each array layer stacked
 //!   top-to-bottom.
 //!
-//! - **3D volume** (`type = 3D`, currently unobserved in MCC
-//!   corpora — kept here for completeness) → same vertical strip
-//!   as 2D array.
+//! - **3D volume** (`type = 3D`) has no layout here: the TIFF
+//!   writer refuses it (`TiffLayoutDeferred`), so the strip is for
+//!   arrays only.
 //!
 //! Each face / layer is decoded independently via
 //! [`decode_to_rgba8`], so this module doesn't care about the
@@ -125,7 +125,7 @@ pub fn compose_cube_cross(
     Ok((out_w, out_h, out))
 }
 
-/// Decode each array / 3D layer of `image` and stack them into a
+/// Decode each array layer of `image` and stack them into a
 /// vertical strip. Returns `(width, total_height, rgba_bytes)` with
 /// `total_height = height * layer_count`.
 pub fn compose_layer_strip(

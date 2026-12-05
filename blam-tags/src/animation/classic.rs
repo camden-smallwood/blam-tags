@@ -176,6 +176,13 @@ impl<'a> CeAnimation<'a> {
         let n_at = (self.translation_mask).count_ones() as usize;
         let n_asc = (self.scale_mask).count_ones() as usize;
 
+        // The blobs must hold what the masks say they do: the out-of-range
+        // readers return zeros, so a short blob would decode to identity
+        // rotations and zero translations and scales, reported as decoded.
+        if let Err(reason) = self.check_uncompressed_lengths(frames) {
+            return self.failed_clip(frames, reason);
+        }
+
         // Static tracks: walk `default data` once, node-major, appending the
         // components whose flag is CLEAR (in rotation→translation→scale
         // order) — matching the engine's read order.
@@ -235,6 +242,70 @@ impl<'a> CeAnimation<'a> {
         }
     }
 
+    /// Check an uncompressed animation's blobs against its node masks:
+    /// `default data` holds every static component (rotation 8 bytes,
+    /// translation 12, scale 4, per node whose flag is clear), each frame of
+    /// `frame data` is at least as long as the animated components, and
+    /// `frame data` holds every frame.
+    fn check_uncompressed_lengths(&self, frames: usize) -> Result<(), String> {
+        let node_bits = if self.node_count >= 64 { u64::MAX } else { (1u64 << self.node_count) - 1 };
+        let size = |rotations: u64, translations: u64, scales: u64| {
+            (rotations & node_bits).count_ones() as usize * 8
+                + (translations & node_bits).count_ones() as usize * 12
+                + (scales & node_bits).count_ones() as usize * 4
+        };
+        let static_bytes = size(!self.rotation_mask, !self.translation_mask, !self.scale_mask);
+        let animated_bytes = size(self.rotation_mask, self.translation_mask, self.scale_mask);
+        if self.default_data.len() < static_bytes {
+            return Err(format!(
+                "default data is {} bytes; its static components need {static_bytes}",
+                self.default_data.len()
+            ));
+        }
+        if animated_bytes == 0 {
+            return Ok(());
+        }
+        if self.frame_size < animated_bytes {
+            return Err(format!(
+                "frame size is {}; each frame's animated components need {animated_bytes}",
+                self.frame_size
+            ));
+        }
+        let needed = (frames - 1) * self.frame_size + animated_bytes;
+        if self.frame_data.len() < needed {
+            return Err(format!(
+                "frame data is {} bytes; {frames} frames of {} need {needed}",
+                self.frame_data.len(),
+                self.frame_size
+            ));
+        }
+        Ok(())
+    }
+
+    /// A clip for an animation whose data did not decode: no tracks and no
+    /// component flagged, so every bone holds its rest pose, and the reason
+    /// in its status.
+    fn failed_clip(&self, frames: usize, reason: String) -> AnimationClip {
+        AnimationClip {
+            frame_count: frames as u16,
+            static_tracks: AnimationTracks {
+                codec: Codec::UncompressedStatic, frame_count: 1,
+                rotations: Vec::new(), translations: Vec::new(), scales: Vec::new(),
+            },
+            animated_tracks: None,
+            animated_status: AnimatedStreamStatus::Failed(Codec::UncompressedAnimated, reason),
+            node_flags: Some(NodeFlags {
+                static_rotation: BitArray::default(),
+                static_translation: BitArray::default(),
+                static_scale: BitArray::default(),
+                animated_rotation: BitArray::default(),
+                animated_translation: BitArray::default(),
+                animated_scale: BitArray::default(),
+            }),
+            movement: self.movement(),
+        }
+    }
+
     /// Per-frame root movement from the `frame info` blob (per-frame deltas,
     /// same local-space layout as gen3: dx,dy / dx,dy,dyaw / dx,dy,dz,dyaw).
     fn movement(&self) -> MovementData {
@@ -269,9 +340,14 @@ impl<'a> CeAnimation<'a> {
     /// Decode the keyframe-compressed block (`compressed data` flag set):
     /// 6-byte quaternions / real_point3d translations / f32 scales, each
     /// with a per-node `(keyframe_count | offset<<12)` header and an int16
-    /// frame-index table, expanded to dense per-frame tracks in which each
-    /// frame holds the latest keyframe at or before it. RE'd from
-    /// `animation_get_keyframe_{rotation,translation,scale}`.
+    /// frame-index table, expanded to dense per-frame tracks interpolated
+    /// between keyframes as the engine samples them: translations and
+    /// scales lerp, rotations take a short-arc nlerp. A node with no
+    /// keyframes for a component holds that component's per-node default
+    /// value, as a one-frame static track. RE'd from
+    /// `animation_get_keyframe_{rotation,translation,scale}` (CE runtime
+    /// code linked into `haloce_mcc_tool.exe`: `sub_4E4D50`, `sub_4E50D0`,
+    /// `sub_4E54A0`).
     fn decode_compressed(&self) -> AnimationClip {
         let frames = self.frame_count.max(1) as usize;
         let be = self.be;
@@ -284,115 +360,211 @@ impl<'a> CeAnimation<'a> {
         // Scale: header at byte tbl(7) + 4*node; idx[8]; defaults[9]; data[10].
         // A component is *present* for a node only when its computed reads
         // land inside the block; absent components stay unflagged so
-        // `pose()` falls back to the render_model / skeleton rest pose
-        // (matching the engine, which reads non-keyframed components from
-        // the per-node default arrays — empty here means "use default").
+        // `pose()` falls back to the render_model / skeleton rest pose.
         let n = self.node_count;
 
-        let mut rot: Vec<Vec<RealQuaternion>> = Vec::new();
-        let mut trn: Vec<Vec<RealPoint3d>> = Vec::new();
-        let mut scl: Vec<Vec<f32>> = Vec::new();
-        let (mut rm, mut tm, mut sm) = (0u64, 0u64, 0u64);
+        let mut rot = ComponentTracks::default();
+        let mut trn = ComponentTracks::default();
+        let mut scl = ComponentTracks::default();
 
         for node in 0..n {
             // Rotation.
             let hdr = read_dword(blk, (11 + node) * 4, be);
             let (kf, ko) = ((hdr & 0xFFF) as usize, (hdr >> 12) as usize);
-            let keys = KeyTrack { kf, index_off: tbl(0) + 2 * ko, value_off: tbl(2) + 6 * ko, stride: 6 };
-            if let Some(track) = decode_keyframe_track(blk, keys, frames, be, |b, o| read_quat6(b, o, be)) {
-                rot.push(track); rm |= 1 << node;
-            }
+            let keys = KeyTrack {
+                kf,
+                index_off: tbl(0) + 2 * ko,
+                value_off: tbl(2) + 6 * ko,
+                default_off: tbl(1) + 6 * node,
+                stride: 6,
+            };
+            let track = decode_keyframe_track(blk, keys, frames, be, |b, o| read_quat6(b, o, be), nlerp_or_identity);
+            rot.push(node, track);
             // Translation.
             let hdr = read_dword(blk, tbl(3) + 4 * node, be);
             let (kf, ko) = ((hdr & 0xFFF) as usize, (hdr >> 12) as usize);
-            let keys = KeyTrack { kf, index_off: tbl(4) + 2 * ko, value_off: tbl(6) + 12 * ko, stride: 12 };
-            if let Some(track) = decode_keyframe_track(blk, keys, frames, be, |b, o| read_point(b, &mut { o }, be)) {
-                trn.push(track); tm |= 1 << node;
-            }
+            let keys = KeyTrack {
+                kf,
+                index_off: tbl(4) + 2 * ko,
+                value_off: tbl(6) + 12 * ko,
+                default_off: tbl(5) + 12 * node,
+                stride: 12,
+            };
+            let track = decode_keyframe_track(blk, keys, frames, be, |b, o| read_point(b, &mut { o }, be), lerp_point);
+            trn.push(node, track);
             // Scale.
             let hdr = read_dword(blk, tbl(7) + 4 * node, be);
             let (kf, ko) = ((hdr & 0xFFF) as usize, (hdr >> 12) as usize);
-            let keys = KeyTrack { kf, index_off: tbl(8) + 2 * ko, value_off: tbl(10) + 4 * ko, stride: 4 };
-            if let Some(track) = decode_keyframe_track(blk, keys, frames, be, |b, o| read_f32(b, &mut { o }, be)) {
-                scl.push(track); sm |= 1 << node;
-            }
+            let keys = KeyTrack {
+                kf,
+                index_off: tbl(8) + 2 * ko,
+                value_off: tbl(10) + 4 * ko,
+                default_off: tbl(9) + 4 * node,
+                stride: 4,
+            };
+            let track = decode_keyframe_track(blk, keys, frames, be, |b, o| read_f32(b, &mut { o }, be), |a: f32, b: f32, t: f32| {
+                (1.0 - t) * a + t * b
+            });
+            scl.push(node, track);
         }
 
-        let empty = BitArray::default();
         AnimationClip {
             frame_count: frames as u16,
             static_tracks: AnimationTracks {
                 codec: Codec::UncompressedStatic, frame_count: 1,
-                rotations: Vec::new(), translations: Vec::new(), scales: Vec::new(),
+                rotations: vec_of(rot.held), translations: vec_of(trn.held), scales: vec_of(scl.held),
             },
             animated_tracks: Some(AnimationTracks {
                 codec: Codec::UncompressedAnimated, frame_count: frames as u16,
-                rotations: rot, translations: trn, scales: scl,
+                rotations: rot.keyed, translations: trn.keyed, scales: scl.keyed,
             }),
             animated_status: AnimatedStreamStatus::Decoded,
             node_flags: Some(NodeFlags {
-                static_rotation: empty.clone(), static_translation: empty.clone(), static_scale: empty,
-                animated_rotation: BitArray::from_u64(rm),
-                animated_translation: BitArray::from_u64(tm),
-                animated_scale: BitArray::from_u64(sm),
+                static_rotation: BitArray::from_u64(rot.held_mask),
+                static_translation: BitArray::from_u64(trn.held_mask),
+                static_scale: BitArray::from_u64(scl.held_mask),
+                animated_rotation: BitArray::from_u64(rot.keyed_mask),
+                animated_translation: BitArray::from_u64(trn.keyed_mask),
+                animated_scale: BitArray::from_u64(scl.keyed_mask),
             }),
             movement: self.movement(),
         }
     }
 }
 
+/// One component's tracks across the nodes of a compressed animation,
+/// packed in node order with their node masks, as [`AnimationClip`]
+/// indexes them.
+struct ComponentTracks<T> {
+    /// Per-frame tracks of the nodes that have keyframes.
+    keyed: Vec<Vec<T>>,
+    keyed_mask: u64,
+    /// The default value of the nodes with no keyframes.
+    held: Vec<T>,
+    held_mask: u64,
+}
+
+impl<T> Default for ComponentTracks<T> {
+    fn default() -> Self {
+        Self { keyed: Vec::new(), keyed_mask: 0, held: Vec::new(), held_mask: 0 }
+    }
+}
+
+impl<T> ComponentTracks<T> {
+    /// File `node`'s track; an absent one leaves both masks clear.
+    fn push(&mut self, node: usize, track: Option<NodeTrack<T>>) {
+        match track {
+            Some(NodeTrack::Keyed(frames)) => {
+                self.keyed.push(frames);
+                self.keyed_mask |= 1 << node;
+            }
+            Some(NodeTrack::Held(value)) => {
+                self.held.push(value);
+                self.held_mask |= 1 << node;
+            }
+            None => {}
+        }
+    }
+}
+
+/// What one node's compressed component decodes to.
+#[derive(Debug, PartialEq)]
+enum NodeTrack<T> {
+    /// A value per frame, from the node's keyframes.
+    Keyed(Vec<T>),
+    /// No keyframes: the node's entry in the component's default array,
+    /// which the engine returns for every frame.
+    Held(T),
+}
+
 /// Where one node's compressed keyframe track lies in the block: its
-/// keyframe count, the int16 frame-index table, the keyframe value array
-/// and the bytes per value. The engine also keeps a per-node default value
-/// for `kf == 0`; it is not read here, because an absent component falls
-/// back to the rest pose, which is the same value.
+/// keyframe count, the int16 frame-index table, the keyframe value array,
+/// the node's entry in the default array and the bytes per value.
 #[derive(Debug, Clone, Copy)]
 struct KeyTrack {
     kf: usize,
     index_off: usize,
     value_off: usize,
+    default_off: usize,
     stride: usize,
 }
 
-/// Decode one node's compressed keyframe track to a per-frame value vector,
-/// or `None` when the component is absent (computed offsets fall outside the
-/// block). Between keyframes the value is held from the last keyframe at
-/// or before the frame (the JMA export re-normalizes rotations).
+/// The short-arc nlerp `sub_4C3E10` blends two keyframe rotations with:
+/// `b`'s weight negated when the two lie in opposite hemispheres, the sum
+/// normalised, and identity when it has no length.
+fn nlerp_or_identity(a: RealQuaternion, b: RealQuaternion, t: f32) -> RealQuaternion {
+    let q = a.nlerp(b, t);
+    if q.length_squared() <= 0.0 { RealQuaternion::IDENTITY } else { q }
+}
+
+/// `(1 - t) * a + t * b` per component, as the engine blends translations.
+fn lerp_point(a: RealPoint3d, b: RealPoint3d, t: f32) -> RealPoint3d {
+    RealPoint3d {
+        x: (1.0 - t) * a.x + t * b.x,
+        y: (1.0 - t) * a.y + t * b.y,
+        z: (1.0 - t) * a.z + t * b.z,
+    }
+}
+
+/// Decode one node's compressed component, or `None` when it is absent
+/// (computed offsets fall outside the block), which leaves `pose()` on the
+/// render_model / skeleton rest pose.
+///
+/// As `animation_get_keyframe_*` samples it, with keys `k[0..kf]` and an
+/// integer frame `f`:
+/// - no keyframes: the node's default value;
+/// - `f < k[0]`: blend from the default value (at frame 0) to key 0 (at
+///   `k[0]`), `t = f / k[0]`;
+/// - `f >= k[kf - 1]`: the last key;
+/// - otherwise `k[i] <= f < k[i + 1]`, `t = (f - k[i]) / (k[i + 1] - k[i])`
+///   in `f32`, and exactly key `i` when `t` is 0.
 fn decode_keyframe_track<T: Copy>(
     blk: &[u8],
     keys: KeyTrack,
     frames: usize,
     be: bool,
     read: impl Fn(&[u8], usize) -> T,
-) -> Option<Vec<T>> {
-    let KeyTrack { kf, index_off, value_off, stride } = keys;
-    // Present only when the per-node header carries a sane keyframe count
-    // (`1..=frames`) and its index table + value array land inside the
-    // block. A `kf` of 0 (no keyframes) or an out-of-range count is the
-    // signature of an absent component — its offset-table entries collapse
-    // onto the end of the previous component's data — so we return `None`
-    // and let the caller leave the component unflagged, which makes
-    // `pose()` hold the render_model / skeleton rest pose (the correct
-    // value for a non-animated component in a base animation).
-    if kf == 0 || kf > frames {
-        return None;
+    blend: impl Fn(T, T, f32) -> T,
+) -> Option<NodeTrack<T>> {
+    let KeyTrack { kf, index_off, value_off, default_off, stride } = keys;
+    let default = (default_off + stride <= blk.len()).then(|| read(blk, default_off));
+    if kf == 0 {
+        return default.map(NodeTrack::Held);
     }
-    if index_off + 2 * kf > blk.len() || value_off + stride * kf > blk.len() {
+    // A count past the frame count, or an index table or value array that
+    // runs off the block, is not a track this block holds.
+    if kf > frames || index_off + 2 * kf > blk.len() || value_off + stride * kf > blk.len() {
         return None;
     }
     let key_index = |k: usize| read_word(blk, index_off + 2 * k, be) as usize;
     let key_val = |k: usize| read(blk, value_off + stride * k);
+    let first = key_index(0);
+    let last = key_index(kf - 1);
     let mut out = Vec::with_capacity(frames);
     // Frames only move forward, so the key reached for one frame is where
     // the search for the next starts.
-    let mut k = 0;
+    let mut i = 0;
     for f in 0..frames {
-        while k + 1 < kf && key_index(k + 1) <= f {
-            k += 1;
-        }
-        out.push(key_val(k));
+        let value = if f < first {
+            // Before the first key the engine blends in from the default
+            // value; without one in the block, the first key holds.
+            match default {
+                Some(start) => blend(start, key_val(0), f as f32 / first as f32),
+                None => key_val(0),
+            }
+        } else if f >= last {
+            key_val(kf - 1)
+        } else {
+            while i + 1 < kf && key_index(i + 1) <= f {
+                i += 1;
+            }
+            let (from, to) = (key_index(i), key_index(i + 1));
+            let t = (f - from) as f32 / (to - from) as f32;
+            if t == 0.0 { key_val(i) } else { blend(key_val(i), key_val(i + 1), t) }
+        };
+        out.push(value);
     }
-    Some(out)
+    Some(NodeTrack::Keyed(out))
 }
 
 /// Read a CE flag array's two `long_integer`s (low dword = nodes 0–31,
@@ -508,20 +680,111 @@ fn read_quat6(b: &[u8], o: usize, be: bool) -> RealQuaternion {
 mod tests {
     use super::*;
 
-    /// Each frame holds the latest key at or before it, whatever frame the
-    /// search for the previous frame stopped on.
+    fn lerp_f32(a: f32, b: f32, t: f32) -> f32 { (1.0 - t) * a + t * b }
+
+    /// A one-node uncompressed animation over `frames` frames whose
+    /// rotation is animated and translation and scale static.
+    fn one_node_animation<'a>(frames: u16, default_data: &'a [u8], frame_data: &'a [u8]) -> CeAnimation<'a> {
+        CeAnimation {
+            index: 0,
+            name: None,
+            animation_type: None,
+            frame_info_type: None,
+            world_relative: false,
+            frame_count: frames,
+            loop_frame_index: 0,
+            node_count: 1,
+            node_list_checksum: 0,
+            frame_size: 8,
+            compressed: false,
+            compressed_offset: 0,
+            be: false,
+            rotation_mask: 1,
+            translation_mask: 0,
+            scale_mask: 0,
+            default_data,
+            frame_data,
+            frame_info: &[],
+        }
+    }
+
+    /// Frame data shorter than its frames need is a failed decode with the
+    /// reason, not origin transforms reported as decoded.
     #[test]
-    fn a_keyframe_track_holds_each_key_until_the_next() {
+    fn a_truncated_uncompressed_animation_fails_rather_than_decoding_zeros() {
+        let defaults = [0u8; 16];
+        let clip = one_node_animation(2, &defaults, &[0u8; 8]).decode();
+        assert!(matches!(clip.animated_status, AnimatedStreamStatus::Failed(..)), "{:?}", clip.animated_status);
+        assert!(clip.animated_tracks.is_none());
+        // Short default data fails the same way.
+        let clip = one_node_animation(2, &defaults[..12], &[0u8; 16]).decode();
+        assert!(matches!(clip.animated_status, AnimatedStreamStatus::Failed(..)));
+        // Whole blobs decode.
+        let clip = one_node_animation(2, &defaults, &[0u8; 16]).decode();
+        assert!(matches!(clip.animated_status, AnimatedStreamStatus::Decoded));
+    }
+
+    /// A block of `keys` (int16 frame indices), then their f32 values, then
+    /// one f32 default value; and where each part starts.
+    fn scalar_block(keys: &[u16], values: &[f32], default: f32) -> (Vec<u8>, KeyTrack) {
         let mut blk = Vec::new();
-        for key in [0u16, 2] {
+        for key in keys {
             blk.extend_from_slice(&key.to_le_bytes());
         }
-        for value in [10.0f32, 20.0] {
+        let value_off = blk.len();
+        for value in values {
             blk.extend_from_slice(&value.to_le_bytes());
         }
-        let keys = KeyTrack { kf: 2, index_off: 0, value_off: 4, stride: 4 };
-        let track = decode_keyframe_track(&blk, keys, 4, false, |b, o| read_f32(b, &mut { o }, false));
-        assert_eq!(track, Some(vec![10.0, 10.0, 20.0, 20.0]));
+        let default_off = blk.len();
+        blk.extend_from_slice(&default.to_le_bytes());
+        let keys = KeyTrack { kf: keys.len(), index_off: 0, value_off, default_off, stride: 4 };
+        (blk, keys)
+    }
+
+    /// Between keys a frame is blended, not held, and the search carries
+    /// forward across frames; from the last key on, the last key holds.
+    #[test]
+    fn a_keyframe_track_interpolates_between_keys() {
+        let (blk, keys) = scalar_block(&[0, 2, 4], &[10.0, 20.0, 40.0], 0.0);
+        let track = decode_keyframe_track(&blk, keys, 5, false, |b, o| read_f32(b, &mut { o }, false), lerp_f32);
+        assert_eq!(track, Some(NodeTrack::Keyed(vec![10.0, 15.0, 20.0, 30.0, 40.0])));
+    }
+
+    /// Frames before the first key blend in from the node's default value,
+    /// as the engine pairs the default (at frame 0) with key 0.
+    #[test]
+    fn frames_before_the_first_key_blend_from_the_default_value() {
+        let (blk, keys) = scalar_block(&[2, 3], &[8.0, 9.0], 4.0);
+        let track = decode_keyframe_track(&blk, keys, 4, false, |b, o| read_f32(b, &mut { o }, false), lerp_f32);
+        assert_eq!(track, Some(NodeTrack::Keyed(vec![4.0, 6.0, 8.0, 9.0])));
+    }
+
+    /// A node with no keyframes holds its default value, not the rest pose.
+    #[test]
+    fn a_node_with_no_keyframes_holds_its_default_value() {
+        let (blk, mut keys) = scalar_block(&[], &[], 2.5);
+        keys.kf = 0;
+        let track = decode_keyframe_track(&blk, keys, 4, false, |b, o| read_f32(b, &mut { o }, false), lerp_f32);
+        assert_eq!(track, Some(NodeTrack::Held(2.5)));
+        // A default past the block is absent, which falls back to the rest pose.
+        keys.default_off = blk.len();
+        let track = decode_keyframe_track(&blk, keys, 4, false, |b, o| read_f32(b, &mut { o }, false), lerp_f32);
+        assert_eq!(track, None);
+    }
+
+    /// Rotations blend by short-arc nlerp: a key in the opposite hemisphere
+    /// is approached the short way, and the result is unit length.
+    #[test]
+    fn keyframe_rotations_blend_the_short_way_round() {
+        let a = RealQuaternion::IDENTITY;
+        let b = RealQuaternion { i: 0.0, j: 0.0, k: 0.0, w: -1.0 };
+        // The same rotation stored negated: halfway is still identity.
+        let q = nlerp_or_identity(a, b, 0.5);
+        assert!((q.w - 1.0).abs() < 1e-6, "{q:?}");
+        let c = RealQuaternion { i: 1.0, j: 0.0, k: 0.0, w: 0.0 };
+        let q = nlerp_or_identity(a, c, 0.5);
+        assert!((q.length() - 1.0).abs() < 1e-6);
+        assert!((q.i - q.w).abs() < 1e-6, "{q:?}");
     }
 
     #[test]

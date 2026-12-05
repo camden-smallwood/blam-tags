@@ -385,8 +385,9 @@ pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res
 ///
 /// Once a level's smaller side is 16 texels or less the 360 stops giving it a
 /// page of its own and tucks it into a corner of the last full tile. This is
-/// TagTool's `GetMipTailLevelOffsetCoords` reduced to the 2D case, which is the
-/// only one a bitmap tag uses.
+/// TagTool's `GetMipTailLevelOffsetCoords` reduced to the 2D case. Volumes have
+/// a 3D tail of their own; [`super::Bitmap`] refuses Xbox 360 volumes, so only
+/// 2D surfaces and cube faces reach this.
 pub fn mip_tail_offset(def: &SurfaceDef, level: u32) -> (u32, u32) {
     let packed_from = def.packed_from_level();
     if level < packed_from {
@@ -431,14 +432,29 @@ pub fn mip_tail_offset(def: &SurfaceDef, level: u32) -> (u32, u32) {
 ///
 /// `primary` and `secondary` are the resource's two buffers. A build truncates
 /// a buffer it did not need all of, so a short slice is padded rather than
-/// refused — the padding lands in alignment rows the crop then drops.
+/// refused — the padding lands in alignment rows the crop then drops. A level
+/// that starts past the end of its buffer is
+/// [`super::BitmapError::X360LevelOutOfBounds`], naming the level, the layer,
+/// the computed offset and size, and the buffer's length; one whose offset or
+/// size overflows says so with an offset of `u64::MAX`.
 pub fn level_data(
     def: &SurfaceDef,
     primary: &[u8],
     secondary: &[u8],
     level: u32,
     array_index: u32,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, super::BitmapError> {
+    let use_secondary = level == 0 && def.high_res_in_secondary;
+    let buffer_len = (if use_secondary { secondary.len() } else { primary.len() }) as u64;
+    let out_of_bounds = |offset: u64, size: u64| super::BitmapError::X360LevelOutOfBounds {
+        level,
+        layer: array_index,
+        offset,
+        size,
+        available: buffer_len,
+    };
+    let overflow = || out_of_bounds(u64::MAX, 0);
+
     let (aligned_width, aligned_height, _) = def.aligned_level(level);
     let (point_x, point_y) = if def.level_count() > 1 {
         mip_tail_offset(def, level)
@@ -451,10 +467,10 @@ pub fn level_data(
     let mut aligned_width = aligned_width;
     let mut aligned_height = aligned_height;
     if point_x >= 32 {
-        aligned_width = aligned_width.checked_mul(1 + point_x / 32)?;
+        aligned_width = aligned_width.checked_mul(1 + point_x / 32).ok_or_else(overflow)?;
     }
     if point_y >= 32 {
-        aligned_height = aligned_height.checked_mul(1 + point_y / 32)?;
+        aligned_height = aligned_height.checked_mul(1 + point_y / 32).ok_or_else(overflow)?;
     }
 
     let texel_pitch = def.texel_pitch();
@@ -462,23 +478,22 @@ pub fn level_data(
     // whole number of tiles. Sized in 64 bits so a corrupt size is refused
     // rather than wrapped.
     let size = u64::from(aligned_width)
-        .checked_mul(u64::from(aligned_height))?
-        .checked_mul(u64::from(def.bits_per_pixel))?
-        / 8;
-    let size = usize::try_from(size.checked_next_multiple_of(0x1000)?).ok()?;
+        .checked_mul(u64::from(aligned_height))
+        .and_then(|texels| texels.checked_mul(u64::from(def.bits_per_pixel)))
+        .map(|bits| bits / 8)
+        .and_then(|bytes| bytes.checked_next_multiple_of(0x1000))
+        .ok_or_else(overflow)?;
+    let size_u64 = size;
+    let size = usize::try_from(size).map_err(|_| overflow())?;
 
-    let use_secondary = level == 0 && def.high_res_in_secondary;
     let (buffer, offset) = if use_secondary {
-        (secondary, level_offset(def, array_index, level, false)?)
+        (secondary, level_offset(def, array_index, level, false))
     } else {
-        (
-            primary,
-            level_offset(def, array_index, level, def.high_res_in_secondary)?,
-        )
+        (primary, level_offset(def, array_index, level, def.high_res_in_secondary))
     };
-    let offset = offset as usize;
+    let offset = offset.ok_or_else(overflow)? as usize;
     if offset >= buffer.len() {
-        return None;
+        return Err(out_of_bounds(offset as u64, size_u64));
     }
 
     let mut data = vec![0u8; size];
@@ -520,7 +535,7 @@ pub fn level_data(
     }
 
     def.endian_swap.apply(&mut out);
-    Some(out)
+    Ok(out)
 }
 
 /// Round up to a multiple that is not necessarily a power of two.
@@ -563,7 +578,28 @@ mod tests {
         let def = dxt1(64, 64, 127);
         assert_eq!(mip_tail_offset(&def, 127), (0, 0));
         let primary = vec![0u8; 0x10000];
-        assert!(level_data(&def, &primary, &[], 127, 0).is_some());
+        assert!(level_data(&def, &primary, &[], 127, 0).is_ok());
+    }
+
+    /// A level starting past its buffer's end is reported with the level, the
+    /// layer, where it would start and how long the buffer is, not as an
+    /// empty range.
+    #[test]
+    fn a_level_past_its_buffer_names_the_level_offset_and_buffer_length() {
+        // Two levels: the first is a whole 4 KiB page, so level 1 starts at
+        // 0x1000 in a buffer only 0x800 long.
+        let def = dxt1(128, 128, 1);
+        let primary = vec![0u8; 0x800];
+        let Err(error) = level_data(&def, &primary, &[], 1, 0) else {
+            panic!("a level past the buffer converted");
+        };
+        match error {
+            super::super::BitmapError::X360LevelOutOfBounds { level, layer, offset, available, .. } => {
+                assert_eq!((level, layer, available), (1, 0, 0x800));
+                assert!(offset >= 0x800, "offset {offset}");
+            }
+            other => panic!("unexpected error {other}"),
+        }
     }
 
     /// An offset past 4 GiB is refused, not wrapped into an earlier level.

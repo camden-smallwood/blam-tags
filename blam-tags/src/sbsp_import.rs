@@ -62,6 +62,10 @@ pub enum SbspError {
     MissingField(String),
     /// No mesh in the scene had any geometry.
     Empty,
+    /// Every render mesh is placed more than once, so all of it became
+    /// instanced geometry and nothing is left to be a cluster, which a
+    /// structure needs. Importing with instancing off bakes them instead.
+    NoClusters,
     /// A mesh needs more indices than the block can address.
     TooManyIndices { object: usize, indices: usize },
     /// A mesh has more vertices than a signed-word index can name.
@@ -84,6 +88,10 @@ impl std::fmt::Display for SbspError {
             Self::Schema(m) => write!(f, "{m}"),
             Self::MissingField(m) => write!(f, "the schema has no field {m:?}"),
             Self::Empty => write!(f, "the scene has no geometry to import"),
+            Self::NoClusters => write!(
+                f,
+                "every render mesh in the scene is placed more than once, so all of it is instanced geometry and no cluster is left; place one mesh once, or import with instanced geometry off"
+            ),
             Self::TooMany { block, count, max } => write!(
                 f,
                 "the scene needs {count} {block}, over the {max} the structure allows"
@@ -390,7 +398,9 @@ pub fn structure_bsp_from_ass_with(
     let (clusters, definitions): (Vec<_>, Vec<_>) =
         meshes.iter().cloned().partition(|m| !instanced.contains(&m.object));
     if clusters.is_empty() {
-        return Err(SbspError::Empty);
+        // `meshes` is not empty (checked above), so the scene has geometry:
+        // every piece of it went to instanced geometry.
+        return Err(SbspError::NoClusters);
     }
 
     // Definitions keep their place in the mesh list rather than being
@@ -517,17 +527,17 @@ pub fn structure_bsp_from_ass_with(
         report.not_written.push("the leaf partition (no sealed world to divide)".into());
     }
 
-    // What a level still needs that this does not author. Kept honest
-    // as each piece lands: portals are written now, so only the
-    // partition they divide is missing.
+    // What a level still needs that this does not author, or authors
+    // only approximately. Kept honest as each piece lands.
     // Extended, not assigned: everything pushed above (a refused collision
     // BSP, dropped meshes, a missing partition) has to reach the caller too.
     report.not_written.extend(
         [
-            "a leaf partition that follows the portals (leaves are filed by \
-             nearest cluster geometry instead, which agrees with tool on \
-             91-98% of leaves and leaves about half the portals dividing \
-             one cluster from itself)",
+            "tool's own leaf partition (leaves are grouped into regions \
+             flooded across leaf adjacency up to the portals, each region is \
+             filed under the cluster its seed leaves vote for, and only a \
+             region no seed reached falls back to the nearest cluster \
+             geometry)",
             "pathfinding data",
             "lightmap-facing data (per-vertex lighting, PRT, lightmap texcoords)",
             "weather, atmosphere, sound and camera FX palettes",

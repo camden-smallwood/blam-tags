@@ -289,20 +289,61 @@ impl GraphActionAnimation {
     }
 }
 
-/// One transition between two states — a transition animation
-/// (e.g. "idle_to_run"). Only the destination state is kept.
+/// The transitions out of one state: transition animations such as
+/// "idle_to_run", one per destination.
+///
+/// Every game keeps the destinations, and each one's animation, in a
+/// `destinations[]` block under the source. Halo 3 names the source state
+/// in a `state info` struct and a destination's mode in `mode`; Reach and
+/// Halo 4 put `state name` on the element itself and call the mode
+/// `mode name`.
 #[derive(Debug, Clone, Default)]
 pub struct GraphTransition {
-    /// `state name` — destination state.
-    pub destination_state: String,
-    /// `animation` block index into `definitions/animations[]`.
+    /// The state the transition starts in.
+    pub source_state: String,
+    pub destinations: Vec<GraphTransitionDestination>,
+}
+
+/// One destination of a [`GraphTransition`].
+#[derive(Debug, Clone, Default)]
+pub struct GraphTransitionDestination {
+    /// The mode the transition ends in.
+    pub mode: String,
+    /// The state the transition ends in.
+    pub state: String,
+    /// The transition animation.
     pub animation: GraphActionAnimation,
+}
+
+/// A transition element's or destination's `state name`, on the element
+/// (Reach, Halo 4) or in its `state info` struct (Halo 3).
+fn transition_state_name(s: &TagStruct<'_>) -> String {
+    s.read_string_id("state name")
+        .or_else(|| s.field("state info")?.as_struct()?.read_string_id("state name"))
+        .unwrap_or_default()
 }
 
 impl GraphTransition {
     fn from_struct(s: &TagStruct<'_>) -> Self {
         Self {
-            destination_state: s.read_string_id("state name").unwrap_or_default(),
+            source_state: transition_state_name(s),
+            destinations: s
+                .field("destinations")
+                .and_then(|f| f.as_block())
+                .map(|b| read_block_vec(&b, GraphTransitionDestination::from_struct))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl GraphTransitionDestination {
+    fn from_struct(s: &TagStruct<'_>) -> Self {
+        Self {
+            mode: s
+                .read_string_id("mode name")
+                .or_else(|| s.read_string_id("mode"))
+                .unwrap_or_default(),
+            state: transition_state_name(s),
             animation: s
                 .field("animation")
                 .and_then(|f| f.as_struct())
@@ -347,5 +388,73 @@ mod tests {
         let a = GraphActionAnimation::default();
         assert_eq!((a.graph_index, a.animation_index), (-1, -1));
         assert_eq!(GraphAction::default().animation.animation_index, -1);
+    }
+
+    /// Add one element to each block named in `path` under `el`, nested, and
+    /// hand the innermost to `leaf`.
+    fn nest(mut el: crate::api::TagStructMut<'_>, path: &[&str], leaf: &dyn Fn(crate::api::TagStructMut<'_>)) {
+        match path.split_first() {
+            None => leaf(el),
+            Some((name, rest)) => {
+                let mut field = el.field_mut(name).unwrap();
+                let mut block = field.as_block_mut().unwrap();
+                let i = block.add_element();
+                nest(block.element_mut(i).unwrap(), rest, leaf);
+            }
+        }
+    }
+
+    /// A graph with one transition, `idle` to `combat` `run`, under the
+    /// blocks `path` names below `content/modes`.
+    fn graph_with_transition(game: &str, path: &[&str]) -> AnimationGraph {
+        use crate::tag_writer::string_id;
+        let mut tag =
+            TagFile::new(crate::test_kits::definition(&format!("{game}/model_animation_graph.json"))).unwrap();
+        {
+            let mut root = tag.root_mut();
+            let mut modes = root.field_path_mut("content/modes").unwrap();
+            let mut modes = modes.as_block_mut().unwrap();
+            let i = modes.add_element();
+            nest(modes.element_mut(i).unwrap(), path, &|mut transition: crate::api::TagStructMut<'_>| {
+                // Halo 3 keeps the state in `state info`; Reach on the element.
+                let state = |el: &mut crate::api::TagStructMut<'_>, name: &str| {
+                    if el.field_path_mut("state info/state name").is_some() {
+                        el.field_path_mut("state info/state name").unwrap().set(string_id(name)).unwrap();
+                    } else {
+                        el.field_mut("state name").unwrap().set(string_id(name)).unwrap();
+                    }
+                };
+                state(&mut transition, "idle");
+                let mut field = transition.field_mut("destinations").unwrap();
+                let mut destinations = field.as_block_mut().unwrap();
+                let d = destinations.add_element();
+                let mut destination = destinations.element_mut(d).unwrap();
+                let mode = if destination.field_mut("mode name").is_some() { "mode name" } else { "mode" };
+                destination.field_mut(mode).unwrap().set(string_id("combat")).unwrap();
+                state(&mut destination, "run");
+            });
+        }
+        AnimationGraph::from_tag(&tag)
+    }
+
+    /// A transition reads its source state and each destination's mode and
+    /// state from where each game keeps them, not from fields the
+    /// transition element does not have.
+    #[test]
+    fn a_transition_reads_its_source_and_destinations_in_every_layout() {
+        // Halo 3's weapon type holds the transitions its one implicit set
+        // reads; Reach's sit in an explicit set.
+        for (game, path) in [
+            ("halo3_mcc", &["weapon class", "weapon type", "transitions"][..]),
+            ("haloreach_mcc", &["weapon class", "weapon type", "sets", "transitions"][..]),
+        ] {
+            let graph = graph_with_transition(game, path);
+            let weapon_type = &graph.modes[0].weapon_classes[0].weapon_types[0];
+            let transition = &weapon_type.sets[0].transitions[0];
+            assert_eq!(transition.source_state, "idle", "{game}");
+            assert_eq!(transition.destinations.len(), 1, "{game}");
+            assert_eq!(transition.destinations[0].mode, "combat", "{game}");
+            assert_eq!(transition.destinations[0].state, "run", "{game}");
+        }
     }
 }

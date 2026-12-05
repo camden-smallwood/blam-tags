@@ -8,8 +8,8 @@
 //!   format that has a clean legacy `D3DFMT` / `DDPF_*` expression.
 //! - [`write_dds_dx10`] — adds the 20-byte `DDS_HEADER_DXT10`
 //!   extension, used for texture arrays (no legacy `arraySize`
-//!   slot) and for formats with no legacy expression (currently
-//!   just `signedr16g16b16a16`).
+//!   slot) and for formats with a DXGI name but no legacy
+//!   expression (`signedr16g16b16a16`, signed `dxn` and `bc7`).
 //!
 //! Formats no DDS reader understands — the Halo-specific BC5-shaped
 //! `(luminance, alpha)` `dxn_mono_alpha` among them — are decoded to
@@ -339,7 +339,8 @@ pub fn write_dds_dx10(
 ///
 /// `block` is `(block width, block height, bytes per block)` for a compressed
 /// format; pass `None` and `bits_per_pixel` for an uncompressed one. Surface
-/// bytes are mip-major, then layer-major, exactly as DDS expects.
+/// bytes are written as given, so they must already be layer-major (layer 0's
+/// whole mip chain, then layer 1's, ...), the order DDS expects.
 #[allow(clippy::too_many_arguments)]
 pub fn write_dds_dxgi(
     out: &mut impl Write,

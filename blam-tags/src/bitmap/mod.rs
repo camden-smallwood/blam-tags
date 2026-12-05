@@ -77,6 +77,14 @@ pub enum BitmapError {
     /// A cube face or mip level the image does not have: faces run 0-5,
     /// levels up to `mipmap_levels() - 1`.
     NoSuchSurface { face: u32, level: u32 },
+    /// One level of one layer of an Xbox 360 image lies past the resource
+    /// buffer it is read from. `offset` is `u64::MAX` when the level's offset
+    /// or size does not fit at all (a corrupt size or `mipmap count`).
+    X360LevelOutOfBounds { level: u32, layer: u32, offset: u64, size: u64, available: u64 },
+    /// An image with a zero width or height, which has no pixels to convert.
+    EmptySurface { width: u32, height: u32 },
+    /// An Xbox 360 storage shape this reader does not convert, named.
+    X360Unsupported(&'static str),
 }
 
 impl std::fmt::Display for BitmapError {
@@ -92,6 +100,41 @@ impl std::fmt::Display for BitmapError {
             Self::TiffLayoutDeferred(kind) => write!(f, "TIFF has no layout for bitmap type `{kind}` (2D, cube maps and arrays are written)"),
             Self::Tiff(msg) => write!(f, "tiff error: {msg}"),
             Self::Io(e) => write!(f, "io error: {e}"),
+            Self::X360LevelOutOfBounds { level, layer, offset: u64::MAX, .. } =>
+                write!(f, "Xbox 360 level {level} of layer {layer} has an offset or size that does not fit"),
+            Self::X360LevelOutOfBounds { level, layer, offset, size, available } =>
+                write!(f, "Xbox 360 level {level} of layer {layer} at bytes [{offset}..{}] lies past its resource buffer ({available} bytes)", offset.saturating_add(*size)),
+            Self::EmptySurface { width, height } =>
+                write!(f, "the image is {width}x{height}, with no pixels to convert"),
+            Self::X360Unsupported(what) => write!(f, "Xbox 360 {what} are not supported"),
+        }
+    }
+}
+
+/// [`Bitmap`] keeps the error that stopped one image's pixels and hands a
+/// copy to every accessor of that image, so the error has to clone.
+/// `std::io::Error` does not, so a cloned `Io` keeps its kind and message.
+impl Clone for BitmapError {
+    fn clone(&self) -> Self {
+        match self {
+            Self::NotABitmapTag => Self::NotABitmapTag,
+            Self::FormatNotSupported(name) => Self::FormatNotSupported(name.clone()),
+            Self::PixelSliceOutOfBounds { offset, size, available } =>
+                Self::PixelSliceOutOfBounds { offset: *offset, size: *size, available: *available },
+            Self::UnsupportedTextureType(name) => Self::UnsupportedTextureType(name.clone()),
+            Self::TiffLayoutDeferred(kind) => Self::TiffLayoutDeferred(kind.clone()),
+            Self::Tiff(msg) => Self::Tiff(msg.clone()),
+            Self::Io(e) => Self::Io(std::io::Error::new(e.kind(), e.to_string())),
+            Self::NoSuchSurface { face, level } => Self::NoSuchSurface { face: *face, level: *level },
+            Self::X360LevelOutOfBounds { level, layer, offset, size, available } => Self::X360LevelOutOfBounds {
+                level: *level,
+                layer: *layer,
+                offset: *offset,
+                size: *size,
+                available: *available,
+            },
+            Self::EmptySurface { width, height } => Self::EmptySurface { width: *width, height: *height },
+            Self::X360Unsupported(what) => Self::X360Unsupported(what),
         }
     }
 }
@@ -130,6 +173,10 @@ pub struct Bitmap<'a> {
     /// of the blob's tail per image, quadratic in the image count — and owned
     /// for X360, whose pixels are detiled and converted.
     per_image_pixels: Vec<std::borrow::Cow<'a, [u8]>>,
+    /// Why an image's pixels could not be resolved, beside an empty run in
+    /// `per_image_pixels`. One image failing leaves the others readable, and
+    /// every pixel accessor of the failed image reports this error.
+    per_image_error: Vec<Option<BitmapError>>,
     /// Per-image override of the mipmap level count. `None` means
     /// trust the tag's `mipmap count` field. `Some(n)` is the level
     /// count of the chain an X360 image was converted to.
@@ -137,17 +184,23 @@ pub struct Bitmap<'a> {
     /// Which engine's p8 palette to decode palettized-normal images with
     /// (Halo 1 and Halo 2 use different tables). Derived from the tag.
     p8_palette: P8Palette,
-    /// `true` when the pixel bytes came from the Xbox 360 side of the
-    /// tag (`xenon bitmaps[]` + per-image texture resources) rather
-    /// than the PC `processed pixel data` blob. Only `dxn` cares:
-    /// the two builds disagree about whether its endpoints are signed.
+    /// `true` when the image metadata, and so the pixels, are the Xbox 360
+    /// side of the tag (`xenon bitmaps[]` + per-image texture resources)
+    /// rather than the PC `bitmaps[]` and `processed pixel data`. Only `dxn`
+    /// cares: the two builds disagree about whether its endpoints are signed.
     x360: bool,
 }
 
 impl<'a> Bitmap<'a> {
     /// Wrap a parsed `.bitmap` tag. Errors with [`BitmapError::NotABitmapTag`]
     /// if the tag doesn't expose a `bitmaps[]` (or `xenon bitmaps[]`)
-    /// block with usable pixel data.
+    /// block, or if it has images and none of them has pixel data. A tag
+    /// whose block is empty wraps fine and is [`Self::is_empty`].
+    ///
+    /// An image whose pixels cannot be resolved does not fail the tag: it
+    /// keeps its error, which its pixel accessors return, and the other
+    /// images stay readable. Only when every image fails is the first
+    /// image's error returned here.
     ///
     /// Halo 4 bitmap tags carry **two parallel image-metadata blocks**
     /// — `bitmaps[]` (the PC-format mirror) and `xenon bitmaps[]`
@@ -172,30 +225,45 @@ impl<'a> Bitmap<'a> {
             .and_then(|f| f.as_data())
             .unwrap_or(&[]);
 
-        // Choose the metadata block (drives image count + format).
-        // X360 mode kicks in when PC pixel data is empty and the
-        // X360-specific blocks exist.
+        // Choose the metadata block (drives image count + format); it also
+        // decides which side the pixels are read from:
+        // `xenon bitmaps[]` describes Xbox 360 surfaces, which only the
+        // per-image resources hold in a form this reader converts.
         let (bitmaps, from_xenon) = image_block(&root).ok_or(BitmapError::NotABitmapTag)?;
-        let use_x360 = from_xenon && shared_pc_pixels.is_empty();
-        let shared_pixels = if from_xenon { shared_xenon_pixels } else { shared_pc_pixels };
+        let source = if from_xenon {
+            PixelSource::Xenon { hardware_textures: hardware_textures.as_ref(), inline: shared_xenon_pixels }
+        } else {
+            PixelSource::Pc(shared_pc_pixels)
+        };
 
         let mut per_image_pixels = Vec::with_capacity(bitmaps.len());
+        let mut per_image_error = Vec::with_capacity(bitmaps.len());
         let mut per_image_mip_override: Vec<Option<u32>> = Vec::with_capacity(bitmaps.len());
         for (i, elem) in bitmaps.iter().enumerate() {
-            let hw_elem = if use_x360 {
-                hardware_textures.as_ref().and_then(|b| b.element(i))
-            } else {
-                None
-            };
-            let (pixels, mip_override) = resolve_image_pixels(elem, hw_elem, shared_pixels)?;
-            per_image_pixels.push(pixels);
-            per_image_mip_override.push(mip_override);
+            match resolve_image_pixels(i, elem, &source) {
+                Ok((pixels, mip_override)) => {
+                    per_image_pixels.push(pixels);
+                    per_image_error.push(None);
+                    per_image_mip_override.push(mip_override);
+                }
+                Err(error) => {
+                    per_image_pixels.push(std::borrow::Cow::Borrowed(&[][..]));
+                    per_image_error.push(Some(error));
+                    per_image_mip_override.push(None);
+                }
+            }
         }
 
-        // If neither source produced data for any image, this isn't
-        // a usable bitmap.
-        if per_image_pixels.iter().all(|p| p.is_empty()) {
-            return Err(BitmapError::NotABitmapTag);
+        // If no image produced data, this isn't a usable bitmap: say why
+        // the first one failed when one did. A tag with no images at all
+        // is still a bitmap, an empty one.
+        if !per_image_pixels.is_empty() && per_image_pixels.iter().all(|p| p.is_empty()) {
+            return Err(per_image_error
+                .iter()
+                .flatten()
+                .next()
+                .cloned()
+                .unwrap_or(BitmapError::NotABitmapTag));
         }
 
         // The processed `sequences[]` only: `manual_sequences[]` is authoring
@@ -211,9 +279,10 @@ impl<'a> Bitmap<'a> {
             bitmaps,
             sequences,
             per_image_pixels,
+            per_image_error,
             per_image_mip_override,
             p8_palette,
-            x360: use_x360,
+            x360: from_xenon,
         })
     }
 
@@ -237,6 +306,7 @@ impl<'a> Bitmap<'a> {
         Some(BitmapImage {
             elem,
             pixels,
+            pixel_error: self.per_image_error.get(index).and_then(Option::as_ref),
             mip_override,
             p8_palette: self.p8_palette,
             x360: self.x360,
@@ -246,12 +316,14 @@ impl<'a> Bitmap<'a> {
     /// Iterate every image in declaration order.
     pub fn iter(&self) -> impl Iterator<Item = BitmapImage<'_>> + '_ {
         let per_image = &self.per_image_pixels;
+        let errors = &self.per_image_error;
         let overrides = &self.per_image_mip_override;
         let p8_palette = self.p8_palette;
         let x360 = self.x360;
         self.bitmaps.iter().enumerate().map(move |(i, elem)| BitmapImage {
             elem,
             pixels: per_image[i].as_ref(),
+            pixel_error: errors[i].as_ref(),
             mip_override: overrides[i],
             p8_palette,
             x360,
@@ -617,38 +689,72 @@ fn read_usage_overrides(root: &TagStruct<'_>) -> Vec<BitmapUsageOverride> {
     out
 }
 
-/// Resolve one image's pixel byte slice plus an optional mip-count
+/// Where [`Bitmap::new`] reads image pixels from, as chosen by which
+/// metadata block describes the images.
+enum PixelSource<'a, 'b> {
+    /// PC/MCC: the shared `processed pixel data` blob.
+    Pc(&'a [u8]),
+    /// Xbox 360: each image's `hardware textures[i]` resource, and the
+    /// `xenon processed pixel data` blob some builds keep instead.
+    Xenon { hardware_textures: Option<&'b TagBlock<'a>>, inline: &'a [u8] },
+}
+
+/// Resolve image `index`'s pixel byte slice plus an optional mip-count
 /// override. On X360 builds the bytes come from
 /// `hardware textures[i]/texture resource`, get detiled +
 /// byte-swapped, and the returned override is the level count of the
 /// whole chain converted. On PC/MCC they're sliced from the shared
 /// `processed pixel data` blob at this image's `pixels offset` and
 /// no override is set.
+///
+/// Xbox 360 bytes that would need converting some other way are refused by
+/// name rather than handed out as linear pixels: an interleaved image (its
+/// surface shares a resource with another image's) and pixels inline in
+/// `xenon processed pixel data`, both still tiled and byte-swapped.
 fn resolve_image_pixels<'a>(
+    index: usize,
     elem: TagStruct<'a>,
-    hw_elem: Option<TagStruct<'a>>,
-    shared_pixels: &'a [u8],
+    source: &PixelSource<'a, '_>,
 ) -> Result<(std::borrow::Cow<'a, [u8]>, Option<u32>), BitmapError> {
     use std::borrow::Cow;
-    if let Some(hw) = hw_elem
-        && let Some(resource) = hw
-            .field("texture resource")
-            .and_then(|f| f.as_resource())
-        && resource.exploded_payload().is_some()
-    {
-        let (primary, secondary) = x360_buffers(&resource);
-        return convert_x360_image_full(elem, primary, secondary)
-            .map(|(pixels, mips)| (Cow::Owned(pixels), mips));
-    }
-
-    if !shared_pixels.is_empty() {
-        let offset = elem.read_int_any("pixels offset").unwrap_or(0).max(0) as usize;
-        if offset <= shared_pixels.len() {
-            return Ok((Cow::Borrowed(&shared_pixels[offset..]), None));
+    match *source {
+        PixelSource::Xenon { hardware_textures, inline } => {
+            let more_flags: Flags<BitmapMoreFlags, u8> = flags_by_name(&elem, "more flags");
+            if more_flags.contains(BitmapMoreFlags::X360Interleaved) {
+                return Err(BitmapError::X360Unsupported("interleaved textures"));
+            }
+            if let Some(resource) = hardware_textures
+                .and_then(|block| block.element(index))
+                .and_then(|hw| hw.field("texture resource").and_then(|f| f.as_resource()))
+                && resource.exploded_payload().is_some()
+            {
+                let (primary, secondary) = x360_buffers(&resource);
+                return convert_x360_image_full(elem, primary, secondary)
+                    .map(|(pixels, mips)| (Cow::Owned(pixels), mips));
+            }
+            if !inline.is_empty() {
+                return Err(BitmapError::X360Unsupported("pixels inline in `xenon processed pixel data`"));
+            }
+            Ok((Cow::Borrowed(&[]), None))
+        }
+        PixelSource::Pc(shared_pixels) => {
+            if shared_pixels.is_empty() {
+                return Ok((Cow::Borrowed(&[]), None));
+            }
+            let offset = elem.read_int_any("pixels offset").unwrap_or(0).max(0) as u64;
+            match shared_pixels.get(offset as usize..) {
+                Some(pixels) => Ok((Cow::Borrowed(pixels), None)),
+                // Reported with the image's own offset and the whole blob's
+                // length, which is what is wrong; measured later against the
+                // empty run it would read as "0 bytes available".
+                None => Err(BitmapError::PixelSliceOutOfBounds {
+                    offset,
+                    size: elem.read_int_any("pixels size").unwrap_or(0).max(0) as u64,
+                    available: shared_pixels.len() as u64,
+                }),
+            }
         }
     }
-
-    Ok((Cow::Borrowed(&[]), None))
 }
 
 
@@ -690,7 +796,13 @@ fn surface_def(elem: TagStruct<'_>) -> Result<SurfaceDef, BitmapError> {
     let texture_type = if type_name.eq_ignore_ascii_case("cube map") {
         TextureType::CubeMap
     } else if type_name.eq_ignore_ascii_case("3D texture") {
-        TextureType::Volume
+        // Refused until volumes are ported: `level_data` converts one slice
+        // per level, and Xenos tiles volumes with their own address function
+        // (`XGAddress3DTiledOffset`, 0x831F06C8 in `halo3_cache_debug.xex`:
+        // 32x32 texel tiles in groups of four slices), which the 2D detile
+        // scrambles even for slice 0. A half-converted buffer would read as
+        // a valid image with the wrong pixels.
+        return Err(BitmapError::UnsupportedTextureType("3D texture (x360)".to_owned()));
     } else {
         TextureType::Flat
     };
@@ -747,7 +859,7 @@ fn convert_x360_image_full(
 ) -> Result<(Vec<u8>, Option<u32>), BitmapError> {
     let mut def = surface_def(elem)?;
     if def.width == 0 || def.height == 0 {
-        return Err(BitmapError::NotABitmapTag);
+        return Err(BitmapError::EmptySurface { width: def.width, height: def.height });
     }
     // Where the base level lives, asked of the data rather than of a flag. A
     // resource with a secondary buffer keeps its highest-resolution level there
@@ -765,17 +877,11 @@ fn convert_x360_image_full(
     let mut out = Vec::new();
     for (layer, level) in order.walk(def.layer_count(), def.level_count()) {
         let layer = swap_xenos_cube_faces(def.texture_type, layer);
-        let data = level_data(&def, primary, secondary, level, layer).ok_or(
-            BitmapError::PixelSliceOutOfBounds {
-                offset: 0,
-                size: 0,
-                available: (primary.len() + secondary.len()) as u64,
-            },
-        )?;
+        let data = level_data(&def, primary, secondary, level, layer)?;
         out.extend_from_slice(&data);
     }
     if out.is_empty() {
-        return Err(BitmapError::NotABitmapTag);
+        return Err(BitmapError::EmptySurface { width: def.width, height: def.height });
     }
     Ok((out, Some(def.level_count())))
 }
@@ -918,6 +1024,9 @@ fn inflate_color_plate(blob: &[u8], expected: usize) -> Result<Vec<u8>, BitmapEr
 pub struct BitmapImage<'a> {
     elem: TagStruct<'a>,
     pixels: &'a [u8],
+    /// Why [`Bitmap::new`] could not resolve this image's pixels; `pixels`
+    /// is then empty and every pixel accessor returns this instead.
+    pixel_error: Option<&'a BitmapError>,
     /// `Some(n)` overrides the schema-derived mip count. Set only
     /// when [`Bitmap::new`] synthesized a mip chain shorter than
     /// what the tag declares (an X360 image's converted chain).
@@ -996,6 +1105,15 @@ pub fn subresource_offset(
 }
 
 impl<'a> BitmapImage<'a> {
+    /// This image's pixel bytes, or the error that kept [`Bitmap::new`] from
+    /// resolving them.
+    fn pixels(&self) -> Result<&'a [u8], BitmapError> {
+        match self.pixel_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(self.pixels),
+        }
+    }
+
     /// Base-mip width in pixels.
     pub fn width(&self) -> u32 { self.elem.read_int_any("width").unwrap_or(0).max(0) as u32 }
 
@@ -1078,10 +1196,18 @@ impl<'a> BitmapImage<'a> {
         }
     }
 
+    /// `true` for 3D (volume) textures, `depth` slices deep.
+    pub fn is_volume(&self) -> bool {
+        self.type_name().is_some_and(|t| t.eq_ignore_ascii_case("3D texture"))
+    }
+
     /// Number of stacked surfaces beyond the base mip chain:
     /// - 2D: 1
     /// - cube map: 6 (faces)
     /// - array: `depth` (layer count)
+    /// - 3D texture: 1, because its slices are not a stack of whole chains:
+    ///   each level holds its own `max(depth >> level, 1)` slices (see
+    ///   [`Self::volume_level_bytes`]).
     pub fn layer_count(&self) -> u32 {
         if self.is_cube() {
             6
@@ -1093,7 +1219,8 @@ impl<'a> BitmapImage<'a> {
     }
 
     /// Byte slice covering this image's full mipmap chain across
-    /// all faces / layers.
+    /// all faces / layers, and for a 3D texture every slice of every
+    /// level.
     ///
     /// The slice length is computed from format + dimensions +
     /// mipmap count + layer count rather than the tag's `pixels
@@ -1106,18 +1233,23 @@ impl<'a> BitmapImage<'a> {
     /// `texture resource`).
     pub fn pixel_bytes(&self) -> Result<&'a [u8], BitmapError> {
         let format = self.format()?;
-        let layers = self.layer_count() as u64;
-        let expected = format.surface_bytes(self.width(), self.height(), self.mipmap_levels())
-            .saturating_mul(layers) as usize;
+        let expected = if self.is_volume() {
+            self.volume_bytes_before(format, self.mipmap_levels()) as usize
+        } else {
+            let layers = self.layer_count() as u64;
+            format.surface_bytes(self.width(), self.height(), self.mipmap_levels())
+                .saturating_mul(layers) as usize
+        };
 
-        if expected > self.pixels.len() {
+        let pixels = self.pixels()?;
+        if expected > pixels.len() {
             return Err(BitmapError::PixelSliceOutOfBounds {
                 offset: 0,
                 size: expected as u64,
-                available: self.pixels.len() as u64,
+                available: pixels.len() as u64,
             });
         }
-        Ok(&self.pixels[..expected])
+        Ok(&pixels[..expected])
     }
 
     /// The top level of one cube face, `face` counted in the DirectX order
@@ -1143,33 +1275,65 @@ impl<'a> BitmapImage<'a> {
             .sum();
         let size = format.level_bytes(side(width, level), side(height, level));
         let offset = before + slot as u64 * size;
+        let pixels = self.pixels()?;
         (offset as usize)
             .checked_add(size as usize)
-            .and_then(|end| self.pixels.get(offset as usize..end))
+            .and_then(|end| pixels.get(offset as usize..end))
             .ok_or(BitmapError::PixelSliceOutOfBounds {
                 offset,
                 size,
-                available: self.pixels.len() as u64,
+                available: pixels.len() as u64,
             })
     }
 
-    /// One slice of a volume's top level. [`Self::pixel_bytes`] sizes a volume
-    /// as a single surface, so it stops at the first of these.
+    /// One slice of a volume's top level: [`Self::volume_level_bytes`] at
+    /// level 0.
     pub fn volume_slice_bytes(&self, slice: u32) -> Result<&'a [u8], BitmapError> {
         let format = self.format()?;
         self.level_bytes_at(slice as u64 * format.level_bytes(self.width(), self.height()))
     }
 
+    /// One slice of a volume at mip `level`.
+    ///
+    /// A volume is stored level-major, each level holding
+    /// `max(depth >> level, 1)` slices of that level's size, as Ares'
+    /// `bitmap_mipmap_calculate_pixel_count` (`bitmaps/bitmaps.cpp`) counts
+    /// it: so level 1 starts after all of level 0's slices, not after one.
+    pub fn volume_level_bytes(&self, level: u32, slice: u32) -> Result<&'a [u8], BitmapError> {
+        let format = self.format()?;
+        let side = format::mip_extent;
+        if level >= self.mipmap_levels() || slice >= side(self.depth(), level) {
+            return Err(BitmapError::NoSuchSurface { face: slice, level });
+        }
+        let size = format.level_bytes(side(self.width(), level), side(self.height(), level));
+        let offset = self.volume_bytes_before(format, level) + u64::from(slice) * size;
+        let pixels = self.pixels()?;
+        (offset as usize)
+            .checked_add(size as usize)
+            .and_then(|end| pixels.get(offset as usize..end))
+            .ok_or(BitmapError::PixelSliceOutOfBounds { offset, size, available: pixels.len() as u64 })
+    }
+
+    /// The bytes a volume's levels below `level` take, every slice of each.
+    fn volume_bytes_before(&self, format: BitmapFormat, level: u32) -> u64 {
+        let side = format::mip_extent;
+        let (width, height, depth) = (self.width(), self.height(), self.depth());
+        (0..level)
+            .map(|at| format.level_bytes(side(width, at), side(height, at)).saturating_mul(u64::from(side(depth, at))))
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// The top level's worth of bytes at `offset` into this image's pixels.
     fn level_bytes_at(&self, offset: u64) -> Result<&'a [u8], BitmapError> {
         let size = self.format()?.level_bytes(self.width(), self.height());
+        let pixels = self.pixels()?;
         (offset as usize)
             .checked_add(size as usize)
-            .and_then(|end| self.pixels.get(offset as usize..end))
+            .and_then(|end| pixels.get(offset as usize..end))
             .ok_or(BitmapError::PixelSliceOutOfBounds {
                 offset,
                 size,
-                available: self.pixels.len() as u64,
+                available: pixels.len() as u64,
             })
     }
 
@@ -1338,6 +1502,106 @@ mod tests {
             "{err:?}"
         );
         assert!(inflate_color_plate(&[0, 0], 8).is_err());
+    }
+
+    /// A Halo 3 bitmap tag holding `blob` as its pixel data and one `a8`
+    /// image per `(type option, width, height, depth, mipmap count, pixels
+    /// offset)`. Type option 0 is `2D texture`, 1 `3D texture`.
+    fn h3_bitmap(blob: &[u8], images: &[(i16, i16, i16, i8, i8, i32)]) -> TagFile {
+        use crate::fields::TagFieldData;
+        let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/bitmap.json")).unwrap();
+        {
+            let mut root = tag.root_mut();
+            root.field_mut("processed pixel data").unwrap().set(TagFieldData::Data(blob.to_vec())).unwrap();
+            let mut field = root.field_mut("bitmaps").unwrap();
+            let mut block = field.as_block_mut().unwrap();
+            for &(kind, width, height, depth, mips, offset) in images {
+                let i = block.add_element();
+                let mut e = block.element_mut(i).unwrap();
+                e.field_mut("type").unwrap().set(TagFieldData::ShortEnum { value: kind, name: None }).unwrap();
+                e.field_mut("width").unwrap().set(TagFieldData::ShortInteger(width)).unwrap();
+                e.field_mut("height").unwrap().set(TagFieldData::ShortInteger(height)).unwrap();
+                e.field_mut("depth").unwrap().set(TagFieldData::CharInteger(depth)).unwrap();
+                e.field_mut("mipmap count").unwrap().set(TagFieldData::CharInteger(mips)).unwrap();
+                e.field_mut("pixels offset").unwrap().set(TagFieldData::LongInteger(offset)).unwrap();
+            }
+        }
+        tag
+    }
+
+    /// An image whose offset runs past the pixel blob fails alone, and says
+    /// where it pointed and how long the blob is; the image beside it reads.
+    #[test]
+    fn an_image_past_the_pixel_blob_fails_alone_with_its_own_offset() {
+        let tag = h3_bitmap(&[7; 8], &[(0, 2, 2, 1, 0, 0), (0, 2, 2, 1, 0, 1000)]);
+        let bitmap = Bitmap::new(&tag).unwrap();
+        assert_eq!(bitmap.image(0).unwrap().pixel_bytes().unwrap(), &[7; 4]);
+        let Err(error) = bitmap.image(1).unwrap().pixel_bytes() else {
+            panic!("an image past the blob read");
+        };
+        assert!(
+            matches!(error, BitmapError::PixelSliceOutOfBounds { offset: 1000, available: 8, .. }),
+            "{error:?}"
+        );
+    }
+
+    /// When every image fails, the tag's error is the first image's, not a
+    /// claim that the tag is not a bitmap.
+    #[test]
+    fn a_bitmap_whose_every_image_fails_reports_the_first_images_error() {
+        let tag = h3_bitmap(&[7; 8], &[(0, 2, 2, 1, 0, 500)]);
+        let Err(error) = Bitmap::new(&tag) else { panic!("a bitmap with no readable image wrapped") };
+        assert!(matches!(error, BitmapError::PixelSliceOutOfBounds { offset: 500, .. }), "{error:?}");
+    }
+
+    /// An Xbox 360 image with no resource payload, whose pixels sit tiled in
+    /// `xenon processed pixel data`, is refused by name rather than handed
+    /// out as linear pixels.
+    #[test]
+    fn inline_xenon_pixels_are_refused_rather_than_read_as_linear() {
+        use crate::fields::TagFieldData;
+        let mut tag = h3_bitmap(&[], &[]);
+        {
+            let mut root = tag.root_mut();
+            root.field_mut("xenon processed pixel data").unwrap().set(TagFieldData::Data(vec![1; 16])).unwrap();
+            let mut field = root.field_mut("xenon bitmaps").unwrap();
+            let mut block = field.as_block_mut().unwrap();
+            let i = block.add_element();
+            let mut e = block.element_mut(i).unwrap();
+            e.field_mut("width").unwrap().set(TagFieldData::ShortInteger(4)).unwrap();
+            e.field_mut("height").unwrap().set(TagFieldData::ShortInteger(4)).unwrap();
+        }
+        let Err(error) = Bitmap::new(&tag) else { panic!("tiled inline pixels wrapped as linear") };
+        assert!(matches!(error, BitmapError::X360Unsupported(_)), "{error:?}");
+    }
+
+    /// A tag whose `bitmaps[]` block is empty is an empty bitmap, so callers
+    /// can say it has no images.
+    #[test]
+    fn a_bitmap_with_no_images_wraps_as_empty() {
+        let tag = h3_bitmap(&[], &[]);
+        let bitmap = Bitmap::new(&tag).unwrap();
+        assert!(bitmap.is_empty());
+        assert!(bitmap.image(0).is_none());
+    }
+
+    /// A mipped volume holds every slice of a level before the next level,
+    /// so level 1 starts after all four base slices and the chain is sized
+    /// with every slice of every level.
+    #[test]
+    fn a_volume_level_starts_after_every_slice_of_the_level_above() {
+        // 4x4x4 a8, one mip: level 0 is 4 slices of 16 bytes, level 1 is 2
+        // slices of 4 bytes; 72 bytes in all.
+        let blob: Vec<u8> = (0..72).collect();
+        let tag = h3_bitmap(&blob, &[(1, 4, 4, 4, 1, 0)]);
+        let bitmap = Bitmap::new(&tag).unwrap();
+        let image = bitmap.image(0).unwrap();
+        assert!(image.is_volume());
+        assert_eq!(image.pixel_bytes().unwrap().len(), 72);
+        assert_eq!(image.volume_slice_bytes(3).unwrap(), &blob[48..64]);
+        assert_eq!(image.volume_level_bytes(1, 0).unwrap(), &blob[64..68]);
+        assert_eq!(image.volume_level_bytes(1, 1).unwrap(), &blob[68..72]);
+        assert!(matches!(image.volume_level_bytes(1, 2), Err(BitmapError::NoSuchSurface { face: 2, level: 1 })));
     }
 
     /// What the DDS decode fallback writes under an A8R8G8B8 header: the

@@ -131,8 +131,8 @@ pub fn decode_to_rgba8(
 /// bounds, not mip count), then fetches the pixel.
 ///
 /// Returns `None` when the format isn't in the supported subset:
-/// currently `Dxt1` / `Dxt3` / `Dxt5` / `A8r8g8b8` / `X8r8g8b8`. These
-/// cover the formats observed on Halo 3 MCC postprocess albedo +
+/// currently `Dxt1` / `Dxt3` / `Dxt5` / `Bc7` / `A8r8g8b8` / `X8r8g8b8`.
+/// These cover the formats observed on Halo 3 MCC postprocess albedo +
 /// blend_map textures. Other formats can round-trip through
 /// [`decode_to_rgba8`] which allocates a per-mip RGBA8 surface; this
 /// helper exists so hot-path callers (decorator/lightprobe bakes
@@ -551,10 +551,20 @@ fn decode_bc7(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
     decode_bcdec_rgba(input, width, height, out, 16, bcdec_rs::bc7);
 }
 
-/// The value at texel `t` of an unpacked BC4-style block — 3-bit indices into
-/// its 8-entry palette.
-fn bc4_value(values: [u8; 8], indices: u64, t: usize) -> u8 {
-    values[((indices >> (3 * t)) & 0x07) as usize]
+/// The 16 texels (`t = row * 4 + column`) of one 8-byte BC4-style sub-block.
+///
+/// MCC uploads every format built from this sub-block (`dxt5a`,
+/// `dxt5a_alpha`, `dxt5a_mono`, `dxn_mono_alpha`, `dxt5_red/green/blue`) as
+/// `DXGI_FORMAT_BC4_UNORM` or `BC5_UNORM` (Ares
+/// `rasterizer/rasterizer_textures.cpp`,
+/// `c_rasterizer::bitmap_format_to_hardware_format_pc_unchecked`), so the
+/// palette is D3D's rounded weighted mean, which `bcdec_rs::bc4` reproduces.
+/// A truncating `/ 7` or `/ 5` came out one step low on most entries, and
+/// disagreed with the `dxn` path that already decodes through `bcdec_rs`.
+fn bc4_texels(block: &[u8]) -> [u8; 16] {
+    let mut texels = [0u8; 16];
+    bcdec_rs::bc4(&block[..8], &mut texels, 4, false);
+    texels
 }
 
 /// `dxt5a`-family → BC4 (single 8-byte block, 8 values, 3-bit
@@ -575,15 +585,8 @@ fn decode_bc4_rgba(
         height,
         out,
         8,
-        |block| {
-            let mut values = [0u8; 8];
-            let indices = unpack_bc4_alpha_block(block, &mut values);
-            (values, indices)
-        },
-        |(values, indices), t| {
-            let v = bc4_value(*values, *indices, t);
-            mask.apply(v)
-        },
+        bc4_texels,
+        |texels, t| mask.apply(texels[t]),
     );
 }
 
@@ -639,17 +642,8 @@ fn decode_dxn_mono_alpha_rgba(input: &[u8], width: u32, height: u32, out: &mut [
         height,
         out,
         16,
-        |block| {
-            let mut red_values = [0u8; 8];
-            let red_indices = unpack_bc4_alpha_block(&block[0..8], &mut red_values);
-            let mut green_values = [0u8; 8];
-            let green_indices = unpack_bc4_alpha_block(&block[8..16], &mut green_values);
-            (red_values, red_indices, green_values, green_indices)
-        },
-        |(red_values, red_indices, green_values, green_indices), t| {
-            let r = bc4_value(*red_values, *red_indices, t);
-            [r, r, r, bc4_value(*green_values, *green_indices, t)]
-        },
+        |block| (bc4_texels(&block[0..8]), bc4_texels(&block[8..16])),
+        |(red, green), t| [red[t], red[t], red[t], green[t]],
     );
 }
 
@@ -816,8 +810,16 @@ fn decode_dxt3a(input: &[u8], width: u32, height: u32, out: &mut [u8], mask: Cha
 }
 
 /// `dxt3a_1111`: same 8-byte block as `Dxt3a` but the 4 bits per
-/// pixel are 4 binary channels (R, G, B, A). Each bit expands to
-/// `0` or `255`.
+/// pixel are 4 binary channels, the high bit first: bit 3 is red,
+/// bit 2 green, bit 1 blue and bit 0 alpha. Each bit expands to `0`
+/// or `255`.
+///
+/// That order is Xenos' own: the XG CPU loader linked into
+/// `halo3_cache_debug.xex`, `LoadTexelBlock_DXT_A3_1111` (0x831E87F0),
+/// splits the block into nibbles as plain DXT3A does and writes each
+/// texel as `(X, Y, Z, W) = (bit3, bit2, bit1, bit0)`, and Halo 3's
+/// fetch constant for the format uses the identity swizzle. MCC has no
+/// PC hardware format for it, so the Xbox 360 is the only reference.
 fn decode_dxt3a_1111(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
     decode_blocks(
         input,
@@ -828,7 +830,7 @@ fn decode_dxt3a_1111(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
         |block| u64::from_le_bytes(*block.first_chunk::<8>().unwrap_or(&[0; 8])),
         |bits, t| {
             let nibble = ((bits >> (4 * t)) & 0xF) as u8;
-            [nibble & 1, (nibble >> 1) & 1, (nibble >> 2) & 1, (nibble >> 3) & 1].map(|bit| bit * 255)
+            [(nibble >> 3) & 1, (nibble >> 2) & 1, (nibble >> 1) & 1, nibble & 1].map(|bit| bit * 255)
         },
     );
 }
@@ -918,14 +920,10 @@ fn decode_bc3_single_channel(
         height,
         out,
         16,
-        |block| {
-            let mut values = [0u8; 8];
-            let indices = unpack_bc4_alpha_block(&block[0..8], &mut values);
-            (values, indices)
-        },
-        |(values, indices), t| {
+        |block| bc4_texels(&block[0..8]),
+        |texels, t| {
             let mut rgba = [0, 0, 0, 255];
-            rgba[target] = bc4_value(*values, *indices, t);
+            rgba[target] = texels[t];
             rgba
         },
     );
@@ -940,35 +938,6 @@ fn calculate_normal_z(r: u8, g: u8) -> u8 {
     let y = (g as f32) / 127.5 - 1.0;
     let z = (1.0 - x * x - y * y).clamp(0.0, 1.0).sqrt();
     ((z + 1.0) * 127.5 + 0.5) as u8
-}
-
-/// 8-byte BC4-style alpha sub-block: 2 endpoint bytes + 6 bytes of
-/// 3-bit indices. Fills `values` with the 8-entry palette and
-/// returns the 48-bit index field as a `u64`.
-fn unpack_bc4_alpha_block(block: &[u8], values: &mut [u8; 8]) -> u64 {
-    let v0 = block[0] as u32;
-    let v1 = block[1] as u32;
-    values[0] = v0 as u8;
-    values[1] = v1 as u8;
-
-    if v0 > v1 {
-        for i in 0..6u32 {
-            values[(2 + i) as usize] = (((6 - i) * v0 + (1 + i) * v1) / 7) as u8;
-        }
-    } else {
-        for i in 0..4u32 {
-            values[(2 + i) as usize] = (((4 - i) * v0 + (1 + i) * v1) / 5) as u8;
-        }
-        values[6] = 0;
-        values[7] = 255;
-    }
-
-    (block[2] as u64)
-        | ((block[3] as u64) << 8)
-        | ((block[4] as u64) << 16)
-        | ((block[5] as u64) << 24)
-        | ((block[6] as u64) << 32)
-        | ((block[7] as u64) << 40)
 }
 
 #[cfg(test)]
@@ -1256,14 +1225,106 @@ mod tests {
     }
 
     /// `Dxt3a1111` decomposes each 4-bit value into 4 binary
-    /// channels. With nibble `0b1010`, we expect (R=0, G=255, B=0,
-    /// A=255).
+    /// channels, bit 3 first. With nibble `0b1010`, bits 3 and 1 are
+    /// set, so (R=255, G=0, B=255, A=0).
     #[test]
     fn dxt3a_1111_unpacks_to_four_binary_channels() {
         let block = [0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA];
         let out = decode_to_rgba8(BitmapFormat::Dxt3a1111, 2, 2, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
         for i in 0..4 {
-            assert_eq!(&out[i * 4..i * 4 + 4], &[0x00, 0xFF, 0x00, 0xFF]);
+            assert_eq!(&out[i * 4..i * 4 + 4], &[0xFF, 0x00, 0xFF, 0x00]);
+        }
+    }
+
+    /// The `dxt3a_1111` channel order is red from the high bit down to
+    /// alpha in the low bit, as Xenos' loader reads it; nibbles whose red
+    /// and blue bits differ show a swap that a symmetric nibble hides.
+    #[test]
+    fn dxt3a_1111_puts_the_high_bit_in_red_and_the_low_bit_in_alpha() {
+        // Texel 0 nibble 0b0001, texel 1 nibble 0b1000, texel 2 0b0100, texel 3 0b0010.
+        let block = [0x81, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let out = decode_to_rgba8(BitmapFormat::Dxt3a1111, 4, 4, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        assert_eq!(&out[0..4], &rgba(0, 0, 0, 255));
+        assert_eq!(&out[4..8], &rgba(255, 0, 0, 0));
+        assert_eq!(&out[8..12], &rgba(0, 255, 0, 0));
+        assert_eq!(&out[12..16], &rgba(0, 0, 255, 0));
+    }
+
+    /// Every `dxt3a` texel gets its own nibble, the low nibble of each
+    /// byte first, so a reversed nibble order or a wrong shift shows.
+    #[test]
+    fn dxt3a_reads_each_texel_from_its_own_nibble_low_first() {
+        // Texel t holds nibble t: bytes 0x10, 0x32, 0x54, ...
+        let block = [0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE];
+        let out = decode_to_rgba8(BitmapFormat::Dxt3aAlpha, 4, 4, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        for t in 0..16u8 {
+            let i = t as usize * 4;
+            assert_eq!(&out[i..i + 4], &rgba(0, 0, 0, t * 17), "texel {t}");
+        }
+    }
+
+    /// A BC4 sub-block with `a0 > a1` and every index used, so both the
+    /// 3-bit index walk and the eight-value palette run. The palette is
+    /// D3D's rounded mean (as `bcdec_rs` gives it), not a truncated one:
+    /// entry 2 of 255..0 is 219, where `1530 / 7` truncates to 218.
+    #[test]
+    fn bc4_palette_rounds_like_d3d_across_every_index() {
+        // Texel t uses index t % 8.
+        let block = [255, 0, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA];
+        let palette = [255u8, 0, 219, 182, 146, 109, 73, 36];
+        let out = decode_to_rgba8(BitmapFormat::Dxt5a, 4, 4, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        for t in 0..16 {
+            let v = palette[t % 8];
+            assert_eq!(&out[t * 4..t * 4 + 4], &rgba(v, v, v, v), "texel {t}");
+        }
+
+        // `a0 <= a1` takes the six-value branch with 0 and 255 at the end.
+        let block = [0, 255, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA];
+        let palette = [0u8, 255, 51, 102, 153, 204, 0, 255];
+        let out = decode_to_rgba8(BitmapFormat::Dxt5aMono, 4, 4, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        for t in 0..16 {
+            let v = palette[t % 8];
+            assert_eq!(&out[t * 4..t * 4 + 4], &rgba(v, v, v, 255), "texel {t}");
+        }
+    }
+
+    /// `dxn_mono_alpha`'s two sub-blocks decode alike, the first to the
+    /// grey channels and the second to alpha, each with its own indices.
+    #[test]
+    fn dxn_mono_alpha_routes_each_sub_block_through_its_own_indices() {
+        let mut block = [0u8; 16];
+        // Luminance: texel t uses index t % 8; alpha: index 7 - t % 8.
+        block[0..8].copy_from_slice(&[255, 0, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA]);
+        block[8..16].copy_from_slice(&[255, 0, 0x77, 0x39, 0x05, 0x77, 0x39, 0x05]);
+        let palette = [255u8, 0, 219, 182, 146, 109, 73, 36];
+        let out = decode_to_rgba8(BitmapFormat::DxnMonoAlpha, 4, 4, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+        for t in 0..16 {
+            let l = palette[t % 8];
+            let a = palette[7 - t % 8];
+            assert_eq!(&out[t * 4..t * 4 + 4], &rgba(l, l, l, a), "texel {t}");
+        }
+    }
+
+    /// `dxt5_red/green/blue` decode the block's first (BC4) half into the
+    /// one channel they name and ignore the colour half.
+    #[test]
+    fn dxt5_single_channel_formats_route_the_alpha_half_to_their_channel() {
+        let mut block = [0u8; 16];
+        block[0..8].copy_from_slice(&[255, 0, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA]);
+        // A colour half that would decode to something visible if read.
+        block[8..10].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let palette = [255u8, 0, 219, 182, 146, 109, 73, 36];
+        for (format, channel) in [
+            (BitmapFormat::Dxt5Red, 0),
+            (BitmapFormat::Dxt5Green, 1),
+            (BitmapFormat::Dxt5Blue, 2),
+        ] {
+            let out = decode_to_rgba8(format, 4, 4, &block, crate::bitmap::p8::P8Palette::Halo2).unwrap();
+            for t in 0..16 {
+                let mut want = [0u8, 0, 0, 255];
+                want[channel] = palette[t % 8];
+                assert_eq!(&out[t * 4..t * 4 + 4], &want, "{format:?} texel {t}");
+            }
         }
     }
 

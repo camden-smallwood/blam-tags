@@ -1,19 +1,24 @@
 //! Bitmap format identifiers and associated metadata.
 //!
-//! [`BitmapFormat`] covers every variant in the schema's
-//! `bitmap_formats` enum (49 entries across halo3_mcc, halo3odst_mcc,
-//! haloreach_mcc, halo4_mcc / halo4_xbox360 schemas). Indices on disk
-//! differ between games, but the schema enum option *names* are
-//! stable and that's what [`crate::bitmap::BitmapFormat::from_schema_name`] keys on.
+//! [`BitmapFormat`] covers the gen3 schemas' `bitmap_formats` options
+//! (halo3_mcc, halo3odst_mcc, haloreach_mcc, halo4_mcc / halo4_xbox360)
+//! and the classic ones they share. Not every game's option has a
+//! variant: Halo 2's `argbfp32`, `rgbfp32` and `rgbfp16`, and the
+//! `unused1` / `unused5` slots, resolve to nothing, so an image in one
+//! of them is [`super::BitmapError::FormatNotSupported`] (no shipped H2
+//! bitmap uses the three float formats). Indices on disk differ between
+//! games, but the schema enum option *names* are stable and that's what
+//! [`crate::bitmap::BitmapFormat::from_schema_name`] keys on.
 //!
 //! [`BitmapCurve`] is the canonical 6-value `e_bitmap_curve` enum
-//! verified against H3 source `bitmap_curve.h`. Maps to the schema's
-//! `bitmap_curve_enum` by index — the schema strings are display
-//! names with awkward curly-brace alts, so we read the enum by index
-//! rather than by string.
+//! verified against H3 source `bitmap_curve.h`. It is read from the
+//! schema's `bitmap_curve_enum` by option name, with each game's
+//! display spelling (curly-brace alternates included) listed as an
+//! alias, so a reordered enum still resolves.
 
-/// A bitmap pixel format. Variants correspond 1:1 to the schema's
-/// `bitmap_formats` enum members — see [`Self::from_schema_name`].
+/// A bitmap pixel format, one variant per `bitmap_formats` option this
+/// reader knows (see the module doc for the options it does not) — see
+/// [`Self::from_schema_name`].
 ///
 /// Many of these are Halo-specific block-compressed formats with no
 /// direct DDS pixelformat. The general decode-time strategy mirrors
@@ -107,7 +112,8 @@ pub enum BitmapFormat {
     /// alpha. Decodes by replicating the alpha through RGBA.
     Dxt5a,
     /// BC4-shaped 4-bit per pixel where the 4 bits are unpacked as
-    /// 4 binary channels (R/G/B/A).
+    /// 4 binary channels: bit 3 red, bit 2 green, bit 1 blue, bit 0
+    /// alpha (Xenos' order; see the decoder).
     Dxt3a1111,
     /// Two-channel BC5/ATI2 with *unsigned* endpoints. 16 bytes/block.
     /// This is how the Xbox 360 builds store `dxn`; PC/MCC tags use
@@ -444,8 +450,7 @@ impl BitmapFormat {
 /// (`bitmap_curve.h`) — same enumeration order as the schema's
 /// `bitmap_curve_enum`. The schema's display strings are noisy
 /// (e.g. `"xRGB (gamma about 2.0){SRGB (gamma 2.2)}"` for `XrgbGamma2`),
-/// so callers should read the underlying integer rather than the
-/// resolved string.
+/// so each variant names the spellings it answers to.
 /// `bitmap_curve_enum` (char_enum). Resolved by embedded schema name
 /// (drift-immune) via the `SchemaEnum` blanket `from_schema_name`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default,

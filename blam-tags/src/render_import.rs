@@ -280,7 +280,15 @@ pub fn render_model_from_jms(
             // than at encode time so the welder compares what the tag
             // will actually store.
             texcoords: v.uvs.iter().map(|t| RealPoint2d { x: t.x, y: 1.0 - t.y }).collect(),
-            influences: v.node_sets.clone(),
+            // As the tag can hold them: at most four, the heaviest, summing
+            // to 1, with zero weights dropped so a vertex bound to one node
+            // reads as rigid below.
+            influences: crate::render_model::heaviest_four_influences(
+                v.node_sets.iter().map(|&(node, weight)| (i32::from(node), weight)),
+            )
+            .into_iter()
+            .map(|(node, weight)| (i16::from(node), weight))
+            .collect(),
             color: v.color,
         })
         .collect();
@@ -838,13 +846,20 @@ fn write_markers(
                     }),
                 );
                 try_set(&mut el, "rotation", TagFieldData::RealQuaternion(m.rotation));
-                // The JMS calls it a radius; the tag calls it scale, and
-                // it takes the same 0.01 factor.
-                try_set(&mut el, "scale", TagFieldData::Real(m.radius * scale));
+                try_set(&mut el, "scale", TagFieldData::Real(marker_scale(m.radius, scale)));
             }
         }
         Ok(count)
     })
+}
+
+/// The tag `scale` of a JMS marker `radius`: the radius takes the same
+/// factor as positions, and a negative one (the `-1` an unset radius is
+/// written as) becomes 0. Tool's JMS reader (H3 `sub_1400E5E50`) multiplies
+/// the radius by 0.01 and its validation pass (`sub_1400E39B0`) then clamps
+/// every marker's scale to `max(scale, 0)`, asserting it is never negative.
+fn marker_scale(radius: f32, scale: f32) -> f32 {
+    (radius * scale).max(0.0)
 }
 
 fn write_materials(tag: &mut TagFile, count: usize) -> R<usize> {
@@ -1203,7 +1218,15 @@ fn write_skin(el: &mut crate::TagStructMut<'_>, influences: &[(i16, f32)]) {
 
 #[cfg(test)]
 mod marker_scope_tests {
-    use super::{RegionTable, local_transform, marker_scope_indices, node_byte};
+    use super::{RegionTable, local_transform, marker_scale, marker_scope_indices, node_byte};
+
+    /// A JMS radius takes the position factor into the tag's scale, and the
+    /// unset `-1` becomes 0 as Tool clamps it, never a negative scale.
+    #[test]
+    fn a_marker_radius_imports_as_its_scale_and_an_unset_one_as_zero() {
+        assert!((marker_scale(100.0, 0.01) - 1.0).abs() < 1e-6);
+        assert_eq!(marker_scale(-1.0, 0.01), 0.0);
+    }
 
     #[test]
     fn node_translations_follow_the_scale_option() {

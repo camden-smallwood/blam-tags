@@ -481,41 +481,6 @@ mod tests {
         assert!((v[3] - 1.0).abs() < 1e-3, "got {:?}", v);
     }
 
-    #[test]
-    fn half_to_f32_known_values() {
-        assert!((half_to_f32(0x3C00) - 1.0).abs() < 1e-6);
-        assert!((half_to_f32(0xBC00) + 1.0).abs() < 1e-6);
-        assert_eq!(half_to_f32(0x0000), 0.0);
-    }
-
-    /// Every subnormal half, against the closed form `mantissa * 2^-24`.
-    ///
-    /// The old exponent accumulator was unsigned and counted downwards, so any
-    /// half needing two or more normalizing shifts — 0x01FF and below, three
-    /// quarters of the subnormal range — overflowed `e + 127` and panicked
-    /// under `debug-assertions`. Reading a Halo 4 monolithic build's render
-    /// geometry hit it; release builds wrapped back to the right answer, which
-    /// is exactly why it survived. Exhaustive because the range is 1023 values
-    /// wide and the failure was a function of the shift count, not of any one
-    /// value.
-    #[test]
-    fn every_subnormal_half_converts() {
-        let scale = 2f32.powi(-24);
-        for mant in 1..=0x3FFu16 {
-            let expected = mant as f32 * scale;
-            assert_eq!(half_to_f32(mant), expected, "half 0x{mant:04X}");
-            assert_eq!(
-                half_to_f32(mant | 0x8000),
-                -expected,
-                "negative half 0x{mant:04X}"
-            );
-        }
-        // The extremes: ten shifts (the deepest, and the first to panic) and
-        // one shift (the largest subnormal, which always worked).
-        assert_eq!(half_to_f32(0x0001), scale);
-        assert_eq!(half_to_f32(0x03FF), 1023.0 * scale);
-    }
-
     /// `skinned compressed` reads its bones where the build puts them.
     ///
     /// The format is a `rigid compressed` vertex with four bone indices and

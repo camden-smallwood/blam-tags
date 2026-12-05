@@ -284,12 +284,21 @@ pub enum MeshVertexType {
 }
 
 impl MeshVertexType {
-    /// A mesh bound whole to its `rigid node index`, whose raw vertices'
-    /// influences are palette-local rather than the node to bind to.
-    /// Halo 4's `rigid compressed` and `rigid_boned` are left out until a
-    /// shipped mesh shows they bind the same way.
+    /// A vertex type whose mesh is bound whole to its `rigid node index`,
+    /// its raw vertices' influences palette-local rather than the node to
+    /// bind to.
+    ///
+    /// Halo 4's `render_model_build_skinning` (360 `midnight_tag_debug`,
+    /// the assert at 0x82A6FA44, `model_skinning.cpp:350`; MCC
+    /// `halo4_tag_test.exe` `sub_140793D80`) asserts that a mesh with a
+    /// rigid node has a vertex type in {`world`, `rigid`, `unused0` (the
+    /// engine's `rigid_2uv`), `rigid compressed`}; `rigid_boned` and
+    /// `rigid_boned_2uv` are not in it and take their per-vertex nodes as a
+    /// skinned mesh does. `flat rigid` is kept for the older games. Whether
+    /// a mesh is rigid at all is its rigid node, as `mesh_rigid_node`
+    /// decides: Halo 3's `world` meshes have none.
     pub fn is_rigid(self) -> bool {
-        matches!(self, Self::Rigid | Self::FlatRigid)
+        matches!(self, Self::World | Self::Rigid | Self::FlatRigid | Self::Unused0 | Self::RigidCompressed)
     }
 
     /// A mesh's `vertex type`, resolved by option name.
@@ -477,7 +486,13 @@ pub struct MarkerGroup {
 pub struct Marker {
     pub region_index: i8,
     pub permutation_index: i8,
-    pub node_index: i8,
+    /// The node the marker hangs from, `0..=255`. The engine stores it as an
+    /// `unsigned char` with no NONE value (Ares `render_model_marker`,
+    /// `models/render_model_definitions.h`; `models/render_models.cpp` reads
+    /// it unsigned and asserts it is a valid node), so nodes 128-255 are
+    /// those nodes whether the schema types the byte `char_integer` or
+    /// `byte_integer`. `-1` only where the field is absent.
+    pub node_index: i16,
     pub translation: RealPoint3d,
     pub rotation: RealQuaternion,
     pub scale: f32,
@@ -1685,6 +1700,42 @@ pub(crate) fn node_index_byte(value: &TagFieldData) -> Option<u8> {
     }
 }
 
+/// The node a mesh is bound to whole, or `None` for a mesh whose vertices
+/// carry their own nodes.
+///
+/// The engine decides by the mesh's `rigid node index` alone: rigid when it
+/// is not NONE (`0xFF`, whether the schema types the byte signed or not),
+/// as Ares `model_skinning.cpp` (`mesh->rigid_node_index !=
+/// k_render_model_section_invalid`) and Halo 4's `render_model_build_skinning`
+/// both test, asserting the vertex type agrees. The vertex type is checked
+/// here too ([`MeshVertexType::is_rigid`]), so a mesh whose two fields
+/// disagree keeps its per-vertex nodes.
+pub(crate) fn mesh_rigid_node(mesh: &TagStruct<'_>) -> Option<i16> {
+    if !crate::geometry::mesh_vertex_type(mesh).is_some_and(MeshVertexType::is_rigid) {
+        return None;
+    }
+    let value = mesh.field("rigid node index")?.value()?;
+    match node_index_byte(&value) {
+        Some(0xFF) => None,
+        Some(byte) => Some(i16::from(byte)),
+        None => value.int_any().map(|v| v as i16).filter(|&v| v >= 0),
+    }
+}
+
+/// A marker's `node index`, read as the unsigned byte the engine keeps it
+/// as; a wider field (CE's short) as it stands. `-1` when absent. The
+/// engine has no NONE for it (see [`Marker::node_index`]), so a byte of
+/// `0xFF` is node 255, which a model's node count then shows invalid.
+pub(crate) fn marker_node_index(marker: &TagStruct<'_>) -> i16 {
+    match marker.field("node index").and_then(|f| f.value()) {
+        Some(value) => match node_index_byte(&value) {
+            Some(byte) => i16::from(byte),
+            None => value.int_any().map_or(-1, |v| v as i16),
+        },
+        None => -1,
+    }
+}
+
 /// First scalar field of a single-field array element, as f32.
 fn elem_scalar_f32(e: &TagStruct<'_>) -> f32 {
     e.fields()
@@ -1935,6 +1986,26 @@ fn pack_node_influences(
     influences: impl IntoIterator<Item = (i32, f32)>,
     fallback: i32,
 ) -> ([u8; 4], [f32; 4]) {
+    let kept = heaviest_four_influences(influences);
+    if kept.is_empty() {
+        return ([fallback.clamp(0, u8::MAX as i32) as u8, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+    }
+    let mut node_indices = [0u8; 4];
+    let mut node_weights = [0.0f32; 4];
+    for (slot, (node, weight)) in kept.into_iter().enumerate() {
+        node_indices[slot] = node;
+        node_weights[slot] = weight;
+    }
+    (node_indices, node_weights)
+}
+
+/// The influences a vertex can carry: unusable entries dropped (a node
+/// outside `0..=255`, a non-positive weight), the heaviest four kept, and
+/// their weights renormalized to sum to 1. Empty when none is usable.
+/// [`pack_node_influences`] and the JMS render importer both take
+/// influences through this, so a fifth influence never just vanishes and
+/// leaves the weights summing short.
+pub(crate) fn heaviest_four_influences(influences: impl IntoIterator<Item = (i32, f32)>) -> Vec<(u8, f32)> {
     let mut kept: Vec<(u8, f32)> = influences
         .into_iter()
         .filter(|&(node, weight)| (0..=u8::MAX as i32).contains(&node) && weight > 0.0)
@@ -1943,16 +2014,13 @@ fn pack_node_influences(
     kept.sort_by(|a, b| b.1.total_cmp(&a.1));
     kept.truncate(4);
     let total: f32 = kept.iter().map(|&(_, weight)| weight).sum();
-    if kept.is_empty() || !total.is_finite() {
-        return ([fallback.clamp(0, u8::MAX as i32) as u8, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+    if !total.is_finite() {
+        return Vec::new();
     }
-    let mut node_indices = [0u8; 4];
-    let mut node_weights = [0.0f32; 4];
-    for (slot, (node, weight)) in kept.into_iter().enumerate() {
-        node_indices[slot] = node;
-        node_weights[slot] = weight / total;
+    for (_, weight) in &mut kept {
+        *weight /= total;
     }
-    (node_indices, node_weights)
+    kept
 }
 
 /// One H2 `raw vertices[i]` element → [`RenderVertex`]. Full-float object-space
@@ -2075,7 +2143,7 @@ fn read_gbxmodel_markers(root: &TagStruct<'_>) -> Vec<MarkerGroup> {
                 let marker = Marker {
                     region_index: ri as i8,
                     permutation_index: pi as i8,
-                    node_index: m.read_int_any("node index").unwrap_or(-1) as i8,
+                    node_index: marker_node_index(&m),
                     translation: m.read_point3d("translation"),
                     // A gbxmodel stores the conjugate, as it does for a
                     // node's default rotation; turned here so nodes and
@@ -2135,14 +2203,20 @@ fn derive_render_meshes_gbxmodel(tag: &TagFile) -> Result<Vec<RenderMesh>, Rende
         .field("geometries")
         .and_then(|f| f.as_block())
         .ok_or(RenderModelError::MissingField("geometries"))?;
-    let local_nodes = root.read_int_any("flags").is_some_and(|flags| flags & GBXMODEL_PARTS_HAVE_LOCAL_NODES != 0);
+    let local_nodes = gbxmodel_parts_have_local_nodes(&root);
     Ok((0..geometries.len())
         .map(|gi| read_gbxmodel_geometry(&geometries.element(gi).unwrap(), uv_scale, local_nodes))
         .collect())
 }
 
-/// gbxmodel `flags` bit 1, `parts have local nodes`.
-const GBXMODEL_PARTS_HAVE_LOCAL_NODES: i128 = 1 << 1;
+/// Whether a gbxmodel's `flags` has `parts have local nodes` set, by option
+/// name: its parts then index a per-part node table rather than the model's
+/// nodes.
+pub(crate) fn gbxmodel_parts_have_local_nodes(root: &TagStruct<'_>) -> bool {
+    root.field("flags")
+        .and_then(|f| f.flag("parts have local nodes"))
+        .is_some_and(|f| f.is_set())
+}
 
 /// A CE part's local node table: the first `num_nodes` entries of its
 /// `local_node_table`, each a global node. Vertex node indices in a part of
@@ -2405,7 +2479,7 @@ fn read_marker_groups(root: &TagStruct<'_>) -> Vec<MarkerGroup> {
                 markers.push(Marker {
                     region_index: m.read_int_any("region index").unwrap_or(-1) as i8,
                     permutation_index: m.read_int_any("permutation index").unwrap_or(-1) as i8,
-                    node_index: m.read_int_any("node index").unwrap_or(-1) as i8,
+                    node_index: marker_node_index(&m),
                     translation: m.read_point3d("translation"),
                     rotation: m.read_quat("rotation"),
                     scale: m.read_real("scale").unwrap_or(1.0),
@@ -2977,11 +3051,7 @@ where
         // `extract_world_vertex_data @0x180490a10`).
         bounds = bounds.for_vertex_type(vt);
 
-        let rigid_node_index = if MeshVertexType::of_mesh(&mesh).is_some_and(MeshVertexType::is_rigid) {
-            mesh.read_int_any("rigid node index").map(|v| v as i16).filter(|&v| v >= 0)
-        } else {
-            None
-        };
+        let rigid_node_index = mesh_rigid_node(&mesh);
 
         let prt_vertex_type = mesh.try_read_enum("PRT vertex type").unwrap_or_default();
         let has_prt_vertex_stream = mesh
@@ -3510,6 +3580,46 @@ mod tests {
     use super::*;
     use crate::math::{RealOrientation, RealPoint3d, RealQuaternion};
 
+    /// Five influences keep the heaviest four renormalized; a zero weight
+    /// or a negative node takes no slot.
+    #[test]
+    fn influences_keep_the_heaviest_four_and_sum_to_one() {
+        let kept = heaviest_four_influences([(1, 0.1), (2, 0.4), (3, 0.0), (-1, 0.5), (4, 0.2), (5, 0.2), (6, 0.1)]);
+        let nodes: Vec<u8> = kept.iter().map(|&(n, _)| n).collect();
+        assert_eq!(nodes.len(), 4);
+        assert_eq!(nodes[0], 2);
+        assert!(!nodes.contains(&3), "a zero weight took a slot");
+        let total: f32 = kept.iter().map(|&(_, w)| w).sum();
+        assert!((total - 1.0).abs() < 1e-6, "{total}");
+        assert!(heaviest_four_influences([(0, 0.0)]).is_empty());
+    }
+
+    /// A marker on node 200 reads as node 200 whether the schema types its
+    /// `node index` signed (Halo 3) or unsigned (Halo 4), not as a negative
+    /// "no node".
+    #[test]
+    fn a_marker_on_a_node_past_127_keeps_its_node() {
+        for (game, value) in [
+            ("halo3_mcc", TagFieldData::CharInteger(-56)),
+            ("halo4_mcc", TagFieldData::ByteInteger(200)),
+        ] {
+            let mut tag = TagFile::new(crate::test_kits::definition(&format!("{game}/render_model.json"))).unwrap();
+            {
+                let mut root = tag.root_mut();
+                let mut groups = root.field_mut("marker groups").unwrap();
+                let mut groups = groups.as_block_mut().unwrap();
+                let g = groups.add_element();
+                let mut group = groups.element_mut(g).unwrap();
+                let mut markers = group.field_mut("markers").unwrap();
+                let mut markers = markers.as_block_mut().unwrap();
+                let m = markers.add_element();
+                markers.element_mut(m).unwrap().field_mut("node index").unwrap().set(value).unwrap();
+            }
+            let groups = read_marker_groups(&tag.root());
+            assert_eq!(groups[0].markers[0].node_index, 200, "{game}");
+        }
+    }
+
     /// A flag whose canonical index is past 7 survives being read; a byte
     /// store truncated every Reach/H4 part and mesh flag above bit 7.
     #[test]
@@ -3565,6 +3675,37 @@ mod tests {
         assert!(MeshVertexType::from_schema_name("rigid").is_some_and(MeshVertexType::is_rigid));
         assert!(!MeshVertexType::from_schema_name("skinned").is_some_and(MeshVertexType::is_rigid));
         assert_eq!(MeshIndexBufferType::from_schema_name("rect list"), Some(MeshIndexBufferType::RectList));
+    }
+
+    /// Halo 4's rigid vertex types bind to the rigid node and its boned ones
+    /// do not; a rigid node of `0xFF` is none, and one past 127 is that node.
+    #[test]
+    fn halo4_rigid_vertex_types_bind_to_a_rigid_node_that_is_not_none() {
+        use crate::typed_enums::SchemaEnum;
+        for name in ["world", "rigid", "unused0", "rigid compressed"] {
+            assert!(MeshVertexType::from_schema_name(name).is_some_and(MeshVertexType::is_rigid), "{name}");
+        }
+        for name in ["rigid_boned", "rigid_boned_2uv", "skinned"] {
+            assert!(!MeshVertexType::from_schema_name(name).is_some_and(MeshVertexType::is_rigid), "{name}");
+        }
+        let mut tag = TagFile::new(crate::test_kits::definition("halo4_mcc/render_model.json")).unwrap();
+        {
+            let mut root = tag.root_mut();
+            let mut meshes = root.field_path_mut("render geometry/meshes").unwrap();
+            let mut meshes = meshes.as_block_mut().unwrap();
+            // Halo 4 types the rigid node `char_integer`: node 200, then NONE.
+            for node in [-56i8, -1] {
+                let i = meshes.add_element();
+                let mut mesh = meshes.element_mut(i).unwrap();
+                // `rigid compressed` is option 28 in Halo 4.
+                mesh.field_mut("vertex type").unwrap().set(TagFieldData::CharEnum { value: 28, name: None }).unwrap();
+                mesh.field_mut("rigid node index").unwrap().set(TagFieldData::CharInteger(node)).unwrap();
+            }
+        }
+        let root = tag.root();
+        let meshes = root.field_path("render geometry/meshes").unwrap().as_block().unwrap();
+        assert_eq!(mesh_rigid_node(&meshes.element(0).unwrap()), Some(200));
+        assert_eq!(mesh_rigid_node(&meshes.element(1).unwrap()), None);
     }
 
     /// A water part whose count would run past either buffer, or whose sum

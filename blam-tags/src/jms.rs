@@ -99,8 +99,9 @@ pub struct JmsMaterial {
     pub material_name: String,
 }
 
-/// JMS marker (one per marker_group variant). `radius = -1.0`
-/// matches the embedded-source convention for "unset radius".
+/// JMS marker (one per marker_group variant). `radius` is the tag marker's
+/// `scale` at the position factor; `-1.0` is the embedded-source convention
+/// for "unset radius", used where the tag has no scale (Halo CE).
 #[derive(Debug, Clone)]
 pub struct JmsMarker {
     pub name: String,
@@ -124,11 +125,12 @@ pub struct JmsVertex {
     pub node_sets: Vec<(i16, f32)>,
     pub uvs: Vec<crate::math::RealPoint2d>,
     /// Per-vertex colour, present from JMS 8211 on. `None` means the
-    /// source had no colour channel (pre-8211, or a tag-derived scene);
-    /// the writer emits black for it, which is what every tag-derived
-    /// vertex carries anyway. 67,589 of the 3.29M vertices in the
-    /// shipped H3EK corpus are non-black, so this is real authored data,
-    /// not always-zero padding.
+    /// source had no colour channel (pre-8211, or a tag with none, such as
+    /// Halo 2's and CE's); the writer emits black for it. A gen3
+    /// render_model's raw vertices carry it (`vertex color`, Halo 3 to
+    /// Halo 4), and it is read from there. 67,589 of the 3.29M vertices in
+    /// the shipped H3EK corpus are non-black, so this is real authored
+    /// data, not always-zero padding.
     pub color: Option<RealPoint3d>,
 }
 
@@ -176,15 +178,16 @@ pub struct UeStaticPart<'a> {
     /// The component's transform relative to `bone_name` (from
     /// `RuntimeStaticMesh.Transform`); `MeshTransform::default` = identity.
     pub rel_transform: crate::iostore::unversioned::MeshTransform,
-    /// When `Some(anchor)`, the piece is a MetaHuman hat/helmet authored
+    /// When `Some(_)`, the piece is a MetaHuman hat/helmet authored
     /// **world-aligned** at a head socket, in the local frame of the MetaHuman
-    /// face rig's `head` bone (NOT the classic skeleton). `anchor` is that bone's
-    /// world position in UE cm (from [`ue_bind_world`] on the face mesh). Each
-    /// vertex is placed at `X · (anchor + local)` — upright, at the correct head
-    /// height — bypassing the classic bone's transform entirely (whose position
-    /// and orientation needn't match the MetaHuman head socket). The `bone_name`
-    /// is still used, only to pick the rigid binding node. `None` = an ordinary
-    /// bone-local static piece (mesh-sync vehicle/weapon part).
+    /// face rig's `head` bone (NOT the classic skeleton). Each vertex is placed
+    /// at the classic node's position plus the face's yaw-corrected transform
+    /// of its local position (`bpos + X · local`), so the brim lines up with
+    /// the face; the classic bone's orientation and [`Self::rel_transform`]
+    /// are not applied. Only whether this is `Some` is read: the anchor
+    /// position it carries (the face `head` bone's world position in UE cm)
+    /// is not used by either bake. The `bone_name` picks the node. `None` =
+    /// an ordinary bone-local static piece (mesh-sync vehicle/weapon part).
     pub world_anchor: Option<[f32; 3]>,
 }
 
@@ -1031,10 +1034,10 @@ impl JmsFile {
             .ok_or(JmsError::MissingField("regions"))?;
         let geometries_block = root.field_path("geometries").and_then(|f| f.as_block())
             .ok_or(JmsError::MissingField("geometries"))?;
-        // `flags` bit 1, `parts have local nodes`: set on 18 of haloce_mcc's
+        // `flags` / `parts have local nodes`: set on 18 of haloce_mcc's
         // 469 gbxmodels, the elite, hunter, jackal and first-person arms among
         // them. Ignoring it skins those to the wrong bones.
-        let local_nodes = root.read_int_any("flags").is_some_and(|flags| flags & (1 << 1) != 0);
+        let local_nodes = crate::render_model::gbxmodel_parts_have_local_nodes(&root);
 
         // Halo CE: one JMS material per shader (region is a SEPARATE
         // section + a per-triangle index, not folded into the material as
@@ -3067,7 +3070,7 @@ fn read_gbxmodel_permutation_markers(perm: &TagStruct<'_>, markers: &mut Vec<Jms
         let m = block.element(mi).unwrap();
         let marker = JmsMarker {
             name: m.read_string("name").unwrap_or_default(),
-            node_index: marker_node_index(&m),
+            node_index: crate::render_model::marker_node_index(&m),
             rotation: m.read_quat("rotation").conjugate(),
             translation: m.read_point3d("translation") * SCALE,
             radius: -1.0,
@@ -3081,17 +3084,6 @@ fn read_gbxmodel_permutation_markers(perm: &TagStruct<'_>, markers: &mut Vec<Jms
         if !repeats {
             markers.push(marker);
         }
-    }
-}
-
-/// A marker's node. H3, ODST and Reach type it `char_integer` over a
-/// node block of up to 255, so nodes 128-254 arrive negative and are
-/// turned back into their byte; only `-1` keeps its meaning of no node.
-fn marker_node_index(m: &TagStruct<'_>) -> i16 {
-    match m.field("node index").and_then(|f| f.value()) {
-        Some(TagFieldData::CharInteger(-1)) => -1,
-        Some(TagFieldData::CharInteger(c)) => c as u8 as i16,
-        _ => m.read_int_any("node index").unwrap_or(-1) as i16,
     }
 }
 
@@ -3117,10 +3109,13 @@ fn read_markers(root: &TagStruct<'_>) -> Result<Vec<JmsMarker>, JmsError> {
             let permutation_index = m.read_int_any("permutation index").unwrap_or(-1);
             out.push(JmsMarker {
                 name: marker_display_name(&group_name, region_index, permutation_index, &region_perms),
-                node_index: marker_node_index(&m),
+                node_index: crate::render_model::marker_node_index(&m),
                 rotation: m.read_quat("rotation"),
                 translation: m.read_point3d("translation") * SCALE,
-                radius: -1.0,
+                // Tool's own JMS writer (H3 `sub_1400E99D0`) emits a
+                // marker's radius as its scale × 100, the factor positions
+                // take; a schema with no `scale` keeps the unset `-1`.
+                radius: m.read_real("scale").map_or(-1.0, |scale| scale * SCALE),
             });
         }
     }
@@ -3266,11 +3261,7 @@ fn build_geometry(
         let vt = crate::geometry::mesh_vertex_type(&mesh);
         // And its vertices decompress by that type, not the flags word.
         let bounds = bounds.for_vertex_type(vt);
-        let rigid_node = if crate::render_model::MeshVertexType::of_mesh(&mesh)
-            .is_some_and(crate::render_model::MeshVertexType::is_rigid)
-        {
-            mesh.read_int_any("rigid node index").map(|v| v as i16).filter(|&v| v >= 0)
-        } else { None };
+        let rigid_node = crate::render_model::mesh_rigid_node(&mesh);
         // Otherwise a mesh with a node palette indexes it, not the skeleton.
         let node_map = node_maps.get(mi).map(Vec::as_slice).unwrap_or(&[]);
 
@@ -3583,7 +3574,12 @@ fn read_vertex(v: &TagStruct<'_>, bounds: &CompressionBounds) -> JmsVertex {
         position, normal, node_sets,
         tangent: None, binormal: None,
         uvs: vec![crate::math::RealPoint2d { x: texcoord.x, y: 1.0 - texcoord.y }],
-        color: None,
+        // Every gen3 `raw_vertex_block` carries one, and the importer
+        // writes it back, so it survives a round trip.
+        color: match v.field("vertex color").and_then(|f| f.value()) {
+            Some(TagFieldData::RealPoint3d(color)) => Some(color),
+            _ => None,
+        },
     }
 }
 
@@ -3735,6 +3731,56 @@ mod tests {
     use super::material_slot;
     use super::{overlay_skeleton, JmsFile, JmsNode};
     use crate::math::{RealPoint3d, RealQuaternion};
+
+    /// A gen3 raw vertex's colour is read, so a render_model -> JMS ->
+    /// render_model round trip keeps it rather than writing black.
+    #[test]
+    fn a_gen3_raw_vertex_keeps_its_colour() {
+        use crate::fields::TagFieldData;
+        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("haloreach_mcc/render_model.json")).unwrap();
+        let color = RealPoint3d { x: 0.25, y: 0.5, z: 1.0 };
+        {
+            let mut root = tag.root_mut();
+            let mut pmt = root.field_path_mut("render geometry/per mesh temporary").unwrap();
+            let mut pmt = pmt.as_block_mut().unwrap();
+            let m = pmt.add_element();
+            let mut mesh = pmt.element_mut(m).unwrap();
+            let mut raw = mesh.field_mut("raw vertices").unwrap();
+            let mut raw = raw.as_block_mut().unwrap();
+            let v = raw.add_element();
+            raw.element_mut(v).unwrap().field_mut("vertex color").unwrap().set(TagFieldData::RealPoint3d(color)).unwrap();
+        }
+        let root = tag.root();
+        let raw = root.field_path("render geometry/per mesh temporary").unwrap().as_block().unwrap();
+        let mesh = raw.element(0).unwrap();
+        let vertex = mesh.field("raw vertices").unwrap().as_block().unwrap().element(0).unwrap();
+        let jms = super::read_vertex(&vertex, &crate::geometry::CompressionBounds::identity());
+        assert_eq!(jms.color, Some(color));
+    }
+
+    /// A gen3 marker's scale exports as its radius at the position factor,
+    /// as Tool writes it, and a node past 127 keeps its node.
+    #[test]
+    fn a_marker_exports_its_scale_as_a_radius_and_keeps_a_high_node() {
+        use crate::fields::TagFieldData;
+        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
+        {
+            let mut root = tag.root_mut();
+            let mut groups = root.field_mut("marker groups").unwrap();
+            let mut groups = groups.as_block_mut().unwrap();
+            let g = groups.add_element();
+            let mut group = groups.element_mut(g).unwrap();
+            let mut markers = group.field_mut("markers").unwrap();
+            let mut markers = markers.as_block_mut().unwrap();
+            let m = markers.add_element();
+            let mut marker = markers.element_mut(m).unwrap();
+            marker.field_mut("scale").unwrap().set(TagFieldData::Real(1.0)).unwrap();
+            marker.field_mut("node index").unwrap().set(TagFieldData::CharInteger(-1)).unwrap();
+        }
+        let markers = super::read_markers(&tag.root()).unwrap();
+        assert!((markers[0].radius - 1.0 * super::SCALE).abs() < 1e-4, "{}", markers[0].radius);
+        assert_eq!(markers[0].node_index, 255);
+    }
 
     /// A kit's tags folder from the environment variable `var` (a kit root,
     /// or its `tags` folder), or `None` with a note that the test skipped.

@@ -31,6 +31,7 @@
 use crate::api::TagStruct;
 use crate::fields::TagFieldData;
 use crate::math::{RealPoint2d, RealPoint3d};
+use crate::render_model::MeshVertexType;
 
 /// World-units → centimeter scale factor used by JMS / ASS export
 /// (`position * SCALE` everywhere positions cross into the artist
@@ -94,16 +95,17 @@ impl CompressionBounds {
     /// (`extract_world_vertex_data`) copies full-precision floats with no
     /// bounds. Zanzibar `dome_light` is rigid with normalized vertices and
     /// `compression flags = 0`; trusting the flags rendered it at raw 0..1
-    /// scale, about 5x too big and offset by +0.5. So rigid (1), skinned (2),
-    /// flat rigid (5) and flat skinned (6) always decompress; world (0) and
-    /// flat world (4) never do; any other type keeps the flags' answer.
-    pub fn for_vertex_type(mut self, vertex_type: i32) -> Self {
+    /// scale, about 5x too big and offset by +0.5. So rigid, skinned, flat
+    /// rigid and flat skinned always decompress; world and flat world never
+    /// do; any other type keeps the flags' answer.
+    pub fn for_vertex_type(mut self, vertex_type: Option<MeshVertexType>) -> Self {
+        use MeshVertexType as V;
         match vertex_type {
-            1 | 2 | 5 | 6 => {
+            Some(V::Rigid | V::Skinned | V::FlatRigid | V::FlatSkinned) => {
                 self.pos_compressed = true;
                 self.uv_compressed = true;
             }
-            0 | 4 => {
+            Some(V::World | V::FlatWorld) => {
                 self.pos_compressed = false;
                 self.uv_compressed = false;
             }
@@ -140,16 +142,18 @@ impl CompressionBounds {
     }
 }
 
-/// A `render geometry/meshes[i]` element's `vertex type`, or -1 when it has
-/// none. The field is a `char enum` in most tags, but some (e.g. zanzibar
-/// `dome_light`) carry an embedded schema that types it `char integer` — the
-/// same value (1 = rigid) in a different variant — so both are taken.
-pub fn mesh_vertex_type(mesh: &TagStruct<'_>) -> i32 {
-    match mesh.field("vertex type").and_then(|f| f.value()) {
-        Some(TagFieldData::CharEnum { value, .. }) => value as i32,
-        Some(TagFieldData::CharInteger(value)) => value as i32,
-        _ => -1,
-    }
+/// A `render geometry/meshes[i]` element's `vertex type`, or `None` when it
+/// has none. The field is a `char enum` in most tags and resolves by option
+/// name, but some (e.g. zanzibar `dome_light`) carry an embedded schema that
+/// types it `char integer`, with no names: that value is the option index,
+/// and the first options (`world` through `flat skinned`) sit at the same
+/// index in every game.
+pub fn mesh_vertex_type(mesh: &TagStruct<'_>) -> Option<MeshVertexType> {
+    MeshVertexType::of_mesh(mesh).or_else(|| match mesh.field("vertex type")?.value()? {
+        TagFieldData::CharInteger(value) => <MeshVertexType as num_traits::FromPrimitive>::from_i8(value)
+            .filter(|&kind| (kind as i8) <= MeshVertexType::FlatSkinned as i8),
+        _ => None,
+    })
 }
 
 /// Read `render geometry/compression info[0]`. For `render_model`
