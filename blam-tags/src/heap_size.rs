@@ -10,7 +10,7 @@
 
 use std::mem::size_of;
 
-use crate::data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent, TagSubChunkEntry};
+use crate::data::{TagBlockData, TagBlockElements, TagResourceChunk, TagStructData, TagSubChunkContent, TagSubChunkEntry};
 use crate::file::{TagContainer, TagFile};
 use crate::layout::TagLayout;
 use crate::stream::TagStream;
@@ -83,10 +83,17 @@ fn optional_bytes(bytes: &Option<Vec<u8>>) -> usize {
 
 fn block_heap_size(block: &TagBlockData) -> usize {
     block.raw_data.capacity()
-        + vec_bytes(&block.elements)
-        + block.elements.iter().map(struct_heap_size).sum::<usize>()
+        + elements_heap_size(&block.elements)
         + optional_bytes(&block.classic_block_header)
         + optional_bytes(&block.classic_trailing)
+}
+
+/// A uniform block's shared tree counts once, as it is held.
+fn elements_heap_size(elements: &TagBlockElements) -> usize {
+    match elements {
+        TagBlockElements::Tree(trees) => vec_bytes(trees) + trees.iter().map(struct_heap_size).sum::<usize>(),
+        TagBlockElements::Uniform { scaffold, .. } => size_of::<TagStructData>() + struct_heap_size(scaffold),
+    }
 }
 
 fn struct_heap_size(structure: &TagStructData) -> usize {

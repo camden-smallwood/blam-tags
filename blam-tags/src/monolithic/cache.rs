@@ -428,7 +428,7 @@ fn hydrate_block(
     block: &mut TagBlockData,
     cache_bytes: &[u8],
 ) -> Result<(), TagReadError> {
-    for element in &mut block.elements {
+    for element in block.elements.stored_mut() {
         hydrate_struct(element, cache_bytes)?;
     }
     Ok(())

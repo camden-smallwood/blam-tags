@@ -406,7 +406,7 @@ impl NativeTag {
             flags: 0,
             raw_data: raw,
             endian: Endian::Le,
-            elements,
+            elements: elements.into(),
             classic_block_header: None,
             classic_structural_dirty: false,
             classic_trailing: None,

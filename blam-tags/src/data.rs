@@ -266,11 +266,7 @@ fn retarget_block_data(
         flags: source.flags,
         raw_data: source.raw_data.clone(),
         endian: source.endian,
-        elements: source
-            .elements
-            .iter()
-            .map(|element| retarget_struct_data(element, map, target_layout))
-            .collect::<Result<Vec<_>, _>>()?,
+        elements: source.elements.try_map(|element| retarget_struct_data(element, map, target_layout))?,
         classic_block_header: None,
         classic_structural_dirty: false,
         classic_trailing: None,
@@ -373,6 +369,43 @@ impl TagStructData {
                 _ => 0,
             })
             .sum::<u64>()
+    }
+
+    /// Whether this tree holds only the scaffolding its layout implies —
+    /// nested structs and arrays, each scaffolding too — and nothing an
+    /// element could differ by: no leaf chunk, block, resource, orphan
+    /// placeholder or classic header.
+    pub(crate) fn is_scaffold_only(&self) -> bool {
+        self.classic_struct_header.is_none()
+            && self.sub_chunks.iter().all(|entry| {
+                entry.field_index.is_some()
+                    && match &entry.content {
+                        TagSubChunkContent::Struct(nested) => nested.is_scaffold_only(),
+                        TagSubChunkContent::Array(elements) => elements.iter().all(Self::is_scaffold_only),
+                        _ => false,
+                    }
+            })
+    }
+
+    /// Whether `self` and `other` are the same scaffold-only tree (see
+    /// [`Self::is_scaffold_only`]): same struct, same entries, all the way
+    /// down. `false` whenever either holds anything but scaffolding.
+    pub(crate) fn same_scaffold(&self, other: &Self) -> bool {
+        self.struct_index == other.struct_index
+            && self.classic_struct_header.is_none()
+            && other.classic_struct_header.is_none()
+            && self.sub_chunks.len() == other.sub_chunks.len()
+            && self.sub_chunks.iter().zip(other.sub_chunks.iter()).all(|(a, b)| {
+                a.field_index.is_some()
+                    && a.field_index == b.field_index
+                    && match (&a.content, &b.content) {
+                        (TagSubChunkContent::Struct(a), TagSubChunkContent::Struct(b)) => a.same_scaffold(b),
+                        (TagSubChunkContent::Array(a), TagSubChunkContent::Array(b)) => {
+                            a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.same_scaffold(b))
+                        }
+                        _ => false,
+                    }
+            })
     }
 
     /// Parse a `tgst` chunk.
@@ -682,7 +715,7 @@ impl TagStructData {
                         flags: 0,
                         raw_data: Vec::new(),
                         endian,
-                        elements: Vec::new(),
+                        elements: TagBlockElements::default(),
                         classic_block_header: None,
                         classic_structural_dirty: false,
                         classic_trailing: None,
@@ -1327,9 +1360,10 @@ pub(crate) struct TagBlockData {
     /// parent's.
     pub(crate) endian: Endian,
     /// Per-element struct trees. Each element's raw bytes live in
-    /// `raw_data` at index `i * element_size`. Simple-block elements
-    /// have empty `sub_chunks`.
-    pub(crate) elements: Vec<TagStructData>,
+    /// `raw_data` at index `i * element_size`. A simple block read from
+    /// disk shares one tree among all its elements; see
+    /// [`TagBlockElements`].
+    pub(crate) elements: TagBlockElements,
     /// Classic **Halo 2** only: the 16-byte block header (`4cc +
     /// version + count + size`) that precedes this block's elements on
     /// disk. `None` for MCC and Halo CE (whose blocks are headerless).
@@ -1350,6 +1384,242 @@ pub(crate) struct TagBlockData {
     /// blob is preserved verbatim so read→write stays byte-exact. `None`
     /// everywhere else.
     pub(crate) classic_trailing: Option<Vec<u8>>,
+}
+
+/// The struct trees of a block's elements.
+///
+/// Most elements of a large tag carry nothing a tree could differ by: a
+/// simple block (`flags` bit 0) has no `tgst` on disk at all, and its
+/// elements' trees are only the scaffolding [`TagStructData::new_default`]
+/// builds for their inline structs and arrays. Such a block holds that
+/// scaffolding once, as `Uniform`, rather than once per element — on a large
+/// structure bsp that was a quarter of the heap. Every element still reads as
+/// a [`TagStructData`] of its own through [`Self::get`], [`Self::iter`] and
+/// indexing.
+///
+/// `Uniform` keeps the invariant that every element's tree equals
+/// `scaffold`: an element joins it only when [`TagStructData::same_scaffold`]
+/// says it is the same tree, and anything else turns the block into `Tree`
+/// first. Mutable access hands out the shared scaffold. That is sound because
+/// a scaffold holds no payload — no leaf chunk, block, resource or
+/// placeholder — so its layout gives it nothing an edit can reach but the
+/// element's bytes, which live in `raw_data`, and because a simple block's
+/// trees are never written (`TagBlockData::write` emits only its bytes).
+#[derive(Debug, Clone)]
+pub(crate) enum TagBlockElements {
+    /// One tree per element.
+    Tree(Vec<TagStructData>),
+    /// `count` elements, every one of them `scaffold`.
+    Uniform { count: usize, scaffold: Box<TagStructData> },
+}
+
+impl Default for TagBlockElements {
+    fn default() -> Self {
+        Self::Tree(Vec::new())
+    }
+}
+
+impl From<Vec<TagStructData>> for TagBlockElements {
+    fn from(elements: Vec<TagStructData>) -> Self {
+        Self::Tree(elements)
+    }
+}
+
+impl std::ops::Index<usize> for TagBlockElements {
+    type Output = TagStructData;
+
+    fn index(&self, index: usize) -> &TagStructData {
+        match self {
+            Self::Tree(elements) => &elements[index],
+            Self::Uniform { count, scaffold } => {
+                assert!(index < *count, "element {index} of a block of {count}");
+                scaffold
+            }
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for TagBlockElements {
+    fn index_mut(&mut self, index: usize) -> &mut TagStructData {
+        match self {
+            Self::Tree(elements) => &mut elements[index],
+            Self::Uniform { count, scaffold } => {
+                assert!(index < *count, "element {index} of a block of {count}");
+                scaffold
+            }
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a TagBlockElements {
+    type Item = &'a TagStructData;
+    type IntoIter = TagBlockElementsIter<'a>;
+
+    fn into_iter(self) -> TagBlockElementsIter<'a> {
+        self.iter()
+    }
+}
+
+/// Every element's tree of a [`TagBlockElements`], in order.
+#[derive(Clone)]
+pub(crate) struct TagBlockElementsIter<'a> {
+    elements: &'a TagBlockElements,
+    indices: std::ops::Range<usize>,
+}
+
+impl<'a> Iterator for TagBlockElementsIter<'a> {
+    type Item = &'a TagStructData;
+
+    fn next(&mut self) -> Option<&'a TagStructData> {
+        self.indices.next().map(|index| &self.elements[index])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.indices.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for TagBlockElementsIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.indices.next_back().map(|index| &self.elements[index])
+    }
+}
+
+impl ExactSizeIterator for TagBlockElementsIter<'_> {}
+
+impl TagBlockElements {
+    /// `count` elements whose trees are all `scaffold`: shared when the
+    /// scaffold holds no payload, one copy each otherwise.
+    pub(crate) fn repeat(scaffold: TagStructData, count: usize) -> Self {
+        if scaffold.is_scaffold_only() {
+            Self::Uniform { count, scaffold: Box::new(scaffold) }
+        } else {
+            Self::Tree(vec![scaffold; count])
+        }
+    }
+
+    /// How many elements the block has.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Tree(elements) => elements.len(),
+            Self::Uniform { count, .. } => *count,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&TagStructData> {
+        (index < self.len()).then(|| &self[index])
+    }
+
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut TagStructData> {
+        (index < self.len()).then(|| &mut self[index])
+    }
+
+    pub(crate) fn first(&self) -> Option<&TagStructData> {
+        self.get(0)
+    }
+
+    pub(crate) fn first_mut(&mut self) -> Option<&mut TagStructData> {
+        self.get_mut(0)
+    }
+
+    pub(crate) fn last_mut(&mut self) -> Option<&mut TagStructData> {
+        let last = self.len().checked_sub(1)?;
+        self.get_mut(last)
+    }
+
+    /// Every element's tree, in order (a uniform block's shared one, once per
+    /// element).
+    pub(crate) fn iter(&self) -> TagBlockElementsIter<'_> {
+        TagBlockElementsIter { elements: self, indices: 0..self.len() }
+    }
+
+    /// The trees as stored, to change: one per element, or the one a uniform
+    /// block's elements share. For walks that visit every distinct tree once.
+    pub(crate) fn stored_mut(&mut self) -> &mut [TagStructData] {
+        match self {
+            Self::Tree(elements) => elements,
+            Self::Uniform { scaffold, .. } => std::slice::from_mut(&mut **scaffold),
+        }
+    }
+
+    /// The same elements with every stored tree mapped through `map`; a
+    /// uniform block stays uniform.
+    pub(crate) fn try_map<E>(
+        &self,
+        mut map: impl FnMut(&TagStructData) -> Result<TagStructData, E>,
+    ) -> Result<Self, E> {
+        Ok(match self {
+            Self::Tree(elements) => Self::Tree(elements.iter().map(map).collect::<Result<_, _>>()?),
+            Self::Uniform { count, scaffold } => Self::Uniform { count: *count, scaffold: Box::new(map(scaffold)?) },
+        })
+    }
+
+    /// One tree per element from here on.
+    fn tree(&mut self) -> &mut Vec<TagStructData> {
+        if let Self::Uniform { count, scaffold } = self {
+            *self = Self::Tree(vec![(**scaffold).clone(); *count]);
+        }
+        match self {
+            Self::Tree(elements) => elements,
+            Self::Uniform { .. } => unreachable!("made a tree above"),
+        }
+    }
+
+    /// Insert `element` at `index`, shifting later elements right.
+    pub(crate) fn insert(&mut self, index: usize, element: TagStructData) {
+        match self {
+            Self::Uniform { count, scaffold } if index <= *count && scaffold.same_scaffold(&element) => *count += 1,
+            _ => self.tree().insert(index, element),
+        }
+    }
+
+    pub(crate) fn push(&mut self, element: TagStructData) {
+        self.insert(self.len(), element);
+    }
+
+    /// Remove the element at `index`. Panics if out of range.
+    pub(crate) fn remove(&mut self, index: usize) {
+        match self {
+            Self::Tree(elements) => {
+                elements.remove(index);
+            }
+            Self::Uniform { count, .. } => {
+                assert!(index < *count, "removing element {index} of a block of {count}");
+                *count -= 1;
+            }
+        }
+    }
+
+    /// Swap elements `i` and `j`. Panics if either is out of range.
+    pub(crate) fn swap(&mut self, i: usize, j: usize) {
+        match self {
+            Self::Tree(elements) => elements.swap(i, j),
+            Self::Uniform { count, .. } => assert!(i < *count && j < *count, "swapping {i} and {j} of {count}"),
+        }
+    }
+
+    /// Move the element at `from` to `to` (remove-then-insert order).
+    /// Panics if either is out of range.
+    pub(crate) fn move_element(&mut self, from: usize, to: usize) {
+        match self {
+            Self::Tree(elements) => {
+                let element = elements.remove(from);
+                elements.insert(to, element);
+            }
+            Self::Uniform { count, .. } => assert!(from < *count && to < *count, "moving {from} to {to} of {count}"),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Self::Tree(elements) => elements.clear(),
+            Self::Uniform { count, .. } => *count = 0,
+        }
+    }
 }
 
 impl TagBlockData {
@@ -1391,14 +1661,15 @@ impl TagBlockData {
             // Each element is at least a 12-byte tgst header.
             ensure_available(reader, block_element_count as u64 * 12, tag_block_end, "tgbl")?;
         }
-        let mut elements = Vec::new();
+        let mut elements = TagBlockElements::default();
 
         if complex {
             // Complex block: per-element tgst sub-chunks.
-            elements.reserve(block_element_count as usize);
+            let mut trees = Vec::with_capacity(block_element_count as usize);
             for _ in 0..block_element_count {
-                elements.push(TagStructData::read(layout, struct_layout, reader, endian, tag_block_end, depth, cache)?);
+                trees.push(TagStructData::read(layout, struct_layout, reader, endian, tag_block_end, depth, cache)?);
             }
+            elements = TagBlockElements::Tree(trees);
         } else {
             // Simple block: raw bytes only, no per-element tgst on disk.
             // Even so, container fields (Array, Struct, ...) still need
@@ -1406,8 +1677,8 @@ impl TagBlockData {
             // — those entries don't consume any disk bytes since their
             // payload is fully fixed-size and lives inline in raw_data.
             // Going through new_default builds that scaffolding. Every element
-            // gets the same one, so walk the fields once and copy it — per
-            // element, the walk was the most expensive thing a read did.
+            // gets the same one, so walk the fields once and share it (see
+            // `TagBlockElements`).
             if block_element_count > 0 {
                 let scaffold = cache.empty_default(layout, struct_layout.index as usize, endian).clone();
                 // These elements are built, not read, so their bytes do not
@@ -1419,7 +1690,7 @@ impl TagBlockData {
                 if instances > budget {
                     return Err(TagReadError::SizeExceedsInput { chunk: "tgbl", size: instances, available: budget });
                 }
-                elements.resize(block_element_count as usize, scaffold);
+                elements = TagBlockElements::repeat(scaffold, block_element_count as usize);
             }
         }
 
@@ -1446,7 +1717,7 @@ impl TagBlockData {
         out.extend_from_slice(&self.raw_data);
 
         if (self.flags & 1) == 0 {
-            for element in &self.elements {
+            for element in self.elements.iter() {
                 element.write(layout, out)?;
             }
         }
@@ -1565,8 +1836,7 @@ impl TagBlockData {
         let size = self.element_size(layout);
         move_element_bytes(&mut self.raw_data, from, to, size);
 
-        let elem = self.elements.remove(from);
-        self.elements.insert(to, elem);
+        self.elements.move_element(from, to);
     }
 
     /// Remove all elements.
@@ -1616,7 +1886,8 @@ impl TagBlockData {
                 layout,
                 block_layout.struct_index as usize,
                 endian,
-            )],
+            )]
+            .into(),
             classic_block_header: None,
             classic_structural_dirty: false,
             classic_trailing: None,
@@ -2087,6 +2358,64 @@ mod field_name_match_tests {
 }
 
 #[cfg(test)]
+mod uniform_element_tests {
+    use super::{TagBlockElements, TagStructData, TagSubChunkContent};
+    use crate::io::Endian;
+    use crate::layout::TagLayout;
+
+    /// A scaffold-only struct with an array in it, and a struct whose tree
+    /// carries a payload (a tag reference), from the Halo 3 bsp schema.
+    fn trees() -> (TagStructData, TagStructData) {
+        let layout =
+            TagLayout::from_json(crate::test_kits::definition("halo3_mcc/scenario_structure_bsp.json")).unwrap();
+        let build = |index| TagStructData::new_default(&layout, index, Endian::Le);
+        let scaffold = (0..layout.struct_layouts.len())
+            .map(build)
+            .find(|tree| {
+                tree.is_scaffold_only()
+                    && tree.sub_chunks.iter().any(|entry| matches!(entry.content, TagSubChunkContent::Array(_)))
+            })
+            .expect("a struct of only arrays and primitives");
+        let payload = (0..layout.struct_layouts.len())
+            .map(build)
+            .find(|tree| tree.sub_chunks.iter().any(|entry| matches!(entry.content, TagSubChunkContent::TagReference(_))))
+            .expect("a struct with a tag reference");
+        (scaffold, payload)
+    }
+
+    #[test]
+    fn a_scaffold_only_block_shares_one_tree_until_an_element_differs() {
+        let (scaffold, payload) = trees();
+        assert!(!payload.is_scaffold_only());
+        assert!(!scaffold.same_scaffold(&payload));
+        assert!(scaffold.same_scaffold(&scaffold.clone()));
+
+        let mut elements = TagBlockElements::repeat(scaffold.clone(), 3);
+        assert!(matches!(elements, TagBlockElements::Uniform { count: 3, .. }));
+        elements.push(scaffold.clone());
+        elements.insert(0, scaffold.clone());
+        elements.remove(4);
+        elements.swap(0, 2);
+        elements.move_element(3, 1);
+        assert!(matches!(elements, TagBlockElements::Uniform { count: 4, .. }));
+        assert_eq!(elements.iter().len(), 4);
+        assert!(elements.get(4).is_none());
+        assert!(elements.iter().all(|tree| tree.same_scaffold(&scaffold)));
+
+        // An element with anything of its own makes the block one tree each,
+        // keeping every element where it was.
+        elements.insert(2, payload.clone());
+        let TagBlockElements::Tree(trees) = &elements else { panic!("still uniform") };
+        assert_eq!(trees.len(), 5);
+        assert!(!trees[2].is_scaffold_only());
+        assert!([0, 1, 3, 4].iter().all(|&i| trees[i].same_scaffold(&scaffold)));
+
+        // A payload never shares.
+        assert!(matches!(TagBlockElements::repeat(payload, 2), TagBlockElements::Tree(trees) if trees.len() == 2));
+    }
+}
+
+#[cfg(test)]
 mod dirty_tests {
     use super::{TagBlockData, TagStructData};
     use crate::io::Endian;
@@ -2116,7 +2445,7 @@ mod dirty_tests {
             flags: 0,
             raw_data: vec![0; active_size],
             endian: Endian::Le,
-            elements: vec![TagStructData::new_default(&layout, active_struct_index, Endian::Le)],
+            elements: vec![TagStructData::new_default(&layout, active_struct_index, Endian::Le)].into(),
             classic_block_header: Some(vec![0; 16]),
             classic_structural_dirty: false,
             classic_trailing: None,
@@ -2151,7 +2480,7 @@ mod dirty_tests {
             flags: 0,
             raw_data: Vec::new(),
             endian: Endian::Le,
-            elements: Vec::new(),
+            elements: Default::default(),
             classic_block_header: None,
             classic_structural_dirty: false,
             classic_trailing: None,
