@@ -318,9 +318,15 @@ impl SurfaceDef {
 
 /// Where a level's bytes start inside the buffer that holds them.
 ///
-/// TagTool's `GetXboxBitmapLevelOffset`. The shape is a running sum over the
-/// levels before this one, each rounded up to a 4KB page, multiplied by however
-/// many layers the image stacks. Two details carry the weight:
+/// TagTool's `GetXboxBitmapLevelOffset`, checked against the Xbox 360 XG
+/// (`XGGetMipLevelOffset`, statically linked in `halo3_cache_debug.xex` at
+/// 0x831ECF80, run in an emulator). The shape is a running sum over the levels
+/// before this one: each level is one layer rounded up to a 4KB page, times
+/// the layers a mip level stacks ([`SurfaceDef::array_stride`]: six faces, or
+/// an array's layers rounded up to four). The base level in a single buffer
+/// stacks only the image's own layers (an array of three takes three pages,
+/// not four). A flat array's layer is not also multiplied by its depth: that
+/// counted the layers twice. Two details carry the weight:
 ///
 /// - The sum stops as soon as a level's smaller side reaches 16 texels, because
 ///   from there down the chain shares one tile and is addressed by
@@ -351,6 +357,7 @@ pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res
     }
 
     let array_stride = u64::from(def.array_stride());
+    let base_layers = u64::from(def.layer_count());
     let mut offset = 0u64;
     for i in 0..level {
         let level_width = super::format::mip_extent(def.width, i);
@@ -366,13 +373,13 @@ pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res
             break;
         }
         let layer_size = layer_bytes(aligned_width, aligned_height)?;
-        let depth = u64::from(aligned_depth);
         let level_size = if def.texture_type == TextureType::Volume {
-            page(depth.checked_mul(layer_size)?)?
+            page(u64::from(aligned_depth).checked_mul(layer_size)?)?
         } else {
-            depth.checked_mul(page(layer_size)?)?
+            page(layer_size)?
         };
-        offset = offset.checked_add(array_stride.checked_mul(level_size)?)?;
+        let layers = if i == 0 { base_layers } else { array_stride };
+        offset = offset.checked_add(layers.checked_mul(level_size)?)?;
     }
 
     // The loop above covers every layer of every earlier level; this steps into
@@ -685,5 +692,103 @@ mod tests {
         def.bits_per_pixel = 128;
         assert_eq!(level_offset(&def, 1, 0, false), None);
         assert_eq!(level_offset(&dxt1(64, 64, 0), 0, 0, false), Some(0));
+    }
+
+    fn surface(width: u32, height: u32, bits_per_pixel: u32, block: u32, levels: u32) -> SurfaceDef {
+        SurfaceDef { bits_per_pixel, block_width: block, block_height: block, ..dxt1(width, height, levels - 1) }
+    }
+
+    /// XG's offset of every level (level 0 from the base buffer, the rest from
+    /// the mip buffer) includes the level's byte offset inside the shared tail
+    /// tile, under a page in every case here; the tile base is that rounded
+    /// down to a page. Checks [`level_offset`] against the tile base and
+    /// [`mip_tail_offset`] against XG's tail coordinates (in blocks).
+    fn assert_matches_xg(def: &SurfaceDef, layer: u32, xg: &[(u32, (u32, u32))], case: &str) {
+        assert_eq!(xg.len() as u32, def.level_count(), "{case}");
+        for (level, &(offset, coords)) in xg.iter().enumerate() {
+            let level = level as u32;
+            assert_eq!(level_offset(def, layer, level, level >= 1), Some(offset & !0xFFF), "{case} layer {layer} level {level}");
+            assert_eq!(mip_tail_offset(def, level), coords, "{case} level {level}");
+        }
+    }
+
+    /// Golden values from the Xbox 360 XG in `halo3_cache_debug.xex`
+    /// (`XGAddress2DTiledOffset` 0x8241CFA0), run in an emulator.
+    #[test]
+    fn tiled_offsets_match_the_xbox_360_xg() {
+        for (x, y, width, pitch, expected) in [
+            (0, 0, 64, 8, 0), (1, 0, 64, 8, 1), (0, 1, 64, 8, 2), (5, 9, 64, 8, 563), (31, 31, 64, 8, 1007),
+            (32, 0, 64, 8, 1024), (40, 37, 64, 16, 3333), (7, 3, 128, 4, 79), (100, 50, 128, 4, 7752),
+        ] {
+            assert_eq!(xg_address_2d_tiled_offset(x, y, width, pitch), expected, "({x}, {y}, {width}, {pitch})");
+        }
+    }
+
+    /// Golden level offsets and tail coordinates from the Xbox 360 XG
+    /// (`XGSetTextureHeader` 0x831E6850, `XGGetMipLevelOffset` 0x831ECF80,
+    /// `GetMipTailLevelOffsetCoords` 0x831EDAC0 in `halo3_cache_debug.xex`),
+    /// with the mips in their own buffer.
+    #[test]
+    fn level_offsets_match_the_xbox_360_xg() {
+        let z = (0, 0);
+        assert_matches_xg(&surface(256, 256, 4, 4, 9), 0, &[
+            (0, z), (0, z), (0x2000, z), (0x4000, z), (0x6020, (4, 0)), (0x6010, (2, 0)), (0x6008, (1, 0)),
+            (0x6200, (0, 2)), (0x6100, (0, 1)),
+        ], "DXT1 256x256");
+        assert_matches_xg(&surface(512, 128, 8, 4, 10), 0, &[
+            (0, z), (0, z), (0x8000, z), (0xC800, (0, 4)), (0xC400, (0, 2)), (0xC200, (0, 1)), (0xC080, (8, 0)),
+            (0xC040, (4, 0)), (0xC020, (2, 0)), (0xC010, (1, 0)),
+        ], "DXT5 512x128");
+        assert_matches_xg(&surface(128, 128, 8, 4, 8), 0, &[
+            (0, z), (0, z), (0x4000, z), (0x8040, (4, 0)), (0x8020, (2, 0)), (0x8010, (1, 0)), (0x8400, (0, 2)),
+            (0x8200, (0, 1)),
+        ], "DXN 128x128");
+        assert_matches_xg(&surface(64, 64, 32, 1, 7), 0, &[
+            (0, z), (0, z), (0x1040, (16, 0)), (0x1020, (8, 0)), (0x1010, (4, 0)), (0x1400, (0, 8)), (0x1200, (0, 4)),
+        ], "A8R8G8B8 64x64");
+        assert_matches_xg(&surface(640, 480, 4, 4, 10), 0, &[
+            (0, z), (0, z), (0x10000, z), (0x14000, z), (0x16000, z), (0x18400, (0, 4)), (0x18200, (0, 2)),
+            (0x18100, (0, 1)), (0x18020, (4, 0)), (0x18010, (2, 0)),
+        ], "DXT1 640x480");
+        // Every level packed into the base buffer's one tile.
+        assert_matches_xg(&surface(16, 16, 4, 4, 5), 0, &[
+            (0x20, (4, 0)), (0x10, (2, 0)), (0x8, (1, 0)), (0x200, (0, 2)), (0x100, (0, 1)),
+        ], "DXT1 16x16");
+    }
+
+    /// A cube's face adds a whole level-0 face at level 0 and one page at
+    /// every level after it (XG `XGSetCubeTextureHeader` 0x831E6BC8).
+    #[test]
+    fn cube_level_offsets_match_the_xbox_360_xg() {
+        let cube = SurfaceDef { texture_type: TextureType::CubeMap, ..surface(64, 64, 32, 1, 7) };
+        for face in 0..6 {
+            let xg = [(0, (0, 0)), (0, (0, 0)), (0x6040, (16, 0)), (0x6020, (8, 0)), (0x6010, (4, 0)), (0x6400, (0, 8)), (0x6200, (0, 4))];
+            for (level, &(offset, coords)) in xg.iter().enumerate() {
+                let level = level as u32;
+                let step = if level == 0 { 0x4000 } else { 0x1000 };
+                let expected = (offset + face * step) & !0xFFF;
+                assert_eq!(level_offset(&cube, face, level, level >= 1), Some(expected), "face {face} level {level}");
+                assert_eq!(mip_tail_offset(&cube, level), coords, "level {level}");
+            }
+        }
+    }
+
+    /// E06-14: a flat array advances each mip level by its layers rounded up
+    /// to four, times one layer's page, and does not count the layers twice
+    /// (XG `XGSetArrayTextureHeader` 0x831E6DE0: DXT1 128x128 x3, L2 at
+    /// 0x8000, where the layers counted twice gave 0x18000). In one buffer the
+    /// base level takes the three layers' pages (XG's base size 0x6000).
+    #[test]
+    fn array_level_offsets_match_the_xbox_360_xg() {
+        let array = SurfaceDef { depth: 3, ..surface(128, 128, 4, 4, 8) };
+        for layer in 0..3 {
+            let xg = [
+                (0, (0, 0)), (0, (0, 0)), (0x8000, (0, 0)), (0x10020, (4, 0)), (0x10010, (2, 0)), (0x10008, (1, 0)),
+                (0x10200, (0, 2)), (0x10100, (0, 1)),
+            ]
+            .map(|(offset, coords)| (offset + layer * 0x2000, coords));
+            assert_matches_xg(&array, layer, &xg, "DXT1 128x128 x3");
+        }
+        assert_eq!(level_offset(&array, 0, 1, false), Some(0x6000));
     }
 }
