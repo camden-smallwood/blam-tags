@@ -1,7 +1,7 @@
 // Ported from trumank/retoc (MIT)
 //! Minimal UE5 core types needed by the Zen package + container-header content
 //! serialization ported from retoc. Only the small newtypes and enums that
-//! `zen.rs` / `container_header.rs` reference are included here; the full
+//! `zen.rs` / `container/header.rs` reference are included here; the full
 //! IoStore `Toc`/`FIoChunkId`/reader/writer machinery lives in this crate's own
 //! `iostore` module and is intentionally NOT ported.
 

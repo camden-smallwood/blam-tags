@@ -3,9 +3,9 @@
 //! `FStaticMeshLODResources` only keeps a coarse fallback). Campaign Evolved is
 //! UE 5.5.4, so this targets the 5.5 layout.
 //!
-//! Ported from CUE4Parse's Nanite reader. This file holds the low-level
-//! bit-stream primitives every stage builds on; the page/cluster structures and
-//! the decode pipeline layer on top.
+//! Ported from CUE4Parse's Nanite reader. This file holds the whole 5.5 decode:
+//! the low-level bit-stream primitives, the page and cluster structures, and
+//! the pipeline that assembles a mesh, ending in [`decode_nanite`].
 //!
 //! Nanite geometry is a DAG of *pages* → *clusters*; each cluster holds up to
 //! 256 triangles as bit-packed, delta-encoded, quantized vertex streams (an
@@ -28,9 +28,22 @@ pub fn get_bits(value: u32, num_bits: u32, offset: u32) -> u32 {
 }
 
 /// Sign-extend the low `bit_length` bits of `value` to a signed `i32`.
+///
+/// Shifts wrap mod 32 as HLSL's do, so a `bit_length` of 0 returns the value
+/// unchanged instead of panicking in debug builds and wrapping in release.
 #[inline]
 pub fn uint_to_int(value: u32, bit_length: u32) -> i32 {
-    ((value << (32 - bit_length)) as i32) >> (32 - bit_length)
+    let shift = 32u32.wrapping_sub(bit_length);
+    (value.wrapping_shl(shift) as i32).wrapping_shr(shift)
+}
+
+/// A mask of the low `bits` bits as an `i32`, as `(1 << bits) - 1`.
+///
+/// Computed in 64 bits so 31 and 32 give `0x7fff_ffff` and `-1` rather than
+/// overflowing `i32`; widths past 64 come from corrupt data and give `-1`.
+#[inline]
+fn low_bit_mask(bits: u32) -> i32 {
+    1u64.checked_shl(bits).unwrap_or(0).wrapping_sub(1) as i32
 }
 
 /// `BitFieldExtractS32`.
@@ -91,7 +104,9 @@ pub fn unpack_byte3(v: u32) -> u32 {
 }
 
 /// `2^-i` via direct float exponent manipulation — the quantization scale table
-/// (`PrecisionScales`). Valid for `i` in `[-32, 32]`.
+/// (`PrecisionScales`). Callers pass a cluster's position precision, a 6-bit
+/// field plus `MIN_POSITION_PRECISION`, so `-20..=43`; the result stays a normal
+/// float for any `i < 127`.
 #[inline]
 pub fn precision_scale(i: i32) -> f32 {
     // 1.0f bits (0x3F80_0000) minus (i << 23), reinterpreted as f32.
@@ -341,6 +356,11 @@ pub const MIN_POSITION_PRECISION: i32 = -20;
 /// uint4 rows per packed cluster header.
 pub const NUM_PACKED_CLUSTER_FLOAT4S: usize = 8;
 pub const GPU_PAGE_HEADER_SIZE: usize = 16;
+/// `NANITE_MAX_CLUSTER_VERTICES`.
+const MAX_CLUSTER_VERTICES: u32 = 256;
+/// `NANITE_MAX_CLUSTER_TRIANGLES`.
+const MAX_CLUSTER_TRIANGLES: u32 = 128;
+
 /// `NANITE_MAX_CLUSTERS_PER_PAGE_BITS` (5.4+).
 pub const MAX_CLUSTERS_PER_PAGE_BITS: u32 = 8;
 pub const VERTEX_COLOR_MODE_VARIABLE: u32 = 1;
@@ -485,7 +505,15 @@ impl Page {
         let cluster_origin = gpu_header_offset + GPU_PAGE_HEADER_SIZE;
         let mut clusters = Vec::with_capacity(num_clusters as usize);
         for i in 0..num_clusters {
-            clusters.push(parse_cluster(data, cluster_origin, i, num_clusters));
+            let cluster = parse_cluster(data, cluster_origin, i, num_clusters);
+            // The fields have room for more than a cluster may hold, and the
+            // decoders index fixed-size per-cluster masks by them, so a page
+            // with a cluster past the limits (a misplaced offset, or corrupt
+            // data) is not a page.
+            if cluster.num_verts > MAX_CLUSTER_VERTICES || cluster.num_tris > MAX_CLUSTER_TRIANGLES {
+                return None;
+            }
+            clusters.push(cluster);
         }
 
         Some(Page {
@@ -663,7 +691,8 @@ pub struct DecodedVertex {
 }
 
 /// A decoded cluster: triangles + vertices (ref vertices are `None` until
-/// `resolve_page_references` runs).
+/// `DecodedPage::resolve_same_page` or the cross-page pass in
+/// [`decode_nanite`] fills them).
 pub struct DecodedCluster {
     pub tri_indices: Vec<[u32; 3]>,
     pub vertices: Vec<Option<DecodedVertex>>,
@@ -754,7 +783,7 @@ impl Cluster {
                 z = next_vertex;
             }
         } else {
-            let prev_bit_index = bit_index - 1;
+            let prev_bit_index = bit_index.wrapping_sub(1);
             let is_prev_start = get_bits_as_signed(s_mask, 1, prev_bit_index);
             let is_prev_head_ref = get_bits_as_signed(head_ref_vertex_mask, 1, prev_bit_index);
             let num_prev_new_in_tri = is_prev_start
@@ -770,7 +799,7 @@ impl Cluster {
             let found_bit_index = first_bit_high(search_mask & prev_bits_mask);
             let is_found_case_s = get_bits_as_signed(s_mask, 1, found_bit_index);
 
-            let found_prev_bits_mask = (1u32 << found_bit_index).wrapping_sub(1);
+            let found_prev_bits_mask = 1u32.wrapping_shl(found_bit_index).wrapping_sub(1);
             let found_cur_ref = (((sl_mask & found_prev_bits_mask).count_ones() << 1)
                 + (w_mask & found_prev_bits_mask).count_ones())
                 as i32;
@@ -817,7 +846,8 @@ impl Cluster {
 
     /// Decode this cluster's geometry (5.4+/5.5 path): triangle indices, the
     /// ref/non-ref vertex classification, and all non-ref vertices. Ref
-    /// vertices are left `None` for `resolve_page_references`.
+    /// vertices are left `None` for the same-page and cross-page resolution
+    /// passes.
     pub fn decode(&self, data: &[u8], page: &Page, cluster_index: u32) -> DecodedCluster {
         let cdh = page.cluster_disk_headers[cluster_index as usize];
 
@@ -907,9 +937,9 @@ impl Cluster {
         let position_off = base(0);
         let position_bytes = self.pos_bits[0].max(self.pos_bits[1]).max(self.pos_bits[2]).div_ceil(8);
         let position_mask = [
-            (1i64 << self.pos_bits[0]) as i32 - 1,
-            (1i64 << self.pos_bits[1]) as i32 - 1,
-            (1i64 << self.pos_bits[2]) as i32 - 1,
+            low_bit_mask(self.pos_bits[0]),
+            low_bit_mask(self.pos_bits[1]),
+            low_bit_mask(self.pos_bits[2]),
             0,
         ];
         let mut prev_position = [
@@ -926,7 +956,7 @@ impl Cluster {
             position_off[2] + acc[2],
         ];
         let normal_bytes = self.normal_precision.div_ceil(8);
-        let normal_mask = [(1i64 << self.normal_precision) as i32 - 1; 4];
+        let normal_mask = [low_bit_mask(self.normal_precision); 4];
         let mut prev_normal = [0i32; 4];
         add(&mut acc, low_mid_high_increment(normal_bytes, 2 * num_non_ref));
 
@@ -942,10 +972,10 @@ impl Cluster {
             position_off[2] + acc[2],
         ];
         let color_mask = [
-            (1i64 << self.color_component_bits[0]) as i32 - 1,
-            (1i64 << self.color_component_bits[1]) as i32 - 1,
-            (1i64 << self.color_component_bits[2]) as i32 - 1,
-            (1i64 << self.color_component_bits[3]) as i32 - 1,
+            low_bit_mask(self.color_component_bits[0] as u32),
+            low_bit_mask(self.color_component_bits[1] as u32),
+            low_bit_mask(self.color_component_bits[2] as u32),
+            low_bit_mask(self.color_component_bits[3] as u32),
         ];
         let mut prev_color = [0i32; 4];
         let color_variable = self.color_mode == VERTEX_COLOR_MODE_VARIABLE;
@@ -963,8 +993,8 @@ impl Cluster {
                 position_off[2] + acc[2],
             ];
             uv_masks[i] = [
-                (1i64 << uv_ranges[i].num_bits[0]) as i32 - 1,
-                (1i64 << uv_ranges[i].num_bits[1]) as i32 - 1,
+                low_bit_mask(uv_ranges[i].num_bits[0]),
+                low_bit_mask(uv_ranges[i].num_bits[1]),
                 0,
                 0,
             ];
@@ -1103,7 +1133,8 @@ impl Page {
 }
 
 /// A page decoded to geometry, plus the per-cluster ref pointers (same-page
-/// refs already resolved; cross-page refs pending `resolve_cross_page`).
+/// refs already resolved; cross-page refs pending the pass in
+/// [`decode_nanite`]).
 pub struct DecodedPage {
     pub clusters: Vec<DecodedCluster>,
     pub refs: Vec<Vec<VertexRef>>,
@@ -1227,6 +1258,11 @@ impl NaniteResources {
     }
 
     fn parse_from_root(b: &[u8], c: usize, root_len: usize) -> Option<NaniteResources> {
+        // Where a table of `n` entries of `stride` bytes at `at` ends, when it
+        // fits in what is left of `b`.
+        let table = |at: usize, n: i32, stride: usize| {
+            crate::io::slice::table_end(at, n as usize, stride, b.len()).ok()
+        };
         let root_data_offset = c + 4;
         let mut o = root_data_offset + root_len;
 
@@ -1236,6 +1272,10 @@ impl NaniteResources {
             return None;
         }
         o += 4;
+        // Bounded by the bytes actually left: a false candidate's zero-filled
+        // reads would otherwise build these tables before the final
+        // plausibility check threw them away.
+        table(o, n, 20)?;
         let mut streaming_states = Vec::with_capacity(n as usize);
         for _ in 0..n {
             streaming_states.push(StreamingState {
@@ -1252,19 +1292,20 @@ impl NaniteResources {
         if !(0..=1_000_000).contains(&n) {
             return None;
         }
-        o += 4 + n as usize * 208;
+        o = table(o + 4, n, 208)?;
         // HierarchyRootOffsets: i32 count + 4 bytes each.
         let n = i32at(b, o)?;
         if !(0..=1_000_000).contains(&n) {
             return None;
         }
-        o += 4 + n as usize * 4;
+        o = table(o + 4, n, 4)?;
         // PageDependencies: i32 count + u32 each.
         let n = i32at(b, o)?;
         if !(0..=10_000_000).contains(&n) {
             return None;
         }
         o += 4;
+        table(o, n, 4)?;
         let mut page_dependencies = Vec::with_capacity(n as usize);
         for _ in 0..n {
             page_dependencies.push(read_u32(b, o));
@@ -1275,7 +1316,7 @@ impl NaniteResources {
         if !(0..=10_000_000).contains(&n) {
             return None;
         }
-        o += 4 + n as usize * 2;
+        o = table(o + 4, n, 2)?;
 
         let num_root_pages = i32at(b, o)?;
         let position_precision = i32at(b, o + 4)?;
@@ -1323,6 +1364,10 @@ pub struct NaniteMesh {
     /// Triangles as position-index triples.
     pub triangles: Vec<[u32; 3]>,
     pub unresolved_vertices: usize,
+    /// Pages that did not parse, whose geometry is therefore missing from
+    /// `triangles`. A leaf page is referenced by nothing, so its loss shows up
+    /// in no vertex count; a complete mesh needs this at zero as well.
+    pub missing_pages: usize,
 }
 
 /// Decode a whole Nanite mesh: every page (root inline + streaming from the
@@ -1350,9 +1395,10 @@ pub fn decode_nanite(uasset: &[u8], ubulk: &[u8], res: &NaniteResources) -> Nani
     for _ in 0..32 {
         let mut changed = false;
         for pi in 0..pages.len() {
-            let (deps_start, n_clusters) = match &pages[pi] {
+            let (deps_start, deps_num, n_clusters) = match &pages[pi] {
                 Some(b) => (
                     res.streaming_states[pi].deps_start as usize,
+                    res.streaming_states[pi].deps_num as usize,
                     b.decoded.clusters.len(),
                 ),
                 None => continue,
@@ -1369,6 +1415,12 @@ pub fn decode_nanite(uasset: &[u8], ubulk: &[u8], res: &NaniteResources) -> Nani
                         [vr.dest as usize]
                         .is_some()
                     {
+                        continue;
+                    }
+                    // A parent past this page's own dependency list would
+                    // index into the next page's and copy a wrong vertex; it
+                    // stays unresolved instead.
+                    if vr.parent_page_index as usize > deps_num {
                         continue;
                     }
                     let dep_idx = deps_start + (vr.parent_page_index - 1) as usize;
@@ -1402,7 +1454,10 @@ pub fn decode_nanite(uasset: &[u8], ubulk: &[u8], res: &NaniteResources) -> Nani
     }
 
     // 3. Assemble the FULL_LEAF clusters (finest complete cut of the DAG).
-    let mut mesh = NaniteMesh::default();
+    let mut mesh = NaniteMesh {
+        missing_pages: pages.iter().filter(|page| page.is_none()).count(),
+        ..NaniteMesh::default()
+    };
     for bundle in pages.iter().flatten() {
         for (ci, cl) in bundle.page.clusters.iter().enumerate() {
             if cl.flags & CLUSTER_FLAG_FULL_LEAF == 0 {
@@ -1508,5 +1563,17 @@ mod tests {
     fn unaligned_dword_before_the_buffer_reads_zero() {
         let data = [0xFFu8; 8];
         assert_eq!(read_unaligned_dword(&data, 0, -64), 0);
+    }
+
+    #[test]
+    fn bit_helpers_wrap_like_hlsl_at_the_edges_instead_of_overflowing() {
+        // A zero-width sign extension shifts by 32, which HLSL takes mod 32.
+        assert_eq!(uint_to_int(5, 0), 5);
+        assert_eq!(uint_to_int(0xffff_ffff, 32), -1);
+        // A 31-bit field's mask overflowed i32 when built as `(1 << 31) - 1`.
+        assert_eq!(low_bit_mask(31), 0x7fff_ffff);
+        assert_eq!(low_bit_mask(32), -1);
+        assert_eq!(low_bit_mask(5), 31);
+        assert_eq!(low_bit_mask(0), 0);
     }
 }

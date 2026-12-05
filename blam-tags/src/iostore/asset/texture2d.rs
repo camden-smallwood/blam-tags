@@ -6,6 +6,7 @@
 //! replaces the stored compressed bytes, so package round trips remain lossless.
 
 use anyhow::{Context, Result, bail};
+use crate::bitmap::decode::bias_signed;
 use crate::math::{clamp_unit_to_u8, half_to_f32};
 
 use crate::iostore::object::tail_models::{
@@ -768,8 +769,10 @@ fn decode_pixel_format(format: &str, width: u32, height: u32, input: &[u8]) -> R
         "PF_DXT5" | "PF_BC3" => decode_blocks(width, height, input, 16, |block, out| {
             bcdec_rs::bc3(block, out, 16)
         }),
-        "PF_BC4" | "PF_BC4_SNORM" => decode_single_channel_blocks(width, height, input, false),
-        "PF_BC5" | "PF_BC5_SNORM" => decode_bc5(width, height, input),
+        "PF_BC4" => decode_single_channel_blocks(width, height, input, false),
+        "PF_BC4_SNORM" => decode_single_channel_blocks(width, height, input, true),
+        "PF_BC5" => decode_bc5(width, height, input, false),
+        "PF_BC5_SNORM" => decode_bc5(width, height, input, true),
         "PF_BC7" => decode_blocks(width, height, input, 16, |block, out| {
             bcdec_rs::bc7(block, out, 16)
         }),
@@ -992,6 +995,13 @@ fn decode_single_channel_blocks(
             let block = block_y * blocks_x + block_x;
             decoded.fill(0);
             bcdec_rs::bc4(&input[block * 8..block * 8 + 8], &mut decoded, 4, signed);
+            if signed {
+                // Signed endpoints come back as two's-complement bytes, so
+                // shift them into the unsigned range the RGBA8 output uses.
+                for value in &mut decoded {
+                    *value = bias_signed(*value);
+                }
+            }
             copy_single_channel_block(width, height, block_x, block_y, &decoded, &mut out);
         }
     }
@@ -1025,7 +1035,7 @@ fn copy_single_channel_block(
     }
 }
 
-fn decode_bc5(width: u32, height: u32, input: &[u8]) -> Result<Vec<u8>> {
+fn decode_bc5(width: u32, height: u32, input: &[u8], signed: bool) -> Result<Vec<u8>> {
     let blocks_x = width.div_ceil(4) as usize;
     let blocks_y = height.div_ceil(4) as usize;
     let needed = blocks_x
@@ -1046,7 +1056,12 @@ fn decode_bc5(width: u32, height: u32, input: &[u8]) -> Result<Vec<u8>> {
         for block_x in 0..blocks_x {
             let block = block_y * blocks_x + block_x;
             decoded.fill(0);
-            bcdec_rs::bc5(&input[block * 16..block * 16 + 16], &mut decoded, 8, false);
+            bcdec_rs::bc5(&input[block * 16..block * 16 + 16], &mut decoded, 8, signed);
+            if signed {
+                for value in &mut decoded {
+                    *value = bias_signed(*value);
+                }
+            }
             for local_y in 0..4 {
                 let y = block_y * 4 + local_y;
                 if y >= height_usize {
@@ -2003,5 +2018,20 @@ mod tests {
         println!("pixel formats: {formats:?}");
         println!("reasons: {reasons:?}");
         assert!(exports_seen > 0, "no Texture2D exports found");
+    }
+
+    #[test]
+    fn signed_bc4_and_bc5_blocks_decode_zero_endpoints_to_mid_grey() {
+        // An all-zero block has both endpoints at zero. Read as SNORM that is
+        // the middle of the range, so it lands on 128; read as UNORM it is 0.
+        let bc4 = decode_pixel_format("PF_BC4_SNORM", 4, 4, &[0; 8]).unwrap();
+        assert_eq!(&bc4[..4], &[128, 128, 128, 255]);
+        let bc4_unsigned = decode_pixel_format("PF_BC4", 4, 4, &[0; 8]).unwrap();
+        assert_eq!(&bc4_unsigned[..4], &[0, 0, 0, 255]);
+
+        let bc5 = decode_pixel_format("PF_BC5_SNORM", 4, 4, &[0; 16]).unwrap();
+        assert_eq!(&bc5[..2], &[128, 128]);
+        let bc5_unsigned = decode_pixel_format("PF_BC5", 4, 4, &[0; 16]).unwrap();
+        assert_eq!(&bc5_unsigned[..2], &[0, 0]);
     }
 }

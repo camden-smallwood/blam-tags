@@ -43,8 +43,15 @@ impl FIoContainerHeader {
         let version: EIoContainerHeaderVersion;
         
         // if first 4 bytes are not MAGIC then header version must be Initial or earlier
-        // if version override >= Initial, then first 4 bytes must be MAGIC, and version must be known
-        let container_id = if version_override.is_some_and(|v| v <= EIoContainerHeaderVersion::Initial) || signature != Self::MAGIC {
+        // if version override > Initial, then first 4 bytes must be MAGIC, and version must be known
+        let override_is_legacy = version_override.is_some_and(|v| v <= EIoContainerHeaderVersion::Initial);
+        if !override_is_legacy && version_override.is_some() && signature != Self::MAGIC {
+            anyhow::bail!(
+                "container header has no magic, but version {:?} was asked for",
+                version_override
+            );
+        }
+        let container_id = if override_is_legacy || signature != Self::MAGIC {
             version = version_override.unwrap_or(EIoContainerHeaderVersion::Initial);
             let mut id = [0; 8];
             id[0..4].copy_from_slice(&signature.to_le_bytes());
@@ -52,7 +59,13 @@ impl FIoContainerHeader {
             FIoContainerId(u64::from_le_bytes(id))
         } else {
             version = s.de()?;
-            version_override.inspect(|v| assert_eq!(*v, version));
+            // The header is file data, so a mismatch is an error to report,
+            // not an invariant to panic on.
+            if let Some(expected) = version_override
+                && expected != version
+            {
+                anyhow::bail!("container header is version {version:?}, but {expected:?} was asked for");
+            }
             s.de()?
         };
 
@@ -341,11 +354,13 @@ impl FIoContainerHeader {
         before != self.package_redirects.len() + self.legacy_package_redirects.len()
     }
 
-    /// Whether the soft-package-reference block declares anything.
+    /// How many packages the soft-package-reference block declares.
     ///
-    /// Separate from [`has_soft_package_references`](Self::has_soft_package_references)
-    /// because an empty block has no ordinals to desync: the refusal exists to
-    /// protect a mapping, and a mapping of nothing is not one.
+    /// Separate from [`has_soft_package_references`](Self::has_soft_package_references),
+    /// which is what the in-place writers refuse on: that refuses any block,
+    /// empty or not. An empty block has no ordinals to desync, so this count is
+    /// what a narrower refusal would consult; today only the corpus census
+    /// reads it.
     pub fn soft_package_reference_count(&self) -> usize {
         self.soft_package_references
             .as_ref()
@@ -554,6 +569,34 @@ pub struct StoreEntry {
 
     pub imported_packages: Vec<FPackageId>,
     pub shader_map_hashes: Vec<FSHAHash>,
+}
+
+impl StoreEntry {
+    /// This entry as a container header of `version` reads it back: the
+    /// fields that version does not write come back as zero or empty, as
+    /// `FFilePackageStoreEntry::serialize` and `deserialize` decide.
+    ///
+    /// `export_bundles_size` and `load_order` are only written at
+    /// [`EIoContainerHeaderVersion::Initial`], the export counts only below
+    /// [`EIoContainerHeaderVersion::NoExportInfo`], and shader map hashes only
+    /// above `Initial`. A check that a saved entry is the one installed has to
+    /// compare against this, not the in-memory entry.
+    pub fn as_stored(&self, version: EIoContainerHeaderVersion) -> StoreEntry {
+        let initial = version == EIoContainerHeaderVersion::Initial;
+        let export_info = version < EIoContainerHeaderVersion::NoExportInfo;
+        StoreEntry {
+            export_bundles_size: if initial { self.export_bundles_size } else { 0 },
+            load_order: if initial { self.load_order } else { 0 },
+            export_count: if export_info { self.export_count } else { 0 },
+            export_bundle_count: if export_info { self.export_bundle_count } else { 0 },
+            imported_packages: self.imported_packages.clone(),
+            shader_map_hashes: if version > EIoContainerHeaderVersion::Initial {
+                self.shader_map_hashes.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -939,5 +982,28 @@ mod corpus {
             println!("\nNo container is ordinal-locked; in-place add and remove are both open.");
         }
         assert!(headers > 0, "no container header was found under CE_PAKS");
+    }
+
+    #[test]
+    fn a_version_override_that_disagrees_with_the_file_is_an_error_not_a_panic() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&FIoContainerHeader::MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&(EIoContainerHeaderVersion::NoExportInfo as i32).to_le_bytes());
+        bytes.extend_from_slice(&[0; 64]);
+        let result = FIoContainerHeader::deserialize(
+            &mut Cursor::new(&bytes[..]),
+            Some(EIoContainerHeaderVersion::LocalizedPackages),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_modern_version_override_without_the_magic_is_refused_rather_than_read_as_legacy() {
+        let bytes = [0u8; 64];
+        let result = FIoContainerHeader::deserialize(
+            &mut Cursor::new(&bytes[..]),
+            Some(EIoContainerHeaderVersion::LocalizedPackages),
+        );
+        assert!(result.is_err());
     }
 }

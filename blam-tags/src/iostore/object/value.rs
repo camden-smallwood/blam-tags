@@ -130,6 +130,9 @@ pub struct FStr {
     /// Bytes after the terminator, when the declared length ran past it.
     /// Code units, so two bytes each for a wide string.
     pub trailing: Vec<u8>,
+    /// The file's declared length held no terminator: every unit is text.
+    /// Writing one back would grow the field by a unit, so it is not written.
+    pub unterminated: bool,
 }
 
 impl FStr {
@@ -143,6 +146,7 @@ impl FStr {
             text,
             wide,
             trailing: Vec::new(),
+            unterminated: false,
         }
     }
 
@@ -157,6 +161,7 @@ impl FStr {
             wide,
             empty_has_terminator,
             trailing: Vec::new(),
+            unterminated: false,
         }
     }
     pub fn as_str(&self) -> &str {
@@ -173,6 +178,9 @@ impl FStr {
         if !self.text.is_empty() {
             self.empty_has_terminator = true;
         }
+        // UE overwrites the last unit of an unterminated string with a NUL on
+        // load, so edited text goes out terminated.
+        self.unterminated = false;
     }
     /// Whether this must go out as UTF-16: because the file did, or because the
     /// content cannot be represented as bytes. `FString::operator<<` chooses on
@@ -363,21 +371,28 @@ impl From<std::collections::BTreeMap<String, PropValue>> for PropertyBlock {
 /// into their own fields do.
 impl IntoIterator for PropertyBlock {
     type Item = (String, PropValue);
-    type IntoIter = std::vec::IntoIter<(String, PropValue)>;
+    type IntoIter =
+        std::iter::Map<std::vec::IntoIter<PropertyEntry>, fn(PropertyEntry) -> (String, PropValue)>;
     fn into_iter(self) -> Self::IntoIter {
-        self.entries
-            .into_iter()
-            .map(|e| (e.name.to_string(), e.value))
-            .collect::<Vec<_>>()
-            .into_iter()
+        fn pair(entry: PropertyEntry) -> (String, PropValue) {
+            (entry.name.to_string(), entry.value)
+        }
+        // Mapped lazily rather than collected into a temporary `Vec` first.
+        self.entries.into_iter().map(pair as fn(PropertyEntry) -> (String, PropValue))
     }
 }
 
 impl<'a> IntoIterator for &'a PropertyBlock {
     type Item = (&'a str, &'a PropValue);
-    type IntoIter = std::vec::IntoIter<(&'a str, &'a PropValue)>;
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, PropertyEntry>,
+        fn(&'a PropertyEntry) -> (&'a str, &'a PropValue),
+    >;
     fn into_iter(self) -> Self::IntoIter {
-        self.iter().collect::<Vec<_>>().into_iter()
+        fn pair(entry: &PropertyEntry) -> (&str, &PropValue) {
+            (&*entry.name, &entry.value)
+        }
+        self.entries.iter().map(pair as fn(&'a PropertyEntry) -> (&'a str, &'a PropValue))
     }
 }
 
@@ -634,7 +649,7 @@ impl PropValue {
     /// Look through a [`PropValue::WithRemovals`] wrapper to the container
     /// itself.
     ///
-    /// Every accessor below goes through this, so a reader never has to know
+    /// The container accessors go through this, so a reader never has to know
     /// that a container carried a removal prefix — which is the point of
     /// wrapping rather than widening: the 5 exports that have one read exactly
     /// like the 1,153,831 that do not.
@@ -655,7 +670,8 @@ impl PropValue {
             // not `0.0` on the wire.
             (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
             (Name(a), Name(b)) => a == b,
-            (Str(a), Str(b)) => a == b && a.wide == b.wide,
+            // The derived `==` compares the encoding (`wide`) too.
+            (Str(a), Str(b)) => a == b,
             (Object(a), Object(b)) => a == b,
             (SoftObject(a), SoftObject(b)) => {
                 a.package == b.package && a.asset == b.asset && a.sub_path == b.sub_path
@@ -773,8 +789,9 @@ impl PropValue {
     }
 }
 
-/// A component-relative transform (`FTransform`) attached to a bone: UE5
-/// large-world-coordinate `double`s, so `FQuat`=4×f64 and `FVector`=3×f64.
+/// A component-relative transform (`FTransform`) attached to a bone. The file
+/// stores UE5 large-world-coordinate `double`s (`FQuat` = 4×f64, `FVector` =
+/// 3×f64); they are narrowed to `f32` here.
 #[derive(Debug, Clone, Copy)]
 pub struct MeshTransform {
     /// `(x, y, z, w)` quaternion.
@@ -802,7 +819,6 @@ impl MeshTransform {
 
     /// Decode from a reflected `FTransform` struct value (`Rotation`/
     /// `Translation`/`Scale3D` as native `FQuat`/`FVector` blobs).
-    /// Decode from a reflected `FTransform` struct value.
     ///
     /// Its three fields are fixed-size native structs, so this is now field
     /// access rather than the hand-rolled byte arithmetic it used to be.

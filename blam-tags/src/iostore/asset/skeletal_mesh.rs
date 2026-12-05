@@ -11,6 +11,8 @@
 
 use anyhow::{bail, Result};
 
+use crate::iostore::object::ue_struct::MeshToMeshVertData;
+
 use super::static_mesh::{decode_normal, decode_uv};
 
 /// One bone of the mesh's reference skeleton.
@@ -51,7 +53,9 @@ pub struct Influence {
 pub struct SkelVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
-    /// First UV set (V flipped to the classic-tools convention).
+    /// First UV set, in Unreal's convention (V runs down from a top-left
+    /// origin). Not flipped here: the JMS writers flip V themselves and ActorX
+    /// keeps it as it is.
     pub uv: [f32; 2],
     /// Non-zero influences, bones as global reference-skeleton indices.
     pub influences: Vec<Influence>,
@@ -141,14 +145,21 @@ impl<'a> R<'a> {
     }
 }
 
+/// The fewest bones [`find_ref_skeleton`] will anchor on. A shorter run of
+/// plausible name indices and parents turns up by chance in ordinary data.
+const MIN_SCANNED_BONES: i32 = 8;
+
 /// Locate the `FReferenceSkeleton` in an export body: `i32 numBones` then a
 /// fully-valid run of `FMeshBoneInfo` = FName(8) + `i32 parent`.
+///
+/// This is a scan, not a parse, so the run has to be long enough not to match
+/// by chance: a skeleton of fewer than [`MIN_SCANNED_BONES`] bones is not found.
 fn find_ref_skeleton(body: &[u8], names_len: usize) -> Option<usize> {
     let i32_at = |o: usize| body.get(o..o + 4).map(|s| i32::from_le_bytes(s.try_into().unwrap()));
     let mut o = 0;
     while o + 8 < body.len() {
         if let Some(n) = i32_at(o)
-            && (8..=4096).contains(&n) {
+            && (MIN_SCANNED_BONES..=4096).contains(&n) {
                 let n = n as usize;
                 let ok = (0..n).all(|i| {
                     let e = o + 4 + i * 12;
@@ -184,7 +195,11 @@ impl SkeletalMesh {
             .get(header_size..)
             .ok_or_else(|| anyhow::anyhow!("header_size past end"))?;
         let anchor =
-            find_ref_skeleton(body, names.len()).ok_or_else(|| anyhow::anyhow!("no FReferenceSkeleton anchor"))?;
+            find_ref_skeleton(body, names.len()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no FReferenceSkeleton anchor (meshes with fewer than {MIN_SCANNED_BONES} bones are not found)"
+                )
+            })?;
         let mut r = R::new(body, anchor);
 
         // FReferenceSkeleton: FMeshBoneInfo[], FTransform[] refpose, TMap.
@@ -193,10 +208,14 @@ impl SkeletalMesh {
         let mut bones = Vec::with_capacity(nbones);
         for _ in 0..nbones {
             let name_idx = r.i32()? as usize;
-            let _number = r.i32()?;
+            let number = r.i32()?;
             let parent = r.i32()?;
+            // An `FName`'s number is its `_N` suffix plus one, so `b_finger_1`
+            // and `b_finger_2` share a base entry and differ only here.
+            let base = names.get(name_idx).map(String::as_str).unwrap_or_default();
+            let name = if number > 0 { format!("{base}_{}", number - 1) } else { base.to_owned() };
             bones.push(SkelBone {
-                name: names.get(name_idx).cloned().unwrap_or_default(),
+                name,
                 parent,
                 rest_rotation: [0.0, 0.0, 0.0, 1.0],
                 rest_translation: [0.0; 3],
@@ -265,7 +284,7 @@ impl SkeletalMesh {
             let cloth_outer = r.i32()?;
             for _ in 0..cloth_outer {
                 let inner = r.count("cloth mapping count")?;
-                r.take_n(inner, FMESH_TO_MESH_VERTDATA)?;
+                r.take_n(inner, MeshToMeshVertData::SIZE)?;
             }
             let bonemap_n = r.count("bone map count")?;
             let bone_map: Vec<u16> = r
@@ -347,7 +366,13 @@ impl SkeletalMesh {
 
         // FSkinWeightVertexBuffer
         r.skip(2)?; // FStripDataFlags
-        let _var_bones = r.boolean()?;
+        let var_bones = r.boolean()?;
+        // A variable-influence mesh keeps each vertex's weight offset and count
+        // in a lookup buffer after the data; read at a fixed stride it would
+        // decode wrong bones and weights without an error.
+        if var_bones {
+            bail!("skin weights with variable bones per vertex are not supported");
+        }
         let sw_maxinfl = r.u32()? as usize;
         let _sw_numbones = r.u32()?;
         let _sw_numverts = r.u32()?;
@@ -384,8 +409,6 @@ impl SkeletalMesh {
         Ok(SkeletalMesh { bones, sections, indices, vertices })
     }
 }
-
-const FMESH_TO_MESH_VERTDATA: usize = 80;
 
 fn section_of(sections: &[SkelSection], v: u32) -> Option<&SkelSection> {
     sections

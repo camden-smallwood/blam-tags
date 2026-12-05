@@ -20,6 +20,8 @@ use std::io::{Cursor, Read};
 use anyhow::{bail, Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
 
+use super::limits::{MAX_DEPTH, PREALLOC_CAP};
+
 /// The Campaign Evolved (UE 5.5.4) mappings, bundled so CE mesh extraction
 /// needs no external `.usmap`. Build-specific — the emitter regenerates it
 /// from the user's own exe for other/patched builds.
@@ -83,8 +85,10 @@ pub struct UsmapStruct {
     pub name: String,
     /// Base struct/class name, or `None` at the root of the chain.
     pub super_name: Option<String>,
-    /// Total property count across the chain as recorded by the dumper
-    /// (`PropertyCount`); the flattened schema length.
+    /// This struct's *own* schema slots as the dumper recorded them
+    /// (`PropertyCount`): its properties expanded by `array_dim`, supers not
+    /// included. Every struct in the bundled mappings agrees with that sum, and
+    /// [`Usmap::register_struct`] computes it the same way.
     pub prop_count: u16,
     /// This struct's *own* serializable properties (not inherited).
     pub properties: Vec<UsmapProperty>,
@@ -118,6 +122,10 @@ type FlatPlan = std::sync::Arc<[(u32, u32, u8)]>;
 
 // EUsmapVersion
 const V_PACKAGE_VERSIONING: u8 = 1;
+/// Name lengths widen from `u8` to `u16`.
+const V_LONG_FNAME: u8 = 2;
+/// Enum value counts widen from `u8` to `u16`.
+const V_LARGE_ENUMS: u8 = 3;
 const V_EXPLICIT_ENUM_VALUES: u8 = 4;
 
 // EUsmapCompressionMethod
@@ -161,7 +169,7 @@ impl Usmap {
         super_name: Option<String>,
         properties: Vec<UsmapProperty>,
     ) {
-        let prop_count = properties.len() as u16;
+        let prop_count = properties.iter().map(|p| u16::from(p.array_dim.max(1))).sum();
         let st = UsmapStruct { name: name.to_string(), super_name, prop_count, properties };
         if let Some(&i) = self.by_name.get(name) {
             self.structs[i] = st;
@@ -250,7 +258,14 @@ impl Usmap {
         // struct's own properties as we go (derived→base).
         let mut out: Vec<(u32, u32, u8)> = Vec::new();
         let mut cur = *self.by_name.get(name)?;
+        // An acyclic chain visits each struct at most once, so a longer walk
+        // means a struct is (through its supers) its own ancestor.
+        let mut steps = 0usize;
         loop {
+            steps += 1;
+            if steps > self.structs.len() {
+                return None;
+            }
             let structure = &self.structs[cur];
             // Each struct's own properties, in schema-index order, each
             // occupying `array_dim` slots.
@@ -284,6 +299,10 @@ impl Usmap {
             bail!("bad .usmap magic {magic:#06x} (expected 0x30C4)");
         }
         let version = c.read_u8()?;
+        // A later layout would be parsed as this one without complaint.
+        if version > V_EXPLICIT_ENUM_VALUES {
+            bail!("unsupported .usmap version {version} (newest understood is {V_EXPLICIT_ENUM_VALUES})");
+        }
         if version >= V_PACKAGE_VERSIONING {
             let has_versioning = c.read_i32::<LittleEndian>()?;
             if has_versioning != 0 {
@@ -322,23 +341,28 @@ impl Usmap {
 
         // Names
         let n = c.read_u32::<LittleEndian>()? as usize;
-        let mut names = Vec::with_capacity(n);
+        let mut names = Vec::with_capacity(n.min(PREALLOC_CAP));
         for _ in 0..n {
-            let len = c.read_u16::<LittleEndian>()? as usize; // LongFName
+            let len = if version >= V_LONG_FNAME {
+                c.read_u16::<LittleEndian>()? as usize
+            } else {
+                c.read_u8()? as usize
+            };
             let mut buf = vec![0u8; len];
             c.read_exact(&mut buf)?;
             names.push(String::from_utf8_lossy(&buf).into_owned());
         }
-        let name_of = |idx: i32, names: &[String]| -> Option<String> {
-            usize::try_from(idx).ok().and_then(|i| names.get(i).cloned())
-        };
 
         // Enums
         let ec = c.read_u32::<LittleEndian>()? as usize;
-        let mut enums = Vec::with_capacity(ec);
+        let mut enums = Vec::with_capacity(ec.min(PREALLOC_CAP));
         for _ in 0..ec {
-            let name = name_of(c.read_i32::<LittleEndian>()?, &names).unwrap_or_default();
-            let vc = c.read_u16::<LittleEndian>()? as usize; // LargeEnums
+            let name = usmap_name(c.read_i32::<LittleEndian>()?, &names)?.unwrap_or_default();
+            let vc = if version >= V_LARGE_ENUMS {
+                c.read_u16::<LittleEndian>()? as usize
+            } else {
+                c.read_u8()? as usize
+            };
             let mut values = Vec::with_capacity(vc);
             for _ in 0..vc {
                 let value = if version >= V_EXPLICIT_ENUM_VALUES {
@@ -346,7 +370,7 @@ impl Usmap {
                 } else {
                     values.len() as u64
                 };
-                let vn = name_of(c.read_i32::<LittleEndian>()?, &names).unwrap_or_default();
+                let vn = usmap_name(c.read_i32::<LittleEndian>()?, &names)?.unwrap_or_default();
                 values.push((value, vn));
             }
             enums.push(UsmapEnum { name, values });
@@ -354,19 +378,19 @@ impl Usmap {
 
         // Structs
         let sc = c.read_u32::<LittleEndian>()? as usize;
-        let mut structs = Vec::with_capacity(sc);
-        let mut by_name = HashMap::with_capacity(sc);
+        let mut structs = Vec::with_capacity(sc.min(PREALLOC_CAP));
+        let mut by_name = HashMap::with_capacity(sc.min(PREALLOC_CAP));
         for _ in 0..sc {
-            let name = name_of(c.read_i32::<LittleEndian>()?, &names).unwrap_or_default();
-            let super_name = name_of(c.read_i32::<LittleEndian>()?, &names);
+            let name = usmap_name(c.read_i32::<LittleEndian>()?, &names)?.unwrap_or_default();
+            let super_name = usmap_name(c.read_i32::<LittleEndian>()?, &names)?;
             let prop_count = c.read_u16::<LittleEndian>()?;
             let ser_count = c.read_u16::<LittleEndian>()? as usize;
             let mut properties = Vec::with_capacity(ser_count);
             for _ in 0..ser_count {
                 let schema_index = c.read_u16::<LittleEndian>()?;
                 let array_dim = c.read_u8()?;
-                let pname = name_of(c.read_i32::<LittleEndian>()?, &names).unwrap_or_default();
-                let ty = read_property_type(&mut c, &names)?;
+                let pname = usmap_name(c.read_i32::<LittleEndian>()?, &names)?.unwrap_or_default();
+                let ty = read_property_type(&mut c, &names, 0)?;
                 properties.push(UsmapProperty { schema_index, array_dim, name: pname, ty });
             }
             by_name.insert(name.clone(), structs.len());
@@ -420,8 +444,14 @@ fn decompress(method: u8, payload: &[u8], decomp_size: usize) -> Result<Vec<u8>>
         COMP_ZSTD => {
             let mut dec = ruzstd::StreamingDecoder::new(payload)
                 .map_err(|e| anyhow::anyhow!("zstd init: {e}"))?;
-            let mut out = Vec::with_capacity(decomp_size);
-            dec.read_to_end(&mut out).map_err(|e| anyhow::anyhow!("zstd decode: {e}"))?;
+            let mut out = Vec::with_capacity(decomp_size.min(PREALLOC_CAP));
+            // Bounded one byte past the declared size: that is enough for the
+            // caller's size check to fire, without inflating a crafted stream
+            // without limit first.
+            (&mut dec)
+                .take(decomp_size as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| anyhow::anyhow!("zstd decode: {e}"))?;
             Ok(out)
         }
         COMP_OODLE => bail!("Oodle-compressed .usmap not yet supported"),
@@ -430,10 +460,27 @@ fn decompress(method: u8, payload: &[u8], decomp_size: usize) -> Result<Vec<u8>>
     }
 }
 
-fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String]) -> Result<PropertyType> {
-    let name_of = |idx: i32| -> Option<String> {
-        usize::try_from(idx).ok().and_then(|i| names.get(i).cloned())
-    };
+/// A `.usmap` name reference: `-1` names nothing, and any other index must be
+/// inside the name table. Reading a bad one as empty, or a bad super as none,
+/// would truncate a schema silently and fail far away instead.
+fn usmap_name(idx: i32, names: &[String]) -> Result<Option<String>> {
+    if idx == -1 {
+        return Ok(None);
+    }
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| names.get(i).cloned())
+        .map(Some)
+        .with_context(|| format!("usmap name index {idx} out of range ({} names)", names.len()))
+}
+
+/// One property type, recursing into its inner types `depth` levels down. A
+/// crafted file could nest them until the stack overflows, and UE nests only a
+/// few levels, so anything past [`MAX_DEPTH`] is refused.
+fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String], depth: usize) -> Result<PropertyType> {
+    if depth > MAX_DEPTH {
+        bail!("usmap property type nested deeper than {MAX_DEPTH}");
+    }
     let t = c.read_u8()?;
     Ok(match t {
         // ByteProperty carries no trailing data in this format; an
@@ -446,8 +493,8 @@ fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String]) -> Result<Propert
         5 => PropertyType::Name,
         6 => PropertyType::Delegate,
         7 => PropertyType::Double,
-        8 => PropertyType::Array(Box::new(read_property_type(c, names)?)),
-        9 => PropertyType::Struct(name_of(c.read_i32::<LittleEndian>()?).unwrap_or_default()),
+        8 => PropertyType::Array(Box::new(read_property_type(c, names, depth + 1)?)),
+        9 => PropertyType::Struct(usmap_name(c.read_i32::<LittleEndian>()?, names)?.unwrap_or_default()),
         10 => PropertyType::Str,
         11 => PropertyType::Text,
         12 => PropertyType::Interface,
@@ -463,18 +510,18 @@ fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String]) -> Result<Propert
         22 => PropertyType::Int16,
         23 => PropertyType::Int8,
         24 => {
-            let k = read_property_type(c, names)?;
-            let v = read_property_type(c, names)?;
+            let k = read_property_type(c, names, depth + 1)?;
+            let v = read_property_type(c, names, depth + 1)?;
             PropertyType::Map(Box::new(k), Box::new(v))
         }
-        25 => PropertyType::Set(Box::new(read_property_type(c, names)?)),
+        25 => PropertyType::Set(Box::new(read_property_type(c, names, depth + 1)?)),
         26 => {
-            let inner = read_property_type(c, names)?;
-            let enum_name = name_of(c.read_i32::<LittleEndian>()?).unwrap_or_default();
+            let inner = read_property_type(c, names, depth + 1)?;
+            let enum_name = usmap_name(c.read_i32::<LittleEndian>()?, names)?.unwrap_or_default();
             PropertyType::Enum { inner: Box::new(inner), enum_name }
         }
         27 => PropertyType::FieldPath,
-        28 => PropertyType::Optional(Box::new(read_property_type(c, names)?)),
+        28 => PropertyType::Optional(Box::new(read_property_type(c, names, depth + 1)?)),
         29 => PropertyType::Utf8Str,
         30 => PropertyType::AnsiStr,
         other => PropertyType::Unknown(other),
@@ -493,9 +540,13 @@ fn read_property_type(c: &mut Cursor<&[u8]>, names: &[String]) -> Result<Propert
 /// the reflection data is not there to dump and the runtime could not construct
 /// them either.
 ///
-/// These are stock Unreal plugins, so their layouts are recovered from the
-/// engine's own definitions and registered here. Each is corpus-checked: the
-/// export must decode *and* account for every byte.
+/// The HLOD builder settings (`HLODBuilderMeshMergeSettings`,
+/// `HLODBuilderInstancingSettings`) are stock Unreal, so their layouts are
+/// recovered from the engine's own definitions and registered here, each
+/// corpus-checked: the export must decode *and* account for every byte. The
+/// performance-overlay classes are not recoverable from anything shipped and
+/// are not registered; their exports read as
+/// [`UnreflectedBlock`](super::export::UnreflectedBlock)s.
 pub fn register_editor_plugin_classes(usmap: &mut Usmap) {
     let obj = |index: u16, name: &str, ty: PropertyType| UsmapProperty {
         schema_index: index,
@@ -556,6 +607,92 @@ mod tests {
         assert_eq!(names(&usmap), first, "served from the cache unchanged");
         usmap.register_struct("CacheProbeBase", None, vec![prop(0, "Other")]);
         assert_eq!(names(&usmap), ["CacheProbe.A", "CacheProbe.B", "CacheProbeBase.Other"]);
+    }
+
+    #[test]
+    fn a_property_type_nested_past_the_depth_limit_is_refused_not_a_stack_overflow() {
+        // 100,000 `ArrayProperty` tags, each naming another as its inner type.
+        let bytes = vec![8u8; 100_000];
+        let mut c = Cursor::new(&bytes[..]);
+        let error = read_property_type(&mut c, &[], 0).unwrap_err();
+        assert!(format!("{error:#}").contains("nested"), "{error:#}");
+    }
+
+    #[test]
+    fn a_usmap_newer_than_the_layout_understood_is_refused() {
+        let mut bytes = 0x30C4u16.to_le_bytes().to_vec();
+        bytes.push(V_EXPLICIT_ENUM_VALUES + 1);
+        bytes.extend_from_slice(&[0; 16]);
+        let error = Usmap::parse(&bytes).unwrap_err();
+        assert!(format!("{error:#}").contains("version"), "{error:#}");
+    }
+
+    #[test]
+    fn a_version_one_usmap_reads_byte_wide_name_lengths() {
+        // One name, "Ab", with a u8 length; no enums, no structs.
+        let mut body = 1u32.to_le_bytes().to_vec();
+        body.push(2);
+        body.extend_from_slice(b"Ab");
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        let usmap = Usmap::parse_body(&body, V_PACKAGE_VERSIONING).expect("parses");
+        assert_eq!(usmap.names, ["Ab"]);
+    }
+
+    #[test]
+    fn a_usmap_name_index_past_the_table_is_an_error_and_minus_one_is_none() {
+        let names = vec!["A".to_owned()];
+        assert_eq!(usmap_name(-1, &names).unwrap(), None);
+        assert_eq!(usmap_name(0, &names).unwrap().as_deref(), Some("A"));
+        assert!(usmap_name(1, &names).is_err());
+        assert!(usmap_name(-2, &names).is_err());
+    }
+
+    #[test]
+    fn a_huge_declared_name_count_does_not_reserve_before_reading() {
+        // u32::MAX names declared, none present: a read error, not an abort.
+        let bytes = u32::MAX.to_le_bytes();
+        assert!(Usmap::parse_body(&bytes, 0).is_err());
+    }
+
+    #[test]
+    fn a_tag_data_asset_with_a_missing_super_has_a_schema_as_flattening_does() {
+        let mut usmap = Usmap::meteorite().expect("bundled usmap");
+        usmap.register_struct("BlamProbeTagDataAsset", Some("NoSuchProbeBase".into()), Vec::new());
+        assert!(crate::iostore::object::block::flattened_schema("BlamProbeTagDataAsset", &usmap).is_ok());
+        assert!(crate::iostore::object::block::has_schema("BlamProbeTagDataAsset", &usmap));
+        usmap.register_struct("OtherProbe", Some("NoSuchProbeBase".into()), Vec::new());
+        assert!(!crate::iostore::object::block::has_schema("OtherProbe", &usmap));
+    }
+
+    #[test]
+    fn a_registered_struct_counts_its_own_slots_as_a_parsed_one_does() {
+        let mut usmap = Usmap::meteorite().expect("bundled usmap");
+        let prop = |index: u16, array_dim: u8| UsmapProperty {
+            schema_index: index,
+            array_dim,
+            name: format!("P{index}"),
+            ty: PropertyType::Int,
+        };
+        usmap.register_struct("SlotCountProbe", Some("Object".into()), vec![prop(0, 3), prop(3, 1)]);
+        assert_eq!(usmap.get("SlotCountProbe").unwrap().prop_count, 4);
+        // The parsed structs follow the same rule.
+        for st in usmap.structs.iter().take(200) {
+            let own: u16 = st.properties.iter().map(|p| u16::from(p.array_dim.max(1))).sum();
+            assert_eq!(st.prop_count, own, "{}", st.name);
+        }
+    }
+
+    #[test]
+    fn a_super_chain_that_loops_has_no_schema_instead_of_hanging() {
+        let mut usmap = Usmap::meteorite().expect("bundled usmap");
+        usmap.register_struct("LoopProbeA", Some("LoopProbeB".into()), Vec::new());
+        usmap.register_struct("LoopProbeB", Some("LoopProbeA".into()), Vec::new());
+        usmap.register_struct("LoopProbeSelf", Some("LoopProbeSelf".into()), Vec::new());
+        assert!(usmap.flattened_owned_slots("LoopProbeA").is_none());
+        assert!(usmap.flattened_owned_slots("LoopProbeSelf").is_none());
+        assert!(!crate::iostore::object::block::has_schema("LoopProbeA", &usmap));
+        assert!(!crate::iostore::object::block::has_schema("LoopProbeSelf", &usmap));
     }
 
     #[test]
@@ -652,5 +789,47 @@ mod tests {
         let mut cursor = Cursor::new(bytes.as_slice());
         skip_extensions(&mut cursor).expect("extension container");
         assert_eq!(cursor.position() as usize, bytes.len());
+    }
+
+
+    /// One extension container: `CEXT`, the version byte, a count of one, then
+    /// an extension whose declared size is `size` with `payload` behind it.
+    fn extension_container(magic: [u8; 4], version: u8, size: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = magic.to_vec();
+        bytes.push(version);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(b"PPTH");
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[test]
+    fn an_extension_container_with_bad_magic_version_or_size_is_refused() {
+        let bad_magic = extension_container(*b"XEXT", 0, 3, b"abc");
+        assert!(skip_extensions(&mut Cursor::new(bad_magic.as_slice())).is_err());
+        let bad_version = extension_container(*b"CEXT", 1, 3, b"abc");
+        assert!(skip_extensions(&mut Cursor::new(bad_version.as_slice())).is_err());
+        let overrun = extension_container(*b"CEXT", 0, 99, b"abc");
+        assert!(skip_extensions(&mut Cursor::new(overrun.as_slice())).is_err());
+    }
+
+    #[test]
+    fn an_extension_stops_at_its_declared_size_not_at_the_end_of_the_buffer() {
+        let bytes = extension_container(*b"CEXT", 0, 2, b"abcd");
+        let mut cursor = Cursor::new(bytes.as_slice());
+        skip_extensions(&mut cursor).unwrap();
+        assert_eq!(cursor.position() as usize, bytes.len() - 2);
+    }
+
+    #[test]
+    fn a_usmap_body_with_trailing_garbage_is_refused() {
+        // Empty name, enum and struct tables, then bytes that are not CEXT.
+        let mut body = vec![0u8; 12];
+        body.extend_from_slice(b"junk");
+        assert!(Usmap::parse_body(&body, V_EXPLICIT_ENUM_VALUES).is_err());
+        let mut with_extension = vec![0u8; 12];
+        with_extension.extend_from_slice(&extension_container(*b"CEXT", 0, 3, b"abc"));
+        assert!(Usmap::parse_body(&with_extension, V_EXPLICIT_ENUM_VALUES).is_ok());
     }
 }

@@ -220,7 +220,8 @@ pub(super) fn write_block(
     // Replaying the file's bit alone is wrong — edit a masked property to a
     // non-zero value and the edit is silently discarded, since a masked entry
     // writes no bytes. Deriving it alone is also wrong, and measurably so
-    // (`ce_zero_mask_census`): 629,385 of 6,304,759 entries would be masked
+    // (measured by the since-removed `ce_zero_mask_census`): 629,385 of
+    // 6,304,759 entries would be masked
     // that the cooker wrote longhand, 627,396 of them `Bool`, because
     // `CanSerializeAsZero` gates bools on `IsNativeBool()` and the `.usmap`
     // cannot tell a real `bool` from a bitfield `uint8 bFoo:1`. Masking a
@@ -248,7 +249,8 @@ pub(super) fn write_block(
         //
         // For a `bool` it is now a *derived* fact: `native_bool` records which
         // declarations are real `bool`s and which are `: 1` bitfields, scraped
-        // from the game's own UHT headers, and `ce_native_bool_check` measured
+        // from the game's own UHT headers, and the since-removed
+        // `ce_native_bool_check` measured
         // it against all 1,412,525 bool entries in the corpus with zero
         // disagreements in either direction. Deriving it is strictly better than
         // replaying the file's bit, because a *newly inserted* property has no
@@ -258,9 +260,9 @@ pub(super) fn write_block(
         // non-bool, non-struct properties on `CPF_ZeroConstructor |
         // CPF_NoDestructor`, and the `.usmap` carries neither flag, so the file
         // remains the only evidence: a cooked block that wrote a zero longhand
-        // has proven that property is not maskable. `ce_zero_mask_census`
-        // measures the residue this still covers for us -- 1,795 `Object` and
-        // 194 `Name` entries, across 3 declarations.
+        // has proven that property is not maskable. The since-removed
+        // `ce_zero_mask_census` measured the residue this still covers -- 1,795
+        // `Object` and 194 `Name` entries, across 3 declarations.
         // A bool whose declaration the dump *knows* derives its maskability from
         // the table. One it has never seen — a field of a Blueprint-defined
         // struct, say, which exists in no C++ header — falls back to replaying
@@ -273,10 +275,7 @@ pub(super) fn write_block(
     }
     let present: Vec<(usize, bool)> =
         plan.iter().map(|(_, _, idx, is_zero)| (*idx, !*is_zero)).collect();
-    // `HeaderBuilder` walks the schema in order, so the entries must be in it.
-    if present.windows(2).any(|w| w[0].0 >= w[1].0) {
-        bail!("property block entries are not in ascending schema order");
-    }
+    check_present(&present, schema_len as usize)?;
     let header = write_header_inner(&Header { present, leading_empty }, schema_len as usize);
     let n = header.len();
     ar.put_bytes(&header, n)?;
@@ -295,8 +294,9 @@ pub(super) fn write_block(
 ///
 /// The write counterpart to
 /// [`read_export_struct_len`](super::export::read_export_struct_len), and the
-/// gate `ce_block_roundtrip` measures: for an unmodified block this must
-/// reproduce the exact bytes it was read from.
+/// path the since-removed `ce_block_roundtrip` gate measured: for an unmodified
+/// block this must reproduce the exact bytes it was read from
+/// (`tests/ce_iostore_roundtrip.rs` exercises it today).
 pub fn emit_block(class: &str, block: &PropertyBlock, usmap: &Usmap) -> Result<Vec<u8>> {
     emit_block_in(class, block, usmap, None)
 }
@@ -528,26 +528,38 @@ pub fn has_schema(class: &str, usmap: &Usmap) -> bool {
     // truncated chain is not a schema. Walking the links is still far cheaper
     // than building the flattened Vec, which matters: this runs on every one of
     // the corpus's 1.24M exports.
-    let head = usmap.get(class).or_else(|| {
-        (class.starts_with("Blam") && class.ends_with("TagDataAsset"))
-            .then(|| usmap.get("BlamTagDataAssetBase"))
-            .flatten()
-    });
-    let Some(mut cur) = head else { return false };
-    while let Some(name) = cur.super_name.as_deref() {
-        match usmap.get(name) {
-            Some(sup) => cur = sup,
-            None => return false,
+    // Whether `name` exists and every super down its chain does too. Each
+    // struct appears at most once in an acyclic chain, so more steps than
+    // structs means the chain loops back on itself and has no root.
+    let rooted = |name: &str| -> bool {
+        let Some(mut cur) = usmap.get(name) else { return false };
+        let mut steps = 0usize;
+        while let Some(name) = cur.super_name.as_deref() {
+            steps += 1;
+            if steps > usmap.structs.len() {
+                return false;
+            }
+            match usmap.get(name) {
+                Some(sup) => cur = sup,
+                None => return false,
+            }
         }
-    }
-    true
+        true
+    };
+    // The fallback applies whenever the class's own chain does not resolve,
+    // not only when the class is missing: that is when `flattened_schema`
+    // falls back too.
+    rooted(class)
+        || (class.starts_with("Blam")
+            && class.ends_with("TagDataAsset")
+            && rooted("BlamTagDataAssetBase"))
 }
 
 /// Whether this property is written as a mask bit rather than as bytes.
 ///
-/// The single source of truth for masking, called by the writer and by
-/// `ce_zero_mask_census`. Having the census re-derive it separately is how it
-/// spent this whole refactor reporting a residue the writer did not have.
+/// The single source of truth for masking, called by the writer (and, while
+/// it existed, by `ce_zero_mask_census`: having the census re-derive it
+/// separately is how it once reported a residue the writer did not have).
 ///
 /// Two kinds of evidence. For a `bool` whose declaration the UHT dump knows,
 /// maskability is *derived* — `CanSerializeAsZero` gates bools on
@@ -708,7 +720,7 @@ mod tests {
     /// Round-trip a header through the reader and the builder.
     fn roundtrip(present: &[(usize, bool)], schema_len: usize, leading_empty: u8) -> Vec<u8> {
         let h = Header { present: present.to_vec(), leading_empty };
-        let bytes = emit_header(&h, schema_len);
+        let bytes = emit_header(&h, schema_len).expect("a well-formed header");
         let mut r = Reader::new(&bytes, &[]);
         let back = read_header(&mut r).expect("re-read the header we just wrote");
         assert_eq!(back, h, "header did not survive a write/read round trip");
@@ -742,9 +754,17 @@ mod tests {
     /// Trailing skips *after* a value vanish, because the pop loop reaches them.
     #[test]
     fn trailing_skips_after_a_value_are_dropped() {
-        let with = emit_header(&Header { present: vec![(0, true)], leading_empty: 0 }, 64);
-        let without = emit_header(&Header { present: vec![(0, true)], leading_empty: 0 }, 1);
+        let with = emit_header(&Header { present: vec![(0, true)], leading_empty: 0 }, 64).unwrap();
+        let without = emit_header(&Header { present: vec![(0, true)], leading_empty: 0 }, 1).unwrap();
         assert_eq!(with, without, "trailing skips should not reach the output");
+    }
+
+    #[test]
+    fn a_header_with_entries_out_of_order_or_past_the_schema_is_refused_not_dropped() {
+        let past_end = Header { present: vec![(0, true), (8, true)], leading_empty: 0 };
+        assert!(emit_header(&past_end, 8).is_err());
+        let out_of_order = Header { present: vec![(3, true), (1, true)], leading_empty: 0 };
+        assert!(emit_header(&out_of_order, 8).is_err());
     }
 
     /// A fragment holds at most 127 skips and 127 values, so crossing either
@@ -1087,9 +1107,31 @@ pub fn parse_header_walked(bytes: &[u8]) -> Result<(Header, usize, usize)> {
 /// flattened schema has `schema_len` properties.
 ///
 /// Inverse of [`parse_header`]: `emit_header(parse_header(x).0, len) == x` for
-/// every export in the shipped corpus (see `ce_header_roundtrip`).
-pub fn emit_header(header: &Header, schema_len: usize) -> Vec<u8> {
-    write_header_inner(header, schema_len)
+/// every header `FUnversionedHeaderBuilder` produces, which was every
+/// Epic-built header in the shipped corpus when the since-removed
+/// `ce_header_roundtrip` measured it. Headers i343's tools split differently
+/// go through [`HeaderFragment`] instead.
+///
+/// Errors when the present entries are out of schema order or past its end:
+/// the builder walks the schema once, so it would drop them without a word.
+pub fn emit_header(header: &Header, schema_len: usize) -> Result<Vec<u8>> {
+    check_present(&header.present, schema_len)?;
+    Ok(write_header_inner(header, schema_len))
+}
+
+/// Check what [`write_header_inner`] assumes of a header's present entries.
+/// `HeaderBuilder` walks the schema in order, so the entries must be in it,
+/// strictly ascending and inside its length.
+fn check_present(present: &[(usize, bool)], schema_len: usize) -> Result<()> {
+    if present.windows(2).any(|w| w[0].0 >= w[1].0) {
+        bail!("property block entries are not in ascending schema order");
+    }
+    if let Some(&(index, _)) = present.last()
+        && index >= schema_len
+    {
+        bail!("property block entry {index} is past the schema's {schema_len} properties");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

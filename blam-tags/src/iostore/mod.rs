@@ -1,6 +1,7 @@
-//! Read-only reader for UE5 **IoStore** containers (`.utoc` index + `.ucas`
+//! Reader and writer for UE5 **IoStore** containers (`.utoc` index + `.ucas`
 //! data), used to mount Halo: Campaign Evolved's packaged tags as a virtual
-//! filesystem. Gated behind the `iostore` feature.
+//! filesystem and to write override containers and in-place edits back
+//! ([`container::writer`]). Gated behind the `iostore` feature.
 //!
 //! Campaign Evolved is a UE5 remake of Halo 1 on a modified Reach engine. Its
 //! Reach tags are cooked into UE5 packages: each tag is a
@@ -91,6 +92,23 @@ pub enum IoStoreError {
     /// The `.ucas` mapping was released so the file could be replaced, and has
     /// not been mapped again. See [`IoStoreArchive::release_partition`].
     PartitionReleased,
+    /// A legacy `.pak` was not one this reader handles, or a block in it failed
+    /// to decode. The text says which, with the decoder's own error.
+    Pak(String),
+    /// As [`IoStoreError::Package`], with the lower-level error that caused it.
+    PackageCause {
+        what: &'static str,
+        cause: String,
+    },
+    /// A compression block names a method other than Oodle, which is the only
+    /// one this reader decodes. Carries the method's name from the TOC.
+    UnsupportedCompression(String),
+    /// A change failed and putting the original `.utoc` back failed too. Both
+    /// errors are kept: `cause` is why the change was rolled back.
+    RollbackFailed {
+        cause: Box<IoStoreError>,
+        rollback: Box<IoStoreError>,
+    },
 }
 
 impl fmt::Display for IoStoreError {
@@ -112,7 +130,23 @@ impl fmt::Display for IoStoreError {
             IoStoreError::PartitionReleased => {
                 write!(f, "container partition is released while its files are replaced")
             }
+            IoStoreError::Pak(m) => write!(f, "pak: {m}"),
+            IoStoreError::UnsupportedCompression(m) => {
+                write!(f, "compression method {m:?} is not supported (only Oodle is)")
+            }
+            IoStoreError::PackageCause { what, cause } => write!(f, "{what}: {cause}"),
+            IoStoreError::RollbackFailed { cause, rollback } => {
+                write!(f, "{cause}; restoring the original table of contents also failed: {rollback}")
+            }
         }
+    }
+}
+
+impl IoStoreError {
+    /// A package-level failure that keeps the error underneath it, so the user
+    /// sees why a package did not parse or serialize, not only that it didn't.
+    pub(crate) fn package_because(what: &'static str, cause: impl fmt::Display) -> Self {
+        IoStoreError::PackageCause { what, cause: format!("{cause:#}") }
     }
 }
 
@@ -239,7 +273,13 @@ pub struct IoStoreArchive {
     chunkid_off: usize,
     offlen_off: usize,
     cblock_off: usize,
+    /// How many compression-block entries the table holds. A chunk whose
+    /// offset and length reach past it would otherwise read the TOC sections
+    /// that follow as block entries.
+    cblock_count: usize,
     cblock_size: u64,
+    /// The TOC's compression method names, indexed by a block's method - 1.
+    compression_methods: Vec<String>,
 
     entries: Vec<Entry>,
     by_path: HashMap<String, usize>,
@@ -365,7 +405,17 @@ impl IoStoreArchive {
         advance(perfhash_seed_count as u64, 4, "perfect-hash seeds")?; // i32[]
         advance(without_hash_count as u64, 4, "chunks without perfect hash")?; // i32[]
         let cblock_off = advance(cblock_count as u64, 12, "compression blocks")?; // FIoStoreTocCompressedBlockEntry[]
-        advance(cmeth_count as u64, cmeth_len as u64, "compression method names")?;
+        let cmeth_off = advance(cmeth_count as u64, cmeth_len as u64, "compression method names")?;
+        // Fixed-width, NUL-padded names; a block's method is a 1-based index
+        // into them, with 0 meaning stored.
+        let compression_methods = (0..cmeth_count as usize)
+            .map(|i| {
+                let at = cmeth_off + i * cmeth_len as usize;
+                let raw = &toc[at..at + cmeth_len as usize];
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                String::from_utf8_lossy(&raw[..end]).into_owned()
+            })
+            .collect();
         if flags & FLAG_SIGNED != 0 {
             // int32 hashSize, tocSig[hashSize], blockSig[hashSize], FSHAHash[cblock_count]
             let at = advance(1, 4, "signature header")?;
@@ -407,7 +457,9 @@ impl IoStoreArchive {
             chunkid_off,
             offlen_off,
             cblock_off,
+            cblock_count: cblock_count as usize,
             cblock_size,
+            compression_methods,
             entries,
             by_path,
         })
@@ -517,6 +569,13 @@ impl IoStoreArchive {
             }
             let Ok(id) = self.chunk_id(i) else { continue };
             let Some(ext) = chunk_type_extension(id.chunk_type()) else { continue };
+            // The path names only the package and type, so every bulk chunk of
+            // one package would get the same one and `by_path` would keep an
+            // arbitrary one of them. Only index 0 is named; the rest stay
+            // reachable by id.
+            if u16::from_be_bytes([id.0[8], id.0[9]]) != 0 {
+                continue;
+            }
             let Some(package) = packages.get(&id.package_id()) else { continue };
             let stem = package.strip_suffix(".uasset").unwrap_or(package);
             paths[i as usize] = Some(format!("{stem}{ext}"));
@@ -584,7 +643,11 @@ impl IoStoreArchive {
     /// original chunk's id when authoring an override container.
     pub fn chunk_id(&self, chunk_index: u32) -> Result<FIoChunkId> {
         if chunk_index >= self.entry_count {
-            return Err(IoStoreError::Truncated("chunk index out of range"));
+            // A missing chunk, not a short file.
+            return Err(IoStoreError::NotFound(format!(
+                "chunk index {chunk_index} (the container has {})",
+                self.entry_count
+            )));
         }
         let o = self.chunkid_off + chunk_index as usize * 12;
         let mut id = [0u8; 12];
@@ -640,16 +703,18 @@ impl IoStoreArchive {
     /// decompressed bulk bytes.
     pub fn read_bulk_for(&self, package_chunk_index: u32, bulk_chunk_index: u16) -> Result<Vec<u8>> {
         let pkg = self.chunk_id(package_chunk_index)?;
-        let mut id = pkg.0;
-        // [8..10] = big-endian bulk chunk index; [10] = 0; [11] = BulkData (2).
-        id[8] = (bulk_chunk_index >> 8) as u8;
-        id[9] = (bulk_chunk_index & 0xff) as u8;
-        id[10] = 0;
-        id[11] = 2;
-        let bulk_id = FIoChunkId(id);
+        let mut package_id = [0u8; 8];
+        package_id.copy_from_slice(&pkg.0[..8]);
+        let bulk_id = writer::make_chunk_id(
+            u64::from_le_bytes(package_id),
+            bulk_chunk_index,
+            CHUNK_TYPE_BULK_DATA,
+        );
         let ci = self
             .find_chunk(&bulk_id)
-            .ok_or(IoStoreError::Truncated("no BulkData chunk for package"))?;
+            .ok_or_else(|| {
+                IoStoreError::NotFound(format!("BulkData chunk {bulk_chunk_index} of the package"))
+            })?;
         self.read_chunk(ci)
     }
 
@@ -669,28 +734,7 @@ impl IoStoreArchive {
         if want == 0 {
             return Ok(Vec::new());
         }
-        let cbs = self.cblock_size;
-        let (first, last, capacity) = self.covering_blocks(offset, want)?;
-        let mut out: Vec<u8> = Vec::with_capacity(capacity);
-        for bi in first..=last {
-            let blk = self.block(bi as usize)?;
-            let start = blk.offset as usize;
-            let end = start + blk.comp_size as usize;
-            let comp = self
-                .partition()?
-                .get(start..end)
-                .ok_or(IoStoreError::Truncated("block past end of .ucas"))?;
-            if blk.method == 0 {
-                out.extend_from_slice(comp);
-            } else {
-                let mut dst = vec![0u8; blk.raw_size as usize];
-                self.codec.decompress(comp, &mut dst)?;
-                out.extend_from_slice(&dst);
-            }
-        }
-        let in_block = (offset % cbs) as usize;
-        let end = (in_block + want as usize).min(out.len());
-        Ok(out[in_block.min(out.len())..end].to_vec())
+        self.read_window(offset, want)
     }
 
     /// Read and decompress a chunk by its TOC index.
@@ -699,6 +743,16 @@ impl IoStoreArchive {
         if length == 0 {
             return Ok(Vec::new());
         }
+        self.read_window(offset, length)
+    }
+
+    /// Decode the compression blocks covering `length` (non-zero) bytes at
+    /// `offset` in the partition and slice that window out of them.
+    ///
+    /// Shared by [`Self::read_chunk`] and [`Self::read_prefix`] so both refuse
+    /// blocks that decode short the same way, rather than one of them quietly
+    /// returning fewer bytes than the TOC promised.
+    fn read_window(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
         let cbs = self.cblock_size;
         let (first, last, capacity) = self.covering_blocks(offset, length)?;
         let mut out: Vec<u8> = Vec::with_capacity(capacity);
@@ -713,6 +767,7 @@ impl IoStoreArchive {
             if blk.method == 0 {
                 out.extend_from_slice(comp);
             } else {
+                check_compression_method(&self.compression_methods, blk.method)?;
                 let mut dst = vec![0u8; blk.raw_size as usize];
                 self.codec.decompress(comp, &mut dst)?;
                 out.extend_from_slice(&dst);
@@ -730,7 +785,11 @@ impl IoStoreArchive {
     /// (5-byte big-endian fields).
     fn offset_length(&self, chunk_index: u32) -> Result<(u64, u64)> {
         if chunk_index >= self.entry_count {
-            return Err(IoStoreError::Truncated("chunk index out of range"));
+            // A missing chunk, not a short file.
+            return Err(IoStoreError::NotFound(format!(
+                "chunk index {chunk_index} (the container has {})",
+                self.entry_count
+            )));
         }
         let o = self.offlen_off + chunk_index as usize * 10;
         let b = &self.toc[o..o + 10];
@@ -755,6 +814,9 @@ impl IoStoreArchive {
 
     /// Unpack a compression-block entry.
     fn block(&self, i: usize) -> Result<Block> {
+        if i >= self.cblock_count {
+            return Err(IoStoreError::Truncated("compression block index out of range"));
+        }
         let o = i.checked_mul(12).and_then(|at| at.checked_add(self.cblock_off)).unwrap_or(usize::MAX);
         if o.saturating_add(12) > self.toc.len() {
             return Err(IoStoreError::Truncated("compression block index out of range"));
@@ -767,6 +829,16 @@ impl IoStoreArchive {
             raw_size: u & ((1u32 << 24) - 1),
             method: (u >> 24) as u8,
         })
+    }
+}
+
+/// Refuse a block whose compression method is not Oodle, the only codec the
+/// reader has, instead of handing Zlib or LZ4 data to the Oodle decoder.
+fn check_compression_method(methods: &[String], method: u8) -> Result<()> {
+    match methods.get(usize::from(method).wrapping_sub(1)) {
+        Some(name) if name.eq_ignore_ascii_case("oodle") => Ok(()),
+        Some(name) => Err(IoStoreError::UnsupportedCompression(name.clone())),
+        None => Err(IoStoreError::Truncated("compression method index out of range")),
     }
 }
 
@@ -833,6 +905,15 @@ fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
         Ok(i as usize)
     };
 
+    // A name index past the string table is malformed data; reading it as an
+    // empty segment would produce paths like `a//b` instead of an error.
+    let string_at = |i: u32| -> Result<&str> {
+        strings
+            .get(i as usize)
+            .map(String::as_str)
+            .ok_or(IoStoreError::Truncated("dir index string out of range"))
+    };
+
     const INVALID: u32 = 0xFFFF_FFFF;
     let mut out = Vec::new();
     // Iterative tree walk (avoid recursion for deep trees). Stack of
@@ -850,7 +931,7 @@ fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
             let path = if name == INVALID {
                 prefix.clone()
             } else {
-                let seg = strings.get(name as usize).map(String::as_str).unwrap_or("");
+                let seg = string_at(name)?;
                 if prefix.is_empty() {
                     seg.to_string()
                 } else {
@@ -865,7 +946,7 @@ fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
                 let fname = file_field(fe_index, 0);
                 let next_file = file_field(fe_index, 1);
                 let user_data = file_field(fe_index, 2);
-                let seg = strings.get(fname as usize).map(String::as_str).unwrap_or("");
+                let seg = string_at(fname)?;
                 let full = if path.is_empty() {
                     seg.to_string()
                 } else {
@@ -1101,16 +1182,20 @@ mod malformed {
         assert!(matches!(result, Err(IoStoreError::Truncated(_))), "{:?}", result.err());
     }
 
-    /// Method-name counts whose product, added to the cursor, overflows.
+    /// A method-name table larger than the TOC holding it is refused at that
+    /// step. Every other count is zero, so nothing earlier can refuse it first.
     #[test]
-    fn table_sizes_that_overflow_are_refused() {
+    fn a_method_name_table_past_the_end_of_the_toc_is_refused() {
         let bytes = toc(|t| {
             put(t, 36, u32::MAX);
             put(t, 40, u32::MAX);
-            put(t, 24, u32::MAX);
         });
-        let result = open("overflow", &bytes);
-        assert!(matches!(result, Err(IoStoreError::Truncated(_))), "{:?}", result.err());
+        let result = open("method-names", &bytes);
+        assert!(
+            matches!(result, Err(IoStoreError::Truncated("compression method names"))),
+            "{:?}",
+            result.err()
+        );
     }
 
     /// A zero block size divided every chunk read; an oversized one is wider
@@ -1129,6 +1214,37 @@ mod malformed {
     fn an_empty_toc_gets_as_far_as_the_partition() {
         let result = open("empty", &toc(|_| {}));
         assert!(matches!(result, Err(IoStoreError::Io(_))), "{:?}", result.err());
+    }
+
+    #[test]
+    fn a_block_index_past_the_block_table_is_refused_rather_than_read_from_later_sections() {
+        let utoc = std::env::temp_dir().join(format!(
+            "blamtags_block_count_test-{}_P.utoc",
+            std::process::id()
+        ));
+        let mut writer = writer::OverrideContainerWriter::new("../../../");
+        writer.add_chunk(writer::make_chunk_id(7, 0, CHUNK_TYPE_BULK_DATA), vec![3; 64]);
+        writer.write(&utoc).expect("write container");
+        let archive = IoStoreArchive::open(&utoc).expect("open container");
+        let first = archive.block(0);
+        let past = archive.block(archive.cblock_count);
+        drop(archive);
+        for extension in ["utoc", "ucas"] {
+            let _ = std::fs::remove_file(utoc.with_extension(extension));
+        }
+        assert!(first.is_ok());
+        assert!(matches!(past, Err(IoStoreError::Truncated(_))));
+    }
+
+    #[test]
+    fn a_block_compressed_with_anything_but_oodle_is_refused_by_name() {
+        let methods = vec!["Oodle".to_owned(), "Zlib".to_owned()];
+        assert!(check_compression_method(&methods, 1).is_ok());
+        assert!(matches!(
+            check_compression_method(&methods, 2),
+            Err(IoStoreError::UnsupportedCompression(ref name)) if name == "Zlib"
+        ));
+        assert!(matches!(check_compression_method(&methods, 3), Err(IoStoreError::Truncated(_))));
     }
 
     /// A directory index: empty mount, the given directory and file entries
@@ -1192,6 +1308,30 @@ mod malformed {
     fn a_file_chain_that_loops_is_refused() {
         let blob = index(&[[NONE, NONE, NONE, 0]], &[[NONE, 0, 0]], &[]);
         assert!(matches!(parse_directory_index(&blob), Err(IoStoreError::Truncated(_))));
+    }
+
+    #[test]
+    fn a_name_past_the_string_table_is_refused_rather_than_left_empty() {
+        let directory = index(&[[NONE, 1, NONE, NONE], [4, NONE, NONE, 0]], &[[0, NONE, 7]], &["b"]);
+        assert!(matches!(
+            parse_directory_index(&directory),
+            Err(IoStoreError::Truncated("dir index string out of range"))
+        ));
+        let file = index(&[[NONE, NONE, NONE, 0]], &[[4, NONE, 7]], &["b"]);
+        assert!(matches!(
+            parse_directory_index(&file),
+            Err(IoStoreError::Truncated("dir index string out of range"))
+        ));
+    }
+
+    #[test]
+    fn a_package_failure_carries_the_error_underneath_it() {
+        let cause = anyhow::anyhow!("name map index 9 out of range").context("reading imports");
+        let error = IoStoreError::package_because("failed to parse source .uasset", cause);
+        assert_eq!(
+            error.to_string(),
+            "failed to parse source .uasset: reading imports: name map index 9 out of range"
+        );
     }
 
     /// No directories: nothing to walk, not directory 0 read out of bounds.

@@ -71,11 +71,20 @@ thread_local! {
 
 impl OodleCodec for OozextractCodec {
     fn decompress(&self, src: &[u8], dst: &mut [u8]) -> Result<(), OodleError> {
-        let mut decode = |extractor: &mut oozextract::Extractor| {
-            extractor
+        let mut decode = |extractor: &mut oozextract::Extractor| -> Result<(), OodleError> {
+            let expected = dst.len();
+            let written = extractor
                 .read_from_slice(src, dst)
-                .map(|_written| ())
-                .map_err(|e| OodleError::Decode(e.to_string()))
+                .map_err(|e| OodleError::Decode(e.to_string()))?;
+            // The extractor stops at a block that yields nothing and reports
+            // what it managed, so a short count is the only sign the tail of
+            // `dst` was never written.
+            if written != expected {
+                return Err(OodleError::Decode(format!(
+                    "short block: decoded {written} of {expected} bytes"
+                )));
+            }
+            Ok(())
         };
         EXTRACTOR.with(|cell| match cell.try_borrow_mut() {
             Ok(mut extractor) => decode(&mut extractor),
@@ -89,4 +98,15 @@ impl OodleCodec for OozextractCodec {
 /// The default codec used when a caller doesn't supply its own.
 pub fn default_codec() -> Box<dyn OodleCodec> {
     Box::new(OozextractCodec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_that_decodes_short_is_an_error_not_zero_padding() {
+        let mut dst = [0u8; 16];
+        assert!(OozextractCodec.decompress(&[], &mut dst).is_err());
+    }
 }

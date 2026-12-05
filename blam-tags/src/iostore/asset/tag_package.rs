@@ -146,6 +146,29 @@ pub fn extra_properties(class: &str, usmap: &Usmap) -> Result<Vec<String>> {
 /// Refuses a group whose class carries properties: the caller would get a
 /// structurally valid wrapper that silently declares none of them, which is the
 /// failure mode cloning already had and the reason this exists.
+/// The export payload of a new tag wrapper of `class`: a property block with
+/// nothing present. `schema_len` is still load-bearing --
+/// `FUnversionedHeaderBuilder::Finalize` pops trailing skips only down to one,
+/// so an empty block encodes the schema's length -- and Campaign Evolved's tag
+/// wrappers all carry two empty leading fragments, which the builder itself
+/// cannot emit. Public so a check of "this shipped block is empty" measures
+/// against the bytes the builder writes rather than a copy of this recipe.
+pub fn empty_tag_export(class: &str, usmap: &Usmap) -> Result<Vec<u8>> {
+    let schema_len = flattened_schema(class, usmap)?.len() as u32;
+    let export = Export {
+        block: ExportBlock::Reflected(PropertyBlock {
+            entries: Vec::new(),
+            layout: BlockLayout::Unversioned {
+                schema_len,
+                leading_empty: 2,
+            },
+        }),
+        trailer: Trailer::NoGuid,
+        tail: Vec::new(),
+    };
+    write_export(class, &export, usmap)
+}
+
 pub fn build_bare_tag_package(
     group: &str,
     package_path: &str,
@@ -167,24 +190,7 @@ pub fn build_bare_tag_package(
         .filter(|leaf| !leaf.is_empty())
         .ok_or_else(|| anyhow::anyhow!("package path {package_path} has no object name"))?;
 
-    // The export payload: a property block with nothing present. `schema_len` is
-    // still load-bearing -- `FUnversionedHeaderBuilder::Finalize` pops trailing
-    // skips only down to one, so an empty block encodes the schema's length --
-    // and Campaign Evolved's tag wrappers all carry two empty leading fragments,
-    // which the builder itself cannot emit.
-    let schema_len = flattened_schema(&class, usmap)?.len() as u32;
-    let export = Export {
-        block: ExportBlock::Reflected(PropertyBlock {
-            entries: Vec::new(),
-            layout: BlockLayout::Unversioned {
-                schema_len,
-                leading_empty: 2,
-            },
-        }),
-        trailer: Trailer::NoGuid,
-        tail: Vec::new(),
-    };
-    let payload = write_export(&class, &export, usmap)?;
+    let payload = empty_tag_export(&class, usmap)?;
 
     let class_index = FPackageObjectIndex::create_script_import(&format!("{BLAM_MODULE}.{class}"));
     let template_index =

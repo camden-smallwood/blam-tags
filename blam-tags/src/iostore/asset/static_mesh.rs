@@ -10,7 +10,7 @@
 //! buffer order is deterministic:
 //! `Position → StaticMeshVertexBuffer(tangents+UVs) → Color → IndexBuffer`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{bail, Result};
 use half::f16;
@@ -151,7 +151,7 @@ impl StaticMesh {
         if let Some(ubulk) = ubulk
             && let Some(res) = super::nanite::NaniteResources::parse(package_bytes, header_size) {
                 let mesh = super::nanite::decode_nanite(package_bytes, ubulk, &res);
-                if !mesh.triangles.is_empty() && mesh.unresolved_vertices == 0 {
+                if !mesh.triangles.is_empty() && mesh.unresolved_vertices == 0 && mesh.missing_pages == 0 {
                     return Ok(Self::from_nanite(&mesh));
                 }
             }
@@ -404,6 +404,34 @@ fn clip_nanite_uv_polygon(
     clipped
 }
 
+/// The most whole negative UV tiles one face may span and still be split.
+const MAX_NEGATIVE_UV_BANDS: f32 = 64.0;
+
+/// The `(min, max)` of a face's UVs on `axis` when they span more than one
+/// whole negative tile, and so need splitting.
+///
+/// Negative coordinates cannot name a standard UDIM tile. When a face spans
+/// more than one whole negative tile, UE's wrap sampler renders it correctly
+/// but DCC UV editors draw a long spoke. Splitting at each integer boundary and
+/// moving every piece into 0..1 is sampling-equivalent for the repeated
+/// negative range, while real non-negative UDIM coordinates remain completely
+/// untouched. A span wider than [`MAX_NEGATIVE_UV_BANDS`] comes from corrupt
+/// or misanchored UV ranges, not authored wrapping, and splitting it would loop
+/// over up to billions of bands, so that face is left as it is.
+fn negative_wrap_span(vertices: &[StaticVertex], triangle: &[u32; 3], axis: usize) -> Option<(f32, f32)> {
+    let (minimum, maximum) = triangle
+        .iter()
+        .map(|&index| vertices[index as usize].uv[axis])
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), uv| (low.min(uv), high.max(uv)));
+    let wraps = minimum.is_finite()
+        && maximum.is_finite()
+        && minimum < -1.0
+        && maximum < 0.0
+        && maximum - minimum > 1.0
+        && maximum - minimum <= MAX_NEGATIVE_UV_BANDS;
+    wraps.then_some((minimum, maximum))
+}
+
 fn split_nanite_negative_uv_wraps(
     vertices: &mut Vec<StaticVertex>,
     indices: &mut Vec<u32>,
@@ -413,38 +441,27 @@ fn split_nanite_negative_uv_wraps(
     let mut split_triangles = 0usize;
 
     for triangle in original_indices.as_chunks::<3>().0.iter() {
-        let source =
-            [triangle[0], triangle[1], triangle[2]].map(|index| vertices[index as usize].clone());
         if nanite_triangle_area_squared(vertices, triangle) <= 1.0e-12 {
             indices.extend_from_slice(triangle);
             continue;
         }
+        // Decided from the indices before anything is cloned or allocated:
+        // almost every face needs no split, and there are hundreds of
+        // thousands of them in one Nanite mesh.
+        let spans = [0, 1].map(|axis| negative_wrap_span(vertices, triangle, axis));
+        if spans.iter().all(Option::is_none) {
+            indices.extend_from_slice(triangle);
+            continue;
+        }
+        let source =
+            [triangle[0], triangle[1], triangle[2]].map(|index| vertices[index as usize].clone());
         let mut polygons = vec![source.to_vec()];
         let mut split = false;
 
-        for axis in 0..2 {
-            let minimum = source
-                .iter()
-                .map(|vertex| vertex.uv[axis])
-                .fold(f32::INFINITY, f32::min);
-            let maximum = source
-                .iter()
-                .map(|vertex| vertex.uv[axis])
-                .fold(f32::NEG_INFINITY, f32::max);
-            // Negative coordinates cannot name a standard UDIM tile. When a
-            // face spans more than one whole negative tile, UE's wrap sampler
-            // renders it correctly but DCC UV editors draw a long spoke. Split
-            // at each integer boundary and move every piece into 0..1. This is
-            // sampling-equivalent for the repeated negative range while real
-            // non-negative UDIM coordinates remain completely untouched.
-            if !minimum.is_finite()
-                || !maximum.is_finite()
-                || minimum >= -1.0
-                || maximum >= 0.0
-                || maximum - minimum <= 1.0
-            {
+        for (axis, span) in spans.into_iter().enumerate() {
+            let Some((minimum, maximum)) = span else {
                 continue;
-            }
+            };
 
             let first_band = minimum.floor() as i32;
             let last_band = maximum.floor() as i32;
@@ -614,7 +631,9 @@ fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u
     }
     edges.sort_unstable_by_key(|edge| edge.key);
 
-    let mut boundary_adjacency = HashMap::<u32, Vec<u32>>::new();
+    // Ordered so the holes, and the triangles appended for them, come out in
+    // the same order every run and extracted files stay byte-reproducible.
+    let mut boundary_adjacency = BTreeMap::<u32, Vec<u32>>::new();
     let mut boundary_edge_vertices = HashMap::<u64, [u32; 2]>::new();
     let mut cursor = 0usize;
     while cursor < edges.len() {
@@ -853,6 +872,7 @@ mod tests {
             uvs: vec![[0.0; 2]; 3],
             triangles: vec![[0, 2, 1], [0, 1, 7]],
             unresolved_vertices: 0,
+            missing_pages: 0,
         };
         let converted = StaticMesh::from_nanite(&mesh);
         assert_eq!(converted.indices.len(), 3);
@@ -867,6 +887,7 @@ mod tests {
             uvs: vec![[0.0; 2]; 3],
             triangles: vec![[0, 1, 2]],
             unresolved_vertices: 0,
+            missing_pages: 0,
         };
         let converted = StaticMesh::from_nanite(&mesh);
         assert_eq!(converted.indices, [0, 2, 1]);
@@ -892,6 +913,7 @@ mod tests {
             uvs: vec![[0.0; 2]; 4],
             triangles: vec![[0, 1, 3], [1, 2, 3], [2, 0, 3], [0, 1, 1]],
             unresolved_vertices: 0,
+            missing_pages: 0,
         };
         let converted = StaticMesh::from_nanite(&mesh);
         assert_eq!(converted.indices.len(), 12);
@@ -915,6 +937,7 @@ mod tests {
             uvs: vec![[-4.0, 0.0], [0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.5]],
             triangles: vec![[1, 2, 4], [2, 3, 4], [3, 1, 4], [1, 2, 2]],
             unresolved_vertices: 0,
+            missing_pages: 0,
         };
         let converted = StaticMesh::from_nanite(&mesh);
         let repaired = &converted.indices[9..12];
@@ -1010,6 +1033,7 @@ mod tests {
             uvs: vec![[0.0; 2]; 5],
             triangles: vec![[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
             unresolved_vertices: 0,
+            missing_pages: 0,
         };
         let converted = StaticMesh::from_nanite(&mesh);
         assert_eq!(converted.indices.len(), 12);
@@ -1028,8 +1052,28 @@ mod tests {
             uvs: vec![[0.0; 2]; 4],
             triangles: vec![[0, 1, 3], [1, 2, 3], [2, 0, 3]],
             unresolved_vertices: 0,
+            missing_pages: 0,
         };
         let converted = StaticMesh::from_nanite(&mesh);
         assert_eq!(converted.indices.len(), 9);
+    }
+
+
+    #[test]
+    fn a_face_spanning_billions_of_negative_uv_tiles_is_kept_rather_than_split() {
+        let vertex = |position: [f32; 3], u: f32| StaticVertex {
+            position,
+            normal: [0.0, 0.0, 1.0],
+            uv: [u, 0.5],
+        };
+        let mut vertices = vec![
+            vertex([0.0, 0.0, 0.0], -2.0e9),
+            vertex([1.0, 0.0, 0.0], -0.5),
+            vertex([0.0, 1.0, 0.0], -0.5),
+        ];
+        let mut indices = vec![0, 1, 2];
+        assert_eq!(split_nanite_negative_uv_wraps(&mut vertices, &mut indices), 0);
+        assert_eq!(indices, [0, 1, 2]);
+        assert_eq!(vertices.len(), 3);
     }
 }

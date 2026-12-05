@@ -1,19 +1,18 @@
 //! Structs whose `Serialize` lives in engine code rather than in a schema, as
 //! typed values.
 //!
-//! These are the 23 shapes `super::structs::read_native_variable_struct`
-//! decodes by hand. Until now each produced a `PropertyBlock` of loose fields
-//! carrying a `BlockLayout::Native` span, and the span — not the fields — was
-//! what got written. That makes the fields a *view* and the bytes the truth,
-//! which is the arrangement this work exists to remove: a caller that edits a
-//! field should see the edit come out the other side.
+//! These are the shapes `super::structs::read_native_variable_struct` decodes
+//! by hand (one [`HandWritten`] variant each). They once produced a
+//! `PropertyBlock` of loose fields carrying a retained byte span, and the span —
+//! not the fields — was what got written, so the fields were a *view* and the
+//! bytes the truth. That arrangement is gone: a caller that edits a field sees
+//! the edit come out the other side.
 //!
 //! Each variant here is read into typed fields and written back **from** them.
-//! `ce_semantic_roundtrip` is what holds them to it, and while both mechanisms
-//! coexist the retained-span path is still there for the shapes not yet
-//! converted — `BlockLayout::Native` is deleted when the last one lands.
+//! The round trip is held to that by the unit tests below and by
+//! `tests/ce_iostore_roundtrip.rs` over the shipped corpus.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::archive::{Ar, Reader};
 use super::block::{flattened_schema, read_struct, write_block};
@@ -299,18 +298,23 @@ pub struct InstancedPropertyBag {
 /// carries a `ValueTypeObject` reference, not a name, so the schema cannot be
 /// built without the package context — the same dependency `UDataTable`'s row
 /// struct has.
+///
+/// Errors on a member whose type cannot be named or whose container type is
+/// not one this knows: decoding it as anything else would desync the block.
 pub fn property_bag_schema(
     descs: &[PropertyBagDesc],
     resolver: Option<&dyn super::archive::PackageResolver>,
-) -> Vec<UsmapProperty> {
+) -> Result<Vec<UsmapProperty>> {
     descs
         .iter()
         .enumerate()
-        .map(|(i, d)| UsmapProperty {
-            name: d.name.as_str().to_string(),
-            schema_index: i as u16,
-            array_dim: 1,
-            ty: property_bag_type(d, resolver),
+        .map(|(i, d)| {
+            Ok(UsmapProperty {
+                name: d.name.as_str().to_string(),
+                schema_index: i as u16,
+                array_dim: 1,
+                ty: property_bag_type(d, resolver)?,
+            })
         })
         .collect()
 }
@@ -320,10 +324,21 @@ pub fn property_bag_schema(
 fn property_bag_type(
     d: &PropertyBagDesc,
     resolver: Option<&dyn super::archive::PackageResolver>,
-) -> PropertyType {
-    // A `Struct` or `Enum` descriptor names its type by object reference.
-    let named = || {
-        resolver.and_then(|p| p.struct_name(d.value_type_object)).unwrap_or_default()
+) -> Result<PropertyType> {
+    // A `Struct` or `Enum` descriptor names its type by object reference. An
+    // empty name would only fail later, deep in the struct reader, without
+    // saying which member it was.
+    let named = || -> Result<String> {
+        resolver
+            .and_then(|p| p.struct_name(d.value_type_object))
+            .filter(|name| !name.is_empty())
+            .with_context(|| {
+                format!(
+                    "property bag member {} names a type (object {}) that cannot be resolved",
+                    d.name.as_str(),
+                    d.value_type_object
+                )
+            })
     };
     use PropertyBagPropertyType as T;
     let mut ty = match d.value_type {
@@ -338,9 +353,9 @@ fn property_bag_type(
         T::Text => PropertyType::Text,
         T::Enum => PropertyType::Enum {
             inner: Box::new(PropertyType::Byte { enum_name: Option::None }),
-            enum_name: named(),
+            enum_name: named()?,
         },
-        T::Struct => PropertyType::Struct(named()),
+        T::Struct => PropertyType::Struct(named()?),
         T::Object | T::Class => PropertyType::Object,
         T::SoftObject | T::SoftClass => PropertyType::SoftObject,
         T::UInt32 => PropertyType::UInt32,
@@ -353,10 +368,13 @@ fn property_bag_type(
         ty = match c {
             PropertyBagContainerType::Array => PropertyType::Array(Box::new(ty)),
             PropertyBagContainerType::Set => PropertyType::Set(Box::new(ty)),
-            _ => ty,
+            other => anyhow::bail!(
+                "property bag member {} has container type {other:?}, which is not an array or a set",
+                d.name.as_str()
+            ),
         };
     }
-    ty
+    Ok(ty)
 }
 
 /// `EPropertyBagPropertyType` (PropertyBag.h:13).
@@ -611,6 +629,21 @@ pub enum TimeWarpVariant {
     /// writes an object reference, `FixedPlayRate` nothing at all, and the rest
     /// an ordinary block for their own small struct.
     Typed { kind: u8, object: Option<i32>, payload: Option<PropertyBlock> },
+}
+
+/// The small struct an `EMovieSceneTimeWarpType` writes as its payload, for
+/// the kinds that write one (`Custom` writes an object reference instead, and
+/// `FixedPlayRate` nothing).
+fn time_warp_struct(kind: u8) -> Option<&'static str> {
+    Some(match kind {
+        2 => "MovieSceneTimeWarpFixedFrame",
+        3 => "FrameRate",
+        4 => "MovieSceneTimeWarpLoop",
+        5 => "MovieSceneTimeWarpClamp",
+        6 => "MovieSceneTimeWarpLoopFloat",
+        7 => "MovieSceneTimeWarpClampFloat",
+        _ => return Option::None,
+    })
 }
 
 /// `FUniversalObjectLocatorFragment` — polymorphic on a registered `FName`.
@@ -1301,18 +1334,18 @@ impl TextValue {
         if self.flags != o.flags {
             return false;
         }
-        let str_eq = |a: &FStr, b: &FStr| a == b && a.wide == b.wide;
+        // `FStr`'s derived `==` already compares the encoding (`wide`).
         match (&self.history, &o.history) {
             (None { culture_invariant: a }, None { culture_invariant: b }) => match (a, b) {
-                (Some(x), Some(y)) => str_eq(x, y),
+                (Some(x), Some(y)) => x == y,
                 (Option::None, Option::None) => true,
                 _ => false,
             },
             (Base { namespace: a1, key: a2, source: a3 }, Base { namespace: b1, key: b2, source: b3 }) => {
-                str_eq(a1, b1) && str_eq(a2, b2) && str_eq(a3, b3)
+                a1 == b1 && a2 == b2 && a3 == b3
             }
             (StringTableEntry { table_id: a1, key: a2 }, StringTableEntry { table_id: b1, key: b2 }) => {
-                a1 == b1 && str_eq(a2, b2)
+                a1 == b1 && a2 == b2
             }
             (OrderedFormat { source_fmt: a1, arguments: a2 }, OrderedFormat { source_fmt: b1, arguments: b2 }) => {
                 a1.semantic_eq(b1)
@@ -1323,7 +1356,7 @@ impl TextValue {
                 a0 == b0
                     && a1.semantic_eq(b1)
                     && a2.len() == b2.len()
-                    && a2.iter().zip(b2).all(|((n, x), (m, y))| str_eq(n, m) && x.semantic_eq(y))
+                    && a2.iter().zip(b2).all(|((n, x), (m, y))| n == m && x.semantic_eq(y))
             }
             (
                 AsNumber { kind: a0, currency_code: a1, source_value: a2, options: a3, target_culture: a4 },
@@ -1331,13 +1364,13 @@ impl TextValue {
             ) => {
                 a0 == b0
                     && match (a1, b1) {
-                        (Some(x), Some(y)) => str_eq(x, y),
+                        (Some(x), Some(y)) => x == y,
                         (Option::None, Option::None) => true,
                         _ => false,
                     }
                     && a2.semantic_eq(b2)
                     && a3 == b3
-                    && str_eq(a4, b4)
+                    && a4 == b4
             }
             (
                 AsDateTime { kind: a0, source_date_time: a1, date_style: a2, time_style: a3, custom_pattern: a4, time_zone: a5, target_culture: a6 },
@@ -1348,12 +1381,12 @@ impl TextValue {
                     && a2 == b2
                     && a3 == b3
                     && match (a4, b4) {
-                        (Some(x), Some(y)) => str_eq(x, y),
+                        (Some(x), Some(y)) => x == y,
                         (Option::None, Option::None) => true,
                         _ => false,
                     }
-                    && str_eq(a5, b5)
-                    && str_eq(a6, b6)
+                    && a5 == b5
+                    && a6 == b6
             }
             (
                 Transform { source_text: a1, transform_type: a2 },
@@ -1419,7 +1452,6 @@ impl NiagaraGeneratedFunction {
     fn semantic_eq(&self, o: &NiagaraGeneratedFunction) -> bool {
         self.definition_name == o.definition_name
             && self.instance_name == o.instance_name
-            && self.instance_name.wide == o.instance_name.wide
             && self.specifiers == o.specifiers
             && self.variadic_inputs == o.variadic_inputs
             && self.variadic_outputs == o.variadic_outputs
@@ -1436,6 +1468,11 @@ impl BulkArray {
     fn read(r: &mut Reader, what: &str) -> Result<Self> {
         let element_size = r.i32()?;
         let n = count(r, what)?;
+        // `BulkSerialize` writes `sizeof(T)`. With no positive size the count
+        // could not be kept, and would be written back as 0.
+        if element_size <= 0 && n > 0 {
+            anyhow::bail!("{what}: {n} elements of size {element_size}");
+        }
         let bytes = n
             .checked_mul(element_size.max(0) as usize)
             .ok_or_else(|| anyhow::anyhow!("{what} size overflow"))?;
@@ -1444,6 +1481,11 @@ impl BulkArray {
     fn write(&self, ar: &mut impl Ar) -> Result<()> {
         if self.element_size > 0 && !self.data.len().is_multiple_of(self.element_size as usize) {
             anyhow::bail!("bulk array data is not a whole number of elements");
+        }
+        // With no element size the count goes out as 0, so any bytes after it
+        // would be read as whatever follows the array.
+        if self.element_size <= 0 && !self.data.is_empty() {
+            anyhow::bail!("bulk array has data but an element size of {}", self.element_size);
         }
         ar.i32(&mut self.element_size.to_owned())?;
         let n = if self.element_size > 0 {
@@ -1690,14 +1732,8 @@ impl HandWritten {
                         0 => (Option::None, Option::None),
                         1 => (Some(r.i32()?), Option::None),
                         _ => {
-                            let s = match kind {
-                                2 => "MovieSceneTimeWarpFixedFrame",
-                                3 => "FrameRate",
-                                4 => "MovieSceneTimeWarpLoop",
-                                5 => "MovieSceneTimeWarpClamp",
-                                6 => "MovieSceneTimeWarpLoopFloat",
-                                7 => "MovieSceneTimeWarpClampFloat",
-                                other => anyhow::bail!("unknown EMovieSceneTimeWarpType {other}"),
+                            let Some(s) = time_warp_struct(kind) else {
+                                anyhow::bail!("unknown EMovieSceneTimeWarpType {kind}");
                             };
                             (Option::None, Some(read_struct(r, s, usmap, depth + 1)?))
                         }
@@ -1747,7 +1783,7 @@ impl HandWritten {
                     }
                     let serial = r.i32()?;
                     let at = r.o;
-                    let schema = property_bag_schema(&descs, r.resolver);
+                    let schema = property_bag_schema(&descs, r.resolver)?;
                     let slots: Vec<(&UsmapProperty, u8, &str)> =
                         schema.iter().map(|p| (p, 0u8, "PropertyBag")).collect();
                     let values =
@@ -1815,6 +1851,19 @@ impl HandWritten {
     pub(super) fn write(&self, ar: &mut impl Ar, name: &str, usmap: &Usmap) -> Result<()> {
         match self {
             HandWritten::NiagaraVariable(v) => {
+                // The payload shape is decided by the struct's *name*, so a
+                // value paired with the wrong name would write a different
+                // length than it read.
+                let paired = match &v.payload {
+                    NiagaraPayload::None => {
+                        !matches!(name, "NiagaraVariableWithOffset" | "NiagaraVariable")
+                    }
+                    NiagaraPayload::Offset(_) => name == "NiagaraVariableWithOffset",
+                    NiagaraPayload::VarData(_) => name == "NiagaraVariable",
+                };
+                if !paired {
+                    anyhow::bail!("{name} payload does not match its struct name");
+                }
                 ar.fname(&mut v.name.clone())?;
                 let flat = flattened_schema("NiagaraTypeDefinition", usmap)?;
                 write_block(ar, &v.type_def, &flat, usmap)?;
@@ -1826,14 +1875,6 @@ impl HandWritten {
                         let n = bytes.len();
                         ar.put_bytes(bytes, n)?;
                     }
-                }
-                // The payload shape is decided by the struct's *name*, so a
-                // value paired with the wrong name would write a different
-                // length than it read.
-                let expected_none = !matches!(name, "NiagaraVariableWithOffset" | "NiagaraVariable");
-                let is_none = matches!(v.payload, NiagaraPayload::None);
-                if expected_none != is_none {
-                    anyhow::bail!("{name} payload does not match its struct name");
                 }
                 Ok(())
             }
@@ -1970,20 +2011,25 @@ impl HandWritten {
                     ar.u64(&mut d.to_bits())
                 }
                 TimeWarpVariant::Typed { kind, object, payload } => {
+                    // The kind decides what follows it, so check the pairing
+                    // before writing: anything else is bytes the reader cannot
+                    // read back.
+                    let schema = match (*kind, object, payload) {
+                        (0, Option::None, Option::None) | (1, Some(_), Option::None) => Option::None,
+                        (kind, Option::None, Some(_)) => match time_warp_struct(kind) {
+                            Some(s) => Some(s),
+                            Option::None => anyhow::bail!("unknown EMovieSceneTimeWarpType {kind}"),
+                        },
+                        (kind, _, _) => anyhow::bail!(
+                            "EMovieSceneTimeWarpType {kind} does not match its object and payload"
+                        ),
+                    };
                     ar.u32(&mut 0)?;
                     ar.u8(&mut kind.to_owned())?;
                     if let Some(o) = object {
                         ar.i32(&mut o.to_owned())?;
                     }
-                    if let Some(b) = payload {
-                        let s = match kind {
-                            2 => "MovieSceneTimeWarpFixedFrame",
-                            3 => "FrameRate",
-                            4 => "MovieSceneTimeWarpLoop",
-                            5 => "MovieSceneTimeWarpClamp",
-                            6 => "MovieSceneTimeWarpLoopFloat",
-                            _ => "MovieSceneTimeWarpClampFloat",
-                        };
+                    if let (Some(s), Some(b)) = (schema, payload) {
                         let flat = flattened_schema(s, usmap)?;
                         write_block(ar, b, &flat, usmap)?;
                     }
@@ -2017,7 +2063,7 @@ impl HandWritten {
                         // emitted, never the size it had when it was read.
                         let mut block = {
                             let resolver = ar.resolver();
-                            let schema = property_bag_schema(descs, resolver);
+                            let schema = property_bag_schema(descs, resolver)?;
                             let slots: Vec<(&UsmapProperty, u8, &str)> =
                                 schema.iter().map(|p| (p, 0u8, "PropertyBag")).collect();
                             let mut scratch = super::archive::Writer::with_resolver(resolver);
@@ -2125,7 +2171,6 @@ impl HandWritten {
             (HandWritten::Text(a), HandWritten::Text(b)) => a.semantic_eq(b),
             (HandWritten::MovieSceneInlineValue(a), HandWritten::MovieSceneInlineValue(b)) => {
                 a.type_name == b.type_name
-                    && a.type_name.wide == b.type_name.wide
                     && match (&a.payload, &b.payload) {
                         (Some(x), Some(y)) => x.semantic_eq(y),
                         (Option::None, Option::None) => true,
@@ -2154,7 +2199,6 @@ impl HandWritten {
                     && match (&a.inline_face, &b.inline_face) {
                         (Some(x), Some(y)) => {
                             x.filename == y.filename
-                                && x.filename.wide == y.filename.wide
                                 && x.hinting == y.hinting
                                 && x.loading_policy == y.loading_policy
                         }
@@ -2206,9 +2250,7 @@ impl HandWritten {
             }
             (HandWritten::NiagaraGpuParamInfo(a), HandWritten::NiagaraGpuParamInfo(b)) => {
                 a.hlsl_symbol == b.hlsl_symbol
-                    && a.hlsl_symbol.wide == b.hlsl_symbol.wide
                     && a.di_class_name == b.di_class_name
-                    && a.di_class_name.wide == b.di_class_name.wide
                     && a.generated_functions.len() == b.generated_functions.len()
                     && a.generated_functions
                         .iter()
@@ -2302,6 +2344,76 @@ mod tests {
 
     fn le(parts: &[&[u8]]) -> Vec<u8> {
         parts.concat()
+    }
+
+    #[test]
+    fn a_time_warp_kind_paired_with_the_wrong_payload_is_refused_before_writing() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        for variant in [
+            TimeWarpVariant::Typed { kind: 1, object: Option::None, payload: Option::None },
+            TimeWarpVariant::Typed { kind: 2, object: Option::None, payload: Option::None },
+            TimeWarpVariant::Typed { kind: 0, object: Option::None, payload: Some(PropertyBlock::default()) },
+            TimeWarpVariant::Typed { kind: 9, object: Option::None, payload: Some(PropertyBlock::default()) },
+        ] {
+            let mut w = Writer::new();
+            let value = HandWritten::TimeWarpVariant(variant);
+            assert!(value.write(&mut w, "MovieSceneTimeWarpVariant", usmap).is_err());
+        }
+    }
+
+    #[test]
+    fn a_niagara_payload_under_the_wrong_name_is_refused() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let variable = |payload| {
+            HandWritten::NiagaraVariable(NiagaraVariable {
+                name: FName::default(),
+                type_def: PropertyBlock::default(),
+                payload,
+            })
+        };
+        let mut w = Writer::new();
+        assert!(variable(NiagaraPayload::Offset(4)).write(&mut w, "NiagaraVariable", usmap).is_err());
+        let mut w = Writer::new();
+        assert!(
+            variable(NiagaraPayload::VarData(vec![1]))
+                .write(&mut w, "NiagaraVariableWithOffset", usmap)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_property_bag_member_with_an_unnamed_type_or_unknown_container_is_refused() {
+        let desc = |value_type, container_types| PropertyBagDesc {
+            value_type_object: 5,
+            id: super::super::ue_struct::Guid::default(),
+            name: FName::new(0, 0, "Member"),
+            value_type,
+            container_types,
+        };
+        // No resolver, so the struct's name cannot be known.
+        let unnamed = desc(PropertyBagPropertyType::Struct, Vec::new());
+        let error = property_bag_schema(&[unnamed], Option::None).unwrap_err();
+        assert!(format!("{error:#}").contains("Member"), "{error:#}");
+        let unknown = desc(PropertyBagPropertyType::Int32, vec![PropertyBagContainerType::Unknown(9)]);
+        assert!(property_bag_schema(&[unknown], Option::None).is_err());
+        let array = desc(PropertyBagPropertyType::Int32, vec![PropertyBagContainerType::Array]);
+        assert!(property_bag_schema(&[array], Option::None).is_ok());
+    }
+
+    #[test]
+    fn a_bulk_array_read_with_a_count_but_no_element_size_is_refused() {
+        let mut bytes = 0i32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&3i32.to_le_bytes());
+        let names: Vec<String> = Vec::new();
+        assert!(BulkArray::read(&mut Reader::new(&bytes, &names), "test").is_err());
+    }
+
+    #[test]
+    fn a_bulk_array_with_data_and_no_element_size_is_refused() {
+        let mut w = Writer::new();
+        assert!(BulkArray { element_size: 0, data: vec![1, 2] }.write(&mut w).is_err());
+        let mut w = Writer::new();
+        assert!(BulkArray { element_size: 0, data: Vec::new() }.write(&mut w).is_ok());
     }
 
     #[test]

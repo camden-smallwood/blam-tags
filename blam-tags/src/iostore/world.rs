@@ -41,40 +41,92 @@ pub const CE_TOC_VERSION: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChun
 pub const CE_HEADER_VERSION: EIoContainerHeaderVersion =
     EIoContainerHeaderVersion::SoftPackageReferences;
 
-fn collect_utocs(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
-            collect_utocs(&path, out)?;
-        } else if ty.is_file()
-            && path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("utoc"))
-        {
-            out.push(path);
-        }
+/// Every file with `extension` beneath `root`, recursively.
+///
+/// Only listing `root` itself is fatal. A folder or entry below it that cannot
+/// be read is reported in `skipped` and passed over, so one locked folder under
+/// `~mods` does not stop the whole mount. Links are followed, because
+/// `DirEntry::file_type` does not and a linked mod folder or container would
+/// otherwise be skipped without a word; a link back up the tree is visited
+/// once.
+fn collect_by_extension(
+    root: &Path,
+    extension: &str,
+    out: &mut Vec<PathBuf>,
+    skipped: &mut Vec<WorldDiagnostic>,
+) -> std::io::Result<()> {
+    let entries = std::fs::read_dir(root)?;
+    let mut visited = std::collections::HashSet::new();
+    if let Ok(canonical) = std::fs::canonicalize(root) {
+        visited.insert(canonical);
     }
+    collect_entries(root, entries, extension, out, skipped, &mut visited);
     Ok(())
 }
 
-pub(crate) fn collect_paks(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+fn collect_entries(
+    dir: &Path,
+    entries: std::fs::ReadDir,
+    extension: &str,
+    out: &mut Vec<PathBuf>,
+    skipped: &mut Vec<WorldDiagnostic>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                note(skipped, dir, format!("an entry could not be listed: {error}"));
+                continue;
+            }
+        };
         let path = entry.path();
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
-            collect_paks(&path, out)?;
-        } else if ty.is_file()
+        let file_type = match entry.file_type() {
+            Ok(file_type) if file_type.is_symlink() => match std::fs::metadata(&path) {
+                Ok(target) => target.file_type(),
+                Err(error) => {
+                    note(skipped, &path, format!("link could not be followed: {error}"));
+                    continue;
+                }
+            },
+            Ok(file_type) => file_type,
+            Err(error) => {
+                note(skipped, &path, format!("could not be inspected: {error}"));
+                continue;
+            }
+        };
+        if file_type.is_dir() {
+            if let Ok(canonical) = std::fs::canonicalize(&path)
+                && !visited.insert(canonical)
+            {
+                continue;
+            }
+            match std::fs::read_dir(&path) {
+                Ok(children) => collect_entries(&path, children, extension, out, skipped, visited),
+                Err(error) => skipped.push(WorldDiagnostic {
+                    path,
+                    message: format!("folder could not be read: {error}"),
+                }),
+            }
+        } else if file_type.is_file()
             && path
                 .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("pak"))
+                .is_some_and(|found| found.eq_ignore_ascii_case(extension))
         {
             out.push(path);
         }
     }
-    Ok(())
+}
+
+fn note(skipped: &mut Vec<WorldDiagnostic>, path: &Path, message: String) {
+    skipped.push(WorldDiagnostic { path: path.to_path_buf(), message });
+}
+
+/// Every `.pak` beneath `dir`. A folder below it that cannot be read is passed
+/// over, as [`crate::iostore::pak::PakSet::open_dir`] passes over a pak that
+/// will not open.
+pub(crate) fn collect_paks(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    collect_by_extension(dir, "pak", out, &mut Vec::new())
 }
 
 fn mount_key(path: &Path) -> (u32, u32, String) {
@@ -227,6 +279,28 @@ pub struct WorldDiagnostic {
     pub message: String,
 }
 
+fn is_global_utoc(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("global.utoc"))
+}
+
+/// The `global.utoc` to load script objects from when the tree holds several
+/// (a mod folder may carry its own). `read_dir` order is unspecified, so the
+/// choice is made explicit: the shallowest, which is the one directly under the
+/// root when there is one, then the first by path.
+fn pick_global_utoc(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| is_global_utoc(path))
+        .min_by(|a, b| {
+            a.components()
+                .count()
+                .cmp(&b.components().count())
+                .then_with(|| a.cmp(b))
+        })
+        .cloned()
+}
+
 /// One legacy `.pak` container mounted beside the IoStore set.
 #[derive(Clone, Debug)]
 pub struct PakContainer {
@@ -284,30 +358,34 @@ impl World {
     pub fn open(paks_dir: impl AsRef<Path>, usmap: Usmap) -> Result<Self> {
         let paks_dir = paks_dir.as_ref();
         let mut paths = Vec::new();
-        collect_utocs(paks_dir, &mut paths)
+        let mut diagnostics = Vec::new();
+        collect_by_extension(paks_dir, "utoc", &mut paths, &mut diagnostics)
             .with_context(|| format!("read {}", paks_dir.display()))?;
         if paths.is_empty() {
             anyhow::bail!("no .utoc containers found beneath {}", paks_dir.display());
         }
 
-        let global = paths
-            .iter()
-            .find(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("global.utoc"))
-            })
-            .cloned();
+        let global = pick_global_utoc(&paths);
+        if let Some(chosen) = &global {
+            let others = paths
+                .iter()
+                .filter(|&path| is_global_utoc(path) && path != chosen)
+                .count();
+            if others > 0 {
+                diagnostics.push(WorldDiagnostic {
+                    path: chosen.clone(),
+                    message: format!(
+                        "{others} other global.utoc found beneath the root; using the shallowest"
+                    ),
+                });
+            }
+        }
         let mut by_hash = HashMap::new();
-        let mut diagnostics = Vec::new();
         match global.as_ref() {
             Some(path) => match ScriptObjects::load(path) {
-                Ok(so) => {
-                    for e in so.entries() {
-                        if let Some(p) = so.resolve(e.global_index.raw_index()) {
-                            by_hash.insert(e.global_index.raw_index(), p.to_string());
-                        }
-                    }
-                }
+                // The table already holds exactly this map; take it whole
+                // rather than rebuild it a path at a time.
+                Ok(so) => by_hash = so.into_paths(),
                 Err(error) => diagnostics.push(WorldDiagnostic {
                     path: path.clone(),
                     message: format!("could not load script objects: {error:#}"),
@@ -320,11 +398,7 @@ impl World {
             }),
         }
 
-        paths.retain(|path| {
-            !path
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case("global.utoc"))
-        });
+        paths.retain(|path| !is_global_utoc(path));
         paths.sort_by(|a, b| compare_mount_paths(a, b));
 
         // Open all containers first. A pathless override needs the mounted base
@@ -346,6 +420,10 @@ impl World {
             );
         }
 
+        // Which containers actually had their index reconstructed: lacking
+        // one is not the same as having it recovered, and the flag says the
+        // latter.
+        let mut recovered_index = vec![false; opened.len()];
         let needs_recovery: Vec<bool> = opened
             .iter()
             .map(|(_, archive)| {
@@ -366,6 +444,7 @@ impl World {
                 .filter_map(|(_, archive)| archive.as_ref())
                 .collect();
             let recovered = archive.recover_entries(&bases, Some("Meteorite/Content/"));
+            recovered_index[index] = recovered > 0;
             if recovered == 0 {
                 diagnostics.push(WorldDiagnostic {
                     path: opened[index].0.clone(),
@@ -389,7 +468,7 @@ impl World {
                 index,
                 path,
                 read_order: read_order as u32,
-                recovered_directory_index: needs_recovery.get(read_order).copied().unwrap_or(false),
+                recovered_directory_index: recovered_index.get(read_order).copied().unwrap_or(false),
                 package_count: 0,
             });
         }
@@ -422,7 +501,9 @@ impl World {
         }
 
         let mut pak_paths = Vec::new();
-        collect_paks(paks_dir, &mut pak_paths)
+        // The same folders were walked for the containers above, so anything
+        // unreadable is already reported once.
+        collect_by_extension(paks_dir, "pak", &mut pak_paths, &mut Vec::new())
             .with_context(|| format!("read {}", paks_dir.display()))?;
         pak_paths.sort_by(|a, b| compare_mount_paths(a, b));
         let mut pak_archives = Vec::new();
@@ -644,7 +725,9 @@ impl World {
     /// produce, because an importer addresses it by public hash while the
     /// declaring package names it by object.
     ///
-    /// Returns `(classes registered, exports that failed to yield a layout)`.
+    /// Returns `(classes registered, failures)`, where a failure is a package
+    /// that could not be read, a header that did not parse, or a class export
+    /// that did not yield a layout. None of them stops the walk.
     pub fn register_generated_classes(&mut self) -> (usize, usize) {
         let mut found: Vec<(String, String, Option<String>, Vec<UsmapProperty>)> = Vec::new();
         let mut failed = 0usize;
@@ -660,6 +743,7 @@ impl World {
                 .collect();
             for path in entries {
                 let Ok(b) = self.archives[ai].read(&path) else {
+                    failed += 1;
                     continue;
                 };
                 let Ok(h) = FZenPackageHeader::deserialize(
@@ -669,6 +753,7 @@ impl World {
                     CE_HEADER_VERSION,
                     None,
                 ) else {
+                    failed += 1;
                     continue;
                 };
                 let names = h.name_map.names();
@@ -696,16 +781,16 @@ impl World {
                     if !self.derives_from(class, "Class") {
                         continue;
                     }
-                    let off = h.summary.header_size as usize + ex.cooked_serial_offset as usize;
-                    let end = (off + ex.cooked_serial_size as usize).min(b.len());
-                    if off >= b.len() || off > end {
+                    // Offset and size come from the package, so the span is
+                    // computed checked rather than added and clamped.
+                    let Some(payload) = h.export_bytes(&b, ex) else {
                         continue;
-                    }
+                    };
                     let Some(object) = names.get(ex.object_name.index() as usize) else {
                         continue;
                     };
                     match read_ustruct_layout(
-                        &b[off..end],
+                        payload,
                         names,
                         &self.usmap,
                         class,
@@ -781,17 +866,13 @@ pub struct PkgResolver<'a> {
 impl PkgResolver<'_> {
     /// Read a `UUserDefinedStruct` export's declared field layout.
     fn layout_of_export(&self, ex: &FExportMapEntry) -> Option<Vec<UsmapProperty>> {
-        let off = self.header.summary.header_size as usize + ex.cooked_serial_offset as usize;
-        let end = (off + ex.cooked_serial_size as usize).min(self.bytes.len());
-        if off >= self.bytes.len() || off > end {
-            return None;
-        }
+        let payload = self.header.export_bytes(self.bytes, ex)?;
         let ctx = ExportContext {
             bulk_data: &[],
             resolver: Some(self),
         };
         read_userdefined_struct_layout(
-            &self.bytes[off..end],
+            payload,
             self.names,
             &self.world.usmap,
             ex.object_flags,
@@ -808,7 +889,7 @@ impl PackageResolver for PkgResolver<'_> {
             let object = self.names.get(ex.object_name.index() as usize)?;
             return Some(format!("{}.{object}", self.header.package_name()));
         }
-        let oi = *self.header.import_map.get((-package_index - 1) as usize)?;
+        let oi = *self.header.import_map.get(crate::iostore::imports::import_slot_of(package_index)?)?;
         match oi.kind() {
             FPackageObjectIndexType::ScriptImport => Some(
                 self.world
@@ -892,6 +973,41 @@ impl PackageResolver for PkgResolver<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_mod_folder_is_followed_and_a_link_loop_is_walked_once() {
+        let base = std::env::temp_dir().join(format!("blamtags_collect_links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Paks");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("mod_P.utoc"), b"").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        // A link back to the root would recurse forever without the guard.
+        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+        let mut found = Vec::new();
+        let mut skipped = Vec::new();
+        let result = collect_by_extension(&root, "utoc", &mut found, &mut skipped);
+        let _ = std::fs::remove_dir_all(&base);
+        result.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("mod_P.utoc"));
+    }
+
+    #[test]
+    fn the_global_utoc_directly_under_the_root_wins_over_a_mod_folders_copy() {
+        let root = PathBuf::from("Paks");
+        let paths = vec![
+            root.join("~mods").join("MyMod").join("global.utoc"),
+            root.join("pakchunk0.utoc"),
+            root.join("Global.utoc"),
+        ];
+        assert_eq!(pick_global_utoc(&paths), Some(root.join("Global.utoc")));
+        let reversed: Vec<PathBuf> = paths.iter().rev().cloned().collect();
+        assert_eq!(pick_global_utoc(&reversed), Some(root.join("Global.utoc")));
+    }
 
     #[test]
     fn package_paths_keep_case_and_map_meteorite_to_game() {

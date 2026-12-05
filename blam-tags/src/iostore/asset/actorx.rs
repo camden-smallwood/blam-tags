@@ -227,10 +227,7 @@ pub fn skeletal_mesh_to_jms(mesh: &SkeletalMesh, material_names: &[String]) -> J
             .saturating_add(section.num_triangles as usize * 3)
             .min(mesh.indices.len());
         for triangle in mesh.indices[start.min(mesh.indices.len())..end].as_chunks::<3>().0.iter() {
-            if triangle[0] != triangle[1]
-                && triangle[1] != triangle[2]
-                && triangle[0] != triangle[2]
-            {
+            if is_writable_face(triangle, mesh.vertices.len()) {
                 triangles.push(JmsTriangle {
                     material,
                     v: [triangle[0], triangle[1], triangle[2]],
@@ -300,11 +297,7 @@ pub fn static_mesh_to_jms(mesh: &StaticMesh, material_names: &[String]) -> JmsFi
     let triangles = mesh
         .indices
         .as_chunks::<3>().0.iter()
-        .filter(|triangle| {
-            triangle[0] != triangle[1]
-                && triangle[1] != triangle[2]
-                && triangle[0] != triangle[2]
-        })
+        .filter(|triangle| is_writable_face(triangle, mesh.vertices.len()))
         .map(|triangle| JmsTriangle {
             material: 0,
             v: [triangle[0], triangle[1], triangle[2]],
@@ -384,12 +377,7 @@ fn write_common<W: Write>(
                 .min(indices.len());
             indices[section.first_index.min(indices.len())..end]
                 .as_chunks::<3>().0.iter()
-                .filter(move |face| {
-                    face.iter().all(|&index| (index as usize) < positions.len())
-                        && face[0] != face[1]
-                        && face[1] != face[2]
-                        && face[0] != face[2]
-                })
+                .filter(move |face| is_writable_face(face, positions.len()))
                 .map(move |face| ([face[1], face[0], face[2]], section.material))
         })
         .collect::<Vec<_>>();
@@ -484,6 +472,15 @@ fn write_common<W: Write>(
         }
     }
     Ok(())
+}
+
+/// Whether a face can be written: every corner names a vertex that exists,
+/// and no two corners are the same (a degenerate face draws nothing).
+fn is_writable_face(face: &[u32; 3], vertex_count: usize) -> bool {
+    face.iter().all(|&index| (index as usize) < vertex_count)
+        && face[0] != face[1]
+        && face[1] != face[2]
+        && face[0] != face[2]
 }
 
 fn chunk<W: Write>(
@@ -618,5 +615,25 @@ mod tests {
         let u = f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let v = f32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
         assert_eq!((u, v), (0.25, 0.75));
+    }
+
+
+    #[test]
+    fn a_triangle_naming_a_missing_vertex_is_left_out_of_the_jms() {
+        let mut skeletal = sample();
+        skeletal.indices = vec![0, 1, 7];
+        assert!(skeletal_mesh_to_jms(&skeletal, &[]).triangles.is_empty());
+
+        let static_mesh = StaticMesh {
+            indices: vec![0, 1, 7],
+            vertices: (0..3)
+                .map(|index| crate::iostore::static_mesh::StaticVertex {
+                    position: [index as f32, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0; 2],
+                })
+                .collect(),
+        };
+        assert!(static_mesh_to_jms(&static_mesh, &[]).triangles.is_empty());
     }
 }

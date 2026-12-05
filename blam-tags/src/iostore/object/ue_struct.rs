@@ -851,6 +851,24 @@ impl DuplicatedVertexIndex {
     }
 }
 
+/// One entry of `FRuntimeSkinWeightProfileData::VertexIndexToInfluenceOffset`
+/// (SkinWeightProfile.h), a `TMap<uint32, uint32>`: eight bytes per pair. Distinct from
+/// [`EntryToValueKey`], whose `int64` key makes it twelve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VertexInfluenceOffset {
+    pub vertex_index: u32,
+    pub influence_offset: u32,
+}
+
+impl VertexInfluenceOffset {
+    pub const SIZE: usize = 8;
+
+    pub fn serialize(&mut self, ar: &mut impl Ar) -> Result<()> {
+        ar.u32(&mut self.vertex_index)?;
+        ar.u32(&mut self.influence_offset)
+    }
+}
+
 /// One entry of `FPCGMetadataAttributeBase::EntryToValueKeyMap`
 /// (PCGMetadataAttribute.h) — a `TMap<PCGMetadataEntryKey, PCGMetadataValueKey>`,
 /// i.e. an `int64` keyed to an `int32`.
@@ -1117,6 +1135,7 @@ ue_structs!(
     GrassWeightOffset,
     DuplicatedVertexIndex,
     EntryToValueKey,
+    VertexInfluenceOffset,
     Int32Vector,
     Vector2f,
     SparseDistanceFieldMip,
@@ -1201,6 +1220,18 @@ mod tests {
     ///
     /// A type whose declaration genuinely could not be found must say *that*,
     /// in those words, rather than quietly looking cited.
+    #[test]
+    fn a_skin_weight_influence_offset_pair_is_eight_bytes_not_twelve() {
+        use super::*;
+        use crate::iostore::object::archive::Reader;
+        let bytes: Vec<u8> = (0u8..16).collect();
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(&bytes, &names);
+        let pairs: Vec<VertexInfluenceOffset> = read_vec(&mut r, "test", 2).unwrap();
+        assert_eq!(r.o, 16);
+        assert_eq!(pairs[1].vertex_index, u32::from_le_bytes([8, 9, 10, 11]));
+    }
+
     #[test]
     fn every_type_cites_its_engine_declaration() {
         check_citations(include_str!("ue_struct.rs"), &[]);

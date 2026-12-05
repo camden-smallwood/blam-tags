@@ -19,9 +19,19 @@ fn name_hash(name: &str) -> u64 {
     }
 }
 
-fn name_header(name: &str) -> [u8; 2] {
-    let len = if name.is_ascii() { name.len() as i16 } else { name.encode_utf16().count() as i16 + i16::MIN };
-    len.to_be_bytes()
+/// UE's `NAME_SIZE`: the most characters an `FName` may hold.
+const NAME_SIZE: usize = 1024;
+
+/// The batch header for one name: its length, with the sign bit marking UTF-16.
+/// A longer name than `NAME_SIZE` would not fit the 15-bit length and would be
+/// written truncated, so it is refused.
+fn name_header(name: &str) -> Result<[u8; 2]> {
+    let (wide, len) = if name.is_ascii() { (false, name.len()) } else { (true, name.encode_utf16().count()) };
+    if len > NAME_SIZE {
+        bail!("name of {len} characters is longer than the {NAME_SIZE} an FName can hold");
+    }
+    let len = len as i16;
+    Ok(if wide { len + i16::MIN } else { len }.to_be_bytes())
 }
 
 /// Breaks down a combined FName string into a base name and a number. Number is 0 if there is no number
@@ -33,12 +43,16 @@ pub(crate) fn break_down_name_string<'a>(name: &'a str) -> (&'a str, i32) {
     if let Some((left, right)) = name.rsplit_once('_') {
         // Right part needs to be parsed as a valid signed integer that is >= 0 and converts back to the same string
         // Last part is important for not touching names like: Rocket_04 - 04 should stay a part of the name, not a number, otherwise we would actually get Rocket_4 when deserializing!
+        // The number is stored as one more than the suffix, so a suffix with no
+        // successor in range stays part of the name, like `Rocket_04` does,
+        // rather than overflowing.
         if let Ok(parsed_number) = right.parse::<i32>()
             && parsed_number >= 0
             && parsed_number.to_string() == right
+            && let Some(stored) = parsed_number.checked_add(1)
         {
             name_without_number = left;
-            name_number = parsed_number + 1; // stored as 1 more than the actual number
+            name_number = stored;
         }
     }
     (name_without_number, name_number)
@@ -86,7 +100,7 @@ pub fn write_name_batch<S: Write, T: AsRef<str>>(s: &mut S, names: &[T]) -> Resu
     }
 
     for name in names {
-        s.ser(&name_header(name.as_ref()))?;
+        s.ser(&name_header(name.as_ref())?)?;
     }
 
     for name in names {
@@ -125,7 +139,7 @@ pub fn write_name_batch_parts<T: AsRef<str>>(names: &[T]) -> Result<(Vec<u8>, Ve
 
     for name in names {
         let name = name.as_ref();
-        cur_names.ser(&name_header(name))?;
+        cur_names.ser(&name_header(name)?)?;
         if name.is_ascii() {
             cur_names.write_all(name.as_bytes())?;
         } else {
@@ -199,6 +213,22 @@ impl FNameMap {
         self.name_lookup.insert(name_without_number.to_string(), new_name_index);
         self.names.push(name_without_number.to_string());
         FMappedName::create(new_name_index as u32, self.kind, name_number as u32)
+    }
+
+    /// Drop every name from index `len` on, as if it had never been stored.
+    ///
+    /// For an edit that interned names and was then refused: a name it
+    /// appended would otherwise be written into the package with nothing
+    /// referring to it. Only names appended since `len` was read should be
+    /// dropped this way; [`Self::store`] never appends a name the map already
+    /// holds, so each one dropped owns its lookup entry.
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.names.len() {
+            return;
+        }
+        for name in self.names.drain(len..) {
+            self.name_lookup.remove(&name);
+        }
     }
 
     pub fn copy_raw_names(&self) -> Vec<String> {
@@ -280,6 +310,7 @@ impl FNameMap {
         if name.is_empty() {
             bail!("a name map entry cannot be empty");
         }
+        name_header(name)?;
         let (base, _) = break_down_name_string(name);
         if base != name {
             bail!(
@@ -629,5 +660,41 @@ mod rename_tests {
         assert_eq!(names.get(FMappedName::create(0, EMappedNameType::Package, 0)), "Warthog");
         assert_eq!(names.get(FMappedName::create(7, EMappedNameType::Package, 0)), "");
         assert_eq!(names.get(FMappedName::create(0, EMappedNameType::Container, 0)), "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncating_drops_the_appended_names_and_their_lookups() {
+        let mut map = FNameMap::create_from_names(EMappedNameType::Package, vec!["None".to_owned(), "Rock".to_owned()]);
+        let before = map.len();
+        map.store("Roc");
+        map.store("Rocket");
+        map.truncate(before);
+        assert_eq!(map.names(), ["None", "Rock"]);
+        assert_eq!(map.index_of("Rocket"), None);
+        assert_eq!(map.index_of("Rock"), Some(1));
+        // Stored again, a dropped name takes the next free index.
+        assert_eq!(map.store("Rocket").index(), 2);
+    }
+
+    #[test]
+    fn a_name_suffix_at_the_top_of_the_range_stays_in_the_name_instead_of_overflowing() {
+        assert_eq!(break_down_name_string("Foo_2147483647"), ("Foo_2147483647", 0));
+        assert_eq!(break_down_name_string("Foo_2147483646"), ("Foo", 2147483647));
+        assert_eq!(break_down_name_string("Foo_4294967295"), ("Foo_4294967295", 0));
+        assert_eq!(break_down_name_string("Rocket_04"), ("Rocket_04", 0));
+    }
+
+    #[test]
+    fn a_name_longer_than_an_fname_can_hold_is_refused_rather_than_truncated() {
+        let long = "a".repeat(40_000);
+        assert!(write_name_batch_parts(&[long.as_str()]).is_err());
+        let mut out = Vec::new();
+        assert!(write_name_batch(&mut out, &[long.as_str()]).is_err());
+        assert!(write_name_batch_parts(&["Short"]).is_ok());
     }
 }

@@ -171,6 +171,7 @@ impl<'a> Reader<'a> {
             // never changes the text — but the bytes are in the field and a
             // writer that dropped them would shorten it.
             s.trailing = bytes.get(end + 1..).unwrap_or(&[]).to_vec();
+            s.unterminated = end == bytes.len();
             Ok(s)
         } else {
             let chars = n.checked_neg().with_context(|| format!("FString length {n} (@ {})", self.o - 4))? as usize;
@@ -184,6 +185,7 @@ impl<'a> Reader<'a> {
                 true,
             );
             s.trailing = bytes.get((end + 1) * 2..).unwrap_or(&[]).to_vec();
+            s.unterminated = end == units.len();
             Ok(s)
         }
     }
@@ -345,22 +347,30 @@ impl Ar for Writer<'_> {
         if v.is_empty() && !v.empty_has_terminator && v.trailing.is_empty() {
             self.b.extend_from_slice(&0i32.to_le_bytes());
         } else if !v.is_wide() {
+            // A string read without a terminator goes back out without one,
+            // so its declared length does not grow by the NUL.
+            let terminator = i32::from(!v.unterminated);
             let extra = v.trailing.len() as i32;
-            self.b.extend_from_slice(&(v.len() as i32 + 1 + extra).to_le_bytes());
+            self.b.extend_from_slice(&(v.len() as i32 + terminator + extra).to_le_bytes());
             self.b.extend_from_slice(v.as_bytes());
-            self.b.push(0);
+            if !v.unterminated {
+                self.b.push(0);
+            }
             self.b.extend_from_slice(&v.trailing);
         } else {
             let chars: Vec<u16> = v.encode_utf16().collect();
             if !v.trailing.len().is_multiple_of(2) {
                 bail!("a wide string's trailing bytes are not whole code units");
             }
+            let terminator = i32::from(!v.unterminated);
             let extra = (v.trailing.len() / 2) as i32;
-            self.b.extend_from_slice(&(-(chars.len() as i32 + 1 + extra)).to_le_bytes());
+            self.b.extend_from_slice(&(-(chars.len() as i32 + terminator + extra)).to_le_bytes());
             for c in chars {
                 self.b.extend_from_slice(&c.to_le_bytes());
             }
-            self.b.extend_from_slice(&0u16.to_le_bytes());
+            if !v.unterminated {
+                self.b.extend_from_slice(&0u16.to_le_bytes());
+            }
             self.b.extend_from_slice(&v.trailing);
         }
         Ok(())
@@ -436,9 +446,6 @@ impl Ar for Reader<'_> {
 mod tests {
     use super::*;
 
-    /// Every primitive must survive write→read unchanged. This is the floor the
-    /// whole write path stands on: if a scalar or a name cannot round-trip,
-    /// nothing built above it can either.
     /// An FString length of i32::MIN has no negation (UTF-16 lengths are
     /// stored negated).
     #[test]
@@ -451,6 +458,24 @@ mod tests {
         assert_eq!(Reader::new(&bytes, &[]).fstring().expect("UTF-16 \"a\"").to_string(), "a");
     }
 
+    #[test]
+    fn an_fstring_without_a_terminator_writes_back_the_same_bytes() {
+        let mut narrow = 3i32.to_le_bytes().to_vec();
+        narrow.extend_from_slice(b"abc");
+        let mut wide = (-2i32).to_le_bytes().to_vec();
+        wide.extend_from_slice(&[b'h', 0, b'i', 0]);
+        for bytes in [narrow, wide] {
+            let mut value = Reader::new(&bytes, &[]).fstring().expect("reads");
+            assert!(value.unterminated);
+            let mut w = Writer::new();
+            w.fstring(&mut value).unwrap();
+            assert_eq!(w.into_bytes(), bytes);
+        }
+    }
+
+    /// Every primitive must survive write→read unchanged. This is the floor the
+    /// whole write path stands on: if a scalar or a name cannot round-trip,
+    /// nothing built above it can either.
     #[test]
     fn primitives_round_trip() {
         let mut w = Writer::new();

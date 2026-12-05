@@ -8,7 +8,7 @@ use strum::FromRepr;
 
 use crate::iostore::container::header::{EIoContainerHeaderVersion, StoreEntry};
 use super::name_map::{EMappedNameType, break_down_name_string, read_name_batch, read_name_batch_parts, write_name_batch, write_name_batch_parts};
-use super::ser::{ReadExt, Readable, WriteExt, Writeable};
+use super::ser::{read_array, ReadExt, Readable, WriteExt, Writeable};
 use super::ue_types::{EIoStoreTocVersion, FGuid, FPackageId, FPackageObjectIndex, FSHAHash, align_u64, align_usize};
 use super::name_map::{FMappedName, FNameMap};
 
@@ -49,7 +49,10 @@ impl FZenPackageSummary {
     /// overwritten — or, worse, believed. Exposing them as a view gives
     /// diagnostics (which section did a byte difference land in?) what it needs
     /// without implying they are inputs.
-    pub fn section_offsets(&self) -> [(&'static str, i32); 9] {
+    ///
+    /// The 5.6 cell import and export maps are not listed: their offsets are
+    /// not in the summary.
+    pub fn section_offsets(&self) -> [(&'static str, i32); 10] {
         [
             ("name-map-names", self.name_map_names_offset),
             ("name-map-hashes", self.name_map_hashes_offset),
@@ -60,6 +63,7 @@ impl FZenPackageSummary {
             ("graph-data", self.graph_data_offset),
             ("dependency-bundle-headers", self.dependency_bundle_headers_offset),
             ("dependency-bundle-entries", self.dependency_bundle_entries_offset),
+            ("imported-package-names", self.imported_package_names_offset),
         ]
     }
 
@@ -131,7 +135,14 @@ impl FZenPackageSummary {
             graph_data_size = s.de()?;
             let _pad: i32 = s.de()?;
             // Header size is GraphDataOffset + GraphDataSize
-            header_size = (graph_data_offset + graph_data_size) as u32;
+            // Both are file values, so the sum is checked rather than left to
+            // overflow (debug) or sign-flip into a huge size (release).
+            header_size = graph_data_offset
+                .checked_add(graph_data_size)
+                .and_then(|size| u32::try_from(size).ok())
+                .ok_or_else(|| {
+                    anyhow!("graph data offset {graph_data_offset} + size {graph_data_size} is not a header size")
+                })?;
         }
 
         Ok(Self {
@@ -844,6 +855,17 @@ pub struct FZenPackageHeader {
     pub cell_export_map: Vec<FCellExportMapEntry>,
 }
 impl FZenPackageHeader {
+    /// `export`'s serialized bytes within `bytes`, the whole package: `None`
+    /// when its offset and size, which come from package data, run past
+    /// `bytes` or overflow.
+    pub fn export_bytes<'a>(&self, bytes: &'a [u8], export: &FExportMapEntry) -> Option<&'a [u8]> {
+        let start = usize::try_from(self.summary.header_size)
+            .ok()?
+            .checked_add(usize::try_from(export.cooked_serial_offset).ok()?)?;
+        let end = start.checked_add(usize::try_from(export.cooked_serial_size).ok()?)?;
+        bytes.get(start..end)
+    }
+
     pub fn package_name(&self) -> String {
         self.name_map.get(self.summary.name).to_string()
     }
@@ -858,8 +880,10 @@ impl FZenPackageHeader {
         self.package_name()
     }
 
-    /// True if any export in this package is an instance of the native UClass at
-    /// `class_object_path` (e.g. `/Script/BlamSynchronization.BlamMeshSynchronizationDataAsset`).
+    /// True if any export in this package is an instance of `class`, the
+    /// already-hashed index of a native UClass: build it with
+    /// [`FPackageObjectIndex::create_script_import`] from the class's object path
+    /// (e.g. `/Script/BlamSynchronization.BlamMeshSynchronizationDataAsset`).
     /// A native class appears in `class_index` as a `ScriptImport` whose value is
     /// the CityHash64 of the lowercased object path — so this is an O(exports)
     /// comparison against a precomputed hash, robust to filename conventions.
@@ -875,6 +899,7 @@ impl FZenPackageHeader {
 
     // Retrieves the package name from the package. Does the bare minimum of package reading to get the name out
     pub fn get_package_name<S: Read + Seek>(s: &mut S, container_header_version: EIoContainerHeaderVersion) -> Result<String> {
+        let package_start_offset = s.stream_position()?;
         let summary: FZenPackageSummary = FZenPackageSummary::deserialize(s, container_header_version)?;
         let name_map = if container_header_version > EIoContainerHeaderVersion::Initial {
             let _versioning_info: Option<FZenPackageVersioningInfo> = if summary.has_versioning_info != 0 { Some(s.de()?) } else { None };
@@ -884,7 +909,8 @@ impl FZenPackageHeader {
             }
             FNameMap::deserialize(s, EMappedNameType::Package)?
         } else {
-            s.seek(SeekFrom::Start(summary.name_map_names_offset as u64))?;
+            // Relative to the summary, like every other section offset.
+            s.seek(SeekFrom::Start(section_start(package_start_offset, summary.name_map_names_offset, "name map")?))?;
             let names_buffer: Vec<u8> = s.de_ctx(summary.name_map_names_size as usize)?;
             FNameMap::create_from_names(EMappedNameType::Package, read_name_batch_parts(&names_buffer)?)
         };
@@ -919,7 +945,8 @@ impl FZenPackageHeader {
         let name_map = if header_version > EIoContainerHeaderVersion::Initial {
             FNameMap::deserialize(s, EMappedNameType::Package)?
         } else {
-            s.seek(SeekFrom::Start(summary.name_map_names_offset as u64))?;
+            // Relative to the summary, like every other section offset.
+            s.seek(SeekFrom::Start(section_start(package_start_offset, summary.name_map_names_offset, "name map")?))?;
             let names_buffer: Vec<u8> = s.de_ctx(summary.name_map_names_size as usize)?;
             FNameMap::create_from_names(EMappedNameType::Package, read_name_batch_parts(&names_buffer)?)
         };
@@ -965,7 +992,7 @@ impl FZenPackageHeader {
                 summary.import_map_offset,
                 "imported public export hashes",
             )?;
-            let imported_public_export_hashes_start_offset = package_start_offset + summary.imported_public_export_hashes_offset as u64;
+            let imported_public_export_hashes_start_offset = section_start(package_start_offset, summary.imported_public_export_hashes_offset, "imported public export hashes")?;
 
             s.seek(SeekFrom::Start(imported_public_export_hashes_start_offset))?;
             s.de_ctx(imported_public_export_hashes_count)?
@@ -974,28 +1001,28 @@ impl FZenPackageHeader {
         };
 
         let import_map_count = section_count::<FPackageObjectIndex>(summary.import_map_offset, summary.export_map_offset, "import map")?;
-        let import_map_start_offset = package_start_offset + summary.import_map_offset as u64;
+        let import_map_start_offset = section_start(package_start_offset, summary.import_map_offset, "import map")?;
         s.seek(SeekFrom::Start(import_map_start_offset))?;
         let import_map: Vec<FPackageObjectIndex> = s.de_ctx(import_map_count)?;
 
         let export_map_count = section_count::<FExportMapEntry>(summary.export_map_offset, cell_import_map_offset, "export map")?;
-        let export_map_start_offset = package_start_offset + summary.export_map_offset as u64;
+        let export_map_start_offset = section_start(package_start_offset, summary.export_map_offset, "export map")?;
         s.seek(SeekFrom::Start(export_map_start_offset))?;
         let export_map: Vec<FExportMapEntry> = s.de_ctx(export_map_count)?;
 
         let cell_import_map_count = section_count::<FPackageObjectIndex>(cell_import_map_offset, cell_export_map_offset, "cell import map")?;
-        let cell_import_map_start_offset = package_start_offset + cell_import_map_offset as u64;
+        let cell_import_map_start_offset = section_start(package_start_offset, cell_import_map_offset, "cell import map")?;
         s.seek(SeekFrom::Start(cell_import_map_start_offset))?;
         let cell_import_map: Vec<FPackageObjectIndex> = s.de_ctx(cell_import_map_count)?;
 
         let cell_export_map_count = section_count::<FCellExportMapEntry>(cell_export_map_offset, summary.export_bundle_entries_offset, "cell export map")?;
-        let cell_export_map_start_offset = package_start_offset + cell_export_map_offset as u64;
+        let cell_export_map_start_offset = section_start(package_start_offset, cell_export_map_offset, "cell export map")?;
         s.seek(SeekFrom::Start(cell_export_map_start_offset))?;
         let cell_export_map: Vec<FCellExportMapEntry> = s.de_ctx(cell_export_map_count)?;
 
         let mut export_bundle_headers: Vec<FExportBundleHeader> = Vec::new();
 
-        let export_bundle_entries_start_offset = package_start_offset + summary.export_bundle_entries_offset as u64;
+        let export_bundle_entries_start_offset = section_start(package_start_offset, summary.export_bundle_entries_offset, "export bundle entries")?;
         s.seek(SeekFrom::Start(export_bundle_entries_start_offset))?;
         let expected_export_bundle_entries_count = export_map_count * 2; // Each export must have Create and Serialize
 
@@ -1008,10 +1035,11 @@ impl FZenPackageHeader {
             let store_entry = optional_store_entry.as_ref().ok_or_else(|| anyhow!("Zen package versions before ImportedPackageNames cannot be parsed without their associated package store entry"))?;
 
             // In 4.27 there is no cooked serial offset, and export bundle headers are serialized before export bundle data
-            export_bundle_headers.reserve(store_entry.export_bundle_count as usize);
-            for _ in 0..store_entry.export_bundle_count {
-                export_bundle_headers.push(FExportBundleHeader::deserialize(s, header_version)?);
-            }
+            // A count from the container header: negative is corrupt, and a
+            // huge one is only reserved as far as entries actually arrive.
+            let count = usize::try_from(store_entry.export_bundle_count)
+                .map_err(|_| anyhow!("negative export bundle count {}", store_entry.export_bundle_count))?;
+            export_bundle_headers = read_array(count, s, |s| FExportBundleHeader::deserialize(s, header_version))?;
             export_bundle_headers.iter().map(|x| x.entry_count as usize).sum()
         };
 
@@ -1031,7 +1059,7 @@ impl FZenPackageHeader {
 
         if summary.dependency_bundle_headers_offset > 0 && summary.dependency_bundle_entries_offset > 0 {
             let dependency_bundle_headers_count = section_count::<FDependencyBundleHeader>(summary.dependency_bundle_headers_offset, summary.dependency_bundle_entries_offset, "dependency bundle headers")?;
-            let dependency_bundle_headers_start_offset = package_start_offset + summary.dependency_bundle_headers_offset as u64;
+            let dependency_bundle_headers_start_offset = section_start(package_start_offset, summary.dependency_bundle_headers_offset, "dependency bundle headers")?;
             if dependency_bundle_headers_count != export_map_count {
                 bail!("Expected to have as many dependency bundle headers as the number of exports. Got {} dependency bundle headers for {} exports", dependency_bundle_headers_count, export_map_count);
             }
@@ -1040,23 +1068,22 @@ impl FZenPackageHeader {
             dependency_bundle_headers = s.de_ctx(dependency_bundle_headers_count)?;
 
             let dependency_bundle_entries_count = section_count::<FDependencyBundleEntry>(summary.dependency_bundle_entries_offset, summary.imported_package_names_offset, "dependency bundle entries")?;
-            let dependency_bundle_entries_start_offset = package_start_offset + summary.dependency_bundle_entries_offset as u64;
+            let dependency_bundle_entries_start_offset = section_start(package_start_offset, summary.dependency_bundle_entries_offset, "dependency bundle entries")?;
 
             s.seek(SeekFrom::Start(dependency_bundle_entries_start_offset))?;
             dependency_bundle_entries = s.de_ctx(dependency_bundle_entries_count)?;
         } else if summary.graph_data_offset > 0 {
             let store_entry = optional_store_entry.as_ref().ok_or_else(|| anyhow!("Zen package versions before ImportedPackageNames cannot be parsed without their associated package store entry"))?;
 
-            let graph_data_start_offset = package_start_offset + summary.graph_data_offset as u64;
+            let graph_data_start_offset = section_start(package_start_offset, summary.graph_data_offset, "graph data")?;
             s.seek(SeekFrom::Start(graph_data_start_offset))?;
 
             // New style graph data, UE5.0+
             if header_version >= EIoContainerHeaderVersion::LocalizedPackages {
-                let export_bundles_count = store_entry.export_bundle_count as usize;
-                export_bundle_headers.reserve(export_bundles_count);
-                for _ in 0..export_bundles_count {
-                    export_bundle_headers.push(FExportBundleHeader::deserialize(s, header_version)?);
-                }
+                let export_bundles_count = usize::try_from(store_entry.export_bundle_count)
+                    .map_err(|_| anyhow!("negative export bundle count {}", store_entry.export_bundle_count))?;
+                export_bundle_headers =
+                    read_array(export_bundles_count, s, |s| FExportBundleHeader::deserialize(s, header_version))?;
 
                 internal_dependency_arcs = s.de()?;
 
@@ -1089,7 +1116,7 @@ impl FZenPackageHeader {
         // This is technically not necessary to read, but that data can be used for verification and debugging
         let mut imported_package_names: FZenPackageImportedPackageNamesContainer = FZenPackageImportedPackageNamesContainer::default();
         if summary.imported_package_names_offset > 0 {
-            let imported_package_names_start_offset = package_start_offset + summary.imported_package_names_offset as u64;
+            let imported_package_names_start_offset = section_start(package_start_offset, summary.imported_package_names_offset, "imported package names")?;
             s.seek(SeekFrom::Start(imported_package_names_start_offset))?;
             imported_package_names = s.de()?;
         }
@@ -1190,7 +1217,7 @@ impl FZenPackageHeader {
             self.name_map.serialize(s)?;
         } else {
             // Serialize name map parts separately for legacy packages
-            let (names_buffer, hashes_buffer) = write_name_batch_parts(&self.name_map.copy_raw_names())?;
+            let (names_buffer, hashes_buffer) = write_name_batch_parts(self.name_map.names())?;
 
             // Serialize name map names
             package_summary.name_map_names_offset = (s.stream_position()? - package_summary_offset) as i32;
@@ -1287,7 +1314,9 @@ impl FZenPackageHeader {
         if container_header_version <= EIoContainerHeaderVersion::Initial {
             store_entry.export_bundle_count = self.export_bundle_headers.len() as i32;
             for export_bundle_header in &self.export_bundle_headers {
-                FExportBundleHeader::serialize(export_bundle_header, s, self.container_header_version)?;
+                // The version being written decides the layout, as it does for
+                // every other part of this method.
+                FExportBundleHeader::serialize(export_bundle_header, s, container_header_version)?;
             }
         }
         // Serialize actual export bundle entries
@@ -1486,9 +1515,111 @@ fn heuristic_zen_package_version(optional_package_version: Option<FPackageFileVe
 /// Both offsets are the file's, so a malformed or hostile package can put them
 /// in the wrong order: subtracted unchecked, that overflowed (a panic in debug,
 /// a nonsense count in release).
+/// Where a section starts in the stream: `package_start` plus the file's offset
+/// for it. A negative offset would sign-extend to nearly 2^64 and overflow the
+/// add, so it is refused, as is a sum past `u64`.
+fn section_start(package_start: u64, offset: i32, what: &str) -> Result<u64> {
+    u64::try_from(offset)
+        .ok()
+        .and_then(|offset| package_start.checked_add(offset))
+        .ok_or_else(|| anyhow!("the {what} section starts at a negative offset ({offset})"))
+}
+
 fn section_count<T>(start: i32, end: i32, what: &str) -> Result<usize> {
     match end.checked_sub(start) {
         Some(len) if len >= 0 => Ok(len as usize / size_of::<T>()),
         _ => bail!("the {what} section ends before it starts ({start}..{end})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_in_the_imported_package_names_are_attributed_to_that_section() {
+        let summary = FZenPackageSummary {
+            header_size: 100,
+            dependency_bundle_entries_offset: 40,
+            imported_package_names_offset: 60,
+            ..FZenPackageSummary::default()
+        };
+        assert_eq!(summary.section_at(50), Some("dependency-bundle-entries"));
+        assert_eq!(summary.section_at(70), Some("imported-package-names"));
+    }
+
+    #[test]
+    fn a_negative_section_offset_is_refused_rather_than_sign_extended() {
+        assert!(section_start(16, -4, "import map").is_err());
+        assert!(section_start(u64::MAX, 1, "import map").is_err());
+        assert_eq!(section_start(16, 4, "import map").unwrap(), 20);
+    }
+
+    fn export(cooked_serial_offset: u64, cooked_serial_size: u64) -> FExportMapEntry {
+        FExportMapEntry {
+            cooked_serial_offset,
+            cooked_serial_size,
+            object_name: Default::default(),
+            outer_index: FPackageObjectIndex::create_null(),
+            class_index: FPackageObjectIndex::create_null(),
+            super_index: FPackageObjectIndex::create_null(),
+            template_index: FPackageObjectIndex::create_null(),
+            public_export_hash: 0,
+            object_flags: 0,
+            filter_flags: EExportFilterFlags::None,
+            padding: [0; 3],
+        }
+    }
+
+    #[test]
+    fn an_export_whose_offset_overflows_has_no_bytes_rather_than_panicking() {
+        let mut header = FZenPackageHeader::default();
+        header.summary.header_size = 4;
+        header.export_map = vec![export(2, 3), export(u64::MAX - 1, 8), export(6, 8)];
+        let bytes = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let at = |index: usize| header.export_bytes(&bytes, &header.export_map[index]);
+        assert_eq!(at(0), Some(&bytes[6..9]));
+        assert_eq!(at(1), None, "the offset overflows");
+        assert_eq!(at(2), None, "it runs past the package");
+    }
+
+
+    #[test]
+    fn bundle_headers_follow_the_version_being_written_not_the_one_read() {
+        // Two headers that differ only in the version they were read at must
+        // serialize identically when written at the same version.
+        let write = |read_at: EIoContainerHeaderVersion| {
+            let header = FZenPackageHeader {
+                is_unversioned: true,
+                container_header_version: read_at,
+                export_bundle_headers: vec![FExportBundleHeader::default()],
+                ..Default::default()
+            };
+            let mut out = std::io::Cursor::new(Vec::new());
+            header
+                .serialize(&mut out, &mut StoreEntry::default(), EIoContainerHeaderVersion::Initial)
+                .expect("serializes");
+            out.into_inner()
+        };
+        assert_eq!(
+            write(EIoContainerHeaderVersion::Initial),
+            write(EIoContainerHeaderVersion::SoftPackageReferences)
+        );
+    }
+
+
+    #[test]
+    fn a_legacy_graph_data_span_that_overflows_is_refused() {
+        // Initial layout: name, source name, flags, cooked header size, the
+        // four name-map words and three map offsets, then graph offset/size.
+        let mut bytes = vec![0u8; 52];
+        bytes.extend_from_slice(&i32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        let result = FZenPackageSummary::deserialize(
+            &mut std::io::Cursor::new(&bytes[..]),
+            EIoContainerHeaderVersion::Initial,
+        );
+        assert!(result.is_err());
     }
 }

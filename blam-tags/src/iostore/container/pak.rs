@@ -8,8 +8,10 @@
 //! `Meteorite/Content/WwiseAudio/`). None of it is reachable through
 //! [`IoStoreArchive`](crate::iostore::IoStoreArchive).
 //!
-//! Scope: the shipping shape — pak version 8..=11, unencrypted index, with a
-//! full directory index. Compression is whatever the footer names, decoded
+//! Scope: the shipping shape — pak version 10..=11, unencrypted index, with a
+//! full directory index. Versions 8 and 9 share the footer but carry the
+//! legacy index (a path and an `FPakEntry` per file), which this does not
+//! parse, so they are refused rather than misread. Compression is whatever the footer names, decoded
 //! through the same [`OodleCodec`] abstraction the IoStore reader uses (plus
 //! zlib/zstd when a pak names them).
 //!
@@ -20,7 +22,7 @@
 //! index offset (8), index size (8), index hash (20), then a fixed array of
 //! 32-byte compression-method names.
 //!
-//! The index holds a mount point, an entry count, and — for version 10+ — an
+//! The index holds a mount point, an entry count, and (version 10+) an
 //! *encoded* entry blob plus a full directory index that maps each path to a
 //! byte offset into that blob. Entries there are bit-packed
 //! (`FPakFile::DecodePakEntry`); each file's payload is additionally preceded
@@ -37,8 +39,10 @@ use crate::iostore::{IoStoreError, Result};
 
 /// `FPakInfo::Magic`.
 const PAK_MAGIC: u32 = 0x5A6F12E1;
-/// Oldest version whose index layout this reader understands.
-const MIN_VERSION: u32 = 8;
+/// Oldest version whose index layout this reader understands: the path-hash
+/// and full directory index arrived in version 10, and the index is always
+/// parsed that way.
+const MIN_VERSION: u32 = 10;
 /// Newest version verified against real containers.
 const MAX_VERSION: u32 = 11;
 /// `FPakInfo::CompressionMethodNameLen`.
@@ -124,6 +128,9 @@ fn decode_entry(blob: &[u8], at: usize) -> Result<PakEntry> {
     let encrypted = v & (1 << 22) != 0;
     let nblocks = ((v >> 6) & 0xFFFF) as usize;
     let bs_field = v & 0x3F;
+    // The escaped block size sits right after the flags word, ahead of the
+    // offset, as `EncodePakEntry` writes it.
+    let block_size = if bs_field == 0x3F { c.u32()? } else { bs_field << 11 };
 
     let offset = if v & (1 << 31) != 0 { c.u32()? as u64 } else { c.u64()? };
     let uncompressed_size = if v & (1 << 30) != 0 { c.u32()? as u64 } else { c.u64()? };
@@ -134,7 +141,6 @@ fn decode_entry(blob: &[u8], at: usize) -> Result<PakEntry> {
     };
     // A single-block entry leaves this field zero; the block then simply spans
     // the whole payload, so the uncompressed length is the real output size.
-    let block_size = if bs_field == 0x3F { c.u32()? } else { bs_field << 11 };
 
     let mut blocks = Vec::new();
     if method != 0 {
@@ -232,11 +238,13 @@ impl PakArchive {
         let rd_u64 = |o: usize| u64::from_le_bytes(footer[o..o + 8].try_into().unwrap());
 
         if rd_u32(17) != PAK_MAGIC {
-            return Err(IoStoreError::BadMagic);
+            return Err(IoStoreError::Pak("not a .pak (bad footer magic)".to_owned()));
         }
         let version = rd_u32(21);
         if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
-            return Err(IoStoreError::UnsupportedVersion(version.min(u8::MAX as u32) as u8));
+            return Err(IoStoreError::Pak(format!(
+                "unsupported pak version {version} (supported {MIN_VERSION}..={MAX_VERSION})"
+            )));
         }
         if footer[16] != 0 {
             return Err(IoStoreError::Encrypted);
@@ -298,7 +306,15 @@ impl PakArchive {
             let nfiles = d.i32()?;
             for _ in 0..nfiles {
                 let name = d.fstring()?;
-                let at = d.i32()? as usize;
+                // `FPakEntryLocation`: non-negative is an offset into the
+                // encoded blob. `i32::MIN` is a delete record and anything else
+                // negative indexes the separate list of entries UE could not
+                // encode, which this reader does not parse; cast to an offset,
+                // either would list a file that cannot be read. Both are left
+                // out.
+                let Ok(at) = usize::try_from(d.i32()?) else {
+                    continue;
+                };
                 let path = format!("{dir}{name}");
                 let path = path.trim_start_matches('/').to_string();
                 let mounted_path = normalize_mount(&mount, &path);
@@ -434,17 +450,19 @@ fn decompress_block(
     if method.eq_ignore_ascii_case("zlib") {
         use std::io::Read as _;
         let mut z = flate2::read::ZlibDecoder::new(src);
-        z.read_exact(dst).map_err(|_| IoStoreError::Truncated("zlib block decode failed"))?;
+        z.read_exact(dst)
+            .map_err(|e| IoStoreError::Pak(format!("zlib block decode failed: {e}")))?;
         return Ok(());
     }
     if method.eq_ignore_ascii_case("zstd") {
         let mut d = ruzstd::StreamingDecoder::new(src)
-            .map_err(|_| IoStoreError::Truncated("zstd block init failed"))?;
+            .map_err(|e| IoStoreError::Pak(format!("zstd block init failed: {e}")))?;
         use std::io::Read as _;
-        d.read_exact(dst).map_err(|_| IoStoreError::Truncated("zstd block decode failed"))?;
+        d.read_exact(dst)
+            .map_err(|e| IoStoreError::Pak(format!("zstd block decode failed: {e}")))?;
         return Ok(());
     }
-    Err(IoStoreError::Truncated("unsupported pak compression method"))
+    Err(IoStoreError::Pak(format!("unsupported pak compression method {method:?}")))
 }
 
 /// Open every `.pak` under `dir` and index them by mounted path, so a lookup can
@@ -616,5 +634,51 @@ mod tests {
         assert_eq!(entry_header_len(1, 1), 73);
         // Stored entries carry no block array.
         assert_eq!(entry_header_len(0, 0), 53);
+    }
+
+    #[test]
+    fn an_escaped_block_size_is_read_before_the_offset() {
+        let flags = 0x3Fu32 | (1 << 31) | (1 << 30);
+        let mut blob = flags.to_le_bytes().to_vec();
+        blob.extend_from_slice(&(256u32 * 1024).to_le_bytes());
+        blob.extend_from_slice(&100u32.to_le_bytes());
+        blob.extend_from_slice(&50u32.to_le_bytes());
+        let entry = decode_entry(&blob, 0).expect("decodes");
+        assert_eq!(entry.block_size, 256 * 1024);
+        assert_eq!(entry.offset, 100);
+        assert_eq!(entry.uncompressed_size, 50);
+    }
+
+    #[test]
+    fn an_unknown_compression_method_is_named_rather_than_called_truncated() {
+        let codec = crate::iostore::container::oodle::default_codec();
+        let error = decompress_block(&*codec, "lz4", &[0; 4], &mut [0; 4]).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("lz4"), "{text}");
+        assert!(!text.contains("truncated"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_zlib_block_keeps_the_decoder_error_text() {
+        let codec = crate::iostore::container::oodle::default_codec();
+        let error = decompress_block(&*codec, "zlib", &[0xff; 4], &mut [0; 4]).unwrap_err();
+        assert!(matches!(error, IoStoreError::Pak(ref m) if m.starts_with("zlib block decode failed: ")), "{error}");
+    }
+
+
+    #[test]
+    fn a_version_nine_pak_with_the_legacy_index_is_refused_rather_than_misread() {
+        let mut footer = vec![0u8; FOOTER_LEN as usize];
+        footer[17..21].copy_from_slice(&PAK_MAGIC.to_le_bytes());
+        footer[21..25].copy_from_slice(&9u32.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("blamtags_pak_v9-{}.pak", std::process::id()));
+        std::fs::write(&path, &footer).expect("write fixture");
+        let result = PakArchive::open(&path);
+        let _ = std::fs::remove_file(&path);
+        match result {
+            Err(IoStoreError::Pak(message)) => assert!(message.contains("version 9"), "{message}"),
+            Err(other) => panic!("expected a pak version error, got {other}"),
+            Ok(_) => panic!("a version 9 pak was accepted"),
+        }
     }
 }

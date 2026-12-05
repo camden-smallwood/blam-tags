@@ -23,11 +23,12 @@
 //! exports proves the pattern before anything expensive depends on it, and then
 //! took the heavy classes in order of bytes.
 //!
-//! That conversion is finished. [`MODELED_TAILS`] is the list, and it now
-//! includes the four this note used to name as outstanding — `StaticMesh`
-//! (Nanite), `SkeletalMesh`, `AnimSequence` (ACL) and `GeometryCollection`. Every
-//! class in the list has a typed model that reads its whole tail and writes the
-//! same bytes back.
+//! That conversion is finished, including the four this note used to name as
+//! outstanding — `StaticMesh` (Nanite), `SkeletalMesh`, `AnimSequence` (ACL)
+//! and `GeometryCollection`. The full set of modeled classes and families is
+//! the dispatch in `roundtrip_tail_exact` (with `COMPOSED_TAILS`); every one
+//! reads its whole tail into a typed model and writes the same bytes back.
+//! [`MODELED_TAILS`] is a partial list of the headline classes, not that set.
 //!
 //! What that does *not* mean is that any of them can be authored from nothing.
 //! A model owns a format's framing; several of these end in a payload some other
@@ -98,7 +99,7 @@ use super::common::read_bulk_array;
 use super::limits::MAX_NATIVE_COUNT;
 use super::ue_struct::{
     Box3d, Box3f, BoxSphereBounds, BspSurf, ClothBufferIndexMapping, ClothingSectionData,
-    DuplicatedVertexIndex, EntryToValueKey, FuncMapEntry, GeometryCollectionMeshElement,
+    DuplicatedVertexIndex, EntryToValueKey, VertexInfluenceOffset, FuncMapEntry, GeometryCollectionMeshElement,
     GeometryCollectionSection, GrassWeightOffset, Guid, HashedName, ImplementedInterface,
     Int32Vector, LightmassPrimitiveSettings, LinearColor, LumenCardBuildData,
     MemoryImageTypeDependency, MeshBoneInfo, MeshToMeshVertData, MeshUvChannelInfo, ModelVertex,
@@ -915,6 +916,11 @@ impl TextureCookedData {
         self.strip_flags.clone().serialize(ar)?;
         ar.u32(&mut u32::from(self.cooked))?;
         if !self.cooked {
+            // Nothing follows an uncooked flag, so a model holding platform
+            // data under it would lose it on write.
+            if self.serialize_mip_data.is_some() || !self.formats.is_empty() {
+                bail!("uncooked texture data carries cooked platform data");
+            }
             return Ok(());
         }
         if let Some(v) = self.serialize_mip_data { ar.u32(&mut u32::from(v))? }
@@ -1080,6 +1086,11 @@ impl TextureMip {
     }
 
     fn write(&self, ar: &mut impl Ar, mip_data: bool) -> Result<()> {
+        // Without mip data the reader takes neither a bulk index nor a
+        // payload, so a model carrying either would lose it silently.
+        if !mip_data && (self.bulk_index != 0 || self.payload.is_some()) {
+            bail!("texture mip carries bulk data where the platform data has none");
+        }
         if mip_data {
             ar.i32(&mut self.bulk_index.to_owned())?;
             if let Some(p) = &self.payload {
@@ -1091,6 +1102,15 @@ impl TextureMip {
         ar.i32(&mut self.size_y.to_owned())?;
         ar.i32(&mut self.size_z.to_owned())
     }
+}
+
+/// A bulk managed array's declared element size must be the width its items
+/// are encoded at, which is what the reader requires of the file.
+fn check_managed_width(element_size: i32, len: usize, expect: usize) -> Result<()> {
+    if len > 0 && usize::try_from(element_size).ok() != Some(expect) {
+        bail!("managed array declares {element_size}-byte elements but holds {expect}-byte items");
+    }
+    Ok(())
 }
 
 /// A `TArray<uint32>` written by the *default* `TArray` operator — a count and
@@ -1172,6 +1192,11 @@ pub struct VirtualTextureBuiltData {
 impl VirtualTextureBuiltData {
     fn read(r: &mut Reader, ctx: TailContext) -> Result<Self> {
         let cooked = r.u32()? != 0;
+        // Uncooked data writes a derived-data key after each chunk, which is
+        // not modeled; reading on would take it for the next chunk's hash.
+        if !cooked {
+            bail!("uncooked virtual texture built data is not modeled");
+        }
         let num_layers = r.u32()?;
         let width_in_blocks = r.u32()?;
         let height_in_blocks = r.u32()?;
@@ -1274,6 +1299,18 @@ impl VirtualTextureBuiltData {
     }
 
     fn write(&self, ar: &mut impl Ar) -> Result<()> {
+        // The reader takes every per-layer array's length from `num_layers`,
+        // so one that disagrees would desync the stream on re-read.
+        if !self.cooked {
+            bail!("uncooked virtual texture built data is not modeled");
+        }
+        let layers = self.num_layers as usize;
+        if self.layer_types.len() != layers
+            || self.layer_fallback_colors.len() != layers
+            || self.chunks.iter().any(|c| c.codecs.len() != layers)
+        {
+            bail!("virtual texture per-layer arrays disagree with its {layers} layers");
+        }
         ar.u32(&mut u32::from(self.cooked))?;
         ar.u32(&mut self.num_layers.to_owned())?;
         ar.u32(&mut self.width_in_blocks.to_owned())?;
@@ -2070,6 +2107,10 @@ impl StaticMeshTail {
             f
         };
         let has_speed_tree_wind = r.u32()?;
+        // `FSpeedTreeWind` follows a set flag and is not modeled.
+        if has_speed_tree_wind != 0 {
+            bail!("SpeedTree wind data is not modeled");
+        }
         let n = bounded_count(r.i32()?, "StaticMaterials", r.o - 4)?;
         let materials: Vec<StaticMaterial> = read_vec(r, "StaticMaterials", n)?;
 
@@ -2208,6 +2249,9 @@ impl StaticMeshTail {
             v.clone().serialize(ar)?;
         }
         self.render_data_strip.clone().serialize(ar)?;
+        if self.has_speed_tree_wind != 0 {
+            bail!("SpeedTree wind data is not modeled");
+        }
         ar.u32(&mut self.has_speed_tree_wind.to_owned())?;
         write_vec(ar, &self.materials)?;
         Ok(())
@@ -2383,6 +2427,11 @@ impl SoundWaveTail {
     }
 
     fn write(&self, ar: &mut impl Ar, ctx: TailContext) -> Result<()> {
+        // The reader refuses an uncooked SoundWave, so writing one would make
+        // bytes it cannot read back.
+        if self.flags & 1 == 0 {
+            bail!("uncooked SoundWave");
+        }
         ar.u32(&mut self.flags.to_owned())?;
         ar.i32(&mut (self.cue_points.len() as i32))?;
         let flat = flattened_schema("SoundWaveCuePoint", ctx.usmap)?;
@@ -3262,10 +3311,6 @@ impl ManagedArrayCollection {
                 .copied()
                 .unwrap_or("?");
             let array_version = r.i32()?;
-            let _count = |r: &mut Reader, what: &str| -> Result<usize> {
-                let n = r.i32()?;
-                super::limits::bounded(n, MAX_NATIVE_COUNT, what, r.o - 4)
-            };
             // Bulk kinds are self-describing: the stream writes an element
             // size and a count, and the size is kept because it is data.
             let bulk = |r: &mut Reader, expect: usize| -> Result<(i32, usize)> {
@@ -3433,6 +3478,7 @@ impl ManagedArrayCollection {
                     element_size,
                     items,
                 } => {
+                    check_managed_width(*element_size, items.len(), Vector3f::SIZE)?;
                     ar.i32(&mut element_size.to_owned())?;
                     write_run_counted(ar, items)?;
                 }
@@ -3440,6 +3486,7 @@ impl ManagedArrayCollection {
                     element_size,
                     items,
                 } => {
+                    check_managed_width(*element_size, items.len(), Int32Vector::SIZE)?;
                     ar.i32(&mut element_size.to_owned())?;
                     write_run_counted(ar, items)?;
                 }
@@ -3447,6 +3494,7 @@ impl ManagedArrayCollection {
                     element_size,
                     items,
                 } => {
+                    check_managed_width(*element_size, items.len(), Vector2f::SIZE)?;
                     ar.i32(&mut element_size.to_owned())?;
                     write_run_counted(ar, items)?;
                 }
@@ -3454,6 +3502,7 @@ impl ManagedArrayCollection {
                     element_size,
                     items,
                 } => {
+                    check_managed_width(*element_size, items.len(), 4)?;
                     ar.i32(&mut element_size.to_owned())?;
                     write_i32_array(ar, items)?;
                 }
@@ -3461,6 +3510,7 @@ impl ManagedArrayCollection {
                     element_size,
                     items,
                 } => {
+                    check_managed_width(*element_size, items.len(), 1)?;
                     ar.i32(&mut element_size.to_owned())?;
                     write_byte_array(ar, items)?;
                 }
@@ -3468,6 +3518,7 @@ impl ManagedArrayCollection {
                     element_size,
                     items,
                 } => {
+                    check_managed_width(*element_size, items.len(), 4)?;
                     ar.i32(&mut element_size.to_owned())?;
                     ar.i32(&mut (items.len() as i32))?;
                     for v in items {
@@ -3767,7 +3818,9 @@ pub struct ShaderMap {
     pub vtable_patches: Vec<VTablePatchTable>,
     pub script_name_patches: Vec<NamePatchTable>,
     pub image_name_patches: Vec<NamePatchTable>,
-    pub shader_platform_name: HashedName,
+    /// `FShaderMapBase::Serialize`'s `ShaderPlatformName` (ShaderMap.cpp:307-311),
+    /// a real name-map entry rather than a hash.
+    pub shader_platform_name: FName,
     pub code: ShaderCode,
 }
 
@@ -3778,9 +3831,13 @@ impl ShaderMap {
             p.serialize(r)?;
             p
         };
+        // Bounded by the bytes actually left, as the walker bounds it: `take`
+        // slices before anything is copied, so a flat ceiling only made the
+        // model refuse images the walker accepts.
         let n = {
             let n = r.i32()?;
-            super::limits::bounded(n, MAX_NATIVE_COUNT, "frozen memory image", r.o - 4)?
+            usize::try_from(n)
+                .with_context(|| format!("negative frozen memory image size {n} @ {}", r.o - 4))?
         };
         let frozen_image = r.take(n)?.to_vec();
         let n = bounded_count(r.i32()?, "memory image type dependencies", r.o - 4)?;
@@ -3853,11 +3910,7 @@ impl ShaderMap {
         let script_name_patches = name_table(r, n_script)?;
         let image_name_patches = name_table(r, n_image)?;
         let share_code = r.u32()? != 0;
-        let shader_platform_name = {
-            let mut h = HashedName::default();
-            h.serialize(r)?;
-            h
-        };
+        let shader_platform_name = r.fname()?;
         let code = if share_code {
             ShaderCode::Shared {
                 hash: r.take(20)?.try_into().expect("20 bytes"),
@@ -3936,7 +3989,7 @@ impl ShaderMap {
         match &self.code {
             ShaderCode::Shared { hash } => {
                 ar.u32(&mut 1)?;
-                self.shader_platform_name.clone().serialize(ar)?;
+                ar.fname(&mut self.shader_platform_name.clone())?;
                 ar.raw(&mut hash.to_vec(), 20)?;
             }
             ShaderCode::Inline {
@@ -3945,7 +3998,7 @@ impl ShaderMap {
                 resources,
             } => {
                 ar.u32(&mut 0)?;
-                self.shader_platform_name.clone().serialize(ar)?;
+                ar.fname(&mut self.shader_platform_name.clone())?;
                 ar.raw(&mut resource_hash.to_vec(), 20)?;
                 write_vec(ar, shader_hashes)?;
                 ar.i32(&mut (resources.len() as i32))?;
@@ -4979,8 +5032,11 @@ pub struct SkelRenderSection {
 impl SkelRenderSection {
     /// Whether this section carries cloth, which decides what the LOD's buffers
     /// contain further down.
+    /// `FSkelMeshRenderSection::HasClothingData`: only the first mapping LOD
+    /// counts (its `ClothLODBias` is 0), so a section whose later LODs carry
+    /// mapping data but whose first does not has no cloth buffer.
     fn has_cloth(&self) -> bool {
-        self.cloth_mapping_lods.iter().any(|a| !a.is_empty())
+        self.cloth_mapping_lods.first().is_some_and(|a| !a.is_empty())
     }
 
     fn read(r: &mut Reader) -> Result<Self> {
@@ -5081,7 +5137,7 @@ pub struct SkinWeightProfile {
     pub bone_ids: Vec<u8>,
     pub bone_weights: Vec<u8>,
     pub num_weights_per_vertex: u8,
-    pub vertex_index_to_influence_offset: Vec<EntryToValueKey>,
+    pub vertex_index_to_influence_offset: Vec<VertexInfluenceOffset>,
 }
 
 /// One named per-vertex attribute buffer.
@@ -5892,7 +5948,8 @@ impl BodySetupTail {
         ar.u32(&mut u32::from(self.cooked))?;
         match (self.has_cooked_data, self.cooked) {
             (Some(v), true) => ar.u32(&mut u32::from(v))?,
-            (None, false) => return Ok(()),
+            (None, false) if self.formats.is_empty() => return Ok(()),
+            (None, false) => bail!("uncooked body setup carries cooked formats"),
             _ => bail!("cooked-data flag disagrees with the cooked flag"),
         }
         ar.i32(&mut (self.formats.len() as i32))?;
@@ -5983,6 +6040,11 @@ impl InlineShaderMaps {
     fn write(&self, ar: &mut impl Ar) -> Result<()> {
         ar.i32(&mut self.resources.to_owned())?;
         if self.resources <= 0 {
+            // Nothing follows a zero count, so anything the model still holds
+            // would be dropped rather than written.
+            if !self.names.is_empty() || !self.locs.is_empty() || !self.data.is_empty() {
+                bail!("inline shader maps hold data under a resource count of {}", self.resources);
+            }
             return Ok(());
         }
         ar.i32(&mut (self.names.len() as i32))?;
@@ -6042,14 +6104,13 @@ pub struct MaterialChainTail {
     /// Present for a `UMaterialInstance`, absent for a `UMaterial`.
     pub instance_cached_data: Option<Option<PropertyBlock>>,
     pub shader_maps: Option<InlineShaderMaps>,
-    /// A `UMaterial` writes one more resource count after its shader maps, and
-    /// a `UMaterialInstance` does not.
+    /// `UMaterial::Serialize`'s `bForceNaniteUsage` (Material.cpp:2965), the
+    /// word after its inline shader maps; a `UMaterialInstance` writes none.
     ///
-    /// `SerializeInlineShaderMaps` emits a bare `int32 NumResourcesToSave = 0`
-    /// on the non-editor saving path (Material.cpp:825), which is what these
-    /// four bytes are. Stored rather than assumed zero, so a material that ever
-    /// carried a second resource set still round-trips.
-    pub trailing_resource_count: Option<i32>,
+    /// It is not a second `NumResourcesToSave`: `SerializeInlineShaderMaps`
+    /// writes that count once, at the start, where [`InlineShaderMaps`] reads
+    /// it. Kept as the raw word so a value other than 0 or 1 still round-trips.
+    pub force_nanite_usage: Option<i32>,
 }
 
 /// Whether an instance writes inline shader maps, which only the property block
@@ -6076,7 +6137,7 @@ impl MaterialChainTail {
                 cached_expression_data,
                 instance_cached_data: None,
                 shader_maps,
-                trailing_resource_count: Some(r.i32()?),
+                force_nanite_usage: Some(r.i32()?),
             });
         }
         let instance_cached_data = Some(read_flagged_struct(
@@ -6091,7 +6152,7 @@ impl MaterialChainTail {
             cached_expression_data,
             instance_cached_data,
             shader_maps,
-            trailing_resource_count: None,
+            force_nanite_usage: None,
         })
     }
 
@@ -6104,6 +6165,10 @@ impl MaterialChainTail {
         )?;
         match &self.instance_cached_data {
             Some(b) => {
+                // Only a `UMaterial` writes bForceNaniteUsage.
+                if self.force_nanite_usage.is_some() {
+                    bail!("a UMaterialInstance writes no bForceNaniteUsage flag");
+                }
                 write_flagged_struct(ar, b, "MaterialInstanceCachedData", ctx.usmap)?;
                 // The property block decides whether shader maps exist at all.
                 match (&self.shader_maps, has_static_permutation(block)) {
@@ -6112,12 +6177,12 @@ impl MaterialChainTail {
                     _ => bail!("shader map presence disagrees with the property block"),
                 }
             }
-            None => match (&self.shader_maps, self.trailing_resource_count) {
+            None => match (&self.shader_maps, self.force_nanite_usage) {
                 (Some(m), Some(n)) => {
                     m.write(ar)?;
                     ar.i32(&mut n.to_owned())?;
                 }
-                _ => bail!("a UMaterial always writes inline shader maps and a resource count"),
+                _ => bail!("a UMaterial always writes inline shader maps and its bForceNaniteUsage flag"),
             },
         }
         Ok(())
@@ -6177,8 +6242,12 @@ pub fn parse_texture_chain_tail(
     Ok(modeled)
 }
 
-/// The classes whose whole tail chain this module models, for the gate to
-/// enumerate.
+/// Headline classes whose whole tail chain this module models.
+///
+/// Not the complete set: `roundtrip_tail_exact` also models `GeometryCollection`,
+/// the struct/class chains, the Niagara, PCG and sound classes and every
+/// `COMPOSED_TAILS` key, among others. A gate that enumerated only this list
+/// would skip them; derive the set from the dispatch instead.
 pub const MODELED_TAILS: &[&str] = &[
     "StaticMeshComponent",
     "InstancedStaticMeshComponent",
@@ -6303,7 +6372,10 @@ fn roundtrip_tail_exact(
         })()),
         // `UMaterial` always writes inline shader maps; a `UMaterialInstance`
         // writes its own cache first and defers to the property block.
+        // `MaterialInstance` is listed for the ancestor fallback: any instance
+        // class without its own name resolves to it, and the tail is the same.
         "Material"
+        | "MaterialInstance"
         | "MaterialInstanceConstant"
         | "LandscapeMaterialInstanceConstant"
         | "MaterialInstanceDynamic" => Some((|| {
@@ -6695,7 +6767,7 @@ fn roundtrip_tail_exact(
                 let mut r = reader(tail, names, ctx);
                 let base = StructTail::read(&mut r)?;
                 let script_struct_flag = r.u32()?;
-                let fields = r.struct_fields.clone();
+                let fields = r.struct_fields.take();
                 let defaults = if r.o == tail.len() {
                     None
                 } else {
@@ -6902,14 +6974,16 @@ fn roundtrip_tail_exact(
                     w.i32(&mut (res.len() as i32))?;
                     for (cooked, map) in res {
                         w.u32(&mut u32::from(*cooked))?;
-                        if *cooked {
-                            match map {
-                                Some(Some(m)) => {
-                                    w.u32(&mut 1)?;
-                                    m.write(&mut w)?;
-                                }
-                                _ => w.u32(&mut 0)?,
+                        // The cooked flag decides whether a map slot follows,
+                        // so a model that disagrees with it is refused.
+                        match (*cooked, map) {
+                            (true, Some(Some(m))) => {
+                                w.u32(&mut 1)?;
+                                m.write(&mut w)?;
                             }
+                            (true, Some(None)) => w.u32(&mut 0)?,
+                            (false, None) => {}
+                            _ => bail!("a compute kernel resource's shader map disagrees with its cooked flag"),
                         }
                     }
                 }
@@ -7135,27 +7209,6 @@ fn roundtrip_tail_exact(
                 Ok(w.into_bytes())
             })()),
             // `USkeletalBodySetup` adds nothing over `UBodySetup`.
-            // `URigVM` and `URigHierarchy` override `Serialize` and deliberately do
-            // *not* call up, so their export is entirely their own format with no
-            // property block ahead of it. Both have a reader and neither has a
-            // writer, so the run stays whole — but it is now *checked*: the reader
-            // must land exactly on the end.
-            "RigVM" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                super::tails::read_rigvm(&mut r, ctx.usmap)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                Ok(tail.to_vec())
-            })()),
-            "RigHierarchy" => Some((|| {
-                let mut r = reader(tail, names, ctx);
-                super::tails::read_rig_hierarchy(&mut r)?;
-                if r.o != tail.len() {
-                    bail!("model consumed {} of {} tail bytes", r.o, tail.len());
-                }
-                Ok(tail.to_vec())
-            })()),
             "BodySetup" => Some((|| {
                 let mut r = reader(tail, names, ctx);
                 let modeled = BodySetupTail::read(&mut r, ctx)?;
@@ -7325,4 +7378,46 @@ pub fn tail_owners(class: &str, usmap: &Usmap) -> Vec<String> {
 /// [`tail_owners`] joined with `+`, so a whole family can be matched as one key.
 fn owner_key(class: &str, usmap: &Usmap) -> String {
     tail_owners(class, usmap).join("+")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_material_instance_with_a_force_nanite_usage_flag_is_refused() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let ctx = TailContext {
+            bulk_data: &[],
+            origin: 0,
+            usmap,
+            resolver: None,
+            object_flags: 0,
+        };
+        let tail = MaterialChainTail {
+            cached_expression_data: None,
+            instance_cached_data: Some(None),
+            shader_maps: None,
+            force_nanite_usage: Some(0),
+        };
+        let mut w = super::super::archive::Writer::new();
+        let error = tail.write(&mut w, &PropertyBlock::default(), ctx).unwrap_err();
+        assert!(format!("{error:#}").contains("bForceNaniteUsage"), "{error:#}");
+    }
+
+
+    #[test]
+    fn writers_refuse_models_whose_parts_disagree() {
+        let mut w = super::super::archive::Writer::new();
+        let mip = TextureMip { bulk_index: 0, payload: Some(vec![1]), size_x: 1, size_y: 1, size_z: 1 };
+        assert!(mip.write(&mut w, false).is_err());
+
+        let mut w = super::super::archive::Writer::new();
+        let maps = InlineShaderMaps { resources: 0, names: Vec::new(), locs: Vec::new(), data: vec![1] };
+        assert!(maps.write(&mut w).is_err());
+
+        assert!(check_managed_width(8, 1, 4).is_err());
+        assert!(check_managed_width(8, 0, 4).is_ok());
+        assert!(check_managed_width(4, 3, 4).is_ok());
+    }
 }

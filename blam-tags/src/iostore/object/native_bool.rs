@@ -13,9 +13,9 @@
 //!
 //! Keyed by *declaring* struct, not by the class a property flattens into: 133
 //! bool property names are declared both ways by different structs, so a
-//! name-only table would be wrong for them. Unknown entries answer `false`,
-//! which is the safe direction — it writes the value longhand rather than
-//! risking a mask that clears sibling bits.
+//! name-only table would be wrong for them. A declaration in neither table is
+//! not decided here: `is_masked` falls back to the file's own mask bit for it,
+//! which is what every type did before the table existed.
 
 /// `(declaring struct, property)` pairs declared as a real `bool`.
 static NATIVE_BOOLS: &[(&str, &str)] = &[
@@ -4416,11 +4416,11 @@ static NATIVE_BOOLS: &[(&str, &str)] = &[
 
 /// `(declaring struct, property)` pairs declared as a `: 1` bitfield.
 ///
-/// Not consulted by [`is_native_bool`] — anything absent from `NATIVE_BOOLS`
-/// already answers `false`. Kept because it is the other half of the measured
-/// evidence, and because "absent because it is a bitfield" and "absent because
-/// the dump never declared it" are different situations for anything auditing
-/// this table.
+/// Not consulted by [`is_native_bool`], where anything absent from
+/// `NATIVE_BOOLS` already answers `false`, but load-bearing all the same:
+/// [`bool_is_known`] reads it, and `is_masked` uses that to decide a known
+/// bitfield from the table, never masking it whatever the file's bit says. A
+/// bool in neither table falls back to the file's own bit.
 static BITFIELD_BOOLS: &[(&str, &str)] = &[
     ("AIController", "bAllowStrafe"),
     ("AIController", "bLOSflag"),

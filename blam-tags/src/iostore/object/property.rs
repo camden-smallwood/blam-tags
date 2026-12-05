@@ -233,17 +233,17 @@ fn write_removals(
 
 /// Emit one property value, mirroring [`read_value`].
 ///
-/// Covers every *leaf* shape: scalars, names, strings, object indices, soft
-/// object paths, delegates, field paths, optionals, containers of those, and
-/// natively-sized structs whose bytes we kept verbatim.
+/// Covers every shape the reader produces: scalars, names, strings, object
+/// indices, soft object paths, delegates, field paths, optionals, containers of
+/// those, natively-sized structs, nested reflected structs (written as property
+/// blocks against the schema they were read with), hand-written structs and
+/// `FText`.
 ///
-/// It deliberately does **not** cover a nested reflected struct or a
-/// hand-written native struct. Both need a property *block* underneath them, and
-/// emitting one byte-exactly needs per-slot presence and zero-masking — which
-/// the current `BTreeMap` value shape has already thrown away by the time we get
-/// here. That is the `PropertyBlock` model, and it is the next piece of work;
-/// until it lands those arms return an error naming what is missing rather than
-/// writing something plausible and wrong.
+/// What it refuses, with an error naming the problem rather than writing
+/// something plausible and wrong: a value whose shape does not match its
+/// declared type, a property block for a struct that has its own serializer,
+/// an integer that does not fit its slot, and a reader placeholder for a slot
+/// that holds no bytes.
 pub(super) fn write_value(
     ar: &mut impl Ar,
     ty: &PropertyType,
@@ -251,11 +251,8 @@ pub(super) fn write_value(
     in_container: bool,
     usmap: &Usmap,
 ) -> Result<()> {
-    /// Widths follow the property's alignment, per `SerializeAsInteger`
-    /// (UnversionedPropertySerialization.cpp:234) — the same rule `read_value`
-    /// reads by.
-    ///
-    /// The value must fit the slot: narrowing with `as` wrote 300 into an
+    /// The integer a scalar value carries (a `Bool` counts as 0 or 1), refused
+    /// when it does not fit the slot: narrowing with `as` wrote 300 into an
     /// `int8` as 44 and `1 << 40` into an `int32` as 0, with no error.
     fn int_of(v: &PropValue, ty: &PropertyType) -> Result<i64> {
         let n = match v {
@@ -269,6 +266,15 @@ pub(super) fn write_value(
         Ok(n)
     }
     match (ty, v) {
+        // The reader's placeholder for a slot the file masked although its type
+        // cannot be masked. The writer would emit it as present with no bytes,
+        // and the next reader would take the following property's bytes for
+        // it, so it is refused instead.
+        (t, PropValue::Raw(b))
+            if b.is_empty() && !can_serialize_as_zero(t) && !matches!(t, PropertyType::Unknown(_)) =>
+        {
+            bail!("{t:?} slot holds no bytes (masked in the file, but not maskable)")
+        }
         (PropertyType::Bool, PropValue::Bool(b)) => ar.u8(&mut (*b as u8)),
         (PropertyType::Byte { enum_name: Some(_) }, PropValue::Name(n)) if in_container => {
             ar.fname(&mut n.clone())
@@ -278,6 +284,9 @@ pub(super) fn write_value(
         (PropertyType::Byte { enum_name: Some(_) }, other) if in_container => {
             bail!("expected an enum name in a container, have {other:?}")
         }
+        // Integer widths follow the property's alignment, per
+        // `SerializeAsInteger` (UnversionedPropertySerialization.cpp:234) — the
+        // same rule `read_value` reads by.
         (PropertyType::Byte { .. } | PropertyType::Int8, _) => {
             ar.u8(&mut (int_of(v, ty)? as u8))
         }
@@ -423,10 +432,10 @@ pub(super) fn write_value(
             }
             Ok(())
         }
+        // A nested struct: either a hand-written one, written from its typed
+        // fields, or a real property block, whose header is regenerated from the
+        // *nested* class's schema.
         (PropertyType::Struct(name), PropValue::HandWritten(h)) => h.write(ar, name, usmap),
-        // A nested struct: either a real property block, whose header is
-        // regenerated from the *nested* class's schema, or a hand-written one,
-        // which replays its retained bytes and needs no schema at all.
         // A struct whose own serializer the reader uses never holds a property
         // block, so a block here was built (from a default or by hand) rather
         // than read. Writing it would emit an unversioned header where the
@@ -457,6 +466,14 @@ pub(super) fn write_value(
                     .collect();
                 if schema.len() == want {
                     return write_block(ar, b, &schema, usmap);
+                }
+                // A struct the `.usmap` lacks (every `UUserDefinedStruct`) would
+                // otherwise fail below as "no schema", hiding the real cause.
+                if flattened_schema(name, usmap).is_err() {
+                    bail!(
+                        "struct {name}: recovered layout has {} slots, the block was read against {want}",
+                        schema.len()
+                    );
                 }
             }
             // Neither matched: fall back to the `.usmap` so `write_block`'s own
@@ -504,7 +521,7 @@ pub fn can_serialize_as_zero(ty: &PropertyType) -> bool {
         // Having a fixed native size is *sufficient* but not necessary:
         // `FBox2f` is atomic and small yet serializes as an ordinary property
         // block when it is non-zero, so it is absent from `native_struct_size`
-        // and was refused here. The cooker masks it, the reader materialises an
+        // and was refused here. The cooker masks it, the reader materializes an
         // empty block for it, and the writer then could not put it back.
         //
         // Answering `true` is safe because the caller ANDs this with the bit the
@@ -528,11 +545,17 @@ pub fn can_serialize_as_zero(ty: &PropertyType) -> bool {
 ///
 /// The test is on the *bytes*, which is why it is done by serializing rather
 /// than by comparing values: `IsIntZero` memcmps the property's storage, so
-/// negative zero is not zero, and for every zero-maskable type the serialized
-/// form and the in-memory form coincide.
+/// negative zero is not zero. For every zero-maskable type but one the
+/// serialized form and the in-memory form coincide. The exception is `Name`:
+/// in memory a zero `FName` is `None`, but on disk it is an index into the
+/// package's name map, whose slot 0 is whatever the package put first. So a
+/// name is tested by value: `None` with no number.
 pub fn should_save_as_zero(ty: &PropertyType, v: &PropValue, usmap: &Usmap) -> bool {
     if !can_serialize_as_zero(ty) {
         return false;
+    }
+    if let (PropertyType::Name, PropValue::Name(name)) = (ty, v) {
+        return name.number == 0 && name.as_str() == "None";
     }
     // A masked struct is read as an *empty* block — `zero_value` builds one, and
     // no bytes were consumed. Serializing it to test for zeroes would need the
@@ -553,8 +576,7 @@ pub fn should_save_as_zero(ty: &PropertyType, v: &PropValue, usmap: &Usmap) -> b
 /// The byte-slice counterpart to `read_value`, and the write half of this
 /// layer's public surface alongside
 /// [`emit_header`](super::block::emit_header). Errors — rather than guessing —
-/// for the shapes that still need the `PropertyBlock` model: a nested reflected
-/// struct, a hand-written native struct, and `FText`.
+/// on whatever [`write_value`] refuses.
 pub fn emit_value(ty: &PropertyType, v: &PropValue, usmap: &Usmap) -> Result<Vec<u8>> {
     let mut w = Writer::new();
     write_value(&mut w, ty, v, false, usmap)?;
@@ -584,6 +606,29 @@ mod tests {
         let mut w2 = Writer::new();
         write_value(&mut w2, ty, &back, in_container, &usmap).expect("re-write");
         assert_eq!(first, w2.into_bytes(), "value did not survive a round trip: {ty:?} = {v:?}");
+    }
+
+    #[test]
+    fn an_empty_placeholder_in_a_slot_that_cannot_be_masked_is_refused_on_write() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        for ty in [PropertyType::Str, PropertyType::Array(Box::new(PropertyType::Int))] {
+            let mut w = Writer::new();
+            assert!(write_value(&mut w, &ty, &PropValue::Raw(Vec::new()), false, usmap).is_err(), "{ty:?}");
+        }
+        let mut w = Writer::new();
+        assert!(write_value(&mut w, &PropertyType::Unknown(99), &PropValue::Raw(Vec::new()), false, usmap).is_ok());
+    }
+
+    #[test]
+    fn a_name_is_zero_masked_only_when_it_is_none_not_when_its_index_is_zero() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let name = |index, text: &str| PropValue::Name(FName::new(index, 0, text));
+        // The package's first name serializes as zeros but is not None.
+        assert!(!should_save_as_zero(&PropertyType::Name, &name(0, "Rocket"), usmap));
+        // None interned at its real slot serializes as non-zero but is None.
+        assert!(should_save_as_zero(&PropertyType::Name, &name(3444, "None"), usmap));
+        assert!(should_save_as_zero(&PropertyType::Name, &PropValue::Name(FName::none_placeholder()), usmap));
+        assert!(!should_save_as_zero(&PropertyType::Name, &PropValue::Name(FName::new(3444, 2, "None")), usmap));
     }
 
     /// The signed property types keep their sign.
@@ -784,7 +829,7 @@ mod tests {
         .expect("an empty nested block is writable");
         assert_eq!(
             w.into_bytes(),
-            super::super::block::emit_header(&Default::default(), schema_len),
+            super::super::block::emit_header(&Default::default(), schema_len).unwrap(),
             "an empty block must still encode its schema length as skips"
         );
     }

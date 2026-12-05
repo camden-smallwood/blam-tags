@@ -78,9 +78,12 @@ pub fn is_measured_package_version(version: FPackageFileVersion) -> bool {
 /// Refuse to decode a package from a build the tables were not measured
 /// against.
 ///
-/// Deliberately not called on the read path by default — see
-/// [`check_decodable_package_version`]'s note — but available to a caller that
-/// would rather fail than decode plausible nonsense.
+/// Not called on the read path by default. Campaign Evolved's packages are
+/// unversioned, so the version a reader sees is the one
+/// `heuristic_zen_package_version` derives, which is [`MEASURED_UE5_VERSION`]
+/// for every shipped package; the check can only refuse packages from other
+/// builds, and whether to is the caller's decision. It is here for a caller
+/// that would rather fail than decode plausible nonsense.
 pub fn check_decodable_package_version(version: FPackageFileVersion) -> Result<()> {
     if !is_measured_package_version(version) {
         bail!(

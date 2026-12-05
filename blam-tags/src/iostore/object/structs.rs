@@ -141,7 +141,7 @@ pub fn native_struct_size(name: &str) -> Option<usize> {
         // `FSimpleCurveKey` / `FNameCurveKey` / `FStringCurveKey` lead with a
         // `float Time`; only the simple one is a fixed-size pair.
         "SimpleCurveKey" => 8,
-        "Sphere" => 32,     // centre (3 × f64) + radius
+        "Sphere" => 32,     // center (3 × f64) + radius
         "TwoVectors" => 48, // 2 × FVector
         "Plane" => 32,      // FVector normal + f64 W
         // Four `FPlane`s, not sixteen bare doubles — the same 128 bytes, but the
@@ -171,7 +171,7 @@ pub fn native_struct_size(name: &str) -> Option<usize> {
         // `uint8 TextureIndex`, then `int32 VerticalOffset` — 21 bytes, and
         // deliberately unpadded.
         "FontCharacter" => 21,
-        // `FPerPlatform*`/`FPerQualityLevel*` serialize a leading `bool bCooked`
+        // `FPerPlatform*` serialize a leading `bool bCooked`
         // and then their `Default` scalar; the override map that follows is
         // editor-only, so a cooked stream stops there. `FArchive`'s `bool`
         // operator writes **four** bytes, so the cooked form is 4 + sizeof(Default)
@@ -190,13 +190,6 @@ pub fn native_struct_size(name: &str) -> Option<usize> {
     })
 }
 
-
-/// The two hand-written structs that decode to a *value* rather than to a
-/// struct, so they never needed a typed model of their own.
-///
-/// Everything else that used to live here is now in [`super::hand_written`],
-/// read into typed fields and written back from them. The retained-span wrapper
-/// that used to surround this function is gone with them.
 /// The struct names whose value the reader does **not** produce as a reflected
 /// block, and what it produces instead.
 ///
@@ -245,6 +238,11 @@ pub(crate) fn custom_struct(name: &str) -> Option<CustomStruct> {
 /// `USMAP` struct names whose members are written by a native serializer, so the
 /// property stream carries their fields rather than a property block. `Some` means
 /// "handled here"; `None` means fall through to ordinary reflected serialization.
+///
+/// Only the two hand-written structs that decode to a *value* rather than to a
+/// struct remain here, so they never needed a typed model of their own.
+/// Everything else that used to live here is now in [`super::hand_written`],
+/// read into typed fields and written back from them.
 pub(super) fn read_native_variable_struct(
     r: &mut Reader,
     name: &str,
@@ -285,9 +283,6 @@ pub(super) fn read_native_variable_struct(
     }))
 }
 
-
-
-
 /// `FWeightedRandomSampler`: `TArray<float> Prob`, `TArray<int32> Alias`,
 /// `float TotalWeight`, stepped over. Nothing reads the values, and the
 /// arrays run one entry per triangle (an area-weighted sampler), so
@@ -301,11 +296,6 @@ pub(super) fn skip_weighted_random_sampler(r: &mut Reader) -> Result<()> {
     r.take(4)?; // TotalWeight
     Ok(())
 }
-
-
-// ---------------------------------------------------------------------------
-// Typed Campaign Evolved mesh-sync extraction
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod native_size_tests {

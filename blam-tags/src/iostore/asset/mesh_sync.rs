@@ -213,35 +213,6 @@ impl MeshSyncRegions {
     }
 }
 
-// ---------------------------------------------------------------------------
-// UUserDefinedStruct layout recovery + UDataTable row decoding
-// ---------------------------------------------------------------------------
-//
-// Blueprint-generated row structs (e.g. `S_MetaHumanHeads`) are absent from the
-// native-reflection `.usmap`, so a cooked `UDataTable`'s rows can't be decoded
-// until we recover the row struct's property layout from its
-// `UUserDefinedStruct` export and register it into the [`Usmap`].
-//
-// A cooked `UUserDefinedStruct` export serializes as: a UObject unversioned
-// header (its own reflected `FGuid`), then native `UStruct` data — `SuperStruct`
-// (i32), an empty `Children` array, a pad word, then the `FField` chain
-// (`numFields: i32` followed by that many properties). Each `FField` record is:
-//
-//   propTypeName: FName   (e.g. "SoftObjectProperty")
-//   Name: FName           (e.g. "Head_4_<guid>")
-//   Flags: u32
-//   ArrayDim: i32
-//   ElementSize: i32
-//   PropertyFlags: u64
-//   RepIndex: u16
-//   RepNotifyFunc: FName
-//   BlueprintReplicationCondition: u8
-//   <type-specific tail>
-//
-// with the type-specific tail carrying inner properties for containers
-// (`ArrayProperty`→Inner, `MapProperty`→Key+Value, `SetProperty`→Element, each a
-// nested `FField`) or a class ref for object/struct properties.
-
 /// Turn a `TArray<FBlamMeshSynchronizationRuntime{Skeletal,Static}Mesh>` value
 /// into flat [`MeshRef`]s, dropping entries with an empty asset path.
 fn collect_meshes(value: &PropValue) -> Vec<MeshRef> {

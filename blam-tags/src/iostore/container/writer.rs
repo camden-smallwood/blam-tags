@@ -31,14 +31,17 @@ use crate::iostore::{Entry, FIoChunkId, IoStoreArchive, IoStoreError, Result};
 
 /// `EIoChunkType` raw on-disk bytes (UE5 numbering, version 8).
 pub const CHUNK_TYPE_EXPORT_BUNDLE_DATA: u8 = 1;
-pub const CHUNK_TYPE_BULK_DATA: u8 = 2;
+pub use crate::iostore::CHUNK_TYPE_BULK_DATA;
 const CHUNK_TYPE_CONTAINER_HEADER: u8 = 6;
 
-/// Build a 12-byte `FIoChunkId`: `[package_id u64 LE][index u16 LE][0][type]`.
+/// Build a 12-byte `FIoChunkId`: `[package_id u64 LE][index u16 BE][0][type]`.
+///
+/// The index is big-endian because UE's `CreateIoChunkId` stores it in network
+/// order; [`IoStoreArchive::read_bulk_for`] looks a bulk chunk up the same way.
 pub fn make_chunk_id(package_id: u64, index: u16, chunk_type: u8) -> FIoChunkId {
     let mut b = [0u8; 12];
     b[0..8].copy_from_slice(&package_id.to_le_bytes());
-    b[8..10].copy_from_slice(&index.to_le_bytes());
+    b[8..10].copy_from_slice(&index.to_be_bytes());
     b[11] = chunk_type;
     FIoChunkId(b)
 }
@@ -105,6 +108,13 @@ impl OverrideContainerWriter {
             .ok_or(IoStoreError::Truncated("utoc path has no stem"))?;
         let container_id = container_id_from_name(stem);
 
+        // Two chunks under one id make a TOC the game resolves arbitrarily and
+        // the in-place writer refuses forever after, so refuse it here instead.
+        let mut seen = std::collections::HashSet::with_capacity(self.chunks.len());
+        if self.chunks.iter().any(|(id, _)| !seen.insert(id.0)) {
+            return Err(IoStoreError::Package("the container would hold a chunk id twice"));
+        }
+
         // Build the ContainerHeader chunk when this container declares packages
         // or redirects (create/rename). Serialized + 16-byte aligned, written as
         // a chunk with id create(container_id, 0, ContainerHeader).
@@ -133,12 +143,12 @@ impl OverrideContainerWriter {
                 for (name, nid) in &self.redirects {
                     header
                         .add_package_redirect(name, *nid)
-                        .map_err(|_| IoStoreError::Package("failed to add package redirect"))?;
+                        .map_err(|e| IoStoreError::package_because("failed to add package redirect", e))?;
                 }
                 let mut buf = std::io::Cursor::new(Vec::new());
                 header
                     .serialize(&mut buf)
-                    .map_err(|_| IoStoreError::Package("failed to serialize container header"))?;
+                    .map_err(|e| IoStoreError::package_because("failed to serialize container header", e))?;
                 let mut bytes = buf.into_inner();
                 let aligned = (bytes.len() + 15) & !15; // 16-byte align
                 bytes.resize(aligned, 0);
@@ -215,9 +225,6 @@ impl OverrideContainerWriter {
                 ucas_offset += block.len() as u64;
                 written = end;
             }
-            // An empty chunk still needs a (zero-length) block? Real chunks are
-            // non-empty; guard anyway so the offset table stays consistent.
-
             chunk_ids.extend_from_slice(id.bytes());
             // Logical offset is block-aligned; physical offset lives in blocks.
             offset_lengths.extend_from_slice(&encode_offset_length(
@@ -708,7 +715,7 @@ fn clone_tag_package(
         CE_CONTAINER_HEADER_VERSION,
         None,
     )
-    .map_err(|_| IoStoreError::Package("failed to parse source .uasset"))?;
+    .map_err(|e| IoStoreError::package_because("failed to parse source .uasset", e))?;
     if source_header.export_map.is_empty() {
         return Err(IoStoreError::Package("source .uasset has no export"));
     }
@@ -747,7 +754,7 @@ fn clone_tag_package(
         .store(request.destination_package_path);
     cloned_header.export_map[0].object_name = cloned_header.name_map.store(object_name);
     cloned_header.export_map[0].public_export_hash = crate::iostore::package::imports::public_export_hash(object_name);
-    cloned_header.bulk_data[0].serial_size = request.tag_bytes.len() as i64;
+    set_sole_bulk_serial_size(&mut cloned_header, request.tag_bytes.len() as i64)?;
 
     let mut store = StoreEntry::default();
     let mut serialized_header = Cursor::new(Vec::new());
@@ -757,7 +764,7 @@ fn clone_tag_package(
             &mut store,
             crate::iostore::compat::CE_CONTAINER_HEADER_VERSION,
         )
-        .map_err(|_| IoStoreError::Package("failed to serialize cloned .uasset"))?;
+        .map_err(|e| IoStoreError::package_because("failed to serialize cloned .uasset", e))?;
     let mut package = serialized_header.into_inner();
     package.extend_from_slice(&export_payload);
 
@@ -1299,7 +1306,7 @@ fn plan_toc_append(
         toc.directory_index.clone()
     };
     let directory_size = u32::try_from(directory_index.len())
-        .map_err(|_| IoStoreError::Package("directory index is too large"))?;
+        .map_err(|e| IoStoreError::package_because("directory index is too large", e))?;
 
     if toc.partition_size != u64::MAX && physical_offset > toc.partition_size {
         return Err(IoStoreError::Package(
@@ -1470,7 +1477,7 @@ fn serialize_directory_index(original: &[u8], entries: &[Entry]) -> Result<Vec<u
         let mut previous_file = None;
         for (name, chunk_index) in &node.files {
             let current = u32::try_from(files.len())
-                .map_err(|_| IoStoreError::Package("directory file count exceeds TOC format"))?;
+                .map_err(|e| IoStoreError::package_because("directory file count exceeds TOC format", e))?;
             let name_index = *string_indices
                 .get(name)
                 .ok_or(IoStoreError::Truncated("file name string missing"))?;
@@ -1486,11 +1493,11 @@ fn serialize_directory_index(original: &[u8], entries: &[Entry]) -> Result<Vec<u
     }
 
     let directory_count = u32::try_from(directories.len())
-        .map_err(|_| IoStoreError::Package("directory count exceeds TOC format"))?;
+        .map_err(|e| IoStoreError::package_because("directory count exceeds TOC format", e))?;
     let file_count = u32::try_from(files.len())
-        .map_err(|_| IoStoreError::Package("directory file count exceeds TOC format"))?;
+        .map_err(|e| IoStoreError::package_because("directory file count exceeds TOC format", e))?;
     let string_count = u32::try_from(strings.len())
-        .map_err(|_| IoStoreError::Package("directory string count exceeds TOC format"))?;
+        .map_err(|e| IoStoreError::package_because("directory string count exceeds TOC format", e))?;
     let mut out = Vec::new();
     out.extend_from_slice(&mount_encoded);
     out.extend_from_slice(&directory_count.to_le_bytes());
@@ -1556,7 +1563,7 @@ fn encode_directory_fstring(value: &str) -> Result<Vec<u8>> {
     if value.is_ascii() {
         let bytes = value.as_bytes();
         let length = i32::try_from(bytes.len() + 1)
-            .map_err(|_| IoStoreError::Package("directory string is too long"))?;
+            .map_err(|e| IoStoreError::package_because("directory string is too long", e))?;
         let mut out = Vec::with_capacity(4 + bytes.len() + 1);
         out.extend_from_slice(&length.to_le_bytes());
         out.extend_from_slice(bytes);
@@ -1565,7 +1572,7 @@ fn encode_directory_fstring(value: &str) -> Result<Vec<u8>> {
     }
     let units: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     let length = i32::try_from(units.len())
-        .map_err(|_| IoStoreError::Package("directory string is too long"))?;
+        .map_err(|e| IoStoreError::package_because("directory string is too long", e))?;
     let mut out = Vec::with_capacity(4 + units.len() * 2);
     out.extend_from_slice(&(-length).to_le_bytes());
     for unit in units {
@@ -1682,14 +1689,14 @@ fn duplicate_tag_in_place_impl(
         }
         let old_header_bytes = archive.read_chunk(header_index)?;
         let mut header = FIoContainerHeader::deserialize(&mut Cursor::new(old_header_bytes), None)
-            .map_err(|_| IoStoreError::Package("container package-store header did not parse"))?;
+            .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
         if header.container_id.0 != toc.container_id {
             return Err(IoStoreError::Package(
                 "ContainerHeader payload id does not match TOC",
             ));
         }
         crate::iostore::compat::check_writable_container_header_version(header.version)
-            .map_err(|_| IoStoreError::Package("unsupported container package-store header"))?;
+            .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
         if header.get_store_entry(cloned.package_id).is_some() {
             return Err(IoStoreError::Package(
                 "destination package is already in the package store",
@@ -1717,7 +1724,7 @@ fn duplicate_tag_in_place_impl(
         crate::iostore::compat::check_writable_container_header_version(
             crate::iostore::compat::CE_CONTAINER_HEADER_VERSION,
         )
-        .map_err(|_| IoStoreError::Package("unsupported container package-store header"))?;
+        .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
         let mut header = FIoContainerHeader::new(
             crate::iostore::compat::CE_CONTAINER_HEADER_VERSION,
             FIoContainerId(toc.container_id),
@@ -1824,7 +1831,10 @@ struct ResolvedTagDeletion {
 }
 
 /// Establish, from the TOC and the container header alone, that exactly two
-/// slots belong to `package_path` and that nothing else still refers to them.
+/// slots belong to `package_path` and that nothing else in this container still
+/// refers to them: no redirect, soft reference or other package's store-entry
+/// import. Importers in *other* containers cannot be seen from here and are the
+/// caller's to check.
 fn resolve_tag_deletion(
     archive: &IoStoreArchive,
     toc: &ParsedToc,
@@ -1868,7 +1878,7 @@ fn resolve_tag_deletion(
         CE_CONTAINER_HEADER_VERSION,
         None,
     )
-    .map_err(|_| IoStoreError::Package("the package to delete did not parse"))?;
+    .map_err(|e| IoStoreError::package_because("the package to delete did not parse", e))?;
     if !header
         .package_name()
         .eq_ignore_ascii_case(request.package_path)
@@ -1949,14 +1959,14 @@ fn resolve_tag_deletion(
     }
     let mut container_header =
         FIoContainerHeader::deserialize(&mut Cursor::new(archive.read_chunk(header_index)?), None)
-            .map_err(|_| IoStoreError::Package("container package-store header did not parse"))?;
+            .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
     if container_header.container_id.0 != toc.container_id {
         return Err(IoStoreError::Package(
             "ContainerHeader payload id does not match TOC",
         ));
     }
     crate::iostore::compat::check_writable_container_header_version(container_header.version)
-        .map_err(|_| IoStoreError::Package("unsupported container package-store header"))?;
+        .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
     // Each of these is keyed by store-entry ordinal or by package id, and none
     // of them is rewritten here, so removing a package would silently desync it.
     if let Some(hazard) = container_header.store_mutation_hazard() {
@@ -1965,6 +1975,11 @@ fn resolve_tag_deletion(
     if container_header.redirects_to(package_id) {
         return Err(IoStoreError::Package(
             "another package redirects to the package to delete",
+        ));
+    }
+    if imported_by_another_package(&container_header, package_id) {
+        return Err(IoStoreError::Package(
+            "another package in this container imports the package to delete",
         ));
     }
     if container_header.is_localized_source(package_id) {
@@ -2065,12 +2080,9 @@ fn delete_tag_in_place_impl(
 
 /// Move a chunk id to a different package, preserving everything else in it.
 ///
-/// Byte substitution rather than [`make_chunk_id`] on purpose. The id's 16-bit
-/// index field is written little-endian there, while `FIoChunkId`'s own doc says
-/// it is stored byte-swapped — and every call site passes index 0, where the two
-/// encodings coincide, so nothing has ever read it back and the question is
-/// unresolved. Copying the bytes sidesteps it entirely, and preserves the pad
-/// byte that `retire_chunk_id` repurposes.
+/// Byte substitution rather than [`make_chunk_id`] on purpose: copying the
+/// bytes keeps the chunk's own index and type, and preserves the pad byte that
+/// `retire_chunk_id` repurposes.
 fn retarget_chunk_id(old: FIoChunkId, new_package_id: FPackageId) -> FIoChunkId {
     let mut bytes = old.0;
     bytes[..8].copy_from_slice(&new_package_id.0.to_le_bytes());
@@ -2125,26 +2137,106 @@ fn rename_entry_path(
     // A folder move. The container's mount prefix (`Meteorite/Content/`) is not
     // derivable from the package path, so match on the tail the two share and
     // replace only that, keeping the container's own spelling of the prefix.
-    let old_tail = old_parent.trim_start_matches('/');
-    let old_tail = old_tail.strip_prefix("Game/").unwrap_or(old_tail);
-    let new_tail = new_parent.trim_start_matches('/');
-    let new_tail = new_tail.strip_prefix("Game/").unwrap_or(new_tail);
+    let old_tail = content_relative(old_parent);
+    let new_tail = content_relative(new_parent);
     let Some(cut) = dir.len().checked_sub(old_tail.len()) else {
         return Err(IoStoreError::Package(
             "the package to rename is not under the folder its path names",
         ));
     };
-    if !dir[cut..].eq_ignore_ascii_case(old_tail) {
+    // `cut` is a byte count, so it can land inside a multi-byte character of
+    // the container's own prefix; `get` refuses that instead of panicking. The
+    // tail must also start a folder: `MyTags/ai` ends in `Tags/ai` but is not
+    // under `Tags`.
+    // An empty tail (a package at the content root) is the whole folder.
+    let at_folder = cut == 0 || old_tail.is_empty() || dir.as_bytes()[cut - 1] == b'/';
+    if !at_folder || !dir.get(cut..).is_some_and(|tail| tail.eq_ignore_ascii_case(old_tail)) {
         return Err(IoStoreError::Package(
             "the package to rename is not under the folder its path names",
         ));
     }
-    let dir = format!("{}{new_tail}", &dir[..cut]);
+    // The index capitalizes folders the package names do not, and directory
+    // nodes are keyed by exact spelling, so the container's spelling is kept
+    // for every leading folder the move shares and the new spelling is used
+    // only from the first folder that differs. Rewriting the whole tail made
+    // `Characters` and `characters` sibling folders.
+    let kept: Vec<&str> = dir[cut..].split('/').collect();
+    let mut diverged = false;
+    let moved: Vec<&str> = new_tail
+        .split('/')
+        .enumerate()
+        .map(|(i, segment)| match kept.get(i) {
+            Some(old) if !diverged && old.eq_ignore_ascii_case(segment) => *old,
+            _ => {
+                diverged = true;
+                segment
+            }
+        })
+        .collect();
+    // Joined by hand so a move to or from the root neither doubles nor drops
+    // the separator between the mount prefix and the folders below it.
+    let prefix = dir[..cut].trim_end_matches('/');
+    let moved = moved.join("/");
+    let dir = match (prefix.is_empty(), moved.is_empty()) {
+        (_, true) => prefix.to_owned(),
+        (true, false) => moved,
+        (false, false) => format!("{prefix}/{moved}"),
+    };
     Ok(if dir.is_empty() {
         file
     } else {
         format!("{dir}/{file}")
     })
+}
+
+/// A package folder relative to the content root: `/Game/Tags/a` → `Tags/a`,
+/// and the root itself, `/Game`, → `""`. The root is matched in any letter case
+/// and only as a whole segment, as package names compare case-insensitively.
+fn content_relative(parent: &str) -> &str {
+    let trimmed = parent.trim_start_matches('/');
+    match trimmed.get(..4) {
+        Some(root) if root.eq_ignore_ascii_case("game") => match &trimmed[4..] {
+            "" => "",
+            rest if rest.starts_with('/') => rest.trim_start_matches('/'),
+            _ => trimmed,
+        },
+        _ => trimmed,
+    }
+}
+
+/// Whether a package other than `package_id` in this container lists it among
+/// its store entry's `imported_packages`, the header's own record of who
+/// imports whom. Removing or renaming it would leave that import unresolvable.
+fn imported_by_another_package(header: &FIoContainerHeader, package_id: FPackageId) -> bool {
+    header.package_ids().any(|other| {
+        other != package_id
+            && header
+                .get_store_entry(other)
+                .is_some_and(|entry| entry.imported_packages.contains(&package_id))
+    })
+}
+
+/// Point a wrapper's only bulk-data entry at a tag body of `size` bytes.
+///
+/// Refuses a map that is empty, holds more than one entry, or whose entry does
+/// not start its chunk: then "the new length" does not say which entry grew, or
+/// there is nothing to describe the body at all. Shared by duplicate, rename
+/// and new-package creation so the three cannot disagree.
+fn set_sole_bulk_serial_size(
+    header: &mut crate::iostore::package::zen::FZenPackageHeader,
+    size: i64,
+) -> Result<()> {
+    match header.bulk_data.as_mut_slice() {
+        [entry] if entry.serial_offset == 0 => {
+            entry.serial_size = size;
+            Ok(())
+        }
+        [] => Err(IoStoreError::Package("source .uasset has no bulk entry")),
+        [_] => Err(IoStoreError::Package(
+            "the bulk-data entry does not start at the beginning of its chunk",
+        )),
+        _ => Err(IoStoreError::Package("a tag body needs exactly one bulk-data map entry")),
+    }
 }
 
 /// Rewrite a package's own header so it says what it is now called.
@@ -2168,7 +2260,7 @@ fn retarget_package_identity(
         CE_CONTAINER_HEADER_VERSION,
         None,
     )
-    .map_err(|_| IoStoreError::Package("the package to rename did not parse"))?;
+    .map_err(|e| IoStoreError::package_because("the package to rename did not parse", e))?;
     let tail = package_tail(&header, bytes, "the package to rename has a header longer than its bytes")?.to_vec();
 
     header.summary.name = header.name_map.store(new_package);
@@ -2178,17 +2270,7 @@ fn retarget_package_identity(
     // bytes out of the new chunk. Rewritten on the parsed header rather than
     // byte-patched, because the header is being reserialized here anyway.
     if let Some(size) = bulk_serial_size {
-        if header.bulk_data.len() != 1 {
-            return Err(IoStoreError::Package(
-                "a replacement body needs exactly one bulk-data map entry",
-            ));
-        }
-        if header.bulk_data[0].serial_offset != 0 {
-            return Err(IoStoreError::Package(
-                "the bulk-data entry does not start at the beginning of its chunk",
-            ));
-        }
-        header.bulk_data[0].serial_size = size;
+        set_sole_bulk_serial_size(&mut header, size)?;
     }
 
     // Only the export the package is named after, and only when that name
@@ -2226,7 +2308,7 @@ fn retarget_package_identity(
     let mut serialized = Cursor::new(Vec::new());
     header
         .serialize(&mut serialized, &mut store, CE_CONTAINER_HEADER_VERSION)
-        .map_err(|_| IoStoreError::Package("failed to serialize the renamed package"))?;
+        .map_err(|e| IoStoreError::package_because("failed to serialize the renamed package", e))?;
     let mut package = serialized.into_inner();
     package.extend_from_slice(&tail);
     Ok(package)
@@ -2257,6 +2339,11 @@ fn resolve_package_rename(
 ) -> Result<ResolvedPackageRename> {
     if request.old_package_path.is_empty() || request.new_package_path.is_empty() {
         return Err(IoStoreError::Package("rename package path is empty"));
+    }
+    // The same forms the duplicate path accepts: a `..`, `\` or empty segment
+    // would otherwise become a literal folder in the rebuilt directory index.
+    if !valid_package_path(request.old_package_path) || !valid_package_path(request.new_package_path) {
+        return Err(IoStoreError::Package("rename package path is not a valid /Game/ package path"));
     }
     let old_id = FPackageId::from_name(request.old_package_path);
     let new_id = FPackageId::from_name(request.new_package_path);
@@ -2338,7 +2425,7 @@ fn resolve_package_rename(
             CE_CONTAINER_HEADER_VERSION,
             None,
         )
-        .map_err(|_| IoStoreError::Package("the package to rename did not parse"))?;
+        .map_err(|e| IoStoreError::package_because("the package to rename did not parse", e))?;
         if !header
             .package_name()
             .eq_ignore_ascii_case(request.old_package_path)
@@ -2467,14 +2554,14 @@ fn resolve_package_rename(
     }
     let mut container_header =
         FIoContainerHeader::deserialize(&mut Cursor::new(archive.read_chunk(header_index)?), None)
-            .map_err(|_| IoStoreError::Package("container package-store header did not parse"))?;
+            .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
     if container_header.container_id.0 != toc.container_id {
         return Err(IoStoreError::Package(
             "ContainerHeader payload id does not match TOC",
         ));
     }
     crate::iostore::compat::check_writable_container_header_version(container_header.version)
-        .map_err(|_| IoStoreError::Package("unsupported container package-store header"))?;
+        .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
     // Both are keyed by store-entry ordinal, and the store is a BTreeMap over
     // FPackageId — so adding renumbers them exactly as removing does.
     if let Some(hazard) = container_header.store_mutation_hazard() {
@@ -2483,6 +2570,13 @@ fn resolve_package_rename(
     if container_header.is_localized_source(old_id) {
         return Err(IoStoreError::Package(
             "the package to rename is a localized source package",
+        ));
+    }
+    // Another package's import would name an id that no longer exists, unless
+    // the rename leaves a redirect from it.
+    if !request.redirect && imported_by_another_package(&container_header, old_id) {
+        return Err(IoStoreError::Package(
+            "another package in this container imports the package to rename; rename with a redirect",
         ));
     }
     if container_header.get_store_entry(new_id).is_some() {
@@ -2510,7 +2604,7 @@ fn resolve_package_rename(
     if request.redirect {
         container_header
             .add_package_redirect(request.old_package_path, new_id)
-            .map_err(|_| IoStoreError::Package("failed to record the rename redirect"))?;
+            .map_err(|e| IoStoreError::package_because("failed to record the rename redirect", e))?;
     }
     let expected_package_ids: BTreeSet<FPackageId> = container_header.package_ids().collect();
     let header_bytes = serialize_aligned_container_header(&container_header)?;
@@ -2695,7 +2789,7 @@ fn validate_rename_result(
 
     let header_bytes = reopened.read_chunk(resolved.header_index)?;
     let header = FIoContainerHeader::deserialize(&mut Cursor::new(header_bytes), None)
-        .map_err(|_| IoStoreError::Package("rewritten container header did not parse"))?;
+        .map_err(|e| IoStoreError::package_because("rewritten container header did not parse", e))?;
     let saved_ids: BTreeSet<FPackageId> = header.package_ids().collect();
     if saved_ids != resolved.expected_package_ids {
         return Err(IoStoreError::Package(
@@ -2811,7 +2905,7 @@ fn validate_delete_result(
         &mut Cursor::new(reopened.read_chunk(saved_header_index)?),
         None,
     )
-    .map_err(|_| IoStoreError::Package("saved ContainerHeader did not parse"))?;
+    .map_err(|e| IoStoreError::package_because("saved ContainerHeader did not parse", e))?;
     if saved_header.container_id.0 != original_toc.container_id
         || saved_header.get_store_entry(resolved.package_id).is_some()
     {
@@ -2831,7 +2925,7 @@ fn serialize_aligned_container_header(header: &FIoContainerHeader) -> Result<Vec
     let mut cursor = Cursor::new(Vec::new());
     header
         .serialize(&mut cursor)
-        .map_err(|_| IoStoreError::Package("container package-store header did not serialize"))?;
+        .map_err(|e| IoStoreError::package_because("container package-store header did not serialize", e))?;
     let mut bytes = cursor.into_inner();
     let aligned = (bytes.len() + 15) & !15;
     bytes.resize(aligned, 0);
@@ -2851,7 +2945,10 @@ fn append_ucas_items(ucas_path: &Path, items: &[TocAppendItem]) -> Result<()> {
 fn restore_original_toc(utoc_path: &Path, original: &[u8], error: IoStoreError) -> Result<()> {
     match atomic_replace_file(utoc_path, original) {
         Ok(()) => Err(error),
-        Err(rollback_error) => Err(rollback_error),
+        Err(rollback_error) => Err(IoStoreError::RollbackFailed {
+            cause: Box::new(error),
+            rollback: Box::new(rollback_error),
+        }),
     }
 }
 
@@ -2867,7 +2964,7 @@ fn temp_sibling(path: &Path) -> Result<std::path::PathBuf> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    Ok(parent.join(format!(".{file_name}.codex-{nonce}-{}", std::process::id())))
+    Ok(parent.join(format!(".{file_name}.tmp-{nonce}-{}", std::process::id())))
 }
 
 fn atomic_replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -2978,7 +3075,7 @@ fn validate_duplicate_result(
         &mut Cursor::new(reopened.read_chunk(saved_header_index)?),
         None,
     )
-    .map_err(|_| IoStoreError::Package("saved ContainerHeader did not parse"))?;
+    .map_err(|e| IoStoreError::package_because("saved ContainerHeader did not parse", e))?;
     if saved_header.container_id.0 != original_toc.container_id
         || saved_header.get_store_entry(cloned.package_id) != Some(cloned.store.clone())
     {
@@ -3092,7 +3189,7 @@ fn validate_cloned_package(
         CE_CONTAINER_HEADER_VERSION,
         None,
     )
-    .map_err(|_| IoStoreError::Package("saved cloned .uasset did not parse"))?;
+    .map_err(|e| IoStoreError::package_because("saved cloned .uasset did not parse", e))?;
     if parsed.package_name() != request.destination_package_path {
         return Err(IoStoreError::Package(
             "cloned package identity is incorrect",
@@ -3163,9 +3260,9 @@ fn validate_cloned_package(
         source,
         request.source_uasset,
     )
-    .map_err(|_| IoStoreError::Package("source export payloads did not parse"))?;
+    .map_err(|e| IoStoreError::package_because("source export payloads did not parse", e))?;
     let parsed_payloads = crate::iostore::package::builder::read_payloads(&parsed, package_bytes)
-        .map_err(|_| IoStoreError::Package("cloned export payloads did not parse"))?;
+        .map_err(|e| IoStoreError::package_because("cloned export payloads did not parse", e))?;
     if parsed_payloads != source_payloads {
         return Err(IoStoreError::Package("cloned export payloads changed"));
     }
@@ -3192,15 +3289,6 @@ pub fn write_tag_override(
     writer.write(out_utoc)
 }
 
-/// Generate an override container that adds a NEW or RENAMED tag package.
-///
-/// Retargets `template_uasset` to `new_package_path` -- identity *and* group,
-/// so the donor need not be of the destination group -- sets the tag content in
-/// the `.ubulk`, and writes the container with a ContainerHeader package-store
-/// entry so the new package is locatable by the engine. `redirect_from` (the
-/// old `/Game/Tags/...` package path) adds a rename redirect so existing
-/// references resolve to the renamed tag. All hashing/ids derive from the
-/// names; nothing depends on retoc at runtime.
 /// A brand-new tag package to add to an override container: a donor `.uasset`
 /// to take the package structure from, the new tag `.ubulk` bytes, the target UE
 /// package path (`/Game/Tags/<rel>-<group>`), and an optional old→new package
@@ -3228,6 +3316,9 @@ pub struct NewPackage<'a> {
     /// group -- and copying its export payload verbatim made a new biped
     /// silently present as whichever biped supplied the template, with that
     /// tag's dependency list attached. Nothing said so.
+    ///
+    /// Applies to [`WrapperOrigin::Template`] only: a copy keeps its original's
+    /// binding, and asking for another is refused.
     pub asset_reference: Option<ImportTarget>,
     /// What the donor is *to* this tag, which decides whether its bindings are
     /// the new tag's bindings. See [`WrapperOrigin`].
@@ -3336,10 +3427,20 @@ fn add_new_package_to_writer(w: &mut OverrideContainerWriter, pkg: &NewPackage) 
     const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
     let cv = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 
+    // The new name is hashed into the package id and registered in the
+    // container header, so it takes the same forms the duplicate path accepts,
+    // and so does a redirect's source.
+    if !valid_package_path(pkg.new_package_path) {
+        return Err(IoStoreError::Package("a new tag package path is not a valid /Game/ package path"));
+    }
+    if pkg.redirect_from.is_some_and(|old| !valid_package_path(old)) {
+        return Err(IoStoreError::Package("a new tag's redirect source is not a valid /Game/ package path"));
+    }
+
     // Parse the template package and mutate its identity.
     let mut cur = std::io::Cursor::new(pkg.template_uasset);
     let mut hdr = FZenPackageHeader::deserialize(&mut cur, None, cv, HV, None)
-        .map_err(|_| IoStoreError::Package("failed to parse template .uasset"))?;
+        .map_err(|e| IoStoreError::package_because("failed to parse template .uasset", e))?;
     if hdr.export_map.is_empty() {
         return Err(IoStoreError::Package("template .uasset has no export"));
     }
@@ -3360,6 +3461,14 @@ fn add_new_package_to_writer(w: &mut OverrideContainerWriter, pkg: &NewPackage) 
     // the original, so the bindings are the copy's own and stripping them is
     // the bug, not the fix.
     if pkg.origin == WrapperOrigin::Copy {
+        // A copy ships its donor's binding untouched, so a requested one would
+        // be dropped without a word; failing beats that, as the cross-group
+        // path decides too.
+        if pkg.asset_reference.is_some() {
+            return Err(IoStoreError::Package(
+                "a copied tag keeps its original's AssetReference; asset_reference applies to templates only",
+            ));
+        }
         // Structural for a copy, but checked rather than assumed: a donor of
         // another group would leave a property block indexed against another
         // class, which decodes to plausible values instead of failing.
@@ -3380,13 +3489,15 @@ fn add_new_package_to_writer(w: &mut OverrideContainerWriter, pkg: &NewPackage) 
     // ship a header describing imports the payload no longer matches.
     let mut sanitized_hdr = hdr.clone();
     let sanitized = sanitize_donated_export(&mut sanitized_hdr, &export_data, pkg);
-    let donor_was_same_group = sanitized.is_ok();
+    // Decided by the class check itself: a same-group donor with nothing to
+    // strip is still a same-group donor.
+    let donor_was_same_group = !matches!(sanitized, Err(SanitizeSkip::OtherGroup));
     let export_data = match sanitized {
         Ok(bytes) => {
             hdr = sanitized_hdr;
             bytes
         }
-        Err(SanitizeSkip::NothingToStrip) => export_data,
+        Err(SanitizeSkip::NothingToStrip | SanitizeSkip::OtherGroup) => export_data,
         Err(SanitizeSkip::Failed(e)) => return Err(e),
     };
 
@@ -3401,7 +3512,7 @@ fn add_new_package_to_writer(w: &mut OverrideContainerWriter, pkg: &NewPackage) 
         // donates from one of the 47 bare groups -- so this is a guard, not a
         // limitation to work around.
         if !crate::iostore::object::export::export_block_is_empty(&export_data)
-            .map_err(|_| IoStoreError::Package("could not read a donated wrapper's property block"))?
+            .map_err(|e| IoStoreError::package_because("could not read a donated wrapper's property block", e))?
         {
             return Err(IoStoreError::Package(
                 "a new tag needs a donor of its own group, or one whose wrapper carries no properties",
@@ -3442,14 +3553,14 @@ fn finish_new_package(
     hdr.summary.name = hdr.name_map.store(pkg.new_package_path);
     hdr.export_map[0].object_name = hdr.name_map.store(new_obj);
     hdr.export_map[0].public_export_hash = crate::iostore::package::imports::public_export_hash(new_obj);
-    if let Some(entry) = hdr.bulk_data.first_mut() {
-        entry.serial_size = pkg.tag_bytes.len() as i64;
-    }
+    // The tag body ships as the package's bulk chunk, so the wrapper has to
+    // describe it, through the same check the duplicate and rename paths use.
+    set_sole_bulk_serial_size(&mut hdr, pkg.tag_bytes.len() as i64)?;
 
     let mut store = StoreEntry::default();
     let mut buf = std::io::Cursor::new(Vec::new());
     hdr.serialize(&mut buf, &mut store, HV)
-        .map_err(|_| IoStoreError::Package("failed to serialize .uasset"))?;
+        .map_err(|e| IoStoreError::package_because("failed to serialize .uasset", e))?;
     let mut new_uasset = buf.into_inner();
     new_uasset.extend_from_slice(export_data);
 
@@ -3503,7 +3614,7 @@ fn retarget_wrapper_to_group(hdr: &mut FZenPackageHeader, group: &str) -> Result
     // by slot index, so reordering the map would silently re-point it. Every
     // shipped tag has exactly these three script imports, in this order.
     let mut slots = read_import_slots(hdr)
-        .map_err(|_| IoStoreError::Package("could not read a donated wrapper's import map"))?;
+        .map_err(|e| IoStoreError::package_because("could not read a donated wrapper's import map", e))?;
     let mut retargeted = [class, cdo, module].into_iter();
     for slot in slots.iter_mut() {
         if let ImportSlot::Script(index) = slot {
@@ -3518,7 +3629,7 @@ fn retarget_wrapper_to_group(hdr: &mut FZenPackageHeader, group: &str) -> Result
         ));
     }
     write_import_slots(hdr, &slots)
-        .map_err(|_| IoStoreError::Package("could not rewrite a donated wrapper's import map"))?;
+        .map_err(|e| IoStoreError::package_because("could not rewrite a donated wrapper's import map", e))?;
     Ok(())
 }
 
@@ -3527,6 +3638,9 @@ enum SanitizeSkip {
     /// The wrapper declares nothing that could belong to the donor -- true for
     /// the 47 bare groups, where cloning was always correct.
     NothingToStrip,
+    /// The donor's wrapper class is not the destination group's, so its block
+    /// cannot be decoded against the new class at all.
+    OtherGroup,
     Failed(IoStoreError),
 }
 
@@ -3549,15 +3663,16 @@ fn sanitize_donated_export(
     pkg: &NewPackage<'_>,
 ) -> std::result::Result<Vec<u8>, SanitizeSkip> {
     use crate::iostore::object::export::{read_export, write_export};
-    use crate::iostore::object::value::PropValue;
     use crate::iostore::package::imports::{
         ImportSlot, read_import_slots, split_tag_package, tag_wrapper_class_path,
         write_import_slots,
     };
     use crate::iostore::usmap::Usmap;
 
+    // Without a group the donor cannot be shown to match, so it takes the
+    // cross-group path and its stricter checks.
     let Some((_, group)) = split_tag_package(pkg.new_package_path) else {
-        return Err(SanitizeSkip::NothingToStrip);
+        return Err(SanitizeSkip::OtherGroup);
     };
     let class_path = tag_wrapper_class_path(group);
     // Verify against the template rather than trusting the name: a donor of a
@@ -3567,6 +3682,12 @@ fn sanitize_donated_export(
         return Err(SanitizeSkip::NothingToStrip);
     };
     if export_entry.class_index != FPackageObjectIndex::create_script_import(&class_path) {
+        return Err(SanitizeSkip::OtherGroup);
+    }
+    // Re-encoding changes export 0's length and only its size is patched, so a
+    // second export's offset would go stale, and an export 0 that does not
+    // start the payload would be decoded from the wrong bytes.
+    if hdr.export_map.len() != 1 || export_entry.cooked_serial_offset != 0 {
         return Err(SanitizeSkip::NothingToStrip);
     }
     let class = class_path
@@ -3576,7 +3697,9 @@ fn sanitize_donated_export(
         .to_owned();
 
     let Some(usmap) = Usmap::meteorite_shared() else {
-        return Err(SanitizeSkip::NothingToStrip);
+        return Err(SanitizeSkip::Failed(IoStoreError::Package(
+            "the bundled .usmap could not be loaded to read the donated wrapper",
+        )));
     };
     if usmap.get(&class).is_none() {
         return Err(SanitizeSkip::NothingToStrip);
@@ -3589,10 +3712,10 @@ fn sanitize_donated_export(
     let trailing = export_data[payload_len.min(export_data.len())..].to_vec();
 
     let names = hdr.name_map.copy_raw_names();
-    let Ok(mut export) = read_export(payload, &names, usmap, &class, export_entry.object_flags)
-    else {
-        return Err(SanitizeSkip::NothingToStrip);
-    };
+    let mut export = read_export(payload, &names, usmap, &class, export_entry.object_flags)
+        .map_err(|e| {
+            SanitizeSkip::Failed(IoStoreError::package_because("could not read the donated wrapper", e))
+        })?;
     let Some(block) = export.properties_mut() else {
         return Err(SanitizeSkip::NothingToStrip);
     };
@@ -3633,34 +3756,48 @@ fn sanitize_donated_export(
             // A requested binding that cannot be applied must fail loudly. The
             // fallback path ships the donor's wrapper, which is the exact
             // outcome the caller asked to avoid.
-            let _ = e;
-            SanitizeSkip::Failed(IoStoreError::Package(
+            SanitizeSkip::Failed(IoStoreError::package_because(
                 "could not set the requested AssetReference on a new tag",
+                e,
             ))
         })?;
     }
 
     let mut out = write_export(&class, &export, usmap)
-        .map_err(|_| SanitizeSkip::Failed(IoStoreError::Package("re-encode donated wrapper")))?;
+        .map_err(|e| SanitizeSkip::Failed(IoStoreError::package_because("re-encode donated wrapper", e)))?;
     hdr.export_map[0].cooked_serial_size = out.len() as u64;
     out.extend_from_slice(&trailing);
-    // Any object property still pointing into the import map would now be
-    // dangling, since every package slot was dropped.
-    if let Some(block) = export.properties()
-        && block
-            .entries
-            .iter()
-            .any(|e| matches!(e.value.unwrapped(), PropValue::Object(i) if *i < 0))
-            && pkg.asset_reference.is_none()
-        {
+    // Any object reference still pointing into the import map is dangling,
+    // since every package slot was dropped: it would name past the end of the
+    // map or, worse, the slot the new AssetReference just took. Checked at any
+    // depth and whether or not a reference was set; only that one is exempt.
+    if let Some(block) = export.properties() {
+        let mut dangling = false;
+        for entry in &block.entries {
+            if pkg.asset_reference.is_some() && &*entry.name == "AssetReference" {
+                continue;
+            }
+            entry.value.visit_object_refs(&mut |index| dangling |= index < 0);
+        }
+        if dangling {
             return Err(SanitizeSkip::Failed(IoStoreError::Package(
                 "a donated wrapper kept an import reference after sanitizing",
             )));
         }
+    }
     Ok(out)
 }
 
-/// Write one package into a standalone `_P` container.
+/// Write one package into a standalone `_P` container: an override container
+/// that adds a new or renamed tag package.
+///
+/// Retargets `template_uasset` to `new_package_path` -- identity *and* group,
+/// so the donor need not be of the destination group -- sets the tag content in
+/// the `.ubulk`, and writes the container with a ContainerHeader package-store
+/// entry so the new package is locatable by the engine. `redirect_from` (the
+/// old `/Game/Tags/...` package path) adds a rename redirect so existing
+/// references resolve to the renamed tag. All hashing/ids derive from the
+/// names; nothing depends on retoc at runtime.
 ///
 /// `origin` is what `template_uasset` is *to* the tag being written, and only
 /// the caller knows: a tag authored from an unrelated same-group donor is
@@ -3725,7 +3862,7 @@ fn read_store_header(archive: &IoStoreArchive) -> Result<(u32, FIoContainerHeade
         &mut std::io::Cursor::new(archive.read_chunk(header_chunk)?),
         None,
     )
-    .map_err(|_| IoStoreError::Package("container package-store header did not parse"))?;
+    .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
     Ok((header_chunk, header))
 }
 
@@ -3764,7 +3901,7 @@ fn add_package_override_to_writer(
     // than from the path, which is a filename convention.
     let header =
         FZenPackageHeader::deserialize(&mut std::io::Cursor::new(&over.bytes), None, CV, HV, None)
-            .map_err(|_| IoStoreError::Package("rebuilt package did not parse"))?;
+            .map_err(|e| IoStoreError::package_because("rebuilt package did not parse", e))?;
     let package_id = FPackageId::from_name(&header.package_name());
     // The chunk id came from the base container's path; the store key came from
     // the rebuilt name. If an edit moved the name, those two now disagree, and
@@ -3870,7 +4007,7 @@ pub fn overwrite_packages_in_place_with(
             HV,
             None,
         )
-        .map_err(|_| IoStoreError::Package("rebuilt package did not parse"))?;
+        .map_err(|e| IoStoreError::package_because("rebuilt package did not parse", e))?;
         let package_id = FPackageId::from_name(&rebuilt.package_name());
         if source_id.package_id() != package_id.0.to_le_bytes() {
             return Err(IoStoreError::Package("rebuilt package identity changed"));
@@ -3881,19 +4018,24 @@ pub fn overwrite_packages_in_place_with(
     let (header_chunk, mut header) = read_store_header(archive)?;
     let header_id = archive.chunk_id(header_chunk)?;
     crate::iostore::compat::check_writable_container_header_version(header.version)
-        .map_err(|_| IoStoreError::Package("unsupported container package-store header"))?;
+        .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
+    // What each store entry must read back as. The entries existed before the
+    // write, so checking only that they are present would pass a failed update.
+    let mut expected_stores = Vec::with_capacity(packages.len());
     for (_, _, package_id, replacement) in &packages {
         let Some(base) = header.get_store_entry(*package_id) else {
             return Err(IoStoreError::Package(
                 "package is absent from the container store",
             ));
         };
-        header.add_package(*package_id, installed_store_entry(replacement.store, Some(base)));
+        let installed = installed_store_entry(replacement.store, Some(base));
+        header.add_package(*package_id, installed.clone());
+        expected_stores.push((*package_id, installed));
     }
     let mut serialized = Cursor::new(Vec::new());
     header
         .serialize(&mut serialized)
-        .map_err(|_| IoStoreError::Package("container package-store header did not serialize"))?;
+        .map_err(|e| IoStoreError::package_because("container package-store header did not serialize", e))?;
     let mut header_bytes = serialized.into_inner();
     header_bytes.resize((header_bytes.len() + 15) & !15, 0);
 
@@ -3930,10 +4072,16 @@ pub fn overwrite_packages_in_place_with(
             &mut Cursor::new(reopened.read_chunk(header_index)?),
             None,
         )
-        .map_err(|_| IoStoreError::Package("saved package-store header did not parse"))?;
-        for (_, _, package_id, _) in &packages {
-            if saved_header.get_store_entry(*package_id).is_none() {
-                return Err(IoStoreError::Package("saved package-store entry is absent"));
+        .map_err(|e| IoStoreError::package_because("saved package-store header did not parse", e))?;
+        for (package_id, installed) in &expected_stores {
+            // Compare what the header's version can hold: fields it does not
+            // write (`export_bundles_size` past `Initial`) read back as zero.
+            if saved_header.get_store_entry(*package_id)
+                != Some(installed.as_stored(saved_header.version))
+            {
+                return Err(IoStoreError::Package(
+                    "saved package-store entry failed validation",
+                ));
             }
         }
         Ok(())
@@ -4134,10 +4282,12 @@ pub fn plan_tag_overwrite_with(
             None => archive.read(&ua_path)?,
         };
         // A rebuilt wrapper whose tag did not change length needs no patch, and
-        // an unrecognised bulk entry must not stop it shipping.
+        // an unrecognised bulk entry must not stop it shipping. A changed length
+        // must be patched, rebuilt wrapper or not, or UE reads the old one.
+        let size_changed = new_tag_bytes.len() as u64 != old_len;
         match patch_uasset_serial_size(&mut ua, old_len, new_tag_bytes.len() as u64) {
             Ok(()) => {}
-            Err(e) if new_uasset.is_none() => return Err(e),
+            Err(e) if size_changed => return Err(e),
             Err(_) => {}
         }
         updates.push((ua_idx, ua));
@@ -4431,8 +4581,9 @@ pub fn cityhash64(s: &[u8]) -> u64 {
 /// Everything else about a rename can be proved here: the TOC surgery, the
 /// tombstones, the directory index, the store entry, the rollback. What cannot
 /// be proved here is whether the *game* loads the result — nothing in a pak
-/// records how the runtime resolves a package id, and this crate has never read
-/// a container redirect back (`lookup_package_redirect` has no callers). So the
+/// records how the runtime resolves a package id. The crate does read a
+/// written redirect back (`validate_rename_result` refuses one that does not
+/// round-trip), but whether the runtime honours it is unverified. So the
 /// answer has to come from running the game, and this is the harness that sets
 /// that up and says what to look for.
 ///
@@ -5321,7 +5472,14 @@ mod tests {
             None,
         )
         .expect("parse updated container header");
-        assert!(container_header.get_store_entry(package_id).is_some());
+        // The entry must be the edited one, not merely present: it was present
+        // before the write too. Shader map hashes are carried from the base.
+        let saved = container_header.get_store_entry(package_id).expect("store entry");
+        assert_eq!(
+            saved,
+            installed_store_entry(&edited_store, Some(saved.clone()))
+                .as_stored(container_header.version)
+        );
 
         for extension in ["utoc", "ucas", "pak"] {
             let _ = std::fs::remove_file(utoc.with_extension(extension));
@@ -5626,7 +5784,7 @@ mod tests {
             .filter_map(|entry| entry.ok())
             .filter(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                name.starts_with(&format!(".{stem}.")) && name.contains(".codex-")
+                name.starts_with(&format!(".{stem}.")) && name.contains(".tmp-")
             })
             .count();
         assert_eq!(leftovers, 0, "no staging file survives a successful write");
@@ -6257,17 +6415,9 @@ mod tests {
             &saved.chunk_ids[..original.entry_count as usize],
             &original.chunk_ids
         );
-        // With the seed table gone the overflow list has nothing left to catch,
+        // With the seed table gone the overflow list is empty (asserted above),
         // so the appended chunks resolve through the id index instead — which
         // the `find_chunk` assertions below exercise directly.
-        assert!(!toc_overflow_contains(
-            &saved.chunks_without_perfect_hash,
-            3
-        ));
-        assert!(!toc_overflow_contains(
-            &saved.chunks_without_perfect_hash,
-            4
-        ));
         let new_package_id = FPackageId::from_name(destination_package);
         assert_eq!(
             reopened
@@ -7435,7 +7585,11 @@ mod tests {
         let (utoc, _source, source_header, _old_uasset, _old_ubulk, _bulk) =
             duplicate_fixture("renamecase", true, true);
         let old_package = source_header.package_name();
-        let shouted = old_package.to_uppercase();
+        // Shout only below the content root: `/GAME/` is not a package path and
+        // is refused before the id check this test is about.
+        let tail = old_package.strip_prefix("/Game/").expect("a /Game/ package");
+        let shouted = format!("/Game/{}", tail.to_uppercase());
+        assert_ne!(shouted, old_package, "the premise: the name has letters to shout");
         let archive = IoStoreArchive::open(&utoc).expect("open");
         let error =
             rename_package_in_place_with(&archive, &utoc, &rename_request(&old_package, &shouted))
@@ -7758,5 +7912,165 @@ mod tests {
         );
         drop(reopened);
         remove_duplicate_fixture(&utoc);
+    }
+
+    #[test]
+    fn a_new_tag_with_a_malformed_path_or_redirect_is_refused_before_anything_is_written() {
+        for (path, redirect) in [
+            ("/Game/Tags/a/../b-biped", None),
+            ("/Game/Tags/a//b-biped", None),
+            ("/Game/Tags/a\\b-biped", None),
+            ("/Game/Tags/a/b-biped", Some("")),
+        ] {
+            let pkg = NewPackage {
+                template_uasset: &[],
+                tag_bytes: &[],
+                new_package_path: path,
+                redirect_from: redirect,
+                asset_reference: None,
+                origin: WrapperOrigin::Template,
+            };
+            let mut w = OverrideContainerWriter::new("../../../");
+            let error = add_new_package_to_writer(&mut w, &pkg).unwrap_err();
+            assert!(error.to_string().contains("valid /Game/"), "{path:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_package_another_package_imports_is_seen_as_imported() {
+        use crate::iostore::package::ue_types::FIoContainerId;
+        let mut header = FIoContainerHeader::new(EIoContainerHeaderVersion::SoftPackageReferences, FIoContainerId(1));
+        let (a, b, c) = (FPackageId(1), FPackageId(2), FPackageId(3));
+        header.add_package(a, StoreEntry::default());
+        header.add_package(b, StoreEntry { imported_packages: vec![a], ..Default::default() });
+        header.add_package(c, StoreEntry::default());
+        assert!(imported_by_another_package(&header, a));
+        assert!(!imported_by_another_package(&header, c));
+    }
+
+    #[test]
+    fn a_tag_body_is_only_described_by_a_single_bulk_entry_at_offset_zero() {
+        use crate::iostore::package::zen::{FBulkDataMapEntry, FZenPackageHeader};
+        let entry = |serial_offset: i64| FBulkDataMapEntry { serial_offset, ..Default::default() };
+        let mut header = FZenPackageHeader::default();
+        assert!(set_sole_bulk_serial_size(&mut header, 9).is_err());
+        header.bulk_data = vec![entry(0), entry(16)];
+        assert!(set_sole_bulk_serial_size(&mut header, 9).is_err());
+        header.bulk_data = vec![entry(4)];
+        assert!(set_sole_bulk_serial_size(&mut header, 9).is_err());
+        header.bulk_data = vec![entry(0)];
+        set_sole_bulk_serial_size(&mut header, 9).unwrap();
+        assert_eq!(header.bulk_data[0].serial_size, 9);
+    }
+
+    #[test]
+    fn a_container_holding_one_chunk_id_twice_is_refused() {
+        let utoc = std::env::temp_dir().join(format!(
+            "blamtags_duplicate_id_test-{}_P.utoc",
+            std::process::id()
+        ));
+        let id = make_chunk_id(9, 0, CHUNK_TYPE_BULK_DATA);
+        let mut writer = OverrideContainerWriter::new("../../../");
+        writer.add_chunk(id, vec![1; 16]);
+        writer.add_chunk(id, vec![2; 16]);
+        let result = writer.write(&utoc);
+        for extension in ["utoc", "ucas"] {
+            let _ = std::fs::remove_file(utoc.with_extension(extension));
+        }
+        assert!(matches!(result, Err(IoStoreError::Package(_))));
+    }
+
+    #[test]
+    fn a_failed_rollback_keeps_the_error_that_caused_it() {
+        // A path under a folder that doesn't exist, so putting the original
+        // table of contents back fails as well.
+        let utoc = std::env::temp_dir()
+            .join(format!("blam-tags-missing-{}", std::process::id()))
+            .join("missing")
+            .join("x.utoc");
+        let error = restore_original_toc(&utoc, b"original", IoStoreError::Package("the cause"))
+            .unwrap_err();
+        match error {
+            IoStoreError::RollbackFailed { cause, .. } => {
+                assert!(matches!(*cause, IoStoreError::Package("the cause")));
+            }
+            other => panic!("expected RollbackFailed, got {other}"),
+        }
+    }
+
+
+    #[test]
+    fn a_move_to_or_from_the_content_root_and_a_lowercase_root_resolve_to_the_right_folder() {
+        assert_eq!(
+            rename_entry_path("Meteorite/Content/Tags/a/x.uasset", "/Game/Tags/a/x", "/Game/x").unwrap(),
+            "Meteorite/Content/x.uasset"
+        );
+        assert_eq!(
+            rename_entry_path("Meteorite/Content/x.uasset", "/Game/x", "/Game/Tags/b/x").unwrap(),
+            "Meteorite/Content/Tags/b/x.uasset"
+        );
+        assert_eq!(
+            rename_entry_path("Meteorite/Content/Tags/a/x.uasset", "/Game/Tags/a/x", "/game/Tags/b/x").unwrap(),
+            "Meteorite/Content/Tags/b/x.uasset"
+        );
+        assert_eq!(content_relative("/Gamer/x"), "Gamer/x");
+    }
+
+    #[test]
+    fn a_folder_move_whose_tail_only_matches_part_of_a_folder_name_is_refused() {
+        assert!(
+            rename_entry_path("Meteorite/Content/MyTags/ai/x.uasset", "/Game/Tags/ai/x", "/Game/Tags/b/x")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_folder_move_keeps_the_containers_spelling_of_the_folders_it_shares() {
+        assert_eq!(
+            rename_entry_path(
+                "Meteorite/Content/Tags/objects/Characters/Marine/x.uasset",
+                "/Game/Tags/objects/characters/marine/x",
+                "/Game/Tags/objects/characters/elite/x",
+            )
+            .unwrap(),
+            "Meteorite/Content/Tags/objects/Characters/elite/x.uasset"
+        );
+    }
+
+    #[test]
+    fn a_folder_move_whose_tail_cut_lands_inside_a_character_is_refused_not_a_panic() {
+        // The one-byte tail `x` puts the cut in the middle of the two-byte `é`.
+        assert!(rename_entry_path("Aé/Mesh.uasset", "/Game/x/Mesh", "/Game/y/Mesh").is_err());
+    }
+
+
+    #[test]
+    fn a_bulk_chunk_built_with_a_nonzero_index_is_the_one_read_bulk_for_finds() {
+        let package_id = 0x0bad_cafe_1234_5678u64;
+        let bulk_id = make_chunk_id(package_id, 3, CHUNK_TYPE_BULK_DATA);
+        // UE stores the index in network order.
+        assert_eq!(&bulk_id.0[8..10], &[0, 3]);
+
+        let utoc = std::env::temp_dir().join(format!(
+            "blamtags_bulk_index_test-{}_P.utoc",
+            std::process::id()
+        ));
+        let mut writer = OverrideContainerWriter::new("../../../");
+        writer.add_chunk(
+            make_chunk_id(package_id, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
+            vec![1; 64],
+        );
+        writer.add_chunk(bulk_id, vec![7; 64]);
+        writer.write(&utoc).expect("write container");
+        let archive = IoStoreArchive::open(&utoc).expect("open container");
+        let package = archive
+            .find_chunk(&make_chunk_id(package_id, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA))
+            .expect("package chunk");
+        let bulk = archive.read_bulk_for(package, 3);
+        drop(archive);
+        for extension in ["utoc", "ucas"] {
+            let _ = std::fs::remove_file(utoc.with_extension(extension));
+        }
+        assert_eq!(bulk.expect("bulk chunk"), vec![7; 64]);
     }
 }

@@ -13,9 +13,10 @@ use super::value::PropValue;
 /// The payload struct a universal-object-locator fragment type serializes, by
 /// its registered `FName`. An empty name means the fragment carries no payload.
 ///
-/// `subobj` is the only type this build's content uses — swept across all 121
-/// `LevelSequence` packages. Anything else surfaces as an error naming the
-/// unmapped type rather than silently mis-consuming the stream.
+/// `subobj` is the type this build's content uses — swept across all 121
+/// `LevelSequence` packages — and `actor` is mapped as well. Anything else
+/// surfaces as an error naming the unmapped type rather than silently
+/// mis-consuming the stream.
 pub(crate) fn locator_fragment_payload(fragment_type: &str) -> Option<&'static str> {
     Some(match fragment_type {
         "subobj" => "SubObjectLocator",

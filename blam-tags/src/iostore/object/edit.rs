@@ -34,7 +34,7 @@ use crate::iostore::package::zen::FZenPackageHeader;
 /// Splitting a trailing `_N` into an instance number is what the engine does
 /// when it interns a name, so authoring `Rocket_4` produces base `Rocket` with
 /// number 5 — the same bytes the cooker would have written. That is the *right*
-/// behaviour here, and the opposite of the read path, which keeps whatever
+/// behavior here, and the opposite of the read path, which keeps whatever
 /// split the file already chose rather than re-deriving one.
 pub fn intern_name(name_map: &mut FNameMap, text: &str) -> FName {
     let mapped = name_map.store(text);
@@ -376,7 +376,19 @@ pub fn validate_value_for_type_in(
             }
             true
         }
-        (T::Array(_) | T::Set(_) | T::Map(_, _), PropValue::WithRemovals { inner, .. }) => {
+        (T::Array(_) | T::Set(_) | T::Map(_, _), PropValue::WithRemovals { removals, inner }) => {
+            // The removals are written too: a set's removed elements, or a map's
+            // removed keys, each in that element's container representation.
+            let removed = match ty {
+                T::Set(element) => Some(element),
+                T::Map(key, _) => Some(key),
+                _ => None,
+            };
+            if let Some(removed) = removed {
+                for value in removals.iter().flatten() {
+                    validate_value_for_type_in(removed, value, true)?;
+                }
+            }
             return validate_value_for_type_in(ty, inner, in_container);
         }
         (T::Struct(name), value) => struct_value_matches(name, value),
@@ -506,13 +518,12 @@ pub fn set_property_slot_with(
         .find(|e| e.slot.is_some_and(|s| s.index == schema_index))
     {
         Some(entry) => {
+            // The mask flag is left as read. It records whether the cooker
+            // found this property maskable, which for most types nothing else
+            // can tell; the writer combines it with the new value's zero-ness,
+            // so a non-zero value goes out longhand on its own and a value set
+            // back to zero is masked again, as the cooker had it.
             entry.value = value;
-            // A property that was zero-masked and is being given a value must
-            // stop being masked; the writer derives that, but leaving a stale
-            // flag here would be a lie about what was read.
-            if let Some(slot) = entry.slot.as_mut() {
-                slot.zero_masked = false;
-            }
         }
         None => {
             let at = block
@@ -544,6 +555,11 @@ pub fn set_property_slot_with(
 ///
 /// The engine then falls back to the class default for it, which is what the
 /// cooker's own omission means.
+///
+/// Every entry with that name goes, so for a static array (`Thing[N]`) this
+/// removes all of its slots, not one; [`set_property_slot`] is the per-slot
+/// setter, and a single slot is removed by retaining on its
+/// [`SchemaSlot::array_index`].
 pub fn remove_property(block: &mut PropertyBlock, property: &str) -> bool {
     let before = block.entries.len();
     block.entries.retain(|e| &*e.name != property);
@@ -562,6 +578,9 @@ pub fn set_name_property(
     text: &str,
     usmap: &Usmap,
 ) -> Result<()> {
+    // Interning appends to the package's name map for good, so the slot is
+    // resolved first: a refused property must leave the map as it was.
+    set_property(block, class, property, PropValue::Name(FName::none_placeholder()), usmap)?;
     let value = PropValue::Name(intern_name(name_map, text));
     set_property(block, class, property, value, usmap)
 }
@@ -587,6 +606,27 @@ mod tests {
     use crate::iostore::object::export::read_export_struct_len;
     use crate::iostore::object::usmap::{PropertyType, UsmapProperty};
     use crate::iostore::package::name_map::EMappedNameType;
+
+    #[test]
+    fn a_set_removal_of_the_wrong_element_type_fails_validation() {
+        let ty = PropertyType::Set(Box::new(PropertyType::Int));
+        let with = |removal: PropValue| PropValue::WithRemovals {
+            removals: Some(vec![removal]),
+            inner: Box::new(PropValue::Set(vec![PropValue::Int(1)])),
+        };
+        assert!(validate_value_for_type(&ty, &with(PropValue::Int(2))).is_ok());
+        assert!(validate_value_for_type(&ty, &with(PropValue::Float(2.0))).is_err());
+    }
+
+    #[test]
+    fn a_refused_name_property_leaves_the_name_map_untouched() {
+        let usmap = probe();
+        let mut block = PropertyBlock::default();
+        let mut map = FNameMap::create_from_names(EMappedNameType::Package, vec!["None".into()]);
+        let result = set_name_property(&mut block, "InsertProbe", &mut map, "NoSuchProperty", "Typed", &usmap);
+        assert!(result.is_err());
+        assert_eq!(map.len(), 1);
+    }
 
     /// A three-property class, so a block can plausibly be missing the middle
     /// one — which is the case the cooker actually produces.
@@ -662,6 +702,24 @@ mod tests {
     /// walks the schema forwards and cannot express going back, so an
     /// out-of-order insert would emit a header describing different properties
     /// than the values that follow it.
+    #[test]
+    fn setting_a_masked_property_keeps_the_evidence_that_it_may_be_masked() {
+        let usmap = probe();
+        let mut block = PropertyBlock {
+            entries: vec![PropertyEntry {
+                name: Arc::from("First"),
+                value: PropValue::Int(0),
+                slot: Some(SchemaSlot { index: 0, array_index: 0, zero_masked: true }),
+            }],
+            layout: BlockLayout::Unversioned {
+                schema_len: 3,
+                leading_empty: 0,
+            },
+        };
+        set_property(&mut block, "InsertProbe", "First", PropValue::Int(0), &usmap).unwrap();
+        assert!(block.entries[0].slot.is_some_and(|slot| slot.zero_masked));
+    }
+
     #[test]
     fn an_inserted_property_lands_in_schema_order() {
         let usmap = probe();
@@ -891,19 +949,40 @@ mod tests {
 
     #[test]
     fn editable_slot_catalog_stays_in_schema_order() {
-        let usmap = probe();
-        let slots = editable_schema_slots("InsertProbe", &usmap).unwrap();
-        assert!(
-            slots
-                .windows(2)
-                .all(|pair| pair[0].1.index < pair[1].1.index)
+        // Distinct types and a static array, checked against a literal table,
+        // so a reordered, collapsed or mistyped slot shows.
+        let mut usmap = Usmap::meteorite().expect("bundled usmap");
+        let prop = |schema_index: u16, array_dim: u8, name: &str, ty: PropertyType| UsmapProperty {
+            schema_index,
+            array_dim,
+            name: name.into(),
+            ty,
+        };
+        usmap.register_struct(
+            "CatalogProbe",
+            None,
+            vec![
+                prop(3, 1, "Gamma", PropertyType::Name),
+                prop(0, 1, "Alpha", PropertyType::Int),
+                prop(1, 2, "Beta", PropertyType::Float),
+            ],
         );
-        assert!(!slots.is_empty());
+        let slots = editable_schema_slots("CatalogProbe", &usmap).unwrap();
+        let got: Vec<(String, u32, u8, PropertyType)> = slots
+            .iter()
+            .map(|(name, slot, ty)| (name.clone(), slot.index, slot.array_index, ty.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Alpha".to_owned(), 0, 0, PropertyType::Int),
+                ("Beta".to_owned(), 1, 0, PropertyType::Float),
+                ("Beta".to_owned(), 2, 1, PropertyType::Float),
+                ("Gamma".to_owned(), 3, 0, PropertyType::Name),
+            ]
+        );
         for (_, slot, ty) in slots {
-            assert_eq!(
-                property_type_for_slot("InsertProbe", slot, &usmap).unwrap(),
-                ty
-            );
+            assert_eq!(property_type_for_slot("CatalogProbe", slot, &usmap).unwrap(), ty);
         }
     }
 }
@@ -939,7 +1018,13 @@ pub fn set_object_property(
     // equal to its class default, and a tag that binds nothing has no
     // `AssetReference` at all. Refusing here made "give this tag an actor"
     // impossible for exactly the tags that need it most.
-    if !block.entries.iter().any(|e| &*e.name == property) {
+    //
+    // Nothing is changed until everything that can fail has: the import map is
+    // read first, and an inserted property is taken back out if the map then
+    // cannot be written.
+    let mut slots = read_import_slots(header)?;
+    let inserted = !block.entries.iter().any(|e| &*e.name == property);
+    if inserted {
         set_property(block, class, property, PropValue::Object(0), usmap)
             .with_context(|| format!("inserting {property}"))?;
     }
@@ -951,7 +1036,6 @@ pub fn set_object_property(
         other => bail!("{property} is not an object reference (it is {other:?})"),
     };
 
-    let mut slots = read_import_slots(header)?;
     let slot = match import_slot_of(current) {
         // Already an import, and nothing else uses it: retarget in place, so
         // the import map keeps its length and every other index stays valid.
@@ -971,7 +1055,12 @@ pub fn set_object_property(
         }
     };
 
-    write_import_slots(header, &slots)?;
+    if let Err(error) = write_import_slots(header, &slots) {
+        if inserted {
+            block.entries.retain(|e| &*e.name != property);
+        }
+        return Err(error);
+    }
     block.entries[entry].value = PropValue::Object(import_package_index(slot));
     Ok(())
 }

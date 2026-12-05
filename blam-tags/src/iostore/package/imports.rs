@@ -14,8 +14,8 @@
 //! import indices no longer mean what its payload thinks they mean.
 //!
 //! So: read the import map into resolved [`ImportSlot`]s, change the one you
-//! want, and write the slots back. [`write_import_slots`] rederives all three
-//! arrays from the slot list.
+//! want, and write the slots back. [`write_import_slots`] rederives the import
+//! map and those three arrays from the slot list.
 //!
 //! **Slot order is preserved, and that is the point.** An export payload holds
 //! `FPackageIndex` values that are positions in the import map, so keeping
@@ -55,7 +55,11 @@ pub enum ImportSlot {
 }
 
 /// The hash a public export is addressed by: CityHash64 of the lowercased
-/// UTF-16LE object name.
+/// UTF-16LE *package-relative path* (`outer/inner`, no leading slash), per
+/// `FPackageStoreOptimizer::ProcessExports` (PackageStoreOptimizer.cpp). For a
+/// top-level export, which is what a tag wrapper's main export is, that path
+/// is just its object name; a nested export's includes its outers. Only public
+/// exports have one: a non-public export stores 0.
 ///
 /// The same function produces an `FPackageId` from a package name — the two are
 /// different namespaces computed identically, which is why they are easy to
@@ -257,12 +261,56 @@ pub fn import_package_index(slot: usize) -> i32 {
 /// The import slot an export property's `FPackageIndex` names, or `None` when
 /// it names an export or nothing.
 pub fn import_slot_of(package_index: i32) -> Option<usize> {
-    (package_index < 0).then(|| (-package_index - 1) as usize)
+    // `!x` is `-x - 1` without the overflow `i32::MIN` would hit.
+    (package_index < 0).then_some((!package_index) as usize)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tag_package_prefix_in_any_letter_case_still_splits() {
+        assert_eq!(split_tag_package("/Game/tags/a/b-biped"), Some(("a/b", "biped")));
+        assert_eq!(split_tag_package("/GAME/TAGS/a/b-biped"), Some(("a/b", "biped")));
+        assert_eq!(split_tag_package("/Game/Other/a/b-biped"), None);
+    }
+
+    #[test]
+    fn the_most_negative_package_index_names_the_last_import_slot_without_overflowing() {
+        assert_eq!(import_slot_of(-1), Some(0));
+        assert_eq!(import_slot_of(i32::MIN), Some(i32::MAX as usize));
+        assert_eq!(import_slot_of(0), None);
+        assert_eq!(import_slot_of(3), None);
+    }
+
+    /// The rules `write_import_slots` keeps, checked without game files: one
+    /// package entry per id, sorted by id; one hash entry per `(package, hash)`
+    /// pair, not per hash; and a read of the result gives the slots back.
+    #[test]
+    fn import_slots_dedupe_by_package_and_by_package_hash_pair_and_read_back() {
+        let hash = public_export_hash("Thing");
+        let target = |package: &str| {
+            ImportSlot::Package(ImportTarget { package: package.to_owned(), object_hash: hash })
+        };
+        let slots = vec![
+            target("/Game/Tags/Zulu/Thing-weapon"),
+            target("/Game/Tags/Alpha/Thing-weapon"),
+            target("/Game/Tags/Zulu/Thing-weapon"),
+            ImportSlot::Null,
+        ];
+        let mut header = FZenPackageHeader::default();
+        write_import_slots(&mut header, &slots).unwrap();
+
+        assert_eq!(header.imported_package_names.len(), 2, "one entry per package");
+        let ids: Vec<FPackageId> =
+            header.imported_package_names.iter().map(|name| FPackageId::from_name(name)).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "sorted by package id");
+        // Two packages exporting the same hash are two entries; the repeat of
+        // one of them reuses its entry.
+        assert_eq!(header.imported_public_export_hashes, [hash, hash]);
+        assert_eq!(read_import_slots(&header).unwrap(), slots);
+    }
 
     #[test]
     fn import_indices_are_negative_and_one_based() {
@@ -432,6 +480,10 @@ mod tests {
         for group in ["cinematic_scene", "biped", "collision_model", "sound", "model"] {
             assert_eq!(tag_package_flags(group), (0xb, 0x8000_2200), "{group}");
         }
+        // A group in another letter case is the same group, as the class stem
+        // already treats it.
+        let mixed = GENERATED_GROUPS[0].to_ascii_uppercase();
+        assert_eq!(tag_package_flags(&mixed), (0x1, 0x8800_2200), "{mixed}");
     }
 }
 
@@ -471,7 +523,7 @@ mod corpus {
             .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
             .filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("global.utoc")))
             .collect();
-        utocs.sort();
+        utocs.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
 
         let (mut total, mut with_imports, mut identical) = (0usize, 0usize, 0usize);
         let mut mismatches: Vec<String> = Vec::new();
@@ -585,7 +637,7 @@ mod edit_corpus {
             .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
             .filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("global.utoc")))
             .collect();
-        utocs.sort();
+        utocs.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
         let usmap = Usmap::meteorite().expect("bundled usmap");
         const NEW_TARGET: &str = "/Game/_Prototypes/Blueprints/BP_EmptyActor";
 
@@ -710,10 +762,23 @@ mod edit_corpus {
                             && (&*a.name == "AssetReference" || a.value.semantic_eq(&b.value))
                     })
                     && block.entries.len() == back_block.entries.len();
-                if others_same {
+                // Every import slot but the one `AssetReference` now names
+                // must be the slot it was, at the same position.
+                let edited_slot = match back_block.get("AssetReference").map(PropValue::unwrapped) {
+                    Some(PropValue::Object(i)) => import_slot_of(*i),
+                    _ => None,
+                };
+                let imports_same = match (read_import_slots(&header), read_import_slots(&back_header)) {
+                    (Ok(before), Ok(after)) => before
+                        .iter()
+                        .enumerate()
+                        .all(|(i, slot)| Some(i) == edited_slot || after.get(i) == Some(slot)),
+                    _ => false,
+                };
+                if others_same && imports_same {
                     neighbours_ok += 1;
                 } else if failures.len() < 8 {
-                    failures.push(format!("{}: neighbouring properties changed", entry.path));
+                    failures.push(format!("{}: neighbouring properties or imports changed", entry.path));
                 }
             }
         }
@@ -754,7 +819,7 @@ mod edit_corpus {
             .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
             .filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("global.utoc")))
             .collect();
-        utocs.sort();
+        utocs.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
         let usmap = Usmap::meteorite().expect("bundled usmap");
         const NEW_TARGET: &str = "/Game/_Prototypes/Blueprints/BP_EmptyActor";
 
@@ -953,6 +1018,16 @@ const GENERATED_GROUPS: &[&str] = &[
     "structure_seams",
 ];
 
+/// The `EObjectFlags` and `EPackageFlags` bits a tag wrapper carries
+/// (ObjectMacros.h).
+const RF_PUBLIC: u32 = 0x1;
+const RF_STANDALONE: u32 = 0x2;
+const RF_TRANSACTIONAL: u32 = 0x8;
+const PKG_COOKED: u32 = 0x200;
+const PKG_UNVERSIONED_PROPERTIES: u32 = 0x2000;
+const PKG_COOK_GENERATED: u32 = 0x0800_0000;
+const PKG_FILTER_EDITOR_ONLY: u32 = 0x8000_0000;
+
 /// `(object_flags, package_flags)` for a tag wrapper of `group_longname`.
 ///
 /// Measured over all 12,291 shipped tag packages: `0xb`/`0x80002200` for every
@@ -960,10 +1035,18 @@ const GENERATED_GROUPS: &[&str] = &[
 /// `ai_mission_dialogue` ship `0x3` instead, dropping `RF_Transactional`, which
 /// is inert in a cooked build — so the majority value is used for them too.
 pub fn tag_package_flags(group_longname: &str) -> (u32, u32) {
-    if GENERATED_GROUPS.contains(&group_longname) {
-        (0x1, 0x8800_2200)
+    // Case-insensitive, as `tag_wrapper_class_stem` is: the class and flags of
+    // one wrapper must come from the same reading of its group.
+    if GENERATED_GROUPS.iter().any(|group| group.eq_ignore_ascii_case(group_longname)) {
+        (
+            RF_PUBLIC,
+            PKG_FILTER_EDITOR_ONLY | PKG_COOK_GENERATED | PKG_UNVERSIONED_PROPERTIES | PKG_COOKED,
+        )
     } else {
-        (0xb, 0x8000_2200)
+        (
+            RF_PUBLIC | RF_STANDALONE | RF_TRANSACTIONAL,
+            PKG_FILTER_EDITOR_ONLY | PKG_UNVERSIONED_PROPERTIES | PKG_COOKED,
+        )
     }
 }
 
@@ -973,9 +1056,13 @@ pub fn tag_package_flags(group_longname: &str) -> (u32, u32) {
 /// `("objects/characters/elite/elite", "biped")`. Splits on the **last** hyphen:
 /// tag names contain hyphens, group long names do not contain slashes.
 pub fn split_tag_package(package: &str) -> Option<(&str, &str)> {
+    // Package names compare case-insensitively, so any spelling of the prefix
+    // names the same folder.
+    const PREFIX: &str = "/Game/Tags/";
     let rest = package
-        .strip_prefix("/Game/Tags/")
-        .or_else(|| package.strip_prefix("/game/tags/"))?;
+        .get(..PREFIX.len())
+        .filter(|head| head.eq_ignore_ascii_case(PREFIX))
+        .map(|_| &package[PREFIX.len()..])?;
     let (path, group) = rest.rsplit_once('-')?;
     if path.is_empty() || group.is_empty() || group.contains('/') {
         return None;
@@ -1020,7 +1107,7 @@ mod new_package_corpus {
             .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
             .filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("global.utoc")))
             .collect();
-        utocs.sort();
+        utocs.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
         let usmap = Usmap::meteorite().expect("bundled usmap");
 
         // A donor that actually has something to inherit.
@@ -1337,7 +1424,8 @@ mod new_package_corpus {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Open every `.utoc` under `CE_PAKS`, newest chunk last.
+    /// Open every top-level `.utoc` under `CE_PAKS`, in the order the game
+    /// mounts them (patch version, then chunk number), not by file name.
     fn open_shipped_archives() -> Vec<IoStoreArchive> {
         let root = std::env::var("CE_PAKS").expect("set CE_PAKS");
         let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
@@ -1346,7 +1434,7 @@ mod new_package_corpus {
             .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
             .filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("global.utoc")))
             .collect();
-        utocs.sort();
+        utocs.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
         utocs.iter().filter_map(|p| IoStoreArchive::open(p).ok()).collect()
     }
 
@@ -1529,8 +1617,9 @@ mod new_package_corpus {
     /// The derivations are checked against the 101 groups that *do* ship, which
     /// is the only ground truth available for the 38 that do not.
     ///
-    /// Retargeting a bare donor to a shipped group must reproduce that group's
-    /// own class, CDO and flag pair exactly as the cooker wrote them.
+    /// The derivation functions must reproduce each shipped group's own class,
+    /// CDO and flag pair exactly as the cooker wrote them (the writer's
+    /// retargeting is checked separately).
     ///
     ///   CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
     #[test]
@@ -1550,7 +1639,7 @@ mod new_package_corpus {
                     continue;
                 };
                 let Some((_, group)) = stem.rsplit_once('-') else { continue };
-                if !seen.insert(group.to_owned()) {
+                if seen.contains(group) {
                     continue;
                 }
                 let Ok(bytes) = archive.read(&entry.path) else { continue };
@@ -1559,6 +1648,9 @@ mod new_package_corpus {
                 else {
                     continue;
                 };
+                // Counted only once a header parses, so a group whose first
+                // package fails is tried again with its next one.
+                seen.insert(group.to_owned());
                 let Some(export) = header.export_map.first() else { continue };
                 assert_eq!(
                     export.class_index,
@@ -1577,8 +1669,10 @@ mod new_package_corpus {
                 );
                 // `sound` and `ai_mission_dialogue` ship `0x3`, dropping
                 // `RF_Transactional`, which is inert in a cooked build.
+                let ships_without_transactional = matches!(group, "sound" | "ai_mission_dialogue");
                 assert!(
-                    export.object_flags == object_flags || export.object_flags == 0x3,
+                    export.object_flags == object_flags
+                        || (ships_without_transactional && export.object_flags == 0x3),
                     "object flags are wrong for {group}: {:#x}",
                     export.object_flags
                 );
@@ -1586,6 +1680,7 @@ mod new_package_corpus {
             }
         }
         println!("checked {checked} groups");
+        assert_eq!(checked, seen.len(), "every group seen was checked");
         assert!(checked >= 90, "expected ~101 shipped groups, saw {checked}");
     }
 }

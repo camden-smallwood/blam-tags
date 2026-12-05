@@ -61,9 +61,13 @@ pub(super) fn read_skel_render_section(r: &mut Reader) -> Result<bool> {
     // `ClothMappingDataLODs`: an array of arrays of `FMeshToMeshVertData`.
     let mut has_cloth = false;
     let outer = native_count(r, "ClothMappingDataLODs")?;
-    for _ in 0..outer {
+    for lod in 0..outer {
         let inner = native_count(r, "cloth mapping data")?;
-        has_cloth |= inner > 0;
+        // Only the first mapping LOD decides (`HasClothingData`, whose
+        // `ClothLODBias` is 0).
+        if lod == 0 {
+            has_cloth = inner > 0;
+        }
         // `FMeshToMeshVertData` is **64** bytes, not 80: three `FVector4f`, four
         // `uint16` indices, a weight and a padding word
         // (SkeletalMeshLODRenderData.cpp:193). Nothing in the corpus has a
@@ -193,9 +197,8 @@ pub(super) fn read_skel_streamed_data(r: &mut Reader, has_vertex_colors: bool, h
     }
     if t { eprintln!("    half edge @ {}", r.o); }
     // The mesh-deformer half-edge buffer, behind its own strip flag.
-    let half_edge_global = r.u8()?;
+    r.u8()?; // global strip flags
     let half_edge_class = r.u8()?;
-    let _ = half_edge_global;
     if half_edge_class & 1 == 0 {
         // Both are `TResourceArray<int32>` written with `Ar <<`: a bare count.
         for what in ["VertexToEdgeData", "EdgeToTwinEdgeData"] {
@@ -242,8 +245,7 @@ pub(super) fn read_skel_availability_info(r: &mut Reader, has_cloth: bool) -> Re
 /// One `FSkeletalMeshLODRenderData`.
 pub(super) fn read_skel_lod(r: &mut Reader, has_vertex_colors: bool, bulk_data: &[(i64, i64)]) -> Result<()> {
     let global_strip = r.u8()?;
-    let class_strip = r.u8()?;
-    let _ = class_strip;
+    r.u8()?; // class strip flags
     let cooked_out = r.u32()? != 0;
     let inlined = r.u32()? != 0;
     let req = native_count(r, "RequiredBones")?;
@@ -277,18 +279,6 @@ pub(super) fn read_skel_lod(r: &mut Reader, has_vertex_colors: bool, bulk_data: 
     Ok(())
 }
 
-/// One RigLogic DNA stream, as `UDNAAsset::Serialize` reads it.
-///
-/// The DNA container is a foreign format embedded verbatim in the export: a
-/// three-byte `DNA` signature, a generation/version pair, a section index, then
-/// the sections themselves. Two things make it unlike anything else here —
-/// **every scalar in it is big-endian**, and nothing records the stream's total
-/// length. Its size is therefore the furthest section end, with section offsets
-/// measured from the signature.
-///
-/// Measured on `SK_Samuel_Marcus_Head_Gameplay`: generation 2, version 5, nine
-/// sections (`desc`, `defn`, `bhvr`, `geom`, `mlbh`, `rbfb`, `rbfe`, `jbmd`, …),
-/// whose index ends at exactly `desc`'s offset of 155.
 /// `UNiagaraScript::SerializeNiagaraShaderMaps` and everything it reaches:
 /// `FNiagaraShaderScript::SerializeShaderMap` → `FShaderMapBase::Serialize` →
 /// `FMemoryImageResult::LoadFromArchive`.
@@ -389,10 +379,10 @@ pub(super) fn read_shader_map(r: &mut Reader, niagara_pointer_table: bool) -> Re
 }
 
 /// On-disk size of one `EPCGMetadataTypes` value. The vector, quaternion,
-/// rotator and transform types are the LWC double variants. `None` for the
-/// variable-length types (`String`, `SoftObjectPath`, `SoftClassPath`), which no
-/// CE attribute uses — a run that hits one reports an unmodeled tail rather than
-/// guessing at it.
+/// rotator and transform types are the LWC double variants. `None` means the
+/// value has no fixed size: the variable-length types (`String`,
+/// `SoftObjectPath`, `SoftClassPath`), which the callers decode themselves, and
+/// any id this does not know, which they report as an unmodeled tail.
 pub(super) fn pcg_value_size(type_id: i32) -> Option<usize> {
     Some(match type_id {
         0 => 4,   // Float
@@ -427,6 +417,20 @@ pub(super) fn pcg_array_element_size(type_id: i32) -> Option<usize> {
     }
 }
 
+/// A big-endian `u32` inside a RigLogic DNA stream.
+///
+/// The stream is what `UDNAAsset::Serialize` reads.
+///
+/// The DNA container is a foreign format embedded verbatim in the export: a
+/// three-byte `DNA` signature, a generation/version pair, a section index, then
+/// the sections themselves. Two things make it unlike anything else here —
+/// **every scalar in it is big-endian**, and nothing records the stream's total
+/// length. Its size is therefore the furthest section end, with section offsets
+/// measured from the signature.
+///
+/// Measured on `SK_Samuel_Marcus_Head_Gameplay`: generation 2, version 5, nine
+/// sections (`desc`, `defn`, `bhvr`, `geom`, `mlbh`, `rbfb`, `rbfe`, `jbmd`, …),
+/// whose index ends at exactly `desc`'s offset of 155.
 pub(super) fn dna_be32(b: &[u8], o: usize) -> Result<usize> {
     let s = b.get(o..o + 4).context("DNA read past end")?;
     Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize)
@@ -500,19 +504,6 @@ pub(super) fn read_reference_skeleton(r: &mut Reader) -> Result<usize> {
     Ok(tsize)
 }
 
-/// Decode an export *completely*: its unversioned property block, `UObject`'s
-/// trailer, and then each class in its inheritance chain's natively-serialized
-/// tail. Returns the properties and the total bytes consumed.
-///
-/// A cooked export is not just a property block. `UObject::Serialize` appends a
-/// four-byte `hasGuid` (plus a 16-byte GUID when set), and every class whose
-/// `Serialize` writes raw data appends more after that — base class first, since
-/// each override calls `Super::Serialize` before writing its own. Reading only
-/// the property block leaves that tail unaccounted for, which is why most
-/// exports looked "decoded but incomplete".
-///
-/// `object_flags` comes from the export map; class-default objects skip the
-/// `UObject` trailer.
 /// `FRigVMPropertyPathDescription::operator<<` (RigVMPropertyPath.h:55).
 pub(super) fn read_rigvm_property_paths(r: &mut Reader) -> Result<()> {
     let n = native_count(r, "PropertyPathDescriptions")?;
@@ -562,7 +553,15 @@ pub(super) fn read_rigvm_bytecode(r: &mut Reader) -> Result<()> {
             // `ArgumentCount`, then the predicate range — all `uint16` — and
             // finally `ArgumentCount` operands.
             EXECUTE => {
-                r.u8()?; // FRigVMBaseOp::OpCode
+                // The op's own opcode decides the layout: only `Execute` writes
+                // `ArgumentCount`; the legacy `Execute_N_Operands` forms derive
+                // it from the opcode and write none. No cooked 5.5 package has
+                // those, so rather than read two predicate bytes as a count,
+                // they are refused.
+                let own = r.u8()?; // FRigVMBaseOp::OpCode
+                if own != EXECUTE {
+                    bail!("legacy fixed-arity RigVM execute op {own} is not modeled");
+                }
                 r.u16()?; // FunctionIndex
                 let args = r.u16()? as usize;
                 r.take(4)?; // FirstPredicateIndex, PredicateCount
@@ -1050,7 +1049,10 @@ pub(super) fn read_compressed_buffer(r: &mut Reader) -> Result<()> {
     }
     let mut payload = 0u64;
     for _ in 0..chunks {
-        payload += r.u64()?; // this chunk's compressed size
+        // this chunk's compressed size, from the file, so the sum can overflow
+        payload = payload
+            .checked_add(r.u64()?)
+            .with_context(|| format!("compressed payload overflows @ {at}"))?;
         r.u64()?; // and its uncompressed size
     }
     r.take(usize::try_from(payload).context("implausible compressed payload")?)?;
@@ -1060,32 +1062,37 @@ pub(super) fn read_compressed_buffer(r: &mut Reader) -> Result<()> {
 /// `TDynamicVector<T>::Serialize` (DynamicVector.h:163) in its modern form: an
 /// element count, and when non-zero a flag saying whether the blocks were
 /// Oodle-compressed as one buffer.
-pub(super) fn read_dynamic_vector(r: &mut Reader, elem: usize) -> Result<()> {
+/// Returns the element count `Num`, which the ref-count vector compares
+/// against its used count.
+pub(super) fn read_dynamic_vector(r: &mut Reader, elem: usize) -> Result<usize> {
     let n = r.u32()? as usize;
     if n == 0 {
-        return Ok(());
+        return Ok(0);
     }
     if r.u32()? != 0 {
-        return read_compressed_buffer(r);
+        read_compressed_buffer(r)?;
+        return Ok(n);
     }
     // Uncompressed, `Load` walks `ceil(Num / BlockSize)` blocks reading
     // `min(Num, BlockSize)` elements from each, but decrements `Num` by a
     // block after every one (DynamicVector.h:525-531). So the full blocks
     // come whole and the last one partial: exactly `Num` elements in all.
     r.take(n.checked_mul(elem).context("implausible dynamic vector size")?)?;
-    Ok(())
+    Ok(n)
 }
 
 /// `FRefCountVector::Serialize` (RefCountVector.h:523). The free-index list is
-/// only written when the data is neither compacted nor compressed — otherwise
-/// it is rebuilt on load from the invalid ref-count sentinels.
+/// written only when some ref count is unused and the data is neither
+/// compacted nor compressed: with every count in use there are no free
+/// indices, and otherwise they are rebuilt on load from the invalid ref-count
+/// sentinels.
 pub(super) fn read_ref_count_vector(r: &mut Reader) -> Result<()> {
     let compact = r.u32()? != 0;
     let compressed = r.u32()? != 0;
     let used = r.i32()?;
-    read_dynamic_vector(r, 2)?; // RefCounts: TDynamicVector<unsigned short>
-    let _ = used;
-    if !compact && !compressed {
+    let ref_counts = read_dynamic_vector(r, 2)?; // RefCounts: TDynamicVector<unsigned short>
+    let all_used = usize::try_from(used).is_ok_and(|used| used == ref_counts);
+    if !all_used && !compact && !compressed {
         read_dynamic_vector(r, 4)?; // FreeIndices
     }
     Ok(())
@@ -1221,7 +1228,7 @@ pub(super) fn read_dynamic_mesh(r: &mut Reader) -> Result<()> {
 pub(super) fn read_rig_hierarchy(r: &mut Reader) -> Result<()> {
     let t = tail_why();
     let count = native_count(r, "rig elements")?;
-    let mut types = Vec::with_capacity(count);
+    let mut types = Vec::with_capacity(count.min(super::limits::PREALLOC_CAP));
     for _ in 0..count {
         let ty = r.name()?;
         r.name()?; // the element's own name
@@ -1286,10 +1293,6 @@ pub(super) fn read_rig_hierarchy(r: &mut Reader) -> Result<()> {
     Ok(())
 }
 
-/// One class's own natively-serialized tail, or nothing when it writes none.
-///
-/// Returns `false` when the rest of this export is not modeled, so the caller
-/// stops and reports the remainder as an unmodeled tail instead of guessing.
 /// Every class whose own `Serialize` appends something, i.e. every class the
 /// dispatcher in `read_class_native_tail` has an arm for.
 ///
@@ -1370,6 +1373,10 @@ pub const CLASSES_WITH_OWN_TAIL: &[&str] = &[
     "WorldPartitionRuntimeCellData",
 ];
 
+/// One class's own natively-serialized tail, or nothing when it writes none.
+///
+/// Returns `false` when the rest of this export is not modeled, so the caller
+/// stops and reports the remainder as an unmodeled tail instead of guessing.
 pub(super) fn read_class_native_tail(
     r: &mut Reader,
     class: &str,
@@ -1469,13 +1476,13 @@ pub(super) fn read_class_native_tail(
                 r.o = at;
                 return Ok(false);
             }
-            // `SerializeInlineShaderMaps` ends by writing a bare
-            // `int32 NumResourcesToSave` (Material.cpp:825), zero on the
-            // non-editor path. Leaving it unread declined nothing and reported
-            // no stop -- the walk simply ended four bytes early on all 1,397
-            // materials, which is why `ce_tail_stop_census` now measures bytes
-            // consumed rather than only whether an arm gave up.
-            r.i32()?;
+            // `UMaterial::Serialize` then writes `bForceNaniteUsage`
+            // (Material.cpp:2965) as a 32-bit bool. Leaving it unread declined
+            // nothing and reported no stop -- the walk simply ended four bytes
+            // early on all 1,397 materials, which is why `ce_tail_stop_census`
+            // now measures bytes consumed rather than only whether an arm gave
+            // up.
+            r.i32()?; // bForceNaniteUsage
         }
         // `UWorld`: the persistent level, then the extra-referenced-object and
         // streaming-level arrays. Measured on `LI_Mangrove_A`, whose whole
@@ -2049,10 +2056,17 @@ pub(super) fn read_class_native_tail(
         // whether an arm declined: an arm that returns "kept going" while
         // leaving bytes behind reports no stop at all.
         //
-        // `UNiagaraDataInterfaceTexture` (3,260 exports) and `UFont` (6) leave
-        // one `int32`; `UFileMediaSource` (54) leaves two.
-        "NiagaraDataInterfaceTexture" | "Font" => {
+        // `UNiagaraDataInterfaceTexture` (3,260 exports) leaves one `int32`;
+        // `UFileMediaSource` (54) leaves two.
+        "NiagaraDataInterfaceTexture" => {
             r.i32()?;
+        }
+        // `UFont::Serialize` (Font.cpp:46-50) ends with `CharRemap`, a
+        // `TMap<uint16, uint16>`: the count, then four bytes per pair. Reading
+        // only the count left a remapped font's pairs behind with no stop.
+        "Font" => {
+            let pairs = native_count(r, "Font CharRemap")?;
+            r.take(pairs.checked_mul(4).context("Font CharRemap size overflows")?)?;
         }
         "FileMediaSource" => {
             r.take(8)?;
@@ -2266,7 +2280,7 @@ pub(super) fn read_class_native_tail(
             if object_flags & RF_CLASS_DEFAULT_OBJECT != 0 {
                 return Ok(true);
             }
-            let Some(fields) = r.struct_fields.clone() else { return Ok(false) };
+            let Some(fields) = r.struct_fields.take() else { return Ok(false) };
             // The struct owns every field it declares, so it names itself as
             // the owner for the native-bool lookup.
             let schema: Vec<(&UsmapProperty, u8, &str)> = fields
@@ -2332,8 +2346,7 @@ pub(super) fn read_class_native_tail(
         "AnimInstance" => {
             if r.o < r.b.len() {
                 let rest = &r.b[r.o..];
-                let (_, _, used) = super::block::parse_header_fragments(rest)?;
-                let _ = used;
+                super::block::parse_header_fragments(rest)?;
                 r.o = r.b.len();
             }
         }
@@ -2519,9 +2532,10 @@ pub(super) fn read_class_native_tail(
             }
         }
         // `UStaticMesh`: strip flags, cooked flag, body setup / nav collision,
-        // lighting GUID, sockets, then `FStaticMeshRenderData`'s LOD array.
-        // Anything past the LODs (Nanite resources, ray-tracing proxy, distance
-        // fields) is not modeled, so the walk stops there.
+        // lighting GUID, sockets, then `FStaticMeshRenderData`: the LOD array,
+        // Nanite resources, the ray-tracing proxy, card representations and
+        // distance fields, bounds and screen sizes, and finally the SpeedTree
+        // flag and material table, which end the export.
         "StaticMesh" => {
             let at = r.o;
             let ok = (|| -> Result<()> {
@@ -2581,8 +2595,6 @@ pub(super) fn read_class_native_tail(
                             }
                     }
                 }
-                // SerializeInlineDataRepresentations: strip flags, then per LOD
-                // a validity flag and an `FDistanceFieldVolumeData5`.
                 // `SerializeInlineDataRepresentations` — the **card
                 // representation**, not the distance field (that follows).
                 // Class strip bit 1 is `CardRepresentationDataStripFlag`.
@@ -2637,7 +2649,11 @@ pub(super) fn read_class_native_tail(
                 // slot `FName`, `bInitialized`, `bOverrideDensities` and the four
                 // `LocalUVDensities` floats (404.85, 411.49, 0, 0).
                 r.take(2)?;
-                r.u32()?; // bHasSpeedTreeWind
+                // A set flag is followed by the whole `FSpeedTreeWind`, which is
+                // not modeled; reading on would take it for the material table.
+                if r.u32()? != 0 {
+                    bail!("SpeedTree wind data is not modeled");
+                }
                 let materials = native_count(r, "StaticMaterials")?;
                 r.take(materials * 36)?;
                 if trace_enabled() {
@@ -2721,7 +2737,6 @@ pub(super) fn read_class_native_tail(
                 } else {
                     bail!("unmodeled bone compression codec {bone_codec:?}");
                 }
-                let _ = curve_codec;
                 r.u32()?; // UAnimSequence's trailing bTemp
                 Ok(())
             })();
@@ -3078,5 +3093,61 @@ mod tests {
         let mut r = Reader::new(&bytes, &names);
         read_dynamic_vector(&mut r, 4).unwrap();
         assert_eq!(r.o, bytes.len() - 1);
+    }
+
+    #[test]
+    fn a_legacy_fixed_arity_execute_op_is_refused_rather_than_misread() {
+        let op = |own: u8| {
+            let mut bytes = 1i32.to_le_bytes().to_vec();
+            bytes.push(101); // Execute
+            bytes.push(own);
+            bytes.extend_from_slice(&0u16.to_le_bytes()); // FunctionIndex
+            bytes.extend_from_slice(&0u16.to_le_bytes()); // ArgumentCount
+            bytes.extend_from_slice(&[0; 4]); // predicates
+            bytes.extend_from_slice(&0i32.to_le_bytes()); // no entries
+            bytes.extend_from_slice(&0i32.to_le_bytes()); // no branch infos
+            bytes.extend_from_slice(&0i32.to_le_bytes()); // empty PublicContextPathName
+            bytes
+        };
+        let modern = op(101);
+        let mut r = Reader::new(&modern, &[]);
+        read_rigvm_bytecode(&mut r).unwrap();
+        assert_eq!(r.o, modern.len());
+        let legacy = op(3);
+        assert!(read_rigvm_bytecode(&mut Reader::new(&legacy, &[])).is_err());
+    }
+
+    #[test]
+    fn a_ref_count_vector_with_every_count_used_has_no_free_index_list() {
+        // Not compact, not compressed, two of two counts used, then the
+        // two-element ref-count vector and nothing else.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 0, 1, 0]);
+        let mut r = Reader::new(&bytes, &[]);
+        read_ref_count_vector(&mut r).unwrap();
+        assert_eq!(r.o, bytes.len());
+    }
+
+    #[test]
+    fn compressed_chunk_sizes_that_overflow_their_sum_are_refused() {
+        // v1 header: the bare tag, then a chunk size of 1 and a total of 2, so
+        // two chunk infos follow, each claiming u64::MAX / 2 + 1 bytes.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x9E2A_83C1u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        for _ in 0..2 {
+            bytes.extend_from_slice(&(u64::MAX / 2 + 1).to_le_bytes());
+            bytes.extend_from_slice(&1u64.to_le_bytes());
+        }
+        let mut r = Reader::new(&bytes, &[]);
+        let error = read_compressed_buffer(&mut r).unwrap_err();
+        assert!(format!("{error:#}").contains("overflows"), "{error:#}");
     }
 }

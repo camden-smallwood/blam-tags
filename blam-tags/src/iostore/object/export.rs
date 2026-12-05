@@ -137,7 +137,7 @@ pub fn walk_export(
         let at = r.o;
         match r.u32()? {
             0 => {}
-            1 => {
+            1 if export.len() >= r.o + 16 => {
                 r.take(16)?;
             }
             // Not a boolean, so this export does not follow the trailer
@@ -198,9 +198,10 @@ pub fn walk_export(
 /// The `UObject` trailer written after the property block.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Trailer {
-    /// Not written at all: a class-default object, or the export ended before
-    /// the four-byte flag. Also what a *malformed* flag decodes to — see
-    /// [`read_export`] — in which case those bytes stay in the tail.
+    /// Not read: the export ended before the four-byte flag, or the flag was
+    /// not a boolean (or a GUID flag had too few bytes after it), in which case
+    /// those bytes stay in the tail — see [`read_export`]. Class-default objects
+    /// write a trailer like every other export (see `read_uobject_trailer`).
     #[default]
     Absent,
     /// `hasGuid == 0`.
@@ -232,7 +233,8 @@ pub struct Export {
 /// a gate ends up filtering the second away and reporting full coverage.
 #[derive(Debug, Clone, Default)]
 pub enum ExportBlock {
-    /// Decoded against the `.usmap`. Every export in the shipped corpus but 18.
+    /// Decoded against the `.usmap`: all but a handful of the shipped corpus's
+    /// exports (the rest are the two cases below).
     Reflected(PropertyBlock),
     /// The class's `Serialize` never calls `Super`, so there is no property
     /// block to decode at all (`URigVM`, `URigHierarchy`; see
@@ -373,7 +375,11 @@ pub fn read_export_in(
         let at = r.o;
         match r.u32()? {
             0 => trailer = Trailer::NoGuid,
-            1 => trailer = Trailer::Guid(r.take(16)?.try_into().expect("16 bytes")),
+            // A GUID needs sixteen bytes; with fewer left the flag was not a
+            // trailer after all, so it is rewound like any other non-boolean.
+            1 if export.len() >= r.o + 16 => {
+                trailer = Trailer::Guid(r.take(16)?.try_into().expect("16 bytes"))
+            }
             // Not a boolean, so this export does not follow the trailer model.
             // Rewind and let the bytes belong to the tail, which keeps the
             // round trip exact rather than failing a good property decode.
@@ -396,13 +402,16 @@ pub fn write_export(class: &str, ex: &Export, usmap: &Usmap) -> Result<Vec<u8>> 
 /// be.
 ///
 /// Schema-free on purpose. `FUnversionedHeader` records presence positionally
-/// against the class's flattened schema, but an all-absent header collapses to
-/// a single `skip 1, value 0` fragment (`FUnversionedHeaderBuilder::Finalize`
-/// pops trailing skips down to one), so emptiness can be read without knowing
-/// which class the bytes were written against. That is what makes such a body
-/// safe to donate across groups: it asserts nothing about the schema it is
-/// re-pointed at. A body with anything present is not transferable, because the
-/// present indices name properties of the *donor's* class.
+/// against the class's flattened schema; an all-absent header is a single
+/// fragment of `min(schema_len, 127)` skips and no values
+/// (`FUnversionedHeaderBuilder::Finalize` pops trailing fragments down to one),
+/// after any leading empty fragments CE wrappers carry. Emptiness can be read
+/// from that without knowing which class the bytes were written against. The
+/// skip count still names the donor's schema length until the block is
+/// re-emitted, but with nothing present the loader takes no value from it,
+/// which is what makes such a body safe to donate across groups. A body with
+/// anything present is not transferable, because the present indices name
+/// properties of the *donor's* class.
 pub fn export_block_is_empty(payload: &[u8]) -> Result<bool> {
     Ok(super::block::parse_header(payload)?.0.present.is_empty())
 }
@@ -424,7 +433,7 @@ pub fn write_export_in(
         // schema. Only the value region is carried verbatim, because nothing
         // shipped says how to type it.
         ExportBlock::Unreflected(u) => {
-            let mut b = super::block::emit_header(&u.header, u.schema_len as usize);
+            let mut b = super::block::emit_header(&u.header, u.schema_len as usize)?;
             b.extend_from_slice(&u.rest);
             b
         }
@@ -525,6 +534,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_guid_flag_with_too_few_bytes_after_it_stays_in_the_tail() {
+        let usmap = probe();
+        let raw = body(&[1, 0, 0, 0], &[9, 8, 7]);
+        let ex = read_export(&raw, &[], &usmap, "ExportProbe", 0).expect("read");
+        assert_eq!(ex.trailer, Trailer::Absent);
+        assert_eq!(ex.tail, [1, 0, 0, 0, 9, 8, 7]);
+        assert_eq!(write_export("ExportProbe", &ex, &usmap).expect("write"), raw);
+    }
+
     /// A flag that is not a boolean means this export does not follow the
     /// trailer model. Those bytes must stay in the tail rather than being
     /// consumed as a trailer, or they would be dropped on write.
@@ -616,6 +635,12 @@ mod tests {
         let unreflected =
             read_export(&raw, &[], &usmap, "PerformanceOverlayToolCookShim", 0).expect("read");
         let none = read_export(&raw, &[], &usmap, "RigVM", 0).expect("read");
+        // Read as they are, the two also differ in tail, which would make the
+        // comparison fail whatever the block match said. Give them the same
+        // trailer and tail so only the blocks differ.
+        let none = Export { trailer: unreflected.trailer.clone(), tail: unreflected.tail.clone(), ..none };
+        assert!(matches!(none.block, ExportBlock::NotSerialized));
+        assert!(matches!(unreflected.block, ExportBlock::Unreflected(_)));
         assert!(!unreflected.semantic_eq(&none));
         assert!(!none.semantic_eq(&unreflected));
     }

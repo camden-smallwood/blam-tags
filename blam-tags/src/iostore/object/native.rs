@@ -32,7 +32,7 @@ use super::structs::native_struct_size;
 pub enum NativeStruct {
     /// `FVector`, `FRotator` — UE5 large-world coordinates, so f64.
     Vec3d([f64; 3]),
-    /// `FVector4`, `FQuat`, `FSphere` (centre + radius), `FPlane` (normal + W).
+    /// `FVector4`, `FQuat`, `FSphere` (center + radius), `FPlane` (normal + W).
     Vec4d([f64; 4]),
     /// `FVector2D`.
     Vec2d([f64; 2]),
@@ -79,12 +79,14 @@ pub enum NativeStruct {
     FrameRange { lower_kind: u8, lower: i32, upper_kind: u8, upper: i32 },
     /// `FMovieSceneEvaluationKey` — sequence id, track identifier, section index.
     EvaluationKey([u32; 3]),
-    /// `FPerPlatform*` / `FPerQualityLevel*` — a four-byte `FArchive` bool then
-    /// the default value. The override map is editor-only and absent when cooked.
+    /// `FPerPlatform*` — a four-byte `FArchive` bool then the default value. The
+    /// override map is editor-only and absent when cooked. `FPerQualityLevel*`
+    /// is not this shape: its override map is always written, so it is
+    /// [`HandWritten::PerQualityLevel`](super::hand_written::HandWritten::PerQualityLevel).
     PerPlatform { cooked: bool, value: PerPlatformValue },
 }
 
-/// The `Default` of an `FPerPlatform*` / `FPerQualityLevel*`.
+/// The `Default` of an `FPerPlatform*`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PerPlatformValue {
     Int(i32),
@@ -339,9 +341,16 @@ fn int_width(name: &str) -> usize {
     }
 }
 
+/// Whether an integer vector struct holds signed elements: the unsigned ones
+/// are named `Uint…`/`UInt…`. Tested on the first byte rather than by
+/// lowercasing the whole name on every decode.
+fn is_signed_int_struct(name: &str) -> bool {
+    !name.as_bytes().first().is_some_and(|b| b.eq_ignore_ascii_case(&b'u'))
+}
+
 fn decode_ints(name: &str, b: &[u8]) -> Vec<i64> {
     let w = int_width(name);
-    let signed = !name.to_ascii_lowercase().starts_with('u');
+    let signed = is_signed_int_struct(name);
     b.chunks_exact(w)
         .map(|c| match (w, signed) {
             (8, true) => i64::from_le_bytes(c.try_into().unwrap()),
@@ -352,12 +361,23 @@ fn decode_ints(name: &str, b: &[u8]) -> Vec<i64> {
         .collect()
 }
 
+/// The inverse of [`decode_ints`], refusing an edited value the element width
+/// cannot hold rather than wrapping it. Eight-byte unsigned elements decode to
+/// their bit pattern as `i64`, so every `i64` is a valid one of those.
 fn encode_ints(name: &str, v: &[i64], out: &mut Vec<u8>) -> Result<()> {
     let w = int_width(name);
-    for x in v {
-        match w {
-            8 => out.extend((*x as u64).to_le_bytes()),
-            _ => out.extend((*x as u32).to_le_bytes()),
+    let signed = is_signed_int_struct(name);
+    for (index, &x) in v.iter().enumerate() {
+        match (w, signed) {
+            (8, _) => out.extend((x as u64).to_le_bytes()),
+            (_, true) => match i32::try_from(x) {
+                Ok(value) => out.extend(value.to_le_bytes()),
+                Err(_) => bail!("{name} element {index} ({x}) does not fit a 32-bit signed integer"),
+            },
+            _ => match u32::try_from(x) {
+                Ok(value) => out.extend(value.to_le_bytes()),
+                Err(_) => bail!("{name} element {index} ({x}) does not fit a 32-bit unsigned integer"),
+            },
         }
     }
     Ok(())
@@ -366,6 +386,19 @@ fn encode_ints(name: &str, v: &[i64], out: &mut Vec<u8>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edited_int_out_of_range_for_its_element_is_refused_rather_than_wrapped() {
+        let mut out = Vec::new();
+        assert!(encode_ints("IntVector", &[5_000_000_000, 0, 0], &mut out).is_err());
+        assert!(encode_ints("UintVector", &[-1, 0, 0], &mut out).is_err());
+        out.clear();
+        encode_ints("IntVector", &[-1, i32::MAX as i64, 0], &mut out).unwrap();
+        assert_eq!(decode_ints("IntVector", &out), [-1, i32::MAX as i64, 0]);
+        out.clear();
+        encode_ints("UintVector", &[u32::MAX as i64, 0, 0], &mut out).unwrap();
+        assert_eq!(decode_ints("UintVector", &out), [u32::MAX as i64, 0, 0]);
+    }
 
     /// Every fixed-size native struct must satisfy the round-trip contract
     /// `decode(encode(decode(x))) == decode(x)`, and — where nothing in it

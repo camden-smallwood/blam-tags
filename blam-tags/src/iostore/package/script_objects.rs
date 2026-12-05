@@ -21,7 +21,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use super::name_map::{EMappedNameType, FMappedName, FNameMap};
-use super::ser::{Readable, ReadExt};
+use super::ser::{read_array, Readable, ReadExt};
 use super::ue_types::FPackageObjectIndex;
 use crate::iostore::IoStoreArchive;
 
@@ -67,15 +67,16 @@ impl ScriptObjects {
         if !(0..=10_000_000).contains(&count) {
             bail!("implausible script object count {count}");
         }
-        let mut entries = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            entries.push(ScriptObjectEntry {
-                object_name: FMappedName::de(&mut cur)?,
-                global_index: FPackageObjectIndex::de(&mut cur)?,
-                outer_index: FPackageObjectIndex::de(&mut cur)?,
-                cdo_class_index: FPackageObjectIndex::de(&mut cur)?,
-            });
-        }
+        // `read_array` grows as entries actually arrive rather than reserving
+        // the declared count up front.
+        let entries = read_array(count as usize, &mut cur, |cur| {
+            Ok(ScriptObjectEntry {
+                object_name: FMappedName::de(cur)?,
+                global_index: FPackageObjectIndex::de(cur)?,
+                outer_index: FPackageObjectIndex::de(cur)?,
+                cdo_class_index: FPackageObjectIndex::de(cur)?,
+            })
+        })?;
 
         // Index by global index so outers can be walked, then build each
         // object's full path.
@@ -99,6 +100,11 @@ impl ScriptObjects {
         self.by_hash.get(&hash).map(String::as_str)
     }
 
+    /// The resolved paths by script-object hash, consuming the table.
+    pub(crate) fn into_paths(self) -> HashMap<u64, String> {
+        self.by_hash
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -114,8 +120,8 @@ impl ScriptObjects {
     /// How many resolved paths hash back to the index they were read from.
     ///
     /// The hash is computed from the path itself, so recomputing it is a
-    /// self-check on the whole table: a path built with the wrong separator or
-    /// a mis-walked outer chain will not round-trip.
+    /// self-check on the names and outer chains. It cannot check separators:
+    /// the hash folds `:` and `.` to the same character first.
     pub fn verified_count(&self) -> usize {
         self.by_hash
             .iter()
@@ -142,8 +148,48 @@ fn resolve_path(
         // No outer: this is a root, i.e. the `/Script/Module` package itself.
         return Some(name);
     };
-    let parent = resolve_path(&entries[*outer], entries, by_index, names, depth + 1)?;
-    // A package's direct children are separated by `.`; anything deeper (a
-    // function or property inside a class) by `:`.
-    Some(if parent.contains('.') { format!("{parent}:{name}") } else { format!("{parent}.{name}") })
+    let outer_entry = &entries[*outer];
+    let parent = resolve_path(outer_entry, entries, by_index, names, depth + 1)?;
+    // `UObjectBaseUtility::GetPathName`: `:` only when the outer is not a
+    // package but the outer's outer is, so a package's children and anything
+    // two or more levels below them take `.`, and only the level between
+    // takes `:` (`/Script/M.Default__X:Comp.Sub`).
+    let is_package = |entry: &ScriptObjectEntry| !by_index.contains_key(&entry.outer_index.raw_index());
+    let separator = if is_package(outer_entry) {
+        '.'
+    } else if by_index
+        .get(&outer_entry.outer_index.raw_index())
+        .is_some_and(|&grand| is_package(&entries[grand]))
+    {
+        ':'
+    } else {
+        '.'
+    };
+    Some(format!("{parent}{separator}{name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iostore::package::name_map::EMappedNameType;
+
+    #[test]
+    fn only_the_level_below_a_packages_children_takes_a_colon() {
+        let names = FNameMap::create_from_names(
+            EMappedNameType::Global,
+            ["/Script/M", "Default__X", "Comp", "Sub"].map(String::from).to_vec(),
+        );
+        let index = |i: u64| FPackageObjectIndex::create_from_raw(i + 1);
+        let entry = |name: u32, outer: Option<u64>, global: u64| ScriptObjectEntry {
+            object_name: FMappedName::create(name, EMappedNameType::Global, 0),
+            global_index: index(global),
+            outer_index: outer.map_or_else(FPackageObjectIndex::create_null, index),
+            cdo_class_index: FPackageObjectIndex::create_null(),
+        };
+        let entries = vec![entry(0, None, 0), entry(1, Some(0), 1), entry(2, Some(1), 2), entry(3, Some(2), 3)];
+        let by_index: HashMap<u64, usize> =
+            entries.iter().enumerate().map(|(i, e)| (e.global_index.raw_index(), i)).collect();
+        let path = resolve_path(&entries[3], &entries, &by_index, &names, 0);
+        assert_eq!(path.as_deref(), Some("/Script/M.Default__X:Comp.Sub"));
+    }
 }

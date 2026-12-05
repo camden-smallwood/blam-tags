@@ -12,14 +12,14 @@ use super::export::read_uobject_trailer;
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
 use super::value::PropertyBlock;
 
-/// Strip UE's `_<index>_<32-hex-guid>` decoration (and a trailing `_Value`/`_Key`
-/// map-element marker) from a `UUserDefinedStruct` field name, recovering the
-/// author-facing base name (`Head_4_BFCB…` → `Head`).
+/// Strip UE's `_<index>_<32-hex-guid>` decoration from a `UUserDefinedStruct`
+/// field name, recovering the author-facing base name (`Head_4_BFCB…` → `Head`).
+///
+/// Anything else is left alone. Only a map's inner key and value fields end in
+/// `_Key`/`_Value`, and those are never named here, so stripping those words
+/// only mangled a Blueprint variable that happens to end in them.
 pub(super) fn deguid(name: &str) -> String {
-    let stripped = name
-        .strip_suffix("_Value")
-        .or_else(|| name.strip_suffix("_Key"))
-        .unwrap_or(name);
+    let stripped = name;
     let parts: Vec<&str> = stripped.split('_').collect();
     if parts.len() >= 3 {
         let guid = parts[parts.len() - 1];
@@ -67,7 +67,13 @@ fn read_single_field_at(
     let _rep_notify = r.name()?;
     let _bp_rep_cond = r.u8()?;
     let ty = read_ffield_tail_at(r, &type_name, depth)?;
-    Ok(Some((field_name, ty, array_dim.clamp(1, 255) as u8)))
+    // Clamping a misread dimension would shift every later schema index, so a
+    // value outside what a static array can be is refused as corrupt.
+    let array_dim = u8::try_from(array_dim)
+        .ok()
+        .filter(|&dim| dim >= 1)
+        .with_context(|| format!("implausible ArrayDim {array_dim} for field {field_name}"))?;
+    Ok(Some((field_name, ty, array_dim)))
 }
 
 /// The `FProperty`-subclass-specific serialized tail, mapped to the [`PropertyType`]
@@ -129,24 +135,28 @@ fn read_ffield_tail_at(r: &mut Reader, type_name: &str, depth: usize) -> Result<
         // reported rather than guessed.
         "StructProperty" => {
             let idx = r.i32()?;
-            let name = r.resolver.and_then(|p| p.struct_name(idx)).unwrap_or_default();
+            // Unresolved, the name carries the package index, so the error a
+            // later read of this field raises says which struct it wanted.
+            let name = r
+                .resolver
+                .and_then(|p| p.struct_name(idx))
+                .unwrap_or_else(|| format!("<unresolved struct {idx}>"));
             PropertyType::Struct(name)
         }
         // `FByteProperty::SerializeItem` (PropertyByte.cpp) writes the value as
         // an **`FName`** whenever the property has an enum, and as a raw byte
         // only when `Enum == nullptr`. Discarding the enum reference here made
         // every `TEnumAsByte<E>` inside a container read one byte where the file
-        // has an eight-byte name, which desynchronises the rest of the stream —
+        // has an eight-byte name, which desynchronizes the rest of the stream —
         // the next thing read as a property header is whatever the name's second
         // half happened to be. That is what produced "present schema index 5
         // beyond 2 props" on a two-property struct: the schema was right and the
         // cursor was not.
         "ByteProperty" => {
             let idx = r.i32()?;
-            let enum_name = (idx != 0)
-                .then(|| r.resolver.and_then(|p| p.struct_name(idx)))
-                .flatten()
-                .or_else(|| (idx != 0).then(String::new));
+            // Any non-null enum makes the value a name, resolved or not.
+            let enum_name =
+                (idx != 0).then(|| r.resolver.and_then(|p| p.struct_name(idx)).unwrap_or_default());
             PropertyType::Byte { enum_name }
         }
         // `FEnumProperty::Serialize` writes `Enum` **before** the underlying
@@ -212,7 +222,7 @@ fn read_ffield_tail_at(r: &mut Reader, type_name: &str, depth: usize) -> Result<
             r.i32()?; // SignatureFunction
             PropertyType::MulticastDelegate
         }
-        other => bail!("unhandled FProperty class '{other}' in UserDefinedStruct layout"),
+        other => bail!("unhandled FProperty class '{other}' in FField chain"),
     })
 }
 
@@ -247,20 +257,18 @@ pub(super) fn read_field_chain(r: &mut Reader) -> Result<Vec<UsmapProperty>> {
     let num = r.i32()?;
     let num = bounded(num, MAX_FIELD_COUNT, "numFields", r.o - 4)? as i32;
     let mut props: Vec<UsmapProperty> = Vec::with_capacity(num as usize);
+    // One entry per property, as the `.usmap` stores them: the consumers expand
+    // each by its `array_dim`, so pushing the copies here too took N² slots.
+    // A static array still occupies `array_dim` consecutive schema slots, so
+    // the next property's index is the running slot count, not `i`.
+    let mut slot = 0usize;
     for i in 0..num {
         let (name, ty, array_dim) =
             read_single_field(r)?.with_context(|| format!("null field at index {i}"))?;
-        // A static array occupies `array_dim` consecutive schema slots, so the
-        // next property's index is not simply `i + 1` — the same rule the
-        // `.usmap` flattening follows.
-        for _ in 0..array_dim.max(1) {
-            props.push(UsmapProperty {
-                schema_index: props.len() as u16,
-                array_dim,
-                name: deguid(&name),
-                ty: ty.clone(),
-            });
-        }
+        let schema_index = u16::try_from(slot)
+            .with_context(|| format!("field {i} starts at schema slot {slot}, past u16"))?;
+        props.push(UsmapProperty { schema_index, array_dim, name: deguid(&name), ty });
+        slot += usize::from(array_dim.max(1));
     }
     Ok(props)
 }
@@ -406,5 +414,54 @@ mod tests {
         let mut r = Reader::new(&bytes, &names);
         let err = read_single_field(&mut r).expect_err("nesting this deep is corrupt");
         assert!(format!("{err:#}").contains("nesting"), "{err:#}");
+    }
+
+    #[test]
+    fn an_array_dim_outside_a_byte_is_refused_rather_than_clamped() {
+        let names = names();
+        for dim in [0i32, -1, 256] {
+            let mut bytes = Vec::new();
+            field_header(&mut bytes, 3);
+            // array_dim follows the type name, field name and flags.
+            bytes[20..24].copy_from_slice(&dim.to_le_bytes());
+            let mut r = Reader::new(&bytes, &names);
+            assert!(read_single_field(&mut r).is_err(), "ArrayDim {dim}");
+        }
+    }
+
+    #[test]
+    fn an_unresolved_struct_property_names_the_package_index_it_wanted() {
+        let names: Vec<String> = ["StructProperty", "Field", "None"].map(String::from).to_vec();
+        let mut bytes = Vec::new();
+        field_header(&mut bytes, 0);
+        bytes.extend_from_slice(&7i32.to_le_bytes());
+        let mut r = Reader::new(&bytes, &names);
+        let (_, ty, _) = read_single_field(&mut r).expect("reads").expect("a field");
+        assert!(matches!(ty, PropertyType::Struct(ref name) if name.contains('7')), "{ty:?}");
+    }
+
+
+    #[test]
+    fn a_static_array_field_is_one_entry_whose_slots_push_the_next_index() {
+        let names: Vec<String> = ["IntProperty", "Field", "None"].map(String::from).to_vec();
+        let mut bytes = 2i32.to_le_bytes().to_vec();
+        let mut first = Vec::new();
+        field_header(&mut first, 0);
+        first[20..24].copy_from_slice(&3i32.to_le_bytes());
+        bytes.extend_from_slice(&first);
+        field_header(&mut bytes, 0);
+        let mut r = Reader::new(&bytes, &names);
+        let props = read_field_chain(&mut r).expect("reads");
+        assert_eq!(props.len(), 2);
+        assert_eq!((props[0].schema_index, props[0].array_dim), (0, 3));
+        assert_eq!(props[1].schema_index, 3);
+    }
+
+    #[test]
+    fn deguid_strips_only_the_user_defined_struct_decoration() {
+        assert_eq!(deguid("Head_4_BFCB0A1E2D3C4B5A69788796A5B4C3D2"), "Head");
+        assert_eq!(deguid("Input_Key"), "Input_Key");
+        assert_eq!(deguid("Speed_Value"), "Speed_Value");
+        assert_eq!(deguid("Plain"), "Plain");
     }
 }
