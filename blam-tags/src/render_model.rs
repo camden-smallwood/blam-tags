@@ -3721,11 +3721,9 @@ mod tests {
     /// store truncated every Reach/H4 part and mesh flag above bit 7.
     #[test]
     fn a_part_flag_past_bit_seven_is_kept() {
-        let names = [(20u32, "draw cull rendering active camo".to_owned())];
-        let flags = Flags::<PartFlags, u32>::resolve(&names);
+        let flags = Flags::<PartFlags, u32>::resolve(["draw cull rendering active camo"]);
         assert!(flags.contains(PartFlags::DrawCullRenderingActiveCamo));
-        let names = [(15u32, "per vertex lighting".to_owned())];
-        let flags = Flags::<MeshFlags, u32>::resolve(&names);
+        let flags = Flags::<MeshFlags, u32>::resolve(["per vertex lighting"]);
         assert!(flags.contains(MeshFlags::PerVertexLighting));
     }
 

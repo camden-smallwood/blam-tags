@@ -517,6 +517,18 @@ impl TagStructData {
         deserialize_field(layout, &field, struct_raw, sub_chunk, endian)
     }
 
+    /// The stored integer of an enum or flags field, without its option
+    /// names; see [`crate::fields::read_option_value`].
+    pub(crate) fn option_value(
+        &self,
+        layout: &TagLayout,
+        struct_raw: &[u8],
+        field_index: usize,
+        endian: Endian,
+    ) -> Option<i64> {
+        crate::fields::read_option_value(layout, &self.placed_field(layout, field_index), struct_raw, endian)
+    }
+
     /// A field with `offset` where it really lies in this struct's bytes.
     fn placed_field(&self, layout: &TagLayout, field_index: usize) -> TagFieldLayout {
         TagFieldLayout { offset: self.field_offset(layout, field_index) as u32, ..layout.fields[field_index] }

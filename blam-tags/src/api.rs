@@ -375,12 +375,7 @@ impl<'a> TagStruct<'a> {
     /// Read an enum field's resolved variant name regardless of width
     /// (`char_enum` / `short_enum` / `long_enum` all map the same way).
     pub fn read_enum_name(&self, name: &str) -> Option<String> {
-        match self.field(name)?.value()? {
-            TagFieldData::CharEnum { name, .. } => name,
-            TagFieldData::ShortEnum { name, .. } => name,
-            TagFieldData::LongEnum { name, .. } => name,
-            _ => None,
-        }
+        self.field(name)?.enum_option().map(str::to_owned)
     }
 
     /// An enum field's option as the editors show it
@@ -388,31 +383,17 @@ impl<'a> TagStruct<'a> {
     /// an option by name: `read_enum_option("coordinate system").as_deref()
     /// == Some("world")`. [`Self::read_enum_name`] keeps the stored name.
     pub fn read_enum_option(&self, name: &str) -> Option<String> {
-        let stored = self.read_enum_name(name)?;
-        Some(crate::field_name::option_display_name(&stored).into_owned())
+        let stored = self.field(name)?.enum_option()?;
+        Some(crate::field_name::option_display_name(stored).into_owned())
     }
 
     /// Read the resolved `(bit, name)` pairs of the set bits of a flags
     /// field, regardless of width. `None` if the field is missing or
     /// isn't a (non-block) flags field.
     pub fn read_flag_names(&self, name: &str) -> Option<Vec<(u32, String)>> {
-        match self.field(name)?.value()? {
-            TagFieldData::ByteFlags { names, .. }
-            | TagFieldData::WordFlags { names, .. }
-            | TagFieldData::LongFlags { names, .. } => Some(names),
-            _ => None,
-        }
-    }
-
-    /// Extract `(raw_value_i128, embedded_name)` from an enum field, or
-    /// `None` if the field is absent / not an enum.
-    fn enum_raw_and_name(&self, name: &str) -> Option<(i128, Option<String>)> {
-        match self.field(name)?.value()? {
-            TagFieldData::CharEnum { value, name } => Some((value as i128, name)),
-            TagFieldData::ShortEnum { value, name } => Some((value as i128, name)),
-            TagFieldData::LongEnum { value, name } => Some((value as i128, name)),
-            _ => None,
-        }
+        let field = self.field(name)?;
+        field.flag_bits()?;
+        Some(field.flag_names().map(|(bit, name)| (bit, name.to_owned())).collect())
     }
 
     /// An enum field, resolved by its stored option NAME into `T`: `None`
@@ -428,8 +409,9 @@ impl<'a> TagStruct<'a> {
         T: crate::typed_enums::SchemaEnum,
         U: crate::typed_enums::TagInt,
     {
-        let (raw, stored) = self.enum_raw_and_name(name)?;
-        Some(crate::typed_enums::EnumRead::resolve(raw, stored))
+        let field = self.field(name)?;
+        let raw = field.enum_index()?;
+        Some(crate::typed_enums::EnumRead::resolve(i128::from(raw), field.enum_option()))
     }
 
     /// [`Self::enum_value`], with an absent field and an unknown value both
@@ -454,7 +436,9 @@ impl<'a> TagStruct<'a> {
         T: crate::typed_enums::SchemaEnum,
         U: crate::typed_enums::TagInt,
     {
-        Some(crate::typed_enums::Flags::resolve(&self.read_flag_names(name)?))
+        let field = self.field(name)?;
+        field.flag_bits()?;
+        Some(crate::typed_enums::Flags::resolve(field.flag_names().map(|(_, name)| name)))
     }
 
     /// Read a `tag_reference` field's relative path. Returns `None`
@@ -732,8 +716,69 @@ impl<'a> TagField<'a> {
     /// fields — use [`TagField::as_struct`] / [`TagField::as_block`]
     /// / [`TagField::as_array`] / [`TagField::as_resource`] to step
     /// into containers.
+    ///
+    /// The value is owned, so an enum's option name, a flags field's set-bit
+    /// names and a data field's bytes are copied out of the tag. A read that
+    /// needs only those uses the borrowed accessors instead, which copy
+    /// nothing: [`Self::enum_index`] / [`Self::enum_option`],
+    /// [`Self::flag_bits`] / [`Self::flag_names`], and [`Self::as_data`].
     pub fn value(&self) -> Option<TagFieldData> {
         self.struct_data.parse_field(self.layout, self.struct_raw, self.field_index, self.endian)
+    }
+
+    /// The stored integer of an enum or (non-block) flags field, without
+    /// resolving names; `None` for other types and absent bytes.
+    fn option_value(&self) -> Option<i64> {
+        self.struct_data.option_value(self.layout, self.struct_raw, self.field_index, self.endian)
+    }
+
+    /// An enum field's stored value, sign-extended from its width: the index
+    /// of the option it holds when that is in range. `None` for a field that
+    /// is not an enum, and when the field's bytes are not in this element
+    /// (as [`Self::value`] reads it absent). Reads no names, so it copies
+    /// nothing.
+    pub fn enum_index(&self) -> Option<i64> {
+        let field_type = self.layout.fields[self.field_index].field_type;
+        if !matches!(field_type, TagFieldType::CharEnum | TagFieldType::ShortEnum | TagFieldType::LongEnum) {
+            return None;
+        }
+        self.option_value()
+    }
+
+    /// The stored name of the option an enum field holds, markup included
+    /// (see [`crate::field_name::option_display_name`] for the name to show),
+    /// borrowed from the layout: the name [`Self::value`] carries in its
+    /// `name`. `None` for a field that is not an enum, for absent bytes, and
+    /// for a value past the end of the option list.
+    pub fn enum_option(&self) -> Option<&'a str> {
+        let index = self.enum_index()?;
+        crate::fields::option_name(self.layout, &self.layout.fields[self.field_index], index)
+    }
+
+    /// A flags field's stored bits, zero-extended from its width. `None` for
+    /// a field that is not a (non-block) flags field, and when the field's
+    /// bytes are not in this element. Reads no names, so it copies nothing.
+    pub fn flag_bits(&self) -> Option<u64> {
+        crate::fields::flag_width(self.layout.fields[self.field_index].field_type)?;
+        self.option_value().map(|bits| bits as u64)
+    }
+
+    /// The `(bit, stored name)` pairs of a flags field's set bits, the names
+    /// borrowed from the layout: the `names` [`Self::value`] carries. A set
+    /// bit past the option list has no name and is left out. Empty for a
+    /// field that is not a flags field and for absent bytes; tell those from
+    /// "no bit set" with [`Self::flag_bits`].
+    pub fn flag_names(&self) -> impl Iterator<Item = (u32, &'a str)> + 'a {
+        let field = &self.layout.fields[self.field_index];
+        let width = crate::fields::flag_width(field.field_type).unwrap_or(0);
+        let bits = if width == 0 { 0 } else { self.flag_bits().unwrap_or(0) };
+        crate::fields::set_flag_names(self.layout, field, bits, width)
+    }
+
+    /// Whether bit `bit` of a flags field is set; false for a field that is
+    /// not a flags field, for absent bytes, and for a bit past 64.
+    fn flag_is_set(&self, bit: u32) -> bool {
+        self.flag_bits().is_some_and(|bits| bit_is_set(bits, bit))
     }
 
     /// Typed step-in accessors for container fields. Each returns
@@ -899,23 +944,16 @@ impl<'a> TagField<'a> {
             return None;
         }
 
-        let names: Vec<&'a str> = field_option_names(self.layout, field).collect();
-        let value = self.value();
+        let names = field_option_names(self.layout, field);
 
         if is_enum {
-            let current = value.and_then(|v| match v {
-                TagFieldData::CharEnum { value, .. } => Some(value as i64),
-                TagFieldData::ShortEnum { value, .. } => Some(value as i64),
-                TagFieldData::LongEnum { value, .. } => Some(value as i64),
-                _ => None,
-            });
-            Some(TagOptions::Enum { names, current })
+            Some(TagOptions::Enum { names: names.collect(), current: self.enum_index() })
         } else {
+            let bits = self.flag_bits();
             let items = names
-                .iter()
                 .enumerate()
-                .map(|(bit, &name)| {
-                    let is_set = value.as_ref().and_then(|v| v.flag_bit(bit as u32)).unwrap_or(false);
+                .map(|(bit, name)| {
+                    let is_set = bits.is_some_and(|bits| bit_is_set(bits, bit as u32));
                     TagFlagOption { name, bit: bit as u32, is_set }
                 })
                 .collect();
@@ -932,13 +970,7 @@ impl<'a> TagField<'a> {
         let Some(index) = find_option_index(self.layout, field, option) else {
             return false;
         };
-        let current = match self.value() {
-            Some(TagFieldData::CharEnum { value, .. }) => i64::from(value),
-            Some(TagFieldData::ShortEnum { value, .. }) => i64::from(value),
-            Some(TagFieldData::LongEnum { value, .. }) => i64::from(value),
-            _ => return false,
-        };
-        current == i64::from(index)
+        self.enum_index() == Some(i64::from(index))
     }
 
     /// The index of the enum option or flag bit named `name`, matched as
@@ -1474,7 +1506,7 @@ impl<'a> TagFlag<'a> {
 
     /// `true` if this bit is set in the field's current value.
     pub fn is_set(&self) -> bool {
-        self.field.value().and_then(|v| v.flag_bit(self.bit)).unwrap_or(false)
+        self.field.flag_is_set(self.bit)
     }
 }
 
@@ -2434,7 +2466,7 @@ impl<'a> TagFlagMut<'a> {
 
     /// `true` if this bit is currently set.
     pub fn is_set(&self) -> bool {
-        self.field.as_ref().value().and_then(|v| v.flag_bit(self.bit)).unwrap_or(false)
+        self.field.as_ref().flag_is_set(self.bit)
     }
 
     /// Set or clear this bit. [`TagSetError::Absent`] when the field's bytes
@@ -2473,6 +2505,11 @@ impl<'a> TagField<'a> {
 //================================================================================
 // Errors
 //================================================================================
+
+/// Whether bit `bit` of `bits` is set; false for a bit past 64.
+fn bit_is_set(bits: u64, bit: u32) -> bool {
+    bits.checked_shr(bit).is_some_and(|rest| rest & 1 != 0)
+}
 
 /// The width in bytes of an integer-shaped value, `None` for anything else.
 fn integer_width(value: &TagFieldData) -> Option<u8> {
