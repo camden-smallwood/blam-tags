@@ -216,10 +216,6 @@ reason = "not bound yet (parity gap; see parity.toml)"
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
-[module.jms_split]
-strategy = "skip"
-reason = "not bound yet (parity gap; see parity.toml)"
-
 [module.jmi]
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
@@ -303,17 +299,9 @@ reason = "Rust typing helpers over schema enums; Python sets enums by name"
 strategy = "skip"
 reason = "filesystem and definitions-folder helpers; Python has pathlib"
 
-[module.jms_parse]
-strategy = "skip"
-reason = "text parser behind `jms`; bound with it"
-
 [module.ass_parse]
 strategy = "skip"
 reason = "text parser behind `ass`; bound with it"
-
-[module.jms_generation]
-strategy = "skip"
-reason = "importer internals behind the JMS importers"
 
 [module.hull]
 strategy = "skip"
