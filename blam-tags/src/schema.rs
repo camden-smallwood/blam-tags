@@ -39,7 +39,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::fields::TagFieldType;
+use crate::fields::{RegistryKind, TagFieldType};
 use crate::layout::{
     TagArrayLayout, TagBlockLayout, TagFieldLayout, TagFieldTypeLayout, TagInteropLayout,
     TagLayout, TagLayoutHeader, TagResourceLayout, TagStringList, TagStructLayout,
@@ -147,11 +147,19 @@ impl TagSchema {
     /// `u32` indexes the binary layout records.
     fn struct_index(&self, name: &str) -> Option<u32> { index_of(&self.structs, name) }
     fn block_index(&self, name: &str) -> Option<u32> { index_of(&self.blocks, name) }
-    fn array_index(&self, name: &str) -> Option<u32> { index_of(&self.arrays, name) }
-    fn enum_index(&self, name: &str) -> Option<u32> { index_of(&self.enums_flags, name) }
-    fn data_index(&self, name: &str) -> Option<u32> { index_of(&self.datas, name) }
-    fn resource_index(&self, name: &str) -> Option<u32> { index_of(&self.resources, name) }
-    fn interop_index(&self, name: &str) -> Option<u32> { index_of(&self.interops, name) }
+
+    /// Position of `name` in the registry `kind` names.
+    fn index_of_kind(&self, kind: RegistryKind, name: &str) -> Option<u32> {
+        match kind {
+            RegistryKind::Struct => self.struct_index(name),
+            RegistryKind::Block => self.block_index(name),
+            RegistryKind::Array => index_of(&self.arrays, name),
+            RegistryKind::EnumFlags => index_of(&self.enums_flags, name),
+            RegistryKind::Data => index_of(&self.datas, name),
+            RegistryKind::Resource => index_of(&self.resources, name),
+            RegistryKind::Interop => index_of(&self.interops, name),
+        }
+    }
 }
 
 fn index_of<V>(map: &BTreeMap<String, V>, name: &str) -> Option<u32> {
@@ -212,110 +220,6 @@ struct PageableResourceSchema {
 struct ApiInteropSchema {
     guid: String,
     #[serde(rename = "struct")] struct_name: String,
-}
-
-//
-// Field-type metadata: canonical on-wire name, byte size, whether the
-// type emits a sub-chunk. Each JSON field's `type` string (snake_case)
-// maps to one of these rows; the (size, needs_sub_chunk) values match
-// what the engine packs into each blay's `tgft` registry.
-//
-// A per-layout `field_types` table is then built incrementally — only
-// types actually referenced by the schema get an entry, mirroring how
-// real tags only carry the types they use.
-//
-
-struct FieldTypeInfo {
-    ty: TagFieldType,
-    canonical: &'static str,
-    size: u32,
-    needs_sub_chunk: u32,
-}
-
-/// The field type a definitions JSON `"type"` string names, or `None` for a
-/// name the schema loader does not know.
-pub(crate) fn schema_field_type(ty: &str) -> Option<TagFieldType> {
-    field_type_info(ty).map(|info| info.ty)
-}
-
-/// JSON `"type": "..."` string → metadata. Snake-case names match what
-/// the dumper emits; `canonical` is the space-separated form that goes
-/// into the blay's string table (matches what `TagFieldType::from_name`
-/// parses).
-fn field_type_info(ty: &str) -> Option<FieldTypeInfo> {
-    Some(match ty {
-        "string"                   => FieldTypeInfo { ty: TagFieldType::String,                 canonical: "string",                   size: 32,  needs_sub_chunk: 0 },
-        "long_string"              => FieldTypeInfo { ty: TagFieldType::LongString,             canonical: "long string",              size: 256, needs_sub_chunk: 0 },
-        "string_id"                => FieldTypeInfo { ty: TagFieldType::StringId,               canonical: "string id",                size: 4,   needs_sub_chunk: 1 },
-        "old_string_id"            => FieldTypeInfo { ty: TagFieldType::OldStringId,            canonical: "old string id",            size: 4,   needs_sub_chunk: 1 },
-        "char_integer"             => FieldTypeInfo { ty: TagFieldType::CharInteger,            canonical: "char integer",             size: 1,   needs_sub_chunk: 0 },
-        "short_integer"            => FieldTypeInfo { ty: TagFieldType::ShortInteger,           canonical: "short integer",            size: 2,   needs_sub_chunk: 0 },
-        "long_integer"             => FieldTypeInfo { ty: TagFieldType::LongInteger,            canonical: "long integer",             size: 4,   needs_sub_chunk: 0 },
-        "int64_integer"            => FieldTypeInfo { ty: TagFieldType::Int64Integer,           canonical: "int64 integer",            size: 8,   needs_sub_chunk: 0 },
-        "byte_integer"             => FieldTypeInfo { ty: TagFieldType::ByteInteger,            canonical: "byte integer",             size: 1,   needs_sub_chunk: 0 },
-        "word_integer"             => FieldTypeInfo { ty: TagFieldType::WordInteger,            canonical: "word integer",             size: 2,   needs_sub_chunk: 0 },
-        "dword_integer"            => FieldTypeInfo { ty: TagFieldType::DwordInteger,           canonical: "dword integer",            size: 4,   needs_sub_chunk: 0 },
-        "qword_integer"            => FieldTypeInfo { ty: TagFieldType::QwordInteger,           canonical: "qword integer",            size: 8,   needs_sub_chunk: 0 },
-        "angle"                    => FieldTypeInfo { ty: TagFieldType::Angle,                  canonical: "angle",                    size: 4,   needs_sub_chunk: 0 },
-        "tag"                      => FieldTypeInfo { ty: TagFieldType::Tag,                    canonical: "tag",                      size: 4,   needs_sub_chunk: 0 },
-        "char_enum"                => FieldTypeInfo { ty: TagFieldType::CharEnum,               canonical: "char enum",                size: 1,   needs_sub_chunk: 0 },
-        "short_enum"               => FieldTypeInfo { ty: TagFieldType::ShortEnum,              canonical: "short enum",               size: 2,   needs_sub_chunk: 0 },
-        "long_enum"                => FieldTypeInfo { ty: TagFieldType::LongEnum,               canonical: "long enum",                size: 4,   needs_sub_chunk: 0 },
-        "long_flags"               => FieldTypeInfo { ty: TagFieldType::LongFlags,              canonical: "long flags",               size: 4,   needs_sub_chunk: 0 },
-        "word_flags"               => FieldTypeInfo { ty: TagFieldType::WordFlags,              canonical: "word flags",               size: 2,   needs_sub_chunk: 0 },
-        "byte_flags"               => FieldTypeInfo { ty: TagFieldType::ByteFlags,              canonical: "byte flags",               size: 1,   needs_sub_chunk: 0 },
-        "point_2d"                 => FieldTypeInfo { ty: TagFieldType::Point2d,                canonical: "point 2d",                 size: 4,   needs_sub_chunk: 0 },
-        "rectangle_2d"             => FieldTypeInfo { ty: TagFieldType::Rectangle2d,            canonical: "rectangle 2d",             size: 8,   needs_sub_chunk: 0 },
-        "rgb_color"                => FieldTypeInfo { ty: TagFieldType::RgbColor,               canonical: "rgb color",                size: 4,   needs_sub_chunk: 0 },
-        "argb_color"               => FieldTypeInfo { ty: TagFieldType::ArgbColor,              canonical: "argb color",               size: 4,   needs_sub_chunk: 0 },
-        "real"                     => FieldTypeInfo { ty: TagFieldType::Real,                   canonical: "real",                     size: 4,   needs_sub_chunk: 0 },
-        "real_slider"              => FieldTypeInfo { ty: TagFieldType::RealSlider,             canonical: "real slider",              size: 4,   needs_sub_chunk: 0 },
-        "real_fraction"            => FieldTypeInfo { ty: TagFieldType::RealFraction,           canonical: "real fraction",            size: 4,   needs_sub_chunk: 0 },
-        "real_point_2d"            => FieldTypeInfo { ty: TagFieldType::RealPoint2d,            canonical: "real point 2d",            size: 8,   needs_sub_chunk: 0 },
-        "real_point_3d"            => FieldTypeInfo { ty: TagFieldType::RealPoint3d,            canonical: "real point 3d",            size: 12,  needs_sub_chunk: 0 },
-        "real_vector_2d"           => FieldTypeInfo { ty: TagFieldType::RealVector2d,           canonical: "real vector 2d",           size: 8,   needs_sub_chunk: 0 },
-        "real_vector_3d"           => FieldTypeInfo { ty: TagFieldType::RealVector3d,           canonical: "real vector 3d",           size: 12,  needs_sub_chunk: 0 },
-        "real_quaternion"          => FieldTypeInfo { ty: TagFieldType::RealQuaternion,         canonical: "real quaternion",          size: 16,  needs_sub_chunk: 0 },
-        "real_euler_angles_2d"     => FieldTypeInfo { ty: TagFieldType::RealEulerAngles2d,      canonical: "real euler angles 2d",     size: 8,   needs_sub_chunk: 0 },
-        "real_euler_angles_3d"     => FieldTypeInfo { ty: TagFieldType::RealEulerAngles3d,      canonical: "real euler angles 3d",     size: 12,  needs_sub_chunk: 0 },
-        "real_plane_2d"            => FieldTypeInfo { ty: TagFieldType::RealPlane2d,            canonical: "real plane 2d",            size: 12,  needs_sub_chunk: 0 },
-        "real_plane_3d"            => FieldTypeInfo { ty: TagFieldType::RealPlane3d,            canonical: "real plane 3d",            size: 16,  needs_sub_chunk: 0 },
-        "real_rgb_color"           => FieldTypeInfo { ty: TagFieldType::RealRgbColor,           canonical: "real rgb color",           size: 12,  needs_sub_chunk: 0 },
-        "real_argb_color"          => FieldTypeInfo { ty: TagFieldType::RealArgbColor,          canonical: "real argb color",          size: 16,  needs_sub_chunk: 0 },
-        "real_hsv_color"           => FieldTypeInfo { ty: TagFieldType::RealHsvColor,           canonical: "real hsv color",           size: 12,  needs_sub_chunk: 0 },
-        "real_ahsv_color"          => FieldTypeInfo { ty: TagFieldType::RealAhsvColor,          canonical: "real ahsv color",          size: 16,  needs_sub_chunk: 0 },
-        "short_bounds"             => FieldTypeInfo { ty: TagFieldType::ShortIntegerBounds,     canonical: "short integer bounds",     size: 4,   needs_sub_chunk: 0 },
-        "angle_bounds"             => FieldTypeInfo { ty: TagFieldType::AngleBounds,            canonical: "angle bounds",             size: 8,   needs_sub_chunk: 0 },
-        "real_bounds"              => FieldTypeInfo { ty: TagFieldType::RealBounds,             canonical: "real bounds",              size: 8,   needs_sub_chunk: 0 },
-        "fraction_bounds"          => FieldTypeInfo { ty: TagFieldType::FractionBounds,         canonical: "fraction bounds",          size: 8,   needs_sub_chunk: 0 },
-        "tag_reference"            => FieldTypeInfo { ty: TagFieldType::TagReference,           canonical: "tag reference",            size: 16,  needs_sub_chunk: 1 },
-        "block"                    => FieldTypeInfo { ty: TagFieldType::Block,                  canonical: "block",                    size: 12,  needs_sub_chunk: 1 },
-        "long_block_flags"         => FieldTypeInfo { ty: TagFieldType::LongBlockFlags,         canonical: "long block flags",         size: 4,   needs_sub_chunk: 0 },
-        "word_block_flags"         => FieldTypeInfo { ty: TagFieldType::WordBlockFlags,         canonical: "word block flags",         size: 2,   needs_sub_chunk: 0 },
-        "byte_block_flags"         => FieldTypeInfo { ty: TagFieldType::ByteBlockFlags,         canonical: "byte block flags",         size: 1,   needs_sub_chunk: 0 },
-        "char_block_index"         => FieldTypeInfo { ty: TagFieldType::CharBlockIndex,         canonical: "char block index",         size: 1,   needs_sub_chunk: 0 },
-        "custom_char_block_index"  => FieldTypeInfo { ty: TagFieldType::CustomCharBlockIndex,   canonical: "custom char block index",  size: 1,   needs_sub_chunk: 0 },
-        "short_block_index"        => FieldTypeInfo { ty: TagFieldType::ShortBlockIndex,        canonical: "short block index",        size: 2,   needs_sub_chunk: 0 },
-        "custom_short_block_index" => FieldTypeInfo { ty: TagFieldType::CustomShortBlockIndex,  canonical: "custom short block index", size: 2,   needs_sub_chunk: 0 },
-        "long_block_index"         => FieldTypeInfo { ty: TagFieldType::LongBlockIndex,         canonical: "long block index",         size: 4,   needs_sub_chunk: 0 },
-        "custom_long_block_index"  => FieldTypeInfo { ty: TagFieldType::CustomLongBlockIndex,   canonical: "custom long block index",  size: 4,   needs_sub_chunk: 0 },
-        "data"                     => FieldTypeInfo { ty: TagFieldType::Data,                   canonical: "data",                     size: 20,  needs_sub_chunk: 1 },
-        "vertex_buffer"            => FieldTypeInfo { ty: TagFieldType::VertexBuffer,           canonical: "vertex buffer",            size: 32,  needs_sub_chunk: 0 },
-        "pointer"                  => FieldTypeInfo { ty: TagFieldType::Pointer,                canonical: "pointer",                  size: 4,   needs_sub_chunk: 0 },
-        "real_matrix_3x3"          => FieldTypeInfo { ty: TagFieldType::RealMatrix3x3,          canonical: "real matrix 3x3",          size: 36,  needs_sub_chunk: 0 },
-        "pad"                      => FieldTypeInfo { ty: TagFieldType::Pad,                    canonical: "pad",                      size: 0,   needs_sub_chunk: 0 },
-        "useless_pad"              => FieldTypeInfo { ty: TagFieldType::UselessPad,             canonical: "useless pad",              size: 0,   needs_sub_chunk: 0 },
-        "skip"                     => FieldTypeInfo { ty: TagFieldType::Skip,                   canonical: "skip",                     size: 0,   needs_sub_chunk: 0 },
-        "explanation"              => FieldTypeInfo { ty: TagFieldType::Explanation,            canonical: "explanation",              size: 0,   needs_sub_chunk: 0 },
-        "custom"                   => FieldTypeInfo { ty: TagFieldType::Custom,                 canonical: "custom",                   size: 0,   needs_sub_chunk: 0 },
-        "struct"                   => FieldTypeInfo { ty: TagFieldType::Struct,                 canonical: "struct",                   size: 0,   needs_sub_chunk: 1 },
-        "array"                    => FieldTypeInfo { ty: TagFieldType::Array,                  canonical: "array",                    size: 0,   needs_sub_chunk: 0 },
-        "tag_resource"             => FieldTypeInfo { ty: TagFieldType::PageableResource,       canonical: "pageable resource",        size: 8,   needs_sub_chunk: 1 },
-        "tag_interop"              => FieldTypeInfo { ty: TagFieldType::ApiInterop,             canonical: "api interop",              size: 12,  needs_sub_chunk: 1 },
-        "terminator"               => FieldTypeInfo { ty: TagFieldType::Terminator,             canonical: "terminator X",             size: 0,   needs_sub_chunk: 0 },
-        "non_cache_runtime_value"  => FieldTypeInfo { ty: TagFieldType::NonCacheRuntimeValue,   canonical: "non-cache runtime value",  size: 4,   needs_sub_chunk: 0 },
-        _ => return None,
-    })
 }
 
 //
@@ -387,8 +291,8 @@ impl TagLayout {
     ///
     /// Returns `TagSchemaError::StructSizeMismatch` if the computed
     /// size of any struct disagrees with what the JSON's `size` field
-    /// claims — that's our cross-check against `field_type_info`'s
-    /// size column being wrong.
+    /// claims — that's our cross-check against the size column of
+    /// [`crate::fields`]' field-type table being wrong.
     pub fn from_json(path: impl AsRef<Path>) -> Result<Self, TagSchemaError> {
         Self::from_json_with_meta(path).map(|(l, _)| l)
     }
@@ -820,37 +724,6 @@ fn definition_display_name(key: &str) -> &str {
     }
 }
 
-/// Which registry a field's `definition` name resolves against, for rewriting
-/// references. Mirrors the dispatch in [`resolve_field_definition`] — a name
-/// means nothing without the kind, and `runtime_queryable_properties` is both a
-/// struct and an array in the same schema.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RegistryKind { Struct, Block, Array, EnumFlags, Data, Resource, Interop }
-
-fn registry_kind_of(ty: TagFieldType) -> Option<RegistryKind> {
-    Some(match ty {
-        TagFieldType::Struct => RegistryKind::Struct,
-        TagFieldType::Block
-        | TagFieldType::LongBlockFlags
-        | TagFieldType::WordBlockFlags
-        | TagFieldType::ByteBlockFlags
-        | TagFieldType::CharBlockIndex
-        | TagFieldType::ShortBlockIndex
-        | TagFieldType::LongBlockIndex => RegistryKind::Block,
-        TagFieldType::Array => RegistryKind::Array,
-        TagFieldType::CharEnum
-        | TagFieldType::ShortEnum
-        | TagFieldType::LongEnum
-        | TagFieldType::LongFlags
-        | TagFieldType::WordFlags
-        | TagFieldType::ByteFlags => RegistryKind::EnumFlags,
-        TagFieldType::Data => RegistryKind::Data,
-        TagFieldType::PageableResource => RegistryKind::Resource,
-        TagFieldType::ApiInterop => RegistryKind::Interop,
-        _ => return None,
-    })
-}
-
 /// A definition rename, by kind: `(kind, old name, new key)`.
 type DefinitionRenames = Vec<(RegistryKind, String, String)>;
 
@@ -953,7 +826,7 @@ fn rename_field_references(fields: &mut [TagFieldSchema], renames: &DefinitionRe
         return;
     }
     for field in fields {
-        let Some(kind) = field_type_info(&field.ty).and_then(|info| registry_kind_of(info.ty))
+        let Some(kind) = TagFieldType::from_json_name(&field.ty).and_then(TagFieldType::registry_kind)
         else {
             continue;
         };
@@ -1168,7 +1041,7 @@ fn build_layout_from_schema(
         let first = fields.len() as u32;
 
         for field in &struct_schema.fields {
-            let info = field_type_info(&field.ty)
+            let json_ty = TagFieldType::from_json_name(&field.ty)
                 .ok_or_else(|| TagSchemaError::UnknownFieldType(field.ty.clone()))?;
 
             // An `explanation` is the schema's documentation text, and a shipped
@@ -1186,15 +1059,19 @@ fn build_layout_from_schema(
             // So they are emitted the way the kits write them: `custom`, size 0,
             // no name. Keeping them as `explanation` would align the count and
             // still disagree on the type.
-            let explanation = matches!(info.ty, TagFieldType::Explanation);
+            let explanation = matches!(json_ty, TagFieldType::Explanation);
             let (canonical, ty, size) = if explanation {
                 ("custom", TagFieldType::Custom, 0)
             } else {
-                (info.canonical, info.ty, info.size)
+                (json_ty.name(), json_ty, json_ty.default_size())
             };
 
-            let type_index =
-                intern_field_type(canonical, size, info.needs_sub_chunk, &mut strings);
+            let type_index = intern_field_type(
+                canonical,
+                size,
+                u32::from(json_ty.needs_sub_chunk()),
+                &mut strings,
+            );
 
             // Clean the field name to its bare display form (drop `:units`,
             // `#help`, `{alias}`, and trailing `*`/`!` markers) so the embedded
@@ -1219,12 +1096,8 @@ fn build_layout_from_schema(
 
             let definition = if explanation {
                 0
-            } else if let (
-                TagFieldType::CustomCharBlockIndex
-                | TagFieldType::CustomShortBlockIndex
-                | TagFieldType::CustomLongBlockIndex,
-                Some(search),
-            ) = (ty, field.definition.as_str())
+            } else if let (true, Some(search)) =
+                (ty.is_custom_block_index(), field.definition.as_str())
             {
                 let offset = strings.intern(search);
                 match custom_block_index_search_names_offsets.iter().position(|&o| o == offset) {
@@ -1235,7 +1108,7 @@ fn build_layout_from_schema(
                     }
                 }
             } else {
-                resolve_field_definition(field, info.ty, schema)?
+                resolve_field_definition(field, json_ty, schema)?
             };
 
             fields.push(TagFieldLayout {
@@ -1590,60 +1463,6 @@ fn resolve_field_definition(
         return Ok(0);
     }
 
-    // Primitives & no-definition types: return 0.
-    if matches!(
-        ty,
-        TagFieldType::Unknown
-            | TagFieldType::String
-            | TagFieldType::LongString
-            | TagFieldType::StringId
-            | TagFieldType::OldStringId
-            | TagFieldType::CharInteger
-            | TagFieldType::ShortInteger
-            | TagFieldType::LongInteger
-            | TagFieldType::Int64Integer
-            | TagFieldType::ByteInteger
-            | TagFieldType::WordInteger
-            | TagFieldType::DwordInteger
-            | TagFieldType::QwordInteger
-            | TagFieldType::Angle
-            | TagFieldType::Tag
-            | TagFieldType::Point2d
-            | TagFieldType::Rectangle2d
-            | TagFieldType::RgbColor
-            | TagFieldType::ArgbColor
-            | TagFieldType::Real
-            | TagFieldType::RealSlider
-            | TagFieldType::RealFraction
-            | TagFieldType::RealPoint2d
-            | TagFieldType::RealPoint3d
-            | TagFieldType::RealVector2d
-            | TagFieldType::RealVector3d
-            | TagFieldType::RealQuaternion
-            | TagFieldType::RealEulerAngles2d
-            | TagFieldType::RealEulerAngles3d
-            | TagFieldType::RealPlane2d
-            | TagFieldType::RealPlane3d
-            | TagFieldType::RealRgbColor
-            | TagFieldType::RealArgbColor
-            | TagFieldType::RealHsvColor
-            | TagFieldType::RealAhsvColor
-            | TagFieldType::ShortIntegerBounds
-            | TagFieldType::AngleBounds
-            | TagFieldType::RealBounds
-            | TagFieldType::FractionBounds
-            | TagFieldType::VertexBuffer
-            | TagFieldType::Pointer
-            | TagFieldType::RealMatrix3x3
-            | TagFieldType::CustomCharBlockIndex
-            | TagFieldType::CustomShortBlockIndex
-            | TagFieldType::CustomLongBlockIndex
-            | TagFieldType::Terminator
-            | TagFieldType::NonCacheRuntimeValue,
-    ) {
-        return Ok(0);
-    }
-
     // Pad/skip/useless_pad: definition is a byte count integer.
     if matches!(ty, TagFieldType::Pad | TagFieldType::UselessPad | TagFieldType::Skip) {
         return def
@@ -1674,54 +1493,18 @@ fn resolve_field_definition(
         return Ok(0);
     }
 
-    // Named-registry types: resolve by name.
+    // Named-registry types: resolve by name. Every other type (the
+    // primitives, the custom block indices, `terminator`, `unknown`) has no
+    // definition: 0.
+    let Some(kind) = ty.registry_kind() else {
+        return Ok(0);
+    };
     let name = def.as_str().ok_or_else(|| TagSchemaError::BadFieldDefinition {
         field: field.name.clone().unwrap_or_default(),
         ty: field.ty.clone(),
     })?;
-    let lookup = match ty {
-        TagFieldType::Struct => schema.struct_index(name),
-        TagFieldType::Block
-        | TagFieldType::LongBlockFlags
-        | TagFieldType::WordBlockFlags
-        | TagFieldType::ByteBlockFlags
-        | TagFieldType::CharBlockIndex
-        | TagFieldType::ShortBlockIndex
-        | TagFieldType::LongBlockIndex => schema.block_index(name),
-        TagFieldType::Array => schema.array_index(name),
-        TagFieldType::CharEnum
-        | TagFieldType::ShortEnum
-        | TagFieldType::LongEnum
-        | TagFieldType::LongFlags
-        | TagFieldType::WordFlags
-        | TagFieldType::ByteFlags => schema.enum_index(name),
-        TagFieldType::Data => schema.data_index(name),
-        TagFieldType::PageableResource => schema.resource_index(name),
-        TagFieldType::ApiInterop => schema.interop_index(name),
-        _ => None,
-    };
-    lookup.ok_or_else(|| TagSchemaError::UnknownReference {
-        kind: match ty {
-            TagFieldType::Struct => "struct",
-            TagFieldType::Block
-            | TagFieldType::LongBlockFlags
-            | TagFieldType::WordBlockFlags
-            | TagFieldType::ByteBlockFlags
-            | TagFieldType::CharBlockIndex
-            | TagFieldType::ShortBlockIndex
-            | TagFieldType::LongBlockIndex => "block",
-            TagFieldType::Array => "array",
-            TagFieldType::CharEnum
-            | TagFieldType::ShortEnum
-            | TagFieldType::LongEnum
-            | TagFieldType::LongFlags
-            | TagFieldType::WordFlags
-            | TagFieldType::ByteFlags => "enum_or_flags",
-            TagFieldType::Data => "data",
-            TagFieldType::PageableResource => "resource",
-            TagFieldType::ApiInterop => "interop",
-            _ => "?",
-        },
+    schema.index_of_kind(kind, name).ok_or_else(|| TagSchemaError::UnknownReference {
+        kind: kind.label(),
         name: name.to_owned(),
     })
 }
@@ -2105,37 +1888,19 @@ impl EngineOrderBuilder {
                 let name = Self::string_at(layout, field.name_offset);
                 let name_offset = self.add_string(&name);
                 let type_index = self.add_field_type(layout, field.type_index as usize);
-                let definition = match field.field_type {
-                    TagFieldType::Struct => self.add_struct(layout, field.definition as usize),
-                    TagFieldType::Block
-                    | TagFieldType::LongBlockFlags
-                    | TagFieldType::WordBlockFlags
-                    | TagFieldType::ByteBlockFlags
-                    | TagFieldType::CharBlockIndex
-                    | TagFieldType::ShortBlockIndex
-                    | TagFieldType::LongBlockIndex => {
-                        self.add_block(layout, field.definition as usize)
+                let old = field.definition as usize;
+                let definition = match field.field_type.registry_kind() {
+                    Some(RegistryKind::Struct) => self.add_struct(layout, old),
+                    Some(RegistryKind::Block) => self.add_block(layout, old),
+                    Some(RegistryKind::Array) => self.add_array(layout, old),
+                    Some(RegistryKind::EnumFlags) => self.add_string_list(layout, old),
+                    Some(RegistryKind::Data) => self.add_data_definition(layout, old),
+                    Some(RegistryKind::Resource) => self.add_resource(layout, old),
+                    Some(RegistryKind::Interop) => self.add_interop(layout, old),
+                    None if field.field_type.is_custom_block_index() => {
+                        self.add_custom_search_name(layout, old)
                     }
-                    TagFieldType::Array => self.add_array(layout, field.definition as usize),
-                    TagFieldType::CharEnum
-                    | TagFieldType::ShortEnum
-                    | TagFieldType::LongEnum
-                    | TagFieldType::LongFlags
-                    | TagFieldType::WordFlags
-                    | TagFieldType::ByteFlags => {
-                        self.add_string_list(layout, field.definition as usize)
-                    }
-                    TagFieldType::Data => self.add_data_definition(layout, field.definition as usize),
-                    TagFieldType::PageableResource => {
-                        self.add_resource(layout, field.definition as usize)
-                    }
-                    TagFieldType::ApiInterop => self.add_interop(layout, field.definition as usize),
-                    TagFieldType::CustomCharBlockIndex
-                    | TagFieldType::CustomShortBlockIndex
-                    | TagFieldType::CustomLongBlockIndex => {
-                        self.add_custom_search_name(layout, field.definition as usize)
-                    }
-                    _ => field.definition,
+                    None => field.definition,
                 };
                 built.push((
                     field_index,
@@ -2475,12 +2240,7 @@ mod tests {
             let mut index = structure.first_field_index as usize;
             while layout.fields[index].field_type != TagFieldType::Terminator {
                 let field = &layout.fields[index];
-                if matches!(
-                    field.field_type,
-                    TagFieldType::CustomCharBlockIndex
-                        | TagFieldType::CustomShortBlockIndex
-                        | TagFieldType::CustomLongBlockIndex
-                ) {
+                if field.field_type.is_custom_block_index() {
                     let search = layout
                         .custom_block_index_search_names_offsets
                         .get(field.definition as usize)

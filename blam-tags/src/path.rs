@@ -356,17 +356,6 @@ fn split_trailing_index(segment: &str) -> (&str, Option<u32>) {
     }
 }
 
-/// Field types a path segment can descend *into*.
-fn is_container_field(field_type: TagFieldType) -> bool {
-    matches!(
-        field_type,
-        TagFieldType::Struct
-            | TagFieldType::Block
-            | TagFieldType::Array
-            | TagFieldType::PageableResource
-    )
-}
-
 /// Whether `field`'s type is named `filter` (a path's `Type:` token).
 fn field_type_is(layout: &TagLayout, field: &crate::layout::TagFieldLayout, filter: &str) -> bool {
     let type_name_offset = layout.field_types[field.type_index as usize].name_offset;
@@ -404,7 +393,7 @@ fn find_field_in_struct(
             let field = &layout.fields[idx];
             let name_ok = field.field_type != TagFieldType::Terminator
                 && crate::data::field_name_matches(layout.get_string(field.name_offset), name);
-            let container_ok = !require_container || is_container_field(field.field_type);
+            let container_ok = !require_container || field.field_type.is_container();
             // A `Type:` filter pins the type too: a stale ordinal landing on
             // a same-named field of another type falls through like any
             // other stale ordinal.
@@ -425,7 +414,7 @@ fn find_field_in_struct(
                 let field = &layout.fields[index];
                 crate::data::layout_field_name_matches(layout, field.name_offset, &clean_name)
                     && type_filter.is_none_or(|filter| field_type_is(layout, field, filter))
-                    && (!require_container || is_container_field(field.field_type))
+                    && (!require_container || field.field_type.is_container())
             })
             .take(2)
             .count();
@@ -456,7 +445,7 @@ fn find_field_in_struct(
         }
         if crate::data::layout_field_name_matches(layout, field.name_offset, &clean_name) {
             let type_ok = type_filter.is_none_or(|filter| field_type_is(layout, field, filter));
-            if type_ok && (!require_container || is_container_field(field.field_type)) {
+            if type_ok && (!require_container || field.field_type.is_container()) {
                 return Some(field_index);
             }
         }
