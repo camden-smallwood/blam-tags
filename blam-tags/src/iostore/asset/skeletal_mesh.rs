@@ -271,7 +271,9 @@ impl SkeletalMesh {
         r.skip(2)?; // FStripDataFlags
         // FMultisizeIndexContainer
         let data_size = r.u8()?;
-        let idx_elem = r.i32()? as usize;
+        // The bulk array's element size; read past, not checked against
+        // `data_size` (which picks the index width below).
+        let _element_size = r.i32()?;
         let idx_count = r.count("index count")?;
         r.fits(idx_count, 2)?;
         let mut indices = Vec::with_capacity(idx_count);
@@ -282,7 +284,6 @@ impl SkeletalMesh {
                 n => bail!("unexpected index DataSize {n}"),
             }
         }
-        let _ = idx_elem;
 
         // FPositionVertexBuffer, then FStaticMeshVertexBuffer (tangents + UVs).
         let positions = read_position_buffer(&mut r)?;
@@ -327,7 +328,7 @@ impl SkeletalMesh {
             // Skin influences via the owning section's bone map.
             let sec = section_of(&sections, v as u32);
             let influences = decode_influences(
-                sw_data, v, stride, sw_maxinfl, idx_bytes, wt_bytes, sec.map(|s| &s.bone_map),
+                sw_data, v, stride, sw_maxinfl, idx_bytes, wt_bytes, sec.map(|s| s.bone_map.as_slice()),
             );
             vertices.push(SkelVertex { position, normal, uv, influences });
         }
@@ -343,7 +344,6 @@ fn section_of(sections: &[SkelSection], v: u32) -> Option<&SkelSection> {
         .or_else(|| sections.first())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decode_influences(
     sw: &[u8],
     v: usize,
@@ -351,7 +351,7 @@ fn decode_influences(
     maxinfl: usize,
     idx_bytes: usize,
     wt_bytes: usize,
-    bone_map: Option<&Vec<u16>>,
+    bone_map: Option<&[u16]>,
 ) -> Vec<Influence> {
     // Saturating throughout: `maxinfl` and the stride come from the file, and
     // an offset that saturates fails the bounds check below like any other.

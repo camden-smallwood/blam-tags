@@ -10,8 +10,7 @@ use super::archive::{Put, Reader, Writer};
 use super::block::{flattened_schema, read_struct, write_block};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
 use super::value::{BlockLayout, FStr, PropValue, SoftObjectPath};
-use super::common::{read_container_removals, with_removals};
-use super::limits::{bounded, MAX_CONTAINER_ELEMENTS};
+use super::common::{container_count, read_container_removals, with_removals};
 use super::native::NativeStruct;
 use super::structs::{custom_struct, native_struct_size, read_native_variable_struct};
 use super::hand_written::{HandWritten, TextValue};
@@ -189,8 +188,7 @@ pub(super) fn read_value(
             }
         }
         PropertyType::Array(inner) => {
-            let n = r.i32()?;
-            let n = bounded(n, MAX_CONTAINER_ELEMENTS, "array", r.o - 4)?;
+            let n = container_count(r, "array")?;
             let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 v.push(read_value(r, inner, usmap, depth, true)?);
@@ -206,8 +204,7 @@ pub(super) fn read_value(
         PropertyType::Set(inner) => {
             let removals =
                 read_container_removals(r, "set", |r| read_value(r, inner, usmap, depth, true))?;
-            let n = r.i32()?;
-            let n = bounded(n, MAX_CONTAINER_ELEMENTS, "set", r.o - 4)?;
+            let n = container_count(r, "set")?;
             let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 v.push(read_value(r, inner, usmap, depth, true)?);
@@ -222,8 +219,7 @@ pub(super) fn read_value(
         PropertyType::Map(k, val) => {
             let removals =
                 read_container_removals(r, "map", |r| read_value(r, k, usmap, depth, true))?;
-            let n = r.i32()?;
-            let n = bounded(n, MAX_CONTAINER_ELEMENTS, "map", r.o - 4)?;
+            let n = container_count(r, "map")?;
             let mut m = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 let key = read_value(r, k, usmap, depth, true)?;
@@ -242,8 +238,7 @@ pub(super) fn read_value(
         }
         // `FMulticastScriptDelegate::Serialize`: a count and that many bindings.
         PropertyType::MulticastDelegate => {
-            let n = r.i32()?;
-            let n = bounded(n, MAX_CONTAINER_ELEMENTS, "multicast delegate", r.o - 4)?;
+            let n = container_count(r, "multicast delegate")?;
             let mut list = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 let object = r.i32()?;
@@ -254,8 +249,7 @@ pub(super) fn read_value(
         }
         // `FFieldPath`: a `TArray<FName>` path then the owner object.
         PropertyType::FieldPath => {
-            let n = r.i32()?;
-            let n = bounded(n, MAX_CONTAINER_ELEMENTS, "field path", r.o - 4)?;
+            let n = container_count(r, "field path")?;
             let mut path = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 path.push(r.fname()?);

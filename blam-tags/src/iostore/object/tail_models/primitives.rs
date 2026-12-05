@@ -138,14 +138,6 @@ pub(super) fn read_i32_array(r: &mut Reader, what: &str) -> Result<Vec<i32>> {
     (0..n).map(|_| r.i32()).collect()
 }
 
-pub(super) fn write_i32_array(ar: &mut impl Put, v: &[i32]) -> Result<()> {
-    ar.put_i32(v.len() as i32)?;
-    for x in v {
-        ar.put_i32(*x)?;
-    }
-    Ok(())
-}
-
 /// Write a count then a run of engine structs — the bulk form, where the
 /// element size has already been written by the caller.
 pub(super) fn write_run_counted<T: super::super::ue_struct::UeStruct, A: Put>(ar: &mut A, v: &[T]) -> Result<()> {

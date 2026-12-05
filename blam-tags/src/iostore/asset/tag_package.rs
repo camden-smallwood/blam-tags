@@ -34,8 +34,9 @@ use crate::iostore::object::value::{BlockLayout, PropertyBlock};
 use crate::iostore::package::builder::write_package;
 use crate::iostore::package::name_map::{EMappedNameType, FNameMap};
 use crate::iostore::package::ue_types::FPackageObjectIndex;
+use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, MEASURED_UE5_VERSION};
 use crate::iostore::package::zen::{
-    EExportCommandType, EExportFilterFlags, EZenPackageVersion, FBulkDataMapEntry,
+    EExportCommandType, EObjectFlags, EExportFilterFlags, EZenPackageVersion, FBulkDataMapEntry,
     FDependencyBundleHeader, FExportBundleEntry, FExportMapEntry, FPackageFileVersion,
     FZenPackageHeader, FZenPackageVersioningInfo,
 };
@@ -44,7 +45,30 @@ use crate::iostore::package::zen::{
 const BLAM_MODULE: &str = "/Script/BlamSynchronization";
 
 /// The container header version Campaign Evolved's packages are written for.
-const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
+const HV: EIoContainerHeaderVersion = CE_CONTAINER_HEADER_VERSION;
+
+/// `PKG_Cooked`.
+const PKG_COOKED: u32 = 0x0000_0200;
+/// `PKG_UnversionedProperties`.
+const PKG_UNVERSIONED_PROPERTIES: u32 = 0x0000_2000;
+/// `PKG_CookGenerated`: set on the packages of generated groups.
+const PKG_COOK_GENERATED: u32 = 0x0800_0000;
+/// `PKG_FilterEditorOnly`.
+const PKG_FILTER_EDITOR_ONLY: u32 = 0x8000_0000;
+/// The package flags every shipped tag package carries (`0x8000_2200`).
+const TAG_PACKAGE_FLAGS: u32 = PKG_FILTER_EDITOR_ONLY | PKG_UNVERSIONED_PROPERTIES | PKG_COOKED;
+
+/// A generated group's export flags: `RF_Public` (`0x1`).
+const GENERATED_EXPORT_FLAGS: u32 = EObjectFlags::PUBLIC.bits();
+/// Every other group's export flags: `RF_Public | RF_Standalone |
+/// RF_Transactional` (`0xb`).
+const TAG_EXPORT_FLAGS: u32 =
+    EObjectFlags::PUBLIC.bits() | EObjectFlags::STANDALONE.bits() | EObjectFlags::TRANSACTIONAL.bits();
+
+/// The fixed remainder of the legacy header size, past the names it holds
+/// (see `cooked_header_size` below). Fitted, then required against every
+/// in-scope shipped tag.
+const LEGACY_HEADER_FIXED_BYTES: usize = 617;
 
 /// The single bulk-data entry shape every tag package carries.
 ///
@@ -64,10 +88,8 @@ const BULK_DATA_FLAGS: u32 = 66817;
 fn ce_versioning_info() -> FZenPackageVersioningInfo {
     FZenPackageVersioningInfo {
         zen_version: EZenPackageVersion::ExportDependencies,
-        package_file_version: FPackageFileVersion {
-            file_version_ue4: 522,
-            file_version_ue5: 1013,
-        },
+        // UE4 522 and UE5 1013.
+        package_file_version: FPackageFileVersion::create_ue5(MEASURED_UE5_VERSION),
         licensee_version: 0,
         custom_versions: Vec::new(),
     }
@@ -211,9 +233,9 @@ pub fn build_bare_tag_package(
     header.summary.name = package_mapped;
     header.summary.has_versioning_info = 0;
     header.summary.package_flags = if is_generated_group(group) {
-        0x8800_2200
+        TAG_PACKAGE_FLAGS | PKG_COOK_GENERATED
     } else {
-        0x8000_2200
+        TAG_PACKAGE_FLAGS
     };
     // The size of the *legacy* header UE keeps for bulk-data fixups. It appears
     // nowhere in the zen header, but it is derivable: the legacy name table
@@ -221,7 +243,7 @@ pub fn build_bare_tag_package(
     // twice, over a fixed remainder. Fitted, then required against every
     // in-scope shipped tag rather than left as a guess.
     header.summary.cooked_header_size =
-        (617 + 2 * package_path.len() + object_name.len() + 2 * class.len()) as u32;
+        (LEGACY_HEADER_FIXED_BYTES + 2 * package_path.len() + object_name.len() + 2 * class.len()) as u32;
 
     // `[Default__CDO, class, module]`, which is not the declaration order one
     // would reach for. The import-map slot order is the cooker's linker order
@@ -240,7 +262,7 @@ pub fn build_bare_tag_package(
         super_index: FPackageObjectIndex::create_null(),
         template_index,
         public_export_hash: crate::iostore::package::imports::public_export_hash(object_name),
-        object_flags: if is_generated_group(group) { 0x1 } else { 0xb },
+        object_flags: if is_generated_group(group) { GENERATED_EXPORT_FLAGS } else { TAG_EXPORT_FLAGS },
         filter_flags: EExportFilterFlags::None,
         padding: [0; 3],
     }];

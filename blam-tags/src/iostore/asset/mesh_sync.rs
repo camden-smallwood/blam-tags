@@ -193,23 +193,22 @@ impl MeshSyncRegions {
     /// Returns an empty slice when the region/perm has no skeletal mesh (e.g.
     /// `head`/`helmet` on characters whose head is an external MetaHuman).
     pub fn skeletal_meshes(&self, region: &str, permutation: &str) -> &[MeshRef] {
-        self.regions
-            .iter()
-            .find(|r| r.name.eq_ignore_ascii_case(region))
-            .and_then(|r| r.permutations.iter().find(|p| p.name.eq_ignore_ascii_case(permutation)))
-            .map(|p| p.skeletal_meshes.as_slice())
-            .unwrap_or(&[])
+        self.permutation(region, permutation).map_or(&[], |p| p.skeletal_meshes.as_slice())
     }
 
     /// The set of rigid static meshes (each with a `parent_bone`) for a given
     /// `(region, permutation)` — vehicle/weapon parts attached to the skeleton.
     pub fn static_meshes(&self, region: &str, permutation: &str) -> &[MeshRef] {
+        self.permutation(region, permutation).map_or(&[], |p| p.static_meshes.as_slice())
+    }
+
+    /// The `(region, permutation)` entry, both names matched ignoring ASCII
+    /// case; the first match of each wins.
+    fn permutation(&self, region: &str, permutation: &str) -> Option<&Permutation> {
         self.regions
             .iter()
             .find(|r| r.name.eq_ignore_ascii_case(region))
             .and_then(|r| r.permutations.iter().find(|p| p.name.eq_ignore_ascii_case(permutation)))
-            .map(|p| p.static_meshes.as_slice())
-            .unwrap_or(&[])
     }
 }
 

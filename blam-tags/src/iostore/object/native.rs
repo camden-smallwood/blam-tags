@@ -21,6 +21,7 @@
 
 use anyhow::{bail, Result};
 
+use super::common::f64_bits_eq;
 use super::structs::native_struct_size;
 use crate::io::Endian;
 use crate::io::slice::{Cursor, OutOfBounds};
@@ -134,9 +135,6 @@ fn u32s<const N: usize>(r: &mut Cursor<'_>) -> Result<[u32; N], OutOfBounds> {
     Ok(out)
 }
 
-fn f64_bits_eq(a: &[f64], b: &[f64]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-}
 fn f32_bits_eq(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
@@ -175,14 +173,6 @@ impl NativeStruct {
             // already bit equality.
             (a, b) => a == b,
         }
-    }
-
-    /// Bytes that are still *untyped* inside this value. Always zero now that
-    /// every arm is modeled — the `Opaque { bytes }` arm this counted was
-    /// removed as unreachable (see the module docs). Kept because it is what
-    /// the decode-coverage sweep reports.
-    pub fn untyped_bytes(&self) -> usize {
-        0
     }
 
     /// Decode the bytes of a fixed-size native struct named `name`.
