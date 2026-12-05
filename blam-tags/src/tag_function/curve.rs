@@ -276,11 +276,20 @@ impl CurveGraph {
 
     /// Change a segment's type, adapting its control points: growing Linear →
     /// Spline/Spline2 synthesizes interior handles at 1/3 and 2/3; shrinking to
-    /// Linear keeps the endpoints.
+    /// Linear keeps the endpoints; Spline ↔ Spline2 (both four-point kinds)
+    /// changes only the type and keeps every point, tangent handles included,
+    /// as Guerilla's per-segment setter does (`sub_14028EC70`, halo3_guerilla:
+    /// it synthesizes handles only when the old type is linear). Guerilla's
+    /// synthesis from linear places the handles 0.05 in x from each end along a
+    /// slope query (`sub_1402845F0`, not yet decoded), not at 1/3 and 2/3.
     #[allow(clippy::indexing_slicing, reason = "points is a [_; 4] and point_count() - 1 is at most 3")]
     pub(crate) fn set_segment_type(&mut self, seg: usize, new_type: CurveSegmentType) {
         let Some(s) = self.segments.get_mut(seg) else { return };
         if s.seg_type == new_type {
+            return;
+        }
+        if s.seg_type.point_count() == 4 && new_type.point_count() == 4 {
+            s.seg_type = new_type;
             return;
         }
         let old_last = s.seg_type.point_count() - 1;
@@ -397,7 +406,10 @@ impl CurveGraph {
     /// then per-segment compute coefficients and `ending_x` (last = FLT_MAX).
     /// Mirrors `c_multi_part_function_editor::postprocess @0x82e8f0f8`.
     #[allow(clippy::indexing_slicing, reason = "i runs below n = segments.len(), and points is a [_; 4] indexed by point_count() - 1, at most 3")]
-    pub(crate) fn postprocess_to_compact(&mut self) -> Vec<u8> {
+    ///
+    /// `exclusion` is the function's exclusion range `(min, max)` when its
+    /// header sets the exclusion flag; Spline2 folds its end values through it.
+    pub(crate) fn postprocess_to_compact(&mut self, exclusion: Option<(f32, f32)>) -> Vec<u8> {
         let n = self.segments.len();
         // 1. Corner-flag normalization. The native postprocess
         //    (@0x82e8f0f8) force-clears the smooth flag at the graph ends and
@@ -443,7 +455,7 @@ impl CurveGraph {
             let body = match seg_type {
                 CurveSegmentType::Linear => linear_compact(segment.points),
                 CurveSegmentType::Spline => spline_compact(segment.points),
-                CurveSegmentType::Spline2 => spline2_compact(segment.points),
+                CurveSegmentType::Spline2 => spline2_compact(&mut segment.points, exclusion),
             };
             running_x = segment.points[last_pt].0;
             let ending_x = if i == n - 1 { f32::MAX } else { running_x };
@@ -524,36 +536,38 @@ fn spline_global_cubic(p: [(f32, f32); 4]) -> (f32, f32, f32, f32) {
 
 /// Spline2: a unit-domain Hermite cubic plus `left_x`, `width`, `bias`, where
 /// the compact remaps input internally. Ports
-/// `c_spline2_function_editor::postprocess @0x82e8e778`.
-fn spline2_compact(p: [(f32, f32); 4]) -> Vec<u8> {
+/// `c_spline2_function_editor::postprocess @0x82e8e778`, in the order
+/// Guerilla's (`sub_14028A050`, halo3_guerilla) runs it:
+///
+/// 1. the handles are kept inside the segment: `p1.x >= x0 + 0.001` and
+///    `p2.x <= x3 - 0.001`, written back to the segment's points;
+/// 2. with an exclusion range, the end values used for the coefficients are
+///    folded through it ([`fold_through_exclusion`]);
+/// 3. the tangents come from the clamped x and the unfolded y;
+/// 4. `bias = sqrt(dist²(p0,p1) / dist²(p2,p3))`, the left handle's length over
+///    the right's, with `y0`/`y3` clamped to [0, 1]. Step 1 keeps the right
+///    handle at least 0.001 left of p3, so it can never collapse: a handle
+///    dragged onto p3 gives a large bias, not 0.
+fn spline2_compact(p: &mut [(f32, f32); 4], exclusion: Option<(f32, f32)>) -> Vec<u8> {
     let (x0, y0) = p[0];
+    let (x3, y3) = p[3];
+    p[1].0 = p[1].0.max(x0 + 0.001);
+    p[2].0 = p[2].0.min(x3 - 0.001);
     let (x1p, y1p) = p[1];
     let (x2p, y2p) = p[2];
-    let (x3, y3) = p[3];
+    let (y0f, y3f) = match exclusion {
+        Some((min, max)) => (fold_through_exclusion(y0, min, max), fold_through_exclusion(y3, min, max)),
+        None => (y0, y3),
+    };
     let w = x3 - x0;
-    // Left tangent (unit-domain), right tangent (unit-domain).
-    let m0 = if w.abs() >= 1e-4 {
-        let run = (x1p - x0) / w;
-        if run.abs() >= 1e-4 { (y1p - y0) / run } else { 0.0 }
-    } else {
-        0.0
-    };
-    let m1 = if w.abs() >= 1e-4 {
-        let run = (x2p - x3) / w;
-        if run.abs() >= 1e-4 { (y2p - y3) / run } else { 0.0 }
-    } else {
-        0.0
-    };
-    let i = 2.0 * y0 - 2.0 * y3 + m0 + m1;
-    let j = -3.0 * y0 + 3.0 * y3 - 2.0 * m0 - m1;
+    let m0 = (y1p - y0) / ((x1p - x0) / w);
+    let m1 = (y2p - y3) / ((x2p - x3) / w);
+    let i = 2.0 * y0f - 2.0 * y3f + m0 + m1;
+    let j = 3.0 * y3f - 3.0 * y0f - 2.0 * m0 - m1;
     let k = m0;
-    let l = y0;
-    // bias = sqrt(dist²(p0,p1) / dist²(p2,p3)): the left handle's length over
-    // the right's, as Halo 2's warp exponent is. A right handle collapsed onto
-    // p3 gives 0, which reads as a flat segment past `left_x`.
-    let d_right = dist_sq((x2p, y2p), (x3, y3));
-    let d_left = dist_sq((x0, y0), (x1p, y1p));
-    let bias = if d_right.abs() >= 1e-4 { (d_left / d_right).sqrt() } else { 0.0 };
+    let l = y0f;
+    let (y0c, y3c) = (y0.clamp(0.0, 1.0), y3.clamp(0.0, 1.0));
+    let bias = (dist_sq((x0, y0c), (x1p, y1p)) / dist_sq((x2p, y2p), (x3, y3c))).sqrt();
     let left_x = x0;
     let width = x3 - x0;
     let mut b = Vec::with_capacity(28);
@@ -561,6 +575,22 @@ fn spline2_compact(p: [(f32, f32); 4]) -> Vec<u8> {
         b.extend_from_slice(&v.to_le_bytes());
     }
     b
+}
+
+/// A Spline2 end value folded through the exclusion range `(min, max)`, as
+/// Guerilla's spline2 postprocess (`sub_14028A050`) does: a value above `min`
+/// in the lower half of the range drops to `min`; one at or past `max` moves
+/// down by the range's width; one in the upper half lands just above `min`.
+fn fold_through_exclusion(y: f32, min: f32, max: f32) -> f32 {
+    if y <= min {
+        y
+    } else if y < (min + max) / 2.0 {
+        min
+    } else if y >= max {
+        y - (max - min)
+    } else {
+        min + 1e-4
+    }
 }
 
 fn dist_sq(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -597,7 +627,7 @@ mod tests {
     fn identity_postprocess_matches_reference_compact() {
         let (compact, editor) = build_identity_multipart_bytes();
         let mut g = CurveGraph::from_editor_bytes(&editor).unwrap();
-        assert_eq!(g.postprocess_to_compact(), compact);
+        assert_eq!(g.postprocess_to_compact(None), compact);
     }
 
     #[test]
@@ -630,5 +660,53 @@ mod tests {
         assert_eq!(g.point_index_from_segment(1), 1);
         assert_eq!(g.get_control_point(0), Some((0.0, 0.0)));
         assert_eq!(g.get_control_point(2), Some((1.0, 1.0)));
+    }
+
+    fn one_segment(seg_type: CurveSegmentType, points: [(f32, f32); 4]) -> CurveGraph {
+        CurveGraph { segments: vec![CurveSegment { seg_type, smooth_left: false, smooth_right: false, points }] }
+    }
+
+    fn compact_word(compact: &[u8], at: usize) -> f32 {
+        f32::from_le_bytes(compact[at..at + 4].try_into().unwrap())
+    }
+
+    /// E08-a-S4-04: Spline ↔ Spline2 keeps the authored tangent handles.
+    #[test]
+    fn spline_to_spline2_keeps_the_handles() {
+        let points = [(0.0, 0.0), (0.1, 0.7), (0.6, 0.2), (1.0, 1.0)];
+        let mut g = one_segment(CurveSegmentType::Spline, points);
+        g.set_segment_type(0, CurveSegmentType::Spline2);
+        assert_eq!(g.segments[0].seg_type, CurveSegmentType::Spline2);
+        assert_eq!(g.segments[0].points, points);
+        g.set_segment_type(0, CurveSegmentType::Spline);
+        assert_eq!(g.segments[0].points, points);
+    }
+
+    /// E08a-S2-03: a right handle dragged onto p3 is pushed 0.001 left of it,
+    /// so the bias is large, never 0.
+    #[test]
+    fn a_collapsed_spline2_right_handle_gives_a_large_bias() {
+        let mut g = one_segment(CurveSegmentType::Spline2, [(0.0, 0.0), (0.25, 0.25), (1.0, 1.0), (1.0, 1.0)]);
+        let compact = g.postprocess_to_compact(None);
+        // [count][type, pad][ending_x][i j k l left_x width bias]
+        let bias = compact_word(&compact, 4 + 8 + 24);
+        assert!(bias > 100.0, "bias {bias}");
+        assert!((g.segments[0].points[2].0 - 0.999).abs() < 1e-6, "the handle is written back");
+    }
+
+    /// E08a-S2-03: with an exclusion range the end values are folded through
+    /// it for the coefficients.
+    #[test]
+    fn spline2_folds_its_end_values_through_the_exclusion_range() {
+        let points = [(0.0, 0.3), (0.3, 0.5), (0.7, 0.5), (1.0, 0.9)];
+        let mut g = one_segment(CurveSegmentType::Spline2, points);
+        let compact = g.postprocess_to_compact(Some((0.2, 0.8)));
+        assert!((compact_word(&compact, 4 + 8 + 12) - 0.2).abs() < 1e-6, "y0 0.3 folds to the minimum");
+        let mut plain = one_segment(CurveSegmentType::Spline2, points);
+        let compact = plain.postprocess_to_compact(None);
+        assert!((compact_word(&compact, 4 + 8 + 12) - 0.3).abs() < 1e-6);
+        assert!((fold_through_exclusion(0.9, 0.2, 0.8) - 0.3).abs() < 1e-6);
+        assert!((fold_through_exclusion(0.6, 0.2, 0.8) - 0.2001).abs() < 1e-6);
+        assert_eq!(fold_through_exclusion(0.1, 0.2, 0.8), 0.1);
     }
 }

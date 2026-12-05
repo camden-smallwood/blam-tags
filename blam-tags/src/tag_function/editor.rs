@@ -677,10 +677,12 @@ impl TagFunctionEditor {
     fn apply_curve_graphs(&mut self, mut graphs: Vec<CurveGraph>) -> Result<(), FunctionEditError> {
         let mut compact_region = Vec::new();
         let mut editor_region = Vec::new();
+        let exclusion = self.func.as_blob().map(|blob| blob.header()).filter(|header| header.flags.has_exclusion())
+            .map(|header| (header.exclusion_min, header.exclusion_max));
         for g in &mut graphs {
             // postprocess mutates the graph (corner flags, clamp, monotonic x),
             // so compile the compact first, then serialize the settled editor.
-            let compact = g.postprocess_to_compact();
+            let compact = g.postprocess_to_compact(exclusion);
             compact_region.extend_from_slice(&compact);
             editor_region.extend_from_slice(&g.to_editor_bytes());
         }
