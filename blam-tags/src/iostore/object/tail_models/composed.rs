@@ -275,7 +275,7 @@ pub(super) fn write_pieces(
             (TailValue::OptStr(s), TailPiece::OptStr) => match s {
                 Some(s) => {
                     ar.put_u32(1)?;
-                    ar.put_fstring(&s)?;
+                    ar.put_fstring(s)?;
                 }
                 None => ar.put_u32(0)?,
             },
@@ -297,7 +297,7 @@ pub(super) fn write_pieces(
             (TailValue::EnumNameArray(v), TailPiece::EnumNameArray) => {
                 ar.put_i32(v.len() as i32)?;
                 for (n, value) in v {
-                    ar.put_fname(&n)?;
+                    ar.put_fname(n)?;
                     ar.put_u64(*value as u64)?;
                 }
             }
@@ -324,7 +324,7 @@ pub(super) fn write_pieces(
                     ar.put_u16(*value)?;
                 }
             }
-            (TailValue::Name(name), TailPiece::Name) => ar.put_fname(&name)?,
+            (TailValue::Name(name), TailPiece::Name) => ar.put_fname(name)?,
             (v, p) => bail!("tail value {v:?} does not match piece {p:?}"),
         }
     }

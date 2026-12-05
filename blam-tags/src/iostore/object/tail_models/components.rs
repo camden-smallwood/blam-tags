@@ -574,7 +574,7 @@ impl ActorTail {
         match &self.name {
             Some(s) => {
                 ar.put_u32(1)?;
-                ar.put_fstring(&s)?;
+                ar.put_fstring(s)?;
             }
             None => ar.put_u32(0)?,
         }

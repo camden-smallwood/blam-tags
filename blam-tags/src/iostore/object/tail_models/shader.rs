@@ -208,7 +208,7 @@ impl ShaderMap {
         if let Some(v) = &self.data_interface_types {
             ar.put_i32(v.len() as i32)?;
             for s in v {
-                ar.put_fstring(&s)?;
+                ar.put_fstring(s)?;
             }
         }
         ar.put_i32(self.vtable_patches.len() as i32)?;
@@ -419,7 +419,7 @@ impl InlineShaderMaps {
         }
         ar.put_i32(self.names.len() as i32)?;
         for (s, a, b) in &self.names {
-            ar.put_fstring(&s)?;
+            ar.put_fstring(s)?;
             ar.put_u16(*a)?;
             ar.put_u16(*b)?;
         }

@@ -1017,10 +1017,10 @@ impl ShaderValueType {
         ar.put_u32(self.is_dynamic_array as u32)?;
         match &self.body {
             ShaderValueTypeBody::Struct { name, elements } => {
-                ar.put_fname(&name)?;
+                ar.put_fname(name)?;
                 ar.put_i32(elements.len() as i32)?;
                 for (n, t) in elements {
-                    ar.put_fname(&n)?;
+                    ar.put_fname(n)?;
                     t.write(ar)?;
                 }
             }
@@ -1243,21 +1243,21 @@ impl TextValue {
                 match culture_invariant {
                     Some(s) => {
                         ar.put_u32(1)?;
-                        ar.put_fstring(&s)?;
+                        ar.put_fstring(s)?;
                     }
                     None => ar.put_u32(0)?,
                 }
             }
             TextHistory::Base { namespace, key, source } => {
                 ar.put_u8(0)?;
-                ar.put_fstring(&namespace)?;
-                ar.put_fstring(&key)?;
-                ar.put_fstring(&source)?;
+                ar.put_fstring(namespace)?;
+                ar.put_fstring(key)?;
+                ar.put_fstring(source)?;
             }
             TextHistory::StringTableEntry { table_id, key } => {
                 ar.put_u8(11)?;
-                ar.put_fname(&table_id)?;
-                ar.put_fstring(&key)?;
+                ar.put_fname(table_id)?;
+                ar.put_fstring(key)?;
             }
             TextHistory::OrderedFormat { source_fmt, arguments } => {
                 ar.put_u8(2)?;
@@ -1272,7 +1272,7 @@ impl TextValue {
                 source_fmt.write(ar)?;
                 ar.put_i32(arguments.len() as i32)?;
                 for (name, a) in arguments {
-                    ar.put_fstring(&name)?;
+                    ar.put_fstring(name)?;
                     if *kind == 3 {
                         a.write_data(ar)?;
                     } else {
@@ -1291,7 +1291,7 @@ impl TextValue {
                 // Only `AsCurrency` carries one, so the pairing is checked
                 // rather than assumed.
                 match (currency_code, *kind == 6) {
-                    (Some(c), true) => ar.put_fstring(&c)?,
+                    (Some(c), true) => ar.put_fstring(c)?,
                     (None, false) => {}
                     _ => anyhow::bail!("currency code does not match FText history type {kind}"),
                 }
@@ -1313,7 +1313,7 @@ impl TextValue {
                     }
                     None => ar.put_u32(0)?,
                 }
-                ar.put_fstring(&target_culture)?;
+                ar.put_fstring(target_culture)?;
             }
             TextHistory::AsDateTime {
                 kind,
@@ -1339,12 +1339,12 @@ impl TextValue {
                     _ => anyhow::bail!("time style does not match FText history type {kind}"),
                 }
                 match (custom_pattern, *kind == 9 && *date_style == Some(5)) {
-                    (Some(p), true) => ar.put_fstring(&p)?,
+                    (Some(p), true) => ar.put_fstring(p)?,
                     (None, false) => {}
                     _ => anyhow::bail!("custom pattern does not match the date style"),
                 }
-                ar.put_fstring(&time_zone)?;
-                ar.put_fstring(&target_culture)?;
+                ar.put_fstring(time_zone)?;
+                ar.put_fstring(target_culture)?;
             }
             TextHistory::Transform { source_text, transform_type } => {
                 ar.put_u8(10)?;
@@ -1353,7 +1353,7 @@ impl TextValue {
             }
             TextHistory::TextGenerator { generator_type_id, contents } => {
                 ar.put_u8(12)?;
-                ar.put_fname(&generator_type_id)?;
+                ar.put_fname(generator_type_id)?;
                 match (contents, generator_type_id.as_str() != "None") {
                     (Some(c), true) => {
                         ar.put_i32(c.len() as i32)?;
@@ -1475,8 +1475,8 @@ impl NiagaraGeneratedFunction {
         ar.put_fstring(&self.instance_name)?;
         ar.put_i32(self.specifiers.len() as i32)?;
         for (k, v) in &self.specifiers {
-            ar.put_fname(&k)?;
-            ar.put_fname(&v)?;
+            ar.put_fname(k)?;
+            ar.put_fname(v)?;
         }
         for list in [&self.variadic_inputs, &self.variadic_outputs] {
             ar.put_i32(list.len() as i32)?;

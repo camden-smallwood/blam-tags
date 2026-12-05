@@ -114,7 +114,7 @@ impl StripDataFlags {
         Ok(StripDataFlags { global: r.u8()?, class: r.u8()? })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
+    pub(super) fn write(self, ar: &mut impl Put) -> Result<()> {
         ar.put_u8(self.global)?;
         ar.put_u8(self.class)
     }

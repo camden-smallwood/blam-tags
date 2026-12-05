@@ -252,7 +252,7 @@ impl TexturePlatformData {
 
     fn write_body(&self, ar: &mut impl Put, mip_data: bool) -> Result<()> {
         ar.put_u8(u8::from(self.using_derived_data))?;
-        ar.put_bytes(&vec![0u8; Self::PLACEHOLDER], Self::PLACEHOLDER)?;
+        ar.put_bytes(&[0u8; Self::PLACEHOLDER], Self::PLACEHOLDER)?;
         ar.put_i32(self.size_x)?;
         ar.put_i32(self.size_y)?;
         ar.put_u32(self.packed_data)?;
@@ -541,7 +541,7 @@ impl VirtualTextureBuiltData {
         write_u32_array(ar, &self.tile_index_per_mip)?;
         write_u32_array(ar, &self.tile_offset_in_chunk)?;
         for s in &self.layer_types {
-            ar.put_fstring(&s)?;
+            ar.put_fstring(s)?;
         }
         for c in &self.layer_fallback_colors {
             for v in c {

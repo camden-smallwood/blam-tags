@@ -951,7 +951,7 @@ impl SkeletalMeshTail {
             match &m.imported_slot_name {
                 Some(n) => {
                     ar.put_u32(1)?;
-                    ar.put_fname(&n)?;
+                    ar.put_fname(n)?;
                 }
                 None => ar.put_u32(0)?,
             }

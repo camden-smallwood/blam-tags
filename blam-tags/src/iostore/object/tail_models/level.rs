@@ -260,11 +260,11 @@ impl LevelTail {
     pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         write_i32_array(ar, &self.actors)?;
         for s in &self.url_strings {
-            ar.put_fstring(&s)?;
+            ar.put_fstring(s)?;
         }
         ar.put_i32(self.url_options.len() as i32)?;
         for s in &self.url_options {
-            ar.put_fstring(&s)?;
+            ar.put_fstring(s)?;
         }
         ar.put_i32(self.port)?;
         ar.put_u32(self.url_valid)?;

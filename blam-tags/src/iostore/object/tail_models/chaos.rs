@@ -323,7 +323,7 @@ impl ManagedArrayCollection {
         ar.put_i32(self.version)?;
         ar.put_i32(self.groups.len() as i32)?;
         for (name, version, size) in &self.groups {
-            ar.put_fname(&name)?;
+            ar.put_fname(name)?;
             ar.put_i32(*version)?;
             ar.put_i32(*size)?;
         }
@@ -391,7 +391,7 @@ impl ManagedArrayCollection {
                 ManagedArrayValues::Strings(v) => {
                     ar.put_i32(v.len() as i32)?;
                     for x in v {
-                        ar.put_fstring(&x)?;
+                        ar.put_fstring(x)?;
                     }
                 }
                 ManagedArrayValues::LinearColor(v) => write_vec(ar, v)?,

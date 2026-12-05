@@ -361,7 +361,7 @@ pub(super) fn write_value(
         }
         (PropertyType::Bool, PropValue::Bool(b)) => ar.put_u8(*b as u8),
         (PropertyType::Byte { enum_name: Some(_) }, PropValue::Name(n)) if in_container => {
-            ar.put_fname(&n)
+            ar.put_fname(n)
         }
         // The reader always takes an eight-byte `FName` here, so a one-byte
         // integer would desync every element after it.
@@ -384,15 +384,15 @@ pub(super) fn write_value(
         }
         (PropertyType::Float, PropValue::Float(f)) => ar.put_f32(narrow_to_f32(*f)?),
         (PropertyType::Double, PropValue::Float(f)) => ar.put_f64(*f),
-        (PropertyType::Name, PropValue::Name(n)) => ar.put_fname(&n),
-        (PropertyType::Str, PropValue::Str(s)) => ar.put_fstring(&s),
+        (PropertyType::Name, PropValue::Name(n)) => ar.put_fname(n),
+        (PropertyType::Str, PropValue::Str(s)) => ar.put_fstring(s),
         (PropertyType::Utf8Str | PropertyType::AnsiStr, PropValue::Str(s)) => {
             write_narrow_string(ar, ty, s.as_str())
         }
         (PropertyType::Enum { inner, .. }, _) => {
             if in_container {
                 match v {
-                    PropValue::Name(n) => ar.put_fname(&n),
+                    PropValue::Name(n) => ar.put_fname(n),
                     other => bail!("expected an enum name in a container, have {other:?}"),
                 }
             } else {
@@ -474,20 +474,20 @@ pub(super) fn write_value(
         }
         (PropertyType::Delegate, PropValue::Delegate { object, function }) => {
             ar.put_i32(*object)?;
-            ar.put_fname(&function)
+            ar.put_fname(function)
         }
         (PropertyType::MulticastDelegate, PropValue::MulticastDelegate(list)) => {
             ar.put_i32(list.len() as i32)?;
             for (object, function) in list {
                 ar.put_i32(*object)?;
-                ar.put_fname(&function)?;
+                ar.put_fname(function)?;
             }
             Ok(())
         }
         (PropertyType::FieldPath, PropValue::FieldPath { path, owner }) => {
             ar.put_i32(path.len() as i32)?;
             for n in path {
-                ar.put_fname(&n)?;
+                ar.put_fname(n)?;
             }
             ar.put_i32(*owner)
         }
@@ -511,7 +511,7 @@ pub(super) fn write_value(
             ar.put_i32(tags.len() as i32)?;
             for t in tags {
                 match t {
-                    PropValue::Name(n) => ar.put_fname(&n)?,
+                    PropValue::Name(n) => ar.put_fname(n)?,
                     other => bail!("expected a gameplay tag name, have {other:?}"),
                 }
             }

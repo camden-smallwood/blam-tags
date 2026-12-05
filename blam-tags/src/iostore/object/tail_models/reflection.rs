@@ -176,8 +176,8 @@ impl BlueprintGeneratedClassTail {
         let mut n = i32::try_from(self.editor_tags.len())?;
         ar.i32(&mut n)?;
         for (name, value) in &self.editor_tags {
-            ar.put_fname(&name)?;
-            ar.put_fstring(&value)?;
+            ar.put_fname(name)?;
+            ar.put_fstring(value)?;
         }
         Ok(())
     }

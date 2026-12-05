@@ -56,7 +56,7 @@ impl<T> TypedBulkArray<T> {
         ar.put_i32(self.element_size)?;
         ar.put_i32(self.items.len() as i32)?;
         for it in &self.items {
-            let mut b = f(it);
+            let b = f(it);
             if b.len() != self.element_size.max(0) as usize {
                 bail!(
                     "element encoded to {} bytes but the array declares {}",
@@ -65,7 +65,7 @@ impl<T> TypedBulkArray<T> {
                 );
             }
             let n = b.len();
-            ar.raw(&mut b, n)?;
+            ar.put_bytes(&b, n)?;
         }
         Ok(())
     }
@@ -166,7 +166,7 @@ pub(super) fn read_byte_array(r: &mut Reader, what: &str) -> Result<Vec<u8>> {
 pub(super) fn write_byte_array(ar: &mut impl Put, v: &[u8]) -> Result<()> {
     ar.put_i32(v.len() as i32)?;
     let n = v.len();
-    ar.put_bytes(&v, n)
+    ar.put_bytes(v, n)
 }
 
 /// Read a `TArray<FName>` written with a bare count.
@@ -178,7 +178,7 @@ pub(super) fn read_name_array(r: &mut Reader, what: &str) -> Result<Vec<FName>> 
 pub(super) fn write_name_array(ar: &mut impl Put, v: &[FName]) -> Result<()> {
     ar.put_i32(v.len() as i32)?;
     for x in v {
-        ar.put_fname(&x)?;
+        ar.put_fname(x)?;
     }
     Ok(())
 }

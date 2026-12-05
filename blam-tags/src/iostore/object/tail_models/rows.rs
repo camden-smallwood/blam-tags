@@ -191,11 +191,11 @@ pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput
     let mut w = Writer::with_resolver(ctx.resolver);
     w.put_i32(attrs.len() as i32)?;
     for (name, type_id, entries, parent, name2, attribute_id, count, values) in &attrs {
-        w.put_fname(&name)?;
+        w.put_fname(name)?;
         w.put_i32(*type_id)?;
         write_vec(&mut w, entries)?;
         w.put_i32(*parent)?;
-        w.put_fname(&name2)?;
+        w.put_fname(name2)?;
         w.put_i32(*attribute_id)?;
         w.put_i32(*count as i32)?;
         for v in values {
@@ -299,16 +299,16 @@ pub(super) fn string_table_tail(tail: &[u8], names: &[String], input: &TailInput
     w.fstring(&mut namespace)?;
     w.put_i32(entries.len() as i32)?;
     for (k, v) in &entries {
-        w.put_fstring(&k)?;
-        w.put_fstring(&v)?;
+        w.put_fstring(k)?;
+        w.put_fstring(v)?;
     }
     w.put_i32(meta.len() as i32)?;
     for (k, vals) in &meta {
-        w.put_fstring(&k)?;
+        w.put_fstring(k)?;
         w.put_i32(vals.len() as i32)?;
         for (id, v) in vals {
-            w.put_fname(&id)?;
-            w.put_fstring(&v)?;
+            w.put_fname(id)?;
+            w.put_fstring(v)?;
         }
     }
     Ok(w.into_bytes())
@@ -414,7 +414,7 @@ pub(super) fn pcg_landscape_cache_tail(tail: &[u8], names: &[String], input: &Ta
         w.put_i32(*stride)?;
         w.put_i32(layers.len() as i32)?;
         for n in layers {
-            w.put_fname(&n)?;
+            w.put_fname(n)?;
         }
         bulk.write(&mut w)?;
     }
@@ -582,8 +582,8 @@ pub(super) fn rigvm_memory_storage_class_tail(tail: &[u8], names: &[String], inp
     w.put_i32(paths.len() as i32)?;
     for (idx, head, seg) in &paths {
         w.put_i32(*idx)?;
-        w.put_fstring(&head)?;
-        w.put_fstring(&seg)?;
+        w.put_fstring(head)?;
+        w.put_fstring(seg)?;
     }
     w.put_u8(memory_type)?;
     Ok(w.into_bytes())
