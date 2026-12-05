@@ -1,6 +1,6 @@
 //! Overwriting chunks of an installed container with rebuilt tags and packages.
 
-use crate::iostore::{IoStoreArchive, IoStoreError, Result};
+use crate::iostore::{FIoChunkId, IoStoreArchive, IoStoreError, Result};
 use crate::iostore::container::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
 use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::zen::FZenPackageHeader;
@@ -94,11 +94,11 @@ pub fn overwrite_packages_in_place_with(
     // longer describes the file before anything is appended.
     let FreshToc { toc, .. } = read_fresh_toc(archive, utoc_path)?;
     let original_toc = toc.bytes();
-    let mut chunks: Vec<(u32, Vec<u8>)> = packages
+    let mut chunks: Vec<(FIoChunkId, Vec<u8>)> = packages
         .iter()
-        .map(|(chunk, _, _, replacement)| (*chunk, replacement.rebuilt_bytes.to_vec()))
+        .map(|(_, source_id, _, replacement)| (*source_id, replacement.rebuilt_bytes.to_vec()))
         .collect();
-    chunks.push((header_chunk, header_bytes));
+    chunks.push((header_id, header_bytes));
     if let Err(error) = overwrite_chunks_from_toc(utoc_path, &toc, &chunks) {
         return restore_original_toc(utoc_path, original_toc, error);
     }
@@ -176,7 +176,7 @@ pub fn overwrite_tag_in_place(
     ubulk_rel_path: &str,
     new_tag_bytes: &[u8],
 ) -> Result<()> {
-    // Resolve chunk indices + the paired .uasset via a fresh read-only handle.
+    // Resolve chunk ids + the paired .uasset via a fresh read-only handle.
     let updates = {
         let archive = IoStoreArchive::open(utoc_path)?;
         plan_tag_overwrite(&archive, ubulk_rel_path, new_tag_bytes)?
@@ -205,13 +205,13 @@ pub fn overwrite_tag_in_place_with(
 
 /// Resolve what an in-place tag overwrite has to rewrite: the `.ubulk` chunk
 /// itself, plus the paired `.uasset` with its bulk size patched when the edit
-/// changed the tag's length. Returns `(chunk_index, new_bytes)` pairs ready for
+/// changed the tag's length. Returns `(chunk_id, new_bytes)` pairs ready for
 /// [`overwrite_chunks_in_place`].
 pub fn plan_tag_overwrite(
     archive: &IoStoreArchive,
     ubulk_rel_path: &str,
     new_tag_bytes: &[u8],
-) -> Result<Vec<(u32, Vec<u8>)>> {
+) -> Result<Vec<(FIoChunkId, Vec<u8>)>> {
     plan_tag_overwrite_with(archive, ubulk_rel_path, new_tag_bytes, None)
 }
 
@@ -222,10 +222,10 @@ pub fn plan_tag_overwrite_with(
     ubulk_rel_path: &str,
     new_tag_bytes: &[u8],
     new_uasset: Option<&[u8]>,
-) -> Result<Vec<(u32, Vec<u8>)>> {
-    let ub_idx = archive.chunk_index_for(ubulk_rel_path)?;
+) -> Result<Vec<(FIoChunkId, Vec<u8>)>> {
+    let ub_id = archive.chunk_id_for(ubulk_rel_path)?;
     let old_len = archive.uncompressed_len(ubulk_rel_path)?;
-    let mut updates = vec![(ub_idx, new_tag_bytes.to_vec())];
+    let mut updates = vec![(ub_id, new_tag_bytes.to_vec())];
     if new_tag_bytes.len() as u64 != old_len || new_uasset.is_some() {
         let ua_path = ubulk_rel_path
             .strip_suffix(".ubulk")
@@ -236,7 +236,7 @@ pub fn plan_tag_overwrite_with(
                 "size-changing edit but no paired .uasset to patch",
             ));
         }
-        let ua_idx = archive.chunk_index_for(&ua_path)?;
+        let ua_id = archive.chunk_id_for(&ua_path)?;
         let mut ua = match new_uasset {
             Some(bytes) => bytes.to_vec(),
             None => archive.read(&ua_path)?,
@@ -250,13 +250,19 @@ pub fn plan_tag_overwrite_with(
             Err(e) if size_changed => return Err(e),
             Err(_) => {}
         }
-        updates.push((ua_idx, ua));
+        updates.push((ua_id, ua));
     }
     Ok(updates)
 }
 
-/// Core in-place surgery: append each `(chunk_index, new_bytes)` to the `.ucas`
-/// and rewrite the `.utoc` to repoint those chunks at the appended data. Every
+/// Core in-place surgery: append each `(chunk_id, new_bytes)` to the `.ucas`
+/// and rewrite the `.utoc` to repoint those chunks at the appended data.
+///
+/// Chunks are named by id and resolved against the `.utoc` as it is on disk
+/// when the write happens, never by an index read earlier: an index means
+/// something only in the TOC it came from, so a container rewritten since
+/// (a game update, another tool) could put a different chunk at it. An id
+/// the TOC does not hold exactly once is refused before anything is written. Every
 /// other section (chunk ids, perfect-hash seeds, method names, directory index)
 /// is preserved verbatim, because a plan that only rewrites existing slots moves
 /// nothing. The `.utoc` goes through the same atomic replace the other in-place
@@ -279,22 +285,22 @@ pub fn plan_tag_overwrite_with(
 /// the slices above had already been taken.
 pub fn overwrite_chunks_in_place(
     utoc_path: &std::path::Path,
-    updates: &[(u32, Vec<u8>)],
+    updates: &[(FIoChunkId, Vec<u8>)],
 ) -> Result<()> {
     let toc = Toc::parse_editable(std::fs::read(utoc_path)?)?;
     overwrite_chunks_from_toc(utoc_path, &toc, updates)
 }
 
-/// [`overwrite_chunks_in_place`] for chunk indices resolved against `archive`.
+/// [`overwrite_chunks_in_place`] for chunks resolved against `archive`.
 ///
-/// The indices only mean anything in the TOC they were read from. If the file
-/// on disk is no longer the one `archive` parsed (a game update, another tool,
-/// a second editor), a different chunk may sit at that index now, so the write
+/// If the file on disk is no longer the one `archive` parsed (a game update,
+/// another tool, a second editor), whatever was planned from `archive` (the
+/// paired `.uasset`'s bulk size, say) may no longer describe it, so the write
 /// is refused exactly as the duplicate, delete and rename paths refuse it.
 pub(in crate::iostore::container::writer) fn overwrite_chunks_with_handle(
     archive: &IoStoreArchive,
     utoc_path: &std::path::Path,
-    updates: &[(u32, Vec<u8>)],
+    updates: &[(FIoChunkId, Vec<u8>)],
 ) -> Result<()> {
     let FreshToc { toc, .. } = read_fresh_toc(archive, utoc_path)?;
     overwrite_chunks_from_toc(utoc_path, &toc, updates)
@@ -303,18 +309,32 @@ pub(in crate::iostore::container::writer) fn overwrite_chunks_with_handle(
 fn overwrite_chunks_from_toc(
     utoc_path: &std::path::Path,
     toc: &Toc,
-    updates: &[(u32, Vec<u8>)],
+    updates: &[(FIoChunkId, Vec<u8>)],
 ) -> Result<()> {
-    let ucas_path = utoc_path.with_extension("ucas");
-    let old_ucas_len = std::fs::metadata(&ucas_path)?.len();
     let replacements = updates
         .iter()
-        .map(|(chunk_index, bytes)| ExistingTocReplacement {
-            chunk_index: *chunk_index,
-            bytes: bytes.clone(),
+        .map(|(id, bytes)| {
+            Ok(ExistingTocReplacement {
+                chunk_index: sole_chunk_index(toc, id)?,
+                bytes: bytes.clone(),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
+    let ucas_path = utoc_path.with_extension("ucas");
+    let old_ucas_len = std::fs::metadata(&ucas_path)?.len();
     let plan = plan_toc_append(toc, old_ucas_len, Vec::new(), replacements, &[], &[])?;
     append_ucas_items(&ucas_path, &plan.items)?;
     atomic_replace_file(utoc_path, &plan.new_toc)
+}
+
+/// The one slot holding `id`. Absent, or held twice (a TOC the game would
+/// resolve arbitrarily), is refused: either way there is no chunk to rewrite.
+fn sole_chunk_index(toc: &Toc, id: &FIoChunkId) -> Result<u32> {
+    let index = toc
+        .chunk_index_of(id)
+        .ok_or(IoStoreError::Package("the chunk to overwrite is not in the container"))?;
+    if toc.chunk_ids().skip(index as usize + 1).any(|other| other == *id) {
+        return Err(IoStoreError::Package("the chunk to overwrite is in the container twice"));
+    }
+    Ok(index)
 }

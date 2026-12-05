@@ -38,7 +38,7 @@ fn every_toc_this_crate_writes_round_trips() {
     checked += 2;
 
     let archive = IoStoreArchive::open(&utoc).unwrap();
-    let ubulk = archive.chunk_index_for(DELETE_FIXTURE_UBULK).unwrap();
+    let ubulk = archive.chunk_id_for(DELETE_FIXTURE_UBULK).unwrap();
     drop(archive);
     overwrite_chunks_in_place(&utoc, &[(ubulk, vec![0x5A; 70_000])]).unwrap();
     assert_round_trips("after an overwrite spanning two blocks", &std::fs::read(&utoc).unwrap());

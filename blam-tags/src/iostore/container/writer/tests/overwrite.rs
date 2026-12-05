@@ -180,7 +180,7 @@ fn overwrite_chunk_in_place_roundtrips() {
 
     // Overwrite chunk 1 with different-size bytes.
     let new_bytes = vec![0xCC; 500];
-    overwrite_chunks_in_place(&utoc, &[(1, new_bytes.clone())]).unwrap();
+    overwrite_chunks_in_place(&utoc, &[(id1, new_bytes.clone())]).unwrap();
 
     let a = IoStoreArchive::open(&utoc).unwrap();
     assert_eq!(a.chunk_count(), 2);
@@ -206,17 +206,17 @@ fn an_overwrite_through_a_stale_handle_is_refused_and_writes_nothing() {
     let utoc = two_chunk_container("stale-handle");
     let archive = IoStoreArchive::open(&utoc).unwrap();
     // Something else rewrites the container after the handle was opened.
-    overwrite_chunks_in_place(&utoc, &[(0, vec![0xDD; 10])]).unwrap();
+    overwrite_chunks_in_place(&utoc, &[(two_chunk_package(), vec![0xDD; 10])]).unwrap();
     let toc_now = std::fs::read(&utoc).unwrap();
     let ucas_now = std::fs::metadata(utoc.with_extension("ucas")).unwrap().len();
 
-    let refused = overwrite_chunks_with_handle(&archive, &utoc, &[(1, vec![0xCC; 8])]);
+    let refused = overwrite_chunks_with_handle(&archive, &utoc, &[(two_chunk_bulk(), vec![0xCC; 8])]);
     assert!(matches!(refused, Err(IoStoreError::Package(message)) if message.contains("stale")));
     assert_eq!(std::fs::read(&utoc).unwrap(), toc_now);
     assert_eq!(std::fs::metadata(utoc.with_extension("ucas")).unwrap().len(), ucas_now);
 
     let fresh = IoStoreArchive::open(&utoc).unwrap();
-    overwrite_chunks_with_handle(&fresh, &utoc, &[(1, vec![0xCC; 8])]).expect("a fresh handle writes");
+    overwrite_chunks_with_handle(&fresh, &utoc, &[(two_chunk_bulk(), vec![0xCC; 8])]).expect("a fresh handle writes");
     drop((archive, fresh));
     for extension in ["utoc", "ucas", "pak"] {
         let _ = std::fs::remove_file(utoc.with_extension(extension));
@@ -231,13 +231,72 @@ fn two_chunk_container(label: &str) -> std::path::PathBuf {
         "blamtags_inplace_{label}-{}.utoc",
         std::process::id()
     ));
-    let id0 = make_chunk_id(0x2222, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA);
-    let id1 = make_chunk_id(0x2222, 0, CHUNK_TYPE_BULK_DATA);
+    let id0 = two_chunk_package();
+    let id1 = two_chunk_bulk();
     let mut w = OverrideContainerWriter::new("../../../");
     w.add_chunk(id0, vec![0xAA; 100]);
     w.add_chunk(id1, vec![0xBB; 200]);
     w.write(&utoc).unwrap();
     utoc
+}
+
+/// The first chunk of [`two_chunk_container`].
+fn two_chunk_package() -> FIoChunkId {
+    make_chunk_id(0x2222, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA)
+}
+
+/// The second chunk of [`two_chunk_container`].
+fn two_chunk_bulk() -> FIoChunkId {
+    make_chunk_id(0x2222, 0, CHUNK_TYPE_BULK_DATA)
+}
+
+/// An overwrite names its chunk by id and is resolved against the TOC on disk
+/// when it is written. Here the container is rewritten after the plan was
+/// made, so the chunk sits at another index: the bytes still land on that
+/// chunk, not on whatever now occupies its old slot.
+#[test]
+fn an_overwrite_follows_its_chunk_id_when_the_chunk_moves_on_disk() {
+    use crate::iostore::IoStoreArchive;
+    let utoc = two_chunk_container("moved-id");
+    let planned = IoStoreArchive::open(&utoc).unwrap();
+    let target = planned.chunk_id(1).unwrap();
+    drop(planned);
+
+    // Rewrite the container with the two chunks in the other order.
+    let mut swapped = OverrideContainerWriter::new("../../../");
+    swapped.add_chunk(two_chunk_bulk(), vec![0xBB; 200]);
+    swapped.add_chunk(two_chunk_package(), vec![0xAA; 100]);
+    swapped.write(&utoc).unwrap();
+
+    overwrite_chunks_in_place(&utoc, &[(target, vec![0xCC; 8])]).unwrap();
+
+    let reopened = IoStoreArchive::open(&utoc).unwrap();
+    assert_eq!(reopened.chunk_id(0).unwrap(), target, "the fixture did not move the chunk");
+    assert_eq!(reopened.read_chunk(0).unwrap(), vec![0xCC; 8], "the moved chunk was not rewritten");
+    assert_eq!(reopened.read_chunk(1).unwrap(), vec![0xAA; 100], "the chunk now at the old index was overwritten");
+    drop(reopened);
+    for extension in ["utoc", "ucas", "pak"] {
+        let _ = std::fs::remove_file(utoc.with_extension(extension));
+    }
+}
+
+/// An id the container no longer holds (or never did) is refused before
+/// anything is appended.
+#[test]
+fn an_overwrite_of_a_chunk_the_container_does_not_hold_is_refused_and_writes_nothing() {
+    let utoc = two_chunk_container("absent-id");
+    let toc_before = std::fs::read(&utoc).unwrap();
+    let ucas_before = std::fs::metadata(utoc.with_extension("ucas")).unwrap().len();
+
+    let absent = make_chunk_id(0x9999, 0, CHUNK_TYPE_BULK_DATA);
+    let refused = overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![1]), (absent, vec![2])]);
+
+    assert!(matches!(refused, Err(IoStoreError::Package(message)) if message.contains("not in the container")));
+    assert_eq!(std::fs::read(&utoc).unwrap(), toc_before);
+    assert_eq!(std::fs::metadata(utoc.with_extension("ucas")).unwrap().len(), ucas_before);
+    for extension in ["utoc", "ucas", "pak"] {
+        let _ = std::fs::remove_file(utoc.with_extension(extension));
+    }
 }
 
 /// Lay one field of a written TOC's header wrong and say what the edit makes
@@ -275,7 +334,7 @@ fn an_in_place_overwrite_refuses_a_toc_whose_sections_do_not_fit_inside_it() {
         let utoc = two_chunk_container("lie");
         corrupt_toc_header(&utoc, offset, value);
 
-        let outcome = overwrite_chunks_in_place(&utoc, &[(1, vec![0xCC; 8])]);
+        let outcome = overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 8])]);
 
         assert!(outcome.is_err(), "{what} at {offset} = {value} was accepted");
         let _ = std::fs::remove_file(&utoc);
@@ -293,7 +352,7 @@ fn an_in_place_overwrite_refuses_a_zero_compression_block_size() {
     let utoc = two_chunk_container("zero-block");
     corrupt_toc_header(&utoc, 44, 0);
 
-    assert!(overwrite_chunks_in_place(&utoc, &[(1, vec![0xCC; 8])]).is_err());
+    assert!(overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 8])]).is_err());
 
     let _ = std::fs::remove_file(&utoc);
     let _ = std::fs::remove_file(utoc.with_extension("ucas"));
@@ -330,7 +389,7 @@ fn an_in_place_overwrite_refuses_a_signed_or_encrypted_container() {
         }
         std::fs::write(&utoc, &bytes).unwrap();
 
-        let outcome = overwrite_chunks_in_place(&utoc, &[(1, vec![0xCC; 8])]);
+        let outcome = overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 8])]);
 
         assert!(outcome.is_err(), "a {what} container was overwritten in place");
         let _ = std::fs::remove_file(&utoc);
