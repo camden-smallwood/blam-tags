@@ -1,6 +1,7 @@
 //! Value translation: enums, flags and flag families, integers, reals, and the type and meaningful-value predicates.
 
 use super::*;
+use crate::field_name::option_key;
 
 pub(super) fn convert_enum(
     source: TagField<'_>,
@@ -364,20 +365,30 @@ pub(super) fn convert_flag_family(
     path: &str,
     context: &mut ConversionContext<'_>,
 ) -> usize {
-    // Every target bit of the family: its field, bit and name.
-    let mut options: Vec<(usize, u32, String)> = Vec::new();
+    // Every target bit of the family: its field, bit, name and the name's
+    // stored key (computed once here, not once per source bit compared).
+    let mut options: Vec<(usize, u32, String, String)> = Vec::new();
     let mut raw: Vec<(usize, u64, String)> = Vec::new();
-    for (ordinal, key) in &family.targets {
-        let Some(field) = target.as_ref().fields().nth(*ordinal) else {
-            continue;
-        };
-        if let Some(TagOptions::Flags(found)) = field.options() {
-            options.extend(found.iter().map(|option| (*ordinal, option.bit, option.name.to_owned())));
+    {
+        // One walk of the struct's fields, not one `nth` per member.
+        let target_view = target.as_ref();
+        let target_fields: Vec<_> = target_view.fields().collect();
+        for (ordinal, key) in &family.targets {
+            let Some(field) = target_fields.get(*ordinal) else {
+                continue;
+            };
+            if let Some(TagOptions::Flags(found)) = field.options() {
+                options.extend(found.iter().map(|option| {
+                    let stored = option_key(option.name, NameTier::Stored).into_owned();
+                    (*ordinal, option.bit, option.name.to_owned(), stored)
+                }));
+            }
+            raw.push((*ordinal, 0, join_path(path, key)));
         }
-        raw.push((*ordinal, 0, join_path(path, key)));
     }
+    let source_fields: Vec<_> = source.fields().collect();
     for member in &family.sources {
-        let Some(field) = source.fields().nth(member.source) else {
+        let Some(field) = source_fields.get(member.source) else {
             continue;
         };
         let field_path = join_path(path, &member.key);
@@ -392,20 +403,22 @@ pub(super) fn convert_flag_family(
             continue;
         }
         for (_, source_name) in names {
-            let exact = |name: &str| names_match(name, &source_name, NameTier::Stored);
+            // `names_match` at `Stored`, on the keys computed once.
+            let source_stored = option_key(&source_name, NameTier::Stored);
+            let exact = |stored: &str| stored == source_stored;
             let own = |target: usize| member.own == Some(target);
             let found = options
                 .iter()
-                .find(|(target, _, name)| own(*target) && exact(name))
-                .or_else(|| options.iter().find(|(_, _, name)| exact(name)))
+                .find(|(target, _, _, stored)| own(*target) && exact(stored))
+                .or_else(|| options.iter().find(|(_, _, _, stored)| exact(stored)))
                 .map(|found| (found, false))
                 // A reviewed catalog rule before the loose match, for the
                 // reason `enum_option_index` gives.
                 .or_else(|| {
                     options
                         .iter()
-                        .filter(|(target, _, _)| own(*target))
-                        .find(|(_, _, name)| {
+                        .filter(|(target, _, _, _)| own(*target))
+                        .find(|(_, _, name, _)| {
                             context.mapping_catalog.option_names_match(
                                 context.group_name,
                                 &field_path,
@@ -420,17 +433,17 @@ pub(super) fn convert_flag_family(
                 .or_else(|| {
                     options
                         .iter()
-                        .filter(|(target, _, _)| own(*target))
-                        .find(|(_, _, name)| option_names_match(name, &source_name))
+                        .filter(|(target, _, _, _)| own(*target))
+                        .find(|(_, _, name, _)| option_names_match(name, &source_name))
                         .map(|found| (found, false))
                 })
                 .or_else(|| {
                     options
                         .iter()
-                        .find(|(_, _, name)| option_names_match(name, &source_name))
+                        .find(|(_, _, name, _)| option_names_match(name, &source_name))
                         .map(|found| (found, false))
                 });
-            let Some(((target, bit, _), mapped_by_catalog)) = found else {
+            let Some(((target, bit, _, _), mapped_by_catalog)) = found else {
                 record_unsupported(
                     context,
                     field_path.clone(),
