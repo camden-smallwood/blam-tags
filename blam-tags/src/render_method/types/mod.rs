@@ -487,7 +487,8 @@ pub struct RenderMethod {
     /// [`Self::from_tag`]; [`RenderMethodClass::Base`] for `from_struct`
     /// callers (embedded walkers set it explicitly). Prefer this over
     /// matching `group_tag` — it is collision-free where the raw fourccs
-    /// alias (Contrail vs Cortana).
+    /// alias (Contrail vs Cortana), and a group it doesn't list is
+    /// [`RenderMethodClass::Other`], never `Base`.
     pub class: RenderMethodClass,
     /// `sted` global-material name(s) from the subclass's OUTER struct,
     /// as many as it declares: 4 for terrain (one per blend channel 0-3),

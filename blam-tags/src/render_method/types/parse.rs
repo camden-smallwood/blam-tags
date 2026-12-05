@@ -65,8 +65,7 @@ impl RenderMethod {
         })?;
         let mut out = Self::from_struct(&rm)?;
         out.group_tag = group_tag;
-        out.class = RenderMethodClass::from_group_tag(group_tag.to_be_bytes())
-            .unwrap_or_default();
+        out.class = RenderMethodClass::from_group_tag_or_other(group_tag.to_be_bytes());
         // Read the subclass's OUTER `sted` material name(s) — they live
         // on `root` (the subclass struct), siblings of the embedded
         // `render_method` field, so they're only reachable here (not in

@@ -486,6 +486,11 @@ impl AlphaBlendMode {
 /// distinct discriminants here instead of being aliased onto another
 /// group's fourcc (the old code stamped Contrail's embedded shader as
 /// `rmct`, colliding with Cortana).
+///
+/// Later games add standalone subclasses, named from their definitions' tag
+/// group tables: ODST's `rmss` and `rmbk`; Reach's `rmgl`, `rmmx`, `rmmm`,
+/// `rmfu` and `rmfs` (also in Halo 4 and Halo 2 Anniversary MP, which add
+/// `rmwf`). A group none of these name is [`Self::Other`], never [`Self::Base`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RenderMethodClass {
     #[default]
@@ -503,13 +508,24 @@ pub enum RenderMethodClass {
     LightVolume, // rmlv (embedded)
     Particle,    // embedded (nominal ?rmp)
     Contrail,    // embedded (nominal ?rmc)
+    Screen,      // rmss (ODST+)
+    Black,       // rmbk (ODST)
+    Glass,       // rmgl (Reach+)
+    Mux,         // rmmx (Reach+)
+    MuxMaterial, // rmmm (Reach+)
+    Fur,         // rmfu (Reach+)
+    FurStencil,  // rmfs (Reach+)
+    Waterfall,   // rmwf (Halo 4, H2A MP)
+    /// A render-method group none of the above name, by its fourcc.
+    Other([u8; 4]),
 }
 
 impl RenderMethodClass {
     /// Resolve from a standalone tag's group fourcc. Returns `None` for
     /// the embedded-only nominal slots (`?rmp`/`?rmc`) and anything
     /// unrecognized — embedded subclasses are set by their container
-    /// walker, not by a disk group.
+    /// walker, not by a disk group. [`Self::from_group_tag_or_other`] keeps
+    /// an unrecognized one as [`Self::Other`].
     pub fn from_group_tag(tag: [u8; 4]) -> Option<Self> {
         Some(match &tag {
             b"rm  " => Self::Base,
@@ -524,8 +540,22 @@ impl RenderMethodClass {
             b"rmsk" => Self::Skin,
             b"rmb " => Self::Beam,
             b"rmlv" => Self::LightVolume,
+            b"rmss" => Self::Screen,
+            b"rmbk" => Self::Black,
+            b"rmgl" => Self::Glass,
+            b"rmmx" => Self::Mux,
+            b"rmmm" => Self::MuxMaterial,
+            b"rmfu" => Self::Fur,
+            b"rmfs" => Self::FurStencil,
+            b"rmwf" => Self::Waterfall,
             _ => return None,
         })
+    }
+
+    /// [`Self::from_group_tag`], with a fourcc it doesn't name kept as
+    /// [`Self::Other`] rather than dropped.
+    pub fn from_group_tag_or_other(tag: [u8; 4]) -> Self {
+        Self::from_group_tag(tag).unwrap_or(Self::Other(tag))
     }
 
     /// The standalone on-disk group fourcc when this subclass exists as a
@@ -542,6 +572,15 @@ impl RenderMethodClass {
             Self::Cortana => *b"rmct",
             Self::Custom => *b"rmcs",
             Self::Foliage => *b"rmfl",
+            Self::Screen => *b"rmss",
+            Self::Black => *b"rmbk",
+            Self::Glass => *b"rmgl",
+            Self::Mux => *b"rmmx",
+            Self::MuxMaterial => *b"rmmm",
+            Self::Fur => *b"rmfu",
+            Self::FurStencil => *b"rmfs",
+            Self::Waterfall => *b"rmwf",
+            Self::Other(tag) => tag,
             Self::Skin | Self::Beam | Self::LightVolume | Self::Particle | Self::Contrail => {
                 return None
             }
@@ -549,3 +588,59 @@ impl RenderMethodClass {
     }
 }
 
+
+#[cfg(test)]
+mod render_method_class_tests {
+    use super::RenderMethodClass;
+    use std::collections::HashMap;
+
+    /// Every group that inherits `render_method` in any game's definitions
+    /// has its own class and round-trips through its standalone fourcc (the
+    /// `?rm*` registry slots aside, which name embedded shaders); a fourcc no
+    /// game uses is `Other`, kept, not `Base`.
+    #[test]
+    fn every_render_method_group_in_the_definitions_has_a_class() {
+        let root = crate::test_kits::definitions_root();
+        let mut checked = 0;
+        for game in std::fs::read_dir(&root).unwrap().flatten() {
+            let mut parents = HashMap::new();
+            let Ok(entries) = std::fs::read_dir(game.path()) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(".json") || name.starts_with('_') {
+                    continue;
+                }
+                let bytes = std::fs::read(entry.path()).unwrap();
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)) else { continue };
+                if let Some(tag) = value["tag"].as_str() {
+                    parents.insert(tag.to_owned(), value["parent_tag"].as_str().map(str::to_owned));
+                }
+            }
+            for tag in parents.keys() {
+                let mut at = Some(tag.clone());
+                let inherits = (0..8).any(|_| match at.take() {
+                    Some(group) if group == "rm  " => true,
+                    Some(group) => {
+                        at = parents.get(&group).cloned().flatten();
+                        false
+                    }
+                    None => false,
+                });
+                let Ok(fourcc) = <[u8; 4]>::try_from(tag.as_bytes()) else { continue };
+                if !inherits || fourcc[0] == b'?' {
+                    continue;
+                }
+                let class = RenderMethodClass::from_group_tag(fourcc)
+                    .unwrap_or_else(|| panic!("{}: `{tag}` has no class", game.path().display()));
+                if let Some(standalone) = class.standalone_group() {
+                    assert_eq!(standalone, fourcc, "{tag}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "only {checked} render-method groups found");
+        assert_eq!(RenderMethodClass::from_group_tag(*b"rmzz"), None);
+        assert_eq!(RenderMethodClass::from_group_tag_or_other(*b"rmzz"), RenderMethodClass::Other(*b"rmzz"));
+        assert_eq!(RenderMethodClass::Other(*b"rmzz").standalone_group(), Some(*b"rmzz"));
+    }
+}
