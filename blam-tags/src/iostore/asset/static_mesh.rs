@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{bail, Result};
 
 use super::vertex_buffers::{read_position_buffer, MeshReader, TangentUvBuffer};
+use crate::io::slice;
+use crate::io::Endian;
 
 /// One vertex of a static render mesh.
 #[derive(Debug, Clone)]
@@ -35,7 +37,7 @@ pub struct StaticMesh {
 }
 
 fn i32_at(b: &[u8], o: usize) -> Option<i32> {
-    b.get(o..o + 4).map(|s| i32::from_le_bytes(s.try_into().unwrap()))
+    slice::i32_at(b, o, Endian::Le).ok()
 }
 
 /// Find an `FPositionVertexBuffer` header: `[12][N][12][N]` with `N` a plausible
@@ -43,19 +45,17 @@ fn i32_at(b: &[u8], o: usize) -> Option<i32> {
 /// the offset of the `Stride` field (buffer start). Scans from `from`.
 fn find_position_buffer(b: &[u8], from: usize) -> Option<usize> {
     let mut o = from;
-    while o + 16 < b.len() {
+    while o.saturating_add(16) < b.len() {
         if i32_at(b, o) == Some(12) && i32_at(b, o + 8) == Some(12)
             && let (Some(n1), Some(n2)) = (i32_at(b, o + 4), i32_at(b, o + 12))
                 && n1 == n2 && (1..=4_000_000).contains(&n1) {
                     let n = n1 as usize;
                     // Need N*12 bytes of data after the 16-byte header.
-                    if o + 16 + n * 12 <= b.len() {
+                    if slice::table_end(o + 16, n, 12, b.len()).is_ok() {
                         // Sanity: first up-to-8 floats finite and within ±1e6.
                         let sane = (0..(n.min(8) * 3)).all(|i| {
-                            let f = f32::from_le_bytes(
-                                b[o + 16 + i * 4..o + 20 + i * 4].try_into().unwrap(),
-                            );
-                            f.is_finite() && f.abs() < 1.0e6
+                            slice::f32_at(b, o + 16 + i * 4, Endian::Le)
+                                .is_ok_and(|f| f.is_finite() && f.abs() < 1.0e6)
                         });
                         if sane {
                             return Some(o);
@@ -685,21 +685,18 @@ fn read_index_buffer(r: &mut MeshReader, num_verts: usize) -> Result<Vec<u32>> {
     if total_bytes == 0 || total_bytes % (width * 3) != 0 || total_bytes > 240_000_000 {
         bail!("implausible index buffer (b32 {b32}, elem {elem}, count {count})");
     }
-    let num = total_bytes / width;
     let data = r.take(total_bytes)?;
-    let mut out = Vec::with_capacity(num);
-    for i in 0..num {
-        let idx = if width == 2 {
-            u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]) as u32
-        } else {
-            u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap())
-        };
-        if idx as usize >= num_verts {
-            bail!("index {idx} out of range (verts {num_verts})");
-        }
-        out.push(idx);
+    // `total_bytes` is a whole number of triangles of `width`-byte indices,
+    // so the chunks cover the data exactly.
+    let indices: Vec<u32> = if width == 2 {
+        data.as_chunks::<2>().0.iter().map(|&b| u32::from(u16::from_le_bytes(b))).collect()
+    } else {
+        data.as_chunks::<4>().0.iter().map(|&b| u32::from_le_bytes(b)).collect()
+    };
+    if let Some(idx) = indices.iter().find(|&&idx| idx as usize >= num_verts) {
+        bail!("index {idx} out of range (verts {num_verts})");
     }
-    Ok(out)
+    Ok(indices)
 }
 
 #[cfg(test)]
@@ -716,6 +713,40 @@ mod tests {
         }
         let error = StaticMesh::read_from(&body, 0).unwrap_err();
         assert!(error.to_string().contains("negative"), "{error}");
+    }
+
+    /// One triangle's `FStaticMeshLODResources` vertex and index buffers, in
+    /// the order `read_from` reads them from its anchor.
+    fn one_triangle_buffers() -> Vec<u8> {
+        let mut b = Vec::new();
+        let i32s = |b: &mut Vec<u8>, words: &[i32]| words.iter().for_each(|w| b.extend(w.to_le_bytes()));
+        i32s(&mut b, &[12, 3, 12, 3]);
+        for p in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            b.extend(p.to_le_bytes());
+        }
+        b.extend([0, 0]);
+        i32s(&mut b, &[1, 3, 0, 0, 8, 3]);
+        b.extend([0, 0, 0, 0, 0, 0, 0x7f, 0].repeat(3));
+        i32s(&mut b, &[4, 3]);
+        b.extend([0u8; 12]);
+        // An empty colour buffer, then 16-bit indices as a byte bulk array.
+        b.extend([0, 0]);
+        i32s(&mut b, &[0, 0, 0, 1, 6]);
+        [0u16, 1, 2].iter().for_each(|i| b.extend(i.to_le_bytes()));
+        b
+    }
+
+    #[test]
+    fn a_static_lod_cut_short_at_any_length_is_an_error_not_a_panic() {
+        let data = one_triangle_buffers();
+        let mesh = StaticMesh::from_package(&data, 0).expect("the whole LOD reads");
+        assert_eq!(mesh.indices, [0, 1, 2]);
+        assert_eq!(mesh.vertices[2].position, [0.0, 1.0, 0.0]);
+        assert!(mesh.vertices[0].normal[2] > 0.999, "{:?}", mesh.vertices[0].normal);
+        for len in 0..data.len() {
+            assert!(StaticMesh::read_from(&data[..len], 0).is_err(), "cut at {len}");
+            assert!(StaticMesh::from_package(&data[..len], 0).is_err(), "cut at {len}");
+        }
     }
 
     #[test]

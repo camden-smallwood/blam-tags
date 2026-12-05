@@ -11,6 +11,8 @@
 
 use anyhow::{bail, Result};
 
+use crate::io::slice;
+use crate::io::Endian;
 use crate::iostore::object::ue_struct::MeshToMeshVertData;
 
 use super::vertex_buffers::{read_position_buffer, MeshReader, TangentUvBuffer};
@@ -133,18 +135,19 @@ fn skeletal_mesh_tail(package_bytes: &[u8], names: &[String], header_size: usize
     Ok((tail, anchor))
 }
 
-/// Decode a modern UE `FPackedNormal` component to `[-1, 1]`.
-///
-/// RenderingObjectVersion::IncreaseNormalPrecision stores the signed-normal
-/// bit pattern directly. Rebias the sign bit before treating it as UNORM;
-/// without this, CE normals point into unrelated octants and look inverted.
 impl SkeletalMesh {
     /// Parse the highest LOD from a `USkeletalMesh` export body. `names` is
     /// the package name map (`FZenPackageHeader::name_map.copy_raw_names()`);
     /// `header_size` is `FZenPackageSummary::header_size` (export data start).
     pub fn from_package(package_bytes: &[u8], names: &[String], header_size: usize) -> Result<Self> {
         let (tail, anchor) = skeletal_mesh_tail(package_bytes, names, header_size)?;
-        let mut r = MeshReader::new(&tail, anchor, WHAT);
+        Self::read_render_data(&tail, anchor, names)
+    }
+
+    /// Read the `FReferenceSkeleton` at `anchor` in the export's native tail
+    /// and the highest LOD's render data after it.
+    fn read_render_data(tail: &[u8], anchor: usize, names: &[String]) -> Result<Self> {
+        let mut r = MeshReader::new(tail, anchor, WHAT);
 
         // FReferenceSkeleton: FMeshBoneInfo[], FTransform[] refpose, TMap.
         let nbones = r.count("bone count")?;
@@ -358,18 +361,14 @@ fn decode_influences(
     for i in 0..maxinfl {
         let idx_off = base.saturating_add(i.saturating_mul(idx_bytes));
         let wt_off = base.saturating_add(maxinfl.saturating_mul(idx_bytes)).saturating_add(i.saturating_mul(wt_bytes));
-        if wt_off.saturating_add(wt_bytes) > sw.len() || idx_off.saturating_add(idx_bytes) > sw.len() {
-            break;
-        }
-        let local = if idx_bytes == 2 {
-            u16::from_le_bytes([sw[idx_off], sw[idx_off + 1]])
-        } else {
-            sw[idx_off] as u16
-        };
+        let local = if idx_bytes == 2 { slice::u16_at(sw, idx_off, Endian::Le) } else { slice::u8_at(sw, idx_off).map(u16::from) };
         let raw_w = if wt_bytes == 2 {
-            u16::from_le_bytes([sw[wt_off], sw[wt_off + 1]]) as f32 / 65535.0
+            slice::u16_at(sw, wt_off, Endian::Le).map(|w| w as f32 / 65535.0)
         } else {
-            sw[wt_off] as f32 / 255.0
+            slice::u8_at(sw, wt_off).map(|w| w as f32 / 255.0)
+        };
+        let (Ok(local), Ok(raw_w)) = (local, raw_w) else {
+            break;
         };
         if raw_w <= 0.0 {
             continue;
@@ -403,5 +402,73 @@ mod tests {
         let r = MeshReader::new(&[0u8; 8], 0, WHAT);
         assert!(r.fits(usize::MAX, 2).is_err());
         assert!(r.fits(4, 2).is_ok());
+    }
+
+    /// A one-bone, one-triangle LOD in the layout `read_render_data` reads,
+    /// from the reference skeleton to the skin weights.
+    fn one_triangle_render_data() -> Vec<u8> {
+        let mut b = Vec::new();
+        let i32s = |b: &mut Vec<u8>, words: &[i32]| words.iter().for_each(|w| b.extend(w.to_le_bytes()));
+        let f32s = |b: &mut Vec<u8>, words: &[f32]| words.iter().for_each(|w| b.extend(w.to_le_bytes()));
+        // FReferenceSkeleton: one bone, one float FTransform, a one-entry map.
+        i32s(&mut b, &[1, 0, 0, -1, 1]);
+        f32s(&mut b, &[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 1.0, 1.0, 1.0]);
+        i32s(&mut b, &[1, 0, 0, 0]);
+        // bCooked, NumLODs, then LOD 0: strip flags, not cooked out, inlined,
+        // no required bones. (One would put the section count, 1, eighty
+        // bytes past the pose, where the reader would take the pose's
+        // transforms for double-precision ones.)
+        i32s(&mut b, &[0, 1]);
+        b.extend([0, 0]);
+        i32s(&mut b, &[0, 1, 0]);
+        // One section: rigid class (no duplicated-vertex arrays), material 0,
+        // one triangle over vertices 0..3, a one-slot bone map.
+        i32s(&mut b, &[1]);
+        b.extend([0, 1, 0, 0]);
+        i32s(&mut b, &[0, 1, 0]);
+        b.push(0);
+        i32s(&mut b, &[0, 0, 0, 0, 1]);
+        b.extend([0, 0]);
+        i32s(&mut b, &[3, 1]);
+        b.extend([0; 2 + 20]);
+        i32s(&mut b, &[0]);
+        // No active bones, buffer size, then the streamed data: 16-bit indices.
+        i32s(&mut b, &[0, 0]);
+        b.extend([0, 0, 2]);
+        i32s(&mut b, &[2, 3]);
+        [0u16, 1, 2].iter().for_each(|i| b.extend(i.to_le_bytes()));
+        // Positions.
+        i32s(&mut b, &[12, 3, 12, 3]);
+        f32s(&mut b, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        // Tangents (two packed normals each) and half-float UVs.
+        b.extend([0, 0]);
+        i32s(&mut b, &[1, 3, 0, 0, 8, 3]);
+        b.extend([0, 0, 0, 0, 0, 0, 0x7f, 0].repeat(3));
+        i32s(&mut b, &[4, 3]);
+        b.extend([0u8; 12]);
+        // Skin weights: one 8-bit influence per vertex, fully weighted.
+        b.extend([0, 0]);
+        i32s(&mut b, &[0, 1, 1, 3, 0, 0, 2, 3]);
+        b.extend([0, 255].repeat(3));
+        b
+    }
+
+    #[test]
+    fn a_skeletal_lod_cut_short_at_any_length_is_an_error_not_a_panic() {
+        let names = ["root".to_owned()];
+        let data = one_triangle_render_data();
+        let mesh = SkeletalMesh::read_render_data(&data, 0, &names).expect("the whole LOD reads");
+        assert_eq!(mesh.bones.len(), 1);
+        assert_eq!(mesh.bones[0].name, "root");
+        assert_eq!(mesh.bones[0].rest_translation, [1.0, 2.0, 3.0]);
+        assert_eq!(mesh.indices, [0, 1, 2]);
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.vertices[1].position, [1.0, 0.0, 0.0]);
+        assert!(mesh.vertices[0].normal[2] > 0.999, "{:?}", mesh.vertices[0].normal);
+        assert_eq!(mesh.vertices[2].influences.len(), 1);
+        assert_eq!(mesh.vertices[2].influences[0].weight, 1.0);
+        for len in 0..data.len() {
+            assert!(SkeletalMesh::read_render_data(&data[..len], 0, &names).is_err(), "cut at {len}");
+        }
     }
 }
