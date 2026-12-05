@@ -184,7 +184,7 @@ pub(super) fn read_pieces(
             TailPiece::SceneBounds => {
                 TailValue::SceneBounds(if scene_component_writes_bounds(block) {
                     Some(if r.u32()? != 0 {
-                        Some(r.take(56)?.try_into().expect("56 bytes"))
+                        Some(r.array::<56>()?)
                     } else {
                         None
                     })

@@ -270,8 +270,8 @@ impl StaticMeshLod {
             } else {
                 StaticMeshLodBuffers::Streamed {
                     bulk_index: r.i32()?,
-                    depth_only_and_flags: r.take(8)?.try_into().expect("8 bytes"),
-                    buffer_metadata: r.take(72)?.try_into().expect("72 bytes"),
+                    depth_only_and_flags: r.array::<8>()?,
+                    buffer_metadata: r.array::<72>()?,
                 }
             };
             Some(StaticMeshLodRender {
@@ -592,7 +592,7 @@ impl StaticMeshTail {
                                 )?
                             };
                             (0..n)
-                                .map(|_| Ok(r.take(40)?.try_into().expect("40 bytes")))
+                                .map(|_| r.array::<40>())
                                 .collect()
                         })
                         .transpose()?;

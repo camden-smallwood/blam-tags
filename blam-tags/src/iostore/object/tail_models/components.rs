@@ -77,7 +77,7 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
     let class_strip = r.u8()?;
     // Bit 1 = audio/visual data stripped.
     let map_build_data = if global_strip & 2 == 0 {
-        Some(r.take(32)?.try_into().expect("32 bytes"))
+        Some(r.array::<32>()?)
     } else {
         None
     };
@@ -211,7 +211,7 @@ impl SceneComponentChainTail {
             read_vec(r, "UCSModifiedProperties", n)?;
         let bounds = if scene_component_writes_bounds(block) {
             Some(if r.u32()? != 0 {
-                Some(r.take(56)?.try_into().expect("56 bytes"))
+                Some(r.array::<56>()?)
             } else {
                 None
             })
@@ -314,9 +314,7 @@ impl InstancedStaticMeshComponentTail {
         let instances = if r.u32()? != 0 {
             Some(InstanceBuffers {
                 transforms: TypedBulkArray::read(r, "PerInstanceSMData", 128, read_matrix)?,
-                custom_data: TypedBulkArray::read(r, "PerInstanceSMCustomData", 4, |b| {
-                    f32::from_le_bytes(b.try_into().expect("4 bytes"))
-                })?,
+                custom_data: TypedBulkArray::read(r, "PerInstanceSMCustomData", 4, |c| c.f32())?,
             })
         } else {
             None
@@ -386,20 +384,21 @@ pub struct ClusterNode {
 impl ClusterNode {
     pub const SIZE: i32 = 64;
 
-    fn read(b: &[u8]) -> Self {
-        let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"));
-        let i = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"));
-        let v = |o: usize| [f(o), f(o + 4), f(o + 8)];
-        ClusterNode {
-            bound_min: v(0),
-            first_child: i(12),
-            bound_max: v(16),
-            last_child: i(28),
-            first_instance: i(32),
-            last_instance: i(36),
-            min_instance_scale: v(40),
-            max_instance_scale: v(52),
+    /// The node's fields in order (fields are evaluated as written).
+    fn read(c: &mut crate::io::slice::Cursor<'_>) -> Result<Self, crate::io::slice::OutOfBounds> {
+        fn v(c: &mut crate::io::slice::Cursor<'_>) -> Result<[f32; 3], crate::io::slice::OutOfBounds> {
+            Ok([c.f32()?, c.f32()?, c.f32()?])
         }
+        Ok(ClusterNode {
+            bound_min: v(c)?,
+            first_child: c.i32()?,
+            bound_max: v(c)?,
+            last_child: c.i32()?,
+            first_instance: c.i32()?,
+            last_instance: c.i32()?,
+            min_instance_scale: v(c)?,
+            max_instance_scale: v(c)?,
+        })
     }
 
     fn write(&self) -> Vec<u8> {

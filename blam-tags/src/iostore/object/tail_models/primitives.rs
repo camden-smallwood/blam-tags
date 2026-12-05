@@ -1,6 +1,8 @@
 //! Array and matrix readers and writers the tail models share.
 
 use super::*;
+use crate::io::Endian;
+use crate::io::slice::{self, Cursor, OutOfBounds};
 
 /// A `TArray` written with `BulkSerialize` whose element type is *known*, so it
 /// decodes into values instead of a span.
@@ -17,26 +19,33 @@ pub struct TypedBulkArray<T> {
 }
 
 impl<T> TypedBulkArray<T> {
-    /// Read `count × element_size` bytes, decoding each element with `f`.
+    /// Read `count × element_size` bytes, decoding each element with `f` from
+    /// a cursor over that element's bytes alone.
     ///
     /// `expect` is the element width the decoder produces. A mismatch is an
     /// error rather than a fallback: the stream is self-describing here, so a
     /// different width means the element is not what this model thinks it is,
     /// and decoding it anyway would silently produce wrong values.
-    pub(super) fn read(r: &mut Reader, what: &str, expect: i32, f: impl Fn(&[u8]) -> T) -> Result<Self> {
+    pub(super) fn read(
+        r: &mut Reader,
+        what: &str,
+        expect: i32,
+        f: impl Fn(&mut Cursor<'_>) -> Result<T, OutOfBounds>,
+    ) -> Result<Self> {
         let at = r.o;
-        let element_size = crate::io::slice::i32_at(r.b, at, crate::io::Endian::Le).unwrap_or(0);
+        let element_size = slice::i32_at(r.b, at, Endian::Le).unwrap_or(0);
         let count = read_bulk_array(r, what)?;
         if count > 0 && element_size != expect {
             bail!("{what} has {count} elements of {element_size} bytes, expected {expect}");
         }
         let start = at + 8;
+        let size = element_size.max(0) as usize;
         let items = (0..count)
             .map(|i| {
-                let o = start + i * element_size.max(0) as usize;
-                f(&r.b[o..o + element_size.max(0) as usize])
+                let element = slice::bytes(r.b, start + i * size, size)?;
+                Ok(f(&mut Cursor::new(element, 0, Endian::Le))?)
             })
-            .collect();
+            .collect::<Result<Vec<T>>>()?;
         Ok(TypedBulkArray {
             element_size,
             items,
@@ -67,12 +76,12 @@ impl<T> TypedBulkArray<T> {
 /// every cooked component in the corpus declares.
 pub type InstanceTransform = [f64; 16];
 
-pub(super) fn read_matrix(b: &[u8]) -> InstanceTransform {
+pub(super) fn read_matrix(c: &mut Cursor<'_>) -> Result<InstanceTransform, OutOfBounds> {
     let mut m = [0f64; 16];
-    for (i, s) in m.iter_mut().enumerate() {
-        *s = f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+    for s in &mut m {
+        *s = c.f64()?;
     }
-    m
+    Ok(m)
 }
 
 pub(super) fn write_matrix(m: &InstanceTransform) -> Vec<u8> {

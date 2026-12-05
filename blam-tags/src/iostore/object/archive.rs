@@ -97,6 +97,10 @@ impl<'a> Reader<'a> {
         self.o += n;
         Ok(s)
     }
+    /// The next `N` bytes, as an array.
+    pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.scalar(N, |b, o, _| slice::bytes_at(b, o))
+    }
     /// The `size`-byte little-endian scalar at the position, read by `read`.
     #[inline]
     fn scalar<T>(&mut self, size: usize, read: fn(&[u8], usize, Endian) -> Result<T, OutOfBounds>) -> Result<T> {
