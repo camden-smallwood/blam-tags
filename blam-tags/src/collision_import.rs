@@ -14,6 +14,8 @@
 //!   unaligned sign-extended 24-bit children, and the shared s15+bit15
 //!   encoding used by surface planes, bsp2d children and bsp2d
 //!   references.
+//!   [`collision_codec`](crate::collision_codec) holds them, shared with the
+//!   verifier.
 //!
 //! # What is deliberately not reproduced
 //!
@@ -68,9 +70,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+use crate::collision_codec::{
+    flag_ref, pack_node3d, pack_s15, plane2d_from_line, projection_of, projection_row, ref_index,
+};
 use crate::jms::JmsFile;
 use crate::jms_split::{material_base_name, material_symbol_flags, MaterialLabel};
-use crate::math::{RealPlane3d, RealPoint3d, RealQuaternion, RealVector3d};
+use crate::math::{RealPlane2d, RealPlane3d, RealPoint3d, RealQuaternion, RealVector3d};
 use crate::tag_writer::{node_links, set_required, string_id, try_set};
 use crate::weld::{weld, WeldInput, WeldTolerances, WeldVertex};
 use crate::{TagFieldData, TagFile};
@@ -323,10 +328,10 @@ struct Leaf {
 
 #[derive(Debug, Clone, Copy)]
 struct Node2d {
-    /// `[i, j, d]` in the tag's form: the line `n·q − d = 0`, a point going
-    /// right when `n·q − d >= 0`. The builder classifies with `n·q + d`, so
-    /// this holds its constant negated.
-    plane: [f32; 3],
+    /// The tag's form, the line `n·q − d = 0` with a point going right when
+    /// `n·q − d >= 0` (see [`crate::collision_codec`]). The builder
+    /// classifies with `n·q + d`, so this holds its constant negated.
+    plane: RealPlane2d,
     left: i32,       // >= 0 node, < 0 a surface as `flag_ref(surface)`
     right: i32,
 }
@@ -1161,20 +1166,6 @@ fn build_tree_with(
     Ok(())
 }
 
-/// Flag a reference as a leaf or a surface rather than a node.
-///
-/// The format's convention: bit 31 in memory, which becomes bit 23 inside
-/// a packed `bsp3d_node` child and bit 15 through the s15 transport. The
-/// low bits stay a plain index — this is **not** a bitwise complement.
-fn flag_ref(index: usize) -> i32 {
-    ((index as u32) | 0x8000_0000) as i32
-}
-
-/// The index inside a flagged reference.
-fn ref_index(encoded: i32) -> usize {
-    (encoded as u32 & 0x7FFF_FFFF) as usize
-}
-
 /// Returns an encoded child: `>= 0` a node index, `< 0` a flagged leaf.
 fn recurse(
     bsp: &mut Bsp,
@@ -1714,8 +1705,7 @@ fn assign_surfaces_to_leaves(bsp: &mut Bsp) -> R<()> {
         let mut count = 0u32;
         for ((plane, flipped), list) in by_plane {
             let (n, _) = plane_of(bsp, plane);
-            let axis = dominant_axis(n);
-            let sign = (n[axis] > 0.0) != flipped;
+            let (axis, sign) = projection_of(n, flipped);
             // Coplanar surfaces that overlap cannot share one 2D tree —
             // a leaf of that tree names a single surface. They can have
             // one tree each, so keep emitting references for whatever
@@ -1761,29 +1751,6 @@ fn assign_surfaces_to_leaves(bsp: &mut Bsp) -> R<()> {
     Ok(())
 }
 
-pub(crate) fn dominant_axis(n: V3) -> usize {
-    let a = [n[0].abs(), n[1].abs(), n[2].abs()];
-    if a[0] >= a[1] && a[0] >= a[2] {
-        0
-    } else if a[1] >= a[2] {
-        1
-    } else {
-        2
-    }
-}
-
-/// The projection table: `(u, v, discarded)` per (axis, sign). The swap
-/// between the two sign rows keeps the 2D winding consistent when the
-/// plane faces the negative direction.
-pub(crate) const PROJECTION: [[usize; 3]; 6] = [
-    [2, 1, 0], // axis 0, sign 0
-    [1, 2, 0], // axis 0, sign 1
-    [0, 2, 1], // axis 1, sign 0
-    [2, 0, 1], // axis 1, sign 1
-    [1, 0, 2], // axis 2, sign 0
-    [0, 1, 2], // axis 2, sign 1
-];
-
 /// Twice the signed area of a 2D polygon, by the shoelace formula. Used
 /// only to pick the least damaging surface to drop.
 fn area2(poly: &[[f64; 2]]) -> f64 {
@@ -1797,7 +1764,7 @@ fn area2(poly: &[[f64; 2]]) -> f64 {
 }
 
 fn project(p: V3, axis: usize, sign: bool) -> [f64; 2] {
-    let t = PROJECTION[2 * axis + usize::from(sign)];
+    let t = projection_row(axis, sign);
     [p[t[0]], p[t[1]]]
 }
 
@@ -2056,7 +2023,7 @@ fn build_bsp2d(
     }
 
     let index = bsp.bsp2d_nodes.len();
-    bsp.bsp2d_nodes.push(Node2d { plane: [0.0; 3], left: 0, right: 0 });
+    bsp.bsp2d_nodes.push(Node2d { plane: RealPlane2d::default(), left: 0, right: 0 });
     let l = build_bsp2d(bsp, axis, sign, &left, leftover);
     let r = build_bsp2d(bsp, axis, sign, &right, leftover);
     // The builder's lines are `n·q + d = 0`; the game reads a 2D plane as
@@ -2069,7 +2036,7 @@ fn build_bsp2d(
     // projection lands on the surface it started from 20,122 times; no other
     // combination of sign, child order and projection gets past 9,699.
     bsp.bsp2d_nodes[index] = Node2d {
-        plane: [plane[0] as f32, plane[1] as f32, -plane[2] as f32],
+        plane: plane2d_from_line([plane[0], plane[1]], plane[2]),
         left: l,
         right: r,
     };
@@ -2104,49 +2071,6 @@ fn depth_of(bsp: &Bsp, node: i32) -> usize {
     }
     let n = bsp.nodes3d[node as usize];
     1 + depth_of(bsp, n.back).max(depth_of(bsp, n.front))
-}
-
-// -------------------------------------------------------------- packing
-
-/// The shared s15 + bit15 transport. `-1` is "none"; bit 15 carries the
-/// per-field flag and maps to bit 31 on the way back out.
-fn pack_s15(v: i32) -> i16 {
-    if v == -1 {
-        return -1i16; // 0xFFFF
-    }
-    // Past fifteen bits the mask would alias another index (or, flagged,
-    // the 0xFFFF sentinel); the builders refuse such BSPs before writing.
-    debug_assert!((v as u32 & 0x7FFF_FFFF) <= 0x7FFF, "{v:#x} does not fit fifteen bits");
-    debug_assert!(v != flag_ref(0x7FFF), "a flagged 0x7FFF is the 0xFFFF sentinel");
-    let u = (v as u32) & 0x7FFF;
-    let flag = if v < 0 { 0x8000u32 } else { 0 };
-    (u | flag) as u16 as i16
-}
-
-/// A 24-bit child inside the packed `bsp3d_node`. `-1` is the "no child"
-/// sentinel `0xFFFFFF`; a leaf sets bit 23.
-fn pack_child24(c: i32) -> u64 {
-    // `-1` is the format's "no child", and it has to be tested before the
-    // flag bit — `flag_ref(0)` is `0x80000000`, which is a perfectly
-    // ordinary flagged leaf and must not be mistaken for absence.
-    if c == -1 {
-        return 0xFF_FFFF;
-    }
-    if c < 0 {
-        // A flagged leaf: keep the index, move the flag from bit 31 to
-        // bit 23 where this field carries it.
-        let leaf = (c as u32) & 0x7FFF_FFFF;
-        return ((leaf & 0x7F_FFFF) | 0x80_0000) as u64;
-    }
-    (c as u32 & 0xFF_FFFF) as u64
-}
-
-/// Plane in bits 0..15, back child in 16..39, front child in 40..63.
-fn pack_node3d(n: &Node3d) -> i64 {
-    let plane = (n.plane as u64) & 0xFFFF;
-    let back = pack_child24(n.back) << 16;
-    let front = pack_child24(n.front) << 40;
-    (plane | back | front) as i64
 }
 
 // -------------------------------------------------------------- writing
@@ -2982,7 +2906,7 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
         for n in &bsp.nodes3d {
             let i = b.add_element();
             let mut e = b.element_mut(i).expect("just added");
-            set_required(&mut e, "node data designator", TagFieldData::Int64Integer(pack_node3d(n)))?;
+            set_required(&mut e, "node data designator", TagFieldData::Int64Integer(pack_node3d(n.plane, n.back, n.front)))?;
         }
         Ok(())
     })?;
@@ -3020,15 +2944,7 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
         for n in &bsp.bsp2d_nodes {
             let i = b.add_element();
             let mut e = b.element_mut(i).expect("just added");
-            set_required(
-                &mut e,
-                "plane",
-                TagFieldData::RealPlane2d(crate::math::RealPlane2d {
-                    i: n.plane[0],
-                    j: n.plane[1],
-                    d: n.plane[2],
-                }),
-            )?;
+            set_required(&mut e, "plane", TagFieldData::RealPlane2d(n.plane))?;
             set_required(&mut e, "left child", TagFieldData::ShortInteger(pack_s15(n.left)))?;
             set_required(&mut e, "right child", TagFieldData::ShortInteger(pack_s15(n.right)))?;
         }
@@ -3130,51 +3046,6 @@ mod tests {
     }
 
     #[test]
-    fn s15_round_trips_including_the_flag_and_the_sentinel() {
-        let unpack = |s: i16| -> i32 {
-            let u = s as u16;
-            if u == 0xFFFF {
-                return -1;
-            }
-            let idx = (u & 0x7FFF) as i32;
-            if u & 0x8000 != 0 { (idx as u32 | 0x8000_0000) as i32 } else { idx }
-        };
-        assert_eq!(unpack(pack_s15(-1)), -1, "the none sentinel");
-        for v in [0i32, 1, 100, 0x7FFE] {
-            assert_eq!(unpack(pack_s15(v)), v, "plain index {v}");
-        }
-        // A flagged value: bit 31 set on the way in, bit 15 on the wire.
-        for idx in [0u32, 5, 0x7FFE] {
-            let flagged = (idx | 0x8000_0000) as i32;
-            let packed = pack_s15(flagged);
-            assert!(packed as u16 & 0x8000 != 0, "flag must survive");
-            assert_eq!(unpack(packed), flagged);
-        }
-    }
-
-    #[test]
-    fn a_bsp3d_node_packs_plane_and_two_children() {
-        let n = Node3d { plane: 0x1234, back: 7, front: flag_ref(3) };
-        let w = pack_node3d(&n) as u64;
-        assert_eq!(w & 0xFFFF, 0x1234, "plane in bits 0..15");
-        assert_eq!((w >> 16) & 0xFF_FFFF, 7, "back child in 16..39");
-        // A leaf sets bit 23.
-        let front = (w >> 40) & 0xFF_FFFF;
-        assert_eq!(front & 0x80_0000, 0x80_0000, "leaf flag on bit 23");
-        assert_eq!(front & 0x7F_FFFF, 3, "leaf index below it");
-    }
-
-    #[test]
-    fn the_no_child_sentinel_is_all_ones_and_leaf_zero_is_not() {
-        assert_eq!(pack_child24(-1), 0xFF_FFFF, "-1 is the absence sentinel");
-        // `flag_ref(0)` is `0x80000000`, which is a real flagged leaf.
-        // Testing absence with a sign check instead of `== -1` would
-        // silently turn leaf 0 into "no child".
-        assert_eq!(pack_child24(flag_ref(0)), 0x80_0000, "leaf 0 is a leaf, not absence");
-        assert_eq!(pack_child24(flag_ref(5)), 0x80_0005);
-    }
-
-    #[test]
     fn clipping_a_square_by_a_plane_through_it_halves_it() {
         let sq = vec![
             [0.0, 0.0, 0.0],
@@ -3192,19 +3063,6 @@ mod tests {
         }
         for p in &back {
             assert!(p[0] <= 1.0 + 1e-9, "back half must be x <= 1: {p:?}");
-        }
-    }
-
-    #[test]
-    fn the_projection_table_discards_the_dominant_axis() {
-        for axis in 0..3 {
-            for sign in [false, true] {
-                let t = PROJECTION[2 * axis + usize::from(sign)];
-                assert_eq!(t[2], axis, "the discarded axis is the dominant one");
-                let mut seen = [t[0], t[1], t[2]];
-                seen.sort_unstable();
-                assert_eq!(seen, [0, 1, 2], "a permutation of the three axes");
-            }
         }
     }
 
@@ -3250,7 +3108,7 @@ mod tests {
     #[test]
     fn more_bsp2d_nodes_than_fifteen_bits_is_too_large() {
         let mut bsp = Bsp::default();
-        let node = Node2d { plane: [1.0, 0.0, 0.0], left: -1, right: -1 };
+        let node = Node2d { plane: RealPlane2d { i: 1.0, j: 0.0, d: 0.0 }, left: -1, right: -1 };
         bsp.bsp2d_nodes = vec![node; 0x7FFF];
         assert!(check_bsp2d_limits(&bsp).is_ok());
         bsp.bsp2d_nodes.push(node);
@@ -3268,7 +3126,7 @@ mod tests {
     #[test]
     fn a_leaf_reads_the_surfaces_under_its_bsp2d_child_by_their_flagged_index() {
         let mut bsp = Bsp::default();
-        bsp.bsp2d_nodes.push(Node2d { plane: [1.0, 0.0, 0.0], left: flag_ref(2), right: flag_ref(5) });
+        bsp.bsp2d_nodes.push(Node2d { plane: RealPlane2d { i: 1.0, j: 0.0, d: 0.0 }, left: flag_ref(2), right: flag_ref(5) });
         let mut out = Vec::new();
         bsp2d_surfaces(&bsp, 0, &mut out);
         out.sort_unstable();
@@ -3278,12 +3136,6 @@ mod tests {
         assert_eq!(out, [7]);
     }
 
-    #[test]
-    fn the_dominant_axis_is_the_largest_component() {
-        assert_eq!(dominant_axis([1.0, 0.0, 0.0]), 0);
-        assert_eq!(dominant_axis([0.0, -1.0, 0.0]), 1);
-        assert_eq!(dominant_axis([0.1, 0.2, -0.9]), 2);
-    }
 }
 
 #[cfg(test)]
@@ -3407,16 +3259,7 @@ mod build_tests {
 #[cfg(test)]
 mod pack_tests {
     use super::*;
-
-    fn unpack_child(v: u32) -> i32 {
-        if v == 0xFF_FFFF {
-            return -1;
-        }
-        if v & 0x80_0000 != 0 {
-            return ((v & 0x7F_FFFF) | 0x8000_0000) as i32;
-        }
-        v as i32
-    }
+    use crate::collision_codec::unpack_node3d;
 
     /// Pack every node of a real tree and read it back: each node's plane
     /// and both children survive the 24-bit packing, so a descent over the
@@ -3427,23 +3270,11 @@ mod pack_tests {
         let mut bsp = super::build_tests::box_bsp();
         build_tree(&mut bsp, MAX_DEPTH).expect("tree");
 
-        let packed: Vec<(i32, i32, i32)> = bsp
-            .nodes3d
-            .iter()
-            .map(|n| {
-                let w = pack_node3d(n) as u64;
-                (
-                    (w & 0xFFFF) as i32,
-                    unpack_child(((w >> 16) & 0xFF_FFFF) as u32),
-                    unpack_child(((w >> 40) & 0xFF_FFFF) as u32),
-                )
-            })
-            .collect();
-
         for (i, n) in bsp.nodes3d.iter().enumerate() {
-            assert_eq!(packed[i].0, n.plane as i32, "node {i} plane");
-            assert_eq!(packed[i].1, n.back, "node {i} back child");
-            assert_eq!(packed[i].2, n.front, "node {i} front child");
+            let (plane, back, front) = unpack_node3d(pack_node3d(n.plane, n.back, n.front));
+            assert_eq!(plane, n.plane, "node {i} plane");
+            assert_eq!(back, n.back, "node {i} back child");
+            assert_eq!(front, n.front, "node {i} front child");
         }
     }
 }

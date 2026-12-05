@@ -77,6 +77,7 @@ pub mod layout;
 pub mod schema;
 pub mod schema_compare;
 pub mod schema_compat;
+pub mod collision_codec;
 pub mod collision_import;
 pub mod collision_verify;
 pub mod prt;

@@ -479,7 +479,7 @@ fn check_one_bsp(
 /// shipped H3 collision models: 2 of 20,124 surfaces misroute (degenerate
 /// slivers), and no other sign, child order or projection gets past 9,699.
 pub fn bsp2d_misroutes(bsp: &crate::TagStruct<'_>) -> Option<(usize, usize)> {
-    use crate::collision_import::{dominant_axis, PROJECTION};
+    use crate::collision_codec::{dominant_axis, PROJECTION};
     let d = decode(bsp)?;
     let blk = |n: &str| bsp.field(n).and_then(|f| f.as_block());
     let s15 = |v: i128| -> i32 {
