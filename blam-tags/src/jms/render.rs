@@ -172,10 +172,11 @@ fn build_geometry(
 /// placement's `node_index` — since the runtime engine attaches the
 /// instance to that bone rather than the original mesh's skin weights.
 ///
-/// Material naming: the baked copies go in one cell,
-/// `(slot) <permutation> <region>` with
-/// [`crate::geometry::INSTANCE_MESH_CELL`], one material per shader (the
-/// shader inherited from the subpart's `parts[].render method index`). A
+/// Material naming: a baked copy goes in its placement's cell, `(slot)
+/// <permutation> <region>` with the cell
+/// [`crate::geometry::instance_placement_cells`] recovers (`(slot)` alone
+/// for a region-less model), one material per (shader, cell) (the shader
+/// inherited from the subpart's `parts[].render method index`). A
 /// material line is `(slot) [lN] permutation region` to every reader, tool's
 /// included (`sub_14010FE80`), so a `(slot) <placement name>` label read as
 /// permutation = the placement name in region `default`: every placement
@@ -227,8 +228,10 @@ fn append_instance_geometry(
     let subparts = mesh.field("subparts").and_then(|f| f.as_block())
         .ok_or(JmsError::MissingField("meshes[i]/subparts"))?;
 
+    let cells = crate::geometry::instance_placement_cells(root, placements.len());
     for ii in 0..placements.len() {
         let placement = placements.element(ii).unwrap();
+        let cell = cells[ii].as_str();
         let node_index = placement.read_int_any("node_index").map(|v| v as i16).unwrap_or(-1);
         let scale = placement.read_real("scale").unwrap_or(1.0);
         let forward = placement.read_vec3("forward");
@@ -262,16 +265,15 @@ fn append_instance_geometry(
         } else { "default".to_owned() };
 
         let in_cell = |m: &JmsMaterial| {
-            m.material_name.split_once(") ").is_some_and(|(_, cell)| cell == crate::geometry::INSTANCE_MESH_CELL)
+            m.material_name.split_once(')').is_some_and(|(_, rest)| rest.trim() == cell)
         };
         let material_index = match materials.iter().position(|m| m.name == shader_name && in_cell(m)) {
             Some(index) => index as i32,
             None => {
                 let slot = materials.len() + 1;
-                materials.push(JmsMaterial {
-                    name: shader_name,
-                    material_name: format!("({slot}) {}", crate::geometry::INSTANCE_MESH_CELL),
-                });
+                let material_name =
+                    if cell.is_empty() { format!("({slot})") } else { format!("({slot}) {cell}") };
+                materials.push(JmsMaterial { name: shader_name, material_name });
                 (materials.len() - 1) as i32
             }
         };
