@@ -114,6 +114,7 @@ pub fn run(
     let mut written = 0usize;
     let mut failed = 0usize;
     let mut refused = 0usize;
+    let mut without_bytes = 0usize;
 
     for file in &files {
         let (idx, path, zipped) = (file.index, &file.path, file.zipped);
@@ -142,6 +143,18 @@ pub fn run(
         };
         let Some(root) = dest_root.as_ref() else { continue };
         let target = root.join(&rel);
+        // Reach's shipped characters keep the path and size but strip the
+        // data: there is nothing to extract, and zlib would only call it an
+        // incomplete stream.
+        if file.stores_no_bytes() {
+            without_bytes += 1;
+            eprintln!(
+                "  [{idx:>3}] {path}: {} ({} bytes recorded)",
+                blam_tags::import_info::NO_BYTES,
+                file.size,
+            );
+            continue;
+        }
 
         match file.write_to(&target) {
             Ok(decompressed_size) => {
@@ -162,11 +175,12 @@ pub fn run(
     }
 
     println!(
-        "{} files: {} written, {} failed, {} refused; {} bytes compressed → {} bytes decompressed",
+        "{} files: {} written, {} failed, {} refused, {} stored no bytes; {} bytes compressed → {} bytes decompressed",
         files.len(),
         written,
         failed,
         refused,
+        without_bytes,
         total_compressed,
         total_decompressed,
     );

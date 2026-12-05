@@ -18,13 +18,13 @@ const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageRefe
 /// the user never edited a reference in. Proving the no-op case reproduces
 /// the cook exactly is what separates "rebuilt" from "rearranged".
 ///
-///   CE_PAKS=/path/to/Meteorite/Content/Paks \
+///   BLAM_TEST_CE_PAKS=/path/to/Meteorite/Content/Paks \
 ///     cargo test --features iostore imports::corpus -- --ignored --nocapture
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn rederiving_the_import_arrays_reproduces_every_shipped_tag() {
-    let Ok(root) = std::env::var("CE_PAKS") else {
-        panic!("set CE_PAKS to the game's Content/Paks");
+    let Ok(root) = std::env::var("BLAM_TEST_CE_PAKS") else {
+        panic!("set BLAM_TEST_CE_PAKS to the game's Content/Paks");
     };
     let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
         .expect("read paks dir")

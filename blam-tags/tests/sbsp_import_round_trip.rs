@@ -227,10 +227,10 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                 }
             }
 
-        // A cluster mesh over 65,535 indices cannot be addressed by one
-        // mesh's index block, and splitting it is the importer's job for
-        // another day — those are refused rather than mangled, so skip
-        // them here rather than count a refusal as a failure. Any other
+        // A section over tool's vertex cap, or over the 65,535 indices one
+        // mesh's index block addresses, is refused as tool refuses it (tool
+        // never splits a section), so skip those here rather than count a
+        // refusal as a failure. Any other
         // refusal is a failure.
         let (built, report) = match blam_tags::sbsp_import::structure_bsp_from_ass(&source, &schema)
         {

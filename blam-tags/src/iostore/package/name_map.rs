@@ -421,15 +421,15 @@ mod corpus {
     /// silently dropped or reordered entries would leave a package that parses
     /// and resolves the wrong strings.
     ///
-    ///   CE_PAKS=/path/to/Meteorite/Content/Paks \
+    ///   BLAM_TEST_CE_PAKS=/path/to/Meteorite/Content/Paks \
     ///     cargo test --features iostore name_map::corpus -- --ignored --nocapture
     #[test]
-    #[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+    #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
     fn a_renamed_entry_survives_a_package_round_trip_on_every_shipped_tag() {
         const PROBE: &str = "BaboonRenameProbe";
 
-        let Ok(root) = std::env::var("CE_PAKS") else {
-            panic!("set CE_PAKS to the game's Content/Paks");
+        let Ok(root) = std::env::var("BLAM_TEST_CE_PAKS") else {
+            panic!("set BLAM_TEST_CE_PAKS to the game's Content/Paks");
         };
         let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
             .expect("read paks dir")

@@ -41,12 +41,55 @@ pub(crate) const SCALE: f32 = 100.0;
 /// The inverse: JMS / ASS centimeters → world units, for the importers.
 pub const JMS_TO_WORLD: f32 = 1.0 / SCALE;
 
-/// The `"<permutation> <region>"` cell the exporters give a render model's
-/// instance mesh. No region or permutation names that mesh in the tag
-/// (`instance mesh index` is outside every region), so the cell it was
-/// authored in is lost; tool's material-name parser needs two tokens
-/// (`sub_14010FE80`), and `default default` is its legacy single-region cell.
+/// The `"<permutation> <region>"` stand-in cell the exporters give an
+/// instance placement whose cell the tag does not record (see
+/// [`instance_placement_cells`]): tool's material-name parser needs two
+/// tokens (`sub_14010FE80`), and `default default` is its legacy
+/// single-region cell.
 pub(crate) const INSTANCE_MESH_CELL: &str = "default default";
+
+/// The `"<permutation> <region>"` cell each of a render model's `count`
+/// instance placements was authored in, as the exporters write it on the
+/// placement's materials. From the comparison of 304 source ASS files with
+/// their tags:
+///
+/// - a model with no regions (decorators and the like) was authored with an
+///   empty cell, `""`;
+/// - otherwise placement `i` belongs to the one permutation whose `instance
+///   mask` has bit `i` set, when exactly one does and the bit is not set in
+///   every permutation (Reach and Halo 4 record this; Halo 3 and ODST leave
+///   every mask `0xFFFFFFFF`, and the high bits past the placements are set
+///   in every cell);
+/// - with no single such permutation the cell is not recoverable from the
+///   tag, and [`INSTANCE_MESH_CELL`] stands in.
+pub(crate) fn instance_placement_cells(root: &TagStruct<'_>, count: usize) -> Vec<String> {
+    let mut cells: Vec<(String, [u32; 4])> = Vec::new();
+    let regions = root.field_path("regions").and_then(|f| f.as_block());
+    for region in regions.iter().flat_map(|block| (0..block.len()).filter_map(|i| block.element(i))) {
+        let region_name = region.read_string_id("name").unwrap_or_default();
+        let Some(perms) = region.field("permutations").and_then(|f| f.as_block()) else { continue };
+        for perm in (0..perms.len()).filter_map(|i| perms.element(i)) {
+            let perm_name = perm.read_string_id("name").unwrap_or_default();
+            let mask = ["instance mask 0-31", "instance mask 32-63", "instance mask 64-95", "instance mask 96-127"]
+                .map(|word| perm.read_int_any(word).unwrap_or(0) as u32);
+            cells.push((format!("{perm_name} {region_name}"), mask));
+        }
+    }
+    let region_less = regions.is_none_or(|block| block.is_empty());
+    (0..count)
+        .map(|i| {
+            if region_less {
+                return String::new();
+            }
+            let set = |mask: &[u32; 4]| mask.get(i / 32).is_some_and(|word| word >> (i % 32) & 1 == 1);
+            let mut with_bit = cells.iter().filter(|(_, mask)| set(mask));
+            match (with_bit.next(), with_bit.next()) {
+                (Some((cell, _)), None) if cells.len() > 1 => cell.clone(),
+                _ => INSTANCE_MESH_CELL.to_owned(),
+            }
+        })
+        .collect()
+}
 
 //================================================================================
 // Per-mesh vertex limits
@@ -82,6 +125,14 @@ pub fn tool_section_vertex_limit(game: crate::game::GameId) -> Option<usize> {
 pub fn max_vertices_per_mesh(game: Option<crate::game::GameId>) -> usize {
     game.and_then(tool_section_vertex_limit)
         .map_or(FORMAT_MAX_VERTICES_PER_MESH, |limit| limit.min(FORMAT_MAX_VERTICES_PER_MESH))
+}
+
+/// Why a section is refused for its vertex count, in tool's words ("section
+/// '%s' has too many vertices (count=%d, max=%d)", `sub_14015E100`), shared
+/// by the render-model and structure importers. Tool never splits such a
+/// section; neither does blam-tags.
+pub fn section_vertex_cap_message(section: &str, vertices: usize, max: usize) -> String {
+    format!("section '{section}' has too many vertices (count={vertices}, max={max})")
 }
 
 /// The game a definition file belongs to, from the folder it sits in
@@ -571,6 +622,32 @@ pub(crate) fn write_floats<W: std::io::Write>(w: &mut W, values: &[f32]) -> std:
 
 #[cfg(test)]
 mod tests {
+
+    /// E04a-14: a placement's cell comes from the permutation whose instance
+    /// mask singles it out (Reach marine), is empty for a region-less model
+    /// (a Halo 3 decorator), and is the stand-in where every mask is set
+    /// (Halo 3 brute).
+    #[test]
+    fn instance_placement_cells_follow_the_masks() {
+        let cells_of = |var: &str, path: &str| {
+            let tags = crate::test_kits::kit_tags(var)?;
+            let tag = crate::TagFile::read(tags.join(path)).unwrap_or_else(|e| panic!("read {path}: {e}"));
+            let root = tag.root();
+            let count = root.field("instance placements").and_then(|f| f.as_block()).map_or(0, |b| b.len());
+            Some(super::instance_placement_cells(&root, count))
+        };
+        if let Some(cells) = cells_of("BLAM_TEST_HREK", "objects/characters/marine/marine.render_model") {
+            assert_eq!(cells.len(), 35);
+            assert_eq!(cells[0], "trooper_radio flair_backpack");
+            assert_eq!(cells[1], "trooper_light flair_backpack");
+        }
+        if let Some(cells) = cells_of("BLAM_TEST_H3EK", "levels/dlc/shared/decorators/antenna/antenna.render_model") {
+            assert!(!cells.is_empty() && cells.iter().all(String::is_empty), "{cells:?}");
+        }
+        if let Some(cells) = cells_of("BLAM_TEST_H3EK", "objects/characters/brute/brute.render_model") {
+            assert!(!cells.is_empty() && cells.iter().all(|c| c == super::INSTANCE_MESH_CELL), "{cells:?}");
+        }
+    }
 
     /// Tool's per-section vertex cap: 32,767 for Halo 3 and ODST, within the
     /// format's 65,535 for Reach, the format's for a game not read.

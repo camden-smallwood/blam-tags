@@ -51,11 +51,11 @@ fn has_non_empty_dependency_list(block: &crate::iostore::object::value::Property
 /// three, since a donor lacking one would pass that check whatever the
 /// writer did.
 ///
-///   CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
+///   BLAM_TEST_CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn a_new_tag_does_not_inherit_its_donors_bindings() {
-    let root = std::env::var("CE_PAKS").expect("set CE_PAKS");
+    let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS");
     let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
         .expect("read paks dir")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -221,9 +221,9 @@ fn a_new_tag_does_not_inherit_its_donors_bindings() {
 /// stripping orphaned it and the writer refused to ship the dangling
 /// reference. Copying a character's model could not be exported at all.
 ///
-///   CE_PAKS=... cargo test --features iostore a_copied_tag -- --ignored --nocapture
+///   BLAM_TEST_CE_PAKS=... cargo test --features iostore a_copied_tag -- --ignored --nocapture
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn a_copied_tag_keeps_its_own_bindings() {
     let archives = open_shipped_archives();
     let usmap = Usmap::meteorite().expect("bundled usmap");
@@ -395,10 +395,10 @@ fn a_copied_tag_keeps_its_own_bindings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Open every top-level `.utoc` under `CE_PAKS`, in the order the game
+/// Open every top-level `.utoc` under `BLAM_TEST_CE_PAKS`, in the order the game
 /// mounts them (patch version, then chunk number), not by file name.
 fn open_shipped_archives() -> Vec<IoStoreArchive> {
-    let root = std::env::var("CE_PAKS").expect("set CE_PAKS");
+    let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS");
     let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
         .expect("read paks dir")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -465,9 +465,9 @@ fn bare_donor(archives: &[IoStoreArchive], usmap: &Usmap) -> (Vec<u8>, Vec<u8>) 
 /// so the case that can tell destination from donor is
 /// `a_retarget_onto_a_generated_group_takes_that_groups_flags`.
 ///
-///   CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
+///   BLAM_TEST_CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn a_group_with_no_shipped_tag_can_still_be_created() {
     let archives = open_shipped_archives();
     let usmap = Usmap::meteorite().expect("bundled usmap");
@@ -553,9 +553,9 @@ fn a_group_with_no_shipped_tag_can_still_be_created() {
 /// case the `cinematic_scene` retarget cannot be, since its flags and the
 /// donor's are the same pair.
 ///
-///   CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
+///   BLAM_TEST_CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn a_retarget_onto_a_generated_group_takes_that_groups_flags() {
     let archives = open_shipped_archives();
     let usmap = Usmap::meteorite().expect("bundled usmap");
@@ -612,9 +612,9 @@ fn a_retarget_onto_a_generated_group_takes_that_groups_flags() {
 /// group_version | checksum | signature`, little-endian, so the `BLAM`
 /// signature reads as `MALB` in the raw bytes.
 ///
-///   CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
+///   BLAM_TEST_CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn the_shipped_tag_header_generation() {
     let archives = open_shipped_archives();
     let mut census: std::collections::BTreeMap<(i32, i32, u32), usize> = Default::default();
@@ -684,9 +684,9 @@ fn the_shipped_tag_header_generation() {
 /// CDO and flag pair exactly as the cooker wrote them (the writer's
 /// retargeting is checked separately).
 ///
-///   CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
+///   BLAM_TEST_CE_PAKS=... cargo test --features iostore new_package_corpus -- --ignored --nocapture
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn the_group_derivations_match_every_shipped_group() {
     let archives = open_shipped_archives();
     let mut checked = 0usize;

@@ -31,7 +31,7 @@ pub use parse::{parse_tag_reference, parse_tag_value, parse_value, ParseError};
 /// The `definitions/` folder of Halo 5 Guardians. Halo 5 reuses some group
 /// tags (`weat`, `cmps`, `hsc*`) for other groups, so a cross-game index lets
 /// it fill only the gaps the other games leave.
-pub const HALO5_DEFINITIONS: &str = "halo5_guardians";
+pub const HALO5_DEFINITIONS: &str = crate::game::GameId::Halo5.as_str();
 
 /// Why a `_meta.json` could not be read into a [`TagNameIndex`].
 #[derive(Debug)]

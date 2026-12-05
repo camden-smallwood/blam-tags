@@ -11,7 +11,9 @@
 //! Then the splitter itself: it must preserve every triangle and vertex,
 //! leave in-budget files untouched, and leave nothing over budget.
 //!
-//! Needs the H3EK kit: point `BLAM_TEST_H3EK` at its root. Without it the
+//! Needs the H3EK kit: point `BLAM_TEST_H3EK` at its root. The MCC kit
+//! ships no source models under `data/`, so the sources come from its
+//! render models' import info. Without it the
 //! tests pass after printing `skipped: no BLAM_TEST_H3EK`.
 
 mod common;
@@ -29,6 +31,17 @@ fn jms_files(root: &Path) -> Vec<PathBuf> {
     common::walk(root, "jms")
 }
 
+/// The kit's JMS sources, as `(name, text)`: the files under `data/`, or,
+/// since the MCC kit ships none there, the ones its first `limit` render
+/// models carry in their import info ([`common::for_each_kit_source`]).
+fn kit_jms(kit: &common::KitRoot, limit: usize) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    common::for_each_kit_source(kit, "jms", &["render_model"], limit, |source| {
+        out.push((source.name, source.text));
+    });
+    out
+}
+
 /// Count distinct sections the way the splitter does.
 fn section_sizes(jms: &JmsFile) -> BTreeMap<(String, String, String), usize> {
     let labels: Vec<MaterialLabel> =
@@ -43,8 +56,34 @@ fn section_sizes(jms: &JmsFile) -> BTreeMap<(String, String, String), usize> {
 }
 
 /// `data/<path>/render/x.jms` paired with `tags/<path>/y.render_model`,
-/// where each side has exactly one candidate.
-fn matched_pairs(kit: &common::KitRoot) -> Vec<(PathBuf, PathBuf, String)> {
+/// where each side has exactly one candidate; with no source under `data/`
+/// (the MCC kit ships none), each of the first 200 render models paired with
+/// the one JMS its import info carries.
+fn matched_pairs(kit: &common::KitRoot) -> Vec<(JmsFile, PathBuf, String)> {
+    let pairs = data_pairs(kit);
+    if !pairs.is_empty() {
+        return pairs
+            .into_iter()
+            .filter_map(|(jms, tag, name)| {
+                let text = std::fs::read_to_string(&jms).ok()?;
+                Some((JmsFile::parse(&text).ok()?.0, tag, name))
+            })
+            .collect();
+    }
+    let tags = kit.tags();
+    common::walk(&tags, "render_model")
+        .into_iter()
+        .take(200)
+        .filter_map(|tag_path| {
+            let jms = common::source_jms(&TagFile::read(&tag_path).ok()?)?;
+            let name = tag_path.strip_prefix(&tags).unwrap_or(&tag_path).display().to_string();
+            Some((jms, tag_path, name))
+        })
+        .collect()
+}
+
+/// The `data/` half of [`matched_pairs`].
+fn data_pairs(kit: &common::KitRoot) -> Vec<(PathBuf, PathBuf, String)> {
     let (data, tags) = (kit.data(), kit.tags());
     let mut out = Vec::new();
     for jms in jms_files(&data) {
@@ -98,9 +137,7 @@ fn material_labels_predict_the_built_section_count() {
 
     let mut agree = 0usize;
     let mut disagree: Vec<String> = Vec::new();
-    for (jms_path, tag_path, name) in &pairs {
-        let Ok(text) = std::fs::read_to_string(jms_path) else { continue };
-        let Ok((jms, _)) = JmsFile::parse(&text) else { continue };
+    for (jms, tag_path, name) in &pairs {
         let Ok(tag) = TagFile::read(tag_path) else { continue };
         let root = tag.root();
         let Some(meshes) =
@@ -108,7 +145,7 @@ fn material_labels_predict_the_built_section_count() {
         else {
             continue;
         };
-        let predicted = section_sizes(&jms).len();
+        let predicted = section_sizes(jms).len();
         if predicted == meshes.len() {
             agree += 1;
         } else {
@@ -135,7 +172,7 @@ fn material_labels_predict_the_built_section_count() {
 #[test]
 fn splitting_the_corpus_preserves_everything() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
-    let files = jms_files(&kit.data());
+    let files = kit_jms(&kit, 300);
     if files.is_empty() {
         eprintln!("skipping: no JMS files");
         return;
@@ -149,10 +186,8 @@ fn splitting_the_corpus_preserves_everything() {
     let mut largest_section = 0usize;
     let mut problems: Vec<String> = Vec::new();
 
-    for path in &files {
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
-        let Ok((mut jms, _)) = JmsFile::parse(&text) else { continue };
-        let name = path.strip_prefix(kit.data()).unwrap_or(path).display().to_string();
+    for (name, text) in &files {
+        let Ok((mut jms, _)) = JmsFile::parse(text) else { continue };
 
         let before = section_sizes(&jms);
         largest_section = largest_section.max(before.values().copied().max().unwrap_or(0));
@@ -264,8 +299,7 @@ fn a_split_file_survives_a_write_and_reparse() {
     let limit = budget.triangles_per_section();
 
     let mut exercised = 0usize;
-    for path in jms_files(&kit.data()).into_iter().take(60) {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+    for (name, text) in kit_jms(&kit, 60) {
         let Ok((mut jms, version)) = JmsFile::parse(&text) else { continue };
         let tris_before = jms.triangles.len();
         // At this forced budget a model may need more regions than the
@@ -273,7 +307,7 @@ fn a_split_file_survives_a_write_and_reparse() {
         let report = match split_oversized_sections(&mut jms, &budget) {
             Ok(report) => report,
             Err(SplitError::TooManyRegions { .. }) => continue,
-            Err(e) => panic!("{}: {e}", path.display()),
+            Err(e) => panic!("{name}: {e}"),
         };
         if !report.changed() {
             continue;
@@ -285,9 +319,9 @@ fn a_split_file_survives_a_write_and_reparse() {
         let text = String::from_utf8(buf).expect("writer emits UTF-8");
         let (back, _) = JmsFile::parse(&text).expect("split file must re-parse");
 
-        assert_eq!(back.triangles.len(), tris_before, "{}: triangles lost", path.display());
+        assert_eq!(back.triangles.len(), tris_before, "{name}: triangles lost");
         for (key, n) in section_sizes(&back) {
-            assert!(n <= limit, "{}: section {key:?} has {n} triangles, over {limit}", path.display());
+            assert!(n <= limit, "{name}: section {key:?} has {n} triangles, over {limit}");
         }
     }
     eprintln!("write/reparse exercised on {exercised} split files");

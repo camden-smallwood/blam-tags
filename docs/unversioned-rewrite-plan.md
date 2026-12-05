@@ -25,7 +25,7 @@ around edits, and writes them into a mod container the game mounts.
 | `ce_package_rebuild` | package rebuilt from re-encoded exports | 103,867 / 103,867 |
 | `ce_edit_roundtrip` | an **edit** survives a rebuild | 32,742 / 32,742 |
 | `ce_insert_property` | an **absent** property added back | 58,575 / 58,575 |
-| `ce_tail_model_roundtrip` | a modeled tail reproduces its span | 126,158 / 126,158 (now the test `every_corpus_modeled_tail_round_trips`, run with `CE_PAKS` set) |
+| `ce_tail_model_roundtrip` | a modeled tail reproduces its span | 126,158 / 126,158 (now the test `every_corpus_modeled_tail_round_trips`, run with `BLAM_TEST_CE_PAKS` set) |
 | `ce_edit_to_container` | edit → package → `.utoc`/`.ucas`/`.pak` → read back | passes |
 
 All ten need a game install. `blam-tags/tests/ce_iostore_roundtrip.rs` runs the

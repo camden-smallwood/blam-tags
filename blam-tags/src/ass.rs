@@ -813,32 +813,43 @@ impl AssFile {
     ///
     /// INSTANCEs emitted:
     /// - INSTANCE 0 is "Scene Root" (object_index = -1).
-    /// - one frame INSTANCE per render_model node (bones), parented
-    ///   through the node hierarchy. These carry no mesh — they're
+    /// - one frame INSTANCE per render_model node (bones), named
+    ///   `b_<node>` as the sources name them and tool's skeleton search
+    ///   needs, parented through the node hierarchy. These carry no mesh — they're
     ///   the armature scaffolding Tool uses to round-trip the
     ///   skeleton on re-compile.
     /// - one INSTANCE per region-permutation MESH parented to its
     ///   rigid-fallback bone (or Scene Root if none).
-    /// - one INSTANCE per `instance placements[]` entry — each
-    ///   placement spawns its own subpart's OBJECT at the placement's
-    ///   `(forward, left, up, position) × scale` matrix, parented to
-    ///   `node_index`. **This is the round-trip-critical bit Tool
-    ///   re-extracts back into `instance placements[]` on recompile.**
+    /// - one INSTANCE per `instance placements[]` entry, named exactly as
+    ///   the tag stores the placement (the source's `%name`) — each
+    ///   placement spawns its own subpart's OBJECT, parented to
+    ///   `node_index`. The tag's `(forward, left, up, position) × scale`
+    ///   is in model space, so the local is the bone's bind undone and
+    ///   tool's `parent world × local × pivot` gives the placement back.
+    ///   **This is the round-trip-critical bit Tool re-extracts back into
+    ///   `instance placements[]` on recompile.**
     ///
     /// A material is one `(shader, cell)` pair: its `name` is the shader's
     /// tag basename and its `material_name` the cell, `"<perm> <region>"`,
-    /// the two tokens tool's material-name parser reads; the instance mesh,
-    /// which no region names, takes `default default` (tool's legacy single-region cell).
-    /// No `(slot)` prefix is written: tool parses none on the ASS path. An
-    /// instance placement's INSTANCE is named `"(<perm> <region>) <placement
-    /// name>"`, the form tool takes a placement's cell and name from
-    /// (`sub_140112240`).
+    /// the two tokens tool's material-name parser reads. A placement's cell
+    /// is the one [`crate::geometry::instance_placement_cells`] recovers:
+    /// empty for a region-less model, the permutation its instance mask
+    /// singles out (Reach, Halo 4), else `default default` (tool's legacy
+    /// single-region cell) standing in. No `(slot)` prefix is written: tool
+    /// parses none on the ASS path.
     ///
     /// A rigid mesh's INSTANCE is parented to its rigid node's bone, so its
     /// unweighted vertices bind to that node, with a pivot that cancels the
-    /// bone's bind transform: tool moves an instance's vertices by its world
-    /// times pivot (relative to the model root, Scene Root here), and
-    /// render_model vertices are already in model space.
+    /// bone's bind transform. Tool's rule (H3 MCC tool.exe `sub_140112240` /
+    /// `sub_1400F0050` / `sub_1400F7200`, Reach's the same): the model root
+    /// ("origin") is the first instance named `!…`, not Scene Root or the
+    /// root bone; with `R` = inverse(the origin's world), or identity when
+    /// there is none, a mesh's vertices go to `R × parent world × local ×
+    /// pivot`, except that a mesh parented to the origin gets its pivot only;
+    /// Scene Root's own transform is used, not assumed identity. This export
+    /// writes Scene Root at identity and no `!` instance, so `R` is identity,
+    /// and the pivot inverse(bone world) leaves the model-space vertices
+    /// where they are: the pivot round-trips exactly.
     pub fn from_render_model(tag: &TagFile) -> Result<Self, AssError> {
         let root = tag.root();
 
@@ -872,7 +883,7 @@ impl AssFile {
             let inst_idx = instances.len() as i32;
             instances.push(AssInstance {
                 object_index: -1,
-                name: n.name.clone(),
+                name: bone_instance_name(&n.name),
                 unique_id: inst_idx,
                 parent_id: parent_inst,
                 inheritance_flag: 0,
@@ -983,10 +994,11 @@ impl AssFile {
                     let mesh = meshes.element(imi).unwrap();
                     let mesh_pmt = pmt.element(imi).unwrap();
                     let mut by_content: HashMap<Vec<u8>, i32> = HashMap::new();
+                    let cells = crate::geometry::instance_placement_cells(&root, placements.len());
                     for ii in 0..placements.len() {
                         let object = build_render_model_object(
                             &mesh, &mesh_pmt, &mats_block, &bounds.for_mesh(&mesh), &mut materials,
-                            crate::geometry::INSTANCE_MESH_CELL, Some(ii),
+                            &cells[ii], Some(ii),
                         )?;
                         // A placement whose subpart holds nothing draws
                         // nothing, so it has nothing to place.
@@ -1003,9 +1015,10 @@ impl AssFile {
                         let placement = placements.element(ii).unwrap();
                         let placement_name = placement.read_string_id("name")
                             .unwrap_or_else(|| format!("instance_{ii}"));
-                        // Tool takes the placement's cell from the
-                        // parentheses and string-ids the rest as its name.
-                        let name = format!("({}) {placement_name}", crate::geometry::INSTANCE_MESH_CELL);
+                        // The name exactly as the tag stores it: the
+                        // sources' own `%name`, with no `(cell) ` prefix
+                        // (the cell rides on the materials).
+                        let name = placement_name;
                         let node_idx = placement.read_int_any("node_index")
                             .map(|v| v as i32).unwrap_or(-1);
                         let scale = placement.read_real("scale").unwrap_or(1.0);
@@ -1013,22 +1026,27 @@ impl AssFile {
                         let l = placement.read_vec3("left");
                         let u = placement.read_vec3("up");
                         let p = placement.read_point3d("position");
-                        let (rot, scale) = rotation_and_signed_scale(f, l, u, scale);
-                        let parent_inst = if node_idx >= 0 {
-                            node_to_instance.get(node_idx as usize).copied()
-                                .filter(|&v| v >= 0).unwrap_or(0)
-                        } else {
-                            0
-                        };
+                        let (rotation, scale) = rotation_and_signed_scale(f, l, u, scale);
+                        // The tag stores the placement in model space (the
+                        // source's parent world × local × pivot), so under
+                        // its bone the local is the bone's bind undone:
+                        // tool's parent world × local × pivot is then the
+                        // placement again, with the pivot at identity.
+                        let placed = RealOrientation { rotation, translation: p * SCALE, scale };
+                        let bone = usize::try_from(node_idx).ok().and_then(|node| {
+                            Some((node_to_instance.get(node).copied().filter(|&v| v >= 0)?, node_world.get(node)?))
+                        });
+                        let (parent_inst, local) =
+                            bone.map_or((0, placed), |(inst, world)| (inst, placement_local(world, placed)));
                         instances.push(AssInstance {
                             object_index,
                             name,
                             unique_id: instances.len() as i32,
                             parent_id: parent_inst,
                             inheritance_flag: 0,
-                            local_rotation: rot,
-                            local_translation: p * SCALE,
-                            local_scale: scale,
+                            local_rotation: local.rotation,
+                            local_translation: local.translation,
+                            local_scale: local.scale,
                             pivot_rotation: RealQuaternion::IDENTITY,
                             pivot_translation: RealPoint3d::ZERO,
                             pivot_scale: 1.0,
@@ -2224,12 +2242,34 @@ struct RmNode {
     translation: RealPoint3d,
 }
 
-/// The pivot of a rigid mesh's INSTANCE parented to a bone at `bone_world`:
-/// `inverse(root world) * bone world * pivot` is identity with the model root
-/// (Scene Root) at identity, so tool leaves the model-space vertices where
-/// they are (H3 MCC tool.exe `sub_140112240`).
+/// The pivot of a rigid mesh's INSTANCE parented to a bone at `bone_world`.
+/// Tool places a mesh at `R × parent world × local × pivot`, `R` being the
+/// inverse world of the first `!`-named instance or identity when there is
+/// none (H3 MCC tool.exe `sub_140112240` / `sub_1400F0050` /
+/// `sub_1400F7200`). The export writes no `!` instance and Scene Root at
+/// identity, so `R` is identity, the local is identity, and `bone world ×
+/// pivot` is identity: tool leaves the model-space vertices where they are.
 fn rigid_mesh_pivot(bone_world: &RealOrientation) -> RealOrientation {
     bone_world.inverse()
+}
+
+/// A render_model node's bone INSTANCE name: `b_<name>`, as the source
+/// scenes name them. Tool's ASS importer takes the skeleton's root (its
+/// "actor") from the first instance named `b`, `bone` or `frame` followed by
+/// a space or `_` (H3 MCC tool.exe `sub_1400F6EE0` / `sub_1400F7130`) and
+/// strips that prefix from the node name, so a bare node name gave tool no
+/// skeleton to find, and the prefixed one reads back as the tag's name.
+fn bone_instance_name(node: &str) -> String {
+    format!("b_{node}")
+}
+
+/// The local of an instance placement's INSTANCE under the bone at
+/// `bone_world`, so that tool's `parent world × local × pivot` (pivot at
+/// identity, the model root at identity) is `placed`, the model-space
+/// placement the tag stores. Writing `placed` as the local applied the
+/// bone's bind twice.
+fn placement_local(bone_world: &RealOrientation, placed: RealOrientation) -> RealOrientation {
+    bone_world.inverse().multiply(placed)
 }
 
 fn read_rm_nodes_local(root: &TagStruct<'_>) -> Result<Vec<RmNode>, AssError> {
@@ -2520,7 +2560,7 @@ mod tests {
     #[test]
     fn bone_instances_carry_the_nodes_bind_transform() {
         let ass = AssFile::from_render_model(&rigid_on_a_turned_bone()).expect("ass");
-        let arm = ass.instances.iter().find(|i| i.name == "arm").expect("the arm bone");
+        let arm = ass.instances.iter().find(|i| i.name == "b_arm").expect("the arm bone");
         assert!((arm.local_translation.x - 100.0).abs() < 1e-3, "{:?}", arm.local_translation);
         assert!((arm.local_rotation.k.abs() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4, "{:?}", arm.local_rotation);
     }
@@ -2532,7 +2572,7 @@ mod tests {
     #[test]
     fn a_rigid_mesh_instance_cancels_its_bone() {
         let ass = AssFile::from_render_model(&rigid_on_a_turned_bone()).expect("ass");
-        let arm = ass.instances.iter().position(|i| i.name == "arm").expect("the arm bone") as i32;
+        let arm = ass.instances.iter().position(|i| i.name == "b_arm").expect("the arm bone") as i32;
         let mesh = ass.instances.iter().find(|i| i.object_index >= 0).expect("the mesh instance");
         assert_eq!(mesh.parent_id, arm, "unweighted vertices bind to the rigid node");
         let world = |index: i32| {
@@ -2550,6 +2590,47 @@ mod tests {
         assert!(!placed.moves(1e-3), "the bone is not cancelled: {placed:?}");
         assert!(world(mesh.parent_id).moves(1e-3), "the fixture's bone must move");
         assert_eq!(ass.materials[0].material_name, "base body");
+    }
+
+    /// Bone instances are named `b_<node>`, and the first instance tool's
+    /// skeleton search takes (a `b`/`bone`/`frame` prefix followed by `_` or
+    /// a space) is the root bone.
+    #[test]
+    fn bone_instances_carry_the_prefix_tool_looks_for() {
+        let ass = AssFile::from_render_model(&rigid_on_a_turned_bone()).expect("ass");
+        let actor = ass.instances.iter().find(|i| {
+            let lower = i.name.to_ascii_lowercase();
+            ["b", "bone", "frame"].iter().any(|p| {
+                lower.strip_prefix(p).is_some_and(|rest| rest.starts_with('_') || rest.starts_with(' '))
+            })
+        });
+        assert_eq!(actor.map(|i| i.name.as_str()), Some("b_root"));
+        assert!(ass.instances.iter().any(|i| i.name == "b_arm"));
+    }
+
+    /// E04a-14: a placement's model-space transform comes back from tool's
+    /// `parent world × local × pivot` under a turned bone, not with the
+    /// bone's bind applied a second time.
+    #[test]
+    fn a_placement_local_undoes_its_bone() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let bone = RealOrientation {
+            rotation: RealQuaternion { i: 0.0, j: 0.0, k: half, w: half },
+            translation: RealPoint3d { x: 100.0, y: 0.0, z: 0.0 },
+            scale: 1.0,
+        };
+        let placed = RealOrientation {
+            rotation: RealQuaternion { i: half, j: 0.0, k: 0.0, w: half },
+            translation: RealPoint3d { x: 5.0, y: 50.0, z: -3.0 },
+            scale: -2.0,
+        };
+        let back = bone.multiply(placement_local(&bone, placed));
+        let d = back.translation - placed.translation;
+        assert!(d.i.abs() + d.j.abs() + d.k.abs() < 1e-3, "{back:?} vs {placed:?}");
+        assert!((back.scale - placed.scale).abs() < 1e-5);
+        let dot = back.rotation.i * placed.rotation.i + back.rotation.j * placed.rotation.j
+            + back.rotation.k * placed.rotation.k + back.rotation.w * placed.rotation.w;
+        assert!(dot.abs() > 1.0 - 1e-5, "{back:?} vs {placed:?}");
     }
 
     /// A mirrored basis comes out as a proper rotation with the mirror in a
@@ -2582,7 +2663,6 @@ mod tests {
             let block = root.field("instance placements").and_then(|f| f.as_block()).expect("placements");
             (0..block.len())
                 .map(|i| block.element(i).and_then(|p| p.read_string_id("name")).unwrap_or_default())
-                .map(|name| format!("({}) {name}", crate::geometry::INSTANCE_MESH_CELL))
                 .collect()
         };
         assert!(placement_names.len() > 1, "the helmet places more than one piece");

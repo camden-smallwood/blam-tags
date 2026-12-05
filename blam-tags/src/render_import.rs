@@ -195,8 +195,8 @@ impl std::fmt::Display for RenderError {
             Self::MissingField(m) => write!(f, "the schema has no field {m:?}"),
             Self::MeshTooLarge { region, permutation, vertices, max } => write!(
                 f,
-                "mesh '{permutation} {region}' has {vertices} welded vertices, over the {max} \
-                 limit. Split it across extra regions — `split-jms` does this."
+                "{}, counted after welding. Split it across extra regions — `split-jms` does this.",
+                crate::geometry::section_vertex_cap_message(&format!("{permutation} {region}"), *vertices, *max)
             ),
             Self::TooManyIndices { region, permutation, indices } => write!(
                 f,

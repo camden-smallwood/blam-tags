@@ -1068,13 +1068,13 @@ mod corpus {
     /// no such check -- so if shipped packs do carry a non-empty block, the
     /// duplicate path that already ships is unsound against them.
     ///
-    ///   CE_PAKS=/path/to/Meteorite/Content/Paks \
+    ///   BLAM_TEST_CE_PAKS=/path/to/Meteorite/Content/Paks \
     ///     cargo test --features iostore container::header::corpus -- --ignored --nocapture
     #[test]
-    #[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+    #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
     fn report_ordinal_keyed_blocks_in_shipped_containers() {
-        let Ok(root) = std::env::var("CE_PAKS") else {
-            panic!("set CE_PAKS to the game's Content/Paks");
+        let Ok(root) = std::env::var("BLAM_TEST_CE_PAKS") else {
+            panic!("set BLAM_TEST_CE_PAKS to the game's Content/Paks");
         };
         let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
             .expect("read paks dir")
@@ -1136,7 +1136,7 @@ mod corpus {
         } else {
             println!("\nNo container is ordinal-locked; in-place add and remove are both open.");
         }
-        assert!(headers > 0, "no container header was found under CE_PAKS");
+        assert!(headers > 0, "no container header was found under BLAM_TEST_CE_PAKS");
     }
 
     #[test]

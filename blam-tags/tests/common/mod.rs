@@ -122,6 +122,71 @@ pub fn walk_reporting(root: &Path, ext: &str) -> (Vec<PathBuf>, Vec<String>) {
     (files, errors)
 }
 
+/// One real source file of a kit, as [`for_each_kit_source`] finds it.
+pub struct KitSource {
+    /// Where it came from: its path under `data/`, or `<tag path>: <source
+    /// path>` for one a tag carries.
+    pub name: String,
+    /// The text of the file.
+    pub text: String,
+    /// The group of the tag that carries it (`render_model`, ...), or `None`
+    /// for a file under `data/`, whose folder says what it is for.
+    pub group: Option<&'static str>,
+}
+
+/// Call `each` with every source file named `*.ext` (`jms`, `ass`) the kit
+/// has: the ones under `data/` when there are any, otherwise the ones the
+/// first `limit` tags of each of `groups` carry in their import info.
+///
+/// The MCC kits for Halo 3, ODST, Reach and Halo 4 ship no source models
+/// under `data/` (H3EK's holds only scripts and XML), so a suite that walked
+/// only `data/` found nothing and passed having tested nothing. The sources
+/// are in the tags instead, as tool recorded them. Returns how many files it
+/// found, and a line for every folder it could not list.
+pub fn for_each_kit_source(
+    kit: &KitRoot,
+    ext: &str,
+    groups: &[&'static str],
+    limit: usize,
+    mut each: impl FnMut(KitSource),
+) -> (usize, Vec<String>) {
+    let data = kit.data();
+    let (files, mut errors) = walk_reporting(&data, ext);
+    let mut found = 0usize;
+    for path in &files {
+        let name = path.strip_prefix(&data).unwrap_or(path).display().to_string();
+        let Ok(text) = std::fs::read_to_string(path) else {
+            errors.push(format!("{name}: cannot be read"));
+            continue;
+        };
+        found += 1;
+        each(KitSource { name, text, group: None });
+    }
+    if found > 0 {
+        return (found, errors);
+    }
+    let tags = kit.tags();
+    let suffix = format!(".{}", ext.to_ascii_lowercase());
+    for &group in groups {
+        let (tag_paths, tag_errors) = walk_reporting(&tags, group);
+        errors.extend(tag_errors);
+        for tag_path in tag_paths.iter().take(limit) {
+            let Ok(tag) = blam_tags::TagFile::read(tag_path) else { continue };
+            let Some(info) = tag.import_info() else { continue };
+            let Some(sources) = blam_tags::import_info::files(&info) else { continue };
+            let rel = tag_path.strip_prefix(&tags).unwrap_or(tag_path).display().to_string();
+            for file in sources.iter().filter(|file| file.path.to_ascii_lowercase().ends_with(&suffix)) {
+                let Some(text) = file.decompress().ok().and_then(|bytes| String::from_utf8(bytes).ok()) else {
+                    continue;
+                };
+                found += 1;
+                each(KitSource { name: format!("{rel}: {}", file.path), text, group: Some(group) });
+            }
+        }
+    }
+    (found, errors)
+}
+
 /// The one `.jms` an MCC tag's `import_info` stream carries, inflated and
 /// parsed: the source Tool built the tag from. `None` when the stream is
 /// missing, holds no `.jms` or more than one, or the file does not parse.

@@ -13,7 +13,7 @@
 //! rather than against anyone's reading of the engine. The corpus counts quoted
 //! in this module come from the `ce_tail_model_roundtrip` example, since
 //! removed. Its gate is now `every_corpus_modeled_tail_round_trips` in
-//! `tests/ce_iostore_roundtrip.rs`, which runs when `CE_PAKS` names an install;
+//! `tests/ce_iostore_roundtrip.rs`, which runs when `BLAM_TEST_CE_PAKS` names an install;
 //! in CI, `every_fixture_modeled_tail_round_trips` runs it over the committed
 //! fixtures, and two damaged-tail cases check that the gate can fail.
 //!
