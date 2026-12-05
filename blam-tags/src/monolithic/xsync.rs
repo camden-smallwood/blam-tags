@@ -27,6 +27,8 @@
 use crate::error::TagReadError;
 use super::heap::MAX_CHUNK_NESTING;
 use crate::io::limits::Depth;
+use crate::io::Endian;
+use crate::io::slice;
 
 /// 8-byte fixup record from the `ctrl` chunk: patches a 4-byte
 /// address in the control data so that what was a stub becomes a
@@ -207,17 +209,15 @@ impl XSyncState {
     }
 
     fn parse_v3(payload: &[u8]) -> Result<Self, TagReadError> {
-        if payload.len() < 44 {
-            return Err(TagReadError::ChunkSizeMismatch {
-                chunk: "tgxc v3 header",
-                started_at: 0,
-                ended_at: payload.len() as u64,
-                expected_end: 44,
-            });
-        }
+        let (head, body) = payload.split_at_checked(44).ok_or(TagReadError::ChunkSizeMismatch {
+            chunk: "tgxc v3 header",
+            started_at: 0,
+            ended_at: payload.len() as u64,
+            expected_end: 44,
+        })?;
         // Skip the 8-byte v3-only unknown prefix.
-        let header = read_header_at(&payload[8..])?;
-        let body = payload[44..].to_vec();
+        let header = read_header_at(head.get(8..).unwrap_or_default())?;
+        let body = body.to_vec();
         let parsed = parse_body(&body, &header)?;
         Ok(Self {
             header,
@@ -232,16 +232,14 @@ impl XSyncState {
     }
 
     fn parse_v0(payload: &[u8]) -> Result<Self, TagReadError> {
-        if payload.len() < 36 {
-            return Err(TagReadError::ChunkSizeMismatch {
-                chunk: "tgxc v0 header",
-                started_at: 0,
-                ended_at: payload.len() as u64,
-                expected_end: 36,
-            });
-        }
-        let header = read_header_at(payload)?;
-        let body = payload[36..].to_vec();
+        let (head, body) = payload.split_at_checked(36).ok_or(TagReadError::ChunkSizeMismatch {
+            chunk: "tgxc v0 header",
+            started_at: 0,
+            ended_at: payload.len() as u64,
+            expected_end: 36,
+        })?;
+        let header = read_header_at(head)?;
+        let body = body.to_vec();
         let parsed = parse_body(&body, &header)?;
         Ok(Self {
             header,
@@ -266,13 +264,11 @@ impl XSyncState {
     pub fn apply_control_fixups(&self) -> Vec<u8> {
         let mut out = self.control_data.clone();
         for fixup in &self.control_fixups {
-            let off = fixup.block_offset as usize;
-            if off + 4 > out.len() {
+            let Ok(range) = slice::range(fixup.block_offset as usize, 4, out.len()) else {
                 continue;
-            }
+            };
             // Engine bytes are big-endian on Xenos.
-            let bytes = fixup.address.0.to_be_bytes();
-            out[off..off + 4].copy_from_slice(&bytes);
+            out[range].copy_from_slice(&fixup.address.0.to_be_bytes());
         }
         out
     }
@@ -312,16 +308,14 @@ fn walk_body(
     depth: Depth,
 ) -> Result<(), TagReadError> {
     let mut cursor = 0usize;
-    while cursor + 12 <= body.len() {
-        let sig = [body[cursor], body[cursor + 1], body[cursor + 2], body[cursor + 3]];
-        let _version =
-            u32::from_be_bytes([body[cursor + 4], body[cursor + 5], body[cursor + 6], body[cursor + 7]]);
-        let size = u32::from_be_bytes([
-            body[cursor + 8], body[cursor + 9], body[cursor + 10], body[cursor + 11],
-        ]) as usize;
-        let content_start = cursor + 12;
-        let content_end = content_start.saturating_add(size).min(body.len());
-        let content = &body[content_start..content_end];
+    // A 12-byte chunk header (signature, version, size) that does not fit
+    // ends the walk: what is left is padding.
+    while let (Ok(sig), Ok(size)) = (slice::bytes_at::<4>(body, cursor), slice::u32_at(body, cursor + 8, Endian::Be)) {
+        let size = size as usize;
+        // A chunk claiming more than is left holds what is left.
+        let content = body.get(cursor + 12..).unwrap_or_default();
+        let content = content.get(..size).unwrap_or(content);
+        let content_end = cursor + 12 + content.len();
 
         match &sig {
             // Container chunks — walk their inner content recursively.
@@ -329,15 +323,7 @@ fn walk_body(
 
             b"inus" => {
                 let n = header.interop_usage_count.max(0) as usize;
-                for i in 0..n {
-                    let start = i * 16;
-                    if start + 16 > content.len() {
-                        break;
-                    }
-                    let mut guid = [0u8; 16];
-                    guid.copy_from_slice(&content[start..start + 16]);
-                    out.interop_guids.push(guid);
-                }
+                out.interop_guids.extend(content.as_chunks::<16>().0.iter().take(n).copied());
             }
 
             b"ctrl" => {
@@ -375,39 +361,33 @@ fn read_fixups(bytes: &[u8], count: usize) -> Vec<ControlFixup> {
         .0
         .iter()
         .take(count)
-        .map(|record| {
-            let block_offset = u32::from_be_bytes([record[0], record[1], record[2], record[3]]);
-            let address = u32::from_be_bytes([record[4], record[5], record[6], record[7]]);
-            ControlFixup { block_offset, address: FixupAddress(address) }
+        .map(|&[o0, o1, o2, o3, a0, a1, a2, a3]| ControlFixup {
+            block_offset: u32::from_be_bytes([o0, o1, o2, o3]),
+            address: FixupAddress(u32::from_be_bytes([a0, a1, a2, a3])),
         })
         .collect()
 }
 
 fn read_header_at(bytes: &[u8]) -> Result<XSyncStateHeader, TagReadError> {
-    if bytes.len() < 36 {
-        return Err(TagReadError::ChunkSizeMismatch {
+    let word = |at: usize| {
+        slice::u32_at(bytes, at, Endian::Be).map_err(|_| TagReadError::ChunkSizeMismatch {
             chunk: "tgxc header body",
             started_at: 0,
             ended_at: bytes.len() as u64,
             expected_end: 36,
-        });
-    }
+        })
+    };
     Ok(XSyncStateHeader {
-        cache_location_offset: be_u32(bytes, 0),
-        cache_location_size: be_u32(bytes, 4),
-        optional_location_offset: be_u32(bytes, 8),
-        optional_location_size: be_u32(bytes, 12),
-        control_alignment_bits: be_u32(bytes, 16) as i32,
-        control_data_size: be_u32(bytes, 20) as i32,
-        control_fixup_count: be_u32(bytes, 24) as i32,
-        interop_usage_count: be_u32(bytes, 28) as i32,
-        root_address: be_u32(bytes, 32),
+        cache_location_offset: word(0)?,
+        cache_location_size: word(4)?,
+        optional_location_offset: word(8)?,
+        optional_location_size: word(12)?,
+        control_alignment_bits: word(16)? as i32,
+        control_data_size: word(20)? as i32,
+        control_fixup_count: word(24)? as i32,
+        interop_usage_count: word(28)? as i32,
+        root_address: word(32)?,
     })
-}
-
-#[inline]
-fn be_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 #[cfg(test)]
@@ -496,6 +476,29 @@ mod tests {
         assert_eq!(&patched[4..], &[0xEE; 4], "the fixup at 6 runs past the data");
         assert_eq!(FixupAddress(0x2000_0010).tier(), FixupTier::Control);
         assert_eq!(FixupAddress(0x2000_0010).offset(), 0x10);
+    }
+
+    /// Cut inside its header, a payload is short; cut anywhere in its body,
+    /// the walk reads the chunks that are whole and stops, as it does at
+    /// trailing padding. Neither panics, and nor does patching what was read.
+    #[test]
+    fn a_payload_cut_at_any_length_is_short_or_reads_what_is_whole() {
+        let payload = v3_payload();
+        for length in 0..payload.len() {
+            let cut = &payload[..length];
+            match XSyncState::parse(cut, 3) {
+                Ok(state) => {
+                    assert!(length >= 44, "cut at {length} parsed");
+                    let _ = state.apply_control_fixups();
+                }
+                Err(error) => {
+                    assert!(length < 44, "cut at {length}: {error:?}");
+                    assert!(matches!(error, TagReadError::ChunkSizeMismatch { .. }), "{error:?}");
+                }
+            }
+            // The same bytes as a v0 payload: a 36-byte header instead.
+            assert_eq!(XSyncState::parse(cut, 0).is_ok(), length >= 36, "v0 cut at {length}");
+        }
     }
 
     /// Only the two versions with a known header parse.

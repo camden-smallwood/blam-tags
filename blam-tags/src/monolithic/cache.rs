@@ -24,6 +24,8 @@ use std::sync::Mutex;
 use crate::data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
 use crate::error::TagReadError;
 use crate::file::TagFile;
+use crate::io::Endian;
+use crate::io::slice;
 
 use super::chunk::MonolithicChunk;
 use super::heap::{PartitionBlock, PartitionHeap, TagFileBlocks, WideDatumHandle};
@@ -384,7 +386,7 @@ fn actual_tag_size(bytes: &[u8], group_tag: u32) -> Result<usize, TagReadError> 
         });
     }
     let size = read_be_u32_at(bytes, offset + 8)? as usize;
-    offset += 12 + size;
+    offset = chunk_end(bytes, offset, size)?;
 
     // Optional `want` / `info` / `assd` streams, in order, possibly
     // not present.
@@ -395,7 +397,7 @@ fn actual_tag_size(bytes: &[u8], group_tag: u32) -> Result<usize, TagReadError> 
             break;
         }
         let size = read_be_u32_at(bytes, offset + 8)? as usize;
-        offset += 12 + size;
+        offset = chunk_end(bytes, offset, size)?;
     }
 
     if offset > bytes.len() {
@@ -412,20 +414,23 @@ fn actual_tag_size(bytes: &[u8], group_tag: u32) -> Result<usize, TagReadError> 
 }
 
 fn read_be_u32_at(bytes: &[u8], at: usize) -> Result<u32, TagReadError> {
-    if at + 4 > bytes.len() {
-        return Err(TagReadError::ChunkSizeMismatch {
-            chunk: "monolithic tag chunk-header probe",
-            started_at: at as u64,
-            ended_at: bytes.len() as u64,
-            expected_end: (at + 4) as u64,
-        });
-    }
-    Ok(u32::from_be_bytes([
-        bytes[at],
-        bytes[at + 1],
-        bytes[at + 2],
-        bytes[at + 3],
-    ]))
+    slice::u32_at(bytes, at, Endian::Be).map_err(|_| TagReadError::ChunkSizeMismatch {
+        chunk: "monolithic tag chunk-header probe",
+        started_at: at as u64,
+        ended_at: bytes.len() as u64,
+        expected_end: at.saturating_add(4) as u64,
+    })
+}
+
+/// Where the chunk whose 12-byte header is at `offset` and whose content is
+/// `size` bytes ends. An end too large to count is past the block's end.
+fn chunk_end(bytes: &[u8], offset: usize, size: usize) -> Result<usize, TagReadError> {
+    offset.checked_add(12).and_then(|start| start.checked_add(size)).ok_or(TagReadError::ChunkSizeMismatch {
+        chunk: "monolithic tag content",
+        started_at: 0,
+        ended_at: bytes.len() as u64,
+        expected_end: u64::MAX,
+    })
 }
 
 //================================================================================
@@ -566,12 +571,7 @@ fn slice_or_revert(cache_bytes: &[u8], offset: u32, size: u32) -> Result<&[u8], 
     if size == 0 {
         return Ok(&[]);
     }
-    let off = offset as usize;
-    let end = off.saturating_add(size as usize);
-    if end > cache_bytes.len() {
-        return Err(());
-    }
-    Ok(&cache_bytes[off..end])
+    slice::bytes(cache_bytes, offset as usize, size as usize).map_err(|_| ())
 }
 
 /// The chunk name an extent error reports: the known `tgin` children by
@@ -959,6 +959,52 @@ mod tag_size_tests {
             matches!(outcome, Err(TagReadError::ChunkSizeMismatch { ended_at: 10, expected_end: 64, .. })),
             "{outcome:?}"
         );
+    }
+
+    /// A header, a 4-byte `tag!` chunk and a 2-byte `want` chunk.
+    fn block() -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        for (signature, content) in [(b"tag!", &[1u8, 2, 3, 4][..]), (b"want", &[5, 6][..])] {
+            bytes.extend_from_slice(signature);
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+            bytes.extend_from_slice(&(content.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(content);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_whole_block_measures_to_its_last_chunk_and_a_padded_one_ignores_the_padding() {
+        let mut bytes = block();
+        assert_eq!(actual_tag_size(&bytes, 0).unwrap(), bytes.len());
+        let length = bytes.len();
+        bytes.resize(length + 32, 0);
+        assert_eq!(actual_tag_size(&bytes, 0).unwrap(), length);
+    }
+
+    /// Cut anywhere inside the `tag!` chunk, the block is short. Cut inside
+    /// the optional `want` chunk's header, the tag ends at `tag!`; inside its
+    /// content, it is short. None of it panics.
+    #[test]
+    fn a_block_cut_at_any_length_is_short_or_ends_at_a_whole_chunk() {
+        let bytes = block();
+        let tag_end = 64 + 12 + 4;
+        for length in 0..bytes.len() {
+            let outcome = actual_tag_size(&bytes[..length], 0);
+            if (tag_end..tag_end + 12).contains(&length) {
+                assert_eq!(outcome.unwrap(), tag_end, "cut at {length}");
+            } else {
+                assert!(matches!(outcome, Err(TagReadError::ChunkSizeMismatch { .. })), "cut at {length}: {outcome:?}");
+            }
+        }
+    }
+
+    /// A chunk size near `u32::MAX` is past the end, not a wrapped offset.
+    #[test]
+    fn a_chunk_claiming_more_than_the_block_is_short() {
+        let mut bytes = block();
+        bytes[64 + 8..64 + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(actual_tag_size(&bytes, 0), Err(TagReadError::ChunkSizeMismatch { .. })));
     }
 }
 

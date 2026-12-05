@@ -22,6 +22,9 @@
 
 use crate::api::TagStructMut;
 use crate::fields::TagFieldType;
+use crate::io::Endian;
+use crate::io::limits::{Depth, TooDeep};
+use crate::io::slice::{self, OutOfBounds};
 
 use super::{FixupAddress, FixupTier};
 
@@ -56,8 +59,20 @@ impl std::fmt::Display for ControlReadError {
     }
 }
 
+impl From<OutOfBounds> for ControlReadError {
+    fn from(error: OutOfBounds) -> Self {
+        Self::OutOfRange { at: error.offset, size: error.size, available: error.length }
+    }
+}
+
+impl From<TooDeep> for ControlReadError {
+    fn from(_: TooDeep) -> Self {
+        Self::TooDeep
+    }
+}
+
 /// How deep a real resource tree goes, with room to spare.
-const MAX_DEPTH: usize = 16;
+const MAX_DEPTH: u32 = 16;
 
 /// What was copied, for the report.
 #[derive(Debug, Default, Clone, Copy)]
@@ -85,7 +100,7 @@ pub fn read_struct_into(
     target: &mut TagStructMut<'_>,
     tally: &mut ControlReadTally,
 ) -> Result<(), ControlReadError> {
-    read_struct_at(control, primary, control, at, target, tally, 0)
+    read_struct_at(control, primary, control, at, target, tally, Depth::new(MAX_DEPTH))
 }
 
 fn read_struct_at(
@@ -99,15 +114,10 @@ fn read_struct_at(
     at: usize,
     target: &mut TagStructMut<'_>,
     tally: &mut ControlReadTally,
-    depth: usize,
+    depth: Depth,
 ) -> Result<(), ControlReadError> {
-    if depth > MAX_DEPTH {
-        return Err(ControlReadError::TooDeep);
-    }
     let size = target.as_ref().definition().size();
-    let raw = here
-        .get(at..at + size)
-        .ok_or(ControlReadError::OutOfRange { at, size, available: here.len() })?;
+    let raw = slice::bytes(here, at, size)?;
     tally.structs += 1;
 
     // Scalars first, straight off the raw bytes in the source's order (the
@@ -120,7 +130,7 @@ fn read_struct_at(
     // two fields with the same clean name, and a name lookup finds the first
     // for both, reading it twice and writing the second's value over it.
     let values: Vec<(usize, crate::fields::TagFieldData)> = {
-        let view = target.as_ref().over_raw(raw, crate::io::Endian::Be);
+        let view = target.as_ref().over_raw(raw, Endian::Be);
         view.fields()
             .enumerate()
             .filter_map(|(ordinal, field)| field.value().map(|value| (ordinal, value)))
@@ -189,6 +199,10 @@ fn read_struct_at(
                 }
                 let elements = buffer_for(address, control, primary)?;
                 let base = address.offset() as usize;
+                // Every element must be there before any is added: an
+                // unlimited block's count can claim billions.
+                slice::table_end(base, count as usize, element_size, elements.len())?;
+                let depth = depth.enter("control struct")?;
                 let Some(mut field) = target.field_at_mut(ordinal) else { continue };
                 let Some(mut block) = field.as_block_mut() else { continue };
                 block.clear();
@@ -203,14 +217,14 @@ fn read_struct_at(
                         base + element * element_size,
                         &mut element_target,
                         tally,
-                        depth + 1,
+                        depth,
                     )?;
                 }
             }
             TagFieldType::Struct => {
                 let Some(mut field) = target.field_at_mut(ordinal) else { continue };
                 let Some(mut nested) = field.as_struct_mut() else { continue };
-                read_struct_at(control, primary, here, at + offset, &mut nested, tally, depth + 1)?;
+                read_struct_at(control, primary, here, at + offset, &mut nested, tally, depth.enter("control struct")?)?;
             }
             TagFieldType::Array => {
                 let Some(element_size) = array_element_size else { continue };
@@ -225,7 +239,7 @@ fn read_struct_at(
                         at + offset + element * element_size,
                         &mut element_target,
                         tally,
-                        depth + 1,
+                        depth.enter("control struct")?,
                     )?;
                 }
             }
@@ -236,14 +250,7 @@ fn read_struct_at(
                 } else {
                     let base = address.offset() as usize;
                     let source = buffer_for(address, control, primary)?;
-                    source
-                        .get(base..base + length as usize)
-                        .ok_or(ControlReadError::OutOfRange {
-                            at: base,
-                            size: length as usize,
-                            available: source.len(),
-                        })?
-                        .to_vec()
+                    slice::bytes(source, base, length as usize)?.to_vec()
                 };
                 tally.data_bytes += bytes.len();
                 if let Some(mut field) = target.field_at_mut(ordinal)
@@ -280,26 +287,14 @@ fn buffer_for<'a>(
 
 /// `s_tag_block`: a count, an address, and a word the engine fills in.
 fn read_tag_block(bytes: &[u8], at: usize) -> Result<(u32, FixupAddress), ControlReadError> {
-    let raw = bytes.get(at..at + 12).ok_or(ControlReadError::OutOfRange {
-        at,
-        size: 12,
-        available: bytes.len(),
-    })?;
-    Ok((be_u32(raw, 0), FixupAddress(be_u32(raw, 4))))
+    let raw = slice::bytes(bytes, at, 12)?;
+    Ok((slice::u32_at(raw, 0, Endian::Be)?, FixupAddress(slice::u32_at(raw, 4, Endian::Be)?)))
 }
 
 /// `s_tag_data`: a size, two words the engine fills in, then the address.
 fn read_tag_data(bytes: &[u8], at: usize) -> Result<(u32, FixupAddress), ControlReadError> {
-    let raw = bytes.get(at..at + 20).ok_or(ControlReadError::OutOfRange {
-        at,
-        size: 20,
-        available: bytes.len(),
-    })?;
-    Ok((be_u32(raw, 0), FixupAddress(be_u32(raw, 12))))
-}
-
-fn be_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    let raw = slice::bytes(bytes, at, 20)?;
+    Ok((slice::u32_at(raw, 0, Endian::Be)?, FixupAddress(slice::u32_at(raw, 12, Endian::Be)?)))
 }
 
 #[cfg(test)]
@@ -358,6 +353,34 @@ mod tests {
         let error = read_struct_into(&[0u8; 40], &[], 0, &mut tag.root_mut(), &mut ControlReadTally::default())
             .unwrap_err();
         assert_eq!(error, ControlReadError::OutOfRange { at: 0, size: 68, available: 40 });
+    }
+
+    /// Cut at any length, the control data or the primary buffer is out of
+    /// range: the struct, the block's elements and the data payload are all
+    /// needed. No cut panics.
+    #[test]
+    fn a_control_image_or_primary_buffer_cut_at_any_length_is_out_of_range() {
+        let control = control_image(2, 1);
+        let primary = b"(hi)";
+        for length in 0..control.len() {
+            let mut tag = source_file();
+            let outcome = read_struct_into(&control[..length], primary, 0, &mut tag.root_mut(), &mut ControlReadTally::default());
+            assert!(matches!(outcome, Err(ControlReadError::OutOfRange { .. })), "control cut at {length}: {outcome:?}");
+        }
+        for length in 0..primary.len() {
+            let mut tag = source_file();
+            let outcome = read_struct_into(&control, &primary[..length], 0, &mut tag.root_mut(), &mut ControlReadTally::default());
+            assert!(matches!(outcome, Err(ControlReadError::OutOfRange { .. })), "primary cut at {length}: {outcome:?}");
+        }
+    }
+
+    /// A struct offset or data address near the top of the address space is
+    /// out of range, not an overflowed sum.
+    #[test]
+    fn a_struct_at_an_offset_too_large_to_add_to_is_out_of_range() {
+        let mut tag = source_file();
+        let outcome = read_struct_into(&control_image(0, 1), b"", usize::MAX - 4, &mut tag.root_mut(), &mut ControlReadTally::default());
+        assert!(matches!(outcome, Err(ControlReadError::OutOfRange { .. })), "{outcome:?}");
     }
 
     #[test]
