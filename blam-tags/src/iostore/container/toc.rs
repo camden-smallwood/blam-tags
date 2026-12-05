@@ -268,9 +268,15 @@ impl Toc {
         !self.directory_index.is_empty()
     }
 
+    /// The bytes of one section. Every range was checked against the TOC's
+    /// length when it was parsed, so the empty fallback is never taken.
+    fn section(&self, range: &std::ops::Range<usize>) -> &[u8] {
+        self.bytes.get(range.clone()).unwrap_or_default()
+    }
+
     /// The chunk-id array, one 12-byte slot per chunk.
     pub(crate) fn chunk_id_slots(&self) -> &[[u8; 12]] {
-        self.bytes[self.chunk_ids.clone()].as_chunks::<12>().0
+        self.section(&self.chunk_ids).as_chunks::<12>().0
     }
 
     /// The chunk id at `index`, or `None` past the end of the array.
@@ -293,7 +299,7 @@ impl Toc {
 
     /// The raw `FIoOffsetAndLength` entries.
     pub(crate) fn offset_length_slots(&self) -> &[[u8; 10]] {
-        self.bytes[self.offset_lengths.clone()].as_chunks::<10>().0
+        self.section(&self.offset_lengths).as_chunks::<10>().0
     }
 
     /// `(offset, length)` for a chunk (two 5-byte big-endian fields).
@@ -303,17 +309,17 @@ impl Toc {
     }
 
     pub(crate) fn perfect_hash_seeds(&self) -> &[u8] {
-        &self.bytes[self.seeds.clone()]
+        self.section(&self.seeds)
     }
 
     /// The chunks-without-perfect-hash section, raw.
     pub(crate) fn overflow_bytes(&self) -> &[u8] {
-        &self.bytes[self.overflow.clone()]
+        self.section(&self.overflow)
     }
 
     /// The raw compression-block entries.
     pub(crate) fn block_slots(&self) -> &[[u8; 12]] {
-        self.bytes[self.blocks.clone()].as_chunks::<12>().0
+        self.section(&self.blocks).as_chunks::<12>().0
     }
 
     /// A compression-block entry, unpacked, or `None` past the table.
@@ -331,7 +337,7 @@ impl Toc {
 
     /// The compression-method name section, raw.
     pub(crate) fn compression_methods_raw(&self) -> &[u8] {
-        &self.bytes[self.methods.clone()]
+        self.section(&self.methods)
     }
 
     /// The compression method names, NUL padding stripped. A block's method
@@ -343,31 +349,30 @@ impl Toc {
         self.compression_methods_raw()
             .chunks_exact(self.method_name_len)
             .map(|raw| {
-                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                String::from_utf8_lossy(&raw[..end]).into_owned()
+                let text = raw.split(|&b| b == 0).next().unwrap_or_default();
+                String::from_utf8_lossy(text).into_owned()
             })
             .collect()
     }
 
     /// The serialized directory index (empty when the TOC has none).
     pub(crate) fn directory_index(&self) -> &[u8] {
-        &self.bytes[self.directory_index.clone()]
+        self.section(&self.directory_index)
     }
 
     /// The raw chunk metas.
     pub(crate) fn meta_slots(&self) -> &[[u8; TOC_META_SIZE]] {
-        self.bytes[self.metas.clone()].as_chunks::<TOC_META_SIZE>().0
+        self.section(&self.metas).as_chunks::<TOC_META_SIZE>().0
     }
 
     /// Whatever follows the metas, kept verbatim.
     pub(crate) fn trailing(&self) -> &[u8] {
-        &self.bytes[self.metas.end..]
+        self.bytes.get(self.metas.end..).unwrap_or_default()
     }
 
     /// An owned, editable copy of every section.
     pub(crate) fn sections(&self) -> TocSections {
-        let mut header = [0u8; TOC_HEADER_SIZE];
-        header.copy_from_slice(&self.bytes[..TOC_HEADER_SIZE]);
+        let header = self.bytes.first_chunk::<TOC_HEADER_SIZE>().copied().unwrap_or([0; TOC_HEADER_SIZE]);
         TocSections {
             header,
             chunk_ids: self.chunk_ids().collect(),
@@ -376,7 +381,7 @@ impl Toc {
             overflow: self.overflow_bytes().to_vec(),
             blocks: self.block_slots().to_vec(),
             compression_methods: self.compression_methods_raw().to_vec(),
-            signatures: self.bytes[self.signatures.clone()].to_vec(),
+            signatures: self.section(&self.signatures).to_vec(),
             directory_index: self.directory_index().to_vec(),
             metas: self.meta_slots().to_vec(),
             trailing: self.trailing().to_vec(),
@@ -421,7 +426,11 @@ impl TocSections {
         let mut header = [0u8; TOC_HEADER_SIZE];
         header[..16].copy_from_slice(TOC_MAGIC);
         header[field::VERSION] = CE_TOC_VERSION as u8;
-        let mut put = |offset: usize, value: &[u8]| header[offset..offset + value.len()].copy_from_slice(value);
+        let mut put = |offset: usize, value: &[u8]| {
+            if let Some(field) = header.get_mut(offset..offset + value.len()) {
+                field.copy_from_slice(value);
+            }
+        };
         put(field::HEADER_SIZE, &(TOC_HEADER_SIZE as u32).to_le_bytes());
         put(field::BLOCK_ENTRY_SIZE, &(TOC_BLOCK_ENTRY_SIZE as u32).to_le_bytes());
         put(field::METHOD_NAME_LEN, &32u32.to_le_bytes());
@@ -462,7 +471,11 @@ impl TocSections {
             u32::try_from(value).map_err(|_| IoStoreError::Truncated(what))
         };
         let mut header = self.header;
-        let mut put = |offset: usize, value: u32| header[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        let mut put = |offset: usize, value: u32| {
+            if let Some(field) = header.get_mut(offset..offset + 4) {
+                field.copy_from_slice(&value.to_le_bytes());
+            }
+        };
         put(field::ENTRY_COUNT, count(entry_count, "TOC chunk count overflow")?);
         put(field::BLOCK_COUNT, count(self.blocks.len(), "TOC block count overflow")?);
         put(field::DIRECTORY_SIZE, count(self.directory_index.len(), "directory index is too large")?);

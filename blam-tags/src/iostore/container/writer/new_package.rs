@@ -462,6 +462,7 @@ fn sanitize_donated_export(
     write_import_slots(hdr, &slots).map_err(|_| SanitizeSkip::NothingToStrip)?;
 
     if let Some(target) = pkg.asset_reference.clone() {
+        // data-invariant: the export was checked to carry properties above
         let block = export.properties_mut().expect("checked above");
         // Re-inserted through the same path an edit uses, so the import slot and
         // the property index are produced by one piece of code.
