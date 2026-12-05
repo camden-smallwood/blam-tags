@@ -117,6 +117,9 @@ use super::ue_struct::{
 use super::usmap::Usmap;
 use super::value::{FName, FStr, PropValue, PropertyBlock};
 
+mod primitives;
+pub use primitives::*;
+
 
 /// An `FColorVertexBuffer` inside a component's per-LOD override colours.
 #[derive(Debug, Clone, PartialEq)]
@@ -396,86 +399,6 @@ impl StaticMeshComponentChainTail {
 
         self.static_mesh_component.write(ar)
     }
-}
-
-/// A `TArray` written with `BulkSerialize` whose element type is *known*, so it
-/// decodes into values instead of a span.
-///
-/// The declared element size is kept as a field rather than re-derived on write.
-/// It is real data in the stream, and an empty array still carries one — a
-/// cooked component with no instances writes a size the model has to reproduce,
-/// and deriving it from `items` would be guessing at a width nothing observed.
-#[derive(Debug, Clone, PartialEq)]
-/// Mirrors `TArray::BulkSerialize` (Array.h).
-pub struct TypedBulkArray<T> {
-    pub element_size: i32,
-    pub items: Vec<T>,
-}
-
-impl<T> TypedBulkArray<T> {
-    /// Read `count × element_size` bytes, decoding each element with `f`.
-    ///
-    /// `expect` is the element width the decoder produces. A mismatch is an
-    /// error rather than a fallback: the stream is self-describing here, so a
-    /// different width means the element is not what this model thinks it is,
-    /// and decoding it anyway would silently produce wrong values.
-    fn read(r: &mut Reader, what: &str, expect: i32, f: impl Fn(&[u8]) -> T) -> Result<Self> {
-        let at = r.o;
-        let element_size =
-            r.b.get(at..at + 4)
-                .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
-                .unwrap_or(0);
-        let count = read_bulk_array(r, what)?;
-        if count > 0 && element_size != expect {
-            bail!("{what} has {count} elements of {element_size} bytes, expected {expect}");
-        }
-        let start = at + 8;
-        let items = (0..count)
-            .map(|i| {
-                let o = start + i * element_size.max(0) as usize;
-                f(&r.b[o..o + element_size.max(0) as usize])
-            })
-            .collect();
-        Ok(TypedBulkArray {
-            element_size,
-            items,
-        })
-    }
-
-    fn write(&self, ar: &mut impl Ar, f: impl Fn(&T) -> Vec<u8>) -> Result<()> {
-        ar.i32(&mut self.element_size.to_owned())?;
-        ar.i32(&mut (self.items.len() as i32))?;
-        for it in &self.items {
-            let mut b = f(it);
-            if b.len() != self.element_size.max(0) as usize {
-                bail!(
-                    "element encoded to {} bytes but the array declares {}",
-                    b.len(),
-                    self.element_size
-                );
-            }
-            let n = b.len();
-            ar.raw(&mut b, n)?;
-        }
-        Ok(())
-    }
-}
-
-/// `FInstancedStaticMeshInstanceData::Transform` — an `FMatrix`, which at UE5
-/// large-world-coordinate precision is 16 `double`s, hence the 128-byte elements
-/// every cooked component in the corpus declares.
-pub type InstanceTransform = [f64; 16];
-
-fn read_matrix(b: &[u8]) -> InstanceTransform {
-    let mut m = [0f64; 16];
-    for (i, s) in m.iter_mut().enumerate() {
-        *s = f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
-    }
-    m
-}
-
-fn write_matrix(m: &InstanceTransform) -> Vec<u8> {
-    m.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 /// `UInstancedStaticMeshComponent`'s own tail: the per-instance transforms and
@@ -1069,34 +992,6 @@ impl TextureMip {
         ar.i32(&mut self.size_y.to_owned())?;
         ar.i32(&mut self.size_z.to_owned())
     }
-}
-
-/// A bulk managed array's declared element size must be the width its items
-/// are encoded at, which is what the reader requires of the file.
-fn check_managed_width(element_size: i32, len: usize, expect: usize) -> Result<()> {
-    if len > 0 && usize::try_from(element_size).ok() != Some(expect) {
-        bail!("managed array declares {element_size}-byte elements but holds {expect}-byte items");
-    }
-    Ok(())
-}
-
-/// A `TArray<uint32>` written by the *default* `TArray` operator — a count and
-/// then the elements, with no element size. Distinct from [`BulkArray`], which
-/// is what `BulkSerialize` writes.
-fn read_u32_array(r: &mut Reader, what: &str) -> Result<Vec<u32>> {
-    let n = {
-        let n = r.i32()?;
-        super::limits::bounded(n, MAX_NATIVE_COUNT, what, r.o - 4)?
-    };
-    (0..n).map(|_| r.u32()).collect()
-}
-
-fn write_u32_array(ar: &mut impl Ar, v: &[u32]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
-    for x in v {
-        ar.u32(&mut x.to_owned())?;
-    }
-    Ok(())
 }
 
 /// `FVirtualTextureTileOffsetData` (VirtualTextureBuiltData.h:89, 5.5.4).
@@ -7135,73 +7030,6 @@ fn world_partition_cell_data_tail(tail: &[u8], names: &[String], input: &TailInp
     let mut w = Writer::with_resolver(ctx.resolver);
     w.fstring(&mut name)?;
     Ok(w.into_bytes())
-}
-
-/// Read a `TArray<u16>` written with a bare count — bone indices and node
-/// indices, which UE types as `uint16` rather than as an opaque pair of bytes.
-fn read_u16_array(r: &mut Reader, what: &str) -> Result<Vec<u16>> {
-    let n = bounded_count(r.i32()?, what, r.o - 4)?;
-    (0..n).map(|_| r.u16()).collect()
-}
-
-fn write_u16_array(ar: &mut impl Ar, v: &[u16]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
-    for x in v {
-        ar.u16(&mut x.to_owned())?;
-    }
-    Ok(())
-}
-
-/// Read a `TArray<i32>` written with a bare count. Used for object-reference
-/// arrays too — an `FPackageIndex` is an `int32`.
-fn read_i32_array(r: &mut Reader, what: &str) -> Result<Vec<i32>> {
-    let n = bounded_count(r.i32()?, what, r.o - 4)?;
-    (0..n).map(|_| r.i32()).collect()
-}
-
-fn write_i32_array(ar: &mut impl Ar, v: &[i32]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
-    for x in v {
-        ar.i32(&mut x.to_owned())?;
-    }
-    Ok(())
-}
-
-/// Write a count then a run of engine structs — the bulk form, where the
-/// element size has already been written by the caller.
-fn write_run_counted<T: super::ue_struct::UeStruct, A: Ar>(ar: &mut A, v: &[T]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
-    for t in v {
-        t.clone().ser(ar)?;
-    }
-    Ok(())
-}
-
-/// Read a `TArray<uint8>` written with a bare count — a genuine byte array in
-/// the engine too, not a run this model declined to interpret.
-fn read_byte_array(r: &mut Reader, what: &str) -> Result<Vec<u8>> {
-    let n = bounded_count(r.i32()?, what, r.o - 4)?;
-    Ok(r.take(n)?.to_vec())
-}
-
-fn write_byte_array(ar: &mut impl Ar, v: &[u8]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
-    let n = v.len();
-    ar.raw(&mut v.to_vec(), n)
-}
-
-/// Read a `TArray<FName>` written with a bare count.
-fn read_name_array(r: &mut Reader, what: &str) -> Result<Vec<FName>> {
-    let n = bounded_count(r.i32()?, what, r.o - 4)?;
-    (0..n).map(|_| r.fname()).collect()
-}
-
-fn write_name_array(ar: &mut impl Ar, v: &[FName]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
-    for x in v {
-        ar.fname(&mut x.clone())?;
-    }
-    Ok(())
 }
 
 /// A reader over a tail that carries the package context.

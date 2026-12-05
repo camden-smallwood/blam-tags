@@ -1246,10 +1246,12 @@ mod tests {
     /// demanding a citation would only invite a fake one.
     #[test]
     fn every_tail_model_cites_its_engine_serializer() {
-        check_citations(
+        for src in [
             include_str!("tail_models/mod.rs"),
-            &["TailContext", "Result2", "TailPiece", "TailValue"],
-        );
+            include_str!("tail_models/primitives.rs"),
+        ] {
+            check_citations(src, &["TailContext", "Result2", "TailPiece", "TailValue"]);
+        }
     }
 
     fn check_citations(src: &str, exempt: &[&str]) {
