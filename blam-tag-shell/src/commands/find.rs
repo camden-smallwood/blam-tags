@@ -48,16 +48,13 @@ pub fn run(ctx: &CliContext, dir: &str, query: &str, filters: &FindFilters) -> R
         .transpose()
         .context("invalid --field-name regex")?;
 
-    let mut tag_paths = Vec::new();
     // A mistyped folder would otherwise find nothing and exit 0, which reads
     // as "no matches".
     if !Path::new(dir).is_dir() {
         anyhow::bail!("`{dir}` is not a directory");
     }
-    crate_walk_dir(Path::new(dir), &mut tag_paths)?;
-    // `read_dir` order is the filesystem's; sorted, the output diffs cleanly
-    // between machines.
-    tag_paths.sort();
+    // Sorted, so the output diffs cleanly between machines.
+    let mut tag_paths = blam_tags::fs::walk_files(Path::new(dir), &blam_tags::fs::WalkOptions::default());
     // `--group` by file extension, before anything is read, as `list` does
     // (accepting the long name or the 4-character tag).
     if let Some(group) = filters.group.as_deref() {
@@ -172,26 +169,6 @@ impl<'a> FieldVisitor for FindVisitor<'a> {
 /// A data blob or custom field, whose formatted text is only its size.
 fn is_blob(value: &TagFieldData) -> bool {
     matches!(value, TagFieldData::Data(_) | TagFieldData::Custom(_))
-}
-
-fn crate_walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            crate_walk_dir(&path, out)?;
-            continue;
-        }
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name == ".DS_Store" {
-                continue;
-            }
-        out.push(path);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

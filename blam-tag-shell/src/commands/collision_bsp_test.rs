@@ -10,34 +10,16 @@
 //! the check was validated in the first place. Pointed at the shipped
 //! corpus it agrees on 25,269 of 25,316 rays across 189 models.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};
 use blam_tags::collision_verify::{test_collision_model, VerifyError};
 use blam_tags::TagFile;
 
-fn walk(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().and_then(|x| x.to_str()) == Some("collision_model") {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
 pub fn run(input: &str, rays: Option<usize>, verbose: bool) -> Result<()> {
     let path = PathBuf::from(input);
     let targets = if path.is_dir() {
-        walk(&path)
+        blam_tags::fs::walk_files(&path, &blam_tags::fs::WalkOptions { extensions: &["collision_model"] })
     } else {
         vec![path]
     };

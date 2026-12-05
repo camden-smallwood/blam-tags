@@ -118,6 +118,7 @@ pub mod render_import;
 pub mod render_method;
 pub mod material;
 pub mod paths;
+pub mod fs;
 pub mod typed_enums;
 pub mod text;
 pub mod weld;
