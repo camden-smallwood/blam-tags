@@ -75,13 +75,13 @@ fn clean_field_key_is_the_round_trip_for_every_schema_name() {
     eprintln!("{checked} schema field names checked");
 }
 
-/// A struct key is the GUID as lowercase hex, or the name when the GUID
-/// is the all-zero one every classic struct carries.
+/// A struct key is the GUID, or the lowercased name when the GUID is the
+/// all-zero one every classic struct carries.
 #[test]
-fn a_struct_key_is_the_guid_in_lowercase_hex() {
+fn a_struct_key_is_the_guid_or_the_classic_name() {
     let guid = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0, 0x10, 0xFF, 0x0A, 0xA0, 0x5C, 0xC5, 0x99];
-    assert_eq!(schema_struct_key(guid, "ignored"), "0123456789abcdef0010ff0aa05cc599");
-    assert_eq!(schema_struct_key([0; 16], "Weapon_Block"), "name:weapon_block");
+    assert_eq!(schema_struct_key(guid, "ignored"), StructKey::Guid(guid));
+    assert_eq!(schema_struct_key([0; 16], "Weapon_Block"), StructKey::Name("weapon_block".to_owned()));
 }
 
 #[test]

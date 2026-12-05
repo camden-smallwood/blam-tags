@@ -32,7 +32,7 @@ fn a_mark_on_one_structs_field_does_not_mark_a_same_named_field_elsewhere() {
     let guid = parse_schema_guid(structure["guid"].as_str().unwrap()).unwrap();
     assert!(aliases.is_editor_owned(&schema_struct_key(guid, name), "effect scenery"));
     // A struct the schemas do not declare falls back to the group's marks.
-    assert!(aliases.is_editor_owned("not a declared struct", "effect scenery"));
+    assert!(aliases.is_editor_owned(&StructKey::Name("not a declared struct".to_owned()), "effect scenery"));
 }
 
 /// A template's managed *block* is another tag's contents, so the reset
