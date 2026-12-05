@@ -361,10 +361,12 @@ impl ElementLabels {
                 None => Err(ElementLabelsError::UnknownEntry { file: path.to_owned(), key: key.to_owned(), name }),
             },
         };
+        // Exactly four bytes: `parse_group_tag` would pad a shorter one.
         for (group, name) in meta.tag_index {
-            let bytes = group.as_bytes();
-            if bytes.len() == 4 {
-                labels.group_names.insert(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]), name);
+            if group.len() == 4
+                && let Some(tag) = crate::fields::parse_group_tag(&group)
+            {
+                labels.group_names.insert(tag, name);
             }
         }
         for entry in std::fs::read_dir(game_dir)? {
@@ -377,14 +379,12 @@ impl ElementLabels {
             let group: GroupNames = serde_json::from_slice(&std::fs::read(&path)?)
                 .map_err(|error| ElementLabelsError::Json(path.clone(), error))?;
             let file = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            if let Some(parent) = &group.parent_tag {
-                let bytes = parent.as_bytes();
-                if bytes.len() == 4 {
-                    let tag = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                    if let Some(parent_file) = labels.group_names.get(&tag) {
-                        labels.parent_files.insert(file.clone(), parent_file.clone());
-                    }
-                }
+            if let Some(parent) = &group.parent_tag
+                && parent.len() == 4
+                && let Some(tag) = crate::fields::parse_group_tag(parent)
+                && let Some(parent_file) = labels.group_names.get(&tag)
+            {
+                labels.parent_files.insert(file.clone(), parent_file.clone());
             }
             let enums = labels.enums.entry(file.clone()).or_default();
             for (name, options) in group.enums_flags {

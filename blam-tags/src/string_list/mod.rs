@@ -306,7 +306,8 @@ fn encode_tool_utf8(text: &str, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_utf16_text(bytes: &[u8]) -> String {
+/// NUL-terminated UTF-16LE text, unpaired surrogates replaced.
+pub(crate) fn decode_utf16_text(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
         .as_chunks::<2>().0.iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
@@ -489,14 +490,7 @@ pub struct CuiBinding {
 /// it (`c_cui_string_scanner::get_next_token`, which Reach's lacks); the
 /// sign alone reads as 0. The scan stops at the first binding it can't read.
 pub fn scan_cui_bindings(text: &str, offsets: bool) -> Vec<CuiBinding> {
-    let ident = |text: &str| {
-        let mut chars = text.char_indices();
-        match chars.next() {
-            Some((_, c)) if c.is_ascii_alphabetic() || c == '_' => {}
-            _ => return 0,
-        }
-        chars.find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_')).map_or(text.len(), |(at, _)| at)
-    };
+    let ident = markup::cui_ident;
     let mut bindings = Vec::new();
     let mut rest = text;
     while let Some(at) = rest.find("{cui:") {

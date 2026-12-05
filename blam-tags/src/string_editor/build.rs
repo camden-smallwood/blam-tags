@@ -227,13 +227,12 @@ fn inherited<'a>(root: TagStruct<'a>, path: &str) -> Option<crate::TagField<'a>>
     None
 }
 
-impl crate::TagField<'_> {
-    fn text_of(value: &TagFieldData) -> Option<String> {
-        match value {
-            TagFieldData::String(text) | TagFieldData::LongString(text) => Some(text.clone()),
-            TagFieldData::StringId(id) | TagFieldData::OldStringId(id) => Some(id.string.clone()),
-            _ => None,
-        }
+/// A string, long string or string id value's text.
+fn data_text(value: TagFieldData) -> Option<String> {
+    match value {
+        TagFieldData::String(text) | TagFieldData::LongString(text) => Some(text),
+        TagFieldData::StringId(id) | TagFieldData::OldStringId(id) => Some(id.string),
+        _ => None,
     }
 }
 
@@ -245,11 +244,7 @@ trait FieldText {
 impl FieldText for crate::TagField<'_> {
     /// A string, long string or string id's text.
     fn text(&self) -> Option<String> {
-        match self.value()? {
-            TagFieldData::String(text) | TagFieldData::LongString(text) => Some(text),
-            TagFieldData::StringId(id) | TagFieldData::OldStringId(id) => Some(id.string),
-            _ => None,
-        }
+        data_text(self.value()?)
     }
 
     fn read_ref(&self) -> Option<(u32, String)> {
@@ -954,7 +949,7 @@ impl When {
             TagFieldData::CharBlockIndex(v) => v.to_string(),
             TagFieldData::ShortBlockIndex(v) => v.to_string(),
             TagFieldData::LongBlockIndex(v) => v.to_string(),
-            other => match crate::TagField::text_of(&other) { Some(text) => text, None => return false },
+            other => match data_text(other) { Some(text) => text, None => return false },
         };
         self.equals.iter().any(|wanted| crate::field_name::clean_field_name(wanted) == crate::field_name::clean_field_name(&text))
     }

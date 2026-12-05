@@ -488,17 +488,21 @@ fn entity(rest: &str) -> Option<MarkupSpan> {
     Some(span.note(format!("{note}, in text that also has a tag")))
 }
 
+/// The length of the `{cui:…}` identifier `text` starts with (a letter or
+/// `_`, then letters, digits and `_`), or 0 when it does not start with one.
+pub(super) fn cui_ident(text: &str) -> usize {
+    let mut chars = text.char_indices();
+    match chars.next() {
+        Some((_, c)) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return 0,
+    }
+    chars.find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_')).map_or(text.len(), |(at, _)| at)
+}
+
 fn binding(rest: &str, offset: bool) -> Option<MarkupSpan> {
     let body = rest.strip_prefix("{cui:")?;
     let close = rest.find('}');
-    let ident = |text: &str| {
-        let mut chars = text.char_indices();
-        match chars.next() {
-            Some((_, c)) if c.is_ascii_alphabetic() || c == '_' => {}
-            _ => return 0,
-        }
-        chars.find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_')).map_or(text.len(), |(at, _)| at)
-    };
+    let ident = cui_ident;
     let parsed = (|| {
         let component = ident(body);
         let after = body[component..].strip_prefix('.')?;
