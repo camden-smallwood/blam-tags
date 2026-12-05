@@ -50,30 +50,28 @@ fn load_rmop(tags_root: &Path, tag_relative: &str) -> Option<RenderMethodOption>
     Some(RenderMethodOption::from_tag(&load_tag(&p)).unwrap_or_else(|e| panic!("{}: {e:?}", p.display())))
 }
 
-#[test]
-fn shrine_clouds_sandstorm_bake_matches_tagtool() {
-    let Some(tags) = tags_root() else { return };
-
-    // Load rmsh
+/// `shrine_clouds_sandstorm.shader` baked against `shaders\shader` and its
+/// canonical 13-option template, as the two shrine tests compare it; with the
+/// template it was baked against.
+fn bake_shrine_clouds_sandstorm(tags: &Path) -> (RenderMethod, RenderMethodTemplate) {
     let rmsh_path = tags.join("levels/multi/shrine/sky/shaders/shrine_clouds_sandstorm.shader");
     let mut rmsh = RenderMethod::from_tag(&load_tag(&rmsh_path))
         .expect("parse shrine_clouds_sandstorm.shader");
-
-    // Load rmdf
-    let rmdf_path = tags.join("shaders/shader.render_method_definition");
-    let rmdf = RenderMethodDefinition::from_tag(&load_tag(&rmdf_path))
+    let rmdf = RenderMethodDefinition::from_tag(&load_tag(&tags.join("shaders/shader.render_method_definition")))
         .expect("parse shaders/shader.rmdf");
-
-    // Load rmt2
-    let rmt2_path = tags.join(
+    let rmt2 = RenderMethodTemplate::from_tag(&load_tag(&tags.join(
         "shaders/shader_templates/_6_0_0_0_0_0_0_3_0_0_0_0_0.render_method_template",
-    );
-    let rmt2 = RenderMethodTemplate::from_tag(&load_tag(&rmt2_path))
-        .expect("parse rmt2 for shrine_clouds_sandstorm");
-
-    // Bake
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), BlendDialect::Halo3, 0.0)
+    )))
+    .expect("parse rmt2 for shrine_clouds_sandstorm");
+    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(tags, p), BlendDialect::Halo3, 0.0)
         .expect("bake should succeed");
+    (rmsh, rmt2)
+}
+
+#[test]
+fn shrine_clouds_sandstorm_bake_matches_tagtool() {
+    let Some(tags) = tags_root() else { return };
+    let (rmsh, _) = bake_shrine_clouds_sandstorm(&tags);
 
     let pp = rmsh
         .postprocess_definition
@@ -164,16 +162,7 @@ fn shrine_clouds_sandstorm_bake_matches_tagtool() {
 #[test]
 fn shrine_clouds_sandstorm_full_postprocess_diff() {
     let Some(tags) = tags_root() else { return };
-
-    let rmsh_path = tags.join("levels/multi/shrine/sky/shaders/shrine_clouds_sandstorm.shader");
-    let mut rmsh = RenderMethod::from_tag(&load_tag(&rmsh_path)).unwrap();
-    let rmdf = RenderMethodDefinition::from_tag(&load_tag(
-        &tags.join("shaders/shader.render_method_definition"),
-    )).unwrap();
-    let rmt2 = RenderMethodTemplate::from_tag(&load_tag(&tags.join(
-        "shaders/shader_templates/_6_0_0_0_0_0_0_3_0_0_0_0_0.render_method_template",
-    ))).unwrap();
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), BlendDialect::Halo3, 0.0).unwrap();
+    let (rmsh, rmt2) = bake_shrine_clouds_sandstorm(&tags);
     let pp = rmsh.postprocess_definition.as_ref().unwrap();
 
     // ─── Template path ────────────────────────────────────────────────

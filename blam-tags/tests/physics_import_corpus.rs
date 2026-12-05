@@ -16,38 +16,18 @@
 
 mod common;
 
+use common::source_jms;
+
 use std::path::PathBuf;
 
 use blam_tags::jms::JmsFile;
 use blam_tags::physics_import::{physics_model_from_jms, PhysicsOptions};
 use blam_tags::TagFile;
-use flate2::read::ZlibDecoder;
 
 fn schema() -> PathBuf {
     common::definitions("halo3_mcc").join("physics_model.json")
 }
 
-/// Recover the single source JMS a tag was built from, if it has one.
-fn source_jms(tag: &TagFile) -> Option<JmsFile> {
-    let info = tag.import_info()?;
-    let files = info.field("files").and_then(|f| f.as_block())?;
-    let mut found: Vec<Vec<u8>> = Vec::new();
-    for file in files.iter() {
-        if !file.read_string("path").unwrap_or_default().to_ascii_lowercase().ends_with(".jms") {
-            continue;
-        }
-        let Some(z) = file.field("zipped data").and_then(|f| f.as_data()) else { continue };
-        let mut out = Vec::new();
-        if std::io::Read::read_to_end(&mut ZlibDecoder::new(z), &mut out).is_ok() {
-            found.push(out);
-        }
-    }
-    if found.len() != 1 {
-        return None;
-    }
-    let text = String::from_utf8(found.remove(0)).ok()?;
-    JmsFile::parse(&text).ok().map(|(j, _)| j)
-}
 
 fn block_len(tag: &TagFile, name: &str) -> usize {
     tag.root().field_path(name).and_then(|f| f.as_block()).map(|b| b.len()).unwrap_or(0)

@@ -12,38 +12,19 @@
 
 mod common;
 
+use common::{source_jms, source_matches_tag};
+
 use std::path::PathBuf;
 
 use blam_tags::jms::JmsFile;
 use blam_tags::render_import::{render_model_from_jms, RenderError, RenderOptions};
 use blam_tags::weld::{weld, WeldInput, WeldTolerances, WeldVertex};
 use blam_tags::TagFile;
-use flate2::read::ZlibDecoder;
 
 fn schema() -> PathBuf {
     common::definitions("halo3_mcc").join("render_model.json")
 }
 
-fn source_jms(tag: &TagFile) -> Option<JmsFile> {
-    let info = tag.import_info()?;
-    let files = info.field("files").and_then(|f| f.as_block())?;
-    let mut found: Vec<Vec<u8>> = Vec::new();
-    for file in files.iter() {
-        if !file.read_string("path").unwrap_or_default().to_ascii_lowercase().ends_with(".jms") {
-            continue;
-        }
-        let Some(z) = file.field("zipped data").and_then(|f| f.as_data()) else { continue };
-        let mut out = Vec::new();
-        if std::io::Read::read_to_end(&mut ZlibDecoder::new(z), &mut out).is_ok() {
-            found.push(out);
-        }
-    }
-    if found.len() != 1 {
-        return None;
-    }
-    let text = String::from_utf8(found.remove(0)).ok()?;
-    JmsFile::parse(&text).ok().map(|(j, _)| j)
-}
 
 /// Total `raw vertices` across a tag's meshes — the number our welder
 /// has to reproduce, because it is what the vertex limit counts.
@@ -651,46 +632,6 @@ fn welded_count(jms: &JmsFile, source: &[WeldVertex], tol: &WeldTolerances) -> u
     weld(&WeldInput::new(source, &triangles), tol).map_or(0, |w| w.vertices.len())
 }
 
-/// Does a tag's `info` stream JMS describe the geometry that built it?
-///
-/// `compression info` holds the position bounds tool quantised the
-/// vertices against, so a source that really built the tag reproduces
-/// them to rounding. The six floats are three consecutive `(min, max)`
-/// pairs — not two corner points — and pairing them by axis makes
-/// matching geometry look mismatched.
-fn source_matches_tag(tag: &TagFile, jms: &JmsFile) -> bool {
-    let root = tag.root();
-    let Some(ci) = root.field_path("render geometry/compression info").and_then(|f| f.as_block())
-    else {
-        return false;
-    };
-    let Some(first) = ci.iter().next() else { return false };
-    let p0 = first.read_point3d("position bounds 0");
-    let p1 = first.read_point3d("position bounds 1");
-    let pairs = [(p0.x, p0.y), (p0.z, p1.x), (p1.y, p1.z)];
-
-    let s = blam_tags::render_import::JMS_TO_WORLD;
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for v in &jms.vertices {
-        for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
-            lo[a] = lo[a].min(c * s);
-            hi[a] = hi[a].max(c * s);
-        }
-    }
-    // No vertices leaves the bounds at their starting extremes, which are
-    // finite, so test for the empty source itself.
-    if jms.vertices.is_empty() {
-        return false;
-    }
-    // A true match lands at 1e-8 or below; a stale source is orders out.
-    // Scaled by the extent so large models are not judged by absolutes.
-    let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a])).max(1e-6);
-    (0..3).all(|a| {
-        let (p, q) = pairs[a];
-        let (tlo, thi) = (p.min(q), p.max(q));
-        ((tlo - lo[a]).abs().max((thi - hi[a]).abs()) / extent) < 1e-5
-    })
-}
 
 /// Which criterion is splitting vertices tool keeps together?
 ///

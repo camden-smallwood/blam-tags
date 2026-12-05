@@ -10,13 +10,13 @@
 
 mod common;
 
+use common::source_jms;
+
 use std::path::PathBuf;
 
 use blam_tags::collision_import::{collision_model_from_jms, CollisionError, CollisionOptions};
 use blam_tags::collision_verify::{test_collision_model, VerifyError};
-use blam_tags::jms::JmsFile;
 use blam_tags::TagFile;
-use flate2::read::ZlibDecoder;
 
 /// How many models to check, and how many extra rays per BSP. Both are
 /// overridable so a full sweep can be run without editing the test.
@@ -28,26 +28,6 @@ fn schema() -> PathBuf {
     common::definitions("halo3_mcc").join("collision_model.json")
 }
 
-fn source_jms(tag: &TagFile) -> Option<JmsFile> {
-    let info = tag.import_info()?;
-    let files = info.field("files").and_then(|f| f.as_block())?;
-    let mut found: Vec<Vec<u8>> = Vec::new();
-    for file in files.iter() {
-        if !file.read_string("path").unwrap_or_default().to_ascii_lowercase().ends_with(".jms") {
-            continue;
-        }
-        let Some(z) = file.field("zipped data").and_then(|f| f.as_data()) else { continue };
-        let mut out = Vec::new();
-        if std::io::Read::read_to_end(&mut ZlibDecoder::new(z), &mut out).is_ok() {
-            found.push(out);
-        }
-    }
-    if found.len() != 1 {
-        return None;
-    }
-    let text = String::from_utf8(found.remove(0)).ok()?;
-    JmsFile::parse(&text).ok().map(|(j, _)| j)
-}
 
 /// The control: tool's own collision models must pass.
 ///
