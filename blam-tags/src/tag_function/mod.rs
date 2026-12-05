@@ -1334,6 +1334,30 @@ impl BlobFunction {
         })
     }
 
+    /// A new constant scalar `value` as the shader editors create one (the
+    /// grid's "add function" and Override Default): the 32-byte header alone,
+    /// GPU flag set, output range `value..value`.
+    pub fn new_constant(value: f32) -> Self {
+        let mut data = [0u8; 32];
+        data[0] = FunctionType::Constant as u8;
+        data[1] = FunctionFlags::GPU;
+        data[4..8].copy_from_slice(&value.to_le_bytes());
+        data[8..12].copy_from_slice(&value.to_le_bytes());
+        Self::parse(&data).expect("a constant header parses")
+    }
+
+    /// A new constant one-color function of `argb`, as the shader editors
+    /// create one: GPU flag set, color graph `OneColor`, the color in the
+    /// first slot.
+    pub fn new_constant_color(argb: u32) -> Self {
+        let mut data = [0u8; 32];
+        data[0] = FunctionType::Constant as u8;
+        data[1] = FunctionFlags::GPU;
+        data[2] = ColorGraphType::OneColor as u8;
+        data[4..8].copy_from_slice(&argb.to_le_bytes());
+        Self::parse(&data).expect("a constant header parses")
+    }
+
     /// A new function of `function_type`: a zeroed header (scalar, no flags,
     /// output range 0..0) and the type's default graph, as
     /// `c_function_definition_editor::set_function_type` lays one out over a
@@ -2004,6 +2028,28 @@ pub fn default_function_definition_bytes(endian: Endian) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shader editors' constants: the header alone, GPU flag, min ==
+    /// max == value; a color one is one-color with the color first.
+    #[test]
+    fn new_constants_are_the_shader_editors_shape() {
+        let scalar = BlobFunction::new_constant(0.5).to_bytes();
+        let mut expected = [0u8; 32];
+        expected[0] = 1;
+        expected[1] = FunctionFlags::GPU;
+        expected[4..8].copy_from_slice(&0.5f32.to_le_bytes());
+        expected[8..12].copy_from_slice(&0.5f32.to_le_bytes());
+        assert_eq!(scalar, expected);
+        assert_eq!(TagFunction::from(BlobFunction::new_constant(0.5)).as_constant(), Some(0.5));
+
+        let color = BlobFunction::new_constant_color(0xff80_4020).to_bytes();
+        let mut expected = [0u8; 32];
+        expected[0] = 1;
+        expected[1] = FunctionFlags::GPU;
+        expected[2] = 1;
+        expected[4..8].copy_from_slice(&0xff80_4020u32.to_le_bytes());
+        assert_eq!(color, expected);
+    }
 
     pub(super) fn linear_blob(flags: u8, compacts: &[(f32, f32)]) -> Vec<u8> {
         let mut data = vec![0u8; 32];
