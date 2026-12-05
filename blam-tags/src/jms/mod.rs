@@ -64,8 +64,6 @@ use nodes::{
 pub(crate) use render::read_h2_vertex;
 #[cfg(feature = "iostore")]
 pub use ue::ue_bind_world;
-#[cfg(feature = "iostore")]
-pub(crate) use ue::{apply_rel_transform, metahuman_face_transform};
 pub use write::JmsLayout;
 
 /// JMS export errors. Most failures during a corpus sweep land in

@@ -33,6 +33,7 @@
 //! point every layer above is reached through.
 
 pub mod asset;
+pub(crate) mod bake;
 pub mod compat;
 pub mod container;
 pub mod object;

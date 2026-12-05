@@ -35,9 +35,6 @@ use crate::geometry::{
 use crate::math::{
     RealOrientation, RealPlane3d, RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d,
 };
-// Only the UE-mesh fusion paths below use a 4x4, and they are all `iostore`.
-#[cfg(feature = "iostore")]
-use crate::math::Matrix4;
 use crate::typed_enums::{Enum, Flags};
 
 //================================================================================
@@ -1006,8 +1003,8 @@ impl RenderModel {
         world_parts: &[crate::jms::UeWorldPart<'_>],
         skeleton_model: &TagFile,
     ) -> Result<(Self, Vec<RenderMesh>), RenderModelError> {
+        use crate::iostore::bake::{BakeSkeleton, BakedBinding, BakedRange, UE_CM_TO_WORLD, bake_ue_parts};
         use std::collections::{BTreeMap, HashMap};
-        const CM_TO_WU: f32 = 1.0 / 304.8;
 
         /// Read the skeleton_model's `regions[]` → `permutations[]` names.
         fn read_skeleton_regions(root: &TagStruct<'_>) -> Vec<(String, Vec<String>)> {
@@ -1068,15 +1065,10 @@ impl RenderModel {
         let root = skeleton_model.root();
         let nodes = read_nodes(&root)?;
         let marker_groups = read_marker_groups(&root);
-        let node_idx: HashMap<String, u8> = nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.name.to_ascii_lowercase(), i as u8))
-            .collect();
 
         // Object-space rest transform of each node (wu), by forward kinematics
-        // over the parent-local `default_translation`/`default_rotation` — used
-        // to place rigid static pieces at their bone.
+        // over the parent-local `default_translation`/`default_rotation` — the
+        // skeleton the bake places every part on.
         let node_world: Vec<(RealQuaternion, RealVector3d)> = {
             let mut w = vec![(RealQuaternion::IDENTITY, RealVector3d::ZERO); nodes.len()];
             for (i, n) in nodes.iter().enumerate() {
@@ -1096,6 +1088,13 @@ impl RenderModel {
             }
             w
         };
+        let mut skeleton = BakeSkeleton::new(nodes.iter().map(|n| n.name.as_str()), node_world);
+        skeleton.shoulders = ["shoulder_l", "shoulder_r"].map(|name| {
+            let (_, t) = skeleton.find(name).and_then(|i| skeleton.world(i))?;
+            Some([t.i, t.j, t.k])
+        });
+        let baked = bake_ue_parts(parts, static_parts, world_parts, &skeleton, UE_CM_TO_WORLD)
+            .map_err(|_| RenderModelError::MissingField("nodes"))?;
 
         // Authoritative region/permutation taxonomy from the skeleton_model
         // (names only — the mesh→permutation binding comes from name-matching).
@@ -1123,103 +1122,41 @@ impl RenderModel {
         }
 
         // One (region, perm, RenderMesh) per part; grouped-emitted below.
-        let mut items: Vec<(String, String, RenderMesh)> = Vec::new();
-
-        // Skinned SkeletalMesh parts.
-        // Skinning setup (mirrors `jms::from_ue_meshes`): re-target each mesh's
-        // own bind pose onto the tag skeleton so meshes authored on a different
-        // bind (e.g. `*ShieldMesh`, 180° root) land correctly rather than being
-        // direct-baked from raw bind-pose positions.
-        let tag_world_mat: Vec<Matrix4> = node_world
-            .iter()
-            .map(|(q, t)| Matrix4::from_loc_rot_scale(RealPoint3d { x: t.i, y: t.j, z: t.k }, *q, 1.0))
-            .collect();
-        let x = Matrix4 {
-            m: [
-                [CM_TO_WU, 0.0, 0.0, 0.0],
-                [0.0, -CM_TO_WU, 0.0, 0.0],
-                [0.0, 0.0, CM_TO_WU, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-        };
-        // Yaw-corrected conversion shared by the MetaHuman head + hat pieces.
-        // Landmark-derived MetaHuman face retarget (shoulder-line alignment) —
-        // see `jms::metahuman_face_transform`. Classic shoulder positions from
-        // the tag skeleton's `node_world`.
-        let classic_sh = |name: &str| -> Option<[f32; 3]> {
-            node_idx.get(name).map(|&i| {
-                let t = node_world[i as usize].1;
-                [t.i, t.j, t.k]
-            })
-        };
-        let face_xform = world_parts
-            .first()
-            .map(|p| crate::jms::metahuman_face_transform(&p.mesh.bones, classic_sh("shoulder_l"), classic_sh("shoulder_r"), &x))
-            .unwrap_or(x);
-
-        for part in parts {
-            let ue_to_node: Vec<u8> = part
-                .mesh
-                .bones
-                .iter()
-                .map(|b| node_idx.get(&b.name.to_ascii_lowercase()).copied().unwrap_or(0))
-                .collect();
-            let ue_bind = crate::jms::ue_bind_world(&part.mesh.bones);
-            let full: Vec<Matrix4> = (0..part.mesh.bones.len())
-                .map(|b| {
-                    let node = ue_to_node.get(b).copied().unwrap_or(0) as usize;
-                    let tw = tag_world_mat.get(node).copied().unwrap_or(Matrix4::IDENTITY);
-                    tw * x * ue_bind[b].inverse()
-                })
-                .collect();
-
+        // `RenderVertex` holds four `u8` node indices: a skinned vertex keeps
+        // its top four influences by weight, renormalized; a rigid one its
+        // node at weight 1. The preview renders bind-pose positions directly,
+        // so a rigid part bound to its one node is right at rest.
+        let mut items: Vec<(String, String, RenderMesh)> = Vec::with_capacity(baked.len());
+        for part in baked {
             let vertices: Vec<RenderVertex> = part
-                .mesh
                 .vertices
                 .iter()
                 .map(|v| {
-                    // Top-4 influences by weight → [u8;4]/[f32;4], renormalized.
-                    let mut infl: Vec<(u8, f32)> = v
-                        .influences
-                        .iter()
-                        .map(|i| (ue_to_node.get(i.bone as usize).copied().unwrap_or(0), i.weight))
-                        .collect();
-                    infl.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    infl.truncate(4);
                     let mut node_indices = [0u8; 4];
                     let mut node_weights = [0.0f32; 4];
-                    for (k, (ni, w)) in infl.iter().enumerate() {
-                        node_indices[k] = *ni;
-                        node_weights[k] = *w;
-                    }
-                    let s: f32 = node_weights.iter().sum();
-                    if s > 0.0 {
-                        for w in &mut node_weights {
-                            *w /= s;
+                    if part.binding == BakedBinding::Skinned {
+                        let mut infl: Vec<(u8, f32)> =
+                            v.influences.iter().map(|&(node, weight)| (node as u8, weight)).collect();
+                        infl.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        infl.truncate(4);
+                        for (k, (ni, w)) in infl.iter().enumerate() {
+                            node_indices[k] = *ni;
+                            node_weights[k] = *w;
                         }
-                    }
-                    // Linear-blend skin position + normal onto the tag skeleton.
-                    let (mut p, mut nrm, mut wsum) = ([0.0f32; 3], [0.0f32; 3], 0.0f32);
-                    for inf in &v.influences {
-                        let m = full.get(inf.bone as usize).copied().unwrap_or(x);
-                        let w = inf.weight;
-                        wsum += w;
-                        let pp = crate::jms::xform_point(&m, v.position);
-                        let nn = crate::jms::xform_dir(&m, v.normal);
-                        for k in 0..3 {
-                            p[k] += w * pp[k];
-                            nrm[k] += w * nn[k];
+                        let s: f32 = node_weights.iter().sum();
+                        if s > 0.0 {
+                            for w in &mut node_weights {
+                                *w /= s;
+                            }
                         }
+                    } else if let Some(&(node, weight)) = v.influences.first() {
+                        node_indices[0] = node as u8;
+                        node_weights[0] = weight;
                     }
-                    if wsum < 1e-6 {
-                        p = crate::jms::xform_point(&x, v.position);
-                        nrm = crate::jms::xform_dir(&x, v.normal);
-                    }
-                    let nl = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt().max(1e-8);
                     RenderVertex {
-                        position: RealPoint3d { x: p[0], y: p[1], z: p[2] },
+                        position: RealPoint3d { x: v.position[0], y: v.position[1], z: v.position[2] },
                         texcoord: RealPoint2d { x: v.uv[0], y: v.uv[1] },
-                        normal: RealVector3d { i: nrm[0] / nl, j: nrm[1] / nl, k: nrm[2] / nl },
+                        normal: RealVector3d { i: v.normal[0], j: v.normal[1], k: v.normal[2] },
                         tangent: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
                         binormal: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
                         node_indices,
@@ -1229,34 +1166,34 @@ impl RenderModel {
                     }
                 })
                 .collect();
-
             let mesh_parts: Vec<RenderMeshPart> = part
-                .mesh
                 .sections
-                .iter()
-                .map(|sec| {
-                    let matname = part
-                        .material_names
-                        .get(sec.material_index as usize)
-                        .cloned()
-                        .unwrap_or_else(|| format!("material_{}", sec.material_index));
+                .into_iter()
+                .map(|section| {
+                    let (index_start, index_count) = match section.range {
+                        BakedRange::Section { base_index, num_triangles } => (base_index, num_triangles * 3),
+                        BakedRange::Whole => (0, part.indices.len() as u32),
+                    };
                     RenderMeshPart {
-                        material_index: material_of(matname, &mut materials, &mut material_slot),
-                        index_start: sec.base_index,
-                        index_count: sec.num_triangles * 3,
+                        material_index: material_of(section.material, &mut materials, &mut material_slot),
+                        index_start,
+                        index_count,
                         part_type: GeometryPartType::OpaqueNonShadowing,
                         transparent_sorting_index: -1,
                         sort_position: None,
                     }
                 })
                 .collect();
-
+            let rigid_node_index = match part.binding {
+                BakedBinding::Static(node) => Some(i16::from(node as u8)),
+                BakedBinding::Skinned | BakedBinding::World(_) => None,
+            };
             let mesh = RenderMesh {
                 subparts: Vec::new(),
                 vertices,
-                indices: part.mesh.indices.clone(),
+                indices: part.indices.to_vec(),
                 parts: mesh_parts,
-                rigid_node_index: None,
+                rigid_node_index,
                 water_data: None,
                 prt_vertex_type: Enum::default(),
                 has_prt_vertex_stream: false,
@@ -1266,191 +1203,14 @@ impl RenderModel {
                 has_lightmap_uvs: false,
             };
             // Prefer the caller's authoritative (region, permutation) — from the
-            // hlmt variant data — falling back to name-matching when unset.
-            let (region, perm) = if part.permutation.is_empty() {
-                match_region_permutation(&part.name, &part.region, &skel_regions)
+            // hlmt variant data — falling back to name-matching when unset. A
+            // MetaHuman world part always carries its own.
+            let (region, perm) = if part.permutation.is_empty() && !matches!(part.binding, BakedBinding::World(_)) {
+                match_region_permutation(part.name, part.region, &skel_regions)
             } else {
-                (part.region.clone(), part.permutation.clone())
+                (part.region.to_owned(), part.permutation.to_owned())
             };
             items.push((region, perm, mesh));
-        }
-
-        // Rigid UStaticMesh parts: bake each vertex to object space at its
-        // bone's rest transform, then to tag space (×CM_TO_WU, Y-negate) like
-        // the skinned path. The preview renders bind-pose positions directly,
-        // so binding all verts to the one bone (weight 1) is correct at rest
-        // and animatable later.
-        for part in static_parts {
-            let bone = node_idx.get(&part.bone_name.to_ascii_lowercase()).copied().unwrap_or(0);
-            // Bake at the classic skeleton_model bone (wu). The UE skeleton is
-            // this tag skeleton Y-flipped (verified handedness-only across every
-            // CE model), so converting each UE-space vertex to classic (Y-negate)
-            // BEFORE applying the tag bone transform yields the in-game placement
-            // exactly — no need to load the UE skeletal-mesh bind pose.
-            // A skeleton with no nodes has no bone to bake the part at.
-            let (brot, bpos) = *node_world
-                .get(bone as usize)
-                .ok_or(RenderModelError::MissingField("nodes"))?;
-            let rt = &part.rel_transform;
-            let rq = crate::math::RealQuaternion {
-                i: rt.rotation[0],
-                j: rt.rotation[1],
-                k: rt.rotation[2],
-                w: rt.rotation[3],
-            };
-            let vertices: Vec<RenderVertex> = part
-                .mesh
-                .vertices
-                .iter()
-                .map(|v| {
-                    let (obj, n) = if part.world_anchor.is_some() {
-                        // MetaHuman hat: head-socket-relative verts placed at the
-                        // classic node position `bpos`, with the SAME yaw-corrected
-                        // conversion as the face so the brim aligns.
-                        let fv = crate::jms::xform_point(&face_xform, v.position);
-                        let nn = crate::jms::xform_dir(&face_xform, v.normal);
-                        (
-                            RealVector3d { i: bpos.i + fv[0], j: bpos.j + fv[1], k: bpos.k + fv[2] },
-                            RealVector3d { i: nn[0], j: nn[1], k: nn[2] },
-                        )
-                    } else {
-                        // Component-relative transform (UE cm), Y-negate to
-                        // classic, scale to wu, then bake at the tag bone.
-                        let lp = crate::jms::apply_rel_transform(rt, v.position);
-                        let vp = RealVector3d {
-                            i: lp[0] * CM_TO_WU,
-                            j: -lp[1] * CM_TO_WU,
-                            k: lp[2] * CM_TO_WU,
-                        };
-                        let obj = bpos + brot.rotate(vp);
-                        let ln = rq.rotate(RealVector3d { i: v.normal[0], j: v.normal[1], k: v.normal[2] });
-                        let n = brot.rotate(RealVector3d { i: ln.i, j: -ln.j, k: ln.k });
-                        (obj, n)
-                    };
-                    let mut node_indices = [0u8; 4];
-                    node_indices[0] = bone;
-                    let mut node_weights = [0.0f32; 4];
-                    node_weights[0] = 1.0;
-                    RenderVertex {
-                        // Already in classic space (vertex was Y-negated before
-                        // the bone transform) — do NOT negate again.
-                        position: RealPoint3d { x: obj.i, y: obj.j, z: obj.k },
-                        texcoord: RealPoint2d { x: v.uv[0], y: v.uv[1] },
-                        normal: RealVector3d { i: n.i, j: n.j, k: n.k },
-                        tangent: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
-                        binormal: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
-                        node_indices,
-                        node_weights,
-                        lightmap_texcoord: RealPoint2d { x: 0.0, y: 0.0 },
-                        vert_color: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
-                    }
-                })
-                .collect();
-            let matname = part
-                .material_names
-                .first()
-                .cloned()
-                .unwrap_or_else(|| format!("static_{}", part.name));
-            let mesh = RenderMesh {
-                subparts: Vec::new(),
-                vertices,
-                indices: part.mesh.indices.clone(),
-                parts: vec![RenderMeshPart {
-                    material_index: material_of(matname, &mut materials, &mut material_slot),
-                    index_start: 0,
-                    index_count: part.mesh.indices.len() as u32,
-                    part_type: GeometryPartType::OpaqueNonShadowing,
-                    transparent_sorting_index: -1,
-                    sort_position: None,
-                }],
-                rigid_node_index: Some(bone as i16),
-                water_data: None,
-                prt_vertex_type: Enum::default(),
-                has_prt_vertex_stream: false,
-                prt_ambient_stream: Vec::new(),
-                has_vertex_color: false,
-                use_region_index_for_sorting: false,
-                has_lightmap_uvs: false,
-            };
-            let (region, perm) = if part.permutation.is_empty() {
-                match_region_permutation(&part.name, &part.region, &skel_regions)
-            } else {
-                (part.region.clone(), part.permutation.clone())
-            };
-            items.push((region, perm, mesh));
-        }
-
-        // World-space rigid parts: MetaHuman `Face`/hair on a *foreign* rig.
-        // `p = classic_node_pos + face_xform · (v - head_anchor)`: yaw-corrected
-        // `face_xform` fixes orientation; anchoring the rig's `head` bone onto the
-        // classic node's *position* fixes the height (else the head sits low /
-        // sunk). See `JmsFile::from_ue_meshes` for the derivation.
-        for part in world_parts {
-            let node = node_idx.get(&part.node_name.to_ascii_lowercase()).copied().unwrap_or(0);
-            let full = &face_xform;
-            let node_pos = tag_world_mat.get(node as usize).map(Matrix4::translation).unwrap_or([0.0; 3]);
-            let anchor = crate::jms::xform_point(full, part.head_anchor);
-            let vertices: Vec<RenderVertex> = part
-                .mesh
-                .vertices
-                .iter()
-                .map(|v| {
-                    let fv = crate::jms::xform_point(full, v.position);
-                    let p = [node_pos[0] + fv[0] - anchor[0], node_pos[1] + fv[1] - anchor[1], node_pos[2] + fv[2] - anchor[2]];
-                    let nrm = crate::jms::xform_dir(full, v.normal);
-                    let nl = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt().max(1e-8);
-                    let mut node_indices = [0u8; 4];
-                    node_indices[0] = node;
-                    let mut node_weights = [0.0f32; 4];
-                    node_weights[0] = 1.0;
-                    RenderVertex {
-                        position: RealPoint3d { x: p[0], y: p[1], z: p[2] },
-                        texcoord: RealPoint2d { x: v.uv[0], y: v.uv[1] },
-                        normal: RealVector3d { i: nrm[0] / nl, j: nrm[1] / nl, k: nrm[2] / nl },
-                        tangent: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
-                        binormal: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
-                        node_indices,
-                        node_weights,
-                        lightmap_texcoord: RealPoint2d { x: 0.0, y: 0.0 },
-                        vert_color: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
-                    }
-                })
-                .collect();
-            let mesh_parts: Vec<RenderMeshPart> = part
-                .mesh
-                .sections
-                .iter()
-                .map(|sec| {
-                    let matname = part
-                        .material_names
-                        .get(sec.material_index as usize)
-                        .cloned()
-                        .unwrap_or_else(|| format!("material_{}", sec.material_index));
-                    RenderMeshPart {
-                        material_index: material_of(matname, &mut materials, &mut material_slot),
-                        index_start: sec.base_index,
-                        index_count: sec.num_triangles * 3,
-                        part_type: GeometryPartType::OpaqueNonShadowing,
-                        transparent_sorting_index: -1,
-                        sort_position: None,
-                    }
-                })
-                .collect();
-            let mesh = RenderMesh {
-                subparts: Vec::new(),
-                vertices,
-                indices: part.mesh.indices.clone(),
-                parts: mesh_parts,
-                rigid_node_index: None,
-                water_data: None,
-                prt_vertex_type: Enum::default(),
-                has_prt_vertex_stream: false,
-                prt_ambient_stream: Vec::new(),
-                has_vertex_color: false,
-                use_region_index_for_sorting: false,
-                has_lightmap_uvs: false,
-            };
-            items.push((part.region.clone(), part.permutation.clone(), mesh));
         }
 
         // Group items by (region, perm), preserving first-seen key order, and

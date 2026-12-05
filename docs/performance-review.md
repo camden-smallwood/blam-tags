@@ -520,6 +520,10 @@ Re-measure after each fix and add a row to the log at the bottom.
     first-child/sibling derivation ×4; `JMS_TO_WORLD` defined ×4.
   - UE bake setup shared between `jms.rs:498` and `render_model.rs:918`;
     `jms.rs:392` `from_ue_skeletal_mesh` has no callers.
+    **Done**: both bakes place their parts through `iostore::bake::bake_ue_parts`
+    (with the one `UE_CM_TO_JMS`/`UE_CM_TO_WORLD` pair and the Unreal-to-JMS
+    point and normal conversions), pinned by `tests/ue_bake_golden.rs`;
+    `from_ue_skeletal_mesh` is deleted.
   - H3 vs H2 sbsp→ASS builders share 166 identical lines (`ass.rs:312-1095`).
     **Done**: `push_weather_polyhedra`, `push_markers`,
     `push_environment_objects` and `placed_instance` serve both builders.
