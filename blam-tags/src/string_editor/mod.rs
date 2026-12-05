@@ -456,4 +456,6 @@ pub(crate) fn holder_of<'a>(root: TagStruct<'a>, field_path: &str) -> Option<(Ta
 }
 
 #[cfg(test)]
+mod coverage;
+#[cfg(test)]
 mod tests;
