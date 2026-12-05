@@ -8,10 +8,12 @@
 //!
 //! The two are not the same. An importer can agree with tool on every
 //! model it manages to build and still refuse half the kit. Everything
-//! here is a real file in `H3EK/data`, routed by the folder convention
+//! here is a real file: in `H3EK/data`, routed by the folder convention
 //! the kit itself uses — `render/`, `collision/`, `physics/` for models
-//! and `structure/` for a level — and every stage has to survive:
-//! parse, import, serialise, and read the tag back.
+//! and `structure/` for a level — or, since the MCC kit ships no source
+//! models there, the sources its tags carry in their import info, routed
+//! by the tag's group ([`common::for_each_kit_source`]). Every stage has
+//! to survive: parse, import, serialise, and read the tag back.
 
 mod common;
 
@@ -22,20 +24,6 @@ use blam_tags::TagFile;
 fn schema(name: &str) -> Option<PathBuf> {
     let p = common::definitions("halo3_mcc").join(format!("{name}.json"));
     p.exists().then_some(p)
-}
-
-/// Every file under `root` with this extension, and every directory that
-/// could not be read.
-///
-/// The errors come back rather than being skipped. A directory this
-/// cannot open is source files that never reach the importer, and a
-/// silent skip there reads exactly like a clean pass — the count was two
-/// short of what the kit holds and nothing said so. The extension is
-/// matched on the whole name, not `extension()`: the kit ships two 11 MB
-/// sources named exactly `.JMS`, with no stem, which `extension()` reads
-/// as having none.
-fn walk(root: &Path, ext: &str) -> (Vec<PathBuf>, Vec<String>) {
-    common::walk_reporting(root, ext)
 }
 
 /// Which importer a source file belongs to, by the folder it sits in under
@@ -126,6 +114,16 @@ fn only_folders_inside_the_data_tree_choose_the_importer() {
     assert_eq!(role(&data.join("objects/crate/crate.jms"), data), None);
 }
 
+/// The model groups whose tags carry JMS sources, for a kit with none under
+/// `data/`.
+const MODEL_GROUPS: [&str; 3] = ["render_model", "collision_model", "physics_model"];
+/// How many tags of each model group lend their sources when `data/` has
+/// none: the MCC kits carry thousands, and the corpus suites already rebuild
+/// them against tool's tags; this one only asks that the pipeline runs.
+const TAGS_PER_GROUP: usize = 100;
+/// How many structure tags lend their ASS: a level's source is large.
+const STRUCTURES: usize = 8;
+
 #[test]
 fn every_source_file_in_the_kit_imports() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
@@ -139,7 +137,6 @@ fn every_source_file_in_the_kit_imports() {
         return;
     };
 
-    let data = kit.data();
     let mut failures: Vec<String> = Vec::new();
     let (mut render, mut collision, mut physics, mut structure) = (0, 0, 0, 0);
     let (mut unparsed, mut unrouted) = (0usize, 0usize);
@@ -147,19 +144,21 @@ fn every_source_file_in_the_kit_imports() {
     let mut walked = 0usize;
     let mut prt_checked = 0usize;
 
-    let (jms_files, mut walk_errors) = walk(&data, "jms");
-    for path in jms_files {
+    let (_, mut walk_errors) = common::for_each_kit_source(&kit, "jms", &MODEL_GROUPS, TAGS_PER_GROUP, |source| {
         walked += 1;
-        let Some(role) = role(&path, &data) else {
+        let role = match source.group {
+            Some("render_model") => Some("render"),
+            Some("collision_model") => Some("collision"),
+            Some("physics_model") => Some("physics"),
+            Some(_) => None,
+            None => role(Path::new(&source.name), Path::new("")),
+        };
+        let Some(role) = role else {
             unrouted += 1;
-            continue;
+            return;
         };
-        let name = path.strip_prefix(&data).unwrap_or(&path).display().to_string();
-
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            failures.push(format!("{name}: cannot be read"));
-            continue;
-        };
+        let name = source.name;
+        let text = source.text;
         let jms = match blam_tags::jms::JmsFile::parse(&text) {
             Ok((jms, _)) => jms,
             Err(e) => {
@@ -168,7 +167,7 @@ fn every_source_file_in_the_kit_imports() {
                 // are different repairs.
                 unparsed += 1;
                 failures.push(format!("{name}: will not parse — {e}"));
-                continue;
+                return;
             }
         };
 
@@ -212,21 +211,16 @@ fn every_source_file_in_the_kit_imports() {
             },
             Err(e) => failures.push(format!("{name}: {e}")),
         }
-    }
+    });
 
-    let (ass_files, ass_errors) = walk(&data, "ass");
-    walk_errors.extend(ass_errors);
-    for path in ass_files {
-        let name = path.strip_prefix(&data).unwrap_or(&path).display().to_string();
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            failures.push(format!("{name}: cannot be read"));
-            continue;
-        };
+    let (_, ass_errors) =
+        common::for_each_kit_source(&kit, "ass", &["scenario_structure_bsp"], STRUCTURES, |source| {
+        let (name, text) = (source.name, source.text);
         let ass = match blam_tags::ass_parse::parse(&text) {
             Ok((ass, _)) => ass,
             Err(e) => {
                 failures.push(format!("{name}: will not parse — {e}"));
-                continue;
+                return;
             }
         };
         match blam_tags::sbsp_import::structure_bsp_from_ass(&ass, &sbsp) {
@@ -234,9 +228,17 @@ fn every_source_file_in_the_kit_imports() {
                 Ok(()) => structure += 1,
                 Err(e) => failures.push(format!("{name}: {e}")),
             },
+            // One cluster per object, so an object over tool's section cap
+            // is refused as tool refuses such a section; reported, not a
+            // pipeline failure.
+            Err(
+                e @ (blam_tags::sbsp_import::SbspError::TooManyIndices { .. }
+                | blam_tags::sbsp_import::SbspError::TooManyVertices { .. }),
+            ) => eprintln!("  {name}: refused — {e}"),
             Err(e) => failures.push(format!("{name}: {e}")),
         }
-    }
+    });
+    walk_errors.extend(ass_errors);
 
     eprintln!("from the kit's own source files ({walked} JMS walked):");
     eprintln!("  render_model     {render}");
