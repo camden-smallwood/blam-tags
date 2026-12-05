@@ -15,7 +15,7 @@ use super::ser::*;
 
 /// Reuse this crate's validated CityHash64 (Google CityHash v1.1, the variant
 /// UE uses) instead of pulling in the `cityhasher` crate.
-pub(crate) use crate::iostore::writer::cityhash64;
+pub(crate) use super::cityhash::cityhash64;
 
 pub(crate) fn align_u64(value: u64, alignment: u64) -> u64 {
     (value + alignment - 1) & !(alignment - 1)
