@@ -1243,9 +1243,12 @@ impl MovementKind {
         }
     }
 
-    /// `true` when this kind drives the root bone's *position*
-    /// absolutely (replacing the accumulator) rather than as a
-    /// per-frame delta.
+    /// `true` when this kind gives the root's movement as an absolute
+    /// position per frame rather than as a per-frame delta. Movement frame
+    /// `f` is the position at frame `f` (no one-frame lag, never
+    /// accumulated); like a delta's running sum it is *added* to the root's
+    /// own translation, as the game adds it to the object-space origin
+    /// (H2A `sub_140E7ED80`).
     pub fn is_absolute(self) -> bool {
         matches!(self, Self::XyzAbsolute)
     }

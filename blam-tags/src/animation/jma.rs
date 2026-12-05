@@ -269,11 +269,15 @@ impl Pose {
         }
 
         // Movement folding state — accumulated through every codec
-        // frame. The accumulator is advanced *after* each frame is
+        // frame. A delta accumulator is advanced *after* each frame is
         // written, so frame 0 holds the root still and movement begins
         // accumulating from frame 1. This mirrors Foundry's prepended
         // zero movement frame (`_movement_data_from_second_frame`); the
         // trailing held frame then carries the final (full) accumulation.
+        // Absolute movement is not a delta: movement frame `f` IS the
+        // position at frame `f` (the H2A sampler `sub_140537E90` returns
+        // `movement[f]` at integral `f`), so it is set *before* frame `f`
+        // is written and never accumulated.
         let mut accumulated_translation = RealPoint3d::default();
         let mut accumulated_rotation = RealQuaternion::IDENTITY;
         let movement_absolute = movement.map(|m| m.kind.is_absolute()).unwrap_or(false);
@@ -286,19 +290,21 @@ impl Pose {
         };
 
         for (frame_idx, frame) in self.frames.iter().enumerate() {
+            if movement_absolute
+                && kind.folds_movement()
+                && let Some(local) = movement.and_then(|m| m.frames.get(frame_idx))
+            {
+                accumulated_translation = RealPoint3d { x: local.dx, y: local.dy, z: local.dz };
+            }
             compose(&mut scratch.composed, frame, accumulated_translation, accumulated_rotation);
             write_frame(writer, skeleton, version, &mut scratch)?;
 
-            // Advance AFTER writing so the next frame reflects this
+            // Advance a delta AFTER writing so the next frame reflects this
             // frame's delta (Foundry's frame-0-is-rest convention).
             if kind.folds_movement()
+                && !movement_absolute
                 && let Some(local) = movement.and_then(|m| m.frames.get(frame_idx)) {
-                    advance_movement(
-                        &mut accumulated_translation,
-                        &mut accumulated_rotation,
-                        local,
-                        movement_absolute,
-                    );
+                    advance_movement(&mut accumulated_translation, &mut accumulated_rotation, local);
                 }
         }
 
@@ -425,21 +431,10 @@ pub(crate) fn compose_transforms(parent: NodeTransform, child: NodeTransform) ->
 /// Apply this frame's local movement delta to the running accumulators.
 /// Translation is rotated into world space by the rotation accumulated
 /// so far, then added; rotation is composed afterwards (Foundry's
-/// `apply_movement_data` order — rotate first, accumulate after). For
-/// absolute movement ([`MovementKind::XyzAbsolute`]) the translation is
-/// a per-frame absolute position and no rotation is accumulated.
-fn advance_movement(
-    translation: &mut RealPoint3d,
-    accumulated_rotation: &mut RealQuaternion,
-    local: &MovementFrame,
-    absolute: bool,
-) {
-    if absolute {
-        translation.x = local.dx;
-        translation.y = local.dy;
-        translation.z = local.dz;
-        return;
-    }
+/// `apply_movement_data` order — rotate first, accumulate after).
+/// Absolute movement ([`MovementKind::XyzAbsolute`]) never comes here: the
+/// writer sets its position before each frame instead.
+fn advance_movement(translation: &mut RealPoint3d, accumulated_rotation: &mut RealQuaternion, local: &MovementFrame) {
     let world = *accumulated_rotation * RealVector3d { i: local.dx, j: local.dy, k: local.dz };
     translation.x += world.i;
     translation.y += world.j;
@@ -466,6 +461,9 @@ fn compose_frame_bone(
     let mut q = transform.rotation;
     let s = transform.scale;
 
+    // The movement point is added to the root's own translation, absolute
+    // movement included: the game adds the sampled absolute point to the
+    // object-space origin (`sub_140E7ED80`), it does not replace the pose.
     if kind.folds_movement() && bone_idx == 0 {
         t = t + accumulated_translation.as_vector();
         q = accumulated_rotation * q;
@@ -678,6 +676,31 @@ mod tests {
     /// movement kind and extension. The names are matched literally, so a
     /// spelling the schemas never use (Reach's `dangle-axis` was matched as
     /// `dangle_axis`) silently drops the animation's movement.
+    /// E05-a-S3-02: absolute movement frame `f` lands on frame `f` (no
+    /// one-frame lag), added to the root's own translation; the held frame
+    /// carries the last position.
+    #[test]
+    fn absolute_movement_is_written_on_its_own_frame() {
+        let skeleton = Skeleton { nodes: vec![node("root", -1, -1, -1)] };
+        let rest = NodeTransform {
+            rotation: RealQuaternion::IDENTITY,
+            translation: RealPoint3d { x: 0.0, y: 0.0, z: 1.0 },
+            scale: 1.0,
+        };
+        let pose = Pose { frames: vec![vec![rest]; 2] };
+        let at = |x: f32| MovementFrame { dx: x, ..MovementFrame::default() };
+        let movement = MovementData { kind: MovementKind::XyzAbsolute, frames: vec![at(2.0), at(5.0)] };
+        let mut out = Vec::new();
+        pose.write_jma(&mut out, &skeleton, &[rest], 1234, JmaKind::Jmz, "actor", Some(&movement), 16392).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        // Header (7) + one node (3), then three lines per frame.
+        let translation = |frame: usize| floats(lines[10 + frame * 3]);
+        assert_eq!(translation(0), [200.0, 0.0, 100.0], "frame 0 is at movement[0], on top of the root");
+        assert_eq!(translation(1), [500.0, 0.0, 100.0]);
+        assert_eq!(translation(2), [500.0, 0.0, 100.0], "the held frame keeps the last position");
+    }
+
     #[test]
     fn every_schema_frame_info_option_has_a_movement_kind() {
         use crate::animation::MovementKind;
