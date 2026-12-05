@@ -65,8 +65,7 @@
 //! | `DnaAssetTail::behavior`, `geometry` | RigLogic DNA streams |
 //! | `SkinWeightProfile::bone_ids`, `bone_weights`, `SkelStreamedData::source_ray_tracing_geometry` | `TArray<uint8>` |
 //! | the RigVM, `URigHierarchy` and dynamic-mesh spans (`rows.rs`) | read to their end and kept whole: formats with no writer here |
-//! | PCG metadata values (`rows.rs`) | one `Vec<u8>` per value, its width set by the attribute's `EPCGMetadataTypes` id |
-//! | PCG landscape cache `key` and `half_size` (`rows.rs`) | an `FGuid` + `FIntPoint` and an `FVector`, 24 bytes each, not typed yet |
+//! | `PcgAttribute::values` (`rows.rs`) | an attribute's `Values` then `DefaultValue`, one `Vec<u8>`, widths set by its `EPCGMetadataTypes` id |
 //! | `TailValue::Bytes` | a dispatch-table piece read as raw bytes |
 //! | `UnknownSchemaTail::zero_mask`, `values` | a property block whose schema is missing, so its meaning is unknown |
 //!
@@ -120,7 +119,7 @@ use super::ue_struct::{
     MorphTargetDelta, NameToIndex, PackedHierarchyNode, PageStreamingState, PerPlatformFloat,
     PlatformTypeLayoutParameters, PrecomputedVisibilityCell, ShaHash, SparseDistanceFieldMip,
     StaticMaterial, StaticMeshBuffersSize, StaticMeshSection, StripDataFlags, Transform,
-    UcsModifiedProperty, VTablePatch, Vector2d, Vector2f, Vector3f, Vector4f, read_one,
+    UcsModifiedProperty, VTablePatch, Vector2d, Vector2f, Vector3d, Vector3f, Vector4f, read_one,
     read_vec, write_vec,
 };
 use super::usmap::Usmap;

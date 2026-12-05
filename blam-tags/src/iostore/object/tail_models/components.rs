@@ -2,15 +2,19 @@
 
 use super::*;
 
-/// An `FColorVertexBuffer` inside a component's per-LOD override colours.
+/// An `FColorVertexBuffer`: a component's per-LOD override colours, and a
+/// skeletal mesh LOD's vertex colours (`SkelStreamedData::colors`).
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FColorVertexBuffer` (ColorVertexBuffer.h).
 pub struct ColorVertexBuffer {
     pub strip: StripDataFlags,
     pub stride: i32,
+    /// The vertex count. The skeletal mesh reader reads it as a `uint32` and
+    /// keeps its bits here.
     pub num_vertices: i32,
-    /// The colours, present only when there are vertices *and* audio-visual
-    /// data survived stripping.
+    /// The colours. In a component's override colours they are present only
+    /// when there are vertices *and* audio-visual data survived stripping; in
+    /// a skeletal mesh LOD, whenever the count is non-zero.
     pub colors: Option<BulkArray>,
 }
 

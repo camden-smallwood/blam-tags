@@ -338,9 +338,10 @@ pub struct SkelStreamedData {
     pub lookup_strip: StripDataFlags,
     pub lookup_num_vertices: u32,
     pub skin_weight_lookup: BulkArray,
-    /// Present only when the mesh declares vertex colours; the inner option is
-    /// the buffer, which serializes only when it has vertices.
-    pub colors: Option<((StripDataFlags, i32, u32), Option<BulkArray>)>,
+    /// Present only when the mesh declares vertex colours. Here the colours
+    /// serialize whenever the vertex count (read as a `uint32`) is non-zero,
+    /// whatever the buffer's strip flags say.
+    pub colors: Option<ColorVertexBuffer>,
     pub cloth: Option<(StripDataFlags, BulkArray, Vec<ClothBufferIndexMapping>)>,
     pub skin_weight_profiles: Vec<SkinWeightProfile>,
     /// `FRayTracingGeometry::RawData`.
@@ -382,10 +383,15 @@ impl SkelStreamedData {
                 let strip = StripDataFlags::read(r)?;
                 let stride = r.i32()?;
                 let n = r.u32()?;
-                let buf = (n > 0)
+                let colors = (n > 0)
                     .then(|| BulkArray::read(r, "vertex colors"))
                     .transpose()?;
-                Ok(((strip, stride, n), buf))
+                Ok(ColorVertexBuffer {
+                    strip,
+                    stride,
+                    num_vertices: n as i32,
+                    colors,
+                })
             })
             .transpose()?;
         let cloth = has_cloth
@@ -515,11 +521,11 @@ impl SkelStreamedData {
         ar.put_u32(self.lookup_num_vertices)?;
         self.skin_weight_lookup.write(ar)?;
         match (&self.colors, has_vertex_colors) {
-            (Some(((strip, stride, n), buf)), true) => {
-                strip.write(ar)?;
-                ar.put_i32(*stride)?;
-                ar.put_u32(*n)?;
-                match (buf, *n > 0) {
+            (Some(cb), true) => {
+                cb.strip.write(ar)?;
+                ar.put_i32(cb.stride)?;
+                ar.put_i32(cb.num_vertices)?;
+                match (&cb.colors, cb.num_vertices != 0) {
                     (Some(b), true) => b.write(ar)?,
                     (None, false) => {}
                     _ => bail!("colour buffer presence disagrees with its vertex count"),
