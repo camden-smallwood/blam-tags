@@ -157,9 +157,7 @@ pub fn resolve_pixel_user_cbuffer_at_time(
 
         let byte_offset = (i as u32) * 16;
         let off = byte_offset as usize;
-        for (c, v) in value.iter().enumerate() {
-            bytes[off + c * 4..off + c * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
+        write_register(&mut bytes, off, value);
 
         slots.push(CbufferSlot {
             source_name: name.clone(),
@@ -213,9 +211,7 @@ pub fn rebuild_cbuffer_bytes_with_optional_rmt2(
             for (i, op) in rmop_params.iter().enumerate() {
                 let (value, _is_xform) = compile_real_constant_at_time(op, find_rmsh_override(rmsh, op), ctx);
                 let off = i * 16;
-                for (c, v) in value.iter().enumerate() {
-                    bytes[off + c * 4..off + c * 4 + 4].copy_from_slice(&v.to_le_bytes());
-                }
+                write_register(&mut bytes, off, value);
             }
             bytes
         }
@@ -783,9 +779,7 @@ fn pack_cbuffer_at_time(
         };
 
         let off = byte_offset as usize;
-        for (c, v) in value.iter().enumerate() {
-            bytes[off + c * 4..off + c * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
+        write_register(&mut bytes, off, value);
 
         slots.push(CbufferSlot {
             source_name: name,
@@ -800,6 +794,18 @@ fn pack_cbuffer_at_time(
         total_bytes,
         bytes,
     })
+}
+
+
+/// Write one 16-byte register of four little-endian floats at `offset`; a
+/// register past the end of `bytes` is left unwritten.
+fn write_register(bytes: &mut [u8], offset: usize, value: [f32; 4]) {
+    let Some(register) = offset.checked_add(16).and_then(|end| bytes.get_mut(offset..end)) else {
+        return;
+    };
+    for (lane, v) in register.as_chunks_mut::<4>().0.iter_mut().zip(value) {
+        *lane = v.to_le_bytes();
+    }
 }
 
 #[cfg(test)]

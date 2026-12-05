@@ -420,18 +420,6 @@ impl<T: FromPrimitive + ToPrimitive + Copy, U: TagInt> Flags<T, U> {
         f
     }
 
-    /// Build from a raw canonical bit pattern (bit `i` set ⇔ the variant with
-    /// discriminant `i` is present). For runtime-computed bit summaries that are
-    /// not schema-decoded (e.g. a mask indexed by an index enum).
-    pub const fn from_bits(bits: U) -> Self {
-        Self { bits, _t: PhantomData }
-    }
-
-    /// The raw canonical bit pattern (bit `i` set ⇔ variant with discriminant
-    /// `i`). Inverse of [`Self::from_bits`], for interop with runtime mask math.
-    pub const fn bits(&self) -> U {
-        self.bits
-    }
     /// Iterate the set flags (canonical order), without allocating.
     pub fn iter(&self) -> impl Iterator<Item = T> + '_ {
         let bits = self.bits.to_u64();
@@ -453,50 +441,6 @@ impl<T: FromPrimitive + ToPrimitive + Copy, U: TagInt> Flags<T, U> {
     #[cfg(test)]
     pub(crate) fn canonical_bits(&self) -> u64 {
         self.bits.to_u64()
-    }
-}
-
-// --- typed bitset arithmetic: for runtime dirty-tracking masks (e.g. the
-// particle-state `used`/`updated` words) that combine flag sets with &/|/^/! ---
-impl<T, U: TagInt> std::ops::BitAnd for Flags<T, U> {
-    type Output = Self;
-    fn bitand(self, rhs: Self) -> Self {
-        Flags { bits: U::from_i128((self.bits.to_u64() & rhs.bits.to_u64()) as i128), _t: PhantomData }
-    }
-}
-impl<T, U: TagInt> std::ops::BitOr for Flags<T, U> {
-    type Output = Self;
-    fn bitor(self, rhs: Self) -> Self {
-        Flags { bits: U::from_i128((self.bits.to_u64() | rhs.bits.to_u64()) as i128), _t: PhantomData }
-    }
-}
-impl<T, U: TagInt> std::ops::BitXor for Flags<T, U> {
-    type Output = Self;
-    fn bitxor(self, rhs: Self) -> Self {
-        Flags { bits: U::from_i128((self.bits.to_u64() ^ rhs.bits.to_u64()) as i128), _t: PhantomData }
-    }
-}
-impl<T, U: TagInt> std::ops::Not for Flags<T, U> {
-    type Output = Self;
-    /// Complement within `U`'s bit width (bits above `U::BITS` stay clear).
-    fn not(self) -> Self {
-        let mask = if U::BITS >= 64 { u64::MAX } else { (1u64 << U::BITS) - 1 };
-        Flags { bits: U::from_i128((!self.bits.to_u64() & mask) as i128), _t: PhantomData }
-    }
-}
-impl<T, U: TagInt> std::ops::BitAndAssign for Flags<T, U> {
-    fn bitand_assign(&mut self, rhs: Self) {
-        self.bits = U::from_i128((self.bits.to_u64() & rhs.bits.to_u64()) as i128);
-    }
-}
-impl<T, U: TagInt> std::ops::BitOrAssign for Flags<T, U> {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.bits = U::from_i128((self.bits.to_u64() | rhs.bits.to_u64()) as i128);
-    }
-}
-impl<T, U: TagInt> std::ops::BitXorAssign for Flags<T, U> {
-    fn bitxor_assign(&mut self, rhs: Self) {
-        self.bits = U::from_i128((self.bits.to_u64() ^ rhs.bits.to_u64()) as i128);
     }
 }
 

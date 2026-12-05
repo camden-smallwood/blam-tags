@@ -92,13 +92,13 @@ pub fn read_payloads(header: &FZenPackageHeader, package: &[u8]) -> Result<Vec<V
         let Some((start, end)) = span else {
             bail!("export {i} has an offset and size that overflow");
         };
-        if end > package.len() || start > end {
+        let Some(bytes) = package.get(start..end) else {
             bail!(
                 "export {i} spans {start}..{end}, past the {}-byte package",
                 package.len()
             );
-        }
-        out.push(package[start..end].to_vec());
+        };
+        out.push(bytes.to_vec());
     }
     Ok(out)
 }

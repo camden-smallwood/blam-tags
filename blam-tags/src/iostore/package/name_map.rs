@@ -326,7 +326,10 @@ impl FNameMap {
         if current == name {
             return Ok(());
         }
-        let previous = std::mem::replace(&mut self.names[index], name.to_owned());
+        let Some(slot) = self.names.get_mut(index) else {
+            bail!("name index {index} is out of range ({} names)", self.names.len());
+        };
+        let previous = std::mem::replace(slot, name.to_owned());
         // Only drop the old key if it still points here. A table deserialized
         // with duplicate entries keeps the last one in `name_lookup`, so the key
         // may belong to a different index.

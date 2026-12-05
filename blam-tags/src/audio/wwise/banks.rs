@@ -174,7 +174,9 @@ impl WwiseBanks {
                 .or_else(|| self.streamed.get(&source_id))
         }
         .ok_or_else(|| format!("source {source_id} bytes not found"))?;
-        self.pcks[loc.pck]
+        self.pcks
+            .get(loc.pck)
+            .ok_or_else(|| format!("source {source_id} names package {}, past the {} opened", loc.pck, self.pcks.len()))?
             .read_range(loc.offset, loc.size)
             .map_err(|error| format!("source {source_id}: {error}"))
     }

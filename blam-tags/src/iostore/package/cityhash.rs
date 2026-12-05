@@ -1,6 +1,10 @@
 //! CityHash64 (Google CityHash v1.1, the variant UE uses) and the container
 //! id built on it.
 
+// The hash helpers slice at fixed distances from either end of their input,
+// for exactly the lengths `cityhash64`'s switch hands each one (see below).
+#![allow(clippy::indexing_slicing, reason = "each CityHash helper runs only for the input lengths cityhash64's length switch guarantees it")]
+
 use super::ue_types::FIoContainerId;
 
 /// `FIoContainerId::from_name`: CityHash64 of the lowercased container name
@@ -33,16 +37,21 @@ pub(crate) fn lower_utf16_cityhash(s: &str) -> u64 {
 }
 
 // --- CityHash64 (Google CityHash v1.1, the variant UE uses) ---
+//
+// The helpers below slice at fixed distances from either end of `s`. Each runs
+// only for the lengths `cityhash64`'s switch hands it (0-16, 17-32, 33-64, and
+// 65+ bytes), which is the precondition the reference code states for them, so
+// no input reaches a slice past the end.
 
 const K0: u64 = 0xc3a5c85c97cb3127;
 const K1: u64 = 0xb492b66fbe98f273;
 const K2: u64 = 0x9ae16a3b2f90404f;
 
 fn fetch64(p: &[u8]) -> u64 {
-    u64::from_le_bytes(p[..8].try_into().unwrap())
+    p.first_chunk::<8>().map_or(0, |bytes| u64::from_le_bytes(*bytes))
 }
 fn fetch32(p: &[u8]) -> u64 {
-    u32::from_le_bytes(p[..4].try_into().unwrap()) as u64
+    p.first_chunk::<4>().map_or(0, |bytes| u64::from(u32::from_le_bytes(*bytes)))
 }
 fn rotate(val: u64, shift: u32) -> u64 {
     if shift == 0 {

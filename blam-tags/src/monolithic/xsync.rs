@@ -268,7 +268,9 @@ impl XSyncState {
                 continue;
             };
             // Engine bytes are big-endian on Xenos.
-            out[range].copy_from_slice(&fixup.address.0.to_be_bytes());
+            if let Some(word) = out.get_mut(range) {
+                word.copy_from_slice(&fixup.address.0.to_be_bytes());
+            }
         }
         out
     }

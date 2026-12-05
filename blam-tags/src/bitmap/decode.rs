@@ -120,80 +120,6 @@ pub fn decode_to_rgba8(
     Ok(out)
 }
 
-/// Decode a single pixel from a multi-mip compressed or uncompressed
-/// bitmap input. Walks the mip chain to `mip_index` (clamped to
-/// available mips by the caller — this function only validates byte
-/// bounds, not mip count), then fetches the pixel.
-///
-/// Returns `None` when the format isn't in the supported subset:
-/// currently `Dxt1` / `Dxt3` / `Dxt5` / `Bc7` / `A8r8g8b8` / `X8r8g8b8`.
-/// These cover the formats observed on Halo 3 MCC postprocess albedo +
-/// blend_map textures. Other formats can round-trip through
-/// [`decode_to_rgba8`] which allocates a per-mip RGBA8 surface; this
-/// helper exists so hot-path callers (decorator/lightprobe bakes
-/// running 100K+ sample queries) can keep per-call allocation at zero.
-pub fn decode_pixel_at(
-    format: BitmapFormat,
-    base_width: u32,
-    base_height: u32,
-    input: &[u8],
-    mip_index: u32,
-    x: u32,
-    y: u32,
-) -> Option<[u8; 4]> {
-    let mut w = base_width.max(1);
-    let mut h = base_height.max(1);
-    let mut offset = 0usize;
-    for _ in 0..mip_index {
-        offset = offset.checked_add(format.level_bytes(w, h) as usize)?;
-        w = (w / 2).max(1);
-        h = (h / 2).max(1);
-    }
-    let mip = slice::bytes(input, offset, format.level_bytes(w, h) as usize).ok()?;
-    if x >= w || y >= h {
-        return None;
-    }
-
-    use BitmapFormat::*;
-    match format {
-        Dxt1 => bc_decode_pixel(mip, w, x, y, 8, |block, out| bcdec_rs::bc1(block, out, 16)),
-        Dxt3 => bc_decode_pixel(mip, w, x, y, 16, |block, out| bcdec_rs::bc2(block, out, 16)),
-        Dxt5 => bc_decode_pixel(mip, w, x, y, 16, |block, out| bcdec_rs::bc3(block, out, 16)),
-        Bc7 => bc_decode_pixel(mip, w, x, y, 16, |block, out| bcdec_rs::bc7(block, out, 16)),
-        A8r8g8b8 => {
-            // Stored little-endian as (B, G, R, A) per dword.
-            let [b, g, r, a] = slice::bytes_at::<4>(mip, (y as usize * w as usize + x as usize) * 4).ok()?;
-            Some([r, g, b, a])
-        }
-        X8r8g8b8 => {
-            // Same layout as A8r8g8b8 with alpha forced to 0xFF.
-            let [b, g, r, _] = slice::bytes_at::<4>(mip, (y as usize * w as usize + x as usize) * 4).ok()?;
-            Some([r, g, b, 0xFF])
-        }
-        _ => None,
-    }
-}
-
-fn bc_decode_pixel(
-    mip: &[u8],
-    mip_width: u32,
-    x: u32,
-    y: u32,
-    block_bytes: usize,
-    decode: impl FnOnce(&[u8], &mut [u8]),
-) -> Option<[u8; 4]> {
-    let bx = (x / 4) as usize;
-    let by = (y / 4) as usize;
-    let blocks_w = mip_width.div_ceil(4).max(1) as usize;
-    let block_idx = by * blocks_w + bx;
-    let block = slice::bytes(mip, block_idx * block_bytes, block_bytes).ok()?;
-    let mut staging = [0u8; 64];
-    decode(block, &mut staging);
-    let in_x = (x & 3) as usize;
-    let in_y = (y & 3) as usize;
-    staging.as_chunks::<4>().0.get(in_y * 4 + in_x).copied()
-}
-
 /// Channel-mask flag for BC4-derived decoders that all share the
 /// "decode a single value per pixel and splat it" shape. The R/G/B
 /// flags carry the value to the named output channel; `ALPHA` carries
@@ -423,26 +349,28 @@ fn a16b16g16r16([_, r, _, g, _, b, _, a]: [u8; 8]) -> [u8; 4] { [r, g, b, a] }
 
 /// `signedr16g16b16a16`: 4×i16 LE in memory order `[R, G, B, A]`.
 /// Bias by `+32768`, then truncate to high byte.
-fn signedr16g16b16a16(pixel: [u8; 8]) -> [u8; 4] {
-    let channel = |at: usize| ((i16::from_le_bytes([pixel[at], pixel[at + 1]]) as i32 + 32768) >> 8) as u8;
-    [channel(0), channel(2), channel(4), channel(6)]
+fn signedr16g16b16a16([r0, r1, g0, g1, b0, b1, a0, a1]: [u8; 8]) -> [u8; 4] {
+    let channel = |lo: u8, hi: u8| ((i16::from_le_bytes([lo, hi]) as i32 + 32768) >> 8) as u8;
+    [channel(r0, r1), channel(g0, g1), channel(b0, b1), channel(a0, a1)]
 }
 
 /// `abgrfp16`: 4×half-float in memory order `[R, G, B, A]`. Clamp
 /// `[0, 1]`, scale to 255. Lossy for HDR — float TIFF will skip
 /// this path.
-fn abgrfp16(pixel: [u8; 8]) -> [u8; 4] {
-    let channel = |at: usize| clamp_unit_to_u8(half_to_f32(u16::from_le_bytes([pixel[at], pixel[at + 1]])));
-    [channel(0), channel(2), channel(4), channel(6)]
+fn abgrfp16([r0, r1, g0, g1, b0, b1, a0, a1]: [u8; 8]) -> [u8; 4] {
+    let channel = |lo: u8, hi: u8| clamp_unit_to_u8(half_to_f32(u16::from_le_bytes([lo, hi])));
+    [channel(r0, r1), channel(g0, g1), channel(b0, b1), channel(a0, a1)]
 }
 
 /// `abgrfp32`: 4×f32 in memory order `[R, G, B, A]`. Same clamp as
 /// `abgrfp16`.
 fn abgrfp32(pixel: [u8; 16]) -> [u8; 4] {
-    let channel = |at: usize| {
-        clamp_unit_to_u8(f32::from_le_bytes([pixel[at], pixel[at + 1], pixel[at + 2], pixel[at + 3]]))
-    };
-    [channel(0), channel(4), channel(8), channel(12)]
+    let (channels, _) = pixel.as_chunks::<4>();
+    let mut rgba = [0u8; 4];
+    for (out, bytes) in rgba.iter_mut().zip(channels) {
+        *out = clamp_unit_to_u8(f32::from_le_bytes(*bytes));
+    }
+    rgba
 }
 
 //================================================================================
@@ -504,6 +432,7 @@ fn decode_blocks<const BLOCK: usize, S>(
 
 /// A codec `bcdec_rs` decodes straight to RGBA8: each block into a 4×4
 /// staging buffer, whose texels are copied out.
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 fn decode_bcdec_rgba<const BLOCK: usize>(
     input: &[u8],
     width: u32,
@@ -572,6 +501,7 @@ fn halves(block: &[u8; 16]) -> ([u8; 8], [u8; 8]) {
 /// by `mask`, with the unselected channels zeroed. Matches TagTool's
 /// `DecompressDXT5aX` family — different masks produce `Dxt5a` (all),
 /// `Dxt5aMono` (RGB), and `Dxt5aAlpha` (alpha-only).
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 fn decode_bc4_rgba(
     input: &[u8],
     width: u32,
@@ -593,6 +523,7 @@ fn decode_bc4_rgba(
 /// single channel's two's-complement values re-biased by [`bias_signed`] and
 /// splatted to grey, opaque, as unsigned BC4 reads through
 /// [`ChannelMask::MONO`].
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 pub(crate) fn decode_bc4_snorm_mono(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
     decode_blocks::<8, _>(
         input,
@@ -615,6 +546,7 @@ pub(crate) fn decode_bc4_snorm_mono(input: &[u8], width: u32, height: u32, out: 
 /// and tone mapping is a viewer's decision, so each channel is clamped to
 /// `[0, 1]` the way the float formats above are rather than put through an
 /// invented curve. Opaque.
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 pub(crate) fn decode_bc6h(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
     decode_blocks::<16, _>(
         input,
@@ -642,6 +574,7 @@ pub(crate) fn decode_bc6h(input: &[u8], width: u32, height: u32, out: &mut [u8])
 /// [`BitmapFormat::Dxn`]. `bcdec_rs` hands back the signed values as
 /// two's-complement bytes, so they take the same `+128` bias that
 /// [`decode_v8u8`] applies.
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 fn decode_bc5(input: &[u8], width: u32, height: u32, out: &mut [u8], signed: bool) {
     decode_blocks::<16, _>(
         input,
@@ -674,6 +607,7 @@ pub(crate) fn bias_signed(v: u8) -> u8 {
 /// BC4-style sub-blocks back to back: `red` carries luminance,
 /// `green` carries alpha. Output `(L, L, L, A)`. Mirrors TagTool's
 /// `BitmapCompression.DecompressDXNMonoAlpha`.
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 fn decode_dxn_mono_alpha_rgba(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
     decode_blocks::<16, _>(
         input,
@@ -737,6 +671,7 @@ fn decode_dxt3a_1111(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
 /// half carries the X (red) component, the color-block green carries
 /// Y, and Z (blue) is reconstructed from `sqrt(1 - x² - y²)`. Alpha
 /// is forced to `255`.
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 fn decode_dxt5nm(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
     decode_blocks::<16, _>(
         input,
@@ -792,7 +727,7 @@ fn decode_ctx1(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
             (endpoints, indices)
         },
         |(endpoints, indices), t| {
-            let [r, g] = endpoints[((indices >> (2 * t)) & 0x3) as usize];
+            let [r, g] = endpoints.get(((indices >> (2 * t)) & 0x3) as usize).copied().unwrap_or_default();
             [r, g, calculate_normal_z(r, g), 255]
         },
     );
@@ -818,7 +753,9 @@ fn decode_bc3_single_channel(
         |block| bc4_texels(halves(block).0),
         |texels, t| {
             let mut rgba = [0, 0, 0, 255];
-            rgba[target] = texels[t];
+            if let (Some(channel), Some(&value)) = (rgba.get_mut(target), texels.get(t)) {
+                *channel = value;
+            }
             rgba
         },
     );
@@ -1439,10 +1376,6 @@ mod tests {
         assert_eq!(at(3, 3), white);
         let lows = out.as_chunks::<4>().0.iter().filter(|p| **p == low).count();
         assert_eq!(lows, 3);
-
-        // The single-pixel sampler agrees with the full decode.
-        assert_eq!(decode_pixel_at(BitmapFormat::Bc7, 8, 4, &input, 0, 7, 3), Some(low));
-        assert_eq!(decode_pixel_at(BitmapFormat::Bc7, 8, 4, &input, 0, 6, 3), Some(white));
     }
 
     /// Sub-4-pixel mip (1×1) for a BC format: input is still one
@@ -1505,28 +1438,6 @@ mod truncation_tests {
                     "{format:?} cut at {length}: {:?}",
                     outcome.map(|rgba| rgba.len())
                 );
-            }
-        }
-    }
-
-    /// A pixel is read only from a mip chain that holds its whole level: cut
-    /// anywhere inside the level, the read is `None`, not a panic.
-    #[test]
-    fn a_pixel_read_from_a_chain_cut_at_any_length_is_none() {
-        use BitmapFormat::*;
-        let (width, height) = (8, 8);
-        for format in [Dxt1, Dxt3, Dxt5, Bc7, A8r8g8b8, X8r8g8b8] {
-            let chain = noise(format.surface_bytes(width, height, 3) as usize);
-            let level_end = |mip| (0..=mip).map(|m| format.level_bytes(width >> m, height >> m) as usize).sum::<usize>();
-            for mip in 0..3 {
-                let (x, y) = ((width >> mip) - 1, (height >> mip) - 1);
-                assert!(decode_pixel_at(format, width, height, &chain, mip, x, y).is_some(), "{format:?} mip {mip}");
-                for length in 0..level_end(mip) {
-                    assert!(
-                        decode_pixel_at(format, width, height, &chain[..length], mip, x, y).is_none(),
-                        "{format:?} mip {mip} cut at {length}"
-                    );
-                }
             }
         }
     }

@@ -39,6 +39,12 @@
 //! [`TagFileBlock`]; that path covers pageable-resource payloads
 //! (Phase 4).
 
+// Data reaches every reader here, so none of them may end the process on it:
+// a malformed file is an error. Tests may panic; that is how they say no. The
+// source scan in `crate::panic_scan` keeps the rule in the test suite too.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable)]
+#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable))]
+
 mod cache;
 mod control;
 mod chunk;
@@ -48,7 +54,7 @@ mod xsync;
 
 pub use cache::{MonolithicCache, SessionGuid};
 pub use control::{ControlReadError, ControlReadTally, read_struct_into};
-pub use chunk::{read_be_chunk_header, MonolithicChunk};
+pub use chunk::MonolithicChunk;
 pub use heap::{
     DataArrayHeader, DatumHandle, LruvBlock, LruvCache, LruvPersistHeader, PartitionBlock,
     PartitionHeap, PartitionedHeapEntry, TagFileBlock, TagFileBlocks, TagFileBlocksPartition,
@@ -56,3 +62,13 @@ pub use heap::{
 };
 pub use index::{TagFileEntry, TagFileIndex, TagFileIndexHeader};
 pub use xsync::{ControlFixup, FixupAddress, FixupTier, XSyncState, XSyncStateHeader};
+
+#[cfg(test)]
+mod never_panics_on_data {
+    /// Product code in this module reports malformed data instead of ending
+    /// the process; a site data cannot reach carries a `data-invariant:` note.
+    #[test]
+    fn nothing_in_this_module_panics_on_data() {
+        crate::panic_scan::assert_module_never_panics("monolithic", 6);
+    }
+}

@@ -193,15 +193,15 @@ pub fn decode_subsound(
 
 /// Interleave per-channel sample columns onto the end of `out`.
 fn interleave_into(out: &mut Vec<i16>, chans: &[Vec<i16>], channels: usize) {
-    if chans.is_empty() {
+    let Some(first) = chans.first() else {
         return;
-    }
-    let frames = chans[0].len();
+    };
+    let frames = first.len();
     out.reserve(frames * channels);
     for f in 0..frames {
         for c in 0..channels {
             // Fewer decoded channels than declared: duplicate channel 0.
-            let src = if c < chans.len() { &chans[c] } else { &chans[0] };
+            let src = chans.get(c).unwrap_or(first);
             out.push(src.get(f).copied().unwrap_or(0));
         }
     }
@@ -233,6 +233,7 @@ fn vorbis_slot_for_wave(channels: usize) -> Option<&'static [usize]> {
 /// The one place the two orders meet: every Vorbis decoder (FMOD, Ogg, rebuilt
 /// Wwise-Vorbis) calls it, so [`DecodedPcm`] is WAVE order whatever produced
 /// it. A trailing partial frame is left as it is.
+#[allow(clippy::indexing_slicing, reason = "vorbis_slot_for_wave answers only for 3 to 8 channels, so a chunk fits the 8-sample frame and every map entry is below channels")]
 pub fn vorbis_to_wave_order(samples: &mut [i16], channels: usize) {
     let Some(map) = vorbis_slot_for_wave(channels) else {
         return;
@@ -248,6 +249,7 @@ pub fn vorbis_to_wave_order(samples: &mut [i16], channels: usize) {
 
 /// The inverse of [`vorbis_to_wave_order`]: WAVE-order frames into Vorbis
 /// order, for the encoder.
+#[allow(clippy::indexing_slicing, reason = "vorbis_slot_for_wave answers only for 3 to 8 channels, so a chunk fits the 8-sample frame and every map entry is below channels")]
 fn wave_to_vorbis_order(samples: &mut [i16], channels: usize) {
     let Some(map) = vorbis_slot_for_wave(channels) else {
         return;
@@ -394,7 +396,8 @@ fn decode_with_libvorbis(bytes: &[u8]) -> Result<DecodedPcm, String> {
         let frames = planes.first().map_or(0, |plane| plane.len());
         for frame in 0..frames {
             for plane in planes {
-                samples.push((plane[frame] * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
+                let sample = plane.get(frame).copied().unwrap_or(0.0);
+                samples.push((sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
             }
         }
     }
@@ -429,6 +432,7 @@ fn decode_with_lewton(bytes: &[u8]) -> Result<DecodedPcm, String> {
 /// [`decode_ogg_vorbis`]) for Halo CE's inline `samples` blob. Uses the vendored
 /// aoTuV libvorbis encoder (VBR quality-managed default). Produces a standard
 /// `OggS` file that CE's runtime + [`decode_ogg_vorbis`] read back.
+#[allow(clippy::indexing_slicing, reason = "planar is sized ch and indexed modulo ch, and each block's end is clamped to frames, every plane's length")]
 pub fn encode_ogg_vorbis(samples: &[i16], channels: u16, sample_rate: u32) -> Result<Vec<u8>, String> {
     use std::num::{NonZeroU32, NonZeroU8};
     use vorbis_rs::VorbisEncoderBuilder;

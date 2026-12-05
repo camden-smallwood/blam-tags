@@ -23,6 +23,12 @@
 //! resource instead; those are detiled and byte-swapped through
 //! [`xbox360`] into the same linear layout, whole mip chain included.
 
+// Data reaches every reader here, so none of them may end the process on it:
+// a malformed file is an error. Tests may panic; that is how they say no. The
+// source scan in `crate::panic_scan` keeps the rule in the test suite too.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable)]
+#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable))]
+
 use std::io::{Read, Write};
 
 use flate2::read::ZlibDecoder;
@@ -177,9 +183,6 @@ impl From<std::io::Error> for BitmapError {
 /// own data.
 pub struct Bitmap<'a> {
     bitmaps: TagBlock<'a>,
-    /// The `sequences[]` block (sprite-sheet atlas layout), if present.
-    /// Populated for sprite/animated bitmaps; empty for plain textures.
-    sequences: Option<TagBlock<'a>>,
     /// Borrowed from the shared blob for PC tags — copying it cost one copy
     /// of the blob's tail per image, quadratic in the image count — and owned
     /// for X360, whose pixels are detiled and converted.
@@ -277,10 +280,6 @@ impl<'a> Bitmap<'a> {
                 .unwrap_or(BitmapError::NotABitmapTag));
         }
 
-        // The processed `sequences[]` only: `manual_sequences[]` is authoring
-        // input of another kind (see [`BitmapDefinition::manual_sequences`]).
-        let sequences = root.field("sequences").and_then(|f| f.as_block());
-
         let p8_palette = if matches!(crate::game::Game::of(tag), crate::game::Game::Halo1) {
             P8Palette::Halo1
         } else {
@@ -288,19 +287,12 @@ impl<'a> Bitmap<'a> {
         };
         Ok(Self {
             bitmaps,
-            sequences,
             per_image_pixels,
             per_image_error,
             per_image_mip_override,
             p8_palette,
             x360: from_xenon,
         })
-    }
-
-    /// The processed `sequences[]` block, as [`BitmapDefinition::sequences`]
-    /// reads it. Empty for plain (non-sprite) bitmaps.
-    pub fn sequences(&self) -> Vec<BitmapSequence> {
-        read_sequence_block(self.sequences.as_ref())
     }
 
     /// Number of images in the tag's `bitmaps[]` block.
@@ -333,9 +325,9 @@ impl<'a> Bitmap<'a> {
         let x360 = self.x360;
         self.bitmaps.iter().enumerate().map(move |(i, elem)| BitmapImage {
             elem,
-            pixels: per_image[i].as_ref(),
-            pixel_error: errors[i].as_ref(),
-            mip_override: overrides[i],
+            pixels: per_image.get(i).map_or(&[][..], |pixels| pixels.as_ref()),
+            pixel_error: errors.get(i).and_then(Option::as_ref),
+            mip_override: overrides.get(i).copied().flatten(),
             p8_palette,
             x360,
         })
@@ -391,8 +383,8 @@ impl BitmapSequence {
     pub fn frame_bitmap(&self, frame: usize) -> usize {
         let index = if self.bitmap_count > 0 {
             i64::from(self.first_bitmap_index) + (frame % self.bitmap_count as usize) as i64
-        } else if !self.sprites.is_empty() {
-            i64::from(self.sprites[frame % self.sprites.len()].bitmap_index)
+        } else if let Some(sprite) = self.sprites.get(frame.checked_rem(self.sprites.len()).unwrap_or(0)) {
+            i64::from(sprite.bitmap_index)
         } else {
             -1
         };
@@ -1240,14 +1232,11 @@ impl<'a> BitmapImage<'a> {
         };
 
         let pixels = self.pixels()?;
-        if expected > pixels.len() {
-            return Err(BitmapError::PixelSliceOutOfBounds {
-                offset: 0,
-                size: expected as u64,
-                available: pixels.len() as u64,
-            });
-        }
-        Ok(&pixels[..expected])
+        pixels.get(..expected).ok_or(BitmapError::PixelSliceOutOfBounds {
+            offset: 0,
+            size: expected as u64,
+            available: pixels.len() as u64,
+        })
     }
 
     /// The top level of one cube face, `face` counted in the DirectX order
@@ -1624,5 +1613,15 @@ mod tests {
         let mut texels = vec![0xFF, 0x10, 0x00, 0x80, 0x01, 0x02, 0x03, 0x04];
         rgba_to_bgra_in_place(&mut texels);
         assert_eq!(texels, [0x00, 0x10, 0xFF, 0x80, 0x03, 0x02, 0x01, 0x04]);
+    }
+}
+
+#[cfg(test)]
+mod never_panics_on_data {
+    /// Product code in this module reports malformed data instead of ending
+    /// the process; a site data cannot reach carries a `data-invariant:` note.
+    #[test]
+    fn nothing_in_this_module_panics_on_data() {
+        crate::panic_scan::assert_module_never_panics("bitmap", 8);
     }
 }

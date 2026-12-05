@@ -77,12 +77,3 @@ impl MonolithicChunk {
         Ok(())
     }
 }
-
-/// Convenience for code that wants to read just the header without
-/// constructing a [`MonolithicChunk`]. Mirrors `crate::io::read_chunk_header`
-/// hard-coded to BE.
-pub fn read_be_chunk_header<R: Read>(
-    reader: &mut std::io::BufReader<R>,
-) -> Result<crate::io::TagChunkHeader, TagReadError> {
-    read_chunk_header(reader, Endian::Be)
-}

@@ -562,43 +562,7 @@ mod tests {
     /// otherwise pass by forgetting what it was for.
     #[test]
     fn nothing_in_this_module_panics_on_buffer_data() {
-        const FORBIDDEN: [&str; 4] = ["panic!(", ".unwrap()", ".expect(", "unreachable!("];
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/render_geometry");
-        let mut unmarked: Vec<String> = Vec::new();
-        let mut marked = 0usize;
-
-        for entry in std::fs::read_dir(dir).expect("the module directory is readable") {
-            let path = entry.expect("a directory entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let source = std::fs::read_to_string(&path).expect("the source is readable");
-            // Product code only: tests are allowed to panic, that is how they say no.
-            let body = source.split("\n#[cfg(test)]").next().unwrap_or("");
-            let lines: Vec<&str> = body.lines().collect();
-            for (index, line) in lines.iter().enumerate() {
-                let Some(pattern) = FORBIDDEN.iter().find(|p| line.contains(**p)) else {
-                    continue;
-                };
-                let previous = if index == 0 { "" } else { lines[index - 1] };
-                if line.contains("data-invariant") || previous.contains("data-invariant") {
-                    marked += 1;
-                } else {
-                    unmarked.push(format!(
-                        "{}:{}: {pattern}  {}",
-                        path.file_name().unwrap().to_string_lossy(),
-                        index + 1,
-                        line.trim(),
-                    ));
-                }
-            }
-        }
-
-        assert!(
-            unmarked.is_empty(),
-            "these sites end the process on data instead of reporting it:\n{}",
-            unmarked.join("\n"),
-        );
-        assert!(marked >= 3, "the scan found {marked} marked sites; it is probably reading nothing");
+        let scan = crate::panic_scan::assert_module_never_panics("render_geometry", 4);
+        assert!(scan.marked >= 3, "the scan found {} marked sites; it is probably reading nothing", scan.marked);
     }
 }

@@ -324,15 +324,6 @@ impl BitmapFormat {
         )
     }
 
-    /// Whether the format stores HDR float values that exceed the
-    /// `[0, 1]` range a typical 8-bit display can carry.
-    pub fn is_hdr(self) -> bool {
-        matches!(
-            self,
-            Self::Abgrfp16 | Self::Abgrfp32 | Self::F16Mono | Self::F16Red | Self::SoftwareRgbfp32
-        )
-    }
-
     /// Bytes per stored block for compressed formats. 8 for BC1 /
     /// BC4-shaped, 16 for BC2 / BC3 / BC5-shaped and BC7. 0 for
     /// uncompressed formats.
@@ -427,22 +418,6 @@ impl BitmapFormat {
         (0..mipmap_levels)
             .map(|i| self.level_bytes(mip_extent(width, i), mip_extent(height, i)))
             .sum()
-    }
-
-    /// Whether this is a schema-reserved or render-only slot we
-    /// don't model as a real bitmap format.
-    pub fn is_unsupported_stub(self) -> bool {
-        matches!(
-            self,
-            Self::Unused2
-                | Self::Unused3
-                | Self::Unused4
-                | Self::Unused7
-                | Self::Unused8
-                | Self::Unused9
-                | Self::SoftwareRgbfp32
-                | Self::Depth24
-        )
     }
 }
 

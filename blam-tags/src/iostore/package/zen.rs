@@ -12,10 +12,6 @@ use super::ser::{read_array, ReadExt, Readable, WriteExt, Writeable};
 use super::ue_types::{EIoStoreTocVersion, FGuid, FPackageId, FPackageObjectIndex, FSHAHash, align_u64, align_usize};
 use super::name_map::{FMappedName, FNameMap};
 
-pub fn get_package_name(data: &[u8], container_header_version: EIoContainerHeaderVersion) -> Result<String> {
-    FZenPackageHeader::get_package_name(&mut Cursor::new(data), container_header_version)
-}
-
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub struct FZenPackageSummary {
     pub has_versioning_info: u32,
@@ -855,6 +851,14 @@ pub struct FZenPackageHeader {
     pub cell_export_map: Vec<FCellExportMapEntry>,
 }
 impl FZenPackageHeader {
+    /// A Campaign Evolved package's header from its bytes (the whole package
+    /// or a prefix that holds the header): [`Self::deserialize`] with CE's
+    /// TOC and container-header versions, so callers need not name them.
+    pub fn from_ce_bytes(bytes: &[u8]) -> Result<Self> {
+        use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
+        Self::deserialize(&mut Cursor::new(bytes), None, CE_TOC_VERSION, CE_CONTAINER_HEADER_VERSION, None)
+    }
+
     /// `export`'s serialized bytes within `bytes`, the whole package: `None`
     /// when its offset and size, which come from package data, run past
     /// `bytes` or overflow.
@@ -895,33 +899,6 @@ impl FZenPackageHeader {
     /// [`Self::exports_class`]), if any.
     pub fn find_export_of_class(&self, class: FPackageObjectIndex) -> Option<&FExportMapEntry> {
         self.export_map.iter().find(|ex| ex.class_index == class)
-    }
-
-    // Retrieves the package name from the package. Does the bare minimum of package reading to get the name out
-    pub fn get_package_name<S: Read + Seek>(s: &mut S, container_header_version: EIoContainerHeaderVersion) -> Result<String> {
-        let package_start_offset = s.stream_position()?;
-        let summary: FZenPackageSummary = FZenPackageSummary::deserialize(s, container_header_version)?;
-        let name_map = if container_header_version > EIoContainerHeaderVersion::Initial {
-            let _versioning_info: Option<FZenPackageVersioningInfo> = if summary.has_versioning_info != 0 { Some(s.de()?) } else { None };
-            if container_header_version >= EIoContainerHeaderVersion::SoftPackageReferencesOffset {
-                let _cell_import_map_offset: i32 = s.de()?;
-                let _cell_export_map_offset: i32 = s.de()?;
-            }
-            FNameMap::deserialize(s, EMappedNameType::Package)?
-        } else {
-            // Relative to the summary, like every other section offset.
-            s.seek(SeekFrom::Start(section_start(package_start_offset, summary.name_map_names_offset, "name map")?))?;
-            let names_buffer: Vec<u8> = s.de_ctx(summary.name_map_names_size as usize)?;
-            FNameMap::create_from_names(EMappedNameType::Package, read_name_batch_parts(&names_buffer)?)
-        };
-        name_map
-            .try_get(summary.name)
-            .map(|name| name.to_string())
-            .ok_or_else(|| anyhow!(
-                "package name {:?} does not resolve in this package's {}-entry name map",
-                summary.name,
-                name_map.len(),
-            ))
     }
 
     pub fn deserialize<S: Read + Seek>(s: &mut S, optional_store_entry: Option<StoreEntry>, container_version: EIoStoreTocVersion, header_version: EIoContainerHeaderVersion, package_version_override: Option<FPackageFileVersion>) -> Result<Self> {

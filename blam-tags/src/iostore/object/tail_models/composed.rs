@@ -27,9 +27,7 @@ pub enum TailPiece {
     Guid,
     I32,
     U32,
-    U16,
     U8,
-    Str,
     /// A reflected struct, read against the `.usmap`.
     Struct(&'static str),
     /// A `TArray<FPackageIndex>` — object references.
@@ -40,10 +38,6 @@ pub enum TailPiece {
     CollisionDisableArray,
     /// A `TArray<FVector2f>`.
     Vector2fArray,
-    /// A `TArray` of `FString`s.
-    StrArray,
-    /// A `TArray` of `FString` pairs.
-    StrPairArray,
     /// A four-byte present flag and, when set, an `int32`.
     OptI32,
     /// A `TMap<uint16, uint16>`: the count, then each key and value.
@@ -64,16 +58,12 @@ pub enum TailValue {
     Absent,
     I32(i32),
     U32(u32),
-    U16(u16),
     U8(u8),
-    Str(FStr),
     Struct(PropertyBlock),
     ObjectArray(Vec<i32>),
     EnumNameArray(Vec<(FName, i64)>),
     CollisionDisableArray(Vec<(i32, i32, u32)>),
     Vector2fArray(Vec<Vector2f>),
-    StrArray(Vec<FStr>),
-    StrPairArray(Vec<(FStr, FStr)>),
     OptI32(Option<i32>),
     U16PairMap(Vec<(u16, u16)>),
     Name(FName),
@@ -212,9 +202,7 @@ pub(super) fn read_pieces(
             }
             TailPiece::I32 => TailValue::I32(r.i32()?),
             TailPiece::U32 => TailValue::U32(r.u32()?),
-            TailPiece::U16 => TailValue::U16(r.u16()?),
             TailPiece::U8 => TailValue::U8(r.u8()?),
-            TailPiece::Str => TailValue::Str(r.fstring()?),
             TailPiece::Struct(name) => TailValue::Struct(read_struct(r, name, ctx.usmap, super::super::limits::TOP)?),
             TailPiece::ObjectArray => TailValue::ObjectArray(read_i32_array(r, "object array")?),
             TailPiece::EnumNameArray => {
@@ -237,13 +225,6 @@ pub(super) fn read_pieces(
                 let n = bounded_count(r.i32()?, "BoundingGeometry", r.o - 4)?;
                 TailValue::Vector2fArray(read_vec(r, "BoundingGeometry", n)?)
             }
-            TailPiece::StrArray => {
-                let n = {
-                    let n = r.i32()?;
-                    super::super::limits::bounded(n, MAX_NATIVE_COUNT, "tail string array", r.o - 4)?
-                };
-                TailValue::StrArray((0..n).map(|_| r.fstring()).collect::<Result<_>>()?)
-            }
             TailPiece::OptI32 => TailValue::OptI32((r.u32()? != 0).then(|| r.i32()).transpose()?),
             TailPiece::U16PairMap => {
                 let n = bounded_count(r.i32()?, "uint16 map", r.o - 4)?;
@@ -254,17 +235,6 @@ pub(super) fn read_pieces(
                 TailValue::U16PairMap(v)
             }
             TailPiece::Name => TailValue::Name(r.fname()?),
-            TailPiece::StrPairArray => {
-                let n = {
-                    let n = r.i32()?;
-                    super::super::limits::bounded(n, MAX_NATIVE_COUNT, "tail string pairs", r.o - 4)?
-                };
-                let mut v = Vec::with_capacity(n.min(1024));
-                for _ in 0..n {
-                    v.push((r.fstring()?, r.fstring()?));
-                }
-                TailValue::StrPairArray(v)
-            }
         });
     }
     Ok(out)
@@ -318,9 +288,7 @@ pub(super) fn write_pieces(
             (TailValue::Guid(g), TailPiece::Guid) => g.clone().serialize(ar)?,
             (TailValue::I32(x), TailPiece::I32) => ar.i32(&mut x.to_owned())?,
             (TailValue::U32(x), TailPiece::U32) => ar.u32(&mut x.to_owned())?,
-            (TailValue::U16(x), TailPiece::U16) => ar.u16(&mut x.to_owned())?,
             (TailValue::U8(x), TailPiece::U8) => ar.u8(&mut x.to_owned())?,
-            (TailValue::Str(s), TailPiece::Str) => ar.fstring(&mut s.clone())?,
             (TailValue::Struct(b), TailPiece::Struct(name)) => {
                 let flat = flattened_schema(name, ctx.usmap)?;
                 write_block(ar, b, &flat, ctx.usmap)?;
@@ -342,19 +310,6 @@ pub(super) fn write_pieces(
                 }
             }
             (TailValue::Vector2fArray(v), TailPiece::Vector2fArray) => write_vec(ar, v)?,
-            (TailValue::StrArray(v), TailPiece::StrArray) => {
-                ar.i32(&mut (v.len() as i32))?;
-                for s in v {
-                    ar.fstring(&mut s.clone())?;
-                }
-            }
-            (TailValue::StrPairArray(v), TailPiece::StrPairArray) => {
-                ar.i32(&mut (v.len() as i32))?;
-                for (a, b) in v {
-                    ar.fstring(&mut a.clone())?;
-                    ar.fstring(&mut b.clone())?;
-                }
-            }
             (TailValue::OptI32(x), TailPiece::OptI32) => match x {
                 Some(v) => {
                     ar.u32(&mut 1)?;

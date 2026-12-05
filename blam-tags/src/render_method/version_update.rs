@@ -9,6 +9,8 @@
 //! Each step falls through to the next, as the game's switch does. Only the
 //! `shader` group has the update; no other render method class runs one.
 
+#![allow(clippy::indexing_slicing, reason = "every parameter index here comes from find or find_or_add on the same list, and every category index from a position() on the definition, a line or two above")]
+
 use crate::tag_function::editor::{ExponentParams, FoundationMasterType, FunctionEditError, TagFunctionEditor};
 use crate::tag_function::{BlobFunction, ColorGraphType, FunctionType, TagFunction};
 

@@ -253,8 +253,8 @@ impl PakArchive {
         let methods: Vec<String> = (0..MAX_METHODS)
             .map(|i| {
                 let s = slice::bytes(&footer, 61 + i * METHOD_NAME_LEN, METHOD_NAME_LEN).map_err(footer_short)?;
-                let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-                Ok(String::from_utf8_lossy(&s[..end]).to_string())
+                let text = s.split(|&b| b == 0).next().unwrap_or_default();
+                Ok(String::from_utf8_lossy(text).to_string())
             })
             .collect::<Result<Vec<String>>>()?
             .into_iter()
@@ -357,7 +357,7 @@ impl PakArchive {
     fn lookup(&self, path: &str) -> Result<&PakFile> {
         self.by_path
             .get(path)
-            .map(|&i| &self.files[i])
+            .and_then(|&i| self.files.get(i))
             .ok_or_else(|| IoStoreError::NotFound(path.to_string()))
     }
 
@@ -542,7 +542,10 @@ impl PakSet {
             .get(&pak_set_key(mounted_path))
             .cloned()
             .ok_or_else(|| IoStoreError::NotFound(mounted_path.to_string()))?;
-        self.paks[i].read(&cooked)
+        self.paks
+            .get_mut(i)
+            .ok_or_else(|| IoStoreError::NotFound(mounted_path.to_string()))?
+            .read(&cooked)
     }
 }
 
