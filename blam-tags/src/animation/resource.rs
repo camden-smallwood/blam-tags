@@ -14,6 +14,9 @@
 //! with the pointers stubbed out and a fixup list to fill them back in — so the
 //! same shape has to be read by address rather than by chunk.
 
+use crate::io::limits::count_within;
+use crate::io::slice::{bytes, i16_at, i32_at, u32_at, u8_at};
+use crate::io::Endian::Be;
 use crate::monolithic::{FixupAddress, FixupTier, XSyncState};
 
 /// One `group_members[m]` element read out of a 360 resource.
@@ -74,10 +77,7 @@ pub fn read_members(state: &XSyncState, primary: &[u8]) -> Option<Vec<AnimationR
 /// the control data can actually hold before anything is reserved for it: a
 /// garbage count must miss, not ask the allocator for gigabytes.
 fn read_member_array(control: &[u8], primary: &[u8], first: usize, count: u32) -> Option<Vec<AnimationResourceMember>> {
-    let count = count as usize;
-    if count > control.len().saturating_sub(first) / MEMBER_SIZE {
-        return None;
-    }
+    let count = count_within(count.into(), MEMBER_SIZE, control.len().saturating_sub(first)).ok()?;
     let mut members = Vec::with_capacity(count);
     for index in 0..count {
         let at = first.checked_add(index.checked_mul(MEMBER_SIZE)?)?;
@@ -91,10 +91,10 @@ fn read_member(
     primary: &[u8],
     at: usize,
 ) -> Option<AnimationResourceMember> {
-    let raw = control.get(at..at + MEMBER_SIZE)?;
+    let raw = bytes(control, at, MEMBER_SIZE).ok()?;
     let mut data_sizes = [0i32; DATA_SIZE_COUNT];
     for (index, size) in data_sizes.iter_mut().enumerate() {
-        *size = be_i32(raw, 12 + index * 4)?;
+        *size = i32_at(raw, 12 + index * 4, Be).ok()?;
     }
     let (length, address) = read_tag_data(raw, 80)?;
     // The blob is in whichever buffer the address names. Control-tier is
@@ -107,34 +107,26 @@ fn read_member(
         _ => return None,
     };
     let start = address.offset() as usize;
-    let animation_data = source.get(start..start.checked_add(length as usize)?)?.to_vec();
+    let animation_data = bytes(source, start, length as usize).ok()?.to_vec();
     Some(AnimationResourceMember {
-        animation_index: be_i32(raw, 0)?,
-        animation_checksum: be_i32(raw, 4)?,
-        frame_count: i16::from_be_bytes(raw.get(8..10)?.try_into().ok()?),
-        node_count: raw[10] as i8,
-        movement_data_type: raw[11] as i8,
+        animation_index: i32_at(raw, 0, Be).ok()?,
+        animation_checksum: i32_at(raw, 4, Be).ok()?,
+        frame_count: i16_at(raw, 8, Be).ok()?,
+        node_count: u8_at(raw, 10).ok()? as i8,
+        movement_data_type: u8_at(raw, 11).ok()? as i8,
         data_sizes,
         animation_data,
     })
 }
 
-fn read_tag_block(bytes: &[u8], at: usize) -> Option<(u32, FixupAddress)> {
-    let raw = bytes.get(at..at + TAG_BLOCK_SIZE)?;
-    Some((be_u32(raw, 0)?, FixupAddress(be_u32(raw, 4)?)))
+fn read_tag_block(data: &[u8], at: usize) -> Option<(u32, FixupAddress)> {
+    let raw = bytes(data, at, TAG_BLOCK_SIZE).ok()?;
+    Some((u32_at(raw, 0, Be).ok()?, FixupAddress(u32_at(raw, 4, Be).ok()?)))
 }
 
-fn read_tag_data(bytes: &[u8], at: usize) -> Option<(u32, FixupAddress)> {
-    let raw = bytes.get(at..at + 20)?;
-    Some((be_u32(raw, 0)?, FixupAddress(be_u32(raw, TAG_DATA_ADDRESS)?)))
-}
-
-fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-}
-
-fn be_i32(bytes: &[u8], at: usize) -> Option<i32> {
-    be_u32(bytes, at).map(|value| value as i32)
+fn read_tag_data(data: &[u8], at: usize) -> Option<(u32, FixupAddress)> {
+    let raw = bytes(data, at, 20).ok()?;
+    Some((u32_at(raw, 0, Be).ok()?, FixupAddress(u32_at(raw, TAG_DATA_ADDRESS, Be).ok()?)))
 }
 
 #[cfg(test)]
@@ -147,5 +139,28 @@ mod tests {
         assert!(read_member_array(&control, &[], 0, u32::MAX).is_none());
         assert!(read_member_array(&control, &[], MEMBER_SIZE, 2).is_none());
         assert!(read_member_array(&control, &[], usize::MAX, 1).is_none());
+    }
+
+    /// A member cut off anywhere, or whose blob runs past its buffer, misses
+    /// rather than panicking; a whole one reads its fields and its blob.
+    #[test]
+    fn a_member_cut_short_misses_and_a_whole_one_reads() {
+        let mut control = vec![0u8; MEMBER_SIZE];
+        control[..4].copy_from_slice(&7i32.to_be_bytes());
+        control[8..10].copy_from_slice(&30i16.to_be_bytes());
+        control[10] = 5;
+        control[80..84].copy_from_slice(&3u32.to_be_bytes());
+        let primary_address = FixupAddress((2 << 29) | 2);
+        assert_eq!(primary_address.tier(), FixupTier::Primary);
+        control[92..96].copy_from_slice(&primary_address.0.to_be_bytes());
+        let primary = [0, 0, 0xA, 0xB, 0xC];
+        let member = read_member(&control, &primary, 0).expect("a whole member");
+        assert_eq!((member.animation_index, member.frame_count, member.node_count), (7, 30, 5));
+        assert_eq!(member.animation_data, [0xA, 0xB, 0xC]);
+        for len in 0..control.len() {
+            assert!(read_member(&control[..len], &primary, 0).is_none(), "a member cut at {len}");
+        }
+        assert!(read_member(&control, &primary[..4], 0).is_none(), "a blob past its buffer");
+        assert!(read_member(&control, &primary, usize::MAX).is_none());
     }
 }

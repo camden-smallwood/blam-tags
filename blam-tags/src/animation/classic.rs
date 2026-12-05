@@ -31,6 +31,7 @@
 
 use crate::file::TagFile;
 use crate::io::Endian;
+use crate::io::slice::{f32_at, i16_at, u16_at, u32_at};
 use crate::math::{RealPoint3d, RealQuaternion};
 
 use super::{
@@ -71,8 +72,8 @@ pub struct CeAnimation<'a> {
     /// Digsite restored cyborg emotes, the only compressed CE animations
     /// in the MCC corpus) stores its blobs little-endian even though the
     /// structured tag fields stay big-endian. Auto-detected (see
-    /// [`detect_be`]).
-    be: bool,
+    /// [`detect_endian`]).
+    endian: Endian,
     rotation_mask: u64,
     translation_mask: u64,
     scale_mask: u64,
@@ -94,8 +95,7 @@ impl<'a> CeAnimations<'a> {
         let root = tag.root();
         // The structured-field endianness the classic decoder resolved for
         // this tag (CE → big-endian). Uncompressed blobs follow it; the
-        // compressed block can differ (see `detect_be`).
-        let tag_be = tag.endian == Endian::Be;
+        // compressed block can differ (see `detect_endian`).
         let Some(block) = root.field_path("animations").and_then(|f| f.as_block()) else {
             return Self { animations: Vec::new() };
         };
@@ -122,7 +122,7 @@ impl<'a> CeAnimations<'a> {
                 frame_size: e.read_int_any("frame size").unwrap_or(0).max(0) as usize,
                 compressed,
                 compressed_offset,
-                be: detect_be(tag_be, compressed, frame_data, compressed_offset),
+                endian: detect_endian(tag.endian, compressed, frame_data, compressed_offset),
                 rotation_mask: read_flag_mask(&e, "node rotation flag data"),
                 translation_mask: read_flag_mask(&e, "node trans. flag data"),
                 scale_mask: read_flag_mask(&e, "node scale flag data"),
@@ -189,17 +189,17 @@ impl<'a> CeAnimation<'a> {
         let mut s_rot = Vec::new();
         let mut s_trn = Vec::new();
         let mut s_scl = Vec::new();
-        let be = self.be;
+        let endian = self.endian;
         let mut off = 0usize;
         for node in 0..self.node_count {
             if !bit(self.rotation_mask, node) {
-                s_rot.push(read_quat(self.default_data, &mut off, be));
+                s_rot.push(read_quat(self.default_data, &mut off, endian));
             }
             if !bit(self.translation_mask, node) {
-                s_trn.push(read_point(self.default_data, &mut off, be));
+                s_trn.push(read_point(self.default_data, &mut off, endian));
             }
             if !bit(self.scale_mask, node) {
-                s_scl.push(read_f32(self.default_data, &mut off, be));
+                s_scl.push(read_f32(self.default_data, &mut off, endian));
             }
         }
 
@@ -214,13 +214,13 @@ impl<'a> CeAnimation<'a> {
             let (mut ri, mut ti, mut si) = (0usize, 0usize, 0usize);
             for node in 0..self.node_count {
                 if bit(self.rotation_mask, node) {
-                    a_rot[ri][f] = read_quat(self.frame_data, &mut off, be); ri += 1;
+                    a_rot[ri][f] = read_quat(self.frame_data, &mut off, endian); ri += 1;
                 }
                 if bit(self.translation_mask, node) {
-                    a_trn[ti][f] = read_point(self.frame_data, &mut off, be); ti += 1;
+                    a_trn[ti][f] = read_point(self.frame_data, &mut off, endian); ti += 1;
                 }
                 if bit(self.scale_mask, node) {
-                    a_scl[si][f] = read_f32(self.frame_data, &mut off, be); si += 1;
+                    a_scl[si][f] = read_f32(self.frame_data, &mut off, endian); si += 1;
                 }
             }
         }
@@ -313,21 +313,21 @@ impl<'a> CeAnimation<'a> {
             .map(MovementKind::from_schema_name).unwrap_or(MovementKind::None);
         let bpf = kind.bytes_per_frame();
         if bpf == 0 || self.frame_info.len() < bpf { return MovementData::default(); }
-        let be = self.be;
+        let endian = self.endian;
         let frames = (self.frame_info.len() / bpf).min(self.frame_count.max(1) as usize);
         let mut out = Vec::with_capacity(frames);
         for f in 0..frames {
             let mut o = f * bpf;
-            let dx = read_f32(self.frame_info, &mut o, be);
-            let dy = read_f32(self.frame_info, &mut o, be);
+            let dx = read_f32(self.frame_info, &mut o, endian);
+            let dy = read_f32(self.frame_info, &mut o, endian);
             let (dz, rotation) = match kind {
                 MovementKind::DxDyDyaw => {
-                    let yaw = read_f32(self.frame_info, &mut o, be);
+                    let yaw = read_f32(self.frame_info, &mut o, endian);
                     (0.0, RealQuaternion::from_yaw(yaw))
                 }
                 MovementKind::DxDyDzDyaw => {
-                    let dz = read_f32(self.frame_info, &mut o, be);
-                    let yaw = read_f32(self.frame_info, &mut o, be);
+                    let dz = read_f32(self.frame_info, &mut o, endian);
+                    let yaw = read_f32(self.frame_info, &mut o, endian);
                     (dz, RealQuaternion::from_yaw(yaw))
                 }
                 _ => (0.0, RealQuaternion::IDENTITY),
@@ -350,11 +350,11 @@ impl<'a> CeAnimation<'a> {
     /// `sub_4E54A0`).
     fn decode_compressed(&self) -> AnimationClip {
         let frames = self.frame_count.max(1) as usize;
-        let be = self.be;
+        let endian = self.endian;
         let blk = self.frame_data.get(self.compressed_offset..).unwrap_or(&[]);
         // Offset table (dwords): big- or little-endian per the detected
-        // blob endianness — see module docs and `detect_be`.
-        let tbl = |i: usize| read_dword(blk, i * 4, be) as usize;
+        // blob endianness — see module docs and `detect_endian`.
+        let tbl = |i: usize| read_dword(blk, i * 4, endian) as usize;
         // Rotation: header at dword 11 + node; idx-table[0]; defaults[1]; quat-data[2].
         // Translation: header at byte tbl(3) + 4*node; idx[4]; defaults[5]; data[6].
         // Scale: header at byte tbl(7) + 4*node; idx[8]; defaults[9]; data[10].
@@ -369,7 +369,7 @@ impl<'a> CeAnimation<'a> {
 
         for node in 0..n {
             // Rotation.
-            let hdr = read_dword(blk, (11 + node) * 4, be);
+            let hdr = read_dword(blk, (11 + node) * 4, endian);
             let (kf, ko) = ((hdr & 0xFFF) as usize, (hdr >> 12) as usize);
             let keys = KeyTrack {
                 kf,
@@ -378,10 +378,10 @@ impl<'a> CeAnimation<'a> {
                 default_off: tbl(1) + 6 * node,
                 stride: 6,
             };
-            let track = decode_keyframe_track(blk, keys, frames, be, |b, o| read_quat6(b, o, be), nlerp_or_identity);
+            let track = decode_keyframe_track(blk, keys, frames, endian, |b, o| read_quat6(b, o, endian), nlerp_or_identity);
             rot.push(node, track);
             // Translation.
-            let hdr = read_dword(blk, tbl(3) + 4 * node, be);
+            let hdr = read_dword(blk, tbl(3) + 4 * node, endian);
             let (kf, ko) = ((hdr & 0xFFF) as usize, (hdr >> 12) as usize);
             let keys = KeyTrack {
                 kf,
@@ -390,10 +390,10 @@ impl<'a> CeAnimation<'a> {
                 default_off: tbl(5) + 12 * node,
                 stride: 12,
             };
-            let track = decode_keyframe_track(blk, keys, frames, be, |b, o| read_point(b, &mut { o }, be), lerp_point);
+            let track = decode_keyframe_track(blk, keys, frames, endian, |b, o| read_point(b, &mut { o }, endian), lerp_point);
             trn.push(node, track);
             // Scale.
-            let hdr = read_dword(blk, tbl(7) + 4 * node, be);
+            let hdr = read_dword(blk, tbl(7) + 4 * node, endian);
             let (kf, ko) = ((hdr & 0xFFF) as usize, (hdr >> 12) as usize);
             let keys = KeyTrack {
                 kf,
@@ -402,7 +402,7 @@ impl<'a> CeAnimation<'a> {
                 default_off: tbl(9) + 4 * node,
                 stride: 4,
             };
-            let track = decode_keyframe_track(blk, keys, frames, be, |b, o| read_f32(b, &mut { o }, be), |a: f32, b: f32, t: f32| {
+            let track = decode_keyframe_track(blk, keys, frames, endian, |b, o| read_f32(b, &mut { o }, endian), |a: f32, b: f32, t: f32| {
                 (1.0 - t) * a + t * b
             });
             scl.push(node, track);
@@ -522,7 +522,7 @@ fn decode_keyframe_track<T: Copy>(
     blk: &[u8],
     keys: KeyTrack,
     frames: usize,
-    be: bool,
+    endian: Endian,
     read: impl Fn(&[u8], usize) -> T,
     blend: impl Fn(T, T, f32) -> T,
 ) -> Option<NodeTrack<T>> {
@@ -536,7 +536,7 @@ fn decode_keyframe_track<T: Copy>(
     if kf > frames || index_off + 2 * kf > blk.len() || value_off + stride * kf > blk.len() {
         return None;
     }
-    let key_index = |k: usize| read_word(blk, index_off + 2 * k, be) as usize;
+    let key_index = |k: usize| u16e(blk, index_off + 2 * k, endian) as usize;
     let key_val = |k: usize| read(blk, value_off + stride * k);
     let first = key_index(0);
     let last = key_index(kf - 1);
@@ -588,52 +588,55 @@ fn bit(mask: u64, node: usize) -> bool { node < 64 && (mask >> node) & 1 == 1 }
 fn vec_of<T>(v: Vec<T>) -> Vec<Vec<T>> { v.into_iter().map(|x| vec![x]).collect() }
 
 /// Decide whether an animation's raw blobs are big-endian. Uncompressed
-/// blobs follow the tag's structured endianness (`tag_be`; CE → BE). For a
+/// blobs follow the tag's structured endianness (`tag`; CE → BE). For a
 /// compressed animation the block can disagree: the only compressed CE
 /// animations in the MCC corpus are PC-authored Digsite content whose
 /// compressed block is little-endian even though the tag is big-endian. We
-/// bounds-check the non-`tag_be` reading of the offset table's first three
+/// bounds-check the other order's reading of the offset table's first three
 /// entries (rotation index-table / default / quat-data bases, which must
 /// all fall inside the block); if that reading is in range, the block uses
 /// the opposite endianness, otherwise it follows the tag.
-fn detect_be(tag_be: bool, compressed: bool, frame_data: &[u8], compressed_offset: usize) -> bool {
+fn detect_endian(tag: Endian, compressed: bool, frame_data: &[u8], compressed_offset: usize) -> Endian {
     if !compressed {
-        return tag_be;
+        return tag;
     }
     let blk = frame_data.get(compressed_offset..).unwrap_or(&[]);
     let n = blk.len();
     if n < 12 {
-        return tag_be;
+        return tag;
     }
-    let other = !tag_be;
+    let other = match tag {
+        Endian::Be => Endian::Le,
+        Endian::Le => Endian::Be,
+    };
     let off = |i: usize| read_dword(blk, i * 4, other) as usize;
     let other_in_bounds = off(0) < n && off(1) < n && off(2) < n;
-    if other_in_bounds { other } else { tag_be }
+    if other_in_bounds { other } else { tag }
 }
 
 // --- endian-parametric blob readers ---
 
-fn read_quat(b: &[u8], off: &mut usize, be: bool) -> RealQuaternion {
+fn read_quat(b: &[u8], off: &mut usize, endian: Endian) -> RealQuaternion {
     let q = RealQuaternion {
-        i: i16e(b, *off, be) as f32 * ROT_SCALE,
-        j: i16e(b, *off + 2, be) as f32 * ROT_SCALE,
-        k: i16e(b, *off + 4, be) as f32 * ROT_SCALE,
-        w: i16e(b, *off + 6, be) as f32 * ROT_SCALE,
+        i: i16e(b, *off, endian) as f32 * ROT_SCALE,
+        j: i16e(b, *off + 2, endian) as f32 * ROT_SCALE,
+        k: i16e(b, *off + 4, endian) as f32 * ROT_SCALE,
+        w: i16e(b, *off + 6, endian) as f32 * ROT_SCALE,
     };
     *off += 8;
     if q.length() <= 1e-6 { RealQuaternion::IDENTITY } else { q.normalized() }
 }
 
-fn read_point(b: &[u8], off: &mut usize, be: bool) -> RealPoint3d {
+fn read_point(b: &[u8], off: &mut usize, endian: Endian) -> RealPoint3d {
     let p = RealPoint3d {
-        x: f32e(b, *off, be), y: f32e(b, *off + 4, be), z: f32e(b, *off + 8, be),
+        x: f32e(b, *off, endian), y: f32e(b, *off + 4, endian), z: f32e(b, *off + 8, endian),
     };
     *off += 12;
     p
 }
 
-fn read_f32(b: &[u8], off: &mut usize, be: bool) -> f32 {
-    let v = f32e(b, *off, be);
+fn read_f32(b: &[u8], off: &mut usize, endian: Endian) -> f32 {
+    let v = f32e(b, *off, endian);
     *off += 4;
     v
 }
@@ -641,10 +644,10 @@ fn read_f32(b: &[u8], off: &mut usize, be: bool) -> f32 {
 /// 6-byte compressed quaternion (`quaternion_decompress_6byte`): 4×12-bit
 /// signed components packed into three 16-bit words, scaled by `ROT_SCALE`.
 /// `o` is a byte offset (not advanced).
-fn read_quat6(b: &[u8], o: usize, be: bool) -> RealQuaternion {
-    let iiij = u16e(b, o, be) as u32;
-    let jjkk = u16e(b, o + 2, be) as u32;
-    let kwww = u16e(b, o + 4, be) as u32;
+fn read_quat6(b: &[u8], o: usize, endian: Endian) -> RealQuaternion {
+    let iiij = u16e(b, o, endian) as u32;
+    let jjkk = u16e(b, o + 2, endian) as u32;
+    let kwww = u16e(b, o + 4, endian) as u32;
     // Reassemble the four 12-bit components from the packed words, mirroring
     // the engine's bit layout: i = top 12 of iiij; j = low 4 of iiij + top 8
     // of jjkk; k = low 8 of jjkk + top 4 of kwww; w = low 12 of kwww.
@@ -662,19 +665,12 @@ fn read_quat6(b: &[u8], o: usize, be: bool) -> RealQuaternion {
     if q.length() <= 1e-6 { RealQuaternion::IDENTITY } else { q.normalized() }
 }
 
-#[inline] fn i16e(b: &[u8], o: usize, be: bool) -> i16 {
-    b.get(o..o + 2).map(|s| { let a = [s[0], s[1]]; if be { i16::from_be_bytes(a) } else { i16::from_le_bytes(a) } }).unwrap_or(0)
-}
-#[inline] fn u16e(b: &[u8], o: usize, be: bool) -> u16 {
-    b.get(o..o + 2).map(|s| { let a = [s[0], s[1]]; if be { u16::from_be_bytes(a) } else { u16::from_le_bytes(a) } }).unwrap_or(0)
-}
-#[inline] fn f32e(b: &[u8], o: usize, be: bool) -> f32 {
-    b.get(o..o + 4).map(|s| { let a = [s[0], s[1], s[2], s[3]]; if be { f32::from_be_bytes(a) } else { f32::from_le_bytes(a) } }).unwrap_or(0.0)
-}
-#[inline] fn read_word(b: &[u8], o: usize, be: bool) -> u16 { u16e(b, o, be) }
-#[inline] fn read_dword(b: &[u8], o: usize, be: bool) -> u32 {
-    b.get(o..o + 4).map(|s| { let a = [s[0], s[1], s[2], s[3]]; if be { u32::from_be_bytes(a) } else { u32::from_le_bytes(a) } }).unwrap_or(0)
-}
+// A read past the end of a blob is zero, as these blobs have always been
+// read: a short blob decodes to a degenerate pose rather than an error.
+#[inline] fn i16e(b: &[u8], o: usize, endian: Endian) -> i16 { i16_at(b, o, endian).unwrap_or(0) }
+#[inline] fn u16e(b: &[u8], o: usize, endian: Endian) -> u16 { u16_at(b, o, endian).unwrap_or(0) }
+#[inline] fn f32e(b: &[u8], o: usize, endian: Endian) -> f32 { f32_at(b, o, endian).unwrap_or(0.0) }
+#[inline] fn read_dword(b: &[u8], o: usize, endian: Endian) -> u32 { u32_at(b, o, endian).unwrap_or(0) }
 
 #[cfg(test)]
 mod tests {
@@ -698,7 +694,7 @@ mod tests {
             frame_size: 8,
             compressed: false,
             compressed_offset: 0,
-            be: false,
+            endian: Endian::Le,
             rotation_mask: 1,
             translation_mask: 0,
             scale_mask: 0,
@@ -746,7 +742,7 @@ mod tests {
     #[test]
     fn a_keyframe_track_interpolates_between_keys() {
         let (blk, keys) = scalar_block(&[0, 2, 4], &[10.0, 20.0, 40.0], 0.0);
-        let track = decode_keyframe_track(&blk, keys, 5, false, |b, o| read_f32(b, &mut { o }, false), lerp_f32);
+        let track = decode_keyframe_track(&blk, keys, 5, Endian::Le, |b, o| read_f32(b, &mut { o }, Endian::Le), lerp_f32);
         assert_eq!(track, Some(NodeTrack::Keyed(vec![10.0, 15.0, 20.0, 30.0, 40.0])));
     }
 
@@ -755,7 +751,7 @@ mod tests {
     #[test]
     fn frames_before_the_first_key_blend_from_the_default_value() {
         let (blk, keys) = scalar_block(&[2, 3], &[8.0, 9.0], 4.0);
-        let track = decode_keyframe_track(&blk, keys, 4, false, |b, o| read_f32(b, &mut { o }, false), lerp_f32);
+        let track = decode_keyframe_track(&blk, keys, 4, Endian::Le, |b, o| read_f32(b, &mut { o }, Endian::Le), lerp_f32);
         assert_eq!(track, Some(NodeTrack::Keyed(vec![4.0, 6.0, 8.0, 9.0])));
     }
 
@@ -764,11 +760,11 @@ mod tests {
     fn a_node_with_no_keyframes_holds_its_default_value() {
         let (blk, mut keys) = scalar_block(&[], &[], 2.5);
         keys.kf = 0;
-        let track = decode_keyframe_track(&blk, keys, 4, false, |b, o| read_f32(b, &mut { o }, false), lerp_f32);
+        let track = decode_keyframe_track(&blk, keys, 4, Endian::Le, |b, o| read_f32(b, &mut { o }, Endian::Le), lerp_f32);
         assert_eq!(track, Some(NodeTrack::Held(2.5)));
         // A default past the block is absent, which falls back to the rest pose.
         keys.default_off = blk.len();
-        let track = decode_keyframe_track(&blk, keys, 4, false, |b, o| read_f32(b, &mut { o }, false), lerp_f32);
+        let track = decode_keyframe_track(&blk, keys, 4, Endian::Le, |b, o| read_f32(b, &mut { o }, Endian::Le), lerp_f32);
         assert_eq!(track, None);
     }
 
@@ -792,7 +788,7 @@ mod tests {
         // w component = 0x7FF (max positive 12-bit), i=j=k=0 → identity-ish
         // after normalize. Packed big-endian: iiij=0, jjkk=0, kwww=0x07FF.
         let bytes = [0x00, 0x00, 0x00, 0x00, 0x07, 0xFF];
-        let q = read_quat6(&bytes, 0, true);
+        let q = read_quat6(&bytes, 0, Endian::Be);
         assert!((q.length() - 1.0).abs() < 1e-5);
         // w dominates → real part near 1.
         assert!(q.w.abs() > 0.99, "w={}", q.w);
@@ -804,7 +800,7 @@ mod tests {
         // i occupies the top 12 bits of word0. Set word0 = 0x7FF0 → i = 0x7FF
         // (max), all others 0. After normalize, i ≈ 1.0.
         let bytes = [0x7F, 0xF0, 0x00, 0x00, 0x00, 0x00];
-        let q = read_quat6(&bytes, 0, true);
+        let q = read_quat6(&bytes, 0, Endian::Be);
         assert!(q.i.abs() > 0.99, "i={}", q.i);
         assert!(q.j.abs() < 1e-3 && q.k.abs() < 1e-3 && q.w.abs() < 1e-3);
     }
@@ -814,8 +810,8 @@ mod tests {
         // The same logical words read LE from swapped bytes equal BE.
         let be = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC];
         let le = [0x34, 0x12, 0x78, 0x56, 0xBC, 0x9A];
-        let qb = read_quat6(&be, 0, true);
-        let ql = read_quat6(&le, 0, false);
+        let qb = read_quat6(&be, 0, Endian::Be);
+        let ql = read_quat6(&le, 0, Endian::Le);
         assert!((qb.i - ql.i).abs() < 1e-6 && (qb.w - ql.w).abs() < 1e-6);
     }
 
@@ -835,21 +831,21 @@ mod tests {
         b.extend_from_slice(&1.0f32.to_be_bytes());
         assert_eq!(b.len(), 24);
         let mut off = 0;
-        let q = read_quat(&b, &mut off, true);
+        let q = read_quat(&b, &mut off, Endian::Be);
         assert!((q.w - 1.0).abs() < 1e-3);
         assert_eq!(off, 8);
-        let p = read_point(&b, &mut off, true);
+        let p = read_point(&b, &mut off, Endian::Be);
         assert_eq!((p.x, p.y, p.z), (1.0, 2.0, 3.0));
         assert_eq!(off, 20);
-        let s = read_f32(&b, &mut off, true);
+        let s = read_f32(&b, &mut off, Endian::Be);
         assert_eq!(s, 1.0);
         assert_eq!(off, 24);
     }
 
     #[test]
     fn detect_be_uncompressed_follows_tag() {
-        assert!(detect_be(true, false, &[], 0));
-        assert!(!detect_be(false, false, &[], 0));
+        assert!(detect_endian(Endian::Be, false, &[], 0) == Endian::Be);
+        assert!(detect_endian(Endian::Le, false, &[], 0) == Endian::Le);
     }
 
     #[test]
@@ -861,12 +857,12 @@ mod tests {
             blk[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
         // tag is big-endian; LE reading is in bounds → block is little-endian.
-        assert!(!detect_be(true, true, &blk, 0));
+        assert!(detect_endian(Endian::Be, true, &blk, 0) == Endian::Le);
     }
 
     /// The disagreeing case: offsets small in the tag's own order and huge
     /// the other way keep the tag's order, so a detector that always
-    /// answered `!tag_be` for compressed blocks fails. A block too short
+    /// answered the other order for compressed blocks fails. A block too short
     /// for the table keeps it too.
     #[test]
     fn detect_be_compressed_keeps_the_tag_order_when_only_it_is_in_bounds() {
@@ -874,14 +870,14 @@ mod tests {
         for (i, v) in [8u32, 16, 44].iter().enumerate() {
             blk[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
         }
-        assert!(detect_be(true, true, &blk, 0));
+        assert!(detect_endian(Endian::Be, true, &blk, 0) == Endian::Be);
         let mut blk = vec![0u8; 64];
         for (i, v) in [8u32, 16, 44].iter().enumerate() {
             blk[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        assert!(!detect_be(false, true, &blk, 0));
-        assert!(detect_be(true, true, &[0u8; 8], 0));
-        assert!(!detect_be(false, true, &[0u8; 8], 0));
+        assert!(detect_endian(Endian::Le, true, &blk, 0) == Endian::Le);
+        assert!(detect_endian(Endian::Be, true, &[0u8; 8], 0) == Endian::Be);
+        assert!(detect_endian(Endian::Le, true, &[0u8; 8], 0) == Endian::Le);
     }
 
     /// All four 12-bit components distinct and non-zero, j and k spanning
@@ -898,7 +894,7 @@ mod tests {
             bytes.extend_from_slice(&word.to_be_bytes());
         }
         assert_eq!(bytes, [0x12, 0x33, 0x45, 0x56, 0x77, 0x89]);
-        let q = read_quat6(&bytes, 0, true);
+        let q = read_quat6(&bytes, 0, Endian::Be);
         let ratio = |a: f32, b: u16| (a / q.i - f32::from(b) / f32::from(i)).abs() < 1e-4;
         assert!(ratio(q.j, j), "j/i: {q:?}");
         assert!(ratio(q.k, k), "k/i: {q:?}");
