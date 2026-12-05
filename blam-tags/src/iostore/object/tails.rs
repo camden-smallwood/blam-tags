@@ -5,8 +5,8 @@
 //! writer here — `URigVM`'s bytecode, `URigHierarchy`, `UDynamicMesh`'s
 //! attribute sets, Chaos implicit objects and BVH particles, DNA streams — so
 //! the models keep those as byte spans, and these readers are how a model
-//! finds where such a span ends. The PCG value sizes and the managed-array type
-//! names are the lookup tables the models share.
+//! finds where such a span ends. The PCG metadata types and the managed-array
+//! types are the lookup enums the models share.
 //!
 //! The walker that once read every class tail here as a skipper
 //! (`read_class_native_tail`) duplicated the models and had no caller, so it
@@ -20,42 +20,74 @@ use super::common::native_count;
 use super::structs::*;
 use super::usmap::Usmap;
 
-/// On-disk size of one `EPCGMetadataTypes` value. The vector, quaternion,
-/// rotator and transform types are the LWC double variants. `None` means the
-/// value has no fixed size: the variable-length types (`String`,
-/// `SoftObjectPath`, `SoftClassPath`), which the callers decode themselves, and
-/// any id this does not know, which they report as an unmodeled tail.
-pub(super) fn pcg_value_size(type_id: i32) -> Option<usize> {
-    Some(match type_id {
-        0 => 4,   // Float
-        1 => 8,   // Double
-        2 => 4,   // Integer32
-        3 => 8,   // Integer64
-        4 => 16,  // Vector2
-        5 => 24,  // Vector
-        6 => 32,  // Vector4
-        7 => 32,  // Quaternion
-        8 => 80,  // Transform
-        10 => 4,  // Boolean — an FArchive bool is 32-bit. See pcg_array_element_size.
-        11 => 24, // Rotator
-        12 => 8,  // Name
-        _ => return None,
-    })
+/// `EPCGMetadataTypes` (PCGMetadataCommon.h), the id that decides how a PCG
+/// attribute's values are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::FromRepr)]
+#[repr(i32)]
+pub(super) enum PcgMetadataType {
+    Float = 0,
+    Double = 1,
+    Integer32 = 2,
+    Integer64 = 3,
+    Vector2 = 4,
+    Vector = 5,
+    Vector4 = 6,
+    Quaternion = 7,
+    Transform = 8,
+    String = 9,
+    Boolean = 10,
+    Rotator = 11,
+    Name = 12,
+    SoftObjectPath = 13,
+    SoftClassPath = 14,
 }
 
-/// The same value's size *inside the `Values` array*, which is not always
-/// [`pcg_value_size`].
-///
-/// `TArray<T>::operator<<` bulk-serializes whenever `sizeof(T) == 1`, so a
-/// `TArray<bool>` is written one **byte** per element — while the sibling
-/// `DefaultValue` goes through `FArchive::operator<<(bool&)` and is written as
-/// a 32-bit int. Same type, same function, two sizes four bytes apart; reading
-/// the array at 4 bytes an element sails past the end of one attribute into
-/// the next and only surfaces as an implausible count thousands of bytes later.
-pub(super) fn pcg_array_element_size(type_id: i32) -> Option<usize> {
-    match type_id {
-        10 => Some(1), // Boolean
-        other => pcg_value_size(other),
+impl PcgMetadataType {
+    /// The type an attribute's id names, or `None` for an id this does not
+    /// know, which the callers report as an unmodeled tail.
+    pub(super) fn from_id(id: i32) -> Option<Self> {
+        Self::from_repr(id)
+    }
+
+    /// On-disk size of one value. The vector, quaternion, rotator and
+    /// transform types are the LWC double variants. `None` means the value has
+    /// no fixed size: the variable-length types (`String`, `SoftObjectPath`,
+    /// `SoftClassPath`), which the callers decode themselves.
+    pub(super) fn value_size(self) -> Option<usize> {
+        use PcgMetadataType::*;
+        Some(match self {
+            Float => 4,
+            Double => 8,
+            Integer32 => 4,
+            Integer64 => 8,
+            Vector2 => 16,
+            Vector => 24,
+            Vector4 => 32,
+            Quaternion => 32,
+            Transform => 80,
+            // An FArchive bool is 32-bit. See `array_element_size`.
+            Boolean => 4,
+            Rotator => 24,
+            Name => 8,
+            String | SoftObjectPath | SoftClassPath => return None,
+        })
+    }
+
+    /// The same value's size *inside the `Values` array*, which is not always
+    /// [`Self::value_size`].
+    ///
+    /// `TArray<T>::operator<<` bulk-serializes whenever `sizeof(T) == 1`, so a
+    /// `TArray<bool>` is written one **byte** per element — while the sibling
+    /// `DefaultValue` goes through `FArchive::operator<<(bool&)` and is written
+    /// as a 32-bit int. Same type, same function, two sizes four bytes apart;
+    /// reading the array at 4 bytes an element sails past the end of one
+    /// attribute into the next and only surfaces as an implausible count
+    /// thousands of bytes later.
+    pub(super) fn array_element_size(self) -> Option<usize> {
+        match self {
+            PcgMetadataType::Boolean => Some(1),
+            other => other.value_size(),
+        }
     }
 }
 
@@ -318,21 +350,75 @@ pub(super) fn read_rigvm(r: &mut Reader, usmap: &Usmap) -> Result<()> {
 }
 
 /// `EManagedArrayType`, in the order `ManagedArrayTypeValues.inl` declares them
-/// (`FNoneType` is 0, so index 1 is the first real entry).
-pub(super) const MANAGED_ARRAY_TYPES: &[&str] = &[
-    "None", "Vector", "IntVector", "Vector2D", "LinearColor", "Int32", "Bool", "Transform",
-    "String", "Float", "Quat", "BoneNode", "MeshSection", "Box", "IntArray", "Guid", "UInt8",
-    "VectorArrayPointer", "VectorArrayUniquePointer", "ImplicitObject3Pointer",
-    "ImplicitObject3UniquePointer", "ImplicitObject3SerializablePtr", "BVHParticlesFloat3Pointer",
-    "BVHParticlesFloat3UniquePointer", "PBDRigidParticleHandle3fPtr",
-    "PBDGeometryCollectionParticleHandle3fPtr", "GeometryParticle3fUniquePtr",
-    "ImplicitObject3ThreadSafeSharedPointer", "ImplicitObject3SharedPointer",
-    "PBDRigidClusteredParticleHandle3fPtr", "ConvexUniquePtr", "Vector2DArray", "Double",
-    "IntVector4", "Vector3d", "IntVector2", "IntVector2Array", "Int32Array", "FloatArray",
-    "Vector4f", "VectorArray", "PBDRigidParticle3fUniquePtr", "ImplicitObjectRefCountedPtr",
-    "ConvexRefCountedPtr", "Transform3f", "IntVector3Array", "Vector4fArray", "PMatrix33d",
-    "PMatrix33dArray", "Vector3fNestedArray",
-];
+/// (`FNoneType` is 0, so 1 is the first real entry). The variant names are the
+/// engine's own spellings, which the collection reader and error text print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::FromRepr, strum::IntoStaticStr)]
+#[repr(i32)]
+pub enum ManagedArrayType {
+    None = 0,
+    Vector,
+    IntVector,
+    Vector2D,
+    LinearColor,
+    Int32,
+    Bool,
+    Transform,
+    String,
+    Float,
+    Quat,
+    BoneNode,
+    MeshSection,
+    Box,
+    IntArray,
+    Guid,
+    UInt8,
+    VectorArrayPointer,
+    VectorArrayUniquePointer,
+    ImplicitObject3Pointer,
+    ImplicitObject3UniquePointer,
+    ImplicitObject3SerializablePtr,
+    BVHParticlesFloat3Pointer,
+    BVHParticlesFloat3UniquePointer,
+    PBDRigidParticleHandle3fPtr,
+    PBDGeometryCollectionParticleHandle3fPtr,
+    GeometryParticle3fUniquePtr,
+    ImplicitObject3ThreadSafeSharedPointer,
+    ImplicitObject3SharedPointer,
+    PBDRigidClusteredParticleHandle3fPtr,
+    ConvexUniquePtr,
+    Vector2DArray,
+    Double,
+    IntVector4,
+    Vector3d,
+    IntVector2,
+    IntVector2Array,
+    Int32Array,
+    FloatArray,
+    Vector4f,
+    VectorArray,
+    PBDRigidParticle3fUniquePtr,
+    ImplicitObjectRefCountedPtr,
+    ConvexRefCountedPtr,
+    Transform3f,
+    IntVector3Array,
+    Vector4fArray,
+    PMatrix33d,
+    PMatrix33dArray,
+    Vector3fNestedArray,
+}
+
+impl ManagedArrayType {
+    /// The type an attribute's id names, or `None` for an id the engine
+    /// doesn't define (including any negative one).
+    pub fn from_id(id: i32) -> Option<Self> {
+        Self::from_repr(id)
+    }
+
+    /// The engine's name for this type.
+    pub fn name(self) -> &'static str {
+        self.into()
+    }
+}
 
 /// `FImplicitObject::SerializationFactory` (ImplicitObject.cpp:406) dispatches on
 /// an `int8` type byte and the object then serializes itself.
@@ -805,6 +891,22 @@ pub const CLASSES_WITH_OWN_TAIL: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PCG boolean is a byte inside `Values` and a 32-bit int as the
+    /// default; the variable-length types have no fixed size; an unknown id
+    /// names no type.
+    #[test]
+    fn pcg_metadata_types_size_their_values_as_the_engine_writes_them() {
+        let boolean = PcgMetadataType::from_id(10).unwrap();
+        assert_eq!(boolean.value_size(), Some(4));
+        assert_eq!(boolean.array_element_size(), Some(1));
+        assert_eq!(PcgMetadataType::from_id(8).unwrap().value_size(), Some(80));
+        for id in [9, 13, 14] {
+            assert_eq!(PcgMetadataType::from_id(id).unwrap().value_size(), None);
+        }
+        assert_eq!(PcgMetadataType::from_id(15), None);
+        assert_eq!(PcgMetadataType::from_id(-1), None);
+    }
 
     /// A level-instance archetype has no actor GUID after its properties;
     /// an instance has one.

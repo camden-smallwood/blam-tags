@@ -113,7 +113,7 @@ impl ClassTail {
     pub(super) fn read(r: &mut Reader) -> Result<Self> {
         Ok(ClassTail {
             func_map: {
-                let n = bounded_count(r.i32()?, "FuncMap", r.o - 4)?;
+                let n = native_count(r, "FuncMap")?;
                 read_vec(r, "FuncMap", n)?
             },
             class_flags: r.u32()?,
@@ -121,7 +121,7 @@ impl ClassTail {
             class_config_name: r.fname()?,
             class_generated_by: r.i32()?,
             interfaces: {
-                let n = bounded_count(r.i32()?, "Interfaces", r.o - 4)?;
+                let n = native_count(r, "Interfaces")?;
                 read_vec(r, "Interfaces", n)?
             },
             deprecated_flag: r.u32()?,

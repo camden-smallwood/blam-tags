@@ -50,7 +50,7 @@ pub enum TailPiece {
 #[derive(Debug, Clone)]
 pub enum TailValue {
     UcsProperties(Vec<UcsModifiedProperty>),
-    SceneBounds(Option<Option<[u8; 56]>>),
+    SceneBounds(Gated<BoxSphereBounds>),
     OptStr(Option<FStr>),
     Bytes(Vec<u8>),
     Guid(Guid),
@@ -168,35 +168,22 @@ pub(super) fn read_pieces(
     for p in pieces {
         out.push(match *p {
             TailPiece::UcsProperties => {
-                let n = bounded_count(r.i32()?, "UCSModifiedProperties", r.o - 4)?;
+                let n = native_count(r, "UCSModifiedProperties")?;
                 TailValue::UcsProperties(read_vec(r, "UCSModifiedProperties", n)?)
             }
             TailPiece::SceneBounds => {
-                TailValue::SceneBounds(if scene_component_writes_bounds(block) {
-                    Some(if r.u32()? != 0 {
-                        Some(r.array::<56>()?)
-                    } else {
-                        None
-                    })
-                } else {
-                    None
-                })
+                TailValue::SceneBounds(read_scene_bounds(r, block)?)
             }
             TailPiece::OptStr => {
                 TailValue::OptStr((r.u32()? != 0).then(|| r.fstring()).transpose()?)
             }
             TailPiece::Bytes(n) => TailValue::Bytes(r.take(n)?.to_vec()),
-            TailPiece::Guid => TailValue::Guid({
-                let mut g = Guid::default();
-                g.serialize(r)?;
-                g
-            }),
+            TailPiece::Guid => TailValue::Guid(read_one::<Guid>(r)?),
             TailPiece::GuidUnlessTemplate => {
                 if ctx.is_template() {
                     TailValue::Absent
                 } else {
-                    let mut g = Guid::default();
-                    g.serialize(r)?;
+                    let g = read_one::<Guid>(r)?;
                     TailValue::Guid(g)
                 }
             }
@@ -206,7 +193,7 @@ pub(super) fn read_pieces(
             TailPiece::Struct(name) => TailValue::Struct(read_struct(r, name, ctx.usmap, super::super::limits::TOP)?),
             TailPiece::ObjectArray => TailValue::ObjectArray(read_i32_array(r, "object array")?),
             TailPiece::EnumNameArray => {
-                let n = bounded_count(r.i32()?, "Enum Names", r.o - 4)?;
+                let n = native_count(r, "Enum Names")?;
                 let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     v.push((r.fname()?, r.u64()? as i64));
@@ -214,7 +201,7 @@ pub(super) fn read_pieces(
                 TailValue::EnumNameArray(v)
             }
             TailPiece::CollisionDisableArray => {
-                let n = bounded_count(r.i32()?, "CollisionDisableTable", r.o - 4)?;
+                let n = native_count(r, "CollisionDisableTable")?;
                 let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     v.push((r.i32()?, r.i32()?, r.u32()?));
@@ -222,12 +209,12 @@ pub(super) fn read_pieces(
                 TailValue::CollisionDisableArray(v)
             }
             TailPiece::Vector2fArray => {
-                let n = bounded_count(r.i32()?, "BoundingGeometry", r.o - 4)?;
+                let n = native_count(r, "BoundingGeometry")?;
                 TailValue::Vector2fArray(read_vec(r, "BoundingGeometry", n)?)
             }
             TailPiece::OptI32 => TailValue::OptI32((r.u32()? != 0).then(|| r.i32()).transpose()?),
             TailPiece::U16PairMap => {
-                let n = bounded_count(r.i32()?, "uint16 map", r.o - 4)?;
+                let n = native_count(r, "uint16 map")?;
                 let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     v.push((r.u16()?, r.u16()?));
@@ -260,17 +247,7 @@ pub(super) fn write_pieces(
             }
             (TailValue::Absent, TailPiece::GuidUnlessTemplate) if ctx.is_template() => {}
             (TailValue::SceneBounds(b), TailPiece::SceneBounds) => {
-                match (b, scene_component_writes_bounds(block)) {
-                    (Some(b), true) => match b {
-                        Some(bounds) => {
-                            ar.put_u32(1)?;
-                            ar.put_bytes(bounds, 56)?;
-                        }
-                        None => ar.put_u32(0)?,
-                    },
-                    (None, false) => {}
-                    _ => bail!("scene component bounds disagree with the property block"),
-                }
+                write_scene_bounds(ar, block, b)?;
             }
             (TailValue::OptStr(s), TailPiece::OptStr) => match s {
                 Some(s) => {

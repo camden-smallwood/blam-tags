@@ -2,15 +2,19 @@
 
 use super::*;
 
-/// An `FColorVertexBuffer` inside a component's per-LOD override colours.
+/// An `FColorVertexBuffer`: a component's per-LOD override colours, and a
+/// skeletal mesh LOD's vertex colours (`SkelStreamedData::colors`).
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FColorVertexBuffer` (ColorVertexBuffer.h).
 pub struct ColorVertexBuffer {
     pub strip: StripDataFlags,
     pub stride: i32,
+    /// The vertex count. The skeletal mesh reader reads it as a `uint32` and
+    /// keeps its bits here.
     pub num_vertices: i32,
-    /// The colours, present only when there are vertices *and* audio-visual
-    /// data survived stripping.
+    /// The colours. In a component's override colours they are present only
+    /// when there are vertices *and* audio-visual data survived stripping; in
+    /// a skeletal mesh LOD, whenever the count is non-zero.
     pub colors: Option<BulkArray>,
 }
 
@@ -21,12 +25,12 @@ pub struct StaticMeshComponentLodInfo {
     pub strip: StripDataFlags,
     /// `MapBuildDataId` then `OriginalMapBuildDataId`, written only when
     /// audio-visual data was not stripped (global strip bit 1).
-    pub map_build_data: Option<[u8; 32]>,
+    pub map_build_data: Option<[Guid; 2]>,
     /// Three states, and they are genuinely distinct on the wire:
-    /// `None` — the class strip flags say override colours are gone, so not
-    /// even a flag byte is written; `Some(None)` — the flag is written and
-    /// zero; `Some(Some(..))` — the flag is one and a buffer follows.
-    pub vertex_colors: Option<Option<ColorVertexBuffer>>,
+    /// `Absent` — the class strip flags say override colours are gone, so not
+    /// even a flag byte is written; `Off` — the flag byte is written and is
+    /// not 1; `On` — the flag is one and a buffer follows.
+    pub vertex_colors: Gated<ColorVertexBuffer>,
 }
 
 /// The `UStaticMeshComponent` tail: 126,158 exports, median 16 bytes.
@@ -71,14 +75,14 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
     let strip = StripDataFlags::read(r)?;
     // Bit 1 = audio/visual data stripped.
     let map_build_data = if !strip.audio_visual_stripped() {
-        Some(r.array::<32>()?)
+        Some([read_one::<Guid>(r)?, read_one::<Guid>(r)?])
     } else {
         None
     };
     let vertex_colors = if strip.class_data_stripped(1) {
-        None
+        Gated::Absent
     } else if r.u8()? != 1 {
-        Some(None)
+        Gated::Off
     } else {
         let cb_strip = StripDataFlags::read(r)?;
         let stride = r.i32()?;
@@ -88,12 +92,12 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
         } else {
             None
         };
-        Some(Some(ColorVertexBuffer {
+        Gated::On(ColorVertexBuffer {
             strip: cb_strip,
             stride,
             num_vertices,
             colors,
-        }))
+        })
     };
     Ok(StaticMeshComponentLodInfo {
         strip,
@@ -105,7 +109,11 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
 fn write_lod_info(ar: &mut impl Put, lod: &StaticMeshComponentLodInfo) -> Result<()> {
     lod.strip.write(ar)?;
     match (&lod.map_build_data, !lod.strip.audio_visual_stripped()) {
-        (Some(id), true) => ar.put_bytes(id, 32)?,
+        (Some(ids), true) => {
+            for id in ids {
+                id.clone().serialize(ar)?;
+            }
+        }
         (None, false) => {}
         // The strip flags decide whether these bytes exist, so a model that
         // disagrees with its own flags would write a different length than it
@@ -113,21 +121,19 @@ fn write_lod_info(ar: &mut impl Put, lod: &StaticMeshComponentLodInfo) -> Result
         _ => bail!("map build data presence disagrees with the strip flags"),
     }
     match (&lod.vertex_colors, lod.strip.class_data_stripped(1)) {
-        (None, true) => {}
-        (Some(v), false) => match v {
-            None => ar.put_u8(0)?,
-            Some(cb) => {
-                ar.put_u8(1)?;
-                cb.strip.write(ar)?;
-                ar.put_i32(cb.stride)?;
-                ar.put_i32(cb.num_vertices)?;
-                match (&cb.colors, cb.num_vertices > 0 && !cb.strip.audio_visual_stripped()) {
-                    (Some(a), true) => a.write(ar)?,
-                    (None, false) => {}
-                    _ => bail!("override colour presence disagrees with the buffer's flags"),
-                }
+        (Gated::Absent, true) => {}
+        (Gated::Off, false) => ar.put_u8(0)?,
+        (Gated::On(cb), false) => {
+            ar.put_u8(1)?;
+            cb.strip.write(ar)?;
+            ar.put_i32(cb.stride)?;
+            ar.put_i32(cb.num_vertices)?;
+            match (&cb.colors, cb.num_vertices > 0 && !cb.strip.audio_visual_stripped()) {
+                (Some(a), true) => a.write(ar)?,
+                (None, false) => {}
+                _ => bail!("override colour presence disagrees with the buffer's flags"),
             }
-        },
+        }
         _ => bail!("vertex colour presence disagrees with the strip flags"),
     }
     Ok(())
@@ -151,7 +157,42 @@ pub struct ActorComponentTail {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `USceneComponent::Serialize` (SceneComponent.cpp).
 pub struct SceneComponentTail {
-    pub bounds: Option<Option<[u8; 56]>>,
+    pub bounds: Gated<BoxSphereBounds>,
+}
+
+/// Read `USceneComponent`'s bounds: nothing at all unless the property block
+/// says they are written, then a four-byte present flag and the bounds.
+pub(super) fn read_scene_bounds(
+    r: &mut Reader,
+    block: &PropertyBlock,
+) -> Result<Gated<BoxSphereBounds>> {
+    Ok(if !scene_component_writes_bounds(block) {
+        Gated::Absent
+    } else if r.u32()? != 0 {
+        Gated::On(read_one::<BoxSphereBounds>(r)?)
+    } else {
+        Gated::Off
+    })
+}
+
+/// Write what [`read_scene_bounds`] read. The property block decides whether
+/// these bytes exist, so a model that disagrees with it would change the
+/// tail's length and is refused.
+pub(super) fn write_scene_bounds(
+    ar: &mut impl Put,
+    block: &PropertyBlock,
+    bounds: &Gated<BoxSphereBounds>,
+) -> Result<()> {
+    match (bounds, scene_component_writes_bounds(block)) {
+        (Gated::On(bounds), true) => {
+            ar.put_u32(1)?;
+            bounds.clone().serialize(ar)?;
+        }
+        (Gated::Off, true) => ar.put_u32(0)?,
+        (Gated::Absent, false) => {}
+        _ => bail!("scene component bounds disagree with the property block"),
+    }
+    Ok(())
 }
 
 /// The whole tail of a `UStaticMeshComponent` export, chain and all.
@@ -195,18 +236,10 @@ pub struct SceneComponentChainTail {
 
 impl SceneComponentChainTail {
     pub fn read(r: &mut Reader, block: &PropertyBlock) -> Result<Self> {
-        let n = bounded_count(r.i32()?, "UCSModifiedProperties", r.o - 4)?;
+        let n = native_count(r, "UCSModifiedProperties")?;
         let ucs_modified_properties: Vec<UcsModifiedProperty> =
             read_vec(r, "UCSModifiedProperties", n)?;
-        let bounds = if scene_component_writes_bounds(block) {
-            Some(if r.u32()? != 0 {
-                Some(r.array::<56>()?)
-            } else {
-                None
-            })
-        } else {
-            None
-        };
+        let bounds = read_scene_bounds(r, block)?;
         Ok(SceneComponentChainTail {
             actor_component: ActorComponentTail {
                 ucs_modified_properties,
@@ -230,20 +263,7 @@ fn write_scene_chain(
     scene_component: &SceneComponentTail,
 ) -> Result<()> {
     write_vec(ar, &actor_component.ucs_modified_properties)?;
-    // The property block decides whether these bytes exist, so a model that
-    // disagrees with it would change the tail's length.
-    match (&scene_component.bounds, scene_component_writes_bounds(block)) {
-        (Some(b), true) => match b {
-            Some(bounds) => {
-                ar.put_u32(1)?;
-                ar.put_bytes(bounds, 56)?;
-            }
-            None => ar.put_u32(0)?,
-        },
-        (None, false) => {}
-        _ => bail!("scene component bounds disagree with the property block"),
-    }
-    Ok(())
+    write_scene_bounds(ar, block, &scene_component.bounds)
 }
 
 impl StaticMeshComponentChainTail {
@@ -271,14 +291,23 @@ impl StaticMeshComponentChainTail {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `UInstancedStaticMeshComponent::Serialize` (InstancedStaticMesh.cpp).
 pub struct InstancedStaticMeshComponentTail {
-    pub cooked: bool,
     /// The authoring instance buffers, written when the component did not skip
     /// serializing them.
     pub instances: Option<InstanceBuffers>,
-    /// The cooked render buffers. Empty in every export measured, so the element
-    /// type is not yet known and these stay `BulkArray` — the one place in this
-    /// model that would retain bytes, and it has never had any to retain.
-    pub render: Option<Option<(BulkArray, BulkArray)>>,
+    /// The cooked render buffers, behind the leading `bCooked` flag: `Absent`
+    /// when the component is not cooked. Empty in every export measured, so the
+    /// element type is not yet known and these stay `BulkArray` — the one place
+    /// in this model that would retain bytes, and it has never had any to
+    /// retain.
+    pub render: Gated<(BulkArray, BulkArray)>,
+}
+
+impl InstancedStaticMeshComponentTail {
+    /// The leading `bCooked` flag, which decides whether the render flag is
+    /// written at all.
+    pub fn cooked(&self) -> bool {
+        self.render.is_present()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -299,27 +328,21 @@ impl InstancedStaticMeshComponentTail {
         } else {
             None
         };
-        let render = if cooked {
-            Some(if r.u32()? != 0 {
-                Some((
-                    BulkArray::read(r, "instance render data")?,
-                    BulkArray::read(r, "instance render data")?,
-                ))
-            } else {
-                None
-            })
+        let render = if !cooked {
+            Gated::Absent
+        } else if r.u32()? != 0 {
+            Gated::On((
+                BulkArray::read(r, "instance render data")?,
+                BulkArray::read(r, "instance render data")?,
+            ))
         } else {
-            None
+            Gated::Off
         };
-        Ok(InstancedStaticMeshComponentTail {
-            cooked,
-            instances,
-            render,
-        })
+        Ok(InstancedStaticMeshComponentTail { instances, render })
     }
 
     pub fn write(&self, ar: &mut impl Put) -> Result<()> {
-        ar.put_u32(u32::from(self.cooked))?;
+        ar.put_u32(u32::from(self.cooked()))?;
         match &self.instances {
             Some(b) => {
                 ar.put_u32(1)?;
@@ -328,19 +351,14 @@ impl InstancedStaticMeshComponentTail {
             }
             None => ar.put_u32(0)?,
         }
-        // `cooked` decides whether the render flag exists at all, so a model
-        // that disagrees with itself would write a different length.
-        match (&self.render, self.cooked) {
-            (Some(r), true) => match r {
-                Some((a, b)) => {
-                    ar.put_u32(1)?;
-                    a.write(ar)?;
-                    b.write(ar)?;
-                }
-                None => ar.put_u32(0)?,
-            },
-            (None, false) => {}
-            _ => bail!("render buffer presence disagrees with the cooked flag"),
+        match &self.render {
+            Gated::On((a, b)) => {
+                ar.put_u32(1)?;
+                a.write(ar)?;
+                b.write(ar)?;
+            }
+            Gated::Off => ar.put_u32(0)?,
+            Gated::Absent => {}
         }
         Ok(())
     }
@@ -492,11 +510,7 @@ impl ModelComponentTail {
         let mut elements = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             elements.push(ModelElement {
-                map_build_data_id: {
-                    let mut g = Guid::default();
-                    g.serialize(r)?;
-                    g
-                },
+                map_build_data_id: read_one::<Guid>(r)?,
                 component: r.i32()?,
                 material: r.i32()?,
                 nodes: read_u16_array(r, "element nodes")?,
@@ -540,10 +554,8 @@ pub struct ActorTail {
 impl ActorTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
         let name = (r.u32()? != 0).then(|| r.fstring()).transpose()?;
-        let mut actor_guid = Guid::default();
-        actor_guid.serialize(r)?;
-        let mut actor_instance_guid = Guid::default();
-        actor_instance_guid.serialize(r)?;
+        let actor_guid = read_one::<Guid>(r)?;
+        let actor_instance_guid = read_one::<Guid>(r)?;
         Ok(ActorTail {
             name,
             actor_guid,
@@ -561,5 +573,32 @@ impl ActorTail {
         }
         self.actor_guid.clone().serialize(ar)?;
         self.actor_instance_guid.clone().serialize(ar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `MapBuildDataId` then `OriginalMapBuildDataId`, each an `FGuid`, and
+    /// the tail writes back the bytes it read.
+    #[test]
+    fn a_lod_info_reads_its_map_build_data_as_two_guids_in_order() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // LODData count
+        bytes.extend_from_slice(&[0, 0]); // strip flags: nothing stripped
+        bytes.extend((0u8..32).collect::<Vec<_>>());
+        bytes.push(0); // no override vertex colours
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // no mesh paint texture
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(&bytes, &names);
+        let tail = StaticMeshComponentTail::read(&mut r).unwrap();
+        assert_eq!(r.o, bytes.len());
+        let [first, second] = tail.lod_data[0].map_build_data.expect("not stripped");
+        assert_eq!(first.0[0], i32::from_le_bytes([0, 1, 2, 3]));
+        assert_eq!(second.0[0], i32::from_le_bytes([16, 17, 18, 19]));
+        let mut w = Writer::new();
+        tail.write(&mut w).unwrap();
+        assert_eq!(w.into_bytes(), bytes);
     }
 }

@@ -447,11 +447,7 @@ impl VirtualTextureBuiltData {
         let n = native_count(r, "virtual texture chunks")?;
         let mut chunks = Vec::with_capacity(n.min(64));
         for _ in 0..n {
-            let bulk_data_hash = {
-                let mut h = ShaHash::default();
-                h.serialize(r)?;
-                h
-            };
+            let bulk_data_hash = read_one::<ShaHash>(r)?;
             let size_in_bytes = r.u32()?;
             let codec_payload_size = r.u32()?;
             let mut codecs = Vec::with_capacity(layers);

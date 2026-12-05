@@ -10,12 +10,19 @@ use super::*;
 /// what lets a single pointer be written without replaying the whole graph.
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FChaosArchive` shared-pointer tagging (ChaosArchive.h).
-pub struct ChaosPtr {
-    pub present: bool,
-    pub tag: Option<i32>,
-    /// The object's own bytes — Chaos's recursive implicit-object or BVH
-    /// encoding, kept whole. Its own serializer owns the interior.
-    pub payload: Option<Vec<u8>>,
+pub enum ChaosPtr {
+    /// A null pointer: the present flag is clear and nothing follows.
+    Null,
+    /// A tag already seen in this collection: a back-reference with nothing
+    /// behind it.
+    Reference { tag: i32 },
+    /// A tag's first appearance, followed by the object.
+    Object {
+        tag: i32,
+        /// The object's own bytes — Chaos's recursive implicit-object or BVH
+        /// encoding, kept whole. Its own serializer owns the interior.
+        payload: Vec<u8>,
+    },
 }
 
 impl ChaosPtr {
@@ -25,43 +32,33 @@ impl ChaosPtr {
         read_body: impl FnOnce(&mut Reader) -> Result<()>,
     ) -> Result<Self> {
         if r.u32()? == 0 {
-            return Ok(ChaosPtr {
-                present: false,
-                tag: None,
-                payload: None,
-            });
+            return Ok(ChaosPtr::Null);
         }
         let tag = r.i32()?;
         if !seen.insert(tag) {
-            return Ok(ChaosPtr {
-                present: true,
-                tag: Some(tag),
-                payload: None,
-            });
+            return Ok(ChaosPtr::Reference { tag });
         }
         let at = r.o;
         read_body(r)?;
-        Ok(ChaosPtr {
-            present: true,
-            tag: Some(tag),
-            payload: Some(r.b[at..r.o].to_vec()),
+        Ok(ChaosPtr::Object {
+            tag,
+            payload: r.b[at..r.o].to_vec(),
         })
     }
 
     fn write(&self, ar: &mut impl Put) -> Result<()> {
-        if !self.present {
-            return ar.put_u32(0);
+        match self {
+            ChaosPtr::Null => ar.put_u32(0),
+            ChaosPtr::Reference { tag } => {
+                ar.put_u32(1)?;
+                ar.put_i32(*tag)
+            }
+            ChaosPtr::Object { tag, payload } => {
+                ar.put_u32(1)?;
+                ar.put_i32(*tag)?;
+                ar.put_bytes(payload, payload.len())
+            }
         }
-        ar.put_u32(1)?;
-        let Some(tag) = self.tag else {
-            bail!("a present Chaos pointer has no tag")
-        };
-        ar.put_i32(tag)?;
-        if let Some(p) = &self.payload {
-            let n = p.len();
-            ar.put_bytes(p, n)?;
-        }
-        Ok(())
     }
 }
 
@@ -147,9 +144,9 @@ pub struct ManagedArrayCollection {
 
 impl ManagedArrayCollection {
     fn read(r: &mut Reader) -> Result<Self> {
-        use super::super::tails::{MANAGED_ARRAY_TYPES, read_bvh_particles, read_chaos_implicit_object};
+        use super::super::tails::{ManagedArrayType, read_bvh_particles, read_chaos_implicit_object};
         let version = r.i32()?;
-        let n = bounded_count(r.i32()?, "collection groups", r.o - 4)?;
+        let n = native_count(r, "collection groups")?;
         let mut groups = Vec::with_capacity(n.min(256));
         for _ in 0..n {
             groups.push((r.fname()?, r.i32()?, r.i32()?));
@@ -166,10 +163,8 @@ impl ManagedArrayCollection {
             let type_id = r.i32()?;
             let group_index_dependency = r.fname()?;
             let persistent = r.u32()?;
-            let ty = MANAGED_ARRAY_TYPES
-                .get(type_id as usize)
-                .copied()
-                .unwrap_or("?");
+            let kind = ManagedArrayType::from_id(type_id);
+            let ty = kind.map_or("?", ManagedArrayType::name);
             let array_version = r.i32()?;
             // Bulk kinds are self-describing: the stream writes an element
             // size and a count, and the size is kept because it is data.
@@ -195,29 +190,29 @@ impl ManagedArrayCollection {
                 }
                 Ok((element_size, n as usize))
             };
-            let values = match ty {
-                "Vector" => {
+            let values = match kind {
+                Some(ManagedArrayType::Vector) => {
                     let (element_size, n) = bulk(r, Vector3f::SIZE)?;
                     ManagedArrayValues::Vector {
                         element_size,
                         items: read_vec(r, ty, n)?,
                     }
                 }
-                "IntVector" => {
+                Some(ManagedArrayType::IntVector) => {
                     let (element_size, n) = bulk(r, Int32Vector::SIZE)?;
                     ManagedArrayValues::IntVector {
                         element_size,
                         items: read_vec(r, ty, n)?,
                     }
                 }
-                "Vector2D" => {
+                Some(ManagedArrayType::Vector2D) => {
                     let (element_size, n) = bulk(r, Vector2f::SIZE)?;
                     ManagedArrayValues::Vector2D {
                         element_size,
                         items: read_vec(r, ty, n)?,
                     }
                 }
-                "Int32" => {
+                Some(ManagedArrayType::Int32) => {
                     let (element_size, n) = bulk(r, 4)?;
                     let items = (0..n).map(|_| r.i32()).collect::<Result<_>>()?;
                     ManagedArrayValues::Int32 {
@@ -225,14 +220,14 @@ impl ManagedArrayCollection {
                         items,
                     }
                 }
-                "Bool" => {
+                Some(ManagedArrayType::Bool) => {
                     let (element_size, n) = bulk(r, 1)?;
                     ManagedArrayValues::Bool {
                         element_size,
                         items: r.take(n)?.to_vec(),
                     }
                 }
-                "Float" => {
+                Some(ManagedArrayType::Float) => {
                     let (element_size, n) = bulk(r, 4)?;
                     let items = (0..n).map(|_| r.f32()).collect::<Result<_>>()?;
                     ManagedArrayValues::Float {
@@ -240,30 +235,30 @@ impl ManagedArrayCollection {
                         items,
                     }
                 }
-                "String" => {
-                    let n = bounded_count(r.i32()?, "collection strings", r.o - 4)?;
+                Some(ManagedArrayType::String) => {
+                    let n = native_count(r, "collection strings")?;
                     ManagedArrayValues::Strings((0..n).map(|_| r.fstring()).collect::<Result<_>>()?)
                 }
-                "LinearColor" => {
-                    let n = bounded_count(r.i32()?, ty, r.o - 4)?;
+                Some(ManagedArrayType::LinearColor) => {
+                    let n = native_count(r, ty)?;
                     ManagedArrayValues::LinearColor(read_vec(r, ty, n)?)
                 }
-                "MeshSection" => {
-                    let n = bounded_count(r.i32()?, ty, r.o - 4)?;
+                Some(ManagedArrayType::MeshSection) => {
+                    let n = native_count(r, ty)?;
                     ManagedArrayValues::MeshSection(read_vec(r, ty, n)?)
                 }
-                "Box" => {
-                    let n = bounded_count(r.i32()?, ty, r.o - 4)?;
+                Some(ManagedArrayType::Box) => {
+                    let n = native_count(r, ty)?;
                     ManagedArrayValues::Box(read_vec(r, ty, n)?)
                 }
-                "Transform" | "Transform3f" => {
-                    let double = ty == "Transform";
+                Some(ManagedArrayType::Transform) | Some(ManagedArrayType::Transform3f) => {
+                    let double = kind == Some(ManagedArrayType::Transform);
                     let width = if double {
                         Transform::SIZE_DOUBLE
                     } else {
                         Transform::SIZE_FLOAT
                     };
-                    let n = bounded_count(r.i32()?, ty, r.o - 4)?;
+                    let n = native_count(r, ty)?;
                     let mut items = Vec::with_capacity(crate::io::limits::prealloc(n));
                     for _ in 0..n {
                         let mut t = Transform::default();
@@ -272,24 +267,24 @@ impl ManagedArrayCollection {
                     }
                     ManagedArrayValues::Transform { double, items }
                 }
-                "IntArray" => {
-                    let n = bounded_count(r.i32()?, "collection nested array", r.o - 4)?;
+                Some(ManagedArrayType::IntArray) => {
+                    let n = native_count(r, "collection nested array")?;
                     let mut arrays = Vec::with_capacity(n.min(256));
                     for _ in 0..n {
                         arrays.push(read_i32_array(r, "collection nested element")?);
                     }
                     ManagedArrayValues::IntArray(arrays)
                 }
-                "ImplicitObjectRefCountedPtr" | "ConvexRefCountedPtr" => {
-                    let n = bounded_count(r.i32()?, "collection implicit objects", r.o - 4)?;
+                Some(ManagedArrayType::ImplicitObjectRefCountedPtr) | Some(ManagedArrayType::ConvexRefCountedPtr) => {
+                    let n = native_count(r, "collection implicit objects")?;
                     let mut ptrs = Vec::with_capacity(n.min(256));
                     for _ in 0..n {
                         ptrs.push(ChaosPtr::read(r, &mut seen, read_chaos_implicit_object)?);
                     }
                     ManagedArrayValues::ChaosPointers(ptrs)
                 }
-                "BVHParticlesFloat3UniquePointer" => {
-                    let n = bounded_count(r.i32()?, "collection BVH particles", r.o - 4)?;
+                Some(ManagedArrayType::BVHParticlesFloat3UniquePointer) => {
+                    let n = native_count(r, "collection BVH particles")?;
                     let mut ptrs = Vec::with_capacity(n.min(256));
                     for _ in 0..n {
                         ptrs.push(ChaosPtr::read(r, &mut seen, read_bvh_particles)?);
@@ -505,11 +500,7 @@ impl GeometryCollectionTail {
                 let bone_map = BulkArray::read(r, "collection bone map")?;
                 let description_num_vertices = r.i32()?;
                 let description_num_triangles = r.i32()?;
-                let pre_skinned_bounds = {
-                    let mut b = BoxSphereBounds::default();
-                    b.serialize(r)?;
-                    b
-                };
+                let pre_skinned_bounds = read_one::<BoxSphereBounds>(r)?;
                 let mut sections: [Vec<GeometryCollectionMeshElement>; 3] =
                     [Vec::new(), Vec::new(), Vec::new()];
                 for (slot, what) in
@@ -517,7 +508,7 @@ impl GeometryCollectionTail {
                         .iter_mut()
                         .zip(["Sections", "SectionsNoInternal", "SubSections"])
                 {
-                    let n = bounded_count(r.i32()?, what, r.o - 4)?;
+                    let n = native_count(r, what)?;
                     *slot = read_vec(r, what, n)?;
                 }
                 mesh = Some(GeometryCollectionMesh {

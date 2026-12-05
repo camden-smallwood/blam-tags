@@ -30,14 +30,11 @@ pub fn archive_reader<'a>(bytes: &'a [u8], names: &'a [String]) -> archive::Read
     archive::Reader::new(bytes, names)
 }
 
-/// The `EManagedArrayType` name for a type id, or `"?"`.
+/// The `EManagedArrayType` name for a type id, or `"?"` for an id the engine
+/// doesn't define. Id 0 is the engine's own `"None"` type, which is why the
+/// unknown answer is spelled differently.
 pub fn managed_array_type_name(id: i32) -> &'static str {
-    // A negative id is not a type; clamping it to 0 would answer "None".
-    usize::try_from(id)
-        .ok()
-        .and_then(|index| tails::MANAGED_ARRAY_TYPES.get(index))
-        .copied()
-        .unwrap_or("?")
+    tails::ManagedArrayType::from_id(id).map_or("?", tails::ManagedArrayType::name)
 }
 
 #[cfg(test)]
@@ -48,5 +45,13 @@ mod tests {
     fn a_negative_managed_array_type_id_is_unknown_rather_than_none() {
         assert_eq!(managed_array_type_name(-1), "?");
         assert_eq!(managed_array_type_name(0), "None");
+    }
+
+    #[test]
+    fn managed_array_type_names_follow_the_engine_order() {
+        assert_eq!(managed_array_type_name(1), "Vector");
+        assert_eq!(managed_array_type_name(44), "Transform3f");
+        assert_eq!(managed_array_type_name(49), "Vector3fNestedArray");
+        assert_eq!(managed_array_type_name(50), "?");
     }
 }

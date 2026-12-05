@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use super::archive::{Put, Reader, Writer};
 use super::block::{flattened_schema, read_struct, write_block};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
-use super::value::{BlockLayout, FStr, PropValue, SoftObjectPath};
+use super::value::{BlockLayout, FStr, PropValue, Removals, SoftObjectPath};
 use super::common::{container_count, read_container_removals, with_removals};
 use super::native::NativeStruct;
 use super::structs::{custom_struct, native_struct_size, read_native_variable_struct};
@@ -283,34 +283,34 @@ pub(super) fn read_value(
 
 /// Separate a container's removal prefix from the container itself.
 ///
-/// A plain container has an empty prefix; only a [`PropValue::WithRemovals`]
-/// carries one. Returning `Option<&Option<Vec<_>>>` keeps `INDEX_NONE`
-/// (`Some(None)`) distinct from "remove nothing" (`None`).
-fn split_removals(v: &PropValue) -> (Option<&Option<Vec<PropValue>>>, &PropValue) {
+/// A plain container has an empty prefix ([`Removals::Nothing`]); only a
+/// [`PropValue::WithRemovals`] carries one.
+fn split_removals(v: &PropValue) -> (&Removals, &PropValue) {
+    const NOTHING: &Removals = &Removals::Nothing;
     match v {
-        PropValue::WithRemovals { removals, inner } => (Some(removals), inner),
-        other => (None, other),
+        PropValue::WithRemovals { removals, inner } => (removals, inner),
+        other => (NOTHING, other),
     }
 }
 
 /// Emit the `NumElementsToRemove`/`NumKeysToRemove` prefix and its entries.
 fn write_removals(
     ar: &mut impl Put,
-    removals: Option<&Option<Vec<PropValue>>>,
+    removals: &Removals,
     ty: &PropertyType,
     usmap: &Usmap,
 ) -> Result<()> {
     match removals {
         // `INDEX_NONE` replaces the container wholesale and carries no entries.
-        Some(None) => ar.put_i32(-1),
-        Some(Some(items)) => {
+        Removals::All => ar.put_i32(-1),
+        Removals::Keys(items) => {
             ar.put_i32(items.len() as i32)?;
             for e in items {
                 write_value(ar, ty, e, true, usmap)?;
             }
             Ok(())
         }
-        None => ar.put_i32(0),
+        Removals::Nothing => ar.put_i32(0),
     }
 }
 
@@ -872,7 +872,7 @@ mod tests {
         round_trip(
             &set,
             &PropValue::WithRemovals {
-                removals: Some(vec![PropValue::Int(7), PropValue::Int(9)]),
+                removals: Removals::Keys(vec![PropValue::Int(7), PropValue::Int(9)]),
                 inner: Box::new(PropValue::Array(vec![PropValue::Int(1)])),
             },
             false,
@@ -883,7 +883,7 @@ mod tests {
         round_trip(
             &set,
             &PropValue::WithRemovals {
-                removals: None,
+                removals: Removals::All,
                 inner: Box::new(PropValue::Array(vec![PropValue::Int(1)])),
             },
             false,
@@ -893,7 +893,7 @@ mod tests {
         round_trip(
             &map,
             &PropValue::WithRemovals {
-                removals: Some(vec![PropValue::Int(3)]),
+                removals: Removals::Keys(vec![PropValue::Int(3)]),
                 inner: Box::new(PropValue::Map(vec![(PropValue::Int(1), PropValue::Int(2))])),
             },
             false,

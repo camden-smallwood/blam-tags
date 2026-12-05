@@ -62,7 +62,7 @@ pub(super) fn landscape_component_tail(tail: &[u8], names: &[String], input: &Ta
     let mut r = reader(tail, names, ctx);
     let base = SceneComponentChainTail::read(&mut r, block)?;
     let num_elements = r.i32()?;
-    let n = bounded_count(r.i32()?, "grass weight offsets", r.o - 4)?;
+    let n = native_count(&mut r, "grass weight offsets")?;
     let grass_weight_offsets: Vec<GrassWeightOffset> =
         read_vec(&mut r, "grass weight offsets", n)?;
     let n = native_count(&mut r, "HeightWeightData")?;
@@ -109,6 +109,23 @@ pub(super) fn landscape_collision_tail(tail: &[u8], names: &[String], input: &Ta
     Ok(w.into_bytes())
 }
 
+/// One `FPCGMetadataAttributeBase` of a `UPCGMetadata`, as
+/// [`pcg_metadata_tail`] reads it.
+struct PcgAttribute {
+    name: FName,
+    type_id: i32,
+    entries: Vec<EntryToValueKey>,
+    parent: i32,
+    attribute_name: FName,
+    attribute_id: i32,
+    /// The number of entries in `Values`.
+    count: usize,
+    /// `Values` then the single `DefaultValue`, exactly as written: `count`
+    /// elements at the type's array width (or self-sized, for the
+    /// variable-length types), then one value at its own width.
+    values: Vec<u8>,
+}
+
 /// `UPCGMetadata`: attributes whose value width is decided by an
 /// `EPCGMetadataTypes` id, with strings and soft paths carrying their
 /// own lengths. Note a soft path here goes through
@@ -116,83 +133,76 @@ pub(super) fn landscape_collision_tail(tail: &[u8], names: &[String], input: &Ta
 /// the three-`FName` form the unversioned property reader uses.
 pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
     let ctx = input.ctx;
-    use super::super::tails::{pcg_array_element_size, pcg_value_size};
+    use super::super::tails::PcgMetadataType;
     let mut r = reader(tail, names, ctx);
     let n = native_count(&mut r, "PCG attributes")?;
     let mut attrs = Vec::with_capacity(n.min(1024));
     for _ in 0..n {
         let name = r.fname()?;
         let type_id = r.i32()?;
-        let n = bounded_count(r.i32()?, "EntryToValueKeyMap", r.o - 4)?;
+        let n = native_count(&mut r, "EntryToValueKeyMap")?;
         let entries: Vec<EntryToValueKey> = read_vec(&mut r, "EntryToValueKeyMap", n)?;
         let parent = r.i32()?;
-        let name2 = r.fname()?;
+        let attribute_name = r.fname()?;
         let attribute_id = r.i32()?;
         let count = native_count(&mut r, "PCG values")?;
         // `Values` then a single `DefaultValue`, both of that type.
-        let values: Vec<Vec<u8>> = match pcg_value_size(type_id) {
+        let kind = PcgMetadataType::from_id(type_id);
+        let at = r.o;
+        match kind.and_then(PcgMetadataType::value_size) {
             Some(size) => {
-                let elem = pcg_array_element_size(type_id).unwrap_or(size);
-                let mut v = Vec::with_capacity(crate::io::limits::prealloc(count) + 1);
+                let elem = kind.and_then(PcgMetadataType::array_element_size).unwrap_or(size);
                 for _ in 0..count {
-                    v.push(r.take(elem)?.to_vec());
+                    r.take(elem)?;
                 }
-                v.push(r.take(size)?.to_vec());
-                v
+                r.take(size)?;
             }
-            None if type_id == 9 => {
-                let mut v = Vec::with_capacity(crate::io::limits::prealloc(count) + 1);
+            None if kind == Some(PcgMetadataType::String) => {
                 for _ in 0..=count {
-                    let at = r.o;
                     r.fstring()?;
-                    v.push(r.b[at..r.o].to_vec());
                 }
-                v
             }
-            None if type_id == 13 || type_id == 14 => {
-                let mut v = Vec::with_capacity(crate::io::limits::prealloc(count) + 1);
+            None if matches!(
+                kind,
+                Some(PcgMetadataType::SoftObjectPath | PcgMetadataType::SoftClassPath)
+            ) =>
+            {
                 for _ in 0..=count {
-                    let at = r.o;
                     r.take(16)?;
                     r.fstring()?;
-                    v.push(r.b[at..r.o].to_vec());
                 }
-                v
             }
             None => bail!("unmodeled EPCGMetadataTypes id {type_id} @ {}", r.o),
-        };
-        attrs.push((
+        }
+        attrs.push(PcgAttribute {
             name,
             type_id,
             entries,
             parent,
-            name2,
+            attribute_name,
             attribute_id,
             count,
-            values,
-        ));
+            values: r.b[at..r.o].to_vec(),
+        });
     }
     // `ParentKeys` closes the metadata — an `int64` per entry.
     // `FPCGMetadataEntryKey` is an `int64`.
-    let n = bounded_count(r.i32()?, "ParentKeys", r.o - 4)?;
+    let n = native_count(&mut r, "ParentKeys")?;
     let parent_keys: Vec<i64> = (0..n)
         .map(|_| r.u64().map(|v| v as i64))
         .collect::<Result<_>>()?;
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
     w.put_i32(attrs.len() as i32)?;
-    for (name, type_id, entries, parent, name2, attribute_id, count, values) in &attrs {
-        w.put_fname(name)?;
-        w.put_i32(*type_id)?;
-        write_vec(&mut w, entries)?;
-        w.put_i32(*parent)?;
-        w.put_fname(name2)?;
-        w.put_i32(*attribute_id)?;
-        w.put_i32(*count as i32)?;
-        for v in values {
-            let n = v.len();
-            w.put_bytes(v, n)?;
-        }
+    for a in &attrs {
+        w.put_fname(&a.name)?;
+        w.put_i32(a.type_id)?;
+        write_vec(&mut w, &a.entries)?;
+        w.put_i32(a.parent)?;
+        w.put_fname(&a.attribute_name)?;
+        w.put_i32(a.attribute_id)?;
+        w.put_i32(a.count as i32)?;
+        w.put_bytes(&a.values, a.values.len())?;
     }
     w.put_i32(parent_keys.len() as i32)?;
     for k in &parent_keys {
@@ -253,6 +263,13 @@ pub(super) fn data_table_tail(tail: &[u8], names: &[String], input: &TailInput) 
 
 /// `UStringTable`: the namespace, the key/string entries, then per-key
 /// meta-data.
+/// One key's meta-data in a `UStringTable`: the key, then its meta-data id and
+/// value pairs.
+struct StringTableMetaData {
+    key: FStr,
+    values: Vec<(FName, FStr)>,
+}
+
 pub(super) fn string_table_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
     let ctx = input.ctx;
     let mut r = reader(tail, names, ctx);
@@ -267,11 +284,11 @@ pub(super) fn string_table_tail(tail: &[u8], names: &[String], input: &TailInput
     for _ in 0..n {
         let key = r.fstring()?;
         let m = native_count(&mut r, "meta-data entries")?;
-        let mut vals = Vec::with_capacity(m.min(64));
+        let mut values = Vec::with_capacity(m.min(64));
         for _ in 0..m {
-            vals.push((r.fname()?, r.fstring()?));
+            values.push((r.fname()?, r.fstring()?));
         }
-        meta.push((key, vals));
+        meta.push(StringTableMetaData { key, values });
     }
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
@@ -282,10 +299,10 @@ pub(super) fn string_table_tail(tail: &[u8], names: &[String], input: &TailInput
         w.put_fstring(v)?;
     }
     w.put_i32(meta.len() as i32)?;
-    for (k, vals) in &meta {
-        w.put_fstring(k)?;
-        w.put_i32(vals.len() as i32)?;
-        for (id, v) in vals {
+    for m in &meta {
+        w.put_fstring(&m.key)?;
+        w.put_i32(m.values.len() as i32)?;
+        for (id, v) in &m.values {
             w.put_fname(id)?;
             w.put_fstring(v)?;
         }
@@ -366,35 +383,63 @@ pub(super) fn recast_nav_mesh_tail(tail: &[u8], names: &[String], input: &TailIn
 
 /// `UPCGLandscapeCache`: its cache entries, each ending in an inline bulk
 /// payload.
+/// One entry of a `UPCGLandscapeCache`, as [`pcg_landscape_cache_tail`]
+/// reads it.
+struct PcgLandscapeCacheEntry {
+    /// The landscape's `FGuid` and the component's `FIntPoint` coordinate.
+    key: (Guid, [i32; 2]),
+    /// An `FVector`.
+    half_size: Vector3d,
+    stride: i32,
+    layer_names: Vec<FName>,
+    bulk: InlineBulkPayload,
+}
+
 pub(super) fn pcg_landscape_cache_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
     let ctx = input.ctx;
     let mut r = reader(tail, names, ctx);
     let n = native_count(&mut r, "PCG cache entries")?;
     let mut entries = Vec::with_capacity(n.min(256));
     for _ in 0..n {
-        let key: Vec<u8> = r.take(24)?.to_vec(); // FGuid + FIntPoint
-        let half_size: Vec<u8> = r.take(24)?.to_vec(); // FVector
+        let key = (read_one::<Guid>(&mut r)?, [r.i32()?, r.i32()?]);
+        let half_size = read_one::<Vector3d>(&mut r)?;
         let stride = r.i32()?;
-        let n = bounded_count(r.i32()?, "LayerDataNames", r.o - 4)?;
+        let n = native_count(&mut r, "LayerDataNames")?;
         let layer_names: Vec<FName> =
             (0..n).map(|_| r.fname()).collect::<Result<_>>()?;
         let bulk = InlineBulkPayload::read(&mut r, ctx, "landscape cache entry")?;
-        entries.push((key, half_size, stride, layer_names, bulk));
+        entries.push(PcgLandscapeCacheEntry {
+            key,
+            half_size,
+            stride,
+            layer_names,
+            bulk,
+        });
     }
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
     w.put_i32(entries.len() as i32)?;
-    for (key, half, stride, layers, bulk) in &entries {
-        w.put_bytes(key, 24)?;
-        w.put_bytes(half, 24)?;
-        w.put_i32(*stride)?;
-        w.put_i32(layers.len() as i32)?;
-        for n in layers {
+    for e in &entries {
+        e.key.0.clone().serialize(&mut w)?;
+        w.put_i32(e.key.1[0])?;
+        w.put_i32(e.key.1[1])?;
+        e.half_size.clone().serialize(&mut w)?;
+        w.put_i32(e.stride)?;
+        w.put_i32(e.layer_names.len() as i32)?;
+        for n in &e.layer_names {
             w.put_fname(n)?;
         }
-        bulk.write(&mut w)?;
+        e.bulk.write(&mut w)?;
     }
     Ok(w.into_bytes())
+}
+
+/// One `FFoliageInfo` of an `AInstancedFoliageActor`.
+struct FoliageInfo {
+    foliage_type: i32,
+    /// `EFoliageImplType`: 0 writes nothing more, 1 a component reference.
+    impl_type: u8,
+    component: Option<i32>,
 }
 
 /// `AInstancedFoliageActor`: the actor tail, then one foliage info per type.
@@ -405,24 +450,28 @@ pub(super) fn instanced_foliage_actor_tail(tail: &[u8], names: &[String], input:
     let n = native_count(&mut r, "FoliageInfos")?;
     let mut infos = Vec::with_capacity(n.min(256));
     for _ in 0..n {
-        let ty = r.i32()?;
+        let foliage_type = r.i32()?;
         let impl_type = r.u8()?;
         let component = match impl_type {
             0 => None,
             1 => Some(r.i32()?),
             other => bail!("unmodeled EFoliageImplType {other}"),
         };
-        infos.push((ty, impl_type, component));
+        infos.push(FoliageInfo {
+            foliage_type,
+            impl_type,
+            component,
+        });
     }
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
     actor.write(&mut w)?;
     w.put_i32(infos.len() as i32)?;
-    for (ty, impl_type, component) in &infos {
-        w.put_i32(*ty)?;
-        w.put_u8(*impl_type)?;
-        if let Some(c) = component {
-            w.put_i32(*c)?;
+    for info in &infos {
+        w.put_i32(info.foliage_type)?;
+        w.put_u8(info.impl_type)?;
+        if let Some(c) = info.component {
+            w.put_i32(c)?;
         }
     }
     Ok(w.into_bytes())
@@ -439,15 +488,15 @@ pub(super) fn compute_graph_tail(tail: &[u8], names: &[String], input: &TailInpu
         let m = native_count(&mut r, "kernel resources")?;
         let mut res = Vec::with_capacity(m.min(64));
         for _ in 0..m {
-            let cooked = r.u32()? != 0;
-            let map = cooked
-                .then(|| -> Result<Option<Box<ShaderMap>>> {
-                    (r.u32()? != 0)
-                        .then(|| ShaderMap::read(&mut r, false).map(Box::new))
-                        .transpose()
-                })
-                .transpose()?;
-            res.push((cooked, map));
+            // `bCooked`, then behind it whether a shader map follows.
+            let map = if r.u32()? == 0 {
+                Gated::Absent
+            } else if r.u32()? != 0 {
+                Gated::On(Box::new(ShaderMap::read(&mut r, false)?))
+            } else {
+                Gated::Off
+            };
+            res.push(map);
         }
         kernels.push(res);
     }
@@ -456,18 +505,15 @@ pub(super) fn compute_graph_tail(tail: &[u8], names: &[String], input: &TailInpu
     w.put_i32(kernels.len() as i32)?;
     for res in &kernels {
         w.put_i32(res.len() as i32)?;
-        for (cooked, map) in res {
-            w.put_u32(u32::from(*cooked))?;
-            // The cooked flag decides whether a map slot follows,
-            // so a model that disagrees with it is refused.
-            match (*cooked, map) {
-                (true, Some(Some(m))) => {
+        for map in res {
+            w.put_u32(u32::from(map.is_present()))?;
+            match map {
+                Gated::On(m) => {
                     w.put_u32(1)?;
                     m.write(&mut w)?;
                 }
-                (true, Some(None)) => w.put_u32(0)?,
-                (false, None) => {}
-                _ => bail!("a compute kernel resource's shader map disagrees with its cooked flag"),
+                Gated::Off => w.put_u32(0)?,
+                Gated::Absent => {}
             }
         }
     }
@@ -619,4 +665,55 @@ pub(super) fn world_partition_cell_data_tail(tail: &[u8], names: &[String], inpu
     let mut w = Writer::with_resolver(ctx.resolver);
     w.fstring(&mut name)?;
     Ok(w.into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(out: &mut Vec<u8>, index: i32) {
+        out.extend_from_slice(&index.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+    }
+
+    fn fstring(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&((s.len() + 1) as i32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+        out.push(0);
+    }
+
+    /// One attribute header up to and including the value count.
+    fn attribute(out: &mut Vec<u8>, type_id: i32, count: i32) {
+        name(out, 1);
+        out.extend_from_slice(&type_id.to_le_bytes());
+        out.extend_from_slice(&1i32.to_le_bytes()); // one EntryToValueKey
+        out.extend_from_slice(&5i64.to_le_bytes());
+        out.extend_from_slice(&6i32.to_le_bytes());
+        out.extend_from_slice(&(-1i32).to_le_bytes()); // parent
+        name(out, 1);
+        out.extend_from_slice(&3i32.to_le_bytes()); // attribute id
+        out.extend_from_slice(&count.to_le_bytes());
+    }
+
+    /// A boolean attribute's `Values` are a byte each and its default four
+    /// bytes; a string attribute's are self-sized. Both come back byte for
+    /// byte.
+    #[test]
+    fn pcg_metadata_values_round_trip_at_their_type_widths() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        let ctx = TailContext { bulk_data: &[], origin: 0, usmap, resolver: None, object_flags: 0 };
+        let block = PropertyBlock::default();
+        let names: Vec<String> = vec!["None".into(), "Attr".into()];
+        let mut bytes = 2i32.to_le_bytes().to_vec();
+        attribute(&mut bytes, 10, 2);
+        bytes.extend_from_slice(&[1, 0]);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        attribute(&mut bytes, 9, 1);
+        fstring(&mut bytes, "value");
+        fstring(&mut bytes, "default");
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // one parent key
+        bytes.extend_from_slice(&7i64.to_le_bytes());
+        let input = TailInput { class: "PCGMetadata", block: &block, ctx };
+        assert_eq!(pcg_metadata_tail(&bytes, &names, &input).unwrap(), bytes);
+    }
 }

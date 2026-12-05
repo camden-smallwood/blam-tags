@@ -1477,7 +1477,8 @@ impl PyTagFieldType {
 /// 
 /// Layout: `pad[36] + build_version + build_number + version +
 /// group_tag + group_version + checksum + signature`.
-#[pyclass(name = "TagFileHeader", module = "blam_tags")]
+#[pyclass(name = "TagFileHeader", module = "blam_tags", from_py_object)]
+#[derive(Clone)]
 pub struct PyTagFileHeader(pub blam_tags::file::TagFileHeader);
 
 #[pymethods]

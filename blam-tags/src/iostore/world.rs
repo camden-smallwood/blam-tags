@@ -253,21 +253,26 @@ pub struct PackageProvider {
     pub read_order: u32,
 }
 
-/// A logical package and every mounted container that provides it.
+/// A logical path — a cooked package or a legacy-pak file — and every
+/// mounted container that provides it.
 #[derive(Clone, Debug)]
-pub struct PackageRecord {
-    /// Canonical Unreal package name, e.g. `/Game/Foo/Bar`.
+pub struct Record<P> {
+    /// The canonical, case-preserving path: an Unreal package name such as
+    /// `/Game/Foo/Bar`, or a legacy-pak file's mounted path.
     pub name: String,
     /// Providers in ascending mount order; the final entry is active.
-    pub providers: Vec<PackageProvider>,
+    pub providers: Vec<P>,
 }
 
-impl PackageRecord {
+impl<P> Record<P> {
     /// The provider the game resolves after applying mount priority.
-    pub fn active_provider(&self) -> Option<&PackageProvider> {
+    pub fn active_provider(&self) -> Option<&P> {
         self.providers.last()
     }
 }
+
+/// A logical package and every mounted container that provides it.
+pub type PackageRecord = Record<PackageProvider>;
 
 /// A non-fatal problem encountered while building a [`World`].
 #[derive(Clone, Debug)]
@@ -316,22 +321,26 @@ pub struct PakProvider {
 }
 
 /// A logical legacy-pak file and all mounted providers for it.
-#[derive(Clone, Debug)]
-pub struct PakFileRecord {
-    pub path: String,
-    pub providers: Vec<PakProvider>,
-}
-
-impl PakFileRecord {
-    pub fn active_provider(&self) -> Option<&PakProvider> {
-        self.providers.last()
-    }
-}
+pub type PakFileRecord = Record<PakProvider>;
 
 /// The key [`World::package`] and [`World::pak_file`] look a path up by:
 /// forward slashes, ASCII-lowercased.
 fn lookup_key(path: &str) -> String {
     path.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// The record `path` names in `records`, through its lookup-key index.
+fn lookup<'a, P>(records: &'a [Record<P>], index: &HashMap<String, usize>, path: &str) -> Option<&'a Record<P>> {
+    records.get(*index.get(&lookup_key(path))?)
+}
+
+/// The active provider of the record `path` named, or why there is none;
+/// `what` names the kind of record in the error.
+fn active_provider_of<'a, P>(record: Option<&'a Record<P>>, what: &str, path: &str) -> Result<&'a P> {
+    record
+        .with_context(|| format!("{what} {path} is not mounted"))?
+        .active_provider()
+        .with_context(|| format!("{what} {path} has no providers"))
 }
 
 /// Every `.utoc` in an installation, mounted, plus the reflection schema.
@@ -546,7 +555,7 @@ impl World {
         let mut by_pak_file = HashMap::with_capacity(pak_provider_map.len());
         for (key, (path, providers)) in pak_provider_map {
             by_pak_file.insert(key, pak_files.len());
-            pak_files.push(PakFileRecord { path, providers });
+            pak_files.push(PakFileRecord { name: path, providers });
         }
 
         Ok(World {
@@ -599,20 +608,12 @@ impl World {
 
     /// Resolve a mounted legacy-pak path case-insensitively.
     pub fn pak_file(&self, path: &str) -> Option<&PakFileRecord> {
-        let index = *self
-            .by_pak_file
-            .get(&lookup_key(path))?;
-        self.pak_files.get(index)
+        lookup(&self.pak_files, &self.by_pak_file, path)
     }
 
     /// Read the active provider of a legacy-pak file.
     pub fn read_pak_file(&self, path: &str) -> Result<Vec<u8>> {
-        let record = self
-            .pak_file(path)
-            .with_context(|| format!("legacy-pak file {path} is not mounted"))?;
-        let provider = record
-            .active_provider()
-            .with_context(|| format!("legacy-pak file {path} has no providers"))?;
+        let provider = active_provider_of(self.pak_file(path), "legacy-pak file", path)?;
         self.read_pak_provider(provider)
     }
 
@@ -632,20 +633,12 @@ impl World {
 
     /// Resolve a package name case-insensitively.
     pub fn package(&self, package: &str) -> Option<&PackageRecord> {
-        let index = *self
-            .by_pkg
-            .get(&lookup_key(package))?;
-        self.packages.get(index)
+        lookup(&self.packages, &self.by_pkg, package)
     }
 
     /// Read the active provider of a package.
     pub fn read_package(&self, package: &str) -> Result<Vec<u8>> {
-        let record = self
-            .package(package)
-            .with_context(|| format!("package {package} is not mounted"))?;
-        let provider = record
-            .active_provider()
-            .with_context(|| format!("package {package} has no providers"))?;
+        let provider = active_provider_of(self.package(package), "package", package)?;
         self.read_provider(provider)
     }
 
@@ -1121,6 +1114,20 @@ mod tests {
         );
     }
 
+    /// Package and legacy-pak lookups share one path: the same key folding,
+    /// and the same two refusals naming what was looked for.
+    #[test]
+    fn a_record_lookup_folds_the_key_and_names_what_is_missing() {
+        let records = vec![PakFileRecord { name: "Meteorite/Content/A.wem".to_owned(), providers: Vec::new() }];
+        let index = HashMap::from([(lookup_key("Meteorite/Content/A.wem"), 0)]);
+        let found = lookup(&records, &index, "meteorite\\content\\a.WEM");
+        assert_eq!(found.map(|record| record.name.as_str()), Some("Meteorite/Content/A.wem"));
+        let empty = active_provider_of(found, "legacy-pak file", "x").unwrap_err();
+        assert_eq!(empty.to_string(), "legacy-pak file x has no providers");
+        let missing = active_provider_of(lookup(&records, &index, "B.wem"), "package", "B.wem").unwrap_err();
+        assert_eq!(missing.to_string(), "package B.wem is not mounted");
+    }
+
     #[test]
     fn the_last_provider_is_active() {
         let record = PackageRecord {
@@ -1147,7 +1154,7 @@ mod tests {
     #[test]
     fn the_last_legacy_pak_provider_is_active() {
         let record = PakFileRecord {
-            path: "Meteorite/Content/WwiseAudio/probe.wem".to_owned(),
+            name: "Meteorite/Content/WwiseAudio/probe.wem".to_owned(),
             providers: vec![
                 PakProvider {
                     container: 0,

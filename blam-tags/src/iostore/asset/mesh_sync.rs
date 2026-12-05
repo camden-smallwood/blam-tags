@@ -113,16 +113,50 @@ pub struct Region {
     pub permutations: Vec<Permutation>,
 }
 
+/// `EBlamMeshSynchronizedActorType`: which actor a mesh-synchronization
+/// component drives. Resolved from the stored value by the enumerator's
+/// *name* in the `.usmap`, not by its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SynchronizedActorType {
+    /// The world (third-person) representation — the property's default.
+    #[default]
+    WorldRepresentation,
+    FirstPersonRepresentation,
+    /// A value no enumerator of that name has, kept as stored.
+    Other(i64),
+}
+
+impl SynchronizedActorType {
+    const ENUM: &'static str = "EBlamMeshSynchronizedActorType";
+
+    /// The type a stored value names, looked up in `usmap` and then the
+    /// bundled one when `usmap` does not carry the enum.
+    pub fn from_value(value: i64, usmap: &Usmap) -> Self {
+        let name = [Some(usmap), Usmap::meteorite_shared()]
+            .into_iter()
+            .flatten()
+            .find_map(|u| u.enums.iter().find(|e| e.name == Self::ENUM))
+            .and_then(|e| {
+                let value = u64::try_from(value).ok()?;
+                e.values.iter().find(|(v, _)| *v == value).map(|(_, name)| name.as_str())
+            });
+        match name {
+            Some("WorldRepresentation") => SynchronizedActorType::WorldRepresentation,
+            Some("FirstPersonRepresentation") => SynchronizedActorType::FirstPersonRepresentation,
+            _ => SynchronizedActorType::Other(value),
+        }
+    }
+}
+
 /// The decoded `RuntimeRegions` map of a `BlamMeshSynchronizationComponent`.
 #[derive(Debug, Clone, Default)]
 pub struct MeshSyncRegions {
     pub regions: Vec<Region>,
-    /// `SynchronizedActorType` (`EBlamMeshSynchronizedActorType`):
-    /// `0`=WorldRepresentation, `1`=FirstPersonRepresentation. `None` when the
-    /// property is unserialized (i.e. the default, WorldRepresentation). Use
-    /// [`Self::is_world`] to pick the world (third-person) BP over the `FP`/CINE
-    /// variants that share the same data asset.
-    pub synchronized_actor_type: Option<i64>,
+    /// `SynchronizedActorType`. An unserialized property is the default, 0,
+    /// resolved like any other value. Use [`Self::is_world`] to pick the world
+    /// (third-person) BP over the `FP`/CINE variants that share the same data
+    /// asset.
+    pub synchronized_actor_type: SynchronizedActorType,
 }
 
 const COMPONENT_CLASS: &str = "BlamMeshSynchronizationComponent";
@@ -131,7 +165,7 @@ impl MeshSyncRegions {
     /// Whether this is the world/third-person representation (the one a preview
     /// wants) rather than a first-person or cinematic actor.
     pub fn is_world(&self) -> bool {
-        self.synchronized_actor_type.unwrap_or(0) == 0
+        self.synchronized_actor_type == SynchronizedActorType::WorldRepresentation
     }
 }
 
@@ -152,10 +186,11 @@ impl MeshSyncRegions {
                     used + off
                 );
             }
-        let synchronized_actor_type = comp.get("SynchronizedActorType").and_then(|v| match v {
+        let stored = comp.get("SynchronizedActorType").and_then(|v| match v {
             PropValue::Int(n) => Some(*n),
             _ => None,
         });
+        let synchronized_actor_type = SynchronizedActorType::from_value(stored.unwrap_or(0), usmap);
         let runtime_regions = comp
             .get("RuntimeRegions")
             .and_then(PropValue::as_map)
@@ -270,4 +305,30 @@ fn collect_meshes(value: &PropValue) -> Vec<MeshRef> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bundled schema names 0 and 1; anything else is kept as stored, and
+    /// only the world representation is the world.
+    #[test]
+    fn a_synchronized_actor_type_resolves_by_enumerator_name() {
+        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
+        assert_eq!(SynchronizedActorType::from_value(0, usmap), SynchronizedActorType::WorldRepresentation);
+        assert_eq!(
+            SynchronizedActorType::from_value(1, usmap),
+            SynchronizedActorType::FirstPersonRepresentation
+        );
+        assert_eq!(SynchronizedActorType::from_value(2, usmap), SynchronizedActorType::Other(2));
+        assert_eq!(SynchronizedActorType::from_value(-1, usmap), SynchronizedActorType::Other(-1));
+        let world = MeshSyncRegions::default();
+        assert!(world.is_world());
+        let first_person = MeshSyncRegions {
+            synchronized_actor_type: SynchronizedActorType::FirstPersonRepresentation,
+            ..MeshSyncRegions::default()
+        };
+        assert!(!first_person.is_world());
+    }
 }

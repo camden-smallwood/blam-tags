@@ -67,11 +67,7 @@ pub struct ShaderMap {
 
 impl ShaderMap {
     pub(super) fn read(r: &mut Reader, niagara_pointer_table: bool) -> Result<Self> {
-        let layout_params = {
-            let mut p = PlatformTypeLayoutParameters::default();
-            p.serialize(r)?;
-            p
-        };
+        let layout_params = read_one::<PlatformTypeLayoutParameters>(r)?;
         // Bounded by the bytes actually left: `take` slices before anything
         // is copied, so a flat ceiling only refused images that are real.
         let n = {
@@ -80,18 +76,14 @@ impl ShaderMap {
                 .with_context(|| format!("negative frozen memory image size {n} @ {}", r.o - 4))?
         };
         let frozen_image = r.take(n)?.to_vec();
-        let n = bounded_count(r.i32()?, "memory image type dependencies", r.o - 4)?;
+        let n = native_count(r, "memory image type dependencies")?;
         let type_dependencies: Vec<MemoryImageTypeDependency> =
             read_vec(r, "memory image type dependencies", n)?;
         let n_types = native_count(r, "shader types")?;
         let n_vf = native_count(r, "vertex factory types")?;
         let hashed = |r: &mut Reader, n: usize| -> Result<Vec<HashedName>> {
             (0..n)
-                .map(|_| {
-                    let mut h = HashedName::default();
-                    h.serialize(r)?;
-                    Ok(h)
-                })
+                .map(|_| read_one::<HashedName>(r))
                 .collect()
         };
         let shader_types = hashed(r, n_types)?;
@@ -114,13 +106,9 @@ impl ShaderMap {
         let mut vtable_patches = Vec::with_capacity(n_vtable.min(64));
         for _ in 0..n_vtable {
             vtable_patches.push(VTablePatchTable {
-                type_name_hash: {
-                    let mut h = HashedName::default();
-                    h.serialize(r)?;
-                    h
-                },
+                type_name_hash: read_one::<HashedName>(r)?,
                 patches: {
-                    let n = bounded_count(r.i32()?, "vtable patches", r.o - 4)?;
+                    let n = native_count(r, "vtable patches")?;
                     read_vec(r, "vtable patches", n)?
                 },
             });
@@ -131,7 +119,7 @@ impl ShaderMap {
                 out.push(NamePatchTable {
                     name: r.fname()?,
                     offsets: {
-                        let n = bounded_count(r.i32()?, "name patches", r.o - 4)?;
+                        let n = native_count(r, "name patches")?;
                         (0..n).map(|_| r.u32()).collect::<Result<_>>()?
                     },
                 });
@@ -148,7 +136,7 @@ impl ShaderMap {
             }
         } else {
             let resource_hash = r.array::<20>()?;
-            let n = bounded_count(r.i32()?, "shader hashes", r.o - 4)?;
+            let n = native_count(r, "shader hashes")?;
             let shader_hashes: Vec<ShaHash> = read_vec(r, "shader hashes", n)?;
             let n = native_count(r, "shader code resources")?;
             let mut resources = Vec::with_capacity(n.min(64));
@@ -247,12 +235,20 @@ impl ShaderMap {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FNiagaraShaderScript::SerializeShaderMap` (NiagaraShared.cpp).
 pub struct NiagaraShaderResource {
-    pub cooked: bool,
     pub num_permutations: i32,
     pub base_compile_hash: Vec<u8>,
-    /// An uncooked resource writes nothing more; a cooked one says whether a map
-    /// compiled, and only then is there a map.
-    pub shader_map: Option<Option<Box<ShaderMap>>>,
+    /// Behind the leading `bCooked` flag: an uncooked resource writes nothing
+    /// more (`Absent`); a cooked one says whether a map compiled, and only then
+    /// is there a map.
+    pub shader_map: Gated<Box<ShaderMap>>,
+}
+
+impl NiagaraShaderResource {
+    /// The leading `bCooked` flag, which decides whether the map flag is
+    /// written at all.
+    pub fn cooked(&self) -> bool {
+        self.shader_map.is_present()
+    }
 }
 
 /// `UNiagaraScript`'s tail: its compiled shader maps, or nothing at all.
@@ -274,15 +270,14 @@ impl NiagaraScriptTail {
             let num_permutations = r.i32()?;
             let h = native_count(r, "BaseCompileHash")?;
             let base_compile_hash = r.take(h)?.to_vec();
-            let shader_map = cooked
-                .then(|| -> Result<Option<Box<ShaderMap>>> {
-                    (r.u32()? != 0)
-                        .then(|| ShaderMap::read(r, true).map(Box::new))
-                        .transpose()
-                })
-                .transpose()?;
+            let shader_map = if !cooked {
+                Gated::Absent
+            } else if r.u32()? != 0 {
+                Gated::On(Box::new(ShaderMap::read(r, true)?))
+            } else {
+                Gated::Off
+            };
             resources.push(NiagaraShaderResource {
-                cooked,
                 num_permutations,
                 base_compile_hash,
                 shader_map,
@@ -294,21 +289,18 @@ impl NiagaraScriptTail {
     pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         ar.put_i32(self.resources.len() as i32)?;
         for res in &self.resources {
-            ar.put_u32(u32::from(res.cooked))?;
+            ar.put_u32(u32::from(res.cooked()))?;
             ar.put_i32(res.num_permutations)?;
             ar.put_i32(res.base_compile_hash.len() as i32)?;
             let n = res.base_compile_hash.len();
             ar.put_bytes(&res.base_compile_hash, n)?;
-            match (&res.shader_map, res.cooked) {
-                (Some(m), true) => match m {
-                    Some(map) => {
-                        ar.put_u32(1)?;
-                        map.write(ar)?;
-                    }
-                    None => ar.put_u32(0)?,
-                },
-                (None, false) => {}
-                _ => bail!("shader map presence disagrees with the cooked flag"),
+            match &res.shader_map {
+                Gated::On(map) => {
+                    ar.put_u32(1)?;
+                    map.write(ar)?;
+                }
+                Gated::Off => ar.put_u32(0)?,
+                Gated::Absent => {}
             }
         }
         Ok(())
@@ -421,7 +413,7 @@ fn read_flagged_struct(r: &mut Reader, name: &str, usmap: &Usmap) -> Result<Opti
 
 fn write_flagged_struct(
     ar: &mut impl Put,
-    block: &Option<PropertyBlock>,
+    block: Option<&PropertyBlock>,
     name: &str,
     usmap: &Usmap,
 ) -> Result<()> {
@@ -447,8 +439,9 @@ fn write_flagged_struct(
 /// Mirrors `UMaterialInterface::Serialize` (MaterialInterface.cpp:184) and `SerializeInlineShaderMaps` (Material.cpp:780).
 pub struct MaterialChainTail {
     pub cached_expression_data: Option<PropertyBlock>,
-    /// Present for a `UMaterialInstance`, absent for a `UMaterial`.
-    pub instance_cached_data: Option<Option<PropertyBlock>>,
+    /// Written behind its flag by a `UMaterialInstance`; `Absent` for a
+    /// `UMaterial`, which writes no flag.
+    pub instance_cached_data: Gated<PropertyBlock>,
     pub shader_maps: Option<InlineShaderMaps>,
     /// `UMaterial::Serialize`'s `bForceNaniteUsage` (Material.cpp:2965), the
     /// word after its inline shader maps; a `UMaterialInstance` writes none.
@@ -481,16 +474,16 @@ impl MaterialChainTail {
             let shader_maps = Some(InlineShaderMaps::read(r)?);
             return Ok(MaterialChainTail {
                 cached_expression_data,
-                instance_cached_data: None,
+                instance_cached_data: Gated::Absent,
                 shader_maps,
                 force_nanite_usage: Some(r.i32()?),
             });
         }
-        let instance_cached_data = Some(read_flagged_struct(
-            r,
-            "MaterialInstanceCachedData",
-            ctx.usmap,
-        )?);
+        let instance_cached_data =
+            match read_flagged_struct(r, "MaterialInstanceCachedData", ctx.usmap)? {
+                Some(b) => Gated::On(b),
+                None => Gated::Off,
+            };
         let shader_maps = has_static_permutation(block)
             .then(|| InlineShaderMaps::read(r))
             .transpose()?;
@@ -505,17 +498,17 @@ impl MaterialChainTail {
     pub fn write(&self, ar: &mut impl Put, block: &PropertyBlock, ctx: TailContext) -> Result<()> {
         write_flagged_struct(
             ar,
-            &self.cached_expression_data,
+            self.cached_expression_data.as_ref(),
             "MaterialCachedExpressionData",
             ctx.usmap,
         )?;
         match &self.instance_cached_data {
-            Some(b) => {
+            b @ (Gated::Off | Gated::On(_)) => {
                 // Only a `UMaterial` writes bForceNaniteUsage.
                 if self.force_nanite_usage.is_some() {
                     bail!("a UMaterialInstance writes no bForceNaniteUsage flag");
                 }
-                write_flagged_struct(ar, b, "MaterialInstanceCachedData", ctx.usmap)?;
+                write_flagged_struct(ar, b.payload(), "MaterialInstanceCachedData", ctx.usmap)?;
                 // The property block decides whether shader maps exist at all.
                 match (&self.shader_maps, has_static_permutation(block)) {
                     (Some(m), true) => m.write(ar)?,
@@ -523,7 +516,7 @@ impl MaterialChainTail {
                     _ => bail!("shader map presence disagrees with the property block"),
                 }
             }
-            None => match (&self.shader_maps, self.force_nanite_usage) {
+            Gated::Absent => match (&self.shader_maps, self.force_nanite_usage) {
                 (Some(m), Some(n)) => {
                     m.write(ar)?;
                     ar.put_i32(n)?;

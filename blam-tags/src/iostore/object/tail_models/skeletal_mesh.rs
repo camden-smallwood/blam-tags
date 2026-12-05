@@ -6,10 +6,9 @@ use super::*;
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FMorphTargetLODModel` (MorphTarget.h).
 pub struct MorphLodModel {
-    /// `true` when the vertex array was stripped and only its count is written.
-    pub stripped: bool,
-    /// The count when stripped, or the deltas themselves when not.
-    pub vertices: Result2<i32, Vec<MorphTargetDelta>>,
+    /// The count when the vertex array was stripped, or the deltas themselves
+    /// when not; the leading `bVerticesAreStripped` flag is which one.
+    pub vertices: MorphVertices,
     pub num_base_mesh_verts: i32,
     pub section_indices: Vec<i32>,
     pub generated_by_engine: u32,
@@ -17,11 +16,15 @@ pub struct MorphLodModel {
     pub source_filename: FStr,
 }
 
-/// A two-way choice that is not an error — named to avoid reading as `Result`.
+/// A morph LOD's vertices, as `FMorphTargetLODModel`'s serializer writes them
+/// after its `bVerticesAreStripped` flag.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Result2<A, B> {
-    A(A),
-    B(B),
+/// Mirrors `operator<<(FArchive&, FMorphTargetLODModel&)` (MorphTarget.cpp).
+pub enum MorphVertices {
+    /// Stripped: only the vertex count is written.
+    Stripped { count: i32 },
+    /// The deltas themselves.
+    Deltas(Vec<MorphTargetDelta>),
 }
 
 /// `UMorphTarget::Serialize`.
@@ -45,17 +48,13 @@ impl MorphTargetTail {
         let n = native_count(r, "MorphLODModels")?;
         let mut lods = Vec::with_capacity(n.min(16));
         for _ in 0..n {
-            let stripped = r.u32()? != 0;
-            let vertices = if stripped {
-                Result2::A(r.i32()?)
+            let vertices = if r.u32()? != 0 {
+                MorphVertices::Stripped { count: r.i32()? }
             } else {
-                Result2::B({
-                    let n = bounded_count(r.i32()?, "morph vertices", r.o - 4)?;
-                    read_vec(r, "morph vertices", n)?
-                })
+                let n = native_count(r, "morph vertices")?;
+                MorphVertices::Deltas(read_vec(r, "morph vertices", n)?)
             };
             lods.push(MorphLodModel {
-                stripped,
                 vertices,
                 num_base_mesh_verts: r.i32()?,
                 section_indices: read_i32_array(r, "SectionIndices")?,
@@ -79,11 +78,15 @@ impl MorphTargetTail {
         let lods = self.lods.as_ref().expect("checked above");
         ar.put_i32(lods.len() as i32)?;
         for l in lods {
-            ar.put_u32(u32::from(l.stripped))?;
-            match (&l.vertices, l.stripped) {
-                (Result2::A(n), true) => ar.put_i32(*n)?,
-                (Result2::B(a), false) => write_vec(ar, a)?,
-                _ => bail!("morph vertex form disagrees with the stripped flag"),
+            match &l.vertices {
+                MorphVertices::Stripped { count } => {
+                    ar.put_u32(1)?;
+                    ar.put_i32(*count)?;
+                }
+                MorphVertices::Deltas(deltas) => {
+                    ar.put_u32(0)?;
+                    write_vec(ar, deltas)?;
+                }
             }
             ar.put_i32(l.num_base_mesh_verts)?;
             write_i32_array(ar, &l.section_indices)?;
@@ -111,7 +114,7 @@ pub struct ReferenceSkeleton {
 
 impl ReferenceSkeleton {
     pub(super) fn read(r: &mut Reader) -> Result<Self> {
-        let n = bounded_count(r.i32()?, "RawRefBoneInfo", r.o - 4)?;
+        let n = native_count(r, "RawRefBoneInfo")?;
         let bone_info: Vec<MeshBoneInfo> = read_vec(r, "RawRefBoneInfo", n)?;
         let nbones = bone_info.len();
         let npose = native_count(r, "RawRefBonePose")?;
@@ -139,7 +142,7 @@ impl ReferenceSkeleton {
             transform_size,
             bone_pose,
             name_to_index: {
-                let n = bounded_count(r.i32()?, "RawRefBoneNameToIndexMap", r.o - 4)?;
+                let n = native_count(r, "RawRefBoneNameToIndexMap")?;
                 read_vec(r, "RawRefBoneNameToIndexMap", n)?
             },
         })
@@ -206,22 +209,18 @@ impl SkelRenderSection {
         let n = native_count(r, "ClothMappingDataLODs")?;
         let mut cloth_mapping_lods = Vec::with_capacity(n.min(16));
         for _ in 0..n {
-            let m = bounded_count(r.i32()?, "cloth mapping data", r.o - 4)?;
+            let m = native_count(r, "cloth mapping data")?;
             cloth_mapping_lods.push(read_vec(r, "cloth mapping data", m)?);
         }
         let bone_map = read_u16_array(r, "BoneMap")?;
         let num_vertices = r.u32()?;
         let max_bone_influences = r.i32()?;
         let correspond_cloth_asset_index = r.u16()? as i16;
-        let clothing_section_data = {
-            let mut c = ClothingSectionData::default();
-            c.serialize(r)?;
-            c
-        };
+        let clothing_section_data = read_one::<ClothingSectionData>(r)?;
         let dup_verts = (!strip.class_data_stripped(1))
             .then(|| -> Result<(Vec<u32>, Vec<DuplicatedVertexIndex>)> {
                 let a = read_u32_array(r, "DupVertData")?;
-                let n = bounded_count(r.i32()?, "DupVertIndexData", r.o - 4)?;
+                let n = native_count(r, "DupVertIndexData")?;
                 Ok((a, read_vec(r, "DupVertIndexData", n)?))
             })
             .transpose()?;
@@ -342,9 +341,10 @@ pub struct SkelStreamedData {
     pub lookup_strip: StripDataFlags,
     pub lookup_num_vertices: u32,
     pub skin_weight_lookup: BulkArray,
-    /// Present only when the mesh declares vertex colours; the inner option is
-    /// the buffer, which serializes only when it has vertices.
-    pub colors: Option<((StripDataFlags, i32, u32), Option<BulkArray>)>,
+    /// Present only when the mesh declares vertex colours. Here the colours
+    /// serialize whenever the vertex count (read as a `uint32`) is non-zero,
+    /// whatever the buffer's strip flags say.
+    pub colors: Option<ColorVertexBuffer>,
     pub cloth: Option<(StripDataFlags, BulkArray, Vec<ClothBufferIndexMapping>)>,
     pub skin_weight_profiles: Vec<SkinWeightProfile>,
     /// `FRayTracingGeometry::RawData`.
@@ -386,17 +386,22 @@ impl SkelStreamedData {
                 let strip = StripDataFlags::read(r)?;
                 let stride = r.i32()?;
                 let n = r.u32()?;
-                let buf = (n > 0)
+                let colors = (n > 0)
                     .then(|| BulkArray::read(r, "vertex colors"))
                     .transpose()?;
-                Ok(((strip, stride, n), buf))
+                Ok(ColorVertexBuffer {
+                    strip,
+                    stride,
+                    num_vertices: n as i32,
+                    colors,
+                })
             })
             .transpose()?;
         let cloth = has_cloth
             .then(|| -> Result<_> {
                 let strip = StripDataFlags::read(r)?;
                 Ok((strip, BulkArray::read(r, "cloth vertices")?, {
-                    let n = bounded_count(r.i32()?, "ClothIndexMapping", r.o - 4)?;
+                    let n = native_count(r, "ClothIndexMapping")?;
                     read_vec(r, "ClothIndexMapping", n)?
                 }))
             })
@@ -411,7 +416,7 @@ impl SkelStreamedData {
                 num_weights_per_vertex: r.u8()?,
                 vertex_index_to_influence_offset: {
                     let n =
-                        bounded_count(r.i32()?, "profile VertexIndexToInfluenceOffset", r.o - 4)?;
+                        native_count(r, "profile VertexIndexToInfluenceOffset")?;
                     read_vec(r, "profile VertexIndexToInfluenceOffset", n)?
                 },
             });
@@ -422,11 +427,11 @@ impl SkelStreamedData {
                 Ok(MorphTargetData {
                     morph_data: read_u32_array(r, "MorphData")?,
                     minimum_value_per_morph: {
-                        let n = bounded_count(r.i32()?, "MinimumValuePerMorph", r.o - 4)?;
+                        let n = native_count(r, "MinimumValuePerMorph")?;
                         read_vec(r, "MinimumValuePerMorph", n)?
                     },
                     maximum_value_per_morph: {
-                        let n = bounded_count(r.i32()?, "MaximumValuePerMorph", r.o - 4)?;
+                        let n = native_count(r, "MaximumValuePerMorph")?;
                         read_vec(r, "MaximumValuePerMorph", n)?
                     },
                     batch_start_offset_per_morph: read_u32_array(r, "BatchStartOffsetPerMorph")?,
@@ -519,11 +524,11 @@ impl SkelStreamedData {
         ar.put_u32(self.lookup_num_vertices)?;
         self.skin_weight_lookup.write(ar)?;
         match (&self.colors, has_vertex_colors) {
-            (Some(((strip, stride, n), buf)), true) => {
-                strip.write(ar)?;
-                ar.put_i32(*stride)?;
-                ar.put_u32(*n)?;
-                match (buf, *n > 0) {
+            (Some(cb), true) => {
+                cb.strip.write(ar)?;
+                ar.put_i32(cb.stride)?;
+                ar.put_i32(cb.num_vertices)?;
+                match (&cb.colors, cb.num_vertices != 0) {
                     (Some(b), true) => b.write(ar)?,
                     (None, false) => {}
                     _ => bail!("colour buffer presence disagrees with its vertex count"),
@@ -635,7 +640,7 @@ impl SkelAvailabilityInfo {
         let lookup_num_vertices = r.u32()?;
         let cloth = has_cloth
             .then(|| -> Result<_> {
-                let n = bounded_count(r.i32()?, "ClothIndexMapping", r.o - 4)?;
+                let n = native_count(r, "ClothIndexMapping")?;
                 Ok((read_vec(r, "ClothIndexMapping", n)?, r.i32()?, r.u32()?))
             })
             .transpose()?;
@@ -861,11 +866,7 @@ impl SkeletalMeshTail {
     pub fn read(r: &mut Reader, block: &PropertyBlock, ctx: TailContext) -> Result<Self> {
         let flag = |name: &str| matches!(block.get(name), Some(PropValue::Bool(true)));
         let strip_flags = StripDataFlags::read(r)?;
-        let imported_bounds = {
-            let mut b = BoxSphereBounds::default();
-            b.serialize(r)?;
-            b
-        };
+        let imported_bounds = read_one::<BoxSphereBounds>(r)?;
         let n = native_count(r, "Materials")?;
         let mut materials = Vec::with_capacity(n.min(64));
         for _ in 0..n {
@@ -876,11 +877,7 @@ impl SkeletalMeshTail {
                 material_interface,
                 slot_name,
                 imported_slot_name,
-                uv_channel_info: {
-                    let mut u = MeshUvChannelInfo::default();
-                    u.serialize(r)?;
-                    u
-                },
+                uv_channel_info: read_one::<MeshUvChannelInfo>(r)?,
             });
         }
         let reference_skeleton = ReferenceSkeleton::read(r)?;
@@ -955,5 +952,40 @@ impl SkeletalMeshTail {
             _ => bail!("body setup presence disagrees with the property block"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lod(out: &mut Vec<u8>, stripped: bool) {
+        out.extend_from_slice(&u32::from(stripped).to_le_bytes());
+        out.extend_from_slice(&if stripped { 5i32 } else { 0 }.to_le_bytes()); // count, or no deltas
+        out.extend_from_slice(&9i32.to_le_bytes()); // NumBaseMeshVerts
+        out.extend_from_slice(&0i32.to_le_bytes()); // no SectionIndices
+        out.extend_from_slice(&1u32.to_le_bytes()); // bGeneratedByEngine
+        out.extend_from_slice(&2i32.to_le_bytes());
+        out.extend_from_slice(b"a\0");
+    }
+
+    /// The stripped flag is which `MorphVertices` a LOD holds, and it writes
+    /// back as the same flag.
+    #[test]
+    fn a_morph_lod_writes_its_stripped_flag_from_its_vertices() {
+        let mut bytes = 0u16.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        lod(&mut bytes, true);
+        lod(&mut bytes, false);
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(&bytes, &names);
+        let tail = MorphTargetTail::read(&mut r).unwrap();
+        assert_eq!(r.o, bytes.len());
+        let lods = tail.lods.as_ref().unwrap();
+        assert_eq!(lods[0].vertices, MorphVertices::Stripped { count: 5 });
+        assert_eq!(lods[1].vertices, MorphVertices::Deltas(Vec::new()));
+        let mut w = Writer::new();
+        tail.write(&mut w).unwrap();
+        assert_eq!(w.into_bytes(), bytes);
     }
 }

@@ -116,7 +116,7 @@ pub(super) fn write_u32_array(ar: &mut impl Put, v: &[u32]) -> Result<()> {
 /// Read a `TArray<u16>` written with a bare count — bone indices and node
 /// indices, which UE types as `uint16` rather than as an opaque pair of bytes.
 pub(super) fn read_u16_array(r: &mut Reader, what: &str) -> Result<Vec<u16>> {
-    let n = bounded_count(r.i32()?, what, r.o - 4)?;
+    let n = native_count(r, what)?;
     (0..n).map(|_| r.u16()).collect()
 }
 
@@ -131,7 +131,7 @@ pub(super) fn write_u16_array(ar: &mut impl Put, v: &[u16]) -> Result<()> {
 /// Read a `TArray<i32>` written with a bare count. Used for object-reference
 /// arrays too — an `FPackageIndex` is an `int32`.
 pub(super) fn read_i32_array(r: &mut Reader, what: &str) -> Result<Vec<i32>> {
-    let n = bounded_count(r.i32()?, what, r.o - 4)?;
+    let n = native_count(r, what)?;
     (0..n).map(|_| r.i32()).collect()
 }
 
@@ -148,7 +148,7 @@ pub(super) fn write_run_counted<T: super::super::ue_struct::UeStruct, A: Put>(ar
 /// Read a `TArray<uint8>` written with a bare count — a genuine byte array in
 /// the engine too, not a run this model declined to interpret.
 pub(super) fn read_byte_array(r: &mut Reader, what: &str) -> Result<Vec<u8>> {
-    let n = bounded_count(r.i32()?, what, r.o - 4)?;
+    let n = native_count(r, what)?;
     Ok(r.take(n)?.to_vec())
 }
 
@@ -160,7 +160,7 @@ pub(super) fn write_byte_array(ar: &mut impl Put, v: &[u8]) -> Result<()> {
 
 /// Read a `TArray<FName>` written with a bare count.
 pub(super) fn read_name_array(r: &mut Reader, what: &str) -> Result<Vec<FName>> {
-    let n = bounded_count(r.i32()?, what, r.o - 4)?;
+    let n = native_count(r, what)?;
     (0..n).map(|_| r.fname()).collect()
 }
 

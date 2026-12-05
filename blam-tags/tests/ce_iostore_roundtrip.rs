@@ -386,7 +386,7 @@ fn the_removals_fixture_really_has_removals() {
         let Ok(parts) = read_export(payload, names, &usmap, class, flags) else { return };
         let Some(block) = parts.properties() else { return };
         for (_, v) in block.iter() {
-            if matches!(v, PropValue::WithRemovals { removals: Some(r), .. } if !r.is_empty()) {
+            if matches!(v, PropValue::WithRemovals { removals, .. } if !removals.keys().is_empty()) {
                 found = true;
             }
         }

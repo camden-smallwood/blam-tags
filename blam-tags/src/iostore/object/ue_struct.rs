@@ -21,7 +21,7 @@
 //! encodes to a different length than it decoded from is a bug the gate catches
 //! immediately.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 use super::archive::{Ar, Put};
 use super::value::FName;
@@ -1191,6 +1191,14 @@ ue_structs!(
     ClothingSectionData,
 );
 
+/// Read one `T` — the single-value counterpart of [`read_vec`], for a struct
+/// that sits inline in a tail rather than in an array.
+pub fn read_one<T: UeStruct>(ar: &mut impl Ar) -> Result<T> {
+    let mut t = T::default();
+    t.ser(ar)?;
+    Ok(t)
+}
+
 /// Read a `TArray<T>` written with a bare count.
 pub fn read_vec<T: UeStruct, A: Ar>(ar: &mut A, what: &str, n: usize) -> Result<Vec<T>> {
     // The reservation is capped (`prealloc`), not taken from the count: a
@@ -1223,14 +1231,6 @@ pub fn write_run<T: UeStruct, A: Ar>(ar: &mut A, v: &[T]) -> Result<()> {
     Ok(())
 }
 
-/// Guard a count read off the wire before it is used to allocate.
-pub fn bounded_count(n: i32, what: &str, at: usize) -> Result<usize> {
-    if !(0..=super::limits::MAX_NATIVE_COUNT).contains(&n) {
-        bail!("implausible {what} count {n} @ {at}");
-    }
-    Ok(n as usize)
-}
-
 #[cfg(test)]
 mod tests {
     /// Every engine struct in this module must say where its layout came from.
@@ -1245,6 +1245,20 @@ mod tests {
     ///
     /// A type whose declaration genuinely could not be found must say *that*,
     /// in those words, rather than quietly looking cited.
+    /// `read_one` reads exactly one struct's width and leaves the rest.
+    #[test]
+    fn read_one_reads_one_struct_and_stops() {
+        use super::*;
+        use crate::iostore::object::archive::Reader;
+        let bytes: Vec<u8> = (0u8..20).collect();
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(&bytes, &names);
+        let g: Guid = read_one(&mut r).unwrap();
+        assert_eq!(r.o, Guid::SIZE);
+        let mut again = Reader::new(&bytes, &names);
+        assert_eq!(read_vec::<Guid, _>(&mut again, "test", 1).unwrap()[0], g);
+    }
+
     #[test]
     fn a_skin_weight_influence_offset_pair_is_eight_bytes_not_twelve() {
         use super::*;
@@ -1266,7 +1280,7 @@ mod tests {
     /// rather than engine structs.
     ///
     /// The exemptions are this crate's own plumbing — a context object, a
-    /// two-way choice, and the piece/value pair that lets a flat tail be
+    /// gated three-state payload, and the piece/value pair that lets a flat tail be
     /// declared as data. None of them corresponds to anything in the engine, so
     /// demanding a citation would only invite a fake one.
     #[test]
@@ -1288,7 +1302,7 @@ mod tests {
             include_str!("tail_models/misc.rs"),
             include_str!("tail_models/rows.rs"),
         ] {
-            check_citations(src, &["TailContext", "Result2", "TailPiece", "TailValue"]);
+            check_citations(src, &["TailContext", "Gated", "TailPiece", "TailValue"]);
         }
     }
 

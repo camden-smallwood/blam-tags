@@ -567,9 +567,7 @@ fn repair_nanite_triangular_holes(vertices: &[StaticVertex], indices: &mut Vec<u
     let mut edges = Vec::<BoundaryEdge>::with_capacity(indices.len());
     for triangle in indices.as_chunks::<3>().0.iter() {
         let Some(ids) = canonical_ids(triangle) else { continue };
-        if ids[0] == ids[1]
-            || ids[1] == ids[2]
-            || ids[0] == ids[2]
+        if crate::iostore::bake::is_degenerate_triangle(&ids)
             || nanite_triangle_area_squared(vertices, triangle) <= 1.0e-12
         {
             continue;

@@ -396,6 +396,47 @@ impl<'a> IntoIterator for &'a PropertyBlock {
     }
 }
 
+/// The delta-serialization prefix of a `TSet`/`TMap`: the
+/// `NumElementsToRemove`/`NumKeysToRemove` count and what follows it.
+#[derive(Debug, Clone)]
+pub enum Removals {
+    /// A count of 0: remove nothing. A plain container carries this, which is
+    /// why the reader leaves it unwrapped.
+    Nothing,
+    /// `INDEX_NONE`: replace the container wholesale. Carries no entries, and
+    /// is a different instruction from removing nothing.
+    All,
+    /// That many removed elements (a set) or keys (a map).
+    Keys(Vec<PropValue>),
+}
+
+impl Removals {
+    /// The removed elements or keys; empty for [`Removals::Nothing`] and
+    /// [`Removals::All`].
+    pub fn keys(&self) -> &[PropValue] {
+        match self {
+            Removals::Keys(keys) => keys,
+            Removals::Nothing | Removals::All => &[],
+        }
+    }
+
+    /// [`Self::keys`], mutably.
+    pub fn keys_mut(&mut self) -> &mut [PropValue] {
+        match self {
+            Removals::Keys(keys) => keys,
+            Removals::Nothing | Removals::All => &mut [],
+        }
+    }
+
+    /// Equal when both write the same prefix: [`Removals::Nothing`] and an
+    /// empty [`Removals::Keys`] are both a count of 0.
+    pub fn semantic_eq(&self, other: &Removals) -> bool {
+        matches!(self, Removals::All) == matches!(other, Removals::All)
+            && self.keys().len() == other.keys().len()
+            && self.keys().iter().zip(other.keys()).all(|(a, b)| a.semantic_eq(b))
+    }
+}
+
 /// A decoded property value. Only the shapes this reader needs are modeled;
 /// everything else is consumed for correct positioning and discarded.
 #[derive(Debug, Clone)]
@@ -426,12 +467,12 @@ pub enum PropValue {
     /// `Map`/`Set` — which a dozen call sites destructure positionally — and the
     /// common shape stays exactly what it was.
     ///
-    /// `removals: None` is `INDEX_NONE`, "replace the container wholesale",
+    /// [`Removals::All`] is `INDEX_NONE`, "replace the container wholesale",
     /// which carries no elements. Measured: zero occurrences, but it is a
     /// different instruction from "remove nothing" and is kept distinct rather
     /// than flattened to an empty list.
     WithRemovals {
-        removals: Option<Vec<PropValue>>,
+        removals: Removals,
         inner: Box<PropValue>,
     },
     /// A nested struct — reflected or hand-written, see [`BlockLayout`].
@@ -493,10 +534,8 @@ impl PropValue {
                 }
             }
             PropValue::WithRemovals { removals, inner } => {
-                if let Some(removals) = removals {
-                    for value in removals {
-                        value.visit_names_mut(f);
-                    }
+                for value in removals.keys_mut() {
+                    value.visit_names_mut(f);
                 }
                 inner.visit_names_mut(f);
             }
@@ -551,7 +590,7 @@ impl PropValue {
                 }
             }
             PropValue::WithRemovals { removals, inner } => {
-                for value in removals.iter().flatten() {
+                for value in removals.keys() {
                     value.visit_object_refs(f);
                 }
                 inner.visit_object_refs(f);
@@ -695,14 +734,7 @@ impl PropValue {
                     inner: bi,
                 },
             ) => {
-                let removals_eq = match (ar, br) {
-                    (Some(x), Some(y)) => {
-                        x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.semantic_eq(q))
-                    }
-                    (None, None) => true,
-                    _ => false,
-                };
-                removals_eq && ai.semantic_eq(bi)
+                ar.semantic_eq(br) && ai.semantic_eq(bi)
             }
             (Struct(a), Struct(b)) => a.semantic_eq(b),
             (Native(a), Native(b)) => a.semantic_eq(b),
@@ -909,7 +941,7 @@ mod visit_names_tests {
                 PropValue::Name(name("MapValue")),
             )]),
             PropValue::WithRemovals {
-                removals: Some(vec![PropValue::Name(name("Removed"))]),
+                removals: Removals::Keys(vec![PropValue::Name(name("Removed"))]),
                 inner: Box::new(PropValue::Name(name("Kept"))),
             },
             PropValue::Struct(block(vec![PropValue::Name(name("InStruct"))])),
@@ -988,6 +1020,16 @@ mod visit_names_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A count of 0 is a count of 0 however it was built; `INDEX_NONE` is not.
+    #[test]
+    fn removals_compare_by_the_prefix_they_write() {
+        assert!(Removals::Nothing.semantic_eq(&Removals::Keys(Vec::new())));
+        assert!(!Removals::Nothing.semantic_eq(&Removals::All));
+        assert!(Removals::Keys(vec![PropValue::Int(1)]).semantic_eq(&Removals::Keys(vec![PropValue::Int(1)])));
+        assert!(!Removals::Keys(vec![PropValue::Int(1)]).semantic_eq(&Removals::Keys(vec![PropValue::Int(2)])));
+        assert!(Removals::All.keys().is_empty());
+    }
 
     /// The display string is not a faithful identity. `base "Rocket" + number 5`
     /// and `base "Rocket_4" + number 0` both render `"Rocket_4"`, so a writer

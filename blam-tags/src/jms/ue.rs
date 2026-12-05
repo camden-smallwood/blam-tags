@@ -145,12 +145,9 @@ impl JmsFile {
                     BakedRange::Whole => part.indices,
                 };
                 for t in indices.as_chunks::<3>().0 {
-                    // UE index buffers carry occasional degenerate (collapsed)
-                    // triangles; emitting them corrupts Blender's custom-normal
-                    // encoder (a zero-area face sharing verts with real faces →
-                    // out-of-bounds write → crash). Drop them — they contribute
-                    // no surface anyway.
-                    if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
+                    // A collapsed triangle crashes Blender's custom-normal
+                    // encoder and contributes no surface; see the helper.
+                    if crate::iostore::bake::is_degenerate_triangle(t) {
                         continue;
                     }
                     triangles.push(JmsTriangle {
