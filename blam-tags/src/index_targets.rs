@@ -446,18 +446,7 @@ fn relative_field(base: &str, path: &str) -> Option<String> {
 /// Whether a field of this type can carry an `index_target`: the block
 /// indices and block flags, custom or not.
 fn takes_index_target(field_type: TagFieldType) -> bool {
-    matches!(
-        field_type,
-        TagFieldType::CharBlockIndex
-            | TagFieldType::ShortBlockIndex
-            | TagFieldType::LongBlockIndex
-            | TagFieldType::CustomCharBlockIndex
-            | TagFieldType::CustomShortBlockIndex
-            | TagFieldType::CustomLongBlockIndex
-            | TagFieldType::ByteBlockFlags
-            | TagFieldType::WordBlockFlags
-            | TagFieldType::LongBlockFlags
-    )
+    field_type.is_block_index() || field_type.is_block_flags()
 }
 
 /// Resolve to canonical ordinal paths, preserving explicit selected indices.

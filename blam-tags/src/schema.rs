@@ -1096,12 +1096,8 @@ fn build_layout_from_schema(
 
             let definition = if explanation {
                 0
-            } else if let (
-                TagFieldType::CustomCharBlockIndex
-                | TagFieldType::CustomShortBlockIndex
-                | TagFieldType::CustomLongBlockIndex,
-                Some(search),
-            ) = (ty, field.definition.as_str())
+            } else if let (true, Some(search)) =
+                (ty.is_custom_block_index(), field.definition.as_str())
             {
                 let offset = strings.intern(search);
                 match custom_block_index_search_names_offsets.iter().position(|&o| o == offset) {
@@ -1901,13 +1897,7 @@ impl EngineOrderBuilder {
                     Some(RegistryKind::Data) => self.add_data_definition(layout, old),
                     Some(RegistryKind::Resource) => self.add_resource(layout, old),
                     Some(RegistryKind::Interop) => self.add_interop(layout, old),
-                    None if matches!(
-                        field.field_type,
-                        TagFieldType::CustomCharBlockIndex
-                            | TagFieldType::CustomShortBlockIndex
-                            | TagFieldType::CustomLongBlockIndex
-                    ) =>
-                    {
+                    None if field.field_type.is_custom_block_index() => {
                         self.add_custom_search_name(layout, old)
                     }
                     None => field.definition,
@@ -2250,12 +2240,7 @@ mod tests {
             let mut index = structure.first_field_index as usize;
             while layout.fields[index].field_type != TagFieldType::Terminator {
                 let field = &layout.fields[index];
-                if matches!(
-                    field.field_type,
-                    TagFieldType::CustomCharBlockIndex
-                        | TagFieldType::CustomShortBlockIndex
-                        | TagFieldType::CustomLongBlockIndex
-                ) {
+                if field.field_type.is_custom_block_index() {
                     let search = layout
                         .custom_block_index_search_names_offsets
                         .get(field.definition as usize)

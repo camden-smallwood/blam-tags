@@ -315,6 +315,31 @@ impl TagFieldType {
     pub(crate) fn registry_kind(self) -> Option<RegistryKind> {
         self.row().registry
     }
+
+    /// A block index, custom or not.
+    pub(crate) fn is_block_index(self) -> bool {
+        matches!(self, Self::CharBlockIndex | Self::ShortBlockIndex | Self::LongBlockIndex)
+            || self.is_custom_block_index()
+    }
+
+    /// A custom block index, whose definition is a search name rather than a
+    /// block.
+    pub(crate) fn is_custom_block_index(self) -> bool {
+        matches!(
+            self,
+            Self::CustomCharBlockIndex | Self::CustomShortBlockIndex | Self::CustomLongBlockIndex
+        )
+    }
+
+    /// A block-flags field.
+    pub(crate) fn is_block_flags(self) -> bool {
+        matches!(self, Self::ByteBlockFlags | Self::WordBlockFlags | Self::LongBlockFlags)
+    }
+
+    /// A field a path segment can descend into: its value holds structs.
+    pub(crate) fn is_container(self) -> bool {
+        matches!(self, Self::Struct | Self::Block | Self::Array | Self::PageableResource)
+    }
 }
 
 //================================================================================
