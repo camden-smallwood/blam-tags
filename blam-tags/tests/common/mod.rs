@@ -85,15 +85,19 @@ pub fn kit_tag(env: &str, rel: &str) -> Option<blam_tags::file::TagFile> {
 /// A classic (Halo CE / Halo 2) tag from the kit named by `env`, read against
 /// `definitions/<game>/<group>.json`, on the same terms as [`kit_tag`].
 pub fn kit_classic_tag(env: &str, game: &str, group: &str, rel: &str) -> Option<blam_tags::file::TagFile> {
-    let path = kit(env)?.tags().join(rel);
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{env}: read {}: {e}", path.display()));
+    Some(read_classic(game, group, &kit(env)?.tags().join(rel)))
+}
+
+/// The classic (Halo CE / Halo 2) tag at `path`, read against
+/// `definitions/<game>/<group>.json`. Panics, naming the file, when either
+/// will not load: a classic tag carries no layout of its own.
+pub fn read_classic(game: &str, group: &str, path: &Path) -> blam_tags::file::TagFile {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let definition = definitions(game).join(format!("{group}.json"));
     let layout = blam_tags::layout::TagLayout::from_json(&definition)
         .unwrap_or_else(|e| panic!("load {}: {e}", definition.display()));
-    Some(
-        blam_tags::classic::read_classic_tag_file(&bytes, layout)
-            .unwrap_or_else(|e| panic!("{env}: decode {}: {e}", path.display())),
-    )
+    blam_tags::classic::read_classic_tag_file(&bytes, layout)
+        .unwrap_or_else(|e| panic!("decode {}: {e}", path.display()))
 }
 
 /// Every file under `root` whose name ends in `.ext`, compared without regard

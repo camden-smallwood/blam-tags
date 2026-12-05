@@ -94,15 +94,7 @@ fn face_normal_agreement(jms: &JmsFile) -> Option<f32> {
 fn read(path: &Path, game: &str) -> TagFile {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     if blam_tags::classic::ClassicHeader::parse(&bytes).is_some() {
-        let def = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("definitions")
-            .join(game)
-            .join("particle_model.json");
-        let layout = blam_tags::layout::TagLayout::from_json(&def)
-            .unwrap_or_else(|e| panic!("load {}: {e}", def.display()));
-        return blam_tags::classic::read_classic_tag_file(&bytes, layout)
-            .unwrap_or_else(|e| panic!("decode classic {}: {e}", path.display()));
+        return common::read_classic(game, "particle_model", path);
     }
     TagFile::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }

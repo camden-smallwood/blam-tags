@@ -16,8 +16,7 @@ use blam_tags::sbsp_import::{role_of_material, MeshRole, SbspOptions};
 use blam_tags::TagFile;
 
 fn schema() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../definitions/halo3_mcc/scenario_structure_bsp.json")
+    common::definitions("halo3_mcc").join("scenario_structure_bsp.json")
 }
 
 type Mesh<'a> = (&'a Vec<blam_tags::ass::AssVertex>, &'a Vec<blam_tags::ass::AssTriangle>);
