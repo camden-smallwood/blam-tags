@@ -153,23 +153,21 @@ impl ColorGraphType {
     }
 }
 
-/// Parsed 32-byte header. The `clamp_range_*` fields and `colors`
-/// alias the same memory in the source struct (they're a union); both
-/// are read so callers can use whichever interpretation matches the
-/// `color_graph_type`.
+/// Parsed 32-byte header.
+///
+/// Bytes 4..20 are a union in the source struct: four ARGB colors for a color
+/// graph, or the output range (`clamp_range_min`, `clamp_range_max`, then two
+/// unused words) for a scalar one. They are stored once, as the four words, and
+/// read either way through [`Self::colors`] and [`Self::clamp_range_min`] /
+/// [`Self::clamp_range_max`], so an edit through one view is what the other
+/// reads.
 #[derive(Debug, Clone)]
 pub struct TagFunctionHeader {
     pub function_type: FunctionType,
     pub flags: FunctionFlags,
     pub color_graph_type: ColorGraphType,
-    /// Bytes 4-7 (f32 LE). For scalar functions: lower bound of the
-    /// output range. For constant type unranged: the operative value.
-    pub clamp_range_min: f32,
-    /// Bytes 8-11 (f32 LE). Upper bound of output range.
-    pub clamp_range_max: f32,
-    /// Bytes 4-19 (4× u32 LE). For color functions, ARGB-packed colors.
-    /// `color_graph_type` says how many entries are populated.
-    pub colors: [u32; 4],
+    /// Bytes 4-19, the colors / output range union (see the type docs).
+    union_words: [u32; 4],
     pub exclusion_min: f32,
     pub exclusion_max: f32,
     /// Bytes after the 32-byte header that belong to the per-type
@@ -191,17 +189,44 @@ impl TagFunctionHeader {
         let flags = FunctionFlags(byte(1)?);
         let color_graph_type = ColorGraphType::from_byte(byte(2)?)
             .ok_or(TagFunctionError::UnknownColorGraphType { byte: byte(2)? })?;
-        let clamp_range_min = f32::from_bits(word(4)?);
-        let clamp_range_max = f32::from_bits(word(8)?);
-        let colors = [word(4)?, word(8)?, word(12)?, word(16)?];
+        let union_words = [word(4)?, word(8)?, word(12)?, word(16)?];
         let exclusion_min = f32::from_bits(word(20)?);
         let exclusion_max = f32::from_bits(word(24)?);
         let compact_size = word(28)? as i32;
         Ok(Self {
-            function_type, flags, color_graph_type,
-            clamp_range_min, clamp_range_max, colors,
+            function_type, flags, color_graph_type, union_words,
             exclusion_min, exclusion_max, compact_size,
         })
+    }
+
+    /// Bytes 4-7 read as a float. For a scalar function, the lower bound of
+    /// the output range; for an unranged constant, the operative value.
+    pub fn clamp_range_min(&self) -> f32 {
+        f32::from_bits(self.union_words[0])
+    }
+
+    /// Bytes 8-11 read as a float: the upper bound of the output range.
+    pub fn clamp_range_max(&self) -> f32 {
+        f32::from_bits(self.union_words[1])
+    }
+
+    /// Bytes 4-19 read as four ARGB colors. `color_graph_type` says which
+    /// are populated (see [`editor::TagFunctionEditor::get_color`]).
+    pub fn colors(&self) -> [u32; 4] {
+        self.union_words
+    }
+
+    /// Write the output range over the first two union words.
+    fn set_clamp_range(&mut self, min: f32, max: f32) {
+        self.union_words[0] = min.to_bits();
+        self.union_words[1] = max.to_bits();
+    }
+
+    /// Write one of the four union words as a color. `slot` past 3 is ignored.
+    fn set_color(&mut self, slot: usize, argb: u32) {
+        if let Some(word) = self.union_words.get_mut(slot) {
+            *word = argb;
+        }
     }
 }
 
@@ -810,10 +835,9 @@ impl TagFunctionHeader {
         out[0] = self.function_type as u8;
         out[1] = self.flags.0;
         out[2] = self.color_graph_type as u8;
-        out[4..8].copy_from_slice(&self.colors[0].to_le_bytes());
-        out[8..12].copy_from_slice(&self.colors[1].to_le_bytes());
-        out[12..16].copy_from_slice(&self.colors[2].to_le_bytes());
-        out[16..20].copy_from_slice(&self.colors[3].to_le_bytes());
+        for (slot, word) in self.union_words.iter().enumerate() {
+            out[4 + slot * 4..8 + slot * 4].copy_from_slice(&word.to_le_bytes());
+        }
         out[20..24].copy_from_slice(&self.exclusion_min.to_le_bytes());
         out[24..28].copy_from_slice(&self.exclusion_max.to_le_bytes());
         out[28..32].copy_from_slice(&self.compact_size.to_le_bytes());
@@ -1439,7 +1463,7 @@ impl BlobFunction {
         } else {
             normalized
         };
-        h.clamp_range_min + n * (h.clamp_range_max - h.clamp_range_min)
+        h.clamp_range_min() + n * (h.clamp_range_max() - h.clamp_range_min())
     }
 
     /// Fast path for the common case: callers that just want a single
@@ -1502,6 +1526,7 @@ impl BlobFunction {
     /// to avoid double-evaluating.
     pub fn map_to_color_range_legacy(&self, normalized_output: f32) -> RealRgbColor {
         let h = self.header();
+        let colors = h.colors();
         let unpack = |c: u32| RealRgbColor {
             red: ((c >> 16) & 0xff) as f32 / 255.0,
             green: ((c >> 8) & 0xff) as f32 / 255.0,
@@ -1514,7 +1539,7 @@ impl BlobFunction {
             && (!h.flags.is_ranged()
                 || matches!(h.color_graph_type, ColorGraphType::Scalar | ColorGraphType::OneColor))
         {
-            return unpack(h.colors[0]);
+            return unpack(colors[0]);
         }
         let t = normalized_output.clamp(0.0, 1.0);
         // Engine indexes the 4-slot m_colors array NON-consecutively: TwoColor
@@ -1528,13 +1553,13 @@ impl BlobFunction {
             ColorGraphType::FourColor => &[0, 1, 2, 3],
         };
         if stops.len() == 1 {
-            return unpack(h.colors[stops[0]]);
+            return unpack(colors[stops[0]]);
         }
         let pos = t * (stops.len() - 1) as f32;
         let i = (pos.floor() as usize).min(stops.len() - 2);
         let f = pos - i as f32;
-        let a = unpack(h.colors[stops[i]]);
-        let b = unpack(h.colors[stops[i + 1]]);
+        let a = unpack(colors[stops[i]]);
+        let b = unpack(colors[stops[i + 1]]);
         RealRgbColor {
             red: a.red + (b.red - a.red) * f,
             green: a.green + (b.green - a.green) * f,
@@ -1651,17 +1676,13 @@ impl BlobFunction {
         if self.header().color_graph_type != ColorGraphType::Scalar {
             return;
         }
-        let header = self.header_mut();
-        header.clamp_range_min = min;
-        header.clamp_range_max = max;
-        header.colors[0] = min.to_bits();
-        header.colors[1] = max.to_bits();
+        self.header_mut().set_clamp_range(min, max);
         self.mark_dirty();
     }
 
     /// Set the constant scalar value.
     pub fn set_constant_value(&mut self, value: f32) {
-        let max = self.header().clamp_range_max;
+        let max = self.header().clamp_range_max();
         self.set_clamp_range(value, max);
     }
 
@@ -1674,7 +1695,7 @@ impl BlobFunction {
     /// Set one ARGB color slot (0..3).
     pub fn set_color(&mut self, slot: usize, argb: u32) {
         if slot < 4 {
-            self.header_mut().colors[slot] = argb;
+            self.header_mut().set_color(slot, argb);
             self.mark_dirty();
         }
     }
@@ -2358,9 +2379,9 @@ mod tests {
         let data = golden_ranged_periodic();
         let mut f = BlobFunction::parse(&data).unwrap();
         assert_eq!(f.header().color_graph_type, ColorGraphType::TwoColor);
-        let colors = f.header().colors;
+        let colors = f.header().colors();
         f.set_clamp_range(0.0, 2.0);
-        assert_eq!(f.header().colors, colors, "the color stops must survive");
+        assert_eq!(f.header().colors(), colors, "the color stops must survive");
         // The normalized value comes back unmapped, not through stop bits.
         assert_eq!(f.evaluate(0.3, 0.0), f.evaluate_legacy(0.3, 0.0));
     }
@@ -3075,7 +3096,7 @@ mod byte_order_tests {
         let header = parsed.header();
         assert_eq!(header.function_type, FunctionType::MultiSpline);
         assert_eq!(header.compact_size, 20);
-        assert_eq!(header.clamp_range_max, 1.0);
+        assert_eq!(header.clamp_range_max(), 1.0);
     }
 
     /// A periodic function in the byte order a 360 build wrote it: one index byte

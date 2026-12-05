@@ -459,7 +459,7 @@ impl TagFunctionEditor {
             return None;
         }
         match &self.func {
-            TagFunction::Blob(f) => Some((f.header().clamp_range_min, f.header().clamp_range_max)),
+            TagFunction::Blob(f) => Some((f.header().clamp_range_min(), f.header().clamp_range_max())),
             TagFunction::H2(f) => Some((f.clamp_range_min(), f.clamp_range_max())),
         }
     }
@@ -495,7 +495,7 @@ impl TagFunctionEditor {
             return f.color(index);
         }
         let slot = *color_slots(self.color_graph_type()).get(index)?;
-        Some(self.func.as_blob()?.header().colors[slot])
+        Some(self.func.as_blob()?.header().colors()[slot])
     }
 
     /// Set the color at logical index `index`, preserving all untouched color
@@ -1112,9 +1112,9 @@ mod tests {
 
         e.set_master_type(FoundationMasterType::Periodic).unwrap();
         let h = e.function().as_blob().unwrap().header();
-        assert_eq!(h.clamp_range_min, 0.25);
-        assert_eq!(h.clamp_range_max, 0.75);
-        assert_eq!(h.colors[3], 0xAABBCCDD);
+        assert_eq!(h.clamp_range_min(), 0.25);
+        assert_eq!(h.clamp_range_max(), 0.75);
+        assert_eq!(h.colors()[3], 0xAABBCCDD);
         assert_eq!(h.color_graph_type, ColorGraphType::TwoColor);
     }
 
@@ -1286,8 +1286,8 @@ mod tests {
         assert_eq!(e.get_color(0), Some(0x00112233));
         assert_eq!(e.get_color(1), Some(0x00AABBCC));
         let h = e.function().as_blob().unwrap().header();
-        assert_eq!(h.colors[0], 0x00112233); // physical slot 0
-        assert_eq!(h.colors[3], 0x00AABBCC); // physical slot 3
+        assert_eq!(h.colors()[0], 0x00112233); // physical slot 0
+        assert_eq!(h.colors()[3], 0x00AABBCC); // physical slot 3
         // Round-trips, both logical colors preserved.
         let re = TagFunctionEditor::parse(&e.to_bytes()).unwrap();
         assert_eq!(re.get_color(0), Some(0x00112233));
@@ -1374,7 +1374,7 @@ mod tests {
             // Physical slots line up with the mapping.
             let h = re.function().as_blob().unwrap().header();
             for (i, &slot) in slots.iter().enumerate() {
-                assert_eq!(h.colors[slot], colors[i]);
+                assert_eq!(h.colors()[slot], colors[i]);
             }
         }
     }
