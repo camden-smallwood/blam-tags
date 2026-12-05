@@ -1,20 +1,20 @@
 //! Renaming a package inside its container, with the redirect that keeps old references resolving.
 
 use crate::iostore::{CHUNK_TYPE_BULK_DATA, Entry, FIoChunkId, IoStoreArchive, IoStoreError, Result};
-use crate::iostore::container::header::{FIoContainerHeader, StoreEntry};
+use crate::iostore::container::header::StoreEntry;
 use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::zen::FZenPackageHeader;
 use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::path::Path;
-use crate::iostore::container::writer::{CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA};
+use crate::iostore::container::writer::CHUNK_TYPE_EXPORT_BUNDLE_DATA;
 use crate::iostore::container::writer::new_package::package_tail;
 use crate::iostore::container::toc::Toc;
 use crate::iostore::container::writer::toc::{
     ExistingTocReplacement, NewTocChunk, RETIRED_CHUNK_TYPE, TocTombstone,
 };
 use super::{
-    DuplicateFailurePoint, InPlacePackageRename, open_in_place_target,
+    ContainerHeaderChunk, DuplicateFailurePoint, InPlacePackageRename, container_header_chunk, open_in_place_target,
     serialize_aligned_container_header,
 };
 use super::duplicate::valid_package_path;
@@ -465,34 +465,14 @@ fn resolve_package_rename(
         return Err(IoStoreError::Package("destination path already exists"));
     }
 
-    let header_indices: Vec<u32> = toc
-        .chunk_ids()
-        .enumerate()
-        .filter_map(|(index, id)| {
-            (id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER).then_some(index as u32)
-        })
-        .collect();
-    if header_indices.len() != 1 {
-        return Err(IoStoreError::Package(
-            "target does not have exactly one ContainerHeader chunk",
-        ));
-    }
-    let header_index = header_indices[0];
+    let ContainerHeaderChunk { index: header_index, header: mut container_header, .. } =
+        container_header_chunk(archive, toc, true)?
+            .ok_or(IoStoreError::Package("target does not have exactly one ContainerHeader chunk"))?;
     if moved_indices.contains(&header_index) {
         return Err(IoStoreError::Package(
             "the package to rename is the ContainerHeader chunk",
         ));
     }
-    let mut container_header =
-        FIoContainerHeader::deserialize(&mut Cursor::new(archive.read_chunk(header_index)?), None)
-            .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
-    if container_header.container_id.0 != toc.container_id() {
-        return Err(IoStoreError::Package(
-            "ContainerHeader payload id does not match TOC",
-        ));
-    }
-    crate::iostore::compat::check_writable_container_header_version(container_header.version)
-        .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
     // Both are keyed by store-entry ordinal, and the store is a BTreeMap over
     // FPackageId — so adding renumbers them exactly as removing does.
     if let Some(hazard) = container_header.store_mutation_hazard() {

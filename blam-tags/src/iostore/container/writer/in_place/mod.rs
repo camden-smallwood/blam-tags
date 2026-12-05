@@ -8,7 +8,8 @@ pub(super) mod rename;
 pub(super) mod validate;
 
 use crate::io::atomic::{self, Commit};
-use crate::iostore::{IoStoreArchive, IoStoreError, Result};
+use crate::iostore::{FIoChunkId, IoStoreArchive, IoStoreError, Result};
+use super::CHUNK_TYPE_CONTAINER_HEADER;
 use crate::iostore::container::header::FIoContainerHeader;
 use std::collections::BTreeSet;
 use std::io::{Cursor, Write};
@@ -377,6 +378,60 @@ impl<'a> InPlaceTarget<'a> {
             Err(error) => restore_original_toc(self.utoc_path, self.toc.bytes(), error),
         }
     }
+}
+
+/// A container's package-store header chunk, checked against its TOC.
+pub(super) struct ContainerHeaderChunk {
+    pub(super) index: u32,
+    pub(super) id: FIoChunkId,
+    pub(super) header: FIoContainerHeader,
+}
+
+/// Find, read and check the container's package-store header: at most one
+/// chunk of that type, whose id names this container, whose payload parses and
+/// names the same container, at a version this crate can write back. `None`
+/// when the container has none, which is refused when `require_one` is set.
+pub(super) fn container_header_chunk(
+    archive: &IoStoreArchive,
+    toc: &Toc,
+    require_one: bool,
+) -> Result<Option<ContainerHeaderChunk>> {
+    let mut indices = toc
+        .chunk_ids()
+        .enumerate()
+        .filter(|(_, id)| id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER)
+        .map(|(index, id)| (index as u32, id));
+    let found = indices.next();
+    if indices.next().is_some() {
+        return Err(IoStoreError::Package("target has multiple ContainerHeader chunks"));
+    }
+    let Some((index, id)) = found else {
+        if require_one {
+            // Duplication always leaves exactly one behind, synthesizing it
+            // when the overlay had none. Any other shape means something else
+            // wrote this container and the store-entry invariant cannot be
+            // established.
+            return Err(IoStoreError::Package(
+                "target does not have exactly one ContainerHeader chunk",
+            ));
+        }
+        return Ok(None);
+    };
+    if id.package_id() != toc.container_id().to_le_bytes() {
+        return Err(IoStoreError::Package(
+            "ContainerHeader id does not match container id",
+        ));
+    }
+    let header = FIoContainerHeader::deserialize(&mut Cursor::new(archive.read_chunk(index)?), None)
+        .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
+    if header.container_id.0 != toc.container_id() {
+        return Err(IoStoreError::Package(
+            "ContainerHeader payload id does not match TOC",
+        ));
+    }
+    crate::iostore::compat::check_writable_container_header_version(header.version)
+        .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
+    Ok(Some(ContainerHeaderChunk { index, id, header }))
 }
 
 pub(super) fn serialize_aligned_container_header(header: &FIoContainerHeader) -> Result<Vec<u8>> {

@@ -11,7 +11,8 @@ use crate::iostore::container::writer::{
 };
 use crate::iostore::container::writer::toc::{ExistingTocReplacement, NewTocChunk};
 use super::{
-    DuplicateFailurePoint, InPlaceTarget, InPlaceTagDuplicate, open_in_place_target,
+    ContainerHeaderChunk, DuplicateFailurePoint, InPlaceTarget, InPlaceTagDuplicate, container_header_chunk,
+    open_in_place_target,
     serialize_aligned_container_header,
 };
 use super::rename::set_sole_bulk_serial_size;
@@ -215,38 +216,13 @@ pub(super) fn duplicate_tag_in_place_impl(
         return Err(IoStoreError::Package("destination path already exists"));
     }
 
-    let header_indices: Vec<u32> = toc
-        .chunk_ids()
-        .enumerate()
-        .filter_map(|(index, id)| {
-            (id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER).then_some(index as u32)
-        })
-        .collect();
-    if header_indices.len() > 1 {
-        return Err(IoStoreError::Package(
-            "target has multiple ContainerHeader chunks",
-        ));
-    }
     let new_header_id = make_chunk_id(toc.container_id(), 0, CHUNK_TYPE_CONTAINER_HEADER);
-    let (header_id, header_bytes, header_replacement) = if let Some(&header_index) =
-        header_indices.first()
+    let (header_id, header_bytes, header_replacement) = if let Some(ContainerHeaderChunk {
+        index: header_index,
+        id: header_id,
+        mut header,
+    }) = container_header_chunk(archive, toc, false)?
     {
-        let header_id = FIoChunkId(toc.chunk_id_slots()[header_index as usize]);
-        if header_id.package_id() != toc.container_id().to_le_bytes() {
-            return Err(IoStoreError::Package(
-                "ContainerHeader id does not match container id",
-            ));
-        }
-        let old_header_bytes = archive.read_chunk(header_index)?;
-        let mut header = FIoContainerHeader::deserialize(&mut Cursor::new(old_header_bytes), None)
-            .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
-        if header.container_id.0 != toc.container_id() {
-            return Err(IoStoreError::Package(
-                "ContainerHeader payload id does not match TOC",
-            ));
-        }
-        crate::iostore::compat::check_writable_container_header_version(header.version)
-            .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
         if header.contains_package(cloned.package_id) {
             return Err(IoStoreError::Package(
                 "destination package is already in the package store",

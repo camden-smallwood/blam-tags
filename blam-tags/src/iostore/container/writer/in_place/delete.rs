@@ -1,21 +1,20 @@
 //! Deleting a duplicated tag package from its container.
 
 use crate::iostore::{CHUNK_TYPE_BULK_DATA, Entry, FIoChunkId, IoStoreArchive, IoStoreError, Result};
-use crate::iostore::container::header::FIoContainerHeader;
 use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::zen::FZenPackageHeader;
 use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::path::Path;
 use crate::iostore::container::writer::{
-    CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA, make_chunk_id,
+    CHUNK_TYPE_EXPORT_BUNDLE_DATA, make_chunk_id,
 };
 use crate::iostore::container::toc::Toc;
 use crate::iostore::container::writer::toc::{
     ExistingTocReplacement, RETIRED_CHUNK_TYPE, TocTombstone,
 };
 use super::{
-    DuplicateFailurePoint, InPlaceTagDeletion, open_in_place_target,
+    ContainerHeaderChunk, DuplicateFailurePoint, InPlaceTagDeletion, container_header_chunk, open_in_place_target,
     serialize_aligned_container_header,
 };
 use super::validate::validate_delete_result;
@@ -133,38 +132,9 @@ fn resolve_tag_deletion(
     path_matches(request.expected_uasset_path, &uasset_id, uasset_index)?;
     path_matches(request.expected_ubulk_path, &ubulk_id, ubulk_index)?;
 
-    let header_indices: Vec<u32> = toc
-        .chunk_ids()
-        .enumerate()
-        .filter_map(|(index, id)| {
-            (id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER).then_some(index as u32)
-        })
-        .collect();
-    if header_indices.len() != 1 {
-        // Duplication always leaves exactly one behind, synthesizing it when the
-        // overlay had none. Any other shape means something else wrote this
-        // container and the store-entry invariant cannot be established.
-        return Err(IoStoreError::Package(
-            "target does not have exactly one ContainerHeader chunk",
-        ));
-    }
-    let header_index = header_indices[0];
-    let header_id = FIoChunkId(toc.chunk_id_slots()[header_index as usize]);
-    if header_id.package_id() != toc.container_id().to_le_bytes() {
-        return Err(IoStoreError::Package(
-            "ContainerHeader id does not match container id",
-        ));
-    }
-    let mut container_header =
-        FIoContainerHeader::deserialize(&mut Cursor::new(archive.read_chunk(header_index)?), None)
-            .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
-    if container_header.container_id.0 != toc.container_id() {
-        return Err(IoStoreError::Package(
-            "ContainerHeader payload id does not match TOC",
-        ));
-    }
-    crate::iostore::compat::check_writable_container_header_version(container_header.version)
-        .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
+    let ContainerHeaderChunk { index: header_index, id: header_id, header: mut container_header } =
+        container_header_chunk(archive, toc, true)?
+            .ok_or(IoStoreError::Package("target does not have exactly one ContainerHeader chunk"))?;
     // Each of these is keyed by store-entry ordinal or by package id, and none
     // of them is rewritten here, so removing a package would silently desync it.
     if let Some(hazard) = container_header.store_mutation_hazard() {
