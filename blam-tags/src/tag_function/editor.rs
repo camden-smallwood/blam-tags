@@ -377,18 +377,9 @@ impl TagFunctionEditor {
             (Vec::new(), Vec::new())
         };
 
-        header[28..32].copy_from_slice(&((compact.len() + range_compact.len()) as i32).to_le_bytes());
-        let mut bytes = Vec::with_capacity(32 + (compact.len() + editor.len()) * graphs);
-        bytes.extend_from_slice(&header);
-        bytes.extend_from_slice(&compact);
-        if ranged {
-            bytes.extend_from_slice(&range_compact);
-        }
-        bytes.extend_from_slice(&editor);
-        if ranged {
-            bytes.extend_from_slice(&range_editor);
-        }
-        self.func = TagFunction::parse(&bytes).map_err(FunctionEditError::Serialize)?;
+        let compacts = [compact.as_slice(), range_compact.as_slice()];
+        let editors = [editor.as_slice(), range_editor.as_slice()];
+        self.func = assemble(header, &compacts[..graphs], &editors[..graphs])?;
         Ok(())
     }
 
@@ -659,19 +650,9 @@ impl TagFunctionEditor {
         let mut flags = FunctionFlags(header[1]);
         flags.0 &= !FunctionFlags::OPTIMIZED;
         header[1] = flags.0;
-        let compact_total: usize = compacts.iter().map(Vec::len).sum();
-        header[28..32].copy_from_slice(&(compact_total as i32).to_le_bytes());
-
-        let mut blob = Vec::with_capacity(32 + 2 * compact_total);
-        blob.extend_from_slice(&header);
-        for c in &compacts {
-            blob.extend_from_slice(c);
-        }
+        let compacts: Vec<&[u8]> = compacts.iter().map(Vec::as_slice).collect();
         // Editor trailer mirrors the compacts for these types.
-        for c in &compacts {
-            blob.extend_from_slice(c);
-        }
-        self.func = TagFunction::parse(&blob).map_err(FunctionEditError::Serialize)?;
+        self.func = assemble(header, &compacts, &compacts)?;
         Ok(())
     }
 
@@ -711,12 +692,7 @@ impl TagFunctionEditor {
         let mut flags = FunctionFlags(header[1]);
         flags.0 &= !FunctionFlags::OPTIMIZED;
         header[1] = flags.0;
-        header[28..32].copy_from_slice(&(compact_region.len() as i32).to_le_bytes());
-        let mut blob = Vec::with_capacity(32 + compact_region.len() + editor_region.len());
-        blob.extend_from_slice(&header);
-        blob.extend_from_slice(&compact_region);
-        blob.extend_from_slice(&editor_region);
-        self.func = TagFunction::parse(&blob).map_err(FunctionEditError::Serialize)?;
+        self.func = assemble(header, &[&compact_region], &[&editor_region])?;
         Ok(())
     }
 
@@ -939,17 +915,25 @@ impl TagFunctionEditor {
         flags.0 &= !FunctionFlags::OPTIMIZED;
         header[1] = flags.0;
         // Constant carries no color-graph gradient conversion here; keep byte 2.
-        let compact_total = compact_region.len() as i32;
-        header[28..32].copy_from_slice(&compact_total.to_le_bytes());
-
-        let mut blob = Vec::with_capacity(32 + compact_region.len() + editor_region.len());
-        blob.extend_from_slice(&header);
-        blob.extend_from_slice(&compact_region);
-        blob.extend_from_slice(&editor_region);
-
-        self.func = TagFunction::parse(&blob).map_err(FunctionEditError::Serialize)?;
+        self.func = assemble(header, &[&compact_region], &[&editor_region])?;
         Ok(())
     }
+}
+
+/// The blob an edit writes: `header`, with its compact size set to the
+/// compacts' total, then every graph's compact, then every graph's editor
+/// struct (the engine's layout), parsed back as the edited function. The
+/// caller has already set the header's type and flags.
+fn assemble(mut header: [u8; 32], compacts: &[&[u8]], editors: &[&[u8]]) -> Result<TagFunction, FunctionEditError> {
+    let compact_total: usize = compacts.iter().map(|compact| compact.len()).sum();
+    header[28..32].copy_from_slice(&(compact_total as i32).to_le_bytes());
+    let editor_total: usize = editors.iter().map(|editor| editor.len()).sum();
+    let mut blob = Vec::with_capacity(32 + compact_total + editor_total);
+    blob.extend_from_slice(&header);
+    for part in compacts.iter().chain(editors) {
+        blob.extend_from_slice(part);
+    }
+    TagFunction::parse(&blob).map_err(FunctionEditError::Serialize)
 }
 
 /// Default per-graph `(compact, editor)` byte pair for a target function
