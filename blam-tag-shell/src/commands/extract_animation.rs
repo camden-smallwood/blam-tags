@@ -518,3 +518,22 @@ fn pick_animation<'a, 'b>(
         anyhow::anyhow!("no animation named '{anim}' (use `list-animations` to see names)")
     })
 }
+
+#[cfg(test)]
+mod output_target_tests {
+    use super::*;
+
+    /// `--output` names an exact file only by a JMA-family or `.json`
+    /// extension (any case); a trailing separator, another extension or none
+    /// is a source-tree root, and no `--output` is the default root.
+    #[test]
+    fn the_output_argument_names_a_file_only_by_its_extension() {
+        assert!(matches!(OutputTarget::from_args(None), OutputTarget::Default));
+        for file in ["no_such_folder_s6e2/run.JMA", "no_such_folder_s6e2/aim.jmo", "no_such_folder_s6e2/clip.json"] {
+            assert!(matches!(OutputTarget::from_args(Some(file)), OutputTarget::ExactFile(_)), "{file}");
+        }
+        for root in ["no_such_folder_s6e2/", "no_such_folder_s6e2/out", "no_such_folder_s6e2/notes.txt", "no_such_folder_s6e2/run.jma/"] {
+            assert!(matches!(OutputTarget::from_args(Some(root)), OutputTarget::Root(_)), "{root}");
+        }
+    }
+}
