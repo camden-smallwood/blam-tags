@@ -257,8 +257,8 @@ pub fn default_value_for_type_in_with(
             Some(CustomStruct::TagContainer) => PropValue::Array(Vec::new()),
             Some(CustomStruct::Modelled) => {
                 bail!(
-                    "{name} has its own serializer; Chimp preserves it read-only rather \
-                     than inventing a default for it"
+                    "{name} has its own serializer, so no default can be authored for it; \
+                     keep it read-only"
                 );
             }
             Some(CustomStruct::Fixed(_)) => zero_value(ty),
@@ -278,7 +278,7 @@ pub fn default_value_for_type_in_with(
             }
         },
         PropertyType::Unknown(kind) => {
-            bail!("USMAP property kind {kind} is unknown; Chimp will preserve it read-only")
+            bail!("USMAP property kind {kind} is unknown, so no default can be authored for it; keep it read-only")
         }
     })
 }
