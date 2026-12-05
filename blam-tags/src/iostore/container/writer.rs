@@ -23,10 +23,10 @@ use crate::iostore::zen::FZenPackageHeader;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
 use crate::iostore::package::ue_types::{FIoContainerId, FPackageId};
+use crate::io::atomic::{self, Commit};
 use crate::iostore::{Entry, FIoChunkId, IoStoreArchive, IoStoreError, Result};
 
 /// `EIoChunkType` raw on-disk bytes (UE5 numbering, version 8).
@@ -165,12 +165,12 @@ impl OverrideContainerWriter {
         // way leaves whatever was at the destination (an installed copy of the
         // mod, say) whole rather than a new `.ucas` beside an old `.utoc`.
         let ucas_path = utoc_path.with_extension("ucas");
-        let ucas_temp = temp_sibling(&ucas_path)?;
-        let staged = self.write_staged(&ucas_temp, container_id, header_chunk.as_ref());
+        let (ucas_temp, ucas_file) = atomic::create_temp_sibling(&ucas_path)?;
+        let staged = self.write_staged(ucas_file, container_id, header_chunk.as_ref());
         match staged {
             Ok(toc) => {
                 let installed = (|| -> Result<()> {
-                    std::fs::rename(&ucas_temp, &ucas_path)?;
+                    atomic::commit_temp(&ucas_temp, &ucas_path, Commit::Rename)?;
                     atomic_replace_file(utoc_path, &toc)?;
                     // The stock-UE loader discovers containers by scanning
                     // `Paks/*.pak` and derives the `.utoc`/`.ucas` from that
@@ -190,17 +190,16 @@ impl OverrideContainerWriter {
         }
     }
 
-    /// Stream the chunks to `ucas_temp` and return the TOC that describes it.
+    /// Stream the chunks to the staging `.ucas` and return the TOC that
+    /// describes it.
     fn write_staged(
         &self,
-        ucas_temp: &Path,
+        ucas_temp: std::fs::File,
         container_id: u64,
         header_chunk: Option<&(FIoChunkId, Vec<u8>)>,
     ) -> Result<Vec<u8>> {
         let entry_count = self.chunks.len() + header_chunk.is_some() as usize;
-        let mut ucas = BufWriter::new(
-            std::fs::OpenOptions::new().write(true).create_new(true).open(ucas_temp)?,
-        );
+        let mut ucas = BufWriter::new(ucas_temp);
         let mut ucas_offset: u64 = 0;
 
         let mut chunk_ids = Vec::with_capacity(entry_count * 12);
@@ -2952,39 +2951,10 @@ fn restore_original_toc(utoc_path: &Path, original: &[u8], error: IoStoreError) 
     }
 }
 
-/// A unique hidden name beside `path`, on the same volume so a rename onto
-/// `path` replaces it atomically.
-fn temp_sibling(path: &Path) -> Result<std::path::PathBuf> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .ok_or(IoStoreError::Truncated("path has no filename"))?
-        .to_string_lossy();
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    Ok(parent.join(format!(".{file_name}.tmp-{nonce}-{}", std::process::id())))
-}
-
+/// Replace a container file (`.utoc`, `.pak`) atomically: a temp file beside
+/// it, flushed and synced, renamed into place.
 fn atomic_replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temp = temp_sibling(path)?;
-    let write_result = (|| -> Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    write_result
+    Ok(atomic::replace_file_with_bytes(path, bytes, Commit::Rename)?)
 }
 
 fn validate_duplicate_result(
@@ -5857,7 +5827,7 @@ mod tests {
             .filter_map(|entry| entry.ok())
             .filter(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                name.starts_with(&format!(".{stem}.")) && name.contains(".tmp-")
+                name.starts_with(&format!(".{stem}.")) && name.contains(".blam-save-")
             })
             .count();
         assert_eq!(leftovers, 0, "no staging file survives a successful write");
