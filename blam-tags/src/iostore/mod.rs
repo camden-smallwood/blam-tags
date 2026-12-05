@@ -831,7 +831,11 @@ fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
 /// Strip a UE mount point down to its meaningful content prefix by removing
 /// leading `../` and `/` segments: `../../../Meteorite/Content/` → `Meteorite/
 /// Content`, `../../../` → ``, `/` → ``.
-fn clean_mount(mount: &str) -> String {
+///
+/// The directory-index reader prefixes every path with this, and the writer
+/// strips it off again, so both must clean a mount identically: this is the
+/// one implementation.
+pub(crate) fn clean_mount(mount: &str) -> String {
     let mut s = mount;
     loop {
         if let Some(rest) = s.strip_prefix("../") {

@@ -17,7 +17,7 @@ pub(super) fn serialize_directory_index(original: &[u8], entries: &[Entry]) -> R
     let mut cursor = 0usize;
     let mount = decode_fstring(original, &mut cursor).map_err(IoStoreError::Truncated)?;
     let mount_encoded = original[..cursor].to_vec();
-    let mount_prefix = clean_mount_for_writer(&mount);
+    let mount_prefix = crate::iostore::clean_mount(&mount);
     let mut nodes = vec![DirectoryNode {
         name: None,
         children: BTreeMap::new(),
@@ -160,18 +160,4 @@ pub(super) fn serialize_directory_index(original: &[u8], entries: &[Entry]) -> R
         out.extend_from_slice(&encode_fstring(&string).map_err(IoStoreError::Package)?);
     }
     Ok(out)
-}
-
-fn clean_mount_for_writer(mount: &str) -> String {
-    let mut value = mount;
-    loop {
-        if let Some(rest) = value.strip_prefix("../") {
-            value = rest;
-        } else if let Some(rest) = value.strip_prefix('/') {
-            value = rest;
-        } else {
-            break;
-        }
-    }
-    value.trim_end_matches('/').to_string()
 }
