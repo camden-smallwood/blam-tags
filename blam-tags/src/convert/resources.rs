@@ -144,14 +144,8 @@ fn clean_path_key(path: &str) -> String {
 /// Left alone deliberately: `analytical light index`, which holds the same
 /// uninitialised value in tags the kit ships itself, and the budget flags, which
 /// describe the geometry rather than the resource.
-pub(super) fn settle_uncompiled_geometry(
-    big_endian_source: bool,
-    target: &mut TagFile,
-    context: &mut ConversionContext<'_>,
-) {
-    if !big_endian_source
-        || crate::render_geometry::author_geometry_populated(target) != Some(true)
-    {
+pub(super) fn settle_uncompiled_geometry(target: &mut TagFile, context: &mut ConversionContext<'_>) {
+    if crate::render_geometry::author_geometry_populated(target) != Some(true) {
         return;
     }
     let mut settled = 0usize;
@@ -282,14 +276,7 @@ fn settle_mesh(mesh: &mut TagStructMut<'_>) {
 ///
 /// Gated on the type name rather than on the blob looking word-shaped, so a
 /// payload type added later is left alone instead of quietly mangled.
-pub(super) fn swap_geometry_user_data(
-    big_endian_source: bool,
-    target: &mut TagFile,
-    context: &mut ConversionContext<'_>,
-) {
-    if !big_endian_source {
-        return;
-    }
+pub(super) fn swap_geometry_user_data(target: &mut TagFile, context: &mut ConversionContext<'_>) {
     let mut counts = UserDataSwaps::default();
     swap_user_data_in(&mut target.root_mut(), &mut counts);
     if counts.swapped > 0 {
@@ -408,12 +395,11 @@ fn xsync_primary(payload: &[u8], optional_location_size: u32) -> &[u8] {
 /// on one level alone. So the structure is read out of the build's control data
 /// and written where a loose tag keeps it, and the flag is set to say so.
 pub(super) fn carry_structure_resources(
-    byte_order_upgrade: bool,
     source: &TagFile,
     target: &mut TagFile,
     context: &mut ConversionContext<'_>,
 ) {
-    if !byte_order_upgrade || source.header.group_tag != u32::from_be_bytes(*b"sbsp") {
+    if source.header.group_tag != u32::from_be_bytes(*b"sbsp") {
         return;
     }
     let root = source.root();
@@ -572,12 +558,11 @@ pub(super) fn carry_structure_resources(
 /// that says why it did not convert, and the streams that refuse are the four
 /// in a 2011 build whose sections claim bytes the blob does not have.
 pub(super) fn carry_animation_resources(
-    byte_order_upgrade: bool,
     source: &TagFile,
     target: &mut TagFile,
     context: &mut ConversionContext<'_>,
 ) {
-    if !byte_order_upgrade || source.header.group_tag != u32::from_be_bytes(*b"jmad") {
+    if source.header.group_tag != u32::from_be_bytes(*b"jmad") {
         return;
     }
     if context.resources_left_behind.is_empty() {
@@ -1235,11 +1220,10 @@ fn bsp_payload_lives_outside_the_tag(path: &str) -> bool {
 /// them is not checked here (that needs the kit's bank index), so the report
 /// says the samples are found outside the tag, not that they were found.
 pub(super) fn forgive_externally_stored_payload(
-    byte_order_upgrade: bool,
     target: &mut TagFile,
     context: &mut ConversionContext<'_>,
 ) {
-    if !byte_order_upgrade || context.resources_left_behind.is_empty() {
+    if context.resources_left_behind.is_empty() {
         return;
     }
     let Some(payload) = PAYLOAD_LIVES_OUTSIDE_THE_TAG
@@ -1302,14 +1286,7 @@ fn clear_all_resources(value: &mut TagStructMut<'_>) {
 /// to another: the target is always little-endian, and the field walk never
 /// turns a blob round. Between two little-endian profiles a curve is already in
 /// the right order and swapping it would be the bug.
-pub(super) fn swap_function_curves(
-    big_endian_source: bool,
-    target: &mut TagFile,
-    context: &mut ConversionContext<'_>,
-) {
-    if !big_endian_source {
-        return;
-    }
+pub(super) fn swap_function_curves(target: &mut TagFile, context: &mut ConversionContext<'_>) {
     let mut swapped = 0usize;
     swap_curves_in(&mut target.root_mut(), &mut swapped);
     if swapped > 0 {

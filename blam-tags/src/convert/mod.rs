@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 mod companions;
 pub use companions::*;
+mod pipeline;
+use pipeline::*;
 mod resources;
 use resources::*;
 
@@ -2684,68 +2686,17 @@ fn analyze_conversion_inner(
         }
     }
 
-    validate_reference_fidelity(
-        ReferenceSide { tag: source, game: source_game, groups: &source_groups },
-        ReferenceSide { tag: &target, game: target_game, groups: &target_groups },
-        source_group_name,
-        mapping_catalog,
-        &mut context.report,
+    let gate = PassGate { byte_order_upgrade, big_endian_source };
+    run_passes(
+        &gate,
+        &mut PassCx {
+            source,
+            target: &mut target,
+            context: &mut context,
+            template_option_counts: &template_option_counts,
+            policy,
+        },
     )?;
-    strip_cross_engine_scripts(&mut target, &mut context);
-    restore_render_method_option_slots(&mut target, &template_option_counts, &mut context);
-    apply_default_material(&mut target, &mut context);
-    // After the default, because the material it names is what decides which
-    // inputs there are to seed.
-    seed_material_parameters(&mut target, source, &mut context);
-    report_materials_without_a_shader(&target, &mut context);
-    // Before the safety check, and only ever after the walk: it reads what the
-    // target ended up with, and its whole job is to take a resource back off the
-    // lost list.
-    forgive_hydrated_geometry(&target, &mut context);
-    settle_uncompiled_geometry(big_endian_source, &mut target, &mut context);
-    // Before the passes below, which write fresh little-endian data: a curve
-    // swap after them would offer their bytes (a bitmap's pixels, an animation
-    // graph's streams) to the curve validator too.
-    swap_function_curves(big_endian_source, &mut target, &mut context);
-    carry_animation_resources(byte_order_upgrade, source, &mut target, &mut context);
-    carry_structure_resources(byte_order_upgrade, source, &mut target, &mut context);
-    convert_x360_bitmap_pixels(source, &mut target, &mut context);
-    forgive_externally_stored_payload(byte_order_upgrade, &mut target, &mut context);
-    swap_geometry_user_data(big_endian_source, &mut target, &mut context);
-    // Last of the passes that write the tag, because the list is rebuilt from
-    // the references the tag holds at that moment: the default material and
-    // the seeded material parameters above both add references, and a list
-    // built before them leaves those out of the tag that gets written.
-    let dependency_schema = definitions_root
-        .join(target_game)
-        .join("tag_dependency_list.json");
-    if dependency_schema.is_file() {
-        target
-            .rebuild_dependency_list(&dependency_schema)
-            .map_err(|error| format!("Could not rebuild target dependencies: {error}"))?;
-    } else {
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Warning,
-            path: "dependency list".to_owned(),
-            message: format!(
-                "Target dependency schema is missing: {}",
-                dependency_schema.display()
-            ),
-        });
-    }
-    let fail_closed_losses = validate_critical_runtime_safety(&context, policy)?;
-    if !fail_closed_losses.is_empty() {
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Warning,
-            path: fail_closed_losses.join(", "),
-            message: format!(
-                "Imported with {} audited field(s) lost, because that was asked for. {} has no counterpart for them.",
-                fail_closed_losses.len(),
-                context.target_game
-            ),
-        });
-    }
-    context.report.fail_closed_losses = fail_closed_losses;
 
     let target_extension = target_group_name.clone();
     Ok(TagConversionDraft {
