@@ -262,7 +262,7 @@ impl<'a> Bitmap<'a> {
         let mut per_image_error = Vec::with_capacity(bitmaps.len());
         let mut per_image_mip_override: Vec<Option<u32>> = Vec::with_capacity(bitmaps.len());
         for (i, elem) in bitmaps.iter().enumerate() {
-            match resolve_image_pixels(i, elem, &source) {
+            match resolve_image_pixels(i, elem, &bitmaps, &source) {
                 Ok((pixels, mip_override)) => {
                     per_image_pixels.push(pixels);
                     per_image_error.push(None);
@@ -710,11 +710,13 @@ enum PixelSource<'a, 'b> {
 /// image reads `hardware textures[i]`. A missing resource is
 /// [`BitmapError::X360ResourceMissing`]; nothing falls back to slicing
 /// `xenon processed pixel data`, which the game never reads. An interleaved
-/// image whose resource is there is still refused by name: the offset of
-/// its half of the pair has not been ported from the Xbox 360 XG.
+/// image is read through its pair's layout ([`xbox360::interleaved_level_offset`]);
+/// its partner is the other image of `images` with the same `interleaved
+/// interop`.
 fn resolve_image_pixels<'a>(
     index: usize,
     elem: TagStruct<'a>,
+    images: &TagBlock<'a>,
     source: &PixelSource<'a, '_>,
 ) -> Result<(std::borrow::Cow<'a, [u8]>, Option<u32>), BitmapError> {
     use std::borrow::Cow;
@@ -723,16 +725,26 @@ fn resolve_image_pixels<'a>(
             let more_flags: Flags<BitmapMoreFlags, u8> = elem.flags_named("more flags").unwrap_or_default();
             if more_flags.contains(BitmapMoreFlags::X360Interleaved) {
                 let interop = elem.read_int_any("interleaved interop").unwrap_or(-1);
-                let present = usize::try_from(interop)
+                let resource = usize::try_from(interop)
                     .ok()
                     .and_then(|interop| interleaved_textures.and_then(|block| block.element(interop)))
                     .and_then(|pair| pair.field("interleaved texture resource").and_then(|f| f.as_resource()))
-                    .is_some_and(|resource| resource.exploded_payload().is_some());
-                return Err(if present {
-                    BitmapError::X360Unsupported("interleaved textures")
-                } else {
-                    BitmapError::X360ResourceMissing { image: index, block: "interleaved hardware textures" }
-                });
+                    .filter(|resource| resource.exploded_payload().is_some())
+                    .ok_or(BitmapError::X360ResourceMissing { image: index, block: "interleaved hardware textures" })?;
+                let current = elem.read_int_any("interleaved texture index").unwrap_or(0);
+                let partner = images
+                    .iter()
+                    .enumerate()
+                    .find(|(i, other)| {
+                        *i != index
+                            && other.read_int_any("interleaved interop") == Some(interop)
+                            && other.read_int_any("interleaved texture index").unwrap_or(0) != current
+                    })
+                    .map(|(_, other)| other)
+                    .ok_or(BitmapError::X360Unsupported("interleaved textures without a partner image"))?;
+                let (primary, secondary) = x360_buffers(&resource);
+                return convert_x360_interleaved_image(elem, partner, usize::from(current != 0), primary, secondary)
+                    .map(|(pixels, mips)| (Cow::Owned(pixels), mips));
             }
             let resource = hardware_textures
                 .and_then(|block| block.element(index))
@@ -862,6 +874,31 @@ fn convert_x360_image_full(
     primary: &[u8],
     secondary: &[u8],
 ) -> Result<(Vec<u8>, Option<u32>), BitmapError> {
+    let def = x360_surface(elem, secondary)?;
+    convert_x360_levels(&def, |level, layer| level_data(&def, primary, secondary, level, layer))
+}
+
+/// [`convert_x360_image_full`] for one image of an interleaved pair:
+/// `current` (its `interleaved texture index`, 0 or 1) picks its half,
+/// `partner` is the other image.
+fn convert_x360_interleaved_image(
+    elem: TagStruct<'_>,
+    partner: TagStruct<'_>,
+    current: usize,
+    primary: &[u8],
+    secondary: &[u8],
+) -> Result<(Vec<u8>, Option<u32>), BitmapError> {
+    let def = x360_surface(elem, secondary)?;
+    let other = x360_surface(partner, secondary)?;
+    let pair = if current == 0 { [&def, &other] } else { [&other, &def] };
+    convert_x360_levels(&def, |level, layer| {
+        xbox360::interleaved_level_data(pair, current, primary, secondary, level, layer)
+    })
+}
+
+/// An image's [`SurfaceDef`], refusing an empty one, with the base level in
+/// the secondary buffer when the resource has one.
+fn x360_surface(elem: TagStruct<'_>, secondary: &[u8]) -> Result<SurfaceDef, BitmapError> {
     let mut def = surface_def(elem)?;
     if def.width == 0 || def.height == 0 {
         return Err(BitmapError::EmptySurface { width: def.width, height: def.height });
@@ -874,6 +911,15 @@ fn convert_x360_image_full(
     // set on images with no secondary buffer at all, and trusting it reads the
     // mip chain as though it were the base.
     def.high_res_in_secondary = !secondary.is_empty();
+    Ok(def)
+}
+
+/// Every level of every layer of `def`, each read by `level_data(level,
+/// layer)`, in the image type's [`SubresourceOrder`].
+fn convert_x360_levels(
+    def: &SurfaceDef,
+    level_data: impl Fn(u32, u32) -> Result<Vec<u8>, BitmapError>,
+) -> Result<(Vec<u8>, Option<u32>), BitmapError> {
     let order = if def.texture_type == xbox360::TextureType::CubeMap {
         SubresourceOrder::LevelMajor
     } else {
@@ -882,7 +928,7 @@ fn convert_x360_image_full(
     let mut out = Vec::new();
     for (layer, level) in order.walk(def.layer_count(), def.level_count()) {
         let layer = swap_xenos_cube_faces(def.texture_type, layer);
-        let data = level_data(&def, primary, secondary, level, layer)?;
+        let data = level_data(level, layer)?;
         out.extend_from_slice(&data);
     }
     if out.is_empty() {
