@@ -528,11 +528,11 @@ pub fn option_names_match(left: &str, right: &str) -> bool {
 /// before the next tier is tried, so an option that matches strictly is
 /// never beaten by an earlier one that only matches loosely. An
 /// [`NameTier::Exact`] match takes the first option with that raw name (a
-/// list may repeat `unused`), and so does a match at any other tier when
-/// every option that answers reads the same there (`unused` and `UNUSED` at
-/// [`NameTier::Stored`]). A name two *different* options answer to (two
-/// options sharing an `{alias}`) is refused rather than guessed, and the
-/// search stops there.
+/// list may repeat `unused`), and so does a match at any other tier when the
+/// options that answer differ only in case (`unused` and `UNUSED`). A name
+/// two *different* options answer to (`twin#one` and `twin#two` at
+/// [`NameTier::Shown`], two options sharing an `{alias}`) is refused rather
+/// than guessed, and the search stops there.
 pub fn find_option<'a, I>(names: I, wanted: &str, tiers: &[NameTier]) -> Option<(usize, NameTier)>
 where
     I: IntoIterator<Item = &'a str>,
@@ -550,16 +550,18 @@ where
         if wanted_keys.is_empty() {
             continue;
         }
-        let mut matching = names.clone().enumerate().filter_map(|(index, name)| {
-            let keys = tier_keys(name, tier);
-            keys.iter().any(|key| wanted_keys.contains(key)).then_some((index, keys))
-        });
-        if let Some((index, keys)) = matching.next() {
-            // Options that read the same at this tier are one name repeated
-            // (`unused` and `UNUSED`), and the first answers, as at
-            // `Exact`; options that differ and still both answer are a
-            // guess, and refused.
-            return matching.all(|(_, other)| other == keys).then_some((index, tier));
+        let mut matching = names
+            .clone()
+            .enumerate()
+            .filter(|(_, name)| tier_keys(name, tier).iter().any(|key| wanted_keys.contains(key)));
+        if let Some((index, first)) = matching.next() {
+            // Options whose raw names differ only in case are one name
+            // repeated (`unused` and `UNUSED`), and the first answers, as at
+            // `Exact`; options that differ otherwise (`twin#one` and
+            // `twin#two`) and still both answer are a guess, and refused.
+            return matching
+                .all(|(_, other)| other.eq_ignore_ascii_case(first))
+                .then_some((index, tier));
         }
     }
     None
@@ -965,8 +967,10 @@ mod tests {
         assert_eq!(find_option(names, "blue", &NameTier::ALL), Some((1, NameTier::Shown)));
         let names = ["unused", "on", "unused"];
         assert_eq!(find_option(names, "unused", &NameTier::ALL), Some((0, NameTier::Exact)));
-        let names = ["on", "UNUSED", "unused*"];
+        let names = ["on", "UNUSED", "unused"];
         assert_eq!(find_option(names, "Unused", &NameTier::ALL), Some((1, NameTier::Stored)));
+        let names = ["on", "UNUSED", "unused*"];
+        assert_eq!(find_option(names, "Unused", &NameTier::ALL), None, "a marker makes it another option");
     }
 
     #[test]
