@@ -114,7 +114,7 @@ def test_raw_length_matches_size():
 def test_descend_reaches_a_nested_struct():
     unit = _tag().root().descend("unit")
     assert unit is not None
-    assert unit.path == "unit"
+    assert unit.path == "unit#0"
     assert _tag().root().descend("no/such/path") is None
 
 
