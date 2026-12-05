@@ -92,6 +92,11 @@ pub enum BitmapError {
     EmptySurface { width: u32, height: u32 },
     /// An Xbox 360 storage shape this reader does not convert, named.
     X360Unsupported(&'static str),
+    /// An Xbox 360 image whose texture resource is absent: no element at its
+    /// index in `block`, or one with no payload. The game reads an image's
+    /// pixels only from that resource (`bitmap_group_get_xenon_hardware_format`,
+    /// `halo3_cache_debug.xex` 0x82C9A9B8), with no fallback.
+    X360ResourceMissing { image: usize, block: &'static str },
 }
 
 impl std::fmt::Display for BitmapError {
@@ -114,6 +119,8 @@ impl std::fmt::Display for BitmapError {
             Self::EmptySurface { width, height } =>
                 write!(f, "the image is {width}x{height}, with no pixels to convert"),
             Self::X360Unsupported(what) => write!(f, "Xbox 360 {what} are not supported"),
+            Self::X360ResourceMissing { image, block } =>
+                write!(f, "Xbox 360 image {image} has no texture resource in `{block}`"),
         }
     }
 }
@@ -142,6 +149,7 @@ impl Clone for BitmapError {
             },
             Self::EmptySurface { width, height } => Self::EmptySurface { width: *width, height: *height },
             Self::X360Unsupported(what) => Self::X360Unsupported(what),
+            Self::X360ResourceMissing { image, block } => Self::X360ResourceMissing { image: *image, block },
         }
     }
 }
@@ -229,13 +237,10 @@ impl<'a> Bitmap<'a> {
         let root = tag.root();
 
         let hardware_textures = root.field_path("hardware textures").and_then(|f| f.as_block());
+        let interleaved_textures = root.field_path("interleaved hardware textures").and_then(|f| f.as_block());
 
         let shared_pc_pixels = root
             .field_path("processed pixel data")
-            .and_then(|f| f.as_data())
-            .unwrap_or(&[]);
-        let shared_xenon_pixels = root
-            .field_path("xenon processed pixel data")
             .and_then(|f| f.as_data())
             .unwrap_or(&[]);
 
@@ -245,7 +250,10 @@ impl<'a> Bitmap<'a> {
         // per-image resources hold in a form this reader converts.
         let (bitmaps, from_xenon) = image_block(&root).ok_or(BitmapError::NotABitmapTag)?;
         let source = if from_xenon {
-            PixelSource::Xenon { hardware_textures: hardware_textures.as_ref(), inline: shared_xenon_pixels }
+            PixelSource::Xenon {
+                hardware_textures: hardware_textures.as_ref(),
+                interleaved_textures: interleaved_textures.as_ref(),
+            }
         } else {
             PixelSource::Pc(shared_pc_pixels)
         };
@@ -678,9 +686,11 @@ fn read_usage_overrides(root: &TagStruct<'_>) -> Vec<BitmapUsageOverride> {
 enum PixelSource<'a, 'b> {
     /// PC/MCC: the shared `processed pixel data` blob.
     Pc(&'a [u8]),
-    /// Xbox 360: each image's `hardware textures[i]` resource, and the
-    /// `xenon processed pixel data` blob some builds keep instead.
-    Xenon { hardware_textures: Option<&'b TagBlock<'a>>, inline: &'a [u8] },
+    /// Xbox 360: each image's `hardware textures[i]` resource, or for an
+    /// interleaved image `interleaved hardware textures[interleaved interop]`.
+    /// The `xenon processed pixel data` blob is never read: the game has no
+    /// path from an image to it.
+    Xenon { hardware_textures: Option<&'b TagBlock<'a>>, interleaved_textures: Option<&'b TagBlock<'a>> },
 }
 
 /// Resolve image `index`'s pixel byte slice plus an optional mip-count
@@ -691,10 +701,17 @@ enum PixelSource<'a, 'b> {
 /// `processed pixel data` blob at this image's `pixels offset` and
 /// no override is set.
 ///
-/// Xbox 360 bytes that would need converting some other way are refused by
-/// name rather than handed out as linear pixels: an interleaved image (its
-/// surface shares a resource with another image's) and pixels inline in
-/// `xenon processed pixel data`, both still tiled and byte-swapped.
+/// On Xbox 360 the resource is the only source, as in the game's
+/// `bitmap_group_get_xenon_hardware_format` (`halo3_cache_debug.xex`
+/// 0x82C9A9B8; Ares bitmap_xenon_access_inlines.inl:59-71): an interleaved
+/// image (`more flags` "xbox360 use interleaved textures") reads
+/// `interleaved hardware textures[interleaved interop]`, sub-image
+/// `interleaved texture index`, and never `hardware textures[i]`; any other
+/// image reads `hardware textures[i]`. A missing resource is
+/// [`BitmapError::X360ResourceMissing`]; nothing falls back to slicing
+/// `xenon processed pixel data`, which the game never reads. An interleaved
+/// image whose resource is there is still refused by name: the offset of
+/// its half of the pair has not been ported from the Xbox 360 XG.
 fn resolve_image_pixels<'a>(
     index: usize,
     elem: TagStruct<'a>,
@@ -702,24 +719,28 @@ fn resolve_image_pixels<'a>(
 ) -> Result<(std::borrow::Cow<'a, [u8]>, Option<u32>), BitmapError> {
     use std::borrow::Cow;
     match *source {
-        PixelSource::Xenon { hardware_textures, inline } => {
+        PixelSource::Xenon { hardware_textures, interleaved_textures } => {
             let more_flags: Flags<BitmapMoreFlags, u8> = elem.flags_named("more flags").unwrap_or_default();
             if more_flags.contains(BitmapMoreFlags::X360Interleaved) {
-                return Err(BitmapError::X360Unsupported("interleaved textures"));
+                let interop = elem.read_int_any("interleaved interop").unwrap_or(-1);
+                let present = usize::try_from(interop)
+                    .ok()
+                    .and_then(|interop| interleaved_textures.and_then(|block| block.element(interop)))
+                    .and_then(|pair| pair.field("interleaved texture resource").and_then(|f| f.as_resource()))
+                    .is_some_and(|resource| resource.exploded_payload().is_some());
+                return Err(if present {
+                    BitmapError::X360Unsupported("interleaved textures")
+                } else {
+                    BitmapError::X360ResourceMissing { image: index, block: "interleaved hardware textures" }
+                });
             }
-            if let Some(resource) = hardware_textures
+            let resource = hardware_textures
                 .and_then(|block| block.element(index))
                 .and_then(|hw| hw.field("texture resource").and_then(|f| f.as_resource()))
-                && resource.exploded_payload().is_some()
-            {
-                let (primary, secondary) = x360_buffers(&resource);
-                return convert_x360_image_full(elem, primary, secondary)
-                    .map(|(pixels, mips)| (Cow::Owned(pixels), mips));
-            }
-            if !inline.is_empty() {
-                return Err(BitmapError::X360Unsupported("pixels inline in `xenon processed pixel data`"));
-            }
-            Ok((Cow::Borrowed(&[]), None))
+                .filter(|resource| resource.exploded_payload().is_some())
+                .ok_or(BitmapError::X360ResourceMissing { image: index, block: "hardware textures" })?;
+            let (primary, secondary) = x360_buffers(&resource);
+            convert_x360_image_full(elem, primary, secondary).map(|(pixels, mips)| (Cow::Owned(pixels), mips))
         }
         PixelSource::Pc(shared_pixels) => {
             if shared_pixels.is_empty() {
@@ -1537,8 +1558,9 @@ mod tests {
     }
 
     /// An Xbox 360 image with no resource payload, whose pixels sit tiled in
-    /// `xenon processed pixel data`, is refused by name rather than handed
-    /// out as linear pixels.
+    /// `xenon processed pixel data`, is refused as missing its resource (the
+    /// game has no path to the inline blob) rather than handed out as linear
+    /// pixels (E06-S1-03).
     #[test]
     fn inline_xenon_pixels_are_refused_rather_than_read_as_linear() {
         use crate::fields::TagFieldData;
@@ -1554,7 +1576,36 @@ mod tests {
             e.field_mut("height").unwrap().set(TagFieldData::ShortInteger(4)).unwrap();
         }
         let Err(error) = Bitmap::new(&tag) else { panic!("tiled inline pixels wrapped as linear") };
-        assert!(matches!(error, BitmapError::X360Unsupported(_)), "{error:?}");
+        assert!(
+            matches!(error, BitmapError::X360ResourceMissing { image: 0, block: "hardware textures" }),
+            "{error:?}"
+        );
+    }
+
+    /// An interleaved Xbox 360 image reads its pair from `interleaved
+    /// hardware textures`, never `hardware textures[i]`: with no pair
+    /// there, its resource is missing (E06-S2-01).
+    #[test]
+    fn an_interleaved_image_reads_only_its_interleaved_pair() {
+        use crate::fields::TagFieldData;
+        let mut tag = h3_bitmap(&[], &[]);
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut("xenon bitmaps").unwrap();
+            let mut block = field.as_block_mut().unwrap();
+            let i = block.add_element();
+            let mut e = block.element_mut(i).unwrap();
+            e.field_mut("width").unwrap().set(TagFieldData::ShortInteger(4)).unwrap();
+            e.field_mut("height").unwrap().set(TagFieldData::ShortInteger(4)).unwrap();
+            let interleaved = 1u8 << BitmapMoreFlags::X360Interleaved as u8;
+            e.field_mut("more flags").unwrap().set(TagFieldData::ByteFlags { value: interleaved, names: Vec::new() }).unwrap();
+            e.field_mut("interleaved interop").unwrap().set(TagFieldData::CharBlockIndex(0)).unwrap();
+        }
+        let Err(error) = Bitmap::new(&tag) else { panic!("an interleaved image with no pair wrapped") };
+        assert!(
+            matches!(error, BitmapError::X360ResourceMissing { image: 0, block: "interleaved hardware textures" }),
+            "{error:?}"
+        );
     }
 
     /// The image type resolves by option name to the typed [`BitmapType`],

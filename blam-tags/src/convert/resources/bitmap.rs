@@ -72,8 +72,9 @@ pub(in crate::convert) fn convert_x360_bitmap_pixels(
         .and_then(|f| f.as_block())
         .is_some_and(|block| !block.is_empty());
     // The second 360 shape: no per-image resources, the tiled pixels inline in
-    // `xenon processed pixel data`. `Bitmap::new` reads that shape too, and a
-    // tag in it has no resource to land on the lost list, so passing it by
+    // `xenon processed pixel data`. `Bitmap::new` refuses that shape (its
+    // resources are missing), and a tag in it has no resource to land on the
+    // lost list, so passing it by
     // would write the bitmap with no PC pixels and no word said.
     let has_xenon_pixels = root
         .field_path("xenon processed pixel data")
