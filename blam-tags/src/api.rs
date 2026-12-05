@@ -1765,7 +1765,7 @@ impl<'a> TagFieldMut<'a> {
         {
             return Err(TagSetError::SizeMismatch { expected: size, got: bytes.len() });
         }
-        self.struct_data.set_field(self.layout, &mut *self.struct_raw, self.field_index, &value, self.endian)
+        self.struct_data.set_field(self.layout, &mut *self.struct_raw, self.field_index, value, self.endian)
     }
 
     /// `value` as this field's own integer type, when both are integers and it
@@ -2311,7 +2311,6 @@ impl<'a> TagArrayMut<'a> {
         }
         let size = element_struct_size(self.layout, self.array_layout_index);
         let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-        let lo_start = lo * size;
         let hi_start = hi * size;
         // A truncated parent does not carry every element's bytes; moving
         // a partial element would mix two elements' fields.
@@ -2319,10 +2318,7 @@ impl<'a> TagArrayMut<'a> {
             return Err(TagIndexError::OutOfRange { index: hi, len: self.array_raw.len() / size.max(1) });
         }
         self.elements.swap(i, j);
-        let mut buf = vec![0u8; size];
-        buf.copy_from_slice(&self.array_raw[lo_start..lo_start + size]);
-        self.array_raw.copy_within(hi_start..hi_start + size, lo_start);
-        self.array_raw[hi_start..hi_start + size].copy_from_slice(&buf);
+        crate::data::swap_element_bytes(&mut *self.array_raw, lo, hi, size);
         Ok(())
     }
 

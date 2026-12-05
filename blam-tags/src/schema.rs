@@ -232,6 +232,12 @@ struct FieldTypeInfo {
     needs_sub_chunk: u32,
 }
 
+/// The field type a definitions JSON `"type"` string names, or `None` for a
+/// name the schema loader does not know.
+pub(crate) fn schema_field_type(ty: &str) -> Option<TagFieldType> {
+    field_type_info(ty).map(|info| info.ty)
+}
+
 /// JSON `"type": "..."` string → metadata. Snake-case names match what
 /// the dumper emits; `canonical` is the space-separated form that goes
 /// into the blay's string table (matches what `TagFieldType::from_name`
@@ -1261,22 +1267,6 @@ fn build_layout_from_schema(
     let layout_guid = root_struct.guid;
     let schema_root_size = schema.structs.iter().nth(root_struct_index).map(|(_, s)| s.size).unwrap_or(0);
 
-    let header = TagLayoutHeader {
-        tag_group_block_index: root_block_index,
-        string_data_size: 0, // filled in below
-        string_offset_count: string_offsets.len() as u32,
-        string_list_count: string_lists.len() as u32,
-        custom_block_index_search_names_count: custom_block_index_search_names_offsets.len() as u32,
-        data_definition_name_count: data_definition_name_offsets.len() as u32,
-        array_layout_count: array_layouts.len() as u32,
-        field_type_count: field_types.len() as u32,
-        field_count: fields.len() as u32,
-        aggregate_layout_count: 0,
-        struct_layout_count: struct_layouts.len() as u32,
-        block_layout_count: block_layouts.len() as u32,
-        resource_layout_count: resource_layouts.len() as u32,
-        interop_layout_count: interop_layouts.len() as u32,
-    };
 
     // Classic Halo 2 inline-struct tags (0 = no on-disk header), parallel
     // to struct_layouts order.
@@ -1323,10 +1313,9 @@ fn build_layout_from_schema(
         root_data_size: schema_root_size,
         guid: layout_guid,
         version: 3, // H3 MCC — layout payload version 3
-        header: TagLayoutHeader {
-            string_data_size: strings.bytes.len() as u32,
-            ..header
-        },
+        // Only the root block index is state; every count is derived from
+        // its table just below, so none can disagree with what is written.
+        header: TagLayoutHeader { tag_group_block_index: root_block_index, ..TagLayoutHeader::default() },
         string_data: strings.bytes,
         string_offsets,
         string_lists,
@@ -1343,6 +1332,7 @@ fn build_layout_from_schema(
         struct_version_table,
         tmpl_holes: Vec::new(),
     };
+    result.header = result.counted_header();
 
     // Compute struct sizes + field offsets. First pass with tmpl
     // customs stored at 0 (no expansion) — matches how H3 schemas lay
@@ -1452,8 +1442,8 @@ fn build_layout_from_schema(
         }
     }
 
-    // Update header size-counts that depend on final string_data size.
-    result.header.string_data_size = result.string_data.len() as u32;
+    // Strings were added since the counts were taken; take them again.
+    result.header = result.counted_header();
 
     // Everything above builds a layout that is *correct*. This makes it the one
     // the engine would have written: the tables re-ordered by the walk from the
@@ -1802,24 +1792,6 @@ fn reemit_in_engine_order(layout: &mut TagLayout) {
     let root_block = layout.header.tag_group_block_index as usize;
     let new_root = out.add_block(layout, root_block);
 
-    let mut header = TagLayoutHeader {
-        tag_group_block_index: new_root,
-        string_data_size: out.strings.len() as u32,
-        string_offset_count: out.string_offsets.len() as u32,
-        string_list_count: out.string_lists.len() as u32,
-        custom_block_index_search_names_count: out.custom_search_names.len() as u32,
-        data_definition_name_count: out.data_names.len() as u32,
-        array_layout_count: out.arrays.len() as u32,
-        field_type_count: out.field_types.len() as u32,
-        field_count: out.fields.len() as u32,
-        aggregate_layout_count: 0,
-        struct_layout_count: out.structs.len() as u32,
-        block_layout_count: out.blocks.len() as u32,
-        resource_layout_count: out.resources.len() as u32,
-        interop_layout_count: out.interops.len() as u32,
-    };
-    header.string_data_size = out.strings.len() as u32;
-
     // `tmpl_holes` indexes the flat field array, which has just been rebuilt.
     let mut holes: Vec<TagTemplateHole> = layout
         .tmpl_holes
@@ -1833,7 +1805,6 @@ fn reemit_in_engine_order(layout: &mut TagLayout) {
     holes.sort_by_key(|hole| hole.field_index);
 
     let struct_count = out.structs.len();
-    layout.header = header;
     layout.string_data = out.strings;
     layout.string_offsets = out.string_offsets;
     layout.string_lists = out.string_lists;
@@ -1849,6 +1820,7 @@ fn reemit_in_engine_order(layout: &mut TagLayout) {
     layout.struct_tags = vec![0; struct_count];
     layout.struct_version_table = vec![None; struct_count];
     layout.tmpl_holes = holes;
+    layout.header = TagLayoutHeader { tag_group_block_index: new_root, ..layout.counted_header() };
 
     // Sizes and offsets were computed against the old indices; redo them.
     for entry in layout.struct_layouts.iter_mut() {
@@ -2242,6 +2214,22 @@ const ENGINE_INTEROP_NAME: &str = "blah";
 mod tests {
     use super::*;
     use crate::layout::TagLayout;
+
+    /// Every count a schema-built header holds is its table's length, after
+    /// the engine-order re-emit too: none is set by hand to go stale.
+    #[test]
+    fn a_schema_built_header_counts_exactly_what_its_tables_hold() {
+        for group in ["halo3_mcc/style.json", "haloreach_mcc/scenario_lightmap_bsp_data.json"] {
+            let layout = TagLayout::from_json(crate::test_kits::definition(group)).unwrap();
+            assert_eq!(
+                format!("{:?}", layout.header),
+                format!("{:?}", layout.counted_header()),
+                "{group}"
+            );
+            assert_eq!(layout.header.string_data_size as usize, layout.string_data.len(), "{group}");
+            assert_eq!(layout.header.field_count as usize, layout.fields.len(), "{group}");
+        }
+    }
 
     /// A cached build stays current only while the group's ancestors do: an
     /// edit to the parent definition makes the child's stamp stale.

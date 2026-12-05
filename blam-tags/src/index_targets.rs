@@ -2,7 +2,7 @@
 //!
 //! Ordinary indices retain their declared block target. `index_target` field
 //! annotations describe custom searches without changing wire layouts.
-use crate::{TagField, TagFieldData, TagStruct};
+use crate::{TagField, TagFieldData, TagFieldType, TagStruct};
 use serde::Deserialize;
 use std::{collections::HashMap, path::Path};
 use std::fmt::Write as _;
@@ -121,9 +121,7 @@ impl IndexTargets {
                             .into_owned();
                     let occurrence = occurrences.entry(clean.clone()).or_default();
                     if let Some(rule) = field.index_target {
-                        if !field.kind.contains("block_index")
-                            && !field.kind.ends_with("block_flags")
-                        {
+                        if !crate::schema::schema_field_type(&field.kind).is_some_and(takes_index_target) {
                             return Err(format!(
                                 "{}: {name}/{clean}: index_target requires a block index or flags field",
                                 path.display()
@@ -443,6 +441,23 @@ fn relative_field(base: &str, path: &str) -> Option<String> {
         path = rest;
     }
     Some(join(base, path))
+}
+
+/// Whether a field of this type can carry an `index_target`: the block
+/// indices and block flags, custom or not.
+fn takes_index_target(field_type: TagFieldType) -> bool {
+    matches!(
+        field_type,
+        TagFieldType::CharBlockIndex
+            | TagFieldType::ShortBlockIndex
+            | TagFieldType::LongBlockIndex
+            | TagFieldType::CustomCharBlockIndex
+            | TagFieldType::CustomShortBlockIndex
+            | TagFieldType::CustomLongBlockIndex
+            | TagFieldType::ByteBlockFlags
+            | TagFieldType::WordBlockFlags
+            | TagFieldType::LongBlockFlags
+    )
 }
 
 /// Resolve to canonical ordinal paths, preserving explicit selected indices.
@@ -927,6 +942,17 @@ mod tests {
             assert!(IndexTargets::load(&fixture.0).is_err());
         }
         assert!(IndexTargets::load(fixture.0.join("missing")).is_err());
+    }
+
+    #[test]
+    fn only_block_index_and_block_flags_kinds_take_an_index_target() {
+        let takes = |kind: &str| crate::schema::schema_field_type(kind).is_some_and(takes_index_target);
+        for kind in ["short_block_index", "custom_long_block_index", "byte_block_flags", "long_block_flags"] {
+            assert!(takes(kind), "{kind}");
+        }
+        for kind in ["block", "long_flags", "short_integer", "not_a_type"] {
+            assert!(!takes(kind), "{kind}");
+        }
     }
 
     #[test]

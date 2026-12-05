@@ -995,3 +995,66 @@ mod hydrate_warning_tests {
         assert!(tag.read_warnings().is_empty());
     }
 }
+
+#[cfg(test)]
+mod hydrate_resource_tests {
+    use super::hydrate_resource_chunk;
+    use crate::data::TagResourceChunk;
+
+    /// A v3 `tgxc` payload with no body: the 8-byte prefix and a header naming
+    /// the primary region `(primary_at, primary_size)` and the secondary one
+    /// `(secondary_at, secondary_size)`.
+    fn xsync(primary_at: u32, primary_size: u32, secondary_at: u32, secondary_size: u32) -> TagResourceChunk {
+        let mut payload = vec![0u8; 8];
+        for word in [primary_at, primary_size, secondary_at, secondary_size, 0, 0, 0, 0, 0] {
+            payload.extend_from_slice(&word.to_be_bytes());
+        }
+        TagResourceChunk::Xsync { version: 3, payload }
+    }
+
+    fn cache_block() -> Vec<u8> {
+        (0..=255u8).collect()
+    }
+
+    /// The exploded buffer is the secondary region then the primary one, each
+    /// read with its own offset and its own size. Pairing an offset with the
+    /// other region's size, which this once did, fails here.
+    #[test]
+    fn a_two_region_resource_explodes_secondary_then_primary() {
+        let bytes = cache_block();
+        let mut chunk = xsync(0, 100, 128, 50);
+        hydrate_resource_chunk(&mut chunk, &bytes).unwrap();
+        let TagResourceChunk::Exploded { exploded, xsync_state, .. } = &chunk else {
+            panic!("the resource stayed unhydrated");
+        };
+        let expected: Vec<u8> = bytes[128..178].iter().chain(&bytes[..100]).copied().collect();
+        assert_eq!(exploded, &expected);
+        assert!(xsync_state.is_some(), "the state is kept for the struct views");
+    }
+
+    /// A region past the cache block leaves the resource as it was, payload
+    /// intact, for its consumer to report as missing data.
+    #[test]
+    fn a_region_past_the_cache_block_leaves_the_resource_unhydrated() {
+        let bytes = cache_block();
+        let mut chunk = xsync(0, 100, 230, 50);
+        let before = match &chunk {
+            TagResourceChunk::Xsync { payload, .. } => payload.clone(),
+            _ => unreachable!(),
+        };
+        hydrate_resource_chunk(&mut chunk, &bytes).unwrap();
+        assert!(
+            matches!(&chunk, TagResourceChunk::Xsync { version: 3, payload } if *payload == before),
+            "an out-of-range region must not explode"
+        );
+    }
+
+    /// A resource with one region reads just that one.
+    #[test]
+    fn a_one_region_resource_explodes_to_its_primary_bytes() {
+        let bytes = cache_block();
+        let mut chunk = xsync(16, 32, 0, 0);
+        hydrate_resource_chunk(&mut chunk, &bytes).unwrap();
+        assert!(matches!(&chunk, TagResourceChunk::Exploded { exploded, .. } if exploded[..] == bytes[16..48]));
+    }
+}

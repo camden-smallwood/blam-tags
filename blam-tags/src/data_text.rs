@@ -180,6 +180,13 @@ pub fn data_from_text(text: &str, definition: DataDefinitionInfo) -> Result<Vec<
     Ok(bytes)
 }
 
+/// The first character of `text` that a text data field cannot store:
+/// Windows-1252 has no byte for it, so [`data_from_text`] would write it as
+/// `?`. `None` when every character is stored as itself.
+pub fn first_unstorable_char(text: &str) -> Option<char> {
+    text.chars().find(|&c| windows_1252_char(windows_1252_byte(c)) != c)
+}
+
 /// Windows-1252's characters for 0x80..=0x9F; the rest of the code page is
 /// Latin-1. The five bytes it leaves undefined read as themselves.
 const WINDOWS_1252_HIGH: [char; 32] = [
@@ -209,6 +216,16 @@ fn windows_1252_byte(c: char) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A character Windows-1252 has no byte for is found, so an editor can
+    /// refuse it before it turns into `?`; the code page's own characters,
+    /// `?` included, are stored as themselves.
+    #[test]
+    fn a_character_outside_windows_1252_is_found() {
+        assert_eq!(first_unstorable_char("(print \"caf\u{e9} \u{2014} ok?\")"), None);
+        assert_eq!(first_unstorable_char("a \u{2192} b \u{2264}"), Some('\u{2192}'));
+        assert_eq!(first_unstorable_char("\u{1F600}"), Some('\u{1F600}'));
+    }
 
     fn definitions(game: &str) -> DataDefinitions {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../definitions").join(game);

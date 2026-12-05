@@ -532,20 +532,6 @@
       ],
       "source_path": "lod_render_model",
       "reason": "The target model schema removed Halo 3's separate legacy LOD render-model slot; native target model tags have no equivalent reference field."
-    },
-    {
-      "group": "particle",
-      "source_games": [
-        "halo3_mcc",
-        "halo3odst_mcc"
-      ],
-      "target_games": [
-        "haloreach_mcc",
-        "halo4_mcc",
-        "halo2amp_mcc"
-      ],
-      "source_path": "shader",
-      "reason": "The target particle layout uses its actual shader/render-method fields and native target tags do not retain Halo 3's legacy custom shader reference."
     }
   ],
   "accepted_field_drops": [

@@ -1492,13 +1492,19 @@ pub(crate) fn deserialize_field(
 /// A slice past `raw_struct`'s end panics.
 pub(crate) fn serialize_field(
     field: &TagFieldLayout,
-    value: &TagFieldData,
+    value: TagFieldData,
     raw_struct: &mut [u8],
     endian: Endian,
 ) -> Option<TagSubChunkContent> {
+    // A data blob can be megabytes; it moves into its sub-chunk rather than
+    // being copied there.
+    let value = match value {
+        TagFieldData::Data(bytes) => return Some(TagSubChunkContent::Data(bytes)),
+        value => value,
+    };
     let offset = field.offset as usize;
 
-    match value {
+    match &value {
         TagFieldData::String(s) => {
             encode_null_padded_string(s, &mut raw_struct[offset..offset + 32]);
             None
@@ -1670,6 +1676,7 @@ pub(crate) fn serialize_field(
         TagFieldData::TagReference(r) => {
             Some(TagSubChunkContent::TagReference(r.to_bytes(endian)))
         }
+        // Moved out above; kept so the match stays exhaustive.
         TagFieldData::Data(bytes) => Some(TagSubChunkContent::Data(bytes.clone())),
         TagFieldData::ApiInterop(i) => Some(TagSubChunkContent::ApiInterop(i.to_bytes())),
     }

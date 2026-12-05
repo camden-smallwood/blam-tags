@@ -570,7 +570,7 @@ impl TagStructData {
         layout: &TagLayout,
         struct_raw: &mut [u8],
         field_index: usize,
-        value: &TagFieldData,
+        value: TagFieldData,
         endian: Endian,
     ) -> Result<(), TagSetError> {
         let field = &self.placed_field(layout, field_index);
@@ -1468,14 +1468,7 @@ impl TagBlockData {
         let size = self.element_size(layout);
         self.elements.swap(i, j);
 
-        // Swap the two raw-data regions via a temporary buffer.
-        let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-        let lo_start = lo * size;
-        let hi_start = hi * size;
-        let mut buf = vec![0u8; size];
-        buf.copy_from_slice(&self.raw_data[lo_start..lo_start + size]);
-        self.raw_data.copy_within(hi_start..hi_start + size, lo_start);
-        self.raw_data[hi_start..hi_start + size].copy_from_slice(&buf);
+        swap_element_bytes(&mut self.raw_data, i, j, size);
     }
 
     /// Move the element at `from` to `to` (Vec::remove + Vec::insert
@@ -1487,10 +1480,7 @@ impl TagBlockData {
         }
         self.mark_classic_structural_dirty();
         let size = self.element_size(layout);
-        let src = from * size;
-        let bytes: Vec<u8> = self.raw_data.drain(src..src + size).collect();
-        let dst = to * size;
-        self.raw_data.splice(dst..dst, bytes);
+        move_element_bytes(&mut self.raw_data, from, to, size);
 
         let elem = self.elements.remove(from);
         self.elements.insert(to, elem);
@@ -1548,6 +1538,58 @@ impl TagBlockData {
             classic_structural_dirty: false,
             classic_trailing: None,
         }
+    }
+}
+
+/// Swap the `size`-byte elements `i` and `j` of `bytes` in place, with no
+/// temporary buffer. Panics if either element runs past `bytes`.
+pub(crate) fn swap_element_bytes(bytes: &mut [u8], i: usize, j: usize, size: usize) {
+    if i == j {
+        return;
+    }
+    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+    let (head, tail) = bytes.split_at_mut(hi * size);
+    head[lo * size..(lo + 1) * size].swap_with_slice(&mut tail[..size]);
+}
+
+/// Move the `size`-byte element at `from` to `to` (remove-then-insert
+/// order: `to` is its index afterwards), shifting the ones between by a
+/// rotation rather than a drain and a splice. Panics if either element runs
+/// past `bytes`.
+pub(crate) fn move_element_bytes(bytes: &mut [u8], from: usize, to: usize, size: usize) {
+    if from < to {
+        bytes[from * size..(to + 1) * size].rotate_left(size);
+    } else if to < from {
+        bytes[to * size..(from + 1) * size].rotate_right(size);
+    }
+}
+
+#[cfg(test)]
+mod element_byte_tests {
+    use super::{move_element_bytes, swap_element_bytes};
+
+    /// Four 2-byte elements, each byte naming its element.
+    fn elements() -> Vec<u8> {
+        vec![0, 0, 1, 1, 2, 2, 3, 3]
+    }
+
+    #[test]
+    fn swapping_two_elements_exchanges_exactly_their_bytes() {
+        let mut bytes = elements();
+        swap_element_bytes(&mut bytes, 3, 1, 2);
+        assert_eq!(bytes, [0, 0, 3, 3, 2, 2, 1, 1]);
+        swap_element_bytes(&mut bytes, 2, 2, 2);
+        assert_eq!(bytes, [0, 0, 3, 3, 2, 2, 1, 1]);
+    }
+
+    #[test]
+    fn moving_an_element_matches_remove_then_insert_both_ways() {
+        let mut forward = elements();
+        move_element_bytes(&mut forward, 0, 2, 2);
+        assert_eq!(forward, [1, 1, 2, 2, 0, 0, 3, 3]);
+        let mut back = elements();
+        move_element_bytes(&mut back, 3, 1, 2);
+        assert_eq!(back, [0, 0, 3, 3, 1, 1, 2, 2]);
     }
 }
 

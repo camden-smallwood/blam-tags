@@ -819,10 +819,26 @@ struct FieldAliasRule {
     source_games: Vec<String>,
     #[serde(default)]
     target_games: Vec<String>,
-    source_struct_guid: Option<String>,
-    target_struct_guid: Option<String>,
+    /// Parsed when the catalog loads, so matching compares bytes rather than
+    /// re-reading hex for every candidate pair; a malformed one fails the load.
+    #[serde(default, deserialize_with = "deserialize_struct_guid")]
+    source_struct_guid: Option<[u8; 16]>,
+    #[serde(default, deserialize_with = "deserialize_struct_guid")]
+    target_struct_guid: Option<[u8; 16]>,
     source: String,
     target: String,
+}
+
+fn deserialize_struct_guid<'de, D>(deserializer: D) -> Result<Option<[u8; 16]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(text) = <Option<String> as serde::Deserialize>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    parse_schema_guid(&text)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom(format!("invalid struct GUID {text:?}")))
 }
 
 /// A reviewed pair of `data` definition names that hold the same kind of payload.
@@ -956,16 +972,6 @@ impl ConversionMappingCatalog {
                 &rule.source,
                 &rule.target,
             )?;
-            for (label, guid) in [
-                ("source_struct_guid", rule.source_struct_guid.as_deref()),
-                ("target_struct_guid", rule.target_struct_guid.as_deref()),
-            ] {
-                if guid.is_some_and(|guid| parse_schema_guid(guid).is_none()) {
-                    return Err(format!(
-                        "conversion_mappings.json field_aliases[{index}] has an invalid {label}"
-                    ));
-                }
-            }
         }
         for (index, rule) in catalog.group_aliases.iter().enumerate() {
             validate_mapping_rule_scope(
@@ -1171,7 +1177,7 @@ impl ConversionMappingCatalog {
             })
     }
 
-    fn field_names_match(&self, request: FieldMappingRequest<'_>) -> bool {
+    fn field_names_match(&self, request: &FieldMappingRequest<'_>) -> bool {
         // A field rule is filed under one spelling of a renamed group. Read in
         // reverse (Halo 4's `tracer_system` back to `contrail_system`) the
         // request names the source group, so the rule is found under the name
@@ -1186,8 +1192,8 @@ impl ConversionMappingCatalog {
             mapping_rule_direction_matches(games, &rule.source, &rule.target, request.source_name, request.target_name)
                 && guid_rule_matches(
                     games,
-                    rule.source_struct_guid.as_deref(),
-                    rule.target_struct_guid.as_deref(),
+                    rule.source_struct_guid,
+                    rule.target_struct_guid,
                     request.source_guid,
                     request.target_guid,
                 )
@@ -1510,13 +1516,11 @@ fn normalized_names_equal(left: &str, right: &str) -> bool {
 
 fn guid_rule_matches(
     games: RuleGames<'_>,
-    source_rule: Option<&str>,
-    target_rule: Option<&str>,
+    source_rule: Option<[u8; 16]>,
+    target_rule: Option<[u8; 16]>,
     source_guid: [u8; 16],
     target_guid: [u8; 16],
 ) -> bool {
-    let source_rule = source_rule.and_then(parse_schema_guid);
-    let target_rule = target_rule.and_then(parse_schema_guid);
     let forward = games.forward()
         && source_rule.is_none_or(|guid| guid == source_guid)
         && target_rule.is_none_or(|guid| guid == target_guid);
@@ -2000,7 +2004,7 @@ fn fields_pair(
         || context
             .source_field_aliases
             .matches(pair.source_guid, pair.source_name, key, &candidate.key)
-        || context.mapping_catalog.field_names_match(FieldMappingRequest {
+        || context.mapping_catalog.field_names_match(&FieldMappingRequest {
             group: context.group_name,
             source_game: context.source_game,
             target_game: context.target_game,
@@ -8998,9 +9002,21 @@ mod tests {
         target_game: &str,
         body: impl FnOnce(&mut ConversionContext<'_>),
     ) {
+        let catalog = ConversionMappingCatalog::load().expect("the shipped catalog");
+        with_bare_context_and_catalog(group, source_game, target_game, catalog, body);
+    }
+
+    /// [`with_bare_context`] with a catalog of the test's own, such as the
+    /// shipped one with a rule taken out.
+    fn with_bare_context_and_catalog(
+        group: &str,
+        source_game: &str,
+        target_game: &str,
+        catalog: &ConversionMappingCatalog,
+        body: impl FnOnce(&mut ConversionContext<'_>),
+    ) {
         let groups = GameTagIndex::default();
         let aliases = SchemaFieldAliases::default();
-        let catalog = ConversionMappingCatalog::load().expect("the shipped catalog");
         let root = locate_definitions_root();
         let mut context = ConversionContext {
             source_groups: &groups,
@@ -9166,13 +9182,50 @@ mod tests {
         );
     }
 
+    /// Every value in a tag as `path = value`, in field order. Two tags with
+    /// the same list hold the same data, whatever layout GUID each build gave
+    /// them, which is what a byte comparison of two drafts cannot see past.
+    fn every_value(tag: &TagFile) -> Vec<String> {
+        fn walk(value: &TagStruct<'_>, path: &str, out: &mut Vec<String>) {
+            for field in value.fields() {
+                let here = format!("{path}/{}#{}", field.name(), field.ordinal());
+                if let Some(block) = field.as_block() {
+                    out.push(format!("{here}: {} element(s)", block.len()));
+                    for index in 0..block.len() {
+                        if let Some(element) = block.element(index) {
+                            walk(&element, &format!("{here}[{index}]"), out);
+                        }
+                    }
+                } else if let Some(array) = field.as_array() {
+                    for index in 0..array.len() {
+                        if let Some(element) = array.element(index) {
+                            walk(&element, &format!("{here}<{index}>"), out);
+                        }
+                    }
+                } else if let Some(nested) = field.as_struct() {
+                    walk(&nested, &here, out);
+                } else {
+                    out.push(format!("{here} = {:?}", field.value()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&tag.root(), "", &mut out);
+        out
+    }
+
     /// Accepting a loss changes nothing for a conversion that had none.
+    ///
+    /// A Halo 3 light going to Reach is in the audited, fail-closed scope, so
+    /// the policy is really consulted; a fresh one has nothing to lose, so
+    /// both policies convert it, and the two drafts must be the same tag with
+    /// the same report.
     #[test]
     fn accepting_loss_does_not_change_a_clean_conversion() {
         let definitions = locate_definitions_root();
-        let source = TagFile::new(definitions.join("halo3_mcc/weapon.json")).unwrap();
-        for policy in [LossPolicy::FailClosed, LossPolicy::Accept] {
-            let draft = analyze_conversion_with_policy(
+        let source = TagFile::new(definitions.join("halo3_mcc/light.json")).unwrap();
+        let draft = |policy| {
+            analyze_conversion_with_policy(
                 &source,
                 "halo3_mcc",
                 "haloreach_mcc",
@@ -9180,12 +9233,12 @@ mod tests {
                 None,
                 policy,
             )
-            .unwrap();
-            assert!(
-                draft.report.fail_closed_losses.is_empty(),
-                "{policy:?} invented a loss that was not there"
-            );
-        }
+            .unwrap_or_else(|error| panic!("{policy:?} refused a clean light: {error}"))
+        };
+        let (closed, accepted) = (draft(LossPolicy::FailClosed), draft(LossPolicy::Accept));
+        assert!(accepted.report.fail_closed_losses.is_empty(), "Accept invented a loss that was not there");
+        assert_eq!(every_value(&closed.tag), every_value(&accepted.tag));
+        assert_eq!(format!("{:?}", closed.report.issues), format!("{:?}", accepted.report.issues));
     }
 
     /// A direct conversion is left exactly as it was — no route, no detour.
@@ -9269,21 +9322,21 @@ mod tests {
             source_name,
             target_name,
         };
-        assert!(catalog.field_names_match(request(
+        assert!(catalog.field_names_match(&request(
             "contrail_system",
             "haloreach_mcc",
             "halo4_mcc",
             "contrails",
             "tracers"
         )));
-        assert!(catalog.field_names_match(request(
+        assert!(catalog.field_names_match(&request(
             "tracer_system",
             "halo4_mcc",
             "haloreach_mcc",
             "tracers",
             "contrails"
         )));
-        assert!(!catalog.field_names_match(request(
+        assert!(!catalog.field_names_match(&request(
             "tracer_system",
             "halo4_mcc",
             "haloreach_mcc",
@@ -9813,10 +9866,26 @@ mod tests {
     }
 
     #[test]
+    fn a_field_alias_struct_guid_is_parsed_once_at_load_and_a_bad_one_refused() {
+        let rule = |guid: &str| {
+            serde_json::from_value::<FieldAliasRule>(serde_json::json!({
+                "group": "render_model",
+                "source_struct_guid": guid,
+                "source": "a",
+                "target": "b",
+            }))
+        };
+        let parsed = rule("411d27e578471259100c498a81d58751").unwrap();
+        assert_eq!(parsed.source_struct_guid, parse_schema_guid("411d27e578471259100c498a81d58751"));
+        assert_eq!(parsed.target_struct_guid, None, "an absent GUID matches any struct");
+        assert!(rule("not hex").is_err());
+    }
+
+    #[test]
     fn mapping_catalog_is_scoped_and_reversible() {
         let catalog = ConversionMappingCatalog::load().unwrap();
         let coefficient_guid = parse_schema_guid("411d27e578471259100c498a81d58751").unwrap();
-        assert!(catalog.field_names_match(FieldMappingRequest {
+        assert!(catalog.field_names_match(&FieldMappingRequest {
             group: "render_model",
             source_game: "halo3_mcc",
             target_game: "haloreach_mcc",
@@ -9825,7 +9894,7 @@ mod tests {
             source_name: "coefficient",
             target_name: "spherical harmonic",
         }));
-        assert!(catalog.field_names_match(FieldMappingRequest {
+        assert!(catalog.field_names_match(&FieldMappingRequest {
             group: "render_model",
             source_game: "haloreach_mcc",
             target_game: "halo3_mcc",
@@ -11225,6 +11294,38 @@ mod tests {
                 )
                 .is_none(),
         );
+
+        // And through the refusal itself: a reviewed loss lets the graph
+        // through, and the same loss with its rule taken out refuses it.
+        let reviewed = "definitions/skeleton nodes[0]/node joint flags";
+        let verdict = |catalog: &ConversionMappingCatalog| {
+            let mut verdict = None;
+            with_bare_context_and_catalog(
+                "model_animation_graph",
+                "haloreach_mcc",
+                CAMPAIGN_EVOLVED_GAME,
+                catalog,
+                |context| {
+                    context.report.issues.push(ConversionIssue {
+                        kind: ConversionIssueKind::Unsupported,
+                        path: reviewed.to_owned(),
+                        message: "no field for it".to_owned(),
+                    });
+                    verdict = Some(validate_critical_runtime_safety(context, LossPolicy::FailClosed));
+                },
+            );
+            verdict.expect("the body ran")
+        };
+        assert_eq!(verdict(catalog), Ok(Vec::new()), "the reviewed drop lets the graph through");
+        let mut without = ConversionMappingCatalog::parse().unwrap();
+        without.accepted_field_drops.retain(|rule| {
+            !(rule.group == "model_animation_graph"
+                && rule.source_path == "definitions/skeleton nodes/node joint flags")
+        });
+        let Err(refusal) = verdict(&without) else {
+            panic!("removing the reviewed drop must bring the refusal back");
+        };
+        assert!(refusal.contains("would lose"), "{refusal}");
     }
 
     /// A rule that drops a container drops what is inside it.
@@ -12063,6 +12164,9 @@ mod tests {
         };
 
         let mut checked = 0usize;
+        // Samples whose premise held but which the converter refused. A
+        // refusal is the code under test failing, so it is kept, not skipped.
+        let mut refused = Vec::new();
         for path in tags_with_extension(&reach, "particle").into_iter().take(60) {
             let Ok(source) =
                 read_tag_for_conversion(&path, Some("haloreach_mcc"), Some(&definitions), group_tag)
@@ -12077,14 +12181,18 @@ mod tests {
             else {
                 continue;
             };
-            let Ok(draft) = analyze_conversion_with_templates(
+            let draft = match analyze_conversion_with_templates(
                 &source,
                 "haloreach_mcc",
                 "halo4_mcc",
                 &definitions,
                 Some(&templates),
-            ) else {
-                continue;
+            ) {
+                Ok(draft) => draft,
+                Err(error) => {
+                    refused.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
             };
             let material = bitmaps(&draft.tag, "actual material?", "material parameters");
             assert_eq!(
@@ -12096,6 +12204,10 @@ mod tests {
             checked += 1;
             break;
         }
+        assert!(
+            checked > 0 || refused.is_empty(),
+            "every sampled particle that names a base map was refused: {refused:#?}"
+        );
         if checked == 0 {
             eprintln!("skipping: no HREK particle in the sample names a base map");
         }
@@ -12318,6 +12430,10 @@ mod tests {
                 continue;
             };
             let mut checked = 0usize;
+            // A refusal is the conversion under test failing: kept, so a
+            // converter that refuses the whole group fails here rather than
+            // printing a skip.
+            let mut refused = Vec::new();
             for path in tags_with_extension(&reach, group).into_iter().take(40) {
                 let Ok(source) = read_tag_for_conversion(
                     &path,
@@ -12327,14 +12443,18 @@ mod tests {
                 ) else {
                     continue;
                 };
-                let Ok(draft) = analyze_conversion_with_templates(
+                let draft = match analyze_conversion_with_templates(
                     &source,
                     "haloreach_mcc",
                     "halo4_mcc",
                     &definitions,
                     Some(&templates),
-                ) else {
-                    continue;
+                ) {
+                    Ok(draft) => draft,
+                    Err(error) => {
+                        refused.push(format!("{}: {error}", path.display()));
+                        continue;
+                    }
                 };
                 let mut found = Vec::new();
                 materials(draft.tag.root(), &mut found);
@@ -12362,8 +12482,12 @@ mod tests {
                 checked += 1;
                 break;
             }
+            assert!(
+                checked > 0 || refused.is_empty(),
+                "no sampled {group} converted with a material, and these were refused: {refused:#?}"
+            );
             if checked == 0 {
-                eprintln!("skipping {group}: no HREK {group} in the sample converted");
+                eprintln!("skipping {group}: no HREK {group} in the sample carries a material");
             }
         }
     }
@@ -13371,14 +13495,21 @@ mod tests {
             ) else {
                 continue;
             };
-            let Ok(draft) = analyze_conversion(
+            // A refusal is a failure of the conversion under test, not a
+            // sample to pass over: each group has one sample, so skipping it
+            // would let all but one group refuse unnoticed.
+            let draft = match analyze_conversion(
                 &source,
                 "haloce_mcc",
                 "halo2_mcc",
                 &definitions,
                 Some(h2.as_path()),
-            ) else {
-                continue;
+            ) {
+                Ok(draft) => draft,
+                Err(error) => {
+                    failures.push(format!("{group}: refused: {error}"));
+                    continue;
+                }
             };
             let output = scratch.join(format!("{group}.{}", draft.target_extension));
             if let Some(parent) = output.parent() {
@@ -13393,7 +13524,7 @@ mod tests {
             let _ = fs::remove_file(&output);
         }
         assert!(written > 0, "no Halo CE tag converted; are the kits installed?");
-        assert!(failures.is_empty(), "classic writes failed verification: {failures:#?}");
+        assert!(failures.is_empty(), "classic conversions refused or failed verification: {failures:#?}");
     }
 
     /// Walk a converted classic tag's root fields and predict where each
@@ -14616,6 +14747,12 @@ mod tests {
 
     /// Walk a `/`-separated field path through a schema, descending containers.
     fn schema_path_resolves(root: crate::TagStructDefinition<'_>, path: &str) -> bool {
+        schema_path_field_type(root, path).is_some()
+    }
+
+    /// The type of the field `path` names in a schema, or `None` when it does
+    /// not resolve.
+    fn schema_path_field_type(root: crate::TagStructDefinition<'_>, path: &str) -> Option<TagFieldType> {
         let mut current = root;
         let segments: Vec<String> = crate::TagFieldPath::parse(path)
             .strip_node_indices()
@@ -14624,11 +14761,9 @@ mod tests {
             .filter(|segment| !segment.is_empty())
             .map(str::to_owned)
             .collect();
-        let Some((last, parents)) = segments.split_last() else {
-            return false;
-        };
+        let (last, parents) = segments.split_last()?;
         for segment in parents {
-            let Some(next) = current.fields().find_map(|field| {
+            let next = current.fields().find_map(|field| {
                 (clean_field_key(field.name()) == clean_field_key(segment))
                     .then(|| {
                         field
@@ -14638,14 +14773,13 @@ mod tests {
                             .or_else(|| field.as_resource().map(|r| r.struct_definition()))
                     })
                     .flatten()
-            }) else {
-                return false;
-            };
+            })?;
             current = next;
         }
         current
             .fields()
-            .any(|field| clean_field_key(field.name()) == clean_field_key(last))
+            .find(|field| clean_field_key(field.name()) == clean_field_key(last))
+            .map(|field| field.field_type())
     }
 
     /// A real Halo Reach animation graph, off disk, with its animation payload
@@ -14749,10 +14883,50 @@ mod tests {
         );
     }
 
+    /// A reference drop is only ever asked about a tag reference, so a rule
+    /// naming any other kind of field can never fire; and the target must
+    /// really lack the field, or the rule hides a conversion failure. A
+    /// particle `shader` rule once passed every other check while being a
+    /// `custom` field that every target also declares.
     #[test]
-    fn catalogued_legacy_model_and_particle_reference_drops_are_one_way() {
+    fn every_reference_drop_names_a_source_reference_the_target_lacks() {
         let catalog = ConversionMappingCatalog::load().unwrap();
-        for (group, field) in [("model", "lod_render_model"), ("particle", "shader")] {
+        let definitions = locate_definitions_root();
+        assert!(!catalog.reference_drops.is_empty());
+        for rule in &catalog.reference_drops {
+            for game in &rule.source_games {
+                let path = definitions.join(game).join(format!("{}.json", rule.group));
+                assert!(path.is_file(), "{game} declares no {} group for this rule", rule.group);
+                let tag = TagFile::new(&path).unwrap();
+                assert_eq!(
+                    schema_path_field_type(tag.definitions().root_struct(), &rule.source_path),
+                    Some(TagFieldType::TagReference),
+                    "{game}/{}: `{}` is not a tag reference, so this rule can never fire",
+                    rule.group,
+                    rule.source_path,
+                );
+            }
+            for game in &rule.target_games {
+                let path = definitions.join(game).join(format!("{}.json", rule.group));
+                if !path.is_file() {
+                    continue;
+                }
+                let tag = TagFile::new(&path).unwrap();
+                assert!(
+                    !schema_path_resolves(tag.definitions().root_struct(), &rule.source_path),
+                    "{game}/{} does declare `{}`, so it is not a drop",
+                    rule.group,
+                    rule.source_path,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalogued_legacy_model_reference_drop_is_one_way() {
+        let catalog = ConversionMappingCatalog::load().unwrap();
+        {
+            let (group, field) = ("model", "lod_render_model");
             assert!(
                 catalog
                     .reference_drop_reason(group, "halo3_mcc", "haloreach_mcc", field,)
@@ -16920,17 +17094,19 @@ mod x360_cache_conversion {
             if depth > 24 {
                 return;
             }
-            for name in value.field_names() {
-                let Some(field) = value.field(name) else { continue };
-                if name.eq_ignore_ascii_case("vertex buffer index")
-                    && let Some(index) = value.read_int_any(name)
+            for field in value.fields() {
+                // Reach's stored names carry markup (`vertex buffer index*`),
+                // so compare the clean key, not the raw name.
+                let name = clean_field_key(field.name());
+                if name == "vertex buffer index"
+                    && let Some(index) = field.value().and_then(|value| value.int_any())
                     && index != 0
                 {
                     *found += 1;
                     *high = (*high).max(index);
                 }
                 if let Some(block) = field.as_block() {
-                    if COMPILED_BUFFER_BLOCK_NAMES.contains(&name) {
+                    if COMPILED_BUFFER_BLOCK_NAMES.contains(&name.as_str()) {
                         *found += block.len();
                     }
                     for index in 0..block.len() {
@@ -16959,8 +17135,25 @@ mod x360_cache_conversion {
         (found, high)
     }
 
+    #[test]
+    fn a_marked_up_compiled_buffer_block_still_counts_as_a_dangling_reference() {
+        let definitions = locate_definitions_root();
+        let mut tag =
+            TagFile::new(definitions.join("haloreach_mcc/scenario_lightmap_bsp_data.json")).unwrap();
+        assert_eq!(dangling_buffer_references(&tag).0, 0, "a fresh tag names no buffer");
+        // Stored as `per_instance_lightmap_texcoords_vertex_buffer*`.
+        tag.root_mut()
+            .field_path_mut("imported geometry/per_instance_lightmap_texcoords_vertex_buffer")
+            .unwrap()
+            .as_block_mut()
+            .unwrap()
+            .add_element();
+        assert_eq!(dangling_buffer_references(&tag).0, 1);
+    }
+
     /// Kept beside the converter's own table on purpose: if a block is added
-    /// there and not here, this test stops covering it.
+    /// there and not here, this test stops covering it. Entries are clean keys
+    /// ([`clean_field_key`]): lowercase, markup stripped.
     const COMPILED_BUFFER_BLOCK_NAMES: [&str; 2] = [
         "per_instance_lightmap_texcoords_vertex_buffer",
         "bsp per-vertex run-time data",
@@ -17339,13 +17532,24 @@ mod x360_cache_conversion {
         }
         let ours = template_disagreements(&template_struct_sizes(&chosen), &wanted);
 
-        // Nothing the kit has does better.
+        // Nothing the kit has does better. Every candidate, not the product's
+        // first NATIVE_TEMPLATE_SCAN_LIMIT, so a better revision past the cap
+        // is seen; and only ones the product would accept (the right header,
+        // a clean reset, the declared root size), scored after the reset as
+        // the product scores them, so a disagreement here is a real one.
         let Some(candidates) = templates.by_group.get(&tag_group) else { return };
+        let wanted_root_size = declared_root_size(&schema);
         let mut best = ours;
         let mut better = None;
-        for candidate in candidates.iter().take(NATIVE_TEMPLATE_SCAN_LIMIT) {
-            let Ok(tag) = TagFile::read(candidate) else { continue };
-            if tag.group().tag != tag_group || tag.endian != Endian::Le {
+        for candidate in candidates {
+            let Ok(mut tag) = TagFile::read(candidate) else { continue };
+            if tag.group().tag != tag_group
+                || tag.endian != Endian::Le
+                || tag.classic_engine().is_some()
+                || !accepts_native_header(&tag.header, "haloreach_mcc")
+                || reset_tag_to_defaults(&mut tag, None).is_err()
+                || wanted_root_size.is_some_and(|wanted| wanted != tag.root().definition().size())
+            {
                 continue;
             }
             let score = template_disagreements(&template_struct_sizes(&tag), &wanted);
@@ -17453,9 +17657,28 @@ mod x360_cache_conversion {
         assert!(starved.is_empty(), "{starved:#?}");
     }
 
+    /// The kit folder the ManagedBlam probe's tags are written under.
+    const PROBE_FOLDER: &str = "zz_baboon_probe";
+
+    /// The cache's name for a probe-list path: the list carries the
+    /// kit-relative path under [`PROBE_FOLDER`], which the cache never has.
+    fn probe_cache_name(path: &str) -> &str {
+        path.get(..PROBE_FOLDER.len())
+            .filter(|head| head.eq_ignore_ascii_case(PROBE_FOLDER))
+            .and_then(|_| path[PROBE_FOLDER.len()..].strip_prefix('\\'))
+            .unwrap_or(path)
+    }
+
+    #[test]
+    fn a_probe_list_path_is_looked_up_in_the_cache_without_the_probe_folder() {
+        assert_eq!(probe_cache_name(r"zz_baboon_probe\objects\weapons\rifle"), r"objects\weapons\rifle");
+        assert_eq!(probe_cache_name(r"objects\weapons\rifle"), r"objects\weapons\rifle");
+        assert_eq!(probe_cache_name(r"zz_baboon_probe_other\x"), r"zz_baboon_probe_other\x");
+    }
+
     /// Convert the tags a file names, into a folder, keeping their own paths.
     ///
-    /// The other half of `tools/managedblam-probe`: that asks a kit whether it
+    /// The other half of Baboon's `tools/managedblam-probe`: that asks a kit whether it
     /// will load a tag, and this produces the tags to ask about. Kept in the
     /// tree because the pair is the only way to answer "does the kit accept
     /// what we write", and reinventing the producer each time is how a
@@ -17494,7 +17717,9 @@ mod x360_cache_conversion {
                 continue;
             };
             let name = relative.replace('/', "\\");
-            let Ok(source) = cache.read_tag_by_name(*group, &name) else {
+            // The list names the kit-relative path the probe loads, under the
+            // probe folder; the cache knows the tag by its own name.
+            let Ok(source) = cache.read_tag_by_name(*group, probe_cache_name(&name)) else {
                 eprintln!("NOTINCACHE\t{line}");
                 continue;
             };
@@ -17649,6 +17874,18 @@ mod x360_cache_conversion {
         }
     }
 
+    /// How deep [`diff_structs`] descends before it reports a subtree as not
+    /// compared rather than walking it.
+    const DIFF_DEPTH_LIMIT: usize = 12;
+
+    /// Every difference between a converted struct and the kit's copy, one
+    /// line per difference, as `path: detail`.
+    ///
+    /// Fields pair by clean name and occurrence, so a struct that repeats a
+    /// name compares each occurrence with its own counterpart, and a field
+    /// either side has alone is reported. `DIFF_CEILING` (read once) caps the
+    /// list; hitting the cap, or the depth limit, is reported rather than
+    /// passing for "identical".
     fn diff_structs(
         path: &str,
         ours: &TagStruct<'_>,
@@ -17660,11 +17897,60 @@ mod x360_cache_conversion {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4000);
-        if depth > 12 || out.len() > ceiling { return; }
-        for name in theirs.field_names() {
-            let here = if path.is_empty() { name.to_string() } else { format!("{path}/{name}") };
-            let (Some(a), Some(b)) = (ours.field(name), theirs.field(name)) else {
-                out.push(format!("{here}: missing on one side"));
+        diff_struct_fields(path, ours, theirs, out, depth, ceiling);
+        if out.len() >= ceiling {
+            out.push(format!("{path}: stopped after {ceiling} difference(s); set DIFF_CEILING to see more"));
+        }
+    }
+
+    /// A struct's fields keyed by clean name and occurrence, in order.
+    fn occurrence_keyed_fields<'a>(fields: &TagStruct<'a>) -> Vec<((String, usize), TagField<'a>)> {
+        let mut seen: std::collections::HashMap<String, usize> = Default::default();
+        fields
+            .fields()
+            .map(|field| {
+                let name = field.clean_name().into_owned();
+                let slot = seen.entry(name.clone()).or_default();
+                let key = (name, *slot);
+                *slot += 1;
+                (key, field)
+            })
+            .collect()
+    }
+
+    fn diff_struct_fields(
+        path: &str,
+        ours: &TagStruct<'_>,
+        theirs: &TagStruct<'_>,
+        out: &mut Vec<String>,
+        depth: usize,
+        ceiling: usize,
+    ) {
+        if out.len() >= ceiling {
+            return;
+        }
+        if depth > DIFF_DEPTH_LIMIT {
+            out.push(format!("{path}: deeper than {DIFF_DEPTH_LIMIT} levels, not compared"));
+            return;
+        }
+        let label = |(name, occurrence): &(String, usize)| {
+            let name = if *occurrence == 0 { name.clone() } else { format!("{name}#{occurrence}") };
+            if path.is_empty() { name } else { format!("{path}/{name}") }
+        };
+        let ours_fields = occurrence_keyed_fields(ours);
+        let theirs_fields = occurrence_keyed_fields(theirs);
+        for (key, _) in &ours_fields {
+            if !theirs_fields.iter().any(|(other, _)| other == key) {
+                out.push(format!("{}: only in ours", label(key)));
+            }
+        }
+        for (key, b) in &theirs_fields {
+            if out.len() >= ceiling {
+                return;
+            }
+            let here = label(key);
+            let Some((_, a)) = ours_fields.iter().find(|(other, _)| other == key) else {
+                out.push(format!("{here}: only in the kit's"));
                 continue;
             };
             if let (Some(ab), Some(bb)) = (a.as_block(), b.as_block()) {
@@ -17674,20 +17960,22 @@ mod x360_cache_conversion {
                 }
                 for i in 0..ab.len() {
                     let (Some(ae), Some(be)) = (ab.element(i), bb.element(i)) else { continue };
-                    diff_structs(&format!("{here}[{i}]"), &ae, &be, out, depth + 1);
-                    if out.len() > ceiling { return; }
+                    diff_struct_fields(&format!("{here}[{i}]"), &ae, &be, out, depth + 1, ceiling);
                 }
                 continue;
             }
             if let (Some(aa), Some(ba)) = (a.as_array(), b.as_array()) {
+                if aa.len() != ba.len() {
+                    out.push(format!("{here}: {} array element(s) vs {}", aa.len(), ba.len()));
+                }
                 for i in 0..aa.len().min(ba.len()) {
                     let (Some(ae), Some(be)) = (aa.element(i), ba.element(i)) else { continue };
-                    diff_structs(&format!("{here}<{i}>"), &ae, &be, out, depth + 1);
+                    diff_struct_fields(&format!("{here}<{i}>"), &ae, &be, out, depth + 1, ceiling);
                 }
                 continue;
             }
             if let (Some(a_s), Some(b_s)) = (a.as_struct(), b.as_struct()) {
-                diff_structs(&here, &a_s, &b_s, out, depth + 1);
+                diff_struct_fields(&here, &a_s, &b_s, out, depth + 1, ceiling);
                 continue;
             }
             let (av, bv) = (a.value(), b.value());
@@ -17696,6 +17984,35 @@ mod x360_cache_conversion {
                 out.push(format!("{here}: {astr} vs {bstr}"));
             }
         }
+    }
+
+    #[test]
+    fn a_kit_diff_reports_what_either_side_has_alone() {
+        let definitions = locate_definitions_root();
+        let style = || TagFile::new(definitions.join("halo3_mcc/style.json")).unwrap();
+        let (mut ours, theirs) = (style(), style());
+        let mut same = Vec::new();
+        diff_structs("", &ours.root(), &theirs.root(), &mut same, 0);
+        assert!(same.is_empty(), "two fresh tags differ: {same:?}");
+
+        ours.root_mut()
+            .field_mut("Behaviors1")
+            .unwrap()
+            .set(TagFieldData::LongFlags { value: 1, names: Vec::new() })
+            .unwrap();
+        ours.root_mut().field_mut("Behavior list").unwrap().as_block_mut().unwrap().add_element();
+        let mut differences = Vec::new();
+        diff_structs("", &ours.root(), &theirs.root(), &mut differences, 0);
+        assert!(differences.iter().any(|line| line.starts_with("Behaviors1: ")), "{differences:?}");
+        assert!(differences.iter().any(|line| line.starts_with("Behavior list: 1 element(s) vs 0")), "{differences:?}");
+
+        // Against a tag that has none of a style's fields, every field the
+        // converted side has alone is named, not only the kit side's.
+        let other = TagFile::new(definitions.join("halo3_mcc/camera_track.json")).unwrap();
+        let mut one_sided = Vec::new();
+        diff_structs("", &ours.root(), &other.root(), &mut one_sided, 0);
+        assert!(one_sided.iter().any(|line| line == "Behaviors7: only in ours"), "{one_sided:?}");
+        assert!(one_sided.iter().any(|line| line.ends_with(": only in the kit's")), "{one_sided:?}");
     }
 
     /// Which BSPs exist in both the build and an untouched kit, so a diff has
@@ -18102,7 +18419,7 @@ mod x360_cache_conversion {
         let mut examples: Vec<String> = Vec::new();
         let mut spread: Vec<f64> = Vec::new();
         let mut by_shape: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
-        let (mut within_base, mut after_base) = (0usize, 0usize);
+        let (mut within_base, mut after_base, mut unfiled) = (0usize, 0usize, 0usize);
         for (entry, path) in shared.iter().step_by(step).take(cap) {
             let (Ok(source), Ok(stock)) = (cache.read_tag(entry), TagFile::read(path)) else {
                 continue;
@@ -18172,29 +18489,46 @@ mod x360_cache_conversion {
                 spread.push(mean);
                 // Where does it first go wrong, against the size of the base
                 // level? A chain problem starts after the base; a detile
-                // problem starts at nothing.
-                let base = draft
-                    .tag
-                    .root()
-                    .field_path("bitmaps")
-                    .and_then(|f| f.as_block())
-                    .and_then(|b| b.element(0))
-                    .and_then(|e| {
-                        let name = e.read_enum_name("format")?;
-                        let format = crate::bitmap::BitmapFormat::from_schema_name(&name)?;
-                        Some(format.surface_bytes(
-                            e.read_int_any("width").unwrap_or(0) as u32,
-                            e.read_int_any("height").unwrap_or(0) as u32,
-                            1,
-                        ))
-                    })
-                    .unwrap_or(0);
+                // problem starts at nothing. The base is the image the
+                // difference falls in, every face or slice of its top level:
+                // a cube map stores all six faces of level 0 before level 1.
+                // An array keeps each layer's whole chain together, and an
+                // image of unknown format has no size, so neither is filed.
                 let first = ours.iter().zip(&theirs).position(|(a, b)| a != b).unwrap_or(0);
-                if (first as u64) >= base { after_base += 1; } else { within_base += 1; }
+                let region = crate::bitmap::Bitmap::new(&draft.tag).ok().and_then(|bitmap| {
+                    let block = draft.tag.root().field_path("bitmaps").and_then(|f| f.as_block())?;
+                    let (index, offset) = (0..block.len())
+                        .filter_map(|index| {
+                            let offset = block.element(index)?.read_int_any("pixels offset")?;
+                            Some((index, usize::try_from(offset).ok()?))
+                        })
+                        .filter(|(_, offset)| *offset <= first)
+                        .max_by_key(|(_, offset)| *offset)?;
+                    let image = bitmap.image(index)?;
+                    if image.is_array() {
+                        return None;
+                    }
+                    let format = image.format().ok()?;
+                    let surfaces = if image.is_cube() {
+                        6
+                    } else if image.is_volume() {
+                        image.depth() as usize
+                    } else {
+                        1
+                    };
+                    let base = format.level_bytes(image.width(), image.height()) as usize * surfaces;
+                    Some((index, first - offset, base))
+                });
+                match region {
+                    Some((_, within, base)) if within < base => within_base += 1,
+                    Some(_) => after_base += 1,
+                    None => unfiled += 1,
+                }
+                let (image, base) = region.map_or((None, 0), |(index, _, base)| (Some(index), base));
                 if examples.len() < 8 {
                     let differing = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
                     examples.push(format!(
-                        "  {format:<12} mean |delta| {mean:6.2}  first diff at {first} of base {base}, {differing}/{} differ: {}",
+                        "  {format:<12} mean |delta| {mean:6.2}  first diff at {first}, image {image:?} base {base}, {differing}/{} differ: {}",
                         ours.len(),
                         entry.name
                     ));
@@ -18226,7 +18560,10 @@ mod x360_cache_conversion {
         for line in &examples {
             eprintln!("{line}");
         }
-        eprintln!("first difference within the base level: {within_base}   after it: {after_base}");
+        eprintln!(
+            "first difference within the base level: {within_base}   after it: {after_base}   \
+             not filed (array or unknown format): {unfiled}"
+        );
         eprintln!("identical / comparable, by shape:");
         let mut rows: Vec<_> = by_shape.into_iter().collect();
         rows.sort_by_key(|(_, (_, total))| std::cmp::Reverse(*total));
@@ -18269,6 +18606,13 @@ mod x360_cache_conversion {
         for (label, tag) in &sources {
             let Ok(bitmap) = crate::bitmap::Bitmap::new(tag) else { continue };
             let Some(image) = bitmap.image(0) else { continue };
+            // `pixel_bytes` spans every face, layer and slice, and a cube map
+            // stores six faces per level: walked as one chain, "level 1"
+            // would be the next face of level 0.
+            if image.is_cube() || image.is_array() || image.is_volume() {
+                eprintln!("{label}: not a 2D image, skipped");
+                continue;
+            }
             let Ok(format) = image.format() else { continue };
             let Ok(pixels) = image.pixel_bytes() else { continue };
             let levels = image.mipmap_levels();
@@ -18334,7 +18678,7 @@ mod x360_cache_conversion {
     #[test]
     #[ignore = "diagnostic"]
     fn scratch_cube_face_stride() {
-        use crate::bitmap::xbox360::{EndianSwap, detile_blocks};
+        use crate::bitmap::xbox360::{EndianSwap, detile_blocks, next_multiple_of};
         let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
         else { return };
         let name = std::env::var("DIFF_NAME").unwrap_or_default();
@@ -18374,8 +18718,26 @@ mod x360_cache_conversion {
             .field_path("processed pixel data")
             .and_then(|f| f.as_data())
             .unwrap_or(&[]);
+        // The tiled window is sized and cropped the way `level_data` reads a
+        // level: the GPU pitch is aligned to 32 blocks and the window rounded
+        // to a 4 KB page, so a face narrower than 32 blocks reads past an
+        // unpadded window and could never match. (Untiled windows are tried
+        // unpadded, as before.)
         let columns = width / block_width;
         let rows = height / block_height;
+        let aligned_columns = next_multiple_of(width, 32 * block_width) / block_width;
+        let aligned_rows = next_multiple_of(height, 32 * block_height) / block_height;
+        let window = ((aligned_columns * aligned_rows * bytes_per_block) as usize).next_multiple_of(0x1000);
+        let pitch = bytes_per_block as usize;
+        let crop = |tiled: &[u8]| -> Vec<u8> {
+            let detiled = detile_blocks(tiled, aligned_columns, aligned_rows, bytes_per_block);
+            let mut out = Vec::with_capacity(face);
+            for row in 0..rows as usize {
+                let from = row * aligned_columns as usize * pitch;
+                out.extend_from_slice(&detiled[from..from + columns as usize * pitch]);
+            }
+            out
+        };
         // The kit's blob is level-major: the six base faces come first.
         for wanted in 0..6usize {
             let Some(want) = stock_pixels.get(wanted * face..(wanted + 1) * face) else {
@@ -18387,10 +18749,16 @@ mod x360_cache_conversion {
             while at + face <= payload.len() {
                 for swap in [EndianSwap::None, EndianSwap::In16, EndianSwap::In32] {
                     for detile in [true, false] {
-                        let mut data = payload[at..at + face].to_vec();
-                        if detile {
-                            data = detile_blocks(&data, columns, rows, bytes_per_block);
-                        }
+                        let mut data = if detile {
+                            // Short at the end of the payload: padded, as
+                            // `level_data` pads a truncated buffer.
+                            let mut window_bytes = vec![0u8; window];
+                            let available = (payload.len() - at).min(window);
+                            window_bytes[..available].copy_from_slice(&payload[at..at + available]);
+                            crop(&window_bytes)
+                        } else {
+                            payload[at..at + face].to_vec()
+                        };
                         swap.apply(&mut data);
                         if data == want {
                             hits.push(format!("{at} (detile={detile}, swap={swap:?})"));
@@ -19005,17 +19373,19 @@ mod x360_cache_conversion {
     ///
     /// Needs no second copy of the animation. A translation is a float in
     /// metres, so read the wrong way round it comes out denormal or astronomical
-    /// almost every time; a quaternion is four quantized shorts, which say
-    /// nothing on their own but do once their squares have to sum to about one.
-    /// Measuring both readings of the same bytes is what makes this a test
-    /// rather than an observation: the wrong one should fail it loudly.
+    /// almost every time. Measuring both readings of the same bytes is what
+    /// makes this a test rather than an observation: the wrong one should fail
+    /// it loudly.
+    ///
+    /// Rotations are not scored: decoding normalizes every quaternion, so
+    /// both readings would come out unit length whichever is right.
     #[test]
     #[ignore = "diagnostic"]
     fn scratch_animation_value_sanity() {
         let Some(cache) = reach_x360_cache() else { return };
         let group = u32::from_be_bytes(*b"jmad");
         let cap: usize = std::env::var("JMAD_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-        let score = |clip: &crate::animation::AnimationClip, out: &mut (usize, usize, usize, usize)| {
+        let score = |clip: &crate::animation::AnimationClip, out: &mut (usize, usize)| {
             for tracks in std::iter::once(&clip.static_tracks)
                 .chain(clip.animated_tracks.as_ref())
             {
@@ -19039,19 +19409,10 @@ mod x360_cache_conversion {
                         }
                     }
                 }
-                for node in &tracks.rotations {
-                    for q in node {
-                        out.3 += 1;
-                        let length = (q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w).sqrt();
-                        if (length - 1.0).abs() < 1.0e-3 {
-                            out.2 += 1;
-                        }
-                    }
-                }
             }
         };
-        let mut swapped_score = (0usize, 0usize, 0usize, 0usize);
-        let mut raw_score = (0usize, 0usize, 0usize, 0usize);
+        let mut swapped_score = (0usize, 0usize);
+        let mut raw_score = (0usize, 0usize);
         for entry in cache.iter_tags().filter(|e| e.group_tag == group).step_by(11).take(cap) {
             let Ok(tag) = cache.read_tag(entry) else { continue };
             let Some(groups) = tag.root().field_path("tag resource groups").and_then(|f| f.as_block())
@@ -19109,14 +19470,12 @@ mod x360_cache_conversion {
         }
         let percent = |a: usize, b: usize| if b == 0 { 0.0 } else { a as f64 * 100.0 / b as f64 };
         eprintln!(
-            "as the 360 wrote them: {:.1}% of {} translation value(s) plausible, {:.1}% of {} rotation(s) unit",
+            "as the 360 wrote them: {:.1}% of {} translation value(s) plausible",
             percent(raw_score.0, raw_score.1), raw_score.1,
-            percent(raw_score.2, raw_score.3), raw_score.3,
         );
         eprintln!(
-            "turned round:          {:.1}% of {} translation value(s) plausible, {:.1}% of {} rotation(s) unit",
+            "turned round:          {:.1}% of {} translation value(s) plausible",
             percent(swapped_score.0, swapped_score.1), swapped_score.1,
-            percent(swapped_score.2, swapped_score.3), swapped_score.3,
         );
     }
 
@@ -19250,7 +19609,7 @@ mod x360_cache_conversion {
                 // kit by path order, and a folder of this converter's own
                 // output near the front of the alphabet becomes the template
                 // for the next run.
-                lines.push(format!("zz_baboon_probe\\{name}|{extension}"));
+                lines.push(format!("{PROBE_FOLDER}\\{name}|{extension}"));
             }
         }
         let out = std::env::var("PROBE_LIST_OUT").unwrap_or_default();
@@ -19546,11 +19905,16 @@ mod x360_cache_conversion {
                 compared += 1;
                 if mine.0 == kits.0 && mine.1 == kits.1 {
                     same_counts += 1;
-                } else if examples.len() < 4 {
-                    examples.push(format!(
-                        "   mesh {index}: {} indices/{} verts vs kit {}/{}",
-                        mine.0, mine.1, kits.0, kits.1
-                    ));
+                } else {
+                    if examples.len() < 4 {
+                        examples.push(format!(
+                            "   mesh {index}: {} indices/{} verts vs kit {}/{}",
+                            mine.0, mine.1, kits.0, kits.1
+                        ));
+                    }
+                    // A mesh whose counts differ has nothing to compare index
+                    // by index or vertex by vertex, however many examples
+                    // are already shown.
                     continue;
                 }
                 if mine.2 == kits.2 { same_indices += 1 }
@@ -20417,14 +20781,14 @@ mod x360_cache_conversion {
             }
             let Ok(tag) = TagFile::read(&path) else { continue };
             checked += 1;
-            let mut worst: i128 = 0;
-            let mut buffers = 0usize;
-            scan_geometry(&tag.root(), &mut worst, &mut buffers, 0);
-            if worst as usize >= buffers.max(1) && worst > 0 {
+            let mut dangling = Vec::new();
+            scan_geometry(&tag.root(), &mut dangling, 0);
+            if let Some((worst, buffers)) = dangling.first() {
                 flagged += 1;
                 if flagged <= 12 {
                     eprintln!(
-                        "  index {worst} but {buffers} buffer(s): {}",
+                        "  index {worst} but {buffers} buffer(s) ({} geometry struct(s) like it): {}",
+                        dangling.len(),
                         path.strip_prefix(&reach).unwrap_or(&path).display()
                     );
                 }
@@ -20433,11 +20797,19 @@ mod x360_cache_conversion {
         eprintln!("{checked} imported tag(s) checked, {flagged} name a buffer that is not there");
     }
 
-    fn scan_geometry(value: &TagStruct<'_>, worst: &mut i128, buffers: &mut usize, depth: usize) {
+    /// Every geometry struct under `value` whose meshes name a vertex buffer
+    /// it does not have, as `(highest index, buffer count)`.
+    ///
+    /// Judged per geometry struct, because a tag can hold several and one with
+    /// more buffers must not hide another that names a missing one. Index 0
+    /// into no buffers is not counted: a settled kit mesh keeps the array and
+    /// zeroes it. Every element is walked.
+    fn scan_geometry(value: &TagStruct<'_>, dangling: &mut Vec<(i128, usize)>, depth: usize) {
         if depth > 6 { return }
         if let Some(meshes) = value.field("meshes").and_then(|f| f.as_block())
             && value.field("runtime flags").is_some()
         {
+            let mut buffers = 0usize;
             if let Some(resource) = value
                 .field_path("api resource")
                 .and_then(|f| f.as_resource())
@@ -20445,33 +20817,60 @@ mod x360_cache_conversion {
             {
                 for name in ["pc vertex buffers", "xenon vertex buffers"] {
                     if let Some(block) = resource.field(name).and_then(|f| f.as_block()) {
-                        *buffers = (*buffers).max(block.len());
+                        buffers = buffers.max(block.len());
                     }
                 }
             }
+            let mut worst: i128 = -1;
             for i in 0..meshes.len() {
                 let Some(mesh) = meshes.element(i) else { continue };
                 if let Some(array) = mesh.field("vertex buffer indices").and_then(|f| f.as_array()) {
                     for k in 0..array.len() {
                         if let Some(v) = array.element(k).and_then(|e| e.read_int_any("vertex buffer index")) {
-                            *worst = (*worst).max(v);
+                            worst = worst.max(v);
                         }
                     }
                 }
             }
+            if worst > 0 && usize::try_from(worst).is_ok_and(|index| index >= buffers) {
+                dangling.push((worst, buffers));
+            }
         }
-        for name in value.field_names() {
-            let Some(field) = value.field(name) else { continue };
+        for field in value.fields() {
             if let Some(nested) = field.as_struct() {
-                scan_geometry(&nested, worst, buffers, depth + 1);
+                scan_geometry(&nested, dangling, depth + 1);
             } else if let Some(block) = field.as_block() {
-                for i in 0..block.len().min(8) {
+                for i in 0..block.len() {
                     if let Some(e) = block.element(i) {
-                        scan_geometry(&e, worst, buffers, depth + 1);
+                        scan_geometry(&e, dangling, depth + 1);
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_geometry_naming_a_buffer_it_lacks_is_found_per_geometry() {
+        let definitions = locate_definitions_root();
+        let mut tag = TagFile::new(definitions.join("haloreach_mcc/render_model.json")).unwrap();
+        tag.root_mut()
+            .field_path_mut("render geometry/meshes")
+            .unwrap()
+            .as_block_mut()
+            .unwrap()
+            .add_element();
+        let mut dangling = Vec::new();
+        scan_geometry(&tag.root(), &mut dangling, 0);
+        assert!(dangling.is_empty(), "a zeroed mesh is a settled one: {dangling:?}");
+
+        tag.root_mut()
+            .field_path_mut("render geometry/meshes[0]/vertex buffer indices[1]/vertex buffer index")
+            .unwrap()
+            .set(TagFieldData::ShortInteger(2))
+            .unwrap();
+        let mut dangling = Vec::new();
+        scan_geometry(&tag.root(), &mut dangling, 0);
+        assert_eq!(dangling, [(2, 0)]);
     }
 
     /// Every field that names a compiled buffer, ours beside the kit's.
@@ -20827,20 +21226,23 @@ mod x360_cache_conversion {
                 looked_in_group += 1;
                 let mut pending = vec![tag.root()];
                 while let Some(value) = pending.pop() {
-                    for which in ["xenon vertex buffers", "pc vertex buffers"] {
-                        let Some(block) = value
-                            .field_path("api resource")
-                            .and_then(|f| f.as_resource())
-                            .and_then(|r| r.as_struct())
-                            .and_then(|s| s.field(which).and_then(|f| f.as_block()))
-                        else { continue };
-                        for i in 0..block.len() {
-                            let Some(buffer) = block.element(i) else { continue };
-                            let declaration = buffer.read_int_any("declaration type");
-                            let stride = buffer.read_int_any("stride");
-                            if let (Some(d), Some(s)) = (declaration, stride) {
-                                *seen.entry((d, s)).or_default() += 1;
-                            }
+                    // Through the resource's own descriptors, as hydration
+                    // reads them: a `xenon vertex buffers` element holds only
+                    // an interop, so the schema fields have no declaration or
+                    // stride to read, and only `pc` buffers would be counted.
+                    let state = value
+                        .field("api resource")
+                        .and_then(|f| f.as_resource())
+                        .and_then(|r| r.xsync_state());
+                    if let Some(state) = state
+                        && let Some(resource) = crate::render_geometry::RenderGeometryResource::parse(
+                            &state.apply_control_fixups(),
+                            crate::monolithic::FixupAddress(state.header.root_address),
+                        )
+                    {
+                        for buffer in resource.xenon_vertex_buffers.iter().chain(&resource.pc_vertex_buffers) {
+                            let key = (i128::from(buffer.declaration), i128::from(buffer.stride));
+                            *seen.entry(key).or_default() += 1;
                         }
                     }
                     for name in value.field_names() {
@@ -20916,7 +21318,26 @@ mod x360_cache_conversion {
             // offsets, which is what a guessed stride gets wrong.
             let mut pending = vec![tag.root()];
             while let Some(value) = pending.pop() {
-                if let Some(list) = value.field("raw vertices").and_then(|f| f.as_block()) {
+                // Only the meshes in the format under test: a model that uses
+                // it for one mesh can hold rigid or other formats in the rest,
+                // and those would mix into the worst errors. `per mesh
+                // temporary` runs parallel to `meshes`.
+                let meshes = value.field("meshes").and_then(|f| f.as_block());
+                let temporary = value.field("per mesh temporary").and_then(|f| f.as_block());
+                let skinned_lists: Vec<_> = match (meshes, temporary) {
+                    (Some(meshes), Some(temporary)) => (0..meshes.len().min(temporary.len()))
+                        .filter(|&m| {
+                            meshes
+                                .element(m)
+                                .and_then(|mesh| mesh.read_enum_name("vertex type"))
+                                .as_deref()
+                                == Some("skinned compressed")
+                        })
+                        .filter_map(|m| temporary.element(m)?.field("raw vertices")?.as_block())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for list in skinned_lists {
                     for v in 0..list.len().min(500) {
                         let Some(vertex) = list.element(v) else { continue };
                         checked += 1;
@@ -21306,6 +21727,7 @@ mod x360_cache_conversion {
         let mut compared = 0usize;
         let mut identical = 0usize;
         let mut shown = 0usize;
+        let (mut length_mismatched, mut swap_failed) = (0usize, 0usize);
         for entry in cache.iter_tags().filter(|entry| entry.group_tag == group) {
             if compared >= 400 {
                 break;
@@ -21334,13 +21756,18 @@ mod x360_cache_conversion {
             if ours.is_empty() || theirs.is_empty() {
                 continue;
             }
-            for (key, mut mine) in ours {
-                let Some(yours) = theirs.get(&key) else { continue };
+            for (member_key, mut mine) in ours {
+                let Some(yours) = theirs.get(&member_key) else { continue };
+                // A member the two disagree about the size of, or one the
+                // swap refuses, is a failure to report, not a stream to skip:
+                // skipped, a swap that failed everywhere would print 0 of 0.
                 if mine.0.len() != yours.len() {
+                    length_mismatched += 1;
                     continue;
                 }
                 let original = mine.0.clone();
-                // Turn it round exactly as the converter does.
+                // Turn the whole blob round exactly as the converter does,
+                // then compare it section by section.
                 if crate::animation::byte_order::swap_animation_blob(
                     &mut mine.0,
                     &mine.1,
@@ -21348,88 +21775,88 @@ mod x360_cache_conversion {
                 )
                 .is_err()
                 {
+                    swap_failed += 1;
                     continue;
                 }
-                compared += 1;
-                if mine.0 == *yours {
-                    identical += 1;
-                } else if shown < 4 {
+                let mut at = 0usize;
+                for (section, size) in mine.1.iter().enumerate() {
+                    let size = (*size).max(0) as usize;
+                    let start = at;
+                    at += size;
+                    let range = start..start + size;
+                    let (Some(bytes), Some(turned), Some(kits)) =
+                        (original.get(range.clone()), mine.0.get(range.clone()), yours.get(range))
+                    else {
+                        continue;
+                    };
+                    // Only the curve codecs: the other sections are someone
+                    // else's question, and counting them would inflate both
+                    // sides of the score.
+                    let Some(codec) = bytes
+                        .first()
+                        .and_then(|b| crate::animation::codec::Codec::from_byte(*b))
+                    else {
+                        continue;
+                    };
+                    let revised = codec == crate::animation::codec::Codec::RevisedCurve;
+                    if !revised && codec != crate::animation::codec::Codec::Curve {
+                        continue;
+                    }
+                    compared += 1;
+                    let key: CurveKey = (member_key.0, member_key.1, section);
+                    if turned == kits {
+                        identical += 1;
+                        continue;
+                    }
+                    if shown >= 4 {
+                        continue;
+                    }
                     shown += 1;
-                    let first = mine
-                        .0
-                        .iter()
-                        .zip(yours.iter())
-                        .position(|(a, b)| a != b)
-                        .unwrap_or(0);
-                    let from = first.saturating_sub(8);
-                    let to = (first + 40).min(mine.0.len());
-                    let differing = mine
-                        .0
-                        .iter()
-                        .zip(yours.iter())
-                        .filter(|(a, b)| a != b)
-                        .count();
+                    let first = turned.iter().zip(kits).position(|(a, b)| a != b).unwrap_or(0);
+                    let differing = turned.iter().zip(kits).filter(|(a, b)| a != b).count();
                     eprintln!(
-                        "{} {key:?}: {} byte(s), codec {}, {differing} differ",
-                        entry.name, mine.0.len(), mine.0[0],
+                        "{} {key:?}: {size} byte(s), codec {codec:?}, {differing} differ, first at {first}",
+                        entry.name,
                     );
-                    eprintln!("   first difference at {first}");
-                    // Which recorded read covers each differing byte, and
-                    // at what width. A pair that should have been left
+                    // Which recorded read covers the first differing byte,
+                    // and at what width. A pair that should have been left
                     // alone shows up as a width-2 read over bytes the kit
                     // and the build agree about.
-                    let mut at = 0usize;
-                    for section in 0..17usize {
-                        {
-                            let size = mine.1[section].max(0) as usize;
-                            if first >= at && first < at + size {
-                                eprintln!("   in section {section} (size {size}) at {}", first - at);
-                            }
-                        }
-                        let size = mine.1[section].max(0) as usize;
-                        let start = at;
-                        at += size;
-                        if first < start || first >= start + size {
-                            continue;
-                        }
-                        let Some(bytes) = original.get(start..start + size) else {
-                            continue;
-                        };
-                        let Some(codec) = bytes
-                            .first()
-                            .and_then(|b| crate::animation::codec::Codec::from_byte(*b))
-                        else { continue };
-                        let frames = if section == 0 { 1 } else { mine.2 };
-                        let revised =
-                            codec == crate::animation::codec::Codec::RevisedCurve;
-                        let Some(words) = crate::animation::codec::curve_word_offsets(
-                            bytes, codec, frames, revised,
-                        ) else { continue };
-                        let want = first - start;
+                    let frames = if section == 0 { 1 } else { mine.2 };
+                    if let Some(words) =
+                        crate::animation::codec::curve_word_offsets(bytes, codec, frames, revised)
+                    {
                         let covering: Vec<_> = words
                             .iter()
-                            .filter(|(off, width)| {
-                                *off <= want && want < off + *width as usize
-                            })
+                            .filter(|(off, width)| *off <= first && first < off + *width as usize)
                             .collect();
-                        eprintln!(
-                            "   section {section} offset {want}: covered by {covering:?}",
-                        );
+                        eprintln!("   covered by {covering:?}");
+                    } else {
+                        eprintln!("   the word walker could not lay this stream out");
                     }
-                    eprintln!("   ours  {:?}", &mine.0[from..to]);
-                    eprintln!("   kit   {:?}", &yours[from..to]);
+                    let from = first.saturating_sub(8);
+                    let to = (first + 40).min(size);
+                    eprintln!("   ours  {:?}", &turned[from..to]);
+                    eprintln!("   kit   {:?}", &kits[from..to]);
                 }
             }
         }
-        eprintln!("{identical} of {compared} curve stream(s) match the kit byte for byte");
+        eprintln!("{identical} of {compared} curve section(s) match the kit byte for byte");
+        eprintln!(
+            "{length_mismatched} member(s) sized differently from the kit's, \
+             {swap_failed} the swap refused: neither is compared, both are failures"
+        );
     }
 
-    /// `(group, member, section)` -> the raw section, its sizes and frame count.
+    /// `(group, member, section)`: one curve section of one member.
     type CurveKey = (usize, usize, usize);
+
+    /// `(group, member)`: one member's whole `animation_data`.
+    type MemberKey = (usize, usize);
 
     fn curve_streams_from_360(
         tag: &TagFile,
-    ) -> Vec<(CurveKey, SizedBlob)> {
+    ) -> Vec<(MemberKey, SizedBlob)> {
         let mut out = Vec::new();
         let Some(groups) = tag
             .root()
@@ -21453,7 +21880,7 @@ mod x360_cache_conversion {
             };
             for (member_index, member) in members.iter().enumerate() {
                 out.push((
-                    (index, member_index, 0),
+                    (index, member_index),
                     (
                         member.animation_data.clone(),
                         member.data_sizes,
@@ -21465,7 +21892,7 @@ mod x360_cache_conversion {
         out
     }
 
-    fn curve_streams_from_kit(tag: &TagFile) -> std::collections::BTreeMap<CurveKey, Vec<u8>> {
+    fn curve_streams_from_kit(tag: &TagFile) -> std::collections::BTreeMap<MemberKey, Vec<u8>> {
         let mut out = std::collections::BTreeMap::new();
         let Some(groups) = tag
             .root()
@@ -21496,7 +21923,7 @@ mod x360_cache_conversion {
                 else {
                     continue;
                 };
-                out.insert((index, member, 0), blob.to_vec());
+                out.insert((index, member), blob.to_vec());
             }
         }
         out

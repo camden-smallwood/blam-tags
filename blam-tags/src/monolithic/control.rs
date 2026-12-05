@@ -301,3 +301,81 @@ fn read_tag_data(bytes: &[u8], at: usize) -> Result<(u32, FixupAddress), Control
 fn be_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TagFile;
+    use crate::fields::TagFieldData;
+
+    /// Halo 3's `hs_source_files_block`: a 32-byte name at 0, a `data` field
+    /// at 32, a block of 16-byte tag references at 52 (512 at most) and flags
+    /// at 64. Small, and it has one of every shape the walk handles.
+    fn source_file() -> TagFile {
+        TagFile::new(crate::test_kits::definition("halo3_mcc/scenario_hs_source_file.json")).unwrap()
+    }
+
+    fn address(tier: u32, offset: u32) -> [u8; 4] {
+        ((tier << 29) | offset).to_be_bytes()
+    }
+
+    /// A control image of one source file whose data sits in the primary
+    /// buffer and whose `count` references follow it in the control data.
+    fn control_image(count: u32, block_tier: u32) -> Vec<u8> {
+        let mut control = vec![0u8; 68];
+        control[..3].copy_from_slice(b"abc");
+        control[32..36].copy_from_slice(&4u32.to_be_bytes());
+        control[44..48].copy_from_slice(&address(2, 0));
+        control[52..56].copy_from_slice(&count.to_be_bytes());
+        control[56..60].copy_from_slice(&address(block_tier, 68));
+        control[64..68].copy_from_slice(&1u32.to_be_bytes());
+        control.resize(68 + 16 * count.min(4) as usize, 0);
+        control
+    }
+
+    #[test]
+    fn a_control_image_fills_the_scalars_data_and_block_of_its_struct() {
+        let mut tag = source_file();
+        let mut tally = ControlReadTally::default();
+        read_struct_into(&control_image(2, 1), b"(hi)", 0, &mut tag.root_mut(), &mut tally).unwrap();
+
+        let root = tag.root();
+        assert_eq!(root.read_string("name").as_deref(), Some("abc"));
+        assert_eq!(root.field("source").and_then(|field| field.as_data()), Some(&b"(hi)"[..]));
+        assert_eq!(root.field("external references").and_then(|field| field.as_block()).map(|block| block.len()), Some(2));
+        assert!(
+            matches!(root.field("flags").and_then(|field| field.value()), Some(TagFieldData::LongFlags { value: 1, .. })),
+            "the flags word is read big-endian"
+        );
+        assert_eq!((tally.structs, tally.block_elements, tally.data_bytes), (3, 2, 4));
+        // Each reference element's tag reference has no reading here, and says so.
+        assert_eq!(tally.skipped, 2);
+    }
+
+    #[test]
+    fn a_struct_past_the_end_of_its_buffer_is_out_of_range() {
+        let mut tag = source_file();
+        let error = read_struct_into(&[0u8; 40], &[], 0, &mut tag.root_mut(), &mut ControlReadTally::default())
+            .unwrap_err();
+        assert_eq!(error, ControlReadError::OutOfRange { at: 0, size: 68, available: 40 });
+    }
+
+    #[test]
+    fn a_block_in_a_buffer_the_walk_was_not_given_is_unreadable() {
+        let mut tag = source_file();
+        let error = read_struct_into(&control_image(1, 3), b"(hi)", 0, &mut tag.root_mut(), &mut ControlReadTally::default())
+            .unwrap_err();
+        assert_eq!(error, ControlReadError::UnreadableTier { tier: FixupTier::Secondary });
+    }
+
+    #[test]
+    fn a_block_counting_past_its_schema_limit_is_refused() {
+        let mut tag = source_file();
+        let error = read_struct_into(&control_image(513, 1), b"(hi)", 0, &mut tag.root_mut(), &mut ControlReadTally::default())
+            .unwrap_err();
+        assert!(
+            matches!(&error, ControlReadError::ImplausibleCount { field, count: 513 } if field == "external references"),
+            "{error:?}"
+        );
+    }
+}

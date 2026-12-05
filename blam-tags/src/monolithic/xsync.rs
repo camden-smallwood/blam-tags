@@ -430,6 +430,76 @@ mod tests {
         assert_eq!(read_fixups(&bytes, 0).len(), 0);
     }
 
+    fn chunk(signature: [u8; 4], content: &[u8]) -> Vec<u8> {
+        let mut out = signature.to_vec();
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(content.len() as u32).to_be_bytes());
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn fixup(block_offset: u32, address: u32) -> Vec<u8> {
+        [block_offset.to_be_bytes(), address.to_be_bytes()].concat()
+    }
+
+    /// A v3 payload: the 8-byte prefix, the header, then an `xsrc` holding
+    /// every leaf chunk the walk reads.
+    fn v3_payload() -> Vec<u8> {
+        let header: [u32; 9] = [0, 100, 128, 50, 0, 8, 2, 1, 0x2000_0004];
+        let mut payload = vec![0u8; 8];
+        for word in header {
+            payload.extend_from_slice(&word.to_be_bytes());
+        }
+        let control_fixups = [fixup(0, 0x2000_0010), fixup(6, 0x4000_0020)].concat();
+        let mut data = vec![0xEEu8; 8];
+        data.extend_from_slice(&[0x11; 4]); // past control_data_size
+        let inner = [
+            chunk(*b"ctrl", &control_fixups),
+            chunk(*b"data", &data),
+            chunk(*b"inus", &[0x5A; 16]),
+            chunk(*b"page", &fixup(12, 0x4000_0000)),
+            chunk(*b"opti", &[fixup(16, 0x6000_0000), fixup(20, 0x6000_0008)].concat()),
+            chunk(*b"zzzz", &[1, 2, 3]),
+        ]
+        .concat();
+        payload.extend_from_slice(&chunk(*b"xsrc", &inner));
+        payload
+    }
+
+    /// Each header pair is one region, its own offset with its own size: a
+    /// payload with distinct primary and secondary regions keeps them apart.
+    #[test]
+    fn a_v3_payload_reads_its_regions_and_every_leaf_chunk() {
+        let state = XSyncState::parse(&v3_payload(), 3).unwrap();
+        let header = state.header;
+        assert_eq!((header.cache_location_offset, header.cache_location_size), (0, 100));
+        assert_eq!((header.optional_location_offset, header.optional_location_size), (128, 50));
+        assert_eq!(header.control_data_size, 8);
+        assert_eq!(header.root_address, 0x2000_0004);
+        assert_eq!(state.version, 3);
+        assert_eq!(state.control_data, vec![0xEE; 8], "data is cut at control_data_size");
+        assert_eq!(state.control_fixups.len(), 2);
+        assert_eq!(state.interop_guids, vec![[0x5A; 16]]);
+        assert_eq!(state.pageable_fixups.len(), 1);
+        assert_eq!(state.pageable_fixups[0].address.tier(), FixupTier::Primary);
+        assert_eq!(state.optional_fixups.len(), 2);
+        assert_eq!(state.optional_fixups[1].address.tier(), FixupTier::Secondary);
+        assert_eq!(state.optional_fixups[1].address.offset(), 8);
+    }
+
+    /// A fixup lands big-endian at its offset; one whose word would run past
+    /// the control data is dropped rather than written out of bounds.
+    #[test]
+    fn control_fixups_patch_in_range_words_and_skip_the_rest() {
+        let state = XSyncState::parse(&v3_payload(), 3).unwrap();
+        let patched = state.apply_control_fixups();
+        assert_eq!(patched.len(), 8);
+        assert_eq!(&patched[..4], &0x2000_0010u32.to_be_bytes());
+        assert_eq!(&patched[4..], &[0xEE; 4], "the fixup at 6 runs past the data");
+        assert_eq!(FixupAddress(0x2000_0010).tier(), FixupTier::Control);
+        assert_eq!(FixupAddress(0x2000_0010).offset(), 0x10);
+    }
+
     /// Only the two versions with a known header parse.
     #[test]
     fn an_unknown_tgxc_version_is_refused_rather_than_read_as_v0() {

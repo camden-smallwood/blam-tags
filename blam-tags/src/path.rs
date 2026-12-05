@@ -704,26 +704,30 @@ mod tests {
         assert_eq!(parse_segment("angle:degrees"), (Some("angle"), "degrees", None, None));
     }
 
+    /// A Halo 2 kit tag (`relative` under the kit's tags folder, from
+    /// `BLAM_TEST_H2EK`) read through `halo2_mcc/<group>.json`, or `None`
+    /// with a note saying why it was skipped.
+    fn read_h2_kit_tag(relative: &str, group: &str) -> Option<crate::TagFile> {
+        let tags = crate::test_kits::kit_tags("BLAM_TEST_H2EK")?;
+        let tag_path = tags.join(relative);
+        let definition = crate::test_kits::definition(&format!("halo2_mcc/{group}.json"));
+        if !tag_path.exists() || !definition.exists() {
+            eprintln!("skipping: H2 {group} tag or definition not present");
+            return None;
+        }
+        let bytes = std::fs::read(&tag_path).unwrap();
+        let layout = crate::layout::TagLayout::from_json(&definition).unwrap();
+        Some(crate::classic::read_classic_tag_file(&bytes, layout).unwrap())
+    }
+
     /// Integration: `name#ordinal` positional resolution on a real H2 particle
     /// (two "Mapping" fields per struct — the reported bug). Needs the Halo 2
     /// kit (`BLAM_TEST_H2EK`, its root).
     #[test]
     fn positional_path_resolves_exact_field_h2_particle() {
-        use crate::classic::read_classic_tag_file;
-        use crate::layout::TagLayout;
-        let Some(kit) = std::env::var_os("BLAM_TEST_H2EK").map(std::path::PathBuf::from) else {
-            eprintln!("skipped: no BLAM_TEST_H2EK");
+        let Some(tag) = read_h2_kit_tag("effects/generic/smoke/steam.particle", "particle") else {
             return;
         };
-        let tag_path = kit.join("tags/effects/generic/smoke/steam.particle");
-        let def = &crate::test_kits::definition("halo2_mcc/particle.json");
-        if !tag_path.exists() || !std::path::Path::new(def).exists() {
-            eprintln!("skipping: H2 particle/definition not present");
-            return;
-        }
-        let bytes = std::fs::read(&tag_path).unwrap();
-        let layout = TagLayout::from_json(def).unwrap();
-        let tag = read_classic_tag_file(&bytes, layout).unwrap();
         let root = tag.root();
 
         let color = root.field("color").and_then(|f| f.as_struct()).unwrap();
@@ -786,21 +790,12 @@ mod tests {
     /// tags carry a duplicate somewhere.
     #[test]
     fn positional_path_resolves_a_real_duplicate_h2_contrail() {
-        use crate::classic::read_classic_tag_file;
-        use crate::layout::TagLayout;
-        let Some(kit) = std::env::var_os("BLAM_TEST_H2EK").map(std::path::PathBuf::from) else {
-            eprintln!("skipped: no BLAM_TEST_H2EK");
+        let Some(tag) = read_h2_kit_tag(
+            "effects/objects/weapons/rifle/sniper_rifle/sniper.contrail",
+            "contrail",
+        ) else {
             return;
         };
-        let tag_path = kit.join("tags/effects/objects/weapons/rifle/sniper_rifle/sniper.contrail");
-        let def = &crate::test_kits::definition("halo2_mcc/contrail.json");
-        if !tag_path.exists() || !std::path::Path::new(def).exists() {
-            eprintln!("skipping: H2 contrail/definition not present");
-            return;
-        }
-        let bytes = std::fs::read(&tag_path).unwrap();
-        let layout = TagLayout::from_json(def).unwrap();
-        let tag = read_classic_tag_file(&bytes, layout).unwrap();
         let root = tag.root();
 
         let ordinals: Vec<usize> = root

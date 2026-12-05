@@ -166,7 +166,7 @@ pub struct TagStructLayout {
 /// structs + blocks + fields into `aggregate_layout_count` records;
 /// v2/v3 split them into the modern separate tables, and v3 adds
 /// interop definitions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TagLayoutHeader {
     /// Index into [`TagLayout::block_layouts`] of the root (tag
     /// group) block. The tag's root `bdat` interprets its elements
