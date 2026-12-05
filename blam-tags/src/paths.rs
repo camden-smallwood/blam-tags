@@ -680,7 +680,8 @@ mod tests {
             (" .. \\x", Err(UnsafePath::ParentDirectory)),
             ("c:", Err(UnsafePath::Empty)),
             ("c:\\mcc\\a.jms", Ok("mcc/a.jms")),
-            ("x:y\\a.jms", Err(UnsafePath::InvalidCharacter)),
+            // A drive-relative path loses its drive like an absolute one.
+            ("x:y\\a.jms", Ok("y/a.jms")),
             ("\\\\server\\share\\a.jms", Ok("server/share/a.jms")),
             ("dir\\a.", Ok("dir/a")),
             ("données\\éclair.jms", Ok("données/éclair.jms")),

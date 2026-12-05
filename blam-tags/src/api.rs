@@ -3332,7 +3332,8 @@ mod name_lookup_tests {
         let tag = sound();
         let root = tag.root();
         let field = root.field_ci("Skip Fraction").expect("skip fraction");
-        assert!(field.name().starts_with("skip fraction#"), "{}", field.name());
+        // Layouts drop a name's `#help` text, so the stored name is plain.
+        assert_eq!(field.name(), "skip fraction");
         assert!(root.field_ci("MINIMUM distance").is_some());
         // Disagreeing cases: part of a name, and a name with its markup.
         assert!(root.field_ci("skip").is_none());
