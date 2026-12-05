@@ -617,6 +617,7 @@ fn with_no_kit_a_buildable_target_still_converts() {
     };
     let definitions = locate_definitions_root();
     let mut checked = 0usize;
+    let mut refused = Vec::new();
 
     for (group, fourcc) in [
         ("effect", "effe"),
@@ -641,16 +642,21 @@ fn with_no_kit_a_buildable_target_still_converts() {
             group_tag,
         )
         .unwrap();
-        let Ok(draft) = analyze(
+        let draft = match analyze(
             &source,
             "haloreach_mcc",
             "halo4_mcc",
             &definitions,
             None,
             &ConversionOptions::default(),
-        ) else {
-            eprintln!("skipping {group}: did not convert");
-            continue;
+        ) {
+            Ok(draft) => draft,
+            // The kit ships one, so the group is buildable: a refusal is the
+            // conversion under test failing.
+            Err(error) => {
+                refused.push(format!("{group} ({}): {error}", path.display()));
+                continue;
+            }
         };
         // No kit was offered, so nothing could have been started from.
         // And the schema's own root size, not whichever revision a kit tag had.
@@ -664,5 +670,6 @@ fn with_no_kit_a_buildable_target_still_converts() {
         );
         checked += 1;
     }
+    assert!(refused.is_empty(), "buildable groups refused with no kit: {refused:#?}");
     assert!(checked > 0, "no group was actually checked");
 }

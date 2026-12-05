@@ -271,6 +271,10 @@ fn a_reach_reference_to_a_contrail_system_lands_on_halo_4s_tracer_system() {
     let groups = GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
     let templates = NativeTemplateIndex::build(&h4, &groups);
     let mut checked = 0usize;
+    // A sample whose premise held but which the converter refused is the
+    // conversion under test failing: kept, so a converter that refuses them
+    // all fails here rather than skips.
+    let mut refused = Vec::new();
     for path in super::tags_with_extension(&reach, "effect").into_iter().take(400) {
         let Ok(source) = read_tag_for_conversion(
             &path,
@@ -288,15 +292,19 @@ fn a_reach_reference_to_a_contrail_system_lands_on_halo_4s_tracer_system() {
         if wanted.is_empty() {
             continue;
         }
-        let Ok(draft) = analyze(
+        let draft = match analyze(
             &source,
             "haloreach_mcc",
             "halo4_mcc",
             &definitions,
             Some(&templates),
             &ConversionOptions::default(),
-        ) else {
-            continue;
+        ) {
+            Ok(draft) => draft,
+            Err(error) => {
+                refused.push(format!("{}: {error}", path.display()));
+                continue;
+            }
         };
         let landed = references(&draft.tag);
         for tag_path in &wanted {
@@ -316,6 +324,10 @@ fn a_reach_reference_to_a_contrail_system_lands_on_halo_4s_tracer_system() {
         checked += 1;
         break;
     }
+    assert!(
+        checked > 0 || refused.is_empty(),
+        "every sampled effect that references a contrail_system was refused: {refused:#?}"
+    );
     if checked == 0 {
         eprintln!("skipping: no HREK effect in the sample references a contrail_system");
     }

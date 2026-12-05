@@ -259,22 +259,27 @@ fn a_360_animation_graph_arrives_with_its_animations() {
     }
     let step = (shared.len() / 25).max(1);
     let (mut converted, mut animations, mut matching) = (0usize, 0usize, 0usize);
+    let mut refused = Vec::new();
     for (entry, path) in shared.iter().step_by(step).take(25) {
         let (Ok(source), Ok(kit)) = (cache.read_tag(entry), TagFile::read(path)) else {
             continue;
         };
-        let Ok(draft) = analyze(
+        let draft = match analyze(
             &source,
             "haloreach_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
             &ConversionOptions::default(),
-        ) else {
+        ) {
+            Ok(draft) => draft,
             // A graph can still refuse for reasons of its own -- the two
             // profiles disagree about some animation flags -- and that is a
-            // different test's business.
-            continue;
+            // different test's business, unless every one of them does.
+            Err(error) => {
+                refused.push(format!("{}: {error}", entry.name));
+                continue;
+            }
         };
         converted += 1;
         let ours = inline_animation_clips(&draft.tag);
@@ -311,6 +316,7 @@ fn a_360_animation_graph_arrives_with_its_animations() {
             }
         }
     }
+    assert!(converted > 0 || refused.is_empty(), "every sampled animation graph was refused: {refused:#?}");
     if converted == 0 {
         eprintln!("skipping: no shared animation graph converted");
         return;
@@ -580,19 +586,26 @@ fn a_360_bitmap_arrives_with_the_kits_own_pixels() {
     let step = (shared.len() / 200).max(1);
     let (mut comparable, mut exact) = (0usize, 0usize);
     let mut misses: Vec<String> = Vec::new();
+    // A refusal is the conversion under test failing, not a bitmap that is
+    // not comparable.
+    let mut refused = Vec::new();
     for (entry, path) in shared.iter().step_by(step).take(200) {
         let (Ok(source), Ok(stock)) = (cache.read_tag(entry), TagFile::read(path)) else {
             continue;
         };
-        let Ok(draft) = analyze(
+        let draft = match analyze(
             &source,
             "haloreach_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
             &ConversionOptions::default(),
-        ) else {
-            continue;
+        ) {
+            Ok(draft) => draft,
+            Err(error) => {
+                refused.push(format!("{}: {error}", entry.name));
+                continue;
+            }
         };
         if describe(&draft.tag) != describe(&stock) {
             continue;
@@ -616,6 +629,7 @@ fn a_360_bitmap_arrives_with_the_kits_own_pixels() {
             misses.push(entry.name.clone());
         }
     }
+    assert!(comparable > 0 || refused.is_empty(), "every sampled bitmap was refused: {refused:#?}");
     if comparable < 20 {
         eprintln!("skipping: only {comparable} bitmap(s) were comparable");
         return;
@@ -1453,10 +1467,9 @@ fn a_360_bsp_arrives_described_as_uncompiled() {
         &ConversionOptions::default(),
     ) {
         Ok(draft) => draft,
-        Err(why) => {
-            eprintln!("skipping: {} would not convert: {why}", entry.name);
-            return;
-        }
+        // The premise held (the build has a readable BSP), so a refusal is
+        // the conversion under test failing.
+        Err(why) => panic!("{} would not convert: {why}", entry.name),
     };
     let root = draft.tag.root();
     if let Some(TagFieldData::LongFlags { names, .. }) = root

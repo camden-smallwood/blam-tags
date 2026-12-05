@@ -572,6 +572,10 @@ fn a_conversion_with_no_target_kit_still_seeds_the_material() {
     };
 
     let mut checked = 0usize;
+    // A sample whose premise held but which the converter refused is the
+    // conversion under test failing: kept, so a converter that refuses them
+    // all fails here rather than skips.
+    let mut refused = Vec::new();
     for path in tags_with_extension(&reach, "particle").into_iter().take(60) {
         let Ok(source) =
             read_tag_for_conversion(&path, Some("haloreach_mcc"), Some(&definitions), group_tag)
@@ -585,15 +589,19 @@ fn a_conversion_with_no_target_kit_still_seeds_the_material() {
         else {
             continue;
         };
-        let Ok(draft) = analyze(
+        let draft = match analyze(
             &source,
             "haloreach_mcc",
             "halo4_mcc",
             &definitions,
             None,
             &ConversionOptions::default(),
-        ) else {
-            continue;
+        ) {
+            Ok(draft) => draft,
+            Err(error) => {
+                refused.push(format!("{}: {error}", path.display()));
+                continue;
+            }
         };
         // The no-kit path: with no template index there is no template.
         let material = bitmaps(&draft.tag, "actual material?", "material parameters");
@@ -607,6 +615,10 @@ fn a_conversion_with_no_target_kit_still_seeds_the_material() {
         checked += 1;
         break;
     }
+    assert!(
+        checked > 0 || refused.is_empty(),
+        "every sampled particle that names a base map was refused: {refused:#?}"
+    );
     if checked == 0 {
         eprintln!("skipping: no HREK particle in the sample names a base map");
     }
@@ -780,6 +792,10 @@ fn seeding_does_not_touch_a_material_that_already_has_parameters() {
     };
 
     let mut checked = 0usize;
+    // A sample whose premise held but which the converter refused is the
+    // conversion under test failing: kept, so a converter that refuses them
+    // all fails here rather than skips.
+    let mut refused = Vec::new();
     for path in tags_with_extension(&h4, "particle").into_iter().take(200) {
         let Ok(source) =
             read_tag_for_conversion(&path, Some("halo4_mcc"), Some(&definitions), group_tag)
@@ -790,15 +806,19 @@ fn seeding_does_not_touch_a_material_that_already_has_parameters() {
         if before.is_empty() {
             continue;
         }
-        let Ok(draft) = analyze(
+        let draft = match analyze(
             &source,
             "halo4_mcc",
             "halo2amp_mcc",
             &definitions,
             Some(&templates),
             &ConversionOptions::default(),
-        ) else {
-            continue;
+        ) {
+            Ok(draft) => draft,
+            Err(error) => {
+                refused.push(format!("{}: {error}", path.display()));
+                continue;
+            }
         };
         assert_eq!(
             names(&draft.tag),
@@ -809,6 +829,10 @@ fn seeding_does_not_touch_a_material_that_already_has_parameters() {
         checked += 1;
         break;
     }
+    assert!(
+        checked > 0 || refused.is_empty(),
+        "every sampled particle that carries material parameters was refused: {refused:#?}"
+    );
     if checked == 0 {
         eprintln!("skipping: no H4EK particle in the sample carries material parameters");
     }
