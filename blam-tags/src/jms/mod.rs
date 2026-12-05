@@ -58,9 +58,9 @@ pub(crate) use nodes::{xform_dir, xform_point};
 #[cfg(feature = "iostore")]
 use nodes::ce_reorient_rest;
 use nodes::{
-    chain_local_to_world, derive_child_sibling, overlay_skeleton, parent_relative_node,
-    read_nodes, read_phmo_nodes,
+    chain_local_to_world, overlay_skeleton, parent_relative_node, read_nodes, read_phmo_nodes,
 };
+pub use nodes::{single_root, TwoRoots};
 pub(crate) use render::read_h2_vertex;
 #[cfg(feature = "iostore")]
 pub use ue::ue_bind_world;

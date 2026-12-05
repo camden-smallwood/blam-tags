@@ -42,6 +42,7 @@ use std::path::Path;
 use crate::ass::{AssFile, AssObjectPayload};
 use crate::math::{RealOrientation, RealPoint2d, RealPoint3d, RealVector3d};
 use crate::render_import::QuantizeBounds;
+use crate::shader_collections::{NoShaders, ShaderResolver, ShaderTag};
 use crate::tag_writer::{block_limit, try_set, try_set_index_run, try_set_option};
 use crate::{TagFieldData, TagFile};
 
@@ -264,11 +265,25 @@ pub fn structure_bsp_from_ass(ass: &AssFile, schema: &Path) -> R<(TagFile, SbspR
     structure_bsp_from_ass_with(ass, schema, SbspOptions::default())
 }
 
-/// Build a `scenario_structure_bsp`, choosing what else to write.
+/// Build a `scenario_structure_bsp`, choosing what else to write. No
+/// shader is resolved ([`NoShaders`]): every material is written as
+/// `shaders\invalid` and reported; [`structure_bsp_from_ass_resolving`]
+/// takes a resolver.
 pub fn structure_bsp_from_ass_with(
     ass: &AssFile,
     schema: &Path,
     opts: SbspOptions,
+) -> R<(TagFile, SbspReport)> {
+    structure_bsp_from_ass_resolving(ass, schema, opts, &NoShaders)
+}
+
+/// Build a `scenario_structure_bsp`, resolving each material's shader as
+/// tool does through `shaders` (a kit's [`crate::shader_collections::ShaderCollections`]).
+pub fn structure_bsp_from_ass_resolving(
+    ass: &AssFile,
+    schema: &Path,
+    opts: SbspOptions,
+    shaders: &dyn ShaderResolver,
 ) -> R<(TagFile, SbspReport)> {
     let mut report = SbspReport::default();
     let mut tag = TagFile::new(schema).map_err(|e| {
@@ -435,8 +450,9 @@ pub fn structure_bsp_from_ass_with(
     // `add_element` does not enforce a block's limit, so the blocks a
     // scene sizes are checked against the schema before anything is
     // written past what the game reads.
+    let materials = plan_materials(ass, shaders, &mut report);
     for (block, count) in [
-        ("materials", ass.materials.len()),
+        ("materials", materials.entries.len()),
         ("render geometry/meshes", meshes.len()),
         ("clusters", clusters.len()),
     ] {
@@ -446,9 +462,9 @@ pub fn structure_bsp_from_ass_with(
             return Err(SbspError::TooMany { block, count, max });
         }
     }
-    write_materials(&mut tag, ass, &mut report)?;
+    write_materials(&mut tag, &materials, &mut report)?;
     write_world_bounds(&mut tag, &clusters)?;
-    write_render_geometry(&mut tag, &meshes, definitions.len(), max_vertices, &mut report)?;
+    write_render_geometry(&mut tag, &meshes, &materials.remap, definitions.len(), max_vertices, &mut report)?;
     write_clusters(&mut tag, &clusters, &mut report)?;
     // A sealed world, from whatever the scene offers.
     //
@@ -494,7 +510,7 @@ pub fn structure_bsp_from_ass_with(
     }
     let world = world_box(&clusters, &collision, &portal_rings);
     let sealed =
-        write_structure_collision(&mut tag, collision_source, &portal_rings, world, &mut report)?;
+        write_structure_collision(&mut tag, collision_source, &materials.remap, &portal_rings, world, &mut report)?;
     if !portal_rings.is_empty() {
         write_portal_block(&mut tag, &portal_rings, &mut report)?;
     }
@@ -600,6 +616,7 @@ fn weld_collision_soup(
 fn write_structure_collision(
     tag: &mut TagFile,
     meshes: &[(&[crate::ass::AssVertex], &Vec<crate::ass::AssTriangle>)],
+    material_remap: &[i32],
     portals: &[Vec<RealPoint3d>],
     world: [[f32; 2]; 3],
     report: &mut SbspReport,
@@ -626,8 +643,8 @@ fn write_structure_collision(
             tris.push((
                 [t.v[0] + base, t.v[1] + base, t.v[2] + base],
                 // No material (-1) stays none rather than taking material 0's
-                // shader and physics.
-                i16::try_from(t.material).unwrap_or(-1),
+                // shader and physics; nor does one tool writes no entry for.
+                i16::try_from(remap_material(material_remap, t.material)).unwrap_or(-1),
             ));
         }
     }
@@ -2048,20 +2065,143 @@ fn with_raw_items<T>(
     })
 }
 
-fn write_materials(tag: &mut TagFile, ass: &AssFile, report: &mut SbspReport) -> R<()> {
+/// H3 tool's connected-geometry material types, by type index
+/// (`off_141598210`): a material name's `+type` token.
+const MATERIAL_TYPES: [&str; 11] = [
+    "UNUSED",
+    "sky",
+    "portal",
+    "weatherpoly",
+    "seamsealer",
+    "media",
+    "unused",
+    "seam:",
+    "soft_ceiling:",
+    "soft_kill:",
+    "slip_surface:",
+];
+
+/// The `+seam:` type, the one type besides none that gets an sbsp material.
+const MATERIAL_TYPE_SEAM: usize = 7;
+
+/// The characters H3 tool reads as material flags at either end of a name
+/// (`sub_14010FDA0`, the table at `0x140FBA568`).
+const MATERIAL_FLAG_CHARACTERS: &str = "%#?!@*$^-&=.;)><|~({['";
+
+/// A material name's `+type`, as H3 tool's `sub_1401108D0` parses it: the
+/// first `+` anywhere in the name, then the first table entry the text
+/// after it starts with, case and all. Entries up to `+unused` must end at
+/// a non-letter; the `name:` ones need not. Returns the type index (0 for
+/// none), the name with the token blanked as tool blanks it, and the
+/// unknown token when nothing matched (tool reports "didn't understand
+/// material type" and treats it as none).
+fn material_type(name: &str) -> (usize, String, Option<String>) {
+    let Some(plus) = name.find('+') else { return (0, name.to_owned(), None) };
+    let rest = &name[plus + 1..];
+    if rest.is_empty() {
+        return (0, name.to_owned(), None);
+    }
+    let blank = |len: usize| {
+        let end = (plus + len).min(name.len());
+        format!("{}{}{}", &name[..plus], " ".repeat(end - plus), &name[end..])
+    };
+    for (index, entry) in MATERIAL_TYPES.iter().enumerate() {
+        let whole_word = !rest[entry.len().min(rest.len())..].starts_with(|c: char| c.is_ascii_alphabetic());
+        if rest.starts_with(entry) && ((MATERIAL_TYPE_SEAM..=10).contains(&index) || whole_word) {
+            return (index, blank(entry.len() + 1), None);
+        }
+    }
+    let word = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+    (0, blank(word + 1), Some(format!("+{}", &rest[..word])))
+}
+
+/// The shader name a material resolves by: its name without its `+type`
+/// token or the flag characters at either end.
+fn material_shader_name(blanked: &str) -> String {
+    let flag = |c: char| MATERIAL_FLAG_CHARACTERS.contains(c) || c.is_whitespace();
+    blanked.trim_matches(flag).to_owned()
+}
+
+/// The sbsp `materials` block a scene gets, and each ASS material's entry
+/// in it (`-1` for none).
+struct MaterialPlan {
+    entries: Vec<ShaderTag>,
+    remap: Vec<i32>,
+}
+
+/// An ASS material index's sbsp material, `-1` for none or out of range.
+fn remap_material(remap: &[i32], material: i32) -> i32 {
+    usize::try_from(material).ok().and_then(|m| remap.get(m)).copied().unwrap_or(-1)
+}
+
+/// Which ASS materials get an sbsp `materials` entry, as H3 MCC tool's
+/// `sub_140185020` (structure_builder.cpp:654) decides: only a material of
+/// no type or `+seam:` does; `+sky`, `+portal`, `+weatherpoly`,
+/// `+seamsealer`, `+media`, `+soft_ceiling:`, `+soft_kill:` and
+/// `+slip_surface:` get none and their triangles' index is -1. `@` and the
+/// other flag characters change no type, so `@collision_only` keeps its
+/// entry. Entries are merged by resolved shader; one tool cannot find is
+/// `rmsh shaders\invalid` (`sub_140119360`) and reported.
+///
+/// Tool's entry test also needs bit `0x8000` of the material's flags,
+/// which is not traced here; every typed-as-kept material is written.
+fn plan_materials(ass: &AssFile, shaders: &dyn ShaderResolver, report: &mut SbspReport) -> MaterialPlan {
+    let mut plan = MaterialPlan { entries: Vec::new(), remap: Vec::with_capacity(ass.materials.len()) };
+    let mut skipped: Vec<&str> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    for m in &ass.materials {
+        let (kind, blanked, unknown) = material_type(&m.name);
+        if let Some(token) = unknown {
+            report.not_written.push(format!(
+                "material '{}': unknown material type '{token}', read as none, as tool does",
+                m.name
+            ));
+        }
+        if kind != 0 && kind != MATERIAL_TYPE_SEAM {
+            skipped.push(&m.name);
+            plan.remap.push(-1);
+            continue;
+        }
+        let shader_name = material_shader_name(&blanked);
+        let shader = shaders.resolve(&shader_name).unwrap_or_else(|| {
+            unresolved.push(shader_name);
+            ShaderTag::invalid()
+        });
+        let index = match plan.entries.iter().position(|e| *e == shader) {
+            Some(i) => i,
+            None => {
+                plan.entries.push(shader);
+                plan.entries.len() - 1
+            }
+        };
+        plan.remap.push(index as i32);
+    }
+    if !skipped.is_empty() {
+        report.not_written.push(format!(
+            "materials of a type tool gives no sbsp material ({}): their triangles name none",
+            skipped.join(", ")
+        ));
+    }
+    if !unresolved.is_empty() {
+        report.not_written.push(format!(
+            "material render methods: unable to find shader ({}) anywhere, so they are shaders\\invalid",
+            unresolved.join(", ")
+        ));
+    }
+    plan
+}
+
+fn write_materials(tag: &mut TagFile, plan: &MaterialPlan, report: &mut SbspReport) -> R<()> {
     let mut root = tag.root_mut();
     with_block(&mut root, "materials", |block| {
-        for m in &ass.materials {
+        for shader in &plan.entries {
             let i = block.add_element();
             let mut e = block.element_mut(i).expect("just added");
-            // The shader path. An ASS carries the material's *name*, not
-            // the tag path it resolves to, so this is the name as given;
-            // resolving it against the shader tree is the caller's job.
             crate::tag_writer::set_required(
                 &mut e,
                 "render method",
                 TagFieldData::TagReference(crate::fields::TagReferenceData {
-                    group_tag_and_name: Some((u32::from_be_bytes(*b"rm  "), m.name.clone())),
+                    group_tag_and_name: Some((shader.group_tag, shader.path.clone())),
                 }),
             )?;
             try_set(&mut e, "imported material index", TagFieldData::LongInteger(-1));
@@ -2069,15 +2209,7 @@ fn write_materials(tag: &mut TagFile, ass: &AssFile, report: &mut SbspReport) ->
         }
         Ok(())
     })?;
-    report.materials = ass.materials.len();
-    if !ass.materials.is_empty() {
-        let names: Vec<&str> = ass.materials.iter().map(|m| m.name.as_str()).collect();
-        report.not_written.push(format!(
-            "resolved material render methods: each is the ASS material name as written ({}), \
-             not a shader tag path",
-            names.join(", ")
-        ));
-    }
+    report.materials = plan.entries.len();
     Ok(())
 }
 
@@ -2353,21 +2485,24 @@ fn definitions_first<'a>(
 fn write_render_geometry(
     tag: &mut TagFile,
     meshes: &[MeshRef<'_>],
+    material_remap: &[i32],
     definitions: usize,
     max_vertices: usize,
     report: &mut SbspReport,
 ) -> R<()> {
     for (position, m) in meshes.iter().enumerate() {
         let (object, verts, tris) = (m.object, m.verts, m.tris);
-        // Triangles are grouped by material into parts, in first-use
-        // order, so each part owns one contiguous index run.
+        // Triangles are grouped by the sbsp material they draw with into
+        // parts, in first-use order, so each part owns one contiguous index
+        // run.
         let mut order: Vec<i32> = Vec::new();
         let mut by_material: std::collections::BTreeMap<i32, Vec<[u32; 3]>> = Default::default();
         for t in tris.iter() {
-            if !by_material.contains_key(&t.material) {
-                order.push(t.material);
+            let material = remap_material(material_remap, t.material);
+            if !by_material.contains_key(&material) {
+                order.push(material);
             }
-            by_material.entry(t.material).or_default().push(t.v);
+            by_material.entry(material).or_default().push(t.v);
         }
 
         let mut indices: Vec<u32> = Vec::new();
@@ -2586,7 +2721,11 @@ fn write_clusters(
 
 #[cfg(test)]
 mod split_tests {
-    use super::{structure_bsp_from_ass, MAX_TRIANGLES_PER_MESH};
+    use super::{
+        material_shader_name, material_type, plan_materials, structure_bsp_from_ass,
+        structure_bsp_from_ass_resolving, SbspOptions, SbspReport, MATERIAL_TYPE_SEAM, MAX_TRIANGLES_PER_MESH,
+    };
+    use crate::shader_collections::{ShaderResolver, ShaderTag};
     use crate::ass::{AssFile, AssMaterial, AssObject, AssObjectPayload, AssTriangle, AssVertex};
     use crate::math::{RealPoint3d, RealRgbColor, RealVector3d};
     use std::path::Path;
@@ -2666,8 +2805,8 @@ mod split_tests {
         ass
     }
 
-    /// The material render methods are names, not tag paths, and the report
-    /// says so rather than leaving them to look resolved.
+    /// A material no shader resolves for is `shaders\invalid`, and the
+    /// report names it rather than leaving it to look resolved.
     #[test]
     fn unresolved_material_names_are_reported() {
         let (_, report) = structure_bsp_from_ass(
@@ -2680,6 +2819,66 @@ mod split_tests {
             "{:?}",
             report.not_written
         );
+    }
+
+    /// The `+type` table as H3 tool reads it: `+` anywhere, whole words
+    /// for the plain types, a bare prefix for the `name:` ones, and an
+    /// unknown word read as none.
+    #[test]
+    fn a_material_type_is_read_as_tool_reads_it() {
+        assert_eq!(material_type("rock").0, 0);
+        assert_eq!(material_type("+sky").0, 1);
+        assert_eq!(material_type("blah +portal").0, 2);
+        assert_eq!(material_type("+weatherpoly").0, 3);
+        assert_eq!(material_type("+seam:bridge rock").0, MATERIAL_TYPE_SEAM);
+        assert_eq!(material_type("+soft_kill:pit").0, 9);
+        assert_eq!(material_type("+Sky").0, 0, "case and all");
+        let (kind, blanked, unknown) = material_type("+weather");
+        assert_eq!((kind, unknown.as_deref()), (0, Some("+weather")));
+        assert_eq!(blanked.trim(), "");
+        assert_eq!(material_shader_name(&material_type("@collision_only").1), "collision_only");
+        assert_eq!(material_shader_name("%rock!"), "rock");
+    }
+
+    struct Kit;
+    impl ShaderResolver for Kit {
+        fn resolve(&self, name: &str) -> Option<ShaderTag> {
+            (name == "rock" || name == "collision_only")
+                .then(|| ShaderTag { group_tag: u32::from_be_bytes(*b"rmsh"), path: format!(r"levels\shared\shaders\{name}") })
+        }
+    }
+
+    fn material(name: &str) -> AssMaterial {
+        AssMaterial { name: name.into(), material_name: String::new(), bm_strings: Vec::new() }
+    }
+
+    /// Typed materials get no entry (-1), `@collision_only` keeps one,
+    /// two names for one shader share an entry, and a miss is
+    /// `shaders\invalid`, reported.
+    #[test]
+    fn materials_tool_skips_are_minus_one_and_duplicates_merge() {
+        let mut ass = one_quad();
+        ass.materials = ["rock", "+sky", "%rock", "@collision_only", "+portal", "missing", "+seamsealer"]
+            .into_iter()
+            .map(material)
+            .collect();
+        let mut report = SbspReport::default();
+        let plan = plan_materials(&ass, &Kit, &mut report);
+        assert_eq!(plan.remap, vec![0, -1, 0, 1, -1, 2, -1]);
+        assert_eq!(plan.entries[2], ShaderTag::invalid());
+        assert_eq!(plan.entries[0].path, r"levels\shared\shaders\rock");
+        assert!(report.not_written.iter().any(|l| l.contains("missing")), "{:?}", report.not_written);
+
+        let (tag, report) = structure_bsp_from_ass_resolving(
+            &ass,
+            Path::new("../definitions/halo3_mcc/scenario_structure_bsp.json"),
+            SbspOptions::default(),
+            &Kit,
+        )
+        .expect("the quad imports");
+        assert_eq!(report.materials, 3);
+        let written = tag.root().field("materials").and_then(|f| f.as_block()).map(|b| b.len());
+        assert_eq!(written, Some(3));
     }
 
     /// A structure vertex gets a tangent frame and keeps its colour, rather

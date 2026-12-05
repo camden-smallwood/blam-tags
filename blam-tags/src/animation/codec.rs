@@ -1313,20 +1313,9 @@ fn read_curve_rotation_node(c: &mut Cursor<'_>, frames: usize, revised: bool) ->
             }
             let span = (next_kf.saturating_sub(current_kf) as f32).max(1.0);
             let t = (frame_index.saturating_sub(current_kf) as f32) / span;
-            let tan1 = curve_tangent_quat(
-                ((tangent_bytes[0] >> 4) as i32) - 7,
-                ((tangent_bytes[1] >> 4) as i32) - 7,
-                ((tangent_bytes[2] >> 4) as i32) - 7,
-                ((tangent_bytes[3] >> 4) as i32) - 7,
-                p1, p2,
-            );
-            let tan2 = curve_tangent_quat(
-                ((tangent_bytes[0] & 0x0F) as i32) - 7,
-                ((tangent_bytes[1] & 0x0F) as i32) - 7,
-                ((tangent_bytes[2] & 0x0F) as i32) - 7,
-                ((tangent_bytes[3] & 0x0F) as i32) - 7,
-                p1, p2,
-            );
+            let (out_tangent, in_tangent) = nibble_tangents(tangent_bytes);
+            let tan1 = curve_tangent_quat(out_tangent, p1, p2);
+            let tan2 = curve_tangent_quat(in_tangent, p1, p2);
             curve_position_quat(t, tan1, tan2, p1, p2)
         };
         out.push(q);
@@ -1386,18 +1375,9 @@ fn read_curve_translation_node(c: &mut Cursor<'_>, frames: usize) -> Result<Vec<
             }
             let span = (next_kf.saturating_sub(current_kf) as f32).max(1.0);
             let t = (frame_index.saturating_sub(current_kf) as f32) / span;
-            let tan1 = curve_tangent_vec(
-                ((tangent_bytes[0] >> 4) as i32) - 7,
-                ((tangent_bytes[1] >> 4) as i32) - 7,
-                ((tangent_bytes[2] >> 4) as i32) - 7,
-                p1, p2,
-            );
-            let tan2 = curve_tangent_vec(
-                ((tangent_bytes[0] & 0x0F) as i32) - 7,
-                ((tangent_bytes[1] & 0x0F) as i32) - 7,
-                ((tangent_bytes[2] & 0x0F) as i32) - 7,
-                p1, p2,
-            );
+            let (out_tangent, in_tangent) = nibble_tangents(tangent_bytes);
+            let tan1 = curve_tangent_vec(out_tangent, p1, p2);
+            let tan2 = curve_tangent_vec(in_tangent, p1, p2);
             curve_position_vec(t, tan1, tan2, p1, p2)
         };
         out.push(RealPoint3d {
@@ -1449,8 +1429,9 @@ fn read_curve_scale_node(c: &mut Cursor<'_>, frames: usize) -> Result<Vec<f32>, 
             }
             let span = (next_kf.saturating_sub(current_kf) as f32).max(1.0);
             let t = (frame_index.saturating_sub(current_kf) as f32) / span;
-            let tan1 = curve_tangent_scalar(((tangent_byte >> 4) as i32) - 7, p1, p2);
-            let tan2 = curve_tangent_scalar(((tangent_byte & 0x0F) as i32) - 7, p1, p2);
+            let ([out_tangent], [in_tangent]) = nibble_tangents([tangent_byte]);
+            let tan1 = curve_tangent_scalar(out_tangent, p1, p2);
+            let tan2 = curve_tangent_scalar(in_tangent, p1, p2);
             curve_position_scalar(t, tan1, tan2, p1, p2)
         };
         out.push(v * scale + offset);
@@ -1522,7 +1503,15 @@ fn curve_tangent_scalar(tangent_signed: i32, p1: f32, p2: f32) -> f32 {
     t.abs() * (t * 0.3) + (p2 - p1)
 }
 
-fn curve_tangent_quat(it: i32, jt: i32, kt: i32, wt: i32, p1: RealQuaternion, p2: RealQuaternion) -> RealQuaternion {
+/// A curve segment's tangent bytes as the two signed tangents each
+/// component carries: the high nibble the first, the low nibble the second,
+/// each `0..=15` read as `-7..=8`. Shared by the rotation, translation and
+/// scale curve readers.
+fn nibble_tangents<const N: usize>(bytes: [u8; N]) -> ([i32; N], [i32; N]) {
+    (bytes.map(|b| i32::from(b >> 4) - 7), bytes.map(|b| i32::from(b & 0x0F) - 7))
+}
+
+fn curve_tangent_quat([it, jt, kt, wt]: [i32; 4], p1: RealQuaternion, p2: RealQuaternion) -> RealQuaternion {
     RealQuaternion {
         i: curve_tangent_scalar(it, p1.i, p2.i),
         j: curve_tangent_scalar(jt, p1.j, p2.j),
@@ -1531,7 +1520,7 @@ fn curve_tangent_quat(it: i32, jt: i32, kt: i32, wt: i32, p1: RealQuaternion, p2
     }
 }
 
-fn curve_tangent_vec(xt: i32, yt: i32, zt: i32, p1: RealPoint3d, p2: RealPoint3d) -> RealVector3d {
+fn curve_tangent_vec([xt, yt, zt]: [i32; 3], p1: RealPoint3d, p2: RealPoint3d) -> RealVector3d {
     RealVector3d {
         i: curve_tangent_scalar(xt, p1.x, p2.x),
         j: curve_tangent_scalar(yt, p1.y, p2.y),
@@ -1608,6 +1597,13 @@ fn f32_le(blob: &[u8], off: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tangent byte's high nibble is the first tangent and its low nibble
+    /// the second, each read as `-7..=8`.
+    #[test]
+    fn tangent_nibbles_split_high_then_low() {
+        assert_eq!(nibble_tangents([0x0F, 0x70, 0x87]), ([-7, 0, 1], [8, -7, 0]));
+    }
 
     #[test]
     fn a_stream_that_fails_to_decode_is_not_reported_as_unsupported() {

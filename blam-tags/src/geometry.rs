@@ -285,9 +285,18 @@ pub fn read_compression_bounds_at_path(
     let ci = ci_block.element(index).unwrap();
     let mut pos_compressed = true;
     let mut uv_compressed = true;
-    if let Some(TagFieldData::WordFlags { value, .. }) = ci.field("compression flags").and_then(|f| f.value()) {
-        pos_compressed = (value & 0x0001) != 0;
-        uv_compressed = (value & 0x0002) != 0;
+    // By option name (every gen3 schema names bits 0 and 1 `compressed
+    // position` and `compressed texcoord`), with the bit as a fallback for a
+    // schema whose flags carry no names or that stores them as an integer.
+    if let Some(flags) = ci.field("compression flags") {
+        let raw = flags.flag_bits().or_else(|| flags.value().and_then(|v| v.int_any()).map(|v| v as u64));
+        let set = |name: &str, bit: u64| flags.flag(name).map(|f| f.is_set()).or_else(|| raw.map(|v| v & bit != 0));
+        if let Some(on) = set("compressed position", 0x1) {
+            pos_compressed = on;
+        }
+        if let Some(on) = set("compressed texcoord", 0x2) {
+            uv_compressed = on;
+        }
     }
     // Six floats packed as the sequential tuple
     // `[xmin, xmax, ymin, ymax, zmin, zmax]` across two

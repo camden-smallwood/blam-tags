@@ -299,6 +299,25 @@ pub struct AssFile {
 }
 
 impl AssFile {
+    /// A scene with the header `(tool, tool version, user)` and no
+    /// machine name.
+    fn with_header(
+        (tool, tool_version, user): (&str, &str, &str),
+        materials: Vec<AssMaterial>,
+        objects: Vec<AssObject>,
+        instances: Vec<AssInstance>,
+    ) -> Self {
+        Self {
+            header_tool: tool.to_owned(),
+            header_tool_version: tool_version.to_owned(),
+            header_user: user.to_owned(),
+            header_machine: String::new(),
+            materials,
+            objects,
+            instances,
+        }
+    }
+
     /// Walk a parsed `scenario_structure_bsp` tag and reconstruct an
     /// ASS scene. Returns a complete `AssFile` ready for [`Self::write`]
     /// — call [`Self::add_lights_from_stli`] afterwards to layer in
@@ -453,7 +472,7 @@ impl AssFile {
             // content because Maya/Max materializes shared meshes
             // as instances pointing at one underlying mesh.
             let mut def_object_index: Vec<Option<i32>> = vec![None; defs.len()];
-            let mut content_to_object_index: std::collections::HashMap<Vec<u8>, i32> = std::collections::HashMap::new();
+            let mut content_to_object_index: HashMap<Vec<u8>, i32> = HashMap::new();
             // Collision-sourced definition meshes carry the
             // `@collision_only` marker material, same as the structure
             // collision BSP below, so Tool.exe re-extracts them into
@@ -517,15 +536,7 @@ impl AssFile {
                     )?
                 };
                 if object.vertices_len() == 0 { continue; }
-                let key = object_content_key(&object);
-                if let Some(&existing) = content_to_object_index.get(&key) {
-                    def_object_index[di] = Some(existing);
-                } else {
-                    let idx = objects.len() as i32;
-                    content_to_object_index.insert(key, idx);
-                    def_object_index[di] = Some(idx);
-                    objects.push(object);
-                }
+                def_object_index[di] = Some(dedupe_insert(&mut content_to_object_index, &mut objects, object));
             }
 
             // Now walk placements; emit one INSTANCE per placement
@@ -627,15 +638,7 @@ impl AssFile {
             }
         }
 
-        Ok(Self {
-            header_tool: "blam-tags".to_owned(),
-            header_tool_version: "0.1".to_owned(),
-            header_user: "blam-tag-shell".to_owned(),
-            header_machine: String::new(),
-            materials,
-            objects,
-            instances,
-        })
+        Ok(Self::with_header(("blam-tags", "0.1", "blam-tag-shell"), materials, objects, instances))
     }
 
     /// Reconstruct an ASS scene from a Halo 2 `scenario_structure_bsp`.
@@ -698,15 +701,7 @@ impl AssFile {
                 else { continue };
                 let object = build_h2_section_object(&section, materials_count);
                 if object.vertices_len() == 0 { continue; }
-                let key = object_content_key(&object);
-                if let Some(&existing) = content_to_object_index.get(&key) {
-                    def_object_index[di] = Some(existing);
-                } else {
-                    let idx = objects.len() as i32;
-                    content_to_object_index.insert(key, idx);
-                    def_object_index[di] = Some(idx);
-                    objects.push(object);
-                }
+                def_object_index[di] = Some(dedupe_insert(&mut content_to_object_index, &mut objects, object));
             }
             for ii in 0..inst_block.len() {
                 let inst = inst_block.element(ii).unwrap();
@@ -773,15 +768,7 @@ impl AssFile {
             }
         }
 
-        Ok(Self {
-            header_tool: "blam-tags".to_owned(),
-            header_tool_version: "0.1".to_owned(),
-            header_user: "blam-tag-shell".to_owned(),
-            header_machine: String::new(),
-            materials,
-            objects,
-            instances,
-        })
+        Ok(Self::with_header(("blam-tags", "0.1", "blam-tag-shell"), materials, objects, instances))
     }
 
     /// Walk a parsed `render_model` tag and reconstruct an ASS scene
@@ -1107,15 +1094,7 @@ impl AssFile {
             }
         }
 
-        Ok(Self {
-            header_tool: "MAX".to_owned(),
-            header_tool_version: "8.0".to_owned(),
-            header_user: "blam-tags".to_owned(),
-            header_machine: String::new(),
-            materials,
-            objects,
-            instances,
-        })
+        Ok(Self::with_header(("MAX", "8.0", "blam-tags"), materials, objects, instances))
     }
 
     /// Write the ASS as version 7 (H3) text format. Convenience
@@ -2073,6 +2052,17 @@ fn append_collision_surfaces(
             });
         }
     }
+}
+
+/// Add `object` to `objects` unless an object with the same content
+/// ([`object_content_key`]) is already there, and return the index of the
+/// one that is: two instanced geometry definitions whose geometry is
+/// byte-identical share one OBJECT, as source ASS files do.
+fn dedupe_insert(by_content: &mut HashMap<Vec<u8>, i32>, objects: &mut Vec<AssObject>, object: AssObject) -> i32 {
+    *by_content.entry(object_content_key(&object)).or_insert_with(|| {
+        objects.push(object);
+        objects.len() as i32 - 1
+    })
 }
 
 /// Each cluster portal as a `+portal`-named MESH OBJECT (the convex polygon

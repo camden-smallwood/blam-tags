@@ -130,4 +130,44 @@ impl SoundBanks {
     pub fn bank(&self, index: usize) -> &Fsb5 {
         &self.banks[index]
     }
+
+    /// Decode subsound `sub` of bank `bank` to PCM: its bytes read out of the
+    /// bank and run through [`super::decode_subsound`] with the subsound's
+    /// own channels, rate, Vorbis setup and length. An index pair from
+    /// [`resolve`](Self::resolve) or [`resolve_by_id`](Self::resolve_by_id);
+    /// one past either list is an error, not a panic.
+    pub fn decode(&self, bank: usize, sub: usize) -> Result<super::DecodedPcm, String> {
+        let fsb = self.banks.get(bank).ok_or_else(|| format!("no bank {bank}"))?;
+        let subsound = fsb.subsounds.get(sub).ok_or_else(|| format!("bank {bank} has no subsound {sub}"))?;
+        let data = fsb.read_subsound_data(sub)?;
+        super::decode_subsound(&data, subsound.channels, subsound.frequency, subsound.setup_hash, subsound.num_samples)
+    }
+
+    /// Whether bank `bank` is the shared, non-localized `sfx.fsb`, whose
+    /// subsounds every language plays.
+    pub fn is_shared_bank(&self, bank: usize) -> bool {
+        self.paths
+            .get(bank)
+            .and_then(|path| path.file_name())
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(SFX_BANK))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only `sfx.fsb`, in any case, is the shared bank; an index past the
+    /// list is neither shared nor decodable.
+    #[test]
+    fn the_shared_bank_is_sfx_whatever_its_case() {
+        let banks = SoundBanks {
+            banks: Vec::new(),
+            paths: vec![PathBuf::from("fmod/pc/english.fsb"), PathBuf::from("fmod/pc/SFX.FSB")],
+        };
+        assert!(!banks.is_shared_bank(0));
+        assert!(banks.is_shared_bank(1));
+        assert!(!banks.is_shared_bank(2));
+        assert!(banks.decode(0, 0).is_err());
+    }
 }

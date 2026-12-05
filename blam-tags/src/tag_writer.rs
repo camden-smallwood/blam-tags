@@ -108,25 +108,71 @@ pub(crate) fn string_id(value: &str) -> TagFieldData {
     TagFieldData::StringId(StringIdData { string: value.to_owned() })
 }
 
+/// Items grouped by region and then permutation, each list in first-use
+/// order: the order the importers write `regions` and their `permutations`
+/// in, so a position here is the index the tag gives it.
+pub(crate) fn group_by_region_permutation<T>(
+    items: impl IntoIterator<Item = (String, String, T)>,
+) -> Vec<(String, Vec<(String, Vec<T>)>)> {
+    let mut regions: Vec<(String, Vec<(String, Vec<T>)>)> = Vec::new();
+    for (region, permutation, item) in items {
+        let at = match regions.iter().position(|(name, _)| *name == region) {
+            Some(at) => at,
+            None => {
+                regions.push((region, Vec::new()));
+                regions.len() - 1
+            }
+        };
+        let permutations = &mut regions[at].1;
+        match permutations.iter_mut().find(|(name, _)| *name == permutation) {
+            Some((_, list)) => list.push(item),
+            None => permutations.push((permutation, vec![item])),
+        }
+    }
+    regions
+}
+
+/// Whether [`node_links`] links a node graph's roots to each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootLinks {
+    /// A root's next sibling is NONE, as gen3 tool's node graph has it: H3
+    /// tool's `find_root_node` (`sub_1401901F0`) refuses a root with a
+    /// sibling. The importers refuse a second root
+    /// ([`crate::jms::single_root`]) before linking.
+    Unlinked,
+    /// Roots are chained as siblings, lowest first: what the Halo CE 8197
+    /// JMS writer has always written. CE MCC tool copies the links as given
+    /// and its multi-root rule is not settled, so this stays as it was.
+    Chained,
+}
+
 /// A JMS node list's parent indices as the tag's tree links: each node's first
 /// child and next sibling (`-1` for none), the lowest-numbered child at the
-/// head of each list. Both have at least one entry.
+/// head of each list, and roots linked as `roots` says. Both have at least
+/// one entry.
 ///
 /// A parent must come before its child. A node naming itself or a later node
 /// is linked as a root, as the JMS world-transform walk already treats it:
 /// linking it would let a user's file put a cycle in the tag's tree, which
 /// anything walking first-child/next-sibling would follow forever.
-pub(crate) fn node_links(parents: &[i16]) -> (Vec<i16>, Vec<i16>) {
+pub(crate) fn node_links(parents: &[i16], roots: RootLinks) -> (Vec<i16>, Vec<i16>) {
     let n = parents.len();
     let mut first_child = vec![-1i16; n.max(1)];
     let mut sibling = vec![-1i16; n.max(1)];
+    let mut first_root = -1i16;
     // Backwards, so the lowest-numbered child ends up at the list head.
     for i in (0..n).rev() {
-        let Ok(p) = usize::try_from(parents[i]) else { continue };
         let Ok(child) = i16::try_from(i) else { continue };
-        if p < i {
-            sibling[i] = first_child[p];
-            first_child[p] = child;
+        match usize::try_from(parents[i]) {
+            Ok(p) if p < i => {
+                sibling[i] = first_child[p];
+                first_child[p] = child;
+            }
+            _ if roots == RootLinks::Chained => {
+                sibling[i] = first_root;
+                first_root = child;
+            }
+            _ => {}
         }
     }
     (first_child, sibling)
@@ -135,7 +181,7 @@ pub(crate) fn node_links(parents: &[i16]) -> (Vec<i16>, Vec<i16>) {
 /// Fill a render or collision model `nodes` element from JMS node `index`:
 /// its lowercased name (the model binds render, collision and physics nodes
 /// by string_id) and its parent, first-child and next-sibling links from
-/// [`node_links`]. Fields the schema lacks are skipped.
+/// [`node_links`] with [`RootLinks::Unlinked`]. Fields the schema lacks are skipped.
 pub(crate) fn set_model_node_links(
     element: &mut TagStructMut<'_>,
     node: &crate::jms::JmsNode,
@@ -151,7 +197,7 @@ pub(crate) fn set_model_node_links(
 
 #[cfg(test)]
 mod tests {
-    use super::{node_links, try_set_flags, try_set_option};
+    use super::{group_by_region_permutation, node_links, try_set_flags, try_set_option, RootLinks};
     use crate::fields::TagFieldData;
 
     /// Enum options and flag bits are written by name, and a name the
@@ -192,8 +238,40 @@ mod tests {
     #[test]
     fn a_node_parented_to_itself_or_a_later_node_is_linked_as_a_root() {
         // Node 1 names a later node, node 3 itself; 2 and 4 are children of 0.
-        let (first_child, sibling) = node_links(&[-1, 4, 0, 3, 0]);
+        let (first_child, sibling) = node_links(&[-1, 4, 0, 3, 0], RootLinks::Unlinked);
         assert_eq!(first_child, vec![2, -1, -1, -1, -1]);
         assert_eq!(sibling, vec![-1, -1, 4, -1, -1]);
     }
+
+    /// Regions and permutations come out in first-use order, each item under
+    /// the pair it names.
+    #[test]
+    fn items_group_by_region_then_permutation_in_first_use_order() {
+        let s = |x: &str| x.to_owned();
+        let grouped = group_by_region_permutation([
+            (s("body"), s("base"), 0),
+            (s("head"), s("base"), 1),
+            (s("body"), s("damaged"), 2),
+            (s("body"), s("base"), 3),
+        ]);
+        assert_eq!(
+            grouped,
+            vec![
+                (s("body"), vec![(s("base"), vec![0, 3]), (s("damaged"), vec![2])]),
+                (s("head"), vec![(s("base"), vec![1])]),
+            ]
+        );
+    }
+
+    /// Chained roots link lowest first, as the CE 8197 writer always has;
+    /// unlinked roots have no sibling.
+    #[test]
+    fn chained_roots_link_lowest_first() {
+        let (first_child, sibling) = node_links(&[-1, 0, -1, 2], RootLinks::Chained);
+        assert_eq!(first_child, vec![1, -1, 3, -1]);
+        assert_eq!(sibling, vec![2, -1, -1, -1]);
+        let (_, sibling) = node_links(&[-1, 0, -1, 2], RootLinks::Unlinked);
+        assert_eq!(sibling, vec![-1, -1, -1, -1]);
+    }
+
 }

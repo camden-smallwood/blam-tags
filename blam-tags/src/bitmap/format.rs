@@ -213,8 +213,18 @@ impl BitmapFormat {
 
     /// Resolve the schema's `bitmap_formats` enum option name. Names
     /// match those in `definitions/<game>/bitmap.json` and are stable
-    /// across halo3_mcc and haloreach_mcc.
+    /// across halo3_mcc and haloreach_mcc. A marked-up name is read through
+    /// [`crate::field_name::option_display_name`], then its `{alias}`: Halo
+    /// 5's `bc1_unorm (dxt1){dxt1}` is the format its alias names.
     pub fn from_schema_name(name: &str) -> Option<Self> {
+        Self::from_bare_name(name)
+            .or_else(|| Self::from_bare_name(&crate::field_name::option_display_name(name)))
+            .or_else(|| crate::field_name::parse_field_name(name).alias.and_then(Self::from_bare_name))
+    }
+
+    /// [`from_schema_name`](Self::from_schema_name) for a name with its
+    /// markup already read off.
+    fn from_bare_name(name: &str) -> Option<Self> {
         // Match case-insensitively, so a schema that spells a format in
         // capitals (`DXT3`, `A8R8G8B8`) resolves the same.
         Some(match name.to_ascii_lowercase().as_str() {
@@ -571,9 +581,9 @@ pub enum BitmapMoreFlags {
 
 /// `bitmap_usage_format_def` — the "force bitmap format" / usage-override
 /// format override. Reserved/unused/separator slots kept so `FromPrimitive`
-/// is total and by-name decode is exact. An option this does not list reads
-/// back as the default (`UseDefault`) through the bitmap reader's by-name
-/// path, not as a raw value: `Enum` holds only resolved variants.
+/// is total and by-name decode is exact. `Enum` holds only resolved
+/// variants, so [`super::BitmapDefinition::force_format`] reads an option
+/// this does not list as `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default,
          num_derive::FromPrimitive, num_derive::ToPrimitive,
          strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
@@ -754,6 +764,17 @@ pub fn mip_extent(size: u32, level: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::typed_enums::SchemaEnum;
+
+    /// Halo 5's DXGI-style names resolve through their `{alias}`, and a
+    /// name with neither a known display name nor alias does not.
+    #[test]
+    fn a_marked_up_format_name_resolves_through_its_alias() {
+        assert_eq!(BitmapFormat::from_schema_name("bc1_unorm (dxt1){dxt1}"), Some(BitmapFormat::Dxt1));
+        assert_eq!(BitmapFormat::from_schema_name("r16_float_rrr1 (16f_mono){16f_mono}"), Some(BitmapFormat::F16Mono));
+        assert_eq!(BitmapFormat::from_schema_name("d24_unorm_s8_uint (depth 24){depth 24}"), Some(BitmapFormat::Depth24));
+        assert_eq!(BitmapFormat::from_schema_name("DXT5"), Some(BitmapFormat::Dxt5));
+        assert_eq!(BitmapFormat::from_schema_name("bc6h_uf16 (no alias)"), None);
+    }
 
     #[test]
     fn every_games_srgb_curve_spelling_reads_as_srgb() {

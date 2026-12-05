@@ -75,7 +75,7 @@ use crate::hull::{convex_hull, HullError};
 use crate::jms::{JmsBox, JmsCapsule, JmsConvex, JmsFile, JmsSphere};
 use crate::jms_split::{material_base_name, MaterialLabel};
 use crate::math::{RealPoint3d, RealQuaternion};
-use crate::tag_writer::{node_links, string_id, try_set};
+use crate::tag_writer::{node_links, string_id, try_set, RootLinks};
 use crate::{TagFieldData, TagFile};
 
 /// JMS units are hundredths of a world unit.
@@ -142,6 +142,15 @@ pub enum PhysicsError {
     BadMaterial(i32),
     /// Nothing importable was found.
     Empty,
+    /// The node graph has more than one root, which H3 tool refuses
+    /// ([`crate::jms::single_root`]).
+    TwoRoots(crate::jms::TwoRoots),
+}
+
+impl From<crate::jms::TwoRoots> for PhysicsError {
+    fn from(error: crate::jms::TwoRoots) -> Self {
+        Self::TwoRoots(error)
+    }
 }
 
 impl From<crate::tag_writer::MissingField> for PhysicsError {
@@ -154,6 +163,7 @@ impl std::fmt::Display for PhysicsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Schema(m) => write!(f, "{m}"),
+            Self::TwoRoots(error) => write!(f, "{error}"),
             Self::MissingField(m) => write!(f, "the schema has no field {m:?}"),
             Self::BlockFull { block, max } => {
                 write!(f, "block {block:?} is full at its maximum of {max} elements")
@@ -502,6 +512,7 @@ pub fn physics_model_from_jms(
     schema: &Path,
     opts: &PhysicsOptions,
 ) -> R<(TagFile, PhysicsReport)> {
+    crate::jms::single_root(&jms.nodes)?;
     let mut tag = TagFile::new(schema).map_err(|e| {
         PhysicsError::Schema(format!("cannot create a physics_model from {}: {e}", schema.display()))
     })?;
@@ -941,7 +952,7 @@ fn set_shape_reference(el: &mut crate::TagStructMut<'_>, ty: i16, index: i16) ->
 fn write_nodes(tag: &mut TagFile, jms: &JmsFile) -> R<()> {
     let n = jms.nodes.len();
     let parents: Vec<i16> = jms.nodes.iter().map(|node| node.parent).collect();
-    let (first_child, sibling) = node_links(&parents);
+    let (first_child, sibling) = node_links(&parents, RootLinks::Unlinked);
 
     let mut root = tag.root_mut();
     with_block(&mut root, "nodes", |block| {

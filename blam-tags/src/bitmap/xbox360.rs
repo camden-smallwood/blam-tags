@@ -392,6 +392,102 @@ pub fn level_offset(def: &SurfaceDef, array_index: u32, level: u32, has_high_res
     u32::try_from(offset).ok()
 }
 
+/// Where a level of one texture of an interleaved pair starts inside the
+/// buffer that holds it.
+///
+/// A port of TagTool's `GetXboxInterleavedBitmapOffset`
+/// (`XboxBitmapUtils.cs:29-190`), its re-implementation of the XDK's
+/// `XGSetTextureHeaderPair` (statically linked in `halo3_cache_debug.xex`,
+/// core at 0x831E5E40; the game builds both headers of a pair with it in
+/// `tag_d3d_texture_interleaved_fixup`, 0x82C9B5C0). The XG rule it follows:
+/// the pair are square power-of-two 4x4-block textures of one bit depth,
+/// one of them at most 128; the smaller texture `S` is tucked into the
+/// larger `L`'s packed mip tail, half a tile (`tile = bytes per block *
+/// 1024`) into the tile that holds `L`'s level of `S`'s size, so `L`'s data
+/// is laid out as alone and `S`'s levels follow `L`'s from the level of its
+/// own size down. Two textures of one size put the second a tile after the
+/// first at the base level when they are over 64.
+///
+/// `pair` is the pair in `interleaved texture index` order and `current`
+/// the index of the texture asked about; `has_high_res` says, as for
+/// [`level_offset`], that the base level lives in the secondary buffer and
+/// so takes up none of this one. `None` when an offset does not fit, or
+/// for two textures of one size over 128, which XG refuses to pair and
+/// TagTool leaves unported.
+///
+/// Not ported from XG: its fallback, when the packed layout would be larger
+/// than the two laid side by side, to separate layouts (base at `base`,
+/// the other's at `base` plus the first's size). TagTool has no such case.
+pub fn interleaved_level_offset(
+    pair: [&SurfaceDef; 2],
+    current: usize,
+    array_index: u32,
+    level: u32,
+    has_high_res: bool,
+) -> Option<u32> {
+    let this = pair[current & 1];
+    let other = pair[(current & 1) ^ 1];
+    let [first, second] = pair;
+    let high_res_in_secondary = this.high_res_in_secondary;
+    let tile = u64::from(this.block_width * this.block_width * 32 * 32 * this.bits_per_pixel) >> 3;
+    let array_stride = u64::from(this.array_stride());
+
+    // The smaller texture (on a tie, the second) is the one offset.
+    let offset_this = if this.width == other.width { current != 0 } else { this.width < other.width };
+    let mut offset = 0u64;
+    if offset_this && (this.width >> level) <= 64 {
+        offset += tile / 2;
+    }
+
+    // The levels of the larger texture down to the one the smaller one's
+    // level shares a tile with.
+    let tail_from = |larger: &SurfaceDef, smaller: &SurfaceDef| -> Option<u64> {
+        let mut extra = 0u64;
+        if high_res_in_secondary && level == 0 {
+            extra += array_stride * u64::from(other.width) * u64::from(other.width) * u64::from(this.bits_per_pixel) / 8;
+        }
+        let stop = if (this.width >> level) <= 64 {
+            Some(if this.width > 16 { 64 } else { 16 })
+        } else if (smaller.width >> level) <= 64 {
+            Some(smaller.width >> level)
+        } else {
+            None
+        };
+        if let Some(stop) = stop {
+            let mut target = 0u32;
+            let mut width = larger.width;
+            loop {
+                target += 1;
+                width = (width >> 1).max(1);
+                if !(width > stop && target <= larger.mipmap_count) {
+                    break;
+                }
+            }
+            extra += u64::from(level_offset(larger, 0, target, larger.high_res_in_secondary)?);
+        }
+        Some(extra)
+    };
+
+    if first.width != second.width {
+        if offset_this {
+            let (larger, smaller) = if first.width > second.width { (first, second) } else { (second, first) };
+            offset += tail_from(larger, smaller)?;
+        } else {
+            offset = 0;
+        }
+    } else {
+        if first.width > 64 && level == 0 && offset_this {
+            offset += array_stride * tile;
+        }
+        if first.width > 128 {
+            return None;
+        }
+    }
+
+    offset += u64::from(level_offset(this, array_index, level, has_high_res)?);
+    u32::try_from(offset).ok()
+}
+
 /// Where a packed level sits inside the shared tail tile, in texels.
 ///
 /// Once a level's smaller side is 16 texels or less the 360 stops giving it a
@@ -455,6 +551,44 @@ pub fn level_data(
     level: u32,
     array_index: u32,
 ) -> Result<Vec<u8>, super::BitmapError> {
+    level_data_from(def, primary, secondary, level, array_index, &|use_secondary| {
+        if use_secondary {
+            level_offset(def, array_index, level, false)
+        } else {
+            level_offset(def, array_index, level, def.high_res_in_secondary)
+        }
+    })
+}
+
+/// [`level_data`] for one texture of an interleaved pair, its offsets from
+/// [`interleaved_level_offset`]. `pair` is in `interleaved texture index`
+/// order and `current` is the texture read.
+pub fn interleaved_level_data(
+    pair: [&SurfaceDef; 2],
+    current: usize,
+    primary: &[u8],
+    secondary: &[u8],
+    level: u32,
+    array_index: u32,
+) -> Result<Vec<u8>, super::BitmapError> {
+    let def = pair[current & 1];
+    level_data_from(def, primary, secondary, level, array_index, &|use_secondary| {
+        // As TagTool's `GetXboxBitmapLevelData`: the base level read from
+        // the secondary buffer takes no high-res skip.
+        interleaved_level_offset(pair, current, array_index, level, !use_secondary && def.high_res_in_secondary)
+    })
+}
+
+/// [`level_data`] with the level's offset into its buffer from `offset_in`,
+/// given whether that buffer is the secondary one.
+fn level_data_from(
+    def: &SurfaceDef,
+    primary: &[u8],
+    secondary: &[u8],
+    level: u32,
+    array_index: u32,
+    offset_in: &dyn Fn(bool) -> Option<u32>,
+) -> Result<Vec<u8>, super::BitmapError> {
     let use_secondary = level == 0 && def.high_res_in_secondary;
     let buffer_len = (if use_secondary { secondary.len() } else { primary.len() }) as u64;
     let out_of_bounds = |offset: u64, size: u64| super::BitmapError::X360LevelOutOfBounds {
@@ -498,9 +632,9 @@ pub fn level_data(
     let size = usize::try_from(size).map_err(|_| overflow())?;
 
     let (buffer, offset) = if use_secondary {
-        (secondary, level_offset(def, array_index, level, false))
+        (secondary, offset_in(true))
     } else {
-        (primary, level_offset(def, array_index, level, def.high_res_in_secondary))
+        (primary, offset_in(false))
     };
     let offset = offset.ok_or_else(overflow)? as usize;
     let Some(rest) = buffer.get(offset..).filter(|rest| !rest.is_empty()) else {
@@ -692,6 +826,41 @@ mod tests {
         def.bits_per_pixel = 128;
         assert_eq!(level_offset(&def, 1, 0, false), None);
         assert_eq!(level_offset(&dxt1(64, 64, 0), 0, 0, false), Some(0));
+    }
+
+    /// The interleaved offsets follow the XG pairing rule (0x831E5E40) as
+    /// TagTool ports it: the larger texture reads as if alone; the smaller
+    /// sits half a tile into the larger's tile for its size; two textures of
+    /// one size over 64 put the second a tile on at the base.
+    #[test]
+    fn interleaved_offsets_follow_the_pairing_rule() {
+        let large = surface(128, 128, 4, 4, 1);
+        let small = surface(32, 32, 4, 4, 1);
+        let tile = 4 * 4 * 32 * 32 * 4 / 8;
+        // DXT1, 128 and 32, no mips: L at 0; S half a tile into L's
+        // 64-texel level, the first level that holds it.
+        assert_eq!(interleaved_level_offset([&large, &small], 0, 0, 0, false), Some(0));
+        let large_64 = level_offset(&large, 0, 1, false).unwrap();
+        assert_eq!(
+            interleaved_level_offset([&large, &small], 1, 0, 0, false),
+            Some(tile / 2 + large_64),
+        );
+        // Order does not decide which is offset; size does.
+        assert_eq!(interleaved_level_offset([&small, &large], 1, 0, 0, false), Some(0));
+        assert_eq!(
+            interleaved_level_offset([&small, &large], 0, 0, 0, false),
+            Some(tile / 2 + large_64),
+        );
+        // One size: the second is offset, by a tile when over 64 and half a
+        // tile when 64 or under.
+        let a = surface(128, 128, 4, 4, 1);
+        assert_eq!(interleaved_level_offset([&a, &a], 1, 0, 0, false), Some(tile));
+        let b = surface(64, 64, 4, 4, 1);
+        assert_eq!(interleaved_level_offset([&b, &b], 1, 0, 0, false), Some(tile / 2));
+        assert_eq!(interleaved_level_offset([&b, &b], 0, 0, 0, false), Some(0));
+        // XG refuses to pair two textures over 128.
+        let c = surface(256, 256, 4, 4, 1);
+        assert_eq!(interleaved_level_offset([&c, &c], 1, 0, 0, false), None);
     }
 
     fn surface(width: u32, height: u32, bits_per_pixel: u32, block: u32, levels: u32) -> SurfaceDef {
