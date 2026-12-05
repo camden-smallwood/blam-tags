@@ -178,7 +178,7 @@ pub use schema_compat::{
 pub use bitmap::{Bitmap, BitmapError, BitmapFormat, BitmapImage};
 pub use jms::{
     JmsBox, JmsCapsule, JmsConvex, JmsError, JmsFile, JmsHinge, JmsMarker, JmsMaterial,
-    JmsNode, JmsNodeSets, JmsRagdoll, JmsSphere, JmsTriangle, JmsUvs, JmsVertex,
+    JmsNode, JmsRagdoll, JmsSphere, JmsTriangle, JmsVertex,
 };
 pub use jmi::{JmiError, JmiFile, JMI_MIN_VERSION, JMI_VERSION};
 pub use particle_model::{

@@ -742,7 +742,7 @@ fn what_splits_vertices_tool_keeps() {
                     .iter()
                     .map(|t| blam_tags::math::RealPoint2d { x: t.x, y: 1.0 - t.y })
                     .collect(),
-                influences: v.node_sets.to_vec(),
+                influences: v.node_sets.clone(),
                 color: v.color,
             })
             .collect();
@@ -880,7 +880,7 @@ fn fit_weld_tolerances_against_tool() {
                     .iter()
                     .map(|t| blam_tags::math::RealPoint2d { x: t.x, y: 1.0 - t.y })
                     .collect(),
-                influences: v.node_sets.to_vec(),
+                influences: v.node_sets.clone(),
                 color: v.color,
             })
             .collect();
@@ -1049,7 +1049,7 @@ fn does_tool_split_on_tangents_or_colour() {
                     },
                     normal: v.normal,
                     texcoords,
-                    influences: v.node_sets.to_vec(),
+                    influences: v.node_sets.clone(),
                     color: v.color,
                 }
             })

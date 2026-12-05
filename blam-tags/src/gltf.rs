@@ -1113,7 +1113,7 @@ impl Document {
                         }
                     };
 
-                    let mut node_sets = crate::jms::JmsNodeSets::new();
+                    let mut node_sets: Vec<(i16, f32)> = Vec::new();
                     if let (Some(j), Some(w)) = (&joints, &weights) {
                         for (c, &weight) in w[i].iter().enumerate() {
                             if weight <= 0.0 {
@@ -1149,7 +1149,7 @@ impl Document {
                     // Every other importer here does it (`ass.rs`, `jms.rs`,
                     // `sbsp_import.rs`); this one copied the coordinate straight
                     // through, which made every texture import upside down.
-                    let mut uvs = crate::jms::JmsUvs::new();
+                    let mut uvs = Vec::new();
                     if let Some(u) = &uv0 {
                         uvs.push(RealPoint2d { x: u[i][0], y: 1.0 - u[i][1] });
                     }
@@ -1530,7 +1530,7 @@ mod tests {
         assert!((v.z - 0.0).abs() < 1e-6, "{v:?}");
         // Every vertex is bound to a node, and JMS always has a skeleton.
         assert_eq!(jms.nodes.len(), 1);
-        assert_eq!(jms.vertices[0].node_sets.as_slice(), [(0, 1.0)]);
+        assert_eq!(jms.vertices[0].node_sets, vec![(0, 1.0)]);
     }
 
     #[test]
@@ -1870,9 +1870,9 @@ mod tests {
 
         // Influences map through skin.joints to JMS node indices, and
         // unnormalised weights are renormalised to sum to 1.
-        assert_eq!(jms.vertices[0].node_sets.as_slice(), [(0i16, 1.0f32)]);
-        assert_eq!(jms.vertices[1].node_sets.as_slice(), [(1i16, 1.0f32)], "0.5 alone must renormalise");
-        assert_eq!(jms.vertices[2].node_sets.as_slice(), [(0i16, 0.5f32), (1i16, 0.5f32)]);
+        assert_eq!(jms.vertices[0].node_sets, vec![(0i16, 1.0f32)]);
+        assert_eq!(jms.vertices[1].node_sets, vec![(1i16, 1.0f32)], "0.5 alone must renormalise");
+        assert_eq!(jms.vertices[2].node_sets, vec![(0i16, 0.5f32), (1i16, 0.5f32)]);
         for v in &jms.vertices {
             let sum: f32 = v.node_sets.iter().map(|(_, w)| *w).sum();
             assert!((sum - 1.0).abs() < 1e-5, "weights must sum to 1, got {sum}");
@@ -2028,7 +2028,7 @@ mod tests {
             {"name": "#socket", "mesh": 0}
         ]);
         let jms = convert_doc(&doc, &GltfOptions::default()).unwrap();
-        assert_eq!(jms.vertices[0].node_sets.as_slice(), [(1i16, 1.0f32)]);
+        assert_eq!(jms.vertices[0].node_sets, vec![(1i16, 1.0f32)]);
     }
 
     #[test]

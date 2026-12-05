@@ -371,7 +371,7 @@ fn index_of<T>(items: &mut Vec<T>, name: &str, key: impl Fn(&T) -> &str, make: i
 /// influence: its weights are summed before the heaviest two are kept, so
 /// such a vertex neither loses weight nor counts as having too many.
 fn two_influences(vertex: &mut JmsVertex) -> bool {
-    let mut sets = super::JmsNodeSets::new();
+    let mut sets: Vec<(i16, f32)> = Vec::new();
     for &(node, weight) in &vertex.node_sets {
         if node < 0 || weight <= 0.0 {
             continue;
@@ -467,8 +467,8 @@ mod tests {
             normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
             tangent: None,
             binormal: None,
-            node_sets: smallvec::SmallVec::from_slice(nodes),
-            uvs: smallvec::smallvec![RealPoint2d { x: 0.25, y: 0.75 }, RealPoint2d { x: 0.0, y: 0.0 }],
+            node_sets: nodes.to_vec(),
+            uvs: vec![RealPoint2d { x: 0.25, y: 0.75 }, RealPoint2d { x: 0.0, y: 0.0 }],
             color: Some(RealPoint3d { x: 1.0, y: 0.0, z: 0.0 }),
         }
     }

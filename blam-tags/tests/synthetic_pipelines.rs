@@ -87,8 +87,8 @@ fn box_jms() -> JmsFile {
                 normal: RealVector3d { i: n[0], j: n[1], k: n[2] },
                 tangent: None,
                 binormal: None,
-                node_sets: smallvec::smallvec![(0, 1.0)],
-                uvs: smallvec::smallvec![RealPoint2d { x: uv[0], y: uv[1] }],
+                node_sets: vec![(0, 1.0)],
+                uvs: vec![RealPoint2d { x: uv[0], y: uv[1] }],
                 color: None,
             });
         }
