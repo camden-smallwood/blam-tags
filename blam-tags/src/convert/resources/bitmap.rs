@@ -200,11 +200,7 @@ pub(in crate::convert) fn convert_x360_bitmap_pixels(
             match crate::bitmap::encode::transcode_levels(
                 from,
                 *step,
-                image.width(),
-                image.height(),
-                image.mipmap_levels(),
-                image.layer_count(),
-                image.subresource_order(),
+                crate::bitmap::encode::SurfaceDims::of(&image),
                 &carried,
                 crate::bitmap::P8Palette::Halo2,
             ) {

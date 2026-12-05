@@ -1565,11 +1565,7 @@ fn a_360_bitmap_assembles_to_the_size_its_tag_declares() {
                     match crate::bitmap::encode::transcode_levels(
                         from,
                         to,
-                        image.width(),
-                        image.height(),
-                        image.mipmap_levels(),
-                        image.layer_count(),
-                        image.subresource_order(),
+                        crate::bitmap::encode::SurfaceDims::of(&image),
                         raw,
                         crate::bitmap::P8Palette::Halo2,
                     ) {
