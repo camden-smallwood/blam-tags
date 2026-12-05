@@ -229,22 +229,12 @@ fn clear_compiled_buffer_blocks(value: &mut TagStructMut<'_>) {
 }
 
 /// Clear the `processed` bit and leave the rest of `runtime flags` alone.
+///
+/// By name: the bit's position is the schema's business. The name is matched
+/// as [`TagStructMut::set_flags`] matches it, so Reach's `processed*!` answers
+/// whether or not its markup survived into the layout.
 fn clear_processed_flag(geometry: &mut TagStructMut<'_>) {
-    let Some(mut field) = geometry.field_mut("runtime flags") else {
-        return;
-    };
-    // By name: the bit's position is the schema's business, and `names` lists
-    // only the bits actually set, so an absent entry means nothing to clear.
-    let cleared = match field.as_ref().value() {
-        Some(TagFieldData::LongFlags { value, names }) => {
-            let Some((bit, _)) = names.iter().find(|(_, name)| name == "processed") else {
-                return;
-            };
-            TagFieldData::LongFlags { value: value & !(1i32 << bit), names: names.clone() }
-        }
-        _ => return,
-    };
-    let _ = field.set(cleared);
+    geometry.set_flags("runtime flags", &["processed"], false);
 }
 
 /// Un-describe one mesh's compiled buffers.
@@ -1145,7 +1135,7 @@ pub(super) fn convert_x360_bitmap_pixels(
     }
     // And the tag no longer reaches its pixels through an interop handle, which
     // is what this bit claims. A kit tag for the same texture has it clear.
-    clear_flags_by_name(&mut target_root, "Flags", &["using tag_interop and tag_resource"]);
+    target_root.set_flags("Flags", &["using tag_interop and tag_resource"], false);
 
     // The pixels came across, detiled into the tag body, so each texture
     // resource counts as carried.
@@ -1457,10 +1447,10 @@ fn describe_images_from_mirror(source: &TagFile, target: &mut TagStructMut<'_>) 
             continue;
         };
         copy_fields_by_name(&source_image, &mut target_image);
-        clear_flags_by_name(
-            &mut target_image,
+        target_image.set_flags(
             "more flags",
             &["xbox360 tiled texture", "xbox360 pitch (memory spacing)"],
+            false,
         );
         set_int_field(&mut target_image, "four times log2 size", 0);
         set_int_field(&mut target_image, "hardware format", 0);
@@ -1496,30 +1486,6 @@ fn copy_fields_by_name(source: &TagStruct<'_>, target: &mut TagStructMut<'_>) {
             let _ = field.set(value);
         }
     }
-}
-
-/// Clear named bits of a flags field, leaving every other bit as it was.
-fn clear_flags_by_name(elem: &mut TagStructMut<'_>, field_name: &str, bits: &[&str]) {
-    let Some(mut field) = elem.field_mut(field_name) else {
-        return;
-    };
-    let Some(mut cleared) = field.as_ref().value() else {
-        return;
-    };
-    let wanted: Vec<u32> = match &cleared {
-        TagFieldData::ByteFlags { names, .. }
-        | TagFieldData::WordFlags { names, .. }
-        | TagFieldData::LongFlags { names, .. } => names
-            .iter()
-            .filter(|(_, name)| bits.contains(&name.as_str()))
-            .map(|(bit, _)| *bit)
-            .collect(),
-        _ => return,
-    };
-    for bit in wanted {
-        cleared.set_flag_bit(bit, false);
-    }
-    let _ = field.set(cleared);
 }
 
 /// Point an enum field at the option with this format's name.
