@@ -81,7 +81,7 @@ struct Annotation {
 
 /// Per-game editor annotations. Load failures are errors, not an empty table:
 /// silently dropping rules would disable structural-edit reference repair.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct IndexTargets {
     by_guid: HashMap<[u8; 16], Vec<Annotation>>,
     by_name: HashMap<String, Vec<Annotation>>,
@@ -406,14 +406,16 @@ fn parse_guid(text: &str) -> Option<[u8; 16]> {
     crate::io::parse_guid_hex(text).filter(|guid| *guid != [0; 16])
 }
 
-fn join(base: &str, path: &str) -> String {
+pub(crate) fn join(base: &str, path: &str) -> String {
     if base.is_empty() {
         path.into()
     } else {
         format!("{base}/{path}")
     }
 }
-fn segment(field: TagField<'_>) -> String {
+/// A field's path segment in the spelling the resolver writes: its clean
+/// name and ordinal, `name#3`.
+pub(crate) fn segment(field: TagField<'_>) -> String {
     format!("{}#{}", field.clean_name(), field.ordinal())
 }
 

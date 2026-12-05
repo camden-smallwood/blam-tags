@@ -459,9 +459,9 @@ impl ElementLabels {
     }
 
     fn block_index_target<'a>(&self, chain: &[TagStruct<'a>], field: TagField<'_>, index: i64) -> Option<(Vec<TagStruct<'a>>, TagBlock<'a>)> {
-        let (depth, block) = super::find_target_block(chain, field)?;
+        let (ancestors, block) = self.find_target_block(chain, field)?;
         let element = usize::try_from(index).ok().and_then(|i| block.element(i));
-        element.map(|_| (chain[..=depth].to_vec(), block))
+        element.map(|_| (ancestors, block))
     }
 
     fn render(&self, ctx: Context, entry: &Entry, value: &Val<'_>, slot: &Slot) -> String {
