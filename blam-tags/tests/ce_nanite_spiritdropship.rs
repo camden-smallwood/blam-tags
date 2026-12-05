@@ -3,7 +3,7 @@
 //! `SM_SpiritDropShip_Body` is the fixture for the Nanite repair: its decoded
 //! triangles include miswound ones, so a decode that stops repairing them, or
 //! that leaves faces stretched across UV seams or the mass triangular-hole
-//! pattern, fails here. Needs a Campaign Evolved install (`CE_PAKS` names
+//! pattern, fails here. Needs a Campaign Evolved install (`BLAM_TEST_CE_PAKS` names
 //! its `Paks` folder), so it is ignored by default. Moved from Baboon's Chimp
 //! extract tests, which keep only the checks on their own preview and PSKX
 //! writer.
@@ -49,9 +49,9 @@ fn edge_key(a: u32, b: u32) -> u64 {
 }
 
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn spiritdropship_nanite_decodes_complete_and_repairs_clean() {
-    let root = std::env::var_os("CE_PAKS").expect("set CE_PAKS");
+    let root = std::env::var_os("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS");
     let world = World::open(root, Usmap::meteorite().unwrap()).unwrap();
     let record = world
         .packages()
