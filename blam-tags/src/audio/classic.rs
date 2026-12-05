@@ -438,6 +438,7 @@ pub fn encode_pcm(samples: &[i16], big_endian: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::test_support::{extracted_file, write_wav};
 
     fn stats(pcm: &DecodedPcm) -> String {
         let s = &pcm.samples;
@@ -481,53 +482,30 @@ mod tests {
         )
     }
 
-    fn write_wav(path: &str, pcm: &DecodedPcm) {
-        use std::io::Write;
-        let data_len = (pcm.samples.len() * 2) as u32;
-        let ba = pcm.channels as u32 * 2;
-        let mut f = std::fs::File::create(path).unwrap();
-        f.write_all(b"RIFF").unwrap();
-        f.write_all(&(36 + data_len).to_le_bytes()).unwrap();
-        f.write_all(b"WAVEfmt ").unwrap();
-        f.write_all(&16u32.to_le_bytes()).unwrap();
-        f.write_all(&1u16.to_le_bytes()).unwrap();
-        f.write_all(&pcm.channels.to_le_bytes()).unwrap();
-        f.write_all(&pcm.sample_rate.to_le_bytes()).unwrap();
-        f.write_all(&(pcm.sample_rate * ba).to_le_bytes()).unwrap();
-        f.write_all(&(ba as u16).to_le_bytes()).unwrap();
-        f.write_all(&16u16.to_le_bytes()).unwrap();
-        f.write_all(b"data").unwrap();
-        f.write_all(&data_len.to_le_bytes()).unwrap();
-        for s in &pcm.samples {
-            f.write_all(&s.to_le_bytes()).unwrap();
-        }
-    }
-
     /// Try several interpretations of a blob and compare stats to find the right
-    /// stereo layout. `BLOB=/tmp/h2_x.bin CODEC=opus|adpcm cargo test debug_blob_interpretations -- --ignored --nocapture`
+    /// stereo layout, writing a WAV per guess to the temp folder.
+    /// `BLAM_TEST_AUDIO_BLOB=h2_x.bin BLAM_TEST_AUDIO_CODEC=opus|adpcm cargo test debug_blob_interpretations -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "probe: needs a sound blob; set BLAM_TEST_AUDIO_BLOB"]
     fn debug_blob_interpretations() {
-        let Ok(path) = std::env::var("BLOB") else {
-            eprintln!("skip: set BLOB=");
-            return;
-        };
-        let codec = std::env::var("CODEC").unwrap_or_else(|_| "adpcm".to_owned());
+        let Some(path) = extracted_file("BLAM_TEST_AUDIO_BLOB") else { return };
+        let codec = std::env::var("BLAM_TEST_AUDIO_CODEC").unwrap_or_else(|_| "adpcm".to_owned());
         let bytes = std::fs::read(&path).unwrap();
-        let stem = std::path::Path::new(&path).file_stem().unwrap().to_str().unwrap();
-        eprintln!("=== {path} ({} bytes) codec={codec} ===", bytes.len());
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        let out = |name: String| std::env::temp_dir().join(name).to_string_lossy().into_owned();
+        eprintln!("=== {} ({} bytes) codec={codec} ===", path.display(), bytes.len());
         if codec == "opus" {
             for ch in [1u16, 2] {
                 if let Ok(pcm) = decode_opus(&bytes, ch) {
                     eprintln!("  opus ch={ch}: {}", stats(&pcm));
-                    write_wav(&format!("/tmp/dbg_{stem}_opus{ch}.wav"), &pcm);
+                    write_wav(&out(format!("dbg_{stem}_opus{ch}.wav")), &pcm);
                 }
             }
         } else {
             for ch in [1u16, 2] {
                 if let Ok(pcm) = decode_xbox_adpcm(&bytes, ch, 44_100) {
                     eprintln!("  adpcm ch={ch}: {}", stats(&pcm));
-                    write_wav(&format!("/tmp/dbg_{stem}_adpcm{ch}.wav"), &pcm);
+                    write_wav(&out(format!("dbg_{stem}_adpcm{ch}.wav")), &pcm);
                 }
             }
             // Hypothesis: decode as mono, then reinterpret the PCM samples as
@@ -539,7 +517,7 @@ mod tests {
                     sample_rate: 44_100,
                 };
                 eprintln!("  adpcm mono->relabel stereo: {}", stats(&pcm));
-                write_wav(&format!("/tmp/dbg_{stem}_relabel.wav"), &pcm);
+                write_wav(&out(format!("dbg_{stem}_relabel.wav")), &pcm);
             }
             // planar hypothesis: first half = L, second half = R (each mono)
             let half = bytes.len() / 2 / 36 * 36; // block-align the split
@@ -555,7 +533,7 @@ mod tests {
                     }
                     let pcm = DecodedPcm { samples: inter, channels: 2, sample_rate: 44_100 };
                     eprintln!("  adpcm PLANAR(L|R): {}", stats(&pcm));
-                    write_wav(&format!("/tmp/dbg_{stem}_planar.wav"), &pcm);
+                    write_wav(&out(format!("dbg_{stem}_planar.wav")), &pcm);
                 }
             }
         }
@@ -566,16 +544,14 @@ mod tests {
     /// valid reference: it expands nibbles by multiply-then-shift, which
     /// rounds differently from [`ima_expand`] and compounds. Prep: extract the
     /// blob (h2 dump probe) and decode the reference with `vgmstream-cli -o
-    /// ref.wav <wav with fmt 0x0069>`. Env: `ADPCM_BLOB`, `ADPCM_REF` (16-bit
-    /// PCM wav), `ADPCM_CH`.
+    /// ref.wav <wav with fmt 0x0069>`. Env: `BLAM_TEST_ADPCM_BLOB`,
+    /// `BLAM_TEST_ADPCM_REF` (16-bit PCM wav), `BLAM_TEST_ADPCM_CH`.
     #[test]
-    #[ignore]
+    #[ignore = "needs an Xbox ADPCM blob and its vgmstream decode; set BLAM_TEST_ADPCM_BLOB and BLAM_TEST_ADPCM_REF"]
     fn ima_xbox_matches_vgmstream() {
-        let (Ok(blob), Ok(reff)) = (std::env::var("ADPCM_BLOB"), std::env::var("ADPCM_REF")) else {
-            eprintln!("skip: set ADPCM_BLOB + ADPCM_REF");
-            return;
-        };
-        let ch: u16 = std::env::var("ADPCM_CH").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+        let Some(blob) = extracted_file("BLAM_TEST_ADPCM_BLOB") else { return };
+        let Some(reff) = extracted_file("BLAM_TEST_ADPCM_REF") else { return };
+        let ch: u16 = std::env::var("BLAM_TEST_ADPCM_CH").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
         let bytes = std::fs::read(&blob).unwrap();
         let mine = decode_xbox_adpcm(&bytes, ch, 44_100).unwrap();
         // reference wav: locate the `data` chunk (ffmpeg emits a LIST chunk
@@ -612,34 +588,29 @@ mod tests {
     }
 
     /// Decode a blob at N channels, downmix to stereo, write a WAV to listen.
-    /// `BLOB=/tmp/quad.bin ADPCM_CH=4 cargo test decode_channels_to_wav -- --ignored --nocapture`
+    /// The WAV goes to the temp folder.
+    /// `BLAM_TEST_AUDIO_BLOB=quad.bin BLAM_TEST_ADPCM_CH=4 cargo test decode_channels_to_wav -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "probe: needs a sound blob; set BLAM_TEST_AUDIO_BLOB"]
     fn decode_channels_to_wav() {
-        let Ok(blob) = std::env::var("BLOB") else {
-            eprintln!("skip: set BLOB");
-            return;
-        };
-        let ch: u16 = std::env::var("ADPCM_CH").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+        let Some(blob) = extracted_file("BLAM_TEST_AUDIO_BLOB") else { return };
+        let ch: u16 = std::env::var("BLAM_TEST_ADPCM_CH").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
         let bytes = std::fs::read(&blob).unwrap();
         let pcm = decode_xbox_adpcm(&bytes, ch, 44_100).unwrap();
         eprintln!("decoded {}", stats(&pcm));
         let stereo = crate::audio::downmix_to_stereo(&pcm.samples, pcm.channels as usize);
         let out = DecodedPcm { samples: stereo, channels: 2, sample_rate: 44_100 };
-        write_wav("/tmp/adpcm_ch_mine.wav", &out);
-        eprintln!("wrote /tmp/adpcm_ch_mine.wav ({})", stats(&out));
+        let path = std::env::temp_dir().join("adpcm_ch_mine.wav").to_string_lossy().into_owned();
+        write_wav(&path, &out);
+        eprintln!("wrote {path} ({})", stats(&out));
     }
 
-    /// Decode the real H2 Xbox-ADPCM blob extracted from a tag (skip-if-absent).
+    /// Decode a real H2 Xbox-ADPCM blob extracted from a tag, named by
+    /// `BLAM_TEST_H2_ADPCM`.
     #[test]
-    #[ignore]
+    #[ignore = "needs a Halo 2 ADPCM blob; set BLAM_TEST_H2_ADPCM"]
     fn decode_h2_adpcm_blob() {
-        let path = std::env::var("H2_ADPCM")
-            .unwrap_or_else(|_| "/tmp/h2_pistol_indoor_med_close.bin".to_owned());
-        if !std::path::Path::new(&path).exists() {
-            eprintln!("skip: no {path}");
-            return;
-        }
+        let Some(path) = extracted_file("BLAM_TEST_H2_ADPCM") else { return };
         let bytes = std::fs::read(&path).unwrap();
         let pcm = decode_xbox_adpcm(&bytes, 1, 48_000).expect("decode h2 adpcm");
         eprintln!(
@@ -653,16 +624,13 @@ mod tests {
         assert!(pcm.frame_count() > 0);
     }
 
-    /// Decode the real H2 Opus blob extracted from a tag (skip-if-absent). Write
-    /// it with the Baboon `h2_dump_data_fields` probe first.
+    /// Decode a real H2 Opus blob extracted from a tag, named by
+    /// `BLAM_TEST_H2_OPUS`. Write it with the Baboon `h2_dump_data_fields`
+    /// probe first.
     #[test]
-    #[ignore]
+    #[ignore = "needs a Halo 2 Opus blob; set BLAM_TEST_H2_OPUS"]
     fn decode_h2_opus_blob() {
-        let path = std::env::var("H2_OPUS").unwrap_or_else(|_| "/tmp/h2_pickup_health.bin".to_owned());
-        if !std::path::Path::new(&path).exists() {
-            eprintln!("skip: no {path}");
-            return;
-        }
+        let Some(path) = extracted_file("BLAM_TEST_H2_OPUS") else { return };
         let bytes = std::fs::read(&path).unwrap();
         let pcm = decode_opus(&bytes, 1).expect("decode h2 opus");
         eprintln!(

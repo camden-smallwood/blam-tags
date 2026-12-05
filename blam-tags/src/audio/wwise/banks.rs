@@ -252,21 +252,19 @@ mod tests {
         assert!(error.contains("1234"), "{error}");
     }
 
-    /// End-to-end resolve against a real install. Set `WWISE_TAGS_ROOT` to a
-    /// `<game>/tags` dir (its sibling `sound/pc/*.pck` are opened).
+    /// End-to-end resolve against the Halo 4 kit (`BLAM_TEST_H4EK`; its
+    /// `sound/pc/*.pck` are opened). `BLAM_TEST_WWISE_EVENT` picks another
+    /// event.
     #[test]
-    #[ignore]
+    #[ignore = "needs the Halo 4 kit; set BLAM_TEST_H4EK"]
     fn resolves_event_to_pcm() {
-        let Some(root) = std::env::var_os("WWISE_TAGS_ROOT").map(PathBuf::from) else {
-            eprintln!("WWISE_TAGS_ROOT unset; skipping");
-            return;
-        };
+        let Some(root) = crate::audio::test_support::h4_tags() else { return };
         let banks = WwiseBanks::open_pc(&root).expect("open wwise banks");
         let event =
-            std::env::var("WWISE_EVENT").unwrap_or_else(|_| "play_m30_a_60_sfx".to_owned());
+            std::env::var("BLAM_TEST_WWISE_EVENT").unwrap_or_else(|_| "play_m30_a_60_sfx".to_owned());
         let pcm = banks.resolve(&event).expect("resolve event");
         eprintln!(
-            "play_m30_a_60_sfx -> {} ch, {} Hz, {} frames ({:.2}s)",
+            "{event} -> {} ch, {} Hz, {} frames ({:.2}s)",
             pcm.channels,
             pcm.sample_rate,
             pcm.frame_count(),
@@ -278,14 +276,12 @@ mod tests {
     /// In-engine coverage report (skip-if-absent): walk every `.sound` tag,
     /// read its `Event Name`, and count how many resolve against the banks.
     /// Absences are expected — campaign/DLC events live in on-demand banks not
-    /// present in the flat `sound/pc` install. `WWISE_TAGS_ROOT=<game>/tags`.
+    /// present in the flat `sound/pc` install. Reads the Halo 4 kit
+    /// (`BLAM_TEST_H4EK`).
     #[test]
-    #[ignore]
+    #[ignore = "needs the Halo 4 kit; set BLAM_TEST_H4EK"]
     fn event_coverage_report() {
-        let Some(root) = std::env::var_os("WWISE_TAGS_ROOT").map(PathBuf::from) else {
-            eprintln!("WWISE_TAGS_ROOT unset; skipping");
-            return;
-        };
+        let Some(root) = crate::audio::test_support::h4_tags() else { return };
         let banks = WwiseBanks::open_pc(&root).expect("open wwise banks");
 
         // Recursively collect .sound tags under <root>/sound.
