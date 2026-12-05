@@ -19,8 +19,6 @@
 
 mod common;
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::{Command, Stdio};
@@ -28,37 +26,8 @@ use std::time::{Duration, Instant};
 
 use common::synthetic::{self, FillPlan};
 
-/// Records the largest single allocation, per thread, so a size read from the
-/// file and trusted shows up even where the system would grant it lazily.
-struct Counting;
-
-thread_local! {
-    static LARGEST: Cell<usize> = const { Cell::new(0) };
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(layout.size())));
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(layout.size())));
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(new_size)));
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
 
 /// The largest allocation a read of a mutant may make. The synthetic tags are
 /// at most a few hundred kilobytes, so anything near this is a size taken
@@ -186,9 +155,9 @@ fn mutation_worker() {
             // Announced before the read, so a crash names its case.
             writeln!(out, "case {game} {group} seed {seed:#x}: {what}").unwrap();
             out.flush().unwrap();
-            LARGEST.with(|largest| largest.set(0));
-            let result = catch_unwind(AssertUnwindSafe(|| exercise(&game, &group, &bytes)));
-            let largest = LARGEST.with(Cell::get);
+            let (result, largest) = counting_alloc::largest_allocation(|| {
+                catch_unwind(AssertUnwindSafe(|| exercise(&game, &group, &bytes)))
+            });
             cases += 1;
             match result {
                 Ok(read) => reads += usize::from(read),

@@ -23,9 +23,7 @@ mod common;
 
 use blam_tags::classic::read_classic_tag_file;
 use blam_tags::layout::TagLayout;
-use std::path::Path;
 
-const DEFS: &str = "../definitions/halo2_mcc";
 // A character with a populated "ready properties" block (the copy source).
 const SOURCE: &str = "objects/characters/jackal/ai/jackal.character";
 // A character with an empty "ready properties" block (the paste target).
@@ -33,7 +31,7 @@ const TARGET: &str = "objects/characters/elite/ai/elite_major.character";
 const BLOCK: &str = "ready properties";
 
 fn layout(group: &str) -> Option<TagLayout> {
-    TagLayout::from_json(Path::new(DEFS).join(format!("{group}.json"))).ok()
+    TagLayout::from_json(common::definitions("halo2_mcc").join(format!("{group}.json"))).ok()
 }
 
 /// `None` only when the kit is not configured; a named tag missing from the

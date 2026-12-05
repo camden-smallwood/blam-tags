@@ -6,13 +6,17 @@
 //! The tag is built from a synthetic JMS through the render-model importer
 //! against the Halo 3 definitions, so no shipped tag is involved.
 
+mod common;
+
 use blam_tags::ass::{AssFile, AssObjectPayload};
 use blam_tags::jms::{JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex};
 use blam_tags::math::{RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
 use blam_tags::render_model::RenderModel;
 use blam_tags::{TagFieldData, TagFile};
 
-const SCHEMA: &str = "../definitions/halo3_mcc/render_model.json";
+fn schema() -> std::path::PathBuf {
+    common::definitions("halo3_mcc").join("render_model.json")
+}
 
 fn vertex(x: f32, y: f32, z: f32) -> JmsVertex {
     JmsVertex {
@@ -40,7 +44,7 @@ fn rigid_triangle() -> TagFile {
         triangles: vec![JmsTriangle { material: 0, v: [0, 1, 2], region: 0 }],
         ..Default::default()
     };
-    let (tag, _) = blam_tags::render_import::render_model_from_jms(&jms, SCHEMA.as_ref(), &Default::default())
+    let (tag, _) = blam_tags::render_import::render_model_from_jms(&jms, &schema(), &Default::default())
         .expect("render import");
     let vertex_type = tag.root().field_path("render geometry/meshes[0]/vertex type").and_then(|f| f.value());
     assert!(matches!(vertex_type, Some(TagFieldData::CharEnum { value: 1, .. })), "{vertex_type:?}");

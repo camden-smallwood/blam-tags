@@ -15,43 +15,18 @@
 //! files): a Halo 3 GUI model widget, whose root struct holds a string id,
 //! a tag reference and the `camera settings` block.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+mod common;
+
 use std::io::{BufReader, Cursor};
 
 use blam_tags::{TagFieldType, TagFile, TagLayout, TagReadError};
 
-struct Counting;
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
 
-thread_local! {
-    static LARGEST: Cell<usize> = const { Cell::new(0) };
+fn schema() -> std::path::PathBuf {
+    common::definitions("halo3_mcc").join("gui_model_widget_definition.json")
 }
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(layout.size())));
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(layout.size())));
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(new_size)));
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-const SCHEMA: &str = "../definitions/halo3_mcc/gui_model_widget_definition.json";
 
 /// Where the `blay` chunk starts: after the 64-byte file header and the
 /// 12-byte `tag!` chunk header.
@@ -60,13 +35,11 @@ const BLAY: usize = 76;
 /// Read `bytes`, returning the result and the largest single allocation the
 /// read asked for.
 fn read(bytes: &[u8]) -> (Result<TagFile, TagReadError>, usize) {
-    LARGEST.with(|largest| largest.set(0));
-    let result = TagFile::read_from_bytes(bytes);
-    (result, LARGEST.with(Cell::get))
+    counting_alloc::largest_allocation(|| TagFile::read_from_bytes(bytes))
 }
 
 fn baseline() -> Vec<u8> {
-    TagFile::new(SCHEMA).expect("build widget").write_to_bytes().expect("write widget")
+    TagFile::new(schema()).expect("build widget").write_to_bytes().expect("write widget")
 }
 
 /// Source-literal signature to its on-disk (little-endian) bytes.

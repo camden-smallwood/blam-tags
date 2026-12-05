@@ -7,37 +7,33 @@
 //! — the enum each game's `format` field actually points at — so a schema that
 //! grows a format (Halo CE MCC's `BC7`) fails here instead of in the editor.
 
-use std::path::PathBuf;
+mod common;
+
+use std::borrow::Cow;
 
 use blam_tags::bitmap::BitmapFormat;
 use serde_json::Value;
 
-fn definitions() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../definitions")
-}
-
-/// A field's name without its `*`/`#`/`^`/`:` markup (`"format*#DO NOT CHANGE"`
-/// is the field `format`).
-fn clean_name(name: &str) -> &str {
-    name.split(['*', '#', '^', ':', '{', '|']).next().unwrap_or(name).trim()
-}
+use common::definitions_root as definitions;
 
 /// The enum definitions the per-image `format` field points at: a `format`
 /// enum in the same field list as `width`. The root struct has its own
 /// `format` in some games (Halo 2's is the import compression setting,
 /// "compressed with explicit alpha"), which is not a pixel format.
 fn format_enums(schema: &Value) -> Vec<String> {
-    fn field_name(field: &Value) -> Option<&str> {
-        field.get("name").and_then(Value::as_str).map(clean_name)
+    // A field's name without its markup (`"format*#DO NOT CHANGE"` is the
+    // field `format`), cleaned by the engine's own rule.
+    fn field_name(field: &Value) -> Option<Cow<'_, str>> {
+        field.get("name").and_then(Value::as_str).map(blam_tags::clean_field_name)
     }
     fn walk(value: &Value, out: &mut Vec<String>) {
         match value {
             Value::Object(map) => map.values().for_each(|v| walk(v, out)),
             Value::Array(fields) => {
-                if fields.iter().any(|f| field_name(f) == Some("width")) {
+                if fields.iter().any(|f| field_name(f).as_deref() == Some("width")) {
                     for field in fields {
                         let is_enum = field.get("type").and_then(Value::as_str).is_some_and(|t| t.ends_with("_enum"));
-                        if !is_enum || field_name(field) != Some("format") {
+                        if !is_enum || field_name(field).as_deref() != Some("format") {
                             continue;
                         }
                         if let Some(definition) = field.get("definition").and_then(Value::as_str)
