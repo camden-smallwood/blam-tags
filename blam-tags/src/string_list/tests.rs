@@ -25,6 +25,28 @@ fn new_tag(game: &str, group: &str) -> TagFile {
     TagFile::new(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+#[test]
+fn a_tag_of_another_group_is_not_read_as_a_string_list() {
+    for (game, group) in [("halo4_mcc", "user_interface_hud_globals_definition"), ("halo4_mcc", "cui_screen")] {
+        let tag = new_tag(game, group);
+        assert!(read_string_list(&tag).is_none(), "{game} {group} has string references but is not a string list");
+    }
+}
+
+#[test]
+fn a_batch_of_edits_reports_how_many_it_made() {
+    let mut tag = new_tag("halo3_mcc", "multilingual_unicode_string_list");
+    let first = read_string_list(&tag).unwrap().new_entry();
+    let mut second = first.clone();
+    second.id = Some("second".to_owned());
+    let edits = [
+        StringListEdit::Insert { at: 0, entries: vec![first] },
+        StringListEdit::Insert { at: 1, entries: vec![second] },
+    ];
+    let summary = apply_string_list_edits(&mut tag, None, &edits).unwrap();
+    assert_eq!(summary, "2 edits");
+}
+
 /// What [`parse_shown`] returns for text refused only at bytes `start..end`.
 fn refused(start: usize, end: usize) -> Result<String, Vec<std::ops::Range<usize>>> {
     Err(vec![std::ops::Range { start, end }])
@@ -78,6 +100,14 @@ fn what_the_tool_refuses_is_marked() {
     assert_eq!(parse_shown("&u+E100", &syntax), refused(0, 2));
     assert_eq!(parse_shown("&U+E10", &syntax), refused(0, 2));
     assert_eq!(parse_shown("trailing \\", &syntax), refused(9, 10));
+}
+
+#[test]
+fn surrogate_escapes_pair_into_one_character_or_are_refused_alone() {
+    let syntax = h3();
+    assert_eq!(parse_shown("&U+D83D&U+DE00", &syntax), Ok("\u{1F600}".to_owned()));
+    assert_eq!(parse_shown("&U+D800", &syntax), refused(0, 7));
+    assert_eq!(parse_shown("&U+DE00", &syntax), refused(0, 7));
 }
 
 #[test]
@@ -259,8 +289,12 @@ fn tags_are_read_as_the_game_reads_them() {
             mark("<!-- note -->", MarkupKind::Comment, false),
         ]
     );
+    let halo2 = marked(text, GameId::Halo2);
+    // Not empty: an empty list would pass the `all` below with Halo 2's
+    // keyword marking gone.
+    assert!(!halo2.is_empty(), "Halo 2 marks the # in argb=#FF… as a keyword's start");
     assert!(
-        marked(text, GameId::Halo2).iter().all(|(_, kind, _)| *kind == MarkupKind::Keyword),
+        halo2.iter().all(|(_, kind, _)| *kind == MarkupKind::Keyword),
         "Halo 2 has no tags (its # in argb=#FF… reads as a keyword's start)"
     );
     // Screen tags are Halo 3's, and only noted.
@@ -467,9 +501,23 @@ fn entry_with_languages(id: &str, english: &str, languages: usize) -> StringEntr
 #[test]
 fn out_of_range_edits_change_nothing() {
     let mut tag = new_tag("haloreach_mcc", "multilingual_unicode_string_list");
-    let error = apply_string_list_edits(&mut tag, None, &[StringListEdit::Remove { indices: vec![0] }]);
+    let entries = ["one", "two"]
+        .into_iter()
+        .map(|id| StringEntry { id: Some(id.into()), texts: vec![Some(id.into())] })
+        .collect();
+    apply_string_list_edits(&mut tag, None, &[StringListEdit::Insert { at: 0, entries }]).unwrap();
+    let before = tag.write_to_bytes().unwrap();
+    // A good edit ahead of a bad one in the same batch: neither may land.
+    let error = apply_string_list_edits(
+        &mut tag,
+        None,
+        &[
+            StringListEdit::SetText { index: 0, language: 0, text: "changed".into() },
+            StringListEdit::Remove { indices: vec![5] },
+        ],
+    );
     assert!(error.is_err());
-    assert!(read_string_list(&tag).unwrap().entries.is_empty());
+    assert!(tag.write_to_bytes().unwrap() == before, "the batch was partly applied");
 }
 
 #[test]
@@ -619,12 +667,74 @@ fn halo3_kit_string_lists_write_back_unchanged() {
 
 #[test]
 fn odst_kit_string_lists_write_back_unchanged() {
-    check_kit("BLAM_TEST_ODSTEK", GameId::Halo3Odst);
+    check_kit(crate::test_kits::ODST_KIT, GameId::Halo3Odst);
 }
 
 #[test]
 fn reach_kit_string_lists_write_back_unchanged() {
     check_kit("BLAM_TEST_HREK", GameId::HaloReach);
+}
+
+#[test]
+fn an_edit_longer_than_the_engine_keeps_is_refused() {
+    let mut tag = new_tag("halo3_mcc", "multilingual_unicode_string_list");
+    apply_string_list_edits(&mut tag, None, &[StringListEdit::Insert { at: 0, entries: vec![entry("a", "Text")] }]).unwrap();
+    let long = "x".repeat(read_string_list(&tag).unwrap().max_text_units() + 1);
+    assert!(apply_string_list_edits(&mut tag, None, &[StringListEdit::SetText { index: 0, language: 0, text: long.clone() }]).is_err());
+    assert!(apply_string_list_edits(&mut tag, None, &[StringListEdit::Insert { at: 0, entries: vec![entry("b", &long)] }]).is_err());
+    assert_eq!(read_string_list(&tag).unwrap().entries.len(), 1);
+}
+
+#[test]
+fn a_text_holding_a_nul_is_refused_before_the_tag_changes() {
+    let mut tag = new_tag("haloce_mcc", "unicode_string_list");
+    let before = tag.write_to_bytes().unwrap();
+    let mut list = read_string_list(&tag).unwrap();
+    let mut entry = list.new_entry();
+    entry.texts[0] = Some("a\0b".to_owned());
+    list.entries.push(entry);
+    assert!(write_string_list(&mut tag, &list).is_err());
+    assert_eq!(tag.write_to_bytes().unwrap(), before);
+}
+
+#[test]
+fn an_entry_with_fewer_texts_than_languages_writes_the_rest_as_none() {
+    let mut tag = new_tag("halo3_mcc", "multilingual_unicode_string_list");
+    apply_string_list_edits(&mut tag, None, &[StringListEdit::Insert { at: 0, entries: vec![entry("a", "First")] }]).unwrap();
+    let mut list = read_string_list(&tag).unwrap();
+    list.entries.push(entry("b", "Second"));
+    write_string_list(&mut tag, &list).unwrap();
+    let list = read_string_list(&tag).unwrap();
+    assert_eq!(list.entries[1].texts[0].as_deref(), Some("Second"));
+    assert!(list.entries[1].texts[1..].iter().all(Option::is_none), "{:?}", list.entries[1].texts);
+}
+
+#[test]
+fn completion_after_a_multibyte_character_does_not_panic() {
+    let syntax = game_syntax("haloce_mcc");
+    assert_eq!(completion_at("é", "é".len(), &syntax), None);
+    let syntax = h3();
+    assert_eq!(completion_at("é", "é".len(), &syntax), None);
+    let text = "é&a";
+    let completion = completion_at(text, text.len(), &syntax).expect("a glyph is being typed after the é");
+    assert_eq!(completion.kind, CompletionKind::Glyph);
+    assert_eq!(completion.replace.start, "é".len());
+}
+
+#[test]
+fn a_negative_offset_other_than_none_counts_as_damaged() {
+    let mut tag = new_tag("halo3_mcc", "multilingual_unicode_string_list");
+    apply_string_list_edits(&mut tag, None, &[StringListEdit::Insert { at: 0, entries: vec![entry("a", "Text")] }]).unwrap();
+    {
+        let mut root = tag.root_mut();
+        let mut field = root.field_path_mut(REFERENCES_BLOCK).unwrap();
+        let mut block = field.as_block_mut().unwrap();
+        let mut element = block.element_mut(0).unwrap();
+        element.field_path_mut("japanese offset").unwrap().set(crate::TagFieldData::LongInteger(-5)).unwrap();
+    }
+    let list = read_string_list(&tag).unwrap();
+    assert_eq!(list.entries[0].texts[1], None);
+    assert_eq!(list.damaged_offsets, 1, "a rewrite will clear it, so it must be reported");
 }
 
 #[test]
@@ -650,9 +760,16 @@ fn offsets_past_the_text_read_as_no_text_and_write_back_cleared() {
 }
 
 #[test]
+fn halo_ce_strings_files_refuse_text_they_cannot_read_back() {
+    assert!(ce_strings_file(["a", "\r\nb"]).is_err(), "a later string's leading line break would be lost");
+    assert!(ce_strings_file(["a ###END-STRING### b"]).is_err(), "the marker would split the string");
+    assert!(ce_strings_file(["\r\nfirst", "second"]).is_ok(), "the first string keeps its line break");
+}
+
+#[test]
 fn halo_ce_strings_files_round_trip() {
     let texts = ["Slayer", "Line one\r\nLine two", " "];
-    let file = ce_strings_file(texts);
+    let file = ce_strings_file(texts).unwrap();
     assert_eq!(file, "Slayer\r\n###END-STRING###\r\nLine one\r\nLine two\r\n###END-STRING###\r\n \r\n###END-STRING###\r\n");
     assert_eq!(parse_ce_strings_file(&format!("\u{feff}{file}")), texts);
     assert_eq!(parse_ce_strings_file("one\n###END-STRING###\n\ntwo"), ["one", "two"]);
@@ -791,11 +908,10 @@ fn halo4_kit_substitution_pairs_rebuild_unchanged() {
 
 #[test]
 fn loading_reads_string_text_from_meta_and_refuses_bad_code_points() {
-    let dir = std::env::temp_dir().join(format!("string_text_load_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_kits::TempDir::new("string_text_load");
     let meta = dir.join("_meta.json");
     std::fs::write(&meta, r#"{"game": "x"}"#).unwrap();
-    let unknown = TextSyntax::load(&dir).unwrap();
+    let unknown = TextSyntax::load(&*dir).unwrap();
     assert!(unknown.has_glyphs() && unknown.glyph_names().is_empty() && !unknown.markup().has_pipes());
     std::fs::write(
         &meta,
@@ -803,7 +919,7 @@ fn loading_reads_string_text_from_meta_and_refuses_bad_code_points() {
             "keywords": ["k"], "keyword_match": "prefix", "escapes": "halo2", "tags": null, "cui": null}}"#,
     )
     .unwrap();
-    let loaded = TextSyntax::load(&dir).unwrap();
+    let loaded = TextSyntax::load(&*dir).unwrap();
     assert_eq!(loaded.glyph_names(), [("b".to_owned(), 0xE101), ("a".to_owned(), 0xE100)], "in file order");
     assert_eq!(parse_shown("&b&a", &loaded), Ok("\u{E101}\u{E100}".to_owned()));
     assert!(loaded.markup().has_pipes() && !loaded.markup().has_tags());
@@ -813,8 +929,7 @@ fn loading_reads_string_text_from_meta_and_refuses_bad_code_points() {
             "keywords": [], "keyword_match": "exact", "escapes": "none", "tags": null, "cui": null}}"#,
     )
     .unwrap();
-    assert!(matches!(TextSyntax::load(&dir), Err(TextSyntaxError::CodePoint(_, name)) if name == "a"));
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(matches!(TextSyntax::load(&*dir), Err(TextSyntaxError::CodePoint(_, name)) if name == "a"));
 }
 
 #[test]
@@ -919,8 +1034,12 @@ fn hud_bad_offsets_are_not_silently_rewritten() {
             set(&mut block.element_mut(0).unwrap(), field, value).unwrap();
         }
         assert!(read_string_list(&tag).is_none());
+        // The damage is reported as such, not as "not a string list".
+        let reason = try_read_string_list(&tag).expect_err("a damaged HUD list says why");
         let before = tag.write_to_bytes().unwrap();
-        assert!(apply_string_list_edits(&mut tag, None, &[StringListEdit::SetText { index: 0, language: 0, text: "Edit".into() }]).is_err());
+        let error = apply_string_list_edits(&mut tag, None, &[StringListEdit::SetText { index: 0, language: 0, text: "Edit".into() }])
+            .expect_err("a damaged list is not edited");
+        assert_eq!(error, reason);
         assert_eq!(tag.write_to_bytes().unwrap(), before);
     }
 }
@@ -996,6 +1115,15 @@ fn hud_hceek_corpus_rebuild_edit_and_source_comparison() {
         let original = tag.write_to_bytes().unwrap();
         write_string_list(&mut tag, &list).unwrap();
         assert_eq!(tag.write_to_bytes().unwrap(), original, "unchanged HUD tags preserve bytes");
+        // The write above returns early when the list is unchanged, so it
+        // never runs the encoder. Encode the same list into a fresh tag and
+        // hold it to what tool.exe wrote: the text blob and both blocks,
+        // field by field.
+        let mut fresh = TagFile::new_classic(definitions().join("haloce_mcc/hud_message_text.json"), crate::classic::ClassicEngine::HaloCe).unwrap();
+        write_string_list(&mut fresh, &list).unwrap();
+        for block in ["text data", "messages", "message elements"] {
+            assert_eq!(hud_field_values(&fresh, block), hud_field_values(&tag, block), "{}: {block}", path.display());
+        }
         assert_eq!(read_string_list(&reopen_hud(&tag)).unwrap(), list, "{}", path.display());
         for text in list.entries.iter().flat_map(|entry| entry.texts.iter().flatten()) {
             assert_eq!(parse_shown(&format_shown(text, &syntax), &syntax).unwrap(), *text);
@@ -1018,6 +1146,18 @@ fn hud_hceek_corpus_rebuild_edit_and_source_comparison() {
     eprintln!("Checked {} HUD tags / {count} messages; source text matches exactly", paths.len());
 }
 
+/// Every value under `path` in a HUD tag: the data field's bytes, or each
+/// block element's field values in order.
+fn hud_field_values(tag: &TagFile, path: &str) -> Vec<String> {
+    let root = tag.root();
+    let field = root.field_path(path).unwrap_or_else(|| panic!("no {path}"));
+    if let Some(data) = field.as_data() {
+        return vec![format!("{data:?}")];
+    }
+    let block = field.as_block().unwrap_or_else(|| panic!("{path} is neither data nor a block"));
+    block.iter().map(|element| element.fields().map(|f| format!("{}={:?}", f.name(), f.value())).collect::<Vec<_>>().join(", ")).collect()
+}
+
 #[test]
 fn hud_runtime_boundaries_are_not_reinterpreted_as_different_tokens() {
     let shown = "%{back}-button %back-button";
@@ -1032,4 +1172,25 @@ fn hud_runtime_boundaries_are_not_reinterpreted_as_different_tokens() {
     assert_eq!(read_string_list(&reopen_hud(&rewritten)).unwrap(), list);
     assert!(hud_messages_file(&list.entries, &hud_syntax()).is_err());
     assert!(parse_hud_messages_file("name=%%", &hud_syntax()).is_err());
+}
+
+#[test]
+fn text_built_back_to_front_keeps_its_order_and_heads_only_as_far_as_asked() {
+    let mut built = super::syntax::BackToFront::new();
+    for piece in ["d", "c", "ab"] {
+        built.push_front(piece.to_owned());
+    }
+    assert_eq!(built.head(1), "ab", "whole pieces, as many as reach the length");
+    assert_eq!(built.head(3), "abc");
+    assert_eq!(built.head(99), "abcd");
+    assert_eq!(built.finish(), "abcd");
+}
+
+#[test]
+fn a_global_tag_mcc_leaves_empty_says_so_and_a_screen_tag_names_its_screens() {
+    let profile = game_syntax("halo3_mcc").markup().clone();
+    let note = scan_markup("<build_number/>", &profile)[0].note.clone().unwrap();
+    assert_eq!(note, "filled in by the game (empty in MCC)");
+    let note = scan_markup("<lobby-privacy/>", &profile)[0].note.clone().unwrap();
+    assert!(note.starts_with("filled in only on these screens: "), "{note}");
 }

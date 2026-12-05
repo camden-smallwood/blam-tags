@@ -10,8 +10,9 @@
 //! anything reads one back as signed. That has already cost this crate
 //! twice — a surface's `first edge` and a part's `index count` both went
 //! negative and were silently read as "nothing here". So this builds a
-//! model over the old line, writes it, reads it back, and checks the
-//! geometry survived.
+//! model over the old line, writes it, reads it back, checks the geometry
+//! survived, and exports it to JMS through the engine's own index reader,
+//! which has to come back with every triangle.
 
 use blam_tags::jms::{JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex};
 use blam_tags::math::{RealPoint2d, RealPoint3d, RealVector3d};
@@ -84,6 +85,8 @@ fn a_mesh_may_hold_more_vertices_than_a_signed_word_counts() {
         report.meshes,
         report.largest_mesh_vertices
     );
+    // The reads below look at mesh 0 only, so the model has to be one mesh.
+    assert_eq!(report.meshes, 1, "the ribbon was split into several meshes");
     assert!(
         report.largest_mesh_vertices > 32_767,
         "the geometry was split below the old cap, so this proves nothing: largest mesh had {}",
@@ -130,7 +133,7 @@ fn a_mesh_may_hold_more_vertices_than_a_signed_word_counts() {
         .expect("index buffer");
     let mut seen_above = 0usize;
     for i in 0..words.len() {
-        let raw = words.element(i).and_then(|e| e.read_int_any("word")).unwrap_or(0);
+        let raw = words.element(i).and_then(|e| e.read_int_any("word")).expect("an index word");
         let idx = raw as i64 as u16 as usize;
         assert!(idx < verts, "index {i} addresses vertex {idx} of {verts}");
         if idx > 32_767 {
@@ -141,5 +144,18 @@ fn a_mesh_may_hold_more_vertices_than_a_signed_word_counts() {
     assert!(
         seen_above > 0,
         "no index reached past 32,767, so nothing here was actually exercised"
+    );
+    // A part that runs past the end of the index buffer would read
+    // indices that are not there.
+    assert!(highest <= words.len(), "the parts reach index {highest} of {}", words.len());
+
+    // The masking above is this test's own reading. The engine's reader
+    // has to agree: exporting through it must give back every triangle,
+    // some of them on vertices past 32,767.
+    let exported = JmsFile::from_render_model(&back).expect("export the rebuilt tag");
+    assert_eq!(exported.triangles.len(), jms.triangles.len(), "triangles were lost reading the indices back");
+    assert!(
+        exported.triangles.iter().any(|t| t.v.iter().any(|&v| v > 32_767)),
+        "no exported triangle addresses a vertex past 32,767"
     );
 }

@@ -92,18 +92,28 @@ impl Schema {
     /// A struct's fields by name, looked up in `file` first (names repeat
     /// across files).
     fn fields(&self, file: &str, name: &str) -> Option<&Vec<(String, String, Option<String>)>> {
-        self.groups
-            .get(file)
-            .and_then(|g| g.structs.get(name))
-            .or_else(|| self.groups.values().find_map(|g| g.structs.get(name)))
+        self.lookup(file, |g| g.structs.get(name))
     }
 
     fn block_struct(&self, file: &str, name: &str) -> Option<&String> {
-        self.groups.get(file).and_then(|g| g.blocks.get(name)).or_else(|| self.groups.values().find_map(|g| g.blocks.get(name)))
+        self.lookup(file, |g| g.blocks.get(name))
     }
 
     fn array_struct(&self, file: &str, name: &str) -> Option<&String> {
-        self.groups.get(file).and_then(|g| g.arrays.get(name)).or_else(|| self.groups.values().find_map(|g| g.arrays.get(name)))
+        self.lookup(file, |g| g.arrays.get(name))
+    }
+
+    /// `get` in `file`, else in the first file by name that has it, so a name
+    /// repeated across files resolves the same way on every run rather than
+    /// by hash order.
+    fn lookup<'s, T>(&'s self, file: &str, get: impl Fn(&'s Group) -> Option<&'s T>) -> Option<&'s T> {
+        self.groups.get(file).and_then(&get).or_else(|| {
+            self.groups
+                .iter()
+                .filter_map(|(file, group)| Some((file, get(group)?)))
+                .min_by_key(|(file, _)| *file)
+                .map(|(_, found)| found)
+        })
     }
 }
 
@@ -270,11 +280,19 @@ impl Checker<'_> {
 
 /// Check one alternative: its `when`, its `format`, and a join's prefix and
 /// parts (a part may hold alternatives of its own).
+///
+/// A `{#group} == "tag"` guard decides which group's root `/root` paths
+/// resolve against, for this alternative and the parts inside it only: the
+/// caller's guard is restored afterwards, so a sibling or a later plain
+/// alternative never inherits it.
 fn check_alternative(checker: &mut Checker<'_>, alternative: &Value, group_files: &HashMap<String, String>) {
     match alternative {
         Value::String(text) => checker.template(text),
         other => {
-            checker.root_file = other["when"].as_str().and_then(|when| guarded_group(when, group_files));
+            let outer = checker.root_file.clone();
+            if let Some(guard) = other["when"].as_str().and_then(|when| guarded_group(when, group_files)) {
+                checker.root_file = Some(guard);
+            }
             if let Some(when) = other["when"].as_str() {
                 checker.condition(when);
             }
@@ -287,14 +305,28 @@ fn check_alternative(checker: &mut Checker<'_>, alternative: &Value, group_files
                     part => check_alternative(checker, part, group_files),
                 }
             }
+            checker.root_file = outer;
         }
     }
 }
 
-/// The group file a `when` limits its alternative to with `{#group} == "tag"`.
+/// The group file a `when` limits its alternative to with `{#group} == "tag"`,
+/// read from the parsed condition (so spacing and operand order don't
+/// matter): the comparison itself, or one part of a top-level `&&`.
 fn guarded_group(when: &str, group_files: &HashMap<String, String>) -> Option<String> {
-    let start = when.find(r#"{#group} == ""#)? + r#"{#group} == ""#.len();
-    let tag = when[start..].split('"').next()?;
+    fn is_group(operand: &Operand) -> bool {
+        matches!(operand, Operand::Slot(Slot { expr: Expr::Hash(template::Hash::Group), .. }))
+    }
+    fn group_tag(cond: &Cond) -> Option<&str> {
+        match cond {
+            Cond::Compare(left, template::CompareOp::Eq, Operand::Text(tag)) if is_group(left) => Some(tag),
+            Cond::Compare(Operand::Text(tag), template::CompareOp::Eq, right) if is_group(right) => Some(tag),
+            Cond::And(parts) => parts.iter().find_map(group_tag),
+            _ => None,
+        }
+    }
+    let cond = template::parse_condition(when).ok()?;
+    let tag = group_tag(&cond)?;
     group_files.get(&format!("{tag:<4}")).cloned()
 }
 
@@ -302,7 +334,9 @@ fn guarded_group(when: &str, group_files: &HashMap<String, String>) -> Option<St
 /// don't parse, paths that name no field, maps, enums or shared entries that
 /// don't exist, shared maps and entries nothing uses, and (with
 /// `require_coverage`) definitions marked `element_label_callback` that have
-/// no entry. A shared entry is checked against every struct that names it.
+/// no entry, and entries on the scope (block or struct) the game does not
+/// read them from. A shared entry is checked against every struct that names
+/// it.
 pub fn check(game_dir: impl AsRef<Path>, require_coverage: bool) -> Result<Vec<String>, ElementLabelsError> {
     let game_dir = game_dir.as_ref();
     let (schema, raw) = Schema::load(game_dir)?;
@@ -319,16 +353,26 @@ pub fn check(game_dir: impl AsRef<Path>, require_coverage: bool) -> Result<Vec<S
         .as_object()
         .map(|index| index.iter().filter_map(|(tag, file)| Some((tag.clone(), file.as_str()?.to_owned()))).collect())
         .unwrap_or_default();
+    // Where the game's callbacks sit, which is where the loader looks for an
+    // entry; one written at the other scope loads and is never read. Gen3's
+    // struct scope when unsaid, as the loader assumes.
+    let callback_scope = meta["element_labels"]["callback"].as_str().unwrap_or("struct").to_owned();
     let mut used_maps = std::collections::HashSet::new();
     let mut used_entries = std::collections::HashSet::new();
     let mut problems = Vec::new();
     for (file, value) in &raw {
-        let mut visit = |key: &str, entry: &Value, element_struct: Option<String>| {
+        let mut visit = |scope: &str, key: &str, entry: &Value, element_struct: Option<String>| {
             let mut label = &entry["element_label"];
             if label.is_null() {
                 if require_coverage && entry.get("element_label_callback").is_some() {
                     problems.push(format!("{file}/{key}: has a label callback but no element_label"));
                 }
+                return;
+            }
+            if scope != callback_scope {
+                problems.push(format!(
+                    "{file}/{key}: element_label on a {scope}, but this game's callbacks are on {callback_scope}s"
+                ));
                 return;
             }
             if let Some(name) = label.as_str() {
@@ -364,12 +408,12 @@ pub fn check(game_dir: impl AsRef<Path>, require_coverage: bool) -> Result<Vec<S
         };
         if let Some(blocks) = value["blocks"].as_object() {
             for (key, block) in blocks {
-                visit(key, block, block["struct"].as_str().map(str::to_owned));
+                visit("block", key, block, block["struct"].as_str().map(str::to_owned));
             }
         }
         if let Some(structs) = value["structs"].as_object() {
             for (key, structure) in structs {
-                visit(key, structure, Some(key.clone()));
+                visit("struct", key, structure, Some(key.clone()));
             }
         }
     }
@@ -380,4 +424,18 @@ pub fn check(game_dir: impl AsRef<Path>, require_coverage: bool) -> Result<Vec<S
         problems.push(format!("_meta: shared entry `{name}` is named by no definition"));
     }
     Ok(problems)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_group_guard_is_found_whatever_its_spacing() {
+        let files = HashMap::from([("scnr".to_owned(), "scenario".to_owned())]);
+        for when in [r#"{#group} == "scnr""#, r#"{#group}=="scnr""#, r#""scnr" == {#group}"#, r#"{a} && {#group}  ==  "scnr""#] {
+            assert_eq!(guarded_group(when, &files).as_deref(), Some("scenario"), "{when}");
+        }
+        assert_eq!(guarded_group(r#"{#group} != "scnr""#, &files), None);
+    }
 }

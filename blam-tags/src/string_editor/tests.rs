@@ -3,6 +3,29 @@ use super::*;
 fn menu(items: Vec<MenuItem>) -> Menu { Menu { items, ..Default::default() } }
 
 #[test]
+fn a_parent_cycle_keeps_every_member_in_the_tree() {
+    let nodes: Vec<(String, String)> = [("a", "b"), ("b", "a"), ("c", "a"), ("d", "")]
+        .iter()
+        .map(|(name, parent)| ((*name).to_owned(), (*parent).to_owned()))
+        .collect();
+    let (children, top) = build::parent_forest(&nodes);
+    let mut seen = vec![false; nodes.len()];
+    let mut stack = top;
+    while let Some(i) = stack.pop() {
+        assert!(!std::mem::replace(&mut seen[i], true), "node {i} reached twice");
+        stack.extend(children[i].iter().copied());
+    }
+    assert!(seen.iter().all(|&s| s), "every node is in the menu: {seen:?}");
+}
+
+#[test]
+fn an_empty_group_requirement_allows_every_group() {
+    let editors = StringEditors::default();
+    assert!(build::group_allowed(&editors, &[], u32::from_be_bytes(*b"cine")));
+    assert!(!build::group_allowed(&editors, &["cinematic_scene".to_owned()], u32::from_be_bytes(*b"cine")));
+}
+
+#[test]
 fn foundation_accepts_empty_and_any_item_ignoring_case() {
     let m = menu(vec![
         MenuItem::item("Hard_Metal"),
@@ -20,8 +43,18 @@ fn foundation_accepts_empty_and_any_item_ignoring_case() {
 #[test]
 fn a_menu_with_nothing_to_pick_accepts_anything() {
     assert!(Menu::default().accepts("anything"));
+    // Headers over a single empty leaf: the empty leaf is still something to
+    // pick, so the menu is not "nothing to pick" and a name it lacks is refused.
     let only_headers = menu(vec![MenuItem::submenu("a", vec![MenuItem::submenu("b", vec![MenuItem::item("")])])]);
-    assert!(!only_headers.picks().is_empty());
+    assert_eq!(only_headers.picks(), vec![""]);
+    assert!(!only_headers.accepts("x"));
+    assert!(!only_headers.accepts("a"), "a header is not a value");
+    // A submenu with no children is a leaf by `is_submenu`, so its text is a
+    // pick like any item.
+    let childless = menu(vec![MenuItem::submenu("a", vec![])]);
+    assert_eq!(childless.picks(), vec!["a"]);
+    assert!(childless.accepts("A"));
+    assert!(!childless.accepts("x"));
 }
 
 /// Every game's editors load: each field naming an editor names one its
@@ -38,12 +71,10 @@ fn every_games_editors_load() {
 /// rather than giving the field no menu.
 #[test]
 fn an_undescribed_editor_fails_the_load() {
-    let dir = std::env::temp_dir().join(format!("string_editor_undescribed_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_kits::TempDir::new("string_editor_undescribed");
     std::fs::write(dir.join("_meta.json"), r#"{"string_editors": {"material": {"builder": "list", "items": ["a"]}}}"#).unwrap();
     std::fs::write(dir.join("thing.json"), r#"{"tag": "thng", "structs": {"s": {"fields": [{"type": "string_id", "name": "x", "string_editor": "nope"}]}}}"#).unwrap();
-    let error = StringEditors::load(&dir).unwrap_err();
-    std::fs::remove_dir_all(&dir).ok();
+    let error = StringEditors::load(&*dir).unwrap_err();
     assert!(matches!(error, StringEditorsError::UnknownEditor { ref editor, .. } if editor == "nope"), "{error}");
 }
 
@@ -120,19 +151,20 @@ pub(super) fn editor_fields(editors: &StringEditors, root: TagStruct<'_>) -> Vec
 /// every tag of a group with editor fields (up to `BLAM_TEST_SWEEP_LIMIT`
 /// per group, default 40), every editor field's value against its menu.
 /// Prints the counts and the first rejects per editor. Set
-/// `BLAM_TEST_SWEEP=<game>` and that kit's `BLAM_TEST_*`.
+/// `BLAM_TEST_SWEEP=<game>` and that kit's `BLAM_TEST_*`. A diagnostic that
+/// asserts nothing, so it only runs when asked for.
 #[test]
+#[ignore = "diagnostic: set BLAM_TEST_SWEEP and run with --ignored --nocapture"]
 fn sweep_kit_values() {
-    let Ok(game) = std::env::var("BLAM_TEST_SWEEP") else { return };
+    let game = std::env::var("BLAM_TEST_SWEEP").expect("set BLAM_TEST_SWEEP=<game>");
     let (var, game): (&str, &'static str) = match game.as_str() {
         "halo2_mcc" => ("BLAM_TEST_H2EK", "halo2_mcc"),
         "halo3_mcc" => ("BLAM_TEST_H3EK", "halo3_mcc"),
-        "halo3odst_mcc" => ("BLAM_TEST_H3ODSTEK", "halo3odst_mcc"),
+        "halo3odst_mcc" => (crate::test_kits::ODST_KIT, "halo3odst_mcc"),
         "haloreach_mcc" => ("BLAM_TEST_HREK", "haloreach_mcc"),
         other => panic!("no kit variable for {other}"),
     };
-    let root = std::path::PathBuf::from(std::env::var_os(var).expect(var));
-    let tags = if root.join("tags").is_dir() { root.join("tags") } else { root };
+    let tags = crate::test_kits::kit_tags(var).unwrap_or_else(|| panic!("set {var}"));
     let limit: usize = std::env::var("BLAM_TEST_SWEEP_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
     let editors = StringEditors::load(format!("../definitions/{game}")).unwrap();
     let kit = KitTags::new(tags.clone(), game);
@@ -208,10 +240,12 @@ fn sweep_kit_values() {
 }
 
 /// Prints one field's menu: `BLAM_TEST_MENU=<game>|<tag file>|<field path>`
-/// with the kit's `BLAM_TEST_*` set. For looking into a sweep's rejects.
+/// with the kit's `BLAM_TEST_*` set. For looking into a sweep's rejects; it
+/// asserts nothing, so it only runs when asked for.
 #[test]
+#[ignore = "diagnostic: set BLAM_TEST_MENU and run with --ignored --nocapture"]
 fn print_menu() {
-    let Ok(spec) = std::env::var("BLAM_TEST_MENU") else { return };
+    let spec = std::env::var("BLAM_TEST_MENU").expect("set BLAM_TEST_MENU=<game>|<tag file>|<field path>");
     let mut parts = spec.splitn(3, '|');
     let (game, file, path) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
     let game: &'static str = Box::leak(game.to_owned().into_boxed_str());
@@ -260,31 +294,28 @@ fn marker_names_group_by_their_parts() {
 /// clears one. A `like` naming no editor fails the load.
 #[test]
 fn like_borrows_another_editors_spec() {
-    let dir = std::env::temp_dir().join(format!("string_editor_like_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_kits::TempDir::new("string_editor_like");
     std::fs::write(dir.join("_meta.json"), r#"{"string_editors": {
         "base": {"caption": "Base", "builder": "list", "items": ["a", "b"]},
         "same": {"like": "base", "caption": null},
         "other": {"like": "base", "items": ["c"]}}}"#).unwrap();
-    let editors = StringEditors::load(&dir).unwrap();
+    let editors = StringEditors::load(&*dir).unwrap();
     assert_eq!(editors.caption("base"), "Base");
     assert_eq!(editors.caption("same"), "Select String", "null clears the caption");
-    let source = KitTags::new(dir.clone(), "halo3_mcc");
+    let source = KitTags::new(dir.to_path_buf(), "halo3_mcc");
     let tag = TagFile::new("../definitions/halo3_mcc/model.json").unwrap();
     let ctx = Context { tag: &tag, tag_path: "", field_path: "" };
     assert_eq!(editors.menu("same", &ctx, &source).picks(), vec!["a", "b"]);
     assert_eq!(editors.menu("other", &ctx, &source).picks(), vec!["c"]);
     std::fs::write(dir.join("_meta.json"), r#"{"string_editors": {"lost": {"like": "nothing"}}}"#).unwrap();
-    let error = StringEditors::load(&dir).unwrap_err();
-    std::fs::remove_dir_all(&dir).ok();
+    let error = StringEditors::load(&*dir).unwrap_err();
     assert!(matches!(error, StringEditorsError::BadLike { ref editor, .. } if editor == "lost"), "{error}");
 }
 
 
 #[test]
 fn built_in_function_catalog_is_static_grouped_and_deterministic() {
-    let dir = std::env::temp_dir().join(format!("builtin_function_catalog_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_kits::TempDir::new("builtin_function_catalog");
     std::fs::write(dir.join("_meta.json"), r#"{
         "string_editors": {"object_function": {
             "builder": "object_function", "own_functions": true,
@@ -297,7 +328,7 @@ fn built_in_function_catalog_is_static_grouped_and_deterministic() {
             "trailing": [{"text": "scenario interpolators", "items": ["scenario_interpolator1"]}]
         }}
     }"#).unwrap();
-    let editors = StringEditors::load(&dir).unwrap();
+    let editors = StringEditors::load(&*dir).unwrap();
     let catalog = editors.built_in_function_menu().unwrap();
     assert_eq!(catalog, editors.built_in_function_menu().unwrap());
     assert_eq!(catalog.items, vec![
@@ -308,8 +339,7 @@ fn built_in_function_catalog_is_static_grouped_and_deterministic() {
     ]);
     assert!(catalog.accepts("my_custom_function"), "suggestions must not reject manual names");
     std::fs::write(dir.join("_meta.json"), "{}").unwrap();
-    assert!(StringEditors::load(&dir).unwrap().built_in_function_menu().is_none());
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(StringEditors::load(&*dir).unwrap().built_in_function_menu().is_none());
 }
 
 /// `ref` is also present in Element and BlockRef rules. The more specific
@@ -327,8 +357,7 @@ fn contextual_reference_sources_keep_their_enclosing_element() {
 #[test]
 fn explanatory_headings_do_not_shift_string_editor_occurrences() {
     use serde_json::json;
-    let dir = std::env::temp_dir().join(format!("string_editor_headings_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_kits::TempDir::new("string_editor_headings");
     std::fs::write(dir.join("_meta.json"), r#"{"string_editors": {
         "first": {"builder":"list","items":["a"]},
         "second": {"builder":"list","items":["b"]}}}"#).unwrap();
@@ -344,7 +373,7 @@ fn explanatory_headings_do_not_shift_string_editor_occurrences() {
         "structs":{"root":{"guid":"12345678901234567890123456789012","size":8,"fields":fields}}});
     let path = dir.join("test.json");
     std::fs::write(&path, schema(fields.clone()).to_string()).unwrap();
-    let editors = StringEditors::load(&dir).unwrap();
+    let editors = StringEditors::load(&*dir).unwrap();
     for headings in [true, false] {
         let fields: Vec<_> = fields.iter().filter(|f| headings || f["type"] != "explanation").cloned().collect();
         std::fs::write(&path, schema(fields).to_string()).unwrap();
@@ -361,5 +390,4 @@ fn explanatory_headings_do_not_shift_string_editor_occurrences() {
             assert_eq!(actual, ["first", "second"]);
         }
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -4,7 +4,7 @@
 //! tool.exe reverses winding on read and its tags wind the other way, so the
 //! two reversals cancel only when the in-memory winding means the same thing.
 //!
-//!   cargo run -q --release -p blam-tags --example jms_winding_census -- /Users/camden/Halo
+//!   cargo run -q --release -p blam-tags --example jms_winding_census -- <folder holding haloce_mcc/, halo2_mcc/ and halo3_mcc/ kits>
 
 use blam_tags::classic::read_classic_tag_file;
 use blam_tags::{JmsFile, TagFile, TagLayout};
@@ -53,14 +53,15 @@ fn main() {
         collect(&halo.join(game).join("tags"), ext, &mut files);
         let (mut built, mut failed, mut agree, mut disagree) = (0, 0, 0usize, 0usize);
         let (mut models_mostly_agree, mut models_mostly_disagree) = (0, 0);
+        // Parsed once per game; the classic reader consumes a layout, so
+        // each file gets a copy.
+        let layout = (game != "halo3_mcc").then(|| TagLayout::from_json(defs.join(game).join(format!("{ext}.json"))).ok()).flatten();
         for path in &files {
             let Ok(bytes) = std::fs::read(path) else { failed += 1; continue };
             let tag = if game == "halo3_mcc" {
                 TagFile::read(path).ok()
             } else {
-                TagLayout::from_json(defs.join(game).join(format!("{ext}.json")))
-                    .ok()
-                    .and_then(|layout| read_classic_tag_file(&bytes, layout).ok())
+                layout.clone().and_then(|layout| read_classic_tag_file(&bytes, layout).ok())
             };
             let Some(tag) = tag else { failed += 1; continue };
             let jms = match game {

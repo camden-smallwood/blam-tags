@@ -16,8 +16,7 @@
 //! The per-game differences are data: `definitions/<game>/_meta.json`'s
 //! `element_labels` carries the settings, and the dumps carry the names step 4 prints (a block's
 //! `display_name`, a struct's `short_name`, each written only when it differs
-//! from the key). The rules were read from each editor's code; the plan in
-//! Baboon's `todo/block-element-labels.md` lists the functions.
+//! from the key). The rules were read from each editor's code.
 
 pub mod check;
 mod evaluate;
@@ -36,8 +35,10 @@ use crate::fields::{TagFieldData, TagFieldType};
 #[derive(Debug, Clone, Default)]
 pub struct ElementLabels {
     settings: Settings,
-    /// Block key → display name, where they differ (CE, H2).
-    block_display_names: HashMap<String, String>,
+    /// Group file → block key → display name, where they differ (CE, H2).
+    /// Per file, as classic block names repeat across files with different
+    /// display names (or none).
+    block_display_names: HashMap<String, HashMap<String, String>>,
     /// Struct guid → short name, where it differs from the key (gen3).
     struct_short_names: HashMap<[u8; 16], String>,
     /// Each struct definition's first `^` field, by guid (gen3) and by name.
@@ -76,6 +77,12 @@ pub struct ElementLabels {
     struct_short_names_by_name: HashMap<String, String>,
 }
 
+thread_local! {
+    /// How many labels are being worked out on this thread, one inside
+    /// another (see [`ElementLabels::label_in`]).
+    static LABEL_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// What the rule knows about the tag being labelled.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Context {
@@ -95,7 +102,6 @@ struct Marker {
 #[derive(Debug, Clone, Deserialize)]
 struct Settings {
     /// Where a label callback sits: on the block (CE, H2) or the struct (gen3).
-    #[allow(dead_code)]
     callback: CallbackScope,
     /// Whose name the `"%d. %s"` fallback prints.
     fallback_name: CallbackScope,
@@ -189,12 +195,17 @@ enum EntryRef {
     Own(EntryJson),
 }
 
-/// An `element_label` as written in a group file.
+/// An `element_label` as written in a group file. Unknown keys are refused,
+/// so a misspelt one fails the load instead of being dropped.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EntryJson {
     #[serde(default)]
     source: String,
-    /// `null`: a callback no template expresses; see `reason`.
+    /// `null`: a callback no template expresses, so the generic rule
+    /// applies. The key itself is required (a custom deserializer makes an
+    /// `Option` required): a misspelt `label` is an error, not a silent null.
+    #[serde(deserialize_with = "Option::deserialize")]
     label: Option<Vec<AlternativeJson>>,
     #[serde(default)]
     maps: HashMap<String, MapJson>,
@@ -202,19 +213,33 @@ struct EntryJson {
     max_length: Option<usize>,
 }
 
+/// One alternative. Each object form refuses keys it doesn't know, so an
+/// object mixing the two forms, or a misspelt `when`/`prefix`, fails the load
+/// instead of matching the first form and losing the rest.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum AlternativeJson {
     Plain(String),
-    When { when: String, format: String },
-    Join {
-        #[serde(default)]
-        when: Option<String>,
-        join: String,
-        #[serde(default)]
-        prefix: Option<String>,
-        parts: Vec<PartJson>,
-    },
+    When(WhenJson),
+    Join(JoinJson),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WhenJson {
+    when: String,
+    format: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JoinJson {
+    #[serde(default)]
+    when: Option<String>,
+    join: String,
+    #[serde(default)]
+    prefix: Option<String>,
+    parts: Vec<PartJson>,
 }
 
 /// A join's part: a template, or a list of alternatives.
@@ -262,6 +287,9 @@ pub enum ElementLabelsError {
     Template { file: std::path::PathBuf, key: String, error: template::ParseError },
     /// An `element_label` naming a shared entry `_meta.json` doesn't have.
     UnknownEntry { file: std::path::PathBuf, key: String, name: String },
+    /// A label map `values` key that is not a whole number, which would
+    /// otherwise be dropped and fall through to the map's `else`.
+    MapKey { file: std::path::PathBuf, map: String, value: String },
 }
 
 impl std::fmt::Display for ElementLabelsError {
@@ -272,6 +300,9 @@ impl std::fmt::Display for ElementLabelsError {
             Self::Template { file, key, error } => write!(f, "{} {key}: {error}", file.display()),
             Self::UnknownEntry { file, key, name } => {
                 write!(f, "{} {key}: no shared element_label entry `{name}`", file.display())
+            }
+            Self::MapKey { file, map, value } => {
+                write!(f, "{} map `{map}`: value key `{value}` is not a whole number", file.display())
             }
         }
     }
@@ -307,7 +338,7 @@ impl ElementLabels {
         };
         let mut labels = ElementLabels {
             settings,
-            shared_maps: shared.maps.into_iter().map(|(name, map)| (name, parse_map(map))).collect(),
+            shared_maps: parse_maps(shared.maps, &meta_path)?,
             ..ElementLabels::default()
         };
         // Parsed once; each definition that names one gets a copy scoped to its
@@ -357,7 +388,7 @@ impl ElementLabels {
                     labels.block_structs.entry(file.clone()).or_default().insert(key.clone(), structure);
                 }
                 if let Some(display) = block.display_name {
-                    labels.block_display_names.insert(key.clone(), display);
+                    labels.block_display_names.entry(file.clone()).or_default().insert(key.clone(), display);
                 }
                 if let Some(entry) = block.element_label {
                     let entry = resolve(entry, &file, &path, &key)?;
@@ -365,7 +396,7 @@ impl ElementLabels {
                 }
             }
             for (key, structure) in group.structs {
-                let guid = structure.guid.as_deref().and_then(parse_guid).filter(|g| *g != [0; 16]);
+                let guid = structure.guid.as_deref().and_then(crate::io::parse_guid_hex).filter(|g| *g != [0; 16]);
                 if let Some(guid) = guid {
                     labels.known_struct_guids.insert(guid);
                 }
@@ -412,6 +443,27 @@ impl ElementLabels {
     /// [`Self::label`], knowing more about the tag (its group, for templates
     /// that ask).
     pub fn label_in(&self, ctx: Context, ancestors: &[TagStruct<'_>], block: TagBlock<'_>, index: i64) -> String {
+        // A label can name another element through a block index, whose
+        // label can do the same; parent indices in user data can form a
+        // cycle, so past a fixed depth the index is shown as bad rather than
+        // followed until the stack runs out.
+        const MAX_DEPTH: u32 = 16;
+        struct Depth(u32);
+        impl Drop for Depth {
+            fn drop(&mut self) {
+                LABEL_DEPTH.with(|depth| depth.set(self.0));
+            }
+        }
+        let depth = LABEL_DEPTH.with(std::cell::Cell::get);
+        if depth >= MAX_DEPTH {
+            return self.bad_index(index);
+        }
+        LABEL_DEPTH.with(|cell| cell.set(depth + 1));
+        let _restore = Depth(depth);
+        self.label_unguarded(ctx, ancestors, block, index)
+    }
+
+    fn label_unguarded(&self, ctx: Context, ancestors: &[TagStruct<'_>], block: TagBlock<'_>, index: i64) -> String {
         let element = usize::try_from(index).ok().and_then(|i| block.element(i));
         let Some(element) = element else {
             return self.bad_index(index);
@@ -431,7 +483,7 @@ impl ElementLabels {
             let name = self.struct_short_names_by_name.get(current).map_or(current, String::as_str);
             return format!("{index}. {name}");
         }
-        format!("{index}. {}", self.fallback_name(block, element))
+        format!("{index}. {}", self.fallback_name(ctx, block, element))
     }
 
     /// The `element_label` entry for an element of `block`, if its definition
@@ -449,11 +501,19 @@ impl ElementLabels {
             CallbackScope::Struct => match upgraded {
                 Some(current) => self.entries_by_name.get(current),
                 None => {
+                    // A struct the definitions know by guid has its own entry
+                    // or none; borrowing a same-named struct's (another file's
+                    // `materials_block`, say) would label it by the wrong rule.
                     let guid = element.definition().guid();
-                    (guid != [0; 16])
-                        .then(|| self.entries_by_guid.get(&guid))
-                        .flatten()
-                        .or_else(|| self.entries_by_name.get(element.name()))
+                    if guid != [0; 16] {
+                        if let Some(entry) = self.entries_by_guid.get(&guid) {
+                            return Some(entry);
+                        }
+                        if self.known_struct_guids.contains(&guid) {
+                            return None;
+                        }
+                    }
+                    self.entries_by_name.get(element.name())
                 }
             },
         }
@@ -494,12 +554,27 @@ impl ElementLabels {
         None
     }
 
+    /// Enum names repeat across files (Halo 2 reuses them), so the field's
+    /// own file and its parents' are asked first; only then any file, taking
+    /// the first by name so the answer never depends on hash order.
     fn enum_option(&self, file: &str, name: &str, value: i64) -> Option<String> {
-        let options = self
-            .enums
-            .get(file)
-            .and_then(|enums| enums.get(name))
-            .or_else(|| self.enums.values().find_map(|enums| enums.get(name)))?;
+        let mut options = None;
+        let mut at = Some(file);
+        for _ in 0..16 {
+            let Some(current) = at else { break };
+            if let Some(found) = self.enums.get(current).and_then(|enums| enums.get(name)) {
+                options = Some(found);
+                break;
+            }
+            at = self.parent_files.get(current).map(String::as_str);
+        }
+        let options = options.or_else(|| {
+            self.enums
+                .iter()
+                .filter_map(|(file, enums)| Some((file, enums.get(name)?)))
+                .min_by_key(|(file, _)| *file)
+                .map(|(_, options)| options)
+        })?;
         options.get(usize::try_from(value).ok()?)?.clone()
     }
 
@@ -557,11 +632,11 @@ impl ElementLabels {
         }
     }
 
-    fn fallback_name<'a>(&'a self, block: TagBlock<'a>, element: TagStruct<'a>) -> &'a str {
+    fn fallback_name<'a>(&'a self, ctx: Context, block: TagBlock<'a>, element: TagStruct<'a>) -> &'a str {
         match self.settings.fallback_name {
             CallbackScope::Block => {
                 let name = block.definition().name();
-                self.block_display_names.get(name).map(String::as_str).unwrap_or(name)
+                self.block_display_name(ctx, name).unwrap_or(name)
             }
             CallbackScope::Struct => self
                 .struct_short_names
@@ -569,6 +644,27 @@ impl ElementLabels {
                 .map(String::as_str)
                 .unwrap_or_else(|| element.name()),
         }
+    }
+
+    /// A block's display name, from the tag's group file or one of its
+    /// parents'. With the group unknown, the first file by name that gives
+    /// the block one.
+    fn block_display_name(&self, ctx: Context, name: &str) -> Option<&str> {
+        let Some(mut file) = ctx.group.and_then(|group| self.group_names.get(&group)) else {
+            return self
+                .block_display_names
+                .iter()
+                .filter_map(|(file, names)| Some((file, names.get(name)?)))
+                .min_by_key(|(file, _)| *file)
+                .map(|(_, display)| display.as_str());
+        };
+        for _ in 0..16 {
+            if let Some(display) = self.block_display_names.get(file).and_then(|names| names.get(name)) {
+                return Some(display);
+            }
+            file = self.parent_files.get(file)?;
+        }
+        None
     }
 
     /// Step 3: the first `^` field, in flattened field order, formatted.
@@ -585,7 +681,13 @@ impl ElementLabels {
         };
         let mut chain = ancestors.to_vec();
         chain.push(element);
-        if holder.raw().as_ptr() != element.raw().as_ptr() {
+        // An inline struct at offset 0 starts where the element does, so the
+        // start alone can't tell them apart; its length (or its definition)
+        // can.
+        let same_struct = holder.raw().as_ptr() == element.raw().as_ptr()
+            && holder.raw().len() == element.raw().len()
+            && holder.definition().name() == element.definition().name();
+        if !same_struct {
             chain.push(holder);
         }
         Some(self.format_value(ctx, &chain, field))
@@ -841,7 +943,7 @@ fn parse_entry(entry: EntryJson, file: &str, path: &Path, key: &str) -> Result<e
             list.into_iter().map(|alternative| parse_alternative(alternative, &fail)).collect::<Result<Vec<_>, _>>()?,
         ),
     };
-    let maps = entry.maps.into_iter().map(|(name, map)| (name, parse_map(map))).collect();
+    let maps = parse_maps(entry.maps, path)?;
     Ok(evaluate::Entry {
         source: entry.source,
         alternatives,
@@ -861,12 +963,12 @@ fn parse_alternative(
             template: template::parse_template(&text).map_err(fail)?,
             join: None,
         },
-        AlternativeJson::When { when, format } => evaluate::Alternative {
+        AlternativeJson::When(WhenJson { when, format }) => evaluate::Alternative {
             when: Some(template::parse_condition(&when).map_err(fail)?),
             template: template::parse_template(&format).map_err(fail)?,
             join: None,
         },
-        AlternativeJson::Join { when, join, prefix, parts } => evaluate::Alternative {
+        AlternativeJson::Join(JoinJson { when, join, prefix, parts }) => evaluate::Alternative {
             when: when.map(|when| template::parse_condition(&when)).transpose().map_err(fail)?,
             template: template::parse_template("").map_err(fail)?,
             join: Some(evaluate::Join {
@@ -888,26 +990,29 @@ fn parse_alternative(
     })
 }
 
-fn parse_map(map: MapJson) -> evaluate::LabelMap {
-    let values = map.values.into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect();
-    evaluate::LabelMap { names: map.names, values, otherwise: map.otherwise }
+fn parse_maps<M>(maps: impl IntoIterator<Item = (String, MapJson)>, path: &Path) -> Result<M, ElementLabelsError>
+where
+    M: FromIterator<(String, evaluate::LabelMap)>,
+{
+    maps.into_iter().map(|(name, map)| Ok((name.clone(), parse_map(map, path, &name)?))).collect()
+}
+
+fn parse_map(map: MapJson, path: &Path, name: &str) -> Result<evaluate::LabelMap, ElementLabelsError> {
+    let values = map
+        .values
+        .into_iter()
+        .map(|(key, value)| match key.parse() {
+            Ok(number) => Ok((number, value)),
+            Err(_) => Err(ElementLabelsError::MapKey { file: path.to_owned(), map: name.to_owned(), value: key }),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(evaluate::LabelMap { names: map.names, values, otherwise: map.otherwise })
 }
 
 fn push_unique(markers: &mut Vec<Marker>, marker: Marker) {
     if !markers.contains(&marker) {
         markers.push(marker);
     }
-}
-
-fn parse_guid(text: &str) -> Option<[u8; 16]> {
-    if text.len() != 32 {
-        return None;
-    }
-    let mut guid = [0u8; 16];
-    for (i, byte) in guid.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(guid)
 }
 
 #[cfg(test)]
@@ -960,15 +1065,7 @@ mod tests {
         assert_eq!(ElementLabels::default().bad_index(7), "BAD: 7");
     }
 
-    /// A kit's tags folder from its `BLAM_TEST_*` variable (the kit root or
-    /// its `tags` folder), or `None` with a note naming the variable.
-    fn kit_tags(var: &str) -> Option<std::path::PathBuf> {
-        let Some(root) = std::env::var_os(var).map(std::path::PathBuf::from) else {
-            eprintln!("skipping: set {var}");
-            return None;
-        };
-        Some(if root.join("tags").is_dir() { root.join("tags") } else { root })
-    }
+    use crate::test_kits::kit_tags;
 
     fn rules(game: &str) -> ElementLabels {
         ElementLabels::load(format!("../definitions/{game}")).expect("load label rules")
@@ -1140,7 +1237,7 @@ mod tests {
     /// upgrades it on load: `120_halo`'s squads are H3-era `squads_struct`.
     #[test]
     fn odst_callbacks_follow_guerilla() {
-        let Some(tags) = kit_tags("BLAM_TEST_H3ODSTEK") else { return };
+        let Some(tags) = kit_tags(crate::test_kits::ODST_KIT) else { return };
         let rules = rules("halo3odst_mcc");
         let read = |path: &str| crate::TagFile::read(tags.join(path)).unwrap();
         let menu = read("ui/halox/start_menu/start_menu.gui_screen_widget_definition");
@@ -1259,14 +1356,11 @@ mod tests {
 
     /// A small definitions folder whose structs carry `element_label`s, and a
     /// tag built from it with `things` and `names` filled in.
-    fn template_fixture() -> (std::path::PathBuf, crate::TagFile) {
+    /// The folder is removed when the returned guard drops, failed asserts
+    /// included.
+    fn template_fixture() -> (crate::test_kits::TempDir, crate::TagFile) {
         use crate::fields::TagFieldData as D;
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "element-label-templates-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let root = crate::test_kits::TempDir::new("element-label-templates");
         let game = root.join("halo3_mcc");
         std::fs::create_dir_all(&game).unwrap();
         std::fs::write(
@@ -1379,7 +1473,21 @@ mod tests {
         // `label: null` defers to the generic rule.
         assert_eq!(label(plains, 0), "generic");
         assert_eq!(label(things, 99), "BAD: 99");
-        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn labels_nested_past_the_depth_limit_show_a_bad_index() {
+        let (root, tag) = template_fixture();
+        let rules = ElementLabels::load(root.join("halo3_mcc")).unwrap();
+        let things = tag.root().field("things").unwrap().as_block().unwrap();
+        let chain = [tag.root()];
+        // As if fifteen labels were already being worked out on this thread:
+        // thing 2 follows its block index one level further and stops there.
+        LABEL_DEPTH.with(|depth| depth.set(15));
+        let nested = rules.label(&chain, things, 2);
+        LABEL_DEPTH.with(|depth| depth.set(0));
+        assert_ne!(nested, "<first>", "the block index was followed past the limit");
+        assert_eq!(rules.label(&chain, things, 2), "<first>", "the depth is restored after each label");
     }
 
     #[test]
@@ -1390,7 +1498,29 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let error = ElementLabels::load(root.join("halo3_mcc")).unwrap_err().to_string();
         assert!(error.contains("thing_struct") && error.contains("nope"), "{error}");
-        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_misspelt_entry_or_alternative_key_fails_the_load() {
+        for (from, to) in [
+            (r#""element_label": {"source": "test", "label": ["#, r#""element_label": {"source": "test", "lable": ["#),
+            (r#"{"when": "{text} == \"quiet\"", "format": ""}"#, r#"{"wen": "{text} == \"quiet\"", "format": ""}"#),
+        ] {
+            let (root, _) = template_fixture();
+            let path = root.join("halo3_mcc/label_test.json");
+            let original = std::fs::read_to_string(&path).unwrap();
+            assert!(original.contains(from), "the fixture changed: {from}");
+            std::fs::write(&path, original.replacen(from, to, 1)).unwrap();
+            assert!(ElementLabels::load(root.join("halo3_mcc")).is_err(), "{to} loaded");
+        }
+    }
+
+    #[test]
+    fn a_map_value_key_that_is_not_a_number_fails_the_load() {
+        let (root, _) = template_fixture();
+        share_in_fixture(&root, "", r#""bad_keys": {"values": {"0x10": "sixteen"}}"#, r#"{"source": "test", "label": ["<{text}>"]}"#);
+        let error = ElementLabels::load(root.join("halo3_mcc")).unwrap_err().to_string();
+        assert!(error.contains("bad_keys") && error.contains("0x10"), "{error}");
     }
 
     /// One alternative at a time on `thing_struct`, to exercise each piece of
@@ -1442,7 +1572,6 @@ mod tests {
         check(r#"{"join": " AND ", "parts": ["{flags|flags: OR }", "{name}"]}"#, 3, "");
         // A prefix, and parts that are alternatives of their own.
         check(r#"{"join": " AND ", "prefix": "{count}: ", "parts": [[{"when": "{flags} & 1", "format": "on"}], [{"when": "{flags} & 2", "format": "two"}], "{type|enum:kind_enum}"]}"#, 0, "0: on AND b");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Every game's entries parse and name real fields; the games whose
@@ -1486,7 +1615,22 @@ mod tests {
         // A root path under a `{#group} ==` guard is checked against that group's root.
         assert!(problems.contains("no field `nmaes` in label_test_struct"), "{problems}");
         assert!(problems.contains("plain_struct: has a label callback but no element_label"), "{problems}");
-        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An entry on a block, in a game whose callbacks are on structs, loads
+    /// and is never read; the check says so.
+    #[test]
+    fn an_element_label_at_the_scope_the_game_ignores_is_reported() {
+        let (root, _) = template_fixture();
+        let path = root.join("halo3_mcc/label_test.json");
+        let text = std::fs::read_to_string(&path).unwrap().replace(
+            r#""plain_block": {"max_count": 32, "struct": "plain_struct"}"#,
+            r#""plain_block": {"max_count": 32, "struct": "plain_struct", "element_label": {"source": "test", "label": ["x"]}}"#,
+        );
+        assert!(text.contains(r#""label": ["x"]"#), "the fixture changed");
+        std::fs::write(&path, text).unwrap();
+        let problems = check::check(root.join("halo3_mcc"), false).unwrap().join("\n");
+        assert!(problems.contains("plain_block: element_label on a block, but this game's callbacks are on structs"), "{problems}");
     }
 
     /// Rewrite the fixture so `name_struct` names a shared entry and
@@ -1529,7 +1673,6 @@ mod tests {
         assert_eq!(rules.label(&chain, names, 1), "[quiet]");
         assert_eq!(rules.label(&chain, things, 0), "NOT y");
         assert!(check::check(root.join("halo3_mcc"), false).unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A name with no shared entry fails the load; `check` reports it, a shared
@@ -1562,6 +1705,5 @@ mod tests {
         std::fs::write(&path, text.replace(r#""element_label": "quoted"}"#, r#""element_label": "gone"}"#)).unwrap();
         let problems = check::check(root.join("halo3_mcc"), false).unwrap().join("\n");
         assert!(problems.contains("no shared element_label entry `gone`"), "{problems}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

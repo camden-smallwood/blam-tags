@@ -6,7 +6,8 @@
 //! formats:
 //!
 //! - `--format json` — full per-frame transform table for both
-//!   static and animated codec streams; useful for diagnostics.
+//!   static and animated codec streams; useful for diagnostics. For a
+//!   Halo CE `.model_animations` it holds each animation's metadata only.
 //! - `--format jma` (default) — JMA-family text file (`.JMM/.JMA/.JMT/
 //!   .JMZ/.JMO/.JMR/.JMW`) re-importable by Halo content tooling.
 //!   The kind is picked from the animation's `animation type` ×
@@ -54,7 +55,6 @@
 //! nested subdirs), matching `extract-jms --flat`. Ignored when
 //! `--output` is an exact filename — that path is taken verbatim.
 
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -287,8 +287,10 @@ fn run_ce(
         );
     }
 
+    // Every destination up front, as the gen3 path does, so two names that
+    // sanitize to one file fail loudly instead of overwriting each other.
+    let mut destinations = Vec::with_capacity(groups.len());
     for group in &groups {
-        let clip = group.decode();
         let kind = JmaKind::from_metadata(
             group.animation_type.as_deref(),
             group.frame_info_type.as_deref(),
@@ -297,7 +299,21 @@ fn run_ce(
         let name = group.name.clone().unwrap_or_else(|| format!("anim_{}", group.index));
         let ext = match format { Format::Json => "json", Format::Jma => kind.extension() };
         let filename = format!("{}.{ext}", sanitize(&name));
-        let dest = ce_destination(&target, &stem, &filename, flat);
+        destinations.push((ce_destination(&target, &stem, &filename, flat), name, kind));
+    }
+    let paths: Vec<PathBuf> = destinations.iter().map(|(dest, _, _)| dest.clone()).collect();
+    if let Some((first, second)) = super::first_duplicate(&paths) {
+        anyhow::bail!(
+            "two animations resolve to the same output file `{}`: '{}' and '{}'. Rename one in \
+             the tag, or extract them individually with explicit --output paths.",
+            paths[second].display(),
+            destinations[first].1,
+            destinations[second].1,
+        );
+    }
+
+    for (group, (dest, _, kind)) in groups.iter().zip(destinations) {
+        let clip = group.decode();
 
         if matches!(format, Format::Json) {
             ensure_parent_dir(&dest)?;
@@ -407,21 +423,17 @@ fn check_unique_destinations(
     paths: &[PathBuf],
     groups: &[&AnimationGroup<'_>],
 ) -> Result<()> {
-    let mut seen: HashMap<&Path, usize> = HashMap::with_capacity(paths.len());
-    for (i, p) in paths.iter().enumerate() {
-        if let Some(&j) = seen.get(p.as_path()) {
-            anyhow::bail!(
-                "two animations resolve to the same output file `{}`: \
-                 [{}] '{}' and [{}] '{}'. Rename one in the tag, or extract them \
-                 individually with explicit --output paths.",
-                p.display(),
-                groups[j].index,
-                display_name(groups[j]),
-                groups[i].index,
-                display_name(groups[i]),
-            );
-        }
-        seen.insert(p.as_path(), i);
+    if let Some((j, i)) = super::first_duplicate(paths) {
+        anyhow::bail!(
+            "two animations resolve to the same output file `{}`: \
+             [{}] '{}' and [{}] '{}'. Rename one in the tag, or extract them \
+             individually with explicit --output paths.",
+            paths[i].display(),
+            groups[j].index,
+            display_name(groups[j]),
+            groups[i].index,
+            display_name(groups[i]),
+        );
     }
     Ok(())
 }

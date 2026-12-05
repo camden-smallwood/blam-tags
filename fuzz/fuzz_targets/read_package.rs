@@ -24,7 +24,9 @@ const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageRefe
 fuzz_target!(|data: &[u8]| {
     // The bundled mappings are parsed once per process; parsing them per input
     // dominated the run.
-    let Some(usmap) = Usmap::meteorite_shared() else { return };
+    // A bundled asset that stops parsing must fail the run, not turn every
+    // input into an early return that reports a healthy fuzz.
+    let usmap = Usmap::meteorite_shared().expect("the bundled usmap parses");
     let Ok(header) = FZenPackageHeader::deserialize(&mut Cursor::new(data), None, CV, HV, None)
     else {
         return;

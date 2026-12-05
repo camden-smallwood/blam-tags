@@ -81,7 +81,8 @@ pub struct Fsb5 {
     pub subsounds: Vec<SubSound>,
     /// Lowercased subsound name → index (from the bank name table).
     name_index: HashMap<String, usize>,
-    /// Lowercased `data\sound\...\*.aif` path → index (from `.fsb.info`).
+    /// Manifest path → index (from `.fsb.info`), keyed by [`info_path_key`]:
+    /// lowercase, without the `data[_xx]\` prefix or the extension.
     path_index: HashMap<String, usize>,
     /// `fmod bank subsound id hash` → index (from `.fsb.info`, offset 0 of each
     /// record). This is the engine's authoritative, collision-free permutation
@@ -306,7 +307,8 @@ impl Fsb5 {
     }
 
     /// Map a tag-relative sound path to a subsound index via the `.fsb.info`
-    /// manifest (`sound\foo\bar` → `data\sound\foo\bar.aif`).
+    /// manifest (`sound\foo\bar` matches `data\sound\foo\bar.aif`, a localized
+    /// `data_fr\…` record, or one with another or no extension).
     pub fn index_for_tag_path(&self, sound_rel: &str) -> Option<usize> {
         let key = tag_ref_to_info_path(sound_rel);
         self.path_index.get(&key).copied()
@@ -337,7 +339,25 @@ impl Fsb5 {
             return Some(i);
         }
         let leaf = sound_leaf_name(sound_rel);
-        self.index_of(&leaf).or_else(|| self.find_substr(&leaf))
+        self.index_of(&leaf).or_else(|| self.unique_name_containing(&leaf))
+    }
+
+    /// The one subsound whose name contains `needle` (case-insensitive), or
+    /// `None` when none or several do. Taking the first of several would play
+    /// the wrong sound (`charge1` also matches `charge10`). Reads the
+    /// already-lowercased name index, so nothing is lowercased per subsound.
+    fn unique_name_containing(&self, needle: &str) -> Option<usize> {
+        let needle = needle.to_ascii_lowercase();
+        let mut found = None;
+        for (name, &index) in &self.name_index {
+            if name.contains(&needle) {
+                if found.is_some_and(|f| f != index) {
+                    return None;
+                }
+                found = Some(index);
+            }
+        }
+        found
     }
 
     /// First subsound whose name contains `needle` (case-insensitive).
@@ -379,17 +399,30 @@ impl Fsb5 {
     }
 }
 
-/// Normalize a tag reference to the `.fsb.info` manifest key.
+/// Normalize a tag reference to the `.fsb.info` path-index key: lowercase,
+/// with any leading `data\` (or localized `data_fr\`, `data_de\`, ...) and any
+/// file extension removed, since the manifest records vary in both.
 pub fn tag_ref_to_info_path(sound_rel: &str) -> String {
-    let mut p = if sound_rel.to_ascii_lowercase().starts_with("data\\") {
-        sound_rel.to_owned()
-    } else {
-        format!("data\\{sound_rel}")
-    };
-    if !p.to_ascii_lowercase().ends_with(".aif") {
-        p.push_str(".aif");
+    info_path_key(sound_rel)
+}
+
+/// The path-index key for a manifest path or a tag path. Records are stored
+/// as `data\…`, `data_xx\…` (localized banks), and end in `.aif`, `.wav` or
+/// nothing, so the key drops the prefix and the extension on both sides.
+fn info_path_key(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    if let Some((first, tail)) = rest.split_once('\\')
+        && (first == "data"
+            || first.strip_prefix("data_").is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphabetic())))
+    {
+        rest = tail;
     }
-    p.to_ascii_lowercase()
+    let leaf_start = rest.rfind('\\').map_or(0, |i| i + 1);
+    if let Some(dot) = rest[leaf_start..].rfind('.') {
+        rest = &rest[..leaf_start + dot];
+    }
+    rest.to_owned()
 }
 
 pub fn sound_leaf_name(rel: &str) -> String {
@@ -402,29 +435,48 @@ pub fn sound_leaf_name(rel: &str) -> String {
 /// Parse the `<bank>.fsb.info` sidecar into both lookup maps. Each 280-byte
 /// record is `record[i] ↔ subsound[i]`: a 24-byte header whose first `u32` is
 /// the `fmod bank subsound id hash`, followed by the source path
-/// (`data\sound\...\<perm>.aif`). Returns `(path→index, id→index)`.
+/// (`data\sound\...\<perm>.aif`, though localized banks use `data_xx\` and some
+/// records end in `.wav` or nothing; see [`info_path_key`]). Returns
+/// `(path→index, id→index)`, both empty when the sidecar is not whole records,
+/// since a positional mapping from a damaged file would resolve wrong sounds.
 fn load_info_indexes(
     info_path: &Path,
     num_subsounds: usize,
 ) -> (HashMap<String, usize>, HashMap<u32, usize>) {
-    let Ok(info) = std::fs::read(info_path) else {
-        return (HashMap::new(), HashMap::new());
+    let info = match std::fs::read(info_path) {
+        Ok(info) => info,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("[audio] {}: {error}; looking sounds up by name", info_path.display());
+            }
+            return (HashMap::new(), HashMap::new());
+        }
     };
     let mut paths = HashMap::new();
     let mut ids = HashMap::new();
+    if info.len() % FSB_INFO_RECORD_BYTES != 0 {
+        log::warn!(
+            "[audio] {}: {} bytes is not whole {FSB_INFO_RECORD_BYTES}-byte records; looking sounds up by name",
+            info_path.display(),
+            info.len()
+        );
+        return (paths, ids);
+    }
     let count = info.len() / FSB_INFO_RECORD_BYTES;
+    if count != num_subsounds {
+        log::warn!(
+            "[audio] {}: {count} records for {num_subsounds} subsounds; the sidecar may not match its bank",
+            info_path.display()
+        );
+    }
     for i in 0..count.min(num_subsounds) {
         let rec = &info[i * FSB_INFO_RECORD_BYTES..(i + 1) * FSB_INFO_RECORD_BYTES];
         // The subsound id hash is the record's leading u32.
         ids.insert(rd_u32(rec, 0), i);
-        if let Some(start) = rec.windows(5).position(|w| w == b"data\\") {
-            let end = rec[start..]
-                .iter()
-                .position(|&b| b == 0)
-                .map(|p| start + p)
-                .unwrap_or(rec.len());
-            let path = String::from_utf8_lossy(&rec[start..end]).to_ascii_lowercase();
-            paths.insert(path, i);
+        let path = &rec[24..];
+        let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+        if end > 0 {
+            paths.insert(info_path_key(&String::from_utf8_lossy(&path[..end])), i);
         }
     }
     (paths, ids)
@@ -492,6 +544,39 @@ pub fn fmod_pitch_range_folder(pitch_range: &str, multiple_ranges: bool) -> Opti
 mod tests {
     use super::*;
     use super::fmod_bank_subsound_id_hash as h;
+
+    fn bank_named(names: &[&str]) -> Fsb5 {
+        Fsb5 {
+            path: PathBuf::new(),
+            data_format: FMOD_SOUND_FORMAT_VORBIS,
+            subsounds: Vec::new(),
+            name_index: names.iter().enumerate().map(|(i, n)| (n.to_ascii_lowercase(), i)).collect(),
+            path_index: HashMap::new(),
+            id_index: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn manifest_paths_and_tag_paths_meet_on_one_key() {
+        let tag = "sound\\dialog\\floodcombat\\charge\\out1";
+        for stored in [
+            "data\\sound\\dialog\\floodcombat\\charge\\out1.aif",
+            "data_fr\\sound\\dialog\\floodcombat\\charge\\out1.aif",
+            "data\\sound\\dialog\\floodcombat\\charge\\out1.wav",
+            "data\\sound\\dialog\\floodcombat\\charge\\out1",
+        ] {
+            assert_eq!(info_path_key(stored), tag_ref_to_info_path(tag), "{stored}");
+        }
+        // A dot in a folder name is not an extension.
+        assert_eq!(info_path_key("data\\a.b\\c"), "a.b\\c");
+    }
+
+    #[test]
+    fn a_leaf_matching_several_names_resolves_to_none_not_the_first() {
+        let bank = bank_named(&["charge10_loop", "charge11_loop", "fire_start"]);
+        assert_eq!(bank.resolve_sound("sound\\weapons\\charge1"), None);
+        assert_eq!(bank.resolve_sound("sound\\weapons\\fire"), Some(2));
+    }
 
     // Vectors reverse-engineered from reach_tag_test.exe (sub_140256B00) and
     // verified against haloreach_mcc/fmod/pc/*.fsb.info id columns.

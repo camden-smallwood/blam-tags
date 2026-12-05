@@ -17,6 +17,9 @@ jobs:
   # Report-only for now: the workspace has existing clippy warnings that have
   # not been triaged. The job shows them on every run without failing it; turn
   # `continue-on-error` off once the count reaches zero.
+  #
+  # Only Linux is linted. The engine has no platform-gated code today; once it
+  # does, add that platform's runner here so its code is linted too.
   clippy:
     name: clippy (report only)
     runs-on: ubuntu-latest
@@ -53,8 +56,6 @@ jobs:
           submodules: recursive
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 

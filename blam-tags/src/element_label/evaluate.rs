@@ -642,14 +642,16 @@ fn find_field<'a>(holder: TagStruct<'a>, name: &str) -> Option<TagField<'a>> {
     holder.fields_all().find(|field| field.clean_name() == name)
 }
 
-/// One printf conversion (`.2f`, `04x`, `+2.0f`, `3d`, `3`), or `mb` (a byte
-/// count as `%.2f` megabytes). With no format, an integral value prints as
-/// an integer and any other as `%.6g`.
+/// A value as C's `%u`/`%x` read it: a negative 32-bit integer as its
+/// unsigned bit pattern.
 fn as_c_unsigned(value: f64) -> u64 {
     let value = value as i64;
     if (i64::from(i32::MIN)..0).contains(&value) { u64::from(value as i32 as u32) } else { value as u64 }
 }
 
+/// One printf conversion (`.2f`, `04x`, `+2.0f`, `3d`, `3`), or `mb` (a byte
+/// count as `%.2f` megabytes). With no format, an integral value prints as
+/// an integer and any other as `%.6g`.
 pub(super) fn printf_number(format: Option<&str>, value: f64) -> String {
     let Some(spec) = format else {
         return if value.fract() == 0.0 && value.abs() < 1e15 { format!("{}", value as i64) } else { super::g6(value) };

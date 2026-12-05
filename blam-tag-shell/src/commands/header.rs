@@ -11,7 +11,13 @@ use crate::context::CliContext;
 
 pub fn run(ctx: &mut CliContext, json_output: bool) -> Result<()> {
     let loaded = ctx.loaded("header")?;
-    let file_size = std::fs::metadata(&loaded.path).context("failed to stat file")?.len();
+    // A `--cache` tag's path is relative to the cache, with no file behind
+    // it, so its size is unknown rather than an error.
+    let file_size = if ctx.cache.is_some() {
+        None
+    } else {
+        Some(std::fs::metadata(&loaded.path).context("failed to stat file")?.len())
+    };
     let tag = &loaded.tag;
     let group = tag.group();
     let group_str = format_group_tag(group.tag);
@@ -41,7 +47,10 @@ pub fn run(ctx: &mut CliContext, json_output: bool) -> Result<()> {
     println!("  Build:         {}.{}", tag.header.build_version, tag.header.build_number);
     println!("  Version:       {}", tag.header.version);
     println!("  Checksum:      0x{:08X}", tag.header.checksum);
-    println!("  File size:     {} bytes", file_size);
+    match file_size {
+        Some(size) => println!("  File size:     {} bytes", size),
+        None => println!("  File size:     (in the cache)"),
+    }
     println!("  Streams:       {}", streams.join(", "));
 
     Ok(())

@@ -1,7 +1,7 @@
 //! Type mapping and PyO3 wrapper emission.
 
 use crate::policy::{Policy, Strategy};
-use crate::rdoc::{impl_members, impl_trait_name, Crate};
+use crate::rdoc::{self, impl_members, impl_trait_name, Crate};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -265,6 +265,8 @@ impl Mapped {
             Mapped::Prim(p) => match p.as_str() {
                 "bool" => "bool".into(),
                 "f32" | "f64" => "float".into(),
+                // PyO3 converts a `char` to and from a one-character `str`.
+                "char" => "str".into(),
                 _ => "int".into(),
             },
             Mapped::Str(_) => "str".into(),
@@ -606,7 +608,9 @@ impl<'a> Emitter<'a> {
             .and_then(Value::as_str)
         {
             let last = path.rsplit("::").next().unwrap_or(path);
-            if path.starts_with("std::io") || last == "Error" && path.contains("io") {
+            // By path segment: a substring test would send `animation::Error`
+            // or `collision_import::Error` to `OSError` too.
+            if path.starts_with("std::io") || last == "Error" && path.split("::").any(|segment| segment == "io") {
                 return "pyo3::exceptions::PyOSError".into();
             }
             // `Box<dyn Error>` and friends are containers, not error types —
@@ -1112,11 +1116,7 @@ impl<'a> Emitter<'a> {
                 // reported rather than wrapped as if it were one.
                 let ty = &c["inner"]["assoc_const"]["type"];
                 let is_self = ty["generic"].as_str() == Some("Self")
-                    || match &ty["resolved_path"]["id"] {
-                        Value::Number(id) => id.to_string() == target.id,
-                        Value::String(id) => *id == target.id,
-                        _ => false,
-                    };
+                    || rdoc::id_key(&ty["resolved_path"]["id"]).is_some_and(|id| id == target.id);
                 if !is_self {
                     skips.push((
                         format!("{}::{cname}", target.py_name),
@@ -1590,11 +1590,11 @@ fn struct_fields(krate: &Crate, item: &Value) -> Vec<(String, Value)> {
     let ids: Vec<String> = match kind.keys().next().map(String::as_str) {
         Some("plain") => item["inner"]["struct"]["kind"]["plain"]["fields"]
             .as_array()
-            .map(|a| a.iter().map(|v| v.to_string()).collect())
+            .map(|a| a.iter().filter_map(rdoc::id_key).collect())
             .unwrap_or_default(),
         Some("tuple") => item["inner"]["struct"]["kind"]["tuple"]
             .as_array()
-            .map(|a| a.iter().filter(|v| !v.is_null()).map(|v| v.to_string()).collect())
+            .map(|a| a.iter().filter_map(rdoc::id_key).collect())
             .unwrap_or_default(),
         _ => Vec::new(),
     };
@@ -1698,8 +1698,8 @@ fn enum_is_fieldless(krate: &Crate, item: &Value) -> bool {
         .as_array()
         .map(|vs| {
             vs.iter().all(|vid| {
-                krate
-                    .item(&vid.to_string())
+                rdoc::id_key(vid)
+                    .and_then(|vid| krate.item(&vid))
                     .and_then(|v| v["inner"]["variant"].get("kind"))
                     .and_then(Value::as_str)
                     == Some("plain")
@@ -1714,7 +1714,7 @@ fn enum_variants(krate: &Crate, item: &Value) -> Vec<String> {
         .as_array()
         .map(|vs| {
             vs.iter()
-                .filter_map(|vid| krate.item(&vid.to_string()))
+                .filter_map(|vid| krate.item(&rdoc::id_key(vid)?))
                 .filter_map(|v| Crate::name(v).map(str::to_string))
                 .collect()
         })

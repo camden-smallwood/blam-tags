@@ -61,6 +61,11 @@ pub fn run(ctx: &CliContext, dir: &str, filters: &ListFilters, mode: OutputMode)
     let candidates = if let Some(list) = from_file {
         list
     } else {
+        // A mistyped folder would otherwise list nothing and exit 0, which
+        // reads as "no tags".
+        if !Path::new(dir).is_dir() {
+            anyhow::bail!("`{dir}` is not a directory");
+        }
         let mut paths = Vec::new();
         walk(Path::new(dir), &mut paths)?;
         paths
@@ -146,7 +151,7 @@ pub fn run(ctx: &CliContext, dir: &str, filters: &ListFilters, mode: OutputMode)
 ///   experimental/unindexed extensions).
 /// - 4-byte group tag (`"mode"`) → looked up in the tag index and
 ///   translated to its long name.
-fn resolve_group(ctx: &CliContext, raw: &str) -> Result<String> {
+pub(crate) fn resolve_group(ctx: &CliContext, raw: &str) -> Result<String> {
     if ctx.tag_index.group_tag_for(raw).is_some() {
         return Ok(raw.to_string());
     }

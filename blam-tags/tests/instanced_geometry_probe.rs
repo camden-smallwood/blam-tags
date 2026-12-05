@@ -278,7 +278,7 @@ fn what_differs_about_instanced_geometry() {
                 }
             }
         }
-        let moved = used.iter().filter(|u| !**u).count();
+        let unmatched_returned = used.iter().filter(|u| !**u).count();
         // And the check that matters: the same scene, placed.
         let (ps, pb) = (placed_scene(&source), placed_scene(&back));
         // Paired by shape and then by best fit, and reported as a
@@ -326,8 +326,6 @@ fn what_differs_about_instanced_geometry() {
             ps.len(),
             pb.len()
         );
-        let worst = 0.0f32;
-        let _ = worst;
-        eprintln!("  {unpaired} source meshes did not come back; {moved} returned meshes matched nothing");
+        eprintln!("  {unpaired} source meshes did not come back; {unmatched_returned} returned meshes matched nothing");
     }
 }

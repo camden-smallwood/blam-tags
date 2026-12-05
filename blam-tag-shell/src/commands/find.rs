@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use blam_tags::{format_group_tag, TagField, TagFile};
+use blam_tags::TagField;
 use rayon::prelude::*;
 use regex::Regex;
 use serde_json::json;
@@ -19,7 +19,8 @@ use crate::walk::{walk, FieldVisitor};
 /// args. Bundle so the function signature doesn't grow with every
 /// new flag.
 pub struct FindFilters {
-    /// Restrict the walk to tags of one group (e.g. `"weapon"`).
+    /// Restrict the walk to tags of one group, by long name (`"weapon"`) or
+    /// 4-character tag (`"weap"`), matched against the file extension.
     pub group: Option<String>,
     /// Only match against fields whose name matches this regex.
     pub field_name: Option<String>,
@@ -45,11 +46,27 @@ pub fn run(ctx: &CliContext, dir: &str, query: &str, filters: &FindFilters) -> R
         .context("invalid --field-name regex")?;
 
     let mut tag_paths = Vec::new();
+    // A mistyped folder would otherwise find nothing and exit 0, which reads
+    // as "no matches".
+    if !Path::new(dir).is_dir() {
+        anyhow::bail!("`{dir}` is not a directory");
+    }
     crate_walk_dir(Path::new(dir), &mut tag_paths)?;
+    // `read_dir` order is the filesystem's; sorted, the output diffs cleanly
+    // between machines.
+    tag_paths.sort();
+    // `--group` by file extension, before anything is read, as `list` does
+    // (accepting the long name or the 4-character tag).
+    if let Some(group) = filters.group.as_deref() {
+        let extension = super::list::resolve_group(ctx, group)?;
+        tag_paths.retain(|path| {
+            path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(&extension))
+        });
+    }
 
     let per_tag: Vec<Result<Vec<Hit>>> = tag_paths
         .par_iter()
-        .map(|path| search_tag(ctx, path, query, value_re.as_ref(), field_name_re.as_ref(), filters.group.as_deref(), filters.strict))
+        .map(|path| search_tag(ctx, path, query, value_re.as_ref(), field_name_re.as_ref(), filters.strict))
         .collect();
     let mut hits: Vec<Hit> = Vec::new();
     for r in per_tag {
@@ -89,23 +106,19 @@ fn search_tag(
     query: &str,
     value_re: Option<&Regex>,
     field_name_re: Option<&Regex>,
-    group_filter: Option<&str>,
     strict: bool,
 ) -> Result<Vec<Hit>> {
-    let tag = match TagFile::read(path) {
+    // Through the context's reader, so classic (CE / H2) tags are searched
+    // rather than skipped.
+    let tag = match ctx.read_tag_file(path) {
         Ok(t) => t,
         Err(e) => {
             if strict {
-                return Err(anyhow::anyhow!("failed to read '{}': {e}", path.display()));
+                return Err(e.context(format!("failed to read '{}'", path.display())));
             }
             return Ok(Vec::new());
         }
     };
-
-    if let Some(g) = group_filter
-        && format_group_tag(tag.group().tag) != *g {
-            return Ok(Vec::new());
-        }
 
     let mut visitor = FindVisitor {
         ctx,

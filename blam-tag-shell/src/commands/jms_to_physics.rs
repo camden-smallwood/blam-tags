@@ -102,11 +102,8 @@ pub fn run(
         "          {} spheres, {} pills, {} boxes, {} polyhedra, {} lists",
         report.spheres, report.pills, report.boxes, report.polyhedra, report.lists
     );
-    if report.dropped_null > 0 {
-        println!("  dropped {} primitive(s) named `null`", report.dropped_null);
-    }
-    for s in &report.skipped {
-        println!("  NOT WRITTEN: {s}");
+    for warning in report_warnings(&report) {
+        println!("  {warning}");
     }
 
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -124,3 +121,30 @@ pub fn run(
     Ok(())
 }
 
+
+/// What the builder dropped or left out, one line each. `import` and
+/// `jms-to-physics` both print these, so neither loses a warning.
+pub(crate) fn report_warnings(report: &blam_tags::physics_import::PhysicsReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.dropped_null > 0 {
+        lines.push(format!("dropped {} primitive(s) named `null`", report.dropped_null));
+    }
+    lines.extend(report.skipped.iter().map(|s| format!("NOT WRITTEN: {s}")));
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn null_primitives_and_skipped_parts_are_both_warned_about() {
+        let report = blam_tags::physics_import::PhysicsReport {
+            dropped_null: 1,
+            skipped: vec!["constraints".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::report_warnings(&report),
+            ["dropped 1 primitive(s) named `null`", "NOT WRITTEN: constraints"]
+        );
+    }
+}

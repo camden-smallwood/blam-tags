@@ -39,8 +39,9 @@ struct Cli {
     /// — read commands work without it (using each tag's embedded
     /// `blay` schema, tag-reference rendering falls back to raw 4-byte
     /// group tags). Required for write/create commands like `new`,
-    /// `add-want`, `add-info`, `add-assd`, and `rebuild-dependencies`
-    /// that need an external JSON schema.
+    /// `import`, `jms-to-*`, `add-dependency-list`, `add-import-info`,
+    /// `add-asset-depot-storage` and `rebuild-dependency-list` that need an
+    /// external JSON schema.
     #[arg(long, short = 'g', global = true)]
     game: Option<String>,
 
@@ -462,8 +463,9 @@ enum Commands {
     /// `.model_animations` / object tag. Default output is
     /// a JMA-family text file (`.JMM/.JMA/.JMT/...`) re-importable by
     /// Halo content tooling. `--format json` emits the full per-frame
-    /// transform table for diagnostics. With no `<anim>` arg, every
-    /// animation in the tag is extracted.
+    /// transform table for diagnostics (for Halo CE, each animation's
+    /// metadata only). With no `<anim>` arg, every animation in the tag is
+    /// extracted.
     ExtractAnimation {
         /// Path to a `.model_animation_graph`, `.model`, Halo CE
         /// `.model_animations`, or any object-inheriting tag
@@ -599,9 +601,9 @@ enum Commands {
     ///
     /// Needs `--game` so the schema can be resolved.
     ///
-    /// Per-vertex PRT is not computed — every section is written
-    /// `No PRT`. That is a separate ray-traced solve; a model without
-    /// it lights flatly rather than wrongly.
+    /// Per-vertex PRT is computed by default (64 samples); `--no-prt`
+    /// writes every section `No PRT`, which lights flatly rather than
+    /// wrongly.
     JmsToRender(Box<JmsToRenderArgs>),
 
     /// Build a `.collision_model` from a JMS, without `tool.exe`.
@@ -1100,14 +1102,13 @@ fn list_cache(
             && !entry.name.contains(f) {
                 continue;
         }
-        let group_bytes = entry.group_tag.to_be_bytes();
-        let group_full = String::from_utf8_lossy(&group_bytes);
-        let group = group_full.trim_end_matches(['\0', ' ']);
-        let size = cache
-            .resolve_tag_block(entry)
-            .map(|b| b.size)
-            .unwrap_or(0);
-        println!("{group}: {}  size={}", entry.name, size);
+        let group = blam_tags::format_group_tag(entry.group_tag);
+        // An entry whose block won't resolve says so, rather than showing
+        // as an empty tag.
+        match cache.resolve_tag_block(entry) {
+            Some(block) => println!("{group}: {}  size={}", entry.name, block.size),
+            None => println!("{group}: {}  size=? (its block does not resolve)", entry.name),
+        }
 
         shown += 1;
         if limit > 0 && shown >= limit {

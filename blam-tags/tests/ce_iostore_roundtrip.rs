@@ -2,8 +2,9 @@
 //!
 //! Every corpus gate in `examples/` needs a 100+ GB Campaign Evolved install, so
 //! none of them run in CI. These are the same claims against eight real packages
-//! totalling ~7 KB, chosen by `ce_make_fixtures` so that each one exercises a
-//! feature that would otherwise only appear far out in the tail: a non-empty
+//! totalling ~7 KB (see `common::ce` for how they were made and are replaced),
+//! each chosen to exercise a feature that would otherwise only appear far out
+//! in the tail: a non-empty
 //! container removal prefix (5 exports in the whole corpus), a zero-masked
 //! entry, a static array, a hand-written struct, an `FText`, a Campaign Evolved
 //! tag wrapper's leading empty header fragments.
@@ -13,9 +14,12 @@
 
 #![cfg(feature = "iostore")]
 
+mod common;
+
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::path::PathBuf;
+
+use common::ce::{fixture_dir, load, FIXTURES};
 
 use blam_tags::iostore::container_header::EIoContainerHeaderVersion;
 use blam_tags::iostore::object::block::emit_block;
@@ -27,26 +31,6 @@ use blam_tags::iostore::zen::FZenPackageHeader;
 
 const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
-
-const FIXTURES: &[&str] = &[
-    "removals",
-    "zero-masked",
-    "static-array",
-    "native-struct",
-    "text",
-    "leading-empty",
-    "multi-export",
-    "string",
-];
-
-fn fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ce")
-}
-
-fn load(name: &str) -> Vec<u8> {
-    let p = fixture_dir().join(format!("{name}.uasset"));
-    std::fs::read(&p).unwrap_or_else(|e| panic!("missing fixture {}: {e}", p.display()))
-}
 
 /// Class-index hash → object path, recorded alongside the fixtures because the
 /// real mapping lives in `global.utoc`, which CI has no copy of.
@@ -98,9 +82,9 @@ fn for_each_export(
 #[test]
 fn every_fixture_block_round_trips() {
     let (usmap, classes) = (usmap(), classes());
-    let mut blocks = 0;
     for name in FIXTURES {
         let pkg = load(name);
+        let mut blocks = 0;
         for_each_export(&pkg, &usmap, &classes, |i, class, payload, flags, names| {
             let parts = read_export(payload, names, &usmap, class, flags)
                 .unwrap_or_else(|e| panic!("{name}[{i}] {class}: read_export: {e:#}"));
@@ -118,8 +102,10 @@ fn every_fixture_block_round_trips() {
             );
             blocks += 1;
         });
+        // Per fixture: one that stops yielding a block would otherwise hide
+        // behind the others' counts.
+        assert!(blocks > 0, "{name}: no property block was round-tripped");
     }
-    assert!(blocks >= FIXTURES.len(), "expected at least one block per fixture, got {blocks}");
 }
 
 /// An export is a block, a `UObject` trailer and a native tail; taking it apart
@@ -191,9 +177,11 @@ fn every_fixture_package_rebuilds() {
             if usmap.flattened_properties(short).is_none() {
                 continue;
             }
-            if let Ok(parts) = read_export(&payloads[i], &names, &usmap, short, ex.object_flags) {
-                payloads[i] = write_export(short, &parts, &usmap).expect("write_export");
-            }
+            // Every export here reads (the export round trip checks it), so
+            // a read failure is a regression, not an export to leave as is.
+            let parts = read_export(&payloads[i], &names, &usmap, short, ex.object_flags)
+                .unwrap_or_else(|e| panic!("{name}[{i}] {short}: read_export: {e:#}"));
+            payloads[i] = write_export(short, &parts, &usmap).expect("write_export");
         }
         let (out, _) = write_package(&h, &payloads, HV).expect("write_package");
         assert_eq!(out, pkg, "{name}: package did not rebuild byte-identically");

@@ -315,6 +315,18 @@ fn check_generation(
         if *edited != anchor || !edit.is_ancestor_of(path) {
             continue;
         }
+        // `is_ancestor_of` ignores element indices on every segment. Only the
+        // edited block's own index may differ: an edit inside `seats[0]` says
+        // nothing about a handle inside `seats[1]`. A missing index reads as
+        // element 0, as the resolver does.
+        let depth = edit.segments.len();
+        let same_elements = edit.segments[..depth.saturating_sub(1)]
+            .iter()
+            .zip(&path.segments)
+            .all(|(a, b)| a.index.unwrap_or(0) == b.index.unwrap_or(0));
+        if !same_elements {
+            continue;
+        }
         // An edit at the anchor's root replaced the whole stream.
         if edit.segments.is_empty() {
             return Err(StaleHandleError::new_err(format!(
@@ -328,7 +340,6 @@ fn check_generation(
         // segment rather than adding one, so `seats` and `seats[0]` have the
         // same segment count. Depth alone cannot separate the block from its
         // elements — the subscript is what says "inside".
-        let depth = edit.segments.len();
         let selects_element = path
             .segments
             .get(depth - 1)
@@ -586,7 +597,8 @@ impl PyTagField {
         Ok(field_of!(file, self).clean_name().into_owned())
     }
 
-    /// The field's display name (markup stripped, unit suffix kept).
+    /// The name to show a user: the schema's `&` display override, else the
+    /// clean name (markup and `:units` stripped).
     #[getter]
     fn display_name(&self, py: Python<'_>) -> PyResult<String> {
         let file = self.tag.borrow(py);
@@ -656,7 +668,10 @@ impl PyTagField {
     /// Assign the field's value. The field's on-disk type is preserved — a
     /// Python value substitutes the payload, never the variant.
     fn set(&self, py: Python<'_>, new_value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut file = self.tag.borrow_mut(py);
+        // Read and convert under a shared borrow: extracting the Python value
+        // can run user code (`__index__`, `__float__`, `__str__`) that reads
+        // this same tag, which a mutable borrow held here would refuse.
+        let file = self.tag.borrow(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;
 
         // Read the current value first: it is what tells us the field's shape.
@@ -698,7 +713,11 @@ impl PyTagField {
             }
             None => value::apply_with_enum_names(&mut data, new_value, options.as_deref())?,
         }
+        drop(file);
 
+        // The conversion's user code may have edited the tag; check again.
+        let mut file = self.tag.borrow_mut(py);
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
         let anchor = self.anchor;
         let path = self.path.clone();
         let mut base = base_struct_mut(&mut file, anchor)?;
@@ -707,7 +726,7 @@ impl PyTagField {
         })?;
         field
             .set(data)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:?}")))
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))
     }
 
     /// The names of this field's flag bits paired with their bit index, or
@@ -774,8 +793,7 @@ impl PyTagField {
         let mut flag = field
             .flag_mut(name)
             .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(format!("no such flag: {name}")))?;
-        flag.set(on);
-        Ok(())
+        flag.set(on).map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
     }
 
     /// This field as a nested struct, or `None` if it is not one.
@@ -1054,15 +1072,10 @@ impl PyTagBlock {
         let file = self.tag.borrow(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;
         let len = resolve_block(&file, self.anchor, &self.path)?.len();
-        let resolved = if index < 0 { len as isize + index } else { index };
-        if resolved < 0 || resolved as usize >= len {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "block element index out of range",
-            ));
-        }
+        let resolved = normalize_index(index, len, false)?;
         Ok(PyTagStruct {
             tag: self.tag.clone_ref(py),
-            path: self.path.clone().with_index(resolved as usize),
+            path: self.path.clone().with_index(resolved),
             anchor: self.anchor,
             generation: file.1.len(),
         })
@@ -1094,10 +1107,12 @@ impl PyTagBlock {
 
     /// An opaque snapshot of element `index`, for [`paste`] into this or
     /// another block.
-    fn snapshot(&self, py: Python<'_>, index: usize) -> PyResult<PyTagBlockElement> {
+    fn snapshot(&self, py: Python<'_>, index: isize) -> PyResult<PyTagBlockElement> {
         let file = self.tag.borrow(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;
-        resolve_block(&file, self.anchor, &self.path)?
+        let block = resolve_block(&file, self.anchor, &self.path)?;
+        let index = normalize_index(index, block.len(), false)?;
+        block
             .element_snapshot(index)
             .map(PyTagBlockElement)
             .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("block element index out of range"))
@@ -1109,51 +1124,57 @@ impl PyTagBlock {
     }
 
     /// Insert a default-initialized element at `index`.
-    fn insert(&self, py: Python<'_>, index: usize) -> PyResult<()> {
+    fn insert(&self, py: Python<'_>, index: isize) -> PyResult<()> {
         self.mutate(py, |b| {
+            let index = normalize_index(index, b.len(), true)?;
             b.insert_element(index)
-                .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e:?}")))
+                .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e}")))
         })
     }
 
     /// Duplicate element `index`, returning the new element's index.
-    fn duplicate(&self, py: Python<'_>, index: usize) -> PyResult<usize> {
+    fn duplicate(&self, py: Python<'_>, index: isize) -> PyResult<usize> {
         self.mutate(py, |b| {
+            let index = normalize_index(index, b.len(), false)?;
             b.duplicate_element(index)
-                .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e:?}")))
+                .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e}")))
         })
     }
 
     /// Delete element `index`.
-    fn delete(&self, py: Python<'_>, index: usize) -> PyResult<()> {
+    fn delete(&self, py: Python<'_>, index: isize) -> PyResult<()> {
         self.mutate(py, |b| {
+            let index = normalize_index(index, b.len(), false)?;
             b.delete_element(index)
-                .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e:?}")))
+                .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e}")))
         })
     }
 
     /// Exchange two elements.
-    fn swap(&self, py: Python<'_>, i: usize, j: usize) -> PyResult<()> {
+    fn swap(&self, py: Python<'_>, i: isize, j: isize) -> PyResult<()> {
         self.mutate(py, |b| {
+            let (i, j) = (normalize_index(i, b.len(), false)?, normalize_index(j, b.len(), false)?);
             b.swap_elements(i, j)
-                .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e:?}")))
+                .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e}")))
         })
     }
 
     /// Move an element from one index to another.
-    fn move_element(&self, py: Python<'_>, from_: usize, to: usize) -> PyResult<()> {
+    fn move_element(&self, py: Python<'_>, from_: isize, to: isize) -> PyResult<()> {
         self.mutate(py, |b| {
+            let (from_, to) = (normalize_index(from_, b.len(), false)?, normalize_index(to, b.len(), false)?);
             b.move_element(from_, to)
-                .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e:?}")))
+                .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e}")))
         })
     }
 
     /// Paste a snapshot at `index`, returning the pasted element's index.
-    fn paste(&self, py: Python<'_>, index: usize, element: &PyTagBlockElement) -> PyResult<usize> {
+    fn paste(&self, py: Python<'_>, index: isize, element: &PyTagBlockElement) -> PyResult<usize> {
         let snapshot = element.0.clone();
         self.mutate(py, |b| {
+            let index = normalize_index(index, b.len(), true)?;
             b.paste_element(index, &snapshot)
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:?}")))
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(paste_error_message(&e)))
         })
     }
 
@@ -1227,15 +1248,10 @@ impl PyTagArray {
         let file = self.tag.borrow(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;
         let len = resolve_array(&file, self.anchor, &self.path)?.len();
-        let resolved = if index < 0 { len as isize + index } else { index };
-        if resolved < 0 || resolved as usize >= len {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "array element index out of range",
-            ));
-        }
+        let resolved = normalize_index(index, len, false)?;
         Ok(PyTagStruct {
             tag: self.tag.clone_ref(py),
-            path: self.path.clone().with_index(resolved as usize),
+            path: self.path.clone().with_index(resolved),
             anchor: self.anchor,
             generation: file.1.len(),
         })
@@ -1248,10 +1264,12 @@ impl PyTagArray {
     }
 
     /// An opaque snapshot of element `index`.
-    fn snapshot(&self, py: Python<'_>, index: usize) -> PyResult<PyTagBlockElement> {
+    fn snapshot(&self, py: Python<'_>, index: isize) -> PyResult<PyTagBlockElement> {
         let file = self.tag.borrow(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;
-        resolve_array(&file, self.anchor, &self.path)?
+        let array = resolve_array(&file, self.anchor, &self.path)?;
+        let index = normalize_index(index, array.len(), false)?;
+        array
             .element_snapshot(index)
             .map(PyTagBlockElement)
             .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("array element index out of range"))
@@ -1259,7 +1277,7 @@ impl PyTagArray {
 
     /// Exchange two elements. Arrays are fixed-count, so the array handle stays
     /// valid, but handles into either element do not.
-    fn swap(&self, py: Python<'_>, i: usize, j: usize) -> PyResult<()> {
+    fn swap(&self, py: Python<'_>, i: isize, j: isize) -> PyResult<()> {
         let mut file = self.tag.borrow_mut(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;
         let anchor = self.anchor;
@@ -1271,9 +1289,10 @@ impl PyTagArray {
         let mut array = field
             .as_array_mut()
             .ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("field is not an array"))?;
+        let (i, j) = (normalize_index(i, array.len(), false)?, normalize_index(j, array.len(), false)?);
         array
             .swap(i, j)
-            .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e:?}")))?;
+            .map_err(|e| pyo3::exceptions::PyIndexError::new_err(format!("{e}")))?;
         // The array's length is unchanged, but what lives in each element is
         // not: a handle into `arr[i]` must not silently read what moved there.
         file.record_edit(anchor, path);
@@ -1281,7 +1300,7 @@ impl PyTagArray {
     }
 
     /// Overwrite element `index` with a snapshot of another element.
-    fn replace(&self, py: Python<'_>, index: usize, element: &PyTagBlockElement) -> PyResult<()> {
+    fn replace(&self, py: Python<'_>, index: isize, element: &PyTagBlockElement) -> PyResult<()> {
         let snapshot = element.0.clone();
         let mut file = self.tag.borrow_mut(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;
@@ -1294,9 +1313,10 @@ impl PyTagArray {
         let mut array = field
             .as_array_mut()
             .ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("field is not an array"))?;
+        let index = normalize_index(index, array.len(), false)?;
         array
             .replace_element(index, &snapshot)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:?}")))?;
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(paste_error_message(&e)))?;
         // As for `swap`: handles into the replaced element's contents go stale.
         file.record_edit(anchor, path);
         Ok(())
@@ -1391,4 +1411,28 @@ impl PyTagResource {
             Err(_) => "<TagResource (stale)>".to_string(),
         }
     }
+}
+
+/// A paste refusal in words; the engine's error has no `Display`.
+fn paste_error_message(error: &blam_tags::TagPasteError) -> String {
+    match error {
+        blam_tags::TagPasteError::OutOfRange { index, len } => {
+            format!("index {index} is out of range for {len} elements")
+        }
+        blam_tags::TagPasteError::Incompatible => "the element comes from a different block layout".to_owned(),
+        blam_tags::TagPasteError::EndianMismatch => "the element comes from a tag of the other byte order".to_owned(),
+    }
+}
+
+/// A Python index into `len` elements: negative counts from the end, as a
+/// list's does, and anything out of range is an `IndexError` (an unsigned
+/// argument would raise `OverflowError` for a negative one instead).
+/// `allow_end` admits `len` itself, for inserting after the last element.
+fn normalize_index(index: isize, len: usize, allow_end: bool) -> PyResult<usize> {
+    let resolved = if index < 0 { len as isize + index } else { index };
+    let limit = if allow_end { len + 1 } else { len };
+    usize::try_from(resolved)
+        .ok()
+        .filter(|&at| at < limit)
+        .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("index {index} out of range for {len} elements")))
 }

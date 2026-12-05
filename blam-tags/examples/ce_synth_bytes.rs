@@ -18,19 +18,25 @@
 //! be held to byte identity at all, because the import-map slot order is the
 //! cooker's linker order. Both are counted and named rather than filtered away.
 //!
-//! Run: cargo run --release --features iostore --example ce_synth_bytes
+//! Run: CE_PAKS=<install>/Meteorite/Content/Paks cargo run --release --features iostore --example ce_synth_bytes
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
-use blam_tags::iostore::asset::tag_package::{build_bare_tag_package, group_to_class, is_bare_group};
+use blam_tags::iostore::asset::tag_package::{build_bare_tag_package, empty_tag_export, group_to_class, is_bare_group};
 use blam_tags::iostore::container_header::{EIoContainerHeaderVersion, StoreEntry};
 use blam_tags::iostore::object::usmap::Usmap;
 use blam_tags::iostore::ue_types::EIoStoreTocVersion;
 use blam_tags::iostore::zen::FZenPackageHeader;
 use blam_tags::iostore::IoStoreArchive;
 
-const PAKS: &str = "/Users/camden/Halo/halo-campaign-evolved_pc/Meteorite/Content/Paks";
+/// The install's `Meteorite/Content/Paks` folder, from `CE_PAKS`.
+fn paks() -> std::path::PathBuf {
+    std::env::var_os("CE_PAKS").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        eprintln!("set CE_PAKS to the Campaign Evolved install's Meteorite/Content/Paks folder");
+        std::process::exit(2)
+    })
+}
 const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
 
@@ -51,7 +57,7 @@ struct Counts {
 
 fn main() {
     let usmap = Usmap::meteorite().expect("bundled usmap");
-    let mut utocs: Vec<_> = std::fs::read_dir(PAKS)
+    let mut utocs: Vec<_> = std::fs::read_dir(paks())
         .expect("paks")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
@@ -109,6 +115,7 @@ fn main() {
             {
                 let mut buffer = Cursor::new(Vec::new());
                 let mut store = StoreEntry::default();
+                // A header the serializer refuses is a control failure too.
                 if shipped.serialize(&mut buffer, &mut store, HV).is_ok() {
                     let mut round = buffer.into_inner();
                     round.extend_from_slice(&shipped_bytes[shipped.summary.header_size as usize..]);
@@ -117,6 +124,8 @@ fn main() {
                     } else {
                         c.control_bad += 1;
                     }
+                } else {
+                    c.control_bad += 1;
                 }
             }
 
@@ -128,10 +137,10 @@ fn main() {
                 c.not_bare += 1;
                 continue;
             }
-            let Some(bulk) = shipped.bulk_data.first() else {
+            if shipped.bulk_data.is_empty() {
                 c.no_bulk_entry += 1;
                 continue;
-            };
+            }
             // A shipped block with anything present is carrying authored data,
             // which a brand-new tag by definition does not have.
             let payload_len = shipped
@@ -139,18 +148,21 @@ fn main() {
                 .first()
                 .map(|e| e.cooked_serial_size)
                 .unwrap_or(0);
-            let empty_len = empty_block_len(&group_to_class(group), &usmap);
+            let empty_len = empty_tag_export(&group_to_class(group), &usmap).ok().map(|bytes| bytes.len() as u64);
             if Some(payload_len) != empty_len {
                 c.block_not_empty += 1;
                 continue;
             }
 
             // The tag body's length, taken from the paired `.ubulk` chunk rather
-            // than from the header being reproduced.
+            // than from the header being reproduced. Falling back to the
+            // header's own value would make the check agree with itself, so a
+            // package with no readable `.ubulk` is counted as unreadable.
             let ubulk_path = entry.path.replace(".uasset", ".ubulk");
-            let tag_len = archive
-                .uncompressed_len(&ubulk_path)
-                .unwrap_or(bulk.serial_size as u64);
+            let Ok(tag_len) = archive.uncompressed_len(&ubulk_path) else {
+                c.unreadable += 1;
+                continue;
+            };
 
             c.in_scope += 1;
             *groups_covered.entry(group.to_string()).or_default() += 1;
@@ -230,27 +242,9 @@ fn main() {
     for (group, n) in v.iter().take(20) {
         println!("  {n:>6}  {group}");
     }
-}
 
-/// The export payload length an empty block of `class` produces, so "the
-/// shipped block has nothing present" is decided by the same code that builds
-/// one rather than by a hardcoded size.
-fn empty_block_len(class: &str, usmap: &Usmap) -> Option<u64> {
-    use blam_tags::iostore::object::block::flattened_schema;
-    use blam_tags::iostore::object::export::{write_export, Export, ExportBlock, Trailer};
-    use blam_tags::iostore::object::value::{BlockLayout, PropertyBlock};
-
-    let schema_len = flattened_schema(class, usmap).ok()?.len() as u32;
-    let export = Export {
-        block: ExportBlock::Reflected(PropertyBlock {
-            entries: Vec::new(),
-            layout: BlockLayout::Unversioned {
-                schema_len,
-                leading_empty: 2,
-            },
-        }),
-        trailer: Trailer::NoGuid,
-        tail: Vec::new(),
-    };
-    Some(write_export(class, &export, usmap).ok()?.len() as u64)
+    // A gate fails the run, so a script or CI step sees it.
+    if c.differed > 0 || c.control_bad > 0 || accounted != c.seen || c.in_scope == 0 {
+        std::process::exit(1);
+    }
 }

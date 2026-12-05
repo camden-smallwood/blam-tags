@@ -100,15 +100,8 @@ pub fn run(
         report.bsp2d_references,
         report.max_depth
     );
-    if report.dropped_surfaces > 0 {
-        println!(
-            "  dropped {} coplanar surface(s) no 2D line separates — that collision will not \
-             be there. Tool drops them too.",
-            report.dropped_surfaces
-        );
-    }
-    for s in &report.skipped {
-        println!("  NOT WRITTEN: {s}");
+    for warning in report_warnings(&report) {
+        println!("  {warning}");
     }
 
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -126,3 +119,22 @@ pub fn run(
     Ok(())
 }
 
+
+/// What the builder left out, one line each. `import` and
+/// `jms-to-collision` both print these, so neither loses a warning.
+pub(crate) fn report_warnings(report: &blam_tags::collision_import::CollisionReport) -> Vec<String> {
+    report.skipped.iter().map(|s| format!("NOT WRITTEN: {s}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn skipped_parts_are_warned_about() {
+        let report = blam_tags::collision_import::CollisionReport {
+            skipped: vec!["pathfinding spheres".to_owned()],
+            ..Default::default()
+        };
+        let lines = super::report_warnings(&report);
+        assert_eq!(lines, vec!["NOT WRITTEN: pathfinding spheres".to_owned()]);
+    }
+}

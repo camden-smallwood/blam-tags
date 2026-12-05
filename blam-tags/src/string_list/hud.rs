@@ -33,7 +33,7 @@ const RUNTIME_ELEMENT: u8 = 1;
 const MAX_TEXT_BYTES: usize = 65536;
 /// A name's longest: the 32-byte `string` field, NUL included. tool.exe's
 /// import cuts names there too.
-const MAX_NAME_LEN: usize = 31;
+pub const MAX_NAME_LEN: usize = 31;
 /// The most UTF-16 units of one text element, NUL included: its length is a
 /// byte.
 const MAX_RUN_UNITS: usize = 255;
@@ -227,7 +227,8 @@ pub(super) fn write(tag: &mut TagFile, list: &StringList) -> Result<(), String> 
         let name = entry.id.as_deref().unwrap_or_default();
         validate_hud_name(name)?;
         let start_text = i16::try_from(blob.len()).map_err(|_| "HUD text offset exceeds 32767 UTF-16 units")?;
-        let first = elements.len();
+        let first = i16::try_from(elements.len()).map_err(|_| "HUD message elements exceed 32767")?;
+        let element_start = elements.len();
         let text = entry.texts.first().and_then(Option::as_deref).unwrap_or_default();
         if text.contains('\0') {
             return Err("HUD text cannot contain NUL".into());
@@ -244,14 +245,14 @@ pub(super) fn write(tag: &mut TagFile, list: &StringList) -> Result<(), String> 
             }
         }
         push_runs(&literal, &mut blob, &mut elements);
-        let count = elements.len() - first;
+        let count = elements.len() - element_start;
         if count > MAX_MESSAGE_ELEMENTS {
             return Err(format!("HUD message {name} exceeds {MAX_MESSAGE_ELEMENTS} elements"));
         }
         if elements.len() > max_elements || blob.len() * 2 > MAX_TEXT_BYTES {
             return Err("HUD message elements or text blob exceed the tag limits".into());
         }
-        messages.push(EncodedMessage { name: name.into(), text: start_text, first: first as i16, count: count as u8 });
+        messages.push(EncodedMessage { name: name.into(), text: start_text, first, count: count as u8 });
     }
     let mut root = tag.root_mut();
     {
@@ -298,6 +299,10 @@ pub(super) fn write(tag: &mut TagFile, list: &StringList) -> Result<(), String> 
 /// the tool matches them, and there is no way to write a literal percent.
 /// Each message's text comes back as [`read_string_list`] holds it. The
 /// caller decodes the file's UTF-16.
+///
+/// One difference from the tool: a name longer than [`MAX_NAME_LEN`] fails
+/// the file here, where tool.exe's import cuts it to fit. Cutting would let
+/// two names that differ only past the cut collapse into one without a word.
 pub fn parse_hud_messages_file(contents: &str, syntax: &TextSyntax) -> Result<Vec<(String, String)>, String> {
     if syntax.hud_tokens().is_empty() {
         return Err("This game has no HUD element names".into());
@@ -347,25 +352,27 @@ pub fn hud_messages_file(entries: &[StringEntry], syntax: &TextSyntax) -> Result
         let text = entry.texts.first().and_then(Option::as_deref).unwrap_or_default();
         let lossy = || format!("HUD message {name} cannot be represented losslessly in native HMT; use CSV");
         // Built back to front: whether a name reads back depends on what
-        // follows it.
-        let mut suffix = String::new();
+        // follows it, and only as far as the longest name reaches.
+        let lookahead = syntax.lookahead();
+        let mut line = super::syntax::BackToFront::new();
         for piece in pieces(text).map_err(|error| format!("HUD message {name}: {error}"))?.into_iter().rev() {
             let shown = match piece {
                 Piece::Text('%' | '\r' | '\n' | '\0') => return Err(lossy()),
                 Piece::Text(c) => c.to_string(),
                 Piece::Element(code) => {
                     let token = syntax.hud_tokens().get(usize::from(code)).ok_or_else(lossy)?;
-                    if syntax.match_hud_token(&format!("{token}{suffix}")) != Some((code, token.len())) {
+                    let following = line.head(lookahead);
+                    if syntax.match_hud_token(&format!("{token}{following}")) != Some((code, token.len())) {
                         return Err(lossy());
                     }
                     format!("%{token}")
                 }
             };
-            suffix.insert_str(0, &shown);
+            line.push_front(shown);
         }
         out.push_str(name);
         out.push('=');
-        out.push_str(&suffix);
+        out.push_str(&line.finish());
         out.push_str("\r\n");
     }
     Ok(out)

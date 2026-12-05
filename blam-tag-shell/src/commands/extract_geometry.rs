@@ -356,10 +356,7 @@ where
         fs::create_dir_all(parent)
             .with_context(|| format!("create {}", parent.display()))?;
     }
-    let mut writer = BufWriter::new(File::create(path)
-        .with_context(|| format!("create {}", path.display()))?);
-    f(&mut writer).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(())
+    super::write_or_remove(path, |writer| f(writer).map_err(|e| anyhow::anyhow!("{e}")))
 }
 
 fn jms_summary(jms: &JmsFile) -> String {
@@ -418,13 +415,6 @@ fn run_scenario(ctx: &mut CliContext, output: Option<&str>, flat: bool) -> Resul
     Ok(())
 }
 
-/// Direct sbsp input — emit a single ASS for that BSP.
-///
-/// Lighting (the per-bsp `.stli` pairing) is unreachable here since
-/// we have no scenario context; the ASS is emitted without
-/// GENERIC_LIGHT objects. Use `.scenario` input if you need lights.
-///
-/// Output: `<output_or_cwd>/<sbsp_stem>.ASS` (no nesting — single file).
 /// Halo CE direct `gbxmodel` → render JMS (8200). CE has no `.model`
 /// wrapper and no instance/physics in the gbxmodel itself, so this emits
 /// a single render JMS.
@@ -525,6 +515,13 @@ fn run_particle_model(ctx: &mut CliContext, output: Option<&str>, flat: bool) ->
     Ok(())
 }
 
+/// Direct sbsp input — emit a single ASS for that BSP.
+///
+/// Lighting (the per-bsp `.stli` pairing) is unreachable here since
+/// we have no scenario context; the ASS is emitted without
+/// GENERIC_LIGHT objects. Use `.scenario` input if you need lights.
+///
+/// Output: `<output_or_cwd>/<sbsp_stem>.ASS` (no nesting — single file).
 fn run_sbsp(ctx: &mut CliContext, output: Option<&str>) -> Result<()> {
     use blam_tags::game::Game;
     let loaded = ctx.loaded("extract-geometry")?;
@@ -560,9 +557,7 @@ fn run_sbsp(ctx: &mut CliContext, output: Option<&str>) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("create {}", parent.display()))?;
     }
-    let mut writer = BufWriter::new(File::create(&path)
-        .with_context(|| format!("create {}", path.display()))?);
-    ass.write_version(&mut writer, ass_version as u32)?;
+    write_to(&path, |w| Ok(ass.write_version(w, ass_version as u32)?))?;
 
     let total_verts: usize = ass.objects.iter().map(|o| o.vertices_len()).sum();
     let total_tris: usize = ass.objects.iter().map(|o| o.triangles_len()).sum();

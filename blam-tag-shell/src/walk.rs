@@ -120,40 +120,46 @@ fn walk_struct<V: FieldVisitor>(
     depth: usize,
     visitor: &mut V,
 ) {
-    let fields: Vec<TagField<'_>> = if visitor.include_padding() {
-        s.fields_all().collect()
-    } else {
-        s.fields().collect()
-    };
-
-    for field in fields {
-        let saved = path.len();
-        append_segment(path, field.name());
-
-        if let Some(nested) = field.as_struct() {
-            if matches!(visitor.enter_struct(path, depth, field), VisitControl::Descend) {
-                walk_struct(nested, path, depth + 1, visitor);
-            }
-        } else if let Some(block) = field.as_block() {
-            if matches!(visitor.enter_block(path, depth, field, block), VisitControl::Descend) {
-                walk_elements(block.iter(), path, depth, visitor);
-            }
-        } else if let Some(array) = field.as_array() {
-            if matches!(visitor.enter_array(path, depth, field, array), VisitControl::Descend) {
-                walk_elements(array.iter(), path, depth, visitor);
-            }
-        } else if let Some(resource) = field.as_resource() {
-            if matches!(visitor.enter_resource(path, depth, field, resource), VisitControl::Descend)
-                && let Some(header) = resource.as_struct()
-            {
-                walk_struct(header, path, depth + 1, visitor);
-            }
-        } else {
-            visitor.visit_leaf(path, depth, field);
+    // Two loops rather than one over a collected Vec: `find` walks whole
+    // corpora, and this runs once per struct and block element.
+    if visitor.include_padding() {
+        for field in s.fields_all() {
+            walk_field(field, path, depth, visitor);
         }
-
-        path.truncate(saved);
+    } else {
+        for field in s.fields() {
+            walk_field(field, path, depth, visitor);
+        }
     }
+}
+
+fn walk_field<V: FieldVisitor>(field: TagField<'_>, path: &mut String, depth: usize, visitor: &mut V) {
+    let saved = path.len();
+    append_segment(path, field.name());
+
+    if let Some(nested) = field.as_struct() {
+        if matches!(visitor.enter_struct(path, depth, field), VisitControl::Descend) {
+            walk_struct(nested, path, depth + 1, visitor);
+        }
+    } else if let Some(block) = field.as_block() {
+        if matches!(visitor.enter_block(path, depth, field, block), VisitControl::Descend) {
+            walk_elements(block.iter(), path, depth, visitor);
+        }
+    } else if let Some(array) = field.as_array() {
+        if matches!(visitor.enter_array(path, depth, field, array), VisitControl::Descend) {
+            walk_elements(array.iter(), path, depth, visitor);
+        }
+    } else if let Some(resource) = field.as_resource() {
+        if matches!(visitor.enter_resource(path, depth, field, resource), VisitControl::Descend)
+            && let Some(header) = resource.as_struct()
+        {
+            walk_struct(header, path, depth + 1, visitor);
+        }
+    } else {
+        visitor.visit_leaf(path, depth, field);
+    }
+
+    path.truncate(saved);
 }
 
 fn walk_elements<'a, V: FieldVisitor>(

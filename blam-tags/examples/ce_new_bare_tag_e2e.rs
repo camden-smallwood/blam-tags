@@ -12,7 +12,8 @@ use blam_tags::iostore::IoStoreArchive;
 use blam_tags::iostore::asset::tag_package::build_bare_tag_package;
 use blam_tags::iostore::object::usmap::Usmap;
 
-const DEFS: &str = "/Users/camden/Source/Baboon-local/definitions/haloce_evolved";
+/// The workspace's own Campaign Evolved definitions.
+const DEFS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../definitions/haloce_evolved");
 
 fn main() {
     let usmap = Usmap::meteorite().expect("bundled usmap");
@@ -34,8 +35,11 @@ fn main() {
         // 1. The body, from the group schema alone -- no pak involved.
         let tag = match TagFile::new(&schema) {
             Ok(tag) => tag,
+            // A schema that does not build (a wrong definitions folder, say)
+            // is a failure: skipping it let every group skip and the run pass.
             Err(error) => {
-                println!("{group:<26} SKIP  (schema: {error})");
+                println!("{group:<26} FAIL  schema: {error}");
+                failures += 1;
                 continue;
             }
         };
@@ -116,7 +120,7 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
     println!("\n{checked} groups authored end to end, {failures} failures");
-    if failures > 0 {
+    if failures > 0 || checked == 0 {
         std::process::exit(1);
     }
 }

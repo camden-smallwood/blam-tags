@@ -204,7 +204,10 @@ fn the_shipped_corpus_parses_completely() {
     }
 }
 
-/// `parse` ∘ `write` is the identity on every field `JmsFile` models.
+/// `parse` ∘ `write` is the identity on the nodes, materials, markers,
+/// vertices and triangles, field by field. The collision and physics
+/// sections (boxes, convex shapes, ragdolls, hinges) are compared by count
+/// only.
 ///
 /// Run over the smaller half of the corpus: the property is per-file and
 /// the large vehicle meshes add minutes of debug-build float formatting
@@ -252,7 +255,7 @@ fn writing_then_reparsing_round_trips() {
             continue;
         }
         for (a, b) in original.nodes.iter().zip(&again.nodes) {
-            if a.name != b.name || a.parent != b.parent || a.translation != b.translation {
+            if a.name != b.name || a.parent != b.parent || a.translation != b.translation || a.rotation != b.rotation {
                 bad(&format!("node {:?} changed", a.name));
             }
         }
@@ -267,6 +270,17 @@ fn writing_then_reparsing_round_trips() {
         }
         if original.markers.len() != again.markers.len() {
             bad("marker count changed");
+        } else {
+            for (a, b) in original.markers.iter().zip(&again.markers) {
+                if a.name != b.name
+                    || a.node_index != b.node_index
+                    || a.rotation != b.rotation
+                    || a.translation != b.translation
+                    || a.radius != b.radius
+                {
+                    bad(&format!("marker {:?} changed", a.name));
+                }
+            }
         }
         if original.vertices.len() != again.vertices.len() {
             bad("vertex count changed");

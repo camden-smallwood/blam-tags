@@ -7,11 +7,17 @@
 use std::path::{Path, PathBuf};
 
 pub mod synthetic;
+#[cfg(feature = "iostore")]
+pub mod ce;
 
 /// The `definitions/` submodule at the workspace root.
 pub fn definitions_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../definitions")
 }
+
+/// The Halo 3: ODST kit's variable. One spelling for every suite, so setting
+/// it runs all of them rather than whichever half used the same name.
+pub const ODST_KIT: &str = "BLAM_TEST_ODSTEK";
 
 /// One game's definitions folder, e.g. `definitions("halo3_mcc")`.
 pub fn definitions(game: &str) -> PathBuf {

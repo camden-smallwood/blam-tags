@@ -8,23 +8,33 @@
 //!
 //! Non-settable leaf types (data blobs, math composites, colors,
 //! bounds, api-interop, vertex-buffer) are skipped with a comment so
-//! callers can see what wasn't captured.
+//! callers can see what wasn't captured. Block shapes aren't replayed
+//! either: each block's element count is written as a `#` note, and the
+//! target must already have those elements.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use anyhow::{Context, Result};
-use blam_tags::{TagField, TagFieldData};
+use blam_tags::{TagBlock, TagField, TagFieldData};
 
 use crate::context::CliContext;
 use crate::format::write_tag_reference;
-use crate::walk::{walk, FieldVisitor};
+use crate::walk::{walk, FieldVisitor, VisitControl};
 
 pub fn run(ctx: &mut CliContext, subtree: Option<&str>, output: Option<&str>) -> Result<()> {
     let loaded = ctx.loaded.as_ref().context("`export` needs a loaded tag")?;
     let tag_path = loaded.path.to_string_lossy().into_owned();
     let root = loaded.tag.root();
 
+    // Relative to the REPL's navigation, as every tag command is (a leading
+    // `/` is absolute); with no subtree, the struct navigated to.
+    let subtree = match subtree {
+        Some(sub) => Some(ctx.resolve_path(sub)),
+        None if !ctx.nav.is_empty() => Some(ctx.resolve_path("")),
+        None => None,
+    };
+    let subtree = subtree.as_deref();
     let start = if let Some(sub) = subtree {
         root.descend(sub)
             .with_context(|| format!("subtree '{}' does not resolve to a struct", sub))?
@@ -93,6 +103,14 @@ impl<'a> ExportVisitor<'a> {
 }
 
 impl<'a> FieldVisitor for ExportVisitor<'a> {
+    /// `set` addresses existing elements only, so each block's element count
+    /// is written as a note: a replay against a tag with fewer elements
+    /// fails those lines, and one with more keeps its extras.
+    fn enter_block(&mut self, path: &str, _depth: usize, _field: TagField<'_>, block: TagBlock<'_>) -> VisitControl {
+        self.lines.push(format!("# block {}: {} element(s)", self.absolute(path), block.len()));
+        VisitControl::Descend
+    }
+
     fn visit_leaf(&mut self, path: &str, _depth: usize, field: TagField<'_>) {
         let Some(value) = field.value() else { return };
 
@@ -130,7 +148,11 @@ fn export_value(ctx: &CliContext, v: &TagFieldData) -> Option<String> {
         TagFieldData::ShortInteger(x) => Some(x.to_string()),
         TagFieldData::LongInteger(x) => Some(x.to_string()),
         TagFieldData::Int64Integer(x) => Some(x.to_string()),
-        TagFieldData::Tag(x) => Some(blam_tags::format_group_tag(*x)),
+        TagFieldData::ByteInteger(x) => Some(x.to_string()),
+        TagFieldData::WordInteger(x) => Some(x.to_string()),
+        TagFieldData::DwordInteger(x) => Some(x.to_string()),
+        TagFieldData::QwordInteger(x) => Some(x.to_string()),
+        TagFieldData::Tag(x) => Some(crate::parse::format_tag_value(*x)),
 
         TagFieldData::Angle(x)
         | TagFieldData::Real(x)
@@ -212,4 +234,22 @@ fn non_settable_reason(v: &TagFieldData) -> &'static str {
 
 fn shell_quote(s: &str) -> String {
     shlex::try_quote(s).map(|c| c.into_owned()).unwrap_or_else(|_| format!("\"{}\"", s.replace('"', "\\\"")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsigned_integers_export_as_set_reads_them() {
+        let ctx = CliContext::new(None, None).unwrap();
+        for (value, text) in [
+            (TagFieldData::ByteInteger(200), "200"),
+            (TagFieldData::WordInteger(60_000), "60000"),
+            (TagFieldData::DwordInteger(4_000_000_000), "4000000000"),
+            (TagFieldData::QwordInteger(u64::MAX), "18446744073709551615"),
+        ] {
+            assert_eq!(export_value(&ctx, &value).as_deref(), Some(text));
+        }
+    }
 }

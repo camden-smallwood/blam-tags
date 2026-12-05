@@ -13,7 +13,9 @@ use blam_tags::{TagFieldData, TagFieldType, TagFile, TagStruct};
 /// An editing kit's `tags` directory, from `BLAM_TEST_<KIT>` (the kit root,
 /// as every other kit-gated suite takes it).
 fn kit(name: &str) -> Option<PathBuf> {
-    common::kit(&format!("BLAM_TEST_{name}")).map(|kit| kit.tags())
+    // ODST's variable is spelt as every other suite spells it.
+    let var = if name == "H3ODSTEK" { common::ODST_KIT.to_owned() } else { format!("BLAM_TEST_{name}") };
+    common::kit(&var).map(|kit| kit.tags())
 }
 
 fn definitions() -> PathBuf {
@@ -310,7 +312,8 @@ fn report_whether_halo_2_scenarios_carry_compiled_syntax() {
         }
     }
     eprintln!(
-        "H2EK scenarios: {total} read; {with_strings} carry script string data,          {with_syntax} carry compiled script syntax data, {with_source} carry .hsc source text"
+        "H2EK scenarios: {total} read; {with_strings} carry script string data, \
+         {with_syntax} carry compiled script syntax data, {with_source} carry .hsc source text"
     );
     eprintln!("largest string table: {} bytes in {}", biggest.0, biggest.1);
 }
@@ -366,8 +369,7 @@ fn report_whether_compiled_script_datums_cross() {
 
     let groups = blam_tags::convert::GameTagIndex::load(&definitions, "halo3_mcc").unwrap();
     let templates = blam_tags::convert::NativeTemplateIndex::build(&h3, &groups);
-    eprintln!("
- source datums / strings  ->  converted datums / strings");
+    eprintln!("\n source datums / strings  ->  converted datums / strings");
     for path in find(&h2, "scenario", 12) {
         let Ok(source) = blam_tags::convert::read_tag_for_conversion(
             &path,
@@ -719,13 +721,10 @@ fn report_a_converted_reach_particle_beside_a_native_halo_4_one() {
     // Does it survive its own write/read cycle?
     match draft.tag.write_to_bytes() {
         Ok(bytes) => match TagFile::read_from_bytes(&bytes) {
-            Ok(_) => eprintln!("
-roundtrip: OK ({} bytes)", bytes.len()),
-            Err(error) => eprintln!("
-roundtrip: REOPEN FAILED: {error}"),
+            Ok(_) => eprintln!("\nroundtrip: OK ({} bytes)", bytes.len()),
+            Err(error) => eprintln!("\nroundtrip: REOPEN FAILED: {error}"),
         },
-        Err(error) => eprintln!("
-roundtrip: WRITE FAILED: {error}"),
+        Err(error) => eprintln!("\nroundtrip: WRITE FAILED: {error}"),
     }
     for issue in &draft.report.issues {
         eprintln!("  issue {:?} {} - {}", issue.kind, issue.path, issue.message);
@@ -874,25 +873,21 @@ fn report_what_halo_4_particles_put_in_their_material_and_shader() {
         }
     }
     eprintln!("scanned {scanned} H4EK particles");
-    eprintln!("
-material shader: {null_shader} null, {} distinct non-null", shaders.len());
+    eprintln!("\nmaterial shader: {null_shader} null, {} distinct non-null", shaders.len());
     let mut top: Vec<_> = shaders.iter().collect();
     top.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
     for (name, count) in top.iter().take(6) {
         eprintln!("    {count:>5}  {name}");
     }
-    eprintln!("
-render method rmdf:");
+    eprintln!("\nrender method rmdf:");
     let mut top: Vec<_> = rmdfs.iter().collect();
     top.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
     for (name, count) in top.iter().take(6) {
         eprintln!("    {count:>5}  {name:?}");
     }
-    eprintln!("
-options count distribution: {option_counts:?}");
+    eprintln!("\noptions count distribution: {option_counts:?}");
     eprintln!("parameters count distribution: {param_counts:?}");
-    eprintln!("
-options count per rmdf (does the rmdf fix it?):");
+    eprintln!("\noptions count per rmdf (does the rmdf fix it?):");
     for (rmdf, counts) in by_rmdf.iter().take(6) {
         eprintln!("    {rmdf:?} -> {counts:?}");
     }
@@ -908,10 +903,7 @@ options count per rmdf (does the rmdf fix it?):");
 #[ignore = "diagnostic; needs HREK and H4EK"]
 fn report_particle_rmdf_categories_on_both_sides() {
     let mut listing: Vec<(String, Vec<String>)> = Vec::new();
-    for (label, kit_name, game) in [
-        ("reach", "HREK", "haloreach_mcc"),
-        ("halo4", "H4EK", "halo4_mcc"),
-    ] {
+    for (label, kit_name) in [("reach", "HREK"), ("halo4", "H4EK")] {
         let Some(root) = kit(kit_name) else {
             eprintln!("skipping: needs {kit_name}");
             return;
@@ -921,7 +913,6 @@ fn report_particle_rmdf_categories_on_both_sides() {
             eprintln!("{label}: no {}", path.display());
             continue;
         }
-        let _ = game;
         let tag = TagFile::read(&path).unwrap();
         let mut names = Vec::new();
         if let Some(block) = tag
@@ -959,8 +950,7 @@ fn report_particle_rmdf_categories_on_both_sides() {
     if listing.len() == 2 {
         let (a, b) = (&listing[0].1, &listing[1].1);
         let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-        eprintln!("
-identical prefix: {common} of {} / {}", a.len(), b.len());
+        eprintln!("\nidentical prefix: {common} of {} / {}", a.len(), b.len());
     }
 }
 
@@ -1053,8 +1043,7 @@ fn report_where_the_tenth_particle_option_goes() {
     )
     .unwrap();
     eprintln!(
-        "
-smoke_fiery_large: source options={} params={} -> converted options={} params={}",
+        "\nsmoke_fiery_large: source options={} params={} -> converted options={} params={}",
         counts(&source, "actual shader?", "options"),
         counts(&source, "actual shader?", "parameters"),
         counts(&draft.tag, "actual shader?", "options"),
@@ -1202,7 +1191,8 @@ fn report_reach_to_halo_4_fx_option_counts() {
             }
         }
         eprintln!(
-            ".{extension:<22} {converted} converted, {refused} refused; sources short of 10:              {short_source}, OUTPUTS STILL SHORT: {short_output}; null material shader: {null_material}"
+            ".{extension:<22} {converted} converted, {refused} refused; sources short of 10: \
+             {short_source}, OUTPUTS STILL SHORT: {short_output}; null material shader: {null_material}"
         );
     }
 }
@@ -1329,8 +1319,7 @@ fn report_blocks_halo_4_fixes_that_conversion_gets_wrong() {
                 }
         }
     }
-    eprintln!("
-{checked} converted particles checked against those invariants");
+    eprintln!("\n{checked} converted particles checked against those invariants");
     if violations.is_empty() {
         eprintln!("    no violations");
     } else {
@@ -1409,8 +1398,7 @@ fn report_contrail_against_tracer() {
             let names: std::collections::BTreeSet<&String> = fields.iter().collect();
             let shared: Vec<_> = names.intersection(&target_names).collect();
             eprintln!(
-                "
-{label} vs {target_label}: {} of {} source fields match exactly",
+                "\n{label} vs {target_label}: {} of {} source fields match exactly",
                 shared.len(),
                 fields.len()
             );
@@ -1464,20 +1452,17 @@ fn report_contrail_entry_against_tracer_entry() {
     let a: std::collections::BTreeSet<&String> = contrail.iter().collect();
     let b: std::collections::BTreeSet<&String> = tracer.iter().collect();
     let shared: Vec<_> = a.intersection(&b).collect();
-    eprintln!("
-shared, name and type ({} of {} / {}):", shared.len(), contrail.len(), tracer.len());
+    eprintln!("\nshared, name and type ({} of {} / {}):", shared.len(), contrail.len(), tracer.len());
     for name in &shared {
         eprintln!("    {name}");
     }
     let only_a: Vec<_> = a.difference(&b).collect();
-    eprintln!("
-contrail-only ({}):", only_a.len());
+    eprintln!("\ncontrail-only ({}):", only_a.len());
     for name in only_a.iter().take(20) {
         eprintln!("    {name}");
     }
     let only_b: Vec<_> = b.difference(&a).collect();
-    eprintln!("
-tracer-only ({}):", only_b.len());
+    eprintln!("\ntracer-only ({}):", only_b.len());
     for name in only_b.iter().take(20) {
         eprintln!("    {name}");
     }
@@ -1531,8 +1516,7 @@ fn report_contrail_to_tracer_conversions() {
             }
         }
     }
-    eprintln!("
-contrail_system -> halo4: {ok} converted, {failed} failed");
+    eprintln!("\ncontrail_system -> halo4: {ok} converted, {failed} failed");
     eprintln!("entries: {} in -> {} out", carried.0, carried.1);
     if !first_error.is_empty() { eprintln!("first error: {first_error}"); }
 }
@@ -1591,6 +1575,5 @@ fn report_tracer_entry_materials() {
             &source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates)) else { continue };
         for name in shaders_in(&draft.tag) { *converted.entry(name).or_default() += 1; }
     }
-    eprintln!("
-converted tracer entry materials: {converted:?}");
+    eprintln!("\nconverted tracer entry materials: {converted:?}");
 }

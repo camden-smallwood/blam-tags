@@ -257,13 +257,8 @@ mod tests {
     }
     #[test]
     fn string_references_optional_h2ek_saved_corpus_lookup() {
-        let Some(kit) = std::env::var_os("BLAM_TEST_H2EK") else {
-            return;
-        };
-        let kit = super::super::tests::KitTags::new(
-            std::path::PathBuf::from(kit).join("tags"),
-            "halo2_mcc",
-        );
+        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_H2EK") else { return };
+        let kit = super::super::tests::KitTags::new(tags, "halo2_mcc");
         let editors = editors();
         let weapon = tag("weapon");
         let ctx = Context {
@@ -316,6 +311,9 @@ mod tests {
             list.entries.len(),
             list.source
         );
+        // Every field reading empty (a path or string id read regression)
+        // would skip every validation above.
+        assert!(checked > 0, "no stock weapon field held a HUD id");
     }
 
     fn gen3_tag(game: &str, group: &str) -> TagFile {
@@ -532,13 +530,11 @@ mod tests {
     fn string_references_optional_chud_saved_corpus_lookup() {
         for (game, var) in [
             ("halo3_mcc", "BLAM_TEST_H3EK"),
-            ("halo3odst_mcc", "BLAM_TEST_ODSTEK"),
+            ("halo3odst_mcc", crate::test_kits::ODST_KIT),
             ("haloreach_mcc", "BLAM_TEST_HREK"),
         ] {
-            let Some(path) = std::env::var_os(var) else {
-                continue;
-            };
-            let source = super::super::tests::KitTags::new(path.into(), game);
+            let Some(tags) = crate::test_kits::kit_tags(var) else { continue };
+            let source = super::super::tests::KitTags::new(tags, game);
             let editors = StringEditors::load(root().join(game)).unwrap();
             let tag = gen3_tag(game, "weapon");
             let list = editors
@@ -817,11 +813,10 @@ mod tests {
     #[test]
     #[ignore = "requires H2A editing-kit tags; set BLAM_TEST_H2AMPEK"]
     fn string_references_optional_h2a_saved_collection() {
-        let root = std::env::var_os("BLAM_TEST_H2AMPEK")
-            .expect("set BLAM_TEST_H2AMPEK to the kit's tags folder");
+        let root = crate::test_kits::kit_tags("BLAM_TEST_H2AMPEK").expect("set BLAM_TEST_H2AMPEK to the kit's root");
         let game = "halo2amp_mcc";
         let editors = collection_editors(game);
-        let tags = super::super::tests::KitTags::new(root.into(), game);
+        let tags = super::super::tests::KitTags::new(root, game);
         let tag = gen3_tag(game, "vehicle");
         let list = editors
             .string_references(

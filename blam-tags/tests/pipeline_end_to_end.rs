@@ -92,7 +92,7 @@ fn role(path: &Path) -> Option<&'static str> {
 /// between zero and Y00. A block that is the wrong length for its mesh,
 /// or carries a value outside that, is data the engine would read as
 /// nonsense while the tag still looks fine.
-fn prt_is_well_formed(tag: &TagFile) -> Result<usize, String> {
+fn prt_is_well_formed(tag: &TagFile, report: &blam_tags::render_import::RenderReport) -> Result<usize, String> {
     const Y00: f32 = 0.282_094_79;
     let root = tag.root();
     let Some(prt) = root.field_path("render geometry/per_mesh_prt_data").and_then(|f| f.as_block())
@@ -113,10 +113,20 @@ fn prt_is_well_formed(tag: &TagFile) -> Result<usize, String> {
         let Some(el) = prt.element(i) else { continue };
         let Some(bytes) = el.field("mesh pca data").and_then(|f| f.as_data()) else { continue };
         if bytes.is_empty() {
+            // Nothing to read is fine only when no PRT was solved.
+            if report.prt_vertices > 0 {
+                return Err(format!("mesh {i}: no PRT, though {} vertices were solved", report.prt_vertices));
+            }
             continue;
         }
         if bytes.len() % 12 != 0 {
             return Err(format!("mesh {i}: {} bytes of PRT, not a whole number of triples", bytes.len()));
+        }
+        // One triple per vertex of this mesh, in its own vertex order.
+        if let Some(&(_, vertices, _)) = report.per_mesh.get(i)
+            && bytes.len() / 12 != vertices
+        {
+            return Err(format!("mesh {i}: {} PRT triples for {vertices} vertices", bytes.len() / 12));
         }
         for c in bytes.as_chunks::<4>().0 {
             let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
@@ -191,7 +201,7 @@ fn every_source_file_in_the_kit_imports() {
             .map_err(|e| e.to_string())
             .and_then(|(t, r)| {
                 prt_meshes += r.prt_vertices;
-                match prt_is_well_formed(&t) {
+                match prt_is_well_formed(&t, &r) {
                     Ok(n) => {
                         prt_checked += n;
                         Ok(t)

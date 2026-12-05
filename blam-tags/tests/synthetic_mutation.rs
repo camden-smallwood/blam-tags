@@ -94,6 +94,16 @@ fn seed_for(game: &str, group: &str, case: usize) -> u64 {
     hash ^ (case as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
 }
 
+/// Where the "word" mutation writes in `len >= 4` bytes: any 4-aligned word,
+/// the last one included, or the final four bytes when they are not aligned,
+/// so the tail is reachable too.
+fn word_offset(rng: &mut Rng, len: usize) -> usize {
+    let aligned = (len - 4) / 4 + 1;
+    let tail = usize::from(!len.is_multiple_of(4));
+    let slot = rng.below(aligned + tail);
+    if slot == aligned { len - 4 } else { slot * 4 }
+}
+
 /// One mutant of `original`, and a word saying what was done to it.
 fn mutate(original: &[u8], seed: u64) -> (Vec<u8>, String) {
     let mut rng = Rng(seed);
@@ -108,14 +118,14 @@ fn mutate(original: &[u8], seed: u64) -> (Vec<u8>, String) {
             }
             (bytes, format!("flip {flips}"))
         }
-        1 => {
-            let at = rng.below(bytes.len().saturating_sub(4) / 4) * 4;
+        1 if bytes.len() >= 4 => {
+            let at = word_offset(&mut rng, bytes.len());
             let value = BOUNDARIES[rng.below(BOUNDARIES.len())];
             let encoded = if rng.below(2) == 0 { value.to_le_bytes() } else { value.to_be_bytes() };
             bytes[at..at + 4].copy_from_slice(&encoded);
             (bytes, format!("word {value:#x} at {at}"))
         }
-        2 => {
+        1 | 2 => {
             let length = rng.below(bytes.len());
             bytes.truncate(length);
             (bytes, format!("truncate to {length}"))
@@ -265,6 +275,17 @@ fn run_worker(game: &str, deadline: Duration) -> Result<String, String> {
 /// children run in parallel; each has a generous deadline, since a debug
 /// build reads slowly, but a hang is still a failure rather than a stall.
 #[test]
+fn the_word_mutation_reaches_the_last_word_and_the_tail() {
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    for len in [4usize, 10, 16] {
+        let offsets: std::collections::BTreeSet<usize> = (0..1000).map(|_| word_offset(&mut rng, len)).collect();
+        assert!(offsets.contains(&((len - 4) / 4 * 4)), "{len}: the last aligned word is never hit: {offsets:?}");
+        assert!(offsets.contains(&(len - 4)), "{len}: the final four bytes are never hit: {offsets:?}");
+        assert!(offsets.iter().all(|&at| at + 4 <= len), "{len}: {offsets:?}");
+    }
+}
+
+#[test]
 fn mutated_synthetic_tags_never_crash_the_readers() {
     let games: [&'static str; 8] = [
         "haloce_mcc",
@@ -276,6 +297,12 @@ fn mutated_synthetic_tags_never_crash_the_readers() {
         "halo2amp_mcc",
         "haloce_evolved",
     ];
+    // A new definitions folder gets no fuzzing unless it is listed here.
+    let mut listed: Vec<String> = games.iter().map(|g| (*g).to_owned()).collect();
+    listed.sort();
+    assert_eq!(listed, common::synthetic::synthetic_games(), "the fuzzed games and the definitions folders differ");
+    // The deadline is a hang guard: a read that loops forever on a mutant
+    // must fail the suite rather than stall it.
     let handles: Vec<_> = games
         .iter()
         .map(|&game| std::thread::spawn(move || run_worker(game, Duration::from_secs(600))))

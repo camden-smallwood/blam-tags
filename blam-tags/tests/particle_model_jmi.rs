@@ -15,8 +15,8 @@
 //!
 //! The discriminator is the mean dot product between each triangle's
 //! geometric face normal and the average of its three stored vertex
-//! normals. A correct decode lands near +1; a wrong winding, a wrong
-//! primitive type, or an uncut strip lands near 0. Measured over the
+//! normals. A correct decode lands near +1; a reversed winding near −1;
+//! a wrong primitive type or an uncut strip near 0. Measured over the
 //! shipped corpus the three interpretations separate cleanly — e.g. on
 //! Reach's 7-object `glass_fragments`: per-variant +0.994, whole-buffer
 //! +0.015, triangle-list +0.108.

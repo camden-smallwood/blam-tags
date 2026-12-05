@@ -135,20 +135,43 @@ impl OggWriter {
         self.granule = g;
     }
 
+    /// Write the pending payload (one packet) as Ogg pages. A page holds at
+    /// most 255 lacing values of 255 bytes, so a packet of 65,025 bytes or more
+    /// is split: each full page carries no packet end (granule -1) and marks
+    /// the next page as continuing it, as libogg does.
     fn flush_page(&mut self, next_continued: bool, last: bool) {
         self.flush_bits();
         if self.payload.is_empty() {
             return;
         }
-        let payload_bytes = self.payload.len();
-        // Round up, always leaving a terminating lacing value (may be 0);
-        // clamp to the max, dropping the final 0 at exactly 255 segments.
-        let mut segments = (payload_bytes + OGG_SEGMENT_SIZE) / OGG_SEGMENT_SIZE;
-        if segments == OGG_MAX_SEGMENTS + 1 {
-            segments = OGG_MAX_SEGMENTS;
+        let payload = std::mem::take(&mut self.payload);
+        const FULL_PAGE: usize = OGG_MAX_SEGMENTS * OGG_SEGMENT_SIZE;
+        let mut rest = &payload[..];
+        while rest.len() >= FULL_PAGE {
+            let (page, tail) = rest.split_at(FULL_PAGE);
+            // Every lacing value is 255, so the packet runs on.
+            let lacing = [OGG_SEGMENT_SIZE as u8; OGG_MAX_SEGMENTS];
+            self.write_page(page, &lacing, 0xFFFF_FFFF, false);
+            self.continued = true;
+            rest = tail;
         }
+        // The packet's last piece always ends in a lacing value under 255
+        // (a lone 0 when the split left nothing).
+        let mut lacing = vec![OGG_SEGMENT_SIZE as u8; rest.len() / OGG_SEGMENT_SIZE];
+        lacing.push((rest.len() % OGG_SEGMENT_SIZE) as u8);
+        self.write_page(rest, &lacing, self.granule, last);
+        self.continued = next_continued;
+        self.payload = payload;
+        self.payload.clear();
+    }
 
-        let mut page = Vec::with_capacity(OGG_HEADER_BYTES + segments + payload_bytes);
+    /// Append one Ogg page with the given body, lacing table and granule.
+    fn write_page(&mut self, body: &[u8], lacing: &[u8], granule: u32, last: bool) {
+        // Built in place at the end of the stream, so no page is allocated
+        // and copied on its own.
+        let start = self.out.len();
+        let page = &mut self.out;
+        page.reserve(OGG_HEADER_BYTES + lacing.len() + body.len());
         page.extend_from_slice(b"OggS");
         page.push(0); // stream_structure_version
         let mut header_type = 0u8;
@@ -162,39 +185,23 @@ impl OggWriter {
             header_type |= 4;
         }
         page.push(header_type);
-        page.extend_from_slice(&self.granule.to_le_bytes()); // granule low
-        let granule_hi: u32 = if self.granule == 0xFFFF_FFFF {
-            0xFFFF_FFFF
-        } else {
-            0
-        };
+        page.extend_from_slice(&granule.to_le_bytes()); // granule low
+        let granule_hi: u32 = if granule == 0xFFFF_FFFF { 0xFFFF_FFFF } else { 0 };
         page.extend_from_slice(&granule_hi.to_le_bytes()); // granule high
         page.extend_from_slice(&1u32.to_le_bytes()); // serial number
         page.extend_from_slice(&self.seqno.to_le_bytes()); // page sequence
         page.extend_from_slice(&0u32.to_le_bytes()); // checksum placeholder
-        page.push(segments as u8);
+        // `lacing` never exceeds 255 entries: full pages have exactly 255 and
+        // the last piece is under 65,025 bytes.
+        page.push(lacing.len() as u8);
+        page.extend_from_slice(lacing);
+        page.extend_from_slice(body);
 
-        // lacing values
-        let mut bytes_left = payload_bytes;
-        for _ in 0..segments {
-            if bytes_left >= OGG_SEGMENT_SIZE {
-                bytes_left -= OGG_SEGMENT_SIZE;
-                page.push(OGG_SEGMENT_SIZE as u8);
-            } else {
-                page.push(bytes_left as u8);
-                bytes_left = 0;
-            }
-        }
-        page.extend_from_slice(&self.payload);
+        let crc = ogg_checksum(&page[start..]);
+        page[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
 
-        let crc = ogg_checksum(&page);
-        page[22..26].copy_from_slice(&crc.to_le_bytes());
-
-        self.out.extend_from_slice(&page);
         self.seqno += 1;
         self.first = false;
-        self.continued = next_continued;
-        self.payload.clear();
     }
 }
 
@@ -240,7 +247,16 @@ fn ilog(mut v: u32) -> u32 {
     ret
 }
 
-fn book_maptype1_quantvals(entries: u32, dimensions: u32) -> u32 {
+/// The number of lookup values a type-1 codebook stores: the largest `v` with
+/// `v^dimensions <= entries`. A codebook with no entries or no dimensions has
+/// none to find (the search would divide by zero or never end), so it is an
+/// error rather than a panic.
+fn book_maptype1_quantvals(entries: u32, dimensions: u32) -> Result<u32, String> {
+    if entries == 0 || dimensions == 0 {
+        return Err(format!(
+            "Wwise Vorbis: lookup-1 codebook with {entries} entries and {dimensions} dimensions"
+        ));
+    }
     let bits = ilog(entries);
     let mut vals = entries >> ((bits - 1) * (dimensions - 1) / dimensions);
     loop {
@@ -251,7 +267,7 @@ fn book_maptype1_quantvals(entries: u32, dimensions: u32) -> u32 {
             acc1 *= (vals + 1) as u64;
         }
         if acc <= entries as u64 && acc1 > entries as u64 {
-            return vals;
+            return Ok(vals);
         } else if acc > entries as u64 {
             vals -= 1;
         } else {
@@ -267,6 +283,13 @@ struct CodebookLibrary {
 }
 
 impl CodebookLibrary {
+    /// The bundled library, its offset table parsed once per process rather
+    /// than on every `.wem` decode.
+    fn shared() -> &'static Self {
+        static LIBRARY: std::sync::OnceLock<CodebookLibrary> = std::sync::OnceLock::new();
+        LIBRARY.get_or_init(Self::load)
+    }
+
     fn load() -> Self {
         let bytes = PACKED_CODEBOOKS;
         let n = bytes.len();
@@ -369,7 +392,7 @@ fn rebuild_codebook(bis: &mut BitReader, cb_size: usize, os: &mut OggWriter) -> 
         os.write(value_length, 4);
         os.write(sequence_flag, 1);
 
-        let quantvals = book_maptype1_quantvals(entries, dimensions);
+        let quantvals = book_maptype1_quantvals(entries, dimensions)?;
         for _ in 0..quantvals {
             let val = bis.read(value_length + 1)?;
             os.write(val, value_length + 1);
@@ -435,7 +458,7 @@ impl WwiseVorbis<'_> {
         os.write(self.channels, 8);
         os.write(self.sample_rate, 32);
         os.write(0, 32); // bitrate max
-        os.write(self.avg_bytes_per_second * 8, 32); // bitrate nominal
+        os.write(self.avg_bytes_per_second.saturating_mul(8), 32); // bitrate nominal
         os.write(0, 32); // bitrate min
         os.write(self.blocksize_0_pow as u32, 4);
         os.write(self.blocksize_1_pow as u32, 4);
@@ -462,7 +485,7 @@ impl WwiseVorbis<'_> {
         let codebook_count = codebook_count_less1 + 1;
         os.write(codebook_count_less1, 8);
 
-        let cbl = CodebookLibrary::load();
+        let cbl = CodebookLibrary::shared();
         for _ in 0..codebook_count {
             let codebook_id = ss.read(10)?;
             cbl.rebuild(codebook_id as usize, os)?;
@@ -887,7 +910,7 @@ mod encode_feasibility {
             let value_bits = bis.read(4)? + 1;
             let _seq = bis.read(1)?;
             let count = if lookup == 1 {
-                book_maptype1_quantvals(entries, dims)
+                book_maptype1_quantvals(entries, dims)?
             } else {
                 entries * dims
             };
@@ -933,7 +956,7 @@ mod encode_feasibility {
             let _max = bis.read(32)?;
             let value_bits = bis.read(4)? + 1;
             let _seq = bis.read(1)?;
-            let count = book_maptype1_quantvals(entries, dims);
+            let count = book_maptype1_quantvals(entries, dims)?;
             for _ in 0..count {
                 lookup_values.push(bis.read(value_bits)?);
             }
@@ -1031,7 +1054,48 @@ mod encode_feasibility {
 }
 #[cfg(test)]
 mod tests {
-    use super::WwiseVorbis;
+    use super::{OggWriter, WwiseVorbis, book_maptype1_quantvals};
+
+    #[test]
+    fn an_empty_lookup_codebook_is_an_error_not_a_panic() {
+        assert!(book_maptype1_quantvals(0, 2).is_err());
+        assert!(book_maptype1_quantvals(16, 0).is_err());
+        assert_eq!(book_maptype1_quantvals(16, 2), Ok(4));
+    }
+
+    /// Walk Ogg pages: `(header_type, lacing table, body length)` each.
+    fn pages(bytes: &[u8]) -> Vec<(u8, Vec<u8>, usize)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at + 27 <= bytes.len() {
+            assert_eq!(&bytes[at..at + 4], b"OggS");
+            let segments = usize::from(bytes[at + 26]);
+            let lacing = bytes[at + 27..at + 27 + segments].to_vec();
+            let body: usize = lacing.iter().map(|&l| usize::from(l)).sum();
+            out.push((bytes[at + 5], lacing, body));
+            at += 27 + segments + body;
+        }
+        assert_eq!(at, bytes.len(), "pages must tile the stream");
+        out
+    }
+
+    #[test]
+    fn a_packet_larger_than_one_page_is_split_across_continued_pages() {
+        for size in [65_025usize, 65_100, 65_400, 140_000] {
+            let mut writer = OggWriter::new();
+            writer.write_bytes(&vec![7u8; size]);
+            writer.flush_page(false, true);
+            let pages = pages(&writer.out);
+            assert!(pages.len() >= 2, "{size}: one page cannot hold the packet");
+            let total: usize = pages.iter().map(|p| p.2).sum();
+            assert_eq!(total, size, "{size}: every byte is framed");
+            for (i, (header, lacing, _)) in pages.iter().enumerate() {
+                assert_eq!(header & 1 != 0, i > 0, "{size}: page {i} continuation flag");
+                let ends = lacing.last().is_some_and(|&l| l < 255);
+                assert_eq!(ends, i + 1 == pages.len(), "{size}: only the last page ends the packet");
+            }
+        }
+    }
 
     /// The mode field is the smallest number of bits that can name every mode the
     /// setup header defined, so a packet can spell one more than exists. The byte

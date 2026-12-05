@@ -401,14 +401,21 @@ impl TagFunctionEditor {
     /// except to `Curve`: that serializes as `MultiSpline`, which Halo 2
     /// evaluates to 0, so it is refused rather than mapped to a guessed type.
     pub fn set_master_type(&mut self, target: FoundationMasterType) -> Result<(), FunctionEditError> {
-        if self.master_type() == target {
-            return Ok(());
-        }
+        let master = self.master_type();
         if let Some(f) = self.func.as_h2_mut() {
+            if master == target {
+                return Ok(());
+            }
             if target == FoundationMasterType::Curve {
                 return Err(FunctionEditError::InvalidOperation("halo 2 has no single curve type"));
             }
             f.set_function_type(target.function_type());
+            return Ok(());
+        }
+        // Compare the stored type, not the master type: Identity and the
+        // legacy curve types all present as `Curve`, yet only a MultiSpline
+        // can be edited as one, so they still need the rebuild.
+        if self.func.function_type() == target.function_type() {
             return Ok(());
         }
         // A ranged Basic (constant) is just the RANGE flag with no compacts,
@@ -762,10 +769,17 @@ impl TagFunctionEditor {
 
     /// Whether `point` can move in x. A Halo 2 end point, and every point of a
     /// linear function, is fixed in x ([`H2Function::control_point_x_range`]).
+    /// On an H3+ curve the first and last points are fixed too: the compact
+    /// rebuild pins them to x = 0 and x = 1, so a drag there would be undone.
     pub fn curve_point_x_movable(&self, graph: usize, point: usize) -> bool {
         match self.func.as_h2() {
             Some(f) => graph < self.graph_count() && f.control_point_x_range(graph, point).is_some(),
-            None => self.curve_control_point(graph, point).is_some(),
+            None => {
+                let Some(count) = self.curve_control_point_count(graph) else {
+                    return false;
+                };
+                point > 0 && point + 1 < count && self.curve_control_point(graph, point).is_some()
+            }
         }
     }
 
@@ -801,6 +815,11 @@ impl TagFunctionEditor {
         let g = graphs
             .get_mut(graph)
             .ok_or(FunctionEditError::InvalidOperation("graph slot out of range"))?;
+        // Refuse rather than rebuild: a rebuild re-postprocesses every graph,
+        // so even a no-op would rewrite the blob.
+        if g.get_control_point(point).is_none() {
+            return Err(FunctionEditError::InvalidOperation("no such control point"));
+        }
         g.set_control_point(point, value.0, value.1);
         self.apply_curve_graphs(graphs)
     }
@@ -818,6 +837,9 @@ impl TagFunctionEditor {
         let g = graphs
             .get_mut(graph)
             .ok_or(FunctionEditError::InvalidOperation("graph slot out of range"))?;
+        if segment >= g.segment_count() {
+            return Err(FunctionEditError::InvalidOperation("no such segment"));
+        }
         g.set_segment_type(segment, kind);
         self.apply_curve_graphs(graphs)
     }
@@ -873,6 +895,11 @@ impl TagFunctionEditor {
         let g = graphs
             .get_mut(graph)
             .ok_or(FunctionEditError::InvalidOperation("graph slot out of range"))?;
+        // Join `segment` sits between segments `segment - 1` and `segment`,
+        // so the last valid one is the curve's right end.
+        if segment > g.segment_count() {
+            return Err(FunctionEditError::InvalidOperation("no such join"));
+        }
         g.set_join_mode(segment, mode);
         self.apply_curve_graphs(graphs)
     }
@@ -1103,10 +1130,40 @@ mod tests {
         assert_eq!(h.color_graph_type, ColorGraphType::TwoColor);
     }
 
+    #[test]
+    fn an_identity_function_converts_to_an_editable_curve() {
+        let mut blob = vec![0u8; 32];
+        blob[0] = FunctionType::Identity as u8;
+        blob[8..12].copy_from_slice(&1.0f32.to_le_bytes()); // clamp_max
+        let mut e = TagFunctionEditor::parse(&blob).unwrap();
+        assert_eq!(e.master_type(), FoundationMasterType::Curve);
+        e.set_master_type(FoundationMasterType::Curve).unwrap();
+        assert_eq!(e.function_type(), FunctionType::MultiSpline);
+        e.insert_curve_point(0, 0.5).expect("a converted curve takes new points");
+    }
+
     fn identity_curve() -> TagFunctionEditor {
         let mut e = constant_0_1();
         e.set_master_type(FoundationMasterType::Curve).unwrap();
         e
+    }
+
+    #[test]
+    fn out_of_range_curve_edits_are_refused_and_leave_the_bytes_alone() {
+        let mut e = identity_curve();
+        let before = e.to_bytes();
+        assert!(e.set_curve_control_point(0, 9, (0.5, 0.5)).is_err());
+        assert!(e.set_curve_segment_type(0, 9, CurveSegmentType::Spline).is_err());
+        assert!(e.set_curve_join_mode(0, 9, CurvePointMode::Smooth).is_err());
+        assert_eq!(e.to_bytes(), before);
+    }
+
+    #[test]
+    fn a_curves_end_points_are_fixed_in_x() {
+        let e = identity_curve();
+        assert_eq!(e.curve_control_point_count(0), Some(2));
+        assert!(!e.curve_point_x_movable(0, 0), "the rebuild pins the first point to x = 0");
+        assert!(!e.curve_point_x_movable(0, 1), "the rebuild pins the last point to x = 1");
     }
 
     #[test]

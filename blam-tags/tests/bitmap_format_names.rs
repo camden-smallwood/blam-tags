@@ -78,8 +78,23 @@ fn allowed_unresolved(game: &str, name: &str) -> bool {
     game == "halo5_guardians"
 }
 
+/// Every definitions folder that ships a bitmap schema. Listed, so a renamed
+/// or dropped dump fails here instead of quietly leaving its formats
+/// unchecked.
+const BITMAP_GAMES: [&str; 8] = [
+    "halo2_mcc",
+    "halo2amp_mcc",
+    "halo3_mcc",
+    "halo3odst_mcc",
+    "halo4_mcc",
+    "halo5_guardians",
+    "haloce_mcc",
+    "haloreach_mcc",
+];
+
 #[test]
 fn every_schema_bitmap_format_resolves() {
+    let mut checked: Vec<String> = Vec::new();
     let mut checked_games = 0;
     let mut checked_names = 0;
     let mut unresolved = Vec::new();
@@ -101,6 +116,7 @@ fn every_schema_bitmap_format_resolves() {
         let enums = format_enums(&schema);
         assert!(!enums.is_empty(), "{}: found no `format` enum field", path.display());
         checked_games += 1;
+        checked.push(game.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned());
         for definition in enums {
             let options = schema["enums_flags"][&definition]["options"]
                 .as_array()
@@ -116,7 +132,7 @@ fn every_schema_bitmap_format_resolves() {
         }
     }
     eprintln!("checked {checked_names} format names across {checked_games} games");
-    assert!(checked_games >= 7, "expected every MCC game's bitmap schema, found {checked_games}");
+    assert_eq!(checked, BITMAP_GAMES, "the games with a bitmap schema changed");
     assert!(unresolved.is_empty(), "unresolved bitmap formats:\n{}", unresolved.join("\n"));
 }
 

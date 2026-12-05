@@ -194,6 +194,11 @@ pub fn value_to_json(ctx: &CliContext, value: &TagFieldData) -> Value {
     // The library renders every value; the shell only spells references its
     // own way (with the extension it resolves from the kit).
     value.to_json_with(|group_tag, path| {
+        // A classic unset reference keeps its group with an empty path; it
+        // is "no reference", as an MCC null is, not a tag named `NONE`.
+        if path.is_empty() {
+            return Value::Null;
+        }
         let reference = TagReferenceData {
             group_tag_and_name: Some((group_tag, path.to_owned())),
         };

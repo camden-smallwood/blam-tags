@@ -89,7 +89,8 @@ fn compressed_flags_set_every_reader_agrees() {
 }
 
 /// With the flags cleared, the preview already followed the vertex type; the
-/// JMS and ASS exports read the raw 0..1 positions (1.0 instead of 7.0).
+/// JMS and ASS exports used to read the raw 0..1 positions (1.0 instead of
+/// 7.0), and now follow it too.
 #[test]
 fn compressed_flags_clear_every_reader_still_agrees() {
     let mut tag = rigid_triangle();

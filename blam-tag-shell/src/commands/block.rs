@@ -56,8 +56,25 @@ pub struct BlockRequest<'a> {
     pub json_output: bool,
 }
 
+/// An index an action doesn't use is refused rather than ignored: `add 2`
+/// would otherwise append at the end, and `clear 3` clear everything.
+fn refuse_unused_indices(action: BlockAction, index: Option<usize>, index2: Option<usize>) -> Result<()> {
+    let takes = match action {
+        BlockAction::Count | BlockAction::Add | BlockAction::Clear => 0,
+        BlockAction::Insert | BlockAction::Duplicate | BlockAction::Delete => 1,
+        BlockAction::Swap | BlockAction::Move => 2,
+    };
+    let given = usize::from(index.is_some()) + usize::from(index2.is_some());
+    if given > takes {
+        let hint = if matches!(action, BlockAction::Add) { " (did you mean `insert`?)" } else { "" };
+        anyhow::bail!("`{action:?}` takes {takes} index argument(s), got {given}{hint}");
+    }
+    Ok(())
+}
+
 pub fn run(ctx: &mut CliContext, request: BlockRequest<'_>) -> Result<()> {
     let BlockRequest { path, action, index, index2, output, dry_run, json_output } = request;
+    refuse_unused_indices(action, index, index2)?;
     let resolved = ctx.resolve_path(path);
 
     // Validate + compute the preview message via the immutable
@@ -185,11 +202,12 @@ pub fn run(ctx: &mut CliContext, request: BlockRequest<'_>) -> Result<()> {
     // inside the moved elements) still hold their old numbers. Rewrite them
     // as the editor does, or they name another element, or none. Without a
     // game's definitions only each field's declared target is known.
-    let rewritten = match element_remap(action, index, index2, len) {
+    let remap = element_remap(action, index, index2, len);
+    let rewritten = match &remap {
         Some(remap) => blam_tags::block_remap::remap_block_index_references(
             &mut loaded.tag,
             &resolved,
-            &remap,
+            remap,
             &blam_tags::index_targets::IndexTargets::default(),
         )
         .map_err(|error| anyhow::anyhow!("could not update block references: {error}"))?,
@@ -203,8 +221,46 @@ pub fn run(ctx: &mut CliContext, request: BlockRequest<'_>) -> Result<()> {
     if let Some(commit) = commit.filter(|commit| commit.redirected) {
         println!("saved to {}", commit.target.display());
     }
+    // The REPL's nav may sit inside an element that just moved or went.
+    if let Some(remap) = &remap
+        && let Some(note) = follow_nav(&mut ctx.nav, &resolved, remap)
+    {
+        println!("{note}");
+    }
 
     Ok(())
+}
+
+/// Keep a nav path that runs through an element of the block at
+/// `block_path` on that element after it moved, or cut it back to the block
+/// when the element is gone. Returns a note when the nav changed.
+fn follow_nav(nav: &mut Vec<String>, block_path: &str, remap: &blam_tags::block_remap::BlockElementRemap) -> Option<String> {
+    for at in 0..nav.len() {
+        let Some((name, index)) = nav[at]
+            .strip_suffix(']')
+            .and_then(|segment| segment.rsplit_once('['))
+            .and_then(|(name, index)| Some((name.to_owned(), index.parse::<i64>().ok()?)))
+        else {
+            continue;
+        };
+        let mut here = nav[..at].to_vec();
+        here.push(name.clone());
+        if here.join("/") != block_path {
+            continue;
+        }
+        return match remap.map(index) {
+            Some(Some(new)) if new as i64 == index => None,
+            Some(Some(new)) => {
+                nav[at] = format!("{name}[{new}]");
+                Some(format!("nav follows the element to /{}", nav.join("/")))
+            }
+            _ => {
+                nav.truncate(at);
+                Some(format!("the element nav was in is gone; nav is now /{}", nav.join("/")))
+            }
+        };
+    }
+    None
 }
 
 /// How `action` moves the elements of a block of `len`, for repairing the
@@ -238,7 +294,29 @@ fn can_grow(len: usize, max_count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockAction, can_grow, element_remap};
+    use super::{BlockAction, can_grow, element_remap, refuse_unused_indices};
+
+    #[test]
+    fn nav_follows_an_element_that_moved_and_stops_at_one_that_went() {
+        use blam_tags::block_remap::BlockElementRemap as Remap;
+        let mut nav = vec!["materials[2]".to_owned(), "name".to_owned()];
+        assert!(super::follow_nav(&mut nav, "materials", &Remap::deleted(4, 1)).is_some());
+        assert_eq!(nav, ["materials[1]", "name"]);
+        let mut nav = vec!["materials[1]".to_owned()];
+        assert!(super::follow_nav(&mut nav, "materials", &Remap::deleted(4, 1)).is_some());
+        assert!(nav.is_empty());
+        let mut nav = vec!["materials[0]".to_owned()];
+        assert!(super::follow_nav(&mut nav, "materials", &Remap::deleted(4, 1)).is_none());
+    }
+
+    #[test]
+    fn an_index_an_action_does_not_use_is_refused() {
+        assert!(refuse_unused_indices(BlockAction::Add, Some(2), None).is_err());
+        assert!(refuse_unused_indices(BlockAction::Clear, Some(3), None).is_err());
+        assert!(refuse_unused_indices(BlockAction::Delete, Some(1), Some(2)).is_err());
+        assert!(refuse_unused_indices(BlockAction::Delete, Some(1), None).is_ok());
+        assert!(refuse_unused_indices(BlockAction::Swap, Some(0), Some(1)).is_ok());
+    }
 
     /// A delete moves the elements after it down one, so an index that named
     /// element 1 must come to name element 0.

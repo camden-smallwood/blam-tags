@@ -501,7 +501,9 @@ fn spline2_compact(p: [(f32, f32); 4]) -> Vec<u8> {
     let j = -3.0 * y0 + 3.0 * y3 - 2.0 * m0 - m1;
     let k = m0;
     let l = y0;
-    // bias = sqrt(dist²(p2,p3) / dist²(p0,p1)).
+    // bias = sqrt(dist²(p0,p1) / dist²(p2,p3)): the left handle's length over
+    // the right's, as Halo 2's warp exponent is. A right handle collapsed onto
+    // p3 gives 0, which reads as a flat segment past `left_x`.
     let d_right = dist_sq((x2p, y2p), (x3, y3));
     let d_left = dist_sq((x0, y0), (x1p, y1p));
     let bias = if d_right.abs() >= 1e-4 { (d_left / d_right).sqrt() } else { 0.0 };

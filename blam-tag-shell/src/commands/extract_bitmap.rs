@@ -19,8 +19,7 @@
 //!     `<dir>/<tag_stem>/<i>.<ext>`.
 //!   - omitted → directory target = current working directory.
 
-use std::fs::{self, File};
-use std::io::BufWriter;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -124,12 +123,13 @@ fn write_color_plate(
         && !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
-    let file = File::create(&target).with_context(|| format!("create {}", target.display()))?;
-    let mut writer = BufWriter::new(file);
-    match format {
-        OutFormat::Tif => cp.write_tiff(&mut writer)?,
-        OutFormat::Dds => cp.write_dds(&mut writer)?,
-    }
+    super::write_or_remove(&target, |writer| {
+        match format {
+            OutFormat::Tif => cp.write_tiff(writer)?,
+            OutFormat::Dds => cp.write_dds(writer)?,
+        }
+        Ok(())
+    })?;
     println!("{}: {}×{} color plate (source)", target.display(), cp.width, cp.height);
     Ok(())
 }
@@ -203,12 +203,12 @@ fn write_one(path: &Path, image: blam_tags::BitmapImage<'_>, format: OutFormat) 
         if image.mipmap_levels() == 1 { "" } else { "s" },
     );
 
-    let file = File::create(path)
-        .with_context(|| format!("create {}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    match format {
-        OutFormat::Tif => image.write_tiff(&mut writer)?,
-        OutFormat::Dds => image.write_dds(&mut writer)?,
-    }
+    super::write_or_remove(path, |writer| {
+        match format {
+            OutFormat::Tif => image.write_tiff(writer)?,
+            OutFormat::Dds => image.write_dds(writer)?,
+        }
+        Ok(())
+    })?;
     Ok(summary)
 }

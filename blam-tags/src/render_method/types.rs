@@ -765,6 +765,9 @@ pub struct RenderMethodTemplatePass {
     pub extern_vertex_int_constants:   TagBlockIndex,
     pub extern_pixel_real_constants:   TagBlockIndex,
     pub extern_pixel_int_constants:    TagBlockIndex,
+    /// Registers in the pass's pixel and vertex parameter cbuffers. Halo 4
+    /// and H2A passes have no such fields, so both read as 0 there and the
+    /// packers size the buffer from the routing instead.
     pub pixel_parameters_size:         u16,
     pub vertex_parameters_size:        u16,
     pub alpha_blend_mode:              i32,
@@ -797,17 +800,6 @@ pub struct RenderMethodPostprocessTexture {
     pub texture_transform_overlay_indices: TagBlockIndex,
 }
 
-/// One entry in [`RenderMethod::parameters`] — a per-instance
-/// parameter the artist set on this rmsh. Mirrors
-/// `s_render_method_parameter` (60 bytes). Optionally carries one or
-/// more animated functions that re-evaluate the value each frame.
-///
-/// Enum-typed fields (`bitmap_filter_mode`, `bitmap_comparison_function`,
-/// `bitmap_address_mode`, `bitmap_address_mode_x`, `bitmap_address_mode_y`)
-/// are declared as `_field_short_integer` in the rmsh schema rather than
-/// `_field_short_enum`, but the underlying values index the same enums
-/// the rmop declares — they are stored as the strong enum type here so
-/// downstream code can pattern-match without re-converting from i16.
 /// One `locked parameters` element of a template: the parameter, by name and
 /// type, that the shaders referencing it may not override.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -819,6 +811,17 @@ pub struct RenderMethodLockedParameter {
     pub animated_parameter_flags: u32,
 }
 
+/// One entry in [`RenderMethod::parameters`] — a per-instance
+/// parameter the artist set on this rmsh. Mirrors
+/// `s_render_method_parameter` (60 bytes). Optionally carries one or
+/// more animated functions that re-evaluate the value each frame.
+///
+/// Enum-typed fields (`bitmap_filter_mode`, `bitmap_comparison_function`,
+/// `bitmap_address_mode`, `bitmap_address_mode_x`, `bitmap_address_mode_y`)
+/// are declared as `_field_short_integer` in the rmsh schema rather than
+/// `_field_short_enum`, but the underlying values index the same enums
+/// the rmop declares — they are stored as the strong enum type here so
+/// downstream code can pattern-match without re-converting from i16.
 #[derive(Debug, Clone, Default)]
 pub struct RenderMethodParameter {
     pub parameter_name: String,
@@ -889,10 +892,10 @@ pub struct RenderMethodOptionParameter {
     pub default_real_value: f32,
     pub default_int_bool_value: i32,
     pub flags: i16,
-    /// Resolved into Halo 3's modes, which is what the renderer samples
-    /// with. A later game's mode Halo 3 lacks (Reach's `texture array
-    /// quadlinear`) resolves to the default; [`Self::default_filter_mode_index`]
-    /// is the value as stored.
+    /// Resolved by the option's name in the tag's own schema, so a later
+    /// game's mode (Reach's `texture array quadlinear`) gets its own variant;
+    /// a name with no variant resolves to the default.
+    /// [`Self::default_filter_mode_index`] is the value as stored.
     pub default_filter_mode: Enum<BitmapFilterMode, i16>,
     pub default_comparison_function: Enum<BitmapComparisonFunction, i16>,
     /// As [`Self::default_filter_mode`]: Halo 3's modes, with the stored
@@ -1317,6 +1320,17 @@ impl RenderMethodDefinitionCategoryOption {
 // ---- RenderMethodOption ----
 
 /// Every option name of the enum field `field`, in schema order.
+/// A stored filter mode, resolved by its option name in this game's schema
+/// (as the rmop default is), since later games reuse Halo 3's positions 3,
+/// 5, 8 and 9 for other modes. A field the schema does not name falls back to
+/// Halo 3's positions.
+fn read_filter_mode(s: &TagStruct<'_>, field: &str) -> BitmapFilterMode {
+    if let Some(mode) = s.try_read_enum::<BitmapFilterMode, i16>(field) {
+        return mode.get();
+    }
+    s.read_int_any(field).and_then(BitmapFilterMode::from_index).unwrap_or_default()
+}
+
 fn enum_option_names(s: &TagStruct<'_>, field: &str) -> Vec<String> {
     match s.field(field).and_then(|f| f.options()) {
         Some(crate::TagOptions::Enum { names, .. }) => names.into_iter().map(str::to_owned).collect(),
@@ -1591,9 +1605,7 @@ impl RenderMethodPostprocessTexture {
             bitmap_index: s.read_int_any("bitmap index").unwrap_or(-1) as i16,
             address_mode_x,
             address_mode_y,
-            filter_mode: s.read_int_any("filter mode")
-                .and_then(BitmapFilterMode::from_index)
-                .unwrap_or_default(),
+            filter_mode: read_filter_mode(s, "filter mode"),
             comparison_function: s.read_int_any("comparison function")
                 .and_then(BitmapComparisonFunction::from_index)
                 .unwrap_or_default(),
@@ -1637,9 +1649,7 @@ impl RenderMethodParameter {
                 _ => ArgbColor(0),
             },
             bitmap_flags: s.read_int_any("bitmap flags").unwrap_or(0) as i16,
-            bitmap_filter_mode: s.read_int_any("bitmap filter mode")
-                .and_then(BitmapFilterMode::from_index)
-                .unwrap_or_default(),
+            bitmap_filter_mode: read_filter_mode(s, "bitmap filter mode"),
             bitmap_comparison_function: s.read_int_any("bitmap comparison function")
                 .and_then(BitmapComparisonFunction::from_index)
                 .unwrap_or_default(),

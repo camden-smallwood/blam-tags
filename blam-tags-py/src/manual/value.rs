@@ -1,8 +1,11 @@
 //! Conversion between [`TagFieldData`] and native Python values.
 //!
 //! This is the layer that decides how the API *feels*. The guiding rule is
-//! that `field.set(field.value)` must be a no-op for every field type: what
-//! a read produces, a write accepts.
+//! that `field.set(field.value)` must be a no-op: what a read produces, a
+//! write accepts. Two types are read-only this way: flags read as the names
+//! of their set bits (written bit by bit with `set_flag`, since a list can't
+//! name bits the schema leaves unnamed), and `api_interop` runtime pointers
+//! (not writable at all).
 //!
 //! Two consequences follow. First, a field's value crosses as the most
 //! natural Python type — `float`, `int`, `str`, `bytes`, a tuple — rather
@@ -147,12 +150,22 @@ pub fn apply_with_enum_names(
     /// "argument error".
     macro_rules! get {
         ($t:ty, $what:literal) => {
-            value.extract::<$t>().map_err(|_| {
-                pyo3::exceptions::PyTypeError::new_err(format!(
-                    "this field expects {}, got {}",
-                    $what,
-                    value.get_type().name().map(|n| n.to_string()).unwrap_or_default()
-                ))
+            value.extract::<$t>().map_err(|error| {
+                // An int too wide for the field is an overflow, not a type
+                // mismatch ("expects an int, got int"); say the field's width.
+                if pyo3::PyErr::from(error).is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py()) {
+                    pyo3::exceptions::PyOverflowError::new_err(format!(
+                        "this field holds a {}, and {} is out of its range",
+                        stringify!($t),
+                        value.str().map(|s| s.to_string()).unwrap_or_default()
+                    ))
+                } else {
+                    pyo3::exceptions::PyTypeError::new_err(format!(
+                        "this field expects {}, got {}",
+                        $what,
+                        value.get_type().name().map(|n| n.to_string()).unwrap_or_default()
+                    ))
+                }
             })?
         };
     }
@@ -165,7 +178,10 @@ pub fn apply_with_enum_names(
             r.group_tag_and_name = if value.is_none() {
                 None
             } else {
-                Some(get!((u32, String), "None or a (group_tag, path) tuple"))
+                // Tag paths are stored with `\`, as the tools and the editor
+                // write them; a path typed with `/` is converted.
+                let (group, path) = get!((u32, String), "None or a (group_tag, path) tuple");
+                Some((group, path.replace('/', "\\")))
             };
         }
         // Borrowed from the Python buffer and copied once, rather than
@@ -249,6 +265,12 @@ where
     if let Ok(raw) = value.extract::<T>() {
         *slot = raw;
         return Ok(());
+    }
+    if value.is_instance_of::<pyo3::types::PyInt>() {
+        return Err(pyo3::exceptions::PyOverflowError::new_err(format!(
+            "{} is out of range for this enum field's width",
+            value.str().map(|s| s.to_string()).unwrap_or_default()
+        )));
     }
     let Ok(wanted) = value.extract::<String>() else {
         return Err(pyo3::exceptions::PyTypeError::new_err(

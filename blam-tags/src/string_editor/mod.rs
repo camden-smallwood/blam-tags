@@ -13,8 +13,7 @@
 //! being edited, loading other tags (globals, a referenced object) through a
 //! [`TagSource`] the caller provides. What counts as a valid value is
 //! Foundation's rule ([`Menu::accepts`]), not the native one: Foundation's
-//! field panel never asks the native editor. The research behind every
-//! editor, per game, is in Baboon's `todo/string-editors.md`.
+//! field panel never asks the native editor.
 
 mod build;
 mod string_reference;
@@ -76,8 +75,20 @@ impl Menu {
         if value.is_empty() || self.accepts_anything {
             return true;
         }
-        let picks = self.picks();
-        picks.is_empty() || picks.iter().any(|pick| eq_ignore_case(pick, value))
+        // Walked in place: Baboon asks every frame for each visible row, and
+        // the larger menus hold hundreds of leaves.
+        fn walk(items: &[MenuItem], value: &str, any_leaf: &mut bool) -> bool {
+            items.iter().any(|item| {
+                if item.is_submenu() {
+                    walk(&item.children, value, any_leaf)
+                } else {
+                    *any_leaf = true;
+                    eq_ignore_case(&item.text, value)
+                }
+            })
+        }
+        let mut any_leaf = false;
+        walk(&self.items, value, &mut any_leaf) || !any_leaf
     }
 }
 
@@ -119,6 +130,10 @@ pub struct StringEditors {
     /// Struct name → the same, for definitions without guids (Halo 2) and
     /// tags saved with a layout the definitions don't know.
     fields_by_name: HashMap<String, Vec<FieldEditor>>,
+    /// Every struct guid the definitions declare, editors or not. A struct
+    /// known here has its own fields or none, and never borrows a
+    /// same-named struct's by name.
+    known_struct_guids: std::collections::HashSet<[u8; 16]>,
     /// Editor name → how it builds its menu, from `_meta.json`.
     specs: HashMap<String, Spec>,
     /// Group tag → its parent group's tag, from each group file.
@@ -242,16 +257,9 @@ fn resolve_like(specs: &serde_json::Map<String, serde_json::Value>, value: &serd
     Some(serde_json::Value::Object(merged))
 }
 
+/// An all-zero GUID names no struct here.
 fn parse_guid(text: &str) -> Option<[u8; 16]> {
-    let text = text.trim();
-    if text.len() != 32 {
-        return None;
-    }
-    let mut guid = [0u8; 16];
-    for (i, byte) in guid.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    (guid != [0; 16]).then_some(guid)
+    crate::io::parse_guid_hex(text.trim()).filter(|guid| *guid != [0; 16])
 }
 
 impl StringEditors {
@@ -297,6 +305,9 @@ impl StringEditors {
                 editors.parents.insert(tag, parent);
             }
             for (struct_name, structure) in &group.structs {
+                if let Some(guid) = structure.guid.as_deref().and_then(parse_guid) {
+                    editors.known_struct_guids.insert(guid);
+                }
                 let mut fields = Vec::new();
                 let mut seen: HashMap<String, usize> = HashMap::new();
                 for field in &structure.fields {
@@ -349,12 +360,12 @@ impl StringEditors {
             .filter(|earlier| earlier.field_type() != crate::TagFieldType::Explanation && earlier.clean_name() == clean).count();
         let matches = |entry: &&FieldEditor| entry.occurrence == occurrence && entry.clean_name == clean;
         let guid = holder.definition().guid();
-        (guid != [0; 16])
-            .then(|| self.fields_by_guid.get(&guid))
-            .flatten()
-            .and_then(|fields| fields.iter().find(matches))
-            .or_else(|| self.fields_by_name.get(holder.name())?.iter().find(matches))
-            .map(|entry| entry.editor.as_str())
+        let fields = if guid != [0; 16] && self.known_struct_guids.contains(&guid) {
+            self.fields_by_guid.get(&guid)?
+        } else {
+            self.fields_by_name.get(holder.name())?
+        };
+        fields.iter().find(matches).map(|entry| entry.editor.as_str())
     }
 
     /// The editor of the field at `field_path` in `root`, if it has one.
@@ -400,13 +411,6 @@ impl StringEditors {
         let mut menu = build::build(self, &spec.builder, ctx, source);
         menu.accepts_anything |= !spec.validate;
         menu
-    }
-
-    /// The tags whose contents `editor`'s menu depends on besides the edited
-    /// tag itself, so a caller can rebuild it when one changes. Best effort:
-    /// fixed paths only.
-    pub fn sources(&self, editor: &str) -> Vec<(u32, String)> {
-        self.specs.get(editor).map(|spec| spec.builder.fixed_sources()).unwrap_or_default()
     }
 
     /// `group` and its ancestors, nearest first.

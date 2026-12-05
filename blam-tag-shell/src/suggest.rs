@@ -25,6 +25,31 @@ pub fn suggest_field_name<'a>(parent: &TagStruct<'a>, typed: &str) -> Option<&'a
     best.filter(|(d, _)| *d <= typed.len() / 2 + 1).map(|(_, s)| s)
 }
 
+/// Like [`suggest_field_name`], but for a whole `/`-separated path: the
+/// last segment is compared with the fields of the struct its parent path
+/// descends to, not with the root's, and the suggestion comes back as the
+/// full path with that segment replaced. `None` when the parent itself does
+/// not resolve (the typo is further up) or nothing is close enough.
+pub fn suggest_field_path(root: &TagStruct<'_>, path: &str) -> Option<String> {
+    let (parent_path, last) = match path.rsplit_once('/') {
+        Some((parent, last)) => (Some(parent), last),
+        None => (None, path),
+    };
+    let parent = match parent_path {
+        Some(p) if !p.is_empty() => root.descend(p)?,
+        _ => *root,
+    };
+    // Compare the name alone: an element index or a `Type:` filter is not
+    // part of any field's name.
+    let name = last.split('[').next().unwrap_or(last);
+    let name = name.rsplit_once(':').map_or(name, |(_, n)| n);
+    let suggestion = suggest_field_name(&parent, name)?;
+    Some(match parent_path {
+        Some(p) => format!("{p}/{suggestion}"),
+        None => suggestion.to_owned(),
+    })
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -43,4 +68,22 @@ fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     dp[m][n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typo_in_a_nested_segment_is_matched_against_its_own_struct() {
+        let mut tag = blam_tags::TagFile::new("../definitions/halo3_mcc/collision_model.json").expect("a new tag");
+        tag.root_mut()
+            .field_path_mut("regions")
+            .and_then(|mut field| field.as_block_mut().map(|mut block| block.add_element()))
+            .expect("a regions block to add to");
+        let root = tag.root();
+        let suggestion = suggest_field_path(&root, "regions[0]/permutationz").expect("a suggestion");
+        assert!(suggestion.starts_with("regions[0]/permutations"), "{suggestion}");
+        assert!(suggest_field_path(&root, "regionz[0]/permutations").is_none(), "the parent does not resolve");
+    }
 }

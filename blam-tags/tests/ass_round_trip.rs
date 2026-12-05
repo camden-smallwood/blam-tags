@@ -83,8 +83,19 @@ fn differ(a: &AssFile, b: &AssFile) -> Option<String> {
                     if p.uvs.len() != q.uvs.len() {
                         return Some(format!("object {i} vertex {k} uv count"));
                     }
+                    for (u, v) in p.uvs.iter().zip(&q.uvs) {
+                        if !close(u.x, v.x, u.x.abs()) || !close(u.y, v.y, u.y.abs()) || !close(u.z, v.z, u.z.abs()) {
+                            return Some(format!("object {i} vertex {k} uv"));
+                        }
+                    }
                     if p.node_set.len() != q.node_set.len() {
                         return Some(format!("object {i} vertex {k} node count"));
+                    }
+                    // Node indices exactly, weights through text.
+                    for ((n1, w1), (n2, w2)) in p.node_set.iter().zip(&q.node_set) {
+                        if n1 != n2 || !close(*w1, *w2, 1.0) {
+                            return Some(format!("object {i} vertex {k} node set"));
+                        }
                     }
                 }
                 // Exact: a triangle's material and winding are what a
@@ -121,12 +132,22 @@ fn differ(a: &AssFile, b: &AssFile) -> Option<String> {
         if x.unique_id != y.unique_id || x.parent_id != y.parent_id {
             return Some(format!("instance {i} ids"));
         }
-        let s = x.local_translation.x.abs().max(x.local_translation.y.abs());
-        if !close(x.local_translation.x, y.local_translation.x, s)
-            || !close(x.local_translation.z, y.local_translation.z, s)
+        let t = (&x.local_translation, &y.local_translation);
+        let s = t.0.x.abs().max(t.0.y.abs()).max(t.0.z.abs());
+        if !close(t.0.x, t.1.x, s)
+            || !close(t.0.y, t.1.y, s)
+            || !close(t.0.z, t.1.z, s)
             || !close(x.local_scale, y.local_scale, 1.0)
         {
             return Some(format!("instance {i} placement"));
+        }
+        // A quaternion and its negation are the same rotation.
+        let (p, q) = (&x.local_rotation, &y.local_rotation);
+        let same = |sign: f32| {
+            close(p.i, sign * q.i, 1.0) && close(p.j, sign * q.j, 1.0) && close(p.k, sign * q.k, 1.0) && close(p.w, sign * q.w, 1.0)
+        };
+        if !same(1.0) && !same(-1.0) {
+            return Some(format!("instance {i} rotation"));
         }
     }
     None

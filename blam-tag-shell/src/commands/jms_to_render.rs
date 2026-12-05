@@ -7,9 +7,9 @@
 //!
 //! What this does not do, and where that matters:
 //!
-//! * **PRT is not computed.** Every section is written `No PRT`. Tool's
-//!   ray-traced per-vertex transfer is a separate solve; a model without
-//!   it lights flatly rather than wrongly.
+//! * **PRT** is computed by default (64 samples per vertex, `--prt-samples`
+//!   to change); `--no-prt` writes every section `No PRT`, which lights
+//!   flatly rather than wrongly.
 //! * The welder is close to Tool's but not identical — it lands about
 //!   0.886x Tool's vertex count on shipped content, i.e. it welds
 //!   slightly harder. Geometry is unaffected; section sizes shift a
@@ -75,12 +75,15 @@ pub fn run(
         ));
     }
 
+    if prt_order > 2 {
+        bail!("--prt-order must be 0, 1 or 2, got {prt_order}");
+    }
     let text = std::fs::read_to_string(input).with_context(|| format!("read {input}"))?;
     let (mut jms, version) = JmsFile::parse(&text).map_err(|e| anyhow!("{input}: {e}"))?;
 
     let mut opts = RenderOptions {
         prt_samples,
-        prt_order: prt_order.min(2),
+        prt_order,
         prt_threads,
         ..Default::default()
     };
@@ -163,15 +166,15 @@ pub fn run(
         report.indices,
         report.largest_mesh_vertices
     );
-    if opts.max_vertices_per_mesh != MAX_VERTICES_PER_MESH {
+    if opts.max_vertices_per_mesh > MAX_VERTICES_PER_MESH {
         println!(
             "  NOTE: --max-vertices {} is above tool's own {MAX_VERTICES_PER_MESH}. The format \
              holds 65535, but nothing shipped exercises that range.",
             opts.max_vertices_per_mesh
         );
     }
-    for s in &report.skipped {
-        println!("  NOT WRITTEN: {s}");
+    for warning in report_warnings(&report) {
+        println!("  {warning}");
     }
 
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -189,3 +192,18 @@ pub fn run(
     Ok(())
 }
 
+
+/// What the builder left out, one line each. `import` and `jms-to-render`
+/// both print these, so neither loses a warning.
+pub(crate) fn report_warnings(report: &blam_tags::render_import::RenderReport) -> Vec<String> {
+    report.skipped.iter().map(|s| format!("NOT WRITTEN: {s}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn skipped_parts_are_warned_about() {
+        let report = blam_tags::render_import::RenderReport { skipped: vec!["prt".to_owned()], ..Default::default() };
+        assert_eq!(super::report_warnings(&report), ["NOT WRITTEN: prt"]);
+    }
+}

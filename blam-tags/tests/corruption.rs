@@ -60,43 +60,21 @@ fn truncated_tag_surfaces_io_error() {
     );
 }
 
+/// Each chunk signature the reader checks, overwritten in turn, is reported
+/// as that chunk's bad signature with the bytes that were found.
 #[test]
-fn bad_blam_signature() {
-    let mut bytes = baseline_bytes();
-    let pos = find_sig(&bytes, *b"BLAM");
-    bytes[pos..pos + 4].copy_from_slice(&on_disk(*b"XXXX"));
-    let err = TagFile::read_from_bytes(&bytes).expect_err("bad BLAM must error");
-    let TagReadError::BadChunkSignature { expected, got, .. } = err else {
-        panic!("expected BadChunkSignature, got {err:?}");
-    };
-    assert_eq!(expected, *b"BLAM");
-    assert_eq!(got, *b"XXXX");
-}
-
-#[test]
-fn bad_outer_tag_signature() {
-    let mut bytes = baseline_bytes();
-    let pos = find_sig(&bytes, *b"tag!");
-    bytes[pos..pos + 4].copy_from_slice(&on_disk(*b"yyyy"));
-    let err = TagFile::read_from_bytes(&bytes).expect_err("bad tag! must error");
-    let TagReadError::BadChunkSignature { expected, got, .. } = err else {
-        panic!("expected BadChunkSignature, got {err:?}");
-    };
-    assert_eq!(expected, *b"tag!");
-    assert_eq!(got, *b"yyyy");
-}
-
-#[test]
-fn bad_blay_signature() {
-    let mut bytes = baseline_bytes();
-    let pos = find_sig(&bytes, *b"blay");
-    bytes[pos..pos + 4].copy_from_slice(&on_disk(*b"zzzz"));
-    let err = TagFile::read_from_bytes(&bytes).expect_err("bad blay must error");
-    let TagReadError::BadChunkSignature { expected, got, .. } = err else {
-        panic!("expected BadChunkSignature, got {err:?}");
-    };
-    assert_eq!(expected, *b"blay");
-    assert_eq!(got, *b"zzzz");
+fn a_bad_chunk_signature_names_the_chunk_and_what_was_there() {
+    for (expected, written) in [(*b"BLAM", *b"XXXX"), (*b"tag!", *b"yyyy"), (*b"blay", *b"zzzz"), (*b"tgly", *b"qqqq")] {
+        let mut bytes = baseline_bytes();
+        let pos = find_sig(&bytes, expected);
+        bytes[pos..pos + 4].copy_from_slice(&on_disk(written));
+        let name = String::from_utf8_lossy(&expected).into_owned();
+        let err = TagFile::read_from_bytes(&bytes).expect_err(&format!("bad {name} must error"));
+        let TagReadError::BadChunkSignature { expected: e, got, .. } = err else {
+            panic!("{name}: expected BadChunkSignature, got {err:?}");
+        };
+        assert_eq!((e, got), (expected, written), "{name}");
+    }
 }
 
 #[test]
@@ -157,19 +135,6 @@ fn count_mismatch_on_str_chunk() {
 }
 
 #[test]
-fn bad_tgly_chunk_signature() {
-    let mut bytes = baseline_bytes();
-    let pos = find_sig(&bytes, *b"tgly");
-    bytes[pos..pos + 4].copy_from_slice(&on_disk(*b"qqqq"));
-    let err = TagFile::read_from_bytes(&bytes).expect_err("bad tgly must error");
-    let TagReadError::BadChunkSignature { expected, got, .. } = err else {
-        panic!("expected BadChunkSignature, got {err:?}");
-    };
-    assert_eq!(expected, *b"tgly");
-    assert_eq!(got, *b"qqqq");
-}
-
-#[test]
 fn unknown_top_level_chunk_signature() {
     // Append a fake unknown chunk after the tag stream to trigger the
     // unhandled-signature path in TagFile::read.
@@ -195,14 +160,10 @@ fn trailing_garbage_after_streams() {
     let mut bytes = baseline_bytes();
     bytes.extend_from_slice(&[0xCC; 4]);
     let err = TagFile::read_from_bytes(&bytes).expect_err("trailing garbage must error");
-    // Could surface as either Io (EOF on signature lookahead) or
-    // UnknownSubChunkSignature (if the 4 random bytes happen to
-    // form a parseable u32 unmatched by want/info/assd).
-    assert!(
-        matches!(
-            err,
-            TagReadError::Io(_) | TagReadError::UnknownSubChunkSignature { .. }
-        ),
-        "expected Io or UnknownSubChunkSignature, got {err:?}",
-    );
+    // The four bytes read as a signature, which is none of want/info/assd;
+    // it is refused before the rest of a chunk header is looked for.
+    let TagReadError::UnknownSubChunkSignature { signature, .. } = err else {
+        panic!("expected UnknownSubChunkSignature, got {err:?}");
+    };
+    assert_eq!(signature, [0xCC; 4]);
 }

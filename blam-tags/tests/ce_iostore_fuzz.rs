@@ -6,7 +6,9 @@
 //! designed to work. The interesting inputs are the ones that were not.
 //!
 //! Deterministic on purpose: a fixed LCG, a fixed set of mutations, and the
-//! committed fixtures. A failure reproduces from the printed seed rather than
+//! committed fixtures. A failure reproduces from the printed seed (a refused
+//! allocation, which aborts the run, prints its fixture and seed straight to
+//! stderr first) rather than
 //! being a story about a fuzzer someone ran once. It runs in CI in well under a
 //! second, which a libFuzzer target cannot (it needs nightly and does not
 //! terminate). `fuzz/` holds the unbounded libFuzzer targets — `read_package`
@@ -17,9 +19,13 @@
 
 #![cfg(feature = "iostore")]
 
+mod common;
+
 use std::io::Cursor;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use common::ce::FIXTURES;
 
 use blam_tags::iostore::container_header::EIoContainerHeaderVersion;
 use blam_tags::iostore::object::unversioned::read_export;
@@ -35,9 +41,58 @@ use blam_tags::iostore::zen::FZenPackageHeader;
 /// Refusal is a null return, the allocator's own way to say no.
 struct Capped;
 const ALLOCATION_CAP: usize = 1 << 30;
+
+/// The case being run: an index into [`FIXTURES`] (`usize::MAX` for arbitrary
+/// bytes) and its seed. A refused allocation aborts the binary before any
+/// failure line prints, so the allocator names the case itself.
+static CASE_FIXTURE: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CASE_SEED: AtomicU64 = AtomicU64::new(0);
+
+fn set_case(fixture: usize, seed: u64) {
+    CASE_FIXTURE.store(fixture, Ordering::Relaxed);
+    CASE_SEED.store(seed, Ordering::Relaxed);
+}
+
+/// Say which case asked for `size` bytes. Runs inside the allocator, so it
+/// formats into a stack buffer and writes to the real stderr (the test
+/// harness's capture would be lost with the abort) without allocating.
+fn note_refusal(size: usize) {
+    use std::io::Write;
+    fn push(buf: &mut [u8; 160], len: &mut usize, bytes: &[u8]) {
+        let n = bytes.len().min(buf.len() - *len);
+        buf[*len..*len + n].copy_from_slice(&bytes[..n]);
+        *len += n;
+    }
+    fn push_number(buf: &mut [u8; 160], len: &mut usize, mut n: u64) {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        push(buf, len, &digits[at..]);
+    }
+    let mut buf = [0u8; 160];
+    let mut len = 0;
+    push(&mut buf, &mut len, b"refused an allocation of ");
+    push_number(&mut buf, &mut len, size as u64);
+    push(&mut buf, &mut len, b" bytes; fixture ");
+    let fixture = CASE_FIXTURE.load(Ordering::Relaxed);
+    push(&mut buf, &mut len, FIXTURES.get(fixture).map_or(b"(arbitrary bytes)".as_slice(), |n| n.as_bytes()));
+    push(&mut buf, &mut len, b" seed ");
+    push_number(&mut buf, &mut len, CASE_SEED.load(Ordering::Relaxed));
+    push(&mut buf, &mut len, b"\n");
+    let _ = std::io::stderr().write_all(&buf[..len]);
+}
+
 unsafe impl std::alloc::GlobalAlloc for Capped {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         if layout.size() > ALLOCATION_CAP {
+            note_refusal(layout.size());
             return std::ptr::null_mut();
         }
         unsafe { std::alloc::System.alloc(layout) }
@@ -47,6 +102,7 @@ unsafe impl std::alloc::GlobalAlloc for Capped {
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         if size > ALLOCATION_CAP {
+            note_refusal(size);
             return std::ptr::null_mut();
         }
         unsafe { std::alloc::System.realloc(ptr, layout, size) }
@@ -57,17 +113,6 @@ static CAPPED: Capped = Capped;
 
 const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
-
-const FIXTURES: &[&str] = &[
-    "removals",
-    "zero-masked",
-    "static-array",
-    "native-struct",
-    "text",
-    "leading-empty",
-    "multi-export",
-    "string",
-];
 
 /// Reproducible pseudo-randomness. Not good randomness — good *reproducibility*.
 struct Lcg(u64);
@@ -92,15 +137,7 @@ fn iterations(default: u64) -> u64 {
 }
 
 fn fixtures() -> Vec<(String, Vec<u8>)> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ce");
-    FIXTURES
-        .iter()
-        .map(|n| {
-            let p = dir.join(format!("{n}.uasset"));
-            let b = std::fs::read(&p).unwrap_or_else(|e| panic!("fixture {}: {e}", p.display()));
-            (n.to_string(), b)
-        })
-        .collect()
+    FIXTURES.iter().map(|n| (n.to_string(), common::ce::load(n))).collect()
 }
 
 /// One deliberate corruption. Each targets a different way a parser breaks:
@@ -180,8 +217,9 @@ fn mutated_packages_never_panic() {
     let fixtures = fixtures();
     let mut failures: Vec<String> = Vec::new();
 
-    for (name, original) in &fixtures {
+    'fixtures: for (index, (name, original)) in fixtures.iter().enumerate() {
         for seed in 0..iterations(250) {
+            set_case(index, seed);
             let mut rng = Lcg(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0xDEADBEEF);
             // Two mutations, so corruptions can interact.
             let once = mutate(original, &mut rng);
@@ -191,7 +229,7 @@ fn mutated_packages_never_panic() {
             if result.is_err() {
                 failures.push(format!("{name} seed {seed}: panicked on mutated input"));
                 if failures.len() >= 10 {
-                    break;
+                    break 'fixtures;
                 }
             }
         }
@@ -211,6 +249,7 @@ fn arbitrary_bytes_never_panic() {
     let usmap = Usmap::meteorite().expect("bundled usmap");
     let mut failures = Vec::new();
     for seed in 0..iterations(400) {
+        set_case(usize::MAX, seed);
         let mut rng = Lcg(seed ^ 0x5EED_1234_5678);
         let len = rng.below(2048);
         let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();

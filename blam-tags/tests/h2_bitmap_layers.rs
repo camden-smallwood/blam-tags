@@ -32,19 +32,13 @@ fn load_gen3(env: &str, rel: &str) -> Option<TagFile> {
 /// no edge at all, and a mip-chain stride reads noise.
 #[test]
 fn cube_faces_come_back_in_directx_order_and_join() {
-    let Some(tag) = load("objects/bitmaps/reflection_maps/vehicle_glass.bitmap") else {
-        eprintln!("skipping: BLAM_TEST_H2EK is not set");
-        return;
-    };
+    let Some(tag) = load("objects/bitmaps/reflection_maps/vehicle_glass.bitmap") else { return };
     assert_faces_join(&tag);
 }
 
 #[test]
 fn halo_ce_cube_faces_come_back_in_directx_order_and_join() {
-    let Some(tag) = load_halo_ce("characters/cyborg/bitmaps/cubemap mirror surface.bitmap") else {
-        eprintln!("skipping: BLAM_TEST_HCEEK is not set");
-        return;
-    };
+    let Some(tag) = load_halo_ce("characters/cyborg/bitmaps/cubemap mirror surface.bitmap") else { return };
     assert_faces_join(&tag);
 }
 
@@ -119,10 +113,7 @@ fn assert_dds_holds_each_faces_chain(bitmap: &Bitmap<'_>) {
 
 #[test]
 fn every_volume_slice_is_reachable() {
-    let Some(tag) = load("rasterizer/plasma_shield_noise.bitmap") else {
-        eprintln!("skipping: BLAM_TEST_H2EK is not set");
-        return;
-    };
+    let Some(tag) = load("rasterizer/plasma_shield_noise.bitmap") else { return };
     let bitmap = Bitmap::new(&tag).unwrap();
     let image = bitmap.image(0).unwrap();
     assert!(image.depth() > 1);

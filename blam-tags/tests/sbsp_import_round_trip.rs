@@ -29,12 +29,6 @@ fn schema() -> PathBuf {
     common::definitions("halo3_mcc").join("scenario_structure_bsp.json")
 }
 
-/// The **render** meshes, in order, with their geometry.
-///
-/// Portals, weather polyhedra and the merged collision mesh share the
-/// OBJECT list but are marked by their material and belong in other tag
-/// blocks, so comparing them against the clusters that come back would
-/// be comparing different things.
 /// The `+portal` meshes, in order.
 ///
 /// The exporter fan-triangulates each portal from one vertex, so the
@@ -191,7 +185,7 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
 
     let (mut clusters_out, mut tool_clusters) = (0usize, 0usize);
     let mut worst_placement = 0.0f32;
-    let (mut coll_surfaces, mut coll_dropped) = (0usize, 0usize);
+    let mut coll_surfaces = 0usize;
     let (mut coll_rays, mut coll_agreed) = (0usize, 0usize);
     let mut coll_bad: Vec<String> = Vec::new();
     // The control: tool's own collision tree out of the same shipped
@@ -203,15 +197,23 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
     let mut bad: Vec<String> = Vec::new();
 
     for path in common::walk(&kit.tags(), "scenario_structure_bsp").iter().take(limit) {
-        let Ok(tag) = TagFile::read(path) else {
-            skipped += 1;
-            continue;
-        };
-        let Ok(source) = AssFile::from_scenario_structure_bsp(&tag) else {
-            skipped += 1;
-            continue;
-        };
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        // A shipped tag that will not read or export is a regression in the
+        // reader or the exporter, not a scene to pass over.
+        let tag = match TagFile::read(path) {
+            Ok(tag) => tag,
+            Err(e) => {
+                bad.push(format!("{name}: the shipped tag does not read: {e}"));
+                continue;
+            }
+        };
+        let source = match AssFile::from_scenario_structure_bsp(&tag) {
+            Ok(source) => source,
+            Err(e) => {
+                bad.push(format!("{name}: the shipped tag does not export: {e}"));
+                continue;
+            }
+        };
 
         if let Some(el) = tag
             .root()
@@ -236,13 +238,21 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
         // A cluster mesh over 65,535 indices cannot be addressed by one
         // mesh's index block, and splitting it is the importer's job for
         // another day — those are refused rather than mangled, so skip
-        // them here rather than count a refusal as a failure.
+        // them here rather than count a refusal as a failure. Any other
+        // refusal is a failure.
         let (built, report) = match blam_tags::sbsp_import::structure_bsp_from_ass(&source, &schema)
         {
             Ok(v) => v,
-            Err(e) => {
+            Err(
+                e @ (blam_tags::sbsp_import::SbspError::TooManyIndices { .. }
+                | blam_tags::sbsp_import::SbspError::TooManyVertices { .. }),
+            ) => {
                 skipped += 1;
                 eprintln!("  {name}: refused — {e}");
+                continue;
+            }
+            Err(e) => {
+                bad.push(format!("{name}: refused — {e}"));
                 continue;
             }
         };
@@ -365,10 +375,6 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
             match coll {
                 Some(el) => match blam_tags::collision_verify::test_collision_bsp(&el, 24) {
                     Ok(r) => {
-                        // A leaf reference past the end of the leaf block is
-                        // collision that is simply absent while the tag still
-                        // looks well formed, so it is worth its own check
-                        // rather than being left to show up as missed rays.
                         let planarity = blam_tags::collision_verify::ring_planarity(&el);
                         if planarity.is_none() {
                             bad.push(format!("{name}: the collision rings could not be read for planarity"));
@@ -384,6 +390,10 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                                 ));
                             }
                         }
+                        // A leaf reference past the end of the leaf block is
+                        // collision that is simply absent while the tag still
+                        // looks well formed, so it is worth its own check
+                        // rather than being left to show up as missed rays.
                         let dangling = blam_tags::collision_verify::dangling_leaf_refs(&el);
                         if dangling.is_none() {
                             bad.push(format!("{name}: the collision leaves could not be read"));
@@ -498,7 +508,7 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
         leaves_out += report.leaves_written;
         links_out += report.cluster_portal_links;
         dud_portals += report.portals_dividing_nothing;
-        fallback_leaves += report.leaves_behind_a_portal;
+        fallback_leaves += report.leaves_unseeded;
         frags += report.adjacency_fragments;
         joins += report.adjacency_joins;
         regions_n += report.regions_found;
@@ -546,7 +556,6 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
         weather += report.weather;
         collision += report.collision_meshes;
         coll_surfaces += report.collision_surfaces;
-        coll_dropped += report.collision_dropped;
 
     }
 
@@ -557,16 +566,18 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
     eprintln!("  {clusters_out} clusters (tool writes {tool_clusters}); {leaves_out} leaves filed; {links_out} portal links; {dud_portals} portals divide one cluster from itself");
     eprintln!("    partition: {regions_n} regions from {frags} fragments and {joins} joins; {solid_n} cells solid; {fallback_leaves} leaves fell back to nearest");
     eprintln!("    undivided portals: {p_leaf} share a leaf, {p_region} share a region, {p_cluster} differ in region but not cluster (biggest region {biggest})");
-    eprintln!("  {collision} collision meshes -> {coll_surfaces} collision surfaces ({coll_dropped} dropped)");
+    eprintln!("  {collision} collision meshes -> {coll_surfaces} collision surfaces");
     if ctl_rays > 0 {
         eprintln!(
-            "  tool's own structure collision: {ctl_agreed}/{ctl_rays} rays agreed ({:.3}%);                {ctl_graze} of the rest graze a rim, worst non-graze margin {ctl_solid:.6}",
+            "  tool's own structure collision: {ctl_agreed}/{ctl_rays} rays agreed ({:.3}%); \
+             {ctl_graze} of the rest graze a rim, worst non-graze margin {ctl_solid:.6}",
             100.0 * ctl_agreed as f64 / ctl_rays as f64
         );
     }
     if coll_rays > 0 {
         eprintln!(
-            "  structure collision: {coll_agreed}/{coll_rays} rays agreed ({:.3}%);                {my_graze} of the rest graze a rim, worst non-graze margin {my_solid:.6}",
+            "  structure collision: {coll_agreed}/{coll_rays} rays agreed ({:.3}%); \
+             {my_graze} of the rest graze a rim, worst non-graze margin {my_solid:.6}",
             100.0 * coll_agreed as f64 / coll_rays as f64
         );
         for b in coll_bad.iter().take(3) {
@@ -578,9 +589,6 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
     }
 
     assert!(checked > 0, "no scenes were available to check");
-    // Every collision surface has to reach the tag. A dropped one is
-    // collision that is simply not there, and it used to be 36 of them.
-    assert_eq!(coll_dropped, 0, "{coll_dropped} collision surfaces were dropped");
     assert!(bad.is_empty(), "geometry did not survive the trip:\n{}", bad.join("\n"));
 }
 

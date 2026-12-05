@@ -3,7 +3,7 @@
 //! copies each quaternion and (×0.01) translation straight into the gbxmodel,
 //! so a correct export writes back exactly what the tag holds.
 //!
-//!   cargo run -q --release -p blam-tags --example ce_jms8200_node_roundtrip -- /Users/camden/Halo/haloce_mcc/tags
+//!   cargo run -q --release -p blam-tags --example ce_jms8200_node_roundtrip -- <HCEEK>/tags
 
 use blam_tags::classic::{read_classic_tag_file, ClassicHeader};
 use blam_tags::{JmsFile, TagLayout};
@@ -30,10 +30,11 @@ fn main() {
     files.sort();
     let (mut checked, mut unreadable, mut matched, mut mismatched, mut reordered) = (0, 0, 0, 0, 0);
     let mut worst = (0.0f32, String::new());
+    // Parsed once; the classic reader consumes a layout, so each file gets a copy.
+    let gbxmodel = TagLayout::from_json(defs.join("gbxmodel.json")).unwrap();
     for path in &files {
         let bytes = std::fs::read(path).unwrap();
-        let layout = TagLayout::from_json(defs.join("gbxmodel.json")).unwrap();
-        let tag = match ClassicHeader::parse(&bytes).map(|_| read_classic_tag_file(&bytes, layout)) {
+        let tag = match ClassicHeader::parse(&bytes).map(|_| read_classic_tag_file(&bytes, gbxmodel.clone())) {
             Some(Ok(tag)) => tag,
             _ => {
                 unreadable += 1;
@@ -101,11 +102,15 @@ fn main() {
         }
         // The links written must give every node the tag's parent.
         let mut derived = vec![-1i32; nodes.len()];
+        // Bounded by the node count and checked: the links are parsed from
+        // the written text, and a cycle or an index past the nodes would
+        // otherwise loop forever or panic.
         for (p, &(child, _)) in parents_from_links.iter().enumerate() {
             let mut c = child;
-            while c >= 0 {
-                derived[c as usize] = p as i32;
-                c = parents_from_links[c as usize].1;
+            for _ in 0..nodes.len() {
+                let Some(slot) = usize::try_from(c).ok().filter(|&c| c < derived.len()) else { break };
+                derived[slot] = p as i32;
+                c = parents_from_links[slot].1;
             }
         }
         // `i` addresses the tag block and the derived parents in step.

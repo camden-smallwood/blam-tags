@@ -217,17 +217,25 @@ fn descend(d: &Decoded, p: [f32; 3]) -> Option<usize> {
 }
 
 /// Every surface a bsp2d subtree can yield.
+/// Every surface (leaf) under 2d node `node`. Walked with a stack and a
+/// visited set: written child indices come from the importer under test, and
+/// a cycle among them would otherwise recurse until the stack overflowed and
+/// took the whole test binary down instead of naming the tag.
 fn collect_2d(d: &Decoded, node: i32, out: &mut Vec<usize>) {
-    if node < 0 {
-        out.push((node as u32 & 0x7FFF_FFFF) as usize);
-        return;
+    let mut visited = vec![false; d.nodes2d.len()];
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if node < 0 {
+            out.push((node as u32 & 0x7FFF_FFFF) as usize);
+            continue;
+        }
+        let Some(&(_, l, r)) = d.nodes2d.get(node as usize) else { continue };
+        if std::mem::replace(&mut visited[node as usize], true) {
+            continue;
+        }
+        stack.push(r);
+        stack.push(l);
     }
-    if node as usize >= d.nodes2d.len() || out.len() > 100_000 {
-        return;
-    }
-    let (_, l, r) = d.nodes2d[node as usize];
-    collect_2d(d, l, out);
-    collect_2d(d, r, out);
 }
 
 #[test]
@@ -240,10 +248,10 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
     let mut refused: Vec<String> = Vec::new();
     let mut too_big = 0usize;
     let mut checked_surfaces = 0usize;
+    let mut bsps_decoded = 0usize;
     let mut unreachable: Vec<String> = Vec::new();
     let mut bad_rings: Vec<String> = Vec::new();
     let mut deepest = 0usize;
-    let mut dropped = 0usize;
     let mut rows: Vec<String> = Vec::new();
 
     for tag_path in common::walk(&kit.tags(), "collision_model").iter().take(150) {
@@ -253,7 +261,10 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
 
         let (out, report) = match collision_model_from_jms(&jms, &schema, &opts) {
             Ok(v) => v,
-            Err(CollisionError::TooLarge { .. }) | Err(CollisionError::TooDeep(_)) => {
+            // Too large for the format is a refusal the importer may make.
+            // Too deep is not: keeping the tree within 128 is the builder's
+            // job, so a model it cannot fit is a failure.
+            Err(CollisionError::TooLarge { .. }) => {
                 too_big += 1;
                 continue;
             }
@@ -264,7 +275,6 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
         };
         built += 1;
         deepest = deepest.max(report.max_depth);
-        dropped += report.dropped_surfaces;
         if rows.len() < 10 {
             rows.push(format!(
                 "{name:<40} bsps {}  surfaces {}  nodes {}  leaves {}  depth {}",
@@ -277,19 +287,33 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
         let back = TagFile::read_from_bytes(&bytes)
             .unwrap_or_else(|e| panic!("{name}: rebuilt tag does not parse: {e}"));
         let root = back.root();
-        let Some(regions) = root.field_path("regions").and_then(|f| f.as_block()) else { continue };
+        // A built model whose read-back lacks the blocks the walk needs is a
+        // failure, not something to step past without traversing anything.
+        let Some(regions) = root.field_path("regions").and_then(|f| f.as_block()) else {
+            refused.push(format!("{name}: the rebuilt tag has no regions block"));
+            continue;
+        };
+        let bsps_before = bsps_decoded;
         for region in regions.iter() {
             let Some(perms) = region.field("permutations").and_then(|f| f.as_block()) else {
+                refused.push(format!("{name}: a region has no permutations block"));
                 continue;
             };
             for perm in perms.iter() {
-                let Some(bsps) = perm.field("bsps").and_then(|f| f.as_block()) else { continue };
+                let Some(bsps) = perm.field("bsps").and_then(|f| f.as_block()) else {
+                    refused.push(format!("{name}: a permutation has no bsps block"));
+                    continue;
+                };
                 for bsp_el in bsps.iter() {
-                    let Some(bsp) = bsp_el.descend("bsp") else { continue };
+                    let Some(bsp) = bsp_el.descend("bsp") else {
+                        refused.push(format!("{name}: a bsps element has no bsp struct"));
+                        continue;
+                    };
                     let Some(d) = decode(&bsp) else {
                         refused.push(format!("{name}: could not decode a written BSP"));
                         continue;
                     };
+                    bsps_decoded += 1;
                     if d.nodes.is_empty() {
                         continue;
                     }
@@ -326,6 +350,10 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
                         // land in a leaf that references this surface.
                         let pi = (*plane as u32 & 0x7FFF_FFFF) as usize;
                         if pi >= d.planes.len() {
+                            bad_rings.push(format!(
+                                "{name}: surface {si} plane {pi} is past the {} written",
+                                d.planes.len()
+                            ));
                             continue;
                         }
                         let pl = d.planes[pi];
@@ -362,6 +390,11 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
                             e = next;
                         }
                         if cnt == 0.0 {
+                            // A missing vertex was named above; a ring that
+                            // yields no vertex otherwise is its own failure.
+                            if !bad_rings.last().is_some_and(|b| b.starts_with(&format!("{name}: surface {si} names"))) {
+                                bad_rings.push(format!("{name}: surface {si} ring yields no vertex"));
+                            }
                             continue;
                         }
                         for component in &mut c[..3] {
@@ -381,9 +414,21 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
                             continue;
                         }
                         let (first, count) = d.leaves[leaf];
+                        // A leaf naming references must start at a real one:
+                        // NONE (-1) cast to usize would wrap or overflow.
+                        if first < 0 && count > 0 {
+                            unreachable.push(format!(
+                                "{name}: surface {si} -> leaf {leaf} has {count} references starting at {first}"
+                            ));
+                            continue;
+                        }
                         let mut found = false;
                         for r in 0..count as usize {
-                            let Some(&(_, node)) = d.refs.get(first as usize + r) else { continue };
+                            let Some(&(_, node)) =
+                                usize::try_from(first).ok().and_then(|f| f.checked_add(r)).and_then(|at| d.refs.get(at))
+                            else {
+                                continue;
+                            };
                             let mut list = Vec::new();
                             collect_2d(&d, node, &mut list);
                             if list.contains(&si) {
@@ -399,16 +444,18 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
                 }
             }
         }
+        if bsps_decoded == bsps_before {
+            refused.push(format!("{name}: built, but no BSP came back to traverse"));
+        }
     }
 
-    eprintln!("built {built} collision_models, {too_big} too large/deep, {} refused",
+    eprintln!("built {built} collision_models, {too_big} too large, {} refused",
         refused.len());
     for r in refused.iter().take(8) {
         eprintln!("    {r}");
     }
     eprintln!("deepest tree: {deepest}");
     eprintln!("surfaces traversed: {checked_surfaces}, unreachable: {}", unreachable.len());
-    eprintln!("coplanar surfaces dropped: {dropped}");
     for u in unreachable.iter().take(8) {
         eprintln!("    {u}");
     }
@@ -420,6 +467,11 @@ fn every_surface_of_a_built_collision_model_is_reachable() {
     }
 
     assert!(built > 0, "nothing was built — the harness is broken, not the writer");
+    assert!(checked_surfaces > 0, "no surface was traversed, so reachability was never tested");
+    assert!(bsps_decoded >= built, "{bsps_decoded} BSPs decoded from {built} built models");
+    // A builder regression that made most trees too large would otherwise
+    // pass on the few left. At most one model in ten may be refused.
+    assert!(too_big * 10 <= built + too_big, "{too_big} of {} models refused as too large", built + too_big);
     assert!(refused.is_empty(), "unexpected failures:\n{}", refused.join("\n"));
     assert!(bad_rings.is_empty(), "edge rings must close within 8:\n{}", bad_rings.join("\n"));
     assert!(

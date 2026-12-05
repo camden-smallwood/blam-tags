@@ -481,14 +481,17 @@ impl Level {
     }
 }
 
+/// Whether an editor limited to `require_group` (group names) applies to a
+/// tag of `group`. An empty list limits nothing.
+pub(super) fn group_allowed(editors: &StringEditors, require_group: &[String], group: u32) -> bool {
+    require_group.is_empty() || require_group.iter().any(|name| editors.group_tag(name) == Some(group))
+}
+
 impl Names {
     fn build(&self, editors: &StringEditors, ctx: &Context<'_>, source: &dyn TagSource) -> Menu {
         let fallback = || Menu { items: self.fallback.iter().map(MenuItem::item).collect(), ..Default::default() };
-        if !self.require_group.is_empty() {
-            let group = ctx.tag.group().tag;
-            if !self.require_group.iter().any(|name| editors.group_tag(name) == Some(group)) {
-                return fallback();
-            }
+        if !group_allowed(editors, &self.require_group, ctx.tag.group().tag) {
+            return fallback();
         }
         let Some(held) = follow(editors, &self.source, ctx, source) else { return fallback() };
         let root = held.root(ctx);
@@ -512,15 +515,7 @@ impl Names {
                 (!name.is_empty()).then_some((name, parent))
             })
             .collect();
-        let index: HashMap<&str, usize> = nodes.iter().enumerate().rev().map(|(i, (name, _))| (name.as_str(), i)).collect();
-        let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-        let mut top = Vec::new();
-        for (i, (_, parent)) in nodes.iter().enumerate() {
-            match index.get(parent.as_str()) {
-                Some(&p) if p != i => children[p].push(i),
-                _ => top.push(i),
-            }
-        }
+        let (children, top) = parent_forest(&nodes);
         fn node(i: usize, nodes: &[(String, String)], children: &[Vec<usize>], names: &Names, depth: usize) -> MenuItem {
             let name = &nodes[i].0;
             if children[i].is_empty() || depth > 64 {
@@ -537,6 +532,47 @@ impl Names {
         sort(&mut items, self.sort);
         items
     }
+}
+
+/// `(name, parent name)` nodes as a forest: each node's children, and the
+/// top-level nodes (no parent among the nodes, or itself). A parent cycle
+/// (A's parent B, B's parent A) has no way in from the top, so the lowest
+/// index of each unreached group is lifted to the top, cut from its parent,
+/// and nothing goes missing from the menu.
+pub(super) fn parent_forest(nodes: &[(String, String)]) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let index: HashMap<&str, usize> = nodes.iter().enumerate().rev().map(|(i, (name, _))| (name.as_str(), i)).collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut parent_of: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut top = Vec::new();
+    for (i, (_, parent)) in nodes.iter().enumerate() {
+        match index.get(parent.as_str()) {
+            Some(&p) if p != i => {
+                children[p].push(i);
+                parent_of[i] = Some(p);
+            }
+            _ => top.push(i),
+        }
+    }
+    let mut reached = vec![false; nodes.len()];
+    let mark = |from: usize, children: &[Vec<usize>], reached: &mut [bool]| {
+        let mut stack = vec![from];
+        while let Some(i) = stack.pop() {
+            if !std::mem::replace(&mut reached[i], true) {
+                stack.extend(children[i].iter().copied());
+            }
+        }
+    };
+    for &i in &top {
+        mark(i, &children, &mut reached);
+    }
+    while let Some(i) = reached.iter().position(|&r| !r) {
+        if let Some(p) = parent_of[i] {
+            children[p].retain(|&c| c != i);
+        }
+        top.push(i);
+        mark(i, &children, &mut reached);
+    }
+    (children, top)
 }
 
 /// Object function names: the tag's own exported functions, the engine's
@@ -681,7 +717,7 @@ pub(crate) struct PostureFilter {
 impl AiActivities {
     fn build(&self, editors: &StringEditors, ctx: &Context<'_>, source: &dyn TagSource) -> Menu {
         let fallback = || Menu { items: self.fallback.iter().map(MenuItem::item).collect(), ..Default::default() };
-        if !self.require_group.is_empty() && !self.require_group.iter().any(|name| editors.group_tag(name) == Some(ctx.tag.group().tag)) {
+        if !group_allowed(editors, &self.require_group, ctx.tag.group().tag) {
             return fallback();
         }
         let modes = match &self.filter {
@@ -846,6 +882,9 @@ impl Incident {
 /// object's model, the model's variants.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct CinematicObjectVariant {
+    /// The edited tag's group must be one of these (by name); empty allows
+    /// any.
+    #[serde(default)]
     require_group: Vec<String>,
     /// The block (a path segment of the edited field) whose element is the
     /// scene object.
@@ -871,7 +910,7 @@ pub(crate) struct NamedIn {
 
 impl CinematicObjectVariant {
     fn build(&self, editors: &StringEditors, ctx: &Context<'_>, source: &dyn TagSource) -> Menu {
-        if !self.require_group.iter().any(|name| editors.group_tag(name) == Some(ctx.tag.group().tag)) {
+        if !group_allowed(editors, &self.require_group, ctx.tag.group().tag) {
             return Menu::default();
         }
         let Some(element) = enclosing(ctx, &self.object_block) else { return Menu::default() };
@@ -1340,26 +1379,6 @@ impl LoadRef for dyn TagSource + '_ {
     }
 }
 
-impl Builder {
-    /// Tags at fixed paths the menu reads.
-    pub(crate) fn fixed_sources(&self) -> Vec<(u32, String)> {
-        let steps: Vec<&Step> = match self {
-            Builder::Names(names) => names.source.iter().collect(),
-            Builder::StringList(spec) => spec.source.iter().chain(spec.sources.iter().flatten()).collect(),
-            Builder::Incident(incident) => incident.definitions.source.iter().collect(),
-            _ => Vec::new(),
-        };
-        steps
-            .into_iter()
-            .filter_map(|step| match step {
-                Step::Named(name) if name == "globals" => Some(globals_tag()),
-                Step::Tag { tag, group } => crate::fields::parse_group_tag(group).map(|group| (group, tag.clone())),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
 pub(crate) fn build(editors: &StringEditors, builder: &Builder, ctx: &Context<'_>, source: &dyn TagSource) -> Menu {
     match builder {
         Builder::Names(names) => names.build(editors, ctx, source),
@@ -1434,9 +1453,16 @@ pub(crate) fn string_references(editors: &StringEditors, spec: &StringListSpec, 
             return result;
         }
     };
-    let Some(list) = crate::string_list::read_string_list(&tag) else {
-        result.unavailable = Some("The source is not a readable string list.".to_owned());
-        return result;
+    let list = match crate::string_list::try_read_string_list(&tag) {
+        Ok(Some(list)) => list,
+        Ok(None) => {
+            result.unavailable = Some("The source is not a readable string list.".to_owned());
+            return result;
+        }
+        Err(reason) => {
+            result.unavailable = Some(format!("The source string list is damaged: {reason}"));
+            return result;
+        }
     };
     if list.storage != crate::string_list::Storage::Multilingual {
         result.unavailable = Some("The source string list does not contain String IDs.".to_owned());

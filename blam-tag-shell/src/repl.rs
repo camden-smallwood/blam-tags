@@ -74,9 +74,10 @@ pub fn run(ctx: &mut CliContext, initial_tag: Option<&str>) -> Result<()> {
             LineOutcome::Exit => break,
             LineOutcome::Error(e) => {
                 // clap errors carry their own `error:` prefix; anyhow
-                // errors from our code don't. Print both uniformly by
-                // letting each error render itself.
-                eprintln!("{}", e);
+                // errors from our code don't. The alternate form keeps
+                // the cause chain ("failed to read x: No such file"),
+                // as one-shot mode shows it.
+                eprintln!("{e:#}");
             }
         }
     }
@@ -242,18 +243,44 @@ fn dispatch_via_clap(ctx: &mut CliContext, words: &[String]) -> Result<()> {
         .chain(words.iter().cloned())
         .collect();
 
-    if let Some(loaded) = ctx.loaded.as_ref() {
+    // Only a verb whose first positional is the tag `file` gets the loaded
+    // path; a corpus verb typed with an argument missing would otherwise
+    // have the tag path filled into its own slot and run on it.
+    if let Some(loaded) = ctx.loaded.as_ref()
+        && takes_loaded_tag(&words[0])
+    {
         let mut injected = raw.clone();
         injected.insert(2, loaded.path.to_string_lossy().into_owned());
         if let Ok(cli) = Cli::try_parse_from(&injected) {
-            return dispatch(ctx, cli.command, false);
+            return dispatch_parsed(ctx, cli);
         }
     }
 
     match Cli::try_parse_from(&raw) {
-        Ok(cli) => dispatch(ctx, cli.command, false),
+        Ok(cli) => dispatch_parsed(ctx, cli),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether `verb` (a subcommand name or alias) takes the tag file as its
+/// first positional, read from clap's own definition so a new verb needs
+/// no list kept by hand.
+fn takes_loaded_tag(verb: &str) -> bool {
+    use clap::CommandFactory;
+    Cli::command()
+        .find_subcommand(verb)
+        .and_then(|sub| sub.get_positionals().next().map(|arg| arg.get_id() == "file"))
+        .unwrap_or(false)
+}
+
+/// Run a parsed line. The session's game, index and cache were fixed at
+/// startup, so a global `--game`/`--cache` on one line is refused rather
+/// than parsed and ignored.
+fn dispatch_parsed(ctx: &mut CliContext, cli: Cli) -> Result<()> {
+    if cli.game.is_some() || cli.cache.is_some() {
+        anyhow::bail!("--game and --cache apply to the whole session; restart the REPL to change them");
+    }
+    dispatch(ctx, cli.command, false)
 }
 
 fn repl_open(ctx: &mut CliContext, rest: &[String]) -> Result<()> {
@@ -306,14 +333,29 @@ fn repl_edit_block(ctx: &mut CliContext, rest: &[String]) -> Result<()> {
     };
     let new_segments: Vec<String> = body.split('/').filter(|s| !s.is_empty()).map(String::from).collect();
     if new_segments.is_empty() {
+        if absolute {
+            // `cd /`: back to the tag's root.
+            ctx.nav.clear();
+            return Ok(());
+        }
         anyhow::bail!("empty edit-block target");
     }
 
-    let prospective: Vec<String> = if absolute {
-        new_segments
-    } else {
-        ctx.nav.iter().cloned().chain(new_segments.iter().cloned()).collect()
-    };
+    // `..` steps up one level, as in a shell.
+    let mut prospective: Vec<String> = if absolute { Vec::new() } else { ctx.nav.clone() };
+    for segment in new_segments {
+        if segment == ".." {
+            if prospective.pop().is_none() {
+                anyhow::bail!("already at the tag's root");
+            }
+        } else {
+            prospective.push(segment);
+        }
+    }
+    if prospective.is_empty() {
+        ctx.nav.clear();
+        return Ok(());
+    }
     let prospective_path = prospective.join("/");
 
     let loaded = ctx.loaded("edit-block")?;
@@ -334,6 +376,16 @@ fn repl_edit_block(ctx: &mut CliContext, rest: &[String]) -> Result<()> {
             );
         }
         anyhow::bail!("field '{}' is not a navigable struct / block / array / pageable_resource", prospective_path);
+    }
+    // `field_path` ignores the last segment's `[i]`, and a bare block or
+    // array segment would silently mean element 0, so the element is
+    // named explicitly and checked by descending into it.
+    let last = prospective.last().map_or("", String::as_str);
+    if (field.as_block().is_some() || field.as_array().is_some()) && !last.ends_with(']') {
+        anyhow::bail!("'{}' is a block or array: name an element, e.g. `{}[0]`", prospective_path, last);
+    }
+    if root.descend(&prospective_path).is_none() {
+        anyhow::bail!("'{}' does not resolve (is the element index in range?)", prospective_path);
     }
 
     ctx.nav = prospective;
@@ -356,12 +408,20 @@ fn repl_exit_to(ctx: &mut CliContext, rest: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    // Pop entries off the tail until one matches `target` (exact or
-    // substring), leaving that entry on the stack. Fails cleanly if
-    // nothing matches.
+    // The deepest segment equal to `target` stays as the tail. Only with no
+    // exact match does a segment containing it count, and then it must be
+    // the only one, so a short name can't pick an arbitrary tail.
+    if let Some(at) = ctx.nav.iter().rposition(|segment| segment == target) {
+        ctx.nav.truncate(at + 1);
+        return Ok(());
+    }
+    let containing: Vec<usize> = ctx.nav.iter().enumerate().filter(|(_, s)| s.contains(target.as_str())).map(|(i, _)| i).collect();
+    if containing.len() > 1 {
+        anyhow::bail!("`{target}` is part of {} segments in the nav path; name one exactly", containing.len());
+    }
     let mut saved = ctx.nav.clone();
     while let Some(last) = saved.last() {
-        if last == target || last.contains(target.as_str()) {
+        if last.contains(target.as_str()) {
             ctx.nav = saved;
             return Ok(());
         }
@@ -457,6 +517,12 @@ fn confirm_discard_dirty(ctx: &CliContext, action: &str) -> bool {
     let _ = io::stdout().flush();
 
     let stdin = io::stdin();
+    // With piped input the next line is the script's next command, not an
+    // answer; keep the edits rather than eat it.
+    if !std::io::IsTerminal::is_terminal(&stdin) {
+        println!("no (input is not a terminal; save or revert first)");
+        return false;
+    }
     let mut line = String::new();
     if stdin.lock().read_line(&mut line).is_err() {
         return false;
@@ -467,6 +533,75 @@ fn confirm_discard_dirty(ctx: &CliContext, action: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::split_line;
+
+    fn nav(segments: &[&str]) -> crate::context::CliContext {
+        let mut ctx = crate::context::CliContext::new(None, None).unwrap();
+        ctx.nav = segments.iter().map(|s| (*s).to_owned()).collect();
+        ctx
+    }
+
+    #[test]
+    fn exit_to_prefers_an_exact_segment_over_a_tail_that_contains_it() {
+        let mut ctx = nav(&["unit", "seats[0]", "unit camera"]);
+        super::repl_exit_to(&mut ctx, &["unit".to_owned()]).unwrap();
+        assert_eq!(ctx.nav, ["unit"]);
+        let mut ctx = nav(&["alpha", "beta", "gamma"]);
+        assert!(super::repl_exit_to(&mut ctx, &["a".to_owned()]).is_err(), "a short name in several segments is ambiguous");
+    }
+
+    #[test]
+    fn cd_slash_returns_to_the_root() {
+        let mut ctx = nav(&["unit", "seats[0]"]);
+        super::repl_edit_block(&mut ctx, &["/".to_owned()]).unwrap();
+        assert!(ctx.nav.is_empty());
+    }
+
+    fn with_materials(elements: usize) -> crate::context::CliContext {
+        let mut tag = blam_tags::TagFile::new("../definitions/halo3_mcc/collision_model.json").expect("a new tag");
+        for _ in 0..elements {
+            tag.root_mut()
+                .field_path_mut("materials")
+                .and_then(|mut field| field.as_block_mut().map(|mut block| block.add_element()))
+                .expect("a materials block to add to");
+        }
+        let mut ctx = nav(&[]);
+        ctx.loaded = Some(crate::context::LoadedTag {
+            path: "tag.collision_model".into(),
+            tag,
+            dirty: false,
+            defer: true,
+        });
+        ctx
+    }
+
+    #[test]
+    fn cd_into_a_block_element_past_its_end_is_refused() {
+        let mut ctx = with_materials(3);
+        assert!(super::repl_edit_block(&mut ctx, &["materials[99]".to_owned()]).is_err());
+        assert!(super::repl_edit_block(&mut ctx, &["materials".to_owned()]).is_err(), "a bare block means no element");
+        assert!(ctx.nav.is_empty());
+        super::repl_edit_block(&mut ctx, &["materials[2]".to_owned()]).unwrap();
+        assert_eq!(ctx.nav, ["materials[2]"]);
+    }
+
+    #[test]
+    fn get_and_inspect_refuse_an_element_past_the_end() {
+        let mut ctx = with_materials(3);
+        assert!(crate::commands::get::run(&mut ctx, "materials[99]", true, false, false).is_err());
+        assert!(crate::commands::get::run(&mut ctx, "materials[1]", true, false, false).is_ok());
+        let filters = crate::commands::inspect::InspectFilters { names: Vec::new(), excludes: Vec::new(), value: None };
+        assert!(crate::commands::inspect::run(&mut ctx, Some("materials[99]"), false, false, false, &filters).is_err());
+    }
+
+    #[test]
+    fn only_tag_bound_verbs_get_the_loaded_path() {
+        for verb in ["inspect", "get", "set", "block", "export", "extract-bitmap"] {
+            assert!(super::takes_loaded_tag(verb), "{verb}");
+        }
+        for verb in ["list", "find", "layout-diff", "data-diff", "new", "import", "no-such-verb"] {
+            assert!(!super::takes_loaded_tag(verb), "{verb}");
+        }
+    }
 
     #[test]
     fn a_backslash_in_a_repl_line_is_kept() {

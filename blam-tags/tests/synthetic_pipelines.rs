@@ -251,7 +251,6 @@ fn an_ass_box_becomes_a_structure_bsp() {
 
     // The two coplanar triangles of each face merge into one quad.
     assert_eq!(report.collision_surfaces, 6, "{:?}", report.collision_rings);
-    assert_eq!(report.collision_dropped, 0);
     assert!(report.worst_plane_offset < 1e-4, "{}", report.worst_plane_offset);
     let mut normals: Vec<[i32; 3]> = Vec::new();
     for ring in &report.collision_rings {
@@ -657,7 +656,6 @@ fn a_jms_box_becomes_a_collision_model_with_shared_edges() {
     assert_eq!(report.vertices, 8, "welded down to the box's corners");
     assert_eq!(report.surfaces, 6, "coplanar triangles merged into quads");
     assert_eq!(report.edges, 12);
-    assert_eq!(report.dropped_surfaces, 0);
 
     let tag = TagFile::read_from_bytes(&tag.write_to_bytes().unwrap()).expect("reread collision_model");
     let root = tag.root();

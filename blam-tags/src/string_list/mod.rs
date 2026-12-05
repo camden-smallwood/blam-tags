@@ -13,7 +13,7 @@
 
 mod hud;
 mod markup;
-pub use hud::{HUD_GROUP, hud_messages_file, parse_hud_messages_file, validate_hud_name};
+pub use hud::{HUD_GROUP, MAX_NAME_LEN as MAX_HUD_NAME_LEN, hud_messages_file, parse_hud_messages_file, validate_hud_name};
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -79,8 +79,8 @@ pub struct StringList {
     pub storage: Storage,
     pub languages: Vec<Language>,
     pub entries: Vec<StringEntry>,
-    /// Offsets that point past the end of the text: read as no text, and
-    /// written back as -1. One Halo 2 kit tag has them
+    /// Offsets that point outside the text (past its end, or negative other
+    /// than the tools' -1): read as no text, and written back as -1. One Halo 2 kit tag has them
     /// (`scenarios\descriptions\anchor_point`, whose text was cut to its
     /// first string).
     pub damaged_offsets: usize,
@@ -146,9 +146,25 @@ impl StringList {
     }
 }
 
-/// Read `tag`'s strings, or `None` if it is not a string list this reads.
+/// Read `tag`'s strings, or `None` if it is not a string list this reads
+/// (or is a damaged one; [`try_read_string_list`] says why).
 pub fn read_string_list(tag: &TagFile) -> Option<StringList> {
-    if tag.group().tag == HUD_GROUP { return hud::read(tag).ok(); }
+    try_read_string_list(tag).ok().flatten()
+}
+
+/// Read `tag`'s strings: `Ok(None)` when it is not a string list this reads,
+/// `Err` with the reason when it is one but damaged (a HUD message list whose
+/// spans or terminators don't add up).
+pub fn try_read_string_list(tag: &TagFile) -> Result<Option<StringList>, String> {
+    // Other groups have `string references` blocks too (Halo 4's HUD
+    // globals, CUI screens); the shape alone does not make a string list.
+    if !is_string_list_group(tag.group().tag) { return Ok(None); }
+    if tag.group().tag == HUD_GROUP { return hud::read(tag).map(Some); }
+    Ok(read_listed_strings(tag))
+}
+
+/// The multilingual or Classic list in a string-list group's tag.
+fn read_listed_strings(tag: &TagFile) -> Option<StringList> {
     let root = tag.root();
     let block = root.field_path(REFERENCES_BLOCK)?.as_block()?;
     if let Some(data) = root.field_path(TEXT_DATA) {
@@ -163,7 +179,9 @@ pub fn read_string_list(tag: &TagFile) -> Option<StringList> {
                     .iter()
                     .map(|language| {
                         let offset = element.read_int_any(&language.field)?;
-                        if offset >= 0 && offset >= data.len() as i128 {
+                        // -1 is the tools' "no text"; any other offset
+                        // outside the blob is damage a rewrite will clear.
+                        if offset < -1 || offset >= data.len() as i128 {
                             damaged_offsets += 1;
                         }
                         text_at(data, offset)
@@ -305,6 +323,11 @@ fn encode_utf16_text(text: &str) -> Vec<u8> {
 /// text blob rebuilt in the tools' order.
 pub fn write_string_list(tag: &mut TagFile, list: &StringList) -> Result<(), String> {
     if list.storage == Storage::HudMessages { return hud::write(tag, list); }
+    // A NUL ends a text when it is read back, so whatever followed it would
+    // be lost; refuse it before the tag is touched, as the HUD writer does.
+    if list.entries.iter().flat_map(|entry| entry.texts.iter().flatten()).any(|text| text.contains('\0')) {
+        return Err("text cannot contain NUL".to_owned());
+    }
     let mut root = tag.root_mut();
     let blob = {
         let mut field = root
@@ -333,8 +356,11 @@ pub fn write_string_list(tag: &mut TagFile, list: &StringList) -> Result<(), Str
                     let mut element = block.element_mut(index).ok_or("string reference out of range")?;
                     let id = entry.id.clone().unwrap_or_default();
                     set(&mut element, STRING_ID, TagFieldData::StringId(StringIdData { string: id }))?;
-                    for (language, text) in list.languages.iter().zip(&entry.texts) {
-                        let offset = match text.as_deref().filter(|text| !text.is_empty()) {
+                    // Every language is written, a missing text as -1: an
+                    // offset left alone would point into the rebuilt blob.
+                    for (at, language) in list.languages.iter().enumerate() {
+                        let text = entry.texts.get(at).and_then(Option::as_deref);
+                        let offset = match text.filter(|text| !text.is_empty()) {
                             Some(text) => {
                                 let offset = i32::try_from(blob.len()).map_err(|_| "the text is too large")?;
                                 encode_tool_utf8(text, &mut blob);
@@ -387,11 +413,18 @@ pub fn apply_string_list_edits(
     _game: Option<GameId>,
     edits: &[StringListEdit],
 ) -> Result<String, String> {
-    let mut list = read_string_list(tag).ok_or("the tag is not a string list")?;
-    let mut summary = String::new();
+    let mut list = try_read_string_list(tag)?.ok_or("the tag is not a string list")?;
+    let mut summaries = Vec::with_capacity(edits.len());
     for edit in edits {
-        summary = edit_list(&mut list, edit)?;
+        summaries.push(edit_list(&mut list, edit)?);
     }
+    // One edit reports itself; a batch reports how many, since joining every
+    // summary would not fit a status line.
+    let summary = match summaries.as_slice() {
+        [one] => one.clone(),
+        [] => String::new(),
+        many => format!("{} edits", many.len()),
+    };
     write_string_list(tag, &list)?;
     // Every tool whose layout has the block rebuilds it from the text on
     // import (Reach's, and Halo 4's and H2A's, whose shipped pairs are
@@ -545,8 +578,16 @@ pub fn rebuild_substitution_pairs(tag: &mut TagFile, list: &StringList) -> Resul
 fn edit_list(list: &mut StringList, edit: &StringListEdit) -> Result<String, String> {
     let count = list.entries.len();
     let out_of_range = |index: usize| format!("string {index} is out of range ({count} strings)");
+    // The tools cut a longer text on import, so every edit is held to the
+    // same limit here rather than by each caller.
+    let max_units = list.max_text_units();
+    let too_long = |text: &str| text.encode_utf16().count() > max_units;
+    let too_long_error = || format!("a string is longer than the {max_units} UTF-16 units this engine keeps");
     match edit {
         StringListEdit::SetText { index, language, text } => {
+            if too_long(text.as_str()) {
+                return Err(too_long_error());
+            }
             let entry = list.entries.get_mut(*index).ok_or_else(|| out_of_range(*index))?;
             let slot = entry.texts.get_mut(*language).ok_or("no such language")?;
             *slot = Some(text.clone()).filter(|text| !text.is_empty());
@@ -563,6 +604,9 @@ fn edit_list(list: &mut StringList, edit: &StringListEdit) -> Result<String, Str
         StringListEdit::Insert { at, entries } => {
             if *at > count {
                 return Err(out_of_range(*at));
+            }
+            if entries.iter().flat_map(|entry| entry.texts.iter().flatten()).any(|text| too_long(text.as_str())) {
+                return Err(too_long_error());
             }
             let languages = list.languages.len();
             let fitted = entries.iter().cloned().map(|mut entry| {

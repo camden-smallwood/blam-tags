@@ -397,7 +397,13 @@ impl RenderMethod {
             match index {
                 0 | 1 => {
                     function = with_color_graph_type(&function, 2).unwrap_or(function);
-                    let color = self.first_function(source).function.as_ref().and_then(|f| color(f, 0));
+                    // Read only: `first_function` would add an empty
+                    // animation to a tint that has none.
+                    let color = self.parameters[source]
+                        .animated_parameters
+                        .first()
+                        .and_then(|a| a.function.as_ref())
+                        .and_then(|f| color(f, 0));
                     if let Some(argb) = color {
                         function = with_color(&function, index, argb).unwrap_or(function);
                     }

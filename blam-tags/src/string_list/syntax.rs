@@ -266,6 +266,15 @@ impl TextSyntax {
         found
     }
 
+    /// The most bytes of following text any glyph name or HUD element name
+    /// can take part in a match against: what a back-to-front writer has to
+    /// keep of the text after a name to tell whether it reads back.
+    pub(super) fn lookahead(&self) -> usize {
+        let names = self.names.iter().map(|(name, _)| name.len());
+        let tokens = self.hud_tokens.iter().map(String::len);
+        names.chain(tokens).max().unwrap_or(0)
+    }
+
     /// The name `value` is written with, if the table has one.
     fn name_of(&self, value: u16) -> Option<&str> {
         self.names.iter().find(|(_, code)| *code == value).map(|(name, _)| name.as_str())
@@ -280,8 +289,8 @@ pub enum TokenKind {
     Escape,
     /// `&name` or `&U+XXXX`.
     Glyph,
-    /// `&&`.
-    Ampersand,
+    /// A doubled mark that stands for itself: `&&`, or `%%` in HUD text.
+    Doubled,
     /// A backslash escape the tools do not read.
     BadEscape,
     /// An `&` that starts nothing the tool reads.
@@ -359,7 +368,7 @@ fn lex_mapped(shown: &str, syntax: &TextSyntax, rule: GlyphMatch) -> (Vec<Token>
             if after.starts_with('%') {
                 emit(&mut text, '%', at..at + 2);
                 emit(&mut text, '%', at..at + 2);
-                push(&mut tokens, at..at + 2, TokenKind::Ampersand);
+                push(&mut tokens, at..at + 2, TokenKind::Doubled);
                 at += 2;
                 continue;
             }
@@ -380,7 +389,7 @@ fn lex_mapped(shown: &str, syntax: &TextSyntax, rule: GlyphMatch) -> (Vec<Token>
             let after = &rest[1..];
             if after.starts_with('&') {
                 emit(&mut text, '&', at..at + 2);
-                push(&mut tokens, at..at + 2, TokenKind::Ampersand);
+                push(&mut tokens, at..at + 2, TokenKind::Doubled);
                 at += 2;
                 continue;
             }
@@ -391,6 +400,24 @@ fn lex_mapped(shown: &str, syntax: &TextSyntax, rule: GlyphMatch) -> (Vec<Token>
                 continue;
             }
             if let Some(value) = code_point_glyph(after) {
+                // A surrogate is half a character: a high one directly
+                // followed by a low one escapes one character together, as
+                // the tool writes them; alone it names nothing.
+                if (0xD800..0xDC00).contains(&value)
+                    && let Some(low) = after.get(6..).and_then(|next| next.strip_prefix('&')).and_then(code_point_glyph)
+                    && (0xDC00..0xE000).contains(&low)
+                {
+                    let joined = 0x10000 + ((u32::from(value) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                    emit(&mut text, char::from_u32(joined).unwrap_or(char::REPLACEMENT_CHARACTER), at..at + 14);
+                    push(&mut tokens, at..at + 14, TokenKind::Glyph);
+                    at += 14;
+                    continue;
+                }
+                if (0xD800..0xE000).contains(&value) {
+                    push(&mut tokens, at..at + 7, TokenKind::BadGlyph);
+                    at += 7;
+                    continue;
+                }
                 emit(&mut text, char_of(value), at..at + 7);
                 push(&mut tokens, at..at + 7, TokenKind::Glyph);
                 at += 7;
@@ -470,20 +497,55 @@ pub fn format_shown(text: &str, syntax: &TextSyntax) -> String {
     format_by(text, syntax, EDITOR_MATCH)
 }
 
+/// Text built back to front, one piece at a time, without moving what is
+/// already there: the pieces are kept in reverse and joined once at the end.
+pub(super) struct BackToFront {
+    pieces: Vec<String>,
+}
+
+impl BackToFront {
+    pub(super) fn new() -> Self {
+        Self { pieces: Vec::new() }
+    }
+
+    pub(super) fn push_front(&mut self, piece: String) {
+        self.pieces.push(piece);
+    }
+
+    /// The start of the text so far, at least `at_least` bytes of it (or all
+    /// of it when shorter): enough to match any name against, without
+    /// copying the whole text for every piece.
+    pub(super) fn head(&self, at_least: usize) -> String {
+        let mut head = String::new();
+        for piece in self.pieces.iter().rev() {
+            if head.len() >= at_least {
+                break;
+            }
+            head.push_str(piece);
+        }
+        head
+    }
+
+    pub(super) fn finish(self) -> String {
+        self.pieces.iter().rev().map(String::as_str).collect()
+    }
+}
+
 fn format_by(text: &str, syntax: &TextSyntax, rule: GlyphMatch) -> String {
     // Built back to front: whether a name reads back depends on what follows
-    // it.
-    let mut suffix = String::new();
+    // it, and only as far as the longest name reaches.
+    let lookahead = syntax.lookahead();
+    let mut shown = BackToFront::new();
     for unit in units(text, syntax).into_iter().rev() {
         let c = match unit {
             Unit::Char(c) => c,
             Unit::Percent => {
-                suffix.insert_str(0, "%%");
+                shown.push_front("%%".to_owned());
                 continue;
             }
             Unit::Element(code) => {
-                let shown = syntax.hud_element_shown(code, &suffix);
-                suffix.insert_str(0, &shown);
+                let element = syntax.hud_element_shown(code, &shown.head(lookahead));
+                shown.push_front(element);
                 continue;
             }
         };
@@ -500,15 +562,15 @@ fn format_by(text: &str, syntax: &TextSyntax, rule: GlyphMatch) -> String {
             c if syntax.glyphs && glyph_code(c).is_some() => {
                 let value = glyph_code(c).expect("checked");
                 match syntax.name_of(value) {
-                    Some(name) if reads_back(name, value, &suffix, syntax, rule) => format!("&{name}"),
+                    Some(name) if reads_back(name, value, &shown.head(lookahead), syntax, rule) => format!("&{name}"),
                     _ => format!("&U+{value:04X}"),
                 }
             }
             c => c.to_string(),
         };
-        suffix.insert_str(0, &piece);
+        shown.push_front(piece);
     }
-    suffix
+    shown.finish()
 }
 
 /// A character of the text, or with HUD messages on, a literal percent or a
@@ -685,14 +747,16 @@ pub fn completion_at(shown: &str, cursor: usize, syntax: &TextSyntax) -> Option<
             .take(kind.max_run())
             .last()
             .map_or(cursor, |(at, _)| at);
-        let mark = run_start.checked_sub(1)?;
-        if !before[mark..].starts_with(kind.mark()) {
+        // The character before the run, found by character: stepping back one
+        // byte would land inside a multi-byte character.
+        let (mark, c) = before[..run_start].char_indices().next_back()?;
+        if c != kind.mark() {
             return None;
         }
         // The mark must be read as one, as the text is read.
         let token = tokens.iter().find(|token| token.range.start <= mark && mark < token.range.end)?;
         let read_as_mark = match kind {
-            CompletionKind::Hud | CompletionKind::Glyph => token.range.start == mark && token.kind != TokenKind::Ampersand,
+            CompletionKind::Hud | CompletionKind::Glyph => token.range.start == mark && token.kind != TokenKind::Doubled,
             _ => token.kind == TokenKind::Text,
         };
         if !read_as_mark {
@@ -838,9 +902,25 @@ fn closing_quote(text: &str) -> Option<usize> {
 const CE_STRING_END: &str = "###END-STRING###";
 
 /// Halo CE strings as a tool `unicode-strings` file: each text, then a line
-/// `###END-STRING###`.
-pub fn ce_strings_file<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
-    texts.into_iter().map(|text| format!("{text}\r\n{CE_STRING_END}\r\n")).collect()
+/// `###END-STRING###`. A text the tool would read back differently is
+/// refused: one holding the marker (it would split in two), or one after the
+/// first that starts with a line break (the reader skips line breaks after a
+/// marker).
+pub fn ce_strings_file<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<String, String> {
+    let mut file = String::new();
+    for (index, text) in texts.into_iter().enumerate() {
+        if text.contains(CE_STRING_END) {
+            return Err(format!("String {index} contains the file format's {CE_STRING_END} separator; use CSV"));
+        }
+        if index > 0 && text.starts_with(['\r', '\n']) {
+            return Err(format!("String {index} starts with a line break, which a strings file cannot keep; use CSV"));
+        }
+        file.push_str(text);
+        file.push_str("\r\n");
+        file.push_str(CE_STRING_END);
+        file.push_str("\r\n");
+    }
+    Ok(file)
 }
 
 /// The texts of a tool `unicode-strings` file, as Halo CE's tool reads them

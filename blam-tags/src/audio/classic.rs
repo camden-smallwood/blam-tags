@@ -13,23 +13,36 @@ const OPUS_SAMPLE_RATE: u32 = 48_000;
 /// Max Opus frame at 48 kHz is 120 ms = 5760 samples per channel.
 const OPUS_MAX_FRAME: usize = 5760;
 
+/// The libopus channel layout for a stream's channel count, and the count it
+/// codes. Opus here is mono or stereo only: interleaved surround fed to a
+/// stereo encoder would be chunked and coded as garbage, so it is refused.
+fn opus_channels(channels: u16) -> Result<(opus::Channels, usize), String> {
+    match channels {
+        0 | 1 => Ok((opus::Channels::Mono, 1)),
+        2 => Ok((opus::Channels::Stereo, 2)),
+        n => Err(format!("opus supports 1 or 2 channels, not {n}; downmix first")),
+    }
+}
+
 /// Decode a length-prefixed raw Opus stream (H2) to interleaved PCM.
 ///
 /// Layout: `[i16 le len][opus packet]…`, the last packet's length negated.
-/// Decoding stops cleanly at the first truncated/garbage length.
+/// Decoding stops cleanly at the first zero or truncated length; a packet
+/// libopus refuses is an error naming the packet, so a stream corrupt partway
+/// through is never returned as a silently shorter sound.
 pub fn decode_opus(bytes: &[u8], channels: u16) -> Result<DecodedPcm, String> {
-    use opus::{Channels, Decoder};
-    let (opus_channels, nch) = if channels >= 2 {
-        (Channels::Stereo, 2usize)
-    } else {
-        (Channels::Mono, 1usize)
-    };
+    use opus::Decoder;
+    // An Opus packet carries its own mono/stereo flag and a stereo decoder
+    // reads both, so a tag claiming more channels (quad) still decodes as
+    // stereo rather than failing.
+    let (opus_channels, nch) = opus_channels(channels.min(2))?;
     let mut decoder =
         Decoder::new(OPUS_SAMPLE_RATE, opus_channels).map_err(|e| format!("opus init: {e}"))?;
 
     let mut samples = Vec::new();
     let mut frame = vec![0i16; OPUS_MAX_FRAME * nch];
     let mut pos = 0usize;
+    let mut packet = 0usize;
     while pos + 2 <= bytes.len() {
         // The final packet's length is stored negated (`0xffd4` is the last 44
         // bytes), so the prefix is signed. An Opus packet never nears 32 KiB.
@@ -39,11 +52,12 @@ pub fn decode_opus(bytes: &[u8], channels: u16) -> Result<DecodedPcm, String> {
         if len == 0 || pos + len > bytes.len() {
             break;
         }
-        match decoder.decode(&bytes[pos..pos + len], &mut frame[..], false) {
-            Ok(decoded) => samples.extend_from_slice(&frame[..decoded * nch]),
-            Err(_) => break,
-        }
+        let decoded = decoder
+            .decode(&bytes[pos..pos + len], &mut frame[..], false)
+            .map_err(|e| format!("opus packet {packet} at byte {}: {e}", pos - 2))?;
+        samples.extend_from_slice(&frame[..decoded * nch]);
         pos += len;
+        packet += 1;
     }
     if samples.is_empty() {
         return Err("no opus packets decoded".to_owned());
@@ -210,21 +224,20 @@ pub fn decode_pcm(
 }
 
 /// Encode interleaved 16-bit PCM to H2's length-prefixed Opus stream (inverse of
-/// [`decode_opus`]): `[u16 le len][opus packet]…`, 20 ms frames at 48 kHz. Input
-/// must already be 48 kHz (Opus is always 48 kHz; the extractor writes 48 kHz).
+/// [`decode_opus`]): `[i16 le len][opus packet]…`, 20 ms frames at 48 kHz, the
+/// last packet's length negated as H2's tool writes it. Input must already be
+/// 48 kHz (Opus is always 48 kHz; the extractor writes 48 kHz) and mono or
+/// stereo.
 pub fn encode_opus(samples: &[i16], channels: u16) -> Result<Vec<u8>, String> {
-    use opus::{Application, Channels, Encoder};
-    let (opus_channels, nch) = if channels >= 2 {
-        (Channels::Stereo, 2usize)
-    } else {
-        (Channels::Mono, 1usize)
-    };
+    use opus::{Application, Encoder};
+    let (opus_channels, nch) = opus_channels(channels)?;
     let mut encoder = Encoder::new(OPUS_SAMPLE_RATE, opus_channels, Application::Audio)
         .map_err(|e| format!("opus init: {e}"))?;
     const FRAME: usize = 960; // 20 ms per channel @ 48 kHz
     let frame_samples = FRAME * nch;
     let mut out = Vec::new();
     let mut packet = vec![0u8; 4000];
+    let mut last_prefix = None;
     for chunk in samples.chunks(frame_samples) {
         let frame: Vec<i16> = if chunk.len() == frame_samples {
             chunk.to_vec()
@@ -236,12 +249,16 @@ pub fn encode_opus(samples: &[i16], channels: u16) -> Result<Vec<u8>, String> {
         let n = encoder
             .encode(&frame, &mut packet)
             .map_err(|e| format!("opus encode: {e}"))?;
-        out.extend_from_slice(&(n as u16).to_le_bytes());
+        // The packet buffer is 4000 bytes, so a length always fits an `i16`.
+        let len = i16::try_from(n).map_err(|_| format!("opus packet of {n} bytes"))?;
+        last_prefix = Some((out.len(), len));
+        out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&packet[..n]);
     }
-    if out.is_empty() {
+    let Some((at, len)) = last_prefix else {
         return Err("no samples to encode".to_owned());
-    }
+    };
+    out[at..at + 2].copy_from_slice(&(-len).to_le_bytes());
     Ok(out)
 }
 
@@ -297,8 +314,12 @@ fn encode_xbox_pair(per_channel: &[Vec<i16>], ch: usize) -> Vec<u8> {
         for c in 0..ch {
             for (j, slot) in nibbles[c].iter_mut().enumerate() {
                 let sidx = start + 1 + j;
-                *slot = if j < 63 && sidx < frames {
-                    encode_ima_nibble(&mut predictor[c], &mut index[c], per_channel[c][sidx])
+                // Past the end, the last real sample is coded again so the
+                // predictor holds there; a literal nibble 0 still adds
+                // `step >> 3` per sample and ramps away from it.
+                *slot = if j < 63 {
+                    let sample = per_channel[c][sidx.min(frames - 1)];
+                    encode_ima_nibble(&mut predictor[c], &mut index[c], sample)
                 } else {
                     0
                 };
@@ -618,7 +639,7 @@ mod tests {
             })
             .collect();
         let encoded = encode_opus(&input, 1).expect("encode");
-        // Framed as [u16 len][packet]…
+        // Framed as [i16 len][packet]…
         assert!(encoded.len() > 4);
         let pcm = decode_opus(&encoded, 1).expect("decode");
         assert_eq!(pcm.channels, 1);
@@ -644,22 +665,89 @@ mod tests {
         let input: Vec<i16> = (0..9_600)
             .map(|i| ((i as f64 * 0.05).sin() * 8000.0) as i16)
             .collect();
-        let mut encoded = encode_opus(&input, 1).expect("encode");
-        let whole = decode_opus(&encoded, 1).expect("decode").frame_count();
+        let encoded = encode_opus(&input, 1).expect("encode");
 
-        // Walk to the last packet and negate its length, as the tool writes it.
+        // Walk the packets: every length but the last is positive, the last
+        // is negated, as the tool writes it.
         let mut pos = 0usize;
-        let mut last = 0usize;
+        let mut prefixes = Vec::new();
         while pos + 2 <= encoded.len() {
-            last = pos;
-            pos += 2 + usize::from(u16::from_le_bytes([encoded[pos], encoded[pos + 1]]));
+            let prefix = i16::from_le_bytes([encoded[pos], encoded[pos + 1]]);
+            prefixes.push(prefix);
+            pos += 2 + usize::from(prefix.unsigned_abs());
         }
         assert_eq!(pos, encoded.len());
-        let len = i16::from_le_bytes([encoded[last], encoded[last + 1]]);
-        encoded[last..last + 2].copy_from_slice(&(-len).to_le_bytes());
+        let (last, rest) = prefixes.split_last().expect("packets");
+        assert!(*last < 0, "the encoder must negate the final length");
+        assert!(rest.iter().all(|&p| p > 0));
 
-        let negated = decode_opus(&encoded, 1).expect("decode").frame_count();
-        assert_eq!(negated, whole, "the negated last packet must still decode");
+        let pcm = decode_opus(&encoded, 1).expect("decode");
+        assert_eq!(pcm.frame_count(), prefixes.len() * 960, "the negated last packet must still decode");
+    }
+
+    #[test]
+    fn opus_refuses_more_than_two_channels_rather_than_coding_them_as_stereo() {
+        let input = vec![0i16; 960 * 6];
+        assert!(encode_opus(&input, 6).is_err());
+    }
+
+    #[test]
+    fn a_corrupt_opus_packet_midstream_is_an_error_not_a_short_sound() {
+        let input: Vec<i16> = (0..9_600)
+            .map(|i| ((i as f64 * 0.05).sin() * 8000.0) as i16)
+            .collect();
+        let encoded = encode_opus(&input, 1).expect("encode");
+        let first = usize::from(i16::from_le_bytes([encoded[0], encoded[1]]).unsigned_abs());
+        // Keep the first packet, then a one-byte code-3 packet missing its
+        // frame-count byte, which libopus refuses, then the rest.
+        let mut corrupt = encoded[..2 + first].to_vec();
+        corrupt.extend_from_slice(&1i16.to_le_bytes());
+        corrupt.push(0x03);
+        corrupt.extend_from_slice(&encoded[2 + first..]);
+        let Err(error) = decode_opus(&corrupt, 1) else { panic!("the bad packet must surface") };
+        assert!(error.contains("packet 1"), "{error}");
+    }
+
+    #[test]
+    fn four_channel_xbox_adpcm_round_trips_each_channel_in_place() {
+        let frames = 2048;
+        let amplitudes = [12_000.0, 6_000.0, 3_000.0, 1_500.0];
+        let mut input = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let s = (2.0 * std::f64::consts::PI * 250.0 * i as f64 / 22_050.0).sin();
+            for a in amplitudes {
+                input.push((s * a) as i16);
+            }
+        }
+        let enc = encode_xbox_adpcm(&input, 4, 22_050).expect("encode");
+        let pcm = decode_xbox_adpcm(&enc, 4, 22_050).expect("decode");
+        assert_eq!(pcm.channels, 4);
+        let rms = |c: usize, s: &[i16]| {
+            let v: Vec<f64> = s.iter().skip(c).step_by(4).take(frames).map(|&x| f64::from(x)).collect();
+            (v.iter().map(|x| x * x).sum::<f64>() / v.len().max(1) as f64).sqrt()
+        };
+        for c in 0..4 {
+            let (a, b) = (rms(c, &input), rms(c, &pcm.samples));
+            assert!((a - b).abs() / a < 0.15, "channel {c}: rms {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn xbox_adpcm_padding_holds_the_last_sample() {
+        // A loud ending drives the step index high, where a literal padding
+        // nibble 0 ramps by thousands per sample.
+        let frames = 70;
+        let input: Vec<i16> = (0..frames).map(|i| if i % 2 == 0 { 20_000 } else { -20_000 }).collect();
+        let enc = encode_xbox_adpcm(&input, 1, 22_050).expect("encode");
+        let pcm = decode_xbox_adpcm(&enc, 1, 22_050).expect("decode");
+        let held = input[frames - 1];
+        assert!(pcm.samples.len() > frames + 16);
+        for (i, &s) in pcm.samples.iter().enumerate().skip(frames + 16) {
+            assert!(
+                (i32::from(s) - i32::from(held)).abs() < 2_000,
+                "padding frame {i} drifted to {s} from {held}"
+            );
+        }
     }
 
     /// `encode_xbox_adpcm` → `decode_xbox_adpcm` reproduces a sine within IMA
@@ -691,6 +779,15 @@ mod tests {
             );
             let (a, b) = (rms(&input), rms(&pcm.samples));
             assert!((a - b).abs() / a < 0.15, "ch{ch}: rms {a} vs {b}");
+            // Per channel too: the right channel is half the left, so a
+            // decoder that swapped or mixed them fails here.
+            let channel = |s: &[i16], c: usize| -> Vec<i16> {
+                s.iter().skip(c).step_by(ch as usize).copied().collect()
+            };
+            for c in 0..ch as usize {
+                let (a, b) = (rms(&channel(&input, c)), rms(&channel(&pcm.samples, c)));
+                assert!((a - b).abs() / a < 0.15, "ch{ch} channel {c}: rms {a} vs {b}");
+            }
         }
     }
 

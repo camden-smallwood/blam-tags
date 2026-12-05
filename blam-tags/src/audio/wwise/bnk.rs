@@ -111,35 +111,37 @@ impl Bnk {
         self.hirc_range.map(|(a, b)| &self.bytes[a..b])
     }
 
+    /// The absolute byte range of one DIDX entry inside this bank, or `None`
+    /// when the bank has no DATA chunk or the entry runs past its end. Every
+    /// accessor goes through this so a corrupt entry can never point into the
+    /// bytes after DATA (the next bank, once offsets are made `.pck`-absolute).
+    fn didx_range(&self, e: &DidxEntry) -> Option<std::ops::Range<usize>> {
+        let (data_start, data_end) = self.data_range?;
+        let a = data_start.checked_add(e.offset as usize)?;
+        let b = a.checked_add(e.size as usize)?;
+        (b <= data_end).then_some(a..b)
+    }
+
     /// Borrow an embedded `.wem` by its source id (via the DIDX → DATA map).
     pub fn embedded_wem(&self, id: u32) -> Option<&[u8]> {
-        let (data_start, data_end) = self.data_range?;
         let e = self.didx.iter().find(|e| e.id == id)?;
-        let a = data_start + e.offset as usize;
-        let b = a + e.size as usize;
-        (b <= data_end).then(|| &self.bytes[a..b])
+        self.didx_range(e).map(|r| &self.bytes[r])
     }
 
     /// Embedded media as `(source_id, offset_within_bank, size)` — lets the
     /// index record each `.wem`'s absolute `.pck` location for lazy reads
-    /// without holding bank bytes.
+    /// without holding bank bytes. Entries that run past DATA are dropped.
     pub fn embedded_locations(&self) -> impl Iterator<Item = (u32, usize, usize)> + '_ {
-        let data = self.data_range;
-        self.didx.iter().filter_map(move |e| {
-            let (start, _end) = data?;
-            Some((e.id, start + e.offset as usize, e.size as usize))
-        })
+        self.didx
+            .iter()
+            .filter_map(move |e| self.didx_range(e).map(|r| (e.id, r.start, r.len())))
     }
 
     /// All embedded `.wem` as `(id, bytes)` — used by the sweep/index build.
     pub fn embedded_wems(&self) -> impl Iterator<Item = (u32, &[u8])> {
-        let data = self.data_range;
-        self.didx.iter().filter_map(move |e| {
-            let (data_start, data_end) = data?;
-            let a = data_start + e.offset as usize;
-            let b = a + e.size as usize;
-            (b <= data_end).then(|| (e.id, &self.bytes[a..b]))
-        })
+        self.didx
+            .iter()
+            .filter_map(move |e| self.didx_range(e).map(|r| (e.id, &self.bytes[r])))
     }
 }
 
@@ -148,6 +150,41 @@ mod tests {
     use super::super::pck::Pck;
     use super::*;
     use std::path::PathBuf;
+
+    /// A minimal bank: BKHD, a DIDX with the given entries, and a DATA chunk
+    /// of `data_len` bytes followed by a trailing chunk standing in for the
+    /// next bank's bytes.
+    fn synthetic_bank(entries: &[(u32, u32, u32)], data_len: usize) -> Bnk {
+        let mut b = Vec::new();
+        let chunk = |b: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+            b.extend_from_slice(tag);
+            b.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            b.extend_from_slice(body);
+        };
+        let mut bkhd = Vec::new();
+        bkhd.extend_from_slice(&88u32.to_le_bytes());
+        bkhd.extend_from_slice(&1u32.to_le_bytes());
+        chunk(&mut b, b"BKHD", &bkhd);
+        let mut didx = Vec::new();
+        for &(id, offset, size) in entries {
+            for v in [id, offset, size] {
+                didx.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        chunk(&mut b, b"DIDX", &didx);
+        chunk(&mut b, b"DATA", &vec![0xAA; data_len]);
+        chunk(&mut b, b"STID", &[0u8; 32]);
+        Bnk::parse(b).expect("synthetic bank parses")
+    }
+
+    #[test]
+    fn an_entry_running_past_data_has_no_location() {
+        let bnk = synthetic_bank(&[(1, 0, 8), (2, 8, 64)], 16);
+        let ids: Vec<u32> = bnk.embedded_locations().map(|(id, _, _)| id).collect();
+        assert_eq!(ids, vec![1], "the overrunning entry must be dropped, as embedded_wems does");
+        assert_eq!(bnk.embedded_wems().count(), 1);
+        assert!(bnk.embedded_wem(2).is_none());
+    }
 
     fn pck_path() -> Option<PathBuf> {
         std::env::var_os("WWISE_PCK").map(PathBuf::from)

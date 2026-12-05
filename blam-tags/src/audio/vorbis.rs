@@ -138,6 +138,7 @@ pub fn decode_subsound(
     let mut out: Vec<i16> = Vec::new();
     let mut pos = 0usize;
     let mut packet_index = 0u64;
+    let mut failed_packets = 0u64;
 
     while pos + 2 <= data.len() {
         let plen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
@@ -162,11 +163,18 @@ pub fn decode_subsound(
             Ok(chans) => interleave_into(&mut out, &chans, channels as usize),
             Err(e) => {
                 // The very first packet sometimes yields no usable output;
-                // tolerate sporadic errors rather than aborting the line.
+                // tolerate sporadic errors rather than aborting the line,
+                // but count the rest so a damaged stream is reported.
                 log::trace!("[audio] vorbis packet {packet_index} error: {e:?}");
+                if packet_index > 0 {
+                    failed_packets += 1;
+                }
             }
         }
         packet_index += 1;
+    }
+    if failed_packets > 0 {
+        log::warn!("[audio] vorbis: {failed_packets} of {packet_index} packets failed to decode; the sound has gaps");
     }
 
     if out.is_empty() {
@@ -339,16 +347,26 @@ pub fn decode_ogg_vorbis(bytes: &[u8]) -> Result<DecodedPcm, String> {
         Ok(Err(lewton)) => decode_with_libvorbis(bytes).map_err(|libvorbis| format!("{lewton}; {libvorbis}"))?,
         Err(_) => decode_with_libvorbis(bytes)?,
     };
-    if let Some(length) = final_granule(bytes)
-        && length > 0
-    {
-        let keep = length as usize * usize::from(pcm.channels.max(1));
-        if keep < pcm.samples.len() {
-            pcm.samples.truncate(keep);
-        }
+    if let Some(length) = final_granule(bytes) {
+        trim_to_granule(&mut pcm.samples, length, usize::from(pcm.channels.max(1)));
     }
     vorbis_to_wave_order(&mut pcm.samples, usize::from(pcm.channels));
     Ok(pcm)
+}
+
+/// Cut interleaved samples down to `length` frames. A zero length, or one so
+/// large its sample count overflows (a corrupt granule), leaves the samples
+/// alone rather than wrapping to a small count and silently dropping audio.
+pub(crate) fn trim_to_granule(samples: &mut Vec<i16>, length: u64, channels: usize) {
+    if length == 0 {
+        return;
+    }
+    let Some(keep) = usize::try_from(length).ok().and_then(|l| l.checked_mul(channels)) else {
+        return;
+    };
+    if keep < samples.len() {
+        samples.truncate(keep);
+    }
 }
 
 /// The granule position of an Ogg stream's last page: its length in frames.
@@ -367,7 +385,7 @@ fn final_granule(bytes: &[u8]) -> Option<u64> {
 
 /// libvorbis, through `vorbis_rs`: the reference decoder.
 fn decode_with_libvorbis(bytes: &[u8]) -> Result<DecodedPcm, String> {
-    let mut decoder = vorbis_rs::VorbisDecoder::new(std::io::Cursor::new(bytes.to_vec()))
+    let mut decoder = vorbis_rs::VorbisDecoder::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("libvorbis: {e}"))?;
     let channels = u16::from(decoder.channels().get());
     let sample_rate = decoder.sampling_frequency().get();
@@ -456,6 +474,15 @@ pub fn encode_ogg_vorbis(samples: &[i16], channels: u16, sample_rate: u32) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_granule_whose_sample_count_overflows_leaves_the_audio_whole() {
+        let mut samples = vec![1i16; 64];
+        trim_to_granule(&mut samples, u64::MAX - 1, 2);
+        assert_eq!(samples.len(), 64, "a wrapped count must not truncate");
+        trim_to_granule(&mut samples, 10, 2);
+        assert_eq!(samples.len(), 20, "a sane granule still trims");
+    }
 
     /// `encode_ogg_vorbis` → `decode_ogg_vorbis` reproduces a sine (lossy) with
     /// matching channels/rate and preserved energy.

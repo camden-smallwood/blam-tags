@@ -17,9 +17,10 @@
 //!    an unnamed slot. Splicing a named `shader` struct into the JSON layout adds
 //!    a field the kit does not have, which is exactly the divergence
 //!    `NATIVE_LAYOUT_TEMPLATE_GROUPS` exists to work around in Baboon.
-//! 2. The dumped JSON does not agree with the shipped layout for `particle` in
-//!    the first place — a real H3EK particle root is 424 bytes where
-//!    `halo3_mcc/particle.json` declares 404.
+//! 2. A kit ships one group at several layout revisions. This file used to
+//!    read one H3EK particle's 424-byte root as the dump being 20 bytes short
+//!    of `halo3_mcc/particle.json`'s 404; the survey below shows H3EK ships
+//!    both sizes, and the dump matches one of them.
 //!
 //! So making the template body addressable has to happen *beside* the built
 //! layout (as metadata the comparison and conversion layers can read), not by
@@ -166,6 +167,7 @@ fn h3ek_ships_particles_at_several_root_sizes_and_the_dump_matches_one() {
         "expected H3EK to ship more than one particle layout revision, saw {sizes:?}"
     );
 }
+
 /// The layout says *which* template a hole stands for, and how wide it is left.
 ///
 /// This is the metadata half of the problem this file records: a comparison or a
@@ -175,11 +177,13 @@ fn h3ek_ships_particles_at_several_root_sizes_and_the_dump_matches_one() {
 /// size. `fold_template_bases` folds a template's inherited base into the struct
 /// that carries it, turning those bytes into real fields; once folded the hole
 /// names its template but is zero bytes wide, because nothing anonymous is left.
-/// Halo 3 and Reach stay unfolded — their dumps carry the shader fields in the
-/// struct after the template (Reach's since the `d3871e2` repair dump), so the
-/// `?rmp` hole is a genuine range: 64 bytes in Halo 3, 100 in Reach — and Reach's
-/// particle built from them is still the 496 bytes its kit ships. The identity
-/// is the durable fact; the width depends on whether the dump inlined the base.
+/// Halo 3 and Reach stay unfolded, and neither leaves anything anonymous: both
+/// dumps spell the render method out by name in the `actual shader?` struct
+/// after the template, and the struct reaches its declared size with the hole
+/// at zero width. So the `?rmp` hole is zero bytes wide in both (its template's
+/// base would be 64 bytes in Halo 3 and 100 in Reach), and Reach's particle
+/// built that way is still the 496 bytes its kit ships. The identity is the
+/// durable fact; the width is only what the layout could not name.
 #[test]
 fn a_tmpl_hole_records_which_template_fills_it() {
     let holes = |game: &str, group: &str| {
@@ -193,17 +197,17 @@ fn a_tmpl_hole_records_which_template_fills_it() {
             .collect::<Vec<_>>()
     };
 
-    assert_eq!(holes("halo3_mcc", "particle"), vec![("?rmp".to_owned(), 64)]);
-    assert_eq!(holes("haloreach_mcc", "particle"), vec![("?rmp".to_owned(), 100)]);
-    // The unfolded hole is the right width: a new Reach particle is the size
+    assert_eq!(holes("halo3_mcc", "particle"), vec![("?rmp".to_owned(), 0)]);
+    assert_eq!(holes("haloreach_mcc", "particle"), vec![("?rmp".to_owned(), 0)]);
+    // The zero-width hole is the right width: a new Reach particle is the size
     // HREK's particles are (`a_shipped_reach_particle_keeps_its_render_method_in_an_unnamed_slot`).
     let reach = blam_tags::TagFile::new(definitions().join("haloreach_mcc/particle.json")).unwrap();
     assert_eq!(reach.root().definition().size(), 496);
     // Each fx group has its own render-method template, so the identity really
     // does distinguish them rather than being one constant wearing three hats —
     // and it holds whatever the width.
-    assert_eq!(holes("haloreach_mcc", "beam_system"), vec![("rmb".to_owned(), 100)]);
-    assert_eq!(holes("haloreach_mcc", "decal_system"), vec![("rmd".to_owned(), 100)]);
+    assert_eq!(holes("haloreach_mcc", "beam_system"), vec![("rmb".to_owned(), 0)]);
+    assert_eq!(holes("haloreach_mcc", "decal_system"), vec![("rmd".to_owned(), 0)]);
 }
 
 /// A zero-width template hole is still recorded.

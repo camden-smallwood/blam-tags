@@ -68,12 +68,24 @@ impl SoundBanks {
         };
         let mut banks = Vec::new();
         let mut paths = Vec::new();
+        // One unreadable bank (often a hand-copied language bank) must not
+        // hide the others; the first failure is kept to explain an empty set.
+        let mut first_error = None;
         for name in &candidates {
             let p = base.join(name);
             if !p.exists() {
                 continue;
             }
-            let bank = Fsb5::open(&p)?;
+            let bank = match Fsb5::open(&p) {
+                Ok(bank) => bank,
+                Err(error) => {
+                    log::warn!("[audio] {}: skipped, {error}", p.display());
+                    if first_error.is_none() {
+                        first_error = Some(format!("{}: {error}", p.display()));
+                    }
+                    continue;
+                }
+            };
             if !bank.is_vorbis() {
                 log::warn!("[audio] {} is not FMOD-Vorbis; skipped", p.display());
                 continue;
@@ -82,7 +94,7 @@ impl SoundBanks {
             banks.push(bank);
         }
         if banks.is_empty() {
-            return Err(format!("no FMOD banks under {}", base.display()));
+            return Err(first_error.unwrap_or_else(|| format!("no FMOD banks under {}", base.display())));
         }
         log::info!(
             "[audio] opened {} bank(s): {}",

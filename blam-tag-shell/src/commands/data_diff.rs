@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use blam_tags::{TagField, TagFile};
+use blam_tags::{TagField, TagFieldData, TagFile};
 use serde_json::{json, Value};
 
 use crate::context::CliContext;
@@ -37,10 +37,13 @@ pub fn run(
     subtree: Option<&str>,
     json_output: bool,
 ) -> Result<()> {
-    let tag_a = TagFile::read(std::path::Path::new(file_a))
-        .map_err(|e| anyhow::anyhow!("failed to read '{file_a}': {e}"))?;
-    let tag_b = TagFile::read(std::path::Path::new(file_b))
-        .map_err(|e| anyhow::anyhow!("failed to read '{file_b}': {e}"))?;
+    // Through the context's reader, so classic (CE / H2) tags work too.
+    let tag_a = ctx
+        .read_tag_file(std::path::Path::new(file_a))
+        .with_context(|| format!("failed to read '{file_a}'"))?;
+    let tag_b = ctx
+        .read_tag_file(std::path::Path::new(file_b))
+        .with_context(|| format!("failed to read '{file_b}'"))?;
 
     let map_a = collect(ctx, &tag_a, subtree).with_context(|| format!("walking '{file_a}'"))?;
     let map_b = collect(ctx, &tag_b, subtree).with_context(|| format!("walking '{file_b}'"))?;
@@ -87,9 +90,25 @@ impl FieldVisitor for CollectVisitor<'_> {
             if field.name().is_empty() {
                 return;
             }
-            self.values.insert(path.to_string(), format_value(self.ctx, &value, false));
+            self.values.insert(path.to_string(), comparable(self.ctx, &value));
         }
     }
+}
+
+/// The text two leaves are compared by. A blob's display is only its length,
+/// so two different blobs of one size would read as identical; its content
+/// hash goes in too.
+fn comparable(ctx: &CliContext, value: &TagFieldData) -> String {
+    let shown = format_value(ctx, value, false);
+    match value {
+        TagFieldData::Data(bytes) | TagFieldData::Custom(bytes) => format!("{shown} fnv1a {:016x}", fnv1a(bytes)),
+        _ => shown,
+    }
+}
+
+/// 64-bit FNV-1a: stable across runs and machines, enough to tell blobs apart.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 #[derive(Debug)]
@@ -176,4 +195,18 @@ fn emit_json(diffs: &[(String, DiffKind)]) -> Result<()> {
         .collect();
     println!("{}", serde_json::to_string_pretty(&arr)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod blob_tests {
+    use super::*;
+
+    #[test]
+    fn blobs_of_one_length_with_different_bytes_differ() {
+        let ctx = CliContext::new(None, None).unwrap();
+        let a = comparable(&ctx, &TagFieldData::Data(vec![1, 2, 3]));
+        let b = comparable(&ctx, &TagFieldData::Data(vec![1, 2, 4]));
+        assert_ne!(a, b);
+        assert_eq!(a, comparable(&ctx, &TagFieldData::Data(vec![1, 2, 3])));
+    }
 }

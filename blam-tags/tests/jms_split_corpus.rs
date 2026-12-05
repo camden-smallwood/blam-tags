@@ -167,13 +167,22 @@ fn splitting_the_corpus_preserves_everything() {
         largest_section = largest_section.max(before.values().copied().max().unwrap_or(0));
         let (tris_before, verts_before) = (jms.triangles.len(), jms.vertices.len());
         let mats_before = jms.materials.len();
+        let material_names_before: Vec<String> = jms.materials.iter().map(|m| m.name.clone()).collect();
+        let triangle_materials_before: Vec<i32> = jms.triangles.iter().map(|t| t.material).collect();
 
         match split_oversized_sections(&mut jms, &budget) {
             Ok(report) if !report.changed() => {
                 untouched += 1;
-                // A no-op must really be a no-op.
+                // A no-op must really be a no-op: no material added or
+                // renamed, and no triangle moved to another one.
                 if jms.materials.len() != mats_before {
                     problems.push(format!("{name}: unchanged report but materials grew"));
+                }
+                if jms.materials.iter().map(|m| &m.name).ne(material_names_before.iter()) {
+                    problems.push(format!("{name}: unchanged report but materials were renamed"));
+                }
+                if jms.triangles.iter().map(|t| t.material).ne(triangle_materials_before.iter().copied()) {
+                    problems.push(format!("{name}: unchanged report but triangles changed material"));
                 }
             }
             Ok(report) => {
@@ -268,7 +277,13 @@ fn a_split_file_survives_a_write_and_reparse() {
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let Ok((mut jms, version)) = JmsFile::parse(&text) else { continue };
         let tris_before = jms.triangles.len();
-        let Ok(report) = split_oversized_sections(&mut jms, &budget) else { continue };
+        // At this forced budget a model may need more regions than the
+        // format holds; any other refusal is a failure.
+        let report = match split_oversized_sections(&mut jms, &budget) {
+            Ok(report) => report,
+            Err(SplitError::TooManyRegions { .. }) => continue,
+            Err(e) => panic!("{}: {e}", path.display()),
+        };
         if !report.changed() {
             continue;
         }

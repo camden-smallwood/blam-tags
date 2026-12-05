@@ -184,12 +184,13 @@ fn every_kit_bitmap_reads_its_definition() {
         ("BLAM_TEST_HCEEK", Some("haloce_mcc")),
         ("BLAM_TEST_H2EK", Some("halo2_mcc")),
         ("BLAM_TEST_H3EK", None),
-        ("BLAM_TEST_ODSTEK", None),
+        (common::ODST_KIT, None),
         ("BLAM_TEST_HREK", None),
         ("BLAM_TEST_H4EK", None),
     ];
     let mut failures = Vec::new();
     let mut read = 0usize;
+    let mut unreadable: Vec<String> = Vec::new();
     for (env, classic) in kits {
         let Some(kit) = common::kit(env) else { continue };
         let layout = classic
@@ -200,13 +201,20 @@ fn every_kit_bitmap_reads_its_definition() {
                 Some(layout) => read_classic_tag_file(&bytes, layout.clone()).ok(),
                 None => TagFile::read_from_bytes(&bytes).ok(),
             };
-            let Some(tag) = tag else { continue };
+            let Some(tag) = tag else {
+                unreadable.push(path.display().to_string());
+                continue;
+            };
             read += 1;
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| BitmapDefinition::from_tag(&tag))).is_err() {
                 failures.push(path.display().to_string());
             }
         }
     }
-    eprintln!("read {read} bitmaps");
+    eprintln!("read {read} bitmaps, {} unreadable", unreadable.len());
+    for path in unreadable.iter().take(5) {
+        eprintln!("  unreadable: {path}");
+    }
+    assert!(read > 0, "no bitmap was read, so nothing was checked");
     assert!(failures.is_empty(), "{} of {read} panicked, e.g. {:?}", failures.len(), &failures[..failures.len().min(5)]);
 }

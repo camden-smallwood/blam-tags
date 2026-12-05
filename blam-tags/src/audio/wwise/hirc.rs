@@ -122,6 +122,9 @@ impl HircIndex {
             }
             let body = &hirc[body_start..body_end];
             let id = rd_u32(body, 0);
+            // A new object can be a container or a container's child, so any
+            // earlier `finalize` is stale and must run again.
+            self.finalized = false;
             // First bank wins on duplicate ids (media banks repeat shared ids).
             self.types.entry(id).or_insert(obj_type);
             self.objects
@@ -132,7 +135,8 @@ impl HircIndex {
     }
 
     /// Resolve all container child lists now that every id is known. Must be
-    /// called after the last `add_hirc` and before `resolve_event`.
+    /// called after the last `add_hirc` and before `resolve_event`; adding
+    /// another bank afterwards marks the index unfinalized again.
     pub fn finalize(&mut self) {
         if self.finalized {
             return;
@@ -284,6 +288,24 @@ fn find_children(body: &[u8], ids: &HashSet<u32>, types: &HashMap<u32, u8>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adding_a_bank_after_finalize_marks_the_index_unfinalized() {
+        let mut sound = Vec::new();
+        sound.extend_from_slice(&100u32.to_le_bytes());
+        sound.extend_from_slice(&0x0004_0001u32.to_le_bytes());
+        sound.extend_from_slice(&0u32.to_le_bytes());
+        sound.extend_from_slice(&999u32.to_le_bytes());
+        let mut hirc = 1u32.to_le_bytes().to_vec();
+        push_object(&mut hirc, T_SOUND, &sound);
+
+        let mut index = HircIndex::new();
+        index.add_hirc(&hirc, 88);
+        index.finalize();
+        assert!(index.finalized);
+        index.add_hirc(&hirc, 88);
+        assert!(!index.finalized, "a later bank's containers would never get children");
+    }
 
     // Minimal synthetic HIRC: Event -> Action(Play) -> Sound(embedded).
     #[test]

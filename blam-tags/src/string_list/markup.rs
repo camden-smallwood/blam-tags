@@ -53,7 +53,7 @@ pub(super) struct XmlTags {
     date: Vec<String>,
     /// Tags only one screen fills in → the screens.
     #[serde(default)]
-    screens: serde_json::Map<String, serde_json::Value>,
+    screens: std::collections::BTreeMap<String, String>,
     bad_tag: BadTag,
 }
 
@@ -147,7 +147,7 @@ impl MarkupProfile {
         ];
         let placeholder = |name: &str, detail: &str| Choice::new(name, format!("<{name}/>"), format!("<{name}/>"), detail);
         for name in &xml.global {
-            choices.push(placeholder(name, global_tag_note(name)));
+            choices.push(placeholder(name, global_tag_note(name).short()));
         }
         choices.extend(xml.save.iter().map(|name| placeholder(name, "saved-file names only")));
         choices.extend(xml.date.iter().map(|name| placeholder(name, "date format only")));
@@ -155,8 +155,35 @@ impl MarkupProfile {
     }
 }
 
-fn global_tag_note(name: &str) -> &'static str {
-    if matches!(name, "build_number" | "version_number") { "empty in MCC" } else { "filled in by the game" }
+/// What MCC puts in a global placeholder tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobalTag {
+    /// The game fills it in.
+    Filled,
+    /// The game would fill it in, but MCC leaves it empty.
+    EmptyInMcc,
+}
+
+impl GlobalTag {
+    /// The completion list's few words.
+    fn short(self) -> &'static str {
+        match self {
+            Self::Filled => "filled in by the game",
+            Self::EmptyInMcc => "empty in MCC",
+        }
+    }
+
+    /// The note on a placeholder in the text.
+    fn long(self) -> &'static str {
+        match self {
+            Self::Filled => "filled in by the game",
+            Self::EmptyInMcc => "filled in by the game (empty in MCC)",
+        }
+    }
+}
+
+fn global_tag_note(name: &str) -> GlobalTag {
+    if matches!(name, "build_number" | "version_number") { GlobalTag::EmptyInMcc } else { GlobalTag::Filled }
 }
 
 /// What a marked piece of text is.
@@ -391,11 +418,7 @@ fn tag(rest: &str, xml: &XmlTags) -> Option<MarkupSpan> {
     }
     let placeholder = MarkupSpan::new(0..close + 1, MarkupKind::Placeholder);
     if xml.global.contains(&name) {
-        let note = match global_tag_note(&name) {
-            "empty in MCC" => "filled in by the game (empty in MCC)",
-            note => note,
-        };
-        return Some(placeholder.note(note));
+        return Some(placeholder.note(global_tag_note(&name).long()));
     }
     if xml.save.contains(&name) {
         return Some(placeholder.note("filled in only in the default names of saved films, screenshots and variants"));
@@ -403,7 +426,7 @@ fn tag(rest: &str, xml: &XmlTags) -> Option<MarkupSpan> {
     if xml.date.contains(&name) {
         return Some(placeholder.note("filled in only in the date format string"));
     }
-    if let Some(screens) = xml.screens.get(&name).and_then(|screens| screens.as_str()) {
+    if let Some(screens) = xml.screens.get(&name) {
         return Some(placeholder.note(format!("filled in only on these screens: {screens}")));
     }
     None

@@ -10,8 +10,11 @@ use blam_tags::schema_compare::{diff_layouts, FieldChangeKind};
 use blam_tags::{format_group_tag, TagFile};
 
 pub fn run(file_a: &str, file_b: &str) -> Result<()> {
-    let tag_a = TagFile::read(file_a).map_err(|e| anyhow::anyhow!("failed to parse first file: {e}"))?;
-    let tag_b = TagFile::read(file_b).map_err(|e| anyhow::anyhow!("failed to parse second file: {e}"))?;
+    // Classic (CE / H2) tags carry no embedded layout to compare.
+    let tag_a = TagFile::read(file_a)
+        .map_err(|e| anyhow::anyhow!("failed to parse first file (layout-diff reads MCC tags only): {e}"))?;
+    let tag_b = TagFile::read(file_b)
+        .map_err(|e| anyhow::anyhow!("failed to parse second file (layout-diff reads MCC tags only): {e}"))?;
 
     let name = |file: &str| {
         std::path::Path::new(file)

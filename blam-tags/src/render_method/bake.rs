@@ -23,7 +23,7 @@ use super::types::{
 };
 
 use super::cbuffer::{
-    compile_real_constant_at_time, DefaultEvalContext, RenderMethodEvalContext,
+    baked_time_period, compile_real_constant_at_time, DefaultEvalContext, RenderMethodEvalContext,
 };
 
 /// Errors raised by [`RenderMethod::bake`].
@@ -103,9 +103,7 @@ fn split_animated_parameters(
                 if !is_constant {
                     let mut overlay = anim.clone();
                     // `sub_140C4F690` stores a period of about 0 as 1.
-                    if overlay.time_period_in_seconds.abs() < 0.0001 {
-                        overlay.time_period_in_seconds = 1.0;
-                    }
+                    overlay.time_period_in_seconds = baked_time_period(overlay.time_period_in_seconds);
                     overlays.push(overlay);
                 }
             }
@@ -175,7 +173,7 @@ pub(super) fn build_rmop_chain(
 }
 
 /// One of the parameters that hand a category's option to `category_<name>`.
-fn category_marker(
+pub(super) fn category_marker(
     category: &RenderMethodDefinitionCategory,
     kind: RenderMethodParameterType,
     chosen: i16,
@@ -984,6 +982,37 @@ mod tests {
 
     fn bitmap_option() -> RenderMethodOptionParameter {
         option_parameter("base_map", RenderMethodParameterType::Bitmap)
+    }
+
+    #[test]
+    fn an_empty_option_chain_still_builds_one_register_of_cbuffer() {
+        let ctx = super::super::cbuffer::DefaultEvalContext { eval_time: 0.0 };
+        let bytes = super::super::cbuffer::rebuild_cbuffer_bytes_with_optional_rmt2(&method(&[]), None, &[], &ctx);
+        assert_eq!(bytes.len(), 16);
+    }
+
+    #[test]
+    fn the_cbuffer_takes_the_rmsh_entry_of_the_parameters_own_type() {
+        let mut rmsh = method(&[]);
+        rmsh.parameters = vec![
+            RenderMethodParameter {
+                parameter_name: "tint".to_owned(),
+                parameter_type: Some(Enum::from_variant(RenderMethodParameterType::Int)),
+                int_parameter: 9,
+                real_parameter: 9.0,
+                ..Default::default()
+            },
+            RenderMethodParameter {
+                parameter_name: "tint".to_owned(),
+                parameter_type: Some(Enum::from_variant(RenderMethodParameterType::Real)),
+                real_parameter: 0.25,
+                ..Default::default()
+            },
+        ];
+        let ops = [option_parameter("tint", RenderMethodParameterType::Real)];
+        let ctx = super::super::cbuffer::DefaultEvalContext { eval_time: 0.0 };
+        let bytes = super::super::cbuffer::rebuild_cbuffer_bytes_with_optional_rmt2(&rmsh, None, &ops, &ctx);
+        assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0.25);
     }
 
     fn method(options: &[i16]) -> RenderMethod {

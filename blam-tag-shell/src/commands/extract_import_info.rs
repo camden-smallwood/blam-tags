@@ -31,8 +31,8 @@
 //! data-block definition for the compressed payload. Field name is
 //! literally `"zipped data"` with a space.
 
-use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -102,6 +102,29 @@ pub fn run(
         Some(root)
     };
 
+    // Two entries can sanitize to one file (the same source imported twice,
+    // or two drives once the drive is stripped). Refuse before writing
+    // anything rather than let the last one overwrite the first.
+    if let Some(root) = &dest_root {
+        let targets: Vec<(usize, PathBuf)> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, file)| {
+                let rel = contained_path(&entry_path(&file, idx)).ok()?;
+                Some((idx, root.join(rel)))
+            })
+            .collect();
+        let paths: Vec<PathBuf> = targets.iter().map(|(_, p)| p.clone()).collect();
+        if let Some((first, second)) = super::first_duplicate(&paths) {
+            anyhow::bail!(
+                "files [{}] and [{}] both extract to `{}`; nothing was written",
+                targets[first].0,
+                targets[second].0,
+                paths[second].display(),
+            );
+        }
+    }
+
     let mut total_compressed = 0u64;
     let mut total_decompressed = 0u64;
     let mut written = 0usize;
@@ -109,7 +132,7 @@ pub fn run(
     let mut refused = 0usize;
 
     for (idx, file) in files.iter().enumerate() {
-        let path = read_string(&file, "path").unwrap_or_else(|| format!("file_{idx}"));
+        let path = entry_path(&file, idx);
         let original_size = file
             .field("size")
             .and_then(|f| f.value())
@@ -204,6 +227,11 @@ pub fn run(
     Ok(())
 }
 
+/// The path a `files[]` entry names, or `file_<idx>` when it names none.
+fn entry_path(file: &blam_tags::TagStruct<'_>, idx: usize) -> String {
+    read_string(file, "path").unwrap_or_else(|| format!("file_{idx}"))
+}
+
 fn read_string(s: &blam_tags::TagStruct<'_>, name: &str) -> Option<String> {
     s.field(name).and_then(|f| f.value()).and_then(|v| match v {
         blam_tags::TagFieldData::String(s) | blam_tags::TagFieldData::LongString(s) => Some(s),
@@ -213,19 +241,18 @@ fn read_string(s: &blam_tags::TagStruct<'_>, name: &str) -> Option<String> {
 
 fn decompress_to(zipped: &[u8], target: &Path) -> Result<u64> {
     let mut decoder = ZlibDecoder::new(zipped);
-    let file = File::create(target)
-        .with_context(|| format!("create {}", target.display()))?;
-    let mut writer = BufWriter::new(file);
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = decoder.read(&mut buf)?;
-        if n == 0 {
-            break;
+    // A corrupt stream fails partway; the partial file is removed.
+    super::write_or_remove(target, |writer| {
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = decoder.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            total += n as u64;
         }
-        writer.write_all(&buf[..n])?;
-        total += n as u64;
-    }
-    writer.flush()?;
-    Ok(total)
+        Ok(total)
+    })
 }

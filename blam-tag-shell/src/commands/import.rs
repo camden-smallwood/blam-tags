@@ -56,7 +56,9 @@ impl Kind {
         if name.ends_with(".ass") {
             return Some(Self::Structure);
         }
-        for part in path.components() {
+        // The nearest folder decides, as tool does: `render\proj\collision\x.jms`
+        // is a collision model.
+        for part in path.parent()?.components().rev() {
             match part.as_os_str().to_string_lossy().to_ascii_lowercase().as_str() {
                 "render" => return Some(Self::Render),
                 "collision" => return Some(Self::Collision),
@@ -155,6 +157,9 @@ pub fn run(ctx: &CliContext, request: ImportRequest<'_>) -> Result<()> {
                 "JMS v{version}: {} meshes, {} regions, {} materials, {} nodes, PRT over {} vertices",
                 report.meshes, report.regions, report.materials, report.nodes, report.prt_vertices
             );
+            for warning in super::jms_to_render::report_warnings(&report) {
+                println!("  {warning}");
+            }
             tag
         }
         Kind::Collision => {
@@ -167,9 +172,12 @@ pub fn run(ctx: &CliContext, request: ImportRequest<'_>) -> Result<()> {
             )
             .map_err(|e| anyhow!("{}: {e}", src.display()))?;
             println!(
-                "JMS v{version}: {} regions, {} materials, {} surfaces dropped",
-                report.regions, report.materials, report.dropped_surfaces
+                "JMS v{version}: {} regions, {} materials",
+                report.regions, report.materials
             );
+            for warning in super::jms_to_collision::report_warnings(&report) {
+                println!("  {warning}");
+            }
             tag
         }
         Kind::Physics => {
@@ -185,8 +193,8 @@ pub fn run(ctx: &CliContext, request: ImportRequest<'_>) -> Result<()> {
                 "JMS v{version}: {} rigid bodies, {} materials, {} regions",
                 report.rigid_bodies, report.materials, report.regions
             );
-            for skipped in &report.skipped {
-                println!("  not written: {skipped}");
+            for warning in super::jms_to_physics::report_warnings(&report) {
+                println!("  {warning}");
             }
             tag
         }
@@ -207,4 +215,17 @@ pub fn run(ctx: &CliContext, request: ImportRequest<'_>) -> Result<()> {
         .with_context(|| format!("failed to write {}", out.display()))?;
     println!("wrote {} ({} bytes)", out.display(), bytes.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_a_jms_sits_in_decides_its_kind() {
+        let kind = Kind::of_path(Path::new("render/proj/collision/x.jms"));
+        assert!(kind == Some(Kind::Collision), "the nearest folder must win over an outer one");
+        assert!(Kind::of_path(Path::new("physics/x.jms")) == Some(Kind::Physics));
+        assert!(Kind::of_path(Path::new("level/x.ass")) == Some(Kind::Structure));
+    }
 }

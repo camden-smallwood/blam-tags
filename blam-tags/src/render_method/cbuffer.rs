@@ -49,6 +49,10 @@ use super::types::{
 };
 use crate::math::ArgbColor;
 
+// The rmsh's entry for a parameter matches on name and type both, as the
+// texture bake does; a same-named parameter of another type is not it.
+use super::bake::find_rmsh_override;
+
 /// One cbuffer slot mirroring `rmt2.float_constants[i]`.
 #[derive(Debug, Clone)]
 pub struct CbufferSlot {
@@ -60,14 +64,19 @@ pub struct CbufferSlot {
     /// parameter in the rmsh/rmop chain. Drives WGSL field naming
     /// (`<source_name>_xform` vs just `<source_name>`).
     pub is_xform: bool,
-    /// Byte offset within the cbuffer (`i * 16`).
+    /// Byte offset within the cbuffer: `i * 16` from
+    /// `resolve_pixel_user_cbuffer_at_time`, the routed register `* 16`
+    /// from the routing packers.
     pub byte_offset: u32,
     /// Resolved value as 4 f32s.
     pub value: [f32; 4],
 }
 
 /// The rmt2-aligned cbuffer for one material: slot table + pre-packed
-/// upload bytes. `slots[i]` and `bytes[i*16..(i+1)*16]` are 1:1.
+/// upload bytes. Each slot's bytes sit at its [`CbufferSlot::byte_offset`].
+/// Only `resolve_pixel_user_cbuffer_at_time` lays slots out 1:1 with
+/// registers; the routing packers push one slot per routing entry, in
+/// routing order, so slots can skip, reorder or repeat registers.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedCbuffer {
     pub slots: Vec<CbufferSlot>,
@@ -95,8 +104,9 @@ impl ResolvedCbuffer {
 /// `rmop_params` is the flat rmop chain parameter list, equivalent to
 /// `c_render_method_definition::build_parameter_list @ 0x826E31D8`.
 ///
-/// Names not found in either rmop chain or rmsh fall back to the
-/// extern/multiplier defaults (engine-bound at runtime).
+/// Names the rmop chain does not declare fall back to the
+/// extern/multiplier defaults (engine-bound at runtime), whatever the rmsh
+/// holds for them: the rmsh only overrides a parameter the chain declares.
 ///
 /// Animated parameters are evaluated at `eval_time = 0.0` — the static
 /// load-time bake. Use [`rebuild_cbuffer_bytes_at_time`] to re-evaluate
@@ -139,10 +149,9 @@ pub fn resolve_pixel_user_cbuffer_at_time(
 
     for (i, name) in names.iter().enumerate() {
         let op_param = rmop_params.iter().find(|p| p.parameter_name == *name);
-        let rmsh_param = rmsh.parameters.iter().find(|p| p.parameter_name == *name);
 
         let (value, is_xform) = match op_param {
-            Some(op) => compile_real_constant_at_time(op, rmsh_param, ctx),
+            Some(op) => compile_real_constant_at_time(op, find_rmsh_override(rmsh, op), ctx),
             None => (default_for_unknown(name), name_is_xform(name)),
         };
 
@@ -198,13 +207,11 @@ pub fn rebuild_cbuffer_bytes_with_optional_rmt2(
             // fallback (the `cbuffer_from_rmt2.unwrap_or_else(...)`
             // arm). Walks rmop_params source order, evaluates each
             // animated function via the supplied context.
-            let mut bytes = vec![0u8; rmop_params.len() * 16];
+            // At least one register, as the other builders: wgpu refuses a
+            // uniform buffer under 16 bytes.
+            let mut bytes = vec![0u8; (rmop_params.len() * 16).max(16)];
             for (i, op) in rmop_params.iter().enumerate() {
-                let rmsh_param = rmsh
-                    .parameters
-                    .iter()
-                    .find(|p| p.parameter_name == op.parameter_name);
-                let (value, _is_xform) = compile_real_constant_at_time(op, rmsh_param, ctx);
+                let (value, _is_xform) = compile_real_constant_at_time(op, find_rmsh_override(rmsh, op), ctx);
                 let off = i * 16;
                 for (c, v) in value.iter().enumerate() {
                     bytes[off + c * 4..off + c * 4 + 4].copy_from_slice(&v.to_le_bytes());
@@ -229,10 +236,10 @@ pub fn compile_real_constant(
     compile_real_constant_at_time(op_param, rmsh_param, &ctx)
 }
 
-/// Time-aware variant — animated functions evaluate at `eval_time`
-/// instead of 0, with cyclic-input handling per the function's
-/// `time_period_in_seconds` (input = (t mod period) / period when
-/// period > 0; raw t otherwise).
+/// Time-aware variant — animated functions evaluate at `ctx`'s time
+/// instead of 0. How each function's input is formed (time over its
+/// period, wrapped for every type but Periodic; `unique_id`; scenario
+/// interpolators; named inputs) is documented in `eval_value_at`.
 pub fn compile_real_constant_at_time(
     op_param: &RenderMethodOptionParameter,
     rmsh_param: Option<&RenderMethodParameter>,
@@ -386,11 +393,6 @@ fn name_is_multiplier(name: &str) -> bool {
         || name.starts_with("environment_map_specular_contribution")
 }
 
-/// Time-aware scalar eval — feeds the function input from
-/// `(time_period, eval_time)`. If `time_period > 0`, input is the
-/// normalized phase `(t mod period) / period` (cyclic). Otherwise the
-/// input is `eval_time` directly (engine path for non-cyclic
-/// time-driven params).
 /// Per-call evaluation context for animated render-method curves.
 ///
 /// Engine analog: `c_render_method_data::m_context_interface` (a
@@ -452,6 +454,17 @@ impl RenderMethodEvalContext for DefaultEvalContext {
     fn resolve_named(&self, _input_name: &str) -> f32 { 0.0 }
 }
 
+/// The time period an animated parameter runs with: the bake
+/// (`sub_140C4F690`) stores a period of about zero as 1, and the runtime
+/// divides by what was stored, sign and all, so the per-frame path does the
+/// same rather than dividing by a tiny period or ignoring a negative one.
+pub(crate) fn baked_time_period(period: f32) -> f32 {
+    if period.abs() < 0.0001 { 1.0 } else { period }
+}
+
+/// Time-aware scalar eval of one animated parameter's function: the
+/// input comes from the time base, `unique_id`, a scenario interpolator
+/// or a named context value, by the rules spelled out in the body.
 fn eval_value_at(
     f: &TagFunction,
     time_period: f32,
@@ -473,11 +486,7 @@ fn eval_value_at(
     //     (engine `v6` is never set on the time path).
     let (input, range) = match input_name {
         "" | "time" => {
-            let raw = if time_period > 0.0 {
-                ctx.eval_time() / time_period
-            } else {
-                ctx.eval_time()
-            };
+            let raw = ctx.eval_time() / baked_time_period(time_period);
             let input = if f.function_type() == FunctionType::Periodic {
                 raw
             } else {
@@ -489,7 +498,7 @@ fn eval_value_at(
         // then the same Periodic-vs-other fmod rule — staggers animation phase.
         "unique_id" => {
             let base = ctx.eval_time() + ctx.unique_id();
-            let raw = if time_period > 0.0 { base / time_period } else { base };
+            let raw = base / baked_time_period(time_period);
             let input = if f.function_type() == FunctionType::Periodic {
                 raw
             } else {
@@ -534,11 +543,7 @@ fn eval_color_at(
     }
     let (input, range) = match input_name {
         "" | "time" => {
-            let raw = if time_period > 0.0 {
-                ctx.eval_time() / time_period
-            } else {
-                ctx.eval_time()
-            };
+            let raw = ctx.eval_time() / baked_time_period(time_period);
             let input = if f.function_type() == FunctionType::Periodic {
                 raw
             } else {
@@ -550,7 +555,7 @@ fn eval_color_at(
         // then the same Periodic-vs-other fmod rule — staggers animation phase.
         "unique_id" => {
             let base = ctx.eval_time() + ctx.unique_id();
-            let raw = if time_period > 0.0 { base / time_period } else { base };
+            let raw = base / baked_time_period(time_period);
             let input = if f.function_type() == FunctionType::Periodic {
                 raw
             } else {
@@ -722,33 +727,39 @@ fn pack_cbuffer_at_time(
         ),
     };
 
-    // wgpu requires uniform buffers ≥ 16 bytes — clamp empty cbuffers.
-    let total_bytes = (parameters_size as u32 * 16).max(16);
-    let mut bytes = vec![0u8; total_bytes as usize];
-    let mut slots = Vec::new();
-
     let routing_range = routing_block.range();
     let routing_entries = rmt2
         .routing_info
         .get(routing_range)
         .unwrap_or(&[]);
 
+    // Halo 4 and H2A passes have no parameters-size fields (they read as 0),
+    // so there the buffer is sized to the highest register this pool routes
+    // rather than cutting every entry past register 0.
+    let parameters_size = if parameters_size == 0 {
+        routing_entries
+            .iter()
+            .filter(|e| (e.destination_index >> 8) as u8 == expected_pool)
+            .map(|e| (e.destination_index & 0xFF) + 1)
+            .max()
+            .unwrap_or(0)
+    } else {
+        parameters_size
+    };
+
+    // wgpu requires uniform buffers ≥ 16 bytes — clamp empty cbuffers.
+    let total_bytes = (u32::from(parameters_size) * 16).max(16);
+    let mut bytes = vec![0u8; total_bytes as usize];
+    let mut slots = Vec::new();
+
     for entry in routing_entries {
+        // The high byte names the constant pool the entry writes; one aimed
+        // at another pool (schema drift or damaged routing in the tag) has
+        // no slot in this cbuffer, so it is skipped rather than asserted on.
         let dest_high = (entry.destination_index >> 8) as u8;
-        debug_assert_eq!(
-            dest_high, expected_pool,
-            "cb13 {:?} routing dest_high should be 0x{:02X} (pool {}), got 0x{:02X} \
-             (source {}, dest 0x{:04X}) — likely schema-version drift or corrupted routing",
-            stage,
-            expected_pool,
-            match stage {
-                Stage::Pixel => "_ParametersPS",
-                Stage::Vertex => "_ParametersVS",
-            },
-            dest_high,
-            entry.source_index,
-            entry.destination_index,
-        );
+        if dest_high != expected_pool {
+            continue;
+        }
 
         let entry_idx = (entry.destination_index & 0xFF) as u32;
         let byte_offset = entry_idx * 16;
@@ -765,10 +776,9 @@ fn pack_cbuffer_at_time(
             None => continue,
         };
         let op_param = rmop_params.iter().find(|p| p.parameter_name == name);
-        let rmsh_param = rmsh.parameters.iter().find(|p| p.parameter_name == name);
 
         let (value, is_xform) = match op_param {
-            Some(op) => compile_real_constant_at_time(op, rmsh_param, ctx),
+            Some(op) => compile_real_constant_at_time(op, find_rmsh_override(rmsh, op), ctx),
             None => (default_for_unknown(&name), name_is_xform(&name)),
         };
 
@@ -839,6 +849,14 @@ mod input_tests {
         assert!(eval_value_at(&f, 1.0, "unique_id", "", &c0).abs() < 1e-5);
         let c1 = Ctx { t: 0.0, uid: 0.5, interp: [0.0; 4] };
         assert!((eval_value_at(&f, 1.0, "unique_id", "", &c1) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_near_zero_period_runs_at_one_second_as_the_bake_stores_it() {
+        let f = linear_identity();
+        let c = Ctx { t: 0.5, uid: 0.0, interp: [0.0; 4] };
+        assert!((eval_value_at(&f, 1e-5, "", "", &c) - 0.5).abs() < 1e-5);
+        assert!((eval_value_at(&f, 0.0, "time", "", &c) - 0.5).abs() < 1e-5);
     }
 
     #[test]

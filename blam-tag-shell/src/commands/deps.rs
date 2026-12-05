@@ -63,7 +63,9 @@ struct DepsVisitor<'a> {
 impl FieldVisitor for DepsVisitor<'_> {
     fn visit_leaf(&mut self, path: &str, _depth: usize, field: TagField<'_>) {
         let Some(TagFieldData::TagReference(r)) = field.value() else { return };
-        if r.group_tag_and_name.is_none() { return; }
+        // Unset: an MCC null, or a classic reference that keeps its group
+        // with an empty path. Neither names a dependency.
+        if r.group_tag_and_name.as_ref().is_none_or(|(_, path)| path.is_empty()) { return; }
         let mut rendered = String::new();
         write_tag_reference(
             self.ctx,

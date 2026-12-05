@@ -11,7 +11,6 @@
 
 mod common;
 
-use std::path::PathBuf;
 
 use blam_tags::TagFile;
 
@@ -57,7 +56,9 @@ fn source_matches_tag(tag: &TagFile, jms: &blam_tags::jms::JmsFile) -> bool {
             hi[a] = hi[a].max(c * s);
         }
     }
-    if !lo[0].is_finite() {
+    // No vertices leaves the bounds at their starting extremes, which are
+    // finite, so test for the empty source itself.
+    if jms.vertices.is_empty() {
         return false;
     }
     let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a])).max(1e-6);
@@ -265,13 +266,6 @@ fn what_prt_do_shipped_render_models_carry() {
 #[ignore = "compares against the shipped corpus; run with --ignored"]
 fn ambient_transfer_against_tools_own_values() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
-    let schema = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../definitions/halo3_mcc/render_model.json");
-    if !schema.exists() {
-        eprintln!("skipping: no render_model schema");
-        return;
-    }
-
     let deciles = |mut v: Vec<f32>| -> Vec<f32> {
         v.sort_by(f32::total_cmp);
         (0..=10).map(|i| v[(v.len() - 1) * i / 10]).collect()

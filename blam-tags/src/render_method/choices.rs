@@ -47,13 +47,19 @@ impl RenderMethodChoices {
     /// when a newer rmdf adds categories — defaults to option index 0,
     /// matching the runtime's `find_parameter` behavior. Categories with
     /// an empty name are skipped.
+    ///
+    /// A Reach shader's unset category (-1) takes its reference shader's
+    /// option, which this cannot see: run
+    /// [`RenderMethod::apply_reference_shader`] first, or an unset category
+    /// reports its first option (what [`RenderMethod::resolved_option`] gives
+    /// with no reference).
     pub fn resolve(rm: &RenderMethod, rmdf: &RenderMethodDefinition) -> Self {
         let mut choices = Vec::with_capacity(rmdf.categories.len());
         for (cat_idx, category) in rmdf.categories.iter().enumerate() {
             if category.category_name.is_empty() {
                 continue;
             }
-            let opt_idx = rm.options.get(cat_idx).copied().unwrap_or(0).max(0) as usize;
+            let opt_idx = rm.resolved_option(cat_idx, category.options.len(), None);
             let option_name = category
                 .options
                 .get(opt_idx)

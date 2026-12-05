@@ -3,9 +3,12 @@
 //!
 //! Every shipped `.render_model` carries its source JMS in the `info`
 //! stream, so this is a matched comparison. The strongest check is the
-//! **compression bounds**: they are the exact per-axis min/max of the
-//! source vertices scaled by 0.01 with V flipped, so agreement there
-//! means the scale, the flip and the welding all landed correctly.
+//! **compression bounds**: the position bounds are the exact per-axis
+//! min/max of the source vertices scaled by 0.01, so agreement there means
+//! the scale landed; the texcoord bounds are the min/max of the texture
+//! coordinates with V flipped, so agreement there means the flip landed.
+//! Neither moves when vertices weld, so the weld is checked by vertex
+//! count instead.
 
 mod common;
 
@@ -61,6 +64,15 @@ fn block_len(tag: &TagFile, name: &str) -> usize {
     tag.root().field_path(name).and_then(|f| f.as_block()).map(|b| b.len()).unwrap_or(0)
 }
 
+/// The four texcoord-bound floats: `(u min, u max)` then `(v min, v max)`.
+fn texcoord_bounds(tag: &TagFile) -> Option<[f32; 4]> {
+    let ci = tag.root().field_path("render geometry/compression info").and_then(|f| f.as_block())?;
+    let el = ci.element(0)?;
+    let u = el.read_point2d("texcoord bounds 0");
+    let v = el.read_point2d("texcoord bounds 1");
+    Some([u.x, u.y, v.x, v.y])
+}
+
 /// The six position-bound floats, read as the three `(min,max)` pairs
 /// they actually are.
 fn position_bounds(tag: &TagFile) -> Option<[f32; 6]> {
@@ -79,6 +91,7 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
     let opts = RenderOptions::default();
     let mut compared = 0usize;
     let (mut meshes_ok, mut regions_ok, mut nodes_ok, mut mats_ok, mut bounds_ok) = (0, 0, 0, 0, 0);
+    let mut uv_bounds_ok = 0usize;
     let mut refused: Vec<String> = Vec::new();
     let mut too_large = 0usize;
     let mut worst_bound = 0.0f32;
@@ -125,9 +138,9 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
                         weld_ok += 1;
                     }
                 }
-                // The bounds are the exact min/max of the source, so this
-                // is the check that the scale, the V flip and the weld
-                // all landed.
+                // The position bounds are the exact min/max of the source,
+                // so this is the check that the scale landed. Welding does
+                // not move them, and they hold no texture coordinates.
                 if let (Some(a), Some(b)) = (position_bounds(&tag), position_bounds(&built)) {
                     let mut worst = 0.0f32;
                     for k in 0..6 {
@@ -137,6 +150,13 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
                     if worst < 1e-4 {
                         bounds_ok += 1;
                     }
+                }
+                // The texcoord bounds are where a missing or doubled V flip
+                // shows.
+                if let (Some(a), Some(b)) = (texcoord_bounds(&tag), texcoord_bounds(&built))
+                    && (0..4).all(|k| (a[k] - b[k]).abs() < 1e-4)
+                {
+                    uv_bounds_ok += 1;
                 }
                 // It must survive a write and re-read.
                 let bytes = built.write_to_bytes().expect("serialize");
@@ -183,11 +203,13 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
         eprintln!("  node count matches:     {nodes_ok}/{compared} ({:.0}%)", pc(nodes_ok));
         eprintln!("  material count matches: {mats_ok}/{compared} ({:.0}%)", pc(mats_ok));
         eprintln!("  position bounds match:  {bounds_ok}/{compared} ({:.0}%)", pc(bounds_ok));
+        eprintln!("  texcoord bounds match:  {uv_bounds_ok}/{compared} ({:.0}%)", pc(uv_bounds_ok));
         eprintln!("  worst bound error: {worst_bound:.8}");
     }
     if weld_compared > 0 {
         eprintln!(
-            "  welded vertices vs tool: {weld_ok}/{weld_compared} within 2%               (mean {:.3}x, best {:.3}x, worst {:.3}x)",
+            "  welded vertices vs tool: {weld_ok}/{weld_compared} within 2% \
+             (mean {:.3}x, best {:.3}x, worst {:.3}x)",
             weld_ratio_sum / weld_compared as f64,
             weld_ratio_best,
             weld_ratio_worst
@@ -211,6 +233,18 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
     assert!(
         bounds_ok * 10 >= compared * 9,
         "compression bounds should match on almost every model: {bounds_ok}/{compared}"
+    );
+    assert!(
+        uv_bounds_ok * 10 >= compared * 9,
+        "texcoord bounds should match on almost every model: {uv_bounds_ok}/{compared}"
+    );
+    // The bars above are over what was rebuilt, so a split-budget regression
+    // that refused most models as too large would otherwise pass on the few
+    // left. A refusal is allowed for at most one model in ten.
+    assert!(
+        too_large * 10 <= compared + too_large,
+        "{too_large} of {} models were refused as too large for one mesh",
+        compared + too_large
     );
 }
 
@@ -441,7 +475,8 @@ fn indices_against_tools_own_output() {
     }
 
     println!(
-        "compared {compared} render_models against their own source          ({refused} refused, {stale} skipped as the tag does not match its own info stream)"
+        "compared {compared} render_models against their own source \
+         ({refused} refused, {stale} skipped as the tag does not match its own info stream)"
     );
     if compared == 0 {
         return;
@@ -492,7 +527,8 @@ fn indices_against_tools_own_output() {
         let t = tool_per_tri[tool_per_tri.len() / 2];
         println!("  indices per source triangle: this {m:.3}, tool {t:.3}");
         println!(
-            "  so one section holds about {:.0} triangles here against tool's {:.0}              on the 65535-index budget",
+            "  so one section holds about {:.0} triangles here against tool's {:.0} \
+             on the 65535-index budget",
             65_535.0 / m,
             65_535.0 / t
         );
@@ -510,6 +546,23 @@ fn indices_against_tools_own_output() {
     for (r, theirs, name) in ratios.iter().take(5) {
         println!("    {r:.3}x  (tool {theirs} indices)  {name}");
     }
+}
+
+/// The weld configuration the importer really runs for `jms`:
+/// `import_render_model`'s precise tolerance plus the coarse one, which
+/// scales with the model. Measuring from `precise()` alone measures a
+/// welder nobody runs.
+fn tol_for(jms: &JmsFile) -> WeldTolerances {
+    let s = blam_tags::render_import::JMS_TO_WORLD;
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for v in &jms.vertices {
+        for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
+            lo[a] = lo[a].min(c * s);
+            hi[a] = hi[a].max(c * s);
+        }
+    }
+    let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a]));
+    WeldTolerances::for_render_model(extent)
 }
 
 /// Does a tag's `info` stream JMS describe the geometry that built it?
@@ -538,7 +591,9 @@ fn source_matches_tag(tag: &TagFile, jms: &JmsFile) -> bool {
             hi[a] = hi[a].max(c * s);
         }
     }
-    if !lo[0].is_finite() {
+    // No vertices leaves the bounds at their starting extremes, which are
+    // finite, so test for the empty source itself.
+    if jms.vertices.is_empty() {
         return false;
     }
     // A true match lands at 1e-8 or below; a stale source is orders out.
@@ -579,6 +634,11 @@ fn what_splits_vertices_tool_keeps() {
         let Some(&(_, tool_verts)) = wanted.iter().find(|(w, _)| *w == name) else { continue };
         let Ok(tag) = TagFile::read(&path) else { continue };
         let Some(jms) = source_jms(&tag) else { continue };
+        // A stale source welds to a count that says nothing about tool.
+        if !source_matches_tag(&tag, &jms) {
+            println!("{name}: skipped, the info stream is not the geometry that built it");
+            continue;
+        }
 
         let scale = blam_tags::render_import::JMS_TO_WORLD;
         let source: Vec<WeldVertex> = jms
@@ -622,7 +682,7 @@ fn what_splits_vertices_tool_keeps() {
                 .unwrap_or(0)
         };
 
-        let base = WeldTolerances::precise();
+        let base = tol_for(&jms);
         let count = |t: WeldTolerances| weld(&source, &t).vertices.len();
 
         let both = count(base);
@@ -682,8 +742,9 @@ fn what_splits_vertices_tool_keeps() {
 fn fit_weld_tolerances_against_tool() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
 
-    // (source vertices, tool's vertex count, name)
-    let mut cases: Vec<(Vec<WeldVertex>, usize, String)> = Vec::new();
+    // (source vertices, tool's vertex count, name, the importer's own
+    // tolerances for that model)
+    let mut cases: Vec<(Vec<WeldVertex>, usize, String, WeldTolerances)> = Vec::new();
     for path in common::walk(&kit.tags(), "render_model").iter().take(400) {
         let Ok(tag) = TagFile::read(path) else { continue };
         let root = tag.root();
@@ -712,6 +773,10 @@ fn fit_weld_tolerances_against_tool() {
             continue;
         }
         let Some(jms) = source_jms(&tag) else { continue };
+        // A stale source welds to a count that says nothing about tool.
+        if !source_matches_tag(&tag, &jms) {
+            continue;
+        }
 
         let scale = blam_tags::render_import::JMS_TO_WORLD;
         let source: Vec<WeldVertex> = jms
@@ -736,7 +801,7 @@ fn fit_weld_tolerances_against_tool() {
         if source.is_empty() {
             continue;
         }
-        cases.push((source, theirs, path.file_name().unwrap().to_string_lossy().into_owned()));
+        cases.push((source, theirs, path.file_name().unwrap().to_string_lossy().into_owned(), tol_for(&jms)));
     }
 
     println!("fitting against {} single-mesh single-part models", cases.len());
@@ -744,19 +809,16 @@ fn fit_weld_tolerances_against_tool() {
         return;
     }
 
-    let base = WeldTolerances::precise();
     println!("{:>8} {:>10}   {:>8} {:>8} {:>8}", "normal", "texcoord", "median", "within2%", "mean");
     let mut best: Option<(f64, f32, f32)> = None;
     for &deg in &[0.5f32, 1.0, 2.0, 5.0, 10.0, 20.0, 45.0, 89.0, 180.0] {
         for &tc in &[0.000488281f32, 0.0009765625, 0.001953125] {
-            let tol = WeldTolerances {
-                normal_degrees: deg,
-                texcoord: [tc, tc, 0.0, 0.0],
-                ..base
-            };
             let mut ratios: Vec<f64> = cases
                 .iter()
-                .map(|(src, theirs, _)| weld(src, &tol).vertices.len() as f64 / *theirs as f64)
+                .map(|(src, theirs, _, base)| {
+                    let tol = WeldTolerances { normal_degrees: deg, texcoord: [tc, tc, 0.0, 0.0], ..*base };
+                    weld(src, &tol).vertices.len() as f64 / *theirs as f64
+                })
                 .collect();
             ratios.sort_unstable_by(f64::total_cmp);
             let median = ratios[ratios.len() / 2];
@@ -908,23 +970,6 @@ fn does_tool_split_on_tangents_or_colour() {
             .collect()
     };
 
-    // The real configuration: `import_render_model`'s precise tolerance
-    // plus the coarse one, which scales with the model, and the second
-    // pass per section. Using `precise()` here measured a welder nobody
-    // runs.
-    let tol_for = |jms: &JmsFile| -> WeldTolerances {
-        let s = blam_tags::render_import::JMS_TO_WORLD;
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for v in &jms.vertices {
-            for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
-                lo[a] = lo[a].min(c * s);
-                hi[a] = hi[a].max(c * s);
-            }
-        }
-        let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a]));
-        WeldTolerances::for_render_model(extent)
-    };
-    let tol = WeldTolerances::precise();
     for (label, extra) in
         [("baseline", 0u8), ("+ tangent", 1), ("+ binormal", 2), ("+ colour", 3)]
     {
@@ -969,7 +1014,7 @@ fn does_tool_split_on_tangents_or_colour() {
     let mut rows: Vec<(f64, usize, usize, usize, String)> = cases
         .iter()
         .map(|(jms, theirs, name)| {
-            let mine = weld(&build(jms, 0), &tol).vertices.len();
+            let mine = weld(&build(jms, 0), &tol_for(jms)).vertices.len();
             (mine as f64 / *theirs as f64, mine, *theirs, jms.triangles.len(), name.clone())
         })
         .collect();
@@ -979,13 +1024,6 @@ fn does_tool_split_on_tangents_or_colour() {
         println!("    {r:.3}  {mine:>6} v {theirs:>6}  {tris:>6} tris  {name}");
     }
 
-    // A median hides what a tolerance does to any one model. Sweep the
-    // ones furthest from tool on their own.
-    // Positions are welded in world units here, after the 0.01 scale, so
-    // the 1/32768 constant read off the binary is a hundred times looser
-    // in real terms than the same number applied to the JMS's inches.
-    // If tool welds before scaling, its effective tolerance is 3.05e-7 of
-    // a world unit and it keeps far more points than this does.
     // How many texture coordinate sets does the parser actually hand the
     // welder? Every channel is compared, so a set that never arrives is a
     // criterion that never splits, and this would merge vertices tool
@@ -1000,6 +1038,15 @@ fn does_tool_split_on_tangents_or_colour() {
         println!("    {:<44} [{theirs}]  {hist:?}", name);
     }
 
+    // A median hides what a tolerance does to any one model. Sweep the
+    // ones furthest from tool on their own, each from the configuration
+    // the importer really runs for that model.
+    //
+    // Positions are welded in world units here, after the 0.01 scale, so
+    // the 1/32768 constant read off the binary is a hundred times looser
+    // in real terms than the same number applied to the JMS's inches.
+    // If tool welds before scaling, its effective tolerance is 3.05e-7 of
+    // a world unit and it keeps far more points than this does.
     println!("  position tolerance, per model (tool's count in brackets):");
     let positions = [3.05e-7f32, 3.05e-6, 3.05e-5, 9.77e-4];
     print!("    {:<44}", "model [tool]");
@@ -1011,7 +1058,7 @@ fn does_tool_split_on_tangents_or_colour() {
         let Some((jms, _, _)) = cases.iter().find(|(_, _, nm)| nm == name) else { continue };
         print!("    {:<44}", format!("{name} [{theirs}]"));
         for pos in positions {
-            let t = WeldTolerances { position: pos, ..tol };
+            let t = WeldTolerances { position: pos, ..tol_for(jms) };
             print!(" {:>10}", weld(&build(jms, 0), &t).vertices.len());
         }
         println!();
@@ -1028,7 +1075,7 @@ fn does_tool_split_on_tangents_or_colour() {
         let Some((jms, _, _)) = cases.iter().find(|(_, _, nm)| nm == name) else { continue };
         print!("    {:<44}", format!("{name} [{theirs}]"));
         for d in degrees {
-            let t = WeldTolerances { normal_degrees: d, ..tol };
+            let t = WeldTolerances { normal_degrees: d, ..tol_for(jms) };
             print!(" {:>8}", weld(&build(jms, 0), &t).vertices.len());
         }
         println!();

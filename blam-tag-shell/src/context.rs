@@ -35,8 +35,8 @@ pub struct CliContext {
     /// in that mode read commands work using each tag's embedded
     /// `blay` schema and tag-reference rendering falls back to raw
     /// 4-byte group tags; write/create commands that need an external
-    /// JSON schema (`new`, `add-want`, `add-info`, `add-assd`,
-    /// `rebuild-dependencies`) error out asking for `--game`.
+    /// JSON schema (`new`, `import`, `jms-to-*`, the stream commands)
+    /// error out asking for `--game`.
     pub game: Option<String>,
     /// group_tag ↔ group-name index loaded from
     /// `definitions/<game>/_meta.json`. Empty default when no
@@ -158,7 +158,9 @@ impl CliContext {
             });
         }
 
-        TagFile::read(path).map_err(|e| anyhow::anyhow!("failed to load tag file: {e}"))
+        // The bytes are already read; reading the file again costs a second
+        // pass over a large tag and could see a different file.
+        TagFile::read_from_bytes(&bytes).map_err(|e| anyhow::anyhow!("failed to load tag file: {e}"))
     }
 
     /// Split a `--cache`-mode tag path like

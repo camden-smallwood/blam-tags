@@ -479,9 +479,11 @@ fn every_parent_chain_resolves() {
                 }
                 current = parents[&parent].clone();
             }
-            // The engine walks at most 32 ancestors.
-            if seen.len() > 32 {
-                problems.push(format!("{game} {tag}: chain is {} long", seen.len()));
+            // The engine walks at most 32 ancestors. `seen` holds the group
+            // itself as well, so the ancestors are one fewer.
+            let ancestors = seen.len() - 1;
+            if ancestors > 32 {
+                problems.push(format!("{game} {tag}: {ancestors} ancestors, over the 32 the engine walks"));
             }
         }
     }
@@ -624,12 +626,25 @@ fn struct_sizes_add_up() {
             }
         }
         // A struct or array is resolved within its own group first, then
-        // anywhere in the game (a child names its ancestors' definitions).
-        let by_bare_name = |map: &BTreeMap<String, Value>, group: &str, bare: &str| -> Option<Value> {
-            map.get(&format!("{group}/{bare}"))
-                .or_else(|| map.iter().find(|(key, _)| key.split_once('/').unwrap().1 == bare).map(|(_, v)| v))
-                .cloned()
+        // anywhere in the game (a child names its ancestors' definitions):
+        // the first group in name order that has it, indexed once per game
+        // rather than scanned for on every lookup.
+        let first_by_bare = |map: &BTreeMap<String, Value>| -> BTreeMap<String, String> {
+            let mut index = BTreeMap::new();
+            for key in map.keys() {
+                index.entry(key.split_once('/').unwrap().1.to_owned()).or_insert_with(|| key.clone());
+            }
+            index
         };
+        let (struct_index, array_index) = (first_by_bare(&structs), first_by_bare(&arrays));
+        fn by_bare_name<'m>(
+            map: &'m BTreeMap<String, Value>,
+            index: &BTreeMap<String, String>,
+            group: &str,
+            bare: &str,
+        ) -> Option<&'m Value> {
+            map.get(&format!("{group}/{bare}")).or_else(|| map.get(index.get(bare)?))
+        }
         for (key, body) in &structs {
             let (group, struct_name) = key.split_once('/').unwrap();
             let declared = body["size"].as_u64().unwrap();
@@ -639,11 +654,12 @@ fn struct_sizes_add_up() {
                 let ty = field["type"].as_str().unwrap();
                 let definition = &field["definition"];
                 sum += match ty {
-                    "struct" => by_bare_name(&structs, group, definition.as_str().unwrap())
+                    "struct" => by_bare_name(&structs, &struct_index, group, definition.as_str().unwrap())
                         .map_or(0, |s| s["size"].as_u64().unwrap()),
                     "array" => {
-                        let array = by_bare_name(&arrays, group, definition.as_str().unwrap()).unwrap();
-                        let element = by_bare_name(&structs, group, array["struct"].as_str().unwrap()).unwrap();
+                        let array = by_bare_name(&arrays, &array_index, group, definition.as_str().unwrap()).unwrap();
+                        let element =
+                            by_bare_name(&structs, &struct_index, group, array["struct"].as_str().unwrap()).unwrap();
                         array["count"].as_u64().unwrap() * element["size"].as_u64().unwrap()
                     }
                     "pad" | "skip" => definition.as_u64().unwrap(),

@@ -11,10 +11,7 @@ use blam_tags::layout::TagLayout;
 
 #[test]
 fn a_gbxmodel_jms_keeps_its_markers_in_the_jms_convention() {
-    let Some(kit) = common::kit("BLAM_TEST_HCEEK") else {
-        eprintln!("skipping: BLAM_TEST_HCEEK is not set");
-        return;
-    };
+    let Some(kit) = common::kit("BLAM_TEST_HCEEK") else { return };
     let bytes = std::fs::read(kit.tags().join("characters/cyborg/cyborg.gbxmodel")).unwrap();
     let layout = TagLayout::from_json(common::definitions("haloce_mcc").join("gbxmodel.json")).unwrap();
     let tag = read_classic_tag_file(&bytes, layout).unwrap();
@@ -27,16 +24,17 @@ fn a_gbxmodel_jms_keeps_its_markers_in_the_jms_convention() {
     // The tag's own value, to tell the convention from a copy.
     let root = tag.root();
     let regions = root.field("regions").and_then(|field| field.as_block()).unwrap();
-    let stored = (0..regions.len())
+    let stored = regions
+        .iter()
         .flat_map(|region| {
-            let region = regions.element(region).unwrap();
             let permutations = region.field("permutations").and_then(|f| f.as_block()).unwrap();
-            let markers = (0..permutations.len()).flat_map(|permutation| {
-                let permutation = permutations.element(permutation).unwrap();
-                let block = permutation.field("markers").and_then(|f| f.as_block()).unwrap();
-                (0..block.len()).map(|marker| block.element(marker).unwrap()).collect::<Vec<_>>()
-            });
-            markers.collect::<Vec<_>>()
+            permutations
+                .iter()
+                .flat_map(|permutation| {
+                    let block = permutation.field("markers").and_then(|f| f.as_block()).unwrap();
+                    block.iter().collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
         })
         .find(|marker| marker.read_string("name").as_deref() == Some("left hand"))
         .unwrap();

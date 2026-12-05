@@ -16,8 +16,8 @@
 //!    caller resolves it at draw time via [`ExternResolver`].
 //! 2. Otherwise, look up the parameter by name in `rmsh.parameters`:
 //!    - If present and animated, evaluate the function at `(0, 0)`
-//!      (the static-resolve case; renderers that animate call
-//!      [`ResolvedRenderMethod::resolve_with_time`] instead).
+//!      (the static-resolve case; renderers that animate evaluate the
+//!      parameter's function themselves each frame).
 //!    - If present and static, take the inline `real_parameter` /
 //!      `bitmap_path`.
 //!    - If absent, fall back to the rmop's default.
@@ -94,16 +94,17 @@ pub struct BitmapBinding {
     /// Index into the bitmap tag's images block.
     pub bitmap_index: i16,
     pub filter_mode: BitmapFilterMode,
-    /// Unified address mode — when the rmsh parameter is present, this
-    /// is its `bitmap_address_mode` field; otherwise the rmop's
-    /// `default_address_mode`. Per-axis overrides (`bitmap_address_mode_x` /
-    /// `_y`) are surfaced separately as `address_mode_x` / `address_mode_y`.
+    /// Unified address mode — the rmsh parameter's `bitmap_address_mode`
+    /// only when it sets `bitmap_flags` bit `0x02` and names a bitmap;
+    /// otherwise the rmop's `default_address_mode`. Per-axis overrides
+    /// (`bitmap_address_mode_x` / `_y`) are surfaced separately as
+    /// `address_mode_x` / `address_mode_y`.
     pub address_mode: BitmapAddressMode,
-    /// Per-axis U/X address mode. Falls back to `address_mode` when the
-    /// rmsh parameter doesn't author a per-axis override.
+    /// Per-axis U/X address mode, as the texture bake works it out: the
+    /// rmsh's sampler fields count only when its parameter names a bitmap
+    /// (see `bake_texture`); otherwise the rmop default.
     pub address_mode_x: BitmapAddressMode,
-    /// Per-axis V/Y address mode. Falls back to `address_mode` when the
-    /// rmsh parameter doesn't author a per-axis override.
+    /// Per-axis V/Y address mode, gated like [`Self::address_mode_x`].
     pub address_mode_y: BitmapAddressMode,
     /// A render target to bind ahead of `bitmap_path`, when one is live.
     pub extern_texture_mode: Option<RenderMethodBitmapExternMode>,
@@ -167,24 +168,10 @@ impl ResolvedRenderMethod {
     pub fn resolve(
         rm: &RenderMethod,
         rmdf: &RenderMethodDefinition,
-        load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
-    ) -> Self {
-        Self::resolve_with_time(rm, rmdf, 0.0, load_rmop)
-    }
-
-    /// Time-aware resolve — evaluates animated functions at
-    /// `(input, range) = (time_seconds, time_seconds)`. Color
-    /// gradients still return a stub-white from
-    /// [`crate::tag_function::TagFunction::evaluate_color`] until that path is implemented.
-    pub fn resolve_with_time(
-        rm: &RenderMethod,
-        rmdf: &RenderMethodDefinition,
-        time_seconds: f32,
         mut load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
     ) -> Self {
         let mut parameters = Vec::new();
         let mut seen = BTreeMap::<String, ()>::new();
-        let _ = time_seconds;
 
         // First declaration wins, as the engine's linear scan does.
         for op_param in &build_rmop_chain(rm, rmdf, &mut load_rmop) {
@@ -256,13 +243,13 @@ fn resolve_one(rm: &RenderMethod, op_param: &RenderMethodOptionParameter) -> Res
             let (slot, _) = compile_real_constant(op_param, rm_param);
             ResolvedValue::Real(slot[0])
         }
+        // Read the integer itself, as the int-constant bake does: a trip
+        // through the f32 cbuffer lane drops low bits above 2^24.
         RenderMethodParameterType::Int => {
-            let (slot, _) = compile_real_constant(op_param, rm_param);
-            ResolvedValue::Int(slot[0] as i32)
+            ResolvedValue::Int(rm_param.map_or(op_param.default_int_bool_value, |p| p.int_parameter))
         }
         RenderMethodParameterType::Bool => {
-            let (slot, _) = compile_real_constant(op_param, rm_param);
-            ResolvedValue::Bool(slot[0] != 0.0)
+            ResolvedValue::Bool(rm_param.map_or(op_param.default_int_bool_value, |p| p.int_parameter) != 0)
         }
     };
 
@@ -295,3 +282,52 @@ fn resolve_bitmap(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::bake::category_marker;
+    use super::super::types::RenderMethodDefinitionCategory;
+    use crate::typed_enums::Enum;
+
+    #[test]
+    fn a_large_int_parameter_resolves_exactly() {
+        let category = RenderMethodDefinitionCategory {
+            category_name: "count".to_owned(),
+            vertex_function: String::new(),
+            pixel_function: String::new(),
+            options: Vec::new(),
+        };
+        let op = RenderMethodOptionParameter {
+            flags: 0,
+            ..category_marker(&category, RenderMethodParameterType::Int, 0)
+        };
+        let rm = RenderMethod {
+            definition_path: String::new(),
+            version: 9,
+            reference: None,
+            is_template: false,
+            locked_options: 0,
+            locked_parameters: Vec::new(),
+            options: Vec::new(),
+            parameters: vec![RenderMethodParameter {
+                parameter_name: "count".to_owned(),
+                parameter_type: Some(Enum::from_variant(RenderMethodParameterType::Int)),
+                int_parameter: 16_777_217,
+                ..Default::default()
+            }],
+            postprocess_definition: None,
+            flags: Default::default(),
+            sort_layer: Default::default(),
+            runtime_flags: Default::default(),
+            custom_fog_setting_index: 0,
+            prediction_atom_index: 0,
+            group_tag: 0,
+            class: Default::default(),
+            material_names: Vec::new(),
+        };
+        match resolve_one(&rm, &op).source {
+            ParameterSource::Inline(ResolvedValue::Int(value)) => assert_eq!(value, 16_777_217),
+            other => panic!("expected an inline int, got {other:?}"),
+        }
+    }
+}

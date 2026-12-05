@@ -60,7 +60,7 @@ fn we_rebuild_shipped_physics_models_from_their_own_source() {
 
     let opts = PhysicsOptions::default();
     let mut compared = 0usize;
-    let mut mopp_refused = 0usize;
+    let mut bodies_without_mopp = 0usize;
     let mut other_refused: Vec<String> = Vec::new();
     let (mut bodies_ok, mut mats_ok, mut regions_ok, mut shapes_ok) = (0, 0, 0, 0);
     let mut rows: Vec<String> = Vec::new();
@@ -118,7 +118,7 @@ fn we_rebuild_shipped_physics_models_from_their_own_source() {
                         got_shapes, want_shapes
                     ));
                 }
-                mopp_refused += report.bodies_without_mopp;
+                bodies_without_mopp += report.bodies_without_mopp;
             }
             Err(e) => other_refused.push(format!(
                 "{}: {e}",
@@ -128,7 +128,7 @@ fn we_rebuild_shipped_physics_models_from_their_own_source() {
     }
 
     eprintln!("rebuilt {compared} physics_models from their own source");
-    eprintln!("  bodies shipping a list with no MOPP (tool would compile one): {mopp_refused}");
+    eprintln!("  bodies shipping a list with no MOPP (tool would compile one): {bodies_without_mopp}");
     eprintln!("  refused for other reasons: {}", other_refused.len());
     for r in other_refused.iter().take(8) {
         eprintln!("    {r}");
@@ -145,11 +145,12 @@ fn we_rebuild_shipped_physics_models_from_their_own_source() {
     }
 
     assert!(compared > 0, "nothing was rebuilt — the harness is broken, not the writer");
-    // A failure that is not "needs a MOPP" means the writer hit something
-    // it did not understand, which is a defect rather than a limitation.
+    // A body without a MOPP is reported, not refused, so every refusal
+    // means the writer hit something it did not understand: a defect
+    // rather than a limitation.
     assert!(
         other_refused.is_empty(),
-        "{} models failed for reasons other than MOPP:\n{}",
+        "{} models were refused:\n{}",
         other_refused.len(),
         other_refused.iter().take(5).cloned().collect::<Vec<_>>().join("\n")
     );
@@ -221,6 +222,8 @@ fn shape_positions_match_the_shipped_tag() {
     let mut matched = 0usize;
     let mut worst = 0.0f32;
     let mut examples: Vec<String> = Vec::new();
+    // Models whose sphere counts differ, so their positions cannot be paired.
+    let mut count_mismatch = 0usize;
 
     for tag_path in common::walk(&kit.tags(), "physics_model").iter().take(150) {
         let Ok(tag) = TagFile::read(tag_path) else { continue };
@@ -235,6 +238,7 @@ fn shape_positions_match_the_shipped_tag() {
         };
         let got = sphere_positions(&built);
         if got.len() != want.len() {
+            count_mismatch += 1;
             continue;
         }
         checked += 1;
@@ -256,6 +260,7 @@ fn shape_positions_match_the_shipped_tag() {
     }
 
     eprintln!("sphere positions checked on {checked} models, {matched} match within 1e-4");
+    eprintln!("{count_mismatch} models skipped: their sphere counts differ");
     eprintln!("worst axis error across all: {worst:.8}");
     for e in &examples {
         eprintln!("  {e}");

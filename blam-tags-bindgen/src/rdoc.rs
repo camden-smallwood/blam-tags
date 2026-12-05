@@ -104,11 +104,7 @@ impl Crate {
         let mut out: Vec<String> = items
             .iter()
             .filter_map(|id| {
-                let id = match id {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                let item = self.item(&id)?;
+                let item = self.item(&id_key(id)?)?;
                 (Self::kind(item) == Some("module") && Self::is_public(item))
                     .then(|| Self::name(item).map(str::to_string))
                     .flatten()
@@ -135,9 +131,14 @@ impl Crate {
 
     /// All `impl` blocks in the crate, paired with the id of the type they
     /// are implemented *for*.
+    /// Each type's impls are in id order, numerically: the index is a hash
+    /// map, and a type with several impls must emit its methods in the same
+    /// order every run or the regenerate-and-diff check flakes.
     pub fn impls_by_type(&self) -> HashMap<String, Vec<&Value>> {
+        let mut found: Vec<(&String, &Value)> = self.index.iter().collect();
+        found.sort_by(|(a, _), (b, _)| (a.len(), a.as_str()).cmp(&(b.len(), b.as_str())));
         let mut out: HashMap<String, Vec<&Value>> = HashMap::new();
-        for item in self.index.values() {
+        for (_, item) in found {
             if Self::kind(item) != Some("impl") {
                 continue;
             }
@@ -146,12 +147,24 @@ impl Crate {
                 .get("for")
                 .and_then(|f| f.get("resolved_path"))
                 .and_then(|r| r.get("id"))
+                .and_then(id_key)
             else {
                 continue;
             };
-            out.entry(id.to_string()).or_default().push(item);
+            out.entry(id).or_default().push(item);
         }
         out
+    }
+}
+
+/// An item id as the index keys it. Rustdoc has written ids as JSON numbers
+/// and as strings in different format versions; `Value::to_string` would
+/// quote a string id and every lookup would silently miss.
+pub fn id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
     }
 }
 
@@ -171,7 +184,7 @@ pub fn impl_members<'a>(
     };
     items
         .iter()
-        .filter_map(|id| krate.item(&id.to_string()))
+        .filter_map(|id| krate.item(&id_key(id)?))
         .filter(|it| Crate::kind(it) == Some(want) && Crate::is_public(it))
         .collect()
 }

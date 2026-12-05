@@ -6,9 +6,7 @@
 //! captured from TagTool's `exportcommands` dump of the same shader as
 //! it appears in a cache-compiled map (i.e. what tool.exe wrote).
 //!
-//! See `reference_tag_to_bake_render_method_2026_05_23.md` and
-//! `reference_tool_exe_bake_vs_tagtool_2026_05_23.md` for the engine
-//! anchors driving each assertion.
+//! The engine anchors behind each assertion are noted beside it.
 //!
 //! Tests are gated on the H3 MCC tag tree existing on disk — they skip
 //! gracefully when run on a machine without the asset corpus.
@@ -42,9 +40,14 @@ fn resolve_rmop_path(tags_root: &Path, tag_relative: &str) -> PathBuf {
 fn load_rmop(tags_root: &Path, tag_relative: &str) -> Option<RenderMethodOption> {
     let p = resolve_rmop_path(tags_root, tag_relative);
     if !p.exists() {
+        // An option the kit does not ship bakes from the fallbacks, which
+        // is what tool does; said aloud so a moved kit shows.
+        eprintln!("no render method option at {}", p.display());
         return None;
     }
-    RenderMethodOption::from_tag(&load_tag(&p)).ok()
+    // A parse failure is a regression, not a missing option: baking past
+    // it would compare against the hardcoded fallbacks.
+    Some(RenderMethodOption::from_tag(&load_tag(&p)).unwrap_or_else(|e| panic!("{}: {e:?}", p.display())))
 }
 
 #[test]
@@ -571,7 +574,6 @@ fn assault_rifle_bake_matches_tagtool() {
     assert!((st[1] - 0.541_176_5).abs() < 1e-5, "specular_tint G");
     assert!((st[2] - 0.4941_1768).abs() < 1e-5, "specular_tint B");
     assert_eq!(st[3], 1.0,                       "specular_tint alpha=1 (Color)");
-    // self_illum_color = (0, 1, 0, 1) — green.
     assert_eq!(pp.real_constants[21], [3.0, 3.0, 3.0, 3.0], "self_illum_intensity=3");
 
     // queryable_properties — tagtool: [-1, 0, -1, -1, 2, -1, -1, -1]

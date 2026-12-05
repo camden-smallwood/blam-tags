@@ -9,7 +9,7 @@
 //! XMA2 / xWMA (`0x0165`/`0x0166`) do not appear in the MCC repackage, so they
 //! are reported as unsupported rather than decoded.
 
-use super::super::vorbis::{decode_ogg_vorbis, DecodedPcm};
+use super::super::vorbis::{decode_ogg_vorbis, trim_to_granule, DecodedPcm};
 use super::ww_vorbis::WwiseVorbis;
 
 fn rd_u16(b: &[u8], o: usize) -> u16 {
@@ -69,6 +69,11 @@ pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
     }
     let codec = rd_u16(fmt, 0);
     let channels = rd_u16(fmt, 2) as u32;
+    // The rebuilt Vorbis identification header stores the count in a byte,
+    // and the setup rebuild takes `ilog(channels - 1)`.
+    if channels == 0 || channels > 255 {
+        return Err(format!("unsupported channel count {channels}"));
+    }
     let sample_rate = rd_u32(fmt, 4);
     let avg_bytes_per_second = rd_u32(fmt, 8);
 
@@ -105,7 +110,13 @@ pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
                 mod_packets,
             }
             .to_ogg()?;
-            decode_ogg_vorbis(&rebuilt)
+            let mut pcm = decode_ogg_vorbis(&rebuilt)?;
+            // The rebuilt pages carry no granule, so the last packet's padding
+            // survives the decode; the vorb block's sample count (ww2ogg's
+            // `_sample_count`) is the stream's true length.
+            let sample_count = rd_u32(fmt, vorb);
+            trim_to_granule(&mut pcm.samples, u64::from(sample_count), usize::from(pcm.channels.max(1)));
+            Ok(pcm)
         }
         0xFFFE => {
             // WAVEFORMATEXTENSIBLE PCM. bits==0 → assume 16-bit.
@@ -310,5 +321,18 @@ mod tests {
         assert_eq!(pcm.sample_rate, 44100);
     }
 
+    #[test]
+    fn a_wem_with_no_channels_is_refused_rather_than_underflowing() {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&0xFFFFu16.to_le_bytes()); // codec: Wwise-Vorbis
+        fmt.extend_from_slice(&0u16.to_le_bytes()); // channels
+        fmt.extend_from_slice(&44100u32.to_le_bytes());
+        fmt.extend_from_slice(&u32::MAX.to_le_bytes()); // bytes per second
+        fmt.resize(0x42, 0);
+        let wem = riff(&[("data", 4, &[0u8; 4]), ("fmt ", 0x42, &fmt)]);
+
+        let Err(reason) = decode_wem(&wem) else { panic!("zero channels must be refused") };
+        assert!(reason.contains("channel"), "{reason}");
+    }
 }
 

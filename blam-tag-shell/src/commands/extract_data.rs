@@ -9,14 +9,14 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 
 use crate::context::CliContext;
-use crate::suggest::suggest_field_name;
+use crate::suggest::suggest_field_path;
 
 pub fn run(ctx: &mut CliContext, path: &str, output: Option<&str>) -> Result<()> {
     let resolved = ctx.resolve_path(path);
     let loaded = ctx.loaded("extract-data")?;
     let root = loaded.tag.root();
 
-    let field = root.field_path(&resolved).ok_or_else(|| match suggest_field_name(&root, &resolved) {
+    let field = root.field_path(&resolved).ok_or_else(|| match suggest_field_path(&root, &resolved) {
         Some(s) => anyhow::anyhow!("field '{}' not found. Did you mean '{}'?", resolved, s),
         None => anyhow::anyhow!("field '{}' not found", resolved),
     })?;

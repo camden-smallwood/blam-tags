@@ -10,6 +10,8 @@
 //!   `api_interop` means the canonical empty/sentinel value.
 //! - Integer masks on `*_flags` / `*_block_flags` accept `0x…` hex or
 //!   plain decimal.
+//! - `tag` fields accept a 1-4 character group tag or `0x` and eight hex
+//!   digits for a value that is not printable (zero, NONE).
 //! - Enums accept either a variant name or a raw integer. A name is matched
 //!   the way the engine matches option names (the stored name, else the
 //!   one option whose shown name or `{alias}` it is), then ignoring case.
@@ -72,6 +74,15 @@ impl From<TagSetError> for ParseError {
 
 fn bad(msg: impl Into<String>) -> ParseError { ParseError::Bad(msg.into()) }
 
+/// Text for a fixed `size`-byte string field, which keeps a NUL: anything
+/// longer would be cut on save while `set` reported the whole text.
+fn fixed_string(input: &str, size: usize) -> Result<String, ParseError> {
+    if input.len() >= size {
+        return Err(bad(format!("at most {} bytes fit this string field, got {}", size - 1, input.len())));
+    }
+    Ok(input.to_string())
+}
+
 /// Parse `input` into the [`TagFieldData`] variant matching this
 /// field's schema type, without committing. Useful for `set --dry-run`
 /// and any other "validate before mutating" workflow. `ctx` provides
@@ -116,7 +127,8 @@ fn parse_value(
             input.parse().map_err(|_| bad("expected u64"))?,
         )),
         TagFieldType::Tag => Ok(TagFieldData::Tag(
-            parse_group_tag(input).ok_or_else(|| bad("group tag must be 1..=4 ASCII chars"))?,
+            parse_tag_value(input)
+                .ok_or_else(|| bad("group tag must be 1..=4 ASCII chars or 0x followed by 8 hex digits"))?,
         )),
 
         TagFieldType::Angle => Ok(TagFieldData::Angle(
@@ -186,8 +198,8 @@ fn parse_value(
         TagFieldType::LongBlockIndex => Ok(TagFieldData::LongBlockIndex(parse_block_index(input)?)),
         TagFieldType::CustomLongBlockIndex => Ok(TagFieldData::CustomLongBlockIndex(parse_block_index(input)?)),
 
-        TagFieldType::String => Ok(TagFieldData::String(input.to_string())),
-        TagFieldType::LongString => Ok(TagFieldData::LongString(input.to_string())),
+        TagFieldType::String => Ok(TagFieldData::String(fixed_string(input, 32)?)),
+        TagFieldType::LongString => Ok(TagFieldData::LongString(fixed_string(input, 256)?)),
 
         TagFieldType::StringId => Ok(TagFieldData::StringId(StringIdData { string: input.to_string() })),
         TagFieldType::OldStringId => Ok(TagFieldData::OldStringId(StringIdData { string: input.to_string() })),
@@ -249,6 +261,33 @@ fn parse_enum_value(field: &TagField<'_>, input: &str) -> Result<i32, ParseError
         }
     }
     Err(bad(format!("enum option '{}' not found", input)))
+}
+
+/// Text for a `tag`-typed field that [`parse_tag_value`] reads back to
+/// the same value. Four printable characters (trailing spaces trimmed, as
+/// the group-tag form pads them back) are written as the tag; anything
+/// else, such as zero, NONE or bytes that are not ASCII, as `0x` and eight
+/// hex digits, since the name form would read back as spaces or not at all.
+pub(crate) fn format_tag_value(tag: u32) -> String {
+    let name = blam_tags::format_group_tag(tag);
+    let printable = !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+    if printable && !name.starts_with(' ') && parse_group_tag(&name) == Some(tag) {
+        name
+    } else {
+        format!("0x{tag:08X}")
+    }
+}
+
+/// Read a `tag`-typed field's text: `0x` and exactly eight hex digits for
+/// a raw value (too long to be a group tag, so the two never collide), or
+/// a 1-4 character group tag.
+fn parse_tag_value(input: &str) -> Option<u32> {
+    if let Some(hex) = input.strip_prefix("0x").or_else(|| input.strip_prefix("0X"))
+        && hex.len() == 8
+    {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    parse_group_tag(input)
 }
 
 fn parse_int_mask(s: &str) -> Result<i64, ParseError> {
@@ -356,6 +395,22 @@ mod tests {
         assert_eq!(long_mask(0xFFFF_FFFF).unwrap(), -1);
         assert_eq!(long_mask(-1).unwrap(), -1);
         assert!(long_mask(0x1_0000_0000).is_err());
+    }
+
+    #[test]
+    fn a_string_too_long_for_its_field_is_refused() {
+        assert!(fixed_string(&"x".repeat(31), 32).is_ok());
+        assert!(fixed_string(&"x".repeat(32), 32).is_err(), "no room left for the NUL");
+        assert!(fixed_string(&"x".repeat(256), 256).is_err());
+    }
+
+    #[test]
+    fn a_tag_value_reads_back_from_its_own_text() {
+        for tag in [0, 0xFFFF_FFFF, 0x2020_2020, u32::from_be_bytes(*b"bipd"), u32::from_be_bytes(*b"mo  "), 0x0102_0304] {
+            assert_eq!(parse_tag_value(&format_tag_value(tag)), Some(tag), "{tag:#010X}");
+        }
+        assert_eq!(format_tag_value(0), "0x00000000", "zero is not written as an empty name");
+        assert_eq!(format_tag_value(u32::from_be_bytes(*b"bipd")), "bipd");
     }
 
     #[test]

@@ -49,28 +49,30 @@ fn fresh_h2_function_struct_keeps_version_on_roundtrip() {
 
     // Create a new parameter, then an animation property inside it (this is
     // what spawns the fresh `function` struct).
-    {
+    let param_index = {
         let mut root = tag.root_mut();
         let mut field = root
             .field_path_mut("parameters")
             .expect("parameters field resolves");
         let mut params = field.as_block_mut().expect("parameters is a block");
-        params.add_element();
-    }
-    {
+        params.add_element()
+    };
+    // The new element's own index, whatever the shader already held.
+    let anim_index = {
         let mut root = tag.root_mut();
         let mut field = root
-            .field_path_mut("parameters[1]/animation properties")
+            .field_path_mut(&format!("parameters[{param_index}]/animation properties"))
             .expect("animation properties field resolves");
         let mut anim = field.as_block_mut().expect("animation properties is a block");
-        anim.add_element();
-    }
+        anim.add_element()
+    };
+    let function_data = format!("parameters[{param_index}]/animation properties[{anim_index}]/function/data");
 
     // In memory the fresh function is the base `mapping_function` (a `data`
     // byte block). Confirm that, then confirm it survives the round-trip.
     let in_mem_has_data = tag
         .root()
-        .field_path("parameters[1]/animation properties[0]/function/data")
+        .field_path(&function_data)
         .and_then(|f| f.as_block())
         .is_some();
     assert!(in_mem_has_data, "fresh function must expose a `data` byte block in memory");
@@ -78,7 +80,7 @@ fn fresh_h2_function_struct_keeps_version_on_roundtrip() {
     let rt = reread(&tag, "shader");
     let data = rt
         .root()
-        .field_path("parameters[1]/animation properties[0]/function/data")
+        .field_path(&function_data)
         .and_then(|f| f.as_block());
     assert!(
         data.is_some(),
@@ -97,6 +99,8 @@ fn real_h2_shaders_roundtrip_byte_exact() {
     let dir = tags.join("incompetent/shaders");
     let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("the kit has no {}: {e}", dir.display()));
     let mut checked = 0;
+    // Parsed once; the classic reader consumes a layout, so each file gets a copy.
+    let shader = layout("shader").expect("the shader layout");
     for entry in entries.flatten() {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) != Some("shader") {
@@ -105,7 +109,7 @@ fn real_h2_shaders_roundtrip_byte_exact() {
         let orig = std::fs::read(&p).unwrap();
         // A shader that does not parse is a failure of this round trip,
         // not something to step over.
-        let tag = read_classic_tag_file(&orig, layout("shader").unwrap())
+        let tag = read_classic_tag_file(&orig, shader.clone())
             .unwrap_or_else(|e| panic!("decode {}: {e}", p.display()));
         let out = tag.write_to_bytes().unwrap();
         assert_eq!(orig, out, "round-trip not byte-exact: {}", p.display());

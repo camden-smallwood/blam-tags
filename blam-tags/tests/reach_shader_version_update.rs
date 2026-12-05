@@ -77,22 +77,30 @@ fn the_specular_coefficient_moves_into_the_contributions() {
     let mut shader = kit.shader(path);
     assert_eq!(shader.version, 2);
     let coefficient = value(&shader, "specular_coefficient").expect("a coefficient to fold");
-    let before: Vec<_> = ["analytical_specular_contribution", "area_specular_contribution", "environment_map_specular_contribution"]
-        .iter()
-        .map(|name| value(&shader, name))
-        .collect();
+    let analytical_before = value(&shader, "analytical_specular_contribution");
     let area_before = value(&shader, "area_specular_contribution");
+    // Version 3 adds `analytical_roughness` from `roughness`, and only a
+    // shader below version 3 runs that step.
+    let roughness = value(&shader, "roughness");
+    assert!(value(&shader, "analytical_roughness").is_none(), "the step that adds it has nothing to do");
     shader.version_update(&kit.definition);
     assert_eq!(shader.version, SHADER_VERSION);
     assert!((value(&shader, "specular_coefficient").unwrap() - 1.0).abs() < 1e-5);
     let after = value(&shader, "analytical_specular_contribution").unwrap();
-    let expected = before[0].unwrap_or(0.5) * coefficient;
+    let expected = analytical_before.unwrap_or(0.5) * coefficient;
     assert!((after - expected).abs() < 1e-4, "analytical {after} vs {expected}");
     // Area then loses a factor of pi at version 4.
     let area = value(&shader, "area_specular_contribution").unwrap();
     let expected = area_before.unwrap_or(0.5) * coefficient / std::f32::consts::PI;
     assert!((area - expected).abs() < 1e-4, "area {area} vs {expected}");
     assert!(value(&shader, "environment_map_specular_contribution").is_some());
+    match roughness {
+        Some(roughness) => {
+            let added = value(&shader, "analytical_roughness").expect("version 3 adds it from roughness");
+            assert!((added - roughness).abs() < 1e-5, "analytical roughness {added} vs roughness {roughness}");
+        }
+        None => assert!(value(&shader, "analytical_roughness").is_none(), "added with no roughness to copy"),
+    }
 }
 
 /// Version 4: the area specular contribution is divided by pi.
@@ -104,10 +112,12 @@ fn area_specular_loses_pi() {
     let mut shader = kit.shader("levels/reference/material_samples/shaders/building/brushed_aluminum_2lobe.shader");
     assert_eq!(shader.version, 4);
     let before = value(&shader, "area_specular_contribution").unwrap();
+    let roughness_before = value(&shader, "analytical_roughness");
     shader.version_update(&kit.definition);
     let after = value(&shader, "area_specular_contribution").unwrap();
     assert!((after - before / std::f32::consts::PI).abs() < 1e-5, "{before} -> {after}");
-    assert!(value(&shader, "analytical_roughness").is_some(), "version 3 adds it from roughness when there is one");
+    // Version 3's step does not run on a version 4 shader.
+    assert_eq!(value(&shader, "analytical_roughness"), roughness_before, "a later step touched analytical roughness");
 }
 
 /// Every step from version 0 runs on the kit's oldest shader.
@@ -120,4 +130,22 @@ fn the_oldest_shader_comes_up_to_date() {
     assert_eq!(shader.version, 0);
     shader.version_update(&kit.definition);
     assert_eq!(shader.version, SHADER_VERSION);
+    // The version alone is set at the end whatever ran, so check what the
+    // steps leave behind. Version 3: roughness implies analytical roughness.
+    if let Some(roughness) = value(&shader, "roughness") {
+        let added = value(&shader, "analytical_roughness").expect("version 3 adds analytical roughness");
+        eprintln!("roughness {roughness}, analytical roughness {added}");
+    }
+    // Version 3 also derives the environment roughness offset.
+    if value(&shader, "roughness").is_some() && value(&shader, "env_roughness_scale").is_some() {
+        assert!(value(&shader, "env_roughness_offset").is_some(), "version 3 adds env_roughness_offset");
+    }
+    // Version 8: both of those carry a function.
+    for name in ["analytical_roughness", "env_roughness_offset"] {
+        if let Some(parameter) = shader.parameters.iter().find(|p| p.parameter_name == name) {
+            assert!(!parameter.animated_parameters.is_empty(), "version 8 gives {name} a function");
+        }
+    }
+    // Versions 6-7: `misc` ends unset, off or the old option 3's new 1.
+    assert!((-1..=1).contains(&kit.misc(&shader)), "misc {}", kit.misc(&shader));
 }

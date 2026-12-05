@@ -90,9 +90,12 @@ pub fn run(
     // `--full`. Without a trailing index, fall back to the
     // field-as-target dispatch (so `inspect block` still shows
     // count + descendants per the `--full` rule).
-    if p.ends_with(']')
-        && let Some(target) = root.descend(p)
-    {
+    // An index that is out of range is an error, not a cue to print the
+    // whole container `field_path` would find by ignoring the index.
+    if p.ends_with(']') {
+        let target = root
+            .descend(p)
+            .with_context(|| format!("'{}' does not resolve (is the element index in range?)", p))?;
         if json_output {
             println!("{}", serde_json::to_string_pretty(&struct_to_json(ctx, target, filters, show_all, full))?);
         } else {
@@ -125,12 +128,7 @@ pub fn run(
 /// Text-mode tree walker. Uses the shared [`FieldVisitor`]
 /// infrastructure; indent is derived from walker-provided depth.
 fn print_via_walker(ctx: &CliContext, start: TagStruct<'_>, filters: &InspectFilters, show_all: bool, full: bool) {
-    let mut visitor = InspectText {
-        ctx,
-        filters,
-        show_all,
-        full,
-    };
+    let mut visitor = InspectText::new(ctx, filters, show_all, full);
     walk(start, &mut visitor);
 }
 
@@ -143,11 +141,34 @@ struct InspectText<'a> {
     /// arrays / resources still recurse so the user sees one-step
     /// descents. When true, blocks recurse too.
     full: bool,
+    /// Indent levels added to every line, for a walk that starts under a
+    /// header the caller already printed (an element's `[i]`).
+    base_depth: usize,
+    /// The path of the walk's start, put before a leaf's own path when
+    /// filters are on and the headers that would place it are not printed.
+    prefix: String,
 }
 
 impl<'a> InspectText<'a> {
+    fn new(ctx: &'a CliContext, filters: &'a InspectFilters, show_all: bool, full: bool) -> Self {
+        Self { ctx, filters, show_all, full, base_depth: 0, prefix: String::new() }
+    }
+
     fn indent(&self, depth: usize) -> String {
-        " ".repeat(depth * 2)
+        " ".repeat((depth + self.base_depth) * 2)
+    }
+
+    /// A leaf's label: its name, or under filters (which print no headers)
+    /// its whole path, so a match can be told from a same-named field
+    /// elsewhere.
+    fn leaf_label(&self, path: &str, name: &str) -> String {
+        if !self.filters.is_active() {
+            name.to_owned()
+        } else if self.prefix.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{}/{path}", self.prefix)
+        }
     }
 
     /// If `elem` is an inline-able single-leaf element, print the
@@ -155,11 +176,10 @@ impl<'a> InspectText<'a> {
     /// `true` (consuming the element). Otherwise return `false` and
     /// leave printing to the caller's normal multi-line path.
     ///
-    /// Filter rejection is also a "handled" outcome — we want
-    /// silent skip in that case rather than falling through and
-    /// printing the bare `[i]` header.
+    /// Under filters nothing is inlined: the walk descends instead, so a
+    /// matching leaf prints with its full path.
     fn try_inline_element(&self, depth: usize, index: usize, elem: TagStruct<'_>) -> bool {
-        if self.show_all {
+        if self.show_all || self.filters.is_active() {
             return false;
         }
         let mut iter = elem.fields();
@@ -170,11 +190,9 @@ impl<'a> InspectText<'a> {
         let value = only.value().unwrap();
         let formatted = format_value(self.ctx, &value, false);
         let name = only.name();
-        if !self.filters.is_active() || self.filters.leaf_matches(name, Some(&formatted)) {
-            println!("{}[{index}] {name}: {type_name} = {formatted}",
-                self.indent(depth),
-                type_name = only.type_name());
-        }
+        println!("{}[{index}] {name}: {type_name} = {formatted}",
+            self.indent(depth),
+            type_name = only.type_name());
         true
     }
 }
@@ -211,15 +229,17 @@ impl<'a> FieldVisitor for InspectText<'a> {
         // spherical-harmonic / coefficient arrays where each element
         // is a one-field struct, and the vertical form chews up
         // screen space without adding information.
-        if self.try_inline_element(depth, index, elem) {
+        // `depth` is the element's (one past its block or array, the
+        // depth its fields print at). The `[i]` sits one level out, in the
+        // container's own column, with the fields indented under it; an
+        // inlined element takes the same column so the two forms line up.
+        let header = depth.saturating_sub(1);
+        if self.try_inline_element(header, index, elem) {
             return VisitControl::Skip;
         }
 
         if !self.filters.is_active() {
-            // depth here is the element's depth (+1 past the enclosing
-            // block/array), so subtract one to align the bracket with
-            // the container's child column.
-            println!("{}[{index}]", self.indent(depth.saturating_sub(1)));
+            println!("{}[{index}]", self.indent(header));
         }
         VisitControl::Descend
     }
@@ -236,19 +256,22 @@ impl<'a> FieldVisitor for InspectText<'a> {
         VisitControl::Descend
     }
 
-    fn visit_leaf(&mut self, _path: &str, depth: usize, field: TagField<'_>) {
+    fn visit_leaf(&mut self, path: &str, depth: usize, field: TagField<'_>) {
         let name = field.name();
         let type_name = field.type_name();
+        // Under filters the headers are not printed, so neither is the
+        // indent they would explain.
+        let indent = if self.filters.is_active() { String::new() } else { self.indent(depth) };
         match field.value() {
             Some(value) => {
                 let formatted = format_value(self.ctx, &value, false);
                 if !self.filters.is_active() || self.filters.leaf_matches(name, Some(&formatted)) {
-                    println!("{}{name}: {type_name} = {formatted}", self.indent(depth));
+                    println!("{indent}{}: {type_name} = {formatted}", self.leaf_label(path, name));
                 }
             }
             None => {
                 if !self.filters.is_active() || self.filters.leaf_matches(name, None) {
-                    println!("{}{name}: {type_name}", self.indent(depth));
+                    println!("{indent}{}: {type_name}", self.leaf_label(path, name));
                 }
             }
         }
@@ -271,11 +294,7 @@ fn print_block(ctx: &CliContext, block: TagBlock<'_>, label: &str, json_output: 
         println!("{}: block [{} elements]", label, block.len());
         if full {
             for (i, s) in block.iter().enumerate() {
-                let mut v = InspectText { ctx, filters, show_all, full };
-                if !v.try_inline_element(1, i, s) {
-                    println!("  [{}]", i);
-                    walk(s, &mut v);
-                }
+                walk_element(InspectText::new(ctx, filters, show_all, full), label, i, s);
             }
         } else {
             println!("  (pass --full to expand, or inspect a single element with `{}[<index>]`)", label);
@@ -310,7 +329,8 @@ fn print_resource(ctx: &CliContext, resource: TagResource<'_>, label: &str, json
     } else {
         println!("{}: pageable_resource [{}]", label, format_resource_summary(resource));
         if let Some(header) = resource.as_struct() {
-            let mut v = InspectText { ctx, filters, show_all, full };
+            // The header's fields sit under the summary line.
+            let mut v = InspectText { base_depth: 1, prefix: label.to_owned(), ..InspectText::new(ctx, filters, show_all, full) };
             walk(header, &mut v);
         }
     }
@@ -327,14 +347,24 @@ fn print_array(ctx: &CliContext, array: TagArray<'_>, label: &str, json_output: 
     } else {
         println!("{}: array [{} elements]", label, array.len());
         for (i, s) in array.iter().enumerate() {
-            let mut v = InspectText { ctx, filters, show_all, full };
-            if !v.try_inline_element(1, i, s) {
-                println!("  [{}]", i);
-                walk(s, &mut v);
-            }
+            walk_element(InspectText::new(ctx, filters, show_all, full), label, i, s);
         }
     }
     Ok(())
+}
+
+/// One element of a block or array printed under its container's line:
+/// inlined at `  [i] name: …`, or `  [i]` with its fields indented under it.
+fn walk_element(mut v: InspectText<'_>, label: &str, index: usize, element: TagStruct<'_>) {
+    if v.try_inline_element(1, index, element) {
+        return;
+    }
+    if !v.filters.is_active() {
+        println!("  [{index}]");
+    }
+    v.base_depth = 2;
+    v.prefix = format!("{label}[{index}]");
+    walk(element, &mut v);
 }
 
 //================================================================================
@@ -412,5 +442,25 @@ fn format_resource_summary(resource: TagResource<'_>) -> String {
         format!("{kind}, payload {} bytes", payload.len())
     } else {
         kind.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_element_walk_indents_its_fields_under_its_header_and_a_filtered_leaf_names_its_path() {
+        let ctx = CliContext::new(None, None).unwrap();
+        let none = InspectFilters { names: Vec::new(), excludes: Vec::new(), value: None };
+        let element = InspectText { base_depth: 2, prefix: "seats[3]".to_owned(), ..InspectText::new(&ctx, &none, false, false) };
+        assert_eq!(element.indent(0), "    ", "a field of `  [3]` sits two columns further in");
+        assert_eq!(element.leaf_label("flags", "flags"), "flags", "unfiltered output keeps the bare name");
+
+        let filtered = InspectFilters { names: vec!["flags".to_owned()], excludes: Vec::new(), value: None };
+        let element = InspectText { prefix: "seats[3]".to_owned(), ..InspectText::new(&ctx, &filtered, false, false) };
+        assert_eq!(element.leaf_label("unit/flags", "flags"), "seats[3]/unit/flags");
+        let root = InspectText::new(&ctx, &filtered, false, false);
+        assert_eq!(root.leaf_label("unit/seats[2]/flags", "flags"), "unit/seats[2]/flags");
     }
 }

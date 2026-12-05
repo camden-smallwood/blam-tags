@@ -32,6 +32,15 @@ pub fn run(
             .root()
             .field_path(&resolved)
             .with_context(|| format!("field '{}' not found", resolved))?;
+        // An enum's option names resolve as "flags" too, but setting one
+        // does nothing; only a flags field has bits to set.
+        let field_type = field.field_type();
+        if !matches!(
+            field_type,
+            blam_tags::TagFieldType::ByteFlags | blam_tags::TagFieldType::WordFlags | blam_tags::TagFieldType::LongFlags
+        ) {
+            anyhow::bail!("'{resolved}' is a {field_type:?}, not a flags field; use `set`");
+        }
         let flag = field
             .flag(flag_name)
             .with_context(|| format!("flag '{}' not found on field '{}'", flag_name, resolved))?;
@@ -69,7 +78,8 @@ pub fn run(
         .with_context(|| format!("field '{}' not found", resolved))?
         .flag_mut(flag_name)
         .with_context(|| format!("flag '{}' not found on field '{}'", flag_name, resolved))?
-        .set(new_value);
+        .set(new_value)
+        .with_context(|| format!("could not set flag '{}' on field '{}'", flag_name, resolved))?;
     let commit = loaded.persist(output.map(Path::new))?;
     println!("{core}");
     if let Some(commit) = commit.filter(|commit| commit.redirected) {

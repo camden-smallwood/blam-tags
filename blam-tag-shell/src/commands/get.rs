@@ -8,17 +8,23 @@ use serde_json::json;
 
 use crate::context::CliContext;
 use crate::format::{format_value, value_to_json};
-use crate::suggest::suggest_field_name;
+use crate::suggest::suggest_field_path;
 
 pub fn run(ctx: &mut CliContext, path: &str, raw_mode: bool, json_output: bool, hex_mode: bool) -> Result<()> {
     let resolved = ctx.resolve_path(path);
     let loaded = ctx.loaded("get")?;
     let root = loaded.tag.root();
 
-    let field = root.field_path(&resolved).ok_or_else(|| match suggest_field_name(&root, &resolved) {
+    let field = root.field_path(&resolved).ok_or_else(|| match suggest_field_path(&root, &resolved) {
         Some(s) => anyhow::anyhow!("field '{}' not found. Did you mean '{}'?", resolved, s),
         None => anyhow::anyhow!("field '{}' not found", resolved),
     })?;
+
+    // `field_path` ignores a last `[i]`, so an element past the end would
+    // otherwise report the whole container as if it were there.
+    if resolved.ends_with(']') && (field.as_block().is_some() || field.as_array().is_some()) && root.descend(&resolved).is_none() {
+        anyhow::bail!("'{}' does not resolve (is the element index in range?)", resolved);
+    }
 
     let type_name = field.type_name();
 

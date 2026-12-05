@@ -1,4 +1,4 @@
-//! Scratch probe (not for commit): for every Campaign Evolved group the
+//! Probe: for every Campaign Evolved group the
 //! definitions define, does the game ship a tag of it, and is its wrapper class
 //! bare?
 //!
@@ -7,7 +7,7 @@
 //! group that is neither shipped nor derivable and so still needs a cross-group
 //! donor?
 //!
-//! Run: cargo run --release --features iostore --example ce_group_census
+//! Run: CE_PAKS=<install>/Meteorite/Content/Paks cargo run --release --features iostore --example ce_group_census
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,8 +15,16 @@ use blam_tags::iostore::IoStoreArchive;
 use blam_tags::iostore::asset::tag_package::is_bare_group;
 use blam_tags::iostore::object::usmap::Usmap;
 
-const PAKS: &str = "/Users/camden/Halo/halo-campaign-evolved_pc/Meteorite/Content/Paks";
-const DEFS: &str = "/Users/camden/Source/Baboon-local/definitions/haloce_evolved";
+/// The install's `Meteorite/Content/Paks` folder, from `CE_PAKS`.
+fn paks() -> std::path::PathBuf {
+    std::env::var_os("CE_PAKS").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        eprintln!("set CE_PAKS to the Campaign Evolved install's Meteorite/Content/Paks folder");
+        std::process::exit(2)
+    })
+}
+
+/// The workspace's own Campaign Evolved definitions.
+const DEFS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../definitions/haloce_evolved");
 
 fn main() {
     let usmap = Usmap::meteorite().expect("bundled usmap");
@@ -34,7 +42,7 @@ fn main() {
 
     // Every group the game actually ships at least one tag of.
     let mut shipped: BTreeMap<String, usize> = BTreeMap::new();
-    let mut utocs: Vec<_> = std::fs::read_dir(PAKS)
+    let mut utocs: Vec<_> = std::fs::read_dir(paks())
         .expect("paks")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))

@@ -53,6 +53,26 @@ fn round_trip_game(game: &str, minimum_elements: usize) {
     assert!(set >= minimum_elements * 4, "{game}: only {set} fields set");
 }
 
+/// The games the tests below cover, one test each.
+const ROUND_TRIP_GAMES: [&str; 8] = [
+    "haloce_mcc",
+    "halo2_mcc",
+    "halo3_mcc",
+    "halo3odst_mcc",
+    "haloreach_mcc",
+    "halo4_mcc",
+    "halo2amp_mcc",
+    "haloce_evolved",
+];
+
+/// A new definitions folder gets no round trip unless it has a test here.
+#[test]
+fn every_definitions_folder_has_a_round_trip_test() {
+    let mut listed: Vec<String> = ROUND_TRIP_GAMES.iter().map(|g| (*g).to_owned()).collect();
+    listed.sort();
+    assert_eq!(listed, synthetic::synthetic_games());
+}
+
 #[test]
 fn halo_ce_groups_round_trip() {
     round_trip_game("haloce_mcc", 1000);
@@ -103,15 +123,10 @@ fn the_round_trip_check_sees_a_changed_value() {
         let mut tag = synthetic::new_tag(game, "sound_environment");
         synthetic::fill(&mut tag, FillPlan::default());
         let bytes = tag.write_to_bytes().unwrap();
-        let original = synthetic::dump(&tag);
 
         // A filled `real` is 0.25 * n + 0.125 for a small n: unique enough
         // to find its bytes in the body.
-        let real = original
-            .iter()
-            .find_map(|(_, value)| value.strip_prefix("Some(Real(").and_then(|v| v.strip_suffix("))")))
-            .map(|v| v.parse::<f32>().unwrap())
-            .expect("a real field");
+        let real = synthetic::first_real(&tag).expect("a real field");
         let encode = |value: f32| match synthetic::classic_engine(game) {
             Some(ClassicEngine::HaloCe) => value.to_be_bytes(),
             _ => value.to_le_bytes(),
@@ -120,10 +135,17 @@ fn the_round_trip_check_sees_a_changed_value() {
         let mut changed = bytes.clone();
         changed[at..at + 4].copy_from_slice(&encode(real + 100.0));
 
-        let read = synthetic::read_back(game, "sound_environment", &changed).expect("still reads");
-        assert_ne!(synthetic::dump(&read), original, "{game}: a changed real went unnoticed");
-        let read = synthetic::read_back(game, "sound_environment", &bytes).unwrap();
-        assert_eq!(synthetic::dump(&read), original, "{game}: the unchanged bytes differ");
+        // Through the same helper the suites above use, so the check that
+        // passes them is the one shown to disagree.
+        assert!(
+            synthetic::round_trip_bytes(game, "sound_environment", &tag, &changed).is_some(),
+            "{game}: a changed real went unnoticed"
+        );
+        assert_eq!(
+            synthetic::round_trip_bytes(game, "sound_environment", &tag, &bytes),
+            None,
+            "{game}: the unchanged bytes differ"
+        );
     }
 }
 

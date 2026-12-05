@@ -164,10 +164,9 @@ fn how_tool_assigns_leaves_to_clusters() {
                     .and_then(|e| e.field("raw vertices"))
                     .and_then(|f| f.as_block())
                 {
-                    // Sampled: a cluster mesh can hold tens of thousands
-                    // of vertices and the shape is what matters here.
-                    let step = 1;
-                    for k in (0..pmt.len()).step_by(step) {
+                    // Every vertex: the shape is what matters here, and a
+                    // sample could miss the extremes that define it.
+                    for k in 0..pmt.len() {
                         if let Some(v) = pmt.element(k) {
                             let p = v.read_point3d("position");
                             pts.push([p.x, p.y, p.z]);

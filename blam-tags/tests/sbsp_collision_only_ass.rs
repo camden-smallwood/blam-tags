@@ -19,8 +19,10 @@
 //! CE ships its tags inside UE5 paks, so there is no loose corpus to
 //! point at by convention and nothing small enough to commit (the
 //! smallest shipped CE BSP is ~9.9 MB). Point `BLAM_TEST_CE_SBSP` at an
-//! extracted `.scenario_structure_bsp` to run the first test; the Reach
-//! half self-locates a kit and both skip gracefully when absent.
+//! extracted `.scenario_structure_bsp` to run the first test. The Reach
+//! half reads `BLAM_TEST_REACH_SBSP` (one BSP) or else `BLAM_TEST_HREK`
+//! (the kit root, for Beaver Creek's). Both skip when their variables are
+//! unset, and fail when a variable names something that is not a file.
 
 mod common;
 
@@ -31,7 +33,9 @@ use blam_tags::{AssFile, AssObjectPayload, TagFile};
 /// An extracted Campaign Evolved BSP, via `BLAM_TEST_CE_SBSP`.
 fn ce_sbsp() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var("BLAM_TEST_CE_SBSP").ok()?);
-    p.is_file().then_some(p)
+    // A set variable that names nothing is a mistake, not a reason to skip.
+    assert!(p.is_file(), "BLAM_TEST_CE_SBSP is set to {} but that is not a file", p.display());
+    Some(p)
 }
 
 /// A Reach BSP: `BLAM_TEST_REACH_SBSP` names one, or the HREK kit
@@ -39,7 +43,8 @@ fn ce_sbsp() -> Option<PathBuf> {
 fn reach_sbsp() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("BLAM_TEST_REACH_SBSP") {
         let p = PathBuf::from(p);
-        return p.is_file().then_some(p);
+        assert!(p.is_file(), "BLAM_TEST_REACH_SBSP is set to {} but that is not a file", p.display());
+        return Some(p);
     }
     let kit = common::kit("BLAM_TEST_HREK")?;
     let path = kit.tags().join("levels/dlc/cex_beaver_creek/cex_beaver_creek.scenario_structure_bsp");

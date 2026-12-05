@@ -51,9 +51,9 @@ fn source_jms(tag: &TagFile) -> Option<JmsFile> {
 
 /// The control: tool's own collision models must pass.
 ///
-/// **Passes: 39 of 39 models, 6,235 of 6,235 rays.** It did not at first
-/// — four defects in the check itself had to come out before it could
-/// judge anything, which is the entire reason this control exists.
+/// It did not at first — four defects in the check itself had to come out
+/// before it could judge anything, which is the entire reason this control
+/// exists. What it measures today is noted at its floor below.
 #[test]
 fn the_verifier_passes_tools_own_collision_models() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
@@ -112,12 +112,12 @@ fn the_verifier_passes_tools_own_collision_models() {
             Err(e @ VerifyError::NoUsableTree { .. }) => {
                 unusable.push(format!("{name}: {e}"));
             }
-            // A shipped tag the check cannot read is the check's failure,
-            // and it contributes no rays, so the ray floor below cannot see
-            // it: it is asserted on its own.
             // A node layout the check cannot decode (Halo 2's) is a limit of
             // the check: nothing to verify, rather than an unreadable tag.
             Err(VerifyError::UndecodedLayout(_)) => undecoded += 1,
+            // A shipped tag the check cannot read is the check's failure,
+            // and it contributes no rays, so the ray floor below cannot see
+            // it: it is asserted on its own.
             Err(e) => unreadable.push(format!("{name}: {e}")),
         }
     }
@@ -264,9 +264,9 @@ fn what_this_importer_builds_passes_the_same_check() {
         failed.len(),
         failed.join("\n")
     );
-    // Same floor as the control, doubled: this side also carries whatever
-    // the builder gets wrong, and the point is to catch that rather than
-    // the sampling residual.
+    // Four times the control's floor (one ray in fifty against one in two
+    // hundred): this side also carries whatever the builder gets wrong, and
+    // the point is to catch that rather than the sampling residual.
     let disagreed = rays - agreed;
     assert!(
         disagreed * 50 <= rays,

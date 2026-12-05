@@ -118,9 +118,15 @@ pub fn run(input: &str, rays: Option<usize>, verbose: bool) -> Result<()> {
          prove the geometry is what you modelled — only that the tree can find it."
     );
 
-    if clean == checked && failures.is_empty() {
+    // A model with no usable tree is not counted as checked, but none of its
+    // collision can be hit, so it fails the run as surely as a bad ray.
+    if clean == checked && unusable == 0 && failures.is_empty() {
         Ok(())
     } else {
-        Err(anyhow!("{} of {checked} collision_model(s) did not pass", checked - clean))
+        Err(anyhow!(
+            "{} of {checked} collision_model(s) did not pass, {unusable} had no usable tree, {} could not be read",
+            checked - clean,
+            failures.len()
+        ))
     }
 }
