@@ -166,7 +166,9 @@ impl Texture2dSurfaces {
                     let Some(texel) = coarser.get(source..source + 4) else {
                         continue;
                     };
-                    rgba[destination..destination + 4].copy_from_slice(texel);
+                    if let Some(to) = rgba.get_mut(destination..destination + 4) {
+                        to.copy_from_slice(texel);
+                    }
                 }
             }
         }
@@ -643,7 +645,10 @@ fn virtual_texture_mip(
                 let start = ((destination_y + row) * surface_w + destination_x) * out_stride;
                 for pixel in 0..copy_width {
                     let at = start + pixel * out_stride;
-                    out[at..at + out_stride].copy_from_slice(&colour);
+                    let to = out
+                        .get_mut(at..at + out_stride)
+                        .ok_or_else(|| anyhow::anyhow!("a constant tile at {at} lies outside the surface"))?;
+                    to.copy_from_slice(&colour);
                 }
             }
             placed += 1;
@@ -683,8 +688,14 @@ fn virtual_texture_mip(
         for row in 0..copy_height {
             let source = ((row + border_y) * tile_row_stride + border_x) * out_stride;
             let destination = ((destination_y + row) * surface_w + destination_x) * out_stride;
-            out[destination..destination + copy_width * out_stride]
-                .copy_from_slice(&source_rows[source..source + copy_width * out_stride]);
+            let width = copy_width * out_stride;
+            let from = source_rows
+                .get(source..source + width)
+                .ok_or_else(|| anyhow::anyhow!("tile row {row} lies outside the decoded tile"))?;
+            let to = out
+                .get_mut(destination..destination + width)
+                .ok_or_else(|| anyhow::anyhow!("tile row {row} lies outside the surface"))?;
+            to.copy_from_slice(from);
         }
         placed += 1;
     }
@@ -746,7 +757,7 @@ fn virtual_tile_offset(offsets: &VirtualTextureTileOffsetData, address: u32) -> 
         return None;
     }
     address
-        .checked_sub(offsets.addresses[block])
+        .checked_sub(*offsets.addresses.get(block)?)
         .and_then(|local| base.checked_add(local))
 }
 

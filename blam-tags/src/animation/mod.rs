@@ -17,6 +17,12 @@
 //! cumulative-sum) are described on [`SizeLayout`] and in [`codec`],
 //! with the binary references they were verified against.
 
+// Data reaches every reader here, so none of them may end the process on it:
+// a malformed file is an error. Tests may panic; that is how they say no. The
+// source scan in `crate::panic_scan` keeps the rule in the test suite too.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable)]
+#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable))]
+
 pub mod byte_order;
 pub mod classic;
 pub mod resource;
@@ -364,6 +370,22 @@ impl<'a> AnimationGroup<'a> {
             (Some(a), Some(b)) => a != b,
             _ => false,
         }
+    }
+
+    /// The `animation type`, resolved by option name. An absent or
+    /// unrecognized name (Reach's `none` among them) is a base animation.
+    pub fn kind(&self) -> AnimationType {
+        self.animation_type.as_deref().map(AnimationType::from_schema_name).unwrap_or_default()
+    }
+
+    /// The root-movement kind the codec decodes: the group_member's
+    /// `movement_data_type`, else the animation's `frame info type`.
+    pub fn movement_kind(&self) -> MovementKind {
+        self.movement_type
+            .as_deref()
+            .or(self.frame_info_type.as_deref())
+            .map(MovementKind::from_schema_name)
+            .unwrap_or_default()
     }
 
     /// Codec byte for the **animated** stream that follows the static
@@ -882,9 +904,9 @@ fn read_h2_data_sizes(anim: &TagStruct<'_>) -> Option<PackedDataSizes> {
         .or_else(|| anim.fields().find_map(|f| f.as_struct()))
     {
         let vals: Vec<i64> = s.fields().filter_map(|f| int_value(&f.value()?)).collect();
-        if vals.len() >= 7 {
-            let (static_flags, animated_flags, movement, pill, static_data, uncompressed, compressed) =
-                (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6]);
+        if let &[static_flags, animated_flags, movement, pill, static_data, uncompressed, compressed, ..] =
+            vals.as_slice()
+        {
             return Some(h2_positional_sizes(static_data, uncompressed, compressed,
                 static_flags, animated_flags, movement, pill));
         }
@@ -1072,6 +1094,39 @@ pub struct MovementData {
     pub frames: Vec<MovementFrame>,
 }
 
+/// An animation's `animation type`, resolved by option name: `base`,
+/// `overlay` or `replacement`. Reach onward adds `none`, which the game and
+/// tool treat as base, so it (and any name this does not know) reads as
+/// [`Self::Base`]. World-relative animations are base ones with
+/// [`AnimationGroup::world_relative`] set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnimationType {
+    #[default]
+    Base,
+    Overlay,
+    Replacement,
+}
+
+impl AnimationType {
+    /// Resolve a schema option name.
+    pub fn from_schema_name(name: &str) -> Self {
+        match name {
+            "overlay" => Self::Overlay,
+            "replacement" => Self::Replacement,
+            _ => Self::Base,
+        }
+    }
+
+    /// The schema option name.
+    pub fn schema_name(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Overlay => "overlay",
+            Self::Replacement => "replacement",
+        }
+    }
+}
+
 /// Kind of per-frame root movement encoded in the animation —
 /// matches the schema's `frame_info_type_enum`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1210,5 +1265,15 @@ impl BitArray {
             }
         }
         count as usize
+    }
+}
+
+#[cfg(test)]
+mod never_panics_on_data {
+    /// Product code in this module reports malformed data instead of ending
+    /// the process; a site data cannot reach carries a `data-invariant:` note.
+    #[test]
+    fn nothing_in_this_module_panics_on_data() {
+        crate::panic_scan::assert_module_never_panics("animation", 9);
     }
 }

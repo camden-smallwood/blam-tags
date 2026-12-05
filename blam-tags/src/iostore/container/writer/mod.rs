@@ -17,11 +17,6 @@
 //! *encoder* is needed. Layout matches [`crate::iostore::IoStoreArchive`] exactly and is
 //! validated by round-tripping through it.
 
-// Not yet converted to checked reads (ENGINE-23): the writers index the
-// sections and maps they validated or built a few lines earlier. Remove this
-// allow once each site reads with `get` or carries its own written reason.
-#![allow(clippy::indexing_slicing, clippy::expect_used, reason = "the container writers are not yet converted; see the comment above")]
-
 use crate::iostore::FIoChunkId;
 pub use crate::iostore::package::cityhash::{cityhash64, container_id_from_name};
 

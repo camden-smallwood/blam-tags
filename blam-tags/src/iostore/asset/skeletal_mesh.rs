@@ -313,8 +313,7 @@ impl SkeletalMesh {
         let stride = sw_maxinfl.saturating_mul(idx_bytes + wt_bytes);
         let mut vertices = Vec::with_capacity(nverts);
         // `v` addresses three vertex buffers in step.
-        #[allow(clippy::needless_range_loop)]
-        for v in 0..nverts {
+        for (v, &position) in positions.iter().enumerate() {
             // Normal from tangent Z (second FPackedNormal / FPackedRGBA16N),
             // and UV from the first set: both bounds-checked by the shared
             // decoders, so a short buffer is an error rather than a panic.
@@ -330,7 +329,7 @@ impl SkeletalMesh {
             let influences = decode_influences(
                 sw_data, v, stride, sw_maxinfl, idx_bytes, wt_bytes, sec.map(|s| &s.bone_map),
             );
-            vertices.push(SkelVertex { position: positions[v], normal, uv, influences });
+            vertices.push(SkelVertex { position, normal, uv, influences });
         }
 
         Ok(SkeletalMesh { bones, sections, indices, vertices })

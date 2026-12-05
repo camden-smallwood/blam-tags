@@ -122,9 +122,12 @@ impl Skeleton {
             .map(|t| Matrix4::from_loc_rot_scale(t.translation, t.rotation, t.scale))
             .collect();
         self.nodes.iter().enumerate().map(|(i, _)| {
-            let local = match self.parent_of(i).filter(|&parent| parent < world.len()) {
-                Some(parent) => world[parent].inverse() * world[i],
-                None => world[i],
+            // A node past the end of `object` has no object-space transform
+            // to convert; it reads as the identity.
+            let own = world.get(i).copied().unwrap_or(Matrix4::IDENTITY);
+            let local = match self.parent_of(i).and_then(|parent| world.get(parent)) {
+                Some(parent_world) => parent_world.inverse() * own,
+                None => own,
             };
             let (translation, rotation, scale) = local.decompose();
             NodeTransform { translation, rotation, scale }
@@ -211,7 +214,8 @@ impl Pose {
 
         for (target_index, target_matrix) in corrections {
             let os = frame_object_space_matrices(&correction_ref, skeleton);
-            let delta = target_matrix * os[target_index].inverse();
+            let Some(target_os) = os.get(target_index) else { continue };
+            let delta = target_matrix * target_os.inverse();
             let descendants = descendant_indices(target_index, skeleton);
 
             apply_delta_to_frame(&mut correction_ref, skeleton, &descendants, delta);
@@ -228,14 +232,14 @@ impl Pose {
 fn object_orientation(frame: &[NodeTransform], skeleton: &Skeleton, node: usize) -> NodeTransform {
     let at = |i: usize| frame.get(i).copied().unwrap_or(NodeTransform::IDENTITY);
     let mut object = at(node);
-    let mut parent = skeleton.nodes[node].parent;
+    let mut parent = skeleton.nodes.get(node).map_or(-1, |n| n.parent);
     let mut guard = 0;
     while let Ok(index) = usize::try_from(parent) {
         if index >= skeleton.len() || guard > skeleton.len() {
             break;
         }
         object = orientations_multiply(at(index), object);
-        parent = skeleton.nodes[index].parent;
+        parent = skeleton.nodes.get(index).map_or(-1, |n| n.parent);
         guard += 1;
     }
     object
@@ -279,7 +283,7 @@ fn object_space_target_index(entry: &ObjectSpaceParentNode, skeleton: &Skeleton)
     if entry.components.is_some() {
         return node_index;
     }
-    let parent = skeleton.nodes[node_index].parent;
+    let parent = skeleton.nodes.get(node_index).map_or(-1, |n| n.parent);
     if parent < 0 || (parent as usize) >= skeleton.len() {
         node_index
     } else {
@@ -295,7 +299,7 @@ fn node_depth(mut idx: usize, skeleton: &Skeleton) -> usize {
     let mut guard = 0;
     while idx < n {
         depth += 1;
-        let parent = skeleton.nodes[idx].parent;
+        let parent = skeleton.nodes.get(idx).map_or(-1, |n| n.parent);
         if parent < 0 || (parent as usize) >= n || parent as usize == idx {
             break;
         }
@@ -322,7 +326,7 @@ fn descendant_indices(target: usize, skeleton: &Skeleton) -> Vec<usize> {
                 out.push(node);
                 break;
             }
-            let parent = skeleton.nodes[cur].parent;
+            let parent = skeleton.nodes.get(cur).map_or(-1, |n| n.parent);
             if parent < 0 || (parent as usize) >= n || parent as usize == cur {
                 break;
             }
@@ -385,7 +389,7 @@ fn resolve_os(
         if parent < 0 || parent as usize >= n || parent as usize == node {
             break;
         }
-        if os[parent as usize].is_some() {
+        if os.get(parent as usize).is_some_and(Option::is_some) {
             break;
         }
         chain.push(parent as usize);
@@ -398,20 +402,22 @@ fn resolve_os(
         None => return Matrix4::IDENTITY,
     };
     let above = match skeleton.nodes.get(top).map_or(-1, |x| x.parent) {
-        p if p >= 0 && (p as usize) < n => os[p as usize].unwrap_or(Matrix4::IDENTITY),
+        p if p >= 0 && (p as usize) < n => os.get(p as usize).copied().flatten().unwrap_or(Matrix4::IDENTITY),
         _ => Matrix4::IDENTITY,
     };
     let mut object_space = above;
     for &node in chain.iter().rev() {
-        if os[node].is_some() {
+        if os.get(node).is_some_and(Option::is_some) {
             continue;
         }
         let t = frame.get(node).copied().unwrap_or(NodeTransform::IDENTITY);
         let local = Matrix4::from_loc_rot_scale(t.translation, t.rotation, t.scale);
         object_space = object_space * local;
-        os[node] = Some(object_space);
+        if let Some(slot) = os.get_mut(node) {
+            *slot = Some(object_space);
+        }
     }
-    os[i].unwrap_or(Matrix4::IDENTITY)
+    os.get(i).copied().flatten().unwrap_or(Matrix4::IDENTITY)
 }
 
 /// Apply `delta` (an object-space transform) to `node_indices` and write
@@ -427,22 +433,26 @@ fn apply_delta_to_frame(
 ) {
     let mut os = frame_object_space_matrices(frame, skeleton);
     for &node in node_indices {
-        if node < os.len() {
-            os[node] = delta * os[node];
+        if let Some(matrix) = os.get_mut(node) {
+            *matrix = delta * *matrix;
         }
     }
     for &node in node_indices {
+        // A node past the end of the frame or the skeleton has nothing to
+        // write back to or compose from.
+        let Some(&own) = os.get(node) else { continue };
         if node >= frame.len() {
             continue;
         }
-        let parent = skeleton.nodes[node].parent;
-        let local = if parent >= 0 && (parent as usize) < os.len() {
-            os[parent as usize].inverse() * os[node]
-        } else {
-            os[node]
+        let parent = skeleton.nodes.get(node).map_or(-1, |n| n.parent);
+        let local = match usize::try_from(parent).ok().and_then(|parent| os.get(parent)) {
+            Some(parent_os) => parent_os.inverse() * own,
+            None => own,
         };
         let (translation, rotation, scale) = local.decompose();
-        frame[node] = NodeTransform { translation, rotation, scale };
+        if let Some(slot) = frame.get_mut(node) {
+            *slot = NodeTransform { translation, rotation, scale };
+        }
     }
 }
 
@@ -580,7 +590,7 @@ impl AnimationClip {
         for f in 0..frames_n {
             let mut row = Vec::with_capacity(bones);
             for (b, res) in resolutions.iter().enumerate() {
-                let r = reference[b];
+                let r = reference.get(b).copied().unwrap_or(NodeTransform::IDENTITY);
                 let rotation = match res.rotation {
                     TrackSource::Animated(_) => {
                         r.rotation * pick_rotation(self, res, f).unwrap_or(RealQuaternion::IDENTITY)
@@ -713,14 +723,16 @@ impl AnimationClip {
             };
             let correction =
                 orientations_multiply(orientation_inverse(object_orientation(base, skeleton, node)), stored);
-            let mut child = skeleton.nodes[node].first_child;
+            let mut child = skeleton.nodes.get(node).map_or(-1, |n| n.first_child);
             let mut guard = 0;
             while let Ok(index) = usize::try_from(child) {
                 if index >= n || guard > n {
                     break;
                 }
-                corrections[index] = Some((correction, components));
-                child = skeleton.nodes[index].next_sibling;
+                if let Some(slot) = corrections.get_mut(index) {
+                    *slot = Some((correction, components));
+                }
+                child = skeleton.nodes.get(index).map_or(-1, |n| n.next_sibling);
                 guard += 1;
             }
         }

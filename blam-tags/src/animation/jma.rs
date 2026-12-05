@@ -48,7 +48,7 @@
 use crate::geometry::write_floats;
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
-use super::{MovementData, MovementFrame, NodeTransform, Pose, Skeleton};
+use super::{AnimationType, MovementData, MovementFrame, MovementKind, NodeTransform, Pose, Skeleton};
 
 /// JMA-family file extension — picked from the animation's
 /// `animation type` × `frame info type` × world-relative flag.
@@ -94,21 +94,21 @@ impl JmaKind {
         frame_info_type: Option<&str>,
         world_relative: bool,
     ) -> Self {
-        match animation_type.unwrap_or("base") {
-            "overlay" => return Self::Jmo,
-            "replacement" => return Self::Jmr,
-            _ => {}
+        match animation_type.map(AnimationType::from_schema_name).unwrap_or_default() {
+            AnimationType::Overlay => return Self::Jmo,
+            AnimationType::Replacement => return Self::Jmr,
+            AnimationType::Base => {}
         }
         if world_relative {
             return Self::Jmw;
         }
-        match frame_info_type.unwrap_or("none") {
-            "dx,dy" => Self::Jma,
-            "dx,dy,dyaw" => Self::Jmt,
+        match frame_info_type.map(MovementKind::from_schema_name).unwrap_or_default() {
+            MovementKind::DxDy => Self::Jma,
+            MovementKind::DxDyDyaw => Self::Jmt,
             // dz-bearing movement (incl. angle-axis and absolute) → JMZ
             // so the writer folds it into the root bone.
-            "dx,dy,dz,dyaw" | "dx,dy,dz,dangle-axis" | "x,y,z - absolute" => Self::Jmz,
-            _ => Self::Jmm,
+            MovementKind::DxDyDzDyaw | MovementKind::DxDyDzDangleAxis | MovementKind::XyzAbsolute => Self::Jmz,
+            MovementKind::None => Self::Jmm,
         }
     }
 
@@ -293,8 +293,9 @@ impl Pose {
         // Trailing held frame — duplicate of the last codec frame's
         // pose, carrying the final accumulated movement (which now
         // includes the last codec frame's delta).
-        if kind.appends_held_frame() {
-            let last_frame = &self.frames[codec_count - 1];
+        if kind.appends_held_frame()
+            && let Some(last_frame) = self.frames.last()
+        {
             let composed = compose(last_frame, accumulated_translation, accumulated_rotation);
             write_frame(writer, skeleton, &composed, version)?;
         }
@@ -333,6 +334,7 @@ fn write_frame<W: std::io::Write>(
 /// Compose a frame of parent-relative transforms into object space, each node
 /// through its chain of parents. A node with no parent, or a parent outside
 /// the frame, is already in object space.
+#[allow(clippy::indexing_slicing, reason = "every index is a node checked to be below frame.len(), and resolved has frame.len() entries")]
 pub(crate) fn object_space_frame(skeleton: &Skeleton, frame: &[NodeTransform]) -> Vec<NodeTransform> {
     let mut resolved: Vec<Option<NodeTransform>> = vec![None; frame.len()];
     // One walk buffer for every node rather than one allocated per node,
@@ -345,7 +347,7 @@ pub(crate) fn object_space_frame(skeleton: &Skeleton, frame: &[NodeTransform]) -
         chain.clear();
         chain.push(index);
         while chain.len() <= frame.len() {
-            let node = *chain.last().unwrap();
+            let Some(&node) = chain.last() else { break };
             let parent = skeleton.nodes.get(node).map_or(-1, |n| n.parent);
             if parent < 0 || parent as usize >= frame.len() || resolved[parent as usize].is_some() {
                 break;

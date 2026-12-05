@@ -214,13 +214,25 @@ impl<'a> CeAnimation<'a> {
             let (mut ri, mut ti, mut si) = (0usize, 0usize, 0usize);
             for node in 0..self.node_count {
                 if bit(self.rotation_mask, node) {
-                    a_rot[ri][f] = read_quat(self.frame_data, &mut off, endian); ri += 1;
+                    let value = read_quat(self.frame_data, &mut off, endian);
+                    if let Some(slot) = a_rot.get_mut(ri).and_then(|track| track.get_mut(f)) {
+                        *slot = value;
+                    }
+                    ri += 1;
                 }
                 if bit(self.translation_mask, node) {
-                    a_trn[ti][f] = read_point(self.frame_data, &mut off, endian); ti += 1;
+                    let value = read_point(self.frame_data, &mut off, endian);
+                    if let Some(slot) = a_trn.get_mut(ti).and_then(|track| track.get_mut(f)) {
+                        *slot = value;
+                    }
+                    ti += 1;
                 }
                 if bit(self.scale_mask, node) {
-                    a_scl[si][f] = read_f32(self.frame_data, &mut off, endian); si += 1;
+                    let value = read_f32(self.frame_data, &mut off, endian);
+                    if let Some(slot) = a_scl.get_mut(si).and_then(|track| track.get_mut(f)) {
+                        *slot = value;
+                    }
+                    si += 1;
                 }
             }
         }

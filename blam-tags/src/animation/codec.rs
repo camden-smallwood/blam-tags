@@ -374,11 +374,7 @@ impl<'a> AnimationGroup<'a> {
                     (off, m)
                 }
             };
-            read_movement_at(
-                self.blob, off, size,
-                self.movement_type.as_deref().or(self.frame_info_type.as_deref()),
-                frame_count as usize,
-            )
+            read_movement_at(self.blob, off, size, self.movement_kind(), frame_count as usize)
         }).unwrap_or_default();
 
         Ok(AnimationClip {
@@ -462,10 +458,9 @@ fn read_movement_at(
     blob: &[u8],
     offset: usize,
     movement_bytes: usize,
-    frame_info_type: Option<&str>,
+    kind: MovementKind,
     frame_count: usize,
 ) -> MovementData {
-    let kind = frame_info_type.map(MovementKind::from_schema_name).unwrap_or(MovementKind::None);
     if kind == MovementKind::None || movement_bytes == 0 { return MovementData::default(); }
     let bpf = kind.bytes_per_frame();
     if bpf == 0 || !movement_bytes.is_multiple_of(bpf) { return MovementData::default(); }
@@ -918,11 +913,11 @@ fn decode_keyframe(
             }
             let read_time = |i: usize| -> u32 {
                 let off = time_start + i * time_byte_size;
-                // Inside `time_end`, checked above.
+                // Inside `time_end`, checked above. The callers pass a width
+                // of 1 or 2.
                 match time_byte_size {
                     1 => u8_at(blob, off).map_or(0, u32::from),
-                    2 => u16_at(blob, off, Le).map_or(0, u32::from),
-                    _ => unreachable!("time_byte_size must be 1 or 2"),
+                    _ => u16_at(blob, off, Le).map_or(0, u32::from),
                 }
             };
             let read_value = |key_idx: usize| -> T {
@@ -1319,14 +1314,13 @@ fn read_curve_rotation_node(c: &mut Cursor<'_>, frames: usize, revised: bool) ->
         let q = if flags & 1 != 0 {
             read_quat(c)?
         } else {
-            if keyframe_index < keyframes.len()
-                && keyframes[keyframe_index] == frame_index
+            if keyframes.get(keyframe_index) == Some(&frame_index)
                 && frame_index < frames as u32 - 1
             {
                 p1 = read_quat(c)?;
                 tangent_bytes = [c.read_u8()?, c.read_u8()?, c.read_u8()?, c.read_u8()?];
                 p2 = read_quat(c)?;
-                current_kf = keyframes[keyframe_index];
+                current_kf = frame_index;
                 next_kf = keyframes.get(keyframe_index + 1).copied().unwrap_or(current_kf + 1);
                 keyframe_index += 1;
                 c.skip(-6); // p2 becomes next segment's p1
@@ -1387,8 +1381,7 @@ fn read_curve_translation_node(c: &mut Cursor<'_>, frames: usize) -> Result<Vec<
                 z: c.read_s16()? as f32 / i16::MAX as f32,
             }
         } else {
-            if keyframe_index < keyframes.len()
-                && keyframes[keyframe_index] == frame_index
+            if keyframes.get(keyframe_index) == Some(&frame_index)
                 && frame_index < frames as u32 - 1
             {
                 let x1 = c.read_s16()? as f32 / i16::MAX as f32;
@@ -1400,7 +1393,7 @@ fn read_curve_translation_node(c: &mut Cursor<'_>, frames: usize) -> Result<Vec<
                 let z2 = c.read_s16()? as f32 / i16::MAX as f32;
                 p1 = RealPoint3d { x: x1, y: y1, z: z1 };
                 p2 = RealPoint3d { x: x2, y: y2, z: z2 };
-                current_kf = keyframes[keyframe_index];
+                current_kf = frame_index;
                 next_kf = keyframes.get(keyframe_index + 1).copied().unwrap_or(current_kf + 1);
                 keyframe_index += 1;
                 c.skip(-6);
@@ -1457,14 +1450,13 @@ fn read_curve_scale_node(c: &mut Cursor<'_>, frames: usize) -> Result<Vec<f32>, 
         let v = if flags & 1 != 0 {
             c.read_s16()? as f32 / i16::MAX as f32
         } else {
-            if keyframe_index < keyframes.len()
-                && keyframes[keyframe_index] == frame_index
+            if keyframes.get(keyframe_index) == Some(&frame_index)
                 && frame_index < frames as u32 - 1
             {
                 p1 = c.read_s16()? as f32 / i16::MAX as f32;
                 tangent_byte = c.read_u8()?;
                 p2 = c.read_s16()? as f32 / i16::MAX as f32;
-                current_kf = keyframes[keyframe_index];
+                current_kf = frame_index;
                 next_kf = keyframes.get(keyframe_index + 1).copied().unwrap_or(current_kf + 1);
                 keyframe_index += 1;
                 c.skip(-2);
@@ -1516,6 +1508,7 @@ fn decompress_curve_quat(i: f32, j: f32, w: f32) -> RealQuaternion {
 /// which is what MCC re-imports use. The "h4_source" layout is for
 /// raw H4 source jmads (uncompiled .source variant) and isn't seen
 /// in the MCC corpus.
+#[allow(clippy::indexing_slicing, reason = "component_index is two bits and every index is masked to 0..=3 of a [_; 4]")]
 fn decompress_revised_quat(v3: i16, v4: i16, v5: i16) -> RealQuaternion {
     const SQRT_HALF: f32 = 0.707_106_77;
     // Strip the low metadata bit from each value, preserving sign.

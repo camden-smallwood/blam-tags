@@ -52,7 +52,10 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
     // untouched.
     for member in &resolved.members {
         let slot = member.old_index as usize;
-        let retired = retire_chunk_id(FIoChunkId(original_toc.chunk_id_slots()[slot]));
+        let original_id = original_toc
+            .chunk_id(member.old_index)
+            .ok_or(IoStoreError::Package("a renamed chunk's old slot is outside the TOC"))?;
+        let retired = retire_chunk_id(original_id);
         if saved_toc.chunk_id(slot as u32) != Some(retired) {
             return Err(IoStoreError::Package(
                 "a renamed chunk's old slot was not retired",
@@ -72,10 +75,10 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
                 "a renamed chunk is missing from the reopened container",
             ));
         }
-        if reopened
-            .find_chunk(&FIoChunkId(original_toc.chunk_id_slots()[member.old_index as usize]))
-            .is_some()
-        {
+        let old_id = original_toc
+            .chunk_id(member.old_index)
+            .ok_or(IoStoreError::Package("a renamed chunk's old slot is outside the TOC"))?;
+        if reopened.find_chunk(&old_id).is_some() {
             return Err(IoStoreError::Package(
                 "a renamed chunk's old id still resolves",
             ));
@@ -180,8 +183,8 @@ pub(super) fn validate_delete_result(
         if saved_toc.chunk_id(index) != Some(retire_chunk_id(original_id)) {
             return Err(IoStoreError::Package("a retired chunk kept its id"));
         }
-        if saved_toc.offset_length_slots()[index as usize] != [0; 10]
-            || saved_toc.meta_slots()[index as usize] != [0; TOC_META_SIZE]
+        if saved_toc.offset_length_slots().get(index as usize) != Some(&[0; 10])
+            || saved_toc.meta_slots().get(index as usize) != Some(&[0; TOC_META_SIZE])
         {
             return Err(IoStoreError::Package("a retired chunk kept its payload"));
         }
@@ -405,10 +408,10 @@ fn validate_untouched_chunks(
         if saved_toc.chunk_id(index as u32) != Some(original_id) {
             return Err(IoStoreError::Package("an existing chunk id changed"));
         }
-        if saved_toc.offset_length_slots().get(index) != Some(&original_toc.offset_length_slots()[index]) {
+        if saved_toc.offset_length_slots().get(index) != original_toc.offset_length_slots().get(index) {
             return Err(IoStoreError::Package("an existing chunk moved"));
         }
-        if saved_toc.meta_slots().get(index) != Some(&original_toc.meta_slots()[index]) {
+        if saved_toc.meta_slots().get(index) != original_toc.meta_slots().get(index) {
             return Err(IoStoreError::Package("an existing chunk's metadata changed"));
         }
     }
@@ -531,13 +534,19 @@ fn validate_cloned_package(
     }
 
     let mut expected_exports = source.export_map.clone();
-    expected_exports[0].object_name = export.object_name;
-    expected_exports[0].public_export_hash = export.public_export_hash;
+    let first_export = expected_exports
+        .first_mut()
+        .ok_or(IoStoreError::Package("the source package has no export"))?;
+    first_export.object_name = export.object_name;
+    first_export.public_export_hash = export.public_export_hash;
     if parsed.export_map != expected_exports {
         return Err(IoStoreError::Package("cloned export metadata changed"));
     }
     let mut expected_bulk = source.bulk_data.clone();
-    expected_bulk[0].serial_size = request.tag_bytes.len() as i64;
+    expected_bulk
+        .first_mut()
+        .ok_or(IoStoreError::Package("the source package has no bulk data"))?
+        .serial_size = request.tag_bytes.len() as i64;
     if parsed.bulk_data != expected_bulk {
         return Err(IoStoreError::Package("cloned bulk metadata changed"));
     }
@@ -548,7 +557,7 @@ fn validate_cloned_package(
         return Err(IoStoreError::Package("cloned name map changed"));
     }
     let header_size = parsed.summary.header_size as usize;
-    if header_size > package_bytes.len() || package_bytes[header_size..] != cloned.export_payload {
+    if package_bytes.get(header_size..) != Some(cloned.export_payload.as_slice()) {
         return Err(IoStoreError::Package("cloned export payload changed"));
     }
     let source_payloads = crate::iostore::package::builder::read_payloads(

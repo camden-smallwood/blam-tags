@@ -293,8 +293,11 @@ fn swap_extended_block(
             }
             for (entry, (offset, _)) in entries.into_iter().enumerate() {
                 let packed = match element {
-                    Element::Orientation => [Packed::Rotation, Packed::Translation, Packed::Scale]
-                        [entry % 3],
+                    Element::Orientation => match entry % 3 {
+                        0 => Packed::Rotation,
+                        1 => Packed::Translation,
+                        _ => Packed::Scale,
+                    },
                     Element::Float => Packed::Scale,
                     Element::Point => Packed::Translation,
                 };
@@ -443,6 +446,7 @@ fn swap_codec_stream(
 
 /// Header of 32 bytes, then rotations, translations and scales, each a run of
 /// per-node arrays whose stride the header gives.
+#[allow(clippy::indexing_slicing, reason = "component runs over 0..3 and every per-component table is a [_; 3]")]
 fn swap_fullframe(stream: &mut [u8], codec: Codec, frames: u16) -> Result<(), SwapRefusal> {
     const HEADER: usize = 32;
     if stream.len() < HEADER {
@@ -504,6 +508,7 @@ fn swap_fullframe(stream: &mut [u8], codec: Codec, frames: u16) -> Result<(), Sw
 
 /// Header of 48 bytes, a packed word per node, then a key-time table and a
 /// payload table per component.
+#[allow(clippy::indexing_slicing, reason = "component runs over 0..3 and every per-component table is a [_; 3]")]
 fn swap_keyframe(
     stream: &mut [u8],
     codec: Codec,

@@ -91,7 +91,7 @@ pub(in crate::iostore::container::writer) fn rename_entry_path(
     // tail must also start a folder: `MyTags/ai` ends in `Tags/ai` but is not
     // under `Tags`.
     // An empty tail (a package at the content root) is the whole folder.
-    let at_folder = cut == 0 || old_tail.is_empty() || dir.as_bytes()[cut - 1] == b'/';
+    let at_folder = cut == 0 || old_tail.is_empty() || dir.as_bytes().get(cut - 1) == Some(&b'/');
     if !at_folder || !dir.get(cut..).is_some_and(|tail| tail.eq_ignore_ascii_case(old_tail)) {
         return Err(IoStoreError::Package(
             "the package to rename is not under the folder its path names",
@@ -226,11 +226,12 @@ fn retarget_package_identity(
         // Exactly one, or none. Several exports sharing the package's name is a
         // shape this cannot reason about, and guessing which one is the asset
         // would rename the wrong object; leaving them all is recoverable.
-        if matches.len() == 1 {
-            let index = matches[0];
-            header.export_map[index].object_name = header.name_map.store(new_leaf);
-            header.export_map[index].public_export_hash =
-                crate::iostore::package::imports::public_export_hash(new_leaf);
+        if let [index] = *matches.as_slice() {
+            let name = header.name_map.store(new_leaf);
+            if let Some(export) = header.export_map.get_mut(index) {
+                export.object_name = name;
+                export.public_export_hash = crate::iostore::package::imports::public_export_hash(new_leaf);
+            }
         }
     }
 
@@ -316,16 +317,18 @@ fn resolve_package_rename(
     let bundles: Vec<u32> = member_indices
         .iter()
         .copied()
-        .filter(|index| FIoChunkId(toc.chunk_id_slots()[*index as usize]).chunk_type() == CHUNK_TYPE_EXPORT_BUNDLE_DATA)
+        .filter(|index| toc.chunk_id(*index).is_some_and(|id| id.chunk_type() == CHUNK_TYPE_EXPORT_BUNDLE_DATA))
         .collect();
-    if bundles.len() != 1 {
+    let [bundle_index] = *bundles.as_slice() else {
         return Err(IoStoreError::Package(
             "the package to rename does not have exactly one export bundle chunk",
         ));
-    }
-    let bundle_index = bundles[0];
+    };
     for index in &member_indices {
-        let kind = FIoChunkId(toc.chunk_id_slots()[*index as usize]).chunk_type();
+        let kind = toc
+            .chunk_id(*index)
+            .ok_or(IoStoreError::Package("a package member is outside the TOC"))?
+            .chunk_type();
         // Anything else sharing the identity is a shape this cannot move, and
         // moving only part of a package is worse than refusing.
         if *index != bundle_index
@@ -375,19 +378,19 @@ fn resolve_package_rename(
             let bulk: Vec<u32> = member_indices
                 .iter()
                 .copied()
-                .filter(|index| FIoChunkId(toc.chunk_id_slots()[*index as usize]).chunk_type() == CHUNK_TYPE_BULK_DATA)
+                .filter(|index| toc.chunk_id(*index).is_some_and(|id| id.chunk_type() == CHUNK_TYPE_BULK_DATA))
                 .collect();
-            if bulk.len() != 1 {
+            let [bulk_index] = *bulk.as_slice() else {
                 return Err(IoStoreError::Package(
                     "a replacement body needs the package to own exactly one bulk-data chunk",
                 ));
-            }
+            };
             if body.len() > i64::MAX as usize {
                 return Err(IoStoreError::Package(
                     "replacement body is too large for SerialSize",
                 ));
             }
-            Some((bulk[0], body))
+            Some((bulk_index, body))
         }
         None => None,
     };
@@ -429,7 +432,10 @@ fn resolve_package_rename(
         };
         members.push(RenamedMember {
             old_index: *index,
-            new_id: retarget_chunk_id(FIoChunkId(toc.chunk_id_slots()[*index as usize]), new_id),
+            new_id: retarget_chunk_id(
+                toc.chunk_id(*index).ok_or(IoStoreError::Package("a package member is outside the TOC"))?,
+                new_id,
+            ),
             bytes,
             new_path,
         });
