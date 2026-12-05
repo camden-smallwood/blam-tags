@@ -1249,6 +1249,7 @@ mod tests {
         for src in [
             include_str!("tail_models/mod.rs"),
             include_str!("tail_models/primitives.rs"),
+            include_str!("tail_models/components.rs"),
         ] {
             check_citations(src, &["TailContext", "Result2", "TailPiece", "TailValue"]);
         }
