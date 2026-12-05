@@ -442,6 +442,40 @@ fn a_twice_placed_object_is_instanced_geometry() {
     xs.sort_by(f32::total_cmp);
     assert_eq!(xs.len(), 2, "both placements come back: {:?}", back.instances.len());
     assert!((xs[0] - 500.0).abs() < 1e-2 && (xs[1] - 900.0).abs() < 1e-2, "placements at {xs:?}");
+
+    // E04-c-S6-04: tool's layout. Definition `k` reads its own `compression
+    // info[k]` and draws mesh `k`; the cluster's mesh comes after.
+    let root = tag.root();
+    let compression = block_len(&tag, "render geometry/compression info");
+    let definitions = root
+        .field_path("resource interface/raw_resources[0]/raw_items/instanced geometries definitions")
+        .and_then(|f| f.as_block())
+        .expect("definitions");
+    for k in 0..definitions.len() {
+        let definition = definitions.element(k).unwrap();
+        let index = definition.read_int_any("compression index").unwrap();
+        assert_eq!(index, k as i128, "definition {k}'s compression index");
+        assert!((index as usize) < compression, "compression index {index} of {compression}");
+        assert_eq!(definition.read_int_any("mesh index").unwrap(), k as i128);
+    }
+    let cluster = root.field_path("clusters").unwrap().as_block().unwrap().element(0).unwrap();
+    assert_eq!(cluster.read_int_any("mesh index").unwrap(), definitions.len() as i128);
+    // The prop comes back at its own size through its bounds.
+    let prop = back
+        .objects
+        .iter()
+        .filter(|o| o.vertices_len() == 24)
+        .filter_map(|o| match &o.payload {
+            AssObjectPayload::Mesh { vertices, .. } => Some(vertices),
+            _ => None,
+        })
+        .map(|vertices| vertices.iter().map(|v| v.position.x.abs()).fold(0.0f32, f32::max))
+        .fold(f32::MAX, f32::min);
+    let authored = match &ass.objects[1].payload {
+        AssObjectPayload::Mesh { vertices, .. } => vertices.iter().map(|v| v.position.x.abs()).fold(0.0f32, f32::max),
+        _ => unreachable!(),
+    };
+    assert!((prop - authored).abs() < 0.05, "prop extent {prop} vs authored {authored}");
 }
 
 /// A scene with nothing to render is refused rather than written empty.

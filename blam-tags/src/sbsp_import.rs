@@ -41,6 +41,7 @@ use std::path::Path;
 
 use crate::ass::{AssFile, AssObjectPayload};
 use crate::math::{RealOrientation, RealPoint2d, RealPoint3d, RealVector3d};
+use crate::render_import::QuantizeBounds;
 use crate::tag_writer::{block_limit, try_set, try_set_index_run, try_set_option};
 use crate::{TagFieldData, TagFile};
 
@@ -423,13 +424,10 @@ pub fn structure_bsp_from_ass_with(
         return Err(SbspError::NoClusters);
     }
 
-    // Definitions keep their place in the mesh list rather than being
-    // moved to the end. A definition names its geometry by index, so any
-    // order works for the tag — but the exporter emits one OBJECT per
-    // mesh in list order, and reordering here would reorder the scene
-    // that comes back out. On a symmetric level that reads as geometry
-    // mirrored through the origin, which is a far more alarming symptom
-    // than the cause deserves.
+    // The definitions' meshes are moved to the front once folded
+    // ([`definitions_first`]), as tool lays them out; clusters and
+    // definitions each keep their authored order, which is the order the
+    // exporter emits them in.
     // Two definitions with identical geometry are one definition placed
     // twice — that is what instancing is for, and the exporter collapses
     // them on the way out, so leaving them separate here makes a scene
@@ -437,6 +435,7 @@ pub fn structure_bsp_from_ass_with(
     // mesh, and the duplicate's placements point at it.
     let Folded { meshes, clusters, definitions, alias } =
         fold_identical_definitions(meshes, clusters, definitions);
+    let (meshes, clusters, definitions) = definitions_first(meshes, clusters, definitions);
     // Fold the duplicates' placements onto the survivor.
     let mut placements = placements;
     for (dup, first) in &alias {
@@ -461,7 +460,7 @@ pub fn structure_bsp_from_ass_with(
     }
     write_materials(&mut tag, ass, &mut report)?;
     write_world_bounds(&mut tag, &clusters)?;
-    write_render_geometry(&mut tag, &meshes, max_vertices, &mut report)?;
+    write_render_geometry(&mut tag, &meshes, definitions.len(), max_vertices, &mut report)?;
     write_clusters(&mut tag, &clusters, &mut report)?;
     // A sealed world, from whatever the scene offers.
     //
@@ -1160,7 +1159,7 @@ fn write_instanced_geometry(
                 over_definition_limit = Some(limit);
                 return Ok(());
             }
-            for definition in definitions.iter() {
+            for (k, definition) in definitions.iter().enumerate() {
                 let verts = definition.verts;
                 let di = defs.add_element();
                 let mut el = defs
@@ -1171,7 +1170,10 @@ fn write_instanced_geometry(
                 try_set(&mut el, "bounding sphere radius", TagFieldData::Real(radius));
                 let mi = definition.mesh;
                 try_set(&mut el, "mesh index", TagFieldData::ShortInteger(mi as i16));
-                try_set(&mut el, "compression index", TagFieldData::ShortInteger(0));
+                // Definition `k`'s own `compression info` element, which
+                // `write_render_geometry` wrote at index `k`: tool asserts
+                // `compression_index == poop_definition_index`.
+                try_set(&mut el, "compression index", TagFieldData::ShortInteger(k as i16));
             }
             Ok(())
         })
@@ -2359,13 +2361,52 @@ fn tag_texcoord(v: &crate::ass::AssVertex) -> RealPoint2d {
     RealPoint2d { x: uv.x, y: 1.0 - uv.y }
 }
 
+/// Put the instanced geometry definitions' meshes first, in definition
+/// order, and the clusters' after, as tool lays a structure out: definition
+/// `k` draws mesh `k` and reads `compression info[k]` (H3 MCC tool.exe
+/// `sub_140185540`, structure_builder.cpp:1528, asserts
+/// `compression_index == poop_definition_index`; shipped tags put every
+/// cluster mesh after the definitions'). Readers pair mesh `i` with
+/// compression `i`, and treat a mesh past the compression count as a
+/// cluster's, so the order is what keeps the two apart. Clusters and
+/// definitions keep their own order, which is the order the exporter emits
+/// them in.
+fn definitions_first<'a>(
+    meshes: Vec<MeshRef<'a>>,
+    clusters: Vec<MeshRef<'a>>,
+    definitions: Vec<MeshRef<'a>>,
+) -> (Vec<MeshRef<'a>>, Vec<MeshRef<'a>>, Vec<MeshRef<'a>>) {
+    let mut position = vec![usize::MAX; meshes.len()];
+    for (new, m) in definitions.iter().chain(&clusters).enumerate() {
+        if let Some(slot) = position.get_mut(m.mesh) {
+            *slot = new;
+        }
+    }
+    let moved = |mut m: MeshRef<'a>| {
+        m.mesh = position.get(m.mesh).copied().unwrap_or(m.mesh);
+        m
+    };
+    let definitions: Vec<MeshRef<'a>> = definitions.into_iter().map(moved).collect();
+    let clusters: Vec<MeshRef<'a>> = clusters.into_iter().map(moved).collect();
+    let meshes = definitions.iter().chain(&clusters).cloned().collect();
+    (meshes, clusters, definitions)
+}
+
+/// Write every mesh. The first `definitions` are the instanced geometry
+/// definitions' ([`definitions_first`]): each gets its own `compression
+/// info` element at its index, its raw positions and texture coordinates
+/// normalized against it and its vertex type `rigid`, as tool writes them
+/// (`sub_1401638D0`, render_geometry_import.cpp:29, one element per
+/// definition with that mesh's bounds). Cluster meshes stay `world`, in
+/// world units, with no element.
 fn write_render_geometry(
     tag: &mut TagFile,
     meshes: &[MeshRef<'_>],
+    definitions: usize,
     max_vertices: usize,
     report: &mut SbspReport,
 ) -> R<()> {
-    for m in meshes {
+    for (position, m) in meshes.iter().enumerate() {
         let (object, verts, tris) = (m.object, m.verts, m.tris);
         // Triangles are grouped by material into parts, in first-use
         // order, so each part owns one contiguous index run.
@@ -2416,7 +2457,18 @@ fn write_render_geometry(
         let triangles: Vec<[u32; 3]> = tris.iter().map(|t| t.v).collect();
         let basis = crate::tangent::build(&positions, &normals, &texcoords, &triangles);
 
+        // A definition's mesh is quantized against its own bounds, taken over
+        // its raw vertices as the render importer takes a model's.
+        let quantize = (position < definitions).then(|| QuantizeBounds::of(&positions, &texcoords));
         let mut root = tag.root_mut();
+        if let Some(bounds) = &quantize {
+            with_block(&mut root, "render geometry/compression info", |block| {
+                let i = block.add_element();
+                let mut el = block.element_mut(i).expect("just added");
+                bounds.write_into(&mut el);
+                Ok(())
+            })?;
+        }
         // The mesh header: parts and subparts.
         with_block(&mut root, "render geometry/meshes", |block| {
             let i = block.add_element();
@@ -2434,6 +2486,10 @@ fn write_render_geometry(
                 return Err(SbspError::TooMany { block: "render geometry/meshes/parts", count: ranges.len(), max });
             }
             try_set(&mut mesh, "rigid node index", TagFieldData::CharInteger(-1));
+            if quantize.is_some() {
+                // The vertex format that decompresses through the bounds.
+                try_set_option(&mut mesh, "vertex type", "rigid");
+            }
             try_set(&mut mesh, "index buffer index", TagFieldData::ShortInteger(0));
             // A list, not a strip. `render_model` writes `triangle strip`
             // here and the enum offers it, but sbsp geometry is read as a
@@ -2477,7 +2533,11 @@ fn write_render_geometry(
                     for (vi, v) in verts.iter().enumerate() {
                         let k = vb.add_element();
                         let mut e = vb.element_mut(k).expect("just added");
-                        try_set(&mut e, "position", TagFieldData::RealPoint3d(positions[vi]));
+                        let position = match &quantize {
+                            Some(bounds) => bounds.normalize_position(positions[vi]),
+                            None => positions[vi],
+                        };
+                        try_set(&mut e, "position", TagFieldData::RealPoint3d(position));
                         try_set(
                             &mut e,
                             "normal",
@@ -2487,7 +2547,11 @@ fn write_render_geometry(
                                 z: v.normal.k,
                             }),
                         );
-                        try_set(&mut e, "texcoord", TagFieldData::RealPoint2d(texcoords[vi]));
+                        let texcoord = match &quantize {
+                            Some(bounds) => bounds.normalize_texcoord(texcoords[vi]),
+                            None => texcoords[vi],
+                        };
+                        try_set(&mut e, "texcoord", TagFieldData::RealPoint2d(texcoord));
                         // Halo's `binormal` is the classic tangent and its
                         // `tangent` the bitangent, as the render importer
                         // writes them.

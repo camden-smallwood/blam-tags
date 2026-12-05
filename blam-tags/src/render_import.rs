@@ -594,20 +594,7 @@ pub fn render_model_from_jms(
             uhi[1] = uhi[1].max(t.y);
         }
     }
-    for a in 0..3 {
-        if !lo[a].is_finite() {
-            lo[a] = 0.0;
-            hi[a] = MIN_BOUND_WIDTH;
-        }
-        hi[a] = hi[a].max(lo[a] + MIN_BOUND_WIDTH);
-    }
-    for a in 0..2 {
-        if !ulo[a].is_finite() {
-            ulo[a] = 0.0;
-            uhi[a] = MIN_BOUND_WIDTH;
-        }
-        uhi[a] = uhi[a].max(ulo[a] + MIN_BOUND_WIDTH);
-    }
+    let bounds = QuantizeBounds::widened(lo, hi, ulo, uhi);
 
     // ---- write ------------------------------------------------------
     let mut tag = TagFile::new(schema).map_err(|e| {
@@ -629,7 +616,6 @@ pub fn render_model_from_jms(
         ));
     }
     write_regions(&mut tag, &regions, &mut report)?;
-    let bounds = QuantizeBounds { lo, hi, ulo, uhi };
     write_compression(&mut tag, &bounds)?;
 
     // Ambient transfer, solved once over the whole model rather than
@@ -1036,13 +1022,87 @@ fn write_regions(tag: &mut TagFile, regions: &RegionTable, report: &mut RenderRe
 
 /// The box positions and texture coordinates are quantized against: the
 /// `compression info` the importer writes, and what each raw vertex is
-/// normalized by.
+/// normalized by. The structure importer quantizes its instanced geometry
+/// definitions with the same rules.
 #[derive(Debug, Clone, Copy)]
-struct QuantizeBounds {
+pub(crate) struct QuantizeBounds {
     lo: [f32; 3],
     hi: [f32; 3],
     ulo: [f32; 2],
     uhi: [f32; 2],
+}
+
+impl QuantizeBounds {
+    /// The bounds of a running min/max, widened as tool widens them: an axis
+    /// nothing reached becomes `[0, MIN_BOUND_WIDTH]`, and every axis is at
+    /// least [`MIN_BOUND_WIDTH`] wide, `hi = max(hi, lo + 0.01)`.
+    pub(crate) fn widened(mut lo: [f32; 3], mut hi: [f32; 3], mut ulo: [f32; 2], mut uhi: [f32; 2]) -> Self {
+        for a in 0..3 {
+            if !lo[a].is_finite() {
+                lo[a] = 0.0;
+                hi[a] = MIN_BOUND_WIDTH;
+            }
+            hi[a] = hi[a].max(lo[a] + MIN_BOUND_WIDTH);
+        }
+        for a in 0..2 {
+            if !ulo[a].is_finite() {
+                ulo[a] = 0.0;
+                uhi[a] = MIN_BOUND_WIDTH;
+            }
+            uhi[a] = uhi[a].max(ulo[a] + MIN_BOUND_WIDTH);
+        }
+        Self { lo, hi, ulo, uhi }
+    }
+
+    /// The widened bounds of these positions and texture coordinates.
+    pub(crate) fn of(positions: &[RealPoint3d], texcoords: &[RealPoint2d]) -> Self {
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let (mut ulo, mut uhi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in positions {
+            for (a, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                lo[a] = lo[a].min(c);
+                hi[a] = hi[a].max(c);
+            }
+        }
+        for t in texcoords {
+            for (a, c) in [t.x, t.y].into_iter().enumerate() {
+                ulo[a] = ulo[a].min(c);
+                uhi[a] = uhi[a].max(c);
+            }
+        }
+        Self::widened(lo, hi, ulo, uhi)
+    }
+
+    /// A position as the raw vertex stores it, 0..1 across the box.
+    pub(crate) fn normalize_position(&self, p: RealPoint3d) -> RealPoint3d {
+        let span = |a: usize| (self.hi[a] - self.lo[a]).max(f32::MIN_POSITIVE);
+        RealPoint3d {
+            x: (p.x - self.lo[0]) / span(0),
+            y: (p.y - self.lo[1]) / span(1),
+            z: (p.z - self.lo[2]) / span(2),
+        }
+    }
+
+    /// A texture coordinate as the raw vertex stores it, 0..1 across the box.
+    pub(crate) fn normalize_texcoord(&self, t: RealPoint2d) -> RealPoint2d {
+        let span = |a: usize| (self.uhi[a] - self.ulo[a]).max(f32::MIN_POSITIVE);
+        RealPoint2d { x: (t.x - self.ulo[0]) / span(0), y: (t.y - self.ulo[1]) / span(1) }
+    }
+
+    /// Write these bounds into one `compression info` element: compressed
+    /// position and texcoord, the positions as three (min, max) pairs.
+    pub(crate) fn write_into(&self, el: &mut crate::TagStructMut<'_>) {
+        let QuantizeBounds { lo, hi, ulo, uhi } = *self;
+        // Compressed position and texcoord, on 160 of 160 sampled tags.
+        try_set_flags(el, "compression flags", &["compressed position", "compressed texcoord"]);
+        // These are three (min,max) PAIRS packed as two point3d, not two
+        // corners of a box. Reading them as corners fails on 97.5% of
+        // shipped tags.
+        try_set(el, "position bounds 0", point3(RealPoint3d { x: lo[0], y: hi[0], z: lo[1] }));
+        try_set(el, "position bounds 1", point3(RealPoint3d { x: hi[1], y: lo[2], z: hi[2] }));
+        try_set(el, "texcoord bounds 0", TagFieldData::RealPoint2d(RealPoint2d { x: ulo[0], y: uhi[0] }));
+        try_set(el, "texcoord bounds 1", TagFieldData::RealPoint2d(RealPoint2d { x: ulo[1], y: uhi[1] }));
+    }
 }
 
 /// `PRT vertex type` by option name, indexed by the solved order plus one;
@@ -1050,28 +1110,11 @@ struct QuantizeBounds {
 const PRT_VERTEX_TYPES: [&str; 4] = ["No PRT", "PRT Ambient", "PRT Linear", "PRT Quadratic"];
 
 fn write_compression(tag: &mut TagFile, bounds: &QuantizeBounds) -> R<()> {
-    let QuantizeBounds { lo, hi, ulo, uhi } = *bounds;
     let mut root = tag.root_mut();
     with_block(&mut root, "render geometry/compression info", |block| {
         let i = block.add_element();
         let mut el = block.element_mut(i).expect("just added");
-        // Compressed position and texcoord, on 160 of 160 sampled tags.
-        try_set_flags(&mut el, "compression flags", &["compressed position", "compressed texcoord"]);
-        // These are three (min,max) PAIRS packed as two point3d, not two
-        // corners of a box. Reading them as corners fails on 97.5% of
-        // shipped tags.
-        try_set(&mut el, "position bounds 0", point3(RealPoint3d { x: lo[0], y: hi[0], z: lo[1] }));
-        try_set(&mut el, "position bounds 1", point3(RealPoint3d { x: hi[1], y: lo[2], z: hi[2] }));
-        try_set(
-            &mut el,
-            "texcoord bounds 0",
-            TagFieldData::RealPoint2d(RealPoint2d { x: ulo[0], y: uhi[0] }),
-        );
-        try_set(
-            &mut el,
-            "texcoord bounds 1",
-            TagFieldData::RealPoint2d(RealPoint2d { x: ulo[1], y: uhi[1] }),
-        );
+        bounds.write_into(&mut el);
         Ok(())
     })
 }
@@ -1087,7 +1130,6 @@ fn write_mesh(
     bounds: &QuantizeBounds,
     prt: &str,
 ) -> R<usize> {
-    let QuantizeBounds { lo, hi, ulo, uhi } = *bounds;
     // Parts, in the order their materials were first used; each part's
     // triangles are stripified into one run and the runs concatenated,
     // so a part is a contiguous index window.
@@ -1232,8 +1274,6 @@ fn write_mesh(
     })?;
 
     // The geometry itself lives inline, in `per mesh temporary`.
-    let span = |a: usize| (hi[a] - lo[a]).max(f32::MIN_POSITIVE);
-    let uspan = |a: usize| (uhi[a] - ulo[a]).max(f32::MIN_POSITIVE);
     let mut root = tag.root_mut();
     with_block(&mut root, "render geometry/per mesh temporary", |block| {
         let ti = block.add_element();
@@ -1251,24 +1291,9 @@ fn write_mesh(
                 let b = basis[g as usize];
                 let i = vb.add_element();
                 let mut e = vb.element_mut(i).expect("just added");
-                try_set(
-                    &mut e,
-                    "position",
-                    point3(RealPoint3d {
-                        x: (v.position.x - lo[0]) / span(0),
-                        y: (v.position.y - lo[1]) / span(1),
-                        z: (v.position.z - lo[2]) / span(2),
-                    }),
-                );
+                try_set(&mut e, "position", point3(bounds.normalize_position(v.position)));
                 let t0 = v.texcoords.first().copied().unwrap_or(RealPoint2d { x: 0.0, y: 0.0 });
-                try_set(
-                    &mut e,
-                    "texcoord",
-                    TagFieldData::RealPoint2d(RealPoint2d {
-                        x: (t0.x - ulo[0]) / uspan(0),
-                        y: (t0.y - ulo[1]) / uspan(1),
-                    }),
-                );
+                try_set(&mut e, "texcoord", TagFieldData::RealPoint2d(bounds.normalize_texcoord(t0)));
                 try_set(&mut e, "normal", point3(RealPoint3d {
                     x: v.normal.i, y: v.normal.j, z: v.normal.k,
                 }));
