@@ -13,7 +13,7 @@ use anyhow::{bail, Result};
 
 use crate::iostore::object::ue_struct::MeshToMeshVertData;
 
-use super::static_mesh::{decode_normal, decode_uv};
+use super::vertex_buffers::{decode_normal, decode_uv};
 
 /// One bone of the mesh's reference skeleton.
 #[derive(Debug, Clone)]
