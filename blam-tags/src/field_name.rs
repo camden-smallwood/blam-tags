@@ -567,6 +567,14 @@ where
     None
 }
 
+/// Whether `haystack` contains `needle`, ignoring ASCII letter case. An
+/// empty `needle` is in every haystack.
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    needle.is_empty()
+        || haystack.as_bytes().windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// A field name reduced to the key the converter matches fields on.
 ///
 /// Element indices and field ordinals come off, the markup grammar's
