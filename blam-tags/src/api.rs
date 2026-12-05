@@ -2422,7 +2422,9 @@ impl<'a> TagArrayMut<'a> {
             return Err(TagPasteError::OutOfRange { index, len });
         };
         raw.copy_from_slice(&element.raw);
-        self.elements[index] = element.data.clone();
+        if !self.elements[index].keeps_tree_on_paste_of(&element.data) {
+            self.elements[index] = element.data.clone();
+        }
         Ok(())
     }
 

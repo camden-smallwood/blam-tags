@@ -392,15 +392,36 @@ impl TagStructData {
     /// element could differ by: no leaf chunk, block, resource, orphan
     /// placeholder or classic header.
     pub(crate) fn is_scaffold_only(&self) -> bool {
+        self.is_scaffold(false)
+    }
+
+    /// [`Self::is_scaffold_only`], or `allow_placeholders` and the tree
+    /// differs from scaffolding only by orphan placeholders.
+    fn is_scaffold(&self, allow_placeholders: bool) -> bool {
         self.classic_struct_header.is_none()
-            && self.sub_chunks.iter().all(|entry| {
-                entry.field_index.is_some()
-                    && match &entry.content {
-                        TagSubChunkContent::Struct(nested) => nested.is_scaffold_only(),
-                        TagSubChunkContent::Array(elements) => elements.iter().all(Self::is_scaffold_only),
-                        _ => false,
-                    }
+            && self.sub_chunks.iter().all(|entry| match (&entry.content, entry.field_index) {
+                (TagSubChunkContent::Struct(nested), Some(_)) => nested.is_scaffold(allow_placeholders),
+                (TagSubChunkContent::Array(elements), Some(_)) => {
+                    elements.iter().all(|element| element.is_scaffold(allow_placeholders))
+                }
+                (TagSubChunkContent::EmptyPlaceholder, None) => allow_placeholders,
+                _ => false,
             })
+    }
+
+    /// Whether pasting `source` over this tree should leave this tree as it
+    /// is: this tree is scaffolding (see [`Self::is_scaffold_only`]) and so is
+    /// `source` but for orphan placeholders.
+    ///
+    /// Two trees of the same shape can then differ only by those
+    /// placeholders — the chunk of a writer bug, which a new element never
+    /// carries either — and by their struct indices, which in this tree are
+    /// already its own layout's. Keeping the tree is also what lets a uniform
+    /// block (see [`TagBlockElements`]) share one among all its elements: a
+    /// placeholder pasted into the shared tree would be written once per
+    /// element.
+    pub(crate) fn keeps_tree_on_paste_of(&self, source: &Self) -> bool {
+        self.is_scaffold_only() && source.is_scaffold(true)
     }
 
     /// Whether `self` and `other` are the same scaffold-only tree (see
@@ -1194,6 +1215,27 @@ fn read_sub_chunks<R: Seek + Read>(
     Ok(sub_chunks)
 }
 
+/// Consume a size-0 `tgst` header at the reader's position if one is there
+/// in full in the read buffer, saying whether it did; anything else is left
+/// unread, for [`TagStructData::read`] to read or report.
+fn skip_empty_tgst<R: Read>(reader: &mut std::io::BufReader<R>, endian: Endian) -> Result<bool, TagReadError> {
+    use std::io::BufRead;
+    let buffer = reader.fill_buf()?;
+    let Some(header) = buffer.get(..12) else { return Ok(false) };
+    let word = |at: usize| {
+        let bytes = [header[at], header[at + 1], header[at + 2], header[at + 3]];
+        match endian {
+            Endian::Le => u32::from_le_bytes(bytes),
+            Endian::Be => u32::from_be_bytes(bytes),
+        }
+    };
+    let empty = word(0) == u32::from_be_bytes(*b"tgst") && word(4) == 0 && word(8) == 0;
+    if empty {
+        reader.consume(12);
+    }
+    Ok(empty)
+}
+
 /// What a read works out once per struct definition and reuses for every
 /// instance of it: how many sub-chunk entries an instance holds, and the
 /// scaffolding a size-0 `tgst` stands for. One lives for the whole of a
@@ -1406,20 +1448,25 @@ pub(crate) struct TagBlockData {
 /// Most elements of a large tag carry nothing a tree could differ by: a
 /// simple block (`flags` bit 0) has no `tgst` on disk at all, and its
 /// elements' trees are only the scaffolding [`TagStructData::new_default`]
-/// builds for their inline structs and arrays. Such a block holds that
+/// builds for their inline structs and arrays; a complex block of a struct
+/// with no chunk-writing fields (a bsp's raw vertices) reads the same
+/// scaffolding from every element's `tgst`. Such a block holds that
 /// scaffolding once, as `Uniform`, rather than once per element — on a large
-/// structure bsp that was a quarter of the heap. Every element still reads as
-/// a [`TagStructData`] of its own through [`Self::get`], [`Self::iter`] and
-/// indexing.
+/// structure bsp that was most of the heap. Every element still reads as a
+/// [`TagStructData`] of its own through [`Self::get`], [`Self::iter`] and
+/// indexing, and a complex uniform block writes the shared tree once per
+/// element, which is what writing each element's equal tree wrote.
 ///
 /// `Uniform` keeps the invariant that every element's tree equals
 /// `scaffold`: an element joins it only when [`TagStructData::same_scaffold`]
 /// says it is the same tree, and anything else turns the block into `Tree`
 /// first. Mutable access hands out the shared scaffold. That is sound because
 /// a scaffold holds no payload — no leaf chunk, block, resource or
-/// placeholder — so its layout gives it nothing an edit can reach but the
-/// element's bytes, which live in `raw_data`, and because a simple block's
-/// trees are never written (`TagBlockData::write` emits only its bytes).
+/// placeholder — so its layout gives an edit nothing to reach but the
+/// element's bytes, which live in `raw_data`. The one edit that replaces a
+/// tree inside it, pasting over an array element, keeps a scaffold tree as it
+/// is (see [`TagStructData::keeps_tree_on_paste_of`]); a resource can only be
+/// set on a field the layout declares, which a scaffold has none of.
 #[derive(Debug, Clone)]
 pub(crate) enum TagBlockElements {
     /// One tree per element.
@@ -1679,12 +1726,50 @@ impl TagBlockData {
         let mut elements = TagBlockElements::default();
 
         if complex {
-            // Complex block: per-element tgst sub-chunks.
-            let mut trees = Vec::with_capacity(block_element_count as usize);
-            for _ in 0..block_element_count {
-                trees.push(TagStructData::read(layout, struct_layout, reader, endian, tag_block_end, depth, cache)?);
+            // Complex block: per-element tgst sub-chunks. Elements that
+            // carry nothing but scaffolding, all the same, share one tree
+            // (see `TagBlockElements`): the block stays uniform for as long
+            // as each tree read is the same as the first, and becomes one
+            // tree per element at the first that is not.
+            let count = block_element_count as usize;
+            let mut shared: Option<(TagStructData, usize)> = None;
+            // Whether the shared tree is what a size-0 tgst stands for, so an
+            // element whose tgst is empty joins it without building one.
+            let mut shared_is_empty_default = false;
+            let mut trees = Vec::new();
+            for _ in 0..count {
+                if shared_is_empty_default && skip_empty_tgst(reader, endian)? {
+                    if let Some((_, same)) = &mut shared {
+                        *same += 1;
+                    }
+                    continue;
+                }
+                let tree = TagStructData::read(layout, struct_layout, reader, endian, tag_block_end, depth, cache)?;
+                match shared.take() {
+                    Some((first, same)) if first.same_scaffold(&tree) => shared = Some((first, same + 1)),
+                    Some((first, same)) => {
+                        shared_is_empty_default = false;
+                        trees.reserve_exact(count);
+                        trees.extend(std::iter::repeat_n(first, same));
+                        trees.push(tree);
+                    }
+                    None if trees.is_empty() && tree.is_scaffold_only() => {
+                        shared_is_empty_default =
+                            tree.same_scaffold(cache.empty_default(layout, struct_layout.index as usize, endian));
+                        shared = Some((tree, 1));
+                    }
+                    None => {
+                        if trees.is_empty() {
+                            trees.reserve_exact(count);
+                        }
+                        trees.push(tree);
+                    }
+                }
             }
-            elements = TagBlockElements::Tree(trees);
+            elements = match shared {
+                Some((scaffold, count)) => TagBlockElements::Uniform { count, scaffold: Box::new(scaffold) },
+                None => TagBlockElements::Tree(trees),
+            };
         } else {
             // Simple block: raw bytes only, no per-element tgst on disk.
             // Even so, container fields (Array, Struct, ...) still need
@@ -2427,6 +2512,75 @@ mod uniform_element_tests {
 
         // A payload never shares.
         assert!(matches!(TagBlockElements::repeat(payload, 2), TagBlockElements::Tree(trees) if trees.len() == 2));
+    }
+
+    /// Pasting over a scaffold tree keeps it when the pasted tree adds only
+    /// an orphan placeholder, and replaces it otherwise — the guard that
+    /// stops a placeholder reaching a uniform block's shared tree.
+    #[test]
+    fn a_paste_keeps_a_scaffold_tree_against_only_a_placeholder() {
+        let (scaffold, payload) = trees();
+        let mut with_placeholder = scaffold.clone();
+        with_placeholder.push_sub_chunk(super::TagSubChunkEntry {
+            field_index: None,
+            content: TagSubChunkContent::EmptyPlaceholder,
+        });
+        assert!(!with_placeholder.is_scaffold_only());
+        assert!(scaffold.keeps_tree_on_paste_of(&scaffold.clone()));
+        assert!(scaffold.keeps_tree_on_paste_of(&with_placeholder));
+        // A placeholder already in the tree is the tree's own to replace.
+        assert!(!with_placeholder.keeps_tree_on_paste_of(&scaffold));
+        assert!(!scaffold.keeps_tree_on_paste_of(&payload));
+        assert!(!payload.keeps_tree_on_paste_of(&payload.clone()));
+    }
+}
+
+/// A complex block whose elements' `tgst`s hold the same scaffolding reads
+/// back as one shared tree, and writes the bytes it was read from.
+#[cfg(test)]
+mod complex_uniform_tests {
+    use super::{TagBlockElements, TagStructData, TagSubChunkContent};
+    use crate::io::Endian;
+    use crate::TagFile;
+
+    #[test]
+    fn a_complex_block_of_equal_scaffolds_reads_uniform_and_writes_the_same_bytes() {
+        let path = crate::test_kits::definition("halo3_mcc/scenario_structure_bsp.json");
+        let mut tag = TagFile::new(&path).expect("the Halo 3 bsp schema");
+        let layout = tag.tag_stream.layout.clone();
+        let scaffold_struct = |block_index: u32| {
+            let struct_index = layout.block_layouts[block_index as usize].struct_index as usize;
+            let tree = TagStructData::new_default(&layout, struct_index, Endian::Le);
+            tree.is_scaffold_only() && !tree.sub_chunks.is_empty()
+        };
+        let field_index = {
+            let root = &mut tag.tag_stream.data.elements[0];
+            let entry = root
+                .sub_chunks
+                .iter_mut()
+                .find(|entry| matches!(&entry.content, TagSubChunkContent::Block(block) if scaffold_struct(block.block_index)))
+                .expect("a root block of scaffold-only elements");
+            let TagSubChunkContent::Block(block) = &mut entry.content else { unreachable!() };
+            // A new block is written complex (flags 0), one tgst per element.
+            assert_eq!(block.flags & 1, 0);
+            for _ in 0..3 {
+                block.add_element(&layout);
+            }
+            entry.field_index
+        };
+
+        let bytes = tag.write_to_bytes().expect("the tag writes");
+        let read = TagFile::read_from_bytes(&bytes).expect("and reads back");
+        let block = read.tag_stream.data.elements[0]
+            .sub_chunks
+            .iter()
+            .find_map(|entry| match &entry.content {
+                TagSubChunkContent::Block(block) if entry.field_index == field_index => Some(block),
+                _ => None,
+            })
+            .expect("the block");
+        assert!(matches!(block.elements, TagBlockElements::Uniform { count: 3, .. }), "{:?}", block.elements);
+        assert_eq!(read.write_to_bytes().expect("the read tag writes"), bytes);
     }
 }
 
