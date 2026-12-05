@@ -27,3 +27,10 @@ path = "fuzz_targets/export_roundtrip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "read_toc"
+path = "fuzz_targets/read_toc.rs"
+test = false
+doc = false
+bench = false

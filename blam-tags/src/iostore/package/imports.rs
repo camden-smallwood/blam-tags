@@ -26,9 +26,9 @@
 
 use anyhow::{bail, Result};
 
+use super::cityhash::lower_utf16_cityhash;
 use super::ue_types::{
-    lower_utf16_cityhash, FPackageId, FPackageImportReference, FPackageObjectIndex,
-    FPackageObjectIndexType,
+    FPackageId, FPackageImportReference, FPackageObjectIndex, FPackageObjectIndexType,
 };
 use super::zen::FZenPackageHeader;
 

@@ -1,21 +1,21 @@
 //! Renaming a package inside its container, with the redirect that keeps old references resolving.
 
 use crate::iostore::{CHUNK_TYPE_BULK_DATA, Entry, FIoChunkId, IoStoreArchive, IoStoreError, Result};
-use crate::iostore::container::header::{FIoContainerHeader, StoreEntry};
+use crate::iostore::container::header::StoreEntry;
 use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::zen::FZenPackageHeader;
 use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::path::Path;
-use crate::iostore::container::writer::{CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA};
+use crate::iostore::container::writer::CHUNK_TYPE_EXPORT_BUNDLE_DATA;
 use crate::iostore::container::writer::new_package::package_tail;
+use crate::iostore::container::toc::Toc;
 use crate::iostore::container::writer::toc::{
-    ExistingTocReplacement, NewTocChunk, ParsedToc, RETIRED_CHUNK_TYPE, TocTombstone,
-    plan_toc_append,
+    ExistingTocReplacement, NewTocChunk, RETIRED_CHUNK_TYPE, TocTombstone,
 };
 use super::{
-    DuplicateFailurePoint, FreshToc, InPlacePackageRename, append_ucas_items, atomic_replace_file,
-    read_fresh_toc, restore_original_toc, serialize_aligned_container_header,
+    ContainerHeaderChunk, DuplicateFailurePoint, InPlacePackageRename, container_header_chunk, open_in_place_target,
+    serialize_aligned_container_header,
 };
 use super::duplicate::valid_package_path;
 use super::validate::validate_rename_result;
@@ -146,18 +146,6 @@ pub(in crate::iostore::container::writer) fn content_relative(parent: &str) -> &
     }
 }
 
-/// Whether a package other than `package_id` in this container lists it among
-/// its store entry's `imported_packages`, the header's own record of who
-/// imports whom. Removing or renaming it would leave that import unresolvable.
-pub(in crate::iostore::container::writer) fn imported_by_another_package(header: &FIoContainerHeader, package_id: FPackageId) -> bool {
-    header.package_ids().any(|other| {
-        other != package_id
-            && header
-                .get_store_entry(other)
-                .is_some_and(|entry| entry.imported_packages.contains(&package_id))
-    })
-}
-
 /// Point a wrapper's only bulk-data entry at a tag body of `size` bytes.
 ///
 /// Refuses a map that is empty, holds more than one entry, or whose entry does
@@ -270,13 +258,15 @@ pub(in crate::iostore::container::writer) struct ResolvedPackageRename {
     pub(in crate::iostore::container::writer) header_index: u32,
     header_bytes: Vec<u8>,
     pub(in crate::iostore::container::writer) expected_package_ids: BTreeSet<FPackageId>,
+    /// The store entry the renamed package must read back with.
+    pub(in crate::iostore::container::writer) new_store: StoreEntry,
 }
 
 /// Establish what a rename would move, and prove it is safe, before anything is
 /// written.
 fn resolve_package_rename(
     archive: &IoStoreArchive,
-    toc: &ParsedToc,
+    toc: &Toc,
     request: &InPlacePackageRename<'_>,
 ) -> Result<ResolvedPackageRename> {
     if request.old_package_path.is_empty() || request.new_package_path.is_empty() {
@@ -305,8 +295,7 @@ fn resolve_package_rename(
     // neither payload to move nor a shape to refuse -- counting them as members
     // made every second rename fail on the member-type gate.
     let member_indices: Vec<u32> = toc
-        .chunk_ids
-        .iter()
+        .chunk_ids()
         .enumerate()
         .filter(|(_, id)| id.package_id() == old_key && id.chunk_type() != RETIRED_CHUNK_TYPE)
         .map(|(index, _)| index as u32)
@@ -327,7 +316,7 @@ fn resolve_package_rename(
     let bundles: Vec<u32> = member_indices
         .iter()
         .copied()
-        .filter(|index| toc.chunk_ids[*index as usize].chunk_type() == CHUNK_TYPE_EXPORT_BUNDLE_DATA)
+        .filter(|index| FIoChunkId(toc.chunk_id_slots()[*index as usize]).chunk_type() == CHUNK_TYPE_EXPORT_BUNDLE_DATA)
         .collect();
     if bundles.len() != 1 {
         return Err(IoStoreError::Package(
@@ -336,7 +325,7 @@ fn resolve_package_rename(
     }
     let bundle_index = bundles[0];
     for index in &member_indices {
-        let kind = toc.chunk_ids[*index as usize].chunk_type();
+        let kind = FIoChunkId(toc.chunk_id_slots()[*index as usize]).chunk_type();
         // Anything else sharing the identity is a shape this cannot move, and
         // moving only part of a package is worse than refusing.
         if *index != bundle_index
@@ -358,7 +347,7 @@ fn resolve_package_rename(
         Some(bytes) => bytes.to_vec(),
         None => archive.read_chunk(bundle_index)?,
     };
-    {
+    let bundle_header = {
         use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
         let header = FZenPackageHeader::deserialize(
             &mut Cursor::new(&bundle_bytes),
@@ -376,7 +365,8 @@ fn resolve_package_rename(
                 "the package to rename names a different package",
             ));
         }
-    }
+        header
+    };
 
     // A replacement body must name exactly one chunk, or "the new length" does
     // not say which one changed.
@@ -385,7 +375,7 @@ fn resolve_package_rename(
             let bulk: Vec<u32> = member_indices
                 .iter()
                 .copied()
-                .filter(|index| toc.chunk_ids[*index as usize].chunk_type() == CHUNK_TYPE_BULK_DATA)
+                .filter(|index| FIoChunkId(toc.chunk_id_slots()[*index as usize]).chunk_type() == CHUNK_TYPE_BULK_DATA)
                 .collect();
             if bulk.len() != 1 {
                 return Err(IoStoreError::Package(
@@ -402,7 +392,7 @@ fn resolve_package_rename(
         None => None,
     };
 
-    let indexed = toc.directory_index_size != 0;
+    let indexed = toc.has_directory_index();
     let mut members = Vec::new();
     let mut moved_indices = BTreeSet::new();
     for index in &member_indices {
@@ -439,7 +429,7 @@ fn resolve_package_rename(
         };
         members.push(RenamedMember {
             old_index: *index,
-            new_id: retarget_chunk_id(toc.chunk_ids[*index as usize], new_id),
+            new_id: retarget_chunk_id(FIoChunkId(toc.chunk_id_slots()[*index as usize]), new_id),
             bytes,
             new_path,
         });
@@ -450,7 +440,7 @@ fn resolve_package_rename(
     // and pad bytes, so a tombstone keeps the package id it was retired from --
     // it just holds no payload and can never be resolved. Treating one as an
     // occupant would make every name single-use for the life of the container.
-    if toc.chunk_ids.iter().any(|id| {
+    if toc.chunk_ids().any(|id| {
         id.chunk_type() != RETIRED_CHUNK_TYPE && id.package_id() == new_id.0.to_le_bytes()
     }) {
         return Err(IoStoreError::Package(
@@ -475,35 +465,14 @@ fn resolve_package_rename(
         return Err(IoStoreError::Package("destination path already exists"));
     }
 
-    let header_indices: Vec<u32> = toc
-        .chunk_ids
-        .iter()
-        .enumerate()
-        .filter_map(|(index, id)| {
-            (id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER).then_some(index as u32)
-        })
-        .collect();
-    if header_indices.len() != 1 {
-        return Err(IoStoreError::Package(
-            "target does not have exactly one ContainerHeader chunk",
-        ));
-    }
-    let header_index = header_indices[0];
+    let ContainerHeaderChunk { index: header_index, header: mut container_header, .. } =
+        container_header_chunk(archive, toc, true)?
+            .ok_or(IoStoreError::Package("target does not have exactly one ContainerHeader chunk"))?;
     if moved_indices.contains(&header_index) {
         return Err(IoStoreError::Package(
             "the package to rename is the ContainerHeader chunk",
         ));
     }
-    let mut container_header =
-        FIoContainerHeader::deserialize(&mut Cursor::new(archive.read_chunk(header_index)?), None)
-            .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
-    if container_header.container_id.0 != toc.container_id {
-        return Err(IoStoreError::Package(
-            "ContainerHeader payload id does not match TOC",
-        ));
-    }
-    crate::iostore::compat::check_writable_container_header_version(container_header.version)
-        .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
     // Both are keyed by store-entry ordinal, and the store is a BTreeMap over
     // FPackageId — so adding renumbers them exactly as removing does.
     if let Some(hazard) = container_header.store_mutation_hazard() {
@@ -516,37 +485,37 @@ fn resolve_package_rename(
     }
     // Another package's import would name an id that no longer exists, unless
     // the rename leaves a redirect from it.
-    if !request.redirect && imported_by_another_package(&container_header, old_id) {
+    if !request.redirect && container_header.importers_of(old_id).next().is_some() {
         return Err(IoStoreError::Package(
             "another package in this container imports the package to rename; rename with a redirect",
         ));
     }
-    if container_header.get_store_entry(new_id).is_some() {
+    if container_header.contains_package(new_id) {
         return Err(IoStoreError::Package(
             "the destination package is already in the package store",
+        ));
+    }
+    if !container_header.contains_package(old_id) {
+        return Err(IoStoreError::Package(
+            "the package to rename is not in the package store",
         ));
     }
     // Carried over rather than re-derived. Nothing in a store entry depends on
     // the package's own name, and re-deriving one from a header parsed without
     // its store entry would silently drop every shader map hash it had.
-    let store = container_header
-        .get_store_entry(old_id)
-        .ok_or(IoStoreError::Package(
-            "the package to rename is not in the package store",
-        ))?;
-    if !container_header.remove_package(old_id) {
-        return Err(IoStoreError::Package(
-            "the package to rename is not in the package store",
-        ));
-    }
-    container_header.add_package(new_id, store);
     // Anything that pointed at the old id follows it, so a package can be
     // renamed more than once.
-    container_header.retarget_package_redirect(old_id, new_id);
-    if request.redirect {
+    let mut store = container_header
+        .rename_package(request.old_package_path, new_id, request.redirect)
+        .map_err(|e| IoStoreError::package_because("the package store refused the rename", e))?;
+    // A replacement bundle is a rebuilt package, whose imports may differ from
+    // the stored ones; keeping the old entry would leave a new import
+    // undeclared and unresolvable.
+    if request.replacement_export_bundle.is_some() {
+        store = StoreEntry::rebuilt_from(&bundle_header, &store);
         container_header
-            .add_package_redirect(request.old_package_path, new_id)
-            .map_err(|e| IoStoreError::package_because("failed to record the rename redirect", e))?;
+            .replace_store_entry(new_id, store.clone())
+            .map_err(|e| IoStoreError::package_because("the package store refused the rebuilt entry", e))?;
     }
     let expected_package_ids: BTreeSet<FPackageId> = container_header.package_ids().collect();
     let header_bytes = serialize_aligned_container_header(&container_header)?;
@@ -558,6 +527,7 @@ fn resolve_package_rename(
         header_index,
         header_bytes,
         expected_package_ids,
+        new_store: store,
     })
 }
 
@@ -567,9 +537,10 @@ pub(super) fn rename_package_in_place_impl(
     request: &InPlacePackageRename<'_>,
     failure: Option<DuplicateFailurePoint>,
 ) -> Result<()> {
-    let FreshToc { original_toc_bytes, toc, .. } = read_fresh_toc(archive, utoc_path)?;
+    let target = open_in_place_target(archive, utoc_path)?;
+    let toc = &target.toc;
 
-    let resolved = resolve_package_rename(archive, &toc, request)?;
+    let resolved = resolve_package_rename(archive, toc, request)?;
 
     let additions: Vec<NewTocChunk> = resolved
         .members
@@ -588,11 +559,7 @@ pub(super) fn rename_package_in_place_impl(
         })
         .collect();
 
-    let ucas_path = utoc_path.with_extension("ucas");
-    let old_ucas_len = std::fs::metadata(&ucas_path)?.len();
-    let plan = plan_toc_append(
-        &toc,
-        old_ucas_len,
+    let plan = target.plan(
         additions,
         vec![ExistingTocReplacement {
             chunk_index: resolved.header_index,
@@ -601,34 +568,5 @@ pub(super) fn rename_package_in_place_impl(
         &tombstones,
         &resolved.surviving_entries,
     )?;
-
-    append_ucas_items(&ucas_path, &plan.items)?;
-    if failure == Some(DuplicateFailurePoint::AfterAppend) {
-        return restore_original_toc(
-            utoc_path,
-            &original_toc_bytes,
-            IoStoreError::Package("injected post-append failure"),
-        );
-    }
-    if let Err(error) = atomic_replace_file(utoc_path, &plan.new_toc) {
-        return restore_original_toc(utoc_path, &original_toc_bytes, error);
-    }
-    if failure == Some(DuplicateFailurePoint::AfterTocWrite) {
-        return restore_original_toc(
-            utoc_path,
-            &original_toc_bytes,
-            IoStoreError::Package("injected post-TOC-write failure"),
-        );
-    }
-    if failure == Some(DuplicateFailurePoint::BeforeValidation) {
-        return restore_original_toc(
-            utoc_path,
-            &original_toc_bytes,
-            IoStoreError::Package("injected validation failure"),
-        );
-    }
-    if let Err(error) = validate_rename_result(utoc_path, &toc, request, &resolved, &plan) {
-        return restore_original_toc(utoc_path, &original_toc_bytes, error);
-    }
-    Ok(())
+    target.commit(&plan, failure, || validate_rename_result(utoc_path, toc, request, &resolved, &plan))
 }

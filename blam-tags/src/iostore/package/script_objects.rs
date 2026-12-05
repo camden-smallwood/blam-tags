@@ -27,7 +27,7 @@ use super::ue_types::FPackageObjectIndex;
 use crate::iostore::IoStoreArchive;
 
 /// `EIoChunkType::ScriptObjects`.
-const CHUNK_TYPE_SCRIPT_OBJECTS: u8 = 5;
+const CHUNK_TYPE_SCRIPT_OBJECTS: u8 = crate::iostore::EIoChunkType::ScriptObjects as u8;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScriptObjectEntry {

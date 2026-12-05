@@ -1,7 +1,7 @@
 //! Writing override (mod) containers: single tags, new tags, rebuilt packages, and the combined ladder.
 
 use crate::iostore::{IoStoreArchive, IoStoreError, Result};
-use crate::iostore::container::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
+use crate::iostore::container::header::{FIoContainerHeader, StoreEntry};
 use crate::iostore::package::ue_types::FPackageId;
 use std::collections::HashMap;
 use super::CHUNK_TYPE_CONTAINER_HEADER;
@@ -115,12 +115,12 @@ pub(super) fn read_store_header(archive: &IoStoreArchive) -> Result<(u32, FIoCon
 /// rebuilds with no shader map hashes, because the header keeps them only in
 /// the store entry. Installed as built, the entry would drop every hash a
 /// material package had -- in place, permanently, in the game's own container.
-pub(super) fn installed_store_entry(rebuilt: &StoreEntry, base: Option<StoreEntry>) -> StoreEntry {
+pub(super) fn installed_store_entry(rebuilt: &StoreEntry, base: Option<&StoreEntry>) -> StoreEntry {
     let mut entry = rebuilt.clone();
     if entry.shader_map_hashes.is_empty()
         && let Some(base) = base
     {
-        entry.shader_map_hashes = base.shader_map_hashes;
+        entry.shader_map_hashes.clone_from(&base.shader_map_hashes);
     }
     entry
 }
@@ -132,10 +132,8 @@ fn add_package_override_to_writer(
     over: &PackageOverride<'_>,
     base_headers: &mut HashMap<*const IoStoreArchive, Option<FIoContainerHeader>>,
 ) -> Result<()> {
-    use crate::iostore::package::ue_types::EIoStoreTocVersion;
+    use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION as HV, CE_TOC_VERSION as CV};
     use crate::iostore::package::zen::FZenPackageHeader;
-    const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
-    const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 
     let id = over.archive.chunk_id_for(over.uasset_path)?;
     // The package's own name is the identity the store is keyed by, and it is
@@ -166,7 +164,7 @@ fn add_package_override_to_writer(
         .entry(std::ptr::from_ref(over.archive))
         .or_insert_with(|| read_store_header(over.archive).ok().map(|(_, header)| header))
         .as_ref()
-        .and_then(|header| header.get_store_entry(package_id));
+        .and_then(|header| header.store_entry(package_id));
     writer.add_package(id, over.bytes.clone(), package_id, installed_store_entry(&over.store, base));
     Ok(())
 }
@@ -197,7 +195,7 @@ pub fn package_store_entries(
         .iter()
         .map(|path| {
             let id = archive.chunk_id_for(path)?;
-            Ok(header.get_store_entry(FPackageId(u64::from_le_bytes(id.package_id()))))
+            Ok(header.store_entry(FPackageId(u64::from_le_bytes(id.package_id()))).cloned())
         })
         .collect()
 }

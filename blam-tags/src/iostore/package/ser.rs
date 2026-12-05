@@ -323,21 +323,65 @@ pub fn serialized_string_len<S: Write>(_stream: &mut S, value: &str) -> Result<i
     })
 }
 
-pub fn write_string<S: Write>(stream: &mut S, value: &str) -> Result<()> {
-    if value.is_empty() {
-        stream.write_u32::<LE>(0)?;
-    } else if value.is_ascii() {
-        stream.write_u32::<LE>(value.len() as u32 + 1)?;
-        stream.write_all(value.as_bytes())?;
-        stream.write_u8(0)?;
-    } else {
-        let chars: Vec<u16> = value.encode_utf16().collect();
-        stream.write_i32::<LE>(-(chars.len() as i32 + 1))?;
-        for c in chars {
-            stream.write_u16::<LE>(c)?;
-        }
-        stream.write_u16::<LE>(0)?;
+/// Decode a UE `FString` from `bytes` at `*cursor`, advancing past it.
+///
+/// The one slice-based FString decoder: the `.utoc` directory index, its
+/// writer and the legacy `.pak` index all read through here. `i32` length:
+/// 0 is empty; positive is that many bytes, NUL-terminated; negative is that
+/// many UTF-16LE code units, NUL-terminated. The text ends at the first NUL,
+/// as UE's does. Every length is checked against `bytes` before slicing, so
+/// a lying one is an error naming what ran short.
+pub(crate) fn decode_fstring(bytes: &[u8], cursor: &mut usize) -> std::result::Result<String, &'static str> {
+    let take = |cursor: &mut usize, len: usize, what: &'static str| {
+        let end = cursor.checked_add(len).filter(|&end| end <= bytes.len()).ok_or(what)?;
+        let raw = &bytes[*cursor..end];
+        *cursor = end;
+        Ok::<_, &'static str>(raw)
+    };
+    let len = i32::from_le_bytes(take(cursor, 4, "FString length")?.try_into().unwrap());
+    if len >= 0 {
+        let raw = take(cursor, len as usize, "FString bytes")?;
+        let text = raw.split(|&b| b == 0).next().unwrap_or_default();
+        return Ok(String::from_utf8_lossy(text).into_owned());
     }
+    let units = len.checked_neg().ok_or("FString length has no UTF-16 character count")? as usize;
+    let raw = take(cursor, units.checked_mul(2).ok_or("FString length overflow")?, "FString UTF-16 bytes")?;
+    let units: Vec<u16> = raw
+        .as_chunks::<2>().0.iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    Ok(String::from_utf16_lossy(&units))
+}
+
+/// Encode a UE `FString` as `FString::operator<<` does: empty as a bare zero
+/// length, ASCII as NUL-terminated bytes, anything else as NUL-terminated
+/// UTF-16LE with a negated length. Refuses a string too long for the `i32`.
+pub(crate) fn encode_fstring(value: &str) -> std::result::Result<Vec<u8>, &'static str> {
+    const TOO_LONG: &str = "FString is too long for its i32 length";
+    if value.is_empty() {
+        return Ok(0i32.to_le_bytes().to_vec());
+    }
+    if value.is_ascii() {
+        let len = i32::try_from(value.len() + 1).map_err(|_| TOO_LONG)?;
+        let mut out = Vec::with_capacity(4 + value.len() + 1);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+        out.push(0);
+        return Ok(out);
+    }
+    let units: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let len = i32::try_from(units.len()).map_err(|_| TOO_LONG)?;
+    let mut out = Vec::with_capacity(4 + units.len() * 2);
+    out.extend_from_slice(&(-len).to_le_bytes());
+    for unit in units {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    Ok(out)
+}
+
+pub fn write_string<S: Write>(stream: &mut S, value: &str) -> Result<()> {
+    stream.write_all(&encode_fstring(value).map_err(anyhow::Error::msg)?)?;
     Ok(())
 }
 
@@ -388,5 +432,66 @@ impl Readable for Utf8String {
 impl Writeable for Utf8String {
     fn ser<S: Write>(&self, stream: &mut S) -> Result<()> {
         write_utf8_string(stream, &self.0)
+    }
+}
+
+#[cfg(test)]
+mod fstring_tests {
+    use super::*;
+
+    #[test]
+    fn an_fstring_round_trips_in_both_encodings_and_empty() {
+        for text in ["", "Meteorite", "../../../", "caf\u{e9}", "\u{1F600}"] {
+            let bytes = encode_fstring(text).expect("encode");
+            let mut cursor = 0;
+            assert_eq!(decode_fstring(&bytes, &mut cursor).expect("decode"), text);
+            assert_eq!(cursor, bytes.len(), "{text:?} left bytes behind");
+        }
+        assert_eq!(encode_fstring("").unwrap(), 0i32.to_le_bytes());
+        assert_eq!(encode_fstring("ab").unwrap(), [3, 0, 0, 0, b'a', b'b', 0]);
+        assert_eq!(encode_fstring("\u{e9}").unwrap(), [0xFE, 0xFF, 0xFF, 0xFF, 0xE9, 0, 0, 0]);
+    }
+
+    /// The same bytes as `write_string`, which every package writer uses.
+    #[test]
+    fn write_string_emits_the_encoded_fstring() {
+        for text in ["", "Name", "\u{e9}t\u{e9}"] {
+            let mut out = Vec::new();
+            write_string(&mut out, text).unwrap();
+            assert_eq!(out, encode_fstring(text).unwrap());
+        }
+    }
+
+    /// The text ends at the first NUL in either encoding; what follows within
+    /// the declared length is consumed, not returned.
+    #[test]
+    fn the_text_ends_at_the_first_nul() {
+        let mut bytes = 5i32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"ab\0cd");
+        let mut cursor = 0;
+        assert_eq!(decode_fstring(&bytes, &mut cursor).unwrap(), "ab");
+        assert_eq!(cursor, bytes.len());
+
+        let mut wide = (-3i32).to_le_bytes().to_vec();
+        for unit in [u16::from(b'x'), 0, u16::from(b'y')] {
+            wide.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut cursor = 0;
+        assert_eq!(decode_fstring(&wide, &mut cursor).unwrap(), "x");
+        assert_eq!(cursor, wide.len());
+    }
+
+    #[test]
+    fn a_lying_fstring_length_is_an_error() {
+        let cases: [Vec<u8>; 4] = [
+            vec![1, 0],                                  // short length
+            [9i32.to_le_bytes().as_slice(), b"abc"].concat(),
+            [(-4i32).to_le_bytes().as_slice(), &[0; 4]].concat(),
+            i32::MIN.to_le_bytes().to_vec(),
+        ];
+        for bytes in cases {
+            let mut cursor = 0;
+            assert!(decode_fstring(&bytes, &mut cursor).is_err(), "{bytes:?} decoded");
+        }
     }
 }

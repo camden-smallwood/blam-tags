@@ -2,7 +2,9 @@
 
 use crate::io::atomic::{self, Commit};
 use crate::iostore::{FIoChunkId, IoStoreError, Result};
-use crate::iostore::container::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
+use crate::iostore::compat::CE_CONTAINER_HEADER_VERSION;
+use crate::iostore::container::header::{FIoContainerHeader, StoreEntry};
+use crate::iostore::container::toc::{TOC_META_SIZE, TocSections, encode_block, encode_offset_length};
 use crate::iostore::package::cityhash::container_id_from_name;
 use crate::iostore::package::ue_types::{FIoContainerId, FPackageId};
 use std::io::{BufWriter, Write};
@@ -11,7 +13,6 @@ use super::{CHUNK_TYPE_CONTAINER_HEADER, make_chunk_id};
 use super::in_place::atomic_replace_file;
 
 const COMPRESSION_BLOCK_SIZE: u64 = 0x10000;
-const HEADER_SIZE: usize = 144;
 
 /// Accumulates chunks (id + uncompressed bytes) and writes a `.utoc`/`.ucas`
 /// override container.
@@ -89,7 +90,7 @@ impl OverrideContainerWriter {
                 // A version the target build rejects would escape silently from
                 // here; nothing downstream checks it.
                 if crate::iostore::compat::check_writable_container_header_version(
-                    EIoContainerHeaderVersion::SoftPackageReferences,
+                    CE_CONTAINER_HEADER_VERSION,
                 )
                 .is_err()
                 {
@@ -98,11 +99,13 @@ impl OverrideContainerWriter {
                     ));
                 }
                 let mut header = FIoContainerHeader::new(
-                    EIoContainerHeaderVersion::SoftPackageReferences,
+                    CE_CONTAINER_HEADER_VERSION,
                     FIoContainerId(container_id),
                 );
                 for (pid, store) in &self.packages {
-                    header.add_package(*pid, store.clone());
+                    header
+                        .insert_package(*pid, store.clone())
+                        .map_err(|e| IoStoreError::package_because("failed to add a package to the container header", e))?;
                 }
                 for (name, nid) in &self.redirects {
                     header
@@ -166,20 +169,22 @@ impl OverrideContainerWriter {
         let mut ucas = BufWriter::new(ucas_temp);
         let mut ucas_offset: u64 = 0;
 
-        let mut chunk_ids = Vec::with_capacity(entry_count * 12);
-        let mut offset_lengths = Vec::with_capacity(entry_count * 10);
-        let mut blocks: Vec<[u8; 12]> = Vec::new();
-        let mut metas = Vec::with_capacity(entry_count * 24);
+        // No compression method names (all method 0), no directory index (id
+        // override), no signatures.
+        let mut toc = TocSections::new(container_id, COMPRESSION_BLOCK_SIZE as u32);
+        toc.chunk_ids.reserve(entry_count);
+        toc.offset_lengths.reserve(entry_count);
+        toc.metas.reserve(entry_count);
 
         for (id, data) in self.chunks.iter().chain(header_chunk) {
-            let start_block = blocks.len() as u64;
+            let start_block = toc.blocks.len() as u64;
             // Split into 64 KiB uncompressed blocks written straight to .ucas.
             let mut written = 0usize;
             while written < data.len() {
                 let end = (written + COMPRESSION_BLOCK_SIZE as usize).min(data.len());
                 let block = &data[written..end];
                 ucas.write_all(block)?;
-                blocks.push(encode_block(
+                toc.blocks.push(encode_block(
                     ucas_offset,
                     block.len() as u32,
                     block.len() as u32,
@@ -188,42 +193,25 @@ impl OverrideContainerWriter {
                 ucas_offset += block.len() as u64;
                 written = end;
             }
-            chunk_ids.extend_from_slice(id.bytes());
+            toc.chunk_ids.push(*id);
             // Logical offset is block-aligned; physical offset lives in blocks.
-            offset_lengths.extend_from_slice(&encode_offset_length(
+            toc.offset_lengths.push(encode_offset_length(
                 start_block * COMPRESSION_BLOCK_SIZE,
                 data.len() as u64,
             ));
-            // v8 meta: 20-byte Blake3 of the uncompressed chunk + flags + pad.
-            let hash = blake3::hash(data);
-            metas.extend_from_slice(&hash.as_bytes()[..20]);
-            metas.push(0); // flags
-            metas.extend_from_slice(&[0u8; 3]); // pad
+            // v8 meta: 20-byte Blake3 of the uncompressed chunk, then a zero
+            // flags byte and three bytes of padding.
+            let mut meta = [0u8; TOC_META_SIZE];
+            meta[..20].copy_from_slice(&blake3::hash(data).as_bytes()[..20]);
+            toc.metas.push(meta);
         }
         ucas.flush()?;
         ucas.get_ref().sync_all()?;
         drop(ucas);
 
-        // --- .utoc ---
-        let mut toc = Vec::with_capacity(HEADER_SIZE + chunk_ids.len() + blocks.len() * 12);
-        write_header(
-            &mut toc,
-            entry_count as u32,
-            blocks.len() as u32,
-            container_id,
-        );
-        toc.extend_from_slice(&chunk_ids);
-        toc.extend_from_slice(&offset_lengths);
-        for b in &blocks {
-            toc.extend_from_slice(b);
-        }
-        // No compression method names (all method 0), no directory index (id
-        // override), no signatures. Meta array closes it out.
-        toc.extend_from_slice(&metas);
-
         // mount_point kept for API symmetry; unused without a directory index.
         let _ = &self.mount_point;
-        Ok(toc)
+        toc.to_bytes()
     }
 }
 
@@ -301,62 +289,6 @@ pub(super) fn empty_pak_stub() -> Vec<u8> {
     pak.extend_from_slice(&index_hash);
     pak.extend_from_slice(&[0u8; 5 * 32]); // compression method names (none)
     pak
-}
-
-/// Write the fixed 144-byte `FIoStoreTocHeader`.
-fn write_header(out: &mut Vec<u8>, entry_count: u32, block_count: u32, container_id: u64) {
-    let start = out.len();
-    out.extend_from_slice(b"-==--==--==--==-"); // magic (16)
-    out.push(8); // version = ReplaceIoChunkHashWithIoHash
-    out.push(0); // reserved0
-    out.extend_from_slice(&0u16.to_le_bytes()); // reserved1
-    out.extend_from_slice(&(HEADER_SIZE as u32).to_le_bytes()); // toc_header_size
-    out.extend_from_slice(&entry_count.to_le_bytes());
-    out.extend_from_slice(&block_count.to_le_bytes());
-    out.extend_from_slice(&12u32.to_le_bytes()); // compressed block entry size
-    out.extend_from_slice(&0u32.to_le_bytes()); // compression method name count
-    out.extend_from_slice(&32u32.to_le_bytes()); // compression method name length
-    out.extend_from_slice(&(COMPRESSION_BLOCK_SIZE as u32).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // directory index size
-    out.extend_from_slice(&1u32.to_le_bytes()); // partition count
-    out.extend_from_slice(&container_id.to_le_bytes());
-    out.extend_from_slice(&[0u8; 16]); // encryption key guid
-    out.extend_from_slice(&0x08u32.to_le_bytes()); // container flags = Indexed
-    out.extend_from_slice(&0u32.to_le_bytes()); // perfect-hash seeds count
-    out.extend_from_slice(&u64::MAX.to_le_bytes()); // partition size
-    out.extend_from_slice(&0u32.to_le_bytes()); // chunks-without-perfect-hash count
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved7
-    out.extend_from_slice(&[0u8; 40]); // reserved8 (5 x u64)
-    debug_assert_eq!(out.len() - start, HEADER_SIZE);
-}
-
-/// `FIoOffsetAndLength`: 5-byte big-endian offset + 5-byte big-endian length.
-pub(super) fn encode_offset_length(offset: u64, length: u64) -> [u8; 10] {
-    let mut b = [0u8; 10];
-    b[0..5].copy_from_slice(&be40(offset));
-    b[5..10].copy_from_slice(&be40(length));
-    b
-}
-
-fn be40(v: u64) -> [u8; 5] {
-    [
-        (v >> 32) as u8,
-        (v >> 24) as u8,
-        (v >> 16) as u8,
-        (v >> 8) as u8,
-        v as u8,
-    ]
-}
-
-/// `FIoStoreTocCompressedBlockEntry`: u64 { offset:40, compressed_size:24 } +
-/// u32 { uncompressed_size:24, method:8 }, little-endian.
-pub(super) fn encode_block(offset: u64, comp_size: u32, raw_size: u32, method: u8) -> [u8; 12] {
-    let v = (offset & ((1u64 << 40) - 1)) | (((comp_size as u64) & ((1 << 24) - 1)) << 40);
-    let u = (raw_size & ((1u32 << 24) - 1)) | ((method as u32) << 24);
-    let mut b = [0u8; 12];
-    b[0..8].copy_from_slice(&v.to_le_bytes());
-    b[8..12].copy_from_slice(&u.to_le_bytes());
-    b
 }
 
 /// Patch a tag's paired `.uasset` (UE5 Zen package) so its bulk-data map's

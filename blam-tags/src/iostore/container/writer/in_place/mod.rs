@@ -8,7 +8,8 @@ pub(super) mod rename;
 pub(super) mod validate;
 
 use crate::io::atomic::{self, Commit};
-use crate::iostore::{IoStoreArchive, IoStoreError, Result};
+use crate::iostore::{FIoChunkId, IoStoreArchive, IoStoreError, Result};
+use super::CHUNK_TYPE_CONTAINER_HEADER;
 use crate::iostore::container::header::FIoContainerHeader;
 use std::collections::BTreeSet;
 use std::io::{Cursor, Write};
@@ -16,7 +17,12 @@ use std::path::Path;
 use delete::delete_tag_in_place_impl;
 use duplicate::duplicate_tag_in_place_impl;
 use rename::rename_package_in_place_impl;
-use super::toc::{ParsedToc, RETIRED_CHUNK_TYPE, TocAppendItem, parse_toc};
+use crate::iostore::container::toc::Toc;
+use crate::iostore::Entry;
+use super::toc::{
+    ExistingTocReplacement, NewTocChunk, RETIRED_CHUNK_TYPE, TocAppendItem, TocAppendPlan, TocTombstone,
+    plan_toc_append,
+};
 pub use overwrite::{
     PackageReplacement, overwrite_chunks_in_place, overwrite_package_in_place_with,
     overwrite_packages_in_place_with, overwrite_tag_in_place, overwrite_tag_in_place_with,
@@ -240,8 +246,27 @@ pub(super) fn rename_package_in_place_with_failure_for_test(
     rename_package_in_place_impl(archive, utoc_path, request, Some(failure))
 }
 
+#[cfg(test)]
+pub(super) fn overwrite_chunks_in_place_with_failure_for_test(
+    utoc_path: &Path,
+    updates: &[(crate::iostore::FIoChunkId, Vec<u8>)],
+    failure: DuplicateFailurePoint,
+) -> Result<()> {
+    overwrite::overwrite_chunks(&InPlaceTarget::read(utoc_path)?, updates, Some(failure))
+}
+
+#[cfg(test)]
+pub(super) fn overwrite_packages_in_place_with_failure_for_test(
+    archive: &IoStoreArchive,
+    utoc_path: &Path,
+    replacements: &[PackageReplacement<'_>],
+    failure: DuplicateFailurePoint,
+) -> Result<()> {
+    overwrite::overwrite_packages_in_place_impl(archive, utoc_path, replacements, Some(failure))
+}
+
 /// Where to abort an in-place operation, so the rollback ladder can be tested at
-/// every step. Shared by duplication and deletion — they run the same ladder.
+/// every step. Every in-place edit runs the same ladder, [`InPlaceTarget::commit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DuplicateFailurePoint {
     AfterAppend,
@@ -269,49 +294,169 @@ pub(super) fn delete_tag_in_place_with_failure_for_test(
     delete_tag_in_place_impl(archive, utoc_path, request, Some(failure))
 }
 
-/// The target `.utoc` as it is on disk now, proven to be the container
-/// `archive` was opened from, byte for byte.
-pub(super) struct FreshToc {
-    pub(super) original_toc_bytes: Vec<u8>,
-    pub(super) toc: ParsedToc,
+/// The target of an in-place edit: the `.utoc` as it is on disk now, proven
+/// to be the container `archive` was opened from, byte for byte.
+///
+/// Every in-place edit is the same transaction: open the target, resolve what
+/// to change against it, [`plan`](Self::plan) the TOC, then
+/// [`commit`](Self::commit) — append to the `.ucas`, replace the `.utoc`
+/// atomically, validate by reopening, and put the original `.utoc` back if
+/// any step after the append fails.
+pub(super) struct InPlaceTarget<'a> {
+    pub(super) utoc_path: &'a Path,
+    /// The TOC as it is on disk; [`Toc::bytes`] is what a rollback restores.
+    pub(super) toc: Toc,
     /// Every live chunk id, for collision checks against additions.
     pub(super) raw_ids: BTreeSet<[u8; 12]>,
 }
 
-/// The prologue every in-place edit shares: re-read the `.utoc`, refuse a
-/// handle that no longer describes it (a game update, another tool, a second
-/// editor), and refuse a TOC whose live chunk ids repeat.
+/// The prologue every in-place edit through a handle shares: re-read the
+/// `.utoc`, refuse a handle that no longer describes it (a game update,
+/// another tool, a second editor), and refuse a TOC whose live chunk ids
+/// repeat.
 ///
 /// Retired slots are left out of the duplicate check. A tombstone keeps its
 /// package id and index, so retiring the same package twice (rename away and
 /// back and away again, or delete and re-create and delete) leaves identical
 /// tombstones behind; nothing resolves a retired id, so they are not an
 /// ambiguity, and counting them locked the container against every later edit.
-pub(super) fn read_fresh_toc(archive: &IoStoreArchive, utoc_path: &Path) -> Result<FreshToc> {
+pub(super) fn open_in_place_target<'a>(archive: &IoStoreArchive, utoc_path: &'a Path) -> Result<InPlaceTarget<'a>> {
     let original_toc_bytes = std::fs::read(utoc_path)?;
     if !archive.matches_utoc_path(utoc_path) || archive.toc_bytes() != original_toc_bytes {
         return Err(IoStoreError::Package(
             "archive handle is stale or targets another container",
         ));
     }
-    let toc = parse_toc(&original_toc_bytes)?;
-    if archive.chunk_count() != toc.entry_count {
+    let target = InPlaceTarget::read_from(utoc_path, original_toc_bytes)?;
+    if archive.chunk_count() != target.toc.entry_count() {
         return Err(IoStoreError::Package("archive handle chunk count is stale"));
     }
-    for (index, expected_id) in toc.chunk_ids.iter().enumerate() {
-        if archive.chunk_id(index as u32)? != *expected_id {
+    for (index, expected_id) in target.toc.chunk_ids().enumerate() {
+        if archive.chunk_id(index as u32)? != expected_id {
             return Err(IoStoreError::Package("archive handle chunk ids are stale"));
         }
     }
-    let mut raw_ids = BTreeSet::new();
-    for id in toc.chunk_ids.iter().filter(|id| id.chunk_type() != RETIRED_CHUNK_TYPE) {
-        if !raw_ids.insert(id.0) {
-            return Err(IoStoreError::Package(
-                "target TOC contains a duplicate chunk id",
-            ));
+    Ok(target)
+}
+
+impl<'a> InPlaceTarget<'a> {
+    /// The target as it is on disk, with no handle to check it against: for
+    /// an edit that names its chunks by id and resolves them here.
+    pub(super) fn read(utoc_path: &'a Path) -> Result<Self> {
+        Self::read_from(utoc_path, std::fs::read(utoc_path)?)
+    }
+
+    fn read_from(utoc_path: &'a Path, bytes: Vec<u8>) -> Result<Self> {
+        let toc = Toc::parse_editable(bytes)?;
+        let mut raw_ids = BTreeSet::new();
+        for id in toc.chunk_ids().filter(|id| id.chunk_type() != RETIRED_CHUNK_TYPE) {
+            if !raw_ids.insert(id.0) {
+                return Err(IoStoreError::Package(
+                    "target TOC contains a duplicate chunk id",
+                ));
+            }
+        }
+        Ok(Self { utoc_path, toc, raw_ids })
+    }
+
+    fn ucas_path(&self) -> std::path::PathBuf {
+        self.utoc_path.with_extension("ucas")
+    }
+
+    /// Plan the TOC change against the `.ucas` as long as it is now. See
+    /// [`plan_toc_append`] for what each argument does.
+    pub(super) fn plan(
+        &self,
+        additions: Vec<NewTocChunk>,
+        replacements: Vec<ExistingTocReplacement>,
+        tombstones: &[TocTombstone],
+        entries: &[Entry],
+    ) -> Result<TocAppendPlan> {
+        let old_ucas_len = std::fs::metadata(self.ucas_path())?.len();
+        plan_toc_append(&self.toc, old_ucas_len, additions, replacements, tombstones, entries)
+    }
+
+    /// Append the plan's bytes to the `.ucas`, replace the `.utoc` atomically,
+    /// then run `validate` against the result. If anything after the append
+    /// fails — the TOC write, an injected `failure`, or validation — the
+    /// original `.utoc` is put back, which leaves the appended bytes as
+    /// unreachable dead space; a rollback that fails too reports both errors.
+    pub(super) fn commit(
+        &self,
+        plan: &TocAppendPlan,
+        failure: Option<DuplicateFailurePoint>,
+        validate: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        append_ucas_items(&self.ucas_path(), &plan.items)?;
+        let inject = |point: DuplicateFailurePoint, what: &'static str| {
+            if failure == Some(point) { Err(IoStoreError::Package(what)) } else { Ok(()) }
+        };
+        let installed = (|| {
+            inject(DuplicateFailurePoint::AfterAppend, "injected post-append failure")?;
+            atomic_replace_file(self.utoc_path, &plan.new_toc)?;
+            inject(DuplicateFailurePoint::AfterTocWrite, "injected post-TOC-write failure")?;
+            inject(DuplicateFailurePoint::BeforeValidation, "injected validation failure")?;
+            validate()
+        })();
+        match installed {
+            Ok(()) => Ok(()),
+            Err(error) => restore_original_toc(self.utoc_path, self.toc.bytes(), error),
         }
     }
-    Ok(FreshToc { original_toc_bytes, toc, raw_ids })
+}
+
+/// A container's package-store header chunk, checked against its TOC.
+pub(super) struct ContainerHeaderChunk {
+    pub(super) index: u32,
+    pub(super) id: FIoChunkId,
+    pub(super) header: FIoContainerHeader,
+}
+
+/// Find, read and check the container's package-store header: at most one
+/// chunk of that type, whose id names this container, whose payload parses and
+/// names the same container, at a version this crate can write back. `None`
+/// when the container has none, which is refused when `require_one` is set.
+pub(super) fn container_header_chunk(
+    archive: &IoStoreArchive,
+    toc: &Toc,
+    require_one: bool,
+) -> Result<Option<ContainerHeaderChunk>> {
+    let mut indices = toc
+        .chunk_ids()
+        .enumerate()
+        .filter(|(_, id)| id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER)
+        .map(|(index, id)| (index as u32, id));
+    let found = indices.next();
+    if indices.next().is_some() {
+        return Err(IoStoreError::Package("target has multiple ContainerHeader chunks"));
+    }
+    let Some((index, id)) = found else {
+        if require_one {
+            // Duplication always leaves exactly one behind, synthesizing it
+            // when the overlay had none. Any other shape means something else
+            // wrote this container and the store-entry invariant cannot be
+            // established.
+            return Err(IoStoreError::Package(
+                "target does not have exactly one ContainerHeader chunk",
+            ));
+        }
+        return Ok(None);
+    };
+    if id.package_id() != toc.container_id().to_le_bytes() {
+        return Err(IoStoreError::Package(
+            "ContainerHeader id does not match container id",
+        ));
+    }
+    let header = FIoContainerHeader::deserialize(&mut Cursor::new(archive.read_chunk(index)?), None)
+        .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
+    if header.container_id.0 != toc.container_id() {
+        return Err(IoStoreError::Package(
+            "ContainerHeader payload id does not match TOC",
+        ));
+    }
+    crate::iostore::compat::check_writable_container_header_version(header.version)
+        .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
+    Ok(Some(ContainerHeaderChunk { index, id, header }))
 }
 
 pub(super) fn serialize_aligned_container_header(header: &FIoContainerHeader) -> Result<Vec<u8>> {

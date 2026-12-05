@@ -13,9 +13,9 @@ use strum::FromRepr;
 
 use super::ser::*;
 
-/// Reuse this crate's validated CityHash64 (Google CityHash v1.1, the variant
-/// UE uses) instead of pulling in the `cityhasher` crate.
-pub(crate) use super::cityhash::cityhash64;
+/// This crate's validated CityHash64 (Google CityHash v1.1, the variant UE
+/// uses) and the UTF-16 helpers every id hash goes through.
+use super::cityhash::{cityhash64, lower_utf16_cityhash, utf16_cityhash};
 
 pub(crate) fn align_u64(value: u64, alignment: u64) -> u64 {
     (value + alignment - 1) & !(alignment - 1)
@@ -24,11 +24,6 @@ pub(crate) fn align_usize(value: usize, alignment: usize) -> usize {
     (value + alignment - 1) & !(alignment - 1)
 }
 
-/// CityHash64 of the lowercased string encoded as UTF-16LE.
-pub(crate) fn lower_utf16_cityhash(s: &str) -> u64 {
-    let bytes = s.to_ascii_lowercase().encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
-    cityhash64(&bytes)
-}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FPackageId(pub u64);
@@ -241,7 +236,7 @@ impl FPackageObjectIndex {
                 c => c.to_ascii_lowercase(),
             })
             .collect::<String>();
-        let mut hash: u64 = cityhash64(&lower_slash_path.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+        let mut hash: u64 = utf16_cityhash(&lower_slash_path);
         hash &= !(3 << 62);
         hash
     }

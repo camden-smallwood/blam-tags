@@ -9,10 +9,11 @@ use std::path::Path;
 use crate::iostore::container::writer::{
     CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA, make_chunk_id,
 };
-use crate::iostore::container::writer::toc::{ExistingTocReplacement, NewTocChunk, plan_toc_append};
+use crate::iostore::container::writer::toc::{ExistingTocReplacement, NewTocChunk};
 use super::{
-    DuplicateFailurePoint, FreshToc, InPlaceTagDuplicate, append_ucas_items, atomic_replace_file,
-    read_fresh_toc, restore_original_toc, serialize_aligned_container_header,
+    ContainerHeaderChunk, DuplicateFailurePoint, InPlaceTarget, InPlaceTagDuplicate, container_header_chunk,
+    open_in_place_target,
+    serialize_aligned_container_header,
 };
 use super::rename::set_sole_bulk_serial_size;
 use super::validate::validate_duplicate_result;
@@ -198,13 +199,13 @@ pub(super) fn duplicate_tag_in_place_impl(
     failure: Option<DuplicateFailurePoint>,
 ) -> Result<()> {
     let object_name = validate_destination_path_forms(request)?;
-    let FreshToc { original_toc_bytes, toc, raw_ids } = read_fresh_toc(archive, utoc_path)?;
+    let target = open_in_place_target(archive, utoc_path)?;
+    let InPlaceTarget { toc, raw_ids, .. } = &target;
 
     let cloned = clone_tag_package(request, &object_name)?;
     if toc
-        .chunk_ids
-        .iter()
-        .any(|id| *id == cloned.uasset_id || *id == cloned.ubulk_id)
+        .chunk_ids()
+        .any(|id| id == cloned.uasset_id || id == cloned.ubulk_id)
     {
         return Err(IoStoreError::Package("destination chunk id already exists"));
     }
@@ -215,40 +216,14 @@ pub(super) fn duplicate_tag_in_place_impl(
         return Err(IoStoreError::Package("destination path already exists"));
     }
 
-    let header_indices: Vec<u32> = toc
-        .chunk_ids
-        .iter()
-        .enumerate()
-        .filter_map(|(index, id)| {
-            (id.chunk_type() == CHUNK_TYPE_CONTAINER_HEADER).then_some(index as u32)
-        })
-        .collect();
-    if header_indices.len() > 1 {
-        return Err(IoStoreError::Package(
-            "target has multiple ContainerHeader chunks",
-        ));
-    }
-    let new_header_id = make_chunk_id(toc.container_id, 0, CHUNK_TYPE_CONTAINER_HEADER);
-    let (header_id, header_bytes, header_replacement) = if let Some(&header_index) =
-        header_indices.first()
+    let new_header_id = make_chunk_id(toc.container_id(), 0, CHUNK_TYPE_CONTAINER_HEADER);
+    let (header_id, header_bytes, header_replacement) = if let Some(ContainerHeaderChunk {
+        index: header_index,
+        id: header_id,
+        mut header,
+    }) = container_header_chunk(archive, toc, false)?
     {
-        let header_id = toc.chunk_ids[header_index as usize];
-        if header_id.package_id() != toc.container_id.to_le_bytes() {
-            return Err(IoStoreError::Package(
-                "ContainerHeader id does not match container id",
-            ));
-        }
-        let old_header_bytes = archive.read_chunk(header_index)?;
-        let mut header = FIoContainerHeader::deserialize(&mut Cursor::new(old_header_bytes), None)
-            .map_err(|e| IoStoreError::package_because("container package-store header did not parse", e))?;
-        if header.container_id.0 != toc.container_id {
-            return Err(IoStoreError::Package(
-                "ContainerHeader payload id does not match TOC",
-            ));
-        }
-        crate::iostore::compat::check_writable_container_header_version(header.version)
-            .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
-        if header.get_store_entry(cloned.package_id).is_some() {
+        if header.contains_package(cloned.package_id) {
             return Err(IoStoreError::Package(
                 "destination package is already in the package store",
             ));
@@ -256,7 +231,9 @@ pub(super) fn duplicate_tag_in_place_impl(
         if let Some(hazard) = header.store_mutation_hazard() {
             return Err(IoStoreError::Package(hazard));
         }
-        header.add_package(cloned.package_id, cloned.store.clone());
+        header
+            .insert_package(cloned.package_id, cloned.store.clone())
+            .map_err(|e| IoStoreError::package_because("the duplicate cannot be added to the package store", e))?;
         let bytes = serialize_aligned_container_header(&header)?;
         (
             header_id,
@@ -267,7 +244,7 @@ pub(super) fn duplicate_tag_in_place_impl(
             }),
         )
     } else {
-        if toc.chunk_ids.contains(&new_header_id) {
+        if toc.chunk_index_of(&new_header_id).is_some() {
             return Err(IoStoreError::Package(
                 "ContainerHeader chunk id already exists",
             ));
@@ -278,9 +255,11 @@ pub(super) fn duplicate_tag_in_place_impl(
         .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
         let mut header = FIoContainerHeader::new(
             crate::iostore::compat::CE_CONTAINER_HEADER_VERSION,
-            FIoContainerId(toc.container_id),
+            FIoContainerId(toc.container_id()),
         );
-        header.add_package(cloned.package_id, cloned.store.clone());
+        header
+            .insert_package(cloned.package_id, cloned.store.clone())
+            .map_err(|e| IoStoreError::package_because("the duplicate cannot be added to the package store", e))?;
         let bytes = serialize_aligned_container_header(&header)?;
         (new_header_id, bytes, None)
     };
@@ -315,54 +294,16 @@ pub(super) fn duplicate_tag_in_place_impl(
     {
         return Err(IoStoreError::Package("destination chunk id already exists"));
     }
-    let ucas_path = utoc_path.with_extension("ucas");
-    let old_ucas_len = std::fs::metadata(&ucas_path)?.len();
-    let plan = plan_toc_append(
-        &toc,
-        old_ucas_len,
-        additions,
-        replacements,
-        &[],
-        archive.entries(),
-    )?;
-
-    append_ucas_items(&ucas_path, &plan.items)?;
-    if failure == Some(DuplicateFailurePoint::AfterAppend) {
-        return restore_original_toc(
+    let plan = target.plan(additions, replacements, &[], archive.entries())?;
+    target.commit(&plan, failure, || {
+        validate_duplicate_result(
             utoc_path,
-            &original_toc_bytes,
-            IoStoreError::Package("injected post-append failure"),
-        );
-    }
-    if let Err(error) = atomic_replace_file(utoc_path, &plan.new_toc) {
-        return restore_original_toc(utoc_path, &original_toc_bytes, error);
-    }
-    if failure == Some(DuplicateFailurePoint::AfterTocWrite) {
-        return restore_original_toc(
-            utoc_path,
-            &original_toc_bytes,
-            IoStoreError::Package("injected post-TOC-write failure"),
-        );
-    }
-
-    if failure == Some(DuplicateFailurePoint::BeforeValidation) {
-        return restore_original_toc(
-            utoc_path,
-            &original_toc_bytes,
-            IoStoreError::Package("injected validation failure"),
-        );
-    }
-    let validation = validate_duplicate_result(
-        utoc_path,
-        &toc,
-        archive.entries(),
-        request,
-        &cloned,
-        header_id,
-        &plan,
-    );
-    if let Err(error) = validation {
-        return restore_original_toc(utoc_path, &original_toc_bytes, error);
-    }
-    Ok(())
+            toc,
+            archive.entries(),
+            request,
+            &cloned,
+            header_id,
+            &plan,
+        )
+    })
 }

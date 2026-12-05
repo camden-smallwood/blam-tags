@@ -5,11 +5,13 @@ use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::Entry;
 use crate::iostore::zen::FZenPackageHeader;
 use std::io::Cursor;
-use super::directory_index::{encode_directory_fstring, serialize_directory_index};
+use super::directory_index::serialize_directory_index;
+use crate::iostore::package::ser::encode_fstring;
 use super::in_place::{
     DuplicateFailurePoint, InPlacePackageRename, InPlaceTagDeletion, InPlaceTagDuplicate,
     InPlaceTagRename, delete_tag_in_place_with, delete_tag_in_place_with_failure_for_test,
     duplicate_tag_in_place_with, duplicate_tag_in_place_with_failure_for_test,
+    overwrite_chunks_in_place_with_failure_for_test, overwrite_packages_in_place_with_failure_for_test,
     rename_package_in_place_with, rename_package_in_place_with_failure_for_test,
     rename_tag_in_place_with, restore_original_toc,
 };
@@ -17,7 +19,7 @@ use super::in_place::overwrite::{
     overwrite_chunks_in_place, overwrite_chunks_with_handle, overwrite_package_in_place_with,
 };
 use super::in_place::rename::{
-    content_relative, imported_by_another_package, rename_entry_path, retarget_chunk_id,
+    content_relative, rename_entry_path, retarget_chunk_id,
     set_sole_bulk_serial_size, split_package_path,
 };
 use super::in_place::validate::toc_overflow_contains;
@@ -28,17 +30,24 @@ use super::mod_container::{
 };
 use super::new_package::{NewPackage, WrapperOrigin, add_new_package_to_writer, package_tail};
 use super::override_writer::{OverrideContainerWriter, empty_pak_stub, patch_uasset_serial_size};
-use super::toc::{
-    ExistingTocReplacement, FLAG_TOC_ENCRYPTED, FLAG_TOC_SIGNED, NewTocChunk, ParsedToc,
-    RETIRED_CHUNK_TYPE, TOC_HEADER_SIZE, TOC_MAGIC_BYTES, TOC_META_SIZE, parse_toc, plan_toc_append,
-    retire_chunk_id,
+use crate::iostore::container::toc::{
+    FLAG_TOC_ENCRYPTED, FLAG_TOC_SIGNED, TOC_META_SIZE, Toc, TocSections,
 };
+use super::toc::{
+    ExistingTocReplacement, NewTocChunk, RETIRED_CHUNK_TYPE, plan_toc_append, retire_chunk_id,
+};
+
+/// Parse a test container's `.utoc` the way the in-place editors do.
+fn parse_toc(bytes: &[u8]) -> crate::iostore::Result<Toc> {
+    Toc::parse_editable(bytes.to_vec())
+}
 
 mod rename;
 mod delete;
 mod duplicate;
 mod overwrite;
 mod override_container;
+mod toc;
 
 /// Campaign Evolved's `pakchunk0-WinGDK.utoc`, named by `BLAM_TEST_CE_PAK0`.
 fn pak0() -> Option<std::path::PathBuf> {
@@ -48,7 +57,7 @@ fn pak0() -> Option<std::path::PathBuf> {
 }
 
 fn empty_directory_index_for_test() -> Vec<u8> {
-    let mut bytes = encode_directory_fstring("../../../").expect("mount FString");
+    let mut bytes = encode_fstring("../../../").expect("mount FString");
     bytes.extend_from_slice(&1u32.to_le_bytes()); // root directory
     bytes.extend_from_slice(&[u8::MAX; 16]); // no name/children/files
     bytes.extend_from_slice(&0u32.to_le_bytes()); // files
@@ -58,28 +67,11 @@ fn empty_directory_index_for_test() -> Vec<u8> {
 
 fn add_test_perfect_hash_seed(utoc: &std::path::Path, seed: u32) {
     let toc = parse_toc(&std::fs::read(utoc).expect("read test TOC")).expect("parse test TOC");
-    assert!(toc.perfect_hash_seeds.is_empty(), "fixture already has seeds");
-    let mut header = toc.original[..TOC_HEADER_SIZE].to_vec();
-    header[84..88].copy_from_slice(&1u32.to_le_bytes());
-    let mut bytes = header;
-    for id in &toc.chunk_ids {
-        bytes.extend_from_slice(id.bytes());
-    }
-    for offset_length in &toc.offset_lengths {
-        bytes.extend_from_slice(offset_length);
-    }
-    bytes.extend_from_slice(&seed.to_le_bytes());
-    bytes.extend_from_slice(&toc.chunks_without_perfect_hash);
-    for block in &toc.blocks {
-        bytes.extend_from_slice(block);
-    }
-    bytes.extend_from_slice(&toc.compression_methods);
-    bytes.extend_from_slice(&toc.directory_index);
-    for meta in &toc.metas {
-        bytes.extend_from_slice(meta);
-    }
-    bytes.extend_from_slice(&toc.trailing);
-    std::fs::write(utoc, bytes).expect("add test perfect-hash seed");
+    assert!(toc.perfect_hash_seeds().is_empty(), "fixture already has seeds");
+    let mut sections = toc.sections();
+    sections.perfect_hash_seeds = seed.to_le_bytes().to_vec();
+    std::fs::write(utoc, sections.to_bytes().expect("serialize test TOC"))
+        .expect("add test perfect-hash seed");
 }
 
 fn set_test_partition_size(utoc: &std::path::Path, partition_size: u64) {
@@ -90,29 +82,11 @@ fn set_test_partition_size(utoc: &std::path::Path, partition_size: u64) {
 
 fn rewrite_test_directory_index(utoc: &std::path::Path, entries: &[Entry]) {
     let toc = parse_toc(&std::fs::read(utoc).expect("read test TOC")).expect("parse test TOC");
-    let directory = serialize_directory_index(&empty_directory_index_for_test(), entries)
+    let mut sections = toc.sections();
+    sections.directory_index = serialize_directory_index(&empty_directory_index_for_test(), entries)
         .expect("write directory");
-    let mut header = toc.original[..TOC_HEADER_SIZE].to_vec();
-    header[48..52].copy_from_slice(&(directory.len() as u32).to_le_bytes());
-    let mut bytes = header;
-    for id in &toc.chunk_ids {
-        bytes.extend_from_slice(id.bytes());
-    }
-    for offset_length in &toc.offset_lengths {
-        bytes.extend_from_slice(offset_length);
-    }
-    bytes.extend_from_slice(&toc.perfect_hash_seeds);
-    bytes.extend_from_slice(&toc.chunks_without_perfect_hash);
-    for block in &toc.blocks {
-        bytes.extend_from_slice(block);
-    }
-    bytes.extend_from_slice(&toc.compression_methods);
-    bytes.extend_from_slice(&directory);
-    for meta in &toc.metas {
-        bytes.extend_from_slice(meta);
-    }
-    bytes.extend_from_slice(&toc.trailing);
-    std::fs::write(utoc, bytes).expect("rewrite test directory");
+    std::fs::write(utoc, sections.to_bytes().expect("serialize test TOC"))
+        .expect("rewrite test directory");
 }
 
 fn duplicate_fixture(
@@ -256,20 +230,13 @@ fn delete_request(minimum: Option<u32>) -> InPlaceTagDeletion<'static> {
 /// its bytes, so the chunk it belongs to fails to read. A real shipping pak
 /// has chunks this crate's Oodle implementation cannot decode either.
 fn corrupt_test_block_method(utoc: &std::path::Path, block_index: usize) {
-    let bytes = std::fs::read(utoc).expect("read test TOC");
-    let toc = parse_toc(&bytes).expect("parse test TOC");
-    let entries = toc.entry_count as usize;
-    let block_off = TOC_HEADER_SIZE
-        + entries * 12
-        + entries * 10
-        + toc.perfect_hash_seeds.len()
-        + toc.chunks_without_perfect_hash.len();
-    let mut bytes = bytes;
-    let field = block_off + block_index * 12 + 8;
-    let mut packed = u32::from_le_bytes(bytes[field..field + 4].try_into().unwrap());
+    let toc = parse_toc(&std::fs::read(utoc).expect("read test TOC")).expect("parse test TOC");
+    let mut sections = toc.sections();
+    let field = &mut sections.blocks[block_index][8..12];
+    let mut packed = u32::from_le_bytes(field.try_into().unwrap());
     packed = (packed & 0x00ff_ffff) | (1u32 << 24);
-    bytes[field..field + 4].copy_from_slice(&packed.to_le_bytes());
-    std::fs::write(utoc, bytes).expect("corrupt test block");
+    field.copy_from_slice(&packed.to_le_bytes());
+    std::fs::write(utoc, sections.to_bytes().expect("serialize test TOC")).expect("corrupt test block");
 }
 
 #[test]

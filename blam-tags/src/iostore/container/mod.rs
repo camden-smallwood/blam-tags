@@ -8,4 +8,5 @@
 pub mod header;
 pub mod oodle;
 pub mod pak;
+pub(crate) mod toc;
 pub mod writer;

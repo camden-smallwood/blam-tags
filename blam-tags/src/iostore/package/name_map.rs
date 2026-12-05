@@ -6,7 +6,7 @@ use std::{borrow::Cow, io::Read};
 use strum::{Display, FromRepr};
 
 use super::ser::*;
-use super::ue_types::cityhash64;
+use super::cityhash::{cityhash64, utf16_cityhash};
 
 const FNAME_HASH_ALGORITHM_ID: u64 = 0xC164_0000;
 
@@ -15,7 +15,7 @@ fn name_hash(name: &str) -> u64 {
     if lower.is_ascii() {
         cityhash64(lower.as_bytes())
     } else {
-        cityhash64(&lower.encode_utf16().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>())
+        utf16_cityhash(&lower)
     }
 }
 

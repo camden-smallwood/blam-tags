@@ -11,12 +11,12 @@ fn delete_tag_retires_the_duplicate_and_leaves_the_originals_readable() {
     let package_id = FPackageId::from_name(DELETE_FIXTURE_PACKAGE);
 
     let archive = IoStoreArchive::open(&utoc).expect("open duplicated fixture");
-    delete_tag_in_place_with(&archive, &utoc, &delete_request(Some(before.entry_count)))
+    delete_tag_in_place_with(&archive, &utoc, &delete_request(Some(before.entry_count())))
         .expect("delete the duplicate");
 
     let saved = parse_toc(&std::fs::read(&utoc).expect("saved TOC")).expect("parse saved TOC");
     assert_eq!(
-        saved.entry_count, after_duplicate.entry_count,
+        saved.entry_count(), after_duplicate.entry_count(),
         "retiring a slot must not change the chunk count"
     );
     assert_eq!(
@@ -43,7 +43,7 @@ fn delete_tag_retires_the_duplicate_and_leaves_the_originals_readable() {
 
     let header_index = reopened
         .find_chunk(&make_chunk_id(
-            saved.container_id,
+            saved.container_id(),
             0,
             CHUNK_TYPE_CONTAINER_HEADER,
         ))
@@ -53,7 +53,7 @@ fn delete_tag_retires_the_duplicate_and_leaves_the_originals_readable() {
         None,
     )
     .expect("parse saved header");
-    assert!(header.get_store_entry(package_id).is_none());
+    assert!(!header.contains_package(package_id));
     remove_duplicate_fixture(&utoc);
 }
 
@@ -76,15 +76,14 @@ fn delete_tag_keeps_every_surviving_chunk_on_its_own_index() {
     .iter()
     .map(|id| {
         duplicated
-            .chunk_ids
-            .iter()
-            .position(|existing| existing == id)
+            .chunk_ids()
+            .position(|existing| existing == *id)
             .expect("duplicate chunk is present") as u32
     })
     .collect();
 
     let archive = IoStoreArchive::open(&utoc).expect("open duplicated fixture");
-    delete_tag_in_place_with(&archive, &utoc, &delete_request(Some(before.entry_count)))
+    delete_tag_in_place_with(&archive, &utoc, &delete_request(Some(before.entry_count())))
         .expect("delete the duplicate");
 
     let saved_bytes = std::fs::read(&utoc).expect("saved TOC");
@@ -94,18 +93,18 @@ fn delete_tag_keeps_every_surviving_chunk_on_its_own_index() {
         duplicated_bytes[24..28],
         "the header's chunk count is unchanged"
     );
-    for (index, id) in duplicated.chunk_ids.iter().enumerate() {
+    for (index, id) in duplicated.chunk_ids().enumerate() {
         if retired.contains(&(index as u32)) {
-            assert_eq!(saved.chunk_ids[index], retire_chunk_id(*id));
-            assert_eq!(saved.offset_lengths[index], [0; 10]);
-            assert_eq!(saved.metas[index], [0; TOC_META_SIZE]);
+            assert_eq!(FIoChunkId(saved.chunk_id_slots()[index]), retire_chunk_id(id));
+            assert_eq!(saved.offset_length_slots()[index], [0; 10]);
+            assert_eq!(saved.meta_slots()[index], [0; TOC_META_SIZE]);
         } else {
-            assert_eq!(saved.chunk_ids[index], *id, "chunk {index} moved or changed");
+            assert_eq!(FIoChunkId(saved.chunk_id_slots()[index]), id, "chunk {index} moved or changed");
         }
     }
     assert_eq!(
-        &saved.blocks[..duplicated.blocks.len()],
-        &duplicated.blocks,
+        &saved.block_slots()[..duplicated.block_slots().len()],
+        duplicated.block_slots(),
         "existing compression blocks are preserved"
     );
     remove_duplicate_fixture(&utoc);
@@ -128,7 +127,7 @@ fn delete_tag_works_on_an_indexless_headerless_overlay() {
         &utoc,
         &InPlaceTagDeletion {
             package_path: DELETE_FIXTURE_PACKAGE,
-            minimum_appended_index: Some(before.entry_count),
+            minimum_appended_index: Some(before.entry_count()),
             expected_uasset_path: None,
             expected_ubulk_path: None,
         },
@@ -143,11 +142,11 @@ fn delete_tag_works_on_an_indexless_headerless_overlay() {
             .is_none()
     );
     let saved = parse_toc(&std::fs::read(&utoc).expect("saved TOC")).expect("parse saved TOC");
-    assert_eq!(saved.directory_index_size, 0);
+    assert_eq!(saved.directory_index().len(), 0);
     assert!(
         reopened
             .find_chunk(&make_chunk_id(
-                saved.container_id,
+                saved.container_id(),
                 0,
                 CHUNK_TYPE_CONTAINER_HEADER
             ))
@@ -163,7 +162,7 @@ fn a_deleted_package_path_can_be_duplicated_again() {
         fixture_with_one_duplicate("delete-recreate", true, true);
     let before = parse_toc(&before_duplicate).expect("parse pre-duplicate TOC");
     let archive = IoStoreArchive::open(&utoc).expect("open duplicated fixture");
-    delete_tag_in_place_with(&archive, &utoc, &delete_request(Some(before.entry_count)))
+    delete_tag_in_place_with(&archive, &utoc, &delete_request(Some(before.entry_count())))
         .expect("delete the duplicate");
 
     // A retired id must not keep the path reserved: the retired type is one
@@ -189,7 +188,7 @@ fn a_deleted_package_path_can_be_duplicated_again() {
     // its package id. Deleting it again must not count them as chunks, and
     // the second set of identical tombstones must not lock the container
     // against the edit after that.
-    delete_tag_in_place_with(&reopened, &utoc, &delete_request(Some(before.entry_count)))
+    delete_tag_in_place_with(&reopened, &utoc, &delete_request(Some(before.entry_count())))
         .expect("delete the re-created tag");
     let archive = IoStoreArchive::open(&utoc).expect("reopen after the second delete");
     assert!(!archive.contains(DELETE_FIXTURE_UBULK));
@@ -235,7 +234,7 @@ fn delete_tag_refuses_shipped_chunks_and_unknown_packages() {
     .package_name();
     let shipped = InPlaceTagDeletion {
         package_path: &shipped_package,
-        minimum_appended_index: Some(before.entry_count),
+        minimum_appended_index: Some(before.entry_count()),
         expected_uasset_path: None,
         expected_ubulk_path: None,
     };
@@ -294,7 +293,7 @@ fn delete_tag_rolls_back_utoc_after_each_injected_failure_point() {
             delete_tag_in_place_with_failure_for_test(
                 &archive,
                 &utoc,
-                &delete_request(Some(before.entry_count)),
+                &delete_request(Some(before.entry_count())),
                 failure,
             )
             .is_err()
