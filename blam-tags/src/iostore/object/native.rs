@@ -22,6 +22,8 @@
 use anyhow::{bail, Result};
 
 use super::structs::native_struct_size;
+use crate::io::Endian;
+use crate::io::slice::{Cursor, OutOfBounds};
 
 /// One decoded fixed-size native struct.
 ///
@@ -107,17 +109,29 @@ impl PerPlatformValue {
     }
 }
 
-fn f64s<const N: usize>(b: &[u8]) -> [f64; N] {
-    core::array::from_fn(|i| f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()))
+/// The next `N` doubles.
+fn f64s<const N: usize>(r: &mut Cursor<'_>) -> Result<[f64; N], OutOfBounds> {
+    let mut out = [0.0; N];
+    for value in &mut out {
+        *value = r.f64()?;
+    }
+    Ok(out)
 }
-fn f32s<const N: usize>(b: &[u8]) -> [f32; N] {
-    core::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
+/// The next `N` floats.
+fn f32s<const N: usize>(r: &mut Cursor<'_>) -> Result<[f32; N], OutOfBounds> {
+    let mut out = [0.0; N];
+    for value in &mut out {
+        *value = r.f32()?;
+    }
+    Ok(out)
 }
-fn u32s<const N: usize>(b: &[u8]) -> [u32; N] {
-    core::array::from_fn(|i| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
-}
-fn i32_at(b: &[u8], at: usize) -> i32 {
-    i32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+/// The next `N` `u32`s.
+fn u32s<const N: usize>(r: &mut Cursor<'_>) -> Result<[u32; N], OutOfBounds> {
+    let mut out = [0; N];
+    for value in &mut out {
+        *value = r.u32()?;
+    }
+    Ok(out)
 }
 
 fn f64_bits_eq(a: &[f64], b: &[f64]) -> bool {
@@ -178,75 +192,71 @@ impl NativeStruct {
         if b.len() != want {
             bail!("{name} is {want} bytes but {} were given", b.len());
         }
+        // Each layout reads its fields in order from the start.
+        let r = &mut Cursor::new(b, 0, Endian::Le);
         Ok(match name {
             "KeyHandleMap" | "KeyHandleLookupTable" => NativeStruct::EmptySerializer,
-            "Vector" | "Rotator" => NativeStruct::Vec3d(f64s::<3>(b)),
-            "Vector4" | "Quat" | "Sphere" | "Plane" => NativeStruct::Vec4d(f64s::<4>(b)),
-            "Vector2D" => NativeStruct::Vec2d(f64s::<2>(b)),
-            "Vector3f" | "Rotator3f" => NativeStruct::Vec3f(f32s::<3>(b)),
+            "Vector" | "Rotator" => NativeStruct::Vec3d(f64s::<3>(r)?),
+            "Vector4" | "Quat" | "Sphere" | "Plane" => NativeStruct::Vec4d(f64s::<4>(r)?),
+            "Vector2D" => NativeStruct::Vec2d(f64s::<2>(r)?),
+            "Vector3f" | "Rotator3f" => NativeStruct::Vec3f(f32s::<3>(r)?),
             "Vector2f" | "DeprecateSlateVector2D" | "SimpleCurveKey" => {
-                NativeStruct::Vec2f(f32s::<2>(b))
+                NativeStruct::Vec2f(f32s::<2>(r)?)
             }
-            "TwoVectors" => NativeStruct::TwoVec3d(f64s::<6>(b)),
-            "Matrix" => NativeStruct::Mat4d(Box::new(f64s::<16>(b))),
-            "Matrix44f" => NativeStruct::Mat4f(f32s::<16>(b)),
-            "Guid" => NativeStruct::Guid(u32s::<4>(b)),
-            "Color" => NativeStruct::Color(b.try_into().unwrap()),
-            "LinearColor" => NativeStruct::LinearColor(f32s::<4>(b)),
-            "NavAgentSelector" => NativeStruct::PackedBits(u32s::<1>(b)[0]),
+            "TwoVectors" => NativeStruct::TwoVec3d(f64s::<6>(r)?),
+            "Matrix" => NativeStruct::Mat4d(Box::new(f64s::<16>(r)?)),
+            "Matrix44f" => NativeStruct::Mat4f(f32s::<16>(r)?),
+            "Guid" => NativeStruct::Guid(u32s::<4>(r)?),
+            "Color" => NativeStruct::Color(r.array()?),
+            "LinearColor" => NativeStruct::LinearColor(f32s::<4>(r)?),
+            "NavAgentSelector" => NativeStruct::PackedBits(r.u32()?),
             "FrameNumber" | "MovieSceneTrackIdentifier" | "MovieSceneSequenceID"
-            | "MovieSceneSegmentIdentifier" => NativeStruct::I32(i32_at(b, 0)),
-            "DateTime" | "Timespan" => {
-                NativeStruct::I64(i64::from_le_bytes(b[..8].try_into().unwrap()))
-            }
-            "MovieSceneEvaluationKey" => NativeStruct::EvaluationKey(u32s::<3>(b)),
+            | "MovieSceneSegmentIdentifier" => NativeStruct::I32(r.i32()?),
+            "DateTime" | "Timespan" => NativeStruct::I64(r.u64()? as i64),
+            "MovieSceneEvaluationKey" => NativeStruct::EvaluationKey(u32s::<3>(r)?),
             "MovieSceneFrameRange" => NativeStruct::FrameRange {
-                lower_kind: b[0],
-                lower: i32_at(b, 1),
-                upper_kind: b[5],
-                upper: i32_at(b, 6),
+                lower_kind: r.u8()?,
+                lower: r.i32()?,
+                upper_kind: r.u8()?,
+                upper: r.i32()?,
             },
-            "Box" => NativeStruct::Box3d {
-                min: f64s::<3>(&b[..24]),
-                max: f64s::<3>(&b[24..48]),
-                is_valid: b[48],
-            },
+            "Box" => NativeStruct::Box3d { min: f64s::<3>(r)?, max: f64s::<3>(r)?, is_valid: r.u8()? },
             "RichCurveKey" => NativeStruct::RichCurveKey {
-                interp_mode: b[0],
-                tangent_mode: b[1],
-                tangent_weight_mode: b[2],
-                values: f32s::<6>(&b[3..]),
+                interp_mode: r.u8()?,
+                tangent_mode: r.u8()?,
+                tangent_weight_mode: r.u8()?,
+                values: f32s::<6>(r)?,
             },
             "FontCharacter" => NativeStruct::FontCharacter {
-                start_u: i32_at(b, 0),
-                start_v: i32_at(b, 4),
-                size_u: i32_at(b, 8),
-                size_v: i32_at(b, 12),
-                texture_index: b[16],
-                vertical_offset: i32_at(b, 17),
+                start_u: r.i32()?,
+                start_v: r.i32()?,
+                size_u: r.i32()?,
+                size_v: r.i32()?,
+                texture_index: r.u8()?,
+                vertical_offset: r.i32()?,
             },
             "PerPlatformInt" => NativeStruct::PerPlatform {
-                cooked: u32s::<1>(b)[0] != 0,
-                value: PerPlatformValue::Int(i32_at(b, 4)),
+                cooked: r.u32()? != 0,
+                value: PerPlatformValue::Int(r.i32()?),
             },
             "PerPlatformFloat" => NativeStruct::PerPlatform {
-                cooked: u32s::<1>(b)[0] != 0,
-                value: PerPlatformValue::Float(f32s::<1>(&b[4..])[0]),
+                cooked: r.u32()? != 0,
+                value: PerPlatformValue::Float(r.f32()?),
             },
             "PerPlatformBool" => NativeStruct::PerPlatform {
-                cooked: u32s::<1>(b)[0] != 0,
-                value: PerPlatformValue::Bool(u32s::<1>(&b[4..])[0] != 0),
+                cooked: r.u32()? != 0,
+                value: PerPlatformValue::Bool(r.u32()? != 0),
             },
             "PerPlatformFrameRate" => NativeStruct::PerPlatform {
-                cooked: u32s::<1>(b)[0] != 0,
-                value: PerPlatformValue::FrameRate(i32_at(b, 4), i32_at(b, 8)),
+                cooked: r.u32()? != 0,
+                value: PerPlatformValue::FrameRate(r.i32()?, r.i32()?),
             },
             // Every integer-vector variant: width and count vary, the shape does
             // not. Kept as i64 so a u64 element round-trips without wrapping.
             "IntVector" | "IntVector2" | "IntVector4" | "Int32Point" | "Int32Vector2"
             | "Int64Point" | "Int64Vector" | "Int64Vector4" | "UintVector" | "UintVector2"
             | "UintVector4" | "Uint32Point" | "UInt64Point" | "UInt64Vector" | "UInt64Vector4"
-            | "IntPoint" => NativeStruct::Ints(decode_ints(name, b)),
+            | "IntPoint" => NativeStruct::Ints(decode_ints(name, b)?),
             // `native_struct_size` knew this name or we would not be here, so a
             // missing arm means the two tables disagree.
             _ => bail!(
@@ -409,15 +419,20 @@ fn is_signed_int_struct(name: &str) -> bool {
     !name.as_bytes().first().is_some_and(|b| b.eq_ignore_ascii_case(&b'u'))
 }
 
-fn decode_ints(name: &str, b: &[u8]) -> Vec<i64> {
+/// Every whole element of an integer vector struct (a partial one at the end
+/// is not read).
+fn decode_ints(name: &str, b: &[u8]) -> Result<Vec<i64>, OutOfBounds> {
     let w = int_width(name);
     let signed = is_signed_int_struct(name);
-    b.chunks_exact(w)
-        .map(|c| match (w, signed) {
-            (8, true) => i64::from_le_bytes(c.try_into().unwrap()),
-            (8, false) => u64::from_le_bytes(c.try_into().unwrap()) as i64,
-            (_, true) => i32::from_le_bytes(c.try_into().unwrap()) as i64,
-            _ => u32::from_le_bytes(c.try_into().unwrap()) as i64,
+    let r = &mut Cursor::new(b, 0, Endian::Le);
+    (0..b.len() / w)
+        .map(|_| {
+            Ok(match (w, signed) {
+                // Signed or not, eight bytes keep their bits.
+                (8, _) => r.u64()? as i64,
+                (_, true) => i64::from(r.i32()?),
+                _ => i64::from(r.u32()?),
+            })
         })
         .collect()
 }
@@ -468,10 +483,10 @@ mod tests {
         assert!(encode_ints("UintVector", &[-1, 0, 0], &mut out).is_err());
         out.clear();
         encode_ints("IntVector", &[-1, i32::MAX as i64, 0], &mut out).unwrap();
-        assert_eq!(decode_ints("IntVector", &out), [-1, i32::MAX as i64, 0]);
+        assert_eq!(decode_ints("IntVector", &out).unwrap(), [-1, i32::MAX as i64, 0]);
         out.clear();
         encode_ints("UintVector", &[u32::MAX as i64, 0, 0], &mut out).unwrap();
-        assert_eq!(decode_ints("UintVector", &out), [u32::MAX as i64, 0, 0]);
+        assert_eq!(decode_ints("UintVector", &out).unwrap(), [u32::MAX as i64, 0, 0]);
     }
 
     /// Every fixed-size native struct must satisfy the round-trip contract
@@ -510,6 +525,22 @@ mod tests {
                 assert_eq!(encoded, bytes, "{name}: lossless struct changed its bytes");
             }
         }
+    }
+
+    /// A native struct cut at any length short of its size is refused, never
+    /// read past its end.
+    #[test]
+    fn every_native_struct_cut_at_any_length_is_refused() {
+        for name in super::super::structs::NATIVE_STRUCT_NAMES {
+            let size = native_struct_size(name).expect("listed name has a size");
+            let bytes: Vec<u8> = (0..size).map(|i| i as u8).collect();
+            assert!(NativeStruct::decode(name, &bytes).is_ok(), "{name}");
+            for length in 0..size {
+                assert!(NativeStruct::decode(name, &bytes[..length]).is_err(), "{name} cut to {length}");
+            }
+        }
+        // An integer vector's reader takes whole elements only.
+        assert_eq!(decode_ints("IntVector", &[1, 0, 0, 0, 2, 0, 0]).unwrap(), [1]);
     }
 
     /// Size does not determine layout — three sixteen-byte structs, three
