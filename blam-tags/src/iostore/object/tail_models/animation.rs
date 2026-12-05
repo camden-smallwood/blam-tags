@@ -318,7 +318,7 @@ impl AnimSequenceTail {
             }
         } else if codec_name.starts_with("AnimCompress_") {
             BoneCodecData::Ue {
-                formats: r.take(4)?.try_into().expect("4 bytes"),
+                formats: r.array::<4>()?,
                 view_counts: [r.i32()?, r.i32()?, r.i32()?],
                 strip_size: r.i32()?,
             }

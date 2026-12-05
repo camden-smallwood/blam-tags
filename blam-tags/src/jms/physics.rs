@@ -477,9 +477,13 @@ fn build_h2_shape_parent_map(root: &TagStruct<'_>) -> (std::collections::HashMap
         let node = rb.read_int_any("node").map(|v| v as i32).unwrap_or(-1);
         nodes_seen.insert(node);
         let raw = rb.raw();
-        if raw.len() < 60 { continue; }
-        let shape_type = i16::from_le_bytes([raw[56], raw[57]]) as i64;
-        let shape_index = i16::from_le_bytes([raw[58], raw[59]]) as i64;
+        let (Ok(shape_type), Ok(shape_index)) = (
+            crate::io::slice::i16_at(raw, 56, crate::io::Endian::Le),
+            crate::io::slice::i16_at(raw, 58, crate::io::Endian::Le),
+        ) else {
+            continue;
+        };
+        let (shape_type, shape_index) = (i64::from(shape_type), i64::from(shape_index));
         if shape_index >= 0 {
             out.insert((shape_type, shape_index), node);
         }

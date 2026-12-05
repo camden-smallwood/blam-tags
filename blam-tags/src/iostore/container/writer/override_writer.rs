@@ -1,6 +1,8 @@
 //! The override container writer: chunks in, a `.utoc`/`.ucas`/`.pak` triplet out.
 
+use crate::io::Endian;
 use crate::io::atomic::{self, Commit};
+use crate::io::slice;
 use crate::iostore::{FIoChunkId, IoStoreError, Result};
 use crate::iostore::compat::CE_CONTAINER_HEADER_VERSION;
 use crate::iostore::container::header::{FIoContainerHeader, StoreEntry};
@@ -303,22 +305,23 @@ pub(super) fn empty_pak_stub() -> Vec<u8> {
 /// `SerialSize == old_len`) and refuses to patch anything unexpected. Does not
 /// change the package's total length.
 pub fn patch_uasset_serial_size(uasset: &mut [u8], old_len: u64, new_len: u64) -> Result<()> {
-    if uasset.len() < 0x1c {
-        return Err(IoStoreError::Package("too small for a Zen summary"));
-    }
-    let ipeh = i32::from_le_bytes(uasset[0x18..0x1c].try_into().unwrap());
+    let ipeh = slice::i32_at(uasset, 0x18, Endian::Le)
+        .map_err(|_| IoStoreError::Package("too small for a Zen summary"))?;
     if ipeh < 40 || ipeh as usize > uasset.len() {
         return Err(IoStoreError::Package(
             "bad imported_public_export_hashes_offset",
         ));
     }
     let ipeh = ipeh as usize;
-    let rd = |off: usize| u64::from_le_bytes(uasset[off..off + 8].try_into().unwrap());
+    // Every word read is inside the summary's first `ipeh` bytes.
+    let rd = |off: usize| {
+        slice::u64_at(uasset, off, Endian::Le).map_err(|_| IoStoreError::Package("bulk-data entry past the summary"))
+    };
 
-    let map_size = rd(ipeh - 40); // int64 BulkDataMapSize
-    let dup = rd(ipeh - 24); // DuplicateSerialOffset (single entry => -1)
+    let map_size = rd(ipeh - 40)?; // int64 BulkDataMapSize
+    let dup = rd(ipeh - 24)?; // DuplicateSerialOffset (single entry => -1)
     let serial_size_off = ipeh - 16; // SerialSize
-    let cur = rd(serial_size_off);
+    let cur = rd(serial_size_off)?;
     if map_size != 32 {
         return Err(IoStoreError::Package(
             "expected exactly one bulk-data entry",
@@ -334,4 +337,28 @@ pub fn patch_uasset_serial_size(uasset: &mut [u8], old_len: u64, new_len: u64) -
     }
     uasset[serial_size_off..serial_size_off + 8].copy_from_slice(&new_len.to_le_bytes());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A summary whose one bulk-data entry ends at its
+    /// `imported_public_export_hashes_offset` (0x50), cut at any length short
+    /// of that offset, is refused and left as it was.
+    #[test]
+    fn a_summary_cut_at_any_length_is_refused() {
+        let mut uasset = vec![0u8; 0x60];
+        uasset[0x18..0x1c].copy_from_slice(&0x50i32.to_le_bytes());
+        uasset[0x28..0x30].copy_from_slice(&32u64.to_le_bytes());
+        uasset[0x38..0x40].copy_from_slice(&u64::MAX.to_le_bytes());
+        uasset[0x40..0x48].copy_from_slice(&7u64.to_le_bytes());
+        for length in 0..0x50 {
+            let mut cut = uasset[..length].to_vec();
+            assert!(patch_uasset_serial_size(&mut cut, 7, 9).is_err(), "cut to {length}");
+            assert_eq!(cut, uasset[..length]);
+        }
+        patch_uasset_serial_size(&mut uasset, 7, 9).unwrap();
+        assert_eq!(uasset[0x40..0x48], 9u64.to_le_bytes());
+    }
 }

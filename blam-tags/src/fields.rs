@@ -14,6 +14,7 @@
 
 use crate::data::TagSubChunkContent;
 use crate::io::Endian;
+use crate::io::slice;
 use crate::layout::{TagFieldLayout, TagLayout};
 use crate::math;
 
@@ -370,18 +371,13 @@ impl TagReferenceData {
     /// (U+FFFD replacement) — preserves well-formed-input roundtrip
     /// while making the parser safe to feed corrupt bytes.
     pub fn from_bytes(payload: &[u8], endian: Endian) -> Self {
-        if payload.len() < 4 {
+        let (Ok(group_tag), Some(path)) = (slice::u32_at(payload, 0, endian), payload.get(4..)) else {
             return Self { group_tag_and_name: None };
-        }
-        let b = [payload[0], payload[1], payload[2], payload[3]];
-        let group_tag = match endian {
-            Endian::Le => u32::from_le_bytes(b),
-            Endian::Be => u32::from_be_bytes(b),
         };
         // The on-disk path is NUL-terminated; strip the terminator so the
         // stored name is the clean path (re-added by `to_bytes`). Keeps
         // displays/diffs free of an embedded `\0` while staying byte-exact.
-        let name = String::from_utf8_lossy(&payload[4..])
+        let name = String::from_utf8_lossy(path)
             .trim_end_matches('\0')
             .to_owned();
         Self { group_tag_and_name: Some((group_tag, name)) }
@@ -486,16 +482,7 @@ impl ApiInteropData {
         if self.raw.len() < 12 {
             return None;
         }
-        let b = [
-            self.raw[off],
-            self.raw[off + 1],
-            self.raw[off + 2],
-            self.raw[off + 3],
-        ];
-        Some(match self.endian {
-            Endian::Le => u32::from_le_bytes(b),
-            Endian::Be => u32::from_be_bytes(b),
-        })
+        slice::u32_at(&self.raw, off, self.endian).ok()
     }
 }
 
@@ -843,36 +830,15 @@ impl TagFieldData {
 // this buffer in place.
 //================================================================================
 
-#[inline] fn read_i8(raw: &[u8], o: usize) -> i8 { raw[o] as i8 }
-#[inline] fn read_u8(raw: &[u8], o: usize) -> u8 { raw[o] }
-#[inline] fn read_i16(raw: &[u8], o: usize, e: Endian) -> i16 {
-    let b = [raw[o], raw[o + 1]];
-    match e { Endian::Le => i16::from_le_bytes(b), Endian::Be => i16::from_be_bytes(b) }
-}
-#[inline] fn read_u16(raw: &[u8], o: usize, e: Endian) -> u16 {
-    let b = [raw[o], raw[o + 1]];
-    match e { Endian::Le => u16::from_le_bytes(b), Endian::Be => u16::from_be_bytes(b) }
-}
-#[inline] fn read_i32(raw: &[u8], o: usize, e: Endian) -> i32 {
-    let b: [u8; 4] = raw[o..o + 4].try_into().unwrap();
-    match e { Endian::Le => i32::from_le_bytes(b), Endian::Be => i32::from_be_bytes(b) }
-}
-#[inline] fn read_u32(raw: &[u8], o: usize, e: Endian) -> u32 {
-    let b: [u8; 4] = raw[o..o + 4].try_into().unwrap();
-    match e { Endian::Le => u32::from_le_bytes(b), Endian::Be => u32::from_be_bytes(b) }
-}
-#[inline] fn read_i64(raw: &[u8], o: usize, e: Endian) -> i64 {
-    let b: [u8; 8] = raw[o..o + 8].try_into().unwrap();
-    match e { Endian::Le => i64::from_le_bytes(b), Endian::Be => i64::from_be_bytes(b) }
-}
-#[inline] fn read_u64(raw: &[u8], o: usize, e: Endian) -> u64 {
-    let b: [u8; 8] = raw[o..o + 8].try_into().unwrap();
-    match e { Endian::Le => u64::from_le_bytes(b), Endian::Be => u64::from_be_bytes(b) }
-}
-#[inline] fn read_f32(raw: &[u8], o: usize, e: Endian) -> f32 {
-    let b: [u8; 4] = raw[o..o + 4].try_into().unwrap();
-    match e { Endian::Le => f32::from_le_bytes(b), Endian::Be => f32::from_be_bytes(b) }
-}
+#[inline] fn read_i8(raw: &[u8], o: usize) -> Option<i8> { slice::u8_at(raw, o).ok().map(|b| b as i8) }
+#[inline] fn read_u8(raw: &[u8], o: usize) -> Option<u8> { slice::u8_at(raw, o).ok() }
+#[inline] fn read_i16(raw: &[u8], o: usize, e: Endian) -> Option<i16> { slice::i16_at(raw, o, e).ok() }
+#[inline] fn read_u16(raw: &[u8], o: usize, e: Endian) -> Option<u16> { slice::u16_at(raw, o, e).ok() }
+#[inline] fn read_i32(raw: &[u8], o: usize, e: Endian) -> Option<i32> { slice::i32_at(raw, o, e).ok() }
+#[inline] fn read_u32(raw: &[u8], o: usize, e: Endian) -> Option<u32> { slice::u32_at(raw, o, e).ok() }
+#[inline] fn read_i64(raw: &[u8], o: usize, e: Endian) -> Option<i64> { slice::u64_at(raw, o, e).ok().map(|v| v as i64) }
+#[inline] fn read_u64(raw: &[u8], o: usize, e: Endian) -> Option<u64> { slice::u64_at(raw, o, e).ok() }
+#[inline] fn read_f32(raw: &[u8], o: usize, e: Endian) -> Option<f32> { slice::f32_at(raw, o, e).ok() }
 
 #[inline] fn write_i8(raw: &mut [u8], o: usize, v: i8) { raw[o] = v as u8 }
 #[inline] fn write_u8(raw: &mut [u8], o: usize, v: u8) { raw[o] = v }
@@ -1245,12 +1211,12 @@ pub(crate) fn read_option_value(
     }
     let offset = field.offset as usize;
     Some(match field.field_type {
-        TagFieldType::CharEnum => i64::from(read_i8(raw_struct, offset)),
-        TagFieldType::ShortEnum => i64::from(read_i16(raw_struct, offset, endian)),
-        TagFieldType::LongEnum => i64::from(read_i32(raw_struct, offset, endian)),
-        TagFieldType::ByteFlags => i64::from(read_u8(raw_struct, offset)),
-        TagFieldType::WordFlags => i64::from(read_u16(raw_struct, offset, endian)),
-        TagFieldType::LongFlags => i64::from(read_i32(raw_struct, offset, endian) as u32),
+        TagFieldType::CharEnum => i64::from(read_i8(raw_struct, offset)?),
+        TagFieldType::ShortEnum => i64::from(read_i16(raw_struct, offset, endian)?),
+        TagFieldType::LongEnum => i64::from(read_i32(raw_struct, offset, endian)?),
+        TagFieldType::ByteFlags => i64::from(read_u8(raw_struct, offset)?),
+        TagFieldType::WordFlags => i64::from(read_u16(raw_struct, offset, endian)?),
+        TagFieldType::LongFlags => i64::from(read_i32(raw_struct, offset, endian)? as u32),
         _ => return None,
     })
 }
@@ -1318,173 +1284,173 @@ pub(crate) fn deserialize_field(
 
         // Strings (null-padded in raw_data).
         TagFieldType::String => Some(TagFieldData::String(
-            decode_null_padded_string(&raw_struct[offset..offset + 32]),
+            decode_null_padded_string(slice::bytes(raw_struct, offset, 32).ok()?),
         )),
         TagFieldType::LongString => Some(TagFieldData::LongString(
-            decode_null_padded_string(&raw_struct[offset..offset + 256]),
+            decode_null_padded_string(slice::bytes(raw_struct, offset, 256).ok()?),
         )),
 
         // Integers.
-        TagFieldType::CharInteger => Some(TagFieldData::CharInteger(read_i8(raw_struct, offset))),
-        TagFieldType::ShortInteger => Some(TagFieldData::ShortInteger(read_i16(raw_struct, offset, endian))),
-        TagFieldType::LongInteger => Some(TagFieldData::LongInteger(read_i32(raw_struct, offset, endian))),
-        TagFieldType::Int64Integer => Some(TagFieldData::Int64Integer(read_i64(raw_struct, offset, endian))),
-        TagFieldType::ByteInteger => Some(TagFieldData::ByteInteger(read_u8(raw_struct, offset))),
-        TagFieldType::WordInteger => Some(TagFieldData::WordInteger(read_u16(raw_struct, offset, endian))),
-        TagFieldType::DwordInteger => Some(TagFieldData::DwordInteger(read_u32(raw_struct, offset, endian))),
-        TagFieldType::QwordInteger => Some(TagFieldData::QwordInteger(read_u64(raw_struct, offset, endian))),
-        TagFieldType::Tag => Some(TagFieldData::Tag(read_u32(raw_struct, offset, endian))),
+        TagFieldType::CharInteger => Some(TagFieldData::CharInteger(read_i8(raw_struct, offset)?)),
+        TagFieldType::ShortInteger => Some(TagFieldData::ShortInteger(read_i16(raw_struct, offset, endian)?)),
+        TagFieldType::LongInteger => Some(TagFieldData::LongInteger(read_i32(raw_struct, offset, endian)?)),
+        TagFieldType::Int64Integer => Some(TagFieldData::Int64Integer(read_i64(raw_struct, offset, endian)?)),
+        TagFieldType::ByteInteger => Some(TagFieldData::ByteInteger(read_u8(raw_struct, offset)?)),
+        TagFieldType::WordInteger => Some(TagFieldData::WordInteger(read_u16(raw_struct, offset, endian)?)),
+        TagFieldType::DwordInteger => Some(TagFieldData::DwordInteger(read_u32(raw_struct, offset, endian)?)),
+        TagFieldType::QwordInteger => Some(TagFieldData::QwordInteger(read_u64(raw_struct, offset, endian)?)),
+        TagFieldType::Tag => Some(TagFieldData::Tag(read_u32(raw_struct, offset, endian)?)),
 
         // Enums.
         TagFieldType::CharEnum => {
-            let value = read_i8(raw_struct, offset);
+            let value = read_i8(raw_struct, offset)?;
             Some(TagFieldData::CharEnum { value, name: resolve_enum_name(layout, field, value as i64) })
         }
         TagFieldType::ShortEnum => {
-            let value = read_i16(raw_struct, offset, endian);
+            let value = read_i16(raw_struct, offset, endian)?;
             Some(TagFieldData::ShortEnum { value, name: resolve_enum_name(layout, field, value as i64) })
         }
         TagFieldType::LongEnum => {
-            let value = read_i32(raw_struct, offset, endian);
+            let value = read_i32(raw_struct, offset, endian)?;
             Some(TagFieldData::LongEnum { value, name: resolve_enum_name(layout, field, value as i64) })
         }
 
         // Flags.
         TagFieldType::ByteFlags => {
-            let value = read_u8(raw_struct, offset);
+            let value = read_u8(raw_struct, offset)?;
             Some(TagFieldData::ByteFlags { value, names: resolve_flag_names(layout, field, value as u64, 8) })
         }
         TagFieldType::WordFlags => {
-            let value = read_u16(raw_struct, offset, endian);
+            let value = read_u16(raw_struct, offset, endian)?;
             Some(TagFieldData::WordFlags { value, names: resolve_flag_names(layout, field, value as u64, 16) })
         }
         TagFieldType::LongFlags => {
-            let value = read_i32(raw_struct, offset, endian);
+            let value = read_i32(raw_struct, offset, endian)?;
             Some(TagFieldData::LongFlags { value, names: resolve_flag_names(layout, field, value as u32 as u64, 32) })
         }
 
         // Block flags — value only for now.
-        TagFieldType::ByteBlockFlags => Some(TagFieldData::ByteBlockFlags(read_u8(raw_struct, offset))),
-        TagFieldType::WordBlockFlags => Some(TagFieldData::WordBlockFlags(read_u16(raw_struct, offset, endian))),
-        TagFieldType::LongBlockFlags => Some(TagFieldData::LongBlockFlags(read_i32(raw_struct, offset, endian))),
+        TagFieldType::ByteBlockFlags => Some(TagFieldData::ByteBlockFlags(read_u8(raw_struct, offset)?)),
+        TagFieldType::WordBlockFlags => Some(TagFieldData::WordBlockFlags(read_u16(raw_struct, offset, endian)?)),
+        TagFieldType::LongBlockFlags => Some(TagFieldData::LongBlockFlags(read_i32(raw_struct, offset, endian)?)),
 
         // Block indices.
-        TagFieldType::CharBlockIndex => Some(TagFieldData::CharBlockIndex(read_i8(raw_struct, offset))),
-        TagFieldType::CustomCharBlockIndex => Some(TagFieldData::CustomCharBlockIndex(read_i8(raw_struct, offset))),
-        TagFieldType::ShortBlockIndex => Some(TagFieldData::ShortBlockIndex(read_i16(raw_struct, offset, endian))),
-        TagFieldType::CustomShortBlockIndex => Some(TagFieldData::CustomShortBlockIndex(read_i16(raw_struct, offset, endian))),
-        TagFieldType::LongBlockIndex => Some(TagFieldData::LongBlockIndex(read_i32(raw_struct, offset, endian))),
-        TagFieldType::CustomLongBlockIndex => Some(TagFieldData::CustomLongBlockIndex(read_i32(raw_struct, offset, endian))),
+        TagFieldType::CharBlockIndex => Some(TagFieldData::CharBlockIndex(read_i8(raw_struct, offset)?)),
+        TagFieldType::CustomCharBlockIndex => Some(TagFieldData::CustomCharBlockIndex(read_i8(raw_struct, offset)?)),
+        TagFieldType::ShortBlockIndex => Some(TagFieldData::ShortBlockIndex(read_i16(raw_struct, offset, endian)?)),
+        TagFieldType::CustomShortBlockIndex => Some(TagFieldData::CustomShortBlockIndex(read_i16(raw_struct, offset, endian)?)),
+        TagFieldType::LongBlockIndex => Some(TagFieldData::LongBlockIndex(read_i32(raw_struct, offset, endian)?)),
+        TagFieldType::CustomLongBlockIndex => Some(TagFieldData::CustomLongBlockIndex(read_i32(raw_struct, offset, endian)?)),
 
         // Floats.
-        TagFieldType::Angle => Some(TagFieldData::Angle(read_f32(raw_struct, offset, endian))),
-        TagFieldType::Real => Some(TagFieldData::Real(read_f32(raw_struct, offset, endian))),
-        TagFieldType::RealSlider => Some(TagFieldData::RealSlider(read_f32(raw_struct, offset, endian))),
-        TagFieldType::RealFraction => Some(TagFieldData::RealFraction(read_f32(raw_struct, offset, endian))),
+        TagFieldType::Angle => Some(TagFieldData::Angle(read_f32(raw_struct, offset, endian)?)),
+        TagFieldType::Real => Some(TagFieldData::Real(read_f32(raw_struct, offset, endian)?)),
+        TagFieldType::RealSlider => Some(TagFieldData::RealSlider(read_f32(raw_struct, offset, endian)?)),
+        TagFieldType::RealFraction => Some(TagFieldData::RealFraction(read_f32(raw_struct, offset, endian)?)),
 
         // Math composites.
         TagFieldType::Point2d => Some(TagFieldData::Point2d(math::Point2d {
-            x: read_i16(raw_struct, offset, endian),
-            y: read_i16(raw_struct, offset + 2, endian),
+            x: read_i16(raw_struct, offset, endian)?,
+            y: read_i16(raw_struct, offset + 2, endian)?,
         })),
         TagFieldType::Rectangle2d => Some(TagFieldData::Rectangle2d(math::Rectangle2d {
-            top: read_i16(raw_struct, offset, endian),
-            left: read_i16(raw_struct, offset + 2, endian),
-            bottom: read_i16(raw_struct, offset + 4, endian),
-            right: read_i16(raw_struct, offset + 6, endian),
+            top: read_i16(raw_struct, offset, endian)?,
+            left: read_i16(raw_struct, offset + 2, endian)?,
+            bottom: read_i16(raw_struct, offset + 4, endian)?,
+            right: read_i16(raw_struct, offset + 6, endian)?,
         })),
         TagFieldType::RealPoint2d => Some(TagFieldData::RealPoint2d(math::RealPoint2d {
-            x: read_f32(raw_struct, offset, endian),
-            y: read_f32(raw_struct, offset + 4, endian),
+            x: read_f32(raw_struct, offset, endian)?,
+            y: read_f32(raw_struct, offset + 4, endian)?,
         })),
         TagFieldType::RealPoint3d => Some(TagFieldData::RealPoint3d(math::RealPoint3d {
-            x: read_f32(raw_struct, offset, endian),
-            y: read_f32(raw_struct, offset + 4, endian),
-            z: read_f32(raw_struct, offset + 8, endian),
+            x: read_f32(raw_struct, offset, endian)?,
+            y: read_f32(raw_struct, offset + 4, endian)?,
+            z: read_f32(raw_struct, offset + 8, endian)?,
         })),
         TagFieldType::RealVector2d => Some(TagFieldData::RealVector2d(math::RealVector2d {
-            i: read_f32(raw_struct, offset, endian),
-            j: read_f32(raw_struct, offset + 4, endian),
+            i: read_f32(raw_struct, offset, endian)?,
+            j: read_f32(raw_struct, offset + 4, endian)?,
         })),
         TagFieldType::RealVector3d => Some(TagFieldData::RealVector3d(math::RealVector3d {
-            i: read_f32(raw_struct, offset, endian),
-            j: read_f32(raw_struct, offset + 4, endian),
-            k: read_f32(raw_struct, offset + 8, endian),
+            i: read_f32(raw_struct, offset, endian)?,
+            j: read_f32(raw_struct, offset + 4, endian)?,
+            k: read_f32(raw_struct, offset + 8, endian)?,
         })),
         TagFieldType::RealQuaternion => Some(TagFieldData::RealQuaternion(math::RealQuaternion {
-            i: read_f32(raw_struct, offset, endian),
-            j: read_f32(raw_struct, offset + 4, endian),
-            k: read_f32(raw_struct, offset + 8, endian),
-            w: read_f32(raw_struct, offset + 12, endian),
+            i: read_f32(raw_struct, offset, endian)?,
+            j: read_f32(raw_struct, offset + 4, endian)?,
+            k: read_f32(raw_struct, offset + 8, endian)?,
+            w: read_f32(raw_struct, offset + 12, endian)?,
         })),
         TagFieldType::RealEulerAngles2d => Some(TagFieldData::RealEulerAngles2d(math::RealEulerAngles2d {
-            yaw: read_f32(raw_struct, offset, endian),
-            pitch: read_f32(raw_struct, offset + 4, endian),
+            yaw: read_f32(raw_struct, offset, endian)?,
+            pitch: read_f32(raw_struct, offset + 4, endian)?,
         })),
         TagFieldType::RealEulerAngles3d => Some(TagFieldData::RealEulerAngles3d(math::RealEulerAngles3d {
-            yaw: read_f32(raw_struct, offset, endian),
-            pitch: read_f32(raw_struct, offset + 4, endian),
-            roll: read_f32(raw_struct, offset + 8, endian),
+            yaw: read_f32(raw_struct, offset, endian)?,
+            pitch: read_f32(raw_struct, offset + 4, endian)?,
+            roll: read_f32(raw_struct, offset + 8, endian)?,
         })),
         TagFieldType::RealPlane2d => Some(TagFieldData::RealPlane2d(math::RealPlane2d {
-            i: read_f32(raw_struct, offset, endian),
-            j: read_f32(raw_struct, offset + 4, endian),
-            d: read_f32(raw_struct, offset + 8, endian),
+            i: read_f32(raw_struct, offset, endian)?,
+            j: read_f32(raw_struct, offset + 4, endian)?,
+            d: read_f32(raw_struct, offset + 8, endian)?,
         })),
         TagFieldType::RealPlane3d => Some(TagFieldData::RealPlane3d(math::RealPlane3d {
-            i: read_f32(raw_struct, offset, endian),
-            j: read_f32(raw_struct, offset + 4, endian),
-            k: read_f32(raw_struct, offset + 8, endian),
-            d: read_f32(raw_struct, offset + 12, endian),
+            i: read_f32(raw_struct, offset, endian)?,
+            j: read_f32(raw_struct, offset + 4, endian)?,
+            k: read_f32(raw_struct, offset + 8, endian)?,
+            d: read_f32(raw_struct, offset + 12, endian)?,
         })),
 
         // Colors.
-        TagFieldType::RgbColor => Some(TagFieldData::RgbColor(math::RgbColor(read_u32(raw_struct, offset, endian)))),
-        TagFieldType::ArgbColor => Some(TagFieldData::ArgbColor(math::ArgbColor(read_u32(raw_struct, offset, endian)))),
+        TagFieldType::RgbColor => Some(TagFieldData::RgbColor(math::RgbColor(read_u32(raw_struct, offset, endian)?))),
+        TagFieldType::ArgbColor => Some(TagFieldData::ArgbColor(math::ArgbColor(read_u32(raw_struct, offset, endian)?))),
         TagFieldType::RealRgbColor => Some(TagFieldData::RealRgbColor(math::RealRgbColor {
-            red: read_f32(raw_struct, offset, endian),
-            green: read_f32(raw_struct, offset + 4, endian),
-            blue: read_f32(raw_struct, offset + 8, endian),
+            red: read_f32(raw_struct, offset, endian)?,
+            green: read_f32(raw_struct, offset + 4, endian)?,
+            blue: read_f32(raw_struct, offset + 8, endian)?,
         })),
         TagFieldType::RealArgbColor => Some(TagFieldData::RealArgbColor(math::RealArgbColor {
-            alpha: read_f32(raw_struct, offset, endian),
-            red: read_f32(raw_struct, offset + 4, endian),
-            green: read_f32(raw_struct, offset + 8, endian),
-            blue: read_f32(raw_struct, offset + 12, endian),
+            alpha: read_f32(raw_struct, offset, endian)?,
+            red: read_f32(raw_struct, offset + 4, endian)?,
+            green: read_f32(raw_struct, offset + 8, endian)?,
+            blue: read_f32(raw_struct, offset + 12, endian)?,
         })),
         TagFieldType::RealHsvColor => Some(TagFieldData::RealHsvColor(math::RealHsvColor {
-            hue: read_f32(raw_struct, offset, endian),
-            saturation: read_f32(raw_struct, offset + 4, endian),
-            value: read_f32(raw_struct, offset + 8, endian),
+            hue: read_f32(raw_struct, offset, endian)?,
+            saturation: read_f32(raw_struct, offset + 4, endian)?,
+            value: read_f32(raw_struct, offset + 8, endian)?,
         })),
         TagFieldType::RealAhsvColor => Some(TagFieldData::RealAhsvColor(math::RealAhsvColor {
-            alpha: read_f32(raw_struct, offset, endian),
-            hue: read_f32(raw_struct, offset + 4, endian),
-            saturation: read_f32(raw_struct, offset + 8, endian),
-            value: read_f32(raw_struct, offset + 12, endian),
+            alpha: read_f32(raw_struct, offset, endian)?,
+            hue: read_f32(raw_struct, offset + 4, endian)?,
+            saturation: read_f32(raw_struct, offset + 8, endian)?,
+            value: read_f32(raw_struct, offset + 12, endian)?,
         })),
 
         // Bounds.
         TagFieldType::ShortIntegerBounds => Some(TagFieldData::ShortIntegerBounds(math::ShortBounds {
-            lower: read_i16(raw_struct, offset, endian),
-            upper: read_i16(raw_struct, offset + 2, endian),
+            lower: read_i16(raw_struct, offset, endian)?,
+            upper: read_i16(raw_struct, offset + 2, endian)?,
         })),
         TagFieldType::AngleBounds => Some(TagFieldData::AngleBounds(math::AngleBounds {
-            lower: read_f32(raw_struct, offset, endian),
-            upper: read_f32(raw_struct, offset + 4, endian),
+            lower: read_f32(raw_struct, offset, endian)?,
+            upper: read_f32(raw_struct, offset + 4, endian)?,
         })),
         TagFieldType::RealBounds => Some(TagFieldData::RealBounds(math::RealBounds {
-            lower: read_f32(raw_struct, offset, endian),
-            upper: read_f32(raw_struct, offset + 4, endian),
+            lower: read_f32(raw_struct, offset, endian)?,
+            upper: read_f32(raw_struct, offset + 4, endian)?,
         })),
         TagFieldType::FractionBounds => Some(TagFieldData::FractionBounds(math::FractionBounds {
-            lower: read_f32(raw_struct, offset, endian),
-            upper: read_f32(raw_struct, offset + 4, endian),
+            lower: read_f32(raw_struct, offset, endian)?,
+            upper: read_f32(raw_struct, offset + 4, endian)?,
         })),
 
         // Custom: variable-size opaque bytes. The width is the field's own
         // (`byte_width`: a `tmpl` hole's expansion size), not its type's 0.
-        TagFieldType::Custom => Some(TagFieldData::Custom(raw_struct[offset..offset + field.byte_width(layout)].to_vec())),
+        TagFieldType::Custom => Some(TagFieldData::Custom(slice::bytes(raw_struct, offset, field.byte_width(layout)).ok()?.to_vec())),
 
         // Sub-chunk leaves. A missing sub-chunk returns `None` to
         // match the graceful fall-back the container accessors
@@ -1507,10 +1473,8 @@ pub(crate) fn deserialize_field(
             // to a reader that has no engine in hand; every other layout leaves
             // it at the modern 4-byte slot and takes the sub-chunk path.
             if layout.field_types[field.type_index as usize].size == 32 {
-                return (offset + 32 <= raw_struct.len()).then(|| {
-                    TagFieldData::OldStringId(StringIdData {
-                        string: decode_null_padded_string(&raw_struct[offset..offset + 32]),
-                    })
+                return slice::bytes(raw_struct, offset, 32).ok().map(|bytes| {
+                    TagFieldData::OldStringId(StringIdData { string: decode_null_padded_string(bytes) })
                 });
             }
             sub_chunk.and_then(|c| match c {
@@ -1867,6 +1831,45 @@ mod tests {
         // The real width still decodes.
         let field = TagFieldLayout { name_offset: 0, type_index: 0, definition: 0, field_type: TagFieldType::Real, offset: 4 };
         assert!(deserialize_field(&layout, &field, &raw, None, crate::io::Endian::Le).is_some());
+    }
+
+    /// Every field of every struct of a layout, read from a struct cut at
+    /// every length, is the value it has in the whole struct while its bytes
+    /// are all there and absent once they are not, and no cut panics. Both
+    /// byte orders, and the option reader the same way.
+    #[test]
+    fn every_field_of_a_struct_cut_at_any_length_reads_whole_or_absent() {
+        let mut checked = 0usize;
+        for schema in ["halo3_mcc/scenario.json", "halo2_mcc/render_model.json"] {
+            let layout = TagLayout::from_json(crate::test_kits::definition(schema)).unwrap();
+            for struct_layout in &layout.struct_layouts {
+                let size = struct_layout.size;
+                let whole: Vec<u8> = (0..size).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+                let fields = layout.fields[struct_layout.first_field_index as usize..]
+                    .iter()
+                    .take_while(|field| field.field_type != TagFieldType::Terminator);
+                for field in fields {
+                    for endian in [crate::io::Endian::Le, crate::io::Endian::Be] {
+                        let full = format!("{:?}", deserialize_field(&layout, field, &whole, None, endian));
+                        let option = read_option_value(&layout, field, &whole, endian);
+                        for length in 0..=size {
+                            let cut = &whole[..length];
+                            let present = field_bytes_present(&layout, field, cut);
+                            let read = deserialize_field(&layout, field, cut, None, endian);
+                            if present {
+                                assert_eq!(format!("{read:?}"), full, "{schema} {:?} at {length}", field.field_type);
+                                assert_eq!(read_option_value(&layout, field, cut, endian), option);
+                            } else {
+                                assert!(read.is_none(), "{schema} {:?} at {length}", field.field_type);
+                                assert_eq!(read_option_value(&layout, field, cut, endian), None);
+                            }
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "{checked}");
     }
 
     #[test]

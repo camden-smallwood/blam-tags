@@ -35,6 +35,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::oodle::{self, OodleCodec};
+use crate::io::Endian;
+use crate::io::slice;
 use crate::iostore::{IoStoreError, Result};
 
 /// `FPakInfo::Magic`.
@@ -52,10 +54,16 @@ const MAX_METHODS: usize = 5;
 /// Footer size for version 8+: the fixed fields plus the method-name array.
 const FOOTER_LEN: u64 = (16 + 1 + 4 + 4 + 8 + 8 + 20 + METHOD_NAME_LEN * MAX_METHODS) as u64;
 
-/// Little-endian cursor over an in-memory index blob.
+/// Little-endian cursor over an in-memory index blob, reading through
+/// [`slice`]; a short read is [`IoStoreError::Truncated`].
 struct Cur<'a> {
     b: &'a [u8],
     o: usize,
+}
+
+/// What every short read of the index says.
+fn short(_: slice::OutOfBounds) -> IoStoreError {
+    IoStoreError::Truncated("pak index ran short")
 }
 
 impl<'a> Cur<'a> {
@@ -63,20 +71,22 @@ impl<'a> Cur<'a> {
         Self { b, o: 0 }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        self.o
-            .checked_add(n)
-            .and_then(|end| self.b.get(self.o..end))
-            .inspect(|_| self.o += n)
-            .ok_or(IoStoreError::Truncated("pak index ran short"))
+        let bytes = slice::bytes(self.b, self.o, n).map_err(short)?;
+        self.o += n;
+        Ok(bytes)
     }
     fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(self.u32()? as i32)
     }
     fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        let value = slice::u32_at(self.b, self.o, Endian::Le).map_err(short)?;
+        self.o += 4;
+        Ok(value)
     }
     fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        let value = slice::u64_at(self.b, self.o, Endian::Le).map_err(short)?;
+        self.o += 8;
+        Ok(value)
     }
     /// UE `FString`, through the one slice decoder.
     fn fstring(&mut self) -> Result<String> {
@@ -220,29 +230,34 @@ impl PakArchive {
         let mut footer = vec![0u8; FOOTER_LEN as usize];
         file.read_exact(&mut footer)?;
 
-        let rd_u32 = |o: usize| u32::from_le_bytes(footer[o..o + 4].try_into().unwrap());
-        let rd_u64 = |o: usize| u64::from_le_bytes(footer[o..o + 8].try_into().unwrap());
+        // The footer was read whole, so these reads are in bounds; they are
+        // checked all the same.
+        let footer_short = |_| IoStoreError::Truncated("pak footer");
+        let rd_u32 = |o: usize| slice::u32_at(&footer, o, Endian::Le).map_err(footer_short);
+        let rd_u64 = |o: usize| slice::u64_at(&footer, o, Endian::Le).map_err(footer_short);
 
-        if rd_u32(17) != PAK_MAGIC {
+        if rd_u32(17)? != PAK_MAGIC {
             return Err(IoStoreError::Pak("not a .pak (bad footer magic)".to_owned()));
         }
-        let version = rd_u32(21);
+        let version = rd_u32(21)?;
         if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
             return Err(IoStoreError::Pak(format!(
                 "unsupported pak version {version} (supported {MIN_VERSION}..={MAX_VERSION})"
             )));
         }
-        if footer[16] != 0 {
+        if slice::u8_at(&footer, 16).map_err(footer_short)? != 0 {
             return Err(IoStoreError::Encrypted);
         }
-        let idx_off = rd_u64(25);
-        let idx_size = rd_u64(33);
+        let idx_off = rd_u64(25)?;
+        let idx_size = rd_u64(33)?;
         let methods: Vec<String> = (0..MAX_METHODS)
             .map(|i| {
-                let s = &footer[61 + i * METHOD_NAME_LEN..61 + (i + 1) * METHOD_NAME_LEN];
+                let s = slice::bytes(&footer, 61 + i * METHOD_NAME_LEN, METHOD_NAME_LEN).map_err(footer_short)?;
                 let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-                String::from_utf8_lossy(&s[..end]).to_string()
+                Ok(String::from_utf8_lossy(&s[..end]).to_string())
             })
+            .collect::<Result<Vec<String>>>()?
+            .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
 
@@ -611,6 +626,24 @@ mod tests {
         let mut cursor = Cur::new(&bytes);
         cursor.take(4).unwrap();
         assert!(cursor.take(usize::MAX).is_err());
+    }
+
+    /// A compressed two-block entry with every field written out (the
+    /// escaped block size and 32-bit offset and sizes), cut at any length,
+    /// is refused.
+    #[test]
+    fn an_encoded_entry_cut_at_any_length_is_refused() {
+        let flags: u32 = (1 << 31) | (1 << 30) | (1 << 29) | (1 << 23) | (2 << 6) | 0x3F;
+        let blob: Vec<u8> = [flags, 0x1_0000, 0x40, 0x2_0000, 0x900, 0x500, 0x400]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let entry = decode_entry(&blob, 0).unwrap();
+        assert_eq!((entry.offset, entry.uncompressed_size, entry.size, entry.block_size), (0x40, 0x2_0000, 0x900, 0x1_0000));
+        assert_eq!(entry.blocks, [(0, 0x500), (0x500, 0x400)]);
+        for length in 0..blob.len() {
+            assert!(matches!(decode_entry(&blob[..length], 0), Err(IoStoreError::Truncated(_))), "cut to {length}");
+        }
     }
 
     #[test]

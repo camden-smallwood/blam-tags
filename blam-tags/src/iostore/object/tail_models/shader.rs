@@ -153,10 +153,10 @@ impl ShaderMap {
         let shader_platform_name = r.fname()?;
         let code = if share_code {
             ShaderCode::Shared {
-                hash: r.take(20)?.try_into().expect("20 bytes"),
+                hash: r.array::<20>()?,
             }
         } else {
-            let resource_hash = r.take(20)?.try_into().expect("20 bytes");
+            let resource_hash = r.array::<20>()?;
             let n = bounded_count(r.i32()?, "shader hashes", r.o - 4)?;
             let shader_hashes: Vec<ShaHash> = read_vec(r, "shader hashes", n)?;
             let n = {

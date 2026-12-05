@@ -333,12 +333,12 @@ pub fn serialized_string_len<S: Write>(_stream: &mut S, value: &str) -> Result<i
 /// a lying one is an error naming what ran short.
 pub(crate) fn decode_fstring(bytes: &[u8], cursor: &mut usize) -> std::result::Result<String, &'static str> {
     let take = |cursor: &mut usize, len: usize, what: &'static str| {
-        let end = cursor.checked_add(len).filter(|&end| end <= bytes.len()).ok_or(what)?;
-        let raw = &bytes[*cursor..end];
-        *cursor = end;
+        let raw = crate::io::slice::bytes(bytes, *cursor, len).map_err(|_| what)?;
+        *cursor += len;
         Ok::<_, &'static str>(raw)
     };
-    let len = i32::from_le_bytes(take(cursor, 4, "FString length")?.try_into().unwrap());
+    let len = crate::io::slice::i32_at(take(cursor, 4, "FString length")?, 0, crate::io::Endian::Le)
+        .map_err(|_| "FString length")?;
     if len >= 0 {
         let raw = take(cursor, len as usize, "FString bytes")?;
         let text = raw.split(|&b| b == 0).next().unwrap_or_default();
@@ -492,6 +492,18 @@ mod fstring_tests {
         for bytes in cases {
             let mut cursor = 0;
             assert!(decode_fstring(&bytes, &mut cursor).is_err(), "{bytes:?} decoded");
+        }
+    }
+
+    /// An ASCII and a UTF-16 `FString`, each cut at any length, are refused.
+    #[test]
+    fn an_fstring_cut_at_any_length_is_refused() {
+        for text in ["abc", "x\u{e9}y"] {
+            let bytes = encode_fstring(text).unwrap();
+            assert_eq!(decode_fstring(&bytes, &mut 0).unwrap(), text);
+            for length in 0..bytes.len() {
+                assert!(decode_fstring(&bytes[..length], &mut 0).is_err(), "{text} cut to {length}");
+            }
         }
     }
 }

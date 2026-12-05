@@ -33,6 +33,7 @@
 //! point every layer above is reached through.
 
 pub mod asset;
+pub(crate) mod bake;
 pub mod compat;
 pub mod container;
 pub mod object;
@@ -54,6 +55,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
+
+use crate::io::Endian;
+use crate::io::slice;
 
 use container::oodle::{OodleCodec, OodleError};
 use container::toc::{Toc, TocBlock};
@@ -763,10 +767,10 @@ fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
 
     let ndir = c.u32()? as usize;
     let dirs_off = c.p;
-    c.skip(ndir * 16)?; // FIoDirectoryIndexEntry: 4 x u32
+    c.skip_table(ndir, 16)?; // FIoDirectoryIndexEntry: 4 x u32
     let nfile = c.u32()? as usize;
     let files_off = c.p;
-    c.skip(nfile * 12)?; // FIoFileIndexEntry: 3 x u32
+    c.skip_table(nfile, 12)?; // FIoFileIndexEntry: 3 x u32
     let nstr = c.u32()? as usize;
     // Each string is at least its 4-byte length.
     if nstr > (c.d.len() - c.p) / 4 {
@@ -782,14 +786,13 @@ fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
     // sibling or file chain that loops back ends instead of spinning.
     let mut dir_seen = vec![false; ndir];
     let mut file_seen = vec![false; nfile];
-    let dir_field = |i: usize, f: usize| -> u32 {
-        let o = dirs_off + i * 16 + f * 4;
-        u32::from_le_bytes(di[o..o + 4].try_into().unwrap())
+    // `visit` keeps each index inside its table, which `skip_table` found
+    // whole, so these reads are in bounds; they are checked all the same.
+    let field = |at: usize| -> Result<u32> {
+        slice::u32_at(di, at, Endian::Le).map_err(|_| IoStoreError::Truncated("dir index entry"))
     };
-    let file_field = |i: usize, f: usize| -> u32 {
-        let o = files_off + i * 12 + f * 4;
-        u32::from_le_bytes(di[o..o + 4].try_into().unwrap())
-    };
+    let dir_field = |i: usize, f: usize| field(dirs_off + i * 16 + f * 4);
+    let file_field = |i: usize, f: usize| field(files_off + i * 12 + f * 4);
     let visit = |seen: &mut [bool], i: u32, what: &'static str| -> Result<usize> {
         let slot = seen.get_mut(i as usize).ok_or(IoStoreError::Truncated(what))?;
         if std::mem::replace(slot, true) {
@@ -816,10 +819,10 @@ fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
         let mut d = di_idx;
         while d != INVALID {
             let d_index = visit(&mut dir_seen, d, "dir index directory out of range")?;
-            let name = dir_field(d_index, 0);
-            let first_child = dir_field(d_index, 1);
-            let next_sib = dir_field(d_index, 2);
-            let first_file = dir_field(d_index, 3);
+            let name = dir_field(d_index, 0)?;
+            let first_child = dir_field(d_index, 1)?;
+            let next_sib = dir_field(d_index, 2)?;
+            let first_file = dir_field(d_index, 3)?;
 
             let path = if name == INVALID {
                 prefix.clone()
@@ -836,9 +839,9 @@ fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
             let mut fe = first_file;
             while fe != INVALID {
                 let fe_index = visit(&mut file_seen, fe, "dir index file out of range")?;
-                let fname = file_field(fe_index, 0);
-                let next_file = file_field(fe_index, 1);
-                let user_data = file_field(fe_index, 2);
+                let fname = file_field(fe_index, 0)?;
+                let next_file = file_field(fe_index, 1)?;
+                let user_data = file_field(fe_index, 2)?;
                 let seg = string_at(fname)?;
                 let full = if path.is_empty() {
                     seg.to_string()
@@ -896,19 +899,15 @@ struct Cursor<'a> {
 
 impl Cursor<'_> {
     fn u32(&mut self) -> Result<u32> {
-        if self.p + 4 > self.d.len() {
-            return Err(IoStoreError::Truncated("dir index u32"));
-        }
-        let v = u32::from_le_bytes(self.d[self.p..self.p + 4].try_into().unwrap());
+        let v = slice::u32_at(self.d, self.p, Endian::Le).map_err(|_| IoStoreError::Truncated("dir index u32"))?;
         self.p += 4;
         Ok(v)
     }
 
-    fn skip(&mut self, n: usize) -> Result<()> {
-        if self.p + n > self.d.len() {
-            return Err(IoStoreError::Truncated("dir index array"));
-        }
-        self.p += n;
+    /// Steps over a table of `count` entries of `stride` bytes.
+    fn skip_table(&mut self, count: usize, stride: usize) -> Result<()> {
+        self.p = slice::table_end(self.p, count, stride, self.d.len())
+            .map_err(|_| IoStoreError::Truncated("dir index array"))?;
         Ok(())
     }
 
@@ -1151,6 +1150,23 @@ mod malformed {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "a/b.uasset");
         assert_eq!(entries[0].chunk_index, 7);
+    }
+
+    /// A directory index cut at any length is refused, never read past.
+    #[test]
+    fn a_directory_index_cut_at_any_length_is_refused() {
+        let blob = index(
+            &[[NONE, 1, NONE, NONE], [0, NONE, NONE, 0]],
+            &[[1, NONE, 7]],
+            &["a", "b.uasset"],
+        );
+        assert!(parse_directory_index(&blob).is_ok());
+        for length in 0..blob.len() {
+            assert!(
+                matches!(parse_directory_index(&blob[..length]), Err(IoStoreError::Truncated(_))),
+                "cut to {length}"
+            );
+        }
     }
 
     #[test]

@@ -14,6 +14,8 @@ use anyhow::{bail, Context, Result};
 use std::sync::OnceLock;
 
 use super::usmap::UsmapProperty;
+use crate::io::Endian;
+use crate::io::slice::{self, OutOfBounds};
 use super::value::{FName, FStr};
 
 /// A bidirectional byte archive.
@@ -89,33 +91,45 @@ impl<'a> Reader<'a> {
         Reader { resolver: ctx.resolver, ..Reader::new(b, names) }
     }
     pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let s = self
-            .b
-            .get(self.o..self.o.saturating_add(n))
+        let s = slice::bytes(self.b, self.o, n)
+            .ok()
             .with_context(|| format!("unversioned read past end (+{n} @ {})", self.o))?;
         self.o += n;
         Ok(s)
     }
+    /// The next `N` bytes, as an array.
+    pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.scalar(N, |b, o, _| slice::bytes_at(b, o))
+    }
+    /// The `size`-byte little-endian scalar at the position, read by `read`.
+    #[inline]
+    fn scalar<T>(&mut self, size: usize, read: fn(&[u8], usize, Endian) -> Result<T, OutOfBounds>) -> Result<T> {
+        let value = read(self.b, self.o, Endian::Le)
+            .ok()
+            .with_context(|| format!("unversioned read past end (+{size} @ {})", self.o))?;
+        self.o += size;
+        Ok(value)
+    }
     pub(super) fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
+        self.scalar(1, |b, o, _| slice::u8_at(b, o))
     }
     pub(super) fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        self.scalar(2, slice::u16_at)
     }
     pub(super) fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        self.scalar(4, slice::i32_at)
     }
     pub(super) fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        self.scalar(4, slice::u32_at)
     }
     pub(super) fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        self.scalar(8, slice::u64_at)
     }
     pub(super) fn f32(&mut self) -> Result<f32> {
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        self.scalar(4, slice::f32_at)
     }
     pub(super) fn f64(&mut self) -> Result<f64> {
-        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        self.scalar(8, |b, o, e| slice::u64_at(b, o, e).map(f64::from_bits))
     }
     /// An `FName` with its identity intact: the `i32` name-map index and `i32`
     /// instance number, plus the text they resolve to. Use this wherever the
@@ -456,6 +470,32 @@ mod tests {
     /// `take` used to compute `self.o + n`, which wraps on a hostile count and
     /// can turn a read-past-end into an in-range slice. Only reachable from a
     /// malformed container, which is exactly what this module now reads.
+    /// Every scalar and an `FString`, read in turn from bytes cut at any
+    /// length, stop with the past-the-end error at the read the cut falls in.
+    #[test]
+    fn a_run_of_reads_cut_at_any_length_is_refused() {
+        let mut bytes = vec![7u8];
+        bytes.extend_from_slice(&0x1234u16.to_le_bytes());
+        bytes.extend_from_slice(&(-5i32).to_le_bytes());
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        bytes.extend_from_slice(&1.5f32.to_le_bytes());
+        bytes.extend_from_slice(&(-2.25f64).to_le_bytes());
+        bytes.extend_from_slice(&3i32.to_le_bytes());
+        bytes.extend_from_slice(b"ab\0");
+        type Run = (u8, u16, i32, u32, u64, f32, f64, String);
+        let names: Vec<String> = Vec::new();
+        let read = |b: &[u8]| -> Result<Run> {
+            let mut r = Reader::new(b, &names);
+            Ok((r.u8()?, r.u16()?, r.i32()?, r.u32()?, r.u64()?, r.f32()?, r.f64()?, r.fstring()?.to_string()))
+        };
+        assert_eq!(read(&bytes).unwrap(), (7, 0x1234, -5, 9, u64::MAX, 1.5, -2.25, "ab".to_owned()));
+        for length in 0..bytes.len() {
+            let error = read(&bytes[..length]).unwrap_err().to_string();
+            assert!(error.starts_with("unversioned read past end"), "cut to {length}: {error}");
+        }
+    }
+
     #[test]
     fn a_huge_take_errors_instead_of_wrapping() {
         let bytes = [0u8; 8];

@@ -683,9 +683,8 @@ pub fn read_halo5_tag_file(bytes: &[u8], layout: TagLayout, group_tag: u32) -> R
 /// Header-only detection; Infinite's newer ucsh versions are not Halo 5.
 pub fn looks_like_halo5(bytes: &[u8]) -> bool {
     bytes.get(..4) == Some(b"ucsh")
-        && bytes.get(4..8).is_some_and(|b| {
-            SUPPORTED_VERSIONS.contains(&u32::from_le_bytes(b.try_into().unwrap()))
-        })
+        && crate::io::slice::u32_at(bytes, 4, crate::io::Endian::Le)
+            .is_ok_and(|version| SUPPORTED_VERSIONS.contains(&version))
 }
 fn count(data: &[u8], offset: usize) -> Result<usize> {
     usize::try_from(i32_at(data, offset, LE)?).context("negative table count")
@@ -1108,6 +1107,9 @@ mod tests {
         for version in [23u32, 27, 53] {
             let bytes = [b"ucsh".as_slice(), version.to_le_bytes().as_slice()].concat();
             assert_eq!(looks_like_halo5(&bytes), version != 53);
+            for length in 0..bytes.len() {
+                assert!(!looks_like_halo5(&bytes[..length]), "{version} cut to {length}");
+            }
             let layout = TagLayout::from_json(definitions().join("biped.json")).unwrap();
             assert!(read_halo5_tag_file(&bytes, layout, u32::from_be_bytes(*b"bipd")).is_err());
         }

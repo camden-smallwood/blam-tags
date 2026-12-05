@@ -10,29 +10,11 @@ use anyhow::{Result, bail};
 
 use super::skeletal_mesh::{SkelBone, SkeletalMesh};
 use super::static_mesh::StaticMesh;
+use crate::iostore::bake::{UE_CM_TO_JMS, ue_normal_to_jms, ue_point_to_jms};
 use crate::jms::{JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex, ue_bind_world};
-use crate::math::{Matrix4, RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
+use crate::math::{Matrix4, RealPoint2d, RealPoint3d, RealQuaternion};
 
 const PSK_VERSION: i32 = 20_220_723;
-
-/// Unreal centimetres to JMS units: a JMS unit is 1/100 of a world unit, and a
-/// world unit is ten feet (304.8 cm).
-const UE_CM_TO_JMS: f32 = 100.0 / 304.8;
-
-/// An Unreal position in JMS space: scaled by [`UE_CM_TO_JMS`] and mirrored
-/// across Y, since Unreal is left-handed and JMS right-handed.
-fn ue_point_to_jms(position: [f32; 3]) -> RealPoint3d {
-    RealPoint3d {
-        x: position[0] * UE_CM_TO_JMS,
-        y: -position[1] * UE_CM_TO_JMS,
-        z: position[2] * UE_CM_TO_JMS,
-    }
-}
-
-/// An Unreal normal in JMS space: mirrored across Y like the positions.
-fn ue_normal_to_jms(normal: [f32; 3]) -> RealVector3d {
-    RealVector3d { i: normal[0], j: -normal[1], k: normal[2] }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorXFormat {

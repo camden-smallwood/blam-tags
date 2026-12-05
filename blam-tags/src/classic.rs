@@ -42,6 +42,7 @@ use crate::data::{TagBlockData, TagStructData, TagSubChunkContent, TagSubChunkEn
 use crate::fields::TagFieldType;
 use crate::file::{TagContainer, TagFile, TagFileHeader};
 use crate::io::Endian;
+use crate::io::slice::{self, OutOfBounds};
 use crate::layout::{TagFieldLayout, TagLayout};
 use crate::stream::TagStream;
 
@@ -164,6 +165,17 @@ pub enum ClassicError {
     EmptyRootBlock,
 }
 
+/// A fixed-region read past the end of the bytes it was given.
+impl From<OutOfBounds> for ClassicError {
+    fn from(error: OutOfBounds) -> Self {
+        ClassicError::UnexpectedEof {
+            context: "fixed field",
+            need: error.size,
+            have: error.length.saturating_sub(error.offset),
+        }
+    }
+}
+
 impl std::fmt::Display for ClassicError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -212,8 +224,8 @@ impl ClassicHeader {
         if bytes.len() < 64 {
             return None;
         }
-        let raw_engine: [u8; 4] = bytes[60..64].try_into().ok()?;
-        let raw_group: [u8; 4] = bytes[36..40].try_into().ok()?;
+        let raw_engine: [u8; 4] = slice::bytes_at(bytes, 60).ok()?;
+        let raw_group: [u8; 4] = slice::bytes_at(bytes, 36).ok()?;
 
         // Read the engine word as a u32 in both orders and match against
         // the known classic engines. The matching order tells us how the
@@ -251,12 +263,12 @@ impl ClassicHeader {
 
         // Version + checksum word byte order matches the engine's
         // signature order: CE big-endian, H2 little-endian.
-        let vb = [bytes[56], bytes[57]];
-        let cb: [u8; 4] = bytes[40..44].try_into().ok()?;
-        let (version, checksum) = match engine {
-            ClassicEngine::HaloCe => (u16::from_be_bytes(vb), u32::from_be_bytes(cb)),
-            _ => (u16::from_le_bytes(vb), u32::from_le_bytes(cb)),
+        let words = match engine {
+            ClassicEngine::HaloCe => Endian::Be,
+            _ => Endian::Le,
         };
+        let version = slice::u16_at(bytes, 56, words).ok()?;
+        let checksum = slice::u32_at(bytes, 40, words).ok()?;
         Some((
             ClassicHeader { group_tag, engine: engine_logical, version, checksum },
             engine,
@@ -264,44 +276,38 @@ impl ClassicHeader {
     }
 }
 
-/// A forward-only cursor over the classic tag body.
+/// A forward-only cursor over the classic tag body: an [`slice::Cursor`]
+/// whose short reads name what was being read.
 struct Cursor<'a> {
     data: &'a [u8],
-    pos: usize,
+    inner: slice::Cursor<'a>,
 }
 
 impl<'a> Cursor<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Cursor { data, pos: 0 }
+        Cursor { data, inner: slice::Cursor::new(data, 0, Endian::Le) }
+    }
+
+    /// Where the next read starts.
+    fn pos(&self) -> usize {
+        self.inner.position()
     }
 
     fn take(&mut self, n: usize, context: &'static str) -> Result<&'a [u8], ClassicError> {
-        let end = self.pos.checked_add(n).ok_or(ClassicError::UnexpectedEof {
-            context,
-            need: n,
-            have: self.data.len().saturating_sub(self.pos),
-        })?;
-        if end > self.data.len() {
-            return Err(ClassicError::UnexpectedEof {
-                context,
-                need: n,
-                have: self.data.len() - self.pos,
-            });
-        }
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(slice)
+        self.inner.take(n).map_err(|_| ClassicError::UnexpectedEof { context, need: n, have: self.inner.remaining() })
+    }
+
+    /// The little-endian `u32` at the position, without moving it.
+    fn peek_u32_le(&self) -> Option<u32> {
+        slice::u32_at(self.data, self.pos(), Endian::Le).ok()
     }
 
     /// Whether the next `len + 1` bytes are a tag path: `len` printable
     /// characters, then a NUL.
     fn holds_path(&self, len: usize) -> bool {
-        self.data
-            .get(self.pos..)
-            .and_then(|rest| rest.get(..=len))
-            .is_some_and(|bytes| {
-                bytes[len] == 0 && is_printable_path(&bytes[..len])
-            })
+        len.checked_add(1)
+            .and_then(|size| slice::bytes(self.data, self.pos(), size).ok())
+            .is_some_and(|bytes| bytes.split_last().is_some_and(|(nul, path)| *nul == 0 && is_printable_path(path)))
     }
 }
 
@@ -321,18 +327,6 @@ fn reference_path_is_written(payload: &[u8]) -> bool {
         && (payload[0..4] != [0xFF; 4] || is_printable_path(&payload[4..payload.len() - 1]))
 }
 
-fn rd_u32(raw: &[u8], off: usize, endian: Endian) -> u32 {
-    let b: [u8; 4] = raw[off..off + 4].try_into().unwrap();
-    match endian {
-        Endian::Le => u32::from_le_bytes(b),
-        Endian::Be => u32::from_be_bytes(b),
-    }
-}
-
-fn rd_i32(raw: &[u8], off: usize, endian: Endian) -> i32 {
-    rd_u32(raw, off, endian) as i32
-}
-
 /// Resolve a base (latest) struct index to the variant for on-disk
 /// `version`, using the layout's per-base version table. Returns `base`
 /// for single-version structs, an out-of-range version, or any engine
@@ -349,11 +343,13 @@ fn resolve_version_variant(layout: &TagLayout, base: u32, version: u32) -> u32 {
 /// header (little-endian): an `i32` at +4 for the modern 16-byte form, an
 /// `i16` at +4 for the legacy 12-byte (`4s2hi`) form.
 fn header_version(h: &[u8], engine: ClassicEngine) -> u32 {
-    if engine.legacy_header() {
-        i16::from_le_bytes([h[4], h[5]]) as u32
+    let version = if engine.legacy_header() {
+        slice::i16_at(h, 4, Endian::Le).map(|v| v as u32)
     } else {
-        u32::from_le_bytes([h[4], h[5], h[6], h[7]])
-    }
+        slice::u32_at(h, 4, Endian::Le)
+    };
+    // Every header this is given was read whole (12 or 16 bytes).
+    version.unwrap_or(0)
 }
 
 /// Inverse of [`resolve_version_variant`]: given a block's base struct and
@@ -594,7 +590,7 @@ pub fn read_classic_tag_file(bytes: &[u8], mut layout: TagLayout) -> Result<TagF
     // Point the layout at the widths this engine actually uses before anything
     // reads a field through it.
     adjust_layout_for_engine(&mut layout, engine);
-    let body = &bytes[64..];
+    let (header_bytes, body) = bytes.split_at_checked(64).ok_or(ClassicError::ShortHeader)?;
     let root = read_classic_body(body, &layout, engine)?;
     // `TagFile::root()` hands out the first root element.
     if root.elements.is_empty() {
@@ -616,7 +612,7 @@ pub fn read_classic_tag_file(bytes: &[u8], mut layout: TagLayout) -> Result<TagF
 
     Ok(TagFile::from_parts(
         file_header,
-        TagContainer::Classic { engine, header: bytes[0..64].to_vec() },
+        TagContainer::Classic { engine, header: header_bytes.to_vec() },
         engine.body_endian(),
         TagStream { layout, data: root },
     ))
@@ -778,13 +774,13 @@ fn read_h2_block_header(
 ) -> Result<(Vec<u8>, usize, usize), ClassicError> {
     if engine.legacy_header() {
         let h = cur.take(12, "h2 block header (legacy)")?.to_vec();
-        let count = i16::from_le_bytes([h[6], h[7]]) as usize;
-        let size = u32::from_le_bytes([h[8], h[9], h[10], h[11]]) as usize;
+        let count = slice::i16_at(&h, 6, Endian::Le)? as usize;
+        let size = slice::u32_at(&h, 8, Endian::Le)? as usize;
         Ok((h, count, size))
     } else {
         let h = cur.take(16, "h2 block header")?.to_vec();
-        let count = u32::from_le_bytes([h[8], h[9], h[10], h[11]]) as usize;
-        let size = u32::from_le_bytes([h[12], h[13], h[14], h[15]]) as usize;
+        let count = slice::u32_at(&h, 8, Endian::Le)? as usize;
+        let size = slice::u32_at(&h, 12, Endian::Le)? as usize;
         Ok((h, count, size))
     }
 }
@@ -824,8 +820,7 @@ fn read_h2_struct_header(
     if tag == 0 {
         return Ok(None);
     }
-    let rem = &cur.data[cur.pos..];
-    if rem.len() >= 4 && u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) == tag {
+    if cur.peek_u32_le() == Some(tag) {
         let n = if engine.legacy_header() { 12 } else { 16 };
         Ok(Some(cur.take(n, "h2 struct header")?.to_vec()))
     } else {
@@ -863,7 +858,7 @@ pub(crate) fn read_classic_body(
     let raw_data = cur.take(total, "root struct").map(<[u8]>::to_vec)?;
     let mut elements = Vec::with_capacity(count);
     for i in 0..count {
-        let elem_raw = &raw_data[i * elem_size..(i + 1) * elem_size];
+        let elem_raw = slice::bytes(&raw_data, i * elem_size, elem_size)?;
         let sub = decode_struct_element(layout, struct_index, elem_raw, &mut cur, engine, endian)?;
         elements.push(TagStructData { struct_index, sub_chunks: sub, classic_struct_header: None });
     }
@@ -874,11 +869,11 @@ pub(crate) fn read_classic_body(
     // loaded by offset/cache, not via a tag field); preserve it verbatim
     // for a byte-exact round-trip. Halo CE has no such appendage, so any
     // CE trailing is a real desync and still errors.
-    let classic_trailing = if cur.pos != body.len() {
+    let classic_trailing = if cur.pos() != body.len() {
         if !engine.is_halo2() {
-            return Err(ClassicError::TrailingBytes { consumed: cur.pos, total: body.len() });
+            return Err(ClassicError::TrailingBytes { consumed: cur.pos(), total: body.len() });
         }
-        Some(body[cur.pos..].to_vec())
+        Some(body.get(cur.pos()..).unwrap_or_default().to_vec())
     } else {
         None
     };
@@ -1013,7 +1008,7 @@ fn decode_struct_trailing(
             }
         match field.field_type {
             TagFieldType::Block => {
-                let count = rd_u32(raw, *off, endian) as usize;
+                let count = slice::u32_at(raw, *off, endian)? as usize;
                 let block = decode_block(layout, field.definition, count, cur, engine, endian)?;
                 entries.push(TagSubChunkEntry {
                     field_index: Some(fi as u32),
@@ -1021,7 +1016,7 @@ fn decode_struct_trailing(
                 });
             }
             TagFieldType::Data => {
-                let len = rd_u32(raw, *off, endian) as usize;
+                let len = slice::u32_at(raw, *off, endian)? as usize;
                 let blob = cur.take(len, "data blob")?.to_vec();
                 entries.push(TagSubChunkEntry {
                     field_index: Some(fi as u32),
@@ -1029,20 +1024,20 @@ fn decode_struct_trailing(
                 });
             }
             TagFieldType::TagReference => {
-                let group = rd_i32(raw, *off, endian);
+                let group = slice::i32_at(raw, *off, endian)?;
                 // The length is signed: H2 null references carry a valid
                 // group but length -1 (CE used group == -1). Treat any
                 // non-positive length as "no path". At a truncated tail the
                 // group (off..off+4) can be present while the length word
                 // (off+8..off+12) is past the end — then there's no path.
-                let len_i = if *off + 12 <= raw.len() { rd_i32(raw, *off + 8, endian) } else { 0 };
+                let len_i = slice::i32_at(raw, *off + 8, endian).unwrap_or(0);
                 let len = if len_i > 0 { len_i as usize } else { 0 };
                 // The MCC `TagReference` payload is `group_tag(4) +
                 // null-terminated path`. The classic inline header keeps
                 // the group (raw[off..off+4]); only `path + NUL` is
                 // trailing. Prepend the inline group bytes so the payload
                 // matches the MCC convention; the encoder strips them back.
-                let mut payload = raw[*off..*off + 4].to_vec();
+                let mut payload = slice::bytes(raw, *off, 4)?.to_vec();
                 // Guerilla keeps a path whose type was cleared to NONE: a
                 // Halo 2 reference can hold group -1 and a path, and the path
                 // is on disk. Skipping it read the rest of the tag from the
@@ -1060,7 +1055,7 @@ fn decode_struct_trailing(
             TagFieldType::StringId => {
                 // Inline (pad:u16, length:u16) big-endian, then `length`
                 // trailing string bytes.
-                let len = u16::from_be_bytes([raw[*off + 2], raw[*off + 3]]) as usize;
+                let len = slice::u16_at(raw, *off + 2, Endian::Be)? as usize;
                 let s = cur.take(len, "string_id value")?.to_vec();
                 entries.push(TagSubChunkEntry {
                     field_index: Some(fi as u32),
@@ -1073,7 +1068,7 @@ fn decode_struct_trailing(
                     // string living entirely in the fixed bytes — no
                     // trailing data, no sub-chunk for a byte-exact round.
                 } else {
-                    let len = u16::from_be_bytes([raw[*off + 2], raw[*off + 3]]) as usize;
+                    let len = slice::u16_at(raw, *off + 2, Endian::Be)? as usize;
                     let s = cur.take(len, "old_string_id value")?.to_vec();
                     entries.push(TagSubChunkEntry {
                         field_index: Some(fi as u32),
@@ -1136,7 +1131,7 @@ fn decode_block(
     // have M" cannot be acted on: N is `count * element_size`, so the interesting
     // question is always which of the two is wrong and for which block, and
     // recovering that from the product alone is guesswork.
-    let elements_at = cur.pos;
+    let elements_at = cur.pos();
     let raw_data = cur
         .take(total, "block elements")
         .map_err(|error| match error {
@@ -1157,7 +1152,7 @@ fn decode_block(
 
     let mut elements = Vec::with_capacity(count);
     for i in 0..count {
-        let elem_raw = &raw_data[i * elem_size..(i + 1) * elem_size];
+        let elem_raw = slice::bytes(&raw_data, i * elem_size, elem_size)?;
         let sub = decode_struct_element(layout, struct_index, elem_raw, cur, engine, endian)?;
         elements.push(TagStructData { struct_index, sub_chunks: sub, classic_struct_header: None });
     }
@@ -2024,5 +2019,48 @@ mod tests {
         assert_eq!(classic_checksum(b"123456789"), 0xCBF4_3926 ^ 0xFFFF_FFFF);
         // Empty input returns the init value (no bytes processed).
         assert_eq!(classic_checksum(b""), 0xFFFF_FFFF);
+    }
+
+    /// Every cut of a classic tag is refused, and none panics: a new Halo CE
+    /// and Halo 2 tag (no kit needed), then shipped ones with blocks,
+    /// references, string ids and data when the kits are set. A Halo CE body
+    /// must be read exactly, so every cut is an error; a Halo 2 tag may keep
+    /// bytes past its structure, so a cut there can still read.
+    #[test]
+    fn a_classic_tag_cut_at_any_length_is_refused_without_panicking() {
+        fn cut_everywhere(bytes: &[u8], layout: &crate::TagLayout, engine: super::ClassicEngine, what: &str) {
+            super::read_classic_tag_file(bytes, layout.clone()).unwrap_or_else(|e| panic!("{what} reads whole: {e}"));
+            let mut refused = 0;
+            for length in 0..bytes.len() {
+                if super::read_classic_tag_file(&bytes[..length], layout.clone()).is_err() {
+                    refused += 1;
+                }
+            }
+            if engine == super::ClassicEngine::HaloCe {
+                assert_eq!(refused, bytes.len(), "{what}: every cut is refused");
+            } else {
+                assert!(refused >= 64, "{what}: at least every cut into the header is refused ({refused})");
+            }
+        }
+
+        for (schema, engine) in
+            [("haloce_mcc/weapon.json", super::ClassicEngine::HaloCe), ("halo2_mcc/weapon.json", super::ClassicEngine::Halo2V4)]
+        {
+            let path = crate::test_kits::definition(schema);
+            let bytes = crate::TagFile::new_classic(&path, engine).unwrap().write_to_bytes().unwrap();
+            cut_everywhere(&bytes, &crate::TagLayout::from_json(&path).unwrap(), engine, schema);
+        }
+
+        for (var, schema, tag) in [
+            ("BLAM_TEST_HCEEK", "haloce_mcc/weapon.json", "weapons/pistol/pistol.weapon"),
+            ("BLAM_TEST_HCEEK", "haloce_mcc/projectile.json", "weapons/pistol/bullet.projectile"),
+            ("BLAM_TEST_H2EK", "halo2_mcc/weapon.json", "objects/weapons/pistol/magnum/magnum.weapon"),
+        ] {
+            let Some(tags) = crate::test_kits::kit_tags(var) else { continue };
+            let bytes = std::fs::read(tags.join(tag)).unwrap();
+            let (_, engine) = super::ClassicHeader::parse(&bytes).expect("a classic tag");
+            let layout = crate::TagLayout::from_json(crate::test_kits::definition(schema)).unwrap();
+            cut_everywhere(&bytes, &layout, engine, tag);
+        }
     }
 }

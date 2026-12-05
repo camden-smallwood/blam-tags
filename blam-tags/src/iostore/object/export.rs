@@ -239,7 +239,7 @@ pub fn read_export_in(
             // A GUID needs sixteen bytes; with fewer left the flag was not a
             // trailer after all, so it is rewound like any other non-boolean.
             1 if export.len() >= r.o + 16 => {
-                trailer = Trailer::Guid(r.take(16)?.try_into().expect("16 bytes"))
+                trailer = Trailer::Guid(r.array::<16>()?)
             }
             // Not a boolean, so this export does not follow the trailer model.
             // Rewind and let the bytes belong to the tail, which keeps the
