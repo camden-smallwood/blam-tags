@@ -102,6 +102,67 @@ pub(crate) enum Step {
 
 fn default_source() -> Vec<Step> { vec![Step::Named("self".to_owned())] }
 
+/// Whether a source chain reads the edited tag's data, as [`trace`] walks it:
+/// a step that looks inside the tag it stands on (`ref`, `block` + `ref`)
+/// reads the edited one until a step loads another tag, an `element` step
+/// always reads it, and a chain that ends on it hands it to its builder.
+/// `"scenario"` counts as reading it, since the edited tag may be the
+/// scenario. A chain that names no tag reads nothing.
+fn chain_reads_edited_tag(steps: &[Step]) -> bool {
+    if steps.is_empty() {
+        return false;
+    }
+    let mut on_edited = true;
+    for step in steps {
+        match step {
+            Step::Named(name) if name == "self" || name == "scenario" => on_edited = true,
+            Step::Named(name) if name == "globals" => on_edited = false,
+            // An unknown source fails the chain before anything is read.
+            Step::Named(_) => return false,
+            Step::Tag { .. } => on_edited = false,
+            Step::Element { .. } => return true,
+            Step::BlockRef { .. } | Step::Ref { .. } => {
+                if on_edited {
+                    return true;
+                }
+            }
+        }
+    }
+    on_edited
+}
+
+impl Builder {
+    /// Whether the menu this builds can change when the edited tag's data
+    /// does. `false` means the menu depends only on the edited tag's group,
+    /// its path and the edited field's path, plus whatever tags it loads
+    /// through the [`TagSource`], so it can be kept across edits to the
+    /// edited tag and refreshed when those source tags change instead.
+    /// Errs towards `true` where a builder reads the edited tag only for
+    /// some tags (a `"scenario"` source on a scenario).
+    pub(crate) fn reads_edited_tag(&self) -> bool {
+        match self {
+            Builder::Names(names) => chain_reads_edited_tag(&names.source),
+            Builder::StringList(spec) => {
+                chain_reads_edited_tag(&spec.source) || spec.sources.iter().any(|chain| chain_reads_edited_tag(chain))
+            }
+            Builder::List { .. } | Builder::Unavailable { .. } => false,
+            Builder::ObjectFunction(spec) => (spec.own_functions && !spec.own.is_empty()) || !spec.extra.is_empty(),
+            // The posture filter walks the edited placement to its character.
+            Builder::AiActivities(spec) => spec.filter.is_some(),
+            Builder::Incident(spec) => chain_reads_edited_tag(&spec.definitions.source),
+            // Each reads the element of the edited tag the field sits in.
+            Builder::CinematicObjectVariant(_) | Builder::ObjectVariant(_) => true,
+            // A `when` reads the edited field's struct.
+            Builder::Choice(spec) => spec.cases.iter().any(|case| case.when.is_some() || chain_reads_edited_tag(&case.source)),
+            // The graph's own modes come from the edited tag.
+            Builder::ObjectFunctionPanel(_) => true,
+            Builder::MarkerNames(spec) => spec.providers.iter().any(|provider| {
+                matches!(provider.from, MarkerSource::Itself | MarkerSource::Reference(_) | MarkerSource::Relative(_))
+            }),
+        }
+    }
+}
+
 /// The globals tag every game keeps at the same path.
 fn globals_tag() -> (u32, String) {
     (u32::from_be_bytes(*b"matg"), "globals\\globals".to_owned())
