@@ -2,6 +2,8 @@ use super::*;
 
 mod chain_sweep;
 mod group_alias;
+mod per_game_group_names;
+
 /// A tag out of an Xbox 360 monolithic build, converted into the PC kit of the
 /// same engine.
 ///
