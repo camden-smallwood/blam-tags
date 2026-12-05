@@ -1260,6 +1260,7 @@ mod tests {
             include_str!("tail_models/chaos.rs"),
             include_str!("tail_models/shader.rs"),
             include_str!("tail_models/level.rs"),
+            include_str!("tail_models/misc.rs"),
         ] {
             check_citations(src, &["TailContext", "Result2", "TailPiece", "TailValue"]);
         }
