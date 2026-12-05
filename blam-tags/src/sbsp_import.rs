@@ -67,13 +67,14 @@ pub enum SbspError {
     /// instanced geometry and nothing is left to be a cluster, which a
     /// structure needs. Importing with instancing off bakes them instead.
     NoClusters,
-    /// A mesh needs more indices than the block can address. Not produced:
-    /// objects are split under the limit before any mesh is written.
-    TooManyIndices { object: usize, indices: usize },
-    /// A mesh has more vertices than tool's per-section cap
-    /// ([`crate::geometry::tool_section_vertex_limit`]). Not produced:
-    /// objects are split under the cap before any mesh is written.
-    TooManyVertices { object: usize, vertices: usize },
+    /// A mesh needs more indices than the block can address (65,535, the
+    /// render importer's limit too). Refused, not split.
+    TooManyIndices { object: usize, section: String, indices: usize },
+    /// A mesh has more vertices than tool's per-section cap for the schema's
+    /// game ([`crate::geometry::max_vertices_per_mesh`]). Refused like tool
+    /// refuses it, never split: `section` names the object as the scene does
+    /// (its first instance's name).
+    TooManyVertices { object: usize, section: String, vertices: usize, max: usize },
     /// A mesh triangle names a vertex past the end of its object's list.
     BadVertexIndex { object: usize, index: u32, vertices: usize },
     /// The scene needs more elements in a block than the schema allows.
@@ -109,13 +110,14 @@ impl std::fmt::Display for SbspError {
                 f,
                 "the scene needs {count} {block}, over the {max} the structure allows"
             ),
-            Self::TooManyIndices { object, indices } => write!(
+            Self::TooManyIndices { object, section, indices } => write!(
                 f,
-                "object {object} needs {indices} indices, over the 65,535 a mesh can address"
+                "section '{section}' (object {object}) needs {indices} indices, over the 65,535 a mesh can address; split it in the scene"
             ),
-            Self::TooManyVertices { object, vertices } => write!(
+            Self::TooManyVertices { object, section, vertices, max } => write!(
                 f,
-                "object {object} has {vertices} vertices, over tool's per-section limit ('section has too many vertices')"
+                "{} (object {object}); split it in the scene",
+                crate::geometry::section_vertex_cap_message(section, *vertices, *max)
             ),
             Self::BadVertexIndex { object, index, vertices } => write!(
                 f,
@@ -202,9 +204,6 @@ pub struct SbspReport {
     /// Cluster portals written, and their vertices.
     pub portals_written: usize,
     pub portal_vertices: usize,
-    /// Objects too big for one mesh, and the meshes they became.
-    pub split_objects: usize,
-    pub meshes_from_splits: usize,
     /// Instanced geometry: distinct definitions, and placements of them.
     pub instance_definitions: usize,
     pub instance_placements: usize,
@@ -278,7 +277,8 @@ pub fn structure_bsp_from_ass_with(
             schema.display()
         ))
     })?;
-    // Tool's per-section vertex cap for the schema's game; objects split at it.
+    // Tool's per-section vertex cap for the schema's game; an object over it
+    // is refused, as tool refuses it.
     let max_vertices = crate::geometry::max_vertices_per_mesh(crate::geometry::game_of_definition(schema));
 
     // Every MESH that carries geometry becomes one cluster. A real
@@ -325,10 +325,29 @@ pub fn structure_bsp_from_ass_with(
         return Err(SbspError::Empty);
     }
 
-    // Cut any object too big for one mesh into several, in place, so the
-    // authored order is kept. Computed first and referenced after, since
-    // everything downstream borrows.
-    //
+    // An object too big for one mesh is refused, as H3 MCC tool refuses
+    // it ("section has too many vertices", `sub_14015E100`, unconditional):
+    // tool never splits a section, and neither does this.
+    for (object, v, t) in &meshes {
+        // Every vertex of the object is written to its mesh.
+        let vertices = v.len();
+        if vertices > max_vertices {
+            return Err(SbspError::TooManyVertices {
+                object: *object,
+                section: object_section_name(ass, *object),
+                vertices,
+                max: max_vertices,
+            });
+        }
+        if t.len() * 3 > MAX_INDICES_PER_MESH {
+            return Err(SbspError::TooManyIndices {
+                object: *object,
+                section: object_section_name(ass, *object),
+                indices: t.len() * 3,
+            });
+        }
+    }
+
     // A cluster also carries its placement in its vertices. A cluster is
     // placed by one INSTANCE and the tag has nowhere to put that
     // transform, so it has to be baked in: an artist places the whole
@@ -357,49 +376,23 @@ pub fn structure_bsp_from_ass_with(
             list.first().and_then(|&i| instance_world.get(i)).and_then(Placement::of)
         })
         .collect();
-    let big: Vec<bool> = meshes
-        .iter()
-        .map(|(_, v, t)| t.len() * 3 > MAX_INDICES_PER_MESH || v.len() > max_vertices)
-        .collect();
-    let split: Vec<Vec<(Vec<crate::ass::AssVertex>, Vec<crate::ass::AssTriangle>)>> = meshes
+    // A baked object's geometry, moved to where its one placement puts it.
+    let baked: Vec<Option<(Vec<crate::ass::AssVertex>, Vec<crate::ass::AssTriangle>)>> = meshes
         .iter()
         .zip(&bake)
-        .zip(&big)
-        .map(|(((_, v, t), place), &big)| {
-            match (big, place) {
-                (false, None) => Vec::new(),
-                (true, None) => split_object(v, t, max_vertices),
-                (big, Some(x)) => {
-                    let moved: Vec<crate::ass::AssVertex> =
-                        v.iter().map(|vert| x.apply(vert)).collect();
-                    let tris = x.place_triangles(t);
-                    if big {
-                        split_object(&moved, &tris, max_vertices)
-                    } else {
-                        vec![(moved, tris)]
-                    }
-                }
-            }
+        .map(|((_, v, t), place)| {
+            place.as_ref().map(|x| (v.iter().map(|vert| x.apply(vert)).collect(), x.place_triangles(t)))
         })
         .collect();
     let meshes: Vec<MeshRef<'_>> = meshes
         .iter()
-        .zip(&split)
-        .flat_map(|((object, v, t), pieces)| {
-            if pieces.is_empty() {
-                vec![(*object, *v, *t)]
-            } else {
-                pieces.iter().map(|(pv, pt)| (*object, pv, pt)).collect()
-            }
-        })
+        .zip(&baked)
         .enumerate()
-        .map(|(position, (object, verts, tris))| MeshRef { object, mesh: position, verts, tris })
+        .map(|(position, ((object, v, t), moved))| {
+            let (verts, tris) = moved.as_ref().map_or((*v, *t), |(mv, mt)| (mv, mt));
+            MeshRef { object: *object, mesh: position, verts, tris }
+        })
         .collect();
-    // A baked object that fits is one piece in `split` too, but it was
-    // moved, not split, so only the objects that were too big count.
-    report.split_objects = big.iter().filter(|b| **b).count();
-    report.meshes_from_splits =
-        split.iter().zip(&big).filter(|(_, b)| **b).map(|(p, _)| p.len()).sum();
 
     // Split the render meshes into clusters and instanced geometry.
     //
@@ -410,12 +403,7 @@ pub fn structure_bsp_from_ass_with(
     // cluster — an instanced definition placed once is indistinguishable
     // from one, which is an ambiguity in the format rather than a choice
     // made here.
-    let piece_objects: Vec<usize> = meshes.iter().map(|m| m.object).collect();
-    let instanced = if opts.instanced_geometry {
-        instanced_objects(&instance_world, &piece_objects, &placements)
-    } else {
-        Default::default()
-    };
+    let instanced = instanced_pre;
     let (clusters, definitions): (Vec<_>, Vec<_>) =
         meshes.iter().cloned().partition(|m| !instanced.contains(&m.object));
     if clusters.is_empty() {
@@ -1095,9 +1083,7 @@ fn placed_copies<'a>(
 /// stands.
 /// Which of `objects` must become instanced geometry rather than a cluster.
 ///
-/// It takes the object indices rather than a mesh list because it is asked twice:
-/// once over the authored objects, and once over the pieces a split turns them
-/// into. The multiplicities matter — the second call sees one entry per piece.
+/// It takes the authored object indices, one per render mesh.
 fn instanced_objects(
     world: &[RealOrientation],
     objects: &[usize],
@@ -2213,13 +2199,11 @@ fn same_geometry(a: &MeshRef<'_>, b: &MeshRef<'_>) -> bool {
 /// its position in the mesh list (which is the tag's `mesh index`), and its
 /// geometry.
 ///
-/// The position is a field rather than a lookup, because an oversized object is
-/// split into pieces and every piece comes from the same object. Keying a
-/// `mesh_index_of` map by the object index gave all the pieces the same entry —
-/// the last one written — so on a level with a mesh over the 21,845-triangle
-/// limit every cluster and definition of that object pointed at one piece: the
-/// rest of its geometry was never written, and that one mesh was drawn once per
-/// piece. The test below is that case.
+/// The position is a field rather than a lookup by object, so the clusters and
+/// definitions resolve their `mesh index` from the mesh list itself (an
+/// object-keyed map once left every piece of a split object pointing at the
+/// last one; objects are no longer split, but the mesh list is still the one
+/// source of truth for the index).
 #[derive(Clone, Copy)]
 struct MeshRef<'a> {
     object: usize,
@@ -2228,59 +2212,26 @@ struct MeshRef<'a> {
     tris: &'a Vec<crate::ass::AssTriangle>,
 }
 
-/// The most indices a single mesh can address: indices are unsigned words,
-/// so 65,535 — 21,845 triangles. The vertex cap is tool's per-section one
-/// for the schema's game ([`crate::geometry::max_vertices_per_mesh`]:
-/// 32,767 for Halo 3 and ODST, the format's 65,535 for Reach).
-const MAX_INDICES_PER_MESH: usize = 65_535;
+// The most indices a single mesh can address: indices are unsigned words,
+// so 65,535 — 21,845 triangles (the render importer's limit). The vertex cap
+// is tool's per-section one for the schema's game
+// (`crate::geometry::max_vertices_per_mesh`: 32,767 for Halo 3 and ODST,
+// the format's 65,535 for Reach, whose tool allows 16,777,214).
+use crate::render_import::MAX_INDICES_PER_MESH;
+#[cfg(test)]
 const MAX_TRIANGLES_PER_MESH: usize = MAX_INDICES_PER_MESH / 3;
 
-/// Cut an authored object into as many meshes as it needs.
-///
-/// An artist's object is not bound by the tag's per-mesh limits, and one
-/// on `070_bsp_010` wants 66,255 indices. Tool answers that by splitting
-/// the geometry across meshes, which is why a shipped level has far more
-/// meshes than the artist authored objects. Refusing the whole level
-/// instead — which is what happened before — loses everything for the
-/// sake of one object.
-///
-/// Each piece carries only the vertices its own triangles use, with the
-/// corners renumbered onto them, so a piece is under both limits by
-/// construction rather than by hope.
-fn split_object(
-    verts: &[crate::ass::AssVertex],
-    tris: &[crate::ass::AssTriangle],
-    max_vertices: usize,
-) -> Vec<(Vec<crate::ass::AssVertex>, Vec<crate::ass::AssTriangle>)> {
-    let mut out = Vec::new();
-    let mut local: std::collections::HashMap<u32, u32> = Default::default();
-    let (mut pv, mut pt) = (Vec::new(), Vec::new());
-
-    for t in tris {
-        // Would this triangle push the piece past either limit? A
-        // triangle adds three indices and up to three new vertices.
-        let fresh = t.v.iter().filter(|c| !local.contains_key(c)).count();
-        if !pt.is_empty()
-            && (pt.len() + 1 > MAX_TRIANGLES_PER_MESH
-                || pv.len() + fresh > max_vertices)
-        {
-            out.push((std::mem::take(&mut pv), std::mem::take(&mut pt)));
-            local.clear();
-        }
-        let mut v = [0u32; 3];
-        for (k, &c) in t.v.iter().enumerate() {
-            let next = pv.len() as u32;
-            v[k] = *local.entry(c).or_insert_with(|| {
-                pv.push(verts[c as usize].clone());
-                next
-            });
-        }
-        pt.push(crate::ass::AssTriangle { v, ..t.clone() });
-    }
-    if !pt.is_empty() {
-        out.push((pv, pt));
-    }
-    out
+/// What an over-cap error calls an object: the name of the first instance
+/// that places it (the scene's own name for it), else its xref object name,
+/// else `object N`. ASS objects carry no name of their own.
+fn object_section_name(ass: &AssFile, object: usize) -> String {
+    ass.instances
+        .iter()
+        .find(|instance| usize::try_from(instance.object_index).ok() == Some(object))
+        .map(|instance| instance.name.clone())
+        .or_else(|| ass.objects.get(object).map(|o| o.xref_objectname.clone()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("object {object}"))
 }
 
 /// The world box the clusters occupy, in world units.
@@ -2434,9 +2385,9 @@ fn write_render_geometry(
                 ranges.push((*m, start, indices.len() - start));
             }
         }
-        // `split_object` keeps every mesh under both limits, so these hold
-        // by construction: tool's per-section vertex cap ("section has too
-        // many vertices") and the index count a word can address.
+        // Objects over either limit were refused before any mesh was
+        // written: tool's per-section vertex cap ("section has too many
+        // vertices") and the index count a word can address.
         debug_assert!(verts.len() <= max_vertices, "object {object}: {} vertices over {max_vertices}", verts.len());
         debug_assert!(indices.len() <= MAX_INDICES_PER_MESH, "object {object}: {} indices", indices.len());
 
@@ -2638,12 +2589,11 @@ mod split_tests {
     use super::{structure_bsp_from_ass, MAX_TRIANGLES_PER_MESH};
     use crate::ass::{AssFile, AssMaterial, AssObject, AssObjectPayload, AssTriangle, AssVertex};
     use crate::math::{RealPoint3d, RealRgbColor, RealVector3d};
-    use std::collections::BTreeSet;
     use std::path::Path;
 
     /// A flat `n × n` grid mesh: enough triangles to blow past one mesh's index
-    /// limit while staying under the vertex limit, so the only thing forcing a
-    /// split is the triangle count.
+    /// limit while staying under the vertex limit, so the only limit it breaks
+    /// is the triangle count.
     fn one_oversized_object() -> AssFile {
         const N: usize = 150;
         let mut vertices = Vec::with_capacity(N * N);
@@ -2783,91 +2733,66 @@ mod split_tests {
         );
     }
 
-    /// Every piece of a split object is its own mesh, and each cluster names the
-    /// one it holds.
-    ///
-    /// An object too big for a single mesh is cut into pieces *in place*, so all
-    /// the pieces carry their original object index. The clusters and definitions
-    /// used to resolve their `mesh index` through a map keyed by that object index
-    /// — one entry per object, left holding whichever piece was written last. So a
-    /// level with a single oversized structure wrote every cluster against one
-    /// piece: that piece was drawn once per cluster, and the rest of the geometry
-    /// was never written at all. Nothing in a small test scene shows this, because
-    /// nothing splits; this fixture is the shape of armory-sized geometry.
+    /// An object needing more indices than a mesh can address is refused,
+    /// naming it, not split across meshes.
     #[test]
-    fn a_split_object_gives_every_cluster_its_own_mesh_index() {
-        let ass = one_oversized_object();
-        let (tag, report) = super::structure_bsp_from_ass(
-            &ass,
+    fn an_object_over_the_index_limit_is_refused_not_split() {
+        let Err(error) = structure_bsp_from_ass(
+            &one_oversized_object(),
             Path::new("../definitions/halo3_mcc/scenario_structure_bsp.json"),
-        )
-        .expect("the grid imports");
-
+        ) else {
+            panic!("an object over the index limit imported");
+        };
         assert!(
-            report.split_objects >= 1 && report.meshes_from_splits > 1,
-            "the object did not split: {report:?}"
-        );
-
-        let block = tag
-            .root()
-            .field_path("clusters")
-            .and_then(|field| field.as_block())
-            .expect("a clusters block");
-        let written: Vec<i128> = (0..block.len())
-            .filter_map(|i| {
-                block
-                    .element(i)
-                    .and_then(|c| c.read_int_any("mesh index"))
-            })
-            .collect();
-
-        assert_eq!(
-            written.len(),
-            block.len(),
-            "a cluster did not record its mesh index"
-        );
-        let distinct: BTreeSet<i128> = written.iter().copied().collect();
-        assert_eq!(
-            distinct.len(),
-            written.len(),
-            "{written:?} names only {} of the {} meshes the split produced",
-            distinct.len(),
-            report.meshes_from_splits,
+            matches!(&error, super::SbspError::TooManyIndices { object: 0, section, indices }
+                if section == "grid" && *indices > super::MAX_INDICES_PER_MESH),
+            "{error}"
         );
     }
 
-    /// The pieces have to be written, not merely numbered: every triangle and
-    /// vertex of the oversized object has to reach the tag. Naming each cluster a
-    /// distinct mesh is worth nothing if the mesh list itself only carries the last
-    /// piece's geometry.
+    /// An object over Halo 3 tool's 32,767-vertex section cap is refused with
+    /// tool's message, naming the section and its count; the same object fits
+    /// Reach, whose cap is the format's 65,535.
     #[test]
-    fn a_split_object_writes_every_piece_not_just_the_last_one() {
-        let ass = one_oversized_object();
-        let (object_vertices, object_triangles) = match &ass.objects[0].payload {
-            AssObjectPayload::Mesh { vertices, triangles } => (vertices.len(), triangles.len()),
-            _ => panic!("the fixture is a mesh"),
+    fn an_object_over_the_halo_3_vertex_cap_is_refused_and_fits_reach() {
+        let mut ass = one_oversized_object();
+        let AssObjectPayload::Mesh { vertices, triangles } = &mut ass.objects[0].payload else {
+            panic!("the fixture is a mesh");
         };
-
-        let (_tag, report) = structure_bsp_from_ass(
+        let template = vertices[0].clone();
+        vertices.resize(32_768, template);
+        triangles.truncate(2);
+        ass.instances.push(crate::ass::AssInstance {
+            object_index: 0,
+            name: "%big_wall".into(),
+            unique_id: 0,
+            parent_id: -1,
+            inheritance_flag: 0,
+            local_rotation: crate::math::RealQuaternion { i: 0.0, j: 0.0, k: 0.0, w: 1.0 },
+            local_translation: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+            local_scale: 1.0,
+            pivot_rotation: crate::math::RealQuaternion { i: 0.0, j: 0.0, k: 0.0, w: 1.0 },
+            pivot_translation: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+            pivot_scale: 1.0,
+            bone_groups: Vec::new(),
+        });
+        let Err(error) = structure_bsp_from_ass(
             &ass,
             Path::new("../definitions/halo3_mcc/scenario_structure_bsp.json"),
-        )
-        .expect("the grid imports");
-
-        assert_eq!(
-            report.triangles, object_triangles,
-            "{} of the object's {object_triangles} triangles were written",
-            report.triangles,
-        );
-        // Vertices, not so exact: a cut piece keeps the seam, so the two sides of
-        // a split share the vertices along it. The count that matters is that no
-        // piece came up short — a dropped piece would show as missing triangles,
-        // which the assertion above already catches.
+        ) else {
+            panic!("32,768 vertices imported for Halo 3");
+        };
         assert!(
-            report.vertices >= object_vertices,
-            "{} vertices written for an object with {object_vertices}: a piece is short",
-            report.vertices,
+            matches!(&error, super::SbspError::TooManyVertices { object: 0, section, vertices: 32_768, max: 32_767 }
+                if section == "%big_wall"),
+            "{error}"
         );
+        assert!(
+            error.to_string().contains("section '%big_wall' has too many vertices (count=32768, max=32767)"),
+            "{error}"
+        );
+        structure_bsp_from_ass(&ass, Path::new("../definitions/haloreach_mcc/scenario_structure_bsp.json"))
+            .expect("Reach's cap is over 32,768");
     }
 }
 

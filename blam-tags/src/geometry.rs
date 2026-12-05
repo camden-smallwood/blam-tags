@@ -84,6 +84,14 @@ pub fn max_vertices_per_mesh(game: Option<crate::game::GameId>) -> usize {
         .map_or(FORMAT_MAX_VERTICES_PER_MESH, |limit| limit.min(FORMAT_MAX_VERTICES_PER_MESH))
 }
 
+/// Why a section is refused for its vertex count, in tool's words ("section
+/// '%s' has too many vertices (count=%d, max=%d)", `sub_14015E100`), shared
+/// by the render-model and structure importers. Tool never splits such a
+/// section; neither does blam-tags.
+pub fn section_vertex_cap_message(section: &str, vertices: usize, max: usize) -> String {
+    format!("section '{section}' has too many vertices (count={vertices}, max={max})")
+}
+
 /// The game a definition file belongs to, from the folder it sits in
 /// (`definitions/halo3_mcc/render_model.json` is Halo 3's).
 pub fn game_of_definition(schema: &std::path::Path) -> Option<crate::game::GameId> {
