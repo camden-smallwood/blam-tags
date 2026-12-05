@@ -763,8 +763,10 @@ pub fn write_ce_group_jma(
     })
 }
 
-/// `<sanitized_name_or_anim_index>.<ext>` for an animation group.
-fn anim_filename(name: Option<&str>, index: usize, ext: &str) -> String {
+/// `<sanitized_name_or_anim_index>.<ext>` for an animation group: the name
+/// through [`sanitize`]'s rule, or `anim_<index>` when there is none or
+/// nothing usable is left of it.
+pub fn anim_filename(name: Option<&str>, index: usize, ext: &str) -> String {
     // An empty name (a Halo CE `string32` reads back as `Some("")`) or one
     // with nothing usable left falls back like a missing one, rather than
     // writing `.JMA`.
@@ -774,7 +776,8 @@ fn anim_filename(name: Option<&str>, index: usize, ext: &str) -> String {
     format!("{base}.{ext}")
 }
 
-fn display_name(group: &AnimationGroup<'_>) -> String {
+/// An animation group's name for a message: its name, or `[<index>]`.
+pub fn display_name(group: &AnimationGroup<'_>) -> String {
     group
         .name
         .clone()

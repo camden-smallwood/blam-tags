@@ -248,10 +248,11 @@ pub fn emit_ce_bsp_jms(
     Ok(items)
 }
 
-/// CE JMS output path: nested `<out_root>/<stem>/<kind>/<stem>.<EXT>` or
-/// flat `<out_root>/<stem>.<kind>.<ext>`. Matches the CLI's
-/// `output_path_for`.
-fn ce_output_path(out_root: &Path, stem: &str, kind: &str, flat: bool, ext: &str) -> PathBuf {
+/// An extracted model file's path: nested `<out_root>/<stem>/<kind>/<stem>.<EXT>`
+/// (the layout Tool reads a source folder in) or flat
+/// `<out_root>/<stem>.<kind>.<ext>`. `kind` is `render`, `collision`,
+/// `physics` or `structure`.
+pub fn ce_output_path(out_root: &Path, stem: &str, kind: &str, flat: bool, ext: &str) -> PathBuf {
     if flat {
         out_root.join(format!("{stem}.{kind}.{ext}"))
     } else {
@@ -262,11 +263,14 @@ fn ce_output_path(out_root: &Path, stem: &str, kind: &str, flat: bool, ext: &str
     }
 }
 
-fn write_jms(path: &Path, jms: &JmsFile, version: u16) -> Result<(), ExtractError> {
+/// Write `jms` at `path` as JMS `version`, through [`write_file`](super::write_file).
+pub fn write_jms(path: &Path, jms: &JmsFile, version: u16) -> Result<(), ExtractError> {
     super::write_file(path, |writer| Ok(jms.write(writer, version)?))
 }
 
-fn jms_summary(jms: &JmsFile) -> String {
+/// One line naming what a JMS holds: `12 nodes, 3 mats, 840 verts, ...`,
+/// leaving out every empty list.
+pub fn jms_summary(jms: &JmsFile) -> String {
     let mut parts = Vec::new();
     if !jms.nodes.is_empty() {
         parts.push(format!("{} nodes", jms.nodes.len()));
