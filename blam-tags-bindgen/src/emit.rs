@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 /// A type selected for generation, with everything emission needs.
+#[derive(Default)]
 pub struct Target {
     /// Fully-qualified Rust path (`blam_tags::math::RealVector3d`).
     pub rust_path: String,
@@ -348,13 +349,14 @@ const PRIMS: &[&str] = &[
     "u128", "usize", "char",
 ];
 
-/// Rust operator traits mapped to their Python dunder equivalents.
+/// Rust operator traits mapped to their Python dunder equivalents and the
+/// Rust operator symbol the generated dunder applies.
 const OPS: &[(&str, &str, &str)] = &[
-    ("Add", "add", "__add__"),
-    ("Sub", "sub", "__sub__"),
-    ("Mul", "mul", "__mul__"),
-    ("Div", "div", "__truediv__"),
-    ("Neg", "neg", "__neg__"),
+    ("Add", "__add__", "+"),
+    ("Sub", "__sub__", "-"),
+    ("Mul", "__mul__", "*"),
+    ("Div", "__truediv__", "/"),
+    ("Neg", "__neg__", "-"),
 ];
 
 /// The emitter: owns the target registry and produces all three outputs.
@@ -371,9 +373,6 @@ pub struct Emitter<'a> {
     aliases: HashMap<String, String>,
     /// Items reached but deliberately or unavoidably not generated.
     pub skipped: Vec<(String, String)>,
-    /// Crate error types encountered in `Result` returns, each of which
-    /// becomes a generated Python exception class.
-    exceptions: std::cell::RefCell<BTreeSet<String>>,
     /// Wrapper name → (is `Copy`, is `Clone`) for the type it wraps. Reading a
     /// field out of `&self` has to copy or clone it; a type that is neither
     /// cannot be exposed as a property at all.
@@ -412,21 +411,7 @@ impl<'a> Emitter<'a> {
                 Strategy::Auto => {}
             }
 
-            let rust_path = krate
-                .paths
-                .get(id)
-                .and_then(|p| p.get("path"))
-                .and_then(Value::as_array)
-                .map(|segs| {
-                    let mut parts: Vec<String> = segs
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect();
-                    parts[0].clone_from(&policy.options.krate);
-                    parts.join("::")
-                })
-                .unwrap_or_default();
+            let rust_path = qualified_path(krate, &policy.options.krate, id);
 
             let docs = Crate::docs(item).unwrap_or("").to_string();
             let rule = policy.rule(name);
@@ -539,7 +524,6 @@ impl<'a> Emitter<'a> {
             registry,
             aliases,
             skipped,
-            exceptions: std::cell::RefCell::new(BTreeSet::new()),
             wrapper_flags,
         }
     }
@@ -763,10 +747,15 @@ impl<'a> Emitter<'a> {
     /// name, which lets callers catch precisely what `blam-tags` raises.
     /// Anything else — notably `Box<dyn Error>` — falls back to one catch-all
     /// so no error is silently widened into a bare `Exception`.
-    fn exception_for(&self, err: &Value) -> String {
+    ///
+    /// Returns the exception's Rust path and, for a generated class, its name.
+    /// The caller records the name only once the member using it is emitted,
+    /// so a member skipped later (its return type has no mapping, say) does
+    /// not leave a class in the coverage report that no generated code uses.
+    fn exception_for(err: &Value) -> (String, Option<String>) {
         // `std::io::Result<T>` names no error type at all.
         if err.is_null() {
-            return "pyo3::exceptions::PyOSError".into();
+            return ("pyo3::exceptions::PyOSError".into(), None);
         }
         if let Some(path) = err
             .get("resolved_path")
@@ -777,19 +766,17 @@ impl<'a> Emitter<'a> {
             // By path segment: a substring test would send `animation::Error`
             // or `collision_import::Error` to `OSError` too.
             if path.starts_with("std::io") || last == "Error" && path.split("::").any(|segment| segment == "io") {
-                return "pyo3::exceptions::PyOSError".into();
+                return ("pyo3::exceptions::PyOSError".into(), None);
             }
             // `Box<dyn Error>` and friends are containers, not error types —
             // naming the exception after the container would produce a
             // Python class called `Box`.
             let is_container = matches!(last, "Box" | "Rc" | "Arc" | "Cow");
             if !is_container && last != "Error" && !last.is_empty() {
-                self.exceptions.borrow_mut().insert(last.to_string());
-                return format!("crate::errors::{last}");
+                return (format!("crate::errors::{last}"), Some(last.to_string()));
             }
         }
-        self.exceptions.borrow_mut().insert("BlamTagsError".to_string());
-        "crate::errors::BlamTagsError".into()
+        ("crate::errors::BlamTagsError".into(), Some("BlamTagsError".to_string()))
     }
 
     /// Generate the wrapper source, the stubs, and the coverage report.
@@ -801,6 +788,7 @@ impl<'a> Emitter<'a> {
         let mut rs = String::new();
         let mut pyi = String::new();
         let mut unmapped: Vec<(String, String)> = Vec::new();
+        let mut exceptions = BTreeSet::new();
 
         header(&mut rs, &mut pyi, &self.policy.options.python_module);
 
@@ -808,18 +796,16 @@ impl<'a> Emitter<'a> {
             if target.is_manual {
                 continue;
             }
-            let (code, stub, skips) = self.emit_type(target, &impls);
+            let (code, stub, skips) = self.emit_type(target, &impls, &mut exceptions);
             rs.push_str(&code);
             pyi.push_str(&stub);
             unmapped.extend(skips);
         }
 
-        let (fn_rs, fn_pyi, fn_names, fn_skips) = self.emit_functions();
+        let (fn_rs, fn_pyi, fn_names, fn_skips) = self.emit_functions(&mut exceptions);
         rs.push_str(&fn_rs);
         pyi.push_str(&fn_pyi);
         unmapped.extend(fn_skips);
-
-        let exceptions = self.exceptions.borrow().clone();
 
         // Every hand-written wrapper the policy promises must exist, whether
         // or not a generated signature happens to name it.
@@ -885,8 +871,12 @@ impl<'a> Emitter<'a> {
     ///
     /// These live in `paths` rather than in any impl block, so they are
     /// collected separately from methods. `Self` cannot appear in one, so
-    /// type resolution runs against a placeholder target.
-    fn emit_functions(&self) -> (String, String, Vec<String>, Vec<(String, String)>) {
+    /// type resolution runs against a placeholder target. The generated
+    /// exception classes the emitted functions raise are added to `exceptions`.
+    fn emit_functions(
+        &self,
+        exceptions: &mut BTreeSet<String>,
+    ) -> (String, String, Vec<String>, Vec<(String, String)>) {
         let mut rs = String::new();
         let mut pyi = String::new();
         let mut names = Vec::new();
@@ -907,10 +897,11 @@ impl<'a> Emitter<'a> {
             }
             let rust_path = self.qualified_path(id);
             match self.emit_function(item, name, &rust_path) {
-                Ok((code, stub)) => {
+                Ok((code, stub, exception)) => {
                     rs.push_str(&code);
                     pyi.push_str(&stub);
                     names.push(sanitize_py_ident(name));
+                    exceptions.extend(exception);
                 }
                 Err(why) => skips.push((format!("{module}::{name}"), why)),
             }
@@ -920,56 +911,27 @@ impl<'a> Emitter<'a> {
 
     /// The crate-qualified Rust path of a nameable item.
     fn qualified_path(&self, id: &str) -> String {
-        self.krate
-            .paths
-            .get(id)
-            .and_then(|p| p.get("path"))
-            .and_then(Value::as_array)
-            .map(|segs| {
-                let mut parts: Vec<String> = segs
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-                if !parts.is_empty() {
-                    parts[0].clone_from(&self.policy.options.krate);
-                }
-                parts.join("::")
-            })
-            .unwrap_or_default()
+        qualified_path(self.krate, &self.policy.options.krate, id)
     }
 
-    /// Emit one free function.
-    fn emit_function(
+    /// Lower a function's parameters (`inputs`, the receiver already left out)
+    /// and its return type `raw_out` to their Python-facing forms, or explain
+    /// why the function cannot be bound. Shared by free functions and methods,
+    /// which differ only in what `Self` resolves against and how the call is
+    /// spelled.
+    fn lower_signature<'v>(
         &self,
-        item: &Value,
-        name: &str,
-        rust_path: &str,
-    ) -> Result<(String, String), String> {
-        let func = &item["inner"]["function"];
-        let locals = generic_locals(func)?;
-        let py_name = sanitize_py_ident(name);
-
-        // `Self` cannot occur in a free function, so the placeholder target
-        // it resolves against is never consulted.
-        let placeholder = Target {
-            rust_path: String::new(),
-            py_name: String::new(),
-            wrapper: String::new(),
-            aliases: Vec::new(),
-            generic_args: Vec::new(),
-            generic_map: BTreeMap::new(),
-            id: String::new(),
-            docs: String::new(),
-            is_enum: false,
-            is_manual: false,
-        };
-
-        let sig = &func["sig"];
-        let inputs = sig["inputs"].as_array().ok_or("no inputs")?;
+        inputs: impl Iterator<Item = &'v Value>,
+        raw_out: &Value,
+        target: &Target,
+        locals: &BTreeMap<String, Mapped>,
+    ) -> Result<Lowered, String> {
         let mut args = Vec::new();
         let mut call = Vec::new();
         let mut stub_args = Vec::new();
+        // A fixed-size-array parameter makes the whole call fallible: the
+        // length check happens at the boundary, not in `blam-tags`.
+        let mut args_fallible = false;
         for input in inputs {
             let raw_name = input[0].as_str().ok_or("unnamed arg")?;
             // A Rust param name may be a Python keyword (e.g. `from`), which is a
@@ -977,26 +939,33 @@ impl<'a> Emitter<'a> {
             // uncallable kwarg. Rename it consistently on the Python-facing side.
             let aname = sanitize_py_ident(raw_name);
             let mapped = self
-                .map_type_in(&input[1], &placeholder, &locals)
+                .map_type_in(&input[1], target, locals)
                 .ok_or_else(|| format!("parameter `{raw_name}` has no Python mapping"))?;
             if !self.param_passable(&mapped) {
                 return Err(format!("parameter `{raw_name}` holds a type that cannot be cloned, so Python cannot pass it"));
             }
+            args_fallible |= mapped.needs_try();
             args.push(format!("{aname}: {}", mapped.rust_sig()));
             call.push(mapped.to_native(&aname));
             stub_args.push(format!("{aname}: {}", mapped.py_param_type()));
         }
 
-        let raw_out = &sig["output"];
+        // A `Result` return raises in Python: the error half selects an
+        // exception type and never reaches the caller as a value.
+        let mut exception_class = None;
         let (out_owned, exception) = match split_result(raw_out) {
-            Some((ok, err)) => (ok, Some(self.exception_for(&err))),
+            Some((ok, err)) => {
+                let (path, class) = Self::exception_for(&err);
+                exception_class = class;
+                (ok, Some(path))
+            }
             None => (raw_out.clone(), None),
         };
         let (mapped_out, clone_out) = if out_owned.is_null() {
             (None, false)
         } else {
             let mapped = self
-                .map_type_in(&out_owned, &placeholder, &locals)
+                .map_type_in(&out_owned, target, locals)
                 .ok_or("return type has no Python mapping")?;
             let (mapped, clone) = self.returnable(mapped)?;
             (Some(mapped), clone)
@@ -1005,22 +974,44 @@ impl<'a> Emitter<'a> {
             None => ("()".to_string(), "None".to_string()),
             Some(m) => (m.rust_sig(), m.py_type()),
         };
+        Ok(Lowered {
+            args,
+            call,
+            stub_args,
+            args_fallible,
+            exception,
+            exception_class,
+            mapped_out,
+            clone_out,
+            ret_sig,
+            ret_py,
+        })
+    }
+
+    /// Emit one free function: its code, its stub, and the generated
+    /// exception class it raises, if any.
+    fn emit_function(
+        &self,
+        item: &Value,
+        name: &str,
+        rust_path: &str,
+    ) -> Result<(String, String, Option<String>), String> {
+        let func = &item["inner"]["function"];
+        let locals = generic_locals(func)?;
+        let py_name = sanitize_py_ident(name);
+
+        // `Self` cannot occur in a free function, so the placeholder target
+        // it resolves against is never consulted.
+        let placeholder = Target::default();
+
+        let sig = &func["sig"];
+        let inputs = sig["inputs"].as_array().ok_or("no inputs")?;
+        let Lowered { args, call, stub_args, args_fallible, exception, exception_class, mapped_out, clone_out, ret_sig, ret_py } =
+            self.lower_signature(inputs.iter(), &sig["output"], &placeholder, &locals)?;
 
         let inner_call = format!("{rust_path}({})", call.join(", "));
-        let call_expr = match &exception {
-            None => inner_call,
-            Some(exc) => format!("{inner_call}.map_err(|e| {exc}::new_err(e.to_string()))?"),
-        };
-        let call_expr = if clone_out { format!("{call_expr}.clone()") } else { call_expr };
-        let body = match &mapped_out {
-            None => call_expr,
-            Some(m) => m.wrap_native(&call_expr),
-        };
-        let fallible = exception.is_some()
-            || inputs
-                .iter()
-                .filter_map(|i| self.map_type_in(&i[1], &placeholder, &locals))
-                .any(|m| m.needs_try());
+        let body = call_body(inner_call, exception.as_deref(), clone_out, mapped_out.as_ref());
+        let fallible = exception.is_some() || args_fallible;
 
         let docs = Crate::docs(item).unwrap_or("");
         let mut rs = String::new();
@@ -1046,14 +1037,16 @@ impl<'a> Emitter<'a> {
             stub_args.join(", "),
             stub_body(&self.py_doc(docs), "    ")
         );
-        Ok((rs, pyi))
+        Ok((rs, pyi, exception_class))
     }
 
-    /// Emit one wrapper class.
+    /// Emit one wrapper class. The generated exception classes its methods
+    /// raise are added to `exceptions`.
     fn emit_type(
         &self,
         target: &Target,
         impls: &HashMap<String, Vec<&Value>>,
+        exceptions: &mut BTreeSet<String>,
     ) -> (String, String, Vec<(String, String)>) {
         let mut rs = String::new();
         let mut pyi = String::new();
@@ -1251,7 +1244,7 @@ impl<'a> Emitter<'a> {
                     );
                 }
                 ctor_args.push(format!("{py_field}: {sig}"));
-                ctor_init.push(format!("{fname}: {}", mapped.to_native(&py_field)));
+                ctor_init.push((fname.clone(), mapped.to_native(&py_field)));
                 newargs.push((sig.clone(), mapped.wrap_native(&access)));
             } else {
                 all_fields_exposed = false;
@@ -1296,14 +1289,17 @@ impl<'a> Emitter<'a> {
             let body = if is_tuple {
                 format!(
                     "{expr_path}({})",
+                    ctor_init.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join(", ")
+                )
+            } else {
+                format!(
+                    "{expr_path} {{ {} }}",
                     ctor_init
                         .iter()
-                        .map(|s| s.split_once(": ").unwrap().1.to_string())
+                        .map(|(name, value)| format!("{name}: {value}"))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
-            } else {
-                format!("{expr_path} {{ {} }}", ctor_init.join(", "))
             };
             if ctor_fallible {
                 let _ = writeln!(
@@ -1388,9 +1384,10 @@ impl<'a> Emitter<'a> {
             }
             for f in impl_members(self.krate, inner, "function") {
                 match self.emit_method(f, target, &expr_path, !ctor_args.is_empty(), &field_names) {
-                    Ok((code, stub)) => {
+                    Ok((code, stub, exception)) => {
                         rs.push_str(&code);
                         pyi.push_str(&stub);
+                        exceptions.extend(exception);
                     }
                     Err(why) => skips.push((
                         format!("{}::{}", target.py_name, Crate::name(f).unwrap_or("?")),
@@ -1401,12 +1398,11 @@ impl<'a> Emitter<'a> {
         }
 
         // ---- operator overloads ----
-        let (ops_rs, ops_pyi) = self.emit_operators(target, impls, &path);
+        let (ops_rs, ops_pyi, ops_skips) = self.emit_operators(target, impls);
         rs.push_str(&ops_rs);
         pyi.push_str(&ops_pyi);
+        skips.extend(ops_skips);
 
-        // `Debug` is near-universal in this crate and gives Python a
-        // faithful repr for free.
         // `Debug` makes a faithful repr for a small value type, but for a
         // large owned one it dumps the entire structure — `TagFile`'s Debug
         // output is tens of kilobytes, which is unusable at a REPL. Value
@@ -1472,7 +1468,8 @@ impl<'a> Emitter<'a> {
         (rs, pyi, skips)
     }
 
-    /// Emit a single inherent method, or explain why it cannot be bound.
+    /// Emit a single inherent method (its code, its stub, and the generated
+    /// exception class it raises, if any), or explain why it cannot be bound.
     fn emit_method(
         &self,
         f: &Value,
@@ -1480,7 +1477,7 @@ impl<'a> Emitter<'a> {
         expr_path: &str,
         has_ctor: bool,
         field_names: &BTreeSet<String>,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, String, Option<String>), String> {
         let name = Crate::name(f).ok_or("unnamed")?;
         let func = &f["inner"]["function"];
 
@@ -1515,46 +1512,8 @@ impl<'a> Emitter<'a> {
             return Err("assoc fn `new` collides with the field-derived constructor".into());
         }
 
-        let mut args = Vec::new();
-        let mut call = Vec::new();
-        let mut stub_args = Vec::new();
-        for input in inputs.iter().skip(if takes_self { 1 } else { 0 }) {
-            let raw_name = input[0].as_str().ok_or("unnamed arg")?;
-            // Same keyword rename as for free functions (`from` → `from_`).
-            let aname = sanitize_py_ident(raw_name);
-            let mapped = self
-                .map_type_in(&input[1], target, &locals)
-                .ok_or_else(|| format!("parameter `{raw_name}` has no Python mapping"))?;
-            if !self.param_passable(&mapped) {
-                return Err(format!("parameter `{raw_name}` holds a type that cannot be cloned, so Python cannot pass it"));
-            }
-            args.push(format!("{aname}: {}", mapped.rust_sig()));
-            call.push(mapped.to_native(&aname));
-            stub_args.push(format!("{aname}: {}", mapped.py_param_type()));
-        }
-
-        // A `Result` return becomes a raising Python method: the error half
-        // selects an exception type and never reaches the caller as a value.
-        let raw_out = &sig["output"];
-        let (out_owned, exception) = match split_result(raw_out) {
-            Some((ok, err)) => (ok, Some(self.exception_for(&err))),
-            None => (raw_out.clone(), None),
-        };
-        let out = &out_owned;
-
-        let (mapped_out, clone_out) = if out.is_null() {
-            (None, false)
-        } else {
-            let mapped = self
-                .map_type_in(out, target, &locals)
-                .ok_or("return type has no Python mapping")?;
-            let (mapped, clone) = self.returnable(mapped)?;
-            (Some(mapped), clone)
-        };
-        let (ret_sig, ret_py) = match &mapped_out {
-            None => ("()".to_string(), "None".to_string()),
-            Some(m) => (m.rust_sig(), m.py_type()),
-        };
+        let Lowered { args, call, stub_args, args_fallible, exception, exception_class, mapped_out, clone_out, ret_sig, ret_py } =
+            self.lower_signature(inputs.iter().skip(if takes_self { 1 } else { 0 }), &sig["output"], target, &locals)?;
         let inner_call = if !takes_self {
             format!("{expr_path}::{name}({})", call.join(", "))
         } else if target.is_enum {
@@ -1565,17 +1524,7 @@ impl<'a> Emitter<'a> {
             format!("self.0.{name}({})", call.join(", "))
         };
 
-        let call_expr = match &exception {
-            None => inner_call,
-            Some(exc) => {
-                format!("{inner_call}.map_err(|e| {exc}::new_err(e.to_string()))?")
-            }
-        };
-        let call_expr = if clone_out { format!("{call_expr}.clone()") } else { call_expr };
-        let body = match &mapped_out {
-            None => call_expr,
-            Some(m) => m.wrap_native(&call_expr),
-        };
+        let body = call_body(inner_call, exception.as_deref(), clone_out, mapped_out.as_ref());
 
         let docs = Crate::docs(f).unwrap_or("");
         let mut rs = String::new();
@@ -1605,12 +1554,7 @@ impl<'a> Emitter<'a> {
         }
         // A fixed-size-array parameter makes the whole call fallible: the
         // length check happens at the boundary, not in `blam-tags`.
-        let fallible = exception.is_some()
-            || inputs
-                .iter()
-                .skip(if takes_self { 1 } else { 0 })
-                .filter_map(|i| self.map_type_in(&i[1], target, &locals))
-                .any(|m| m.needs_try());
+        let fallible = exception.is_some() || args_fallible;
         if fallible {
             let _ = writeln!(
                 rs,
@@ -1630,19 +1574,21 @@ impl<'a> Emitter<'a> {
             "{decorator}    def {py_name}({stub_self}) -> {ret_py}:{}\n",
             stub_body(&self.py_doc(docs), "        ")
         );
-        Ok((rs, pyi))
+        Ok((rs, pyi, exception_class))
     }
 
     /// Emit operator dunders. Rust allows several impls of one operator on a
     /// type (differing in RHS); Python permits only one method, so multiple
     /// impls collapse into a single dunder that dispatches on argument type.
+    /// Returns the code, the stubs, and the operator impls that could not be
+    /// bound, each with the reason, for the coverage report.
     fn emit_operators(
         &self,
         target: &Target,
         impls: &HashMap<String, Vec<&Value>>,
-        path: &str,
-    ) -> (String, String) {
-        let mut by_dunder: BTreeMap<&str, Vec<(Mapped, Mapped, &str)>> = BTreeMap::new();
+    ) -> (String, String, Vec<(String, String)>) {
+        let mut by_dunder: BTreeMap<&str, (&str, Vec<(Mapped, Mapped)>)> = BTreeMap::new();
+        let mut skips = Vec::new();
 
         for imp in impls.get(&target.id).into_iter().flatten() {
             let inner = &imp["inner"]["impl"];
@@ -1650,8 +1596,10 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let Some(tr) = impl_trait_name(inner) else { continue };
-            let Some((_, _, dunder)) = OPS.iter().find(|(t, _, _)| *t == tr) else { continue };
+            let Some(&(_, dunder, sym)) = OPS.iter().find(|(t, _, _)| *t == tr) else { continue };
+            let skipped = format!("{}::{dunder}", target.py_name);
             let Some(f) = impl_members(self.krate, inner, "function").into_iter().next() else {
+                skips.push((skipped, format!("`{tr}` impl has no function member")));
                 continue;
             };
             let sig = &f["inner"]["function"]["sig"];
@@ -1664,33 +1612,30 @@ impl<'a> Emitter<'a> {
                 .find(|a| Crate::name(a) == Some("Output"))
                 .and_then(|a| a["inner"]["assoc_type"].get("type").cloned())
                 .unwrap_or(Value::Null);
-            let Some(ret) = self.map_type(&out, target) else { continue };
+            let Some(ret) = self.map_type(&out, target) else {
+                skips.push((skipped, "operator Output has no Python mapping".into()));
+                continue;
+            };
 
             let rhs = match inputs.get(1) {
-                None => None, // unary (Neg)
+                None => Mapped::Prim("()".into()), // unary (Neg)
                 Some(i) => match self.map_type(&i[1], target) {
-                    Some(m) => Some(m),
-                    None => continue,
+                    Some(m) => m,
+                    None => {
+                        skips.push((skipped, "operator RHS has no Python mapping".into()));
+                        continue;
+                    }
                 },
             };
-            let op_sym = OPS.iter().find(|(t, _, _)| *t == tr).map(|(_, s, _)| *s).unwrap();
-            match rhs {
-                Some(r) => by_dunder.entry(dunder).or_default().push((r, ret, op_sym)),
-                None => by_dunder.entry(dunder).or_default().push((
-                    Mapped::Prim("()".into()),
-                    ret,
-                    op_sym,
-                )),
-            }
+            by_dunder.entry(dunder).or_insert_with(|| (sym, Vec::new())).1.push((rhs, ret));
         }
 
         let mut rs = String::new();
         let mut pyi = String::new();
-        let _ = path;
 
-        for (dunder, mut variants) in by_dunder {
+        for (dunder, (sym, mut variants)) in by_dunder {
             if dunder == "__neg__" {
-                let (_, ret, _) = &variants[0];
+                let (_, ret) = &variants[0];
                 let _ = writeln!(
                     rs,
                     "    fn __neg__(&self) -> {} {{ {} }}",
@@ -1700,15 +1645,8 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(pyi, "    def __neg__(self) -> {}: ...", ret.py_type());
                 continue;
             }
-            let sym = match dunder {
-                "__add__" => "+",
-                "__sub__" => "-",
-                "__mul__" => "*",
-                "__truediv__" => "/",
-                _ => continue,
-            };
             if variants.len() == 1 {
-                let (rhs, ret, _) = &variants[0];
+                let (rhs, ret) = &variants[0];
                 let _ = writeln!(
                     rs,
                     "    fn {dunder}(&self, rhs: {}) -> {} {{ {} }}",
@@ -1724,13 +1662,13 @@ impl<'a> Emitter<'a> {
                 );
             } else {
                 // Deterministic order so regeneration produces no diff.
-                variants.sort_by_key(|(r, _, _)| r.rust_sig());
+                variants.sort_by_key(|(r, _)| r.rust_sig());
                 let _ = writeln!(
                     rs,
                     "    fn {dunder}<'py>(&self, rhs: &Bound<'py, PyAny>) \
                      -> PyResult<Bound<'py, PyAny>> {{"
                 );
-                for (rhs, ret, _) in &variants {
+                for (rhs, ret) in &variants {
                     let _ = writeln!(
                         rs,
                         "        if let Ok(v) = rhs.extract::<{}>() {{",
@@ -1753,14 +1691,14 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(rs, "    }}");
                 let union = variants
                     .iter()
-                    .map(|(r, _, _)| r.py_param_type())
+                    .map(|(r, _)| r.py_param_type())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect::<Vec<_>>()
                     .join(" | ");
                 let rets = variants
                     .iter()
-                    .map(|(_, r, _)| r.py_type())
+                    .map(|(_, r)| r.py_type())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect::<Vec<_>>()
@@ -1768,7 +1706,7 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(pyi, "    def {dunder}(self, rhs: {union}) -> {rets}: ...");
             }
         }
-        (rs, pyi)
+        (rs, pyi, skips)
     }
 
     /// The coverage report — what was bound, what was not, and why.
@@ -2053,7 +1991,6 @@ fn first_type_arg(rp: &Value) -> Option<Value> {
         .find_map(|a| a.get("type").cloned())
 }
 
-/// Preamble shared by both generated files.
 /// Make a Rust parameter name safe to use as a Python identifier. Names that
 /// are Python keywords (but valid Rust identifiers, e.g. `from`) get a trailing
 /// underscore so the emitted `.pyi` parses and pyo3 exposes a callable kwarg.
@@ -2071,6 +2008,67 @@ fn sanitize_py_ident(name: &str) -> String {
     }
 }
 
+/// A function signature lowered for binding: see `Emitter::lower_signature`.
+struct Lowered {
+    /// The wrapper's Rust parameters (`name: Type`).
+    args: Vec<String>,
+    /// The arguments converted to the engine's types, for the call.
+    call: Vec<String>,
+    /// The stub's parameters (`name: annotation`).
+    stub_args: Vec<String>,
+    /// `true` if converting some argument can fail.
+    args_fallible: bool,
+    /// The exception a `Result` return's error maps to (its Rust path).
+    exception: Option<String>,
+    /// The generated exception class that exception needs, if any.
+    exception_class: Option<String>,
+    /// The mapped return type, `None` for `()`.
+    mapped_out: Option<Mapped>,
+    /// `true` if the returned value has to be cloned out of a borrow.
+    clone_out: bool,
+    /// The wrapper's Rust return type.
+    ret_sig: String,
+    /// The stub's return annotation.
+    ret_py: String,
+}
+
+/// The body of a wrapper around `inner_call`: errors mapped to `exception`,
+/// a borrowed result cloned, and the value wrapped for Python.
+fn call_body(inner_call: String, exception: Option<&str>, clone_out: bool, mapped_out: Option<&Mapped>) -> String {
+    let call_expr = match exception {
+        None => inner_call,
+        Some(exc) => format!("{inner_call}.map_err(|e| {exc}::new_err(e.to_string()))?"),
+    };
+    let call_expr = if clone_out { format!("{call_expr}.clone()") } else { call_expr };
+    match mapped_out {
+        None => call_expr,
+        Some(m) => m.wrap_native(&call_expr),
+    }
+}
+
+/// The crate-qualified Rust path of the item `id`, with the rustdoc crate
+/// name replaced by `krate_name` (the name the bindings import it as).
+fn qualified_path(krate: &Crate, krate_name: &str, id: &str) -> String {
+    krate
+        .paths
+        .get(id)
+        .and_then(|p| p.get("path"))
+        .and_then(Value::as_array)
+        .map(|segs| {
+            let mut parts: Vec<String> = segs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if let Some(first) = parts.first_mut() {
+                krate_name.clone_into(first);
+            }
+            parts.join("::")
+        })
+        .unwrap_or_default()
+}
+
+/// Preamble shared by both generated files.
 fn header(rs: &mut String, pyi: &mut String, module: &str) {
     let banner = "// @generated by blam-tags-bindgen. DO NOT EDIT.\n\
                   // Regenerate with `cargo run -p blam-tags-bindgen`.\n";
