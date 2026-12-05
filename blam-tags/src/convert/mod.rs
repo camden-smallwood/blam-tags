@@ -29,6 +29,8 @@ mod analyze;
 pub use analyze::*;
 mod materials;
 use materials::*;
+mod material_parameters;
+use material_parameters::*;
 mod safety;
 use safety::*;
 mod templates;

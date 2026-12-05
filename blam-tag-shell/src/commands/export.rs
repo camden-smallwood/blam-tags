@@ -19,7 +19,6 @@ use anyhow::{Context, Result};
 use blam_tags::{TagBlock, TagField, TagFieldData};
 
 use crate::context::CliContext;
-use crate::format::write_tag_reference;
 use crate::walk::{walk, FieldVisitor, VisitControl};
 
 pub fn run(ctx: &mut CliContext, subtree: Option<&str>, output: Option<&str>) -> Result<()> {
@@ -140,7 +139,7 @@ impl<'a> FieldVisitor for ExportVisitor<'a> {
 
 /// Render a `TagFieldData` as a string the shell's `set` command will
 /// accept, or `None` if the type isn't CLI-settable. `ctx` provides
-/// the [`crate::tag_index::TagIndex`] used to resolve tag-reference
+/// the [`blam_tags::text::TagNameIndex`] used to resolve tag-reference
 /// group tags to friendly group-name suffixes.
 fn export_value(ctx: &CliContext, v: &TagFieldData) -> Option<String> {
     match v {
@@ -152,7 +151,7 @@ fn export_value(ctx: &CliContext, v: &TagFieldData) -> Option<String> {
         TagFieldData::WordInteger(x) => Some(x.to_string()),
         TagFieldData::DwordInteger(x) => Some(x.to_string()),
         TagFieldData::QwordInteger(x) => Some(x.to_string()),
-        TagFieldData::Tag(x) => Some(crate::parse::format_tag_value(*x)),
+        TagFieldData::Tag(x) => Some(format_tag_value(*x)),
 
         TagFieldData::Angle(x)
         | TagFieldData::Real(x)
@@ -186,15 +185,27 @@ fn export_value(ctx: &CliContext, v: &TagFieldData) -> Option<String> {
 
         TagFieldData::TagReference(r) => Some(match &r.group_tag_and_name {
             None => "none".into(),
-            Some(_) => {
-                let mut s = String::new();
-                write_tag_reference(ctx, &mut s, r);
-                s
-            }
+            Some(_) => ctx.format_reference(r),
         }),
 
         // Anything else isn't round-trippable via `set`.
         _ => None,
+    }
+}
+
+/// Text for a `tag`-typed field that [`blam_tags::text::parse_tag_value`]
+/// reads back to the same value. Four printable characters (trailing spaces
+/// trimmed, as the group-tag form pads them back) are written as the tag;
+/// anything else, such as zero, NONE or bytes that are not ASCII, as `0x`
+/// and eight hex digits, since the name form would read back as spaces or
+/// not at all.
+fn format_tag_value(tag: u32) -> String {
+    let name = blam_tags::format_group_tag(tag);
+    let printable = !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+    if printable && !name.starts_with(' ') && blam_tags::parse_group_tag(&name) == Some(tag) {
+        name
+    } else {
+        format!("0x{tag:08X}")
     }
 }
 
@@ -251,5 +262,14 @@ mod tests {
         ] {
             assert_eq!(export_value(&ctx, &value).as_deref(), Some(text));
         }
+    }
+
+    #[test]
+    fn a_tag_value_reads_back_from_its_own_text() {
+        for tag in [0, 0xFFFF_FFFF, 0x2020_2020, u32::from_be_bytes(*b"bipd"), u32::from_be_bytes(*b"mo  "), 0x0102_0304] {
+            assert_eq!(blam_tags::text::parse_tag_value(&format_tag_value(tag)), Some(tag), "{tag:#010X}");
+        }
+        assert_eq!(format_tag_value(0), "0x00000000", "zero is not written as an empty name");
+        assert_eq!(format_tag_value(u32::from_be_bytes(*b"bipd")), "bipd");
     }
 }

@@ -27,7 +27,6 @@ use blam_tags::{TagField, TagFieldData, TagFile};
 use serde_json::{json, Value};
 
 use crate::context::CliContext;
-use crate::format::format_value;
 use crate::walk::{walk, FieldVisitor};
 
 pub fn run(
@@ -99,7 +98,7 @@ impl FieldVisitor for CollectVisitor<'_> {
 /// so two different blobs of one size would read as identical; its content
 /// hash goes in too.
 fn comparable(ctx: &CliContext, value: &TagFieldData) -> String {
-    let shown = format_value(ctx, value, false);
+    let shown = ctx.format_value(value, false);
     match value {
         TagFieldData::Data(bytes) | TagFieldData::Custom(bytes) => format!("{shown} fnv1a {:016x}", fnv1a(bytes)),
         _ => shown,

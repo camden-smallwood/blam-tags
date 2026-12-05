@@ -268,7 +268,7 @@ fn extra_bits(value: u64, names: &[(u32, String)]) -> Option<u64> {
 /// checked. Names compare ignoring case, as the Windows tools do.
 fn check_references_on_disk(
     tag: &blam_tags::TagFile,
-    tag_index: &crate::tag_index::TagIndex,
+    tag_index: &blam_tags::text::TagNameIndex,
     tags_root: &Path,
     findings: &mut Vec<Finding>,
 ) {

@@ -125,6 +125,38 @@ pub fn analyze_conversion_with_templates(
     )
 }
 
+/// What kind of conversion a source and pair make, decided before anything
+/// is read from the definitions.
+#[derive(Clone, Copy)]
+struct PairKind {
+    /// A big-endian source into its own profile: the same engine's build tag
+    /// turned round.
+    byte_order_upgrade: bool,
+    /// The source's carried blobs need byte-swapping.
+    big_endian_source: bool,
+}
+
+/// The source and target groups, their schemas and the catalog, resolved from
+/// the definitions.
+struct ResolvedGroups<'g> {
+    source_group_name: &'g str,
+    mapping_catalog: &'static ConversionMappingCatalog,
+    target_group_tag: u32,
+    target_group_name: String,
+    schema_path: PathBuf,
+    source_field_aliases: std::sync::Arc<SchemaFieldAliases>,
+    target_field_aliases: std::sync::Arc<SchemaFieldAliases>,
+}
+
+/// The tag a conversion writes into, before the walk fills it.
+struct StartingTarget {
+    tag: TagFile,
+    /// The kit tag it was borrowed from, if it was.
+    template: Option<PathBuf>,
+    /// Built from the schema with no kit tag to supply a template body.
+    built_without_a_template_body: bool,
+}
+
 pub(super) fn analyze_conversion_inner(
     source: &TagFile,
     source_game: &str,
@@ -133,6 +165,89 @@ pub(super) fn analyze_conversion_inner(
     native_templates: Option<&NativeTemplateIndex>,
     options: &ConversionOptions,
 ) -> Result<TagConversionDraft, String> {
+    let kind = classify_pair(source, source_game, target_game)?;
+    let source_groups = GameTagIndex::load_cached(definitions_root, source_game)?;
+    let target_groups = GameTagIndex::load_cached(definitions_root, target_game)?;
+    let groups = resolve_groups(source, &source_groups, &target_groups, definitions_root, source_game, target_game)?;
+    let native_target = native_templates
+        .map(|templates| {
+            find_native_target_template(
+                templates,
+                groups.target_group_tag,
+                target_game,
+                Some(&groups.target_field_aliases),
+                definitions_root,
+                &groups.schema_path,
+            )
+        })
+        .transpose()?
+        .flatten();
+    refuse_catalog_incompatibilities(&groups, native_target.is_some(), kind, source_game, target_game)?;
+    let start = start_target(&groups, native_target, kind, options, target_game)?;
+    let StartingTarget { tag: mut target, template: target_template, built_without_a_template_body } = start;
+    apply_editing_kit_mcc_header(&mut target, target_game)?;
+    let template_option_counts =
+        template_option_counts(target_template.as_ref(), target_game, definitions_root, groups.target_group_tag);
+
+    let mut context = ConversionContext {
+        source_groups: &source_groups,
+        target_groups: &target_groups,
+        source_field_aliases: &groups.source_field_aliases,
+        target_field_aliases: &groups.target_field_aliases,
+        mapping_catalog: groups.mapping_catalog,
+        definitions_root,
+        native_templates,
+        source_game,
+        target_game,
+        group_name: groups.source_group_name,
+        report: TagConversionReport::default(),
+        companion_tags: Vec::new(),
+        fatal_error: None,
+        root_matches: 0,
+        wire_identical: HashMap::new(),
+        match_plans: HashMap::new(),
+        payloads_left_behind: Vec::new(),
+        resources_left_behind: Vec::new(),
+        trace_field: options.trace_field.as_deref(),
+    };
+    report_target_layout(
+        &mut context,
+        &groups.target_group_name,
+        kind,
+        built_without_a_template_body,
+        target_template.as_deref(),
+    );
+    walk_source(source, &mut target, &groups, &mut context)?;
+    check_root_matched(source, &target, &context, groups.source_group_name)?;
+
+    let gate = PassGate { byte_order_upgrade: kind.byte_order_upgrade, big_endian_source: kind.big_endian_source };
+    run_passes(
+        gate,
+        &mut PassCx {
+            source,
+            target: &mut target,
+            context: &mut context,
+            template_option_counts: &template_option_counts,
+            policy: options.loss,
+        },
+    )?;
+
+    let target_group_name = groups.target_group_name;
+    let target_extension = target_group_name.clone();
+    Ok(TagConversionDraft {
+        tag: target,
+        companion_tags: context.companion_tags,
+        report: context.report,
+        target_group_name,
+        target_extension,
+        native_layout_template: target_template,
+        route: Vec::new(),
+    })
+}
+
+/// Whether `source` may go from `source_game` to `target_game` at all, and as
+/// what kind of conversion.
+fn classify_pair(source: &TagFile, source_game: &str, target_game: &str) -> Result<PairKind, String> {
     // Byte order is not a barrier in either container. Reading dispatches on
     // `TagFile::endian` all the way down (see `crate::fields`), and the target is
     // little-endian from birth — it is either built by `TagFile::new`, which
@@ -167,9 +282,19 @@ pub(super) fn analyze_conversion_inner(
     if !byte_order_upgrade && !conversion_pair_supported(source_game, target_game) {
         return Err(unsupported_pair_message(source_game, target_game));
     }
+    Ok(PairKind { byte_order_upgrade, big_endian_source })
+}
 
-    let source_groups = GameTagIndex::load_cached(definitions_root, source_game)?;
-    let target_groups = GameTagIndex::load_cached(definitions_root, target_game)?;
+/// The source's group in `source_game`, the group it becomes in `target_game`,
+/// and both groups' schemas.
+fn resolve_groups<'g>(
+    source: &TagFile,
+    source_groups: &'g GameTagIndex,
+    target_groups: &GameTagIndex,
+    definitions_root: &Path,
+    source_game: &str,
+    target_game: &str,
+) -> Result<ResolvedGroups<'g>, String> {
     let source_group_name = source_groups
         .by_tag
         .get(&source.group().tag)
@@ -183,7 +308,7 @@ pub(super) fn analyze_conversion_inner(
     let mapping_catalog = ConversionMappingCatalog::load()?;
     let (target_group_tag, target_group_name) = resolve_target_group(
         source_group_name,
-        &target_groups,
+        target_groups,
         mapping_catalog,
         source_game,
         target_game,
@@ -197,28 +322,37 @@ pub(super) fn analyze_conversion_inner(
         .join(format!("{target_group_name}.json"));
     let source_field_aliases = SchemaFieldAliases::load_cached(&source_schema_path)?;
     let target_field_aliases = SchemaFieldAliases::load_cached(&schema_path)?;
-    let native_target = native_templates
-        .map(|templates| {
-            find_native_target_template(
-                templates,
-                target_group_tag,
-                target_game,
-                Some(&target_field_aliases),
-                definitions_root,
-                &schema_path,
-            )
-        })
-        .transpose()?
-        .flatten();
+    Ok(ResolvedGroups {
+        source_group_name,
+        mapping_catalog,
+        target_group_tag,
+        target_group_name,
+        schema_path,
+        source_field_aliases,
+        target_field_aliases,
+    })
+}
+
+/// The catalog's refusals: a target schema that cannot be built safely, and
+/// group layouts it marks incompatible between the two engines.
+fn refuse_catalog_incompatibilities(
+    groups: &ResolvedGroups<'_>,
+    has_native_target: bool,
+    kind: PairKind,
+    source_game: &str,
+    target_game: &str,
+) -> Result<(), String> {
+    let ResolvedGroups { source_group_name, mapping_catalog, target_group_name, .. } = groups;
+    let byte_order_upgrade = kind.byte_order_upgrade;
     // An unusable schema is one this conversion would have to build, which is
     // the target's, so the rule is looked up under the target game and the
     // target's group name: a renamed class (`contrail` -> `contrail_system`)
     // otherwise never met its reviewed rule and fell through to the schema
     // build. The source schema is not built here; the source tag is already
     // read.
-    if let Some(reason) = mapping_catalog.unusable_schema_reason(&target_group_name, target_game) {
+    if let Some(reason) = mapping_catalog.unusable_schema_reason(target_group_name, target_game) {
         let native_layout_avoids_schema_construction =
-            native_target.is_some() && target_group_name.eq_ignore_ascii_case("contrail_system");
+            has_native_target && target_group_name.eq_ignore_ascii_case("contrail_system");
         if !native_layout_avoids_schema_construction {
             return Err(format!(
                 "{target_game} {target_group_name} schema cannot be converted safely: {reason}"
@@ -235,13 +369,27 @@ pub(super) fn analyze_conversion_inner(
         .filter(|_| !byte_order_upgrade)
     {
         let native_contrail_layout =
-            native_target.is_some() && source_group_name.eq_ignore_ascii_case("contrail_system");
+            has_native_target && source_group_name.eq_ignore_ascii_case("contrail_system");
         if !native_contrail_layout {
             return Err(format!(
                 "{source_game} and {target_game} {source_group_name} layouts are explicitly incompatible: {reason}"
             ));
         }
     }
+    Ok(())
+}
+
+/// The tag the walk fills: a kit template, or one built from the target's
+/// definitions, by the rules below.
+fn start_target(
+    groups: &ResolvedGroups<'_>,
+    native_target: Option<(TagFile, PathBuf)>,
+    kind: PairKind,
+    options: &ConversionOptions,
+    target_game: &str,
+) -> Result<StartingTarget, String> {
+    let ResolvedGroups { target_group_name, schema_path, .. } = groups;
+    let byte_order_upgrade = kind.byte_order_upgrade;
     // A tag built from the target game's own definitions, which is where a
     // conversion should start: the fields are then filled from the source and
     // nothing else is carried. `None` when the definitions cannot produce one —
@@ -270,7 +418,7 @@ pub(super) fn analyze_conversion_inner(
         // classic target has to start from a tag the kit authored.
         None
     } else if native_target.is_none() || prefer_definitions {
-        build_target_from_definitions(&schema_path, false)
+        build_target_from_definitions(schema_path, false)
     } else {
         None
     };
@@ -307,14 +455,14 @@ pub(super) fn analyze_conversion_inner(
     //
     // The kit already ships its DX9 build of the same shaders, so refusing
     // leaves the right thing in place rather than losing anything.
-    if byte_order_upgrade && is_compiled_shader_group(&target_group_name) {
+    if byte_order_upgrade && is_compiled_shader_group(target_group_name) {
         return Err(format!(
             "a {target_group_name} holds compiled Xbox 360 shader microcode, and this engine \
              runs DX9 bytecode -- no byte order relates them, and {target_game} already ships \
              its own build of these shaders. Nothing was written."
         ));
     }
-    let (mut target, target_template) = match (from_definitions, native_target) {
+    let (target, target_template) = match (from_definitions, native_target) {
         (Some(target), None) => (target, None),
         // Never for a byte-order upgrade: the schema-built start is the tag the
         // refusal above exists to prevent, whatever the options ask for.
@@ -339,7 +487,7 @@ pub(super) fn analyze_conversion_inner(
         // "this loses the render method, do you still want it?" — into 375 dead
         // rows in a folder report, which is worse for a user with an empty kit
         // than the honest partial result they asked for.
-        (None, None) => match build_target_from_definitions(&schema_path, true) {
+        (None, None) => match build_target_from_definitions(schema_path, true) {
             Some(target) => {
                 built_without_a_template_body = true;
                 (target, None)
@@ -353,13 +501,21 @@ pub(super) fn analyze_conversion_inner(
             }
         },
     };
-    apply_editing_kit_mcc_header(&mut target, target_game)?;
+    Ok(StartingTarget { tag: target, template: target_template, built_without_a_template_body })
+}
+
+/// How many render-method options each slot of the kit template had.
+fn template_option_counts(
+    template: Option<&PathBuf>,
+    target_game: &str,
+    definitions_root: &Path,
+    target_group_tag: u32,
+) -> HashMap<String, usize> {
     // From the template as the kit wrote it, not from `target`: the reset clears
     // every block on the way to a blank starting point, so by now the count is
     // gone. One extra read of a tag already on disk, and only when a native
     // template was used at all.
-    let template_option_counts = target_template
-        .as_ref()
+    template
         .and_then(|path| {
             read_tag_for_conversion(
                 path,
@@ -370,29 +526,20 @@ pub(super) fn analyze_conversion_inner(
             .ok()
         })
         .map(|template| render_method_option_counts(&template))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    let mut context = ConversionContext {
-        source_groups: &source_groups,
-        target_groups: &target_groups,
-        source_field_aliases: &source_field_aliases,
-        target_field_aliases: &target_field_aliases,
-        mapping_catalog,
-        definitions_root,
-        native_templates,
-        source_game,
-        target_game,
-        group_name: source_group_name,
-        report: TagConversionReport::default(),
-        companion_tags: Vec::new(),
-        fatal_error: None,
-        root_matches: 0,
-        wire_identical: HashMap::new(),
-        match_plans: HashMap::new(),
-        payloads_left_behind: Vec::new(),
-        resources_left_behind: Vec::new(),
-        trace_field: options.trace_field.as_deref(),
-    };
+/// The warnings that say where the target's layout came from, and that a
+/// compiled-geometry group should be reimported instead.
+fn report_target_layout(
+    context: &mut ConversionContext<'_>,
+    target_group_name: &str,
+    kind: PairKind,
+    built_without_a_template_body: bool,
+    target_template: Option<&Path>,
+) {
+    let (source_game, target_game) = (context.source_game, context.target_game);
+    let byte_order_upgrade = kind.byte_order_upgrade;
     // Groups whose substance is compiled geometry, not authored fields.
     //
     // A converted one is structurally valid and the numbers all carry, but the
@@ -414,11 +561,11 @@ pub(super) fn analyze_conversion_inner(
     if !byte_order_upgrade
         && REIMPORT_INSTEAD
             .iter()
-            .any(|group| group.eq_ignore_ascii_case(&target_group_name))
+            .any(|group| group.eq_ignore_ascii_case(target_group_name))
     {
         context.report.issues.push(ConversionIssue {
             kind: ConversionIssueKind::Warning,
-            path: target_group_name.clone(),
+            path: target_group_name.to_owned(),
             message: format!(
                 "{target_group_name} holds geometry compiled by {source_game}'s own importer. \
                  The settings convert, but the meshes, collision and rigid-body data were \
@@ -440,7 +587,7 @@ pub(super) fn analyze_conversion_inner(
             ),
         });
     }
-    if let Some(template_path) = target_template.as_ref() {
+    if let Some(template_path) = target_template {
         context.report.issues.push(ConversionIssue {
             kind: ConversionIssueKind::Warning,
             path: "target layout".to_owned(),
@@ -458,6 +605,18 @@ pub(super) fn analyze_conversion_inner(
             ),
         });
     }
+}
+
+/// The field walk: the source root into the target root, or the reviewed
+/// struct path the catalog maps it to.
+fn walk_source(
+    source: &TagFile,
+    target: &mut TagFile,
+    groups: &ResolvedGroups<'_>,
+    context: &mut ConversionContext<'_>,
+) -> Result<(), String> {
+    let ResolvedGroups { source_group_name, mapping_catalog, target_group_name, .. } = groups;
+    let (source_game, target_game) = (context.source_game, context.target_game);
     if let Some((source_path, target_path)) =
         mapping_catalog.struct_mapping(source_group_name, source_game, target_game)
     {
@@ -475,7 +634,7 @@ pub(super) fn analyze_conversion_inner(
             target.root_mut(),
             target_path,
             source_path,
-            &mut context,
+            context,
         ) {
             context.report.issues.push(ConversionIssue {
                 kind: ConversionIssueKind::Warning,
@@ -484,7 +643,7 @@ pub(super) fn analyze_conversion_inner(
                     "Reviewed reparent target '{target_path}' is absent from this {target_game} {target_group_name} layout; converted root to root instead"
                 ),
             });
-            convert_struct(source.root(), target.root_mut(), "", true, &mut context);
+            convert_struct(source.root(), target.root_mut(), "", true, context);
         } else {
             // Only the struct at `source_path` went across. Every other field of
             // the source root was never visited, so without this its values
@@ -499,15 +658,27 @@ pub(super) fn analyze_conversion_inner(
                     continue;
                 }
                 let path = if key.is_empty() { field.type_name().to_owned() } else { key };
-                record_unmatched_field_values(field, &path, &mut context);
+                record_unmatched_field_values(field, &path, context);
             }
         }
     } else {
-        convert_struct(source.root(), target.root_mut(), "", true, &mut context);
+        convert_struct(source.root(), target.root_mut(), "", true, context);
     }
     if let Some(error) = context.fatal_error.take() {
         return Err(error);
     }
+    Ok(())
+}
+
+/// Refuses a conversion in which nothing matched at the root, unless both roots
+/// are the same empty struct.
+fn check_root_matched(
+    source: &TagFile,
+    target: &TagFile,
+    context: &ConversionContext<'_>,
+    source_group_name: &str,
+) -> Result<(), String> {
+    let (source_game, target_game) = (context.source_game, context.target_game);
     // Nothing matched at the root. Usually that means the two profiles disagree
     // about what this group even is, and writing the template out under the
     // source's name would be worse than refusing.
@@ -536,27 +707,5 @@ pub(super) fn analyze_conversion_inner(
             ));
         }
     }
-
-    let gate = PassGate { byte_order_upgrade, big_endian_source };
-    run_passes(
-        gate,
-        &mut PassCx {
-            source,
-            target: &mut target,
-            context: &mut context,
-            template_option_counts: &template_option_counts,
-            policy: options.loss,
-        },
-    )?;
-
-    let target_extension = target_group_name.clone();
-    Ok(TagConversionDraft {
-        tag: target,
-        companion_tags: context.companion_tags,
-        report: context.report,
-        target_group_name,
-        target_extension,
-        native_layout_template: target_template,
-        route: Vec::new(),
-    })
+    Ok(())
 }

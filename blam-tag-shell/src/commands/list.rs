@@ -7,7 +7,7 @@
 //!
 //! `--group` accepts either form: a 4-byte group tag (`mode`) gets
 //! translated to its long name (`render_model`) via the loaded
-//! [`crate::tag_index::TagIndex`], so existing scripts keep working.
+//! [`blam_tags::text::TagNameIndex`], so existing scripts keep working.
 
 use std::collections::BTreeMap;
 use std::fs::File;

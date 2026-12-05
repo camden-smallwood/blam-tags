@@ -13,8 +13,8 @@
 //! Subcommand handlers live under [`crate::commands`]; each command
 //! file's `//!` documents its semantics in detail. Shared shell
 //! infrastructure lives in [`crate::context`] (session state),
-//! [`crate::format`] (value rendering), [`crate::parse`] (string →
-//! `TagFieldData`), [`crate::walk`] (tree traversal), and
+//! [`blam_tags::text`] (value rendering and string → `TagFieldData`),
+//! [`crate::walk`] (tree traversal), and
 //! [`blam_tags::paths`] (filesystem path helpers).
 
 use anyhow::Result;
@@ -24,11 +24,8 @@ use context::CliContext;
 
 mod commands;
 mod context;
-mod format;
-mod parse;
 mod repl;
 mod suggest;
-mod tag_index;
 mod walk;
 
 #[derive(Parser)]
