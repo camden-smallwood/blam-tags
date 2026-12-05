@@ -1124,6 +1124,24 @@ fn edge_margin(d: &Decoded, si: usize, x: [f32; 3]) -> f32 {
     if nearest == f32::MAX { 0.0 } else { nearest }
 }
 
+/// Tally a ray whose tree answer is a different surface from the true hit
+/// `a`: grazing when the hit lies within [`GRAZE`] of the surface's edge,
+/// otherwise its edge margin raises the worst solid margin. Returns whether
+/// it grazed.
+fn tally_wrong_surface(d: &Decoded, o: [f32; 3], dir: [f32; 3], a: Hit, report: &mut VerifyReport) -> bool {
+    let m = edge_margin(
+        d,
+        a.surface as usize,
+        [o[0] + dir[0] * a.t, o[1] + dir[1] * a.t, o[2] + dir[2] * a.t],
+    );
+    if m < GRAZE {
+        report.wrong_surface_grazing += 1;
+    } else {
+        report.worst_solid_margin = report.worst_solid_margin.max(m);
+    }
+    m < GRAZE
+}
+
 fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for v in &d.vertices {
@@ -1186,19 +1204,7 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                     report.agreed += 1;
                 } else {
                     report.wrong_surface += 1;
-                    let graze = {
-                        let m = edge_margin(
-                            d,
-                            a.surface as usize,
-                            [o[0] + dir[0] * a.t, o[1] + dir[1] * a.t, o[2] + dir[2] * a.t],
-                        );
-                        if m < GRAZE {
-                            report.wrong_surface_grazing += 1;
-                        } else {
-                            report.worst_solid_margin = report.worst_solid_margin.max(m);
-                        }
-                        m < GRAZE
-                    };
+                    let graze = tally_wrong_surface(d, o, dir, a, report);
                     // Only the non-grazing ones are worth an example: a
                     // rim clip is ambiguous by nature and tool's own
                     // trees show it too, so it would crowd out the real
@@ -1342,18 +1348,7 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                     report.agreed += 1;
                 } else {
                     report.wrong_surface += 1;
-                    {
-                        let m = edge_margin(
-                            d,
-                            a.surface as usize,
-                            [o[0] + dir[0] * a.t, o[1] + dir[1] * a.t, o[2] + dir[2] * a.t],
-                        );
-                        if m < GRAZE {
-                            report.wrong_surface_grazing += 1;
-                        } else {
-                            report.worst_solid_margin = report.worst_solid_margin.max(m);
-                        }
-                    }
+                    tally_wrong_surface(d, o, dir, a, report);
                     if report.examples.len() < 8 {
                         report.examples.push(format!(
                             "ray: surfaces say {} at {:.5}, tree says {} at {:.5}",
