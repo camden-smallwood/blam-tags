@@ -1,18 +1,21 @@
-//! FMOD FSB5 sound-bank parsing + FMOD-Vorbis decode for Halo 3+ audio.
+//! Sound decoding (and encoding) for every game's audio.
 //!
-//! Halo 3 and later store their runtime audio as FMOD-Vorbis subsounds in
-//! `<game>/fmod/pc/*.fsb` — the compiled `.sound` tags themselves carry only
-//! zeroed placeholder sample buffers (the real data is paged out to these
-//! banks). This module:
-//!
-//! - parses the FSB5 container ([`fsb5`]),
-//! - decodes FMOD-Vorbis subsounds to interleaved PCM ([`vorbis`]) using a
-//!   codebook table compiled into the binary (`vorbis_books.bin`), and
-//! - resolves `.sound` tag paths / permutation names to subsounds ([`banks`]).
+//! - **FMOD (Halo 3, ODST, Reach):** the compiled `.sound` tags carry only
+//!   zeroed placeholder sample buffers; the audio is FMOD-Vorbis subsounds in
+//!   `<game>/fmod/pc/*.fsb`. [`fsb5`] parses the container, [`vorbis`] decodes
+//!   subsounds to interleaved PCM using a codebook table compiled into the
+//!   binary (`vorbis_books.bin`), and [`banks`] resolves `.sound` tag paths /
+//!   permutation names to subsounds.
+//! - **Classic inline audio:** Halo 2's Opus, Xbox ADPCM and raw PCM
+//!   ([`classic`]), and Halo CE's inline Ogg Vorbis
+//!   ([`vorbis::decode_ogg_vorbis`]), with the encoders for each.
+//! - **Wwise (Halo 4, Campaign Evolved):** sound banks, packages and `.wem`
+//!   media ([`wwise`]).
 //!
 //! Audio *output* is intentionally not handled here — this module only turns
-//! bank bytes into [`DecodedPcm`]; the caller drives playback. Everything is
-//! pure Rust (only `lewton`), gated behind the `audio` cargo feature.
+//! bytes into [`DecodedPcm`]; the caller drives playback. Gated behind the
+//! `audio` cargo feature. Not pure Rust: besides `lewton` it links libopus
+//! (`opus`) and libvorbis/aoTuV (`vorbis_rs`), both C.
 
 // Data reaches every reader here, so none of them may end the process on it:
 // a malformed file is an error. Tests may panic; that is how they say no. The
@@ -46,12 +49,18 @@ use std::path::{Path, PathBuf};
 /// beside the `tags/` tree at `<game>/fmod/pc/sfx.fsb`. Prefer
 /// [`SoundBanks::open_pc`] to open every bank (SFX + per-language dialogue).
 pub fn bank_path_from_tags_root(tags_root: &Path) -> PathBuf {
-    tags_root
-        .parent()
-        .unwrap_or(tags_root)
-        .join("fmod")
-        .join("pc")
-        .join("sfx.fsb")
+    fmod_bank_dir(tags_root).join("sfx.fsb")
+}
+
+/// The FMOD bank folder beside a tags tree: `<game>/fmod/pc/` (Halo 3, ODST,
+/// Reach).
+pub fn fmod_bank_dir(tags_root: &Path) -> PathBuf {
+    tags_root.parent().unwrap_or(tags_root).join("fmod").join("pc")
+}
+
+/// The Wwise package folder beside a tags tree: `<game>/sound/pc/` (Halo 4).
+pub fn wwise_package_dir(tags_root: &Path) -> PathBuf {
+    tags_root.parent().unwrap_or(tags_root).join("sound").join("pc")
 }
 
 #[cfg(test)]

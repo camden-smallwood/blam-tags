@@ -17,7 +17,9 @@
 //! by visibility, instancing of repeated props, and agreement with tool's
 //! own output byte for byte.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 
 use blam_tags::ass::{AssFile, AssInstance, AssMaterial, AssObject, AssObjectPayload, AssTriangle, AssVertex};
 use blam_tags::math::{RealPoint2d, RealPoint3d, RealQuaternion, RealRgbColor, RealVector3d};
@@ -35,10 +37,7 @@ const WORLD_LO: [f32; 3] = [-0.5, -1.0, 0.0];
 const WORLD_HI: [f32; 3] = [1.5, 1.0, 3.0];
 
 fn schema(game: &str, group: &str) -> PathBuf {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../definitions")
-        .join(game)
-        .join(format!("{group}.json"));
+    let p = common::definitions(game).join(format!("{group}.json"));
     assert!(p.exists(), "{} is missing — is the definitions submodule checked out?", p.display());
     p
 }
@@ -774,28 +773,7 @@ fn the_verifier_reports_an_empty_model_as_empty() {
 }
 
 /// A fresh, empty directory under the system temp dir, removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "blam_tags_synthetic_{label}_{}_{:?}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use common::TempDir;
 
 // ---------------------------------------------------------------- extract
 
@@ -847,7 +825,7 @@ fn a_scenario_extracts_its_structure_as_ass() {
     let (sbsp, _) = sbsp_from(&box_ass());
     let resolver = MemoryResolver(vec![(r"levels\synthetic\box".into(), sbsp.write_to_bytes().unwrap())]);
     let scenario = scenario_naming(&[r"levels\synthetic\box"]);
-    let out = TempDir::new("geometry");
+    let out = TempDir::new("synthetic_geometry");
 
     let summary = blam_tags::extract::geometry::scenario_geometry_to_dir(&scenario, &resolver, out.path(), "synthetic")
         .expect("extract");
@@ -892,7 +870,7 @@ fn a_scenario_extracts_flat_and_reports_a_missing_bsp() {
     let (sbsp, _) = sbsp_from(&box_ass());
     let resolver = MemoryResolver(vec![(r"levels\synthetic\box".into(), sbsp.write_to_bytes().unwrap())]);
     let scenario = scenario_naming(&[r"levels\synthetic\missing", r"levels\synthetic\box"]);
-    let out = TempDir::new("geometry_flat");
+    let out = TempDir::new("synthetic_geometry_flat");
 
     let summary = blam_tags::extract::geometry::scenario_geometry(&scenario, &resolver, out.path(), "synthetic", true)
         .expect("one BSP still extracts");
@@ -958,7 +936,7 @@ fn quad_particle_model() -> TagFile {
 #[test]
 fn a_particle_model_extracts_its_manifest_and_jms() {
     let tag = TagFile::read_from_bytes(&quad_particle_model().write_to_bytes().unwrap()).expect("reread pmdf");
-    let out = TempDir::new("particle");
+    let out = TempDir::new("synthetic_particle");
     let summary = blam_tags::extract::particle_model::particle_model_to_dir(&tag, out.path(), "quad").expect("extract");
 
     assert!(!summary.names_are_authentic, "gen3 stores no object names");
@@ -1001,7 +979,7 @@ fn a_particle_model_extracts_its_manifest_and_jms() {
 #[test]
 fn an_empty_particle_model_is_refused() {
     let tag = TagFile::new(schema("halo3_mcc", "particle_model")).unwrap();
-    let out = TempDir::new("particle_empty");
+    let out = TempDir::new("synthetic_particle_empty");
     assert!(blam_tags::extract::particle_model::particle_model_to_dir(&tag, out.path(), "nothing").is_err());
 }
 
@@ -1213,7 +1191,7 @@ fn a_synthetic_animation_graph_decodes_and_poses() {
 #[test]
 fn a_synthetic_animation_graph_extracts_to_jmm() {
     let tag = TagFile::read_from_bytes(&two_node_jmad().write_to_bytes().unwrap()).expect("reread jmad");
-    let out = TempDir::new("animation");
+    let out = TempDir::new("synthetic_animation");
     let summary = blam_tags::extract::animation::animations_to_dir(
         &tag,
         &MemoryResolver(Vec::new()),

@@ -11,8 +11,9 @@
 //!    prepends [`CliContext::loaded`]'s path automatically before
 //!    running the line through clap.
 //!
-//! REPL-only verbs (`open`, `close`, `save`, `revert`, `exit`, `help`)
-//! are handled directly without going through clap.
+//! REPL-only verbs (`open`, `close`, `save`, `revert`, `exit`, `help`,
+//! and the others in [`REPL_VERBS`]) are handled directly without going
+//! through clap.
 
 use std::io::{self, BufRead, Write};
 

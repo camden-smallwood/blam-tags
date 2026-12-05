@@ -47,8 +47,9 @@ pub enum GlobalRenderMethodFlags {
     #[strum(serialize = "don't fog me")] DontFogMe = 0,
     #[strum(serialize = "use custom setting")] UseCustomSetting = 1,
     #[strum(serialize = "calculate Z camera")] CalculateZCamera = 2,
-    // Reach: `render_model_postprocess` makes a part of a material with the
-    // first a shield's only by the second, which the normal passes skip.
+    // Reach, read by `render_model_postprocess`: the first keeps a part out
+    // of the shield pass; the second draws it only in the shield pass, so
+    // the normal passes skip it.
     #[strum(serialize = "never render for shields")] NeverRenderForShields = 3,
     #[strum(serialize = "only render for shields")] OnlyRenderForShields = 4,
 }
@@ -302,9 +303,11 @@ impl RenderMethodExtern {
 
     /// Map by index. **Only for raw integer fields that carry no embedded
     /// name**. The name-bearing rmop `source extern` field is resolved by
-    /// name instead (drift-immune) via the typed [`Enum`] wrapper. Discriminants 0..49 match the JSON schema
-    /// (including `emblem color background` at 20); everything above that is
-    /// appended name-only space, which an index-only field never reaches.
+    /// name instead (drift-immune) via the typed [`Enum`] wrapper. Discriminants 0..=49 match the JSON schema
+    /// (including `emblem color background` at 20); 50 and above are the
+    /// appended name-only variants, which this still maps (up to
+    /// [`Self::COUNT`]) though an index-only field from the schema never
+    /// holds one.
     pub fn from_index(i: i128) -> Option<Self> {
         <Self as num_traits::FromPrimitive>::from_i128(i)
     }
@@ -1154,7 +1157,6 @@ impl RenderMethod {
     /// inside a different group).
     pub fn from_struct(s: &TagStruct<'_>) -> Result<Self, RenderMethodError> {
         let definition_path = s.read_tag_ref_path("definition")
-            .or_else(|| s.read_tag_ref_path("definition*"))
             .unwrap_or_default();
 
         let options = s.field("options")
@@ -1233,10 +1235,8 @@ impl RenderMethodDefinition {
             .unwrap_or_default();
 
         let shared_pixel_shaders_path = s.read_tag_ref_path("shared pixel shaders")
-            .or_else(|| s.read_tag_ref_path("shared pixel shaders*"))
             .unwrap_or_default();
         let shared_vertex_shaders_path = s.read_tag_ref_path("shared vertex shaders")
-            .or_else(|| s.read_tag_ref_path("shared vertex shaders*"))
             .unwrap_or_default();
 
         let flags = s.read_int_any("flags").unwrap_or(0) as u32;
@@ -1397,10 +1397,8 @@ impl RenderMethodTemplate {
             // `flags_named` is `Some` whenever the field exists, so an empty
             // top-level value has to fall through rather than win.
             available_entry_points: s.flags_named("available entry points")
-                .or_else(|| s.flags_named("available entry points*"))
                 .filter(|f: &Flags<EntryPointFlags, u32>| !f.is_empty())
                 .or_else(|| pc_platform.as_ref().and_then(|p| p.flags_named("available entry points")))
-                .or_else(|| pc_platform.as_ref().and_then(|p| p.flags_named("available entry points*")))
                 .unwrap_or_default(),
             entry_points: pick_block("entry points")
                 .map(|b| read_tag_block_index_block(&b))
@@ -1642,10 +1640,9 @@ impl RenderMethodAnimatedParameter {
             input_name: s.read_string_id("input name").unwrap_or_default(),
             range_name: s.read_string_id("range name").unwrap_or_default(),
             // Schema field name is `"time period"` (no suffix). The
-            // ":seconds" hint in some Halo schemas indicates the unit
-            // but isn't part of the field's actual identifier.
+            // The `:seconds` unit hint some schemas carry is name markup,
+            // which the lookup cleans from both sides.
             time_period_in_seconds: s.read_real("time period")
-                .or_else(|| s.read_real("time period:seconds"))
                 .unwrap_or(0.0),
             function: s.field("function")
                 .and_then(|f| f.as_struct())
@@ -1861,10 +1858,11 @@ mod render_method_extern_tests {
         }
     }
 
-    /// The appended name-only space must not disturb index-only decoding, which
-    /// reads the same enum by position.
+    /// The appended name-only variants keep the schema's indices in place
+    /// (index-only decoding reads the same enum by position) and are mapped
+    /// above them, up to `COUNT`.
     #[test]
-    fn appended_externs_leave_the_indexed_range_alone() {
+    fn appended_externs_map_above_the_schema_range() {
         assert_eq!(RenderMethodExtern::from_index(0), Some(RenderMethodExtern::None));
         assert_eq!(
             RenderMethodExtern::from_index(20),

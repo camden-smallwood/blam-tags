@@ -11,10 +11,10 @@
 //! `header[32] + compact[compact_size] + editor_trailer`, where the trailer
 //! is `graph_count` fixed-size editor structs. For transition/periodic/
 //! exponent the editor bytes equal the compact; only multi_part carries a
-//! distinct 148-byte editor (control points + corner flags). The full rich
-//! curve-segment model lives in the follow-up phase; this module delivers
-//! the header/graph structure, range enable/disable, and master-type
-//! conversion (including a valid identity `MultiSpline`).
+//! distinct 148-byte editor (control points + corner flags). The rich
+//! curve-segment model lives in [`super::curve`]; this module delivers the
+//! header/graph structure, range enable/disable, and master-type conversion
+//! (including a valid identity `MultiSpline`).
 
 use super::curve::{CurveGraph, CurvePointMode, CurveSegmentType, EDITOR_SIZE};
 use super::{
@@ -322,7 +322,7 @@ impl TagFunctionEditor {
         let Some(compact) = blob.graph_compact_bytes(0) else {
             return self.rebuild(self.master_type(), ranged);
         };
-        let editor_len = super::editor_struct_size(ftype).unwrap_or(0);
+        let editor_len = super::editor_struct_size(ftype);
         let read_editor = blob.editor_data().get(..editor_len).map(<[u8]>::to_vec);
         let editor: Vec<u8> = match ftype {
             // These editors mirror their compact -- except with EXCLUSION set,
@@ -699,7 +699,8 @@ impl TagFunctionEditor {
         Some(self.graph(graph).ok()?.segment_count())
     }
 
-    pub fn curve_max_segment_count(&self, _graph: usize) -> usize {
+    /// The most segments any curve graph can hold.
+    pub fn curve_max_segment_count(&self) -> usize {
         4
     }
 
@@ -948,6 +949,75 @@ fn default_graph_bytes(ftype: FunctionType) -> (Vec<u8>, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::tests::{h2_block, linear_blob};
+    use super::super::{h2, FunctionEncoding};
+
+    #[test]
+    fn editor_moves_h2_points_by_the_engine_rules() {
+        let mut e = TagFunctionEditor::from_function(TagFunction::H2(super::super::H2Function::new(FunctionType::LinearKey)));
+        assert_eq!(e.curve_control_point_count(0), Some(4));
+        assert_eq!(e.curve_control_point_count(1), None, "no second graph until ranged");
+        assert!(!e.curve_points_are_editable_structure(), "fixed points: no add/delete/segments");
+        assert!(e.insert_curve_point(0, 0.5).is_err());
+        assert!(!e.curve_point_x_movable(0, 0) && e.curve_point_x_movable(0, 1));
+
+        // Dragging an end point moves y only; an interior point is held
+        // between its neighbours.
+        e.set_curve_control_point(0, 0, (0.7, 0.2)).unwrap();
+        assert_eq!(e.curve_control_point(0, 0), Some((0.0, 0.2)));
+        e.set_curve_control_point(0, 1, (0.95, 0.4)).unwrap();
+        let (x1, y1) = e.curve_control_point(0, 1).unwrap();
+        assert_eq!((x1, y1), (e.curve_control_point(0, 2).unwrap().0, 0.4));
+
+        e.set_ranged(true).unwrap();
+        assert_eq!(e.curve_control_point_count(1), Some(4));
+
+        // Per-game option lists and output range.
+        assert_eq!(e.transition_functions().len(), 8);
+        assert_eq!(e.clamp_range(), Some((0.0, 0.0)));
+        e.set_clamp_range(0.5, 2.0).unwrap();
+        assert_eq!(e.clamp_range(), Some((0.5, 2.0)));
+        e.set_function_type(FunctionType::MultiSpline).unwrap();
+        assert_eq!(e.function_type(), FunctionType::MultiSpline);
+
+        let mut blob = TagFunctionEditor::from_function(TagFunction::parse(&linear_blob(0, &[(1.0, 0.0)])).unwrap());
+        assert_eq!(blob.transition_functions().len(), 4);
+        assert!(blob.set_function_type(FunctionType::Spline).is_err(), "H3+ retypes by master type");
+    }
+
+    #[test]
+    fn editor_edits_h2_through_the_engine_setters() {
+        let bytes = h2_block(3, 0, 2, [0.0, 1.0], &[1.0, 0.0, 0.0, 1.0]);
+        let mut e = TagFunctionEditor::from_function(TagFunction::parse_encoded(FunctionEncoding::H2, &bytes).unwrap());
+        assert_eq!(e.function_type(), FunctionType::Periodic);
+        let p = e.periodic_params(0).unwrap();
+        assert_eq!((p.function_index, p.frequency, p.amplitude_max), (2, 1.0, 1.0));
+        assert!(e.periodic_params(1).is_none(), "no second graph until ranged");
+
+        let edit = PeriodicParams { function_index: 8, frequency: 3.0, phase: 0.5, amplitude_min: 0.2, amplitude_max: 0.4 };
+        e.set_periodic_params(0, edit).unwrap();
+        assert_eq!(e.periodic_params(0), Some(edit));
+        assert_eq!(e.to_bytes().len(), bytes.len(), "edited in place");
+
+        // A refused index leaves the block untouched.
+        let before = e.to_bytes();
+        assert!(e.set_periodic_params(0, PeriodicParams { function_index: 12, ..edit }).is_err());
+        assert_eq!(e.to_bytes(), before);
+
+        e.set_ranged(true).unwrap();
+        assert!(e.periodic_params(1).is_some());
+
+        e.set_color_graph_type(ColorGraphType::TwoColor).unwrap();
+        e.set_color(1, 0xFF11_2233).unwrap();
+        assert_eq!(e.get_color(1), Some(0xFF11_2233));
+        assert!(e.set_color(2, 0).is_err());
+
+        assert!(e.set_master_type(FoundationMasterType::Curve).is_err());
+        e.set_master_type(FoundationMasterType::Exponent).unwrap();
+        assert_eq!(e.to_bytes().len(), h2::block_size(FunctionType::Exponent));
+        assert_eq!(e.exponent_params(0).unwrap().exponent, 5.0, "the engine seeds exponent 5");
+    }
+
 
     /// The defaults a master-type change writes, pinned as bytes: index 0,
     /// frequency 1, phase 0, amplitude 0..1 for periodic; amplitude 0..1 and

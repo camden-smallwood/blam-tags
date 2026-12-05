@@ -28,7 +28,6 @@
 //! When `options` is shorter than `categories` (a common case — newer
 //! rmdfs add categories), missing entries default to option index 0.
 
-use std::collections::BTreeMap;
 
 use super::bake::{bake_texture, build_rmop_chain, find_rmsh_override};
 use super::cbuffer::compile_real_constant;
@@ -37,8 +36,6 @@ use super::types::{
     RenderMethodDefinition, RenderMethodExtern, RenderMethodOption, RenderMethodOptionParameter,
     RenderMethodParameter, RenderMethodParameterType,
 };
-#[allow(unused_imports)] // re-exported for downstream consumers that match on it
-use super::types::BitmapComparisonFunction;
 
 // =============================================================================
 // Output types
@@ -156,8 +153,7 @@ pub struct ResolvedRenderMethod {
     /// etc. Threaded from `RenderMethod.group_tag`. The runtime
     /// `render_method_submit` chain ignores this (verified via
     /// dllcache decomp), but shader assemblers need it to dispatch
-    /// to the right WGSL fragments. See
-    /// `reference_rmtr_runtime_distinction.md`.
+    /// to the right WGSL fragments.
     pub group_tag: u32,
 }
 
@@ -171,11 +167,12 @@ impl ResolvedRenderMethod {
         mut load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
     ) -> Self {
         let mut parameters = Vec::new();
-        let mut seen = BTreeMap::<String, ()>::new();
+        let chain = build_rmop_chain(rm, rmdf, &mut load_rmop);
+        let mut seen = std::collections::HashSet::<&str>::new();
 
         // First declaration wins, as the engine's linear scan does.
-        for op_param in &build_rmop_chain(rm, rmdf, &mut load_rmop) {
-            if seen.insert(op_param.parameter_name.clone(), ()).is_none() {
+        for op_param in &chain {
+            if seen.insert(op_param.parameter_name.as_str()) {
                 parameters.push(resolve_one(rm, op_param));
             }
         }

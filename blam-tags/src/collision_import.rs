@@ -2377,7 +2377,7 @@ fn write_regions(
             None => r.1.push((perm.clone(), vec![i])),
         }
     }
-    if regions.len() > 16 {
+    if regions.len() > crate::tag_writer::MAX_REGIONS {
         return Err(CollisionError::TooManyRegions(regions.len()));
     }
     report.regions = regions.len();
@@ -2432,6 +2432,20 @@ fn write_regions(
 /// reached into them would be reimplementing the half of this that is
 /// easy to get subtly wrong.
 pub struct CollisionBsp(Bsp, std::sync::OnceLock<ProjectedRings>);
+
+/// Two neighbouring leaves of a [`CollisionBsp`] and where they meet: see
+/// [`CollisionBsp::leaf_adjacency`].
+#[derive(Debug, Clone)]
+pub struct LeafContact {
+    /// The leaf on the node plane's back side.
+    pub back: u32,
+    /// The leaf on its front side.
+    pub front: u32,
+    /// The polygon the two cells share, on the node's plane.
+    pub fragment: Vec<V3>,
+    /// The index of that plane.
+    pub plane: u32,
+}
 
 /// Every surface ring, projected onto its plane's dominant axes and grouped
 /// by plane, for [`CollisionBsp::covered_by_surface`]. Built once, on the
@@ -2682,7 +2696,7 @@ impl CollisionBsp {
     /// 93,580 leaves. A cell here is a convex solid cut by oblique
     /// planes and its box is a poor stand-in for it — clipping is what
     /// the shape actually needs.
-    pub fn leaf_adjacency(&self, world: [[f32; 2]; 3]) -> Vec<(u32, u32, Vec<V3>, u32)> {
+    pub fn leaf_adjacency(&self, world: [[f32; 2]; 3]) -> Vec<LeafContact> {
         let world64 = [
             [world[0][0] as f64, world[0][1] as f64],
             [world[1][0] as f64, world[1][1] as f64],
@@ -2697,7 +2711,7 @@ impl CollisionBsp {
             0.5 * (world64[2][0] + world64[2][1]),
         ];
 
-        let mut out: Vec<(u32, u32, Vec<V3>, u32)> = Vec::new();
+        let mut out: Vec<LeafContact> = Vec::new();
         // (node, the half-spaces that bound its region)
         let mut stack: Vec<(i32, Vec<(V3, f64)>)> = vec![(0, Vec::new())];
         while let Some((at, bounds)) = stack.pop() {
@@ -2725,7 +2739,7 @@ impl CollisionBsp {
                     self.push_down(node.front, piece, 0, &mut front_pieces);
                     for (frag, leaf_front) in front_pieces {
                         if leaf_back != leaf_front && frag.len() >= 3 {
-                            out.push((leaf_back as u32, leaf_front as u32, frag, node.plane));
+                            out.push(LeafContact { back: leaf_back as u32, front: leaf_front as u32, fragment: frag, plane: node.plane });
                         }
                     }
                 }

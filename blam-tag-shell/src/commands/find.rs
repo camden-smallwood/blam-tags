@@ -64,14 +64,13 @@ pub fn run(ctx: &CliContext, dir: &str, query: &str, filters: &FindFilters) -> R
         });
     }
 
-    let per_tag: Vec<Result<Vec<Hit>>> = tag_paths
+    // Collected as a `Result`, so a strict failure stops the search instead
+    // of waiting for every other tag to be parsed first.
+    let per_tag: Vec<Vec<Hit>> = tag_paths
         .par_iter()
         .map(|path| search_tag(ctx, path, query, value_re.as_ref(), field_name_re.as_ref(), filters.strict))
-        .collect();
-    let mut hits: Vec<Hit> = Vec::new();
-    for r in per_tag {
-        hits.extend(r?);
-    }
+        .collect::<Result<_>>()?;
+    let hits: Vec<Hit> = per_tag.into_iter().flatten().collect();
 
     if filters.json {
         let arr: Vec<_> = hits

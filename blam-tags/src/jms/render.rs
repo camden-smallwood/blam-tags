@@ -71,7 +71,7 @@ pub(super) fn build_materials(root: &TagStruct<'_>) -> Result<BuiltMaterials, Jm
                     let shader_name = if shader_idx >= 0 && (shader_idx as usize) < mats_block.len() {
                         let m = mats_block.element(shader_idx as usize).unwrap();
                         let path = m.read_tag_ref_path("render method").unwrap_or_default();
-                        crate::geometry::tag_path_basename(&path).unwrap_or("default").to_owned()
+                        crate::geometry::shader_basename(&path)
                     } else {
                         "default".to_owned()
                     };
@@ -290,7 +290,7 @@ fn append_instance_geometry(
             if shader_idx >= 0 && (shader_idx as usize) < mats_block.len() {
                 let m = mats_block.element(shader_idx as usize).unwrap();
                 let path = m.read_tag_ref_path("render method").unwrap_or_default();
-                crate::geometry::tag_path_basename(&path).unwrap_or("default").to_owned()
+                crate::geometry::shader_basename(&path)
             } else { "default".to_owned() }
         } else { "default".to_owned() };
 
@@ -624,7 +624,7 @@ impl JmsFile {
                     let shader_name = if mat_idx >= 0 && (mat_idx as usize) < mats_block.len() {
                         let m = mats_block.element(mat_idx as usize).unwrap();
                         let path = m.read_tag_ref_path("shader").unwrap_or_default();
-                        crate::geometry::tag_path_basename(&path).unwrap_or("default").to_owned()
+                        crate::geometry::shader_basename(&path)
                     } else {
                         "default".to_owned()
                     };
@@ -738,7 +738,7 @@ impl JmsFile {
         for si in 0..shaders_block.len() {
             let s = shaders_block.element(si).unwrap();
             let path = s.read_tag_ref_path("shader").unwrap_or_default();
-            let name = crate::geometry::tag_path_basename(&path).unwrap_or("default").to_owned();
+            let name = crate::geometry::shader_basename(&path);
             materials.push(JmsMaterial { name, material_name: "<none>".to_owned() });
         }
 

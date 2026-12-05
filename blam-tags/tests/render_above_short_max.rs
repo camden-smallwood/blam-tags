@@ -14,6 +14,8 @@
 //! survived, and exports it to JMS through the engine's own index reader,
 //! which has to come back with every triangle.
 
+mod common;
+
 use blam_tags::jms::{JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex};
 use blam_tags::math::{RealPoint2d, RealPoint3d, RealVector3d};
 use blam_tags::render_import::{render_model_from_jms, RenderOptions};
@@ -21,7 +23,7 @@ use blam_tags::TagFile;
 use std::path::PathBuf;
 
 fn schema() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../definitions/halo3_mcc/render_model.json")
+    common::definitions("halo3_mcc").join("render_model.json")
 }
 
 /// A strip of quads, `quads` wide, as one region and one material.

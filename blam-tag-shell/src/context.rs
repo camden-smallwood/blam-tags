@@ -130,6 +130,22 @@ impl CliContext {
         })
     }
 
+    /// The `<stem>.json` definition file for the `--game`, which a schema-driven
+    /// command `cmd` writes against: an error if no game was given or the file
+    /// is missing (the CLI reads `definitions/` from the working directory).
+    pub fn require_schema(&self, cmd: &str, stem: &str) -> Result<PathBuf> {
+        let game = self.require_game(cmd)?;
+        let schema = Self::definitions_path(game, &format!("{stem}.json"));
+        if !schema.exists() {
+            anyhow::bail!(
+                "schema not found: {} (run from the workspace root, or check `definitions/{}/`)",
+                schema.display(),
+                game,
+            );
+        }
+        Ok(schema)
+    }
+
     /// Load `path` into [`Self::loaded`] and reset [`Self::nav`] to
     /// the root. Replaces any currently-loaded tag without prompting
     /// — dirty-state handling is the caller's job.
@@ -361,6 +377,15 @@ pub struct Commit {
     pub redirected: bool,
 }
 
+/// Print the "saved to …" line a mutating command ends with, when the tag
+/// was written somewhere other than its source (`--output`). `commit` is what
+/// [`LoadedTag::persist`] returned: `None` when nothing was written yet.
+pub fn report_saved_to(commit: Option<Commit>) {
+    if let Some(commit) = commit.filter(|commit| commit.redirected) {
+        println!("saved to {}", commit.target.display());
+    }
+}
+
 
 /// Adapts a [`CliContext`] into a [`blam_tags::extract::TagResolver`] so
 /// the shared extraction orchestration (`blam_tags::extract`) can resolve
@@ -485,5 +510,25 @@ mod commit_tests {
         assert!(commit.redirected);
         assert_eq!(loaded.path, copy);
         assert!(!source_written, "the source is left alone");
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    /// The shell prints integers in decimal, or fixed-width hex of the stored
+    /// bits with `--hex`; angles in radians with degrees beside them; strings
+    /// quoted.
+    #[test]
+    fn values_print_as_the_shell_spells_them() {
+        let ctx = CliContext::new(None, None).expect("a context without a game");
+        let shown = |value: TagFieldData, hex: bool| ctx.format_value(&value, hex);
+        assert_eq!(shown(TagFieldData::ShortInteger(-2), false), "-2");
+        assert_eq!(shown(TagFieldData::ShortInteger(-2), true), "0xFFFE");
+        assert_eq!(shown(TagFieldData::ByteInteger(10), true), "0x0A");
+        assert_eq!(shown(TagFieldData::LongInteger(7), true), "0x00000007");
+        assert_eq!(shown(TagFieldData::Angle(std::f32::consts::PI), false), "3.1416 rad (180.00 deg)");
+        assert_eq!(shown(TagFieldData::String("abc".into()), false), "\"abc\"");
     }
 }

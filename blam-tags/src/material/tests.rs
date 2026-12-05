@@ -368,12 +368,12 @@ fn every_kit_material_bakes() {
                 let file = tags.join(format!("{}.material_shader", material.shader.replace('\\', "/")));
                 crate::TagFile::read(file).ok().map(|tag| MaterialShader::from_tag(&tag))
             })
-            .clone();
+            .as_ref();
         let Some(shader) = shader else {
             missing_shader += 1;
             continue;
         };
-        let baked = bake(&material, &shader, &exists);
+        let baked = bake(&material, shader, &exists);
         baked_count += 1;
         textures += baked.textures.len();
         white += baked.textures.iter().filter(|texture| texture.bitmap == crate::render_method::DEFAULT_BITMAP).count();

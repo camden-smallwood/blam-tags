@@ -12,6 +12,12 @@
 //! On disk each subsound's data is a flat sequence of audio packets, each
 //! prefixed by a little-endian `u16` length (FMOD's "V1" framing — no Ogg
 //! pages). FMOD's fixed blocksizes are 256 (short) and 2048 (long).
+//!
+//! The file also holds what every decoder here shares: [`DecodedPcm`] and
+//! [`downmix_to_stereo`]; the complete-Ogg decode [`decode_ogg_vorbis`] (Halo
+//! CE's inline blobs and rebuilt Wwise streams), which tries `lewton` and
+//! falls back to libvorbis (`vorbis_rs`) when lewton errors or panics, and
+//! trims to the stream's final granule where it states one; and the aoTuV encoder [`encode_ogg_vorbis`].
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

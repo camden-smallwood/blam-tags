@@ -84,14 +84,17 @@ enum Object {
 }
 
 /// A merged index of every bank's HIRC objects.
+///
+/// Event name-hash lookups are just `objects` keyed by FNV id, so no extra
+/// map is needed.
 #[derive(Default)]
 pub struct HircIndex {
     objects: HashMap<u32, Object>,
     types: HashMap<u32, u8>,
     /// Resolved container children (filled in `finalize`).
     children: HashMap<u32, Vec<u32>>,
-    /// Event name-hash lookups are just `objects` keyed by FNV id, so no extra
-    /// map is needed.
+    /// Whether `finalize` has resolved the container children since the
+    /// last bank was added.
     finalized: bool,
 }
 

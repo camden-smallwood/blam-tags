@@ -40,7 +40,7 @@ use blam_tags::import_info::{files as import_files, ImportInfoHeader};
 use blam_tags::paths::tag_stem;
 
 pub fn run(
-    ctx: &mut CliContext,
+    ctx: &CliContext,
     output: Option<&str>,
     list_only: bool,
 ) -> Result<()> {

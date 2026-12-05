@@ -25,7 +25,6 @@ use blam_tags::physics_import::{physics_model_from_jms, PhysicsOptions};
 
 use crate::context::CliContext;
 
-#[allow(clippy::too_many_arguments)]
 pub fn run(
     ctx: &CliContext,
     input: &str,
@@ -34,15 +33,7 @@ pub fn run(
     convex_radius: Option<f32>,
     overwrite: bool,
 ) -> Result<()> {
-    let game = ctx.require_game("jms-to-physics")?;
-    let schema = crate::context::CliContext::definitions_path(game, "physics_model.json");
-    if !schema.exists() {
-        return Err(anyhow!(
-            "schema not found: {} (run from the workspace root, or check `definitions/{}/`)",
-            schema.display(),
-            game,
-        ));
-    }
+    let schema = ctx.require_schema("jms-to-physics", "physics_model")?;
 
     let text = std::fs::read_to_string(input).with_context(|| format!("read {input}"))?;
     let (jms, version) =

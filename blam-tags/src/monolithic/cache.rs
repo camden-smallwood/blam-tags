@@ -103,20 +103,9 @@ impl MonolithicCache {
         // rather than running the walk into a bare end-of-file error.
         let tgin_end = crate::io::bounded_chunk_end(tgin.payload_start, tgin.payload_size, file_len, "tgin")?;
 
-        let mut tag_index: Option<TagFileIndex> = None;
-        let mut tag_heap: Option<PartitionHeap> = None;
-        let mut cache_heap: Option<PartitionHeap> = None;
-        let mut tag_blocks: Option<TagFileBlocks> = None;
-
-        walk_tgin(
-            &mut reader,
-            tgin_end,
-            crate::io::limits::Depth::new(super::heap::MAX_CHUNK_NESTING),
-            &mut tag_index,
-            &mut tag_heap,
-            &mut cache_heap,
-            &mut tag_blocks,
-        )?;
+        let mut parts = TginParts::default();
+        parts.walk(&mut reader, tgin_end, crate::io::limits::Depth::new(super::heap::MAX_CHUNK_NESTING))?;
+        let TginParts { tag_index, tag_heap, cache_heap, tag_blocks } = parts;
 
         let tag_index = tag_index.ok_or(TagReadError::MissingChunk {
             context: "blob_index.dat",
@@ -209,7 +198,7 @@ impl MonolithicCache {
             block.offset,
             block.size,
         )?;
-        let actual = actual_tag_size(&bytes, entry.group_tag)?;
+        let actual = actual_tag_size(&bytes)?;
         bytes.truncate(actual);
         Ok(bytes)
     }
@@ -251,9 +240,6 @@ impl MonolithicCache {
         // Slurp the whole cache block into memory once. Per-resource
         // slices reference `cache_location_offset..size` inside it.
         let cache_bytes = self.read_cache_bytes(cache_block)?;
-
-        let chunk_version = tag.endian; // unused; kept as cache-mode marker
-        let _ = chunk_version;
 
         // Hydrate the `tag!` stream (the only stream that carries
         // pageable resources — `want`/`info`/`assd` don't).
@@ -361,7 +347,7 @@ fn keep_hydrate_failure(
 /// Layout: 64-byte file header + `tag!` chunk + zero-or-more
 /// optional `want`/`info`/`assd` chunks. Each chunk header is 12
 /// bytes (4 BE signature + 4 BE version + 4 BE size).
-fn actual_tag_size(bytes: &[u8], group_tag: u32) -> Result<usize, TagReadError> {
+fn actual_tag_size(bytes: &[u8]) -> Result<usize, TagReadError> {
     const HEADER_SIZE: usize = 64;
     // A block too short for the file header is a short read, said as one:
     // no signature was read, so none can be reported as wrong.
@@ -409,7 +395,6 @@ fn actual_tag_size(bytes: &[u8], group_tag: u32) -> Result<usize, TagReadError> 
         });
     }
 
-    let _ = group_tag; // reserved for future cross-checks
     Ok(offset)
 }
 
@@ -590,18 +575,25 @@ fn tgin_chunk_name(signature: u32) -> &'static str {
     }
 }
 
+/// The four chunks the `tgin` walk collects, each `None` until found.
+#[derive(Default)]
+struct TginParts {
+    tag_index: Option<TagFileIndex>,
+    tag_heap: Option<PartitionHeap>,
+    cache_heap: Option<PartitionHeap>,
+    tag_blocks: Option<TagFileBlocks>,
+}
+
+impl TginParts {
 /// Internal: recursive walk of `tgin → mtfi → mtag → {indx, tags,
 /// cash, blok}`. Unknown / unhandled chunks (`id#6`, `mtdp`, `mreg`)
 /// are skipped at this layer; `mreg` would need embedded layouts
 /// plumbed through to be read.
-fn walk_tgin<R: Read + Seek>(
+fn walk<R: Read + Seek>(
+    &mut self,
     reader: &mut std::io::BufReader<R>,
     end: u64,
     depth: crate::io::limits::Depth,
-    tag_index: &mut Option<TagFileIndex>,
-    tag_heap: &mut Option<PartitionHeap>,
-    cache_heap: &mut Option<PartitionHeap>,
-    tag_blocks: &mut Option<TagFileBlocks>,
 ) -> Result<(), TagReadError> {
     while reader.stream_position()? < end {
         let chunk = MonolithicChunk::read(reader)?;
@@ -612,29 +604,29 @@ fn walk_tgin<R: Read + Seek>(
         crate::io::bounded_chunk_end(chunk.payload_start, chunk.payload_size, end, tgin_chunk_name(chunk.signature))?;
         match &chunk.signature.to_be_bytes() {
             b"mtfi" | b"mtag" => {
-                walk_tgin(reader, chunk.payload_end(), depth.enter("monolithic tag index chunk")?,
-                    tag_index, tag_heap, cache_heap, tag_blocks)?;
+                self.walk(reader, chunk.payload_end(), depth.enter("monolithic tag index chunk")?)?;
             }
             b"indx" => {
-                *tag_index = Some(TagFileIndex::read(reader, chunk)?);
+                self.tag_index = Some(TagFileIndex::read(reader, chunk)?);
                 reader.seek(SeekFrom::Start(chunk.payload_end()))?;
             }
             b"tags" => {
-                *tag_heap = Some(PartitionHeap::read(reader, chunk)?);
+                self.tag_heap = Some(PartitionHeap::read(reader, chunk)?);
                 reader.seek(SeekFrom::Start(chunk.payload_end()))?;
             }
             b"cash" => {
-                *cache_heap = Some(PartitionHeap::read(reader, chunk)?);
+                self.cache_heap = Some(PartitionHeap::read(reader, chunk)?);
                 reader.seek(SeekFrom::Start(chunk.payload_end()))?;
             }
             b"blok" => {
-                *tag_blocks = Some(TagFileBlocks::read(reader, chunk)?);
+                self.tag_blocks = Some(TagFileBlocks::read(reader, chunk)?);
                 reader.seek(SeekFrom::Start(chunk.payload_end()))?;
             }
             _ => chunk.skip(reader)?,
         }
     }
     Ok(())
+}
 }
 
 #[cfg(test)]
@@ -954,7 +946,7 @@ mod tag_size_tests {
     /// not as a `BLAM` signature that was never read.
     #[test]
     fn a_block_shorter_than_the_header_is_a_short_read() {
-        let outcome = actual_tag_size(&[0u8; 10], 0);
+        let outcome = actual_tag_size(&[0u8; 10]);
         assert!(
             matches!(outcome, Err(TagReadError::ChunkSizeMismatch { ended_at: 10, expected_end: 64, .. })),
             "{outcome:?}"
@@ -976,10 +968,10 @@ mod tag_size_tests {
     #[test]
     fn a_whole_block_measures_to_its_last_chunk_and_a_padded_one_ignores_the_padding() {
         let mut bytes = block();
-        assert_eq!(actual_tag_size(&bytes, 0).unwrap(), bytes.len());
+        assert_eq!(actual_tag_size(&bytes).unwrap(), bytes.len());
         let length = bytes.len();
         bytes.resize(length + 32, 0);
-        assert_eq!(actual_tag_size(&bytes, 0).unwrap(), length);
+        assert_eq!(actual_tag_size(&bytes).unwrap(), length);
     }
 
     /// Cut anywhere inside the `tag!` chunk, the block is short. Cut inside
@@ -990,7 +982,7 @@ mod tag_size_tests {
         let bytes = block();
         let tag_end = 64 + 12 + 4;
         for length in 0..bytes.len() {
-            let outcome = actual_tag_size(&bytes[..length], 0);
+            let outcome = actual_tag_size(&bytes[..length]);
             if (tag_end..tag_end + 12).contains(&length) {
                 assert_eq!(outcome.unwrap(), tag_end, "cut at {length}");
             } else {
@@ -1004,7 +996,7 @@ mod tag_size_tests {
     fn a_chunk_claiming_more_than_the_block_is_short() {
         let mut bytes = block();
         bytes[64 + 8..64 + 12].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(matches!(actual_tag_size(&bytes, 0), Err(TagReadError::ChunkSizeMismatch { .. })));
+        assert!(matches!(actual_tag_size(&bytes), Err(TagReadError::ChunkSizeMismatch { .. })));
     }
 }
 

@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::context::CliContext;
 use crate::walk::{walk, FieldVisitor};
 
-pub fn run(ctx: &mut CliContext, unique: bool, json_output: bool) -> Result<()> {
+pub fn run(ctx: &CliContext, unique: bool, json_output: bool) -> Result<()> {
     let nav_path = ctx.nav.join("/");
     let loaded = ctx.loaded.as_ref().context("`deps` needs a loaded tag")?;
 

@@ -73,7 +73,7 @@ pub fn transcode_levels(
             let rgba = super::decode::decode_to_rgba8(source, level_width, level_height, level, p8_palette)?;
             offset += size;
             let packed = pack_from_rgba8(target, &rgba)
-                .ok_or(BitmapError::FormatNotSupported(format!("{target:?}")))?;
+                .ok_or_else(|| BitmapError::FormatNotSupported(format!("{target:?}")))?;
             out.extend_from_slice(&packed);
         }
     }

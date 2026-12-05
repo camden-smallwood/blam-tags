@@ -24,12 +24,13 @@
 //!    holds `s_render_method_parameter` entries that the runtime
 //!    re-evaluates each frame via [`crate::TagFunction`].
 //! 2. **Pre-baked postprocess.** [`RenderMethodPostprocessDefinition`]
-//!    holds the routed cbuffer layout, `s_render_method_routing_info`
-//!    table, and per-pass index ranges — the fast path used when no
-//!    parameters are animated.
+//!    holds the routed cbuffer layout and, when parameters are animated,
+//!    the overlays with their `s_render_method_routing_info` table, passes
+//!    and entry points (`bake` fills those only for animated overlays).
+//!    It is used whether or not parameters animate.
 //!
-//! Walker (in a sibling module) resolves both into a unified per-pass
-//! constants vector.
+//! The walker (in a sibling module) gives a flat per-parameter name→value
+//! list; routing into per-pass constants is `cbuffer`'s and `bake`'s.
 //!
 //! ## Naming
 //!

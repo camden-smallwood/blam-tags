@@ -86,7 +86,7 @@ pub enum Format {
 }
 
 pub fn run(
-    ctx: &mut CliContext,
+    ctx: &CliContext,
     anim: Option<&str>,
     output: Option<&str>,
     flat: bool,
@@ -327,7 +327,7 @@ fn run_ce(
 
         // Base kinds pose against the rest defaults; overlay/replacement
         // compose deltas onto the rest pose (CE base resolution is N/A).
-        write_ce_group_jma(group, &clip, &skeleton, &defaults, None, &stem, &dest, blam_tags::game::Game::Halo1.jma_version())?;
+        write_ce_group_jma(group, &clip, &skeleton, &defaults, &stem, &dest, blam_tags::game::Game::Halo1.jma_version())?;
         println!("{}: {} frames × {} bones [{}]  movement={:?}",
             dest.display(), clip.frame_count, skeleton.len(), kind.extension(), clip.movement.kind);
     }

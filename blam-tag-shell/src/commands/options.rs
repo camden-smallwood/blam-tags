@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::context::CliContext;
 
-pub fn run(ctx: &mut CliContext, path: &str, json_output: bool) -> Result<()> {
+pub fn run(ctx: &CliContext, path: &str, json_output: bool) -> Result<()> {
     let resolved = ctx.resolve_path(path);
     let loaded = ctx.loaded("options")?;
     let field = loaded

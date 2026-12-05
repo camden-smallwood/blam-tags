@@ -119,6 +119,17 @@ impl GameId {
         }
     }
 
+    /// The classic engine this game's tags are written in: Halo CE's, or Halo
+    /// 2's current (`Halo2V4`) layout, the one MCC's tools write. `None` for
+    /// the games that are not [classic](GameId::is_classic).
+    pub fn classic_engine(self) -> Option<crate::classic::ClassicEngine> {
+        match self {
+            GameId::HaloCe => Some(crate::classic::ClassicEngine::HaloCe),
+            GameId::Halo2 => Some(crate::classic::ClassicEngine::Halo2V4),
+            _ => None,
+        }
+    }
+
     /// Whether this is Halo: Campaign Evolved.
     pub fn is_campaign_evolved(self) -> bool {
         self == GameId::CampaignEvolved

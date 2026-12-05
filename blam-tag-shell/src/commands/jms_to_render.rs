@@ -52,28 +52,14 @@ use blam_tags::render_import::{
 
 use crate::context::CliContext;
 
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    ctx: &CliContext,
-    input: &str,
-    output: Option<&str>,
-    scale: Option<f32>,
-    max_vertices: Option<usize>,
-    split: bool,
-    overwrite: bool,
-    prt_samples: Option<usize>,
-    prt_order: u32,
-    prt_threads: usize,
-) -> Result<()> {
-    let game = ctx.require_game("jms-to-render")?;
-    let schema = crate::context::CliContext::definitions_path(game, "render_model.json");
-    if !schema.exists() {
-        return Err(anyhow!(
-            "schema not found: {} (run from the workspace root, or check `definitions/{}/`)",
-            schema.display(),
-            game,
-        ));
-    }
+pub fn run(ctx: &CliContext, args: &crate::JmsToRenderArgs) -> Result<()> {
+    let input = args.input.as_str();
+    let output = args.output.as_deref();
+    let crate::JmsToRenderArgs { scale, max_vertices, split, overwrite, .. } = *args;
+    let prt_samples = if args.no_prt { None } else { Some(args.prt_samples.unwrap_or(64)) };
+    let prt_order = args.prt_order.unwrap_or(0);
+    let prt_threads = args.prt_threads.unwrap_or(1);
+    let schema = ctx.require_schema("jms-to-render", "render_model")?;
 
     if prt_order > 2 {
         bail!("--prt-order must be 0, 1 or 2, got {prt_order}");
@@ -133,14 +119,7 @@ pub fn run(
         let sr = split_oversized_sections(&mut jms, &budget)
             .map_err(|e| anyhow!("cannot split {input}: {e}"))?;
         if sr.changed() {
-            println!(
-                "  split:  {} section(s) cut, {} -> {} sections, {} -> {} regions",
-                sr.splits.len(),
-                sr.sections_before,
-                sr.sections_after,
-                sr.regions_before,
-                sr.regions_after
-            );
+            println!("  split:  {} section(s) cut, {}", sr.splits.len(), super::split_jms::split_counts(&sr));
         } else {
             println!("  split:  nothing was over the line");
         }

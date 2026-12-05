@@ -35,7 +35,7 @@ use super::{
 /// Reach / Halo Online / later. Verified against
 /// `g_codec_descriptions[9]` at `0x181170f90` in
 /// `halo3_dllcache_play.dll`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::FromRepr)]
 #[repr(u8)]
 pub enum Codec {
     NoCompression = 0,
@@ -56,21 +56,7 @@ impl Codec {
     /// Map the codec byte at the start of an `animation_data` blob to
     /// a [`Codec`] variant. Returns `None` for bytes outside `0..=11`.
     pub fn from_byte(b: u8) -> Option<Self> {
-        Some(match b {
-            0 => Self::NoCompression,
-            1 => Self::UncompressedStatic,
-            2 => Self::UncompressedAnimated,
-            3 => Self::EightByteQuantizedRotationOnly,
-            4 => Self::ByteKeyframeLightlyQuantized,
-            5 => Self::WordKeyframeLightlyQuantized,
-            6 => Self::ReverseByteKeyframeLightlyQuantized,
-            7 => Self::ReverseWordKeyframeLightlyQuantized,
-            8 => Self::BlendScreen,
-            9 => Self::Curve,
-            10 => Self::RevisedCurve,
-            11 => Self::SharedStatic,
-            _ => return None,
-        })
+        Self::from_repr(b)
     }
 }
 
@@ -1855,7 +1841,7 @@ mod tests {
             blob: &blob,
             world_relative: false,
             object_space_parents: Vec::new(),
-            shared_static: Some(std::rc::Rc::new(super::super::SharedStaticPool::default())),
+            shared_static: Some(std::sync::Arc::new(super::super::SharedStaticPool::default())),
         };
         match group.decode_shared_static() {
             Err(AnimationError::TruncatedPayload { codec: Codec::SharedStatic, .. }) => {}

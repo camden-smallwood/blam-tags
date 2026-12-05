@@ -105,3 +105,90 @@ pub fn kit_classic_tag(env: &str, game: &str, group: &str, rel: &str) -> Option<
 pub fn walk(root: &Path, ext: &str) -> Vec<PathBuf> {
     blam_tags::fs::walk_files(root, &blam_tags::fs::WalkOptions { extensions: &[ext] })
 }
+
+/// The one `.jms` an MCC tag's `import_info` stream carries, inflated and
+/// parsed: the source Tool built the tag from. `None` when the stream is
+/// missing, holds no `.jms` or more than one, or the file does not parse.
+pub fn source_jms(tag: &blam_tags::TagFile) -> Option<blam_tags::jms::JmsFile> {
+    let info = tag.import_info()?;
+    let files = info.field("files").and_then(|f| f.as_block())?;
+    let mut found: Vec<Vec<u8>> = Vec::new();
+    for file in files.iter() {
+        if !file.read_string("path").unwrap_or_default().to_ascii_lowercase().ends_with(".jms") {
+            continue;
+        }
+        let Some(z) = file.field("zipped data").and_then(|f| f.as_data()) else { continue };
+        let mut out = Vec::new();
+        if std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(z), &mut out).is_ok() {
+            found.push(out);
+        }
+    }
+    if found.len() != 1 {
+        return None;
+    }
+    let text = String::from_utf8(found.remove(0)).ok()?;
+    blam_tags::jms::JmsFile::parse(&text).ok().map(|(j, _)| j)
+}
+
+/// Whether `jms` is the source a render model was built from: its scaled
+/// bounds match the tag's first compression bounds. A stale source (edited
+/// after the import) is orders of magnitude out; a true match is within 1e-8.
+pub fn source_matches_tag(tag: &blam_tags::TagFile, jms: &blam_tags::jms::JmsFile) -> bool {
+    let root = tag.root();
+    let Some(ci) = root.field_path("render geometry/compression info").and_then(|f| f.as_block())
+    else {
+        return false;
+    };
+    let Some(first) = ci.iter().next() else { return false };
+    let p0 = first.read_point3d("position bounds 0");
+    let p1 = first.read_point3d("position bounds 1");
+    let pairs = [(p0.x, p0.y), (p0.z, p1.x), (p1.y, p1.z)];
+
+    let s = blam_tags::render_import::JMS_TO_WORLD;
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for v in &jms.vertices {
+        for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
+            lo[a] = lo[a].min(c * s);
+            hi[a] = hi[a].max(c * s);
+        }
+    }
+    // No vertices leaves the bounds at their starting extremes, which are
+    // finite, so test for the empty source itself.
+    if jms.vertices.is_empty() {
+        return false;
+    }
+    // Scaled by the extent so large models are not judged by absolutes.
+    let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a])).max(1e-6);
+    (0..3).all(|a| {
+        let (p, q) = pairs[a];
+        let (tlo, thi) = (p.min(q), p.max(q));
+        ((tlo - lo[a]).abs().max((thi - hi[a]).abs()) / extent) < 1e-5
+    })
+}
+
+/// A fresh directory under the system temp folder, removed when dropped.
+/// Named `blam_tags_<label>_<pid>_<nanos>`, so overlapping runs (or two tests
+/// in one run) never share one.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(label: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "blam_tags_{label}_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

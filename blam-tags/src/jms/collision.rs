@@ -92,15 +92,9 @@ impl JmsFile {
                     // None means we leave vertices in BSP-local
                     // space; matches what `from_collision_model`
                     // gives without a skeleton.
-                    let bone_world = if let (Some(map), Some(node_block)) = (
-                        bone_xform.as_ref(),
-                        Some(&nodes),
-                    ) {
-                        node_block.get(node_idx as usize)
-                            .map(|n| n.name.as_str())
-                            .and_then(|name| map.get(name))
-                            .copied()
-                    } else { None };
+                    let bone_world = bone_xform.as_ref().and_then(|map| {
+                        nodes.get(node_idx as usize).and_then(|n| map.get(n.name.as_str())).copied()
+                    });
 
                     let cell_label = format!("{} {}", perm_name, region_name);
                     Self::emit_collision_bsp(

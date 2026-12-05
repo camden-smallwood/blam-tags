@@ -226,15 +226,14 @@ pub fn parse_condition(text: &str) -> Result<Cond, ParseError> {
     Ok(cond)
 }
 
-struct Parser<'a> {
+struct Parser {
     chars: Vec<char>,
     at: usize,
-    _text: &'a str,
 }
 
-impl<'a> Parser<'a> {
-    fn new(text: &'a str) -> Self {
-        Parser { chars: text.chars().collect(), at: 0, _text: text }
+impl Parser {
+    fn new(text: &str) -> Self {
+        Parser { chars: text.chars().collect(), at: 0 }
     }
 
     fn peek(&self) -> Option<char> {
@@ -336,41 +335,32 @@ impl<'a> Parser<'a> {
 
     /// `term (( + | - ) term)*`, where `-` needs spaces around it.
     fn arith(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.term()?;
-        loop {
-            let save = self.at;
-            self.skip_spaces();
-            let op = if self.eat("+") {
-                ArithOp::Add
-            } else if self.eat("- ") {
-                ArithOp::Sub
-            } else {
-                self.at = save;
-                break;
-            };
-            self.skip_spaces();
-            let right = self.term()?;
-            left = Expr::Binary(Box::new(left), op, Box::new(right));
-        }
-        Ok(left)
+        self.binary(&[("+", ArithOp::Add), ("- ", ArithOp::Sub)], Self::term)
     }
 
     /// `factor (( * | / ) factor)*`, where `/` needs spaces around it.
     fn term(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.factor()?;
+        self.binary(&[("*", ArithOp::Mul), ("/ ", ArithOp::Div)], Self::factor)
+    }
+
+    /// `next ((op) next)*`, left-associative, for the operators `ops` (each
+    /// spelled as it must be eaten, trailing space included where one is
+    /// required).
+    fn binary(
+        &mut self,
+        ops: &[(&str, ArithOp)],
+        next: fn(&mut Self) -> Result<Expr, ParseError>,
+    ) -> Result<Expr, ParseError> {
+        let mut left = next(self)?;
         loop {
             let save = self.at;
             self.skip_spaces();
-            let op = if self.eat("*") {
-                ArithOp::Mul
-            } else if self.eat("/ ") {
-                ArithOp::Div
-            } else {
+            let Some(&(_, op)) = ops.iter().find(|(spelling, _)| self.eat(spelling)) else {
                 self.at = save;
                 break;
             };
             self.skip_spaces();
-            let right = self.factor()?;
+            let right = next(self)?;
             left = Expr::Binary(Box::new(left), op, Box::new(right));
         }
         Ok(left)

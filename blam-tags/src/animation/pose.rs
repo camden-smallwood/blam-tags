@@ -558,9 +558,7 @@ impl AnimationClip {
         let bones = skeleton.len();
         let frames_n = self.frame_count.max(1) as usize;
 
-        let resolutions: Vec<BoneResolution> = (0..bones)
-            .map(|b| BoneResolution::for_bone(b, self.node_flags.as_ref()))
-            .collect();
+        let resolutions = self.bone_resolutions(skeleton);
 
         // Per-bone reference: static value where static-flagged, else the
         // rest pose. Animated/identity components fall back to `base`.
@@ -621,11 +619,8 @@ impl AnimationClip {
     /// before laying the result over the base (`internal_compute_node_orientations_new`
     /// decodes an overlay's animated tracks only). `None` leaves the base's.
     pub fn overlay_deltas(&self, skeleton: &Skeleton) -> Vec<Vec<OverlayDelta>> {
-        let bones = skeleton.len();
         let frames_n = self.frame_count.max(1) as usize;
-        let resolutions: Vec<BoneResolution> = (0..bones)
-            .map(|b| BoneResolution::for_bone(b, self.node_flags.as_ref()))
-            .collect();
+        let resolutions = self.bone_resolutions(skeleton);
         (0..frames_n)
             .map(|f| {
                 resolutions
@@ -852,29 +847,28 @@ fn pick_source(bone: usize, static_flags: &BitArray, animated_flags: &BitArray) 
 
 // Past a track's end the last frame holds; an empty track (the fields are
 // public, so a hand-built clip can have one) has nothing to give.
-fn pick_rotation(clip: &AnimationClip, res: &BoneResolution, frame: usize) -> Option<RealQuaternion> {
-    match res.rotation {
-        TrackSource::Static(i) => clip.static_tracks.rotations.get(i).and_then(|f| f.first()).copied(),
-        TrackSource::Animated(i) => clip.animated_tracks.as_ref()
-            .and_then(|t| t.rotations.get(i)).and_then(|f| f.get(frame).or_else(|| f.last())).copied(),
+/// The value of one track at `frame`: a static track's single value, an
+/// animated track's value at `frame` (its last past the end), or `None` for
+/// identity or a track index that is not there.
+fn pick<T: Copy>(source: TrackSource, statics: &[Vec<T>], animated: Option<&[Vec<T>]>, frame: usize) -> Option<T> {
+    match source {
+        TrackSource::Static(i) => statics.get(i).and_then(|f| f.first()).copied(),
+        TrackSource::Animated(i) => animated
+            .and_then(|t| t.get(i)).and_then(|f| f.get(frame).or_else(|| f.last())).copied(),
         TrackSource::Identity => None,
     }
+}
+fn pick_rotation(clip: &AnimationClip, res: &BoneResolution, frame: usize) -> Option<RealQuaternion> {
+    let animated = clip.animated_tracks.as_ref().map(|t| t.rotations.as_slice());
+    pick(res.rotation, &clip.static_tracks.rotations, animated, frame)
 }
 fn pick_translation(clip: &AnimationClip, res: &BoneResolution, frame: usize) -> Option<RealPoint3d> {
-    match res.translation {
-        TrackSource::Static(i) => clip.static_tracks.translations.get(i).and_then(|f| f.first()).copied(),
-        TrackSource::Animated(i) => clip.animated_tracks.as_ref()
-            .and_then(|t| t.translations.get(i)).and_then(|f| f.get(frame).or_else(|| f.last())).copied(),
-        TrackSource::Identity => None,
-    }
+    let animated = clip.animated_tracks.as_ref().map(|t| t.translations.as_slice());
+    pick(res.translation, &clip.static_tracks.translations, animated, frame)
 }
 fn pick_scale(clip: &AnimationClip, res: &BoneResolution, frame: usize) -> Option<f32> {
-    match res.scale {
-        TrackSource::Static(i) => clip.static_tracks.scales.get(i).and_then(|f| f.first()).copied(),
-        TrackSource::Animated(i) => clip.animated_tracks.as_ref()
-            .and_then(|t| t.scales.get(i)).and_then(|f| f.get(frame).or_else(|| f.last())).copied(),
-        TrackSource::Identity => None,
-    }
+    let animated = clip.animated_tracks.as_ref().map(|t| t.scales.as_slice());
+    pick(res.scale, &clip.static_tracks.scales, animated, frame)
 }
 
 #[cfg(test)]

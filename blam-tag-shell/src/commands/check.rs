@@ -79,7 +79,7 @@ fn parse_only(raw: Option<&str>) -> Result<HashSet<CheckKind>> {
 }
 
 pub fn run(
-    ctx: &mut CliContext,
+    ctx: &CliContext,
     tags_root: Option<&str>,
     only: Option<&str>,
     json_output: bool,

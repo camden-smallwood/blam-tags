@@ -1472,7 +1472,7 @@ fn read_materials(root: &TagStruct<'_>) -> Result<Vec<AssMaterial>, AssError> {
     for i in 0..block.len() {
         let m = block.element(i).unwrap();
         let path = m.read_tag_ref_path("render method").unwrap_or_default();
-        let shader_name = crate::geometry::tag_path_basename(&path).unwrap_or("default").to_owned();
+        let shader_name = crate::geometry::shader_basename(&path);
         // Walk per-material properties[] — the `lightmap resolution` type carries the
         // lightmap resolution (the only one we map for now;
         // photon_fidelity etc don't have explicit tag fields and
@@ -1685,7 +1685,7 @@ fn read_materials_h2(root: &TagStruct<'_>) -> Result<Vec<AssMaterial>, AssError>
         let path = m.read_tag_ref_path("shader")
             .or_else(|| m.read_tag_ref_path("old shader"))
             .unwrap_or_default();
-        let name = crate::geometry::tag_path_basename(&path).unwrap_or("default").to_owned();
+        let name = crate::geometry::shader_basename(&path);
         out.push(AssMaterial { name, lightmap_variant: String::new(), bm_strings: Vec::new() });
     }
     Ok(out)
@@ -2317,7 +2317,7 @@ fn build_render_model_object(
         let shader_name = if shader_idx >= 0 && (shader_idx as usize) < mats_block.len() {
             let m = mats_block.element(shader_idx as usize).unwrap();
             let path = m.read_tag_ref_path("render method").unwrap_or_default();
-            crate::geometry::tag_path_basename(&path).unwrap_or("default").to_owned()
+            crate::geometry::shader_basename(&path)
         } else {
             "default".to_owned()
         };

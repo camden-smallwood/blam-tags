@@ -275,7 +275,7 @@ impl SurfaceDef {
     /// texture is one.
     fn array_stride(&self) -> u32 {
         match self.texture_type {
-            TextureType::CubeMap => next_multiple_of(6, 1),
+            TextureType::CubeMap => 6,
             TextureType::Flat if self.depth > 1 => next_multiple_of(self.depth, 4),
             _ => 1,
         }

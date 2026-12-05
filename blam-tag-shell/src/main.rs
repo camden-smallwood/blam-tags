@@ -140,7 +140,7 @@ enum Commands {
     Get {
         /// Path to a tag file
         file: String,
-        /// Field path (e.g. "jump velocity" or "unit/seats\[0\]/flags")
+        /// Field path (e.g. `jump velocity` or `unit/seats[0]/flags`)
         path: String,
         /// Output raw value only (no label)
         #[arg(long)]
@@ -311,9 +311,9 @@ enum Commands {
         strict: bool,
     },
 
-    /// Show tag/cache file header metadata
+    /// Show tag file header metadata
     Header {
-        /// Path to a tag or cache file
+        /// Path to a tag file
         file: String,
         /// Emit JSON
         #[arg(long)]
@@ -554,7 +554,7 @@ enum Commands {
         /// Filter to entries whose name contains this substring.
         #[arg(long = "filter")]
         filter: Option<String>,
-        /// Cap the number of rows printed.
+        /// Cap the number of rows printed; 0 (the default) prints every row.
         #[arg(long, default_value_t = 0)]
         limit: usize,
     },
@@ -1015,18 +1015,7 @@ pub(crate) fn dispatch(ctx: &mut CliContext, cmd: Commands, reload_tag: bool) ->
             list_cache(ctx, &groups, filter.as_deref(), limit)
         }
 
-        Commands::GltfToJms(a) => commands::gltf_to_jms::run(
-            &a.input,
-            &a.output,
-            a.scale,
-            a.metres,
-            a.keep_axes,
-            &a.region,
-            &a.permutation,
-            a.split,
-            a.ratio,
-            a.version,
-        ),
+        Commands::GltfToJms(a) => commands::gltf_to_jms::run(&a),
 
         Commands::SplitJms(a) => commands::split_jms::run(
             &a.input,
@@ -1045,18 +1034,7 @@ pub(crate) fn dispatch(ctx: &mut CliContext, cmd: Commands, reload_tag: bool) ->
             a.overwrite,
         ),
 
-        Commands::JmsToRender(a) => commands::jms_to_render::run(
-            ctx,
-            &a.input,
-            a.output.as_deref(),
-            a.scale,
-            a.max_vertices,
-            a.split,
-            a.overwrite,
-            if a.no_prt { None } else { Some(a.prt_samples.unwrap_or(64)) },
-            a.prt_order.unwrap_or(0),
-            a.prt_threads.unwrap_or(1),
-        ),
+        Commands::JmsToRender(a) => commands::jms_to_render::run(ctx, &a),
 
         Commands::JmsToCollision(a) => commands::jms_to_collision::run(
             ctx,

@@ -72,7 +72,7 @@ impl Crate {
         item.get("name").and_then(Value::as_str)
     }
 
-    /// An item's doc comment, with trailing whitespace trimmed.
+    /// An item's doc comment, as rustdoc recorded it (untrimmed).
     pub fn docs(item: &Value) -> Option<&str> {
         item.get("docs").and_then(Value::as_str)
     }

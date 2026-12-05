@@ -16,19 +16,19 @@ use std::path::Path;
 use blam_tags::gltf::{jms_from_gltf_path, GltfOptions, METRES_TO_JMS};
 use blam_tags::jms_split::{split_oversized_sections, SplitBudget};
 
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    input: &str,
-    output: &str,
-    scale: Option<f32>,
-    metres: bool,
-    keep_axes: bool,
-    region: &str,
-    permutation: &str,
-    split: bool,
-    ratio: Option<f32>,
-    version: u16,
-) -> Result<()> {
+pub fn run(args: &crate::GltfToJmsArgs) -> Result<()> {
+    let crate::GltfToJmsArgs {
+        ref input,
+        ref output,
+        scale,
+        metres,
+        keep_axes,
+        ref region,
+        ref permutation,
+        split,
+        ratio,
+        version,
+    } = *args;
     if metres && scale.is_some() {
         bail!("--metres and --scale set the same thing; pass one or the other");
     }
@@ -73,18 +73,8 @@ pub fn run(
         let report = split_oversized_sections(&mut jms, &budget)
             .map_err(|e| anyhow::anyhow!("cannot split: {e}"))?;
         if report.changed() {
-            println!(
-                "  split {} section(s): {} -> {} sections, {} -> {} regions",
-                report.splits.len(),
-                report.sections_before,
-                report.sections_after,
-                report.regions_before,
-                report.regions_after
-            );
-            for s in &report.splits {
-                println!("    {} ({} triangles) -> {}", s.original_region, s.triangles,
-                    s.regions.join(", "));
-            }
+            println!("  split {} section(s): {}", report.splits.len(), super::split_jms::split_counts(&report));
+            super::split_jms::print_splits(&report);
         } else {
             println!(
                 "  nothing over budget ({} triangles per section)",

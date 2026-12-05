@@ -60,7 +60,7 @@ fn format_from_extension(path: &Path) -> Option<OutFormat> {
     }
 }
 
-pub fn run(ctx: &mut CliContext, output: Option<&str>, format: &str) -> Result<()> {
+pub fn run(ctx: &CliContext, output: Option<&str>, format: &str) -> Result<()> {
     let cli_format = parse_format(format)?;
 
     let loaded = ctx.loaded("extract-bitmap")?;

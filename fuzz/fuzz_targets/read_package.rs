@@ -10,16 +10,12 @@
 //! ```
 use std::io::Cursor;
 
-use blam_tags::iostore::container_header::EIoContainerHeaderVersion;
+use blam_tags::iostore::compat::{CE_CONTAINER_HEADER_VERSION as HV, CE_TOC_VERSION as CV};
 use blam_tags::iostore::object::unversioned::read_export;
 use blam_tags::iostore::package::builder::read_payloads;
-use blam_tags::iostore::ue_types::EIoStoreTocVersion;
 use blam_tags::iostore::usmap::Usmap;
 use blam_tags::iostore::zen::FZenPackageHeader;
 use libfuzzer_sys::fuzz_target;
-
-const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
-const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
 
 fuzz_target!(|data: &[u8]| {
     // The bundled mappings are parsed once per process; parsing them per input

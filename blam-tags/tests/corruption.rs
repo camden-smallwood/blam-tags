@@ -7,13 +7,17 @@
 //! single block, single struct, single u32 field), serialise it, then
 //! mutate specific bytes per test.
 
+mod common;
+
 use blam_tags::{TagFile, TagReadError};
 
-const SCHEMA: &str = "../definitions/halo3_mcc/stereo_system.json";
+fn schema() -> std::path::PathBuf {
+    common::definitions("halo3_mcc").join("stereo_system.json")
+}
 
 /// Build a clean valid tag and return its serialised bytes.
 fn baseline_bytes() -> Vec<u8> {
-    let tag = TagFile::new(SCHEMA).expect("build stereo_system tag from schema");
+    let tag = TagFile::new(schema()).expect("build stereo_system tag from schema");
     tag.write_to_bytes().expect("serialise tag")
 }
 

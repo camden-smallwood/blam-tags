@@ -14,7 +14,8 @@
 //! pose, everything else against the rest pose. This mirrors the logic
 //! that used to live in `blam-tag-shell`'s `extract-animation` command.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::animation::classic::{CeAnimation, CeAnimations};
@@ -123,7 +124,7 @@ pub fn animations_to_dir(
 
     let dir = out_dir.join(actor_name).join("animations");
     let mut summary = AnimSummary { warnings: resolved.warnings, ..AnimSummary::default() };
-    let mut seen: HashMap<PathBuf, ()> = HashMap::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
 
     for group in animation.iter() {
         // Composite / runtime-blend animations (common in Halo 4:
@@ -140,7 +141,7 @@ pub fn animations_to_dir(
 
         let filename = anim_filename(group.name.as_deref(), group.index, jma_extension_for(group));
         let dest = dir.join(&filename);
-        if seen.insert(super::output_collision_key(&dest), ()).is_some() {
+        if !seen.insert(super::output_collision_key(&dest)) {
             summary.warnings.push(format!(
                 "skipped '{}' — output path collides with an earlier animation: {}",
                 display_name(group),
@@ -199,7 +200,7 @@ fn ce_animations_to_dir(
 
     let dir = out_dir.join(actor_name).join("animations");
     let mut summary = AnimSummary::default();
-    let mut seen: HashMap<PathBuf, ()> = HashMap::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
 
     for group in animations.iter() {
         let kind = JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative);
@@ -210,7 +211,7 @@ fn ce_animations_to_dir(
             .unwrap_or_else(|| format!("anim_{}", group.index));
         let filename = anim_filename(group.name.as_deref(), group.index, kind.extension());
         let dest = dir.join(&filename);
-        if seen.insert(super::output_collision_key(&dest), ()).is_some() {
+        if !seen.insert(super::output_collision_key(&dest)) {
             summary.warnings.push(format!(
                 "skipped '{name}' — output path collides with an earlier animation: {}",
                 dest.display(),
@@ -220,7 +221,7 @@ fn ce_animations_to_dir(
         }
 
         let clip = group.decode();
-        write_ce_group_jma(group, &clip, &skeleton, &defaults, None, actor_name, &dest, version)?;
+        write_ce_group_jma(group, &clip, &skeleton, &defaults, actor_name, &dest, version)?;
         summary.written += 1;
     }
 
@@ -416,32 +417,11 @@ pub fn build_defaults(
     // node. Reach/H4 store these in object/model space; H2/H3 store them
     // parent-local. Build the per-node table first so we can convert the
     // whole object-space set to local in one parent-aware pass.
-    let mut anim_by_name: HashMap<String, NodeTransform> = HashMap::new();
-    if let Some(block) = jmad
-        .root()
-        .field_path("additional node data")
-        .and_then(|f| f.as_block())
-    {
-        for i in 0..block.len() {
-            let Some(elem) = block.element(i) else {
-                continue;
-            };
-            let Some(name) = elem.read_string_id("node name") else {
-                continue;
-            };
-            if name.is_empty() {
-                continue;
-            }
-            anim_by_name.insert(
-                name,
-                NodeTransform {
-                    translation: elem.read_point3d("default translation"),
-                    rotation: elem.read_quat("default rotation"),
-                    scale: elem.read_real("default scale").unwrap_or(1.0),
-                },
-            );
-        }
-    }
+    let anim_by_name = transforms_by_name(
+        jmad.root().field_path("additional node data").and_then(|f| f.as_block()),
+        "node name",
+        |elem| elem.read_real("default scale").unwrap_or(1.0),
+    );
     let mut anim: Vec<NodeTransform> = skeleton
         .nodes
         .iter()
@@ -460,32 +440,13 @@ pub fn build_defaults(
 
     // Higher priority: render_model `nodes[]` (always parent-local). Build
     // a name lookup and overlay it on top of the (now-local) anim defaults.
-    let mut rm_by_name: HashMap<String, NodeTransform> = HashMap::new();
-    if let Some(rm) = render_model
-        && let Some(block) = rm.root().field_path("nodes").and_then(|f| f.as_block())
-    {
-        for i in 0..block.len() {
-            let Some(elem) = block.element(i) else {
-                continue;
-            };
-            let Some(name) = elem.read_string_id("name") else {
-                continue;
-            };
-            if name.is_empty() {
-                continue;
-            }
-            rm_by_name.insert(
-                name,
-                NodeTransform {
-                    translation: elem.read_point3d("default translation"),
-                    rotation: elem.read_quat("default rotation"),
-                    // Render_model's `default scale` is buried inside the
-                    // inverse matrix; animation rest poses have scale=1.0.
-                    scale: 1.0,
-                },
-            );
-        }
-    }
+    let rm_by_name = transforms_by_name(
+        render_model.and_then(|rm| rm.root().field_path("nodes").and_then(|f| f.as_block())),
+        "name",
+        // Render_model's `default scale` is buried inside the inverse
+        // matrix; animation rest poses have scale=1.0.
+        |_| 1.0,
+    );
 
     skeleton
         .nodes
@@ -493,6 +454,38 @@ pub fn build_defaults(
         .enumerate()
         .map(|(i, node)| rm_by_name.get(&node.name).copied().unwrap_or(anim[i]))
         .collect()
+}
+
+/// Each element of `block` with a non-empty string id `name_field`, by that
+/// name: its `default translation`, `default rotation`, and the scale `scale`
+/// reads from it. A later element with the same name replaces an earlier one.
+fn transforms_by_name(
+    block: Option<crate::api::TagBlock<'_>>,
+    name_field: &str,
+    scale: impl Fn(&crate::api::TagStruct<'_>) -> f32,
+) -> HashMap<String, NodeTransform> {
+    let mut by_name = HashMap::new();
+    let Some(block) = block else { return by_name };
+    for i in 0..block.len() {
+        let Some(elem) = block.element(i) else {
+            continue;
+        };
+        let Some(name) = elem.read_string_id(name_field) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        by_name.insert(
+            name,
+            NodeTransform {
+                translation: elem.read_point3d("default translation"),
+                rotation: elem.read_quat("default rotation"),
+                scale: scale(&elem),
+            },
+        );
+    }
+    by_name
 }
 
 /// Forward-kinematic object-space rotation + position of each node from a set
@@ -635,7 +628,7 @@ pub fn jma_extension_for(group: &AnimationGroup<'_>) -> &'static str {
 /// Compose and write one gen3 animation group as a JMA-family file at
 /// `dest`. `defaults` is the per-bone rest pose from [`build_defaults`];
 /// `version` is the JMA version to write ([`Game::jma_version`]).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each argument is a distinct input of the composition; a JmaOutput struct is the follow-up")]
 pub fn write_group_jma(
     group: &AnimationGroup<'_>,
     clip: &AnimationClip,
@@ -652,14 +645,15 @@ pub fn write_group_jma(
     // Overlay/replacement codec values are deltas authored against a
     // *base* pose (the matching stance), not the bind pose. Resolve that
     // base's first frame; fall back to the rest pose when none is found.
-    let base = match kind {
-        JmaKind::Jmo | JmaKind::Jmr => animation
+    // Only those two kinds need it, so only they resolve (and copy) it.
+    let base = || -> Cow<'_, [NodeTransform]> {
+        animation
             .overlay_base_pose(graph, group, skeleton, defaults)
-            .unwrap_or_else(|| defaults.to_vec()),
-        _ => defaults.to_vec(),
+            .map_or(Cow::Borrowed(defaults), Cow::Owned)
     };
     let (mut pose, mut leading): (Pose, Vec<NodeTransform>) = match kind {
         JmaKind::Jmo => {
+            let base = base();
             let (mut reference, mut body) = clip.overlay_pose(skeleton, &base);
             body.apply_object_space_corrections(
                 &mut reference,
@@ -670,8 +664,9 @@ pub fn write_group_jma(
             (body, reference)
         }
         JmaKind::Jmr => {
+            let base = base();
             let mut body = clip.replacement_pose(skeleton, &base);
-            let mut reference = base.clone();
+            let mut reference = base.to_vec();
             body.apply_object_space_corrections(
                 &mut reference,
                 skeleton,
@@ -707,13 +702,14 @@ pub fn write_group_jma(
 }
 
 /// Compose and write one Halo CE animation group as a JMA-family file.
-#[allow(clippy::too_many_arguments)]
+///
+/// Halo 1 `antr` rigs are classic Bungie X-down rigs, never Campaign
+/// Evolved's MetaHuman convention, so no bone reorientation applies here.
 pub fn write_ce_group_jma(
     group: &CeAnimation<'_>,
     clip: &AnimationClip,
     skeleton: &Skeleton,
     defaults: &[NodeTransform],
-    reorient: Option<&[RealQuaternion]>,
     actor_name: &str,
     dest: &Path,
     version: u16,
@@ -721,7 +717,7 @@ pub fn write_ce_group_jma(
     let kind = JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative);
     // CE has no per-graph base resolution; overlays/replacements compose
     // onto the skeleton rest pose (aim/look overlays are the common case).
-    let (mut pose, mut leading) = match kind {
+    let (pose, leading) = match kind {
         JmaKind::Jmo => {
             let (reference, body) = clip.overlay_pose(skeleton, defaults);
             (body, reference)
@@ -729,13 +725,6 @@ pub fn write_ce_group_jma(
         JmaKind::Jmr => (clip.replacement_pose(skeleton, defaults), defaults.to_vec()),
         _ => (clip.pose(skeleton, Some(defaults)), defaults.to_vec()),
     };
-
-    if let Some(corr) = reorient {
-        for frame in &mut pose.frames {
-            apply_reorientation(frame, skeleton, corr);
-        }
-        apply_reorientation(&mut leading, skeleton, corr);
-    }
 
     super::write_file(dest, |writer| {
         Ok(pose.write_jma(

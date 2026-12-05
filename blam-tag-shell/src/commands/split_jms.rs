@@ -15,7 +15,7 @@ use anyhow::{bail, Result};
 use std::path::Path;
 
 use blam_tags::jms::JmsFile;
-use blam_tags::jms_split::{split_oversized_sections, MaterialLabel, SplitBudget};
+use blam_tags::jms_split::{split_oversized_sections, MaterialLabel, SplitBudget, SplitReport};
 
 pub fn run(
     input: &str,
@@ -77,17 +77,8 @@ pub fn run(
         return Ok(());
     }
 
-    println!(
-        "  {} section(s) split: {} -> {} sections, {} -> {} regions",
-        report.splits.len(),
-        report.sections_before,
-        report.sections_after,
-        report.regions_before,
-        report.regions_after
-    );
-    for s in &report.splits {
-        println!("    {} ({} triangles) -> {}", s.original_region, s.triangles, s.regions.join(", "));
-    }
+    println!("  {} section(s) split: {}", report.splits.len(), split_counts(&report));
+    print_splits(&report);
     println!(
         "  largest section is now {} triangles",
         report.largest_section_triangles
@@ -110,4 +101,20 @@ pub fn run(
     std::fs::write(out, &buf)?;
     println!("  wrote {out} ({} bytes)", buf.len());
     Ok(())
+}
+
+/// A split's section and region counts, before and after:
+/// `"4 -> 6 sections, 2 -> 3 regions"`. Shared by every command that splits.
+pub(crate) fn split_counts(report: &SplitReport) -> String {
+    format!(
+        "{} -> {} sections, {} -> {} regions",
+        report.sections_before, report.sections_after, report.regions_before, report.regions_after
+    )
+}
+
+/// One line per section a split cut, with the regions it became.
+pub(crate) fn print_splits(report: &SplitReport) {
+    for s in &report.splits {
+        println!("    {} ({} triangles) -> {}", s.original_region, s.triangles, s.regions.join(", "));
+    }
 }

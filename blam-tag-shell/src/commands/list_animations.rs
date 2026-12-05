@@ -16,7 +16,7 @@ use blam_tags::Animation;
 
 use crate::context::CliContext;
 
-pub fn run(ctx: &mut CliContext, json_output: bool) -> Result<()> {
+pub fn run(ctx: &CliContext, json_output: bool) -> Result<()> {
     let loaded = ctx.loaded("list-animations")?;
 
     // Halo CE `model_animations` (antr) — different on-disk model.

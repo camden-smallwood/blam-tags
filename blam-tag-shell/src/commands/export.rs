@@ -21,7 +21,7 @@ use blam_tags::{TagBlock, TagField, TagFieldData};
 use crate::context::CliContext;
 use crate::walk::{walk, FieldVisitor, VisitControl};
 
-pub fn run(ctx: &mut CliContext, subtree: Option<&str>, output: Option<&str>) -> Result<()> {
+pub fn run(ctx: &CliContext, subtree: Option<&str>, output: Option<&str>) -> Result<()> {
     let loaded = ctx.loaded.as_ref().context("`export` needs a loaded tag")?;
     let tag_path = loaded.path.to_string_lossy().into_owned();
     let root = loaded.tag.root();

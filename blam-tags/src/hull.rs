@@ -186,7 +186,7 @@ pub fn convex_hull(points: &[RealPoint3d]) -> Result<Hull, HullError> {
 
 /// [`convex_hull`] with explicit tolerances.
 pub fn convex_hull_with(points: &[RealPoint3d], opts: &HullOptions) -> Result<Hull, HullError> {
-    let (faces, pts, keep, extent) = build_faces(points, opts)?;
+    let Triangulated { faces, pts, keep, extent } = build_faces(points, opts)?;
 
     let vertices: Vec<RealPoint3d> = keep
         .iter()
@@ -249,11 +249,7 @@ pub fn convex_hull_with(points: &[RealPoint3d], opts: &HullOptions) -> Result<Hu
 ///
 /// Returns the live faces, the deduplicated points they index, the hull
 /// vertex indices in input order, and the point set's extent.
-#[allow(clippy::type_complexity)]
-fn build_faces(
-    points: &[RealPoint3d],
-    opts: &HullOptions,
-) -> Result<(Vec<Face>, Vec<V3>, Vec<usize>, f64), HullError> {
+fn build_faces(points: &[RealPoint3d], opts: &HullOptions) -> Result<Triangulated, HullError> {
     // Deduplicate exactly first. Near-duplicates are handled later by
     // the epsilon; exact ones would make the seed search degenerate.
     let mut pts: Vec<V3> = Vec::with_capacity(points.len());
@@ -521,7 +517,19 @@ fn build_faces(
     let mut keep: Vec<usize> = (0..pts.len()).filter(|i| used[*i]).collect();
     keep.sort_by_key(|i| origin[*i]);
 
-    Ok((faces, pts, keep, extent))
+    Ok(Triangulated { faces, pts, keep, extent })
+}
+
+/// What [`build_faces`] returns.
+struct Triangulated {
+    /// The live triangles.
+    faces: Vec<Face>,
+    /// The deduplicated points the faces index.
+    pts: Vec<V3>,
+    /// The hull vertex indices, in input order.
+    keep: Vec<usize>,
+    /// The point set's extent.
+    extent: f64,
 }
 
 #[cfg(test)]
@@ -646,7 +654,7 @@ mod tests {
     fn the_triangulated_hull_is_closed_and_obeys_eulers_formula() {
         for n in [50usize, 200, 500] {
             let v = fibonacci_sphere(n);
-            let (faces, _, keep, _) =
+            let Triangulated { faces, keep, .. } =
                 build_faces(&v, &HullOptions::default()).unwrap();
             assert_eq!(keep.len(), n, "every point of a sphere is extreme (n={n})");
             assert_eq!(faces.len(), 2 * n - 4, "Euler: F = 2V - 4 (n={n})");

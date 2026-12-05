@@ -16,9 +16,9 @@
 //! - Single-channel formats expand to RGBA8 with the engine's
 //!   "useful preview" convention: `a8` → white-with-alpha, `y8` →
 //!   replicated grey, `r8` → red-only.
-//! - Signed normalmap formats (`v8u8`, `q8w8v8u8`,
-//!   `signedr16g16b16a16`) are biased by +128 (or +32768 for
-//!   16-bit) per channel, matching the engine's
+//! - Signed formats (`v8u8`, `q8w8v8u8`, `v16u16`,
+//!   `signedr16g16b16a16`, and the BC5 `dxn` as `DxnSnorm`) are biased by
+//!   +128 (or +32768 for 16-bit) per channel, matching the engine's
 //!   `s*(1/256)+0.5` rebias in `extract_debug_plate_copy`.
 //! - HDR float formats clamp to `[0, 1]` and scale to 255 — the
 //!   same loss the engine's debug-plate path applies. A future

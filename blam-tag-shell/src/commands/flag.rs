@@ -82,9 +82,7 @@ pub fn run(
         .with_context(|| format!("could not set flag '{}' on field '{}'", flag_name, resolved))?;
     let commit = loaded.persist(output.map(Path::new))?;
     println!("{core}");
-    if let Some(commit) = commit.filter(|commit| commit.redirected) {
-        println!("saved to {}", commit.target.display());
-    }
+    crate::context::report_saved_to(commit);
 
     Ok(())
 }

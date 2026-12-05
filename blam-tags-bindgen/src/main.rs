@@ -72,6 +72,38 @@ fn run() -> Result<(), String> {
         ));
     }
 
+    // The reverse check: an entry naming a module or type that no longer
+    // exists (renamed or deleted) would otherwise sit in the policy forever,
+    // and a renamed type's rule would silently stop applying.
+    let modules = krate.public_top_modules();
+    let mut stale: Vec<String> = policy
+        .module
+        .keys()
+        .filter(|m| !modules.contains(m))
+        .map(|m| format!("[module.{m}]"))
+        .collect();
+    let type_names: std::collections::BTreeSet<&str> = krate
+        .ids_of_kind("struct")
+        .chain(krate.ids_of_kind("enum"))
+        .filter_map(|id| krate.item(id).and_then(rdoc::Crate::name))
+        .collect();
+    stale.extend(
+        policy
+            .types
+            .keys()
+            .filter(|t| !type_names.contains(t.as_str()))
+            .map(|t| format!("[types.{t}]")),
+    );
+    if !stale.is_empty() {
+        stale.sort();
+        return Err(format!(
+            "{} entr(y/ies) in {manifest} name no public module or type of the crate; \
+             remove or rename each:\n  {}",
+            stale.len(),
+            stale.join("\n  ")
+        ));
+    }
+
     let mut emitter = emit::Emitter::new(&krate, &policy);
     let (rs, mut pyi, coverage) = emitter.run();
 
