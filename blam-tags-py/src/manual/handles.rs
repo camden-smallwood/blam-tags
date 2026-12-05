@@ -629,14 +629,6 @@ impl PyTagField {
         Ok(field_of!(file, self).display_name().into_owned())
     }
 
-    /// The field's tooltip / explanation text, if the schema carries one.
-    #[getter]
-    fn explanation(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let file = self.tag.borrow(py);
-        check_generation(&file, self.generation, self.anchor, &self.path)?;
-        Ok(field_of!(file, self).explanation().map(str::to_string))
-    }
-
     /// The field's ordinal position within its struct (padding included).
     #[getter]
     fn ordinal(&self, py: Python<'_>) -> PyResult<usize> {
