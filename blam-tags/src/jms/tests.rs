@@ -1,4 +1,5 @@
-use super::{four_vector_run, section_indices};
+use super::four_vector_run;
+use super::ue::section_indices;
 use super::markers::marker_display_name;
 use super::material_slot;
 use super::{overlay_skeleton, JmsFile, JmsNode};
