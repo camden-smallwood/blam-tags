@@ -290,7 +290,7 @@ impl TagFunctionHeader {
 // analytically. (The previous closed-form approximations diverged from the
 // engine — notably the transition cosine ease and every periodic noise type.)
 mod tables;
-pub use tables::{periodic_function_evaluate, transition_function_evaluate, FUNCTION_TABLES};
+pub use tables::{periodic_function_evaluate, transition_function_evaluate};
 
 pub mod curve;
 pub mod editor;

@@ -22,7 +22,7 @@
 
 /// Raw LUT bytes: transition rows 1..=7 (`7 * 1024`) then periodic rows
 /// 1..=11 (`11 * 1024`) = 18432 bytes. Extracted from the dllcache.
-pub static FUNCTION_TABLES: &[u8; 18432] = include_bytes!("function_tables.bin");
+pub(crate) static FUNCTION_TABLES: [u8; 18432] = *include_bytes!("function_tables.bin");
 
 /// Periodic functions whose table wraps (the engine blends across the wrap
 /// rather than through it): "slide" and "slide (variable period)".
