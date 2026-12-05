@@ -216,6 +216,10 @@ reason = "not bound yet (parity gap; see parity.toml)"
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
+[module.shader_collections]
+strategy = "skip"
+reason = "not bound yet (parity gap; see parity.toml): the sbsp importer's shader lookup"
+
 [module.jms]
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
