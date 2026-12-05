@@ -2706,14 +2706,18 @@ pub enum IndexFormatPolicy {
 pub fn extract_render_geometry_meshes(
     root: &TagStruct<'_>,
 ) -> Result<Vec<RenderMesh>, RenderModelError> {
-    extract_render_geometry_meshes_with_bounds(root, |mi| {
-        let bounds = crate::geometry::read_compression_bounds_at(root, mi);
-        if bounds.pos_compressed || bounds.uv_compressed {
-            bounds
-        } else {
-            crate::geometry::CompressionBounds::identity()
-        }
-    })
+    read_meshes_per_mesh(
+        root,
+        |mi| {
+            let bounds = crate::geometry::read_compression_bounds_at(root, mi);
+            if bounds.pos_compressed || bounds.uv_compressed {
+                bounds
+            } else {
+                crate::geometry::CompressionBounds::identity()
+            }
+        },
+        IndexFormatPolicy::PerMeshSchema,
+    )
 }
 
 /// Decode a model's render geometry held under another field than `render
@@ -2728,18 +2732,6 @@ pub fn extract_render_geometry_meshes_at(
     read_meshes_at_path(root, geometry_path, |_| bounds, IndexFormatPolicy::PerMeshSchema)
 }
 
-/// As [`extract_render_geometry_meshes`] but the caller picks the
-/// compression bounds per mesh.
-pub fn extract_render_geometry_meshes_with_bounds<F>(
-    root: &TagStruct<'_>,
-    bounds_for: F,
-) -> Result<Vec<RenderMesh>, RenderModelError>
-where
-    F: Fn(usize) -> CompressionBounds,
-{
-    read_meshes_per_mesh(root, bounds_for, IndexFormatPolicy::PerMeshSchema)
-}
-
 /// sbsp-specific extractor: forces triangle-list interpretation on every
 /// mesh (the schema enum lies about strip-vs-list for sbsp).
 pub fn extract_sbsp_render_geometry_meshes<F>(
@@ -2750,18 +2742,6 @@ where
     F: Fn(usize) -> CompressionBounds,
 {
     read_meshes_per_mesh(root, bounds_for, IndexFormatPolicy::ForceTriangleList)
-}
-
-/// Walk the lightmap tag's `imported geometry` (vertex-aligned copy of
-/// the sbsp `render geometry`, carrying the real lightmap UVs).
-pub fn extract_imported_geometry_meshes<F>(
-    root: &TagStruct<'_>,
-    bounds_for: F,
-) -> Result<Vec<RenderMesh>, RenderModelError>
-where
-    F: Fn(usize) -> CompressionBounds,
-{
-    read_meshes_at_path(root, "imported geometry", bounds_for, IndexFormatPolicy::ForceTriangleList)
 }
 
 fn read_meshes_per_mesh<F>(
