@@ -131,7 +131,7 @@ impl MaterialFunctionParameter {
             range_name: s.read_string_id("range name").unwrap_or_default(),
             output_modifier: s.enum_or_default::<MaterialOutputModifier, i8>("Output Modifier").get(),
             output_modifier_input: s.read_string_id("Output Modifier Input").unwrap_or_default(),
-            time_period: s.read_real("time period").or_else(|| s.read_real("time period:seconds")).unwrap_or(0.0),
+            time_period: s.read_real("time period").unwrap_or(0.0),
             function: s
                 .field("function")
                 .and_then(|field| field.as_struct())

@@ -190,8 +190,7 @@ pub fn rebuild_cbuffer_bytes_at_time(
 ///
 /// Caller must use the SAME path here that was used at load time so
 /// the produced bytes match the layout that `CbufferLayout` was built
-/// against. `MaterialData::cbuffer.bytes` was produced by whichever
-/// path applied; pass `source.rmt2.as_ref()` to mirror it.
+/// against: pass the same `rmt2` (or `None`) the load-time build used.
 pub fn rebuild_cbuffer_bytes_with_optional_rmt2(
     rmsh: &RenderMethod,
     rmt2: Option<&RenderMethodTemplate>,
@@ -201,10 +200,9 @@ pub fn rebuild_cbuffer_bytes_with_optional_rmt2(
     match rmt2 {
         Some(rmt2) => resolve_pixel_user_cbuffer_at_time(rmsh, rmt2, rmop_params, ctx).bytes,
         None => {
-            // Mirror of `loader.rs::shader_from_render_method` rmop
-            // fallback (the `cbuffer_from_rmt2.unwrap_or_else(...)`
-            // arm). Walks rmop_params source order, evaluates each
-            // animated function via the supplied context.
+            // The rmop fallback for a tag with no baked template: walks
+            // rmop_params source order, evaluating each animated function
+            // via the supplied context.
             // At least one register, as the other builders: wgpu refuses a
             // uniform buffer under 16 bytes.
             let mut bytes = vec![0u8; (rmop_params.len() * 16).max(16)];
@@ -599,20 +597,13 @@ fn eval_color_at(
 /// endpoints happen to evaluate equal (e.g. `sin(2πt)` at integer t).
 /// The structural check below catches those.
 ///
-/// `rmt2` and `rmop_params` are kept in the signature for API
-/// continuity (callers pass them already-resolved) even though the
-/// current check only consults `rmsh.animated_parameters`. If a future
-/// audit shows the engine also pulls overlays from rmt2-side state,
-/// extend here.
+/// Only `rmsh.animated_parameters` is consulted. If a future audit shows
+/// the engine also pulls overlays from rmt2-side state, the template
+/// becomes an input here.
 ///
-/// O(N) in animated_parameters count (small — typically 0..10). Called
-/// once at material load; result cached on `MaterialData::is_animated`
-/// on the protomorph side.
-pub fn is_cbuffer_animated(
-    rmsh: &RenderMethod,
-    _rmt2: Option<&RenderMethodTemplate>,
-    _rmop_params: &[RenderMethodOptionParameter],
-) -> bool {
+/// O(N) in animated_parameters count (small — typically 0..10); meant to
+/// be called once at material load and cached by the caller.
+pub fn is_cbuffer_animated(rmsh: &RenderMethod) -> bool {
     rmsh.parameters.iter().any(|p| {
         p.animated_parameters.iter().any(|anim| match &anim.function {
             Some(f) => !f.is_constant(),

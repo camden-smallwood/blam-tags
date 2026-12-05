@@ -465,8 +465,8 @@ fn populate_queryable_properties(
 /// Author-format rmsh tags often ship with the template_path truncated
 /// at the last non-zero option (e.g. `_6_0_0_0_0_0_0_3_0_0`, 10 opts);
 /// tool.exe rewrites this during bake to the fully-padded form
-/// (`_6_0_0_0_0_0_0_3_0_0_0_0_0` for a 13-category rmdf). protomorph's
-/// `locate_rmt2` glob-handles the short form at load time, so this is
+/// (`_6_0_0_0_0_0_0_3_0_0_0_0_0` for a 13-category rmdf). A loader that
+/// globs the short form finds the template either way, so this is
 /// cosmetic for the runtime — but produces byte-equal output to
 /// tagtool's `exportcommands` dump.
 ///
