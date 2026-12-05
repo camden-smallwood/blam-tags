@@ -25,6 +25,8 @@
 
 use std::ops::Range;
 
+use crate::io::Endian;
+use crate::io::slice;
 use crate::iostore::compat::CE_TOC_VERSION;
 use crate::iostore::{FIoChunkId, IoStoreError, Result};
 
@@ -132,37 +134,40 @@ impl Toc {
     }
 
     fn parse_with(bytes: Vec<u8>, editable: bool) -> Result<Self> {
-        if bytes.len() < TOC_HEADER_SIZE || &bytes[..16] != TOC_MAGIC {
+        if bytes.len() < TOC_HEADER_SIZE || slice::bytes(&bytes, 0, 16) != Ok(&TOC_MAGIC[..]) {
             return Err(IoStoreError::BadMagic);
         }
-        let version = bytes[field::VERSION];
+        // The header is all there, so these reads are in bounds; they are
+        // checked all the same.
+        let header = |_| IoStoreError::Truncated("TOC header");
+        let version = slice::u8_at(&bytes, field::VERSION).map_err(header)?;
         if version < MIN_TOC_VERSION || (editable && version != CE_TOC_VERSION as u8) {
             return Err(IoStoreError::UnsupportedVersion(version));
         }
-        let u32_at = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-        let u64_at = |offset: usize| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        let u32_at = |offset: usize| slice::u32_at(&bytes, offset, Endian::Le).map_err(header);
+        let u64_at = |offset: usize| slice::u64_at(&bytes, offset, Endian::Le).map_err(header);
 
-        if u32_at(field::HEADER_SIZE) as usize != TOC_HEADER_SIZE {
+        if u32_at(field::HEADER_SIZE)? as usize != TOC_HEADER_SIZE {
             return Err(IoStoreError::Truncated("unsupported TOC header size"));
         }
-        let entry_count = u32_at(field::ENTRY_COUNT);
-        let block_count = u32_at(field::BLOCK_COUNT);
-        if u32_at(field::BLOCK_ENTRY_SIZE) as usize != TOC_BLOCK_ENTRY_SIZE {
+        let entry_count = u32_at(field::ENTRY_COUNT)?;
+        let block_count = u32_at(field::BLOCK_COUNT)?;
+        if u32_at(field::BLOCK_ENTRY_SIZE)? as usize != TOC_BLOCK_ENTRY_SIZE {
             return Err(IoStoreError::Truncated("unsupported compressed-block entry size"));
         }
-        let method_count = u32_at(field::METHOD_COUNT) as usize;
-        let method_name_len = u32_at(field::METHOD_NAME_LEN) as usize;
-        let block_size = u32_at(field::BLOCK_SIZE) as u64;
+        let method_count = u32_at(field::METHOD_COUNT)? as usize;
+        let method_name_len = u32_at(field::METHOD_NAME_LEN)? as usize;
+        let block_size = u32_at(field::BLOCK_SIZE)? as u64;
         if block_size == 0 || block_size > MAX_PACKED_BLOCK_VALUE {
             return Err(IoStoreError::Truncated("unsupported compression block size"));
         }
-        let directory_size = u32_at(field::DIRECTORY_SIZE) as usize;
-        let partition_count = u32_at(field::PARTITION_COUNT);
-        let container_id = u64_at(field::CONTAINER_ID);
-        let flags = u32_at(field::FLAGS);
-        let seed_count = u32_at(field::SEED_COUNT) as usize;
-        let partition_size = u64_at(field::PARTITION_SIZE);
-        let overflow_count = u32_at(field::OVERFLOW_COUNT) as usize;
+        let directory_size = u32_at(field::DIRECTORY_SIZE)? as usize;
+        let partition_count = u32_at(field::PARTITION_COUNT)?;
+        let container_id = u64_at(field::CONTAINER_ID)?;
+        let flags = u32_at(field::FLAGS)?;
+        let seed_count = u32_at(field::SEED_COUNT)? as usize;
+        let partition_size = u64_at(field::PARTITION_SIZE)?;
+        let overflow_count = u32_at(field::OVERFLOW_COUNT)? as usize;
         if partition_count != 1 {
             return Err(IoStoreError::MultiPartition(partition_count));
         }
@@ -200,7 +205,8 @@ impl Toc {
             // i32 hash size, TOC signature, block signature, then one
             // 20-byte FSHAHash per compression block.
             let size_at = section(1, 4, "signature header")?;
-            let raw = i32::from_le_bytes(bytes[size_at.clone()].try_into().unwrap());
+            let raw = slice::i32_at(&bytes, size_at.start, Endian::Le)
+                .map_err(|_| IoStoreError::Truncated("signature header"))?;
             let hash_size = usize::try_from(raw)
                 .map_err(|_| IoStoreError::Truncated("negative signature hash size"))?;
             section(hash_size, 2, "signatures")?;
@@ -313,8 +319,8 @@ impl Toc {
     /// A compression-block entry, unpacked, or `None` past the table.
     pub(crate) fn block(&self, index: usize) -> Option<TocBlock> {
         let raw = self.block_slots().get(index)?;
-        let packed = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-        let sizes = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let packed = slice::u64_at(raw, 0, Endian::Le).ok()?;
+        let sizes = slice::u32_at(raw, 8, Endian::Le).ok()?;
         Some(TocBlock {
             offset: packed & MAX_PACKED_OFFSET,
             comp_size: ((packed >> 40) & MAX_PACKED_BLOCK_VALUE) as u32,
