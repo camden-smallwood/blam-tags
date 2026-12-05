@@ -40,6 +40,7 @@ pub mod layout;
 mod p8;
 pub use p8::P8Palette;
 pub mod tiff;
+pub mod unreal;
 pub mod xbox360;
 
 pub use format::{
