@@ -26,8 +26,6 @@
 //!
 //! See [`crate::particle_model`] for the tag-side reconstruction rules.
 
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::particle_model::read_particle_model;
@@ -99,7 +97,7 @@ pub fn particle_model_geometry(
     // Manifest first: it names the directories written below it, so a
     // reader landing on a partial extraction still sees what was meant.
     let jmi_path = root.join(format!("{stem}.jmi"));
-    write_to(&jmi_path, |w| Ok(source.jmi.write(w)?))?;
+    super::write_file(&jmi_path, |w| Ok(source.jmi.write(w)?))?;
     summary.emitted.push(EmittedParticleFile {
         path: jmi_path,
         object: None,
@@ -117,7 +115,7 @@ pub fn particle_model_geometry(
             .join(&object.name)
             .join("render")
             .join(format!("{}.JMS", object.name));
-        write_to(&path, |w| Ok(object.jms.write(w, jms_version)?))?;
+        super::write_file(&path, |w| Ok(object.jms.write(w, jms_version)?))?;
         summary.emitted.push(EmittedParticleFile {
             path,
             object: Some(object.name.clone()),
@@ -130,18 +128,4 @@ pub fn particle_model_geometry(
     }
 
     Ok(summary)
-}
-
-fn write_to<F>(path: &Path, f: F) -> Result<(), ExtractError>
-where
-    F: FnOnce(&mut BufWriter<File>) -> Result<(), Box<dyn std::error::Error>>,
-{
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut writer = BufWriter::new(File::create(path)?);
-    f(&mut writer).map_err(|e| ExtractError::msg(e.to_string()))?;
-    // Flushed explicitly: a `BufWriter`'s drop swallows the error.
-    writer.flush()?;
-    Ok(())
 }

@@ -31,9 +31,27 @@ pub mod particle_model;
 
 pub use error::ExtractError;
 
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
+use crate::io::atomic::{create_parent_dir, replace_file, Commit};
 use crate::TagFile;
+
+/// Write one exported file at `path`, creating its folder if needed.
+///
+/// The file goes through [`replace_file`]: written to a temp file beside
+/// `path`, flushed with the error kept (a `BufWriter`'s drop throws it away,
+/// and with it the last buffered bytes) and synced, then renamed into place.
+/// A failed export leaves whatever was at `path` before, rather than a
+/// truncated file reported as written.
+pub(crate) fn write_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), ExtractError>,
+) -> Result<(), ExtractError> {
+    create_parent_dir(path)?;
+    replace_file(path, Commit::Rename, write, |_| Ok(()))
+}
 
 /// A name read from a tag, made safe to use as one file or folder name:
 /// path separators and characters Windows refuses become `_`, a `:` a
