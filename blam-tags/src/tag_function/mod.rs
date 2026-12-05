@@ -1175,9 +1175,9 @@ impl FunctionCurve {
     /// The raw per-type curve value at `(input, range)` BEFORE exclusion
     /// re-expansion and BEFORE output-range remapping. This is the body of
     /// the engine `c_function_definition::evaluate_legacy @0x1804F9390`
-    /// per-type `switch`; `ranged` is the header's RANGE flag. The exclusion
-    /// + range-lerp steps are applied by the public
-    /// [`BlobFunction::evaluate_legacy`].
+    /// per-type `switch`; `ranged` is the header's RANGE flag. The public
+    /// [`BlobFunction::evaluate_legacy`] applies the range lerp and the
+    /// exclusion steps.
     fn eval_legacy(&self, ranged: bool, input: f32, range: f32) -> f32 {
         match self {
             Self::Identity => input,
@@ -1241,8 +1241,8 @@ pub struct BlobFunction {
     header: TagFunctionHeader,
     curve: FunctionCurve,
     /// Second back-to-back compact for RANGE-flagged non-Constant
-    /// functions; `None` otherwise.
-    ranged_second: Option<FunctionCurve>,
+    /// functions; `None` otherwise. Boxed to keep `BlobFunction` small.
+    ranged_second: Option<Box<FunctionCurve>>,
     /// Raw **editor-data trailer**: the bytes that follow the compact
     /// region on-disk. Only transition, periodic, exponent and multi_part
     /// carry one (see `has_trailer`); every other type's is empty. Layout
@@ -1291,7 +1291,7 @@ impl BlobFunction {
         let first_len = curve.compact_to_bytes().len();
         let ranged_second = ranged.then(|| {
             let second = data.get(32 + first_len..).unwrap_or(&[]);
-            FunctionCurve::parse(ftype, second, compact_total.saturating_sub(first_len), Endian::Le)
+            Box::new(FunctionCurve::parse(ftype, second, compact_total.saturating_sub(first_len), Endian::Le))
         });
         // Editor trailer follows the whole compact region — but only
         // transition/periodic/exponent/multi_part carry one (and only when
@@ -1354,7 +1354,7 @@ impl BlobFunction {
     /// graph, and that scalar `evaluate_scalar_ranged` interpolates toward.
     /// `None` for unranged or Constant functions.
     pub fn ranged_second(&self) -> Option<&FunctionCurve> {
-        self.ranged_second.as_ref()
+        self.ranged_second.as_deref()
     }
 
     pub fn function_type(&self)    -> FunctionType    { self.header().function_type }
@@ -1393,7 +1393,7 @@ impl BlobFunction {
     pub(crate) fn graph(&self, slot: usize) -> Option<&FunctionCurve> {
         match slot {
             0 => Some(&self.curve),
-            1 => self.ranged_second.as_ref(),
+            1 => self.ranged_second.as_deref(),
             _ => None,
         }
     }
