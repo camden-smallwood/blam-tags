@@ -32,7 +32,7 @@ fn halo3_weapon_converts_to_odst_and_reopens() {
     let mut source = TagFile::new(root.join("halo3_mcc/weapon.json")).unwrap();
     seed_weapon_fields(&mut source);
 
-    let draft = analyze_conversion(&source, "halo3_mcc", "halo3odst_mcc", &root, None).unwrap();
+    let draft = analyze_with_kit(&source, "halo3_mcc", "halo3odst_mcc", &root, None).unwrap();
     assert!(draft.report.issues.iter().any(|issue| {
         issue.path == "target layout" && issue.message.contains("native editing-kit")
     }));
@@ -78,7 +78,7 @@ fn halo3_weapon_analyzes_for_every_supported_later_profile() {
     let root = locate_definitions_root();
     let source = TagFile::new(root.join("halo3_mcc/weapon.json")).unwrap();
     for target in ["haloreach_mcc", "halo4_mcc", "halo2amp_mcc"] {
-        let draft = analyze_conversion(&source, "halo3_mcc", target, &root, None)
+        let draft = analyze_with_kit(&source, "halo3_mcc", target, &root, None)
             .unwrap_or_else(|error| panic!("{target}: {error}"));
         assert_eq!(draft.tag.group().tag, u32::from_be_bytes(*b"weap"));
         assert_eq!(draft.tag.header.build_version, 1);
@@ -257,7 +257,7 @@ fn every_classic_conversion_the_kits_can_make_survives_write_verification() {
         // A refusal is a failure of the conversion under test, not a
         // sample to pass over: each group has one sample, so skipping it
         // would let all but one group refuse unnoticed.
-        let draft = match analyze_conversion(
+        let draft = match analyze_with_kit(
             &source,
             "haloce_mcc",
             "halo2_mcc",
@@ -323,7 +323,7 @@ fn report_predicted_classic_trailing_offsets() {
         ) else {
             continue;
         };
-        let Ok(draft) = analyze_conversion(
+        let Ok(draft) = analyze_with_kit(
             &source,
             "haloce_mcc",
             "halo2_mcc",

@@ -15,7 +15,7 @@ use crate::typed_enums::Enum;
 use super::types::{
     BitmapAddressMode, BitmapComparisonFunction, BitmapFilterMode, RenderMethod,
     RenderMethodAnimatedParameter, RenderMethodAnimatedParameterType, RenderMethodDefinition,
-    RenderMethodDefinitionCategory, RenderMethodOption,
+    RenderMethodClass, RenderMethodDefinitionCategory, RenderMethodOption,
     RenderMethodOptionParameter, RenderMethodParameter, RenderMethodParameterType,
     RenderMethodPostprocessDefinition, RenderMethodPostprocessTexture, RenderMethodTemplate,
     TagBlockIndex,
@@ -538,10 +538,6 @@ pub const REACH_BLEND_MODES: [&str; 18] = [
     "minimum",
 ];
 
-/// `shader_glass`: the group Reach's bake makes alpha blend when its
-/// definition has no `blend_mode` category.
-const GROUP_SHADER_GLASS: u32 = u32::from_be_bytes(*b"rmgl");
-
 /// Which game's rule turns the chosen `blend_mode` option into a blend mode.
 /// Halo 3 and ODST compare against [`BLEND_MODES`] ignoring case; Reach
 /// compares against its longer [`REACH_BLEND_MODES`] case and all, and gives
@@ -583,11 +579,11 @@ impl BlendDialect {
 /// `c_render_method::postprocess` (0x141165700) works it out: each entry is
 /// compared as a prefix, case and all, and the first match wins, so
 /// `alpha_blend_constant` reads as `alpha_blend`. A definition with no
-/// `blend_mode` category blends only for `shader_glass` (`group_tag`, set by
-/// [`RenderMethod::from_tag`]).
+/// `blend_mode` category blends only for `shader_glass` (`class`
+/// [`RenderMethodClass::Glass`], set by [`RenderMethod::from_tag`]).
 pub fn resolve_reach_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefinition) -> i32 {
     let Some(at) = rmdf.categories.iter().position(|c| c.category_name == "blend_mode") else {
-        return if rmsh.group_tag == GROUP_SHADER_GLASS { 3 } else { 0 };
+        return if rmsh.class == RenderMethodClass::Glass { 3 } else { 0 };
     };
     let option = rmsh.options.get(at).copied().unwrap_or(0);
     let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories.get(at)?.options.get(o)) else {
@@ -1183,7 +1179,6 @@ mod tests {
         RenderMethodTemplate {
             vertex_shader_path: String::new(),
             pixel_shader_path: String::new(),
-            available_entry_points: Default::default(),
             entry_points: Vec::new(),
             passes: Vec::new(),
             routing_info: Vec::new(),
@@ -1217,6 +1212,7 @@ mod tests {
         let plain = definition(0, "", &[&["a"]]);
         let mut glass = method(&[0]);
         glass.group_tag = u32::from_be_bytes(*b"rmgl");
+        glass.class = RenderMethodClass::Glass;
         assert_eq!(baked_blend_mode(glass.clone(), &plain, BlendDialect::Reach), 3);
         assert_eq!(baked_blend_mode(glass, &plain, BlendDialect::Halo3), 0);
     }
@@ -1226,9 +1222,11 @@ mod tests {
         let rmdf = definition(0, "", &[&["a", "b"]]);
         let mut glass = method(&[0]);
         glass.group_tag = u32::from_be_bytes(*b"rmgl");
+        glass.class = RenderMethodClass::Glass;
         assert_eq!(resolve_reach_blend_mode(&glass, &rmdf), 3);
         let mut foliage = method(&[0]);
         foliage.group_tag = u32::from_be_bytes(*b"rmfl");
+        foliage.class = RenderMethodClass::Foliage;
         assert_eq!(resolve_reach_blend_mode(&foliage, &rmdf), 0);
     }
 

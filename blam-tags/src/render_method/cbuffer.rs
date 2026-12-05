@@ -44,7 +44,7 @@
 use crate::tag_function::TagFunction;
 
 use super::types::{
-    EntryPoint, RenderMethod, RenderMethodAnimatedParameterType, RenderMethodOptionParameter,
+    RenderMethod, RenderMethodAnimatedParameterType, RenderMethodOptionParameter,
     RenderMethodParameter, RenderMethodParameterType, RenderMethodTemplate, TagBlockIndex,
 };
 use crate::math::ArgbColor;
@@ -456,16 +456,18 @@ pub(crate) fn baked_time_period(period: f32) -> f32 {
     if period.abs() < 0.0001 { 1.0 } else { period }
 }
 
-/// Time-aware scalar eval of one animated parameter's function: the
-/// input comes from the time base, `unique_id`, a scenario interpolator
-/// or a named context value, by the rules spelled out in the body.
-fn eval_value_at(
+/// The `(input, range)` pair an animated parameter's function is evaluated
+/// at: the input comes from the time base, `unique_id`, a scenario
+/// interpolator or a named context value, by the rules spelled out in the
+/// body. Shared by the scalar and color evals, which differ only in what
+/// they read off the function at that pair.
+fn function_inputs(
     f: &TagFunction,
     time_period: f32,
     input_name: &str,
     range_name: &str,
     ctx: &dyn RenderMethodEvalContext,
-) -> f32 {
+) -> (f32, f32) {
     use crate::tag_function::FunctionType;
     // Mirror engine `evaluate_function @0x1806864d0` exactly:
     //   - NAMED input: `input = context(input_name)`,
@@ -478,28 +480,19 @@ fn eval_value_at(
     //     old `resolve_one_input` did this for every type) resets the phase
     //     every period and produces the odd flicker. `range` stays 0 here
     //     (engine `v6` is never set on the time path).
-    let (input, range) = match input_name {
-        "" | "time" => {
-            let raw = ctx.eval_time() / baked_time_period(time_period);
-            let input = if f.function_type() == FunctionType::Periodic {
-                raw
-            } else {
-                raw % 1.0
-            };
-            (input, 0.0)
+    let time_phase = |base: f32| {
+        let raw = base / baked_time_period(time_period);
+        if f.function_type() == FunctionType::Periodic {
+            raw
+        } else {
+            raw % 1.0
         }
+    };
+    match input_name {
+        "" | "time" => (time_phase(ctx.eval_time()), 0.0),
         // Engine `unique_id` (string-id 692): time base + a per-instance offset,
         // then the same Periodic-vs-other fmod rule — staggers animation phase.
-        "unique_id" => {
-            let base = ctx.eval_time() + ctx.unique_id();
-            let raw = base / baked_time_period(time_period);
-            let input = if f.function_type() == FunctionType::Periodic {
-                raw
-            } else {
-                raw % 1.0
-            };
-            (input, 0.0)
-        }
+        "unique_id" => (time_phase(ctx.eval_time() + ctx.unique_id()), 0.0),
         // Engine scenario_interpolator1..4 (string-ids 693-696): the interpolator
         // value IS the curve input (named-input path → no time-wrap; range = 0,
         // engine `v6` unset here).
@@ -514,14 +507,26 @@ fn eval_value_at(
             };
             (ctx.resolve_named(other), range)
         }
-    };
+    }
+}
+
+/// Time-aware scalar eval of one animated parameter's function at the
+/// inputs [`function_inputs`] resolves.
+fn eval_value_at(
+    f: &TagFunction,
+    time_period: f32,
+    input_name: &str,
+    range_name: &str,
+    ctx: &dyn RenderMethodEvalContext,
+) -> f32 {
+    let (input, range) = function_inputs(f, time_period, input_name, range_name, ctx);
     f.evaluate(input, range)
 }
 
 /// Color variant of [`eval_value_at`] — time-evaluates an animated color
 /// function (engine `evaluate_function` → `c_function_definition::
-/// evaluate_color`). Same input resolution as the scalar path (periodic =
-/// unwrapped continuous phase, else `fmod(t, 1)`); returns the interpolated
+/// evaluate_color`). Same input resolution as the scalar path
+/// ([`function_inputs`]); returns the interpolated
 /// RGB. A Scalar graph has no color stops and gives gray `(n, n, n)`, as the
 /// engine's `update_constants` (Ares render_method_submit.cpp:860-880,
 /// `0x180685300`) always calls `map_to_color_range_legacy` with no
@@ -535,44 +540,7 @@ fn eval_color_at(
     range_name: &str,
     ctx: &dyn RenderMethodEvalContext,
 ) -> Option<[f32; 3]> {
-    use crate::tag_function::FunctionType;
-    let (input, range) = match input_name {
-        "" | "time" => {
-            let raw = ctx.eval_time() / baked_time_period(time_period);
-            let input = if f.function_type() == FunctionType::Periodic {
-                raw
-            } else {
-                raw % 1.0
-            };
-            (input, 0.0)
-        }
-        // Engine `unique_id` (string-id 692): time base + a per-instance offset,
-        // then the same Periodic-vs-other fmod rule — staggers animation phase.
-        "unique_id" => {
-            let base = ctx.eval_time() + ctx.unique_id();
-            let raw = base / baked_time_period(time_period);
-            let input = if f.function_type() == FunctionType::Periodic {
-                raw
-            } else {
-                raw % 1.0
-            };
-            (input, 0.0)
-        }
-        // Engine scenario_interpolator1..4 (string-ids 693-696): the interpolator
-        // value IS the curve input (named-input path → no time-wrap; range = 0,
-        // engine `v6` unset here).
-        "scenario_interpolator1" => (ctx.scenario_interpolator(0), 0.0),
-        "scenario_interpolator2" => (ctx.scenario_interpolator(1), 0.0),
-        "scenario_interpolator3" => (ctx.scenario_interpolator(2), 0.0),
-        "scenario_interpolator4" => (ctx.scenario_interpolator(3), 0.0),
-        other => {
-            let range = match range_name {
-                "" | "time" => 0.0,
-                r => ctx.resolve_named(r),
-            };
-            (ctx.resolve_named(other), range)
-        }
-    };
+    let (input, range) = function_inputs(f, time_period, input_name, range_name, ctx);
     let c = f.evaluate_color(input, range);
     Some([c.red, c.green, c.blue])
 }
@@ -639,13 +607,15 @@ const PARAMETERS_VS_POOL: u8 = 0x6E;
 /// `pixel_real_constants` routing range and lays out each source value
 /// at the byte offset its `destination_index` decodes to.
 ///
-/// Returns `None` if the rmt2 doesn't support the requested entry point
-/// (the engine path equivalent is a no-op submit).
+/// `entry_point` indexes the template's entry points (`e_entry_point`;
+/// [`EntryPoint`](crate::render_method::EntryPoint) names Halo 3's). Returns `None` if the rmt2 doesn't
+/// support the requested entry point (the engine path equivalent is a
+/// no-op submit).
 pub fn pack_pixel_cbuffer_at_time(
     rmsh: &RenderMethod,
     rmt2: &RenderMethodTemplate,
     rmop_params: &[RenderMethodOptionParameter],
-    entry_point: EntryPoint,
+    entry_point: usize,
     ctx: &dyn RenderMethodEvalContext,
 ) -> Option<ResolvedCbuffer> {
     pack_cbuffer_at_time(
@@ -666,7 +636,7 @@ pub fn pack_vertex_cbuffer_at_time(
     rmsh: &RenderMethod,
     rmt2: &RenderMethodTemplate,
     rmop_params: &[RenderMethodOptionParameter],
-    entry_point: EntryPoint,
+    entry_point: usize,
     ctx: &dyn RenderMethodEvalContext,
 ) -> Option<ResolvedCbuffer> {
     pack_cbuffer_at_time(
@@ -689,14 +659,14 @@ fn pack_cbuffer_at_time(
     rmsh: &RenderMethod,
     rmt2: &RenderMethodTemplate,
     rmop_params: &[RenderMethodOptionParameter],
-    entry_point: EntryPoint,
+    entry_point: usize,
     ctx: &dyn RenderMethodEvalContext,
     stage: Stage,
 ) -> Option<ResolvedCbuffer> {
     // Look up the entry_point → pass mapping. `entry_points[ep]` is a
     // TagBlockIndex; `.start()` is the pass index. `.count() == 0` means
     // the entry point isn't supported by this rmt2.
-    let entry_block = rmt2.entry_points.get(entry_point as usize)?;
+    let entry_block = rmt2.entry_points.get(entry_point)?;
     if entry_block.count() == 0 {
         return None;
     }

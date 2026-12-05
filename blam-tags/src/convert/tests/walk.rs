@@ -21,7 +21,7 @@ fn light_values_reparent_into_halo4_midnight_parameters() {
         .unwrap();
 
     let draft =
-        analyze_conversion(&source, "halo3_mcc", "halo4_mcc", &definitions, None).unwrap();
+        analyze_with_kit(&source, "halo3_mcc", "halo4_mcc", &definitions, None).unwrap();
     let midnight = draft
         .tag
         .root()
@@ -58,7 +58,7 @@ fn halo3_reverb_values_reparent_into_reach_settings() {
         .unwrap();
 
     let draft =
-        analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
+        analyze_with_kit(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
     let reverb = draft
         .tag
         .root()

@@ -93,7 +93,7 @@ struct StringTextFile {
     hud_tokens: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct MetaFile {
     #[serde(default)]
     string_text: Option<StringTextFile>,
@@ -121,12 +121,14 @@ impl std::error::Error for TextSyntaxError {}
 
 impl TextSyntax {
     /// The syntax of the game whose definitions are in `game_dir`, from its
-    /// `_meta.json`'s `string_text`. A game with none reads `&&` and
-    /// `&U+XXXX` and nothing else.
+    /// `_meta.json`'s `string_text`. A game with none, or with no
+    /// `_meta.json`, reads `&&` and `&U+XXXX` and nothing else.
     pub fn load(game_dir: impl AsRef<Path>) -> Result<Self, TextSyntaxError> {
-        let path = game_dir.as_ref().join("_meta.json");
-        let bytes = std::fs::read(&path).map_err(|error| TextSyntaxError::Io(path.clone(), error))?;
-        let meta: MetaFile = serde_json::from_slice(&bytes).map_err(|error| TextSyntaxError::Json(path.clone(), error))?;
+        let path = crate::definitions_folder::meta_path(game_dir.as_ref());
+        let meta: MetaFile = crate::definitions_folder::read_meta(game_dir.as_ref()).map_err(|error| match error {
+            crate::definitions_folder::ReadError::Io(path, error) => TextSyntaxError::Io(path, error),
+            crate::definitions_folder::ReadError::Json(path, error) => TextSyntaxError::Json(path, error),
+        })?;
         let Some(file) = meta.string_text else {
             return Ok(Self::unknown());
         };

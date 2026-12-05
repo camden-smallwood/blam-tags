@@ -166,7 +166,7 @@ fn a_group_the_definitions_cannot_build_uses_a_native_layout_template() {
 
         let source =
             TagFile::new(definitions.join("halo3_mcc").join(format!("{group}.json"))).unwrap();
-        let draft = analyze_conversion(
+        let draft = analyze_with_kit(
             &source,
             "halo3_mcc",
             "haloreach_mcc",
@@ -297,7 +297,7 @@ fn particle_template_is_cleared_before_conversion() {
             )),
         }))
         .unwrap();
-    let draft = analyze_conversion(
+    let draft = analyze_with_kit(
         &source,
         "halo3_mcc",
         "haloreach_mcc",
@@ -373,7 +373,7 @@ fn halo3_player_response_generates_reach_companion_tags() {
         .unwrap();
 
     let mut draft =
-        analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
+        analyze_with_kit(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
     assert_eq!(draft.companion_tags.len(), 2);
     assert!(
         draft
@@ -615,7 +615,7 @@ fn h3_contrail_uses_native_reach_layout_when_kits_are_available() {
     }
     let definitions = locate_definitions_root();
     let source = TagFile::read(source_path).unwrap();
-    let draft = analyze_conversion(
+    let draft = analyze_with_kit(
         &source,
         "halo3_mcc",
         "haloreach_mcc",

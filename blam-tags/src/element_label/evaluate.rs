@@ -447,7 +447,7 @@ impl ElementLabels {
                     Some(TagFieldData::TagReference(reference)) => {
                         reference.group_tag_and_name.as_ref().is_some_and(|(_, path)| !path.is_empty())
                     }
-                    Some(value) => match block_index_value(&value) {
+                    Some(value) => match value.block_index() {
                         Some(index) => index != -1 && self.block_index_target(chain, *field, index).is_some(),
                         None => true,
                     },
@@ -459,9 +459,9 @@ impl ElementLabels {
     }
 
     fn block_index_target<'a>(&self, chain: &[TagStruct<'a>], field: TagField<'_>, index: i64) -> Option<(Vec<TagStruct<'a>>, TagBlock<'a>)> {
-        let (depth, block) = super::find_target_block(chain, field)?;
+        let (ancestors, block) = self.find_target_block(chain, field)?;
         let element = usize::try_from(index).ok().and_then(|i| block.element(i));
-        element.map(|_| (chain[..=depth].to_vec(), block))
+        element.map(|_| (ancestors, block))
     }
 
     fn render(&self, ctx: Context, entry: &Entry, value: &Val<'_>, slot: &Slot) -> String {
@@ -509,7 +509,7 @@ impl ElementLabels {
                     Filter::None(_) | Filter::Bad(_) => {
                         // `|none:` / `|bad:` replace a block index's NONE and
                         // BAD text; otherwise the slot formats as usual.
-                        let Some(index) = field.value().as_ref().and_then(block_index_value) else { continue };
+                        let Some(index) = field.value().as_ref().and_then(TagFieldData::block_index) else { continue };
                         let wanted = if index == -1 {
                             slot.filters.iter().find_map(|f| match f { Filter::None(t) => Some(t), _ => None })
                         } else if self.block_index_target(chain, *field, index).is_none() {
@@ -592,16 +592,6 @@ fn component(value: &TagFieldData, i: i64) -> Option<f64> {
     parts.get(usize::try_from(i).ok()?).copied()
 }
 
-fn block_index_value(value: &TagFieldData) -> Option<i64> {
-    use TagFieldData as D;
-    Some(match *value {
-        D::CharBlockIndex(v) | D::CustomCharBlockIndex(v) => v as i64,
-        D::ShortBlockIndex(v) | D::CustomShortBlockIndex(v) => v as i64,
-        D::LongBlockIndex(v) | D::CustomLongBlockIndex(v) => v as i64,
-        _ => return None,
-    })
-}
-
 /// A value as a number, where it has one: integers, reals, enum and flag
 /// values, block indices.
 fn number(value: &Val<'_>) -> Option<f64> {
@@ -626,7 +616,7 @@ fn number(value: &Val<'_>) -> Option<f64> {
                 D::ShortEnum { value, .. } => value as f64,
                 D::LongEnum { value, .. } => value as f64,
                 D::Angle(v) | D::Real(v) | D::RealSlider(v) | D::RealFraction(v) => v as f64,
-                ref other => block_index_value(other)? as f64,
+                ref other => other.block_index()? as f64,
             })
         }
     }

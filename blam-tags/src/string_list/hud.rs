@@ -258,12 +258,7 @@ pub(super) fn write(tag: &mut TagFile, list: &StringList) -> Result<(), String> 
     {
         let mut field = root.field_path_mut(MESSAGES_BLOCK).ok_or("Missing HUD messages")?;
         let mut block = field.as_block_mut().ok_or("Invalid HUD messages")?;
-        while block.len() > messages.len() {
-            block.delete_element(block.len() - 1).map_err(|e| e.to_string())?;
-        }
-        while block.len() < messages.len() {
-            block.add_element();
-        }
+        block.resize(messages.len());
         for (index, message) in messages.iter().enumerate() {
             let mut item = block.element_mut(index).ok_or("Missing message")?;
             set(&mut item, NAME, TagFieldData::String(message.name.clone()))?;
@@ -275,12 +270,7 @@ pub(super) fn write(tag: &mut TagFile, list: &StringList) -> Result<(), String> 
     {
         let mut field = root.field_path_mut(ELEMENTS_BLOCK).ok_or("Missing HUD elements")?;
         let mut block = field.as_block_mut().ok_or("Invalid HUD elements")?;
-        while block.len() > elements.len() {
-            block.delete_element(block.len() - 1).map_err(|e| e.to_string())?;
-        }
-        while block.len() < elements.len() {
-            block.add_element();
-        }
+        block.resize(elements.len());
         for (index, (kind, data)) in elements.iter().enumerate() {
             let mut item = block.element_mut(index).ok_or("Missing element")?;
             set(&mut item, ELEMENT_TYPE, TagFieldData::CharInteger(*kind as i8))?;

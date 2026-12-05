@@ -2239,6 +2239,19 @@ impl<'a> TagBlockMut<'a> {
         Ok(())
     }
 
+    /// Make the block hold exactly `len` elements: remove from the end, or
+    /// append default elements as [`Self::add_element`] makes them. Elements
+    /// below `len` are kept as they are.
+    pub fn resize(&mut self, len: usize) {
+        while self.block_data.elements.len() > len {
+            let last = self.block_data.elements.len() - 1;
+            self.block_data.remove_element(self.layout, last);
+        }
+        while self.block_data.elements.len() < len {
+            self.add_element();
+        }
+    }
+
     /// Swap elements at `i` and `j`.
     pub fn swap_elements(&mut self, i: usize, j: usize) -> Result<(), TagIndexError> {
         let len = self.block_data.elements.len();
@@ -3189,6 +3202,29 @@ mod element_paste_tests {
         let mut address = image.field_mut("runtime tag base address").expect("an int64 field");
         address.set(TagFieldData::QwordInteger(u64::MAX)).expect("same width is accepted");
         assert!(matches!(address.as_ref().value(), Some(TagFieldData::Int64Integer(-1))));
+    }
+
+    /// `resize` grows with default elements and shrinks from the end,
+    /// keeping the elements below the new length.
+    #[test]
+    fn resize_grows_and_shrinks_from_the_end() {
+        let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/bitmap.json")).expect("H3 bitmap schema");
+        let mut root = tag.root_mut();
+        let mut field = root.field_mut("bitmaps").expect("bitmaps");
+        let mut block = field.as_block_mut().expect("a block");
+        block.resize(3);
+        assert_eq!(block.len(), 3);
+        let mut first = block.element_mut(0).expect("the first image");
+        first.field_mut("runtime tag base address").expect("an int64 field").set(TagFieldData::Int64Integer(7)).expect("set it");
+        block.resize(1);
+        assert_eq!(block.len(), 1);
+        let first = block.element_mut(0).expect("the kept image");
+        assert!(matches!(
+            first.as_ref().field("runtime tag base address").and_then(|f| f.value()),
+            Some(TagFieldData::Int64Integer(7))
+        ));
+        block.resize(0);
+        assert_eq!(block.len(), 0);
     }
 
     /// A named math field that exists with another type reads as missing,

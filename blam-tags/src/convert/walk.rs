@@ -92,7 +92,7 @@ pub(super) fn convert_struct(
         path,
         context,
         consumed: HashSet::new(),
-        filled: 0,
+        filled: HashSet::new(),
     };
     run_reparents(root, &mut reparents);
     let ReparentCx { consumed: reparented_fields, filled: reparent_filled, .. } = reparents;
@@ -148,10 +148,8 @@ pub(super) fn convert_struct(
         family_filled += convert_flag_family(source, &mut target, family, path, context);
     }
 
-    context.report.tally_n(
-        Tally::DefaultedTarget,
-        plan.defaulted.saturating_sub(reparent_filled + family_filled),
-    );
+    let left_by_reparents = plan.defaulted.iter().filter(|ordinal| !reparent_filled.contains(ordinal)).count();
+    context.report.tally_n(Tally::DefaultedTarget, left_by_reparents.saturating_sub(family_filled));
 }
 
 /// A group-specific helper that fills part of the target from source fields
@@ -180,8 +178,31 @@ pub(super) struct ReparentCx<'r, 's, 't, 'c> {
     context: &'r mut ConversionContext<'c>,
     /// Source keys a reparent placed or reported itself.
     consumed: HashSet<String>,
-    /// Target fields a reparent filled that the plan counted as defaulted.
-    filled: usize,
+    /// Ordinals of the target fields a reparent filled, so the ones the plan
+    /// left unpaired are not also counted as left at defaults.
+    filled: HashSet<usize>,
+}
+
+impl ReparentCx<'_, '_, '_, '_> {
+    /// Take a reshape's result: the source keys it placed or reported, and,
+    /// when it did anything, the target fields (by clean key) it fills. A key
+    /// ending in `*` matches every target key it starts.
+    fn reshaped(&mut self, consumed: HashSet<String>, fills: &[&str]) {
+        if !consumed.is_empty() {
+            let target = self.target.as_ref();
+            for (ordinal, field) in target.fields().enumerate() {
+                let key = clean_field_key(field.name());
+                let named = fills.iter().any(|fill| match fill.strip_suffix('*') {
+                    Some(prefix) => key.starts_with(prefix),
+                    None => key == *fill,
+                });
+                if named {
+                    self.filled.insert(ordinal);
+                }
+            }
+        }
+        self.consumed.extend(consumed);
+    }
 }
 
 pub(super) const REPARENTS: &[Reparent] = &[
@@ -197,7 +218,7 @@ pub(super) const REPARENTS: &[Reparent] = &[
                     .all(|field| !clean_field_key(field.name()).starts_with("shared animation data"))
             {
                 let consumed = convert_local_animation_payload(cx.source, cx.target, cx.path, cx.context);
-                cx.consumed.extend(consumed);
+                cx.reshaped(consumed, &["shared animation data*"]);
             }
             Ok(())
         },
@@ -208,7 +229,8 @@ pub(super) const REPARENTS: &[Reparent] = &[
         root_only: true,
         run: |cx| {
             let consumed = convert_weapon_melee_layout(cx.source, cx.target, cx.context);
-            cx.consumed.extend(consumed);
+            // The struct one engine has where the other has a block, either way.
+            cx.reshaped(consumed, &["melee damage parameters"]);
             Ok(())
         },
     },
@@ -218,7 +240,8 @@ pub(super) const REPARENTS: &[Reparent] = &[
         root_only: true,
         run: |cx| {
             let consumed = convert_effect_looping_sound_layout(cx.source, cx.target, cx.context);
-            cx.consumed.extend(consumed);
+            // The block (Reach on), or the legacy root's three fields.
+            cx.reshaped(consumed, &["looping sounds", "looping sound", "location", "bind scale to event"]);
             Ok(())
         },
     },
@@ -227,8 +250,9 @@ pub(super) const REPARENTS: &[Reparent] = &[
         group: None,
         root_only: false,
         run: |cx| {
+            // Reports the curve; fills nothing.
             let consumed = report_legacy_explicit_function(cx.source, cx.target, cx.path, cx.context);
-            cx.consumed.extend(consumed);
+            cx.reshaped(consumed, &[]);
             Ok(())
         },
     },
@@ -238,7 +262,7 @@ pub(super) const REPARENTS: &[Reparent] = &[
         root_only: true,
         run: |cx| {
             let consumed = convert_vehicle_physics_types(cx.source, cx.target, cx.context);
-            cx.consumed.extend(consumed);
+            cx.reshaped(consumed, &["physics types"]);
             Ok(())
         },
     },
@@ -249,7 +273,8 @@ pub(super) const REPARENTS: &[Reparent] = &[
         run: |cx| {
             let consumed =
                 convert_h3_player_responses_to_reach_companions(cx.source, cx.target, cx.context)?;
-            cx.consumed.extend(consumed);
+            // The reference to the generated damage response.
+            cx.reshaped(consumed, &["damage response"]);
             Ok(())
         },
     },
@@ -262,7 +287,7 @@ pub(super) const REPARENTS: &[Reparent] = &[
         run: |cx| {
             let lifted = lift_unmatched_source_structs(cx.source, cx.target, cx.plan, cx.path, cx.context);
             cx.consumed.extend(lifted.consumed);
-            cx.filled += lifted.filled;
+            cx.filled.extend(lifted.filled);
             Ok(())
         },
     },
@@ -290,8 +315,8 @@ pub(super) struct LiftedFields {
     /// Source struct keys whose children were placed or reported one by one, so
     /// the main loop must not also report the struct whole.
     consumed: HashSet<String>,
-    /// Target fields filled, which the plan had counted as defaulted.
-    filled: usize,
+    /// Ordinals of the target fields filled, which the plan had left unpaired.
+    filled: HashSet<usize>,
 }
 
 /// Place the children of a source struct the target has no struct for into the
@@ -318,7 +343,7 @@ pub(super) fn lift_unmatched_source_structs(
 ) -> LiftedFields {
     let mut lifted = LiftedFields {
         consumed: HashSet::new(),
-        filled: 0,
+        filled: HashSet::new(),
     };
     let mut taken: HashSet<usize> = plan
         .fields
@@ -373,7 +398,7 @@ pub(super) fn lift_unmatched_source_structs(
                     // one the reviewed-drop and fidelity checks look up.
                     convert_field(child, target_field, &join_path(&struct_path, &key), false, context);
                     taken.insert(ordinal);
-                    lifted.filled += 1;
+                    lifted.filled.insert(ordinal);
                 }
                 None => record_unmatched_field_values(child, &join_path(&struct_path, &key), context),
             }
@@ -394,8 +419,8 @@ pub(super) fn lift_unmatched_source_structs(
 pub(super) struct MatchPlan {
     /// One per source field, in `TagStruct::fields` order.
     pub(super) fields: Vec<PlannedField>,
-    /// Target fields left unmatched that count as defaulted.
-    defaulted: usize,
+    /// Ordinals of the target fields left unmatched that count as defaulted.
+    defaulted: Vec<usize>,
     /// The numbered flags families of this struct pair ([`flag_families`]).
     /// Schema only, like the rest of the plan, so cached with it rather than
     /// rebuilt for every element.
@@ -557,7 +582,8 @@ pub(super) fn build_match_plan(
         .iter()
         .zip(&target_fields)
         .filter(|(used, field)| !**used && is_reportable_target_default(field.field_type))
-        .count();
+        .map(|(_, field)| field.ordinal)
+        .collect();
     let mut plan = MatchPlan { fields, defaulted, families: Vec::new() };
     plan.families = flag_families(source, target, &plan);
     plan

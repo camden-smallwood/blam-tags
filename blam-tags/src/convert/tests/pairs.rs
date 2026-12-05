@@ -35,7 +35,7 @@ fn every_covered_group_pair_is_compatible_or_explicitly_rejected() {
                     continue;
                 }
                 let analysis = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    analyze_conversion(&source, source_game, target_game, &root, None)
+                    analyze_with_kit(&source, source_game, target_game, &root, None)
                 }));
                 if analysis.is_err() {
                     failures.push(format!(
@@ -109,7 +109,7 @@ fn every_available_tag_group_pair_is_compatible_or_explicitly_rejected() {
                     continue;
                 }
                 if let Err(error) =
-                    analyze_conversion(&source, source_game, target_game, &root, None)
+                    analyze_with_kit(&source, source_game, target_game, &root, None)
                     && catalog
                         .incompatibility_reason(group, source_game, target_game)
                         .is_none()

@@ -125,6 +125,7 @@ pub mod text;
 pub mod weld;
 mod heap_size;
 mod sort;
+mod definitions_folder;
 mod tag_writer;
 mod fast_hash;
 #[cfg(test)]

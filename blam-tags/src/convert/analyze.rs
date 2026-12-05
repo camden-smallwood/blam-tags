@@ -66,6 +66,10 @@ pub fn analyze(
 
 /// [`analyze`] with the default options, indexing the target kit's tags
 /// folder for templates on every call.
+///
+/// The index walks the whole kit, so a caller converting more than one tag
+/// should build a [`NativeTemplateIndex`] once and pass it to [`analyze`].
+#[deprecated(note = "build a `NativeTemplateIndex` once and call `analyze` with `ConversionOptions::default()`")]
 pub fn analyze_conversion(
     source: &TagFile,
     source_game: &str,

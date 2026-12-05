@@ -2,7 +2,7 @@
 //!
 //! Ordinary indices retain their declared block target. `index_target` field
 //! annotations describe custom searches without changing wire layouts.
-use crate::{TagField, TagFieldData, TagFieldType, TagStruct};
+use crate::{TagField, TagFieldType, TagStruct};
 use serde::Deserialize;
 use std::{collections::HashMap, path::Path};
 use std::fmt::Write as _;
@@ -81,7 +81,7 @@ struct Annotation {
 
 /// Per-game editor annotations. Load failures are errors, not an empty table:
 /// silently dropping rules would disable structural-edit reference repair.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct IndexTargets {
     by_guid: HashMap<[u8; 16], Vec<Annotation>>,
     by_name: HashMap<String, Vec<Annotation>>,
@@ -92,23 +92,10 @@ impl IndexTargets {
     /// Missing folders, malformed annotations and conflicting rules are errors.
     pub fn load(game_dir: impl AsRef<Path>) -> Result<Self, String> {
         let game_dir = game_dir.as_ref();
-        let mut entries = std::fs::read_dir(game_dir)
-            .map_err(|e| format!("{}: {e}", game_dir.display()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        entries.sort_by_key(|entry| entry.file_name());
         let mut table = Self::default();
-        for entry in entries {
-            let path = entry.path();
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.ends_with(".json") || name.starts_with('_') {
-                continue;
-            }
-            let text =
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let group: Group = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+        for group_file in crate::definitions_folder::group_files(game_dir).map_err(|e| e.to_string())? {
+            let group: Group = group_file.read().map_err(|e| e.to_string())?;
+            let path = group_file.path;
             for (name, structure) in group.structs {
                 let mut occurrences = HashMap::<String, usize>::new();
                 let mut annotations = Vec::new();
@@ -419,14 +406,16 @@ fn parse_guid(text: &str) -> Option<[u8; 16]> {
     crate::io::parse_guid_hex(text).filter(|guid| *guid != [0; 16])
 }
 
-fn join(base: &str, path: &str) -> String {
+pub(crate) fn join(base: &str, path: &str) -> String {
     if base.is_empty() {
         path.into()
     } else {
         format!("{base}/{path}")
     }
 }
-fn segment(field: TagField<'_>) -> String {
+/// A field's path segment in the spelling the resolver writes: its clean
+/// name and ordinal, `name#3`.
+pub(crate) fn segment(field: TagField<'_>) -> String {
     format!("{}#{}", field.clean_name(), field.ordinal())
 }
 
@@ -489,12 +478,7 @@ fn block_at(root: TagStruct<'_>, path: &str) -> Option<IndexTarget> {
 const MAX_SELECTOR_DEPTH: usize = 16;
 
 fn index_value(field: TagField<'_>) -> Option<i64> {
-    match field.value()? {
-        TagFieldData::CharBlockIndex(i) | TagFieldData::CustomCharBlockIndex(i) => Some(i as i64),
-        TagFieldData::ShortBlockIndex(i) | TagFieldData::CustomShortBlockIndex(i) => Some(i as i64),
-        TagFieldData::LongBlockIndex(i) | TagFieldData::CustomLongBlockIndex(i) => Some(i as i64),
-        _ => None,
-    }
+    field.value()?.block_index()
 }
 
 #[cfg(test)]

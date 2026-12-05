@@ -34,6 +34,33 @@ mod x360_shared;
 /// `analyze_conversion_inner`.
 mod x360;
 
+/// [`analyze`] with the default options, the target's templates indexed
+/// from `target_tags_root` when one is given. The tests' stand-in for the
+/// deprecated `analyze_conversion`, which built the index the same way.
+fn analyze_with_kit(
+    source: &TagFile,
+    source_game: &str,
+    target_game: &str,
+    definitions_root: &Path,
+    target_tags_root: Option<&Path>,
+) -> Result<TagConversionDraft, String> {
+    let native_templates = match target_tags_root {
+        Some(root) => {
+            let target_groups = GameTagIndex::load_cached(definitions_root, target_game)?;
+            Some(NativeTemplateIndex::build(root, &target_groups))
+        }
+        None => None,
+    };
+    analyze(
+        source,
+        source_game,
+        target_game,
+        definitions_root,
+        native_templates.as_ref(),
+        &ConversionOptions::default(),
+    )
+}
+
 /// Where a scratch kit for a test lives. Named by process and clock so
 /// parallel test threads cannot collide.
 fn scratch(label: &str) -> PathBuf {

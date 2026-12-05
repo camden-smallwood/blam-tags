@@ -77,6 +77,10 @@ pub struct ElementLabels {
     block_structs: HashMap<String, HashMap<String, String>>,
     /// Struct key → short name, where they differ (gen3).
     struct_short_names_by_name: HashMap<String, String>,
+    /// The game's `index_target` annotations: where a custom block index
+    /// points, which its definition doesn't say. Empty when the labels were
+    /// not loaded from a folder.
+    index_targets: crate::index_targets::IndexTargets,
 }
 
 thread_local! {
@@ -143,7 +147,7 @@ enum FlagsStyle {
 }
 
 /// `_meta.json`, for the keys this module reads.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Meta {
     #[serde(default)]
     element_labels: Option<serde_json::Value>,
@@ -297,6 +301,8 @@ pub enum ElementLabelsError {
     /// A label map `values` key that is not a whole number, which would
     /// otherwise be dropped and fall through to the map's `else`.
     MapKey { file: std::path::PathBuf, map: String, value: String },
+    /// The game's `index_target` annotations didn't load.
+    IndexTargets(String),
 }
 
 impl std::fmt::Display for ElementLabelsError {
@@ -311,6 +317,7 @@ impl std::fmt::Display for ElementLabelsError {
             Self::MapKey { file, map, value } => {
                 write!(f, "{} map `{map}`: value key `{value}` is not a whole number", file.display())
             }
+            Self::IndexTargets(error) => write!(f, "{error}"),
         }
     }
 }
@@ -321,6 +328,15 @@ impl From<std::io::Error> for ElementLabelsError {
     fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
+impl From<crate::definitions_folder::ReadError> for ElementLabelsError {
+    fn from(error: crate::definitions_folder::ReadError) -> Self {
+        match error.into_io() {
+            Ok(error) => Self::Io(error),
+            Err((path, error)) => Self::Json(path, error),
+        }
+    }
+}
+
 impl ElementLabels {
     /// Load one game's rules from its definitions folder
     /// (`definitions/halo3_mcc`): the settings from `_meta.json`'s
@@ -328,13 +344,8 @@ impl ElementLabels {
     /// with no settings gets gen3's rules.
     pub fn load(game_dir: impl AsRef<Path>) -> Result<Self, ElementLabelsError> {
         let game_dir = game_dir.as_ref();
-        let meta_path = game_dir.join("_meta.json");
-        let meta = match std::fs::read(&meta_path) {
-            Ok(bytes) => serde_json::from_slice::<Meta>(&bytes)
-                .map_err(|error| ElementLabelsError::Json(meta_path.clone(), error))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Meta { element_labels: None, tag_index: HashMap::new() },
-            Err(error) => return Err(error.into()),
-        };
+        let meta_path = crate::definitions_folder::meta_path(game_dir);
+        let meta: Meta = crate::definitions_folder::read_meta(game_dir)?;
         let json = |error| ElementLabelsError::Json(meta_path.clone(), error);
         let (settings, shared) = match meta.element_labels {
             Some(value) => (
@@ -369,16 +380,9 @@ impl ElementLabels {
                 labels.group_names.insert(tag, name);
             }
         }
-        for entry in std::fs::read_dir(game_dir)? {
-            let path = entry?.path();
-            let is_group = path.extension().is_some_and(|ext| ext == "json")
-                && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('_'));
-            if !is_group {
-                continue;
-            }
-            let group: GroupNames = serde_json::from_slice(&std::fs::read(&path)?)
-                .map_err(|error| ElementLabelsError::Json(path.clone(), error))?;
-            let file = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        for group_file in crate::definitions_folder::group_files(game_dir)? {
+            let group: GroupNames = group_file.read()?;
+            let crate::definitions_folder::GroupFile { path, stem: file } = group_file;
             if let Some(parent) = &group.parent_tag
                 && parent.len() == 4
                 && let Some(tag) = crate::fields::parse_group_tag(parent)
@@ -440,6 +444,8 @@ impl ElementLabels {
                 }
             }
         }
+        labels.index_targets =
+            crate::index_targets::IndexTargets::load(game_dir).map_err(ElementLabelsError::IndexTargets)?;
         Ok(labels)
     }
 
@@ -613,22 +619,8 @@ impl ElementLabels {
 
     /// [`Self::label_at`] with a [`Context`].
     pub fn label_at_in(&self, ctx: Context, root: TagStruct<'_>, block_path: &str, index: i64) -> Option<String> {
-        let mut ancestors = vec![root];
-        let mut segments = block_path.split('/').peekable();
-        let mut so_far = String::new();
-        let mut block = None;
-        while let Some(segment) = segments.next() {
-            if segments.peek().is_none() {
-                block = ancestors.last()?.field_path(segment)?.as_block();
-                break;
-            }
-            if !so_far.is_empty() {
-                so_far.push('/');
-            }
-            so_far.push_str(segment);
-            ancestors.push(root.descend(&so_far)?);
-        }
-        Some(self.label_in(ctx, &ancestors, block?, index))
+        let (ancestors, block) = block_with_ancestors(root, block_path)?;
+        Some(self.label_in(ctx, &ancestors, block, index))
     }
 
     fn bad_index(&self, index: i64) -> String {
@@ -693,13 +685,7 @@ impl ElementLabels {
         };
         let mut chain = ancestors.to_vec();
         chain.push(element);
-        // An inline struct at offset 0 starts where the element does, so the
-        // start alone can't tell them apart; its length (or its definition)
-        // can.
-        let same_struct = holder.raw().as_ptr() == element.raw().as_ptr()
-            && holder.raw().len() == element.raw().len()
-            && holder.definition().name() == element.definition().name();
-        if !same_struct {
+        if !same_struct(holder, element) {
             chain.push(holder);
         }
         Some(self.format_value(ctx, &chain, field))
@@ -867,18 +853,38 @@ impl ElementLabels {
         if index == -1 {
             return "NONE".to_owned();
         }
-        match find_target_block(chain, field) {
-            Some((depth, block)) => self.label_in(ctx, &chain[..=depth], block, index),
+        match self.find_target_block(chain, field) {
+            Some((ancestors, block)) => self.label_in(ctx, &ancestors, block, index),
             None => self.bad_index(index),
         }
     }
+
+    /// The block a block-index field points into, and the structs that hold
+    /// it (the tag's root first), found by the engine's resolver
+    /// ([`crate::index_targets::IndexTargets::resolve_field`]): a custom
+    /// index through its `index_target` annotation, a declared one the way
+    /// `c_tag_block_resolver::find_block_recursive` searches. `chain` starts
+    /// at the tag's root and ends with the struct holding `field`.
+    ///
+    /// A chain whose structs can't be placed under its first one (a caller
+    /// that passed no root) falls back to searching the chain's own structs
+    /// for the declared target, innermost first.
+    fn find_target_block<'a>(&self, chain: &[TagStruct<'a>], field: TagField<'_>) -> Option<(Vec<TagStruct<'a>>, TagBlock<'a>)> {
+        let (&root, &holder) = (chain.first()?, chain.last()?);
+        let Some(holder_path) = chain_path(chain) else {
+            let (depth, block) = nearest_declared_block(chain, field)?;
+            return Some((chain[..=depth].to_vec(), block));
+        };
+        let target = self.index_targets.resolve_field(root, holder, &holder_path, field)?;
+        block_with_ancestors(root, &target.path)
+    }
 }
 
-/// The block a block-index field points into: the first field holding a block
-/// of the target definition, searched in the field's own struct and then
-/// outward through its ancestors. Returns the depth in `chain` of the struct
-/// that holds the found block.
-fn find_target_block<'a>(chain: &[TagStruct<'a>], field: TagField<'_>) -> Option<(usize, TagBlock<'a>)> {
+/// [`ElementLabels::find_target_block`]'s fallback: the first field holding a
+/// block of the declared target definition, searched in the field's own
+/// struct and then outward through its ancestors. Returns the depth in
+/// `chain` of the struct that holds the found block.
+fn nearest_declared_block<'a>(chain: &[TagStruct<'a>], field: TagField<'_>) -> Option<(usize, TagBlock<'a>)> {
     let target = field.definition().block_index_target()?;
     let target = target.name();
     chain.iter().enumerate().rev().find_map(|(depth, holder)| {
@@ -888,6 +894,84 @@ fn find_target_block<'a>(chain: &[TagStruct<'a>], field: TagField<'_>) -> Option
             .find(|block| block.definition().name() == target)
             .map(|block| (depth, block))
     })
+}
+
+/// Whether two views are the same struct. An inline struct at offset 0 starts
+/// where its holder does, so the start alone can't tell them apart; its
+/// length (or its definition) can.
+fn same_struct(a: TagStruct<'_>, b: TagStruct<'_>) -> bool {
+    a.raw().as_ptr() == b.raw().as_ptr()
+        && a.raw().len() == b.raw().len()
+        && a.definition().name() == b.definition().name()
+}
+
+/// The path from `chain`'s first struct to its last, in the resolver's
+/// spelling (`name#3`, `[i]` for an entry): each struct must sit inside the
+/// one before it, as an entry of one of its blocks or arrays or as an inline
+/// struct at any depth. `None` when one doesn't.
+fn chain_path(chain: &[TagStruct<'_>]) -> Option<String> {
+    let mut path = String::new();
+    for pair in chain.windows(2) {
+        let [outer, inner] = pair else { return None };
+        if same_struct(*outer, *inner) {
+            continue;
+        }
+        path = crate::index_targets::join(&path, &locate(*outer, *inner)?);
+    }
+    Some(path)
+}
+
+/// Where `inner` sits in `outer`: an entry of a block `outer` holds inline, or
+/// an inline struct or array entry at any depth. Child blocks' own entries are
+/// not searched, so the cost is the size of `outer`'s inline fields.
+fn locate(outer: TagStruct<'_>, inner: TagStruct<'_>) -> Option<String> {
+    for field in outer.fields_all() {
+        let step = crate::index_targets::segment(field);
+        if let Some(block) = field.as_block() {
+            if let Some(index) = block.iter().position(|entry| same_struct(entry, inner)) {
+                return Some(format!("{step}[{index}]"));
+            }
+        } else if let Some(nested) = field.as_struct() {
+            if same_struct(nested, inner) {
+                return Some(step);
+            }
+            if let Some(rest) = locate(nested, inner) {
+                return Some(crate::index_targets::join(&step, &rest));
+            }
+        } else if let Some(array) = field.as_array() {
+            for index in 0..array.len() {
+                let Some(entry) = array.element(index) else { continue };
+                let step = format!("{step}[{index}]");
+                if same_struct(entry, inner) {
+                    return Some(step);
+                }
+                if let Some(rest) = locate(entry, inner) {
+                    return Some(crate::index_targets::join(&step, &rest));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The block at `block_path` under `root`, and the structs that hold it: the
+/// root, then one per path segment before the block's own.
+fn block_with_ancestors<'a>(root: TagStruct<'a>, block_path: &str) -> Option<(Vec<TagStruct<'a>>, TagBlock<'a>)> {
+    let mut ancestors = vec![root];
+    let mut segments = block_path.split('/').peekable();
+    let mut so_far = String::new();
+    while let Some(segment) = segments.next() {
+        if segments.peek().is_none() {
+            let block = ancestors.last()?.field_path(segment)?.as_block()?;
+            return Some((ancestors, block));
+        }
+        if !so_far.is_empty() {
+            so_far.push('/');
+        }
+        so_far.push_str(segment);
+        ancestors.push(root.descend(&so_far)?);
+    }
+    None
 }
 
 /// Halo 2's oldest tags store an `old_string_id` as 32 inline bytes that the
@@ -1239,6 +1323,46 @@ mod tests {
         let jungle = crate::TagFile::read(tags.join("levels/solo/010_jungle/010_jungle.scenario")).unwrap();
         assert_eq!(label(&rules, &jungle, "zone set pvs", 0), "0. scenario_zone_set_pvs_block");
         assert_eq!(label(&rules, &jungle, "zone set pvs", 9999), "BAD: 9999");
+    }
+
+    /// A patrol point's `point^` is a custom block index, which only its
+    /// `index_target` annotation (`../point set` → `points`) can resolve. Its
+    /// label is the target point's label, never `BAD: n`. Every in-range
+    /// patrol point of the solo scenarios is checked, and some must exist.
+    #[test]
+    fn h3_patrol_points_take_their_target_points_label() {
+        let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
+        let rules = rules("halo3_mcc");
+        let targets = crate::index_targets::IndexTargets::load("../definitions/halo3_mcc").unwrap();
+        let mut checked = 0;
+        for scenario in ["010_jungle", "020_base", "030_outskirts", "040_voi", "050_floodvoi", "070_waste", "100_citadel", "110_hc", "120_halo"] {
+            let tag = crate::TagFile::read(tags.join(format!("levels/solo/{scenario}/{scenario}.scenario"))).unwrap();
+            let root = tag.root();
+            let squads = root.field("squads").and_then(|f| f.as_block()).map_or(0, |b| b.len());
+            for squad in 0..squads {
+                let teams_path = format!("squads[{squad}]/fire-teams");
+                let teams = root.field_path(&teams_path).and_then(|f| f.as_block()).map_or(0, |b| b.len());
+                for team in 0..teams {
+                    let points_path = format!("{teams_path}[{team}]/points");
+                    let points = root.field_path(&points_path).and_then(|f| f.as_block()).map_or(0, |b| b.len());
+                    for point in 0..points {
+                        let field_path = format!("{points_path}[{point}]/point");
+                        let index = root.field_path(&field_path).and_then(|f| f.value()).and_then(|v| v.block_index());
+                        let Some(index) = index.filter(|&i| i >= 0) else { continue };
+                        let Some(target) = targets.resolve(root, &field_path) else { continue };
+                        if index as usize >= target.len {
+                            continue;
+                        }
+                        let got = label(&rules, &tag, &points_path, point as i64);
+                        let want = rules.label_tag(&tag, &target.path, index).unwrap();
+                        assert!(!got.starts_with("BAD"), "{scenario} {field_path}: {got}");
+                        assert_eq!(got, want, "{scenario} {field_path}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "no in-range patrol point in the solo scenarios");
     }
 
     /// H3's label callbacks, through their `element_label` entries. Each value
