@@ -246,8 +246,27 @@ pub(super) fn rename_package_in_place_with_failure_for_test(
     rename_package_in_place_impl(archive, utoc_path, request, Some(failure))
 }
 
+#[cfg(test)]
+pub(super) fn overwrite_chunks_in_place_with_failure_for_test(
+    utoc_path: &Path,
+    updates: &[(crate::iostore::FIoChunkId, Vec<u8>)],
+    failure: DuplicateFailurePoint,
+) -> Result<()> {
+    overwrite::overwrite_chunks(&InPlaceTarget::read(utoc_path)?, updates, Some(failure))
+}
+
+#[cfg(test)]
+pub(super) fn overwrite_packages_in_place_with_failure_for_test(
+    archive: &IoStoreArchive,
+    utoc_path: &Path,
+    replacements: &[PackageReplacement<'_>],
+    failure: DuplicateFailurePoint,
+) -> Result<()> {
+    overwrite::overwrite_packages_in_place_impl(archive, utoc_path, replacements, Some(failure))
+}
+
 /// Where to abort an in-place operation, so the rollback ladder can be tested at
-/// every step. Shared by duplication and deletion — they run the same ladder.
+/// every step. Every in-place edit runs the same ladder, [`InPlaceTarget::commit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DuplicateFailurePoint {
     AfterAppend,
@@ -321,6 +340,12 @@ pub(super) fn open_in_place_target<'a>(archive: &IoStoreArchive, utoc_path: &'a 
 }
 
 impl<'a> InPlaceTarget<'a> {
+    /// The target as it is on disk, with no handle to check it against: for
+    /// an edit that names its chunks by id and resolves them here.
+    pub(super) fn read(utoc_path: &'a Path) -> Result<Self> {
+        Self::read_from(utoc_path, std::fs::read(utoc_path)?)
+    }
+
     fn read_from(utoc_path: &'a Path, bytes: Vec<u8>) -> Result<Self> {
         let toc = Toc::parse_editable(bytes)?;
         let mut raw_ids = BTreeSet::new();

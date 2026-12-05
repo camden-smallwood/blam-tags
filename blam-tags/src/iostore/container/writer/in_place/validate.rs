@@ -347,6 +347,40 @@ pub(super) fn validate_duplicate_result(
     Ok(())
 }
 
+/// Reopen the container and prove an overwrite landed: each rewritten slot
+/// keeps its id and reads back as the new bytes, every other chunk is
+/// untouched, and the chunk count and perfect-hash table are as they were.
+///
+/// Before this, an overwrite was the one in-place edit with no read-back at
+/// all, so a TOC that did not say what was planned stayed installed.
+pub(super) fn validate_overwrite_result(
+    utoc_path: &Path,
+    original_toc: &Toc,
+    written: &[(u32, FIoChunkId, &[u8])],
+) -> Result<()> {
+    let saved_toc = Toc::parse_editable(std::fs::read(utoc_path)?)?;
+    if saved_toc.entry_count() != original_toc.entry_count() {
+        return Err(IoStoreError::Package("an overwrite changed the chunk count"));
+    }
+    if saved_toc.perfect_hash_seeds() != original_toc.perfect_hash_seeds()
+        || saved_toc.overflow_bytes() != original_toc.overflow_bytes()
+    {
+        return Err(IoStoreError::Package("an overwrite changed the perfect-hash table"));
+    }
+    let touched: Vec<u32> = written.iter().map(|(index, _, _)| *index).collect();
+    validate_untouched_chunks(original_toc, &saved_toc, &touched)?;
+    let reopened = IoStoreArchive::open(utoc_path)?;
+    for (index, id, bytes) in written {
+        if reopened.chunk_id(*index)? != *id {
+            return Err(IoStoreError::Package("an overwritten chunk changed its id"));
+        }
+        if reopened.read_chunk(*index)? != *bytes {
+            return Err(IoStoreError::Package("saved chunk bytes failed validation"));
+        }
+    }
+    Ok(())
+}
+
 /// Assert that every chunk the operation did not touch still addresses exactly
 /// the bytes it did before: same id, same offset and length, same content hash,
 /// and an unchanged prefix of the compression-block array.

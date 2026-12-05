@@ -11,6 +11,7 @@ use super::in_place::{
     DuplicateFailurePoint, InPlacePackageRename, InPlaceTagDeletion, InPlaceTagDuplicate,
     InPlaceTagRename, delete_tag_in_place_with, delete_tag_in_place_with_failure_for_test,
     duplicate_tag_in_place_with, duplicate_tag_in_place_with_failure_for_test,
+    overwrite_chunks_in_place_with_failure_for_test, overwrite_packages_in_place_with_failure_for_test,
     rename_package_in_place_with, rename_package_in_place_with_failure_for_test,
     rename_tag_in_place_with, restore_original_toc,
 };

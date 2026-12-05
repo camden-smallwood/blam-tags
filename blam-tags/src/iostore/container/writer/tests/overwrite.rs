@@ -491,3 +491,98 @@ fn rewriting_a_container_replaces_the_triplet_through_staging_files() {
         let _ = std::fs::remove_file(utoc.with_extension(extension));
     }
 }
+
+/// Every injected failure in a chunk overwrite puts the original `.utoc` back:
+/// the overwrite runs the same commit ladder as duplicate, delete and rename,
+/// and used to have no rollback at all.
+#[test]
+fn a_chunk_overwrite_rolls_back_the_utoc_after_each_injected_failure_point() {
+    use crate::iostore::IoStoreArchive;
+    let utoc = two_chunk_container("overwrite-rollback");
+    let original_toc = std::fs::read(&utoc).unwrap();
+    for failure in [
+        DuplicateFailurePoint::AfterAppend,
+        DuplicateFailurePoint::AfterTocWrite,
+        DuplicateFailurePoint::BeforeValidation,
+    ] {
+        let outcome = overwrite_chunks_in_place_with_failure_for_test(
+            &utoc,
+            &[(two_chunk_bulk(), vec![0xCC; 300])],
+            failure,
+        );
+        assert!(outcome.is_err(), "{failure:?} was not reported");
+        assert_eq!(std::fs::read(&utoc).unwrap(), original_toc, "{failure:?} left a new TOC installed");
+        let reopened = IoStoreArchive::open(&utoc).unwrap();
+        assert_eq!(reopened.read_chunk(1).unwrap(), vec![0xBB; 200], "{failure:?}");
+    }
+    // The disagreeing case: with no failure injected, the same overwrite lands.
+    overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 300])]).unwrap();
+    assert_ne!(std::fs::read(&utoc).unwrap(), original_toc);
+    assert_eq!(IoStoreArchive::open(&utoc).unwrap().read_chunk(1).unwrap(), vec![0xCC; 300]);
+    for extension in ["utoc", "ucas", "pak"] {
+        let _ = std::fs::remove_file(utoc.with_extension(extension));
+    }
+}
+
+/// The package overwrite (chunk plus package-store header) rolls back at every
+/// injected failure point, leaving the original package and store entry.
+#[test]
+fn a_package_overwrite_rolls_back_the_utoc_after_each_injected_failure_point() {
+    use crate::iostore::IoStoreArchive;
+    use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION as HV, CE_TOC_VERSION as CV};
+    use crate::iostore::package::builder::{read_payloads, write_package};
+
+    let original = include_bytes!("../../../../../tests/fixtures/ce/text.uasset").to_vec();
+    let header = FZenPackageHeader::deserialize(&mut Cursor::new(&original), None, CV, HV, None)
+        .expect("parse fixture package");
+    let payloads = read_payloads(&header, &original).expect("read fixture payloads");
+    let (_, original_store) = write_package(&header, &payloads, HV).expect("rebuild original");
+    let package_id = FPackageId::from_name(&header.package_name());
+    let utoc = std::env::temp_dir().join(format!(
+        "blamtags_package_rollback_{}.utoc",
+        std::process::id()
+    ));
+    let mut writer = OverrideContainerWriter::new("../../../");
+    writer.add_package(
+        make_chunk_id(package_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
+        original.clone(),
+        package_id,
+        original_store,
+    );
+    writer.write(&utoc).expect("write fixture");
+    let original_toc = std::fs::read(&utoc).unwrap();
+
+    let mut archive = IoStoreArchive::open(&utoc).expect("open fixture");
+    archive.recover_entries(&[], Some("Meteorite/Content/"));
+    let package_path = archive
+        .entries()
+        .iter()
+        .find(|entry| entry.path.ends_with(".uasset"))
+        .expect("recovered package path")
+        .path
+        .clone();
+    let mut edited_payloads = payloads;
+    edited_payloads.last_mut().expect("package export").push(0x5a);
+    let (edited, edited_store) = write_package(&header, &edited_payloads, HV).expect("edit");
+    let replacement = [PackageReplacement {
+        uasset_path: &package_path,
+        rebuilt_bytes: &edited,
+        store: &edited_store,
+    }];
+    for failure in [
+        DuplicateFailurePoint::AfterAppend,
+        DuplicateFailurePoint::AfterTocWrite,
+        DuplicateFailurePoint::BeforeValidation,
+    ] {
+        let outcome =
+            overwrite_packages_in_place_with_failure_for_test(&archive, &utoc, &replacement, failure);
+        assert!(outcome.is_err(), "{failure:?} was not reported");
+        assert_eq!(std::fs::read(&utoc).unwrap(), original_toc, "{failure:?} left a new TOC installed");
+        let reopened = IoStoreArchive::open(&utoc).unwrap();
+        assert_eq!(reopened.read_chunk(0).unwrap(), original, "{failure:?}");
+    }
+    drop(archive);
+    for extension in ["utoc", "ucas", "pak"] {
+        let _ = std::fs::remove_file(utoc.with_extension(extension));
+    }
+}
