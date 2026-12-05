@@ -784,8 +784,8 @@ fn ucas_sibling(utoc: &Path) -> PathBuf {
 
 /// Parse the serialized `FIoDirectoryIndexResource` into flat entries.
 fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
-    let mut c = Cursor { d: di, p: 0 };
-    let mount_raw = c.fstring()?;
+    let mut c = slice::Cursor::new(di, 0, Endian::Le);
+    let mount_raw = dir_index_fstring(&mut c)?;
     // The mount point carries the container's real content prefix (e.g.
     // `../../../Meteorite/Content/`). Different packs use different mounts
     // (pak0 mounts `../../../`, so its tree already includes `Meteorite/
@@ -794,20 +794,26 @@ fn parse_directory_index(di: &[u8]) -> Result<Vec<Entry>> {
     // absolute-under-content paths.
     let mount = clean_mount(&mount_raw);
 
-    let ndir = c.u32()? as usize;
-    let dirs_off = c.p;
-    c.skip_table(ndir, 16)?; // FIoDirectoryIndexEntry: 4 x u32
-    let nfile = c.u32()? as usize;
-    let files_off = c.p;
-    c.skip_table(nfile, 12)?; // FIoFileIndexEntry: 3 x u32
-    let nstr = c.u32()? as usize;
+    let count = |c: &mut slice::Cursor<'_>| {
+        c.u32().map(|n| n as usize).map_err(|_| IoStoreError::Truncated("dir index u32"))
+    };
+    let skip_table = |c: &mut slice::Cursor<'_>, count: usize, stride: usize| {
+        c.take_table(count, stride).map(drop).map_err(|_| IoStoreError::Truncated("dir index array"))
+    };
+    let ndir = count(&mut c)?;
+    let dirs_off = c.position();
+    skip_table(&mut c, ndir, 16)?; // FIoDirectoryIndexEntry: 4 x u32
+    let nfile = count(&mut c)?;
+    let files_off = c.position();
+    skip_table(&mut c, nfile, 12)?; // FIoFileIndexEntry: 3 x u32
+    let nstr = count(&mut c)?;
     // Each string is at least its 4-byte length.
-    if nstr > (c.d.len() - c.p) / 4 {
+    if nstr > c.remaining() / 4 {
         return Err(IoStoreError::Truncated("dir index strings"));
     }
     let mut strings = Vec::with_capacity(nstr);
     for _ in 0..nstr {
-        strings.push(c.fstring()?);
+        strings.push(dir_index_fstring(&mut c)?);
     }
 
     // Indices into the two tables come from the file: check each against its
@@ -920,30 +926,12 @@ pub(crate) fn clean_mount(mount: &str) -> String {
     s.trim_end_matches('/').to_string()
 }
 
-/// Minimal little-endian cursor for the directory-index blob.
-struct Cursor<'a> {
-    d: &'a [u8],
-    p: usize,
-}
-
-impl Cursor<'_> {
-    fn u32(&mut self) -> Result<u32> {
-        let v = slice::u32_at(self.d, self.p, Endian::Le).map_err(|_| IoStoreError::Truncated("dir index u32"))?;
-        self.p += 4;
-        Ok(v)
-    }
-
-    /// Steps over a table of `count` entries of `stride` bytes.
-    fn skip_table(&mut self, count: usize, stride: usize) -> Result<()> {
-        self.p = slice::table_end(self.p, count, stride, self.d.len())
-            .map_err(|_| IoStoreError::Truncated("dir index array"))?;
-        Ok(())
-    }
-
-    /// UE `FString`, through the one slice decoder.
-    fn fstring(&mut self) -> Result<String> {
-        package::ser::decode_fstring(self.d, &mut self.p).map_err(IoStoreError::Truncated)
-    }
+/// The directory index's next UE `FString`, through the one slice decoder.
+fn dir_index_fstring(c: &mut slice::Cursor<'_>) -> Result<String> {
+    let mut end = c.position();
+    let text = package::ser::decode_fstring(c.data(), &mut end).map_err(IoStoreError::Truncated)?;
+    c.skip(end - c.position()).map_err(|_| IoStoreError::Truncated("dir index string"))?;
+    Ok(text)
 }
 
 /// True if `payload` is a Reach MCC tag file: at least a 64-byte header with

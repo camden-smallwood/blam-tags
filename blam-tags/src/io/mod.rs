@@ -578,6 +578,12 @@ pub(crate) mod slice {
             Self { data, at, endian }
         }
 
+        /// The whole buffer the cursor reads, for a decoder that takes a
+        /// slice and an offset.
+        pub(crate) fn data(&self) -> &'a [u8] {
+            self.data
+        }
+
         /// Where the next read starts.
         pub(crate) fn position(&self) -> usize {
             self.at
