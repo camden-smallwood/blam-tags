@@ -5,9 +5,8 @@
 //! `postprocess_definition` field in-place — after a successful bake the
 //! `RenderMethod` looks like it shipped pre-baked from the cache.
 //!
-//! See `reference_tag_to_bake_render_method_2026_05_23.md` for the full
-//! call graph; this file ports each phase. Per-type Stage 1 / Stage 2
-//! fill semantics live in `reference_tool_exe_bake_vs_tagtool_2026_05_23.md`.
+//! This file ports each phase, in the order `update_postprocess` runs them;
+//! each function names the tool.exe routine it mirrors.
 
 use std::collections::HashMap;
 
@@ -836,10 +835,6 @@ impl RenderMethod {
     /// Idempotent: when the rmsh already ships pre-baked (`textures.len() > 0`
     /// or `real_constants.len() > 0`), returns `Ok(())` without touching
     /// the existing data.
-    ///
-    /// Anchors:
-    /// - `reference_tag_to_bake_render_method_2026_05_23` — full call graph
-    /// - `reference_tool_exe_bake_vs_tagtool_2026_05_23` — per-type semantics
     ///
     /// `dialect` picks the game's `blend_mode` rule: Halo 3 and Reach resolve
     /// the same option name to different modes.
