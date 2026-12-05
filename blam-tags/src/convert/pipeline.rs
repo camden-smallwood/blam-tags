@@ -64,19 +64,19 @@ pub(super) struct PassCx<'r, 'a> {
 pub(super) struct Pass {
     pub name: &'static str,
     pub stage: Stage,
-    pub applies: fn(&PassGate) -> bool,
+    pub applies: fn(PassGate) -> bool,
     pub run: fn(&mut PassCx<'_, '_>) -> Result<(), String>,
 }
 
-fn always(_: &PassGate) -> bool {
+fn always(_: PassGate) -> bool {
     true
 }
 
-fn big_endian_source(gate: &PassGate) -> bool {
+fn big_endian_source(gate: PassGate) -> bool {
     gate.big_endian_source
 }
 
-fn byte_order_upgrade(gate: &PassGate) -> bool {
+fn byte_order_upgrade(gate: PassGate) -> bool {
     gate.byte_order_upgrade
 }
 
@@ -234,7 +234,7 @@ pub(super) const PASSES: &[Pass] = &[
 ];
 
 /// Run every pass in [`PASSES`] that applies, stopping at the first refusal.
-pub(super) fn run_passes(gate: &PassGate, cx: &mut PassCx<'_, '_>) -> Result<(), String> {
+pub(super) fn run_passes(gate: PassGate, cx: &mut PassCx<'_, '_>) -> Result<(), String> {
     let mut stage = Stage::Fidelity;
     for pass in PASSES {
         debug_assert!(stage <= pass.stage, "{} runs out of stage order", pass.name);
@@ -322,7 +322,7 @@ mod tests {
     fn byte_order_passes_skip_a_little_endian_source() {
         let gate = PassGate { byte_order_upgrade: false, big_endian_source: false };
         let skipped: Vec<&str> =
-            PASSES.iter().filter(|pass| !(pass.applies)(&gate)).map(|pass| pass.name).collect();
+            PASSES.iter().filter(|pass| !(pass.applies)(gate)).map(|pass| pass.name).collect();
         assert_eq!(
             skipped,
             [

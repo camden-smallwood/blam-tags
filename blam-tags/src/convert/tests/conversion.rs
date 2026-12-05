@@ -26,13 +26,15 @@ fn a_routes_loss_counters_include_its_earlier_hops() {
 /// or forgives it into a warning changes the count by doing so.
 #[test]
 fn the_loss_counts_follow_the_issues() {
-    let mut report = TagConversionReport::default();
-    report.issues = vec![
-        issue(ConversionIssueKind::Unsupported, "a"),
-        issue(ConversionIssueKind::Unsupported, "b"),
-        issue(ConversionIssueKind::DroppedReference, "c"),
-        issue(ConversionIssueKind::Warning, "d"),
-    ];
+    let mut report = TagConversionReport {
+        issues: vec![
+            issue(ConversionIssueKind::Unsupported, "a"),
+            issue(ConversionIssueKind::Unsupported, "b"),
+            issue(ConversionIssueKind::DroppedReference, "c"),
+            issue(ConversionIssueKind::Warning, "d"),
+        ],
+        ..TagConversionReport::default()
+    };
     assert_eq!((report.unsupported_source(), report.dropped_references()), (2, 1));
     report.issues[0].kind = ConversionIssueKind::Warning;
     report.issues.retain(|issue| issue.path != "c");

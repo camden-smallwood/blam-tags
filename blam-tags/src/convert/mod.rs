@@ -477,8 +477,8 @@ pub enum LossPolicy {
 /// they cannot disagree with it: a pass that withdraws or forgives an issue
 /// changes the count by doing so. The tallies of what arrived (fields copied,
 /// converted, aliased or left at their defaults, resources carried, elements
-/// truncated) have no issue per unit and are only changed through
-/// [`Self::tally`] and [`Self::record_truncated`].
+/// truncated) have no issue per unit and are only changed through the
+/// converter's tally and truncation helpers.
 #[derive(Default)]
 pub struct TagConversionReport {
     copied_exact: usize,
@@ -2847,7 +2847,7 @@ fn analyze_conversion_inner(
 
     let gate = PassGate { byte_order_upgrade, big_endian_source };
     run_passes(
-        &gate,
+        gate,
         &mut PassCx {
             source,
             target: &mut target,
@@ -5537,7 +5537,7 @@ fn build_match_plan(
         // clauses in isolation proved every precondition true while the match
         // still did not fire, so the trace shows what the matcher itself sees
         // rather than what the schemas say it should.
-        if context.trace_field.as_deref() == Some(key.as_str()) {
+        if context.trace_field == Some(key.as_str()) {
             let mut lines = vec![format!(
                 "DEBUG {key:?}: source struct {source_struct_name:?} -> target struct \
                  {target_struct_name:?} (target guid {}), {} candidate(s)",
