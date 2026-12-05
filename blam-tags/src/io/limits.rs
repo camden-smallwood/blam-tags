@@ -67,7 +67,9 @@ impl Depth {
         }
     }
 
-    /// How many levels below the top of the walk this is.
+    /// How many levels below the top of the walk this is. Only the iostore
+    /// block dump reads it (and the tests).
+    #[cfg(any(feature = "iostore", test))]
     pub(crate) fn level(self) -> u32 {
         self.limit - self.left
     }
