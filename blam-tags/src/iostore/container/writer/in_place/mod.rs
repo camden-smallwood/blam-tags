@@ -1,6 +1,7 @@
 //! In-place edits of an installed container: the request types, the `*_in_place_with`
 //! entry points, and the stale check and commit helpers they share.
 
+pub(super) mod delete;
 pub(super) mod duplicate;
 
 use crate::io::atomic::{self, Commit};
@@ -9,8 +10,9 @@ use crate::iostore::container::header::FIoContainerHeader;
 use std::collections::BTreeSet;
 use std::io::{Cursor, Write};
 use std::path::Path;
+use delete::delete_tag_in_place_impl;
 use duplicate::duplicate_tag_in_place_impl;
-use super::{delete_tag_in_place_impl, rename_package_in_place_impl};
+use super::rename_package_in_place_impl;
 use super::toc::{ParsedToc, RETIRED_CHUNK_TYPE, TocAppendItem, parse_toc};
 
 /// The complete input to [`duplicate_tag_in_place_with`].
