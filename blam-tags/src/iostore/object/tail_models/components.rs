@@ -6,8 +6,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FColorVertexBuffer` (ColorVertexBuffer.h).
 pub struct ColorVertexBuffer {
-    pub global_strip: u8,
-    pub class_strip: u8,
+    pub strip: StripDataFlags,
     pub stride: i32,
     pub num_vertices: i32,
     /// The colours, present only when there are vertices *and* audio-visual
@@ -19,8 +18,7 @@ pub struct ColorVertexBuffer {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FStaticMeshComponentLODInfo` (StaticMeshComponent.h).
 pub struct StaticMeshComponentLodInfo {
-    pub global_strip: u8,
-    pub class_strip: u8,
+    pub strip: StripDataFlags,
     /// `MapBuildDataId` then `OriginalMapBuildDataId`, written only when
     /// audio-visual data was not stripped (global strip bit 1).
     pub map_build_data: Option<[u8; 32]>,
@@ -73,48 +71,43 @@ impl StaticMeshComponentTail {
 }
 
 fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
-    let global_strip = r.u8()?;
-    let class_strip = r.u8()?;
+    let strip = StripDataFlags::read(r)?;
     // Bit 1 = audio/visual data stripped.
-    let map_build_data = if global_strip & 2 == 0 {
+    let map_build_data = if !strip.audio_visual_stripped() {
         Some(r.array::<32>()?)
     } else {
         None
     };
-    let vertex_colors = if class_strip & 1 != 0 {
+    let vertex_colors = if strip.class_data_stripped(1) {
         None
     } else if r.u8()? != 1 {
         Some(None)
     } else {
-        let cb_global = r.u8()?;
-        let cb_class = r.u8()?;
+        let cb_strip = StripDataFlags::read(r)?;
         let stride = r.i32()?;
         let num_vertices = r.i32()?;
-        let colors = if num_vertices > 0 && cb_global & 2 == 0 {
+        let colors = if num_vertices > 0 && !cb_strip.audio_visual_stripped() {
             Some(BulkArray::read(r, "OverrideVertexColors")?)
         } else {
             None
         };
         Some(Some(ColorVertexBuffer {
-            global_strip: cb_global,
-            class_strip: cb_class,
+            strip: cb_strip,
             stride,
             num_vertices,
             colors,
         }))
     };
     Ok(StaticMeshComponentLodInfo {
-        global_strip,
-        class_strip,
+        strip,
         map_build_data,
         vertex_colors,
     })
 }
 
 fn write_lod_info(ar: &mut impl Put, lod: &StaticMeshComponentLodInfo) -> Result<()> {
-    ar.put_u8(lod.global_strip)?;
-    ar.put_u8(lod.class_strip)?;
-    match (&lod.map_build_data, lod.global_strip & 2 == 0) {
+    lod.strip.write(ar)?;
+    match (&lod.map_build_data, !lod.strip.audio_visual_stripped()) {
         (Some(id), true) => ar.put_bytes(id, 32)?,
         (None, false) => {}
         // The strip flags decide whether these bytes exist, so a model that
@@ -122,17 +115,16 @@ fn write_lod_info(ar: &mut impl Put, lod: &StaticMeshComponentLodInfo) -> Result
         // read. Fail rather than silently pick one.
         _ => bail!("map build data presence disagrees with the strip flags"),
     }
-    match (&lod.vertex_colors, lod.class_strip & 1 != 0) {
+    match (&lod.vertex_colors, lod.strip.class_data_stripped(1)) {
         (None, true) => {}
         (Some(v), false) => match v {
             None => ar.put_u8(0)?,
             Some(cb) => {
                 ar.put_u8(1)?;
-                ar.put_u8(cb.global_strip)?;
-                ar.put_u8(cb.class_strip)?;
+                cb.strip.write(ar)?;
                 ar.put_i32(cb.stride)?;
                 ar.put_i32(cb.num_vertices)?;
-                match (&cb.colors, cb.num_vertices > 0 && cb.global_strip & 2 == 0) {
+                match (&cb.colors, cb.num_vertices > 0 && !cb.strip.audio_visual_stripped()) {
                     (Some(a), true) => a.write(ar)?,
                     (None, false) => {}
                     _ => bail!("override colour presence disagrees with the buffer's flags"),

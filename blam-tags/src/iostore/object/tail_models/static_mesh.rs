@@ -36,8 +36,7 @@ impl RawStaticIndexBuffer {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FStaticMeshLODResources::SerializeBuffers` (StaticMeshResources.h).
 pub struct StaticMeshBuffers {
-    pub global_strip: u8,
-    pub class_strip: u8,
+    pub strip: StripDataFlags,
     pub position_stride: i32,
     pub position_num_vertices: i32,
     pub positions: BulkArray,
@@ -73,53 +72,43 @@ pub struct StaticMeshSamplers {
 
 impl StaticMeshBuffers {
     fn read(r: &mut Reader) -> Result<Self> {
-        let global_strip = r.u8()?;
-        let class_strip = r.u8()?;
+        let strip = StripDataFlags::read(r)?;
         let position_stride = r.i32()?;
         let position_num_vertices = r.i32()?;
         let positions = BulkArray::read(r, "positions")?;
-        let vertex_strip = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let vertex_strip = StripDataFlags::read(r)?;
         let num_tex_coords = r.i32()?;
         let num_vertices = r.i32()?;
         let use_full_precision_uvs = r.u32()?;
         let use_high_precision_tangent_basis = r.u32()?;
-        let tangents_and_uvs = if vertex_strip.global & 2 == 0 {
+        let tangents_and_uvs = if !vertex_strip.audio_visual_stripped() {
             Some((BulkArray::read(r, "tangents")?, BulkArray::read(r, "UVs")?))
         } else {
             None
         };
-        let color_strip = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let color_strip = StripDataFlags::read(r)?;
         let color_stride = r.i32()?;
         let color_num_vertices = r.i32()?;
-        let colors = (color_strip.global & 2 == 0 && color_num_vertices > 0)
+        let colors = (!color_strip.audio_visual_stripped() && color_num_vertices > 0)
             .then(|| BulkArray::read(r, "vertex colours"))
             .transpose()?;
         let index_buffer = RawStaticIndexBuffer::read(r)?;
         // `CDSF_ReversedIndexBuffer` is bit 2 of the class strip flags.
-        let reversed_index_buffer = (class_strip & 4 == 0)
+        let reversed_index_buffer = (!strip.class_data_stripped(4))
             .then(|| RawStaticIndexBuffer::read(r))
             .transpose()?;
         let depth_only_index_buffer = RawStaticIndexBuffer::read(r)?;
-        let reversed_depth_only_index_buffer = (class_strip & 4 == 0)
+        let reversed_depth_only_index_buffer = (!strip.class_data_stripped(4))
             .then(|| RawStaticIndexBuffer::read(r))
             .transpose()?;
-        let wireframe_index_buffer = (global_strip & 1 == 0)
+        let wireframe_index_buffer = (!strip.editor_data_stripped())
             .then(|| RawStaticIndexBuffer::read(r))
             .transpose()?;
-        let ray_tracing_geometry = (class_strip & 8 == 0)
+        let ray_tracing_geometry = (!strip.class_data_stripped(8))
             .then(|| BulkArray::read(r, "ray tracing geometry"))
             .transpose()?;
         Ok(StaticMeshBuffers {
-            global_strip,
-            class_strip,
+            strip,
             position_stride,
             position_num_vertices,
             positions,
@@ -143,17 +132,16 @@ impl StaticMeshBuffers {
     }
 
     fn write(&self, ar: &mut impl Put) -> Result<()> {
-        ar.put_u8(self.global_strip)?;
-        ar.put_u8(self.class_strip)?;
+        self.strip.write(ar)?;
         ar.put_i32(self.position_stride)?;
         ar.put_i32(self.position_num_vertices)?;
         self.positions.write(ar)?;
-        self.vertex_strip.clone().serialize(ar)?;
+        self.vertex_strip.write(ar)?;
         ar.put_i32(self.num_tex_coords)?;
         ar.put_i32(self.num_vertices)?;
         ar.put_u32(self.use_full_precision_uvs)?;
         ar.put_u32(self.use_high_precision_tangent_basis)?;
-        match (&self.tangents_and_uvs, self.vertex_strip.global & 2 == 0) {
+        match (&self.tangents_and_uvs, !self.vertex_strip.audio_visual_stripped()) {
             (Some((t, u)), true) => {
                 t.write(ar)?;
                 u.write(ar)?;
@@ -161,27 +149,27 @@ impl StaticMeshBuffers {
             (None, false) => {}
             _ => bail!("tangent/UV presence disagrees with the vertex strip flags"),
         }
-        self.color_strip.clone().serialize(ar)?;
+        self.color_strip.write(ar)?;
         ar.put_i32(self.color_stride)?;
         ar.put_i32(self.color_num_vertices)?;
         match (
             &self.colors,
-            self.color_strip.global & 2 == 0 && self.color_num_vertices > 0,
+            !self.color_strip.audio_visual_stripped() && self.color_num_vertices > 0,
         ) {
             (Some(c), true) => c.write(ar)?,
             (None, false) => {}
             _ => bail!("vertex colour presence disagrees with the colour buffer's flags"),
         }
         self.index_buffer.write(ar)?;
-        write_optional_index_buffer(ar, &self.reversed_index_buffer, self.class_strip & 4 == 0)?;
+        write_optional_index_buffer(ar, &self.reversed_index_buffer, !self.strip.class_data_stripped(4))?;
         self.depth_only_index_buffer.write(ar)?;
         write_optional_index_buffer(
             ar,
             &self.reversed_depth_only_index_buffer,
-            self.class_strip & 4 == 0,
+            !self.strip.class_data_stripped(4),
         )?;
-        write_optional_index_buffer(ar, &self.wireframe_index_buffer, self.global_strip & 1 == 0)?;
-        match (&self.ray_tracing_geometry, self.class_strip & 8 == 0) {
+        write_optional_index_buffer(ar, &self.wireframe_index_buffer, !self.strip.editor_data_stripped())?;
+        match (&self.ray_tracing_geometry, !self.strip.class_data_stripped(8)) {
             (Some(b), true) => b.write(ar)?,
             (None, false) => {}
             _ => bail!("ray tracing geometry presence disagrees with the strip flags"),
@@ -206,8 +194,7 @@ fn write_optional_index_buffer(
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FStaticMeshLODResources::Serialize` (StaticMeshResources.h).
 pub struct StaticMeshLod {
-    pub global_strip: u8,
-    pub class_strip: u8,
+    pub strip: StripDataFlags,
     pub sections: Vec<StaticMeshSection>,
     pub max_deviation: f32,
     pub is_lod_cooked_out: bool,
@@ -245,14 +232,13 @@ pub enum StaticMeshLodBuffers {
 
 impl StaticMeshLod {
     fn read(r: &mut Reader) -> Result<Self> {
-        let global_strip = r.u8()?;
-        let class_strip = r.u8()?;
+        let strip = StripDataFlags::read(r)?;
         let n = bounded_count(r.i32()?, "mesh sections", r.o - 4)?;
         let sections: Vec<StaticMeshSection> = read_vec(r, "mesh sections", n)?;
         let max_deviation = r.f32()?;
         let is_lod_cooked_out = r.u32()? != 0;
         let is_inlined = r.u32()? != 0;
-        let render = if global_strip & 2 == 0 && !is_lod_cooked_out {
+        let render = if !strip.audio_visual_stripped() && !is_lod_cooked_out {
             let has_ray_tracing_geometry = r.u32()?;
             let buffers = if is_inlined {
                 let buffers = Box::new(StaticMeshBuffers::read(r)?);
@@ -287,8 +273,7 @@ impl StaticMeshLod {
             None
         };
         Ok(StaticMeshLod {
-            global_strip,
-            class_strip,
+            strip,
             sections,
             max_deviation,
             is_lod_cooked_out,
@@ -298,13 +283,12 @@ impl StaticMeshLod {
     }
 
     fn write(&self, ar: &mut impl Put) -> Result<()> {
-        ar.put_u8(self.global_strip)?;
-        ar.put_u8(self.class_strip)?;
+        self.strip.write(ar)?;
         write_vec(ar, &self.sections)?;
         ar.put_f32(self.max_deviation)?;
         ar.put_u32(u32::from(self.is_lod_cooked_out))?;
         ar.put_u32(u32::from(self.is_inlined))?;
-        let expected = self.global_strip & 2 == 0 && !self.is_lod_cooked_out;
+        let expected = !self.strip.audio_visual_stripped() && !self.is_lod_cooked_out;
         match (&self.render, expected) {
             (Some(rd), true) => {
                 ar.put_u32(rd.has_ray_tracing_geometry)?;
@@ -380,11 +364,7 @@ pub struct NaniteResources {
 
 impl NaniteResources {
     pub(super) fn read(r: &mut Reader) -> Result<Self> {
-        let strip_flags = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let strip_flags = StripDataFlags::read(r)?;
         let resource_flags = r.u32()?;
         let streamable_pages_index = r.i32()?;
         let n = {
@@ -439,7 +419,7 @@ impl NaniteResources {
     }
 
     pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
-        self.strip_flags.clone().serialize(ar)?;
+        self.strip_flags.write(ar)?;
         ar.put_u32(self.resource_flags)?;
         ar.put_i32(self.streamable_pages_index)?;
         ar.put_i32(self.root_data.len() as i32)?;
@@ -537,11 +517,7 @@ pub struct StaticMeshTail {
 
 impl StaticMeshTail {
     pub fn read(r: &mut Reader, ctx: TailContext) -> Result<Self> {
-        let strip_flags = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let strip_flags = StripDataFlags::read(r)?;
         let cooked = r.u32()?;
         let body_setup = r.i32()?;
         let nav_collision = r.i32()?;
@@ -568,11 +544,7 @@ impl StaticMeshTail {
 
         let ray_tracing_proxy = (r.u32()? != 0)
             .then(|| -> Result<RayTracingProxy> {
-                let strip_flags = {
-                    let mut f = StripDataFlags::default();
-                    f.serialize(r)?;
-                    f
-                };
+                let strip_flags = StripDataFlags::read(r)?;
                 let using_rendering_lods = r.u32()?;
                 let n = {
                     let n = r.i32()?;
@@ -618,12 +590,8 @@ impl StaticMeshTail {
             })
             .transpose()?;
 
-        let card_strip = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
-        let card_representations = (card_strip.global & 2 == 0 && card_strip.class & 2 == 0)
+        let card_strip = StripDataFlags::read(r)?;
+        let card_representations = (!card_strip.audio_visual_stripped() && !card_strip.class_data_stripped(2))
             .then(|| -> Result<Vec<Option<CardRepresentation>>> {
                 (0..lods.len())
                     .map(|_| {
@@ -651,13 +619,9 @@ impl StaticMeshTail {
             })
             .transpose()?;
 
-        let distance_field_strip = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
-        let distance_fields = (distance_field_strip.global & 2 == 0
-            && distance_field_strip.class & 1 == 0)
+        let distance_field_strip = StripDataFlags::read(r)?;
+        let distance_fields = (!distance_field_strip.audio_visual_stripped()
+            && !distance_field_strip.class_data_stripped(1))
             .then(|| -> Result<Vec<Option<DistanceFieldVolume>>> {
                 (0..lods.len())
                     .map(|_| {
@@ -700,11 +664,7 @@ impl StaticMeshTail {
         for v in &mut screen_sizes {
             v.serialize(r)?;
         }
-        let render_data_strip = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let render_data_strip = StripDataFlags::read(r)?;
         let has_speed_tree_wind = r.u32()?;
         // `FSpeedTreeWind` follows a set flag and is not modeled.
         if has_speed_tree_wind != 0 {
@@ -738,7 +698,7 @@ impl StaticMeshTail {
     }
 
     pub fn write(&self, ar: &mut impl Put) -> Result<()> {
-        self.strip_flags.clone().serialize(ar)?;
+        self.strip_flags.write(ar)?;
         ar.put_u32(self.cooked)?;
         ar.put_i32(self.body_setup)?;
         ar.put_i32(self.nav_collision)?;
@@ -757,7 +717,7 @@ impl StaticMeshTail {
         match &self.ray_tracing_proxy {
             Some(p) => {
                 ar.put_u32(1)?;
-                p.strip_flags.clone().serialize(ar)?;
+                p.strip_flags.write(ar)?;
                 ar.put_u32(p.using_rendering_lods)?;
                 ar.put_i32(p.lods.len() as i32)?;
                 for l in &p.lods {
@@ -782,10 +742,10 @@ impl StaticMeshTail {
             None => ar.put_u32(0)?,
         }
 
-        self.card_strip.clone().serialize(ar)?;
+        self.card_strip.write(ar)?;
         match (
             &self.card_representations,
-            self.card_strip.global & 2 == 0 && self.card_strip.class & 2 == 0,
+            !self.card_strip.audio_visual_stripped() && !self.card_strip.class_data_stripped(2),
         ) {
             (Some(v), true) => {
                 if v.len() != self.lods.len() {
@@ -811,10 +771,10 @@ impl StaticMeshTail {
             _ => bail!("card representation presence disagrees with the strip flags"),
         }
 
-        self.distance_field_strip.clone().serialize(ar)?;
+        self.distance_field_strip.write(ar)?;
         match (
             &self.distance_fields,
-            self.distance_field_strip.global & 2 == 0 && self.distance_field_strip.class & 1 == 0,
+            !self.distance_field_strip.audio_visual_stripped() && !self.distance_field_strip.class_data_stripped(1),
         ) {
             (Some(v), true) => {
                 if v.len() != self.lods.len() {
@@ -847,7 +807,7 @@ impl StaticMeshTail {
         for v in &self.screen_sizes {
             v.clone().serialize(ar)?;
         }
-        self.render_data_strip.clone().serialize(ar)?;
+        self.render_data_strip.write(ar)?;
         if self.has_speed_tree_wind != 0 {
             bail!("SpeedTree wind data is not modeled");
         }

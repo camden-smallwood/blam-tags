@@ -165,8 +165,7 @@ impl ReferenceSkeleton {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FSkelMeshRenderSection` `operator<<` (SkeletalMeshLODRenderData.cpp:149).
 pub struct SkelRenderSection {
-    pub global_strip: u8,
-    pub class_strip: u8,
+    pub strip: StripDataFlags,
     /// In the order `operator<<` writes them (SkeletalMeshLODRenderData.cpp:169).
     /// `RecomputeTangentsVertexMaskChannel` is an `ESkinVertexColorChannel`, a
     /// single unpadded byte between `bRecomputeTangent` and `bCastShadow` —
@@ -201,8 +200,7 @@ impl SkelRenderSection {
     }
 
     fn read(r: &mut Reader) -> Result<Self> {
-        let global_strip = r.u8()?;
-        let class_strip = r.u8()?;
+        let strip = StripDataFlags::read(r)?;
         let material_index = r.u16()?;
         let base_index = r.u32()?;
         let num_triangles = r.u32()?;
@@ -229,7 +227,7 @@ impl SkelRenderSection {
             c.serialize(r)?;
             c
         };
-        let dup_verts = (class_strip & 1 == 0)
+        let dup_verts = (!strip.class_data_stripped(1))
             .then(|| -> Result<(Vec<u32>, Vec<DuplicatedVertexIndex>)> {
                 let a = read_u32_array(r, "DupVertData")?;
                 let n = bounded_count(r.i32()?, "DupVertIndexData", r.o - 4)?;
@@ -237,8 +235,7 @@ impl SkelRenderSection {
             })
             .transpose()?;
         Ok(SkelRenderSection {
-            global_strip,
-            class_strip,
+            strip,
             material_index,
             base_index,
             num_triangles,
@@ -259,8 +256,7 @@ impl SkelRenderSection {
     }
 
     fn write(&self, ar: &mut impl Put) -> Result<()> {
-        ar.put_u8(self.global_strip)?;
-        ar.put_u8(self.class_strip)?;
+        self.strip.write(ar)?;
         ar.put_u16(self.material_index)?;
         ar.put_u32(self.base_index)?;
         ar.put_u32(self.num_triangles)?;
@@ -278,7 +274,7 @@ impl SkelRenderSection {
         ar.put_i32(self.max_bone_influences)?;
         ar.put_u16(self.correspond_cloth_asset_index as u16)?;
         self.clothing_section_data.clone().serialize(ar)?;
-        match (&self.dup_verts, self.class_strip & 1 == 0) {
+        match (&self.dup_verts, !self.strip.class_data_stripped(1)) {
             (Some((a, b)), true) => {
                 write_u32_array(ar, a)?;
                 write_vec(ar, b)?;
@@ -370,32 +366,20 @@ pub struct SkelStreamedData {
 
 impl SkelStreamedData {
     fn read(r: &mut Reader, has_vertex_colors: bool, has_cloth: bool) -> Result<Self> {
-        let strip_flags = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let strip_flags = StripDataFlags::read(r)?;
         let index_data_type_size = r.u8()?;
         let index_buffer = BulkArray::read(r, "index buffer")?;
         let position_stride = r.i32()?;
         let position_num_vertices = r.i32()?;
         let positions = BulkArray::read(r, "positions")?;
-        let vertex_strip = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let vertex_strip = StripDataFlags::read(r)?;
         let num_tex_coords = r.i32()?;
         let vertex_num_vertices = r.i32()?;
         let use_full_precision_uvs = r.u32()?;
         let use_high_precision_tangent_basis = r.u32()?;
         let tangents = BulkArray::read(r, "tangents")?;
         let uvs = BulkArray::read(r, "UVs")?;
-        let skin_strip = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let skin_strip = StripDataFlags::read(r)?;
         let variable_bones_per_vertex = r.u32()?;
         let max_bone_influences = r.u32()?;
         let num_bone_weights = r.u32()?;
@@ -403,20 +387,12 @@ impl SkelStreamedData {
         let use_16_bit_bone_index = r.u32()?;
         let use_16_bit_bone_weight = r.u32()?;
         let skin_weights = BulkArray::read(r, "skin weights")?;
-        let lookup_strip = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let lookup_strip = StripDataFlags::read(r)?;
         let lookup_num_vertices = r.u32()?;
         let skin_weight_lookup = BulkArray::read(r, "skin weight lookup")?;
         let colors = has_vertex_colors
             .then(|| -> Result<_> {
-                let strip = {
-                    let mut f = StripDataFlags::default();
-                    f.serialize(r)?;
-                    f
-                };
+                let strip = StripDataFlags::read(r)?;
                 let stride = r.i32()?;
                 let n = r.u32()?;
                 let buf = (n > 0)
@@ -427,8 +403,7 @@ impl SkelStreamedData {
             .transpose()?;
         let cloth = has_cloth
             .then(|| -> Result<_> {
-                let mut strip = StripDataFlags::default();
-                strip.serialize(r)?;
+                let strip = StripDataFlags::read(r)?;
                 Ok((strip, BulkArray::read(r, "cloth vertices")?, {
                     let n = bounded_count(r.i32()?, "ClothIndexMapping", r.o - 4)?;
                     read_vec(r, "ClothIndexMapping", n)?
@@ -488,12 +463,8 @@ impl SkelStreamedData {
                 values: BulkArray::read(r, "attribute values")?,
             });
         }
-        let half_edge_strip = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
-        let half_edge = (half_edge_strip.class & 1 == 0)
+        let half_edge_strip = StripDataFlags::read(r)?;
+        let half_edge = (!half_edge_strip.class_data_stripped(1))
             .then(|| -> Result<(Vec<i32>, Vec<i32>)> {
                 Ok((
                     read_i32_array(r, "VertexToEdgeData")?,
@@ -538,20 +509,20 @@ impl SkelStreamedData {
     }
 
     fn write(&self, ar: &mut impl Put, has_vertex_colors: bool, has_cloth: bool) -> Result<()> {
-        self.strip_flags.clone().serialize(ar)?;
+        self.strip_flags.write(ar)?;
         ar.put_u8(self.index_data_type_size)?;
         self.index_buffer.write(ar)?;
         ar.put_i32(self.position_stride)?;
         ar.put_i32(self.position_num_vertices)?;
         self.positions.write(ar)?;
-        self.vertex_strip.clone().serialize(ar)?;
+        self.vertex_strip.write(ar)?;
         ar.put_i32(self.num_tex_coords)?;
         ar.put_i32(self.vertex_num_vertices)?;
         ar.put_u32(self.use_full_precision_uvs)?;
         ar.put_u32(self.use_high_precision_tangent_basis)?;
         self.tangents.write(ar)?;
         self.uvs.write(ar)?;
-        self.skin_strip.clone().serialize(ar)?;
+        self.skin_strip.write(ar)?;
         ar.put_u32(self.variable_bones_per_vertex)?;
         ar.put_u32(self.max_bone_influences)?;
         ar.put_u32(self.num_bone_weights)?;
@@ -559,12 +530,12 @@ impl SkelStreamedData {
         ar.put_u32(self.use_16_bit_bone_index)?;
         ar.put_u32(self.use_16_bit_bone_weight)?;
         self.skin_weights.write(ar)?;
-        self.lookup_strip.clone().serialize(ar)?;
+        self.lookup_strip.write(ar)?;
         ar.put_u32(self.lookup_num_vertices)?;
         self.skin_weight_lookup.write(ar)?;
         match (&self.colors, has_vertex_colors) {
             (Some(((strip, stride, n), buf)), true) => {
-                strip.clone().serialize(ar)?;
+                strip.write(ar)?;
                 ar.put_i32(*stride)?;
                 ar.put_u32(*n)?;
                 match (buf, *n > 0) {
@@ -578,7 +549,7 @@ impl SkelStreamedData {
         }
         match (&self.cloth, has_cloth) {
             (Some((strip, verts, mapping)), true) => {
-                strip.clone().serialize(ar)?;
+                strip.write(ar)?;
                 verts.write(ar)?;
                 write_vec(ar, mapping)?;
             }
@@ -616,8 +587,8 @@ impl SkelStreamedData {
             ar.put_i32(a.component_stride)?;
             a.values.write(ar)?;
         }
-        self.half_edge_strip.clone().serialize(ar)?;
-        match (&self.half_edge, self.half_edge_strip.class & 1 == 0) {
+        self.half_edge_strip.write(ar)?;
+        match (&self.half_edge, !self.half_edge_strip.class_data_stripped(1)) {
             (Some((a, b)), true) => {
                 write_i32_array(ar, a)?;
                 write_i32_array(ar, b)?;
@@ -741,8 +712,7 @@ impl SkelAvailabilityInfo {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FSkeletalMeshLODRenderData::Serialize` (SkeletalMeshLODRenderData.cpp).
 pub struct SkeletalMeshLod {
-    pub global_strip: u8,
-    pub class_strip: u8,
+    pub strip: StripDataFlags,
     pub is_lod_cooked_out: bool,
     pub is_inlined: bool,
     pub required_bones: Vec<u16>,
@@ -774,17 +744,15 @@ pub enum SkeletalMeshLodBuffers {
 
 impl SkeletalMeshLod {
     fn read(r: &mut Reader, ctx: TailContext, has_vertex_colors: bool) -> Result<Self> {
-        let global_strip = r.u8()?;
-        let class_strip = r.u8()?;
+        let strip = StripDataFlags::read(r)?;
         let is_lod_cooked_out = r.u32()? != 0;
         let is_inlined = r.u32()? != 0;
         let required_bones = read_u16_array(r, "RequiredBones")?;
         // `EStrippedData::AudioVisual` is bit 1 — bit 0 is `EditorOnly`, which
         // every client cook sets and which must NOT suppress the buffers.
-        if global_strip & 2 != 0 || is_lod_cooked_out {
+        if strip.audio_visual_stripped() || is_lod_cooked_out {
             return Ok(SkeletalMeshLod {
-                global_strip,
-                class_strip,
+                strip,
                 is_lod_cooked_out,
                 is_inlined,
                 required_bones,
@@ -819,8 +787,7 @@ impl SkeletalMeshLod {
             }
         };
         Ok(SkeletalMeshLod {
-            global_strip,
-            class_strip,
+            strip,
             is_lod_cooked_out,
             is_inlined,
             required_bones,
@@ -834,12 +801,11 @@ impl SkeletalMeshLod {
     }
 
     fn write(&self, ar: &mut impl Put, has_vertex_colors: bool) -> Result<()> {
-        ar.put_u8(self.global_strip)?;
-        ar.put_u8(self.class_strip)?;
+        self.strip.write(ar)?;
         ar.put_u32(u32::from(self.is_lod_cooked_out))?;
         ar.put_u32(u32::from(self.is_inlined))?;
         write_u16_array(ar, &self.required_bones)?;
-        let expected = self.global_strip & 2 == 0 && !self.is_lod_cooked_out;
+        let expected = !self.strip.audio_visual_stripped() && !self.is_lod_cooked_out;
         let rd = match (&self.render, expected) {
             (Some(rd), true) => rd,
             (None, false) => return Ok(()),
@@ -912,11 +878,7 @@ pub struct SkeletalMeshRenderData {
 impl SkeletalMeshTail {
     pub fn read(r: &mut Reader, block: &PropertyBlock, ctx: TailContext) -> Result<Self> {
         let flag = |name: &str| matches!(block.get(name), Some(PropValue::Bool(true)));
-        let strip_flags = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let strip_flags = StripDataFlags::read(r)?;
         let imported_bounds = {
             let mut b = BoxSphereBounds::default();
             b.serialize(r)?;
@@ -980,7 +942,7 @@ impl SkeletalMeshTail {
 
     pub fn write(&self, ar: &mut impl Put, block: &PropertyBlock) -> Result<()> {
         let flag = |name: &str| matches!(block.get(name), Some(PropValue::Bool(true)));
-        self.strip_flags.clone().serialize(ar)?;
+        self.strip_flags.write(ar)?;
         self.imported_bounds.clone().serialize(ar)?;
         ar.put_i32(self.materials.len() as i32)?;
         for m in &self.materials {

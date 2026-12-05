@@ -485,16 +485,12 @@ impl GeometryCollectionTail {
                 let position_stride = r.i32()?;
                 let position_num_vertices = r.i32()?;
                 let positions = BulkArray::read(r, "collection positions")?;
-                let vertex_strip = {
-                    let mut f = StripDataFlags::default();
-                    f.serialize(r)?;
-                    f
-                };
+                let vertex_strip = StripDataFlags::read(r)?;
                 let num_tex_coords = r.i32()?;
                 let vertex_num_vertices = r.i32()?;
                 let use_full_precision_uvs = r.u32()?;
                 let use_high_precision_tangent_basis = r.u32()?;
-                let tangents_and_uvs = (vertex_strip.global & 2 == 0)
+                let tangents_and_uvs = (!vertex_strip.audio_visual_stripped())
                     .then(|| -> Result<(BulkArray, BulkArray)> {
                         Ok((
                             BulkArray::read(r, "collection tangents")?,
@@ -502,14 +498,10 @@ impl GeometryCollectionTail {
                         ))
                     })
                     .transpose()?;
-                let color_strip = {
-                    let mut f = StripDataFlags::default();
-                    f.serialize(r)?;
-                    f
-                };
+                let color_strip = StripDataFlags::read(r)?;
                 let color_stride = r.i32()?;
                 let color_num_vertices = r.i32()?;
-                let colors = (color_strip.global & 2 == 0 && color_num_vertices > 0)
+                let colors = (!color_strip.audio_visual_stripped() && color_num_vertices > 0)
                     .then(|| BulkArray::read(r, "collection vertex colours"))
                     .transpose()?;
                 let bone_map_num_vertices = r.i32()?;
@@ -584,12 +576,12 @@ impl GeometryCollectionTail {
             ar.put_i32(m.position_stride)?;
             ar.put_i32(m.position_num_vertices)?;
             m.positions.write(ar)?;
-            m.vertex_strip.clone().serialize(ar)?;
+            m.vertex_strip.write(ar)?;
             ar.put_i32(m.num_tex_coords)?;
             ar.put_i32(m.vertex_num_vertices)?;
             ar.put_u32(m.use_full_precision_uvs)?;
             ar.put_u32(m.use_high_precision_tangent_basis)?;
-            match (&m.tangents_and_uvs, m.vertex_strip.global & 2 == 0) {
+            match (&m.tangents_and_uvs, !m.vertex_strip.audio_visual_stripped()) {
                 (Some((t, u)), true) => {
                     t.write(ar)?;
                     u.write(ar)?;
@@ -597,12 +589,12 @@ impl GeometryCollectionTail {
                 (None, false) => {}
                 _ => bail!("tangent/UV presence disagrees with the vertex strip flags"),
             }
-            m.color_strip.clone().serialize(ar)?;
+            m.color_strip.write(ar)?;
             ar.put_i32(m.color_stride)?;
             ar.put_i32(m.color_num_vertices)?;
             match (
                 &m.colors,
-                m.color_strip.global & 2 == 0 && m.color_num_vertices > 0,
+                !m.color_strip.audio_visual_stripped() && m.color_num_vertices > 0,
             ) {
                 (Some(c), true) => c.write(ar)?,
                 (None, false) => {}

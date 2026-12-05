@@ -92,8 +92,31 @@ impl StripDataFlags {
     /// `EStrippedData::NeededForCooking`.
     pub const NEEDED_FOR_COOKING: u8 = 4;
 
+    /// `FStripDataFlags::IsAudioVisualDataStripped`: render and sound data
+    /// the client does not need were left out.
     pub fn audio_visual_stripped(&self) -> bool {
         self.global & Self::AUDIO_VISUAL != 0
+    }
+
+    /// `FStripDataFlags::IsEditorDataStripped`.
+    pub fn editor_data_stripped(&self) -> bool {
+        self.global & Self::EDITOR_ONLY != 0
+    }
+
+    /// `FStripDataFlags::IsClassDataStripped`: whether the class's own `flag`
+    /// (a class-specific `CDSF_*` bit) is set.
+    pub fn class_data_stripped(&self, flag: u8) -> bool {
+        self.class & flag != 0
+    }
+
+    /// The pair as the file stores it.
+    pub(super) fn read(r: &mut super::archive::Reader) -> Result<Self> {
+        Ok(StripDataFlags { global: r.u8()?, class: r.u8()? })
+    }
+
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_u8(self.global)?;
+        ar.put_u8(self.class)
     }
 
     pub fn serialize(&mut self, ar: &mut impl Ar) -> Result<()> {

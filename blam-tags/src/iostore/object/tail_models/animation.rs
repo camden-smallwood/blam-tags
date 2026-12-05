@@ -64,11 +64,7 @@ impl SkeletonTail {
             reference_skeleton,
             retarget_sources,
             guid,
-            strip_flags: {
-                let mut f = StripDataFlags::default();
-                f.serialize(r)?;
-                f
-            },
+            strip_flags: StripDataFlags::read(r)?,
         })
     }
 
@@ -86,8 +82,7 @@ impl SkeletonTail {
         }
         self.guid.clone().serialize(ar)?;
         ar.put_i32(0)?; // the deprecated SmartNames container, always empty
-        ar.put_u8(self.strip_flags.global)?;
-        ar.put_u8(self.strip_flags.class)
+        self.strip_flags.write(ar)
     }
 }
 
@@ -267,11 +262,7 @@ pub struct AnimSequenceTail {
 
 impl AnimSequenceTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
-        let strip_flags = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let strip_flags = StripDataFlags::read(r)?;
         let serialize_compressed_data = r.u32()? != 0;
         if !serialize_compressed_data {
             return Ok(AnimSequenceTail {
@@ -344,7 +335,7 @@ impl AnimSequenceTail {
     }
 
     pub fn write(&self, ar: &mut impl Put) -> Result<()> {
-        self.strip_flags.clone().serialize(ar)?;
+        self.strip_flags.write(ar)?;
         ar.put_u32(u32::from(self.serialize_compressed_data))?;
         if !self.serialize_compressed_data {
             return Ok(());

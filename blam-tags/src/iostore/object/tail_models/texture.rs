@@ -104,11 +104,7 @@ pub struct TextureCookedData {
 
 impl TextureCookedData {
     pub fn read(r: &mut Reader, ctx: TailContext, has_mip_data_flag: bool) -> Result<Self> {
-        let strip_flags = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let strip_flags = StripDataFlags::read(r)?;
         let cooked = r.u32()? != 0;
         if !cooked {
             return Ok(TextureCookedData {
@@ -156,7 +152,7 @@ impl TextureCookedData {
     }
 
     pub fn write(&self, ar: &mut impl Put) -> Result<()> {
-        self.strip_flags.clone().serialize(ar)?;
+        self.strip_flags.write(ar)?;
         ar.put_u32(u32::from(self.cooked))?;
         if !self.cooked {
             // Nothing follows an uncooked flag, so a model holding platform
@@ -585,17 +581,13 @@ pub struct TextureChainTail {
 impl TextureChainTail {
     pub fn read(r: &mut Reader, ctx: TailContext, has_mip_data_flag: bool) -> Result<Self> {
         Ok(TextureChainTail {
-            texture_strip_flags: {
-                let mut f = StripDataFlags::default();
-                f.serialize(r)?;
-                f
-            },
+            texture_strip_flags: StripDataFlags::read(r)?,
             cooked: TextureCookedData::read(r, ctx, has_mip_data_flag)?,
         })
     }
 
     pub fn write(&self, ar: &mut impl Put) -> Result<()> {
-        self.texture_strip_flags.clone().serialize(ar)?;
+        self.texture_strip_flags.write(ar)?;
         self.cooked.write(ar)
     }
 }

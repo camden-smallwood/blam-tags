@@ -32,8 +32,7 @@ pub struct LandscapeCollisionTail {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `UModel::Serialize` (Model.cpp).
 pub struct ModelTail {
-    pub global_strip: u8,
-    pub class_strip: u8,
+    pub strip: StripDataFlags,
     pub bounds: BoxSphereBounds,
     pub vectors: BulkArray,
     pub points: BulkArray,
@@ -53,8 +52,7 @@ pub struct ModelTail {
 
 impl ModelTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
-        let global_strip = r.u8()?;
-        let class_strip = r.u8()?;
+        let strip = StripDataFlags::read(r)?;
         let bounds = {
             let mut b = BoxSphereBounds::default();
             b.serialize(r)?;
@@ -70,15 +68,14 @@ impl ModelTail {
         let root_outside = r.u32()?;
         let linked = r.u32()?;
         let num_unique_vertices = r.u32()?;
-        let vertex_buffer = (global_strip & 1 == 0 || class_strip & 1 == 0)
+        let vertex_buffer = (!strip.editor_data_stripped() || !strip.class_data_stripped(1))
             .then(|| -> Result<Vec<ModelVertex>> {
                 let n = bounded_count(r.i32()?, "model vertices", r.o - 4)?;
                 read_vec(r, "model vertices", n)
             })
             .transpose()?;
         Ok(ModelTail {
-            global_strip,
-            class_strip,
+            strip,
             bounds,
             vectors,
             points,
@@ -103,8 +100,7 @@ impl ModelTail {
     }
 
     pub fn write(&self, ar: &mut impl Put) -> Result<()> {
-        ar.put_u8(self.global_strip)?;
-        ar.put_u8(self.class_strip)?;
+        self.strip.write(ar)?;
         self.bounds.clone().serialize(ar)?;
         self.vectors.write(ar)?;
         self.points.write(ar)?;
@@ -117,7 +113,7 @@ impl ModelTail {
         ar.put_u32(self.num_unique_vertices)?;
         match (
             &self.vertex_buffer,
-            self.global_strip & 1 == 0 || self.class_strip & 1 == 0,
+            !self.strip.editor_data_stripped() || !self.strip.class_data_stripped(1),
         ) {
             (Some(v), true) => write_vec(ar, v)?,
             (None, false) => {}
