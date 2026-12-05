@@ -62,8 +62,9 @@ pub fn scenario_geometry(
     scenario_stem: &str,
     flat: bool,
 ) -> Result<GeomSummary, ExtractError> {
-    let is_ce = Game::of(scenario) == Game::Halo1;
-    let is_h2 = Game::of(scenario) == Game::Halo2;
+    let game = Game::of(scenario);
+    let is_ce = game == Game::Halo1;
+    let is_h2 = game == Game::Halo2;
 
     let bsps_block = scenario
         .root()
@@ -140,8 +141,11 @@ pub fn scenario_geometry(
         }
 
         // Halo 2 emits ASS v2 with no recoverable structure lights; Halo 3
-        // emits v7 and layers in the paired stli's GENERIC_LIGHTs.
-        let ass_version: u32 = if is_h2 { 2 } else { 7 };
+        // emits v7 and layers in the paired stli's GENERIC_LIGHTs. The
+        // version is the game's own (Halo CE, which has none, left above).
+        let Some(ass_version) = game.ass_version().map(u32::from) else {
+            unreachable!("Halo CE scenarios take the JMS path above");
+        };
         // One BSP that cannot be built is a note like an unreadable one, not
         // the end of the export: earlier BSPs are already on disk, and the
         // summary is what reports them.
