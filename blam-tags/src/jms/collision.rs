@@ -4,10 +4,10 @@ use crate::file::TagFile;
 use crate::geometry::{walk_surface_ring, SCALE};
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
-use super::render::material_slot;
+use super::render::MaterialTable;
 use super::{
     overlay_skeleton, read_nodes, read_phmo_nodes, read_point_or_vec, JmsError, JmsFile,
-    JmsMaterial, JmsNode, JmsTriangle, JmsVertex,
+    JmsNode, JmsTriangle, JmsVertex,
 };
 
 /// The region a Halo CE JMS names when the tag gives it none to name: a
@@ -62,7 +62,7 @@ impl JmsFile {
         let regions_block = root.field_path("regions").and_then(|f| f.as_block())
             .ok_or(JmsError::MissingField("regions"))?;
 
-        let mut materials: Vec<JmsMaterial> = Vec::new();
+        let mut materials = MaterialTable::default();
         let mut vertices: Vec<JmsVertex> = Vec::new();
         let mut triangles: Vec<JmsTriangle> = Vec::new();
 
@@ -106,7 +106,7 @@ impl JmsFile {
             }
         }
 
-        Ok(Self { nodes, materials, vertices, triangles, ..Default::default() })
+        Ok(Self { nodes, materials: materials.into_vec(), vertices, triangles, ..Default::default() })
     }
 
     /// Walk a parsed Halo CE `model_collision_geometry` tag and
@@ -124,7 +124,7 @@ impl JmsFile {
         let nodes_block = root.field_path("nodes").and_then(|f| f.as_block())
             .ok_or(JmsError::MissingField("nodes"))?;
 
-        let mut materials: Vec<JmsMaterial> = Vec::new();
+        let mut materials = MaterialTable::default();
         let mut vertices: Vec<JmsVertex> = Vec::new();
         let mut triangles: Vec<JmsTriangle> = Vec::new();
         // The old JMS writes a REGIONS section and Halo CE tool reads each
@@ -172,7 +172,7 @@ impl JmsFile {
             }
         }
 
-        Ok(Self { nodes, materials, regions, vertices, triangles, ..Default::default() })
+        Ok(Self { nodes, materials: materials.into_vec(), regions, vertices, triangles, ..Default::default() })
     }
 
     /// Emit triangles for one collision BSP (a `surfaces`/`edges`/
@@ -194,7 +194,7 @@ impl JmsFile {
         // Each triangle's index into the old format's REGIONS; the modern
         // format carries the region in the material label and writes 0.
         region: i32,
-        materials: &mut Vec<JmsMaterial>,
+        materials: &mut MaterialTable,
         vertices: &mut Vec<JmsVertex>,
         triangles: &mut Vec<JmsTriangle>,
     ) {
@@ -240,7 +240,7 @@ impl JmsFile {
             } else {
                 "default".to_owned()
             };
-            let jms_idx = material_slot(materials, shader_name, cell_label);
+            let jms_idx = materials.slot(shader_name, cell_label);
 
             // Triangle-fan the convex polygon.
             for k in 1..polygon.len() - 1 {
@@ -288,7 +288,7 @@ impl JmsFile {
             rotation: RealQuaternion::IDENTITY,
             translation: RealPoint3d::ZERO,
         }];
-        let mut materials: Vec<JmsMaterial> = Vec::new();
+        let mut materials = MaterialTable::default();
         let mut vertices: Vec<JmsVertex> = Vec::new();
         let mut triangles: Vec<JmsTriangle> = Vec::new();
 
@@ -306,6 +306,6 @@ impl JmsFile {
 
         // One region for the triangles' 0 to name, as the render JMS has.
         let regions = vec![CE_UNNAMED_REGION.to_owned()];
-        Ok(Self { nodes, materials, regions, vertices, triangles, ..Default::default() })
+        Ok(Self { nodes, materials: materials.into_vec(), regions, vertices, triangles, ..Default::default() })
     }
 }

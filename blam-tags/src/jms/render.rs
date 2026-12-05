@@ -19,7 +19,7 @@ use super::{
 };
 
 /// The JMS materials, each mesh part's material, and the meshes in emit order.
-type BuiltMaterials = (Vec<JmsMaterial>, HashMap<(usize, usize), i32>, Vec<usize>);
+type BuiltMaterials = (MaterialTable, HashMap<(usize, usize), i32>, Vec<usize>);
 
 /// Region × permutation walker that builds:
 /// - the JMS material list (one per unique `(shader, perm-region)` cell);
@@ -35,7 +35,7 @@ pub(super) fn build_materials(root: &TagStruct<'_>) -> Result<BuiltMaterials, Jm
     let meshes = root.field_path("render geometry/meshes").and_then(|f| f.as_block())
         .ok_or(JmsError::MissingField("render geometry/meshes"))?;
 
-    let mut materials: Vec<JmsMaterial> = Vec::new();
+    let mut materials = MaterialTable::default();
     let mut part_material_map: HashMap<(usize, usize), i32> = HashMap::new();
     let mut mesh_emit_order: Vec<usize> = Vec::new();
 
@@ -76,7 +76,7 @@ pub(super) fn build_materials(root: &TagStruct<'_>) -> Result<BuiltMaterials, Jm
                         "default".to_owned()
                     };
                     let cell_label = format!("{} {}", perm_name, region_name);
-                    let jms_idx = material_slot(&mut materials, shader_name, &cell_label);
+                    let jms_idx = materials.slot(shader_name, &cell_label);
                     part_material_map.insert((mi, part_i), jms_idx);
                 }
             }
@@ -186,7 +186,7 @@ fn build_geometry(
 /// the placements survive only as the baked geometry.
 fn append_instance_geometry(
     root: &TagStruct<'_>,
-    materials: &mut Vec<JmsMaterial>,
+    materials: &mut MaterialTable,
     vertices: &mut Vec<JmsVertex>,
     triangles: &mut Vec<JmsTriangle>,
     bounds: &CompressionBounds,
@@ -264,19 +264,7 @@ fn append_instance_geometry(
             } else { "default".to_owned() }
         } else { "default".to_owned() };
 
-        let in_cell = |m: &JmsMaterial| {
-            m.material_name.split_once(')').is_some_and(|(_, rest)| rest.trim() == cell)
-        };
-        let material_index = match materials.iter().position(|m| m.name == shader_name && in_cell(m)) {
-            Some(index) => index as i32,
-            None => {
-                let slot = materials.len() + 1;
-                let material_name =
-                    if cell.is_empty() { format!("({slot})") } else { format!("({slot}) {cell}") };
-                materials.push(JmsMaterial { name: shader_name, material_name });
-                (materials.len() - 1) as i32
-            }
-        };
+        let material_index = materials.slot(shader_name, cell);
 
         let out = &mut TriangleSink { vertices: &mut *vertices, triangles: &mut *triangles };
         emit_part_triangles(part_indices, is_strip, &mut decoded, material_index, mirrored, out, |jv| {
@@ -351,21 +339,35 @@ fn emit_part_triangles(
     }
 }
 
-/// The JMS material slot for `shader_name` in the cell `cell_label`
-/// (`"{permutation} {region}"`), added as `(slot) {cell_label}` if it is new.
-///
-/// The cell is compared exactly. Matching the stored name's *ending* made a
-/// `damaged base` cell reuse an `undamaged base` slot.
-pub(super) fn material_slot(materials: &mut Vec<JmsMaterial>, shader_name: String, cell_label: &str) -> i32 {
-    let in_cell = |m: &JmsMaterial| {
-        m.material_name.split_once(") ").is_some_and(|(_, label)| label == cell_label)
-    };
-    if let Some(index) = materials.iter().position(|m| m.name == shader_name && in_cell(m)) {
-        return index as i32;
+/// A JMS material list being built, one material per (shader, cell): the
+/// cell is the `"{permutation} {region}"` label a material is written
+/// under.
+#[derive(Debug, Default)]
+pub(super) struct MaterialTable {
+    list: Vec<JmsMaterial>,
+    index: HashMap<(String, String), i32>,
+}
+
+impl MaterialTable {
+    /// The JMS material slot for `shader_name` in the cell `cell`, added as
+    /// `(slot) {cell}` (or `(slot)` for no cell) if it is new.
+    ///
+    /// The cell is compared exactly. Matching the stored name's *ending*
+    /// made a `damaged base` cell reuse an `undamaged base` slot.
+    pub(super) fn slot(&mut self, shader_name: String, cell: &str) -> i32 {
+        let list = &mut self.list;
+        *self.index.entry((shader_name.clone(), cell.to_owned())).or_insert_with(|| {
+            let slot = list.len() + 1;
+            let material_name = if cell.is_empty() { format!("({slot})") } else { format!("({slot}) {cell}") };
+            list.push(JmsMaterial { name: shader_name, material_name });
+            list.len() as i32 - 1
+        })
     }
-    let slot = materials.len() + 1;
-    materials.push(JmsMaterial { name: shader_name, material_name: format!("({slot}) {cell_label}") });
-    (materials.len() - 1) as i32
+
+    /// The materials, in slot order.
+    pub(super) fn into_vec(self) -> Vec<JmsMaterial> {
+        self.list
+    }
 }
 
 /// A mesh's raw vertices, each decoded on first use and kept. The JMS output
@@ -521,6 +523,7 @@ impl JmsFile {
         // TagTool extracts this only for `VertexType.Decorator`; we
         // run it for every render_model that has placements.
         append_instance_geometry(&root, &mut materials, &mut vertices, &mut triangles, &bounds)?;
+        let materials = materials.into_vec();
         Ok(Self { nodes: world_nodes, materials, markers, vertices, triangles, ..Default::default() })
     }
 
@@ -553,7 +556,7 @@ impl JmsFile {
         let sections_block = root.field_path("sections").and_then(|f| f.as_block())
             .ok_or(JmsError::MissingField("sections"))?;
 
-        let mut materials: Vec<JmsMaterial> = Vec::new();
+        let mut materials = MaterialTable::default();
         let mut vertices: Vec<JmsVertex> = Vec::new();
         let mut triangles: Vec<JmsTriangle> = Vec::new();
         let mut emitted_sections: Vec<i32> = Vec::new();
@@ -629,7 +632,7 @@ impl JmsFile {
                         "default".to_owned()
                     };
                     let cell_label = format!("{perm_name} {region_name}");
-                    let jms_mat = material_slot(&mut materials, shader_name, &cell_label);
+                    let jms_mat = materials.slot(shader_name, &cell_label);
 
                     for (a, b, c) in h2_part_triangles(&part, &strip_idx) {
                         // All three corners or none: the triangle's indices
@@ -652,7 +655,7 @@ impl JmsFile {
                 }
             }
         }
-        Ok(Self { nodes: world_nodes, materials, markers, vertices, triangles, ..Default::default() })
+        Ok(Self { nodes: world_nodes, materials: materials.into_vec(), markers, vertices, triangles, ..Default::default() })
     }
 
     /// Walk a Halo CE `gbxmodel` and reconstruct the JMS scene.
@@ -857,7 +860,7 @@ impl JmsFile {
             rotation: RealQuaternion::IDENTITY,
             translation: RealPoint3d::ZERO,
         }];
-        let mut materials: Vec<JmsMaterial> = Vec::new();
+        let mut materials = MaterialTable::default();
         let mut vertices: Vec<JmsVertex> = Vec::new();
         let mut triangles: Vec<JmsTriangle> = Vec::new();
 
@@ -918,17 +921,8 @@ impl JmsFile {
                 let shader_name = material.read_tag_ref_path("shader")
                     .map(|p| crate::geometry::tag_path_basename(&p).unwrap_or("").to_owned())
                     .unwrap_or_else(|| "default".to_owned());
-                let jms_idx = match materials.iter().position(|m| m.name == shader_name) {
-                    Some(i) => i as i32,
-                    None => {
-                        let slot = materials.len() + 1;
-                        materials.push(JmsMaterial {
-                            name: shader_name.clone(),
-                            material_name: format!("({}) {}", slot, shader_name),
-                        });
-                        (materials.len() - 1) as i32
-                    }
-                };
+                // Keyed by shader basename alone: its cell is its own name.
+                let jms_idx = materials.slot(shader_name.clone(), &shader_name);
 
                 for si in surf_start..(surf_start + surf_count) {
                     if si < 0 || si as usize >= global_surfaces.len() { continue; }
@@ -951,6 +945,6 @@ impl JmsFile {
         // One region, which every triangle's 0 names: a REGIONS count of
         // zero would leave those indices pointing at nothing.
         let regions = vec![CE_UNNAMED_REGION.to_owned()];
-        Ok(Self { nodes, materials, regions, vertices, triangles, ..Default::default() })
+        Ok(Self { nodes, materials: materials.into_vec(), regions, vertices, triangles, ..Default::default() })
     }
 }
