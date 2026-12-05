@@ -402,11 +402,10 @@ fn every_kit_material_bakes() {
 
 /// An identity curve mapped onto `min..max`.
 fn ramp(min: f32, max: f32) -> TagFunction {
-    let mut curve = constant(0.0);
-    let blob = curve.as_blob_mut().unwrap();
-    blob.set_function_type(crate::tag_function::FunctionType::Identity);
+    let mut blob = crate::tag_function::BlobFunction::new(crate::tag_function::FunctionType::Identity);
+    blob.set_flag(crate::tag_function::FunctionFlags::GPU, true);
     blob.set_clamp_range(min, max);
-    curve
+    blob.into()
 }
 
 struct Object {
