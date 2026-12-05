@@ -395,6 +395,7 @@ fn report_which_stage_desyncs_a_classic_tag() {
     let definitions = locate_definitions_root();
     let index = GameTagIndex::load(&definitions, "halo2_mcc").unwrap();
     let by_ext = chain_sweep::extension_to_group_tag(&index);
+    let scratch_dir = crate::test_kits::TempDir::new("baboon-desync");
     for group in ["weapon", "sky", "scenario"] {
         let Some(&group_tag) = by_ext.get(group) else {
             continue;
@@ -438,7 +439,7 @@ fn report_which_stage_desyncs_a_classic_tag() {
             // `write_atomic` decode-verifies a classic container before it
             // commits, so writing to a scratch path is the real check.
             Ok(()) => {
-                let scratch = std::env::temp_dir().join(format!("baboon-desync.{group}"));
+                let scratch = scratch_dir.join(format!("desync.{group}"));
                 match reset.write_atomic(&scratch) {
                     Ok(()) => "decodes".to_owned(),
                     Err(error) => format!("DESYNC: {error}"),
