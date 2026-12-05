@@ -254,7 +254,9 @@ pub(super) fn duplicate_tag_in_place_impl(
         if let Some(hazard) = header.store_mutation_hazard() {
             return Err(IoStoreError::Package(hazard));
         }
-        header.add_package(cloned.package_id, cloned.store.clone());
+        header
+            .insert_package(cloned.package_id, cloned.store.clone())
+            .map_err(|e| IoStoreError::package_because("the duplicate cannot be added to the package store", e))?;
         let bytes = serialize_aligned_container_header(&header)?;
         (
             header_id,
@@ -278,7 +280,9 @@ pub(super) fn duplicate_tag_in_place_impl(
             crate::iostore::compat::CE_CONTAINER_HEADER_VERSION,
             FIoContainerId(toc.container_id()),
         );
-        header.add_package(cloned.package_id, cloned.store.clone());
+        header
+            .insert_package(cloned.package_id, cloned.store.clone())
+            .map_err(|e| IoStoreError::package_because("the duplicate cannot be added to the package store", e))?;
         let bytes = serialize_aligned_container_header(&header)?;
         (new_header_id, bytes, None)
     };

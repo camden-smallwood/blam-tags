@@ -649,3 +649,51 @@ fn duplicating_does_not_require_decoding_chunks_it_never_touches() {
     .expect("an undecodable neighbour must not block a delete");
     remove_duplicate_fixture(&utoc);
 }
+
+/// A name a package was renamed away from keeps a redirect to where it went.
+/// A new package stored under that name would never be reached (the loader
+/// follows the redirect first), so duplicating into it is refused and the
+/// container is left as it was.
+#[test]
+fn duplicating_into_a_name_a_redirect_still_claims_is_refused() {
+    let (utoc, source_uasset, source_header, _, _, _) = duplicate_fixture("redirect-source", true, true);
+    let old_package = source_header.package_name();
+    let relative = old_package.strip_prefix("/Game/").expect("fixture under /Game/").to_string();
+    let archive = IoStoreArchive::open(&utoc).expect("open fixture");
+    rename_package_in_place_with(
+        &archive,
+        &utoc,
+        &InPlacePackageRename {
+            old_package_path: &old_package,
+            new_package_path: "/Game/Tags/Fixture/moved-away",
+            replacement_export_bundle: None,
+            replacement_bulk_data: None,
+            minimum_appended_index: None,
+            redirect: true,
+        },
+    )
+    .expect("rename away, leaving a redirect");
+    drop(archive);
+    let toc_before = std::fs::read(&utoc).unwrap();
+
+    let archive = IoStoreArchive::open(&utoc).expect("reopen");
+    let refused = duplicate_tag_in_place_with(
+        &archive,
+        &utoc,
+        &InPlaceTagDuplicate {
+            source_uasset: &source_uasset,
+            tag_bytes: &[7; 9],
+            destination_package_path: &old_package,
+            destination_uasset_path: &format!("Meteorite/Content/{relative}.uasset"),
+            destination_ubulk_path: &format!("Meteorite/Content/{relative}.ubulk"),
+        },
+    );
+    drop(archive);
+
+    assert!(
+        matches!(&refused, Err(IoStoreError::PackageCause { cause, .. }) if cause.contains("source of a redirect")),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&utoc).unwrap(), toc_before, "a refused duplicate changed the TOC");
+    remove_duplicate_fixture(&utoc);
+}

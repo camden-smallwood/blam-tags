@@ -13,6 +13,39 @@ use crate::iostore::package::name_map::{EMappedNameType, FMappedName, FNameMap, 
 use crate::iostore::package::ser::*;
 use crate::iostore::package::ue_types::{FIoContainerId, FPackageId, FSHAHash};
 
+/// Why a package-store change was refused. Each is a container the game
+/// could not resolve, so the change is refused rather than made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreError {
+    /// The package already has a store entry.
+    AlreadyPresent(FPackageId),
+    /// The package has no store entry.
+    Missing(FPackageId),
+    /// A redirect's source is this id. The loader asks for a redirect before
+    /// it asks the store, so a package stored under it would be unreachable.
+    RedirectSource(FPackageId),
+    /// The redirect's source is a package in the store, which the redirect
+    /// would shadow.
+    LiveRedirectSource(FPackageId),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::AlreadyPresent(id) => write!(f, "package {id} is already in the package store"),
+            StoreError::Missing(id) => write!(f, "package {id} is not in the package store"),
+            StoreError::RedirectSource(id) => {
+                write!(f, "package {id} is the source of a redirect, which would shadow it")
+            }
+            StoreError::LiveRedirectSource(id) => {
+                write!(f, "package {id} is in the package store, so a redirect from it would shadow it")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
 #[derive(Debug, PartialEq)]
 pub struct FIoContainerHeader {
     pub version: EIoContainerHeaderVersion,
@@ -222,17 +255,58 @@ impl FIoContainerHeader {
         }
     }
 
-    /// Add (or replace) a package's store entry.
+    /// Add a package that is not yet in the store.
     ///
-    /// A redirect whose source is this id is dropped: the loader asks for a
-    /// redirect before it asks the store, so a surviving `A -> B` would send
-    /// every request for the new A to B and leave A unreachable.
-    pub fn add_package(&mut self, package_id: FPackageId, store_entry: StoreEntry) {
-        self.remove_package_redirect(package_id);
+    /// Refuses an id that already has an entry (replacing one is
+    /// [`replace_store_entry`](Self::replace_store_entry)) and an id that is a
+    /// redirect's source: the loader asks for a redirect before it asks the
+    /// store, so the new package would be unreachable. Moving a package back
+    /// to a name it was renamed away from is [`rename_package`](Self::rename_package),
+    /// which drops that redirect itself.
+    pub fn insert_package(&mut self, package_id: FPackageId, store_entry: StoreEntry) -> std::result::Result<(), StoreError> {
+        if self.contains_package(package_id) {
+            return Err(StoreError::AlreadyPresent(package_id));
+        }
+        if self.package_redirect_lookup.contains_key(&package_id) {
+            return Err(StoreError::RedirectSource(package_id));
+        }
         self.packages.0.insert(package_id, store_entry);
+        Ok(())
     }
 
-    pub fn add_localized_package(&mut self, package_culture: &str, source_package_name: &str, localized_package_id: FPackageId) -> Result<()> {
+    /// Replace the entry of a package already in the store, returning the old
+    /// one. A package that is not there is refused: this edits, it never adds.
+    pub fn replace_store_entry(&mut self, package_id: FPackageId, store_entry: StoreEntry) -> std::result::Result<StoreEntry, StoreError> {
+        match self.packages.0.get_mut(&package_id) {
+            Some(entry) => Ok(std::mem::replace(entry, store_entry)),
+            None => Err(StoreError::Missing(package_id)),
+        }
+    }
+
+    /// Move the package stored under `old_package_name` to `new_package_id`,
+    /// carrying its entry across, and return that entry.
+    ///
+    /// Every redirect that pointed at the old id follows it (so a package can
+    /// be renamed more than once), a redirect whose source is the new id is
+    /// dropped (so a move back, `A -> B` then `B -> A`, leaves no self-loop),
+    /// and with `keep_redirect` the old name is redirected to the new id so
+    /// references to it still resolve. Refuses a destination already in the
+    /// store and a source that is not.
+    pub fn rename_package(&mut self, old_package_name: &str, new_package_id: FPackageId, keep_redirect: bool) -> std::result::Result<StoreEntry, StoreError> {
+        let old_package_id = FPackageId::from_name(old_package_name);
+        if self.contains_package(new_package_id) {
+            return Err(StoreError::AlreadyPresent(new_package_id));
+        }
+        let entry = self.packages.0.remove(&old_package_id).ok_or(StoreError::Missing(old_package_id))?;
+        self.retarget_package_redirect(old_package_id, new_package_id);
+        self.packages.0.insert(new_package_id, entry.clone());
+        if keep_redirect {
+            self.add_package_redirect(old_package_name, new_package_id)?;
+        }
+        Ok(entry)
+    }
+
+    pub fn add_localized_package(&mut self, package_culture: &str, source_package_name: &str, localized_package_id: FPackageId) {
         let source_package_id = FPackageId::from_name(source_package_name);
 
         // New style localized packages do not track the localized package IDs, they only track the list of packages that are localized. Actual Package IDs for localized packages
@@ -253,14 +327,19 @@ impl FIoContainerHeader {
             let culture_localized_packages = self.legacy_culture_package_map.0.entry(package_culture.to_string()).or_default();
             culture_localized_packages.push((source_package_id, localized_package_id));
         }
-        Ok(())
     }
 
     /// Redirect `source_package_name` to `redirect_package_id`, replacing any
     /// redirect that source already had: one source resolves to one target,
     /// and a second entry would only pile up beside the first.
-    pub fn add_package_redirect(&mut self, source_package_name: &str, redirect_package_id: FPackageId) -> Result<()> {
+    ///
+    /// Refuses a source that is itself in the store: the loader would follow
+    /// the redirect and never reach the package.
+    pub fn add_package_redirect(&mut self, source_package_name: &str, redirect_package_id: FPackageId) -> std::result::Result<(), StoreError> {
         let source_package_id = FPackageId::from_name(source_package_name);
+        if self.contains_package(source_package_id) {
+            return Err(StoreError::LiveRedirectSource(source_package_id));
+        }
         self.remove_package_redirect(source_package_id);
 
         // New style redirects track the package name as well as it's package ID
@@ -861,10 +940,16 @@ mod tests {
     fn a_package_added_under_a_redirected_name_drops_the_redirect_that_would_shadow_it() {
         let mut header = header();
         let (a, b) = ("/Game/Tags/a", "/Game/Tags/b");
-        header.add_package_redirect(a, FPackageId::from_name(b)).unwrap();
-        header.add_package(FPackageId::from_name(a), StoreEntry::default());
-        assert_eq!(header.lookup_package_redirect(FPackageId::from_name(a)), None);
-        assert!(!header.redirects_to(FPackageId::from_name(b)));
+        let (id_a, id_b) = (FPackageId::from_name(a), FPackageId::from_name(b));
+        header.insert_package(id_b, StoreEntry::default()).unwrap();
+        header.add_package_redirect(a, id_b).unwrap();
+        // Adding a new package under the redirected name would be shadowed by
+        // the redirect, so it is refused; moving B back to A drops it.
+        assert_eq!(header.insert_package(id_a, StoreEntry::default()), Err(StoreError::RedirectSource(id_a)));
+        header.rename_package(b, id_a, false).unwrap();
+        assert_eq!(header.lookup_package_redirect(id_a), None);
+        assert!(!header.redirects_to(id_b));
+        assert!(header.contains_package(id_a) && !header.contains_package(id_b));
     }
 
     #[test]
@@ -887,6 +972,43 @@ mod tests {
         assert_eq!(header.lookup_package_redirect(id_b), None);
         assert_eq!(header.package_redirects.len(), 1);
         assert!(header.package_redirects.iter().all(|r| r.source_package_id != r.target_package_id));
+    }
+
+    /// The rename round trip through the header's own API: A -> B -> A
+    /// leaves no redirect at all, and A -> B -> A -> B leaves exactly one.
+    #[test]
+    fn renaming_there_and_back_through_rename_package_leaves_no_redirect() {
+        let mut header = header();
+        let (a, b) = ("/Game/Tags/a", "/Game/Tags/b");
+        let (id_a, id_b) = (FPackageId::from_name(a), FPackageId::from_name(b));
+        let entry = StoreEntry { imported_packages: vec![FPackageId(7)], ..Default::default() };
+        header.insert_package(id_a, entry.clone()).unwrap();
+        assert_eq!(header.rename_package(a, id_b, true), Ok(entry.clone()));
+        assert_eq!(header.lookup_package_redirect(id_a), Some(id_b));
+        assert_eq!(header.rename_package(b, id_a, true), Ok(entry.clone()));
+        assert_eq!(header.lookup_package_redirect(id_a), None, "A lives at A again");
+        assert_eq!(header.lookup_package_redirect(id_b), Some(id_a));
+        header.rename_package(a, id_b, false).unwrap();
+        assert_eq!(header.lookup_package_redirect(id_b), None);
+        assert_eq!(header.lookup_package_redirect(id_a), None);
+        assert_eq!(header.store_entry(id_b), Some(&entry));
+        assert!(header.package_redirects.is_empty(), "{:?}", header.package_redirects);
+    }
+
+    #[test]
+    fn store_changes_refuse_what_would_shadow_or_lose_a_package() {
+        let mut header = header();
+        let (a, b) = ("/Game/Tags/a", "/Game/Tags/b");
+        let (id_a, id_b) = (FPackageId::from_name(a), FPackageId::from_name(b));
+        header.insert_package(id_a, StoreEntry::default()).unwrap();
+        assert_eq!(header.insert_package(id_a, StoreEntry::default()), Err(StoreError::AlreadyPresent(id_a)));
+        assert_eq!(header.add_package_redirect(a, id_b), Err(StoreError::LiveRedirectSource(id_a)));
+        assert_eq!(header.replace_store_entry(id_b, StoreEntry::default()), Err(StoreError::Missing(id_b)));
+        assert_eq!(header.rename_package(b, id_a, false), Err(StoreError::AlreadyPresent(id_a)));
+        assert_eq!(header.rename_package("/Game/Tags/c", id_b, false), Err(StoreError::Missing(FPackageId::from_name("/Game/Tags/c"))));
+        let replaced = StoreEntry { load_order: 3, ..Default::default() };
+        assert_eq!(header.replace_store_entry(id_a, replaced.clone()), Ok(StoreEntry::default()));
+        assert_eq!(header.store_entry(id_a), Some(&replaced));
     }
 
     #[test]

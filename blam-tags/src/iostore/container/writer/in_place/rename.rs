@@ -515,29 +515,19 @@ fn resolve_package_rename(
             "the destination package is already in the package store",
         ));
     }
-    // Carried over rather than re-derived. Nothing in a store entry depends on
-    // the package's own name, and re-deriving one from a header parsed without
-    // its store entry would silently drop every shader map hash it had.
-    let store = container_header
-        .store_entry(old_id)
-        .cloned()
-        .ok_or(IoStoreError::Package(
-            "the package to rename is not in the package store",
-        ))?;
-    if !container_header.remove_package(old_id) {
+    if !container_header.contains_package(old_id) {
         return Err(IoStoreError::Package(
             "the package to rename is not in the package store",
         ));
     }
-    container_header.add_package(new_id, store.clone());
+    // Carried over rather than re-derived. Nothing in a store entry depends on
+    // the package's own name, and re-deriving one from a header parsed without
+    // its store entry would silently drop every shader map hash it had.
     // Anything that pointed at the old id follows it, so a package can be
     // renamed more than once.
-    container_header.retarget_package_redirect(old_id, new_id);
-    if request.redirect {
-        container_header
-            .add_package_redirect(request.old_package_path, new_id)
-            .map_err(|e| IoStoreError::package_because("failed to record the rename redirect", e))?;
-    }
+    let store = container_header
+        .rename_package(request.old_package_path, new_id, request.redirect)
+        .map_err(|e| IoStoreError::package_because("the package store refused the rename", e))?;
     let expected_package_ids: BTreeSet<FPackageId> = container_header.package_ids().collect();
     let header_bytes = serialize_aligned_container_header(&container_header)?;
 

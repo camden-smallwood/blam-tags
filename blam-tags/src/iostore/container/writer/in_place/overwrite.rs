@@ -77,7 +77,9 @@ pub fn overwrite_packages_in_place_with(
             ));
         };
         let installed = installed_store_entry(replacement.store, Some(base));
-        header.add_package(*package_id, installed.clone());
+        header
+            .replace_store_entry(*package_id, installed.clone())
+            .map_err(|e| IoStoreError::package_because("the package-store entry cannot be replaced", e))?;
         expected_stores.push((*package_id, installed));
     }
     let mut serialized = Cursor::new(Vec::new());

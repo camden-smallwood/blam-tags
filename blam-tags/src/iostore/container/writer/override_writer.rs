@@ -103,7 +103,9 @@ impl OverrideContainerWriter {
                     FIoContainerId(container_id),
                 );
                 for (pid, store) in &self.packages {
-                    header.add_package(*pid, store.clone());
+                    header
+                        .insert_package(*pid, store.clone())
+                        .map_err(|e| IoStoreError::package_because("failed to add a package to the container header", e))?;
                 }
                 for (name, nid) in &self.redirects {
                     header

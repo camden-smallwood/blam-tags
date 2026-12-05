@@ -628,9 +628,9 @@ fn a_package_another_package_imports_is_seen_as_imported() {
     use crate::iostore::package::ue_types::FIoContainerId;
     let mut header = FIoContainerHeader::new(EIoContainerHeaderVersion::SoftPackageReferences, FIoContainerId(1));
     let (a, b, c) = (FPackageId(1), FPackageId(2), FPackageId(3));
-    header.add_package(a, StoreEntry::default());
-    header.add_package(b, StoreEntry { imported_packages: vec![a], ..Default::default() });
-    header.add_package(c, StoreEntry::default());
+    header.insert_package(a, StoreEntry::default()).unwrap();
+    header.insert_package(b, StoreEntry { imported_packages: vec![a], ..Default::default() }).unwrap();
+    header.insert_package(c, StoreEntry::default()).unwrap();
     assert_eq!(header.importers_of(a).collect::<Vec<_>>(), [b]);
     assert_eq!(header.importers_of(c).count(), 0);
 }
