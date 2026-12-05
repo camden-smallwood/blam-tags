@@ -123,6 +123,7 @@ pub mod import_info;
 pub mod typed_enums;
 pub mod text;
 pub mod weld;
+mod heap_size;
 mod sort;
 mod tag_writer;
 mod fast_hash;
@@ -166,6 +167,7 @@ pub use typed_enums::{Enum, EnumRead, Flags, SchemaEnum, TagInt};
 pub use file::{
     BIG_ENDIAN_UNSAVEABLE_REASON, MONOLITHIC_UNSAVEABLE_REASON, TagFile, TagFileHeader,
 };
+pub use heap_size::TagHeapSize;
 pub use io::Endian;
 pub use layout::{TagLayout, TagTemplateHole};
 pub use schema::{TagGroupMeta, TagSchemaError};

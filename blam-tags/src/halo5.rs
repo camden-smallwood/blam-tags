@@ -110,6 +110,26 @@ pub struct NativeTag {
     bindings: HashMap<String, Binding>,
 }
 impl NativeTag {
+    /// The heap memory this native file holds, counted as
+    /// [`crate::TagHeapSize`] describes: allocated capacities, hash maps by
+    /// their capacity in entries.
+    pub(crate) fn heap_size(&self) -> usize {
+        use std::mem::size_of;
+        fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+            map.capacity() * (size_of::<K>() + size_of::<V>())
+        }
+        self.bytes.capacity()
+            + self.blocks.capacity() * size_of::<DataBlock>()
+            + self.structures.capacity() * size_of::<Structure>()
+            + map_bytes(&self.strings)
+            + self.strings.values().map(String::capacity).sum::<usize>()
+            + map_bytes(&self.references)
+            + self.references.values().map(|reference| reference.path.capacity()).sum::<usize>()
+            + map_bytes(&self.data_targets)
+            + map_bytes(&self.block_targets)
+            + map_bytes(&self.bindings)
+            + self.bindings.keys().map(String::capacity).sum::<usize>()
+    }
     fn parse(bytes: Vec<u8>, root_size: usize) -> Result<Self> {
         ensure!(
             bytes.get(..4) == Some(b"ucsh"),
