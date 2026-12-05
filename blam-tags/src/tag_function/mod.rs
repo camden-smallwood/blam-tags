@@ -1746,12 +1746,6 @@ impl BlobFunction {
         header.exclusion_max *= by;
     }
 
-    /// Set the constant scalar value.
-    pub fn set_constant_value(&mut self, value: f32) {
-        let max = self.header().clamp_range_max();
-        self.set_clamp_range(value, max);
-    }
-
     /// Set the color-graph type. A header edit.
     pub fn set_color_graph_type(&mut self, kind: ColorGraphType) {
         self.header_mut().color_graph_type = kind;
@@ -1788,19 +1782,10 @@ impl BlobFunction {
         self.mark_dirty();
     }
 
-    /// Number of active (non-padding) LinearKey graph points, else 0.
-    pub fn active_linear_key_point_count(&self) -> usize {
-        match &self.curve {
-            FunctionCurve::LinearKey(compact) => {
-                active_lk_count(&compact.graph_points)
-            }
-            _ => 0,
-        }
-    }
-
     /// The 4 LinearKey graph points (padding-filled past the active count),
     /// or `None` for non-LinearKey functions.
-    pub fn linear_key_points(&self) -> Option<[(f32, f32); 4]> {
+    #[cfg(test)]
+    pub(crate) fn linear_key_points(&self) -> Option<[(f32, f32); 4]> {
         match &self.curve {
             FunctionCurve::LinearKey(compact) => {
                 Some(compact.graph_points)
@@ -1810,7 +1795,8 @@ impl BlobFunction {
     }
 
     /// Overwrite LinearKey graph point `i` and recompute the eval caches.
-    pub fn set_linear_key_point(&mut self, i: usize, x: f32, y: f32) {
+    #[cfg(test)]
+    pub(crate) fn set_linear_key_point(&mut self, i: usize, x: f32, y: f32) {
         // Dirty only once something changed: a dirty save rebuilds the blob,
         // and a no-op call on another type has no business doing that.
         if let FunctionCurve::LinearKey(compact) =
@@ -1821,59 +1807,6 @@ impl BlobFunction {
             compact.recompute_vectors();
             self.dirty = true;
         }
-    }
-
-    /// Insert a LinearKey graph point in x-order (max 4). Returns its index.
-    pub fn insert_linear_key_point(&mut self, x: f32, y: f32) -> Option<usize> {
-        let compact = match &mut self.curve {
-            FunctionCurve::LinearKey(compact) => {
-                compact
-            }
-            _ => return None,
-        };
-        let n = active_lk_count(&compact.graph_points);
-        if n >= 4 {
-            return None;
-        }
-        let x = x.clamp(0.0, 1.0);
-        let y = y.clamp(0.0, 1.0);
-        let idx = (0..n).find(|&i| x <= compact.graph_points[i].0).unwrap_or(n);
-        for j in (idx..n).rev() {
-            compact.graph_points[j + 1] = compact.graph_points[j];
-        }
-        compact.graph_points[idx] = (x, y);
-        let new_last = compact.graph_points[n];
-        for point in compact.graph_points.iter_mut().skip(n + 1) {
-            *point = new_last;
-        }
-        compact.recompute_vectors();
-        self.dirty = true;
-        Some(idx)
-    }
-
-    /// Delete LinearKey graph point `i` (keeps a minimum of 2). Returns
-    /// whether a point was removed.
-    pub fn delete_linear_key_point(&mut self, i: usize) -> bool {
-        let compact = match &mut self.curve {
-            FunctionCurve::LinearKey(compact) => {
-                compact
-            }
-            _ => return false,
-        };
-        let n = active_lk_count(&compact.graph_points);
-        if n <= 2 || i >= n {
-            return false;
-        }
-        for j in i..3 {
-            compact.graph_points[j] = compact.graph_points[j + 1];
-        }
-        let last = compact.graph_points[n - 2];
-        for point in compact.graph_points.iter_mut().skip(n - 1) {
-            *point = last;
-        }
-        compact.recompute_vectors();
-        self.dirty = true;
-        true
     }
 }
 
@@ -2078,21 +2011,6 @@ impl TagFunction {
     pub fn is_constant(&self) -> bool {
         self.as_constant().is_some()
     }
-}
-
-/// Count active non-padding points in a LinearKey graph.
-fn active_lk_count(pts: &[(f32, f32); 4]) -> usize {
-    let mut n = 4;
-    while n > 2 {
-        let (ax, ay) = pts[n - 1];
-        let (bx, by) = pts[n - 2];
-        if ax.to_bits() == bx.to_bits() && ay.to_bits() == by.to_bits() {
-            n -= 1;
-        } else {
-            break;
-        }
-    }
-    n
 }
 
 /// The `data` blob a freshly-created `mapping_function` starts life with.

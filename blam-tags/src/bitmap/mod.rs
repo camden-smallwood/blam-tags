@@ -177,9 +177,6 @@ impl From<std::io::Error> for BitmapError {
 /// own data.
 pub struct Bitmap<'a> {
     bitmaps: TagBlock<'a>,
-    /// The `sequences[]` block (sprite-sheet atlas layout), if present.
-    /// Populated for sprite/animated bitmaps; empty for plain textures.
-    sequences: Option<TagBlock<'a>>,
     /// Borrowed from the shared blob for PC tags — copying it cost one copy
     /// of the blob's tail per image, quadratic in the image count — and owned
     /// for X360, whose pixels are detiled and converted.
@@ -277,10 +274,6 @@ impl<'a> Bitmap<'a> {
                 .unwrap_or(BitmapError::NotABitmapTag));
         }
 
-        // The processed `sequences[]` only: `manual_sequences[]` is authoring
-        // input of another kind (see [`BitmapDefinition::manual_sequences`]).
-        let sequences = root.field("sequences").and_then(|f| f.as_block());
-
         let p8_palette = if matches!(crate::game::Game::of(tag), crate::game::Game::Halo1) {
             P8Palette::Halo1
         } else {
@@ -288,19 +281,12 @@ impl<'a> Bitmap<'a> {
         };
         Ok(Self {
             bitmaps,
-            sequences,
             per_image_pixels,
             per_image_error,
             per_image_mip_override,
             p8_palette,
             x360: from_xenon,
         })
-    }
-
-    /// The processed `sequences[]` block, as [`BitmapDefinition::sequences`]
-    /// reads it. Empty for plain (non-sprite) bitmaps.
-    pub fn sequences(&self) -> Vec<BitmapSequence> {
-        read_sequence_block(self.sequences.as_ref())
     }
 
     /// Number of images in the tag's `bitmaps[]` block.

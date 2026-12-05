@@ -631,11 +631,6 @@ impl ElementLabels {
         Some(self.label_in(ctx, &ancestors, block?, index))
     }
 
-    /// The field whose value labels `element` under the `^` rule, if any.
-    pub fn marked_field<'a>(&self, element: TagStruct<'a>) -> Option<TagField<'a>> {
-        self.find_marked_field(element).map(|(field, _)| field)
-    }
-
     fn bad_index(&self, index: i64) -> String {
         if index == -1 {
             "NONE".to_owned()

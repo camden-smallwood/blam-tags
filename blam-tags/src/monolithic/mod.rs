@@ -48,7 +48,7 @@ mod xsync;
 
 pub use cache::{MonolithicCache, SessionGuid};
 pub use control::{ControlReadError, ControlReadTally, read_struct_into};
-pub use chunk::{read_be_chunk_header, MonolithicChunk};
+pub use chunk::MonolithicChunk;
 pub use heap::{
     DataArrayHeader, DatumHandle, LruvBlock, LruvCache, LruvPersistHeader, PartitionBlock,
     PartitionHeap, PartitionedHeapEntry, TagFileBlock, TagFileBlocks, TagFileBlocksPartition,

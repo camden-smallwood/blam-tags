@@ -7,7 +7,7 @@
 
 mod common;
 
-use blam_tags::bitmap::{Bitmap, BitmapDefinition, BitmapSequence, BitmapSprite, GPU_PARTICLE_MOST_FRAMES};
+use blam_tags::bitmap::{BitmapDefinition, BitmapSequence, BitmapSprite, GPU_PARTICLE_MOST_FRAMES};
 use blam_tags::classic::read_classic_tag_file;
 use blam_tags::file::TagFile;
 use blam_tags::layout::TagLayout;
@@ -125,7 +125,6 @@ fn halo_ce_sprite_sheet_reads_every_sequence() {
     assert_eq!(definition.sequences[3].frame_bitmap(0), 0);
     assert_eq!(definition.sequences[8].name, "import #8");
     assert_eq!(definition.sequences[8].display_name(), None);
-    assert_eq!(Bitmap::new(&tag).unwrap().sequences(), definition.sequences);
 }
 
 /// One sequence whose eight sprites are each on their own page.
@@ -154,9 +153,8 @@ fn halo_3_empty_sequence_has_no_frames() {
     assert_eq!(definition.sequences[0].frame_count(), 1);
 }
 
-/// A plate with only manual sequences: the processed block stays empty, even
-/// through [`Bitmap::sequences`], and the particle frames come from the manual
-/// one.
+/// A plate with only manual sequences: the processed block stays empty, and
+/// the particle frames come from the manual one.
 #[test]
 fn halo_3_manual_sequences_stay_apart() {
     let Some(tag) = load_halo_3("fx/particles/atmospheric/_bitmaps/rolling_smoke_plate.bitmap") else {
@@ -171,7 +169,6 @@ fn halo_3_manual_sequences_stay_apart() {
     assert_eq!(small.sprites.len(), 4);
     assert_eq!(small.sprites[1].rect(), [6.145_025_7, 5.795_026, 6.239_09, 5.889_09]);
     assert_eq!(definition.gpu_frame_sequence(0), Some(small));
-    assert!(Bitmap::new(&tag).unwrap().sequences().is_empty());
 }
 
 /// Every bitmap in every kit that is set up reads into a definition without

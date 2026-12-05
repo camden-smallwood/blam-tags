@@ -53,8 +53,6 @@ pub enum AnimationError {
     /// First byte of the codec stream isn't a recognized
     /// `e_animation_codec_types` value (0..=11).
     UnknownCodec(u8),
-    /// Codec recognized but no decoder implemented for this slot.
-    UnsupportedCodec(Codec),
     /// Codec stream is shorter than the codec's required header bytes.
     TruncatedHeader { codec: Codec, want: usize, have: usize },
     /// A computed slice into the codec stream goes past the blob's
@@ -78,7 +76,6 @@ impl std::fmt::Display for AnimationError {
             Self::NoCodecPayload => write!(f, "animation has no codec payload (empty blob)"),
             Self::NegativeDataSize { field, value } => write!(f, "`data sizes` field `{field}` is negative ({value})"),
             Self::UnknownCodec(b) => write!(f, "unknown codec byte 0x{b:02x} (expected 0..=11)"),
-            Self::UnsupportedCodec(c) => write!(f, "codec {c:?} not yet supported"),
             Self::TruncatedHeader { codec, want, have } =>
                 write!(f, "{codec:?} header: need {want} bytes, blob has {have}"),
             Self::TruncatedPayload { codec, want_end, blob_size } =>
