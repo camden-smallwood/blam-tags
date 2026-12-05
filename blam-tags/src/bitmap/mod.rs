@@ -1242,9 +1242,9 @@ impl<'a> BitmapImage<'a> {
     /// The top level of one cube face, `face` counted in the DirectX order
     /// `+X -X +Y -Y +Z -Z` whatever order the game stores them in.
     pub fn cube_face_bytes(&self, face: u32) -> Result<&'a [u8], BitmapError> {
-        let stride = self.format()?.level_bytes(self.width(), self.height());
+        let size = self.format()?.level_bytes(self.width(), self.height());
         let slot = cube_face_slot(face, 0)?;
-        self.level_bytes_at(slot as u64 * stride)
+        self.level_bytes_at(slot as u64 * size, size)
     }
 
     /// One face of a cube map at mip `level`. The levels lie one after the
@@ -1276,8 +1276,8 @@ impl<'a> BitmapImage<'a> {
     /// One slice of a volume's top level: [`Self::volume_level_bytes`] at
     /// level 0.
     pub fn volume_slice_bytes(&self, slice: u32) -> Result<&'a [u8], BitmapError> {
-        let format = self.format()?;
-        self.level_bytes_at(slice as u64 * format.level_bytes(self.width(), self.height()))
+        let size = self.format()?.level_bytes(self.width(), self.height());
+        self.level_bytes_at(slice as u64 * size, size)
     }
 
     /// One slice of a volume at mip `level`.
@@ -1310,9 +1310,8 @@ impl<'a> BitmapImage<'a> {
             .fold(0u64, u64::saturating_add)
     }
 
-    /// The top level's worth of bytes at `offset` into this image's pixels.
-    fn level_bytes_at(&self, offset: u64) -> Result<&'a [u8], BitmapError> {
-        let size = self.format()?.level_bytes(self.width(), self.height());
+    /// `size` bytes (a top level's worth) at `offset` into this image's pixels.
+    fn level_bytes_at(&self, offset: u64, size: u64) -> Result<&'a [u8], BitmapError> {
         let pixels = self.pixels()?;
         (offset as usize)
             .checked_add(size as usize)
@@ -1376,11 +1375,12 @@ impl<'a> BitmapImage<'a> {
     fn cube_face_chains(&self, format: BitmapFormat) -> Result<Vec<u8>, BitmapError> {
         let pixels = self.pixel_bytes()?;
         let mut chains = Vec::with_capacity(pixels.len());
+        let (width, height, levels) = (self.width(), self.height(), self.mipmap_levels());
         for slot in CUBE_FACE_SLOTS {
             let mut level_start = 0;
-            for level in 0..self.mipmap_levels() {
+            for level in 0..levels {
                 let side = |side: u32| format::mip_extent(side, level);
-                let size = format.level_bytes(side(self.width()), side(self.height())) as usize;
+                let size = format.level_bytes(side(width), side(height)) as usize;
                 let face_start = level_start + slot as usize * size;
                 chains.extend_from_slice(crate::io::slice::bytes(pixels, face_start, size)?);
                 level_start += size * CUBE_FACE_SLOTS.len();
