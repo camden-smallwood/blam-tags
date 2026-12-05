@@ -53,6 +53,9 @@ mod catalog;
 pub use catalog::*;
 mod io;
 pub use io::*;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 
 pub use crate::field_name::field_key as clean_field_key;
 use crate::field_name::{
