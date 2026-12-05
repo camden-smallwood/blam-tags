@@ -434,14 +434,14 @@ impl Level {
             let names = match &self.label_index {
                 Some(index) => element
                     .field(&index.field)
-                    .and_then(|field| match field.value()? {
-                        TagFieldData::CharBlockIndex(i) => Some(i as i64),
-                        TagFieldData::ShortBlockIndex(i) => Some(i as i64),
-                        TagFieldData::LongBlockIndex(i) => Some(i as i64),
-                        TagFieldData::CharInteger(i) => Some(i as i64),
-                        TagFieldData::ShortInteger(i) => Some(i as i64),
-                        TagFieldData::LongInteger(i) => Some(i as i64),
-                        _ => None,
+                    .and_then(|field| {
+                        let value = field.value()?;
+                        value.block_index().or(match value {
+                            TagFieldData::CharInteger(i) => Some(i64::from(i)),
+                            TagFieldData::ShortInteger(i) => Some(i64::from(i)),
+                            TagFieldData::LongInteger(i) => Some(i64::from(i)),
+                            _ => None,
+                        })
                     })
                     .filter(|&i| i >= 0)
                     .and_then(|i| inherited(holder, &format!("{}[{i}]/{}", index.block, index.label)).and_then(|field| field.text()))
@@ -786,12 +786,7 @@ impl PostureFilter {
             match self.walk.iter().find(|(name, _)| crate::field_name::clean_field_name(name) == crate::field_name::clean_field_name(block)) {
                 Some((_, Some(field))) => {
                     let Some(element) = root.descend(&segments[..end].join("/")) else { break 'walk };
-                    palette_index = element.field(field).and_then(|field| match field.value()? {
-                        TagFieldData::CharBlockIndex(i) => Some(i as i64),
-                        TagFieldData::ShortBlockIndex(i) => Some(i as i64),
-                        TagFieldData::LongBlockIndex(i) => Some(i as i64),
-                        _ => None,
-                    });
+                    palette_index = element.field(field).and_then(|field| field.value()?.block_index());
                     // An unset character falls through to the enclosing
                     // block's (a starting location to its fire team).
                     if palette_index.is_some_and(|i| i >= 0) {
@@ -1054,12 +1049,7 @@ impl ObjectVariant {
         let Some((placement, palette)) = found else { return Menu::default() };
         let items = (|| {
             let element = ctx.tag.root().descend(&placement)?;
-            let index = match element.field(&self.type_field)?.value()? {
-                TagFieldData::CharBlockIndex(i) => i as i64,
-                TagFieldData::ShortBlockIndex(i) => i as i64,
-                TagFieldData::LongBlockIndex(i) => i as i64,
-                _ => return None,
-            };
+            let index = element.field(&self.type_field)?.value()?.block_index()?;
             if index < 0 {
                 return None;
             }
@@ -1203,15 +1193,6 @@ fn bare_path(path: &str) -> Vec<String> {
     path.split('/').map(|segment| crate::field_name::clean_field_name(segment.split(['[', '#']).next().unwrap_or(segment)).into_owned()).collect()
 }
 
-fn block_index(field: crate::TagField<'_>) -> Option<i64> {
-    match field.value()? {
-        TagFieldData::CharBlockIndex(i) => Some(i as i64),
-        TagFieldData::ShortBlockIndex(i) => Some(i as i64),
-        TagFieldData::LongBlockIndex(i) => Some(i as i64),
-        _ => None,
-    }
-}
-
 impl MarkerNames {
     fn applies(&self, editors: &StringEditors, provider: &MarkerProvider, ctx: &Context<'_>) -> bool {
         if let Some(group) = &provider.group {
@@ -1251,7 +1232,7 @@ impl MarkerNames {
                         RelativeStep::Name(_) => return None,
                         RelativeStep::Index { index, block, palettes } => {
                             let holder = if at.is_empty() { root } else { root.descend(&at.join("/"))? };
-                            let i = block_index(holder.field(index)?)?;
+                            let i = holder.field(index)?.value()?.block_index()?;
                             if i < 0 {
                                 return None;
                             }

@@ -2,7 +2,7 @@
 //!
 //! Ordinary indices retain their declared block target. `index_target` field
 //! annotations describe custom searches without changing wire layouts.
-use crate::{TagField, TagFieldData, TagFieldType, TagStruct};
+use crate::{TagField, TagFieldType, TagStruct};
 use serde::Deserialize;
 use std::{collections::HashMap, path::Path};
 use std::fmt::Write as _;
@@ -476,12 +476,7 @@ fn block_at(root: TagStruct<'_>, path: &str) -> Option<IndexTarget> {
 const MAX_SELECTOR_DEPTH: usize = 16;
 
 fn index_value(field: TagField<'_>) -> Option<i64> {
-    match field.value()? {
-        TagFieldData::CharBlockIndex(i) | TagFieldData::CustomCharBlockIndex(i) => Some(i as i64),
-        TagFieldData::ShortBlockIndex(i) | TagFieldData::CustomShortBlockIndex(i) => Some(i as i64),
-        TagFieldData::LongBlockIndex(i) | TagFieldData::CustomLongBlockIndex(i) => Some(i as i64),
-        _ => None,
-    }
+    field.value()?.block_index()
 }
 
 #[cfg(test)]

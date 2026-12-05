@@ -735,6 +735,19 @@ impl TagFieldData {
         })
     }
 
+    /// A block index's stored value, declared (`short_block_index`) or custom
+    /// (`custom_short_block_index`) alike; `None` for any other field. -1 is
+    /// NONE.
+    pub fn block_index(&self) -> Option<i64> {
+        use TagFieldData as D;
+        Some(match *self {
+            D::CharBlockIndex(v) | D::CustomCharBlockIndex(v) => i64::from(v),
+            D::ShortBlockIndex(v) | D::CustomShortBlockIndex(v) => i64::from(v),
+            D::LongBlockIndex(v) | D::CustomLongBlockIndex(v) => i64::from(v),
+            _ => return None,
+        })
+    }
+
     /// [`Self::integer`], also taking an enum's or flags' raw value.
     pub(crate) fn int_any(&self) -> Option<i128> {
         use TagFieldData as D;
@@ -1585,6 +1598,18 @@ pub(crate) fn serialize_field(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A custom block index reads like a declared one, so the element labels,
+    /// the string editors and the index targets accept both; another integer
+    /// is no block index.
+    #[test]
+    fn block_index_reads_declared_and_custom_indices_alike() {
+        assert_eq!(TagFieldData::ShortBlockIndex(3).block_index(), Some(3));
+        assert_eq!(TagFieldData::CustomShortBlockIndex(3).block_index(), Some(3));
+        assert_eq!(TagFieldData::CustomCharBlockIndex(-1).block_index(), Some(-1));
+        assert_eq!(TagFieldData::CustomLongBlockIndex(70_000).block_index(), Some(70_000));
+        assert_eq!(TagFieldData::ShortInteger(3).block_index(), None);
+    }
 
     #[test]
     fn every_field_type_round_trips_through_its_names() {
