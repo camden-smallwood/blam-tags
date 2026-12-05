@@ -104,7 +104,7 @@ fn a_games_extensions_are_its_own_group_names() {
 /// Everything lands under `<kit>/tags/baboon_converted/<source profile>/`, one
 /// folder to inspect and one folder to delete. Nothing existing is
 /// overwritten. Uses the same save path as the UI —
-/// `prepare_companion_outputs` then `write_atomic` — so companions are named,
+/// `prepare_conversion_outputs` then `write_atomic_from_bytes` — so companions are named,
 /// their references resolved, dependency lists rebuilt, and every tag
 /// round-trip verified before a byte is written.
 ///
@@ -197,28 +197,28 @@ fn write_converted_samples_into_kits() {
                 continue;
             }
             let saved = (|| -> Result<usize, String> {
-                let companions = prepare_companion_outputs(
+                let prepared = prepare_conversion_outputs(
                     &mut draft,
                     &output,
                     &target_tags,
                     &dependency_schema,
                 )?;
-                for path in companions.iter().chain(std::iter::once(&output)) {
+                for path in prepared.companions.iter().map(|(path, _)| path).chain(std::iter::once(&output)) {
                     if let Some(parent) = path.parent() {
                         fs::create_dir_all(parent).map_err(|error| {
                             format!("Could not create {}: {error}", parent.display())
                         })?;
                     }
                 }
-                for (companion, path) in draft.companion_tags.iter().zip(&companions) {
-                    companion.tag.write_atomic(path).map_err(|error| {
+                for (companion, (path, bytes)) in draft.companion_tags.iter().zip(&prepared.companions) {
+                    companion.tag.write_atomic_from_bytes(path, bytes).map_err(|error| {
                         format!("Could not save {}: {error}", path.display())
                     })?;
                 }
-                draft.tag.write_atomic(&output).map_err(|error| {
+                draft.tag.write_atomic_from_bytes(&output, &prepared.main_bytes).map_err(|error| {
                     format!("Could not save {}: {error}", output.display())
                 })?;
-                Ok(companions.len())
+                Ok(prepared.companions.len())
             })();
             match saved {
                 Ok(companions) => {

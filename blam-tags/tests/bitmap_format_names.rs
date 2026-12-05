@@ -67,11 +67,12 @@ fn allowed_unresolved(game: &str, name: &str) -> bool {
     if game == "halo2_mcc" && matches!(lower.as_str(), "argbfp32" | "rgbfp32" | "rgbfp16") {
         return true;
     }
-    // Known gap: Halo 5's DXGI-style names (`bc1_unorm (dxt1){dxt1}`, 45 of
-    // its 52). Nothing reads Halo 5 pixel data yet, and there are no Halo 5
-    // bitmaps at hand to check that a name means the format its `{alias}`
-    // does. Remove from here when Halo 5 bitmaps are read.
+    // Known gap: the three Halo 5 formats with no `{alias}` (its other DXGI-
+    // style names resolve through theirs). None names a format another game
+    // has, and with no Halo 5 bitmap at hand nothing says which layout they
+    // are; a guess would decode wrong rather than refuse.
     game == "halo5_guardians"
+        && matches!(lower.as_str(), "bc4_snorm_rrrr" | "bc5_snorm_rrrg (dxn_mono_alpha signed)" | "r11g11b10_float")
 }
 
 /// Every definitions folder that ships a bitmap schema. Listed, so a renamed

@@ -24,7 +24,9 @@
 //! that reuses a grammar character (`ambient color:[0,255]`, `max sounds [1,16]`)
 //! is cleaned into the name rather than mis-read as a `type:`/`[index]` token.
 
+use std::borrow::Cow;
 use std::fmt;
+use std::str::Chars;
 use std::str::FromStr;
 
 use crate::api::TagField;
@@ -228,9 +230,302 @@ impl TagFieldPath {
     }
 }
 
+/// What a string-level strip drops from a field path. Every trigger character
+/// is ASCII, so stripping by `char` and by byte agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StripMode {
+    /// Drop `#ordinal` and `[index]` tokens: from a `#` or `[` up to the next
+    /// `/`. The canonical form for collapse-state and search-filter keys.
+    NodeIndices,
+    /// Drop `[index]` tokens only, keeping `#ordinal`s: from a `[` up to its
+    /// `]`. A stray `]` is dropped too.
+    ElementIndices,
+    /// Drop `#ordinal` tokens only: from a `#` up to the next `/` or `[`.
+    Ordinals,
+}
+
+impl StripMode {
+    fn triggers(self, ch: char) -> bool {
+        match self {
+            StripMode::NodeIndices => ch == '#' || ch == '[',
+            StripMode::ElementIndices => ch == '[' || ch == ']',
+            StripMode::Ordinals => ch == '#',
+        }
+    }
+}
+
+/// The characters of a path with one [`StripMode`]'s tokens removed, without
+/// building a string.
+#[derive(Clone)]
+struct Stripped<'a> {
+    chars: Chars<'a>,
+    mode: StripMode,
+    skipping: bool,
+}
+
+impl<'a> Stripped<'a> {
+    fn new(path: &'a str, mode: StripMode) -> Self {
+        Self { chars: path.chars(), mode, skipping: false }
+    }
+}
+
+impl Iterator for Stripped<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        loop {
+            let ch = self.chars.next()?;
+            match self.mode {
+                StripMode::NodeIndices => match ch {
+                    '/' => {
+                        self.skipping = false;
+                        return Some(ch);
+                    }
+                    '#' | '[' => self.skipping = true,
+                    _ if self.skipping => {}
+                    _ => return Some(ch),
+                },
+                StripMode::ElementIndices => match ch {
+                    '[' => self.skipping = true,
+                    ']' => self.skipping = false,
+                    _ if self.skipping => {}
+                    _ => return Some(ch),
+                },
+                StripMode::Ordinals => match ch {
+                    '#' => self.skipping = true,
+                    '/' | '[' if self.skipping => {
+                        self.skipping = false;
+                        return Some(ch);
+                    }
+                    _ if self.skipping => {}
+                    _ => return Some(ch),
+                },
+            }
+        }
+    }
+}
+
+fn strip(path: &str, mode: StripMode) -> Cow<'_, str> {
+    // Up to the first trigger nothing is skipped and the state is still the
+    // initial one, so the prefix is copied as is and a path without a trigger
+    // is borrowed.
+    let Some(start) = path.find(|ch| mode.triggers(ch)) else {
+        return Cow::Borrowed(path);
+    };
+    let mut out = String::with_capacity(path.len());
+    out.push_str(&path[..start]);
+    out.extend(Stripped::new(&path[start..], mode));
+    Cow::Owned(out)
+}
+
+/// Drop element subscripts (`[N]`) from a field path string, and its field
+/// ordinals (`#N`) too unless `keep_ordinals`. The string form of
+/// [`TagFieldPath::strip_element_indices`] (`keep_ordinals`) and
+/// [`TagFieldPath::strip_node_indices`] (not), working on the text as given:
+/// unlike the typed forms it does not parse segments or clean field-name
+/// markup, so a raw name such as `max sounds [1,16]` loses its bracket the
+/// same way an index does. Borrows when there is nothing to drop.
+///
+/// Without ordinals this is the collapse-state and search-filter key: a `#` or
+/// `[` drops everything up to the next `/`. With them, everything from a `[`
+/// to its `]` is dropped (and a stray `]`), so two paths that differ only in
+/// which parent element was selected meet.
+pub fn strip_indices(path: &str, keep_ordinals: bool) -> Cow<'_, str> {
+    strip(path, if keep_ordinals { StripMode::ElementIndices } else { StripMode::NodeIndices })
+}
+
+/// Drop field ordinals (`#N`) from a field path string, keeping element
+/// subscripts: a `#` drops everything up to the next `/` or `[`. Lets a path
+/// with ordinals meet the same path spelled without them. Borrows when there
+/// is nothing to drop.
+pub fn strip_ordinals(path: &str) -> Cow<'_, str> {
+    strip(path, StripMode::Ordinals)
+}
+
+/// Whether two field path strings are equal once [`strip_indices`] has run on
+/// both, compared without building either string.
+pub fn strip_indices_eq(left: &str, right: &str, keep_ordinals: bool) -> bool {
+    let mode = if keep_ordinals { StripMode::ElementIndices } else { StripMode::NodeIndices };
+    Stripped::new(left, mode).eq(Stripped::new(right, mode))
+}
+
+/// Whether two field path strings are equal once [`strip_ordinals`] has run on
+/// both, compared without building either string.
+pub fn strip_ordinals_eq(left: &str, right: &str) -> bool {
+    Stripped::new(left, StripMode::Ordinals).eq(Stripped::new(right, StripMode::Ordinals))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Baboon's hand-written strippers as they stood when `strip_indices` and
+    // `strip_ordinals` replaced them, kept verbatim so the string forms are
+    // checked against them byte for byte.
+    fn old_strip_node_indices(path: &str) -> String {
+        let mut out = String::with_capacity(path.len());
+        let mut skipping = false;
+        for ch in path.chars() {
+            match ch {
+                '/' => {
+                    skipping = false;
+                    out.push('/');
+                }
+                '#' | '[' => skipping = true,
+                _ if skipping => {}
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn old_strip_element_indices(path: &str) -> String {
+        let mut out = String::with_capacity(path.len());
+        let mut skipping = false;
+        for ch in path.chars() {
+            match ch {
+                '[' => skipping = true,
+                ']' => skipping = false,
+                _ if skipping => {}
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn old_strip_field_ordinals(path: &str) -> String {
+        let mut out = String::with_capacity(path.len());
+        let mut ordinal = false;
+        for ch in path.chars() {
+            match ch {
+                '#' => ordinal = true,
+                '/' | '[' if ordinal => {
+                    ordinal = false;
+                    out.push(ch);
+                }
+                _ if ordinal => {}
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn assert_strips_like_the_old(path: &str) {
+        assert_eq!(strip_indices(path, false), old_strip_node_indices(path), "node: {path:?}");
+        assert_eq!(strip_indices(path, true), old_strip_element_indices(path), "element: {path:?}");
+        assert_eq!(strip_ordinals(path), old_strip_field_ordinals(path), "ordinals: {path:?}");
+    }
+
+    fn assert_compares_like_the_old(left: &str, right: &str) {
+        assert_eq!(
+            strip_indices_eq(left, right, false),
+            old_strip_node_indices(left) == old_strip_node_indices(right),
+            "node: {left:?} vs {right:?}"
+        );
+        assert_eq!(
+            strip_indices_eq(left, right, true),
+            old_strip_element_indices(left) == old_strip_element_indices(right),
+            "element: {left:?} vs {right:?}"
+        );
+        assert_eq!(
+            strip_ordinals_eq(left, right),
+            old_strip_field_ordinals(left) == old_strip_field_ordinals(right),
+            "ordinals: {left:?} vs {right:?}"
+        );
+    }
+
+    #[test]
+    fn string_strips_match_the_old_strippers_on_hand_picked_paths() {
+        for path in [
+            "",
+            "contact points",
+            "contact points[0]/markers[12]",
+            "unit/object",
+            "color#10/Mapping#5/Function Type#1",
+            "regions#3[0]/permutations#7[2]",
+            "damage sections#3[0]/instant responses#5",
+            "ambient color:[0,255]#5",
+            "max sounds [1,16]",
+            "stray]bracket/a#1]b[2]c",
+            "##/[[/]]/#[/[#",
+        ] {
+            assert_strips_like_the_old(path);
+        }
+        assert!(matches!(strip_indices("unit/object", false), Cow::Borrowed(_)));
+        assert!(matches!(strip_indices("a#1/b", true), Cow::Borrowed(_)));
+        assert!(matches!(strip_ordinals("a[1]/b"), Cow::Borrowed(_)));
+        assert!(strip_indices_eq(
+            "damage sections#3[0]/instant responses#5",
+            "damage sections#3[7]/instant responses#5",
+            true
+        ));
+        assert!(!strip_indices_eq("regions#3", "regions#4", true));
+        assert!(strip_indices_eq("regions#3", "regions#4", false));
+        assert!(strip_ordinals_eq("regions#3[0]/markers", "regions[0]/markers"));
+    }
+
+    /// Every field name of every struct in every game's definitions, raw and
+    /// clean, built into the paths Baboon keys on (`name`, `name#ordinal`,
+    /// `name#ordinal[index]`, and a child under its parent), strips to the same
+    /// string as Baboon's old strippers, and compares the same way.
+    #[test]
+    fn string_strips_match_the_old_strippers_over_every_schema_field_name() {
+        let root = crate::test_kits::definitions_root();
+        let mut games: Vec<_> = std::fs::read_dir(&root)
+            .unwrap_or_else(|e| panic!("read {}: {e}", root.display()))
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect();
+        games.sort();
+        let mut names_checked = 0usize;
+        for game in &games {
+            let mut files: Vec<_> = std::fs::read_dir(game)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.extension().is_some_and(|ext| ext == "json")
+                        && path.file_name().is_some_and(|name| name != "_meta.json")
+                })
+                .collect();
+            files.sort();
+            for file in &files {
+                let bytes = std::fs::read(file).unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|e| panic!("parse {}: {e}", file.display()));
+                let Some(structs) = json.get("structs").and_then(|s| s.as_object()) else {
+                    continue;
+                };
+                for definition in structs.values() {
+                    let Some(fields) = definition.get("fields").and_then(|f| f.as_array()) else {
+                        continue;
+                    };
+                    let mut parent = String::new();
+                    for (ordinal, field) in fields.iter().enumerate() {
+                        let Some(raw) = field.get("name").and_then(|n| n.as_str()) else {
+                            continue;
+                        };
+                        let clean = clean_field_name(raw);
+                        for name in [raw, clean.as_ref()] {
+                            let segment = format!("{name}#{ordinal}");
+                            let first = format!("{segment}[0]");
+                            let other = format!("{segment}[1]");
+                            let child = format!("{parent}[2]/{segment}");
+                            let child_elsewhere = format!("{parent}[3]/{segment}[4]");
+                            for path in [name, &segment, &first, &child, &child_elsewhere] {
+                                assert_strips_like_the_old(path);
+                            }
+                            assert_compares_like_the_old(&first, &other);
+                            assert_compares_like_the_old(&child, &child_elsewhere);
+                            assert_compares_like_the_old(name, &segment);
+                            names_checked += 1;
+                        }
+                        parent = format!("{clean}#{ordinal}");
+                    }
+                }
+            }
+        }
+        assert!(names_checked > 10_000, "only {names_checked} field names found under {}", root.display());
+    }
 
     fn rt(s: &str) -> String {
         TagFieldPath::parse(s).to_string()

@@ -2101,3 +2101,62 @@ mod dirty_tests {
         assert!(block.elements.is_empty());
     }
 }
+
+#[cfg(test)]
+mod function_seeding_tests {
+    use crate::tag_function::{default_function_definition_bytes, FunctionType, TagFunction};
+    use crate::TagFile;
+
+    /// A new Reach equipment whose `hologram` block has one element, seeding
+    /// its `shimmer to camo function`.
+    fn equipment_with_a_hologram() -> TagFile {
+        let mut tag = TagFile::new(crate::test_kits::definition("haloreach_mcc/equipment.json")).expect("the Reach equipment schema loads");
+        tag.root_mut()
+            .field_path_mut("hologram")
+            .expect("hologram field resolves")
+            .as_block_mut()
+            .expect("hologram is a block")
+            .add_element();
+        tag
+    }
+
+    fn shimmer_function(tag: &TagFile) -> Vec<u8> {
+        tag.root()
+            .field_path("hologram[0]/shimmer to camo function/function/data")
+            .and_then(|field| field.as_data().map(<[u8]>::to_vec))
+            .expect("the function's data field")
+    }
+
+    /// The seeded function has to be the engine's, not merely non-empty:
+    /// Identity, CLAMPED | GPU, clamping to 0..1. Asserting only that it
+    /// parses would pass on any 32 bytes that happen to.
+    #[test]
+    fn a_new_functions_bytes_match_what_the_engine_writes() {
+        let bytes = shimmer_function(&equipment_with_a_hologram());
+        assert_eq!(
+            bytes,
+            default_function_definition_bytes(crate::io::Endian::Le),
+            "a fresh function must be the blob c_function_definition::tag_placement_new writes"
+        );
+        let function = TagFunction::parse(&bytes).expect("it parses");
+        assert_eq!(function.function_type(), FunctionType::Identity);
+        let function = function.as_blob().expect("a blob");
+        assert!(function.flags().is_clamped(), "CLAMPED");
+        assert!(function.flags().is_gpu(), "GPU");
+        assert!(!function.flags().is_optimized(), "postprocess clears OPTIMIZED");
+    }
+
+    /// Seeding is worthless if the bytes do not persist: a fresh element's
+    /// function comes back byte-identical after a write and read, where a
+    /// `data` sub-chunk the writer dropped would look right in memory and be
+    /// empty again on reopen.
+    #[test]
+    fn a_seeded_function_survives_a_save_and_reload() {
+        let tag = equipment_with_a_hologram();
+        let before = shimmer_function(&tag);
+        let bytes = tag.write_to_bytes().expect("the tag serializes");
+        let after = shimmer_function(&TagFile::read_from_bytes(&bytes).expect("and reads back"));
+        assert_eq!(after, before, "the seeded function changed across a save");
+        assert_eq!(after.len(), 32, "and it is still a whole function");
+    }
+}

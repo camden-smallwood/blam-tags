@@ -404,6 +404,17 @@ impl StringEditors {
         }
     }
 
+    /// Whether `editor`'s menu can change when the edited tag's data does.
+    /// When it can't, the menu depends only on the edited tag's group and
+    /// path, the edited field's path, and the tags [`Self::menu`] loads
+    /// through its [`TagSource`]: a caller can keep it across edits to the
+    /// edited tag and rebuild it when one of those source tags changes. Errs
+    /// towards `true`. An editor this game doesn't describe builds an empty
+    /// menu and reads nothing.
+    pub fn reads_edited_tag(&self, editor: &str) -> bool {
+        self.specs.get(editor).is_some_and(|spec| spec.builder.reads_edited_tag())
+    }
+
     /// Build `editor`'s menu for the field `ctx` names. A menu that can't be
     /// built (a source tag is missing) comes back empty, which accepts
     /// anything, as an editor with nothing loaded does in Foundation.
@@ -444,5 +455,7 @@ pub(crate) fn holder_of<'a>(root: TagStruct<'a>, field_path: &str) -> Option<(Ta
     Some((holder, field.ordinal()))
 }
 
+#[cfg(test)]
+mod coverage;
 #[cfg(test)]
 mod tests;

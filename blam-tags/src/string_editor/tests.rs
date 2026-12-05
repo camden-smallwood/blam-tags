@@ -391,3 +391,39 @@ fn explanatory_headings_do_not_shift_string_editor_occurrences() {
         }
     }
 }
+
+#[test]
+fn only_menus_whose_builder_reads_the_edited_tag_say_so() {
+    let editors = StringEditors::load(crate::test_kits::definition("halo3_mcc")).unwrap();
+    // Fixed sources: the globals tag and the tags it leads to, or a fixed list.
+    for editor in ["material", "hud_message", "generic_chud"] {
+        assert!(!editors.reads_edited_tag(editor), "{editor} reads only fixed tags");
+    }
+    // The edited tag itself, or an element of it, starts the chain.
+    for editor in ["default_model_variant", "object_marker", "child_model_variant", "cinematic_object_variant", "object_variant"] {
+        assert!(editors.reads_edited_tag(editor), "{editor} reads the edited tag");
+    }
+    assert!(!editors.reads_edited_tag("no such editor"));
+}
+
+#[test]
+fn a_source_chain_reads_the_edited_tag_until_it_loads_another() {
+    let spec = |json: &str| -> build::Builder { serde_json::from_str(json).unwrap() };
+    let reads = |json: &str| spec(json).reads_edited_tag();
+    // `self` (the default) hands the edited tag to the builder.
+    assert!(reads(r#"{"builder": "names", "block": "b"}"#));
+    // A reference followed from the edited tag reads it; from globals it doesn't.
+    assert!(reads(r#"{"builder": "names", "source": ["self", {"ref": "model"}], "block": "b"}"#));
+    assert!(!reads(r#"{"builder": "names", "source": ["globals", {"ref": "model"}], "block": "b"}"#));
+    assert!(!reads(r#"{"builder": "names", "source": [{"tag": "x\\y", "group": "model"}, {"block": "a", "ref": "r"}], "block": "b"}"#));
+    // Returning to the edited tag after a fixed one reads it again.
+    assert!(reads(r#"{"builder": "names", "source": ["globals", "self"], "block": "b"}"#));
+    // An enclosing element is always the edited tag's.
+    assert!(reads(r#"{"builder": "names", "source": ["globals", {"element": "objects", "ref": "r"}], "block": "b"}"#));
+    // The edited tag may be the scenario.
+    assert!(reads(r#"{"builder": "names", "source": ["scenario"], "block": "b"}"#));
+    // A string list with no source names no tag.
+    assert!(!reads(r#"{"builder": "string_list"}"#));
+    assert!(reads(r#"{"builder": "string_list", "sources": [["globals"], ["self", {"ref": "r"}]]}"#));
+    assert!(!reads(r#"{"builder": "list", "items": ["a"]}"#));
+}

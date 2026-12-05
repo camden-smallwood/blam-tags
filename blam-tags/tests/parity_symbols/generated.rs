@@ -81,7 +81,7 @@ pub fn conversion() {
     let _ = blam_tags::convert::read_tag_for_conversion;
     use blam_tags::convert::TagConversionReport as _;
     use blam_tags::convert::LossPolicy as _;
-    let _ = blam_tags::convert::prepare_companion_outputs;
+    let _ = blam_tags::convert::prepare_conversion_outputs;
     use blam_tags::convert::CompanionTagDraft as _;
 }
 

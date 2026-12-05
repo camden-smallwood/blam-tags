@@ -14,19 +14,6 @@ pub struct PreparedConversionOutputs {
     pub companions: Vec<(PathBuf, Vec<u8>)>,
 }
 
-/// [`prepare_conversion_outputs`], keeping only the companions' paths. A
-/// caller that writes the tags itself should take the bytes from
-/// [`prepare_conversion_outputs`] instead of encoding each tag again.
-pub fn prepare_companion_outputs(
-    draft: &mut TagConversionDraft,
-    main_output: &Path,
-    target_tags_root: &Path,
-    dependency_schema: &Path,
-) -> Result<Vec<PathBuf>, String> {
-    let prepared = prepare_conversion_outputs(draft, main_output, target_tags_root, dependency_schema)?;
-    Ok(prepared.companions.into_iter().map(|(path, _)| path).collect())
-}
-
 /// Name each companion beside `main_output`, point the converted tag's
 /// companion references at them, rebuild every dependency list, and encode
 /// the tag and its companions, refusing the lot if any of them does not
