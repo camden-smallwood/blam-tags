@@ -230,8 +230,48 @@ pub struct SbspReport {
     /// Each collision surface's ring, as built.
     pub collision_rings: Vec<Vec<[f32; 3]>>,
 
+    /// What became of materials that did not resolve as written: shaders
+    /// not found, unknown `+type`s, and types given no sbsp material.
+    pub material_notes: Vec<MaterialNote>,
+
     /// Blocks a running level needs that this does not fill.
     pub not_written: Vec<String>,
+}
+
+/// A note about the scene's materials, kept apart from
+/// [`SbspReport::not_written`] so a caller can pick them out without
+/// matching text. [`Display`](std::fmt::Display) renders each as one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaterialNote {
+    /// Material `material` names a `+type` tool does not know, `token`;
+    /// tool reads it as none, and so does this.
+    UnknownType { material: String, token: String },
+    /// These materials are of a type tool gives no sbsp material; their
+    /// triangles name none.
+    NoSbspMaterial { materials: Vec<String> },
+    /// No shader by these names was found, so their materials' render
+    /// method is `shaders\invalid`.
+    ShaderNotFound { shaders: Vec<String> },
+}
+
+impl std::fmt::Display for MaterialNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownType { material, token } => {
+                write!(f, "material '{material}': unknown material type '{token}', read as none, as tool does")
+            }
+            Self::NoSbspMaterial { materials } => write!(
+                f,
+                "materials of a type tool gives no sbsp material ({}): their triangles name none",
+                materials.join(", ")
+            ),
+            Self::ShaderNotFound { shaders } => write!(
+                f,
+                "material render methods: unable to find shader ({}) anywhere, so they are shaders\\invalid",
+                shaders.join(", ")
+            ),
+        }
+    }
 }
 
 /// What to write beyond the geometry every scene has.
@@ -2147,18 +2187,15 @@ fn remap_material(remap: &[i32], material: i32) -> i32 {
 /// which is not traced here; every typed-as-kept material is written.
 fn plan_materials(ass: &AssFile, shaders: &dyn ShaderResolver, report: &mut SbspReport) -> MaterialPlan {
     let mut plan = MaterialPlan { entries: Vec::new(), remap: Vec::with_capacity(ass.materials.len()) };
-    let mut skipped: Vec<&str> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     let mut unresolved: Vec<String> = Vec::new();
     for m in &ass.materials {
         let (kind, blanked, unknown) = material_type(&m.name);
         if let Some(token) = unknown {
-            report.not_written.push(format!(
-                "material '{}': unknown material type '{token}', read as none, as tool does",
-                m.name
-            ));
+            report.material_notes.push(MaterialNote::UnknownType { material: m.name.clone(), token });
         }
         if kind != 0 && kind != MATERIAL_TYPE_SEAM {
-            skipped.push(&m.name);
+            skipped.push(m.name.clone());
             plan.remap.push(-1);
             continue;
         }
@@ -2177,16 +2214,10 @@ fn plan_materials(ass: &AssFile, shaders: &dyn ShaderResolver, report: &mut Sbsp
         plan.remap.push(index as i32);
     }
     if !skipped.is_empty() {
-        report.not_written.push(format!(
-            "materials of a type tool gives no sbsp material ({}): their triangles name none",
-            skipped.join(", ")
-        ));
+        report.material_notes.push(MaterialNote::NoSbspMaterial { materials: skipped });
     }
     if !unresolved.is_empty() {
-        report.not_written.push(format!(
-            "material render methods: unable to find shader ({}) anywhere, so they are shaders\\invalid",
-            unresolved.join(", ")
-        ));
+        report.material_notes.push(MaterialNote::ShaderNotFound { shaders: unresolved });
     }
     plan
 }
@@ -2722,7 +2753,7 @@ fn write_clusters(
 #[cfg(test)]
 mod split_tests {
     use super::{
-        material_shader_name, material_type, plan_materials, structure_bsp_from_ass,
+        material_shader_name, material_type, MaterialNote, plan_materials, structure_bsp_from_ass,
         structure_bsp_from_ass_resolving, SbspOptions, SbspReport, MATERIAL_TYPE_SEAM, MAX_TRIANGLES_PER_MESH,
     };
     use crate::shader_collections::{ShaderResolver, ShaderTag};
@@ -2815,10 +2846,14 @@ mod split_tests {
         )
         .expect("the quad imports");
         assert!(
-            report.not_written.iter().any(|line| line.contains("render methods") && line.contains("(default)")),
+            report
+                .material_notes
+                .iter()
+                .any(|note| matches!(note, MaterialNote::ShaderNotFound { shaders } if shaders.iter().any(|s| s == "default"))),
             "{:?}",
-            report.not_written
+            report.material_notes
         );
+        assert!(report.not_written.iter().all(|line| !line.starts_with("material")), "{:?}", report.not_written);
     }
 
     /// The `+type` table as H3 tool reads it: `+` anywhere, whole words
@@ -2867,7 +2902,17 @@ mod split_tests {
         assert_eq!(plan.remap, vec![0, -1, 0, 1, -1, 2, -1]);
         assert_eq!(plan.entries[2], ShaderTag::invalid());
         assert_eq!(plan.entries[0].path, r"levels\shared\shaders\rock");
-        assert!(report.not_written.iter().any(|l| l.contains("missing")), "{:?}", report.not_written);
+        assert_eq!(
+            report.material_notes,
+            vec![
+                MaterialNote::NoSbspMaterial { materials: vec!["+sky".into(), "+portal".into(), "+seamsealer".into()] },
+                MaterialNote::ShaderNotFound { shaders: vec!["missing".into()] },
+            ]
+        );
+        assert_eq!(
+            report.material_notes[1].to_string(),
+            "material render methods: unable to find shader (missing) anywhere, so they are shaders\\invalid"
+        );
 
         let (tag, report) = structure_bsp_from_ass_resolving(
             &ass,

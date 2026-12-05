@@ -137,6 +137,9 @@ pub fn run(ctx: &CliContext, request: ImportRequest<'_>) -> Result<()> {
                 report.portals_written,
                 report.collision_surfaces
             );
+            for note in &report.material_notes {
+                println!("  not written: {note}");
+            }
             for missing in &report.not_written {
                 println!("  not written: {missing}");
             }
