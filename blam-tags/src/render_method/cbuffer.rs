@@ -522,8 +522,12 @@ fn eval_value_at(
 /// function (engine `evaluate_function` → `c_function_definition::
 /// evaluate_color`). Same input resolution as the scalar path (periodic =
 /// unwrapped continuous phase, else `fmod(t, 1)`); returns the interpolated
-/// RGB. Scalar (non-color) functions carry no color stops → `None` (caller
-/// keeps the existing slot), matching the old `extract_first_color` guard.
+/// RGB. A Scalar graph has no color stops and gives gray `(n, n, n)`, as the
+/// engine's `update_constants` (Ares render_method_submit.cpp:860-880,
+/// `0x180685300`) always calls `map_to_color_range_legacy` with no
+/// scalar-graph guard. Always `Some` (the `Option` keeps the caller's shape).
+/// The engine quantizes that gray to 8 bits (`pixel32`); the shared
+/// [`TagFunction::evaluate_color`] does not yet, so `n` is unquantized here.
 fn eval_color_at(
     f: &TagFunction,
     time_period: f32,
@@ -531,10 +535,7 @@ fn eval_color_at(
     range_name: &str,
     ctx: &dyn RenderMethodEvalContext,
 ) -> Option<[f32; 3]> {
-    use crate::tag_function::{ColorGraphType, FunctionType};
-    if f.color_graph_type() == ColorGraphType::Scalar {
-        return None;
-    }
+    use crate::tag_function::FunctionType;
     let (input, range) = match input_name {
         "" | "time" => {
             let raw = ctx.eval_time() / baked_time_period(time_period);
@@ -863,5 +864,18 @@ mod input_tests {
         let f = linear_identity();
         let c = Ctx { t: 9.0, uid: 0.0, interp: [0.1, 0.3, 0.0, 0.0] };
         assert!((eval_value_at(&f, 1.0, "scenario_interpolator2", "", &c) - 0.3).abs() < 1e-5);
+    }
+
+    /// E08-a-S7-01: a Color animation with a Scalar graph writes gray, as the
+    /// engine's `map_to_color_range_legacy` does; it is not ignored.
+    #[test]
+    fn a_scalar_graph_color_animation_writes_gray() {
+        let f = linear_identity();
+        assert_eq!(f.color_graph_type(), crate::tag_function::ColorGraphType::Scalar);
+        let c = Ctx { t: 0.5, uid: 0.0, interp: [0.0; 4] };
+        let rgb = eval_color_at(&f, 1.0, "", "", &c).expect("a scalar graph still writes a color");
+        for channel in rgb {
+            assert!((channel - 0.5).abs() < 1e-5, "{rgb:?}");
+        }
     }
 }
