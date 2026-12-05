@@ -263,6 +263,45 @@ impl<'a> TagStruct<'a> {
         })
     }
 
+    /// The first field whose clean name ([`crate::field_name::clean_field_name`])
+    /// equals `clean` ignoring ASCII letter case, for a caller that knows a
+    /// field by its shown name in any case. [`Self::field`] matches the clean
+    /// name exactly. Allocates nothing for a name without `/`.
+    pub fn field_ci(&self, clean: &str) -> Option<TagField<'a>> {
+        self.fields().find(|field| {
+            let name = field.name();
+            !name.is_empty() && crate::field_name::clean_field_name(name).eq_ignore_ascii_case(clean)
+        })
+    }
+
+    /// The first field whose clean name contains `needle` ignoring ASCII
+    /// letter case. An empty `needle` names the first field with a name.
+    pub fn field_containing(&self, needle: &str) -> Option<TagField<'a>> {
+        self.fields().find(|field| {
+            let name = field.name();
+            !name.is_empty()
+                && crate::field_name::contains_ignore_ascii_case(
+                    &crate::field_name::clean_field_name(name),
+                    needle,
+                )
+        })
+    }
+
+    /// The first block field whose clean name contains `needle` ignoring
+    /// ASCII letter case: [`Self::field_containing`] over block fields only,
+    /// so a non-block field whose name also contains `needle` is passed over.
+    pub fn block_containing(&self, needle: &str) -> Option<TagBlock<'a>> {
+        self.fields().find_map(|field| {
+            let name = field.name();
+            let matches = !name.is_empty()
+                && crate::field_name::contains_ignore_ascii_case(
+                    &crate::field_name::clean_field_name(name),
+                    needle,
+                );
+            if matches { field.as_block() } else { None }
+        })
+    }
+
     /// Walk `path` treating every `/`-separated segment as an
     /// intermediate descent into a struct / block element / array
     /// element — like [`TagStruct::field_path`] but with no
@@ -3274,5 +3313,43 @@ mod by_name_writes {
         assert_eq!(root.set_flags("Flags", &["no such bit"], true), 0);
         assert_eq!(root.set_flags("no such field", &["dither when compressing"], true), 0);
         assert_eq!(root.set_flags("curve mode", &["force FAST"], true), 0, "an enum is not flags");
+    }
+}
+
+#[cfg(test)]
+mod name_lookup_tests {
+    use crate::file::TagFile;
+
+    /// A Halo CE sound: its root holds `random pitch bounds` (real bounds)
+    /// ahead of the `pitch ranges` block, and names carrying `:units#help`.
+    fn sound() -> TagFile {
+        let definition = &crate::test_kits::definition("haloce_mcc/sound.json");
+        TagFile::new(definition).unwrap_or_else(|error| panic!("build sound: {error}"))
+    }
+
+    #[test]
+    fn field_ci_matches_the_whole_clean_name_in_any_case() {
+        let tag = sound();
+        let root = tag.root();
+        let field = root.field_ci("Skip Fraction").expect("skip fraction");
+        assert!(field.name().starts_with("skip fraction#"), "{}", field.name());
+        assert!(root.field_ci("MINIMUM distance").is_some());
+        // Disagreeing cases: part of a name, and a name with its markup.
+        assert!(root.field_ci("skip").is_none());
+        assert!(root.field_ci("minimum distance:world units").is_none());
+    }
+
+    #[test]
+    fn containing_lookups_take_the_first_match_and_blocks_skip_other_fields() {
+        let tag = sound();
+        let root = tag.root();
+        let first = root.field_containing("PITCH").expect("a pitch field");
+        assert!(first.name().starts_with("random pitch bounds"), "{}", first.name());
+        let block = root.block_containing("pitch").expect("pitch ranges");
+        assert_eq!(block.len(), 0);
+        // Disagreeing cases: a name no field contains, and one only a
+        // non-block field contains.
+        assert!(root.field_containing("vocali").is_none());
+        assert!(root.block_containing("cone").is_none());
     }
 }
