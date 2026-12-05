@@ -453,13 +453,18 @@ fn set_constant_mapping(
     let Some(mut data) = mapping.field_at_mut(data_ordinal) else {
         return Ok(());
     };
-    let mut bytes = vec![0u8; 32];
-    bytes[0] = FunctionType::Constant as u8;
-    bytes[1] = FunctionFlags::GPU;
-    bytes[4..8].copy_from_slice(&value.to_le_bytes());
-    bytes[8..12].copy_from_slice(&value.to_le_bytes());
-    data.set(TagFieldData::Data(bytes))
+    data.set(TagFieldData::Data(constant_mapping_bytes(value)))
         .map_err(|error| format!("Could not set companion mapping function: {error:?}"))
+}
+
+/// A GPU constant function of `value`, with both ends of its output range at
+/// `value`: a new constant function, laid out as the function editor lays
+/// one out, with the GPU flag set.
+fn constant_mapping_bytes(value: f32) -> Vec<u8> {
+    let mut function = crate::BlobFunction::new(FunctionType::Constant);
+    function.set_flag(FunctionFlags::GPU, true);
+    function.set_clamp_range(value, value);
+    function.to_bytes()
 }
 
 fn set_companion_reference(
@@ -509,7 +514,8 @@ fn record_companion_layout(draft: &CompanionTagDraft, context: &mut ConversionCo
 
 #[cfg(test)]
 mod tests {
-    use super::generated_companions_phrase;
+    use super::{constant_mapping_bytes, generated_companions_phrase};
+    use crate::{FunctionFlags, FunctionType};
 
     /// The summary names only the companions that were made: a response with
     /// no rumble and no camera shake does not claim either.
@@ -522,5 +528,20 @@ mod tests {
             generated_companions_phrase(true, true),
             "damage-response, rumble, and camera-shake companion tags"
         );
+    }
+
+    /// The companion mapping's constant is the 32-byte function header the
+    /// converter used to write by hand: a constant, the GPU flag, the value at
+    /// both ends of the output range, no compact and no editor trailer.
+    #[test]
+    fn a_companion_constant_mapping_is_the_bare_gpu_constant_header() {
+        for value in [0.0f32, 1.0, 2.5, -0.75] {
+            let mut expected = vec![0u8; 32];
+            expected[0] = FunctionType::Constant as u8;
+            expected[1] = FunctionFlags::GPU;
+            expected[4..8].copy_from_slice(&value.to_le_bytes());
+            expected[8..12].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(constant_mapping_bytes(value), expected, "constant {value}");
+        }
     }
 }
