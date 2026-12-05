@@ -336,16 +336,12 @@ fn virtual_texture_surfaces(
                     let height = (texture.height >> level.min(31)).max(1);
                     let data = virtual_texture_mip(
                         texture,
-                        layer,
-                        level,
-                        width,
-                        height,
-                        &pixel_format,
+                        VirtualMip { layer, level, width, height, pixel_format: &pixel_format },
                         &mut chunk_cache,
                         external_payload,
                     );
                     match data {
-                        Ok((format, bytes, missing_tiles)) => TextureSurface {
+                        Ok(ReassembledMip { format, bytes, missing_tiles }) => TextureSurface {
                             width,
                             height,
                             pixel_format: format,
@@ -517,22 +513,35 @@ type ChunkPayload<'t> = std::rc::Rc<Result<Cow<'t, [u8]>, String>>;
 /// A [`ChunkPayload`] slot, empty until the chunk is first needed.
 type CachedChunk<'t> = Option<ChunkPayload<'t>>;
 
-/// A reassembled mip: its pixel format, its bytes, and the tiles that were missing.
-type ReassembledMip = (UePixelFormat, Vec<u8>, Vec<(u32, u32)>);
+/// A reassembled mip.
+struct ReassembledMip {
+    /// The pixel format the bytes are in: the stored one, or RGBA8 when the
+    /// tiles could not be cropped in block space.
+    format: UePixelFormat,
+    bytes: Vec<u8>,
+    /// The tiles that were missing.
+    missing_tiles: Vec<(u32, u32)>,
+}
 
-/// Reassemble one mip of one layer, keeping the stored pixel format when the
-/// tile geometry allows it.
-#[allow(clippy::too_many_arguments)]
-fn virtual_texture_mip<'t>(
-    texture: &'t VirtualTextureBuiltData,
+/// Which mip of which layer [`virtual_texture_mip`] reassembles, and its size
+/// and stored pixel format.
+struct VirtualMip<'p> {
     layer: usize,
     level: usize,
     width: u32,
     height: u32,
-    pixel_format: &UePixelFormat,
+    pixel_format: &'p UePixelFormat,
+}
+
+/// Reassemble one mip of one layer, keeping the stored pixel format when the
+/// tile geometry allows it.
+fn virtual_texture_mip<'t>(
+    texture: &'t VirtualTextureBuiltData,
+    mip: VirtualMip<'_>,
     chunk_cache: &mut [CachedChunk<'t>],
     external_payload: &mut impl FnMut(i32) -> Result<Vec<u8>>,
 ) -> Result<ReassembledMip> {
+    let VirtualMip { layer, level, width, height, pixel_format } = mip;
     let grid = virtual_mip_grid(texture, level)?;
     let physical = texture
         .tile_size
@@ -717,7 +726,7 @@ fn virtual_texture_mip<'t>(
     if let Some(error) = last_error {
         return Err(error.context("virtual texture mip is incomplete"));
     }
-    Ok((out_format, out, missing_tiles))
+    Ok(ReassembledMip { format: out_format, bytes: out, missing_tiles })
 }
 
 /// The colour a constant `EVirtualTextureCodec` stands for, if it is one.
