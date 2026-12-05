@@ -404,8 +404,6 @@ impl Parser {
         }))
     }
 
-    /// A number literal, if one starts here (and isn't a field name that
-    /// begins with a digit).
     /// A whole [`number`](Self::number). One with a fraction is not taken:
     /// the parser stays where it was, so what follows reads it, or reports
     /// it, from its start.
@@ -421,6 +419,8 @@ impl Parser {
         }
     }
 
+    /// A number literal, if one starts here (and isn't a field name that
+    /// begins with a digit).
     fn number(&mut self) -> Option<f64> {
         let start = self.at;
         let mut end = start;
