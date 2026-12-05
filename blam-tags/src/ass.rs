@@ -1345,8 +1345,7 @@ impl AssFile {
                 let color = mi.read_rgb("emissive color");
                 let quality = mi.read_real("emissive quality").unwrap_or(0.0);
                 let focus = mi.read_real("emissive focus").unwrap_or(0.0);
-                let mat_flags = mi.read_int_any("flags").unwrap_or(0);
-                let attenuation_enabled = (mat_flags & 0x0001) != 0;
+                let attenuation_enabled = crate::animation::flag_set(&mi, "flags", "use attenuation");
                 let atten_falloff = mi.read_real("attenuation falloff").unwrap_or(0.0);
                 let atten_cutoff = mi.read_real("attenuation cutoff").unwrap_or(0.0);
                 let frustum_blend = mi.read_real("frustum blend").unwrap_or(0.0);
@@ -1386,11 +1385,10 @@ impl AssFile {
         #[allow(clippy::needless_range_loop)]
         for di in 0..defs.len() {
             let d = defs.element(di).unwrap();
-            let kind = match d.read_int_any("type").unwrap_or(0) {
-                0 => AssLightKind::OmniLgt,
-                1 => AssLightKind::SpotLgt,
-                2 => AssLightKind::DirectLgt,
-                3 => AssLightKind::AmbientLgt,
+            let kind = match d.read_enum_option("type").as_deref() {
+                Some("spot") => AssLightKind::SpotLgt,
+                Some("directional") => AssLightKind::DirectLgt,
+                Some("ambient") => AssLightKind::AmbientLgt,
                 _ => AssLightKind::OmniLgt,
             };
             let color = d.read_rgb("color");
@@ -1398,12 +1396,16 @@ impl AssFile {
             // Tag stores cone angles in radians; ASS writes degrees.
             let hotspot_size = d.read_real("hotspot size").unwrap_or(0.0).to_degrees();
             let hotspot_falloff = d.read_real("hotspot falloff size").unwrap_or(0.0).to_degrees();
-            let flags = d.read_int_any("flags").unwrap_or(0);
-            let use_near = (flags & 0x0001) != 0;
-            let use_far = (flags & 0x0002) != 0;
+            let use_near = crate::animation::flag_set(&d, "flags", "use near attenuation");
+            let use_far = crate::animation::flag_set(&d, "flags", "use far attenuation");
             let near = d.read_real_bounds("near attenuation bounds");
             let far = d.read_real_bounds("far attenuation bounds");
-            let shape = d.read_int_any("shape").unwrap_or(1) as i32;
+            // The ASS line carries the shape as 0 (rectangle) or 1 (circle);
+            // a light with no shape field is a circle.
+            let shape = match d.read_enum_option("shape").as_deref() {
+                Some("rectangle") => 0,
+                _ => 1,
+            };
             let aspect = d.read_real("aspect").unwrap_or(1.0);
 
             let light = AssLight {
@@ -1471,7 +1473,7 @@ fn read_materials(root: &TagStruct<'_>) -> Result<Vec<AssMaterial>, AssError> {
         let m = block.element(i).unwrap();
         let path = m.read_tag_ref_path("render method").unwrap_or_default();
         let shader_name = crate::geometry::tag_path_basename(&path).unwrap_or("default").to_owned();
-        // Walk per-material properties[] — type enum 0 carries the
+        // Walk per-material properties[] — the `lightmap resolution` type carries the
         // lightmap resolution (the only one we map for now;
         // photon_fidelity etc don't have explicit tag fields and
         // default to the artist convention `1` + all zeros).
@@ -1479,8 +1481,7 @@ fn read_materials(root: &TagStruct<'_>) -> Result<Vec<AssMaterial>, AssError> {
         if let Some(props) = m.field("properties").and_then(|f| f.as_block()) {
             for p in 0..props.len() {
                 let prop = props.element(p).unwrap();
-                let prop_type = prop.read_int_any("type").unwrap_or(-1);
-                if prop_type == 0
+                if prop.read_enum_option("type").as_deref() == Some("lightmap resolution")
                     && let Some(v) = prop.read_real("real-value") {
                         lightmap_res = v;
                     }
@@ -1720,6 +1721,11 @@ fn build_h2_section_object(section: &TagStruct<'_>, materials_count: usize) -> A
         .collect();
     let mut verts: Vec<AssVertex> = Vec::new();
     let mut tris: Vec<AssTriangle> = Vec::new();
+    // Each raw vertex becomes one ASS vertex however many triangles use it,
+    // as the Halo 3 path shares them through `remap_vertex`: a corner per
+    // triangle made about six times the rows a closed mesh needs, in the
+    // file and in its content key.
+    let mut shared: crate::fast_hash::IntMap<u32, u32> = Default::default();
     for pi in 0..parts.len() {
         let part = parts.element(pi).unwrap();
         let mut material_index = part.read_int_any("material").unwrap_or(0) as i32;
@@ -1731,27 +1737,34 @@ fn build_h2_section_object(section: &TagStruct<'_>, materials_count: usize) -> A
         let len = index_count(part.read_int_any("strip length").unwrap_or(0));
         if start >= strip_idx.len() { continue; }
         let end = start.saturating_add(len).min(strip_idx.len());
-        for tri in strip_idx[start..end].as_chunks::<3>().0.iter() {
-            let (a, b, c) = (tri[0], tri[1], tri[2]);
-            let base = verts.len() as u32;
-            let mut ok = true;
-            for vi in [a, b, c] {
-                let Some(v) = raw_v.element(vi as usize) else { ok = false; break };
-                let jv = crate::jms::read_h2_vertex(&v);
-                let uv = jv.uvs.first().copied().unwrap_or(crate::math::RealPoint2d::ZERO);
-                verts.push(AssVertex {
-                    position: jv.position,
-                    normal: jv.normal,
-                    color: RealRgbColor::default(),
-                    node_set: Vec::new(),
-                    uvs: vec![RealPoint3d { x: uv.x, y: uv.y, z: 0.0 }],
-                });
+        'triangle: for tri in strip_idx[start..end].as_chunks::<3>().0.iter() {
+            // A triangle naming a vertex the section lacks is dropped whole,
+            // before any of its corners is added.
+            if tri.iter().any(|&vi| vi as usize >= raw_v.len()) {
+                continue;
             }
-            if ok {
-                tris.push(AssTriangle { material: material_index, v: [base, base + 1, base + 2] });
-            } else {
-                verts.truncate(base as usize);
+            let mut corners = [0u32; 3];
+            for (corner, &vi) in corners.iter_mut().zip(tri) {
+                *corner = match shared.get(&vi) {
+                    Some(&at) => at,
+                    None => {
+                        let Some(v) = raw_v.element(vi as usize) else { continue 'triangle };
+                        let jv = crate::jms::read_h2_vertex(&v);
+                        let uv = jv.uvs.first().copied().unwrap_or(crate::math::RealPoint2d::ZERO);
+                        let at = verts.len() as u32;
+                        verts.push(AssVertex {
+                            position: jv.position,
+                            normal: jv.normal,
+                            color: RealRgbColor::default(),
+                            node_set: Vec::new(),
+                            uvs: vec![RealPoint3d { x: uv.x, y: uv.y, z: 0.0 }],
+                        });
+                        shared.insert(vi, at);
+                        at
+                    }
+                };
             }
+            tris.push(AssTriangle { material: material_index, v: corners });
         }
     }
     AssObject {
@@ -1807,15 +1820,25 @@ fn push_weather_polyhedra(
 /// convention: construct emits `'frame construct'` as a SPHERE marker) plus
 /// one INSTANCE carrying the name and transform. Marker OBJECTs have no
 /// material and a 10cm radius; Tool.exe re-extracts INSTANCEs of named
-/// SPHEREs into `markers` on recompile. The name is a string_id from Halo 3
-/// on, an inline string in Halo 2.
+/// SPHEREs into `markers` on recompile.
+///
+/// Halo 2, Halo 3 and ODST give a marker an inline-string `name`. Reach and
+/// Halo 4 have no name: a marker is a `marker type` and a `marker parameter`
+/// string, and the parameter is what names it here. How the type would be
+/// spelled in an instance name for those tools' structure import has not been
+/// read from either tool, so the type is not carried. A marker with neither
+/// is `marker_<index>`.
 fn push_markers(root: &TagStruct<'_>, objects: &mut Vec<AssObject>, instances: &mut Vec<AssInstance>) {
     let Some(markers_block) = root.field_path("markers").and_then(|f| f.as_block()) else {
         return;
     };
     for mi in 0..markers_block.len() {
         let m = markers_block.element(mi).unwrap();
-        let name = m.read_string_id("name").or_else(|| m.read_string("name"))
+        let name = m
+            .read_string("name")
+            .or_else(|| m.read_string_id("name"))
+            .or_else(|| m.read_string("marker parameter"))
+            .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("marker_{mi}"));
         let object_index = objects.len() as i32;
         objects.push(AssObject {
@@ -2396,6 +2419,82 @@ mod tests {
     fn meshes_that_differ_only_in_uvs_do_not_share_a_content_key() {
         assert_eq!(object_content_key(&one_triangle(0.25)), object_content_key(&one_triangle(0.25)));
         assert_ne!(object_content_key(&one_triangle(0.25)), object_content_key(&one_triangle(0.75)));
+    }
+
+    /// A Halo 2 structure section writes each raw vertex once, shared by
+    /// every triangle that uses it.
+    #[test]
+    fn a_halo2_section_shares_a_vertex_between_the_triangles_that_use_it() {
+        use crate::fields::TagFieldData;
+        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("halo2_mcc/scenario_structure_bsp.json")).unwrap();
+        {
+            let mut root = tag.root_mut();
+            let mut clusters = root.field_mut("clusters").unwrap();
+            let mut clusters = clusters.as_block_mut().unwrap();
+            let c = clusters.add_element();
+            let mut cluster = clusters.element_mut(c).unwrap();
+            let mut data = cluster.field_mut("cluster data").unwrap();
+            let mut data = data.as_block_mut().unwrap();
+            let d = data.add_element();
+            let mut element = data.element_mut(d).unwrap();
+            let mut section = element.field_mut("section").unwrap();
+            let mut section = section.as_struct_mut().unwrap();
+            {
+                let mut raw = section.field_mut("raw vertices").unwrap();
+                let mut raw = raw.as_block_mut().unwrap();
+                for x in [0.0f32, 1.0, 2.0, 3.0] {
+                    let v = raw.add_element();
+                    let position = TagFieldData::RealPoint3d(RealPoint3d { x, y: 0.0, z: 0.0 });
+                    raw.element_mut(v).unwrap().field_mut("position").unwrap().set(position).unwrap();
+                }
+            }
+            {
+                let mut strip = section.field_mut("strip indices").unwrap();
+                let mut strip = strip.as_block_mut().unwrap();
+                for index in [0i16, 1, 2, 0, 2, 3] {
+                    let k = strip.add_element();
+                    strip.element_mut(k).unwrap().field_mut("index").unwrap().set(TagFieldData::ShortInteger(index)).unwrap();
+                }
+            }
+            let mut parts = section.field_mut("parts").unwrap();
+            let mut parts = parts.as_block_mut().unwrap();
+            let p = parts.add_element();
+            let mut part = parts.element_mut(p).unwrap();
+            part.field_mut("strip start index").unwrap().set(TagFieldData::ShortInteger(0)).unwrap();
+            part.field_mut("strip length").unwrap().set(TagFieldData::ShortInteger(6)).unwrap();
+        }
+        let root = tag.root();
+        let section = root
+            .field_path("clusters[0]/cluster data[0]/section")
+            .and_then(|f| f.as_struct())
+            .unwrap();
+        let AssObjectPayload::Mesh { vertices, triangles } = build_h2_section_object(&section, 1).payload else {
+            panic!("a section builds a mesh");
+        };
+        assert_eq!(vertices.len(), 4);
+        let corners: Vec<[u32; 3]> = triangles.iter().map(|t| t.v).collect();
+        assert_eq!(corners, vec![[0, 1, 2], [0, 2, 3]]);
+    }
+
+    /// A Reach structure marker has no name field; its parameter names it
+    /// rather than the marker coming out as `marker_<index>`.
+    #[test]
+    fn a_reach_structure_marker_is_named_by_its_parameter() {
+        use crate::fields::TagFieldData;
+        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("haloreach_mcc/scenario_structure_bsp.json")).unwrap();
+        {
+            let mut root = tag.root_mut();
+            let mut markers = root.field_mut("markers").unwrap();
+            let mut markers = markers.as_block_mut().unwrap();
+            for parameter in ["leaf_spawner", ""] {
+                let m = markers.add_element();
+                markers.element_mut(m).unwrap().field_mut("marker parameter").unwrap().set(TagFieldData::String(parameter.into())).unwrap();
+            }
+        }
+        let (mut objects, mut instances) = (Vec::new(), Vec::new());
+        push_markers(&tag.root(), &mut objects, &mut instances);
+        let names: Vec<&str> = instances.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["leaf_spawner", "marker_1"]);
     }
 
     /// A mirrored basis comes out as a proper rotation with the mirror in a

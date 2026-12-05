@@ -335,11 +335,15 @@ fn write_frame<W: std::io::Write>(
 /// the frame, is already in object space.
 pub(crate) fn object_space_frame(skeleton: &Skeleton, frame: &[NodeTransform]) -> Vec<NodeTransform> {
     let mut resolved: Vec<Option<NodeTransform>> = vec![None; frame.len()];
+    // One walk buffer for every node rather than one allocated per node,
+    // since this runs for every frame written.
+    let mut chain: Vec<usize> = Vec::with_capacity(frame.len());
     for index in 0..frame.len() {
         // Walk up to the nearest resolved ancestor (or the root), then come
         // back down composing. Bounded by the node count, so a malformed
         // parent cycle stops rather than looping.
-        let mut chain = vec![index];
+        chain.clear();
+        chain.push(index);
         while chain.len() <= frame.len() {
             let node = *chain.last().unwrap();
             let parent = skeleton.nodes.get(node).map_or(-1, |n| n.parent);

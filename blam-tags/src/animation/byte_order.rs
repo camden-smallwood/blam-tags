@@ -106,6 +106,10 @@ const WORD_ARRAY_SECTIONS: &[usize] = &[STATIC_FLAGS, ANIMATED_FLAGS, MOVEMENT, 
 /// the game's own swap leaves alone (the tools read them in
 /// `compress_fik_data_with_codec`); carrying them is refused rather than
 /// guessed at.
+///
+/// The blob changes only when every section turns round: the section
+/// walkers swap headers before later checks can refuse, so they work on a
+/// copy and an `Err` leaves `blob` exactly as it came in.
 pub fn swap_animation_blob(
     blob: &mut [u8],
     data_sizes: &[i32],
@@ -115,6 +119,15 @@ pub fn swap_animation_blob(
     if sections != blob.len() {
         return Err(SwapRefusal::SizesDisagree { sections, blob: blob.len() });
     }
+    let mut work = blob.to_vec();
+    swap_sections(&mut work, data_sizes, frame_count)?;
+    blob.copy_from_slice(&work);
+    Ok(())
+}
+
+/// The section walk behind [`swap_animation_blob`], which may leave `blob`
+/// half-turned when it refuses.
+fn swap_sections(blob: &mut [u8], data_sizes: &[i32], frame_count: u16) -> Result<(), SwapRefusal> {
     let mut at = 0usize;
     for (index, size) in data_sizes.iter().enumerate() {
         let size = (*size).max(0) as usize;
@@ -460,6 +473,10 @@ fn swap_fullframe(stream: &mut [u8], codec: Codec, frames: u16) -> Result<(), Sw
     let element = [quat_size, 12, 4];
     let width = [quat_width, 4, 4];
     let starts = [HEADER, translation_offset, scale_offset];
+    // Strides the header gives may overlap (a node's run reaching into the
+    // next one's), and a value swapped twice is a value not swapped at all,
+    // the failure the curve walk dedups against; so each value turns once.
+    let mut swapped = std::collections::HashSet::new();
     for component in 0..3 {
         let count = counts[component];
         if count == 0 {
@@ -479,6 +496,9 @@ fn swap_fullframe(stream: &mut [u8], codec: Codec, frames: u16) -> Result<(), Sw
                 let at = at + frame * element[component];
                 if at + element[component] > stream.len() {
                     return Err(SwapRefusal::UnreadableStream(codec));
+                }
+                if !swapped.insert(at) {
+                    continue;
                 }
                 swap_words(&mut stream[at..at + element[component]], width[component]);
             }
@@ -684,6 +704,61 @@ mod tests {
             swap_animation_blob(&mut blob, &sizes_with(UNCOMPRESSED_OBJECT_SPACE_DATA, 8), 1),
             Err(SwapRefusal::UnknownSection { index: UNCOMPRESSED_OBJECT_SPACE_DATA, size: 8 })
         );
+    }
+
+    #[test]
+    fn a_refused_blob_is_left_exactly_as_it_came_in() {
+        // A valid blend screen followed by an extended block whose curve
+        // stream is the wrong kind: the first section swaps, the second
+        // refuses after swapping its own header.
+        let mut blend = vec![0u8, 1, 0, 0];
+        blend.extend_from_slice(&12u32.to_be_bytes());
+        blend.extend_from_slice(&12u32.to_be_bytes());
+        blend.extend_from_slice(&1.0f32.to_be_bytes());
+        blend.extend_from_slice(&2.0f32.to_be_bytes());
+        let mut pole = vec![1u8, 1, 0, 0];
+        pole.extend_from_slice(&12u32.to_be_bytes());
+        pole.extend_from_slice(&14u32.to_be_bytes());
+        pole.extend_from_slice(&1i16.to_be_bytes());
+        pole.extend_from_slice(&18u32.to_be_bytes());
+        pole.extend_from_slice(&[b'S'; 8]);
+        let mut sizes = [0i32; 17];
+        sizes[BLEND_SCREEN_DATA] = blend.len() as i32;
+        sizes[IK_CHAIN_POLE_VECTOR_DATA] = pole.len() as i32;
+        let mut blob = blend;
+        blob.extend_from_slice(&pole);
+        let before = blob.clone();
+        assert_eq!(
+            swap_animation_blob(&mut blob, &sizes, 1),
+            Err(SwapRefusal::UnreadableSection { index: IK_CHAIN_POLE_VECTOR_DATA })
+        );
+        assert_eq!(blob, before);
+    }
+
+    #[test]
+    fn overlapping_fullframe_strides_turn_each_value_once() {
+        // An uncompressed static stream with one scale node over two frames
+        // whose stride (4) is smaller than its two-frame run (8): the second
+        // node's first frame is the first node's second frame.
+        let mut stream = vec![Codec::UncompressedStatic as u8, 0, 0, 2];
+        stream.extend_from_slice(&[0u8; 4]);
+        stream.extend_from_slice(&[0u8; 4]);
+        stream.extend_from_slice(&32u32.to_be_bytes()); // translations
+        stream.extend_from_slice(&32u32.to_be_bytes()); // scales
+        stream.extend_from_slice(&0u32.to_be_bytes());
+        stream.extend_from_slice(&0u32.to_be_bytes());
+        stream.extend_from_slice(&4u32.to_be_bytes()); // scale stride
+        for value in [1.0f32, 2.0, 3.0] {
+            stream.extend_from_slice(&value.to_be_bytes());
+        }
+        swap_fullframe(&mut stream, Codec::UncompressedStatic, 2).unwrap();
+        let scales: Vec<f32> = stream[32..44]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect();
+        assert_eq!(scales, [1.0, 2.0, 3.0]);
     }
 
     #[test]

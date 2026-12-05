@@ -102,12 +102,34 @@ impl JmsFile {
             permutations.push("base".to_owned());
         }
 
+        // Halo CE takes a permutation's LOD from its file name, and nothing
+        // here says which of its five names an `l1`..`l6` tier would be, so
+        // a permutation keeps its untiered triangles and its highest tier
+        // only; the lower tiers would otherwise land in one file on top of
+        // each other.
+        let triangle_lod: Vec<Option<u8>> = self
+            .triangles
+            .iter()
+            .map(|t| labels.get(t.material.max(0) as usize).and_then(lod_tier))
+            .collect();
+        let mut highest_lod: Vec<Option<u8>> = vec![None; permutations.len()];
+        for (&perm, &lod) in triangle_permutation.iter().zip(&triangle_lod) {
+            if let Some(slot) = highest_lod.get_mut(perm) {
+                *slot = (*slot).max(lod);
+            }
+        }
+        let mut dropped_lod_triangles = 0usize;
+
         let mut lossy_vertices = 0usize;
         let mut out = Vec::with_capacity(permutations.len());
         for (perm_index, perm_name) in permutations.iter().enumerate() {
             let mut jms = JmsFile { nodes: self.nodes.clone(), ..Default::default() };
             for (t, triangle) in self.triangles.iter().enumerate() {
                 if triangle_permutation[t] != perm_index {
+                    continue;
+                }
+                if triangle_lod[t].is_some() && triangle_lod[t] < highest_lod[perm_index] {
+                    dropped_lod_triangles += 1;
                     continue;
                 }
                 let material = self.materials.get(triangle.material.max(0) as usize);
@@ -180,6 +202,12 @@ impl JmsFile {
                 out.len()
             ));
         }
+        if dropped_lod_triangles > 0 {
+            warnings.push(format!(
+                "{dropped_lod_triangles} triangles of lower LOD tiers dropped; Halo CE reads a \
+                 permutation's LOD from its file name, so each permutation keeps its highest tier"
+            ));
+        }
         if lossy_vertices > 0 {
             warnings.push(format!(
                 "{lossy_vertices} vertices had more than two influences; Halo CE keeps the two heaviest"
@@ -199,8 +227,10 @@ impl JmsFile {
 
     /// Merge Halo CE permutation files into one H2/H3-form JMS: each
     /// triangle's permutation (its file) and region become its material's
-    /// `(slot) permutation region` line. Nodes come from the first file;
-    /// markers from all of them, once per name and node.
+    /// `(slot) permutation region` line. Nodes come from the first file.
+    /// A marker every file carries alike is written once, unscoped; one
+    /// that only some files carry, or that differs between them, is scoped
+    /// to its file's permutation (see `merge_halo1_markers`).
     pub fn merge_halo1_permutations(permutations: &[Halo1Permutation]) -> (JmsFile, Vec<String>) {
         let mut warnings = Vec::new();
         let mut jms = JmsFile {
@@ -246,13 +276,78 @@ impl JmsFile {
                     region: 0,
                 });
             }
-            for marker in &source.markers {
-                if !jms.markers.iter().any(|m| m.name == marker.name && m.node_index == marker.node_index) {
-                    jms.markers.push(marker.clone());
+        }
+        merge_halo1_markers(permutations, &mut jms.markers, &mut warnings);
+        (jms, warnings)
+    }
+}
+
+/// A label's `l1`..`l6` level-of-detail tier as its number, `None` for a
+/// label without one (on every tier).
+fn lod_tier(label: &MaterialLabel) -> Option<u8> {
+    let lod = label.lod.as_deref()?;
+    lod.strip_prefix(['l', 'L'])?.parse().ok()
+}
+
+/// Whether two markers are the same marker: name, node and transform.
+fn same_marker(a: &JmsMarker, b: &JmsMarker) -> bool {
+    let words = |m: &JmsMarker| {
+        [
+            m.rotation.i, m.rotation.j, m.rotation.k, m.rotation.w,
+            m.translation.x, m.translation.y, m.translation.z, m.radius,
+        ]
+        .map(f32::to_bits)
+    };
+    a.name == b.name && a.node_index == b.node_index && words(a) == words(b)
+}
+
+/// The markers of a set of Halo CE permutation files, as one H2/H3 list.
+///
+/// In Halo CE a marker belongs to the file it is in, so one that is in
+/// every file, the same in each, is a marker of every permutation and goes
+/// out once with no scope. Any other is scoped `(permutation region)name`
+/// to the file it came from: left unscoped, a marker only the `damaged`
+/// file has would become every permutation's, and two files placing one
+/// marker differently would collapse to the first file's. The H2/H3 scope
+/// needs a region as well, which the file gives when it has just one; a
+/// file with several cannot say which, so its marker stays unscoped and the
+/// warning says so.
+fn merge_halo1_markers(
+    permutations: &[Halo1Permutation],
+    out: &mut Vec<JmsMarker>,
+    warnings: &mut Vec<String>,
+) {
+    for permutation in permutations {
+        let source = &permutation.jms;
+        let region = match source.regions.as_slice() {
+            [only] => Some(label_token(only)),
+            _ => None,
+        };
+        for marker in &source.markers {
+            let everywhere = permutations
+                .iter()
+                .all(|other| other.jms.markers.iter().any(|m| same_marker(m, marker)));
+            let scoped = match (&region, everywhere) {
+                (_, true) => None,
+                (Some(region), false) => Some(JmsMarker {
+                    name: format!("({} {region}){}", label_token(&permutation.name), marker.name),
+                    ..marker.clone()
+                }),
+                (None, false) => {
+                    warnings.push(format!(
+                        "marker '{}' belongs to permutation '{}' only, but that file has {} regions,                          so the scope cannot name one; it is written for every permutation",
+                        marker.name,
+                        file_stem_for(&permutation.name),
+                        source.regions.len()
+                    ));
+                    None
                 }
+            };
+            let marker = scoped.unwrap_or_else(|| marker.clone());
+            if !out.iter().any(|m| same_marker(m, &marker)) {
+                out.push(marker);
             }
         }
-        (jms, warnings)
     }
 }
 
@@ -474,6 +569,52 @@ mod tests {
         );
         assert_eq!(merged.triangles.len(), 3);
         assert_eq!(merged.nodes.len(), 2);
+        // `primary` is in both files and stays global; `smoke` was only the
+        // damaged permutation's and comes back scoped to it.
+        let markers: Vec<_> = merged.markers.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(markers, ["primary", "(damaged body)smoke"]);
+    }
+
+    /// Lower LOD tiers of a permutation are dropped with a warning, rather
+    /// than overlapping the highest tier in one Halo CE file; untiered
+    /// triangles stay.
+    #[test]
+    fn a_permutation_keeps_only_its_highest_lod_tier_for_halo1() {
+        let mut jms = modern();
+        jms.materials = vec![
+            JmsMaterial { name: "metal".to_owned(), material_name: "(1) l1 base body".to_owned() },
+            JmsMaterial { name: "metal".to_owned(), material_name: "(2) l3 base body".to_owned() },
+            JmsMaterial { name: "metal".to_owned(), material_name: "(3) base head".to_owned() },
+        ];
+        let (files, warnings) = jms.split_for_halo1();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].jms.triangles.len(), 2, "the l3 and untiered triangles stay");
+        assert_eq!(files[0].jms.regions, ["body", "head"]);
+        assert!(warnings.iter().any(|w| w.starts_with("1 triangles of lower LOD")), "{warnings:?}");
+    }
+
+    /// A marker two files place differently is scoped to each file rather
+    /// than collapsing to the first file's transform.
+    #[test]
+    fn a_marker_placed_differently_per_permutation_is_scoped_to_each() {
+        let file = |name: &str, x: f32| Halo1Permutation {
+            name: name.to_owned(),
+            jms: JmsFile {
+                regions: vec!["body".to_owned()],
+                markers: vec![JmsMarker {
+                    name: "exhaust".to_owned(),
+                    node_index: 0,
+                    rotation: RealQuaternion::IDENTITY,
+                    translation: RealPoint3d { x, y: 0.0, z: 0.0 },
+                    radius: 1.0,
+                }],
+                ..Default::default()
+            },
+        };
+        let (merged, warnings) = JmsFile::merge_halo1_permutations(&[file("base", 1.0), file("damaged", 2.0)]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let markers: Vec<_> = merged.markers.iter().map(|m| (m.name.as_str(), m.translation.x)).collect();
+        assert_eq!(markers, [("(base body)exhaust", 1.0), ("(damaged body)exhaust", 2.0)]);
     }
 
     #[test]

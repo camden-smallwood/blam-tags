@@ -5096,6 +5096,53 @@ mod tests {
         ); // 44 B
     }
 
+    /// CityHash64 against the reference implementation's own vectors
+    /// (google/cityhash `src/city-test.cc`, `testdata[i][0]` =
+    /// `CityHash64(data + i * i, i)`), over the input that file's `setup()`
+    /// generates. Rows 0 to 16 cover every length of the 0..16-byte path,
+    /// which no tag name or package path reaches; one row each pins the
+    /// longer paths too.
+    #[test]
+    fn cityhash64_matches_the_reference_vectors_at_every_short_length() {
+        const K0: u64 = 0xc3a5c85c97cb3127;
+        let (mut a, mut b) = (9u64, 777u64);
+        let data: Vec<u8> = (0..80 * 80 + 80u64)
+            .map(|i| {
+                a = a.wrapping_add(b);
+                b = b.wrapping_add(a);
+                a = (a ^ (a >> 41)).wrapping_mul(K0);
+                b = (b ^ (b >> 41)).wrapping_mul(K0).wrapping_add(i);
+                (b >> 37) as u8
+            })
+            .collect();
+        let expected: [(usize, u64); 20] = [
+            (0, 0x9ae16a3b2f90404f),
+            (1, 0x541150e87f415e96),
+            (2, 0x0f3786a4b25827c1),
+            (3, 0xef923a7a1af78eab),
+            (4, 0x11df592596f41d88),
+            (5, 0x831f448bdc5600b3),
+            (6, 0x3eca803e70304894),
+            (7, 0x1b5a063fb4c7f9f1),
+            (8, 0xa0f10149a0e538d6),
+            (9, 0xfb8d9c70660b910b),
+            (10, 0x236827beae282a46),
+            (11, 0xc385e435136ecf7c),
+            (12, 0xe3f6828b6017086d),
+            (13, 0x851fff285561dca0),
+            (14, 0x61152a63595a96d9),
+            (15, 0x44473e03be306c88),
+            (16, 0x03ead5f21d344056),
+            (20, 0x4182832b52d63735),
+            (40, 0x4ec0b54cf1566aff),
+            (80, 0x58d943503bb6748f),
+        ];
+        for (len, want) in expected {
+            let start = len * len;
+            assert_eq!(cityhash64(&data[start..start + len]), want, "{len} bytes");
+        }
+    }
+
     /// Script-import class ids are CityHash64 of the lowercased UTF-16 object
     /// path with `.` and `:` as `/`, masked to 62 bits. The expected values are
     /// the cooker's own, read from Campaign Evolved's global container and

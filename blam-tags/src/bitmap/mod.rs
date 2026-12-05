@@ -588,10 +588,17 @@ impl BitmapDefinition {
     }
 }
 
+/// An image element's `type`, by option name.
+fn texture_type_of(elem: &TagStruct<'_>) -> Option<BitmapType> {
+    elem.read_enum_name("type").and_then(|name| BitmapType::from_schema_name(&name))
+}
+
 /// An enum field by its option name; the default where the field is absent
 /// or names an option `T` does not list. Later games add options the typed
 /// enums lack (Reach's and Halo 4's usages, a `Random` swizzle), and
 /// `try_read_enum` panics on those: 2,817 of the six kits' 49,392 bitmaps.
+/// The default is indistinguishable from a real value of that option, so a
+/// caller that must tell "unnamed" apart reads the stored name itself.
 fn enum_by_name<T: SchemaEnum + Default, U: TagInt>(holder: &TagStruct<'_>, name: &str) -> Enum<T, U> {
     holder
         .read_enum_name(name)
@@ -792,10 +799,10 @@ fn surface_def(elem: TagStruct<'_>) -> Result<SurfaceDef, BitmapError> {
         .block_dims_and_size()
         .ok_or(BitmapError::FormatNotSupported(format_name))?;
 
-    let type_name = elem.read_enum_name("type").unwrap_or_default();
-    let texture_type = if type_name.eq_ignore_ascii_case("cube map") {
+    let bitmap_type = texture_type_of(&elem);
+    let texture_type = if bitmap_type == Some(BitmapType::CubeMap) {
         TextureType::CubeMap
-    } else if type_name.eq_ignore_ascii_case("3D texture") {
+    } else if bitmap_type == Some(BitmapType::ThreeDimensional) {
         // Refused until volumes are ported: `level_data` converts one slice
         // per level, and Xenos tiles volumes with their own address function
         // (`XGAddress3DTiledOffset`, 0x831F06C8 in `halo3_cache_debug.xex`:
@@ -1162,6 +1169,13 @@ impl<'a> BitmapImage<'a> {
         self.elem.read_enum_name("type")
     }
 
+    /// The per-image type, resolved by option name. `None` when the field
+    /// is missing or names no [`BitmapType`]; the classic schemas' lowercase
+    /// `2d texture`/`3d texture` resolve the same as gen3's spelling.
+    pub fn texture_type(&self) -> Option<BitmapType> {
+        texture_type_of(&self.elem)
+    }
+
     /// The bitmap's gamma curve. Defaults to [`BitmapCurve::Unknown`]
     /// when the field is missing or out of range — the engine treats
     /// "unknown" as "use default for this format/usage" anyway.
@@ -1175,15 +1189,13 @@ impl<'a> BitmapImage<'a> {
     }
 
     /// `true` for cube map textures (six 2D surfaces under one image).
-    /// Type-name match is case-insensitive (classic CE uses lowercase
-    /// `2d texture`/`3d texture`; gen3+/H2 use `2D texture`).
     pub fn is_cube(&self) -> bool {
-        self.type_name().is_some_and(|t| t.eq_ignore_ascii_case("cube map"))
+        self.texture_type() == Some(BitmapType::CubeMap)
     }
 
     /// `true` for texture arrays (`depth` layers of 2D surfaces).
     pub fn is_array(&self) -> bool {
-        self.type_name().is_some_and(|t| t.eq_ignore_ascii_case("array"))
+        self.texture_type() == Some(BitmapType::Array)
     }
 
     /// The order this image's layers and levels follow one another in its
@@ -1198,7 +1210,7 @@ impl<'a> BitmapImage<'a> {
 
     /// `true` for 3D (volume) textures, `depth` slices deep.
     pub fn is_volume(&self) -> bool {
-        self.type_name().is_some_and(|t| t.eq_ignore_ascii_case("3D texture"))
+        self.texture_type() == Some(BitmapType::ThreeDimensional)
     }
 
     /// Number of stacked surfaces beyond the base mip chain:
@@ -1352,7 +1364,9 @@ impl<'a> BitmapImage<'a> {
         // 3D textures aren't observed in either corpus and the
         // layer / depth semantics need a different writer path —
         // refuse for now.
-        let is_2d = type_name.as_deref().is_none_or(|t| t.eq_ignore_ascii_case("2d texture"));
+        // No type field at all reads as 2D; a type that names something
+        // else is refused below.
+        let is_2d = type_name.is_none() || self.texture_type() == Some(BitmapType::TwoDimensional);
         if !is_cube && !is_array && !is_2d {
             return Err(BitmapError::UnsupportedTextureType(type_name.unwrap_or_default()));
         }
@@ -1573,6 +1587,26 @@ mod tests {
         }
         let Err(error) = Bitmap::new(&tag) else { panic!("tiled inline pixels wrapped as linear") };
         assert!(matches!(error, BitmapError::X360Unsupported(_)), "{error:?}");
+    }
+
+    /// The image type resolves by option name to the typed [`BitmapType`],
+    /// and the shape tests read it.
+    #[test]
+    fn the_image_type_resolves_by_option_name() {
+        let tag = h3_bitmap(&[0; 64], &[(0, 2, 2, 1, 0, 0), (1, 2, 2, 2, 0, 0), (2, 1, 1, 1, 0, 0), (3, 2, 2, 2, 0, 0)]);
+        let bitmap = Bitmap::new(&tag).unwrap();
+        let kinds: Vec<Option<BitmapType>> = (0..4).map(|i| bitmap.image(i).unwrap().texture_type()).collect();
+        assert_eq!(
+            kinds,
+            [
+                Some(BitmapType::TwoDimensional),
+                Some(BitmapType::ThreeDimensional),
+                Some(BitmapType::CubeMap),
+                Some(BitmapType::Array),
+            ]
+        );
+        assert!(bitmap.image(2).unwrap().is_cube() && !bitmap.image(2).unwrap().is_array());
+        assert!(bitmap.image(3).unwrap().is_array() && bitmap.image(1).unwrap().is_volume());
     }
 
     /// A tag whose `bitmaps[]` block is empty is an empty bitmap, so callers

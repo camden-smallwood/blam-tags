@@ -55,18 +55,19 @@
 //!
 //! **PRT.** Transfer is solved here — see [`crate::prt`] — and written
 //! with the coefficients in `per_mesh_prt_data`. Ambient (`PRT vertex
-//! type = 1`) is the default; [`RenderOptions::prt_order`] 1 or 2 writes
+//! type` `PRT Ambient`) is the default; [`RenderOptions::prt_order`] 1 or 2 writes
 //! linear or quadratic instead, the same visibility projected onto more
 //! spherical-harmonic bands (31% of shipped meshes between them, against
 //! ambient's 48%).
 //!
-//! Passing `prt_samples: None` writes `PRT vertex type = 0`
-//! (`No PRT`), which 21% of shipped meshes also use, so it is
+//! Passing `prt_samples: None` writes `PRT vertex type` `No PRT`, which 21% of shipped meshes also use, so it is
 //! a shape the engine already handles — but a model imported this way
 //! will not have PRT self-shadowing until that is built.
 //!
 //! Also not written: instance placements, sky lights, volume samples,
-//! and the `errors` block.
+//! the `errors` block, and each material's `render method`: a JMS names a
+//! shader, not a tag path, so the references are left null and the slot
+//! names go in [`RenderReport::material_names`] and a `skipped` line.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -75,7 +76,7 @@ use crate::jms::JmsFile;
 use crate::jms_split::{material_base_name, material_is_precise, MaterialLabel};
 use crate::math::{RealPoint2d, RealPoint3d, RealVector3d};
 use crate::strip::stripify;
-use crate::tag_writer::{node_links, string_id, try_set, try_set_index_run};
+use crate::tag_writer::{node_links, string_id, try_set, try_set_flags, try_set_index_run, try_set_option};
 use crate::tangent;
 use crate::weld::{weld_sectioned, WeldTolerances, WeldVertex};
 use crate::{TagFieldData, TagFile};
@@ -233,6 +234,10 @@ pub struct RenderReport {
     pub prt_mean_visibility: f32,
     /// 0 ambient, 1 linear, 2 quadratic.
     pub prt_order: u32,
+    /// The shader name each tag `materials` slot stands for, by slot. The
+    /// slots' `render method` references are written null, so this is the
+    /// only record of which material is which.
+    pub material_names: Vec<String>,
     pub skipped: Vec<String>,
 }
 
@@ -306,24 +311,18 @@ pub fn render_model_from_jms(
     // Which section each vertex belongs to, for the welder's second
     // pass. A vertex used by two sections belongs to neither, which is
     // what tool does to a point the moment a weld crosses a section.
+    //
+    // A triangle's section is its material's, so each material's section
+    // is worked out once here rather than a key built per triangle.
+    let (section_keys, section_of_material) = material_sections(jms);
+    let section_of_triangle = |tri: &crate::jms::JmsTriangle| -> Option<usize> {
+        section_of_material.get(usize::try_from(tri.material).ok()?).copied()
+    };
     let section_of_vertex: Vec<i32> = {
-        let labels: Vec<MaterialLabel> =
-            jms.materials.iter().map(|m| MaterialLabel::parse(&m.material_name)).collect();
-        let mut keys: Vec<(String, String, String)> = Vec::new();
         let mut of = vec![i32::MIN; jms.vertices.len()];
         for tri in &jms.triangles {
-            let Some(label) = labels.get(usize::try_from(tri.material).unwrap_or(usize::MAX))
-            else {
-                continue;
-            };
-            let key = label.section_key();
-            let idx = match keys.iter().position(|k| *k == key) {
-                Some(i) => i as i32,
-                None => {
-                    keys.push(key);
-                    keys.len() as i32 - 1
-                }
-            };
+            let Some(idx) = section_of_triangle(tri) else { continue };
+            let idx = idx as i32;
             for &v in &tri.v {
                 let Some(slot) = of.get_mut(v as usize) else { continue };
                 *slot = if *slot == i32::MIN || *slot == idx { idx } else { -1 };
@@ -398,27 +397,23 @@ pub fn render_model_from_jms(
     let basis = tangent::build(&positions, &normals, &uv0, &kept_tris);
 
     // ---- split into meshes ------------------------------------------
-    let labels: Vec<MaterialLabel> =
-        jms.materials.iter().map(|m| MaterialLabel::parse(&m.material_name)).collect();
-
-    // Section key -> triangles, in first-use order so output is stable.
-    let mut order: Vec<(String, String, String)> = Vec::new();
-    let mut buckets: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
+    // Section -> triangles, sections in first-use order so output is stable.
+    let mut order: Vec<usize> = Vec::new();
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); section_keys.len()];
     let mut discarded = 0usize;
     for (i, tri) in jms.triangles.iter().enumerate() {
         // Tool treats an out-of-range material as a *repair*, not a
         // failure: it reports "had N triangles with invalid material
         // indices" and drops them. Match that rather than refusing a
         // model Tool would import.
-        let Some(label) = labels.get(usize::try_from(tri.material).unwrap_or(usize::MAX)) else {
+        let Some(section) = section_of_triangle(tri) else {
             discarded += 1;
             continue;
         };
-        let key = label.section_key();
-        if !buckets.contains_key(&key) {
-            order.push(key.clone());
+        if buckets[section].is_empty() {
+            order.push(section);
         }
-        buckets.entry(key).or_default().push(i);
+        buckets[section].push(i);
     }
 
     if discarded > 0 {
@@ -428,8 +423,9 @@ pub fn render_model_from_jms(
     }
 
     let mut meshes: Vec<Mesh> = Vec::new();
-    for key in &order {
-        let tri_ids = &buckets[key];
+    for &section in &order {
+        let key = &section_keys[section];
+        let tri_ids = &buckets[section];
         // Local vertex list, in first-use order.
         let mut local: BTreeMap<u32, u32> = BTreeMap::new();
         let mut vertices: Vec<u32> = Vec::new();
@@ -463,8 +459,10 @@ pub fn render_model_from_jms(
             });
         }
 
-        let parts: Vec<(i16, Vec<[u32; 3]>)> =
-            material_order.iter().map(|m| (*m, by_material[m].clone())).collect();
+        let parts: Vec<(i16, Vec<[u32; 3]>)> = material_order
+            .iter()
+            .map(|m| (*m, by_material.remove(m).unwrap_or_default()))
+            .collect();
         meshes.push(Mesh {
             region: key.2.clone(),
             permutation: key.1.clone(),
@@ -580,8 +578,18 @@ pub fn render_model_from_jms(
     let regions = region_table(&meshes);
     report.markers = write_markers(&mut tag, jms, opts.scale, &regions, &mut report.skipped)?;
     report.materials = write_materials(&mut tag, names.len())?;
+    report.material_names = names.iter().map(|name| (*name).to_owned()).collect();
+    if !names.is_empty() {
+        let slots: Vec<String> =
+            names.iter().enumerate().map(|(slot, name)| format!("{slot} = {name}")).collect();
+        report.skipped.push(format!(
+            "material render method references (left null); slots: {}",
+            slots.join(", ")
+        ));
+    }
     write_regions(&mut tag, &regions, &mut report)?;
-    write_compression(&mut tag, lo, hi, ulo, uhi)?;
+    let bounds = QuantizeBounds { lo, hi, ulo, uhi };
+    write_compression(&mut tag, &bounds)?;
 
     // Ambient transfer, solved once over the whole model rather than
     // per mesh: a vertex is shadowed by everything around it, not only by
@@ -608,21 +616,13 @@ pub fn render_model_from_jms(
     }
 
     let mut total_indices = 0usize;
-    for (i, mesh) in meshes.iter().enumerate() {
-        let indices =
-            write_mesh(
-                &mut tag,
-                mesh,
-                &welded,
-                &basis,
-                jms,
-                lo,
-                hi,
-                ulo,
-                uhi,
-                i,
-                if visibility.is_some() { order as i8 + 1 } else { 0 },
-            )?;
+    for mesh in &meshes {
+        let prt = if visibility.is_some() {
+            PRT_VERTEX_TYPES.get(order as usize + 1).copied().unwrap_or(PRT_VERTEX_TYPES[0])
+        } else {
+            PRT_VERTEX_TYPES[0]
+        };
+        let indices = write_mesh(&mut tag, mesh, &welded, &basis, &bounds, prt)?;
         let triangles: usize = mesh.parts.iter().map(|(_, t)| t.len()).sum();
         report.per_mesh.push((triangles, mesh.vertices.len(), indices));
         total_indices += indices;
@@ -644,20 +644,30 @@ pub fn render_model_from_jms(
             let bytes = crate::prt::sh_pca_data(&vis);
             let i = block.add_element();
             let mut e = block.element_mut(i).expect("just added");
-            if let Some(mut data) = e.field_mut("mesh pca data") {
-                let _ = data.set(TagFieldData::Data(bytes));
-            }
+            // The solve is the point of this block: an element without
+            // its coefficients would be a PRT mesh that shadows nothing.
+            crate::tag_writer::set_required(&mut e, "mesh pca data", TagFieldData::Data(bytes))?;
         }
     }
 
     // `runtime flags = 0x4` on 193 of 200 sampled tags; bit 0 is never
-    // set on any of them.
+    // set on any of them. Bit 2 is named per game: Halo 3 and ODST call it
+    // `version 2`, Reach and Halo 4 `has valid budgets (really)`. The bit
+    // is what the sample showed, so it is the bit that is written, by the
+    // name each schema gives it.
     {
         let mut root = tag.root_mut();
-        let mut fld = root
-            .field_path_mut("render geometry/runtime flags")
-            .ok_or_else(|| RenderError::MissingField("render geometry/runtime flags".into()))?;
-        let _ = fld.set(TagFieldData::LongFlags { value: 4, names: Vec::new() });
+        let mut geometry = root
+            .field_path_mut("render geometry")
+            .ok_or_else(|| RenderError::MissingField("render geometry".into()))?;
+        let mut geometry = geometry
+            .as_struct_mut()
+            .ok_or_else(|| RenderError::MissingField("render geometry (not a struct)".into()))?;
+        if geometry.field_mut("runtime flags").is_none() {
+            return Err(RenderError::MissingField("render geometry/runtime flags".into()));
+        }
+        let _ = try_set_flags(&mut geometry, "runtime flags", &["version 2"])
+            || try_set_flags(&mut geometry, "runtime flags", &["has valid budgets (really)"]);
     }
     if visibility.is_none() {
         report.skipped.push("PRT — meshes are written as `No PRT`".into());
@@ -667,6 +677,27 @@ pub fn render_model_from_jms(
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// Each JMS material's section (its `(lod, permutation, region)` key, case
+/// folded) as an index into the distinct keys, in material order.
+fn material_sections(jms: &JmsFile) -> (Vec<(String, String, String)>, Vec<usize>) {
+    let mut keys: Vec<(String, String, String)> = Vec::new();
+    let of_material = jms
+        .materials
+        .iter()
+        .map(|m| {
+            let key = MaterialLabel::parse(&m.material_name).section_key();
+            match keys.iter().position(|k| *k == key) {
+                Some(i) => i,
+                None => {
+                    keys.push(key);
+                    keys.len() - 1
+                }
+            }
+        })
+        .collect();
+    (keys, of_material)
+}
 
 /// [`crate::tag_writer::with_block`], failing with this importer's error.
 fn with_block<T>(
@@ -913,21 +944,29 @@ fn write_regions(tag: &mut TagFile, regions: &RegionTable, report: &mut RenderRe
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_compression(
-    tag: &mut TagFile,
+/// The box positions and texture coordinates are quantized against: the
+/// `compression info` the importer writes, and what each raw vertex is
+/// normalized by.
+#[derive(Debug, Clone, Copy)]
+struct QuantizeBounds {
     lo: [f32; 3],
     hi: [f32; 3],
     ulo: [f32; 2],
     uhi: [f32; 2],
-) -> R<()> {
+}
+
+/// `PRT vertex type` by option name, indexed by the solved order plus one;
+/// the first is no PRT at all.
+const PRT_VERTEX_TYPES: [&str; 4] = ["No PRT", "PRT Ambient", "PRT Linear", "PRT Quadratic"];
+
+fn write_compression(tag: &mut TagFile, bounds: &QuantizeBounds) -> R<()> {
+    let QuantizeBounds { lo, hi, ulo, uhi } = *bounds;
     let mut root = tag.root_mut();
     with_block(&mut root, "render geometry/compression info", |block| {
         let i = block.add_element();
         let mut el = block.element_mut(i).expect("just added");
-        // 0x3 = compressed position + compressed texcoord, on 160 of 160
-        // sampled tags.
-        try_set(&mut el, "compression flags", TagFieldData::WordFlags { value: 3, names: Vec::new() });
+        // Compressed position and texcoord, on 160 of 160 sampled tags.
+        try_set_flags(&mut el, "compression flags", &["compressed position", "compressed texcoord"]);
         // These are three (min,max) PAIRS packed as two point3d, not two
         // corners of a box. Reading them as corners fails on 97.5% of
         // shipped tags.
@@ -947,21 +986,18 @@ fn write_compression(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Write one mesh: its `meshes` element with parts and subparts, and its
+/// raw vertices and indices in `per mesh temporary`. `prt` is the `PRT
+/// vertex type` option to write, by name.
 fn write_mesh(
     tag: &mut TagFile,
     mesh: &Mesh,
     welded: &crate::weld::Welded,
     basis: &[tangent::TangentBasis],
-    jms: &JmsFile,
-    lo: [f32; 3],
-    hi: [f32; 3],
-    ulo: [f32; 2],
-    uhi: [f32; 2],
-    _mesh_index: usize,
-    // 0 = `No PRT`, else the order plus one.
-    prt: i8,
+    bounds: &QuantizeBounds,
+    prt: &str,
 ) -> R<usize> {
+    let QuantizeBounds { lo, hi, ulo, uhi } = *bounds;
     // Parts, in the order their materials were first used; each part's
     // triangles are stripified into one run and the runs concatenated,
     // so a part is a contiguous index window.
@@ -976,7 +1012,6 @@ fn write_mesh(
             let last = *indices.last().expect("non-empty");
             indices.push(last);
         }
-        let start = indices.len();
         if !indices.is_empty() && !run.is_empty() {
             let last = *indices.last().expect("non-empty");
             indices.push(last);
@@ -987,7 +1022,6 @@ fn write_mesh(
         }
         let real_start = indices.len();
         indices.extend_from_slice(&run);
-        let _ = start;
         // One part per chunk of the run, so `index count` stays inside a
         // signed word. The chunks overlap by two indices and begin at an
         // even offset: a strip's triangle `i` is `(i, i+1, i+2)` with its
@@ -1034,7 +1068,7 @@ fn write_mesh(
             }
         }
     }
-    let vertex_type: i16 = if is_rigid { 1 } else { 2 };
+    let vertex_type = if is_rigid { "rigid" } else { "skinned" };
 
     let n_indices = indices.len();
     let mut root = tag.root_mut();
@@ -1053,16 +1087,12 @@ fn write_mesh(
                 -1
             }),
         );
-        try_set(&mut el, "vertex type", TagFieldData::CharEnum { value: vertex_type as i8, name: None });
+        try_set_option(&mut el, "vertex type", vertex_type);
         // 313 of 313 shipped meshes are triangle strips.
-        try_set(&mut el, "index buffer type", TagFieldData::CharEnum { value: 5, name: None });
-        // 0 = No PRT (76 of 313 shipped meshes carry it too), otherwise
-        // the solved order plus one: 1 ambient, 2 linear, 3 quadratic.
-        try_set(
-            &mut el,
-            "PRT vertex type",
-            TagFieldData::CharEnum { value: prt, name: None },
-        );
+        try_set_option(&mut el, "index buffer type", "triangle strip");
+        // `No PRT` (76 of 313 shipped meshes carry it too), otherwise
+        // ambient, linear or quadratic by the solved order.
+        try_set_option(&mut el, "PRT vertex type", prt);
 
         {
             let mut fld = el
@@ -1118,8 +1148,7 @@ fn write_mesh(
     with_block(&mut root, "render geometry/per mesh temporary", |block| {
         let ti = block.add_element();
         let mut el = block.element_mut(ti).expect("just added");
-        // Bit 0 says the index run is strips, which it is.
-        try_set(&mut el, "flags", TagFieldData::LongFlags { value: 1, names: Vec::new() });
+        try_set_flags(&mut el, "flags", &["indices are triangle strips"]);
         {
             let mut fld = el
                 .field_mut("raw vertices")
@@ -1183,7 +1212,6 @@ fn write_mesh(
         Ok(())
     })?;
 
-    let _ = jms;
     Ok(n_indices)
 }
 
@@ -1214,6 +1242,69 @@ fn write_skin(el: &mut crate::TagStructMut<'_>, influences: &[(i16, f32)]) {
                 try_set(&mut slot, "node weight", TagFieldData::Real(w));
             }
         }
+}
+
+#[cfg(test)]
+mod written_tests {
+    use super::{render_model_from_jms, RenderOptions};
+    use crate::jms::{JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex};
+    use crate::math::{RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
+
+    /// One rigid triangle on one node, with one material.
+    fn one_triangle() -> JmsFile {
+        let vertex = |x: f32, y: f32| JmsVertex {
+            position: RealPoint3d { x, y, z: 0.0 },
+            normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            tangent: None,
+            binormal: None,
+            node_sets: vec![(0, 1.0)],
+            uvs: vec![RealPoint2d { x, y }],
+            color: None,
+        };
+        JmsFile {
+            nodes: vec![JmsNode {
+                name: "root".into(),
+                parent: -1,
+                rotation: RealQuaternion::IDENTITY,
+                translation: RealPoint3d::default(),
+            }],
+            materials: vec![JmsMaterial { name: "metal_plate".into(), material_name: "(1) base body".into() }],
+            vertices: vec![vertex(0.0, 0.0), vertex(10.0, 0.0), vertex(0.0, 10.0)],
+            triangles: vec![JmsTriangle { material: 0, v: [0, 1, 2], region: 0 }],
+            ..Default::default()
+        }
+    }
+
+    /// Enums and flags reach the tag by their option names, and the
+    /// material slot names reach the report.
+    #[test]
+    fn a_rigid_mesh_is_written_by_option_name_and_reports_its_material_slots() {
+        let opts = RenderOptions { prt_samples: None, ..Default::default() };
+        let schema = crate::test_kits::definition("halo3_mcc/render_model.json");
+        let (tag, report) = render_model_from_jms(&one_triangle(), &schema, &opts).expect("imports");
+        assert_eq!(report.material_names, vec!["metal_plate".to_owned()]);
+        assert!(
+            report.skipped.iter().any(|line| line.contains("0 = metal_plate")),
+            "{:?}",
+            report.skipped
+        );
+        let root = tag.root();
+        let first = |block: &str| root.field_path(block).and_then(|f| f.as_block()).and_then(|b| b.element(0));
+        let mesh = first("render geometry/meshes").expect("a mesh");
+        assert_eq!(mesh.read_enum_option("vertex type").as_deref(), Some("rigid"));
+        assert_eq!(mesh.read_enum_option("index buffer type").as_deref(), Some("triangle strip"));
+        assert_eq!(mesh.read_enum_option("PRT vertex type").as_deref(), Some("No PRT"));
+        let set = |holder: &crate::TagStruct<'_>, field: &str, name: &str| {
+            holder.field(field).and_then(|f| f.flag(name)).is_some_and(|f| f.is_set())
+        };
+        let geometry = root.field_path("render geometry").and_then(|f| f.as_struct()).expect("geometry");
+        assert!(set(&geometry, "runtime flags", "version 2"));
+        let compression = first("render geometry/compression info").expect("compression info");
+        assert!(set(&compression, "compression flags", "compressed position"));
+        assert!(set(&compression, "compression flags", "compressed texcoord"));
+        let temporary = first("render geometry/per mesh temporary").expect("raw geometry");
+        assert!(set(&temporary, "flags", "indices are triangle strips"));
+    }
 }
 
 #[cfg(test)]

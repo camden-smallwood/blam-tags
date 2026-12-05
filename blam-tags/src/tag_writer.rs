@@ -34,6 +34,42 @@ pub(crate) fn try_set(element: &mut TagStructMut<'_>, field: &str, value: TagFie
     }
 }
 
+/// Point an enum field at the option named `option`, at whatever width the
+/// schema gives the enum. By name, because the option list is the schema's
+/// and its order differs between games. Returns whether it was set: `false`
+/// when the field, or that option, is absent.
+pub(crate) fn try_set_option(element: &mut TagStructMut<'_>, field: &str, option: &str) -> bool {
+    let value = {
+        let read = element.as_ref();
+        let Some(found) = read.field(field) else { return false };
+        let Some(index) = found.option_index(option) else { return false };
+        match found.value() {
+            Some(TagFieldData::CharEnum { .. }) => {
+                i8::try_from(index).ok().map(|value| TagFieldData::CharEnum { value, name: None })
+            }
+            Some(TagFieldData::ShortEnum { .. }) => {
+                i16::try_from(index).ok().map(|value| TagFieldData::ShortEnum { value, name: None })
+            }
+            Some(TagFieldData::LongEnum { .. }) => {
+                i32::try_from(index).ok().map(|value| TagFieldData::LongEnum { value, name: None })
+            }
+            _ => None,
+        }
+    };
+    value.is_some_and(|value| try_set(element, field, value))
+}
+
+/// Turn on the named bits of a flags field, leaving the others as they are.
+/// Returns whether every one was found and set.
+pub(crate) fn try_set_flags(element: &mut TagStructMut<'_>, field: &str, flags: &[&str]) -> bool {
+    let Some(mut found) = element.field_mut(field) else { return false };
+    let mut all = true;
+    for name in flags {
+        all &= found.flag_mut(name).is_some_and(|mut flag| flag.set(true).is_ok());
+    }
+    all
+}
+
 /// The schema's element limit for the block at `path`, or `None` when the
 /// tag has no such block. `add_element` does not enforce it, so a writer
 /// checks before it fills a block past what the game allows.
@@ -94,7 +130,41 @@ pub(crate) fn node_links(parents: &[i16]) -> (Vec<i16>, Vec<i16>) {
 
 #[cfg(test)]
 mod tests {
-    use super::node_links;
+    use super::{node_links, try_set_flags, try_set_option};
+    use crate::fields::TagFieldData;
+
+    /// Enum options and flag bits are written by name, and a name the
+    /// schema lacks writes nothing.
+    #[test]
+    fn options_and_flags_are_written_by_name() {
+        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
+        {
+            let mut root = tag.root_mut();
+            let mut meshes = root.field_path_mut("render geometry/meshes").unwrap();
+            let mut meshes = meshes.as_block_mut().unwrap();
+            let m = meshes.add_element();
+            let mut mesh = meshes.element_mut(m).unwrap();
+            assert!(try_set_option(&mut mesh, "index buffer type", "triangle strip"));
+            assert!(try_set_option(&mut mesh, "vertex type", "skinned"));
+            assert!(!try_set_option(&mut mesh, "vertex type", "no such option"));
+            assert!(matches!(
+                mesh.as_ref().field("index buffer type").and_then(|f| f.value()),
+                Some(TagFieldData::CharEnum { value: 5, .. })
+            ));
+            assert_eq!(mesh.as_ref().read_enum_name("vertex type").as_deref(), Some("skinned"));
+        }
+        let mut root = tag.root_mut();
+        let mut info = root.field_path_mut("render geometry/compression info").unwrap();
+        let mut info = info.as_block_mut().unwrap();
+        let i = info.add_element();
+        let mut el = info.element_mut(i).unwrap();
+        assert!(try_set_flags(&mut el, "compression flags", &["compressed position", "compressed texcoord"]));
+        assert!(!try_set_flags(&mut el, "compression flags", &["no such flag"]));
+        assert!(matches!(
+            el.as_ref().field("compression flags").and_then(|f| f.value()),
+            Some(TagFieldData::WordFlags { value: 3, .. })
+        ));
+    }
 
     /// Self-parented and forward-parented nodes become roots, so the links
     /// stay a tree; ordinary parents still link lowest child first.

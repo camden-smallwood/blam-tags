@@ -41,7 +41,7 @@ use std::path::Path;
 
 use crate::ass::{AssFile, AssObjectPayload};
 use crate::math::{RealOrientation, RealPoint2d, RealPoint3d, RealVector3d};
-use crate::tag_writer::{block_limit, try_set, try_set_index_run};
+use crate::tag_writer::{block_limit, try_set, try_set_index_run, try_set_option};
 use crate::{TagFieldData, TagFile};
 
 /// ASS centimetres to world units.
@@ -415,34 +415,8 @@ pub fn structure_bsp_from_ass_with(
     // them on the way out, so leaving them separate here makes a scene
     // that cannot round-trip. The survivor keeps the first object's
     // mesh, and the duplicate's placements point at it.
-    let mut seen: std::collections::BTreeMap<Vec<u8>, usize> = Default::default();
-    let mut definitions: Vec<MeshRef<'_>> = definitions;
-    let mut alias: std::collections::BTreeMap<usize, usize> = Default::default();
-    definitions.retain(|m| {
-        let (object, verts, tris) = (&m.object, m.verts, m.tris);
-        let mut key: Vec<u8> = Vec::with_capacity(verts.len() * 12 + tris.len() * 16);
-        for v in verts.iter() {
-            for c in [v.position.x, v.position.y, v.position.z] {
-                key.extend_from_slice(&c.to_bits().to_le_bytes());
-            }
-        }
-        for t in tris.iter() {
-            for c in t.v {
-                key.extend_from_slice(&c.to_le_bytes());
-            }
-            key.extend_from_slice(&t.material.to_le_bytes());
-        }
-        match seen.get(&key) {
-            Some(&first) => {
-                alias.insert(*object, first);
-                false
-            }
-            None => {
-                seen.insert(key, *object);
-                true
-            }
-        }
-    });
+    let Folded { meshes, clusters, definitions, alias } =
+        fold_identical_definitions(meshes, clusters, definitions);
     // Fold the duplicates' placements onto the survivor.
     let mut placements = placements;
     for (dup, first) in &alias {
@@ -726,14 +700,26 @@ fn portal_rings(
 ) -> Vec<Vec<RealPoint3d>> {
     let mut rings: Vec<Vec<RealPoint3d>> = Vec::new();
     for (verts, triangles) in portals {
-        let mut order: Vec<u32> = Vec::new();
-        for t in triangles.iter() {
-            for &c in &t.v {
-                if !order.contains(&c) {
-                    order.push(c);
-                }
-            }
-        }
+        let Some(order) = portal_boundary(verts, triangles) else {
+            // Too few corners to have a boundary at all is the size refusal
+            // below, said the same way; anything else is a shape that has no
+            // single ring.
+            let mut corners: Vec<u32> = triangles.iter().flat_map(|t| t.v).collect();
+            corners.sort_unstable();
+            corners.dedup();
+            report.not_written.push(if corners.len() < 3 {
+                format!(
+                    "a cluster portal with {} vertices, which is outside 3..={MAX_PORTAL_VERTICES}",
+                    corners.len()
+                )
+            } else {
+                format!(
+                    "a cluster portal of {} triangles whose edges do not bound a single loop",
+                    triangles.len()
+                )
+            });
+            continue;
+        };
         if order.len() < 3 || order.len() > MAX_PORTAL_VERTICES {
             report.not_written.push(format!(
                 "a cluster portal with {} vertices, which is outside 3..={MAX_PORTAL_VERTICES}",
@@ -765,6 +751,60 @@ fn portal_rings(
         rings.push(ring);
     }
     rings
+}
+
+/// The corners of a portal mesh in the order its boundary runs.
+///
+/// The corners in the order the triangles first name them are the boundary
+/// only for a fan from the first corner: a quad split on its other diagonal
+/// comes out as a bow-tie. So the ring is walked along the boundary edges
+/// (the edges one triangle alone uses), in the triangles' own winding, after
+/// corners at the same position are welded so a mesh that does not share
+/// its vertices still has inner edges. `None` when the boundary is not one
+/// simple loop (holes, separate pieces, a corner met twice, or windings
+/// that disagree), or a triangle names a vertex the mesh lacks.
+fn portal_boundary(
+    verts: &[crate::ass::AssVertex],
+    triangles: &[crate::ass::AssTriangle],
+) -> Option<Vec<u32>> {
+    use std::collections::HashMap;
+    let mut welded: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut weld = |i: u32| -> Option<u32> {
+        let p = &verts.get(i as usize)?.position;
+        Some(*welded.entry([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).or_insert(i))
+    };
+    let mut uses: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    for t in triangles {
+        let c = [weld(t.v[0])?, weld(t.v[1])?, weld(t.v[2])?];
+        if c[0] == c[1] || c[1] == c[2] || c[0] == c[2] {
+            continue;
+        }
+        for k in 0..3 {
+            let (a, b) = (c[k], c[(k + 1) % 3]);
+            edges.push((a, b));
+            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    let boundary: Vec<(u32, u32)> =
+        edges.into_iter().filter(|&(a, b)| uses[&(a.min(b), a.max(b))] == 1).collect();
+    let mut next: HashMap<u32, u32> = HashMap::new();
+    for &(a, b) in &boundary {
+        if next.insert(a, b).is_some() {
+            return None;
+        }
+    }
+    let start = boundary.first()?.0;
+    let mut ring = vec![start];
+    let mut at = *next.get(&start)?;
+    while at != start {
+        if ring.len() >= boundary.len() {
+            return None;
+        }
+        ring.push(at);
+        at = *next.get(&at)?;
+    }
+    (ring.len() == boundary.len()).then_some(ring)
 }
 
 /// Write the rings into `cluster portals`.
@@ -803,7 +843,7 @@ fn write_portal_block(
                 TagFieldData::RealPoint3d(RealPoint3d { x: c[0], y: c[1], z: c[2] }),
             );
             try_set(&mut el, "bounding radius", TagFieldData::Real(radius));
-            try_set(&mut el, "flags", TagFieldData::LongFlags { value: 0, names: Vec::new() });
+            // No portal flags: a new element's are already clear.
 
             with_block(&mut el, "vertices", |vb| {
                 for p in ring {
@@ -1559,8 +1599,16 @@ fn write_partition(
                 .filter(|(_, (b, f))| *b as usize == ci || *f as usize == ci)
                 .map(|(i, _)| i)
                 .collect();
+            let mut over = None;
             with_block(&mut el, "portals", |pb| {
-                for pi in &mine {
+                // `add_element` does not hold to the schema's limit (512 in
+                // every game), and a cluster may border more portals than
+                // that; the ones past it are left out and reported.
+                let limit = pb.definition().max_count() as usize;
+                if mine.len() > limit {
+                    over = Some(limit);
+                }
+                for pi in mine.iter().take(limit) {
                     let k = pb.add_element();
                     let mut pe = pb
                         .element_mut(k)
@@ -1569,7 +1617,13 @@ fn write_partition(
                 }
                 Ok(())
             })?;
-            report.cluster_portal_links += mine.len();
+            if let Some(limit) = over {
+                report.not_written.push(format!(
+                    "cluster {ci}: {} portal references, over the {limit} allowed; the first {limit} were written",
+                    mine.len()
+                ));
+            }
+            report.cluster_portal_links += mine.len().min(over.unwrap_or(usize::MAX));
         }
         Ok(())
     })?;
@@ -1726,6 +1780,10 @@ fn leaf_regions(
         x
     }
 
+    // Each ring's box, so the per-fragment portal test only walks the rings
+    // a segment could reach: a level has up to 1,024 portals against tens of
+    // thousands of fragments.
+    let ring_boxes: Vec<([f32; 3], [f32; 3])> = portals.iter().map(|(ring, _)| ring_box(ring)).collect();
     let adj = bsp.leaf_adjacency(world);
     let total = adj.len();
     let mut joined = 0usize;
@@ -1755,24 +1813,19 @@ fn leaf_regions(
         // doorway. That left one region holding 23,402 of 53,079 cells.
         if let (Some(ca), Some(cb)) =
             (centres.get(*a as usize).copied().flatten(), centres.get(*b as usize).copied().flatten())
-            && portals.iter().any(|(ring, pn)| segment_crosses_ring(ca, cb, ring, *pn)) {
+            && portals.iter().zip(&ring_boxes).any(|((ring, pn), bounds)| {
+                segment_meets_box(ca, cb, bounds) && segment_crosses_ring(ca, cb, ring, *pn)
+            }) {
                 continue;
             }
-        let mut open = false;
-        let mut probe = vec![c];
-        for q in frag.iter() {
-            probe.push([
+        let mut probes = std::iter::once(c).chain(frag.iter().map(|q| {
+            [
                 c[0] + (q[0] - c[0]) * 0.6,
                 c[1] + (q[1] - c[1]) * 0.6,
                 c[2] + (q[2] - c[2]) * 0.6,
-            ]);
-        }
-        for p in &probe {
-            if !bsp.covered_by_surface(*plane, *p) {
-                open = true;
-                break;
-            }
-        }
+            ]
+        }));
+        let open = probes.any(|p| !bsp.covered_by_surface(*plane, p));
         if !open {
             continue;
         }
@@ -1785,6 +1838,31 @@ fn leaf_regions(
 
     let regions: Vec<u32> = (0..n_leaves as u32).map(|i| find(&mut parent, i)).collect();
     (regions, total, joined)
+}
+
+/// How far a ring's box reaches past its corners: [`point_in_ring`] takes a
+/// crossing up to 0.05 off the ring's plane, and a ring that is not quite
+/// flat puts its plane a little outside its corners.
+const RING_BOX_MARGIN: f32 = 0.1;
+
+/// A ring's corners' box, grown by [`RING_BOX_MARGIN`].
+fn ring_box(ring: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for p in ring {
+        for a in 0..3 {
+            lo[a] = lo[a].min(p[a] - RING_BOX_MARGIN);
+            hi[a] = hi[a].max(p[a] + RING_BOX_MARGIN);
+        }
+    }
+    (lo, hi)
+}
+
+/// Can the segment `a`..`b` reach the box at all? Its own box has to
+/// overlap the box on every axis, which every crossing of the ring inside
+/// that box needs.
+fn segment_meets_box(a: [f32; 3], b: [f32; 3], (lo, hi): &([f32; 3], [f32; 3])) -> bool {
+    (0..3).all(|k| a[k].min(b[k]) <= hi[k] && a[k].max(b[k]) >= lo[k])
 }
 
 /// Does the segment `a`..`b` pass through this ring?
@@ -1978,21 +2056,142 @@ fn write_materials(tag: &mut TagFile, ass: &AssFile, report: &mut SbspReport) ->
             // The shader path. An ASS carries the material's *name*, not
             // the tag path it resolves to, so this is the name as given;
             // resolving it against the shader tree is the caller's job.
-            if let Some(mut f) = e.field_mut("render method") {
-                let _ = f.set(TagFieldData::TagReference(crate::fields::TagReferenceData {
-                    group_tag_and_name: Some((
-                        u32::from_be_bytes(*b"rm  "),
-                        m.name.clone(),
-                    )),
-                }));
-            }
+            crate::tag_writer::set_required(
+                &mut e,
+                "render method",
+                TagFieldData::TagReference(crate::fields::TagReferenceData {
+                    group_tag_and_name: Some((u32::from_be_bytes(*b"rm  "), m.name.clone())),
+                }),
+            )?;
             try_set(&mut e, "imported material index", TagFieldData::LongInteger(-1));
             try_set(&mut e, "breakable surface index", TagFieldData::CharInteger(-1));
         }
         Ok(())
     })?;
     report.materials = ass.materials.len();
+    if !ass.materials.is_empty() {
+        let names: Vec<&str> = ass.materials.iter().map(|m| m.name.as_str()).collect();
+        report.not_written.push(format!(
+            "resolved material render methods: each is the ASS material name as written ({}), \
+             not a shader tag path",
+            names.join(", ")
+        ));
+    }
     Ok(())
+}
+
+/// The mesh list, clusters and definitions once identical definitions are
+/// folded together, and which object each dropped one now places.
+struct Folded<'a> {
+    meshes: Vec<MeshRef<'a>>,
+    clusters: Vec<MeshRef<'a>>,
+    definitions: Vec<MeshRef<'a>>,
+    /// Dropped definition's object to the surviving one's.
+    alias: std::collections::BTreeMap<usize, usize>,
+}
+
+/// Fold definitions with identical geometry into the first of them.
+///
+/// Identical means every vertex (position, normal, colour, texture
+/// coordinates) and every triangle (corners and material): two definitions
+/// that share positions but not UVs are two looks and stay two. The dropped
+/// definitions' meshes leave the mesh list too, since nothing would name them
+/// and the tag would carry geometry no cluster or definition draws, and every
+/// survivor's `mesh index` is renumbered to match.
+fn fold_identical_definitions<'a>(
+    meshes: Vec<MeshRef<'a>>,
+    clusters: Vec<MeshRef<'a>>,
+    definitions: Vec<MeshRef<'a>>,
+) -> Folded<'a> {
+    let mut by_hash: crate::fast_hash::IntMap<u64, Vec<usize>> = Default::default();
+    let mut kept: Vec<MeshRef<'a>> = Vec::with_capacity(definitions.len());
+    let mut alias = std::collections::BTreeMap::new();
+    let mut dropped = std::collections::BTreeSet::new();
+    for m in definitions {
+        let candidates = by_hash.entry(geometry_hash(&m)).or_default();
+        match candidates.iter().find(|&&k| same_geometry(&kept[k], &m)) {
+            Some(&k) => {
+                alias.insert(m.object, kept[k].object);
+                dropped.insert(m.mesh);
+            }
+            None => {
+                candidates.push(kept.len());
+                kept.push(m);
+            }
+        }
+    }
+    let mut renumber = vec![0usize; meshes.len()];
+    let mut next = 0usize;
+    for m in &meshes {
+        if let Some(slot) = renumber.get_mut(m.mesh) {
+            *slot = next;
+        }
+        if !dropped.contains(&m.mesh) {
+            next += 1;
+        }
+    }
+    let renumbered = |mut m: MeshRef<'a>| {
+        m.mesh = renumber.get(m.mesh).copied().unwrap_or(m.mesh);
+        m
+    };
+    Folded {
+        meshes: meshes.into_iter().filter(|m| !dropped.contains(&m.mesh)).map(renumbered).collect(),
+        clusters: clusters.into_iter().map(renumbered).collect(),
+        definitions: kept.into_iter().map(renumbered).collect(),
+        alias,
+    }
+}
+
+/// A digest of everything [`same_geometry`] compares, so only meshes whose
+/// digests agree are compared in full.
+fn geometry_hash(m: &MeshRef<'_>) -> u64 {
+    use std::hash::Hasher;
+    let mut h = crate::fast_hash::IntHasher::default();
+    for v in m.verts.iter() {
+        for c in vertex_words(v) {
+            h.write_u32(c);
+        }
+        for uv in &v.uvs {
+            for c in [uv.x, uv.y, uv.z] {
+                h.write_u32(c.to_bits());
+            }
+        }
+    }
+    for t in m.tris.iter() {
+        for c in t.v {
+            h.write_u32(c);
+        }
+        h.write_u32(t.material as u32);
+    }
+    h.finish()
+}
+
+/// A vertex's position, normal and colour, bit for bit.
+fn vertex_words(v: &crate::ass::AssVertex) -> [u32; 9] {
+    [
+        v.position.x.to_bits(),
+        v.position.y.to_bits(),
+        v.position.z.to_bits(),
+        v.normal.i.to_bits(),
+        v.normal.j.to_bits(),
+        v.normal.k.to_bits(),
+        v.color.red.to_bits(),
+        v.color.green.to_bits(),
+        v.color.blue.to_bits(),
+    ]
+}
+
+/// Do two meshes carry the same vertices and triangles, bit for bit?
+fn same_geometry(a: &MeshRef<'_>, b: &MeshRef<'_>) -> bool {
+    let uv_bits = |v: &crate::ass::AssVertex| -> Vec<[u32; 3]> {
+        v.uvs.iter().map(|uv| [uv.x.to_bits(), uv.y.to_bits(), uv.z.to_bits()]).collect()
+    };
+    a.verts.len() == b.verts.len()
+        && a.tris.len() == b.tris.len()
+        && a.verts.iter().zip(b.verts.iter()).all(|(x, y)| {
+            vertex_words(x) == vertex_words(y) && uv_bits(x) == uv_bits(y)
+        })
+        && a.tris.iter().zip(b.tris.iter()).all(|(x, y)| x.v == y.v && x.material == y.material)
 }
 
 /// One render mesh, as the pipeline carries it: the ASS object it came from,
@@ -2130,11 +2329,22 @@ fn write_world_bounds(tag: &mut TagFile, meshes: &[MeshRef<'_>]) -> R<()> {
     }
     let mut root = tag.root_mut();
     for (a, name) in ["world bounds x", "world bounds y", "world bounds z"].iter().enumerate() {
-        if let Some(mut f) = root.field_mut(name) {
-            let _ = f.set(TagFieldData::RealBounds(crate::math::RealBounds { lower: lo[a], upper: hi[a] }));
-        }
+        // Every structure schema has them; left zero, the level's bounds
+        // would describe no space at all, so a failed write is an error.
+        crate::tag_writer::set_required(
+            &mut root,
+            name,
+            TagFieldData::RealBounds(crate::math::RealBounds { lower: lo[a], upper: hi[a] }),
+        )?;
     }
     Ok(())
+}
+
+/// A vertex's first UV set as the tag stores it: V is flipped between ASS
+/// and the tag.
+fn tag_texcoord(v: &crate::ass::AssVertex) -> RealPoint2d {
+    let uv = v.uvs.first().copied().unwrap_or_default();
+    RealPoint2d { x: uv.x, y: 1.0 - uv.y }
 }
 
 fn write_render_geometry(
@@ -2183,18 +2393,47 @@ fn write_render_geometry(
             return Err(SbspError::TooManyIndices { object, indices: indices.len() });
         }
 
+        // A tangent frame per vertex, built as the render importer builds
+        // it, from the positions, normals and the first UV set as the tag
+        // stores it (V flipped): a normal-mapped structure surface with a
+        // zero frame has no direction to bend its normals in.
+        let positions: Vec<RealPoint3d> = verts
+            .iter()
+            .map(|v| RealPoint3d {
+                x: v.position.x * ASS_TO_WORLD,
+                y: v.position.y * ASS_TO_WORLD,
+                z: v.position.z * ASS_TO_WORLD,
+            })
+            .collect();
+        let normals: Vec<RealVector3d> = verts.iter().map(|v| v.normal).collect();
+        let texcoords: Vec<RealPoint2d> = verts.iter().map(tag_texcoord).collect();
+        let triangles: Vec<[u32; 3]> = tris.iter().map(|t| t.v).collect();
+        let basis = crate::tangent::build(&positions, &normals, &texcoords, &triangles);
+
         let mut root = tag.root_mut();
         // The mesh header: parts and subparts.
         with_block(&mut root, "render geometry/meshes", |block| {
             let i = block.add_element();
             let mut mesh = block.element_mut(i).expect("just added");
+            // One part per material per chunk, and `add_element` does not
+            // hold to the schema's limit (255): an object with more
+            // materials than that would write parts past what the game
+            // reads, so it is refused instead.
+            let part_limit = mesh
+                .field_mut("parts")
+                .and_then(|mut f| f.as_block_mut().map(|b| b.definition().max_count() as usize));
+            if let Some(max) = part_limit
+                && ranges.len() > max
+            {
+                return Err(SbspError::TooMany { block: "render geometry/meshes/parts", count: ranges.len(), max });
+            }
             try_set(&mut mesh, "rigid node index", TagFieldData::CharInteger(-1));
             try_set(&mut mesh, "index buffer index", TagFieldData::ShortInteger(0));
-            // A list, not a strip. `render_model` writes 5 here and the
-            // enum offers it, but sbsp geometry is read as a list
-            // whatever this says — writing 5 would be a lie that happens
-            // to work and would mislead the next reader.
-            try_set(&mut mesh, "index buffer type", TagFieldData::CharEnum { value: 0, name: None });
+            // A list, not a strip. `render_model` writes `triangle strip`
+            // here and the enum offers it, but sbsp geometry is read as a
+            // list whatever this says — writing a strip would be a lie that
+            // happens to work and would mislead the next reader.
+            try_set_option(&mut mesh, "index buffer type", "DEFAULT");
 
             for (k, (material, start, count)) in ranges.iter().enumerate() {
                 if let Some(mut pf) = mesh.field_mut("parts")
@@ -2229,18 +2468,10 @@ fn write_render_geometry(
             let mut pmt = block.element_mut(i).expect("just added");
             if let Some(mut vf) = pmt.field_mut("raw vertices")
                 && let Some(mut vb) = vf.as_block_mut() {
-                    for v in verts.iter() {
+                    for (vi, v) in verts.iter().enumerate() {
                         let k = vb.add_element();
                         let mut e = vb.element_mut(k).expect("just added");
-                        try_set(
-                            &mut e,
-                            "position",
-                            TagFieldData::RealPoint3d(RealPoint3d {
-                                x: v.position.x * ASS_TO_WORLD,
-                                y: v.position.y * ASS_TO_WORLD,
-                                z: v.position.z * ASS_TO_WORLD,
-                            }),
-                        );
+                        try_set(&mut e, "position", TagFieldData::RealPoint3d(positions[vi]));
                         try_set(
                             &mut e,
                             "normal",
@@ -2250,16 +2481,24 @@ fn write_render_geometry(
                                 z: v.normal.k,
                             }),
                         );
-                        // V is flipped between ASS and the tag.
-                        let uv = v.uvs.first().copied().unwrap_or(RealPoint3d {
-                            x: 0.0,
-                            y: 0.0,
-                            z: 0.0,
-                        });
+                        try_set(&mut e, "texcoord", TagFieldData::RealPoint2d(texcoords[vi]));
+                        // Halo's `binormal` is the classic tangent and its
+                        // `tangent` the bitangent, as the render importer
+                        // writes them.
+                        let b = basis[vi];
+                        let point = |d: RealVector3d| {
+                            TagFieldData::RealPoint3d(RealPoint3d { x: d.i, y: d.j, z: d.k })
+                        };
+                        try_set(&mut e, "binormal", point(b.tangent));
+                        try_set(&mut e, "tangent", point(b.bitangent));
                         try_set(
                             &mut e,
-                            "texcoord",
-                            TagFieldData::RealPoint2d(RealPoint2d { x: uv.x, y: 1.0 - uv.y }),
+                            "vertex color",
+                            TagFieldData::RealPoint3d(RealPoint3d {
+                                x: v.color.red,
+                                y: v.color.green,
+                                z: v.color.blue,
+                            }),
                         );
                     }
                 }
@@ -2384,6 +2623,94 @@ mod split_tests {
             }],
             instances: Vec::new(),
         }
+    }
+
+    /// One mapped, coloured quad: the oversized fixture's scene with its
+    /// object swapped for something small.
+    fn one_quad() -> AssFile {
+        let vertex = |x: f32, y: f32| AssVertex {
+            position: RealPoint3d { x, y, z: 0.0 },
+            normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            color: RealRgbColor { red: 0.25, green: 0.5, blue: 0.75 },
+            node_set: Vec::new(),
+            uvs: vec![RealPoint3d { x: x / 100.0, y: y / 100.0, z: 0.0 }],
+        };
+        let mut ass = one_oversized_object();
+        ass.objects[0].payload = AssObjectPayload::Mesh {
+            vertices: vec![vertex(0.0, 0.0), vertex(100.0, 0.0), vertex(100.0, 100.0), vertex(0.0, 100.0)],
+            triangles: vec![
+                AssTriangle { material: 0, v: [0, 1, 2] },
+                AssTriangle { material: 0, v: [0, 2, 3] },
+            ],
+        };
+        ass
+    }
+
+    /// The material render methods are names, not tag paths, and the report
+    /// says so rather than leaving them to look resolved.
+    #[test]
+    fn unresolved_material_names_are_reported() {
+        let (_, report) = structure_bsp_from_ass(
+            &one_quad(),
+            Path::new("../definitions/halo3_mcc/scenario_structure_bsp.json"),
+        )
+        .expect("the quad imports");
+        assert!(
+            report.not_written.iter().any(|line| line.contains("render methods") && line.contains("(default)")),
+            "{:?}",
+            report.not_written
+        );
+    }
+
+    /// A structure vertex gets a tangent frame and keeps its colour, rather
+    /// than a zero frame that leaves a normal map nothing to bend.
+    #[test]
+    fn a_structure_vertex_carries_a_tangent_frame_and_its_colour() {
+        let ass = one_quad();
+        let (tag, _) = structure_bsp_from_ass(
+            &ass,
+            Path::new("../definitions/halo3_mcc/scenario_structure_bsp.json"),
+        )
+        .expect("the quad imports");
+        let root = tag.root();
+        let raw = root
+            .field_path("render geometry/per mesh temporary")
+            .and_then(|f| f.as_block())
+            .and_then(|b| b.element(0))
+            .and_then(|m| m.field("raw vertices").and_then(|f| f.as_block()).and_then(|b| b.element(0)))
+            .expect("a raw vertex");
+        let length = |p: RealPoint3d| (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
+        assert!((length(raw.read_point3d("binormal")) - 1.0).abs() < 1e-3);
+        assert!((length(raw.read_point3d("tangent")) - 1.0).abs() < 1e-3);
+        let color = raw.read_point3d("vertex color");
+        assert_eq!((color.x, color.y, color.z), (0.25, 0.5, 0.75));
+    }
+
+    /// A mesh needing more parts than the schema's 255 is refused rather
+    /// than written past what the game reads.
+    #[test]
+    fn a_mesh_with_more_parts_than_the_schema_allows_is_refused() {
+        let mut ass = one_oversized_object();
+        let AssObjectPayload::Mesh { triangles, .. } = &mut ass.objects[0].payload else {
+            panic!("the fixture is a mesh");
+        };
+        triangles.truncate(300);
+        for (k, t) in triangles.iter_mut().enumerate() {
+            t.material = k as i32;
+        }
+        ass.materials = (0..300)
+            .map(|k| AssMaterial { name: format!("m{k}"), lightmap_variant: String::new(), bm_strings: Vec::new() })
+            .collect();
+        let Err(error) = structure_bsp_from_ass(
+            &ass,
+            Path::new("../definitions/halo3_mcc/scenario_structure_bsp.json"),
+        ) else {
+            panic!("300 parts in one mesh imported");
+        };
+        assert!(
+            matches!(error, super::SbspError::TooMany { block: "render geometry/meshes/parts", count: 300, max: 255 }),
+            "{error}"
+        );
     }
 
     /// Every piece of a split object is its own mesh, and each cluster names the
@@ -2642,9 +2969,118 @@ mod placement_tests {
 
 #[cfg(test)]
 mod grid_tests {
-    use super::{ring_normal, Grid, Placement};
-    use crate::ass::AssTriangle;
-    use crate::math::RealPoint3d;
+    use super::{fold_identical_definitions, portal_boundary, ring_normal, Grid, MeshRef, Placement};
+    use crate::ass::{AssTriangle, AssVertex};
+    use crate::math::{RealPoint3d, RealRgbColor, RealVector3d};
+
+    fn corner(x: f32, z: f32) -> AssVertex {
+        AssVertex {
+            position: RealPoint3d { x, y: 0.0, z },
+            normal: RealVector3d { i: 0.0, j: -1.0, k: 0.0 },
+            color: RealRgbColor { red: 1.0, green: 1.0, blue: 1.0 },
+            node_set: Vec::new(),
+            uvs: Vec::new(),
+        }
+    }
+
+    /// A quad split on its 1-3 diagonal walks its boundary, not the
+    /// bow-tie its corners' first-appearance order makes.
+    #[test]
+    fn a_portal_quad_split_on_the_other_diagonal_rings_along_its_boundary() {
+        let verts = [corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 1.0), corner(0.0, 1.0)];
+        let tris = [
+            AssTriangle { material: 0, v: [0, 1, 3] },
+            AssTriangle { material: 0, v: [1, 2, 3] },
+        ];
+        assert_eq!(portal_boundary(&verts, &tris), Some(vec![0, 1, 2, 3]));
+        // A fan from corner 0 keeps the order it always had.
+        let fan = [
+            AssTriangle { material: 0, v: [0, 1, 2] },
+            AssTriangle { material: 0, v: [0, 2, 3] },
+        ];
+        assert_eq!(portal_boundary(&verts, &fan), Some(vec![0, 1, 2, 3]));
+    }
+
+    /// Triangles that do not share their vertices still make one ring of
+    /// four corners, not six.
+    #[test]
+    fn a_portal_with_unshared_vertices_welds_its_corners_before_the_walk() {
+        let verts = [
+            corner(0.0, 0.0),
+            corner(1.0, 0.0),
+            corner(1.0, 1.0),
+            corner(0.0, 0.0),
+            corner(1.0, 1.0),
+            corner(0.0, 1.0),
+        ];
+        let tris = [
+            AssTriangle { material: 0, v: [0, 1, 2] },
+            AssTriangle { material: 0, v: [3, 4, 5] },
+        ];
+        assert_eq!(portal_boundary(&verts, &tris), Some(vec![0, 1, 2, 5]));
+    }
+
+    /// Identical definitions fold into one, the dropped one's mesh leaves the
+    /// mesh list, and every survivor's mesh index is renumbered; a definition
+    /// that differs only in its UVs is not folded.
+    #[test]
+    fn folded_definitions_leave_no_mesh_nothing_names() {
+        let quad = vec![corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 1.0)];
+        let mut moved_uvs = quad.clone();
+        moved_uvs[0].uvs = vec![RealPoint3d { x: 0.5, y: 0.0, z: 0.0 }];
+        let tris = vec![AssTriangle { material: 0, v: [0, 1, 2] }];
+        let world = vec![corner(9.0, 9.0), corner(8.0, 9.0), corner(8.0, 8.0)];
+        let mesh = |object: usize, mesh: usize, verts| MeshRef { object, mesh, verts, tris: &tris };
+        // Mesh 0 is a cluster; 1 and 2 are identical definitions; 3 has other UVs.
+        let meshes = vec![mesh(0, 0, &world), mesh(1, 1, &quad), mesh(2, 2, &quad), mesh(3, 3, &moved_uvs)];
+        let folded = fold_identical_definitions(
+            meshes.clone(),
+            vec![meshes[0]],
+            vec![meshes[1], meshes[2], meshes[3]],
+        );
+        assert_eq!(folded.alias.into_iter().collect::<Vec<_>>(), vec![(2, 1)]);
+        let listed: Vec<(usize, usize)> = folded.meshes.iter().map(|m| (m.object, m.mesh)).collect();
+        assert_eq!(listed, vec![(0, 0), (1, 1), (3, 2)]);
+        let named: Vec<(usize, usize)> = folded
+            .clusters
+            .iter()
+            .chain(&folded.definitions)
+            .map(|m| (m.object, m.mesh))
+            .collect();
+        assert_eq!(named, listed, "every mesh is named once, by the index it now has");
+    }
+
+    /// The box filter never turns away a segment that crosses the ring, and
+    /// turns away one that passes well clear of it.
+    #[test]
+    fn a_segment_through_a_ring_meets_its_box_and_one_far_off_does_not() {
+        use super::{ring_box, segment_crosses_ring, segment_meets_box};
+        let ring = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+        let n = [0.0, 1.0, 0.0];
+        let bounds = ring_box(&ring);
+        let (a, b) = ([0.5, -1.0, 0.5], [0.5, 1.0, 0.5]);
+        assert!(segment_crosses_ring(a, b, &ring, n));
+        assert!(segment_meets_box(a, b, &bounds));
+        assert!(!segment_meets_box([5.0, -1.0, 5.0], [5.0, 1.0, 5.0], &bounds));
+    }
+
+    /// Two separate triangles are two loops, which no single ring can be.
+    #[test]
+    fn a_portal_of_two_pieces_has_no_ring() {
+        let verts = [
+            corner(0.0, 0.0),
+            corner(1.0, 0.0),
+            corner(1.0, 1.0),
+            corner(5.0, 0.0),
+            corner(6.0, 0.0),
+            corner(6.0, 1.0),
+        ];
+        let tris = [
+            AssTriangle { material: 0, v: [0, 1, 2] },
+            AssTriangle { material: 0, v: [3, 4, 5] },
+        ];
+        assert_eq!(portal_boundary(&verts, &tris), None);
+    }
 
     /// A mirrored placement reverses its triangles' winding, so the copy is
     /// not inside out; an ordinary one keeps it.

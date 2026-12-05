@@ -602,6 +602,55 @@ mod tests {
         }
     }
 
+    /// Within one 32x32-block tile the tiled address is a reordering: every
+    /// block lands on its own slot and every slot is used, for the 4-, 8- and
+    /// 16-byte elements the block and 32-bit formats use (narrower elements
+    /// tile over a taller region). A formula slip shows as two blocks on one
+    /// slot.
+    #[test]
+    fn a_tile_maps_its_blocks_one_to_one() {
+        for pitch in [4u32, 8, 16] {
+            let mut slots: Vec<u32> = (0..32)
+                .flat_map(|y| (0..32).map(move |x| xg_address_2d_tiled_offset(x, y, 32, pitch)))
+                .collect();
+            slots.sort_unstable();
+            assert_eq!(slots, (0..1024).collect::<Vec<u32>>(), "pitch {pitch}");
+        }
+    }
+
+    /// Detiling then reading back each block from where the address says
+    /// returns it to its row-major place.
+    #[test]
+    fn detiled_blocks_land_in_row_major_order() {
+        let (width, height, pitch) = (32u32, 32u32, 8u32);
+        let mut tiled = vec![0u8; (width * height * pitch) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let at = (xg_address_2d_tiled_offset(x, y, width, pitch) * pitch) as usize;
+                tiled[at..at + 2].copy_from_slice(&((y * width + x) as u16).to_le_bytes());
+            }
+        }
+        let linear = detile_blocks(&tiled, width, height, pitch);
+        for (index, block) in linear.chunks_exact(pitch as usize).enumerate() {
+            assert_eq!(u16::from_le_bytes([block[0], block[1]]) as usize, index);
+        }
+    }
+
+    /// Byte swaps turn each component round at its own width and leave a
+    /// single-byte format alone.
+    #[test]
+    fn endian_swaps_turn_each_component_at_its_width() {
+        let mut bytes = [1u8, 2, 3, 4];
+        EndianSwap::In16.apply(&mut bytes);
+        assert_eq!(bytes, [2, 1, 4, 3]);
+        let mut bytes = [1u8, 2, 3, 4];
+        EndianSwap::In32.apply(&mut bytes);
+        assert_eq!(bytes, [4, 3, 2, 1]);
+        let mut bytes = [1u8, 2, 3, 4];
+        EndianSwap::None.apply(&mut bytes);
+        assert_eq!(bytes, [1, 2, 3, 4]);
+    }
+
     /// An offset past 4 GiB is refused, not wrapped into an earlier level.
     #[test]
     fn an_offset_past_four_gigabytes_is_refused() {

@@ -870,9 +870,11 @@ impl JmsFile {
                 emitted_sections.push(sec_idx);
 
                 let section = sections_block.element(sec_idx as usize).unwrap();
-                // An unreadable classification binds the section rigidly.
-                let rigid_section = crate::render_model::h2_section_is_rigid(&section).unwrap_or(true);
-                let rigid_node = section.read_int_any("rigid node").map(|v| v as i16).unwrap_or(-1);
+                // The preview's own skinning rule, so the JMS binds each
+                // vertex to the bones the preview shows: tool's adjusted
+                // compound node wins, local indices go through the node map,
+                // and a rigid section's `rigid node` is already global.
+                let skin = crate::render_model::H2SectionSkin::read(&section);
 
                 let Some(sd_elem) = section
                     .field("section data").and_then(|f| f.as_block())
@@ -880,26 +882,6 @@ impl JmsFile {
                 else { continue };
                 let Some(sd) = sd_elem.field("section").and_then(|f| f.as_struct())
                 else { continue };
-
-                // Halo 2 stores per-vertex bone indices LOCAL to the
-                // section; the section's `node map` remaps them to global
-                // skeleton nodes (Reclaimer's `nodeMap[blendIndex]`). Without
-                // this the mesh skins to the wrong bones — invisible at the
-                // bind pose, but every animation explodes the model. An empty
-                // node map means the indices are already global.
-                let node_map: Vec<i16> = sd_elem
-                    .field("node map").and_then(|f| f.as_block())
-                    .map(|b| (0..b.len())
-                        .filter_map(|k| b.element(k))
-                        .map(|e| e.read_int_any("node index").unwrap_or(-1) as i16)
-                        .collect())
-                    .unwrap_or_default();
-                let remap = |idx: i16| -> i16 {
-                    match usize::try_from(idx) {
-                        Ok(i) if !node_map.is_empty() && i < node_map.len() => node_map[i],
-                        _ => idx,
-                    }
-                };
 
                 let raw_v = match sd.field("raw vertices").and_then(|f| f.as_block()) {
                     Some(b) => b, None => continue,
@@ -940,20 +922,11 @@ impl JmsFile {
                         let base = vertices.len() as u32;
                         for v in corners {
                             let mut jv = read_h2_vertex(&v);
-                            // Classification 0/1 = worldspace/rigid: bind
-                            // the whole section to its single rigid node.
-                            // Skinned/rigid-boned: remap each per-vertex
-                            // local bone index through the section node map.
-                            if rigid_section {
-                                jv.node_sets = vec![(remap(rigid_node.max(0)), 1.0)];
-                            } else {
-                                for ns in jv.node_sets.iter_mut() {
-                                    ns.0 = remap(ns.0);
-                                }
-                                if jv.node_sets.is_empty() && rigid_node >= 0 {
-                                    jv.node_sets.push((remap(rigid_node), 1.0));
-                                }
-                            }
+                            jv.node_sets = skin
+                                .influences(&v)
+                                .into_iter()
+                                .map(|(node, weight)| (node as i16, weight))
+                                .collect();
                             vertices.push(jv);
                         }
                         triangles.push(JmsTriangle { material: jms_mat, v: [base, base + 1, base + 2], region: 0 });
@@ -1333,7 +1306,7 @@ impl JmsFile {
                     let cell_label = format!("{} {}", perm_name, region_name);
                     Self::emit_collision_bsp(
                         &surfaces, &edges, &bsp_verts, node_idx, bone_world,
-                        &materials_block, &cell_label,
+                        &materials_block, &cell_label, 0,
                         &mut materials, &mut vertices, &mut triangles,
                     );
                 }
@@ -1361,10 +1334,35 @@ impl JmsFile {
         let mut materials: Vec<JmsMaterial> = Vec::new();
         let mut vertices: Vec<JmsVertex> = Vec::new();
         let mut triangles: Vec<JmsTriangle> = Vec::new();
+        // The old JMS writes a REGIONS section and Halo CE tool reads each
+        // triangle's region index against it, so the tag's regions go out
+        // in their own order and each triangle names its node's region.
+        let mut regions: Vec<String> = root
+            .field_path("regions")
+            .and_then(|f| f.as_block())
+            .map(|block| {
+                // A region with no name is written as Baboon's collision
+                // export writes it, so the two agree on what a file holds.
+                (0..block.len())
+                    .map(|r| {
+                        block
+                            .element(r)
+                            .and_then(|region| region.read_string("name"))
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| format!("region {r}"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if regions.is_empty() {
+            regions.push(CE_UNNAMED_REGION.to_owned());
+        }
 
         for ni in 0..nodes_block.len() {
             let node = nodes_block.element(ni).unwrap();
             let node_name = node.read_string_id("name").or_else(|| node.read_string("name")).unwrap_or_default();
+            let region = node.read_int_any("region").unwrap_or(-1);
+            let region = if region >= 0 && (region as usize) < regions.len() { region as i32 } else { 0 };
             let bsps = match node.field("bsps").and_then(|f| f.as_block()) {
                 Some(b) => b, None => continue,
             };
@@ -1375,13 +1373,13 @@ impl JmsFile {
                 let bsp_verts = match bsp.field("vertices").and_then(|f| f.as_block()) { Some(b) => b, None => continue };
                 Self::emit_collision_bsp(
                     &surfaces, &edges, &bsp_verts, ni as i16, None,
-                    &materials_block, &node_name,
+                    &materials_block, &node_name, region,
                     &mut materials, &mut vertices, &mut triangles,
                 );
             }
         }
 
-        Ok(Self { nodes, materials, vertices, triangles, ..Default::default() })
+        Ok(Self { nodes, materials, regions, vertices, triangles, ..Default::default() })
     }
 
     /// Emit triangles for one collision BSP (a `surfaces`/`edges`/
@@ -1400,6 +1398,9 @@ impl JmsFile {
         bone_world: Option<(RealQuaternion, RealPoint3d)>,
         materials_block: &crate::api::TagBlock<'_>,
         cell_label: &str,
+        // Each triangle's index into the old format's REGIONS; the modern
+        // format carries the region in the material label and writes 0.
+        region: i32,
         materials: &mut Vec<JmsMaterial>,
         vertices: &mut Vec<JmsVertex>,
         triangles: &mut Vec<JmsTriangle>,
@@ -1469,7 +1470,7 @@ impl JmsFile {
                 triangles.push(JmsTriangle {
                     material: jms_idx,
                     v: [base, base + 1, base + 2],
-                    region: 0,
+                    region,
                 });
             }
         }
@@ -1592,7 +1593,10 @@ impl JmsFile {
             }
         }
 
-        Ok(Self { nodes, materials, vertices, triangles, ..Default::default() })
+        // One region, which every triangle's 0 names: a REGIONS count of
+        // zero would leave those indices pointing at nothing.
+        let regions = vec![CE_UNNAMED_REGION.to_owned()];
+        Ok(Self { nodes, materials, regions, vertices, triangles, ..Default::default() })
     }
 
     /// Reconstruct the collision JMS for a Halo CE
@@ -1625,12 +1629,14 @@ impl JmsFile {
             let bsp_verts = match bsp.field("vertices").and_then(|f| f.as_block()) { Some(b) => b, None => continue };
             Self::emit_collision_bsp(
                 &surfaces, &edges, &bsp_verts, 0, None,
-                &materials_block, "collision",
+                &materials_block, "collision", 0,
                 &mut materials, &mut vertices, &mut triangles,
             );
         }
 
-        Ok(Self { nodes, materials, vertices, triangles, ..Default::default() })
+        // One region for the triangles' 0 to name, as the render JMS has.
+        let regions = vec![CE_UNNAMED_REGION.to_owned()];
+        Ok(Self { nodes, materials, regions, vertices, triangles, ..Default::default() })
     }
 
     /// Walk a parsed `physics_model` tag and reconstruct the JMS
@@ -2498,13 +2504,13 @@ fn build_phmo_parent_lookup(root: &TagStruct<'_>) -> std::collections::HashMap<(
         let rb = rbs.element(i).unwrap();
         let node_idx = rb.read_int_any("node").map(|v| v as i32).unwrap_or(-1);
         let Some(sr) = rb.field("shape reference").and_then(|f| f.as_struct()) else { continue; };
-        let Some(shape_type) = sr.read_int_any("shape type") else { continue; };
+        let Some(shape_type) = shape_type_key(&sr) else { continue; };
         let Some(shape_idx) = sr.read_int_any("shape") else { continue; };
 
         // Breadth-first through containers. `seen` guards a malformed tag
         // whose lists cycle; real ones nest at most one level deep.
         let mut seen = std::collections::HashSet::new();
-        let mut pending = vec![(shape_type as i64, shape_idx as i64)];
+        let mut pending = vec![(shape_type, shape_idx as i64)];
         while let Some((ty, idx)) = pending.pop() {
             if !seen.insert((ty, idx)) {
                 continue;
@@ -2533,12 +2539,11 @@ fn build_phmo_parent_lookup(root: &TagStruct<'_>) -> std::collections::HashMap<(
                 else {
                     continue;
                 };
-                let (Some(cty), Some(cidx)) =
-                    (child.read_int_any("shape type"), child.read_int_any("shape"))
+                let (Some(cty), Some(cidx)) = (shape_type_key(&child), child.read_int_any("shape"))
                 else {
                     continue;
                 };
-                pending.push((cty as i64, cidx as i64));
+                pending.push((cty, cidx as i64));
             }
         }
     }
@@ -2549,6 +2554,11 @@ fn parent_for(parent_lookup: &std::collections::HashMap<(i64, i64), i32>, shape_
     parent_lookup.get(&(shape_type, idx as i64)).copied().unwrap_or(-1)
 }
 
+/// The region a Halo CE JMS names when the tag gives it none to name: a
+/// structure BSP has no regions, and a collision model without any still
+/// needs one for its triangles' region index to point at.
+const CE_UNNAMED_REGION: &str = "unnamed";
+
 const SHAPE_TYPE_SPHERE: i64 = 0;
 const SHAPE_TYPE_PILL: i64 = 1;
 const SHAPE_TYPE_BOX: i64 = 2;
@@ -2558,6 +2568,23 @@ const SHAPE_TYPE_POLYHEDRON: i64 = 4;
 const SHAPE_TYPE_LIST: i64 = 14;
 /// Havok `hkpMoppBvTreeShape` — a compiled BV tree wrapping a list.
 const SHAPE_TYPE_MOPP: i64 = 15;
+
+/// A gen3 shape reference's `shape type`, resolved by option name, as the
+/// key the shape walks use. The keys stay the stored values because Halo 2's
+/// rigid bodies carry their shape reference in bytes the schema does not
+/// name, so its walk can only read the number. A type no walk reads
+/// (triangle, multi sphere) is `None`.
+fn shape_type_key(shape_reference: &TagStruct<'_>) -> Option<i64> {
+    Some(match shape_reference.read_enum_option("shape type")?.as_str() {
+        "sphere" => SHAPE_TYPE_SPHERE,
+        "pill" => SHAPE_TYPE_PILL,
+        "box" => SHAPE_TYPE_BOX,
+        "polyhedron" => SHAPE_TYPE_POLYHEDRON,
+        "list" => SHAPE_TYPE_LIST,
+        "mopp" => SHAPE_TYPE_MOPP,
+        _ => return None,
+    })
+}
 
 fn read_phmo_spheres(root: &TagStruct<'_>, parents: &std::collections::HashMap<(i64, i64), i32>) -> Vec<JmsSphere> {
     let Some(block) = root.field_path("spheres").and_then(|f| f.as_block()) else { return Vec::new(); };
@@ -3174,7 +3201,9 @@ fn marker_display_name(
 type BuiltMaterials = (Vec<JmsMaterial>, HashMap<(usize, usize), i32>, Vec<usize>);
 
 /// Region × permutation walker that builds:
-/// - the JMS material list (one per unique `(shader, perm-region)` cell)
+/// - the JMS material list (one per unique `(shader, perm-region)` cell);
+///   a mesh several cells share takes the first cell's label, and the
+///   later cells add no materials for it
 /// - a `(mesh_index, part_index) → jms_material_index` lookup
 /// - the mesh-emit order (only meshes referenced by some `(region, perm)`)
 fn build_materials(root: &TagStruct<'_>) -> Result<BuiltMaterials, JmsError> {
@@ -3204,9 +3233,13 @@ fn build_materials(root: &TagStruct<'_>) -> Result<BuiltMaterials, JmsError> {
             for mi_off in 0..mesh_count as usize {
                 let mi = mesh_idx as usize + mi_off;
                 if mi >= meshes.len() { continue; }
-                if !mesh_emit_order.contains(&mi) {
-                    mesh_emit_order.push(mi);
-                }
+                // A mesh several (region, permutation) cells share is emitted
+                // once, labelled with the first cell that names it, as the
+                // Halo 2 builder does with its sections: a later cell
+                // relabelling it would leave the first cell's materials in the
+                // file with no triangles.
+                if mesh_emit_order.contains(&mi) { continue; }
+                mesh_emit_order.push(mi);
                 let mesh = meshes.element(mi).unwrap();
                 let parts = match mesh.field("parts").and_then(|f| f.as_block()) {
                     Some(b) => b, None => continue,
@@ -3586,34 +3619,14 @@ fn read_vertex(v: &TagStruct<'_>, bounds: &CompressionBounds) -> JmsVertex {
 /// Read one Halo 2 `raw vertices[]` element into a JMS vertex. Positions
 /// and texcoords are already decompressed floats (the per-section
 /// compression bounds are vestigial), so no dequantization is applied.
-/// Node influences come from the `(NEW)` or `(OLD)` index arrays paired
-/// with `node weights`, selected by `use new node indices`; weights of
-/// zero are dropped. The caller overrides these for rigid sections.
+/// Node influences are left empty: they depend on the section, and the
+/// caller fills them through [`crate::render_model::H2SectionSkin`].
 pub(crate) fn read_h2_vertex(v: &TagStruct<'_>) -> JmsVertex {
     let position = v.read_point3d("position") * SCALE;
     // H2 declares the vertex normal as `real_vector_3d` (Halo 3 used
     // `real_point_3d`).
     let normal = v.read_vec3("normal");
     let uv = v.read_point2d("texcoord");
-    let use_new = v.read_int_any("use new node indices").unwrap_or(1) != 0;
-    let (idx_field, idx_elem) = if use_new {
-        ("node indices (NEW)", "node index (NEW)")
-    } else {
-        ("node indices (OLD)", "node index (OLD)")
-    };
-    let mut node_sets = Vec::with_capacity(4);
-    if let (Some(ia), Some(wa)) = (
-        v.field(idx_field).and_then(|f| f.as_array()),
-        v.field("node weights").and_then(|f| f.as_array()),
-    ) {
-        for k in 0..ia.len().min(wa.len()) {
-            let idx = ia.element(k).and_then(|e| e.read_int_any(idx_elem)).unwrap_or(-1) as i16;
-            let wt = wa.element(k).and_then(|e| e.read_real("node_weight")).unwrap_or(0.0);
-            if wt > 0.0 && idx >= 0 {
-                node_sets.push((idx, wt));
-            }
-        }
-    }
     // H2 raw vertices carry the engine's authored tangent-space basis.
     let read_basis = |name: &str| {
         let b = v.read_vec3(name);
@@ -3624,7 +3637,9 @@ pub(crate) fn read_h2_vertex(v: &TagStruct<'_>) -> JmsVertex {
         normal,
         tangent: read_basis("tangent"),
         binormal: read_basis("binormal"),
-        node_sets,
+        // Skinning needs the section (its node map and classification):
+        // [`crate::render_model::H2SectionSkin`] resolves it.
+        node_sets: Vec::new(),
         uvs: vec![crate::math::RealPoint2d { x: uv.x, y: 1.0 - uv.y }],
         color: None,
     }
@@ -3780,6 +3795,124 @@ mod tests {
         let markers = super::read_markers(&tag.root()).unwrap();
         assert!((markers[0].radius - 1.0 * super::SCALE).abs() < 1e-4, "{}", markers[0].radius);
         assert_eq!(markers[0].node_index, 255);
+    }
+
+    /// A mesh two permutations share is labelled with the first one, and the
+    /// second leaves no material behind with no triangles.
+    #[test]
+    fn a_shared_mesh_keeps_the_first_cells_label_and_leaves_no_orphan_material() {
+        use crate::fields::TagFieldData;
+        use crate::tag_writer::string_id;
+        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
+        {
+            let mut root = tag.root_mut();
+            let mut meshes = root.field_path_mut("render geometry/meshes").unwrap();
+            let mut meshes = meshes.as_block_mut().unwrap();
+            let m = meshes.add_element();
+            let mut mesh = meshes.element_mut(m).unwrap();
+            let mut parts = mesh.field_mut("parts").unwrap();
+            let mut parts = parts.as_block_mut().unwrap();
+            let p = parts.add_element();
+            parts.element_mut(p).unwrap().field_mut("render method index").unwrap().set(TagFieldData::ShortBlockIndex(-1)).unwrap();
+        }
+        {
+            let mut root = tag.root_mut();
+            let mut regions = root.field_mut("regions").unwrap();
+            let mut regions = regions.as_block_mut().unwrap();
+            let r = regions.add_element();
+            let mut region = regions.element_mut(r).unwrap();
+            region.field_mut("name").unwrap().set(string_id("body")).unwrap();
+            let mut perms = region.field_mut("permutations").unwrap();
+            let mut perms = perms.as_block_mut().unwrap();
+            for name in ["base", "damaged"] {
+                let p = perms.add_element();
+                let mut perm = perms.element_mut(p).unwrap();
+                perm.field_mut("name").unwrap().set(string_id(name)).unwrap();
+                perm.field_mut("mesh index").unwrap().set(TagFieldData::ShortInteger(0)).unwrap();
+                perm.field_mut("mesh count").unwrap().set(TagFieldData::ShortInteger(1)).unwrap();
+            }
+        }
+        let (materials, parts, order) = super::build_materials(&tag.root()).unwrap();
+        assert_eq!(order, vec![0]);
+        let labels: Vec<&str> = materials.iter().map(|m| m.material_name.as_str()).collect();
+        assert_eq!(materials.len(), 1, "{labels:?}");
+        assert!(labels[0].ends_with("base body"), "{labels:?}");
+        assert_eq!(parts.get(&(0, 0)), Some(&0));
+    }
+
+    /// A Halo CE collision model's JMS lists the tag's regions, and each
+    /// triangle names its node's region; a CE structure BSP's lists one
+    /// region for its triangles' 0 to name.
+    #[test]
+    fn halo_ce_collision_triangles_name_a_region_the_file_lists() {
+        use crate::fields::TagFieldData;
+        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("haloce_mcc/model_collision_geometry.json")).unwrap();
+        {
+            let mut root = tag.root_mut();
+            let mut regions = root.field_mut("regions").unwrap();
+            let mut regions = regions.as_block_mut().unwrap();
+            for name in ["body", "head"] {
+                let r = regions.add_element();
+                regions.element_mut(r).unwrap().field_mut("name").unwrap().set(TagFieldData::String(name.into())).unwrap();
+            }
+        }
+        {
+            let mut root = tag.root_mut();
+            let mut nodes = root.field_mut("nodes").unwrap();
+            let mut nodes = nodes.as_block_mut().unwrap();
+            let n = nodes.add_element();
+            let mut node = nodes.element_mut(n).unwrap();
+            node.field_mut("name").unwrap().set(TagFieldData::String("head".into())).unwrap();
+            node.field_mut("region").unwrap().set(TagFieldData::ShortBlockIndex(1)).unwrap();
+            node.field_mut("parent node").unwrap().set(TagFieldData::ShortBlockIndex(-1)).unwrap();
+            node.field_mut("next sibling node").unwrap().set(TagFieldData::ShortBlockIndex(-1)).unwrap();
+            node.field_mut("first child node").unwrap().set(TagFieldData::ShortBlockIndex(-1)).unwrap();
+            let mut bsps = node.field_mut("bsps").unwrap();
+            let mut bsps = bsps.as_block_mut().unwrap();
+            let b = bsps.add_element();
+            let mut bsp = bsps.element_mut(b).unwrap();
+            {
+                let mut surfaces = bsp.field_mut("surfaces").unwrap();
+                let mut surfaces = surfaces.as_block_mut().unwrap();
+                let s = surfaces.add_element();
+                let mut surface = surfaces.element_mut(s).unwrap();
+                surface.field_mut("first edge").unwrap().set(TagFieldData::LongInteger(0)).unwrap();
+                surface.field_mut("material").unwrap().set(TagFieldData::ShortInteger(-1)).unwrap();
+            }
+            {
+                // One triangle, its three edges all on surface 0's left.
+                let mut edges = bsp.field_mut("edges").unwrap();
+                let mut edges = edges.as_block_mut().unwrap();
+                for k in 0..3i32 {
+                    let e = edges.add_element();
+                    let mut edge = edges.element_mut(e).unwrap();
+                    for (field, value) in [
+                        ("start vertex", k),
+                        ("end vertex", (k + 1) % 3),
+                        ("forward edge", (k + 1) % 3),
+                        ("reverse edge", -1),
+                        ("left surface", 0),
+                        ("right surface", -1),
+                    ] {
+                        edge.field_mut(field).unwrap().set(TagFieldData::LongInteger(value)).unwrap();
+                    }
+                }
+            }
+            let mut vertices = bsp.field_mut("vertices").unwrap();
+            let mut vertices = vertices.as_block_mut().unwrap();
+            for x in [0.0f32, 1.0, 0.0] {
+                let v = vertices.add_element();
+                let point = TagFieldData::RealPoint3d(RealPoint3d { x, y: x, z: 0.0 });
+                vertices.element_mut(v).unwrap().field_mut("point").unwrap().set(point).unwrap();
+            }
+        }
+        let jms = JmsFile::from_model_collision_geometry(&tag).unwrap();
+        assert_eq!(jms.regions, ["body", "head"]);
+        assert_eq!(jms.triangles.iter().map(|t| t.region).collect::<Vec<_>>(), [1]);
+
+        let sbsp = crate::file::TagFile::new(crate::test_kits::definition("haloce_mcc/scenario_structure_bsp.json")).unwrap();
+        let collision = JmsFile::from_scenario_structure_bsp_ce_collision(&sbsp).unwrap();
+        assert_eq!(collision.regions, [super::CE_UNNAMED_REGION]);
     }
 
     /// A kit's tags folder from the environment variable `var` (a kit root,
@@ -4372,6 +4505,36 @@ mod campaign_evolved_physics_tests {
             spheres[0].translation,
             "0.5, 0.25",
         );
+    }
+
+    /// A polyhedron reached through a list a rigid body names takes that
+    /// body's node, with the shape types read by option name.
+    #[test]
+    fn a_shape_behind_a_list_takes_its_rigid_bodys_node() {
+        use crate::fields::TagFieldData;
+        use crate::tag_writer::try_set_option;
+        use crate::TagFile;
+        let mut tag = TagFile::new("../definitions/halo3_mcc/physics_model.json").expect("a physics_model");
+        for block in ["rigid bodies", "lists", "list shapes"] {
+            let mut root = tag.root_mut();
+            let mut field = root.field_path_mut(block).unwrap();
+            field.as_block_mut().unwrap().add_element();
+        }
+        {
+            let mut root = tag.root_mut();
+            root.field_path_mut("rigid bodies[0]/node").unwrap().set(TagFieldData::ShortBlockIndex(3)).unwrap();
+            root.field_path_mut("lists[0]/child shapes size").unwrap().set(TagFieldData::LongInteger(1)).unwrap();
+        }
+        for (path, kind) in [("rigid bodies[0]/shape reference", "list"), ("list shapes[0]/shape reference", "polyhedron")] {
+            let mut root = tag.root_mut();
+            let mut field = root.field_path_mut(path).unwrap();
+            let mut reference = field.as_struct_mut().unwrap();
+            assert!(try_set_option(&mut reference, "shape type", kind));
+            reference.field_mut("shape").unwrap().set(TagFieldData::CustomShortBlockIndex(0)).unwrap();
+        }
+        let lookup = super::build_phmo_parent_lookup(&tag.root());
+        assert_eq!(lookup.get(&(super::SHAPE_TYPE_POLYHEDRON, 0)), Some(&3));
+        assert_eq!(lookup.get(&(super::SHAPE_TYPE_LIST, 0)), Some(&3));
     }
 
     /// H2's Tool builds a box from half the JMS dimensions and takes no

@@ -933,10 +933,12 @@ fn set_shape_base(
 
 fn set_shape_reference(el: &mut crate::TagStructMut<'_>, ty: i16, index: i16) -> R<()> {
     with_struct(el, "shape reference", |r| {
-        try_set(r, "shape type", TagFieldData::ShortEnum { value: ty, name: None });
+        // Both are required: a reference left zeroed points the body or
+        // list at sphere 0, a wrong shape rather than a missing one.
+        set_required(r, "shape type", TagFieldData::ShortEnum { value: ty, name: None })?;
         // The schema types this as a *custom* short block index.
         if !try_set(r, "shape", TagFieldData::CustomShortBlockIndex(index)) {
-            try_set(r, "shape", TagFieldData::ShortBlockIndex(index));
+            set_required(r, "shape", TagFieldData::ShortBlockIndex(index))?;
         }
         Ok(())
     })

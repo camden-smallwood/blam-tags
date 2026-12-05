@@ -385,7 +385,7 @@ impl<'a> AnimationGroup<'a> {
 }
 
 /// Whether the flags field `field` has its `flag` option set, by name.
-fn flag_set(holder: &TagStruct<'_>, field: &str, flag: &str) -> bool {
+pub(crate) fn flag_set(holder: &TagStruct<'_>, field: &str, flag: &str) -> bool {
     holder
         .field(field)
         .and_then(|f| f.flag(flag))

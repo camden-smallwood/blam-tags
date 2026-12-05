@@ -1842,15 +1842,61 @@ fn derive_render_meshes_h2(tag: &TagFile) -> Result<Vec<RenderMesh>, RenderModel
 /// Decode one H2 `sections[i]` element into a [`RenderMesh`]. Returns an empty
 /// mesh (no vertices/parts) when the section carries no geometry, preserving the
 /// section↔mesh index alignment.
+/// How a Halo 2 section binds its vertices to the skeleton: the one rule
+/// the preview and the JMS exporter both resolve skinning by, so an exported
+/// JMS binds each vertex to the bones the preview shows.
+pub(crate) struct H2SectionSkin {
+    /// Worldspace (0) and rigid (1) sections draw every vertex on the
+    /// section's `rigid node`.
+    rigid: bool,
+    /// Already a global index (1,969 of the 1,975 mapped rigid sections in
+    /// halo2_mcc carry `node map == [rigid node]`).
+    rigid_node: Option<i16>,
+    /// Skinned vertex indices are LOCAL to the section; `node map` takes
+    /// them to skeleton nodes. Empty means the indices are already global.
+    node_map: Vec<i16>,
+}
+
+impl H2SectionSkin {
+    /// Read from an H2 `sections[i]` element.
+    pub(crate) fn read(section: &TagStruct<'_>) -> Self {
+        let rigid_node = section
+            .read_int_any("rigid node")
+            .map(|v| v as i16)
+            .filter(|&v| v >= 0);
+        let node_map: Vec<i16> = section
+            .field("section data")
+            .and_then(|f| f.as_block())
+            .and_then(|b| b.element(0))
+            .and_then(|e| e.field("node map").and_then(|f| f.as_block()))
+            .map(|b| {
+                (0..b.len())
+                    .filter_map(|k| b.element(k))
+                    .map(|e| e.read_int_any("node index").unwrap_or(-1) as i16)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { rigid: h2_section_is_rigid(section).unwrap_or(false), rigid_node, node_map }
+    }
+
+    /// One raw vertex's `(global node, weight)` influences, each usable
+    /// (a node, a positive weight); a vertex of a rigid section, or one with
+    /// no usable influence, is the rigid node at full weight.
+    pub(crate) fn influences(&self, v: &TagStruct<'_>) -> Vec<(i32, f32)> {
+        let rigid_node = self.rigid_node.unwrap_or(0) as i32;
+        if self.rigid {
+            return vec![(rigid_node, 1.0)];
+        }
+        let found: Vec<(i32, f32)> = h2_vertex_influences(v, &self.node_map)
+            .into_iter()
+            .filter(|&(node, weight)| node >= 0 && weight > 0.0)
+            .collect();
+        if found.is_empty() { vec![(rigid_node, 1.0)] } else { found }
+    }
+}
+
 fn read_h2_section(section: &TagStruct<'_>) -> RenderMesh {
-    let rigid_node = section
-        .read_int_any("rigid node")
-        .map(|v| v as i16)
-        .filter(|&v| v >= 0);
-    // Worldspace (0) and rigid (1) sections draw every vertex on the section's
-    // `rigid node`, which is already a global index (1,969 of the 1,975 mapped
-    // rigid sections in halo2_mcc carry `node map == [rigid node]`).
-    let rigid = h2_section_is_rigid(section).unwrap_or(false);
+    let skin = H2SectionSkin::read(section);
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut parts = Vec::new();
@@ -1859,19 +1905,6 @@ fn read_h2_section(section: &TagStruct<'_>) -> RenderMesh {
         .field("section data")
         .and_then(|f| f.as_block())
         .and_then(|b| b.element(0));
-    // Skinned vertex indices are LOCAL to the section; `node map` takes them
-    // to skeleton nodes. Empty means the indices are already global.
-    let node_map: Vec<i16> = section_data
-        .as_ref()
-        .and_then(|e| e.field("node map"))
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            (0..b.len())
-                .filter_map(|k| b.element(k))
-                .map(|e| e.read_int_any("node index").unwrap_or(-1) as i16)
-                .collect()
-        })
-        .unwrap_or_default();
     if let Some(sd) = section_data
         .as_ref()
         .and_then(|e| e.field("section").and_then(|f| f.as_struct()))
@@ -1881,12 +1914,8 @@ fn read_h2_section(section: &TagStruct<'_>) -> RenderMesh {
             for k in 0..raw.len() {
                 let raw_vertex = raw.element(k).unwrap();
                 let mut vertex = read_h2_render_vertex(&raw_vertex);
-                let rigid_node = rigid_node.unwrap_or(0) as i32;
-                (vertex.node_indices, vertex.node_weights) = if rigid {
-                    pack_node_influences([(rigid_node, 1.0)], 0)
-                } else {
-                    pack_node_influences(h2_vertex_influences(&raw_vertex, &node_map), rigid_node)
-                };
+                (vertex.node_indices, vertex.node_weights) =
+                    pack_node_influences(skin.influences(&raw_vertex), 0);
                 vertices.push(vertex);
             }
         }
@@ -1929,7 +1958,7 @@ fn read_h2_section(section: &TagStruct<'_>) -> RenderMesh {
         vertices,
         indices,
         parts,
-        rigid_node_index: rigid_node,
+        rigid_node_index: skin.rigid_node,
         water_data: None,
         prt_vertex_type: Enum::default(),
         has_prt_vertex_stream: false,
@@ -3580,6 +3609,62 @@ mod tests {
     use super::*;
     use crate::math::{RealOrientation, RealPoint3d, RealQuaternion};
 
+    /// The Halo 2 skinning rule the preview and the JMS exporter share:
+    /// tool's adjusted compound node wins, through the node map, and a rigid
+    /// section's rigid node is global, not remapped.
+    #[test]
+    fn a_halo2_section_skins_by_the_compound_node_and_a_rigid_one_by_its_global_node() {
+        use crate::fields::TagFieldData;
+        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("halo2_mcc/render_model.json")).unwrap();
+        let classify = |tag: &mut crate::file::TagFile, class: &str| {
+            let mut root = tag.root_mut();
+            let mut sections = root.field_mut("sections").unwrap();
+            let mut sections = sections.as_block_mut().unwrap();
+            let mut section = sections.element_mut(0).unwrap();
+            assert!(crate::tag_writer::try_set_option(&mut section, "global_geometry_classification_enum_definition", class));
+        };
+        {
+            let mut root = tag.root_mut();
+            let mut sections = root.field_mut("sections").unwrap();
+            let mut sections = sections.as_block_mut().unwrap();
+            let s = sections.add_element();
+            let mut section = sections.element_mut(s).unwrap();
+            section.field_mut("rigid node").unwrap().set(TagFieldData::ShortBlockIndex(5)).unwrap();
+            let mut data = section.field_mut("section data").unwrap();
+            let mut data = data.as_block_mut().unwrap();
+            let d = data.add_element();
+            let mut data = data.element_mut(d).unwrap();
+            {
+                let mut map = data.field_mut("node map").unwrap();
+                let mut map = map.as_block_mut().unwrap();
+                for node in [7i8, 8, 9] {
+                    let m = map.add_element();
+                    map.element_mut(m).unwrap().field_mut("node index").unwrap().set(TagFieldData::CharInteger(node)).unwrap();
+                }
+            }
+            let mut geometry = data.field_mut("section").unwrap();
+            let mut geometry = geometry.as_struct_mut().unwrap();
+            let mut raw = geometry.field_mut("raw vertices").unwrap();
+            let mut raw = raw.as_block_mut().unwrap();
+            let v = raw.add_element();
+            raw.element_mut(v).unwrap().field_mut("adjusted compound node index").unwrap().set(TagFieldData::LongInteger(2)).unwrap();
+        }
+        let influences = |tag: &crate::file::TagFile| {
+            let root = tag.root();
+            let section = root.field_path("sections").and_then(|f| f.as_block()).and_then(|b| b.element(0)).unwrap();
+            let vertex = section
+                .field_path("section data[0]/section/raw vertices")
+                .and_then(|f| f.as_block())
+                .and_then(|b| b.element(0))
+                .unwrap();
+            H2SectionSkin::read(&section).influences(&vertex)
+        };
+        classify(&mut tag, "skinned");
+        assert_eq!(influences(&tag), vec![(9, 1.0)]);
+        classify(&mut tag, "rigid");
+        assert_eq!(influences(&tag), vec![(5, 1.0)]);
+    }
+
     /// Five influences keep the heaviest four renormalized; a zero weight
     /// or a negative node takes no slot.
     #[test]
@@ -3797,25 +3882,16 @@ mod tests {
     /// permutations, and no variant could look different from any other. 33
     /// regions across the kit collapsed that way.
     ///
-    /// Ignored by default — it needs a loose Halo 2 tag tree.
-    ///
-    /// Run with:
-    ///   H2_TAGS=~/Halo/halo2_mcc/tags H2_DEFS=<definitions>/halo2_mcc \
-    ///     cargo test halo2_permutation -- --ignored
+    /// Needs the Halo 2 kit: set `BLAM_TEST_H2EK` to its root, as every other
+    /// Halo 2 kit test reads it; the schema is the in-repo one.
     #[test]
-    #[ignore = "requires a loose Halo 2 tag tree; set H2_TAGS and H2_DEFS"]
     fn halo2_permutation_draws_the_section_its_own_lod_slots_name() {
-        let (Ok(tags), Ok(defs)) = (std::env::var("H2_TAGS"), std::env::var("H2_DEFS")) else {
-            eprintln!("skipping: set H2_TAGS and H2_DEFS");
-            return;
-        };
-        let path = std::path::PathBuf::from(tags)
-            .join("objects/weapons/fixed/h_turret_mp/h_turret_mp.render_model");
+        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_H2EK") else { return };
+        let path = tags.join("objects/weapons/fixed/h_turret_mp/h_turret_mp.render_model");
         let bytes = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let layout =
-            crate::TagLayout::from_json(std::path::PathBuf::from(defs).join("render_model.json"))
-                .expect("render_model layout");
+        let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/render_model.json"))
+            .expect("render_model layout");
         let tag = crate::classic::read_classic_tag_file(&bytes, layout).expect("decode h_turret_mp");
 
         let model = RenderModel::from_tag(&tag).expect("read model");
