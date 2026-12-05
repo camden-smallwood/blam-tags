@@ -19,6 +19,18 @@ pub fn kit_tags(var: &str) -> Option<PathBuf> {
     Some(if root.join("tags").is_dir() { root.join("tags") } else { root })
 }
 
+/// The in-repo `definitions` submodule, found from the crate rather than the
+/// working directory, so a test run from another folder (an IDE, a workspace
+/// root) reads the same schemas.
+pub fn definitions_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("definitions")
+}
+
+/// One file under [`definitions_root`], such as `halo3_mcc/biped.json`.
+pub fn definition(relative: &str) -> PathBuf {
+    definitions_root().join(relative)
+}
+
 /// A scratch folder under the system temp folder, removed when dropped, so a
 /// test that fails partway does not leave its files behind.
 pub struct TempDir(PathBuf);
@@ -60,7 +72,14 @@ impl Drop for TempDir {
 
 #[cfg(test)]
 mod tests {
-    use super::TempDir;
+    use super::{TempDir, definition, definitions_root};
+
+    #[test]
+    fn the_definitions_are_found_from_the_crate_not_the_working_directory() {
+        let root = definitions_root();
+        assert!(root.is_absolute(), "{} depends on the working directory", root.display());
+        assert!(definition("halo3_mcc/_meta.json").is_file(), "no definitions under {}", root.display());
+    }
 
     #[test]
     fn a_temp_dir_is_removed_even_when_its_test_panics() {

@@ -1070,34 +1070,60 @@ impl TagLayout {
     /// Write the layout body (everything after the 24-byte payload
     /// header). Private — [`TagLayout::write`] owns the outer chunk
     /// wrapping. Uses `self.version` to drive the conditional shape.
+    /// The header the tables actually describe: every count read off its
+    /// table, only the root block index kept from [`Self::header`]. Writing
+    /// this rather than the stored header means an edit to a table that
+    /// forgets the count still writes a `blay` the reader accepts.
+    pub fn counted_header(&self) -> TagLayoutHeader {
+        let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
+        TagLayoutHeader {
+            tag_group_block_index: self.header.tag_group_block_index,
+            string_data_size: count(self.string_data.len()),
+            string_offset_count: count(self.string_offsets.len()),
+            string_list_count: count(self.string_lists.len()),
+            custom_block_index_search_names_count: count(self.custom_block_index_search_names_offsets.len()),
+            data_definition_name_count: count(self.data_definition_name_offsets.len()),
+            array_layout_count: count(self.array_layouts.len()),
+            field_type_count: count(self.field_types.len()),
+            field_count: count(self.fields.len()),
+            // A v1 record is one struct and one block together.
+            aggregate_layout_count: if self.version == 1 { count(self.block_layouts.len()) } else { 0 },
+            struct_layout_count: count(self.struct_layouts.len()),
+            block_layout_count: count(self.block_layouts.len()),
+            resource_layout_count: count(self.resource_layouts.len()),
+            interop_layout_count: count(self.interop_layouts.len()),
+        }
+    }
+
     fn write_body<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
         let block_layout_version = self.version;
+        let header = self.counted_header();
 
         //============================================================
         // Layout header
         //============================================================
 
         if matches!(block_layout_version, 2..=4) {
-            writer.write_all(&self.header.tag_group_block_index.to_le_bytes())?;
+            writer.write_all(&header.tag_group_block_index.to_le_bytes())?;
         }
-        writer.write_all(&self.header.string_data_size.to_le_bytes())?;
-        writer.write_all(&self.header.string_offset_count.to_le_bytes())?;
-        writer.write_all(&self.header.string_list_count.to_le_bytes())?;
-        writer.write_all(&self.header.custom_block_index_search_names_count.to_le_bytes())?;
-        writer.write_all(&self.header.data_definition_name_count.to_le_bytes())?;
-        writer.write_all(&self.header.array_layout_count.to_le_bytes())?;
-        writer.write_all(&self.header.field_type_count.to_le_bytes())?;
-        writer.write_all(&self.header.field_count.to_le_bytes())?;
+        writer.write_all(&header.string_data_size.to_le_bytes())?;
+        writer.write_all(&header.string_offset_count.to_le_bytes())?;
+        writer.write_all(&header.string_list_count.to_le_bytes())?;
+        writer.write_all(&header.custom_block_index_search_names_count.to_le_bytes())?;
+        writer.write_all(&header.data_definition_name_count.to_le_bytes())?;
+        writer.write_all(&header.array_layout_count.to_le_bytes())?;
+        writer.write_all(&header.field_type_count.to_le_bytes())?;
+        writer.write_all(&header.field_count.to_le_bytes())?;
         if block_layout_version == 1 {
-            writer.write_all(&self.header.aggregate_layout_count.to_le_bytes())?;
+            writer.write_all(&header.aggregate_layout_count.to_le_bytes())?;
         }
         if matches!(block_layout_version, 2..=4) {
-            writer.write_all(&self.header.struct_layout_count.to_le_bytes())?;
-            writer.write_all(&self.header.block_layout_count.to_le_bytes())?;
-            writer.write_all(&self.header.resource_layout_count.to_le_bytes())?;
+            writer.write_all(&header.struct_layout_count.to_le_bytes())?;
+            writer.write_all(&header.block_layout_count.to_le_bytes())?;
+            writer.write_all(&header.resource_layout_count.to_le_bytes())?;
         }
         if matches!(block_layout_version, 3 | 4) {
-            writer.write_all(&self.header.interop_layout_count.to_le_bytes())?;
+            writer.write_all(&header.interop_layout_count.to_le_bytes())?;
         }
 
         //============================================================
@@ -1399,12 +1425,28 @@ impl TagLayout {
 mod tests {
     use super::*;
 
+    /// A table edited without its header count still writes a layout the
+    /// reader accepts: the counts written come from the tables.
+    #[test]
+    fn a_stale_header_count_does_not_reach_the_written_layout() {
+        let mut layout = TagLayout::from_json(crate::test_kits::definition("halo3_mcc/biped.json")).expect("H3 biped layout");
+        let fields = layout.fields.len();
+        layout.header.field_count = 0;
+        layout.header.string_offset_count += 7;
+        let mut bytes = Vec::new();
+        layout.write(&mut bytes).expect("write");
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
+        let read = TagLayout::read(&mut reader, Endian::Le).expect("the written layout reads back");
+        assert_eq!(read.fields.len(), fields);
+        assert_eq!(read.header.field_count as usize, fields);
+    }
+
     /// A `custom` field's width is its definition slot, as struct sizing
     /// reads it, not its type's 0: the value API decoded a `tmpl` hole as
     /// zero bytes and refused any value for it.
     #[test]
     fn a_custom_fields_width_is_its_definition_not_its_types() {
-        let layout = TagLayout::from_json("../definitions/halo3_mcc/biped.json").expect("H3 biped layout");
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo3_mcc/biped.json")).expect("H3 biped layout");
         let index = layout
             .fields
             .iter()

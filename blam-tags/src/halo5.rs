@@ -25,6 +25,10 @@ enum BindingKind {
     Data(usize),
     Reference(Option<(u32, String)>),
     StringId(String),
+    /// A pageable resource, with the native inline handle it was read with.
+    /// Its payload lives behind native relocations this save cannot rebuild,
+    /// so the field must come back exactly as it was read.
+    Resource(Vec<u8>),
 }
 /// One read of a native tag against its layout: the layout, and which native blocks a
 /// layout block has taken so far (each may be taken once).
@@ -125,24 +129,30 @@ impl NativeTag {
                 address: 0,
             });
         }
-        let section_one_size = blocks
-            .iter()
-            .filter(|b| b.section == 1)
-            .try_fold(0usize, |n, b| {
-                n.checked_add(b.size).context("section size overflow")
-            })?;
+        // The resource section starts where the header's data-section size
+        // says the data section ends, not where its blocks' sizes add up to:
+        // padding between or after the data blocks would otherwise move every
+        // resource block's address short of its bytes.
+        let data_start = header_size;
+        let resource_start = header_size
+            .checked_add(data_size)
+            .context("section address overflow")?;
         for block in &mut blocks {
-            let base = match block.section {
-                0 => 0,
-                1 => header_size,
-                _ => header_size
-                    .checked_add(section_one_size)
-                    .context("section address overflow")?,
+            let (base, section_size) = match block.section {
+                0 => (0, bytes.len()),
+                1 => (data_start, data_size),
+                _ => (resource_start, resource_size),
             };
             block.address = base
                 .checked_add(block.offset)
                 .context("block address overflow")?;
             range(block.address, block.size, bytes.len())?;
+            // A block must also lie within its own section.
+            ensure!(
+                block.offset.checked_add(block.size).is_some_and(|end| end <= section_size),
+                "a section {} data block ends past its section",
+                block.section
+            );
         }
         cursor = db_end;
         let st_end = table_end(cursor, st_count, 32, header_size)?;
@@ -519,6 +529,12 @@ impl NativeTag {
                         TagSubChunkContent::OldStringId(text.into_bytes())
                     })
                 }
+                // Decoded with no sub-chunk: the payload is not walked, only
+                // the handle remembered, so the save can tell an edit apart.
+                TagFieldType::PageableResource => {
+                    binding.kind = BindingKind::Resource(raw[range(off, size, raw.len())?].to_vec());
+                    None
+                }
                 _ => None,
             };
             if !matches!(f.field_type, TagFieldType::Struct | TagFieldType::Array) {
@@ -584,6 +600,18 @@ impl NativeTag {
                         ensure!(
                             text == *original,
                             "Halo 5 string-id changes require rebuilding the string table"
+                        );
+                    }
+                    BindingKind::Resource(original) => {
+                        // `init_resource`, `clear_resource` and
+                        // `copy_resource_from` add a sub-chunk, and a copy also
+                        // overwrites the inline handle; neither reaches the
+                        // native payload, so either would be dropped silently.
+                        let off = f.definition().offset() as usize;
+                        let inline = &value.raw()[range(off, original.len(), value.raw().len())?];
+                        ensure!(
+                            f.as_resource().is_none() && inline == original.as_slice(),
+                            "Halo 5 resource edits require rebuilding native relocations"
                         );
                     }
                     BindingKind::Raw => {
@@ -873,6 +901,133 @@ mod tests {
         }
         (bytes, layout, meta.tag)
     }
+    /// A resource-section block sits after the whole data section the header
+    /// declares, padding included, not after the sum of the data blocks.
+    #[test]
+    fn a_resource_block_is_found_past_a_padded_data_section() {
+        let (layout, meta) =
+            TagLayout::from_json_with_meta(definitions().join("bitmap.json")).unwrap();
+        let root = &layout.struct_layouts[layout.block_layouts
+            [layout.header.tag_group_block_index as usize]
+            .struct_index as usize];
+        let data_offset = layout.fields[root.first_field_index as usize..]
+            .iter()
+            .take_while(|f| f.field_type != TagFieldType::Terminator)
+            .find(|f| f.field_type == TagFieldType::Data)
+            .map(|f| f.offset as usize)
+            .expect("bitmap's root has a data field");
+        const PADDING: usize = 8;
+        let header = 80 + 16 * 2 + 32 + 20;
+        let data_size = root.size + PADDING;
+        let mut bytes = vec![0u8; header + data_size + 8];
+        fn put(bytes: &mut [u8], at: usize, value: u32) {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes())
+        }
+        put(&mut bytes, 0, u32::from_le_bytes(*b"ucsh"));
+        put(&mut bytes, 4, 27);
+        put(&mut bytes, 32, 2);
+        put(&mut bytes, 36, 1);
+        put(&mut bytes, 40, 1);
+        put(&mut bytes, 60, header as u32);
+        put(&mut bytes, 64, data_size as u32);
+        put(&mut bytes, 68, 8);
+        // The root in the data section, the payload alone in the resource one.
+        put(&mut bytes, 80, root.size as u32);
+        bytes[86] = 1;
+        put(&mut bytes, 96, 8);
+        bytes[102] = 2;
+        let structures = 80 + 16 * 2;
+        bytes[structures..structures + 16].copy_from_slice(&root.guid);
+        put(&mut bytes, structures + 24, u32::MAX);
+        let relocation = structures + 32;
+        put(&mut bytes, relocation + 8, 1);
+        put(&mut bytes, relocation + 12, 0);
+        put(&mut bytes, relocation + 16, data_offset as u32);
+        put(&mut bytes, header + data_offset + 24, 8);
+        bytes[header + data_size..].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let tag = read_halo5_tag_file(&bytes, layout, meta.tag).unwrap();
+        let payload = tag
+            .root()
+            .fields()
+            .find(|field| field.field_type() == TagFieldType::Data)
+            .and_then(|field| field.as_data().map(<[u8]>::to_vec));
+        assert_eq!(payload.as_deref(), Some(&[1u8, 2, 3, 4, 5, 6, 7, 8][..]));
+    }
+
+    /// A Halo 5 bitmap with one element in `bitmaps`, whose
+    /// `bitmap resource handle` is read with no payload walked.
+    fn bitmap_with_one_image() -> (Vec<u8>, TagLayout, u32) {
+        let (layout, meta) =
+            TagLayout::from_json_with_meta(definitions().join("bitmap.json")).unwrap();
+        let root = &layout.struct_layouts[layout.block_layouts
+            [layout.header.tag_group_block_index as usize]
+            .struct_index as usize];
+        let field = layout.fields[root.first_field_index as usize..]
+            .iter()
+            .take_while(|f| f.field_type != TagFieldType::Terminator)
+            .find(|f| {
+                f.field_type == TagFieldType::Block
+                    && crate::clean_field_name(layout.get_string(f.name_offset).unwrap_or("")) == "bitmaps"
+            })
+            .expect("bitmap's root has a bitmaps block");
+        let offset = field.offset as usize;
+        let element = layout.struct_layouts
+            [layout.block_layouts[field.definition as usize].struct_index as usize]
+            .size;
+        let sizes = [root.size, element];
+        let header = 80 + 16 * sizes.len() + 32 * 2;
+        let mut bytes = vec![0u8; header + sizes.iter().sum::<usize>()];
+        fn put(bytes: &mut [u8], at: usize, value: u32) {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes())
+        }
+        put(&mut bytes, 0, u32::from_le_bytes(*b"ucsh"));
+        put(&mut bytes, 4, 27);
+        put(&mut bytes, 32, sizes.len() as u32);
+        put(&mut bytes, 36, 2);
+        put(&mut bytes, 60, header as u32);
+        put(&mut bytes, 64, sizes.iter().sum::<usize>() as u32);
+        let mut section_offset = 0;
+        for (i, size) in sizes.iter().enumerate() {
+            put(&mut bytes, 80 + 16 * i, *size as u32);
+            bytes[80 + 16 * i + 6] = 1;
+            bytes[80 + 16 * i + 8..80 + 16 * i + 16]
+                .copy_from_slice(&(section_offset as u64).to_le_bytes());
+            section_offset += size;
+        }
+        let structures = 80 + 16 * sizes.len();
+        bytes[structures..structures + 16].copy_from_slice(&root.guid);
+        put(&mut bytes, structures + 24, u32::MAX);
+        let at = structures + 32;
+        bytes[at + 16] = 1;
+        put(&mut bytes, at + 20, 1);
+        put(&mut bytes, at + 28, offset as u32);
+        put(&mut bytes, header + offset + 16, 1);
+        (bytes, layout, meta.tag)
+    }
+
+    /// A pageable resource added to a Halo 5 tag has nowhere to go in the
+    /// native file, so the save refuses it rather than writing the tag
+    /// without it; an untouched one still round-trips.
+    #[test]
+    fn a_halo5_resource_edit_is_refused_on_save() {
+        let (bytes, layout, group) = bitmap_with_one_image();
+        let mut tag = read_halo5_tag_file(&bytes, layout, group).unwrap();
+        assert_eq!(tag.write_to_bytes().unwrap(), bytes, "an untouched resource round-trips");
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut("bitmaps").expect("bitmaps");
+            let mut block = field.as_block_mut().expect("a block");
+            let mut element = block.element_mut(0).expect("one image");
+            let mut handle = element.field_mut("bitmap resource handle").expect("the resource");
+            handle.init_resource().expect("a resource can be created in memory");
+        }
+        let Err(error) = tag.write_to_bytes() else {
+            panic!("a Halo 5 resource edit was written without its payload");
+        };
+        assert!(error.to_string().contains("resource"), "{error}");
+    }
+
     #[test]
     fn a_native_data_block_is_read_by_one_data_field() {
         let (bytes, layout, group) = two_root_data_fields(false);

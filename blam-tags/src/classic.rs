@@ -1429,12 +1429,6 @@ fn encode_block(layout: &TagLayout, block: &TagBlockData, engine: ClassicEngine,
     // the Halo 2 header's authoritative size is honoured even when the
     // synthesized layout size disagrees.
     let sz = block.raw_data.len().checked_div(elem_count).unwrap_or(0);
-    let mut raw = block.raw_data.clone();
-    if sz > 0 {
-        for (i, elem) in block.elements.iter().enumerate() {
-            sync_fixed_counts_element(layout, &mut raw[i * sz..(i + 1) * sz], elem, engine, block.endian);
-        }
-    }
     // Halo 2: re-emit the block header, re-syncing the count from the live
     // element count. The modern 16-byte header stores count as an LE i32
     // at offset 8; the legacy 12-byte (`ambl`) header stores it as an LE
@@ -1453,7 +1447,16 @@ fn encode_block(layout: &TagLayout, block: &TagBlockData, engine: ClassicEngine,
     } else if let Some(hdr) = canonical_h2_block_header(layout, block, elem_count, sz, engine) {
         out.extend_from_slice(&hdr);
     }
-    out.extend_from_slice(&raw);
+    // The body goes straight into `out` and its counts are synced there, not
+    // in a copy first: a sound tag's body runs to megabytes.
+    let start = out.len();
+    out.extend_from_slice(&block.raw_data);
+    if sz > 0 {
+        let raw = &mut out[start..];
+        for (i, elem) in block.elements.iter().enumerate() {
+            sync_fixed_counts_element(layout, &mut raw[i * sz..(i + 1) * sz], elem, engine, block.endian);
+        }
+    }
     for elem in &block.elements {
         encode_struct_trailing(layout, elem, engine, out);
     }
@@ -1534,7 +1537,7 @@ mod tests {
     /// a tag with no root struct, which `TagFile::root()` would panic on.
     #[test]
     fn an_empty_halo_2_root_block_is_refused() {
-        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/sound_mix.json")
+        let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/sound_mix.json"))
             .expect("H2 sound_mix layout");
         let mut bytes = vec![0u8; 64];
         bytes[36..40].copy_from_slice(b"xim!"); // `!mix`, stored reversed
@@ -1573,22 +1576,20 @@ mod tests {
     /// Ignored by default — it needs a loose Halo 2 tag tree.
     ///
     /// Run with:
-    ///   H2_TAGS=~/Halo/halo2_mcc/tags H2_DEFS=<definitions>/halo2_mcc \
+    ///   BLAM_TEST_H2EK=~/Halo/halo2_mcc \
     ///     cargo test legacy_string_tag -- --ignored
     /// A property's `mapping_function` is stored at the version its own header
     /// names: on these tags the older 32 bytes, where the layout allows 12.
     /// Everything after the first property has to be found past that, and
     /// writing to one must not reach into the next.
     ///
-    /// Run with `H2_TAGS` and `H2_DEFS`, as above.
+    /// Run with `BLAM_TEST_H2EK` naming the Halo 2 kit, as above.
     #[test]
-    #[ignore = "requires a loose Halo 2 tag tree; set H2_TAGS and H2_DEFS"]
+    #[ignore = "requires the Halo 2 editing kit; set BLAM_TEST_H2EK to its root"]
     fn an_inline_struct_of_an_older_version_moves_what_follows_it() {
-        let (Ok(tags), Ok(defs)) = (std::env::var("H2_TAGS"), std::env::var("H2_DEFS")) else {
-            eprintln!("skipping: set H2_TAGS and H2_DEFS");
-            return;
-        };
-        let definition = std::path::PathBuf::from(defs).join("particle.json");
+        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_H2EK") else { return };
+        let defs = crate::test_kits::definition("halo2_mcc");
+        let definition = defs.join("particle.json");
         let mut files = Vec::new();
         let mut folders = vec![std::path::PathBuf::from(&tags)];
         while let Some(folder) = folders.pop() {
@@ -1641,13 +1642,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a loose Halo 2 tag tree; set H2_TAGS and H2_DEFS"]
+    #[ignore = "requires the Halo 2 editing kit; set BLAM_TEST_H2EK to its root"]
     fn legacy_string_tag_reads_its_names_and_the_fields_after_them() {
-        let (Ok(tags), Ok(defs)) = (std::env::var("H2_TAGS"), std::env::var("H2_DEFS")) else {
-            eprintln!("skipping: set H2_TAGS and H2_DEFS");
-            return;
-        };
-        let path = std::path::PathBuf::from(tags)
+        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_H2EK") else { return };
+        let defs = crate::test_kits::definition("halo2_mcc");
+        let path = tags
             .join("objects/vehicles/banshee/banshee.render_model");
         let bytes = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -1655,7 +1654,7 @@ mod tests {
         assert_eq!(&bytes[60..64], b"BMAL", "banshee is supposed to be a LAMB tag");
 
         let layout = crate::TagLayout::from_json(
-            std::path::PathBuf::from(defs).join("render_model.json"),
+            defs.join("render_model.json"),
         )
         .expect("render_model layout");
         let tag = super::read_classic_tag_file(&bytes, layout).expect("decode banshee");
@@ -1709,18 +1708,16 @@ mod tests {
     /// sub-chunk for its 32-byte inline names, so saving it does not stamp a
     /// zero length over the name's third and fourth characters.
     ///
-    /// Run with `H2_TAGS` and `H2_DEFS`, as above.
+    /// Run with `BLAM_TEST_H2EK` naming the Halo 2 kit, as above.
     #[test]
-    #[ignore = "requires a loose Halo 2 tag tree; set H2_TAGS and H2_DEFS"]
+    #[ignore = "requires the Halo 2 editing kit; set BLAM_TEST_H2EK to its root"]
     fn a_node_added_to_a_legacy_string_tag_keeps_its_whole_name_on_save() {
-        let (Ok(tags), Ok(defs)) = (std::env::var("H2_TAGS"), std::env::var("H2_DEFS")) else {
-            eprintln!("skipping: set H2_TAGS and H2_DEFS");
-            return;
-        };
-        let path = std::path::PathBuf::from(tags).join("objects/vehicles/banshee/banshee.render_model");
+        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_H2EK") else { return };
+        let defs = crate::test_kits::definition("halo2_mcc");
+        let path = tags.join("objects/vehicles/banshee/banshee.render_model");
         let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         assert_eq!(&bytes[60..64], b"BMAL", "banshee is supposed to be a LAMB tag");
-        let definition = std::path::PathBuf::from(defs).join("render_model.json");
+        let definition = defs.join("render_model.json");
         let mut tag = super::read_classic_tag_file(&bytes, crate::TagLayout::from_json(&definition).unwrap()).unwrap();
         let added = {
             let mut root = tag.root_mut();
@@ -1745,7 +1742,7 @@ mod tests {
     /// exactly one root element long, and it reads back to the same bytes.
     #[test]
     fn a_new_halo_ce_tag_has_tool_s_header_and_reads_back() {
-        let path = "../definitions/haloce_mcc/scenery.json";
+        let path = &crate::test_kits::definition("haloce_mcc/scenery.json");
         let tag = crate::TagFile::new_classic(path, super::ClassicEngine::HaloCe).expect("new scenery");
         let bytes = tag.write_to_bytes().unwrap();
         let root_size = crate::TagLayout::from_json(path)
@@ -1772,7 +1769,7 @@ mod tests {
     /// the version of the newest variant), and reads back to the same bytes.
     #[test]
     fn a_new_halo_2_tag_has_a_root_block_header_and_reads_back() {
-        let path = "../definitions/halo2_mcc/weapon.json";
+        let path = &crate::test_kits::definition("halo2_mcc/weapon.json");
         let tag = crate::TagFile::new_classic(path, super::ClassicEngine::Halo2V4).expect("new weapon");
         assert_eq!(tag.header.group_version, 2);
         let bytes = tag.write_to_bytes().unwrap();
@@ -1805,7 +1802,7 @@ mod tests {
     /// were affected).
     #[test]
     fn a_halo_2_block_that_gains_elements_is_written_with_a_header() {
-        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/color_table.json")
+        let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/color_table.json"))
             .expect("H2 color_table layout");
         // The premise: nothing in this layout looks like Halo 2.
         assert!(layout.struct_tags.iter().all(|tag| *tag == 0));
@@ -1856,7 +1853,7 @@ mod tests {
     /// the tag writes back byte for byte.
     #[test]
     fn a_halo_2_reference_with_no_type_but_a_path_reads_its_path() {
-        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/particle_physics.json")
+        let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/particle_physics.json"))
             .expect("H2 particle_physics layout");
         let path = b"effects\\fire";
         let mut bytes = vec![0u8; 64];
@@ -1895,7 +1892,7 @@ mod tests {
     /// a header.
     #[test]
     fn an_empty_halo_2_block_behind_a_nonzero_count_word_round_trips() {
-        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/particle_physics.json")
+        let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/particle_physics.json"))
             .expect("H2 particle_physics layout");
         let mut bytes = vec![0u8; 64];
         bytes[36..40].copy_from_slice(b"vomp");
@@ -1928,7 +1925,7 @@ mod tests {
     /// agree and the fields after it still read where they are.
     #[test]
     fn a_none_reference_with_an_unreadable_path_is_written_as_null() {
-        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/particle_physics.json")
+        let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/particle_physics.json"))
             .expect("H2 particle_physics layout");
         let mut bytes = vec![0u8; 64];
         bytes[36..40].copy_from_slice(b"vomp");
@@ -1953,7 +1950,7 @@ mod tests {
             }))
             .expect("set the reference");
         let written = tag.write_to_bytes().expect("write");
-        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/particle_physics.json").unwrap();
+        let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/particle_physics.json")).unwrap();
         let read = super::read_classic_tag_file(&written, layout).expect("read back");
         assert_eq!(read.root().read_int_any("flags"), Some(5));
         let template = read.root().field("template").and_then(|field| field.value());
@@ -1970,7 +1967,7 @@ mod tests {
     #[test]
     fn a_block_that_gains_elements_gets_its_engine_s_header() {
         use super::{ClassicEngine, Cursor, Endian, TagBlockData, encode_block, read_h2_block_header};
-        let layout = crate::TagLayout::from_json("../definitions/halo2_mcc/model.json").unwrap();
+        let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/model.json")).unwrap();
         let block_index = layout
             .block_layouts
             .iter()
@@ -2002,7 +1999,7 @@ mod tests {
     #[test]
     fn a_legacy_halo_2_form_is_refused() {
         for engine in [super::ClassicEngine::Halo2V1, super::ClassicEngine::Halo2V2, super::ClassicEngine::Halo2V3] {
-            let result = crate::TagFile::new_classic("../definitions/halo2_mcc/weapon.json", engine);
+            let result = crate::TagFile::new_classic(crate::test_kits::definition("halo2_mcc/weapon.json"), engine);
             assert!(matches!(result, Err(super::NewClassicTagError::LegacyEngine(e)) if e == engine));
         }
     }

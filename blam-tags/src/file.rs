@@ -1029,7 +1029,7 @@ mod new_tag_generation {
     use super::TagFile;
 
     fn generation(game: &str) -> (i32, i32, u32) {
-        let tag = TagFile::new(format!("../definitions/{game}/collision_model.json"))
+        let tag = TagFile::new(crate::test_kits::definitions_root().join(format!("{game}/collision_model.json")))
             .unwrap_or_else(|error| panic!("{game}: {error}"));
         (tag.header.build_version, tag.header.build_number, tag.header.version)
     }
@@ -1052,7 +1052,7 @@ mod unsaveable {
     use crate::io::Endian;
 
     fn new_tag() -> TagFile {
-        TagFile::new("../definitions/halo3_mcc/collision_model.json").expect("a new Halo 3 tag")
+        TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json")).expect("a new Halo 3 tag")
     }
 
     #[test]
@@ -1089,7 +1089,7 @@ mod big_endian_write {
     /// refused instead.
     #[test]
     fn a_big_endian_mcc_tag_is_refused_rather_than_written_mixed() {
-        let mut tag = TagFile::new("../definitions/halo3_mcc/collision_model.json")
+        let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json"))
             .expect("a new Halo 3 tag");
         assert!(tag.write_to_bytes().is_ok(), "a little-endian tag writes");
         tag.endian = Endian::Be;
@@ -1108,7 +1108,7 @@ mod big_endian_write {
     /// refusal left a 0-byte file where the tag had been.
     #[test]
     fn a_refused_encode_leaves_the_file_a_plain_write_was_given() {
-        let mut tag = TagFile::new("../definitions/halo3_mcc/collision_model.json")
+        let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json"))
             .expect("a new Halo 3 tag");
         tag.endian = Endian::Be;
         let dir = std::env::temp_dir().join(format!(
@@ -1132,7 +1132,7 @@ mod big_endian_write {
 
     #[test]
     fn a_big_endian_mcc_tag_is_refused_before_the_atomic_save_too() {
-        let mut tag = TagFile::new("../definitions/halo3_mcc/collision_model.json")
+        let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json"))
             .expect("a new Halo 3 tag");
         tag.endian = Endian::Be;
 

@@ -145,11 +145,11 @@ fn clean_path_key(path: &str) -> String {
 /// uninitialised value in tags the kit ships itself, and the budget flags, which
 /// describe the geometry rather than the resource.
 pub(super) fn settle_uncompiled_geometry(
-    byte_order_upgrade: bool,
+    big_endian_source: bool,
     target: &mut TagFile,
     context: &mut ConversionContext<'_>,
 ) {
-    if !byte_order_upgrade
+    if !big_endian_source
         || crate::render_geometry::author_geometry_populated(target) != Some(true)
     {
         return;
@@ -262,26 +262,24 @@ fn settle_mesh(mesh: &mut TagStructMut<'_>) {
             }
         }
     }
-    let Some(mut field) = mesh.field_mut("vertex type") else {
-        return;
-    };
     // Named rather than numbered: the pair differs by how a buffer packs the
     // vertex, and the buffer is gone, so what is left is the plain format.
-    let plain = match field.as_ref().value() {
-        Some(TagFieldData::CharEnum { name: Some(name), .. }) => match name.as_str() {
-            "rigid compressed" => "rigid",
-            "skinned compressed" => "skinned",
-            _ => return,
-        },
-        _ => return,
+    // Compared and written by clean option name, at whatever enum width the
+    // profile declares.
+    let plain = {
+        let view = mesh.as_ref();
+        let Some(field) = view.field("vertex type") else {
+            return;
+        };
+        if field.enum_is("rigid compressed") {
+            "rigid"
+        } else if field.enum_is("skinned compressed") {
+            "skinned"
+        } else {
+            return;
+        }
     };
-    let Some(TagOptions::Enum { names, .. }) = field.as_ref().options() else {
-        return;
-    };
-    let Some(ordinal) = names.iter().position(|name| *name == plain) else {
-        return;
-    };
-    let _ = field.set(TagFieldData::CharEnum { value: ordinal as i8, name: None });
+    set_named_enum_option(mesh, "vertex type", plain);
 }
 
 /// Put a geometry `user data` blob into the destination's byte order.
@@ -295,11 +293,11 @@ fn settle_mesh(mesh: &mut TagStructMut<'_>) {
 /// Gated on the type name rather than on the blob looking word-shaped, so a
 /// payload type added later is left alone instead of quietly mangled.
 pub(super) fn swap_geometry_user_data(
-    byte_order_upgrade: bool,
+    big_endian_source: bool,
     target: &mut TagFile,
     context: &mut ConversionContext<'_>,
 ) {
-    if !byte_order_upgrade {
+    if !big_endian_source {
         return;
     }
     let mut counts = UserDataSwaps::default();
@@ -316,7 +314,7 @@ pub(super) fn swap_geometry_user_data(
             kind: ConversionIssueKind::Warning,
             path: String::new(),
             message: format!(
-                "{} PRT Info user-data blob(s) are not whole 32-bit words, so they were left in the source's byte order",
+                "{} PRT blob(s) (PRT Info user data or mesh PCA data) are not whole 32-bit words, so they were left in the source's byte order",
                 counts.left_big_endian
             ),
         });
@@ -338,29 +336,61 @@ fn swap_user_data_in(value: &mut TagStructMut<'_>, counts: &mut UserDataSwaps) {
             let view = value.as_ref();
             view.field_path("user data header")
                 .and_then(|f| f.as_struct())
-                .and_then(|header| header.read_enum_name("data type"))
-                .is_some_and(|kind| kind == "PRT Info")
+                .and_then(|header| header.field("data type"))
+                .is_some_and(|kind| kind.enum_is("PRT Info"))
         };
         if is_word_payload
             && let Some(mut field) = value.field_mut("user data")
         {
-            let payload = field.as_ref().as_data().map(<[u8]>::to_vec);
-            if let Some(mut bytes) = payload {
-                if bytes.len() % 4 == 0 {
-                    for word in bytes.as_chunks_mut::<4>().0.iter_mut() {
-                        word.reverse();
-                    }
-                    if field.set(TagFieldData::Data(bytes)).is_ok() {
-                        counts.swapped += 1;
-                    } else {
-                        counts.left_big_endian += 1;
-                    }
-                } else {
-                    counts.left_big_endian += 1;
-                }
+            swap_word_blob(&mut field, counts);
+        }
+        // A mesh's PRT coefficients (`per_mesh_prt_data[i]/mesh pca data`,
+        // `per instance prt data[j]/mesh pca data`) are nothing but 32-bit
+        // floats, three, twelve or 27 per vertex (see `crate::prt`), and the
+        // walk carries the opaque blob verbatim. Found by its data definition,
+        // so every struct that holds one is covered, whatever its shape.
+        // An empty one (a mesh with no PRT) has nothing to turn round and is
+        // not counted.
+        let pca_fields: Vec<usize> = value
+            .as_ref()
+            .fields()
+            .enumerate()
+            .filter(|(_, field)| {
+                field.data_definition_name() == Some(MESH_PCA_DATA_DEFINITION)
+                    && field.as_data().is_some_and(|bytes| !bytes.is_empty())
+            })
+            .map(|(ordinal, _)| ordinal)
+            .collect();
+        for ordinal in pca_fields {
+            if let Some(mut field) = value.field_at_mut(ordinal) {
+                swap_word_blob(&mut field, counts);
             }
         }
     });
+}
+
+/// The data definition of a mesh's PRT coefficient blob.
+const MESH_PCA_DATA_DEFINITION: &str = "mesh_pca_data_definition";
+
+/// Reverse every 32-bit word of a `data` field in place, counting it as
+/// swapped, or as left big-endian when it is not whole words or the field will
+/// not take the bytes back.
+fn swap_word_blob(field: &mut TagFieldMut<'_>, counts: &mut UserDataSwaps) {
+    let Some(mut bytes) = field.as_ref().as_data().map(<[u8]>::to_vec) else {
+        return;
+    };
+    if bytes.len() % 4 != 0 {
+        counts.left_big_endian += 1;
+        return;
+    }
+    for word in bytes.as_chunks_mut::<4>().0.iter_mut() {
+        word.reverse();
+    }
+    if field.set(TagFieldData::Data(bytes)).is_ok() {
+        counts.swapped += 1;
+    } else {
+        counts.left_big_endian += 1;
+    }
 }
 
 /// The primary region of a hydrated 360 resource's payload.
@@ -508,7 +538,9 @@ pub(super) fn carry_structure_resources(
             ),
         });
     }
-    forgive_resources(
+    // Read across and written inline, so it counts as carried like any
+    // resource the ordinary transfer copies.
+    context.report.transferred_resources += forgive_resources(
         context,
         |path| clean_path_key(path) == clean_path_key("resource interface/tag_resources"),
         move |_| {
@@ -757,6 +789,9 @@ pub(super) fn carry_animation_resources(
             .map(|(group, count)| format!("{count} in group {group}"))
             .collect::<Vec<_>>()
             .join(", ");
+        // Every other Truncated issue is counted beside its push, and the
+        // report's totals are read from the count.
+        context.report.truncated += animations_without_data.len();
         context.report.issues.push(ConversionIssue {
             kind: ConversionIssueKind::Truncated,
             path: "tag resource groups".to_owned(),
@@ -774,7 +809,7 @@ pub(super) fn carry_animation_resources(
         .iter()
         .map(|index| format!("tag resource groups[{index}]/"))
         .collect();
-    forgive_resources(
+    context.report.transferred_resources += forgive_resources(
         context,
         |path| written_prefixes.iter().any(|prefix| path.starts_with(prefix.as_str())),
         move |_| {
@@ -968,7 +1003,9 @@ pub(super) fn convert_x360_bitmap_pixels(
                 chain.push(promoted);
             }
         }
-        let mut carried = pixels.to_vec();
+        // Borrowed until a step transcodes it, so an image that needs no
+        // conversion is copied once, into the blob, rather than twice.
+        let mut carried: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Borrowed(pixels);
         let mut carried_format = source_format;
         for step in &chain {
             let Some(from) = carried_format else {
@@ -991,7 +1028,7 @@ pub(super) fn convert_x360_bitmap_pixels(
                 crate::bitmap::P8Palette::Halo2,
             ) {
                 Ok(packed) => {
-                    carried = packed;
+                    carried = std::borrow::Cow::Owned(packed);
                     carried_format = Some(*step);
                 }
                 Err(error) => {
@@ -1110,7 +1147,9 @@ pub(super) fn convert_x360_bitmap_pixels(
     // is what this bit claims. A kit tag for the same texture has it clear.
     clear_flags_by_name(&mut target_root, "Flags", &["using tag_interop and tag_resource"]);
 
-    forgive_resources(
+    // The pixels came across, detiled into the tag body, so each texture
+    // resource counts as carried.
+    context.report.transferred_resources += forgive_resources(
         context,
         |path| path.starts_with("hardware textures"),
         |path| {
@@ -1269,14 +1308,16 @@ fn clear_all_resources(value: &mut TagStructMut<'_>) {
 /// [`swap_function_definition`] identifies a curve by walking its structure and
 /// refuses anything that does not add up exactly.
 ///
-/// Only for a byte-order upgrade. Between two little-endian profiles a curve is
-/// already in the right order and swapping it would be the bug.
+/// Only for a big-endian source, whether it stays in its own profile or crosses
+/// to another: the target is always little-endian, and the field walk never
+/// turns a blob round. Between two little-endian profiles a curve is already in
+/// the right order and swapping it would be the bug.
 pub(super) fn swap_function_curves(
-    byte_order_upgrade: bool,
+    big_endian_source: bool,
     target: &mut TagFile,
     context: &mut ConversionContext<'_>,
 ) {
-    if !byte_order_upgrade {
+    if !big_endian_source {
         return;
     }
     let mut swapped = 0usize;
@@ -1535,11 +1576,14 @@ fn set_int_field(elem: &mut TagStructMut<'_>, name: &str, value: i64) {
 /// needed. Callers must forgive only paths they actually handled. None deletes
 /// the issue: somebody comparing this tag against a kit-authored one should
 /// still be told what happened to the resource, and why.
+///
+/// Returns how many resources were forgiven, so a pass that carried them can
+/// count them as transferred; a pass that only showed them unneeded does not.
 fn forgive_resources(
     context: &mut ConversionContext<'_>,
     matches: impl Fn(&str) -> bool,
     message: impl Fn(&str) -> String,
-) {
+) -> usize {
     let forgiven: Vec<String> = context
         .resources_left_behind
         .iter()
@@ -1547,8 +1591,9 @@ fn forgive_resources(
         .cloned()
         .collect();
     if forgiven.is_empty() {
-        return;
+        return 0;
     }
+    let count = forgiven.len();
     context
         .resources_left_behind
         .retain(|path| !forgiven.contains(path));
@@ -1565,6 +1610,7 @@ fn forgive_resources(
         }
     }
     context.report.unsupported_source = context.report.unsupported_source.saturating_sub(rewritten);
+    count
 }
 
 #[cfg(test)]
@@ -1589,7 +1635,7 @@ mod processed_flag {
     /// and a non-issue for option and flag names.
     #[test]
     fn option_names_are_clean_so_the_processed_bit_is_cleared_by_name() {
-        let mut tag = TagFile::new("../definitions/haloreach_mcc/render_model.json")
+        let mut tag = TagFile::new(crate::test_kits::definition("haloreach_mcc/render_model.json"))
             .expect("a Reach render_model");
         {
             let mut root = tag.root_mut();
@@ -1655,7 +1701,7 @@ mod processed_flag {
     /// `field.name()`) is where that difference would show up.
     #[test]
     fn a_definitions_built_layout_reports_clean_names() {
-        let tag = TagFile::new("../definitions/haloreach_mcc/render_model.json")
+        let tag = TagFile::new(crate::test_kits::definition("haloreach_mcc/render_model.json"))
             .expect("a Reach render_model");
         let geom = tag
             .root()
@@ -1679,6 +1725,28 @@ mod processed_flag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A forgiven resource leaves the lost list and the unsupported count, and
+    /// the count it returns is what a carrying pass adds to the transferred
+    /// total; a resource it did not match stays lost.
+    #[test]
+    fn forgiving_a_resource_returns_how_many_it_took_off_the_lost_list() {
+        crate::convert::tests::with_bare_context("bitmap", "halo3_mcc", "halo3_mcc", |context| {
+            for path in ["hardware textures[0]/texture", "sound/resource"] {
+                context.resources_left_behind.push(path.to_owned());
+                record_unsupported(context, path.to_owned(), "left behind".to_owned());
+            }
+            let forgiven = forgive_resources(
+                context,
+                |path| path.starts_with("hardware textures"),
+                |_| "carried another way".to_owned(),
+            );
+            assert_eq!(forgiven, 1);
+            assert_eq!(context.report.unsupported_source, 1);
+            assert_eq!(context.resources_left_behind, ["sound/resource"]);
+            assert_eq!(forgive_resources(context, |_| false, |_| String::new()), 0);
+        });
+    }
 
     /// A primary-tier offset counts from the primary region, which hydration
     /// places after the secondary one.
@@ -1720,6 +1788,71 @@ mod tests {
         let mut counts = UserDataSwaps::default();
         swap_user_data_in(&mut root, &mut counts);
         assert_eq!((counts.swapped, counts.left_big_endian), (0, 1));
+    }
+
+    /// A compressed vertex type settles to its plain format by option name:
+    /// `rigid compressed` becomes `rigid`, wherever the profile puts either.
+    #[test]
+    fn a_compressed_vertex_type_settles_to_its_plain_format() {
+        let schema = locate_definitions_root().join("haloreach_mcc").join("render_model.json");
+        let mut tag = TagFile::new(&schema).expect("Reach render_model schema");
+        let mut root = tag.root_mut();
+        let mut field = root.field_path_mut("render geometry/meshes").expect("meshes");
+        let mut meshes = field.as_block_mut().expect("a block");
+        meshes.add_element();
+        let mut mesh = meshes.element_mut(0).expect("the new mesh");
+        let compressed = {
+            let view = mesh.as_ref();
+            let Some(TagOptions::Enum { names, .. }) = view.field("vertex type").and_then(|f| f.options()) else {
+                panic!("vertex type is an enum");
+            };
+            names.iter().position(|name| *name == "rigid compressed").expect("a rigid compressed option")
+        };
+        mesh.field_mut("vertex type")
+            .expect("vertex type")
+            .set(TagFieldData::CharEnum { value: i8::try_from(compressed).unwrap(), name: None })
+            .expect("set vertex type");
+        settle_mesh(&mut mesh);
+        assert!(mesh.as_ref().field("vertex type").is_some_and(|field| field.enum_is("rigid")));
+    }
+
+    /// A mesh's PRT coefficients are 32-bit floats carried as an opaque blob,
+    /// so a byte-order upgrade turns each word round, as it does `PRT Info`
+    /// user data; an empty blob (a mesh with no PRT) is left alone.
+    #[test]
+    fn mesh_pca_data_is_turned_round_word_by_word() {
+        let schema = locate_definitions_root().join("haloreach_mcc").join("render_model.json");
+        let mut tag = TagFile::new(&schema).expect("Reach render_model schema");
+        let mut root = tag.root_mut();
+        {
+            let mut field = root
+                .field_path_mut("render geometry/per_mesh_prt_data")
+                .expect("per-mesh PRT block");
+            let mut block = field.as_block_mut().expect("a block");
+            block.add_element();
+            block.add_element();
+            let mut element = block.element_mut(0).expect("the new element");
+            // 1.0 and 2.0, big-endian.
+            element
+                .field_mut("mesh pca data")
+                .expect("mesh pca data")
+                .set(TagFieldData::Data(vec![0x3F, 0x80, 0, 0, 0x40, 0, 0, 0]))
+                .expect("a blob");
+        }
+        let mut counts = UserDataSwaps::default();
+        swap_user_data_in(&mut root, &mut counts);
+        assert_eq!((counts.swapped, counts.left_big_endian), (1, 0));
+        let view = root.as_ref();
+        let block = view
+            .field_path("render geometry/per_mesh_prt_data")
+            .and_then(|field| field.as_block())
+            .expect("per-mesh PRT block");
+        let bytes = block
+            .element(0)
+            .and_then(|element| element.field("mesh pca data"))
+            .and_then(|field| field.as_data().map(<[u8]>::to_vec))
+            .expect("the blob");
+        assert_eq!(bytes, [0, 0, 0x80, 0x3F, 0, 0, 0, 0x40]);
     }
 
     #[test]

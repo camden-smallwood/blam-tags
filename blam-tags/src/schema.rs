@@ -394,8 +394,9 @@ impl TagLayout {
     /// `group_version`.
     ///
     /// Built layouts are cached for the life of the process, keyed by the
-    /// definition's path and checked against its and `_meta.json`'s size and
-    /// modification time, so reading many tags of one group builds its layout
+    /// definition's path and checked against the size and modification time
+    /// of it, `_meta.json` and every ancestor definition it merges (see
+    /// `definition_stamp`), so reading many tags of one group builds its layout
     /// once. A cache hit is a copy with a fresh layout guid, as every build
     /// gets one (see `new_layout_guid`).
     pub fn from_json_with_meta(
@@ -403,12 +404,14 @@ impl TagLayout {
     ) -> Result<(Self, TagGroupMeta), TagSchemaError> {
         let path = path.as_ref();
         let key = std::fs::canonicalize(path)?;
-        let stamp = definition_stamp(&key);
-        if let Some((layout, meta)) = cached_layout(&key, stamp) {
+        if let Some((layout, meta)) = cached_layout(&key) {
             let mut layout = layout;
             layout.guid = new_layout_guid();
             return Ok((layout, meta));
         }
+        // Taken before the build, so a file edited during it reads as stale
+        // next time rather than as the version that was built.
+        let stamp = definition_stamp(&key);
         let (layout, meta) = Self::build_from_json_with_meta(path)?;
         LAYOUT_CACHE
             .lock()
@@ -450,17 +453,76 @@ impl TagLayout {
     }
 }
 
-/// Size and modification time of a definition and of the `_meta.json` beside
-/// it — what a cached layout was built from, as far as is cheap to check.
-pub(crate) type DefinitionStamp = [Option<(u64, std::time::SystemTime)>; 2];
+/// Size and modification time of every file a cached build read: the
+/// definition, the `_meta.json` beside it, and each ancestor definition its
+/// `parent_tag` chain merges in. An edit to `unit.json` changes what `biped`
+/// builds to, so the ancestors are stamped too, not only the group's own file.
+///
+/// The file list is fixed when the stamp is taken; checking it later costs
+/// one metadata read per file and parses nothing. A changed `parent_tag` is
+/// an edit to a file already on the list, so it is caught as well.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DefinitionStamp(Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)>);
 
+impl DefinitionStamp {
+    /// Whether every stamped file still has the size and modification time
+    /// it had when the stamp was taken.
+    pub(crate) fn is_current(&self) -> bool {
+        self.0.iter().all(|(path, stamp)| file_stamp(path) == *stamp)
+    }
+}
+
+/// One file's size and modification time, or `None` when it cannot be read.
+pub(crate) fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+/// Stamp `path`, its `_meta.json` and its ancestor definitions.
 pub(crate) fn definition_stamp(path: &Path) -> DefinitionStamp {
-    let stamp = |p: &Path| {
-        let metadata = std::fs::metadata(p).ok()?;
-        Some((metadata.len(), metadata.modified().ok()?))
+    let mut files = vec![path.to_path_buf()];
+    files.extend(path.parent().map(|dir| dir.join("_meta.json")));
+    files.extend(ancestor_definitions(path).into_iter().map(|(file, _)| file));
+    DefinitionStamp(
+        files
+            .into_iter()
+            .map(|file| {
+                let stamp = file_stamp(&file);
+                (file, stamp)
+            })
+            .collect(),
+    )
+}
+
+/// The definitions `path` inherits from, nearest first, each with its parsed
+/// JSON: `parent_tag` is looked up in the `_meta.json` beside it, and so on up
+/// the chain. A missing or unparseable link ends the walk, the same posture as
+/// [`merge_parent_schemas`].
+pub(crate) fn ancestor_definitions(path: &Path) -> Vec<(std::path::PathBuf, serde_json::Value)> {
+    use serde_json::Value;
+    let Some(dir) = path.parent() else { return Vec::new() };
+    let Ok(meta_bytes) = std::fs::read(dir.join("_meta.json")) else { return Vec::new() };
+    let Ok(meta) = serde_json::from_slice::<Value>(&meta_bytes) else { return Vec::new() };
+    let Some(index) = meta.get("tag_index").and_then(Value::as_object) else {
+        return Vec::new();
     };
-    let meta_path = path.parent().map(|dir| dir.join("_meta.json"));
-    [stamp(path), meta_path.as_deref().and_then(stamp)]
+    let parent_of =
+        |value: &Value| value.get("parent_tag").and_then(Value::as_str).map(str::to_owned);
+    let mut out = Vec::new();
+    let mut current = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| parent_of(&value));
+    for _ in 0..32 {
+        let Some(parent) = current.take() else { break };
+        let Some(name) = index.get(&parent).and_then(Value::as_str) else { break };
+        let file = dir.join(format!("{name}.json"));
+        let Ok(bytes) = std::fs::read(&file) else { break };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { break };
+        current = parent_of(&value);
+        out.push((file, value));
+    }
+    out
 }
 
 type CachedLayout = (DefinitionStamp, TagLayout, TagGroupMeta);
@@ -468,10 +530,10 @@ type CachedLayout = (DefinitionStamp, TagLayout, TagGroupMeta);
 static LAYOUT_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<std::path::PathBuf, CachedLayout>>> =
     std::sync::LazyLock::new(Default::default);
 
-fn cached_layout(key: &Path, stamp: DefinitionStamp) -> Option<(TagLayout, TagGroupMeta)> {
+fn cached_layout(key: &Path) -> Option<(TagLayout, TagGroupMeta)> {
     let cache = LAYOUT_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (cached_stamp, layout, meta) = cache.get(key)?;
-    (*cached_stamp == stamp).then(|| (layout.clone(), meta.clone()))
+    cached_stamp.is_current().then(|| (layout.clone(), meta.clone()))
 }
 
 /// Walk `schema.parent_tag` recursively (via `_meta.json` for the
@@ -2181,12 +2243,31 @@ mod tests {
     use super::*;
     use crate::layout::TagLayout;
 
+    /// A cached build stays current only while the group's ancestors do: an
+    /// edit to the parent definition makes the child's stamp stale.
+    #[test]
+    fn an_edited_ancestor_definition_makes_the_childs_stamp_stale() {
+        let dir = crate::test_kits::TempDir::new("definition-stamp");
+        std::fs::write(dir.join("_meta.json"), r#"{"tag_index":{"prnt":"parent","chld":"child"}}"#).unwrap();
+        std::fs::write(dir.join("child.json"), r#"{"tag":"chld","parent_tag":"prnt"}"#).unwrap();
+        std::fs::write(dir.join("parent.json"), r#"{"tag":"prnt"}"#).unwrap();
+        let child = dir.join("child.json");
+        let ancestors: Vec<_> = ancestor_definitions(&child).into_iter().map(|(file, _)| file).collect();
+        assert_eq!(ancestors, [dir.join("parent.json")]);
+        let stamp = definition_stamp(&child);
+        assert!(stamp.is_current());
+        // A different length, so the change shows whatever the clock's
+        // resolution.
+        std::fs::write(dir.join("parent.json"), r#"{"tag":"prnt","version":2}"#).unwrap();
+        assert!(!stamp.is_current(), "the parent changed under the child's cached build");
+    }
+
     /// A `tmpl` hole reports the width it really takes in the layout, after
     /// the engine-order re-emit as well as before it.
     #[test]
     fn a_template_holes_size_is_the_width_its_field_takes() {
         for (game, group) in [("haloreach_mcc", "particle"), ("halo4_mcc", "particle"), ("halo3_mcc", "particle")] {
-            let layout = TagLayout::from_json(format!("../definitions/{game}/{group}.json")).unwrap();
+            let layout = TagLayout::from_json(crate::test_kits::definitions_root().join(format!("{game}/{group}.json"))).unwrap();
             for hole in &layout.tmpl_holes {
                 assert_eq!(
                     hole.size,
@@ -2203,7 +2284,7 @@ mod tests {
     /// header for its first fields.
     #[test]
     fn a_malformed_classic_struct_tag_is_refused_rather_than_read_as_no_header() {
-        let path = Path::new("../definitions/halo2_mcc/biped.json");
+        let path = &crate::test_kits::definition("halo2_mcc/biped.json");
         let defs_dir = path.parent().expect("definitions folder");
         let mut schema: TagSchema =
             serde_json::from_slice(&std::fs::read(path).expect("H2 biped definition")).expect("schema JSON");
@@ -2231,7 +2312,7 @@ mod tests {
         struct_name: &str,
     ) -> (usize, Vec<String>, Vec<u32>) {
         let layout =
-            TagLayout::from_json(format!("../definitions/{game}/{group}.json")).unwrap();
+            TagLayout::from_json(crate::test_kits::definitions_root().join(format!("{game}/{group}.json"))).unwrap();
         let index = layout
             .struct_layouts
             .iter()
@@ -2319,7 +2400,7 @@ mod tests {
     /// the engine names one rather than the way the dumper does.
     #[test]
     fn the_layout_tables_come_out_in_the_order_the_engine_writes_them() {
-        let layout = TagLayout::from_json("../definitions/halo4_mcc/particle.json").unwrap();
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/particle.json")).unwrap();
 
         let root_block = layout.header.tag_group_block_index as usize;
         assert_eq!(
@@ -2362,7 +2443,7 @@ mod tests {
     /// in a Halo 4 particle that no kit tag has.
     #[test]
     fn a_string_that_is_a_suffix_of_another_shares_its_offset() {
-        let layout = TagLayout::from_json("../definitions/halo4_mcc/particle.json").unwrap();
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/particle.json")).unwrap();
         let long = layout
             .string_data
             .windows(b"main flags\0".len())
@@ -2386,7 +2467,7 @@ mod tests {
     fn the_layout_identifier_is_the_pair_the_engine_checks_for() {
         for (game, expected_version) in [("halo4_mcc", 4u32), ("haloreach_mcc", 3)] {
             let layout =
-                TagLayout::from_json(format!("../definitions/{game}/particle.json")).unwrap();
+                TagLayout::from_json(crate::test_kits::definitions_root().join(format!("{game}/particle.json"))).unwrap();
             assert_eq!(layout.version, expected_version, "{game} payload version");
             assert_eq!(layout.root_data_size, u32::MAX, "{game} build stamp");
             assert_ne!(layout.guid, [0u8; 16], "{game} guid");
@@ -2394,8 +2475,8 @@ mod tests {
             assert_eq!(layout.guid[8] & 0xC0, 0x80, "{game} guid has the RFC variant");
         }
         // Two layouts authored separately must not share one.
-        let first = TagLayout::from_json("../definitions/halo4_mcc/particle.json").unwrap();
-        let second = TagLayout::from_json("../definitions/halo4_mcc/particle.json").unwrap();
+        let first = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/particle.json")).unwrap();
+        let second = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/particle.json")).unwrap();
         assert_ne!(first.guid, second.guid);
     }
 
@@ -2439,7 +2520,7 @@ mod tests {
     /// and index 0 for all three.
     #[test]
     fn custom_block_indices_name_the_search_the_kit_writes() {
-        let layout = TagLayout::from_json("../definitions/halo3_mcc/model.json").unwrap();
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo3_mcc/model.json")).unwrap();
         let names: Vec<_> = layout
             .custom_block_index_search_names_offsets
             .iter()
@@ -2464,7 +2545,7 @@ mod tests {
     fn every_custom_block_index_has_a_search_name() {
         for game in ["halo3_mcc", "halo3odst_mcc", "haloreach_mcc", "halo4_mcc", "halo2amp_mcc"] {
             let mut checked = 0;
-            for entry in std::fs::read_dir(format!("../definitions/{game}")).unwrap() {
+            for entry in std::fs::read_dir(crate::test_kits::definitions_root().join(game)).unwrap() {
                 let path = entry.unwrap().path();
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 if !name.ends_with(".json") || name.starts_with('_') {
@@ -2488,8 +2569,8 @@ mod tests {
     fn an_edited_definition_is_not_served_from_the_layout_cache() {
         let dir = std::env::temp_dir().join(format!("blam_layout_cache_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let source = std::fs::read_to_string("../definitions/haloce_mcc/color_table.json").unwrap();
-        std::fs::copy("../definitions/haloce_mcc/_meta.json", dir.join("_meta.json")).unwrap();
+        let source = std::fs::read_to_string(crate::test_kits::definition("haloce_mcc/color_table.json")).unwrap();
+        std::fs::copy(crate::test_kits::definition("haloce_mcc/_meta.json"), dir.join("_meta.json")).unwrap();
         let path = dir.join("color_table.json");
 
         std::fs::write(&path, &source).unwrap();
@@ -2514,23 +2595,23 @@ mod tests {
     /// Ignored by default — it needs a loose kit.
     ///
     /// Run with:
-    ///   BLAM_TEST_H4EK=~/Halo/halo4_mcc/tags cargo test the_generated_layout -- --ignored
+    ///   BLAM_TEST_H4EK=~/Halo/halo4_mcc cargo test the_generated_layout -- --ignored
+    ///
+    /// The variable names the kit root, as every `BLAM_TEST_*` kit does.
     #[test]
-    #[ignore = "requires a loose Halo 4 tag tree; set BLAM_TEST_H4EK"]
+    #[ignore = "requires the Halo 4 editing kit; set BLAM_TEST_H4EK to its root"]
     fn the_generated_layout_is_the_one_the_kits_tags_carry() {
-        let Ok(root) = std::env::var("BLAM_TEST_H4EK") else {
-            eprintln!("skipping: set BLAM_TEST_H4EK to a loose Halo 4 tags directory");
-            return;
-        };
+        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_H4EK") else { return };
+        let root = tags.display();
         // A group whose shipped tags were all authored against the definition
         // the dump describes, so any mismatch is ours rather than drift.
-        let layout = TagLayout::from_json("../definitions/halo4_mcc/prefab.json").unwrap();
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/prefab.json")).unwrap();
         let mut ours = Vec::new();
         layout.write(&mut ours).unwrap();
         let ours = &ours[IDENTIFIER_END..];
 
         let mut compared = 0usize;
-        for path in crate::convert::walk_files(std::path::Path::new(&root)) {
+        for path in crate::convert::walk_files(&tags) {
             if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("prefab")) {
                 continue;
             }
@@ -2582,7 +2663,7 @@ mod tests {
     /// rather than a wrong tag, which is the only reason it was noticed.
     #[test]
     fn a_base_definition_that_collides_by_name_keeps_its_own_shape() {
-        let layout = TagLayout::from_json("../definitions/halo4_mcc/particle.json").unwrap();
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/particle.json")).unwrap();
         let mut counts: Vec<u32> = layout
             .array_layouts
             .iter()
@@ -2607,7 +2688,7 @@ mod tests {
     /// tags failed to read while hundreds more read wrong without an error.
     #[test]
     fn halo2_layouts_keep_useless_pad() {
-        let layout = TagLayout::from_json("../definitions/halo2_mcc/style.json").unwrap();
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo2_mcc/style.json")).unwrap();
         let pads: Vec<u32> = layout
             .fields
             .iter()

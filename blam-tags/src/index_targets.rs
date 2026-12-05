@@ -449,29 +449,32 @@ fn relative_field(base: &str, path: &str) -> Option<String> {
 fn block_at(root: TagStruct<'_>, path: &str) -> Option<IndexTarget> {
     let mut holder = root;
     let mut canonical = String::new();
-    let pieces: Vec<_> = path.split('/').collect();
-    for (i, piece) in pieces.iter().enumerate() {
+    let mut pieces = path.split('/').peekable();
+    while let Some(piece) = pieces.next() {
         let field = holder.field_path(piece.split('[').next()?)?;
         let indexed = piece
             .rsplit_once('[')
             .and_then(|(_, n)| n.strip_suffix(']'))
             .and_then(|n| n.parse::<usize>().ok());
-        canonical = join(&canonical, &segment(field));
-        if i + 1 == pieces.len() {
+        let mut step = segment(field);
+        if pieces.peek().is_none() {
             if indexed.is_some() {
                 return None;
             }
             return Some(IndexTarget {
-                path: canonical,
+                path: join(&canonical, &step),
                 len: field.as_block()?.len(),
             });
         }
         if let Some(index) = indexed {
             // Writing into a String cannot fail.
-            let _ = write!(canonical, "[{index}]");
+            let _ = write!(step, "[{index}]");
         }
-        // Use the normal tag traversal for blocks, arrays, structs and resources.
-        holder = root.descend(&canonical)?;
+        canonical = join(&canonical, &step);
+        // One step down from where the walk already is, by the normal tag
+        // traversal for blocks, arrays, structs and resources, rather than
+        // the whole path again from the root.
+        holder = holder.descend(&step)?;
     }
     None
 }
@@ -723,6 +726,9 @@ mod tests {
     fn combined_catalog_uses_guids_and_omits_conflicting_name_fallbacks() {
         let fixture = Fixture::new();
         let mut tags = Vec::new();
+        // Each game folder lives until the end of the test, and dropping it then
+        // removes it like any other fixture.
+        let mut games = Vec::new();
         for (name, guid, target) in [
             ("first", "12345678901234567890123456789012", "parents"),
             (
@@ -743,8 +749,7 @@ mod tests {
             add(&mut tag, "damage", 1);
             add(&mut tag, "damage[0]/sections", 2);
             tags.push(tag);
-            // Keep both directories until their parent fixture is dropped.
-            std::mem::forget(game);
+            games.push(game);
         }
         let targets = IndexTargets::load_all(&fixture.0).unwrap();
         assert_eq!(targets.resolve(tags[0].root(), "section").unwrap().len, 3);
@@ -761,7 +766,7 @@ mod tests {
     fn repository_game_tables_load_together() {
         let root = std::env::var_os("BLAM_TEST_DEFINITIONS")
             .map(PathBuf::from)
-            .unwrap_or_else(|| "../definitions".into());
+            .unwrap_or_else(crate::test_kits::definitions_root);
         IndexTargets::load_all(root).unwrap();
     }
 

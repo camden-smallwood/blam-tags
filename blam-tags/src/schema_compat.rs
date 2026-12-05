@@ -126,6 +126,10 @@ pub enum WireMismatch {
     /// One source struct (or block) is reached at two places where the target
     /// has two different ones, so no single index translation describes both.
     StructReused { path: String },
+    /// The target block allows fewer elements than the source block, so a
+    /// source tag can hold more than the target game accepts. A widening is
+    /// not a mismatch: every source count still fits.
+    BlockMaximum { path: String, source: u32, target: u32 },
 }
 
 impl WireMismatch {
@@ -140,7 +144,8 @@ impl WireMismatch {
             | WireMismatch::DataDefinition { path, .. }
             | WireMismatch::ContainerShape { path, .. }
             | WireMismatch::ApiInteropGuid { path }
-            | WireMismatch::StructReused { path } => path,
+            | WireMismatch::StructReused { path }
+            | WireMismatch::BlockMaximum { path, .. } => path,
         }
     }
 }
@@ -174,6 +179,9 @@ impl fmt::Display for WireMismatch {
             }
             WireMismatch::StructReused { path } => {
                 write!(f, "{path} reuses a struct on one side that the other declares twice")
+            }
+            WireMismatch::BlockMaximum { path, source, target } => {
+                write!(f, "{path} holds up to {source} elements on one side and {target} on the other")
             }
         }
     }
@@ -518,6 +526,16 @@ fn compare_container(
         return walk(source, target, path, map);
     }
     if let (Some(source), Some(target)) = (a.definition.as_block(), b.definition.as_block()) {
+        // A narrower maximum is a constraint the source bytes can break: the
+        // converter's own block builders clamp to it, so a proof that lets
+        // blocks through unclamped must not ignore it either.
+        if target.max_count() < source.max_count() {
+            return Err(WireMismatch::BlockMaximum {
+                path: path.to_owned(),
+                source: source.max_count(),
+                target: target.max_count(),
+            });
+        }
         // As for structs: one source block paired with two target blocks has
         // no single translation.
         match map.blocks.get(&source.index()) {
@@ -641,6 +659,11 @@ pub struct FieldComparison {
     pub verdict: FieldVerdict,
     /// For a paired container, the interned struct pair beneath it.
     pub child: Option<StructPairId>,
+    /// When the two names differ and an `{alias}` pairs them, the name the
+    /// alias records, whatever the verdict. [`FieldVerdict::Renamed`] says so
+    /// only when nothing else changed; a renamed field whose options or width
+    /// also changed carries that verdict instead, and this keeps the rename.
+    pub renamed_from: Option<String>,
 }
 
 /// What a comparison knows about one side of a field row.
@@ -690,6 +713,11 @@ pub enum FieldVerdict {
     /// Padding or a zero-byte sentinel on one side only. Not data loss, but
     /// recorded so that offset differences further down are explainable.
     StructuralOnly,
+    /// Two blocks whose maximum element counts differ. Widening is lossless;
+    /// narrowing is lossy, because a source block past the target's maximum
+    /// loses its excess elements. [`FieldComparison::child`] still names the
+    /// element pair, whose own drift is reported there.
+    BlockMaximum { source_max: u32, target_max: u32 },
     /// Both sides are containers whose element structs disagree. See
     /// [`FieldComparison::child`].
     ///
@@ -747,6 +775,10 @@ impl FieldVerdict {
                 CompatSeverity::Lossless
             }
             FieldVerdict::Requantized { .. } => CompatSeverity::Lossy,
+            FieldVerdict::BlockMaximum { source_max, target_max } if target_max >= source_max => {
+                CompatSeverity::Lossless
+            }
+            FieldVerdict::BlockMaximum { .. } => CompatSeverity::Lossy,
             FieldVerdict::Renamed { .. }
             | FieldVerdict::TypeEquivalent { .. }
             | FieldVerdict::OptionsRemapped { .. }
@@ -782,7 +814,13 @@ pub struct AliasIndex {
 }
 
 impl AliasIndex {
-    /// Read the `{alias}` annotations out of a per-group definition JSON.
+    /// Read the `{alias}` annotations out of a per-group definition JSON and
+    /// out of every ancestor definition its `parent_tag` chain names.
+    ///
+    /// The ancestors are read because the layouts this index is applied to
+    /// merge them in: a `weapon` layout holds `item_struct_definition`, whose
+    /// aliases live in `item.json`, not `weapon.json`. The chain is the one the
+    /// layout builder follows (`schema::ancestor_definitions`).
     ///
     /// Unreadable or unparseable files yield an empty index rather than an
     /// error: an alias is a hint that improves a comparison, never a
@@ -795,6 +833,17 @@ impl AliasIndex {
             return Self::default();
         };
         let mut by_struct: HashMap<[u8; 16], HashMap<String, String>> = HashMap::new();
+        Self::collect_aliases(&value, &mut by_struct);
+        for (_, ancestor) in crate::schema::ancestor_definitions(path) {
+            Self::collect_aliases(&ancestor, &mut by_struct);
+        }
+        Self { by_struct }
+    }
+
+    /// Add the `{alias}` annotations of one definition's structs, keeping any
+    /// already recorded for the same struct and field (the child's, which is
+    /// read first).
+    fn collect_aliases(value: &serde_json::Value, by_struct: &mut HashMap<[u8; 16], HashMap<String, String>>) {
         let structs = value.get("structs").and_then(serde_json::Value::as_object);
         for definition in structs.into_iter().flat_map(|structs| structs.values()) {
             let Some(guid) = definition.get("guid").and_then(serde_json::Value::as_str) else {
@@ -811,11 +860,11 @@ impl AliasIndex {
                     by_struct
                         .entry(guid)
                         .or_default()
-                        .insert(parsed.clean_name.into_owned(), alias.to_owned());
+                        .entry(parsed.clean_name.into_owned())
+                        .or_insert_with(|| alias.to_owned());
                 }
             }
         }
-        Self { by_struct }
     }
 
     /// The former name of `clean_name` within the struct identified by `guid`.
@@ -951,6 +1000,7 @@ impl Builder {
                     source: Some(self.facts(&guids.0, &a[i])),
                     target: None,
                     child: None,
+                    renamed_from: None,
                 },
                 (None, Some(j)) => FieldComparison {
                     verdict: if b[j].class == WireClass::Padding {
@@ -961,6 +1011,7 @@ impl Builder {
                     source: None,
                     target: Some(self.facts(&guids.1, &b[j])),
                     child: None,
+                    renamed_from: None,
                 },
                 (None, None) => continue,
             });
@@ -1041,7 +1092,24 @@ impl Builder {
             target: Some(self.facts(guids.1, b)),
             verdict,
             child,
+            renamed_from: self.schema_alias(guids, a, b).map(str::to_owned),
         }
+    }
+
+    /// The alias that pairs `a` with `b` under two different names, read from
+    /// either side's schema; `None` when the names agree or nothing links them.
+    fn schema_alias(&self, guids: (&[u8; 16], &[u8; 16]), a: &WireField<'_>, b: &WireField<'_>) -> Option<&str> {
+        if a.clean_name == b.clean_name {
+            return None;
+        }
+        self.aliases
+            .alias_of(*guids.1, &b.clean_name)
+            .filter(|alias| *alias == a.clean_name)
+            .or_else(|| {
+                self.aliases
+                    .alias_of(*guids.0, &a.clean_name)
+                    .filter(|alias| *alias == b.clean_name)
+            })
     }
 
     fn verdict_for(
@@ -1070,7 +1138,18 @@ impl Builder {
                         (a.definition.as_array(), b.definition.as_array()),
                         (Some(x), Some(y)) if x.count() != y.count()
                     );
-                    let verdict = if self.structs[id.0].severity == CompatSeverity::Identical
+                    let maxima = match (a.definition.as_block(), b.definition.as_block()) {
+                        (Some(x), Some(y)) if x.max_count() != y.max_count() => {
+                            Some((x.max_count(), y.max_count()))
+                        }
+                        _ => None,
+                    };
+                    let verdict = if let Some((source_max, target_max)) = maxima {
+                        // Reported whatever the elements do: the strict walk
+                        // refuses a narrowing, and a drift beneath is still
+                        // reachable through `child`.
+                        FieldVerdict::BlockMaximum { source_max, target_max }
+                    } else if self.structs[id.0].severity == CompatSeverity::Identical
                         && self.structs[id.0].source_size == self.structs[id.0].target_size
                         && !counts_differ
                     {
@@ -1182,9 +1261,15 @@ impl Builder {
             _ => self.same_bytes_verdict(guids, a, b),
         };
         // An enum, flags or block index whose options line up but whose storage
-        // widened is not "identical" — the value carries, the bytes do not.
+        // changed width is not "identical" — the value carries, the bytes do
+        // not. Nor is it only "renamed" or "equivalent": `same_bytes_verdict`
+        // assumes the same bytes, and a rename that also narrowed would read as
+        // lossless. A string id is the exception: the tag stores the string,
+        // not its width.
         let verdict = match verdict {
-            FieldVerdict::Identical if source_width != target_width => {
+            FieldVerdict::Identical | FieldVerdict::Renamed { .. } | FieldVerdict::TypeEquivalent { .. }
+                if source_width != target_width && !is_string_id(a.class) =>
+            {
                 FieldVerdict::Requantized { source_width, target_width }
             }
             other => other,
@@ -1192,27 +1277,18 @@ impl Builder {
         (verdict, None)
     }
 
-    /// The verdict for two fields already known to occupy the same bytes:
-    /// whether they also agree on name and spelling.
+    /// The verdict for two fields whose values carry as they are: whether they
+    /// also agree on name and spelling. Says nothing about width; a caller
+    /// that reaches here with two widths turns the answer into
+    /// [`FieldVerdict::Requantized`].
     fn same_bytes_verdict(
         &self,
         guids: (&[u8; 16], &[u8; 16]),
         a: &WireField<'_>,
         b: &WireField<'_>,
     ) -> FieldVerdict {
-        if a.clean_name != b.clean_name {
-            let alias = self
-                .aliases
-                .alias_of(*guids.1, &b.clean_name)
-                .filter(|alias| *alias == a.clean_name)
-                .or_else(|| {
-                    self.aliases
-                        .alias_of(*guids.0, &a.clean_name)
-                        .filter(|alias| *alias == b.clean_name)
-                });
-            if let Some(alias) = alias {
-                return FieldVerdict::Renamed { alias: alias.to_owned() };
-            }
+        if let Some(alias) = self.schema_alias(guids, a, b) {
+            return FieldVerdict::Renamed { alias: alias.to_owned() };
         }
         if a.definition.type_name() != b.definition.type_name()
             && let Some(reason) = type_equivalence(a.class) {
@@ -1329,7 +1405,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn definitions() -> PathBuf {
-        Path::new("../definitions").to_path_buf()
+        crate::test_kits::definitions_root()
     }
 
     fn tag(game: &str, group: &str) -> TagFile {
@@ -1348,6 +1424,44 @@ mod tests {
             ));
         }
         index
+    }
+
+    /// An alias written on an inherited struct is loaded with the child group:
+    /// Campaign Evolved renames `item_struct_definition`'s `detonation damage
+    /// effect` in `item.json`, and a `weapon` comparison must see the rename.
+    #[test]
+    fn an_alias_on_an_inherited_struct_reaches_the_child_groups_comparison() {
+        let comparison = compare("haloreach_mcc", "haloce_evolved", "weapon");
+        let row = comparison
+            .structs
+            .iter()
+            .flat_map(|pair| pair.fields.iter())
+            .find(|row| {
+                row.target
+                    .as_ref()
+                    .is_some_and(|facts| facts.clean_name == "item detonation damage effect")
+            })
+            .expect("a weapon inherits item detonation damage effect");
+        assert_eq!(
+            row.verdict,
+            FieldVerdict::Renamed { alias: "detonation damage effect".to_owned() },
+            "{row:?}"
+        );
+    }
+
+    /// Campaign Evolved's `object flags` is Reach's `flags` under an alias; the
+    /// row keeps the rename whatever its options do.
+    #[test]
+    fn an_aliased_row_keeps_its_rename_beside_any_verdict() {
+        let comparison = compare("haloreach_mcc", "haloce_evolved", "object");
+        let row = comparison
+            .structs
+            .iter()
+            .flat_map(|pair| pair.fields.iter())
+            .find(|row| row.target.as_ref().is_some_and(|facts| facts.clean_name == "object flags"))
+            .expect("an object has object flags");
+        assert_eq!(row.renamed_from.as_deref(), Some("flags"), "{row:?}");
+        assert!(row.source.as_ref().is_some_and(|facts| facts.clean_name == "flags"), "{row:?}");
     }
 
     /// Compare a group across the two games, with both schemas' aliases loaded.
@@ -1431,8 +1545,10 @@ mod tests {
             nested(&halo3, "model_animation_tag_resource_struct"),
         )
         .expect_err("Halo 3 packs animation sizes differently");
+        // The walk seeds the path with the root's name, so a non-empty path
+        // proves nothing; the difference is below the root, in the members.
         assert!(
-            !error.path().is_empty(),
+            error.path().starts_with("model_animation_tag_resource_struct/group_members"),
             "a refusal has to say where: {error}",
         );
     }
@@ -1585,6 +1701,17 @@ mod tests {
             ],
             "the set of structs that change size between the two games",
         );
+        // The size list above is copied from the two definitions; this is the
+        // verdict's half: each of those structs must actually be graded as
+        // costing something, not merely differ in size.
+        for structure in comparison.structs.iter().filter(|s| s.source_size != s.target_size) {
+            assert!(
+                structure.severity > CompatSeverity::Identical,
+                "{} changes size but the comparison grades it {:?}",
+                structure.source_name,
+                structure.severity
+            );
+        }
         assert_eq!(comparison.severity, CompatSeverity::Lossy);
     }
 
@@ -1929,6 +2056,144 @@ mod tests {
         )
         .expect("two structs can translate to one");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A schema whose root holds one block, `entries`, of at most `maximum`
+    /// single-`long integer` elements.
+    fn block_maximum_schema(dir: &Path, maximum: u32) -> TagFile {
+        let schema = serde_json::json!({
+            "name": "maximum_probe",
+            "tag": "mxpb",
+            "version": 1,
+            "flags": 0,
+            "block": "root_block",
+            "blocks": {
+                "root_block": {"max_count": 1, "max_count_string": "1", "struct": "root"},
+                "entries_block": {"max_count": maximum, "max_count_string": maximum.to_string(), "struct": "entry"}
+            },
+            "structs": {
+                "root": {
+                    "guid": "00000000000000000000000000000001",
+                    "size": 12, "size_string": "", "flags": 0,
+                    "fields": [
+                        {"type": "block", "name": "entries", "definition": "entries_block"},
+                        {"type": "terminator", "name": null}
+                    ]
+                },
+                "entry": {
+                    "guid": "00000000000000000000000000000002",
+                    "size": 4, "size_string": "", "flags": 0,
+                    "fields": [
+                        {"type": "long_integer", "name": "value"},
+                        {"type": "terminator", "name": null}
+                    ]
+                }
+            },
+        });
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("maximum_{maximum}.json"));
+        std::fs::write(&path, serde_json::to_vec(&schema).unwrap()).unwrap();
+        TagFile::new(&path).unwrap_or_else(|error| panic!("build {}: {error}", path.display()))
+    }
+
+    /// A target block that holds fewer elements than the source's is not
+    /// interchangeable: a full source block would overflow it. A wider target
+    /// still is, and two equal maxima stay identical in both comparisons.
+    #[test]
+    fn a_narrower_block_maximum_is_refused_and_reported_as_lossy() {
+        let dir = crate::test_kits::TempDir::new("schema-compat-maximum");
+        let small = block_maximum_schema(&dir, 8);
+        let large = block_maximum_schema(&dir, 16);
+        let small_again = block_maximum_schema(&dir, 8);
+
+        let error = struct_trees_are_wire_identical(
+            large.definitions().root_struct(),
+            small.definitions().root_struct(),
+        )
+        .expect_err("16 elements do not fit in 8");
+        assert!(
+            matches!(error, WireMismatch::BlockMaximum { source: 16, target: 8, .. }),
+            "{error}"
+        );
+        assert!(error.path().ends_with("/entries"), "{error}");
+        struct_trees_are_wire_identical(small.definitions().root_struct(), large.definitions().root_struct())
+            .expect("8 elements fit in 16");
+
+        let aliases = AliasIndex::default();
+        let narrowed =
+            compare_group_layouts(large.definitions().root_struct(), small.definitions().root_struct(), &aliases);
+        assert_eq!(
+            narrowed.structs[0].fields[0].verdict,
+            FieldVerdict::BlockMaximum { source_max: 16, target_max: 8 }
+        );
+        assert_eq!(narrowed.severity, CompatSeverity::Lossy);
+        let widened =
+            compare_group_layouts(small.definitions().root_struct(), large.definitions().root_struct(), &aliases);
+        assert_eq!(widened.severity, CompatSeverity::Lossless);
+        let same = compare_group_layouts(
+            small.definitions().root_struct(),
+            small_again.definitions().root_struct(),
+            &aliases,
+        );
+        assert_eq!(same.severity, CompatSeverity::Identical);
+    }
+
+    /// A one-field schema whose root holds `flags` of `field_type`, named
+    /// `name`, with two options.
+    fn flags_schema(dir: &Path, file: &str, field_type: &str, name: &str, size: u32) -> TagFile {
+        let schema = serde_json::json!({
+            "name": "flags_probe",
+            "tag": "flpb",
+            "version": 1,
+            "flags": 0,
+            "block": "root_block",
+            "blocks": {"root_block": {"max_count": 1, "max_count_string": "1", "struct": "root"}},
+            "structs": {
+                "root": {
+                    "guid": "00000000000000000000000000000001",
+                    "size": size, "size_string": "", "flags": 0,
+                    "fields": [
+                        {"type": field_type, "name": name, "definition": "probe_flags"},
+                        {"type": "terminator", "name": null}
+                    ]
+                }
+            },
+            "enums_flags": {"probe_flags": {"options": ["first", "second"]}},
+        });
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(file);
+        std::fs::write(&path, serde_json::to_vec(&schema).unwrap()).unwrap();
+        TagFile::new(&path).unwrap_or_else(|error| panic!("build {}: {error}", path.display()))
+    }
+
+    /// A flags field renamed through an `{alias}` that also narrowed is not a
+    /// lossless rename: the width change decides the verdict.
+    #[test]
+    fn a_renamed_field_that_narrowed_is_requantized_not_renamed() {
+        let dir = crate::test_kits::TempDir::new("schema-compat-renamed-width");
+        let wide = flags_schema(&dir, "wide.json", "long_flags", "flags", 4);
+        let narrow = flags_schema(&dir, "narrow.json", "word_flags", "object flags{flags}", 2);
+        let aliases = AliasIndex::from_schema_json(&dir.join("narrow.json"));
+        assert!(!aliases.is_empty(), "the alias was read");
+        let comparison =
+            compare_group_layouts(wide.definitions().root_struct(), narrow.definitions().root_struct(), &aliases);
+        assert_eq!(
+            comparison.structs[0].fields[0].verdict,
+            FieldVerdict::Requantized { source_width: 4, target_width: 2 }
+        );
+        assert_eq!(comparison.structs[0].fields[0].renamed_from.as_deref(), Some("flags"));
+        assert_eq!(comparison.severity, CompatSeverity::Lossy);
+        // The same widths keep the rename.
+        let narrow_too = flags_schema(&dir, "narrow_too.json", "word_flags", "flags", 2);
+        let renamed = compare_group_layouts(
+            narrow_too.definitions().root_struct(),
+            narrow.definitions().root_struct(),
+            &aliases,
+        );
+        assert_eq!(
+            renamed.structs[0].fields[0].verdict,
+            FieldVerdict::Renamed { alias: "flags".to_owned() }
+        );
     }
 
     /// A tag's own `blay` records a template hole's width but not its

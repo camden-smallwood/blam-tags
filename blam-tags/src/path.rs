@@ -61,8 +61,17 @@ pub(crate) struct TagFieldCursorMut<'a> {
 /// to the name lookup, where an empty query matches the first unnamed field
 /// (a custom, explanation or pad), so `""` or `"block[0]/"` would land on
 /// that field instead of nothing.
-fn path_segments(path: &str) -> Vec<&str> {
-    path.split('/').filter(|s| !s.is_empty()).collect()
+///
+/// Returned as the segments before the last, lazily, and the last one, so a
+/// lookup (run for every field read by path) collects nothing. `None` when
+/// there is no non-empty segment at all.
+fn split_path(path: &str) -> Option<(impl Iterator<Item = &str>, &str)> {
+    let trimmed = path.trim_end_matches('/');
+    let (head, last) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+    if last.is_empty() {
+        return None;
+    }
+    Some((head.split('/').filter(|s| !s.is_empty()), last))
 }
 
 /// Resolve `path` against a starting struct + raw slice and return a
@@ -75,10 +84,8 @@ pub(crate) fn lookup_from_struct<'a>(
     start_raw: &'a [u8],
     path: &str,
 ) -> Option<TagFieldCursor<'a>> {
-    let segments = path_segments(path);
-    let (final_segment, preceding) = segments.split_last()?;
-    let (struct_data, struct_raw) =
-        descend_segments(layout, start_struct, start_raw, preceding.iter().copied())?;
+    let (preceding, final_segment) = split_path(path)?;
+    let (struct_data, struct_raw) = descend_segments(layout, start_struct, start_raw, preceding)?;
     let field_index = final_field(layout, struct_data, final_segment)?;
     Some(TagFieldCursor { struct_raw, struct_data, field_index })
 }
@@ -109,8 +116,7 @@ pub(crate) fn lookup_mut_from_struct<'a>(
     start_raw: &'a mut [u8],
     path: &str,
 ) -> Option<TagFieldCursorMut<'a>> {
-    let segments = path_segments(path);
-    let (final_segment, preceding) = segments.split_last()?;
+    let (preceding, final_segment) = split_path(path)?;
 
     let mut current_raw: &mut [u8] = start_raw;
     let mut current_struct: &mut TagStructData = start_struct;
@@ -266,6 +272,18 @@ fn final_field(layout: &TagLayout, struct_data: &TagStructData, segment: &str) -
 // Segment parsing
 //================================================================================
 
+/// Whether `prefix` names a field type, in any letter case. Lowercased only
+/// when it has an uppercase letter, so the common lowercase spelling (and every
+/// `:units` name, which is not a type) costs no allocation.
+fn names_a_field_type(prefix: &str) -> bool {
+    let known = if prefix.bytes().any(|b| b.is_ascii_uppercase()) {
+        TagFieldType::from_name(&prefix.to_ascii_lowercase())
+    } else {
+        TagFieldType::from_name(prefix)
+    };
+    known != TagFieldType::Unknown
+}
+
 /// Parse one path segment into `(type_filter, name, ordinal, index)`.
 ///
 /// Grammar: `[Type:]name[#ordinal][[index]]`
@@ -302,10 +320,7 @@ pub(crate) fn parse_segment(segment: &str) -> (Option<&str>, &str, Option<usize>
     // 2. `Type:` prefix — only if the text before the first `:` is a real
     //    field-type name; otherwise the `:` belongs to the name (`:units`).
     let (type_filter, rest) = match head.find(':') {
-        Some(colon)
-            if TagFieldType::from_name(&head[..colon].to_ascii_lowercase())
-                != TagFieldType::Unknown =>
-        {
+        Some(colon) if names_a_field_type(&head[..colon]) => {
             (Some(&head[..colon]), &head[colon + 1..])
         }
         _ => (None, head),
@@ -548,7 +563,7 @@ mod tests {
     #[test]
     fn an_ordinal_past_the_terminator_does_not_reach_the_next_struct() {
         use crate::fields::TagFieldType;
-        let layout = crate::layout::TagLayout::from_json("../definitions/halo4_mcc/device_control.json").unwrap();
+        let layout = crate::layout::TagLayout::from_json(crate::test_kits::definition("halo4_mcc/device_control.json")).unwrap();
         // A struct whose terminator has another struct's fields after it.
         let (struct_index, first, terminator) = (0..layout.struct_layouts.len())
             .find_map(|index| {
@@ -572,7 +587,7 @@ mod tests {
     /// lands on a same-named field of another type does not resolve to it.
     #[test]
     fn a_positional_segment_still_honours_its_type_filter() {
-        let layout = crate::layout::TagLayout::from_json("../definitions/halo3_mcc/biped.json").unwrap();
+        let layout = crate::layout::TagLayout::from_json(crate::test_kits::definition("halo3_mcc/biped.json")).unwrap();
         let struct_index = layout.block_layouts[0].struct_index as usize;
         let start = layout.struct_layouts[struct_index].first_field_index as usize;
         // The first named field, and its ordinal.
@@ -599,7 +614,7 @@ mod tests {
     /// through to the first unnamed field (a custom or pad) of the struct.
     #[test]
     fn an_empty_or_slash_terminated_path_resolves_to_nothing() {
-        let layout = crate::layout::TagLayout::from_json("../definitions/halo3_mcc/biped.json").unwrap();
+        let layout = crate::layout::TagLayout::from_json(crate::test_kits::definition("halo3_mcc/biped.json")).unwrap();
         let struct_index = layout.block_layouts[0].struct_index as usize;
         let mut data = crate::data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
         let mut raw = vec![0u8; layout.struct_layouts[struct_index].size];
@@ -607,7 +622,13 @@ mod tests {
             assert!(super::lookup_from_struct(&layout, &data, &raw, path).is_none(), "{path:?} resolved");
             assert!(super::lookup_mut_from_struct(&layout, &mut data, &mut raw, path).is_none(), "{path:?} resolved");
         }
-        assert_eq!(super::path_segments("a//b/"), ["a", "b"]);
+        let segments = |path: &'static str| {
+            super::split_path(path).map(|(preceding, last)| (preceding.collect::<Vec<_>>(), last))
+        };
+        assert_eq!(segments("a//b/"), Some((vec!["a"], "b")));
+        assert_eq!(segments("/a"), Some((vec![], "a")));
+        assert_eq!(segments("x/a//b"), Some((vec!["x", "a"], "b")));
+        assert_eq!(segments("//"), None);
     }
 
     /// A stale ordinal on an unnamed field (a segment that is only `#N`)
@@ -615,7 +636,7 @@ mod tests {
     #[test]
     fn a_stale_ordinal_on_an_unnamed_field_does_not_resolve() {
         use crate::fields::TagFieldType;
-        let layout = crate::layout::TagLayout::from_json("../definitions/halo2_mcc/weapon.json").unwrap();
+        let layout = crate::layout::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/weapon.json")).unwrap();
         let padding = |t: TagFieldType| {
             matches!(t, TagFieldType::Pad | TagFieldType::UselessPad | TagFieldType::Skip | TagFieldType::Explanation | TagFieldType::Custom | TagFieldType::Unknown)
         };
@@ -695,7 +716,7 @@ mod tests {
             return;
         };
         let tag_path = kit.join("tags/effects/generic/smoke/steam.particle");
-        let def = "../definitions/halo2_mcc/particle.json";
+        let def = &crate::test_kits::definition("halo2_mcc/particle.json");
         if !tag_path.exists() || !std::path::Path::new(def).exists() {
             eprintln!("skipping: H2 particle/definition not present");
             return;
@@ -772,7 +793,7 @@ mod tests {
             return;
         };
         let tag_path = kit.join("tags/effects/objects/weapons/rifle/sniper_rifle/sniper.contrail");
-        let def = "../definitions/halo2_mcc/contrail.json";
+        let def = &crate::test_kits::definition("halo2_mcc/contrail.json");
         if !tag_path.exists() || !std::path::Path::new(def).exists() {
             eprintln!("skipping: H2 contrail/definition not present");
             return;

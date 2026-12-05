@@ -505,7 +505,7 @@
         "halo4_mcc",
         "halo2amp_mcc"
       ],
-      "reason": "Reach onward removed `pixels offset` from `bitmap_data_block_def` entirely - the engine derives each bitmap's position in the shared blob from `four times log2 size` and friends instead - so a Halo 2 pixel blob carried straight there has nothing indexing it, which is what produced a bitmap whose metadata promised mipmaps with nothing behind it and crashed the Reach mod tools. Reviewed: convert to Halo 3 first, whose bitmaps do carry their pixels and already convert onward to Reach."
+      "reason": "A Halo 2 pixel blob carried straight to Reach produced a bitmap whose metadata promised mipmaps with nothing behind it, which crashed the Reach mod tools. Reach, Halo 4 and Halo 2 Anniversary all still declare `pixels offset` in `bitmap_data_block_def`, as Halo 3 does, so the field is not what is missing; the refusal stands until a direct carry has been imported in those tools without the crash. Reviewed: convert to Halo 3 first, whose bitmaps carry their pixels and already convert onward to Reach."
     }
   ],
   "unusable_schemas": [
@@ -1673,7 +1673,7 @@
       ],
       "source_definition": "bitmap_pixel_data",
       "target_definition": "bitmap_group_pixel_data_def",
-      "reason": "Both are the bitmap's pixel payload in the tag body under the same field name, `processed pixel data`; only the data definition was renamed. (Halo 2's name is `bitmap_pixel_data`, tool.exe's own, since the definitions recovered from it in 586765c; the earlier dump called it `processed_pixel_data_data`.) Verified against the kits rather than the schema: a native H3EK bitmap keeps 699,052 bytes in `processed pixel data` and populates no pageable resource at all, despite the schema marking the field `*` and declaring interop resources. The formats line up too - Halo 2's `format_enum_2` and Halo 3's `bitmap_formats` share both index and name for dxt1 (14), dxt3 (15), dxt5 (16) and every uncompressed entry, and the enum is carried by name in any case. Halo 2's `p8` and `p8-bump` have no Halo 3 option and are reported. Scoped to Halo 3 and ODST on purpose: Reach's `bitmap_data_block_def` has no `pixels offset` field at all, so a blob carried there would have nothing indexing it - go through Halo 3, whose bitmaps already convert to Reach."
+      "reason": "Both are the bitmap's pixel payload in the tag body under the same field name, `processed pixel data`; only the data definition was renamed. (Halo 2's name is `bitmap_pixel_data`, tool.exe's own, since the definitions recovered from it in 586765c; the earlier dump called it `processed_pixel_data_data`.) Verified against the kits rather than the schema: a native H3EK bitmap keeps 699,052 bytes in `processed pixel data` and populates no pageable resource at all, despite the schema marking the field `*` and declaring interop resources. The formats line up too - Halo 2's `format_enum_2` and Halo 3's `bitmap_formats` share both index and name for dxt1 (14), dxt3 (15), dxt5 (16) and every uncompressed entry, and the enum is carried by name in any case. Halo 2's `p8` and `p8-bump` have no Halo 3 option and are reported. Scoped to Halo 3 and ODST on purpose: a blob carried straight to Reach crashed the Reach mod tools, although Reach still declares `pixels offset`, so the direct carry stays refused until it has been proven in those tools - go through Halo 3, whose bitmaps already convert to Reach."
     }
   ],
   "accepted_payload_drops": [

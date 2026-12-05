@@ -356,182 +356,6 @@ fn first_byte_may_match(stored_first: Option<u8>, clean_query: &str) -> bool {
     }
 }
 
-#[cfg(test)]
-mod field_name_match_tests {
-    use super::field_name_matches;
-
-    /// The byte-level shortcut agrees with the full clean-and-compare for
-    /// every field name any schema declares, queried by every clean name in
-    /// the same layout, plus hand-made edge cases.
-    #[test]
-    fn the_byte_shortcut_agrees_with_cleaning() {
-        use super::{clean_field_name_matches, stored_name_bytes_match};
-        let check = |strings: &[u8], offset: usize, query: &str| {
-            if let Some(fast) = stored_name_bytes_match(strings, offset, query.as_bytes()) {
-                let stored = &strings[offset..];
-                let stored = &stored[..stored.iter().position(|&b| b == 0).unwrap_or(stored.len())];
-                let slow = clean_field_name_matches(std::str::from_utf8(stored).ok(), query);
-                assert_eq!(fast, slow, "{:?} vs {query:?}", String::from_utf8_lossy(stored));
-            }
-        };
-        let mut checked = 0usize;
-        if let Ok(games) = std::fs::read_dir("../definitions") {
-            for game in games.flatten().filter(|g| g.path().is_dir()) {
-                let Ok(files) = std::fs::read_dir(game.path()) else { continue };
-                for file in files.flatten().map(|f| f.path()).filter(|p| {
-                    p.extension().is_some_and(|e| e == "json")
-                        && !p.file_name().unwrap().to_string_lossy().starts_with('_')
-                }) {
-                    let Ok(layout) = crate::layout::TagLayout::from_json(&file) else { continue };
-                    for structure in &layout.struct_layouts {
-                        let mut names = Vec::new();
-                        let mut i = structure.first_field_index as usize;
-                        while layout.fields[i].field_type != crate::fields::TagFieldType::Terminator {
-                            names.push(layout.fields[i].name_offset as usize);
-                            i += 1;
-                        }
-                        let queries: Vec<String> = names
-                            .iter()
-                            .filter_map(|&o| layout.get_string(o as u32))
-                            .map(|n| crate::field_name::clean_field_name(n).into_owned())
-                            .collect();
-                        for &offset in &names {
-                            for query in &queries {
-                                check(&layout.string_data, offset, query);
-                                checked += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let edge: &[(&[u8], &str)] = &[
-            (b"flags\0", "flags"), (b"flags \0", "flags"), (b"flags\x0b\0", "flags"),
-            (b"flags #help\0", "flags"), (b"flags  x\0", "flags"), (b"flags*\0", "flags"),
-            (b"a/b\0", "a\\b"), (b"flags:\xff\0", "flags"), (b"flags\xc2\xa0\0", "flags"),
-            (b"#help\0", ""), (b"\0", ""), (b"abc\0", ""), (b"flagsx\0", "flags"),
-        ];
-        for (bytes, query) in edge {
-            check(bytes, 0, query);
-        }
-        eprintln!("{checked} (name, query) pairs checked");
-    }
-
-    #[test]
-    fn matches_are_markup_insensitive_on_both_sides() {
-        // The reported bug: a range-hint stored name matches its clean query.
-        assert!(field_name_matches(Some("ambient color:[0,255]"), "ambient color"));
-        assert!(field_name_matches(Some("max sounds [1,16]"), "max sounds"));
-        // Symmetric: a marked-up query matches a clean stored name.
-        assert!(field_name_matches(Some("ambient color"), "ambient color:[0,255]"));
-        // Trailing `*`/`!` flags don't defeat the match (the render_method case).
-        assert!(field_name_matches(Some("shader flags*"), "shader flags"));
-        assert!(field_name_matches(Some("shader flags"), "shader flags*"));
-        // The jmad `|code` dumper suffix is still trimmed (stored side).
-        assert!(field_name_matches(Some("animations|ABCDCC"), "animations"));
-        // Genuinely different names still don't match.
-        assert!(!field_name_matches(Some("ambient color"), "diffuse color"));
-        assert!(!field_name_matches(None, "anything"));
-        // The first-byte shortcut must agree with cleaning: `/` cleans to `\`,
-        // a name that is all markup cleans to empty, and an empty query only
-        // matches such a name.
-        assert!(field_name_matches(Some("/per bone"), "\\per bone"));
-        assert!(field_name_matches(Some("/per bone"), "/per bone"));
-        assert!(field_name_matches(Some("#help only"), ""));
-        assert!(!field_name_matches(Some("#help only"), "help only"));
-        assert!(!field_name_matches(Some(""), "anything"));
-        assert!(!field_name_matches(Some("flags"), ""));
-    }
-}
-
-#[cfg(test)]
-mod dirty_tests {
-    use super::{TagBlockData, TagStructData};
-    use crate::io::Endian;
-    use crate::layout::TagLayout;
-
-    #[test]
-    fn add_element_preserves_versioned_classic_block_width() {
-        let layout = TagLayout::from_json("../definitions/halo2_mcc/model.json").unwrap();
-        let (block_index, base_struct_index, active_struct_index) = layout
-            .block_layouts
-            .iter()
-            .enumerate()
-            .find_map(|(block_index, block)| {
-                let base_struct_index = block.struct_index as usize;
-                let active_struct_index =
-                    *layout.struct_version_table.get(base_struct_index)?.as_ref()?.first()? as usize;
-                (layout.struct_layouts[active_struct_index].size
-                    != layout.struct_layouts[base_struct_index].size)
-                    .then_some((block_index, base_struct_index, active_struct_index))
-            })
-            .unwrap();
-        let active_size = layout.struct_layouts[active_struct_index].size;
-        assert_ne!(active_size, layout.struct_layouts[base_struct_index].size);
-
-        let mut block = TagBlockData {
-            block_index: block_index as u32,
-            flags: 0,
-            raw_data: vec![0; active_size],
-            endian: Endian::Le,
-            elements: vec![TagStructData::new_default(&layout, active_struct_index, Endian::Le)],
-            classic_block_header: Some(vec![0; 16]),
-            classic_structural_dirty: false,
-            classic_trailing: None,
-        };
-
-        block.add_element(&layout);
-
-        // The new element keeps the existing on-disk variant width, so
-        // raw_data stays count * active_size (not base_size).
-        assert_eq!(block.raw_data.len(), active_size * 2);
-        assert_eq!(block.elements[1].struct_index as usize, active_struct_index);
-        assert!(block.classic_structural_dirty);
-    }
-
-    #[test]
-    fn empty_to_nonempty_and_back_marks_dirty_and_leaves_the_header_to_the_encoder() {
-        let layout = TagLayout::from_json("../definitions/halo2_mcc/model.json").unwrap();
-        let block_index = layout
-            .block_layouts
-            .iter()
-            .position(|block| {
-                layout
-                    .get_string(block.name_offset)
-                    // `model_variant_block_2` in the HABT-derived definitions;
-                    // the tool.exe-extracted ones (a4ea1ff) drop the suffix.
-                    .is_some_and(|name| name == "model_variant_block")
-            })
-            .unwrap();
-
-        let mut block = TagBlockData {
-            block_index: block_index as u32,
-            flags: 0,
-            raw_data: Vec::new(),
-            endian: Endian::Le,
-            elements: Vec::new(),
-            classic_block_header: None,
-            classic_structural_dirty: false,
-            classic_trailing: None,
-        };
-
-        // Empty -> non-empty: the block is marked dirty so the encoder
-        // rewrites the inline count word. No header is made here: only the
-        // encoder knows the engine, and so the header's width
-        // (`a_block_that_gains_elements_gets_its_engine_s_header`).
-        block.add_element(&layout);
-        assert!(block.classic_structural_dirty);
-        assert!(block.classic_block_header.is_none());
-
-        // Non-empty -> empty: clearing also marks dirty so the now-empty
-        // block emits no trailing header/data on the next encode.
-        block.classic_structural_dirty = false;
-        block.clear();
-        assert!(block.classic_structural_dirty);
-        assert!(block.elements.is_empty());
-    }
-}
-
 /// How many blocks deep [`TagBlockData::read`] follows a tag. No shipped
 /// layout nests structs, arrays and blocks more than nine deep in all.
 pub(crate) const MAX_BLOCK_NESTING: u32 = 64;
@@ -1735,8 +1559,8 @@ impl TagBlockData {
 mod new_function_default_tests {
     use crate::{TagFieldType, TagFile, TagStruct};
 
-    fn definition(game: &str, group: &str) -> String {
-        format!("../definitions/{game}/{group}.json")
+    fn definition(game: &str, group: &str) -> std::path::PathBuf {
+        crate::test_kits::definitions_root().join(format!("{game}/{group}.json"))
     }
 
     /// Add one element to the hologram block of a fresh `equipment` tag — the
@@ -1839,7 +1663,7 @@ mod new_function_default_tests {
         // seeded with. A scan of one layout's fields could only ever find
         // that it had none.
         for game in ["halo2_mcc", "haloce_mcc"] {
-            let folder = std::path::Path::new("../definitions").join(game);
+            let folder = crate::test_kits::definitions_root().join(game);
             let mut data_fields = 0usize;
             for entry in std::fs::read_dir(&folder).unwrap_or_else(|e| panic!("{game}: {e}")) {
                 let path = entry.expect("a directory entry").path();
@@ -1872,8 +1696,8 @@ mod new_function_default_tests {
 mod new_element_block_index_default_tests {
     use crate::{TagFieldData, TagFile};
 
-    fn definition(game: &str, group: &str) -> String {
-        format!("../definitions/{game}/{group}.json")
+    fn definition(game: &str, group: &str) -> std::path::PathBuf {
+        crate::test_kits::definitions_root().join(format!("{game}/{group}.json"))
     }
 
     /// Read a `/`-path block-index field as its raw integer, or `None` if the
@@ -2008,7 +1832,7 @@ mod orphan_empty_tgst_tests {
         let mut covered = Vec::new();
 
         for group in ["scenario", "render_model", "bitmap", "sound", "model_animation_graph"] {
-            let layout = TagLayout::from_json(format!("../definitions/halo3_mcc/{group}.json"))
+            let layout = TagLayout::from_json(crate::test_kits::definitions_root().join(format!("halo3_mcc/{group}.json")))
                 .unwrap_or_else(|e| panic!("{group}: {e}"));
             for struct_index in 0..layout.struct_layouts.len() {
                 let Some(kind) = first_chunk_field(&layout, struct_index) else { continue };
@@ -2042,5 +1866,185 @@ mod orphan_empty_tgst_tests {
             }
         }
         assert_eq!(covered.len(), wanted.len(), "kinds covered: {covered:?}");
+    }
+}
+
+#[cfg(test)]
+mod field_name_match_tests {
+    use super::field_name_matches;
+
+    /// The byte-level shortcut agrees with the full clean-and-compare for
+    /// every field name any schema declares, queried by every clean name in
+    /// the same layout, plus hand-made edge cases.
+    #[test]
+    fn the_byte_shortcut_agrees_with_cleaning() {
+        use super::{clean_field_name_matches, stored_name_bytes_match};
+        let check = |strings: &[u8], offset: usize, query: &str| {
+            if let Some(fast) = stored_name_bytes_match(strings, offset, query.as_bytes()) {
+                let stored = &strings[offset..];
+                let stored = &stored[..stored.iter().position(|&b| b == 0).unwrap_or(stored.len())];
+                let slow = clean_field_name_matches(std::str::from_utf8(stored).ok(), query);
+                assert_eq!(fast, slow, "{:?} vs {query:?}", String::from_utf8_lossy(stored));
+            }
+        };
+        let mut checked = 0usize;
+        // The definitions are an in-repo submodule, so a folder that will not
+        // open is a broken checkout, not a reason to check only the edge cases.
+        let root = crate::test_kits::definitions_root();
+        if let Ok(games) = std::fs::read_dir(&root) {
+            for game in games.flatten().filter(|g| g.path().is_dir()) {
+                let Ok(files) = std::fs::read_dir(game.path()) else { continue };
+                for file in files.flatten().map(|f| f.path()).filter(|p| {
+                    p.extension().is_some_and(|e| e == "json")
+                        && !p.file_name().unwrap().to_string_lossy().starts_with('_')
+                }) {
+                    let Ok(layout) = crate::layout::TagLayout::from_json(&file) else { continue };
+                    for structure in &layout.struct_layouts {
+                        let mut names = Vec::new();
+                        let mut i = structure.first_field_index as usize;
+                        while layout.fields[i].field_type != crate::fields::TagFieldType::Terminator {
+                            names.push(layout.fields[i].name_offset as usize);
+                            i += 1;
+                        }
+                        let queries: Vec<String> = names
+                            .iter()
+                            .filter_map(|&o| layout.get_string(o as u32))
+                            .map(|n| crate::field_name::clean_field_name(n).into_owned())
+                            .collect();
+                        for &offset in &names {
+                            for query in &queries {
+                                check(&layout.string_data, offset, query);
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let edge: &[(&[u8], &str)] = &[
+            (b"flags\0", "flags"), (b"flags \0", "flags"), (b"flags\x0b\0", "flags"),
+            (b"flags #help\0", "flags"), (b"flags  x\0", "flags"), (b"flags*\0", "flags"),
+            (b"a/b\0", "a\\b"), (b"flags:\xff\0", "flags"), (b"flags\xc2\xa0\0", "flags"),
+            (b"#help\0", ""), (b"\0", ""), (b"abc\0", ""), (b"flagsx\0", "flags"),
+        ];
+        for (bytes, query) in edge {
+            check(bytes, 0, query);
+        }
+        assert!(checked > 0, "no stored names compared under {}", root.display());
+        eprintln!("{checked} (name, query) pairs checked");
+    }
+
+    #[test]
+    fn matches_are_markup_insensitive_on_both_sides() {
+        // The reported bug: a range-hint stored name matches its clean query.
+        assert!(field_name_matches(Some("ambient color:[0,255]"), "ambient color"));
+        assert!(field_name_matches(Some("max sounds [1,16]"), "max sounds"));
+        // Symmetric: a marked-up query matches a clean stored name.
+        assert!(field_name_matches(Some("ambient color"), "ambient color:[0,255]"));
+        // Trailing `*`/`!` flags don't defeat the match (the render_method case).
+        assert!(field_name_matches(Some("shader flags*"), "shader flags"));
+        assert!(field_name_matches(Some("shader flags"), "shader flags*"));
+        // The jmad `|code` dumper suffix is still trimmed (stored side).
+        assert!(field_name_matches(Some("animations|ABCDCC"), "animations"));
+        // Genuinely different names still don't match.
+        assert!(!field_name_matches(Some("ambient color"), "diffuse color"));
+        assert!(!field_name_matches(None, "anything"));
+        // The first-byte shortcut must agree with cleaning: `/` cleans to `\`,
+        // a name that is all markup cleans to empty, and an empty query only
+        // matches such a name.
+        assert!(field_name_matches(Some("/per bone"), "\\per bone"));
+        assert!(field_name_matches(Some("/per bone"), "/per bone"));
+        assert!(field_name_matches(Some("#help only"), ""));
+        assert!(!field_name_matches(Some("#help only"), "help only"));
+        assert!(!field_name_matches(Some(""), "anything"));
+        assert!(!field_name_matches(Some("flags"), ""));
+    }
+}
+
+#[cfg(test)]
+mod dirty_tests {
+    use super::{TagBlockData, TagStructData};
+    use crate::io::Endian;
+    use crate::layout::TagLayout;
+
+    #[test]
+    fn add_element_preserves_versioned_classic_block_width() {
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo2_mcc/model.json")).unwrap();
+        let (block_index, base_struct_index, active_struct_index) = layout
+            .block_layouts
+            .iter()
+            .enumerate()
+            .find_map(|(block_index, block)| {
+                let base_struct_index = block.struct_index as usize;
+                let active_struct_index =
+                    *layout.struct_version_table.get(base_struct_index)?.as_ref()?.first()? as usize;
+                (layout.struct_layouts[active_struct_index].size
+                    != layout.struct_layouts[base_struct_index].size)
+                    .then_some((block_index, base_struct_index, active_struct_index))
+            })
+            .unwrap();
+        let active_size = layout.struct_layouts[active_struct_index].size;
+        assert_ne!(active_size, layout.struct_layouts[base_struct_index].size);
+
+        let mut block = TagBlockData {
+            block_index: block_index as u32,
+            flags: 0,
+            raw_data: vec![0; active_size],
+            endian: Endian::Le,
+            elements: vec![TagStructData::new_default(&layout, active_struct_index, Endian::Le)],
+            classic_block_header: Some(vec![0; 16]),
+            classic_structural_dirty: false,
+            classic_trailing: None,
+        };
+
+        block.add_element(&layout);
+
+        // The new element keeps the existing on-disk variant width, so
+        // raw_data stays count * active_size (not base_size).
+        assert_eq!(block.raw_data.len(), active_size * 2);
+        assert_eq!(block.elements[1].struct_index as usize, active_struct_index);
+        assert!(block.classic_structural_dirty);
+    }
+
+    #[test]
+    fn empty_to_nonempty_and_back_marks_dirty_and_leaves_the_header_to_the_encoder() {
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo2_mcc/model.json")).unwrap();
+        let block_index = layout
+            .block_layouts
+            .iter()
+            .position(|block| {
+                layout
+                    .get_string(block.name_offset)
+                    // `model_variant_block_2` in the HABT-derived definitions;
+                    // the tool.exe-extracted ones (a4ea1ff) drop the suffix.
+                    .is_some_and(|name| name == "model_variant_block")
+            })
+            .unwrap();
+
+        let mut block = TagBlockData {
+            block_index: block_index as u32,
+            flags: 0,
+            raw_data: Vec::new(),
+            endian: Endian::Le,
+            elements: Vec::new(),
+            classic_block_header: None,
+            classic_structural_dirty: false,
+            classic_trailing: None,
+        };
+
+        // Empty -> non-empty: the block is marked dirty so the encoder
+        // rewrites the inline count word. No header is made here: only the
+        // encoder knows the engine, and so the header's width
+        // (`a_block_that_gains_elements_gets_its_engine_s_header`).
+        block.add_element(&layout);
+        assert!(block.classic_structural_dirty);
+        assert!(block.classic_block_header.is_none());
+
+        // Non-empty -> empty: clearing also marks dirty so the now-empty
+        // block emits no trailing header/data on the next encode.
+        block.classic_structural_dirty = false;
+        block.clear();
+        assert!(block.classic_structural_dirty);
+        assert!(block.elements.is_empty());
     }
 }

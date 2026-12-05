@@ -345,7 +345,7 @@ impl TagFieldType {
 /// path))`, where `path` is the UTF-8 tag path relative to the tag
 /// root. On disk the payload is the group (in the file's byte order), the
 /// path, and a NUL; the NUL is stripped from the path held here.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct TagReferenceData {
     pub group_tag_and_name: Option<(u32, String)>,
 }
@@ -413,7 +413,7 @@ impl TagReferenceData {
 /// three named fields are convenience accessors over the common case.
 /// `endian` is the wire endian the payload was read in — needed to
 /// decode the `u32` accessors for X360 / BE tags.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ApiInteropData {
     pub raw: Vec<u8>,
     pub endian: Endian,
@@ -489,7 +489,7 @@ impl ApiInteropData {
 /// Parsed form of a `tgsi` string-id chunk payload. Used for both
 /// [`TagFieldType::StringId`] and [`TagFieldType::OldStringId`].
 /// Empty content represents `string_id::NONE`.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct StringIdData {
     pub string: String,
 }
@@ -528,7 +528,7 @@ impl StringIdData {
 /// **Sub-chunk-bearing variants** (string_id, old_string_id,
 /// tag_reference, data) carry their parsed payload. Sub-chunk
 /// outer-header handling stays in [`crate::data`].
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum TagFieldData {
     // Strings (fixed-size, null-padded on the wire).
     /// 32-byte null-padded UTF-8 buffer.
@@ -994,6 +994,12 @@ impl TagFieldData {
 
     /// [`Self::to_json`], with a set tag reference rendered by `reference`
     /// from its group tag and path. An empty reference is always `null`.
+    ///
+    /// Long flags and long block flags are written unsigned, as the byte and
+    /// word ones are, so a mask with bit 31 set is `2147483648`, not negative.
+    /// A real that is not finite, which JSON numbers cannot hold, is the
+    /// string `"NaN"`, `"inf"` or `"-inf"` rather than `null`, so it neither
+    /// disappears nor reads as an unset reference.
     pub fn to_json_with(
         &self,
         reference: impl FnOnce(u32, &str) -> serde_json::Value,
@@ -1036,53 +1042,89 @@ impl TagFieldData {
 
             TagFieldData::ByteFlags { value, names } => flags(json!(value), names),
             TagFieldData::WordFlags { value, names } => flags(json!(value), names),
-            TagFieldData::LongFlags { value, names } => flags(json!(value), names),
+            TagFieldData::LongFlags { value, names } => flags(json!(*value as u32), names),
 
             TagFieldData::ByteBlockFlags(v) => json!(v),
             TagFieldData::WordBlockFlags(v) => json!(v),
-            TagFieldData::LongBlockFlags(v) => json!(v),
+            TagFieldData::LongBlockFlags(v) => json!(*v as u32),
 
             TagFieldData::CharBlockIndex(v) | TagFieldData::CustomCharBlockIndex(v) => json!(v),
             TagFieldData::ShortBlockIndex(v) | TagFieldData::CustomShortBlockIndex(v) => json!(v),
             TagFieldData::LongBlockIndex(v) | TagFieldData::CustomLongBlockIndex(v) => json!(v),
 
-            TagFieldData::Angle(v) => json!(v),
-            TagFieldData::Real(v) | TagFieldData::RealSlider(v) | TagFieldData::RealFraction(v) => json!(v),
+            TagFieldData::Angle(v) => real_json(*v),
+            TagFieldData::Real(v) | TagFieldData::RealSlider(v) | TagFieldData::RealFraction(v) => real_json(*v),
 
             TagFieldData::Point2d(p) => json!({ "x": p.x, "y": p.y }),
             TagFieldData::Rectangle2d(r) => json!({
                 "top": r.top, "left": r.left, "bottom": r.bottom, "right": r.right
             }),
-            TagFieldData::RealPoint2d(p) => json!({ "x": p.x, "y": p.y }),
-            TagFieldData::RealPoint3d(p) => json!({ "x": p.x, "y": p.y, "z": p.z }),
-            TagFieldData::RealVector2d(v) => json!({ "i": v.i, "j": v.j }),
-            TagFieldData::RealVector3d(v) => json!({ "i": v.i, "j": v.j, "k": v.k }),
-            TagFieldData::RealQuaternion(q) => json!({ "i": q.i, "j": q.j, "k": q.k, "w": q.w }),
-            TagFieldData::RealEulerAngles2d(e) => json!({ "yaw": e.yaw, "pitch": e.pitch }),
+            TagFieldData::RealPoint2d(p) => json!({ "x": real_json(p.x), "y": real_json(p.y) }),
+            TagFieldData::RealPoint3d(p) => json!({
+                "x": real_json(p.x), "y": real_json(p.y), "z": real_json(p.z)
+            }),
+            TagFieldData::RealVector2d(v) => json!({ "i": real_json(v.i), "j": real_json(v.j) }),
+            TagFieldData::RealVector3d(v) => json!({
+                "i": real_json(v.i), "j": real_json(v.j), "k": real_json(v.k)
+            }),
+            TagFieldData::RealQuaternion(q) => json!({
+                "i": real_json(q.i), "j": real_json(q.j), "k": real_json(q.k), "w": real_json(q.w)
+            }),
+            TagFieldData::RealEulerAngles2d(e) => json!({
+                "yaw": real_json(e.yaw), "pitch": real_json(e.pitch)
+            }),
             TagFieldData::RealEulerAngles3d(e) => {
-                json!({ "yaw": e.yaw, "pitch": e.pitch, "roll": e.roll })
+                json!({
+                    "yaw": real_json(e.yaw), "pitch": real_json(e.pitch), "roll": real_json(e.roll)
+                })
             }
-            TagFieldData::RealPlane2d(p) => json!({ "i": p.i, "j": p.j, "d": p.d }),
-            TagFieldData::RealPlane3d(p) => json!({ "i": p.i, "j": p.j, "k": p.k, "d": p.d }),
+            TagFieldData::RealPlane2d(p) => json!({
+                "i": real_json(p.i), "j": real_json(p.j), "d": real_json(p.d)
+            }),
+            TagFieldData::RealPlane3d(p) => json!({
+                "i": real_json(p.i), "j": real_json(p.j), "k": real_json(p.k), "d": real_json(p.d)
+            }),
 
             TagFieldData::RgbColor(c) => json!(c.0),
             TagFieldData::ArgbColor(c) => json!(c.0),
-            TagFieldData::RealRgbColor(c) => json!({ "r": c.red, "g": c.green, "b": c.blue }),
+            TagFieldData::RealRgbColor(c) => json!({
+                "r": real_json(c.red), "g": real_json(c.green), "b": real_json(c.blue)
+            }),
             TagFieldData::RealArgbColor(c) => {
-                json!({ "a": c.alpha, "r": c.red, "g": c.green, "b": c.blue })
+                json!({
+                    "a": real_json(c.alpha), "r": real_json(c.red), "g": real_json(c.green), "b": real_json(c.blue)
+                })
             }
-            TagFieldData::RealHsvColor(c) => json!({ "h": c.hue, "s": c.saturation, "v": c.value }),
+            TagFieldData::RealHsvColor(c) => json!({
+                "h": real_json(c.hue), "s": real_json(c.saturation), "v": real_json(c.value)
+            }),
             TagFieldData::RealAhsvColor(c) => {
-                json!({ "a": c.alpha, "h": c.hue, "s": c.saturation, "v": c.value })
+                json!({
+                    "a": real_json(c.alpha), "h": real_json(c.hue), "s": real_json(c.saturation), "v": real_json(c.value)
+                })
             }
 
             TagFieldData::ShortIntegerBounds(b) => json!({ "lower": b.lower, "upper": b.upper }),
             TagFieldData::AngleBounds(b)
             | TagFieldData::RealBounds(b)
-            | TagFieldData::FractionBounds(b) => json!({ "lower": b.lower, "upper": b.upper }),
+            | TagFieldData::FractionBounds(b) => json!({ "lower": real_json(b.lower), "upper": real_json(b.upper) }),
 
             TagFieldData::Custom(d) => json!({ "size": d.len() }),
         }
+    }
+}
+
+/// A real as JSON: a number when finite, else `"NaN"`, `"inf"` or `"-inf"`
+/// (serde_json would write `null`, the same as an unset reference).
+fn real_json(v: f32) -> serde_json::Value {
+    if v.is_finite() {
+        serde_json::json!(v)
+    } else if v.is_nan() {
+        serde_json::json!("NaN")
+    } else if v > 0.0 {
+        serde_json::json!("inf")
+    } else {
+        serde_json::json!("-inf")
     }
 }
 
@@ -1637,6 +1679,45 @@ pub(crate) fn serialize_field(
 mod tests {
     use super::*;
 
+    /// A long flags mask with bit 31 set printed negative in JSON while the
+    /// byte and word masks and the text output are unsigned.
+    #[test]
+    fn long_flags_with_the_top_bit_set_are_unsigned_in_json() {
+        let flags = TagFieldData::LongFlags { value: i32::MIN, names: Vec::new() };
+        assert_eq!(flags.to_json()["value"], serde_json::json!(2_147_483_648u32));
+        assert_eq!(TagFieldData::LongBlockFlags(-1).to_json(), serde_json::json!(u32::MAX));
+    }
+
+    /// serde_json writes a non-finite real as `null`, the same as an unset
+    /// reference, so the bad value `check` looks for vanished from the JSON.
+    #[test]
+    fn non_finite_reals_are_named_in_json_rather_than_null() {
+        assert_eq!(TagFieldData::Real(f32::NAN).to_json(), serde_json::json!("NaN"));
+        assert_eq!(TagFieldData::Angle(f32::INFINITY).to_json(), serde_json::json!("inf"));
+        let point = TagFieldData::RealPoint3d(math::RealPoint3d { x: 1.0, y: f32::NEG_INFINITY, z: 0.0 });
+        assert_eq!(point.to_json(), serde_json::json!({ "x": 1.0, "y": "-inf", "z": 0.0 }));
+    }
+
+    /// Values compare by what they hold, payloads included, so a caller can
+    /// tell two reads apart without formatting them.
+    #[test]
+    fn values_compare_by_their_contents() {
+        assert_eq!(TagFieldData::Real(0.5), TagFieldData::Real(0.5));
+        assert_ne!(TagFieldData::Real(0.5), TagFieldData::RealSlider(0.5));
+        assert_eq!(
+            TagFieldData::StringId(StringIdData { string: "a".to_owned() }),
+            TagFieldData::StringId(StringIdData { string: "a".to_owned() })
+        );
+        assert_ne!(
+            TagFieldData::StringId(StringIdData { string: "a".to_owned() }),
+            TagFieldData::StringId(StringIdData { string: "b".to_owned() })
+        );
+        assert_ne!(
+            TagFieldData::ShortEnum { value: 1, name: None },
+            TagFieldData::ShortEnum { value: 2, name: None }
+        );
+    }
+
     #[test]
     fn values_become_json_numbers_and_objects_not_debug_text() {
         assert_eq!(TagFieldData::Real(0.5).to_json(), serde_json::json!(0.5));
@@ -1679,7 +1760,7 @@ mod tests {
     /// slicing past the element.
     #[test]
     fn a_type_declared_narrower_than_its_wire_width_reads_as_absent() {
-        let mut layout = TagLayout::from_json("../definitions/halo4_mcc/device_control.json").unwrap();
+        let mut layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/device_control.json")).unwrap();
         layout.field_types = vec![crate::layout::TagFieldTypeLayout { name_offset: 0, size: 4, needs_sub_chunk: 0 }];
         let raw = [0u8; 8];
         for field_type in [TagFieldType::String, TagFieldType::RealPoint3d, TagFieldType::RealQuaternion] {
@@ -1696,7 +1777,7 @@ mod tests {
 
     #[test]
     fn enum_and_flag_names_refuse_invalid_string_lists() {
-        let mut layout = TagLayout::from_json("../definitions/halo4_mcc/device_control.json").unwrap();
+        let mut layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/device_control.json")).unwrap();
         layout.string_data = b"first\0second\0".to_vec();
         layout.string_offsets = vec![0, 6];
         let field = TagFieldLayout {
@@ -1724,7 +1805,7 @@ mod tests {
     /// name lookups refuse it as the option list already did.
     #[test]
     fn a_block_flags_field_names_no_options_even_where_its_index_is_a_list() {
-        let mut layout = TagLayout::from_json("../definitions/halo4_mcc/device_control.json").unwrap();
+        let mut layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/device_control.json")).unwrap();
         layout.string_data = b"first\0second\0".to_vec();
         layout.string_offsets = vec![0, 6];
         layout.string_lists = vec![crate::layout::TagStringList { offset: 0, first: 0, count: 2 }];
@@ -1741,7 +1822,7 @@ mod tests {
     /// editors show or its alias; two options answering one name match neither.
     #[test]
     fn flags_match_by_stored_then_shown_name() {
-        let mut layout = TagLayout::from_json("../definitions/halo4_mcc/device_control.json").unwrap();
+        let mut layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/device_control.json")).unwrap();
         let options = [
             "plain",
             "with help#what it does",

@@ -1,5 +1,5 @@
 //! Façade API — concept-oriented access on top of the structural
-//! types in [`crate::data`] / [`crate::layout`] / [`crate::path`].
+//! types in [`crate::data`] / [`crate::layout`] / `path`.
 //!
 //! Entry points are reached from [`crate::TagFile`]:
 //! [`TagFile::root`][crate::TagFile::root] /
@@ -2248,7 +2248,7 @@ impl<'a> TagBlockMut<'a> {
         self.block_data.mark_classic_structural_dirty();
         self.block_data
             .raw_data
-            .splice(insert_offset..insert_offset, element.raw.clone());
+            .splice(insert_offset..insert_offset, element.raw.iter().copied());
         self.block_data.elements.insert(index, element.data.clone());
         Ok(index)
     }
@@ -2507,10 +2507,10 @@ impl std::error::Error for TagIndexError {}
 #[cfg(test)]
 mod resource_copy_tests {
     use crate::file::TagFile;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     fn definitions() -> PathBuf {
-        Path::new("../definitions").to_path_buf()
+        crate::test_kits::definitions_root()
     }
 
     fn jmad(game: &str) -> TagFile {
@@ -2664,12 +2664,11 @@ mod set_type_tests {
     use crate::fields::TagFieldData;
     use crate::file::TagFile;
     use crate::math::Rectangle2d;
-    use std::path::Path;
 
     /// A Halo 3 GUI model widget: its root holds `render depth bias`, a
     /// `short integer`, directly ahead of the `bounds 720p` rectangle.
     fn widget() -> TagFile {
-        let definition = Path::new("../definitions/halo3_mcc/gui_model_widget_definition.json");
+        let definition = &crate::test_kits::definition("halo3_mcc/gui_model_widget_definition.json");
         TagFile::new(definition).unwrap_or_else(|error| panic!("build widget: {error}"))
     }
 
@@ -2834,7 +2833,7 @@ mod enum_reads {
     /// three options in the layout, and a value we choose in the tag.
     fn one_beam() -> TagFile {
         let mut tag =
-            TagFile::new("../definitions/halo3_mcc/beam_system.json").expect("a beam_system");
+            TagFile::new(crate::test_kits::definition("halo3_mcc/beam_system.json")).expect("a beam_system");
         let mut root = tag.root_mut();
         let mut block_field = root.field_path_mut("beams").expect("the beams block");
         let mut beams = block_field.as_block_mut().expect("beams is a block");
@@ -2947,7 +2946,7 @@ mod element_paste_tests {
     use super::*;
 
     fn biped() -> TagFile {
-        TagFile::new("../definitions/halo3_mcc/biped.json").expect("H3 biped schema")
+        TagFile::new(crate::test_kits::definition("halo3_mcc/biped.json")).expect("H3 biped schema")
     }
 
     const SEATS: &str = "unit/seats";
@@ -3022,7 +3021,7 @@ mod element_paste_tests {
     /// slicing past the end.
     #[test]
     fn a_mutable_array_view_clamps_to_a_truncated_parent() {
-        let mut tag = TagFile::new("../definitions/halo3_mcc/model.json").expect("H3 model schema");
+        let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/model.json")).expect("H3 model schema");
         let name = tag
             .root()
             .fields()
@@ -3056,7 +3055,7 @@ mod element_paste_tests {
     /// with no length to find it by, so the setter refuses it.
     #[test]
     fn a_reference_whose_length_word_is_cut_off_refuses_a_path() {
-        let mut tag = TagFile::new("../definitions/halo3_mcc/model.json").expect("H3 model schema");
+        let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/model.json")).expect("H3 model schema");
         let stream = &mut tag.tag_stream;
         let layout = &stream.layout;
         let block = &mut stream.data;
@@ -3082,7 +3081,7 @@ mod element_paste_tests {
     /// says so rather than quietly doing nothing.
     #[test]
     fn setting_a_flag_whose_bytes_are_absent_is_an_error() {
-        let mut tag = TagFile::new("../definitions/halo3_mcc/model.json").expect("H3 model schema");
+        let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/model.json")).expect("H3 model schema");
         let stream = &mut tag.tag_stream;
         let layout = &stream.layout;
         let block = &mut stream.data;
@@ -3112,7 +3111,7 @@ mod element_paste_tests {
     /// `i64::MAX` is the same eight bytes an `int64` field holds.
     #[test]
     fn a_qword_above_the_signed_range_sets_an_int64_field_bit_for_bit() {
-        let mut tag = TagFile::new("../definitions/halo3_mcc/bitmap.json").expect("H3 bitmap schema");
+        let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/bitmap.json")).expect("H3 bitmap schema");
         let mut root = tag.root_mut();
         let mut field = root.field_mut("bitmaps").expect("bitmaps");
         let mut block = field.as_block_mut().expect("a block");

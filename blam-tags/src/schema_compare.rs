@@ -541,12 +541,10 @@ fn diff_struct_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
-    // Definitions live one level above the crate (same relative root the
-    // integration tests use, e.g. `../definitions/halo2_mcc`).
+    // Definitions live one level above the crate, in the in-repo submodule.
     fn tag_from(schema: &str) -> TagFile {
-        TagFile::new(Path::new("../definitions").join(schema))
+        TagFile::new(crate::test_kits::definitions_root().join(schema))
             .unwrap_or_else(|e| panic!("build {schema}: {e}"))
     }
 
@@ -563,8 +561,8 @@ mod tests {
     /// between them is reported struct by struct, padding left out.
     #[test]
     fn layout_changes_are_reported_struct_by_struct() {
-        let dir = std::env::temp_dir().join(format!("layout-diff-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Removed when dropped, so a panic before the comparison leaves nothing.
+        let dir = crate::test_kits::TempDir::new("layout-diff");
         let write = |file: &str, root: &str, element: &str| {
             let json = format!(
                 r#"{{"name":"layout_test","tag":"lyot","version":1,"flags":0,"block":"layout_test_block",
@@ -594,7 +592,6 @@ mod tests {
         let old = TagFile::new(dir.join("old.json")).unwrap();
         let new = TagFile::new(dir.join("new.json")).unwrap();
         let diff = diff_layouts(&old, &new);
-        let _ = std::fs::remove_dir_all(&dir);
 
         let summary: Vec<(String, Vec<String>)> = diff
             .structs

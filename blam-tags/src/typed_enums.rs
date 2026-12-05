@@ -95,6 +95,17 @@ const NAME_SPECIALS: [char; 6] = ['#', '&', ':', '!', '*', '^'];
 /// `"type^"`, `"N-Gon"` fold to `"allowshadowsandgels"`,
 /// `"shaderflags"`, `"type"`, `"ngon"`.
 fn fold(name: &str) -> String {
+    folded_chars(name).collect()
+}
+
+/// Whether `fold(name) == key`, compared character by character so a miss
+/// allocates nothing.
+fn folds_to(name: &str, key: &str) -> bool {
+    folded_chars(name).eq(key.chars())
+}
+
+/// The characters [`fold`] keeps, lazily.
+fn folded_chars(name: &str) -> impl Iterator<Item = char> + '_ {
     // Strip Bungie field-name markers first, then any `{alternate name}`
     // annotation. Enum option strings in the source schema list old /
     // display alternates after the canonical name as `primary{alternate}`
@@ -105,7 +116,6 @@ fn fold(name: &str) -> String {
     base.chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
-        .collect()
 }
 
 impl<T> SchemaEnum for T
@@ -127,7 +137,7 @@ where
         T::VARIANTS
             .iter()
             .copied()
-            .find(|v| fold((*v).into()) == key)
+            .find(|v| folds_to((*v).into(), &key))
     }
 
     fn schema_name(self) -> &'static str {
@@ -368,11 +378,7 @@ impl<T: FromPrimitive + ToPrimitive + Copy, U: TagInt> Flags<T, U> {
     /// variant via `from_u64` — a set bit with no matching variant (runtime /
     /// over-range) is skipped.
     pub fn get(&self) -> Vec<T> {
-        let bits = self.bits.to_u64();
-        (0..U::BITS)
-            .filter(|&i| bits & (1u64 << i) != 0)
-            .filter_map(|i| T::from_u64(i as u64))
-            .collect()
+        self.iter().collect()
     }
     /// Is `flag` set?
     #[inline]
@@ -422,9 +428,12 @@ impl<T: FromPrimitive + ToPrimitive + Copy, U: TagInt> Flags<T, U> {
     pub const fn bits(&self) -> U {
         self.bits
     }
-    /// Iterate the set flags (canonical order).
+    /// Iterate the set flags (canonical order), without allocating.
     pub fn iter(&self) -> impl Iterator<Item = T> + '_ {
-        self.get().into_iter()
+        let bits = self.bits.to_u64();
+        (0..U::BITS)
+            .filter(move |&i| bits & flag_mask(u64::from(i)) != 0)
+            .filter_map(|i| T::from_u64(u64::from(i)))
     }
     /// No flags set.
     pub fn is_empty(&self) -> bool {
@@ -490,7 +499,7 @@ impl<T, U: TagInt> std::ops::BitXorAssign for Flags<T, U> {
 impl<T: SchemaEnum, U: TagInt> Flags<T, U> {
     /// Schema names of the set flags.
     pub fn names(&self) -> Vec<&'static str> {
-        self.get().iter().map(|f| f.schema_name()).collect()
+        self.iter().map(|f| f.schema_name()).collect()
     }
 
     /// Resolve a raw value + its embedded set-bit names into a typed
@@ -552,6 +561,21 @@ impl<T, U: fmt::UpperHex> fmt::UpperHex for Flags<T, U> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The allocation-free comparison agrees with folding both names.
+    #[test]
+    fn comparing_folded_characters_agrees_with_folding() {
+        for (name, key) in [
+            ("allow shadows and gels!", "allowshadowsandgels"),
+            ("system age{emitter age}", "systemage"),
+            ("N-Gon", "ngon"),
+            ("N-Gon", "ngo"),
+            ("type^", "types"),
+            ("", ""),
+        ] {
+            assert_eq!(folds_to(name, key), fold(name) == key, "{name:?} vs {key:?}");
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug, num_derive::FromPrimitive, num_derive::ToPrimitive)]
     #[repr(u8)]

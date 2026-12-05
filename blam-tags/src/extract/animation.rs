@@ -813,7 +813,79 @@ fn ensure_parent_dir(path: &Path) -> Result<(), ExtractError> {
 
 #[cfg(test)]
 mod tests {
-    use super::anim_filename;
+    use super::{anim_filename, apply_reorientation, forward_kinematics, halo_bone_reorientation};
+    use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
+    use crate::{NodeTransform, Skeleton, SkeletonNode};
+
+    fn node(name: &str, first_child: i16, next_sibling: i16, parent: i16) -> SkeletonNode {
+        SkeletonNode { name: name.to_owned(), first_child, next_sibling, parent }
+    }
+
+    fn at(x: f32, y: f32, z: f32, rotation: RealQuaternion) -> NodeTransform {
+        NodeTransform { rotation, translation: RealPoint3d { x, y, z }, scale: 1.0 }
+    }
+
+    fn close(a: RealVector3d, b: RealVector3d) -> bool {
+        (a - b).length() < 1e-4
+    }
+
+    /// Reorienting a skeleton moves no joint and changes each bone's world
+    /// rotation by exactly its correction, and a bone with a child then points
+    /// its local +X at that child. A mirrored limb (turned half round, as the
+    /// UE-derived rigs carry them) is the case that went wrong by eye.
+    #[test]
+    fn reorientation_keeps_every_joint_and_points_bones_at_their_children() {
+        let half_turn = RealQuaternion { i: 0.0, j: 0.0, k: 1.0, w: 0.0 };
+        let skeleton = Skeleton {
+            nodes: vec![
+                node("root", 1, -1, -1),
+                node("spine", 2, -1, 0),
+                node("left arm", 4, 3, 1),
+                node("right arm", -1, -1, 1),
+                node("left hand", -1, -1, 2),
+            ],
+        };
+        let rest = vec![
+            at(0.0, 0.0, 0.0, RealQuaternion::IDENTITY),
+            at(0.0, 0.0, 1.0, RealQuaternion::IDENTITY),
+            at(0.0, 1.0, 0.0, RealQuaternion::IDENTITY),
+            at(0.0, -1.0, 0.0, half_turn),
+            at(0.5, 0.0, 0.0, RealQuaternion::IDENTITY),
+        ];
+        let corrections = halo_bone_reorientation(&skeleton, &rest).expect("a five-bone skeleton");
+        let mut reoriented = rest.clone();
+        apply_reorientation(&mut reoriented, &skeleton, &corrections);
+
+        let (before_rotation, before_position) = forward_kinematics(&skeleton, &rest);
+        let (after_rotation, after_position) = forward_kinematics(&skeleton, &reoriented);
+        let x_axis = RealVector3d { i: 1.0, j: 0.0, k: 0.0 };
+        for bone in 0..rest.len() {
+            assert!(
+                close(after_position[bone], before_position[bone]),
+                "{} moved from {:?} to {:?}",
+                skeleton.nodes[bone].name,
+                before_position[bone],
+                after_position[bone]
+            );
+            let expected = (before_rotation[bone] * corrections[bone]).normalized();
+            // A quaternion and its negation are one rotation; compare what
+            // they do to an axis.
+            assert!(
+                close(after_rotation[bone].rotate(x_axis), expected.rotate(x_axis)),
+                "{}'s world rotation is not its old one times its correction",
+                skeleton.nodes[bone].name
+            );
+            if let Some(child) = skeleton.first_child_of(bone) {
+                let toward = (before_position[child] - before_position[bone]).normalized();
+                assert!(
+                    close(after_rotation[bone].rotate(x_axis), toward),
+                    "{}'s +X does not point at {}",
+                    skeleton.nodes[bone].name,
+                    skeleton.nodes[child].name
+                );
+            }
+        }
+    }
 
     /// An empty animation name (a Halo CE `string32` reads back as `Some("")`)
     /// gets the generated name, not a hidden `.JMA` with no stem.

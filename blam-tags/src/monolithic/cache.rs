@@ -63,7 +63,9 @@ pub struct MonolithicCache {
     /// File-handle cache for partition blobs: every partition opened
     /// stays open (there are few, and most reads hit the same handful
     /// of `tags_N`s), behind a mutex so the call-site stays `&self`.
-    partition_files: Mutex<HashMap<PartitionKey, BufReader<File>>>,
+    /// Each partition's open reader and its length, which a cache file does
+    /// not change while it is open.
+    partition_files: Mutex<HashMap<PartitionKey, (BufReader<File>, u64)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -310,24 +312,27 @@ impl MonolithicCache {
         offset: u64,
         size: u64,
     ) -> Result<Vec<u8>, TagReadError> {
-        let path = self.partition_path(key);
-        let mut handles = self.partition_files.lock().expect("partition mutex poisoned");
-        let reader = match handles.get_mut(&key) {
-            Some(r) => r,
-            None => {
+        // A panic while another read held the lock leaves the readers as they
+        // were; each read seeks before it reads, so they are still usable.
+        let mut handles = self.partition_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (reader, end) = match handles.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 // Name the partition: a cache copied without its large
                 // `cache_N` blobs otherwise fails every bitmap and geometry
                 // tag with a bare "No such file or directory".
+                let path = self.partition_path(key);
                 let file = File::open(&path).map_err(|error| {
                     std::io::Error::new(error.kind(), format!("partition {}: {error}", path.display()))
                 })?;
-                handles.insert(key, BufReader::with_capacity(64 * 1024, file));
-                handles.get_mut(&key).unwrap()
+                let mut reader = BufReader::with_capacity(64 * 1024, file);
+                // The block's extent comes from the index: it is checked
+                // against the partition's length before allocating for it.
+                let end = crate::io::stream_len(&mut reader)?;
+                entry.insert((reader, end))
             }
         };
-        // The block's extent comes from the index: check it against the
-        // partition file before allocating for it.
-        let end = crate::io::stream_len(reader)?;
+        let end = *end;
         reader.seek(SeekFrom::Start(offset))?;
         crate::io::read_bounded_bytes(reader, size, end, "partition block")
     }
@@ -966,7 +971,7 @@ mod hydrate_warning_tests {
     use crate::TagFile;
 
     fn new_tag() -> TagFile {
-        TagFile::new("../definitions/halo3_mcc/collision_model.json").expect("a new Halo 3 tag")
+        TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json")).expect("a new Halo 3 tag")
     }
 
     /// A geometry that will not hydrate still lets the tag load, but the

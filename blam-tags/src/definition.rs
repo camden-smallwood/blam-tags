@@ -498,7 +498,7 @@ mod tests {
     /// no target, rather than a target whose accessors index out of range.
     #[test]
     fn a_field_definition_past_its_table_has_no_target() {
-        let mut layout = TagLayout::from_json("../definitions/halo4_mcc/device_control.json").unwrap();
+        let mut layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/device_control.json")).unwrap();
         let field_index = layout.struct_layouts[0].first_field_index as usize;
         for field_type in [
             TagFieldType::PageableResource,
