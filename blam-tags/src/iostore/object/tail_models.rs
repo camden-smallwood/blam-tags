@@ -1,20 +1,21 @@
 //! Class tails as *models* rather than retained spans.
 //!
-//! [`super::tails`] already walks every tail exactly — that is what makes the
-//! coverage matrix account for all 1,153,838 exports — but it walks them as a
-//! *skipper*, keeping nothing. So an export round-trips only because its tail is
-//! copied through verbatim. This module is the other half: the same layout,
-//! decoded into values and written back out of them.
+//! An export round-trips because [`super::export`] keeps its tail verbatim.
+//! This module is the other half: the same bytes decoded into values and
+//! written back out of them. (A skip-only walker over the same layouts used to
+//! live in [`super::tails`]; it duplicated these models and had no caller, so
+//! it was removed and only the skip readers the models call remain there.)
 //!
 //! It is the same transformation Phase 1 applied to property values, and it is
 //! done **one class at a time, on demand**. Each conversion is verifiable in a
 //! way a new format model normally is not: the bytes it must reproduce are
 //! already there, so a model is checked against the span it would replace
 //! rather than against anyone's reading of the engine. The corpus counts quoted
-//! in this module come from the `ce_tail_model_roundtrip` example, which has
-//! since been removed: they are a historical measurement, not a gate that still
-//! runs. What runs is `every_fixture_modeled_tail_round_trips` in
-//! `tests/ce_iostore_roundtrip.rs`, over the committed fixtures.
+//! in this module come from the `ce_tail_model_roundtrip` example, since
+//! removed. Its gate is now `every_corpus_modeled_tail_round_trips` in
+//! `tests/ce_iostore_roundtrip.rs`, which runs when `CE_PAKS` names an install;
+//! in CI, `every_fixture_modeled_tail_round_trips` runs it over the committed
+//! fixtures, and two damaged-tail cases check that the gate can fail.
 //!
 //! `ce_tail_census` says where the bytes are, and two orderings fall out of it:
 //! a few classes hold most of the 4.77 GiB, while `StaticMeshComponent` and
@@ -334,8 +335,7 @@ pub struct StaticMeshComponentChainTail {
 }
 
 /// Whether `USceneComponent` writes anything, as far as the export's own
-/// property block can tell. Mirrors the condition in
-/// [`super::tails::read_class_native_tail`].
+/// property block can tell.
 ///
 /// A heuristic, not the engine's test. UE 5.5.4 `USceneComponent::Serialize`
 /// (SceneComponent.cpp:3573) gates on the live `bComputeBoundsOnceForGame`,
@@ -766,8 +766,7 @@ impl TailContext<'_> {
 }
 
 /// `UObject::IsTemplate()` on an export's raw `object_flags`:
-/// `RF_ClassDefaultObject | RF_ArchetypeObject`. Shared by the model and the
-/// tail walker, which both have to agree on which tails are conditional.
+/// `RF_ClassDefaultObject | RF_ArchetypeObject`.
 pub(super) fn is_template_flags(object_flags: u32) -> bool {
     const RF_CLASS_DEFAULT_OBJECT: u32 = 0x10;
     const RF_ARCHETYPE_OBJECT: u32 = 0x20;
@@ -3863,9 +3862,8 @@ impl ShaderMap {
             p.serialize(r)?;
             p
         };
-        // Bounded by the bytes actually left, as the walker bounds it: `take`
-        // slices before anything is copied, so a flat ceiling only made the
-        // model refuse images the walker accepts.
+        // Bounded by the bytes actually left: `take` slices before anything
+        // is copied, so a flat ceiling only refused images that are real.
         let n = {
             let n = r.i32()?;
             usize::try_from(n)
@@ -4932,7 +4930,7 @@ impl DnaAssetTail {
         let start = r.o;
         // The behaviour stream usually carries its own size. When it does not,
         // its end is wherever a *second* stream begins that closes the export
-        // exactly — the same search the walker does.
+        // exactly.
         let split = match dna_stream_end(r.b, r.o)? {
             Some(end) => end,
             None => {
@@ -6138,7 +6136,7 @@ pub struct MaterialChainTail {
 }
 
 /// Whether an instance writes inline shader maps, which only the property block
-/// knows. Mirrors the condition in [`super::tails::read_class_native_tail`].
+/// knows.
 fn has_static_permutation(block: &PropertyBlock) -> bool {
     matches!(
         block.get("bHasStaticPermutationResource"),

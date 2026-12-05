@@ -286,20 +286,6 @@ pub(super) fn read_native_variable_struct(
     }))
 }
 
-/// `FWeightedRandomSampler`: `TArray<float> Prob`, `TArray<int32> Alias`,
-/// `float TotalWeight`, stepped over. Nothing reads the values, and the
-/// arrays run one entry per triangle (an area-weighted sampler), so
-/// building them as property values only to drop them cost a heap value
-/// per triangle of every static mesh decoded.
-pub(super) fn skip_weighted_random_sampler(r: &mut Reader) -> Result<()> {
-    for what in ["sampler Prob", "sampler Alias"] {
-        let n = native_count(r, what)?;
-        r.take(n * 4)?;
-    }
-    r.take(4)?; // TotalWeight
-    Ok(())
-}
-
 #[cfg(test)]
 mod native_size_tests {
     use super::*;
@@ -308,26 +294,6 @@ mod native_size_tests {
     /// name removed from the match; a name added to the match without being
     /// listed is not detectable from here, which is why the list sits directly
     /// above it.
-    /// The sampler is stepped over exactly: two counted arrays of four-byte
-    /// entries and the total weight, leaving the reader at the next field.
-    #[test]
-    fn a_weighted_random_sampler_is_skipped_to_its_end() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&2i32.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 8]);
-        bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 4]);
-        bytes.extend_from_slice(&1.5f32.to_le_bytes());
-        bytes.extend_from_slice(&[0xAB]);
-        let names: Vec<String> = Vec::new();
-        let mut r = Reader::new(&bytes, &names);
-        skip_weighted_random_sampler(&mut r).unwrap();
-        assert_eq!(r.o, bytes.len() - 1);
-        let negative_count = (-1i32).to_le_bytes();
-        let mut negative = Reader::new(&negative_count, &names);
-        assert!(skip_weighted_random_sampler(&mut negative).is_err());
-    }
-
     #[test]
     fn every_listed_native_struct_has_a_size() {
         for name in NATIVE_STRUCT_NAMES {

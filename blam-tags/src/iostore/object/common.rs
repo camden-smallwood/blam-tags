@@ -35,21 +35,6 @@ pub(super) fn read_bulk_array(r: &mut Reader, what: &str) -> Result<usize> {
     }
 }
 
-/// An `FByteBulkData` whose payload the cook forced inline.
-///
-/// In a Zen package the bulk-data *header* is just an `int32` index into the
-/// package's bulk-data map; the payload, when inlined, follows immediately.
-/// Checking the mapped offset against the cursor is what distinguishes the two
-/// — a payload that lives in the sibling `.ubulk` must be left alone.
-pub(super) fn read_inline_bulk_data(r: &mut Reader, bulk_data: &[(i64, i64)], what: &str) -> Result<()> {
-    let index = r.i32()?;
-    let (offset, size) = bulk_entry(bulk_data, index, what)?;
-    if offset as usize == r.o {
-        r.take(size.max(0) as usize)?;
-    }
-    Ok(())
-}
-
 /// The `(offset, size)` entry an `FByteBulkData` index names in the package's
 /// bulk-data map.
 ///
@@ -127,10 +112,6 @@ mod tests {
         // Entry 0's payload starts right after the index, so mapping -1 to
         // entry 0 would have consumed it, and treating it as "none" would
         // have hidden a corrupt package.
-        let mut bytes = (-1i32).to_le_bytes().to_vec();
-        bytes.extend_from_slice(&[0; 8]);
-        let mut reader = Reader::new(&bytes, &[]);
-        assert!(read_inline_bulk_data(&mut reader, &[(4, 8)], "test").is_err());
         assert!(bulk_entry(&[(4, 8)], -1, "test").is_err());
     }
 
@@ -139,11 +120,5 @@ mod tests {
         assert!(bulk_entry(&[(4, 8)], 1, "test").is_err());
         assert!(bulk_entry(&[], 0, "test").is_err());
         assert_eq!(bulk_entry(&[(4, 8), (12, 3)], 1, "test").unwrap(), (12, 3));
-        // An inline payload is still taken when the entry's offset is the cursor.
-        let mut bytes = 0i32.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&[0; 8]);
-        let mut reader = Reader::new(&bytes, &[]);
-        read_inline_bulk_data(&mut reader, &[(4, 8)], "test").unwrap();
-        assert_eq!(reader.o, 12);
     }
 }

@@ -3,9 +3,8 @@
 
 use anyhow::{bail, Context, Result};
 
-use super::archive::{tail_why, ExportContext, Reader};
+use super::archive::{ExportContext, Reader};
 use super::block::read_struct;
-use super::tails::{read_class_native_tail, read_rig_hierarchy, read_rigvm};
 use super::usmap::Usmap;
 use super::value::PropertyBlock;
 
@@ -55,144 +54,6 @@ pub fn read_export_struct_len_in(
     let mut r = Reader::with_ctx(export, names, ctx);
     let props = read_struct(&mut r, class, usmap, 0)?;
     Ok((props, r.o))
-}
-
-/// Where the native-tail walk stopped short of modeling the whole export.
-///
-/// The tail dispatcher has 49 sites that rewind and decline to continue —
-/// `MaterialInterface`'s partly-modeled cached expressions, `Material`'s inline
-/// shader maps, and so on. Each one is a deliberate boundary, but until now the
-/// only trace was a line on stderr behind `BLAM_TAIL_WHY`, so a caller learned
-/// that a tail existed and nothing about *why* modeling stopped there.
-///
-/// This is that boundary as data: the class that declined, where in the export
-/// it happened, and how much was left. The reason itself is the comment at the
-/// site — the class and offset are what locate it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TailStop {
-    /// The class in the inheritance chain whose tail reader declined.
-    pub class: String,
-    /// Offset into the export where the walk stopped.
-    pub at: usize,
-    /// Bytes after that point, left as an unmodeled span.
-    pub remaining: usize,
-}
-
-/// A chain walk's outcome: what it consumed, and where it gave up if it did.
-#[derive(Debug, Clone)]
-pub struct TailWalk {
-    pub block: PropertyBlock,
-    /// Bytes consumed by block + trailer + every tail that was modeled.
-    pub consumed: usize,
-    /// `None` when the whole chain was walked to the end.
-    pub stopped: Option<TailStop>,
-}
-
-pub fn read_export_with_trailer(
-    export: &[u8],
-    names: &[String],
-    usmap: &Usmap,
-    class: &str,
-    object_flags: u32,
-    ctx: &ExportContext<'_>,
-) -> Result<(PropertyBlock, usize)> {
-    let walk = walk_export(export, names, usmap, class, object_flags, ctx)?;
-    Ok((walk.block, walk.consumed))
-}
-
-/// As [`read_export_with_trailer`], but reporting where the tail walk stopped.
-pub fn walk_export(
-    export: &[u8],
-    names: &[String],
-    usmap: &Usmap,
-    class: &str,
-    object_flags: u32,
-    ctx: &ExportContext<'_>,
-) -> Result<TailWalk> {
-    let mut r = Reader::with_ctx(export, names, ctx);
-    // A handful of classes override `Serialize` and deliberately do **not**
-    // call `Super::Serialize` on the load path, so the export carries no
-    // property block, no `UObject` GUID trailer and no inherited tails — it
-    // begins immediately with the class's own data. `URigVM::Serialize`
-    // (RigVM.cpp:109) only calls up for reference collection and memory
-    // counting; loading goes straight to `Load`.
-    if NO_PROPERTY_BLOCK.contains(&class) {
-        if class == "RigHierarchy" {
-            let props = PropertyBlock::default();
-            let at = r.o;
-            // A hierarchy that does not read is a stop like any other tail
-            // boundary: reporting `None` claimed the whole export was walked.
-            let stopped = read_rig_hierarchy(&mut r).is_err().then(|| {
-                r.o = at;
-                TailStop { class: class.to_owned(), at, remaining: export.len().saturating_sub(at) }
-            });
-            return Ok(TailWalk { block: props, consumed: r.o, stopped });
-        }
-        let props = PropertyBlock::default();
-        read_rigvm(&mut r, usmap)?;
-        return Ok(TailWalk { block: props, consumed: r.o, stopped: None });
-    }
-    let props = read_struct(&mut r, class, usmap, 0)?;
-    if export.len() >= r.o + 4 {
-        let at = r.o;
-        match r.u32()? {
-            0 => {}
-            1 if export.len() >= r.o + 16 => {
-                r.take(16)?;
-            }
-            // Not a boolean, so this export does not follow the trailer
-            // model. Rewind and let the *chain* have the bytes: for a
-            // `UAnimInstance` template they are a property block its arm knows
-            // how to consume. Returning a stop here instead would report those
-            // exports as unmodeled even once they are modeled, and anything the
-            // chain genuinely cannot read still shows up in the bytes-consumed
-            // conservation check rather than being hidden.
-            _ => r.o = at,
-        }
-    }
-    // Walk to the root of the chain, then replay it base → derived.
-    let mut chain = Vec::new();
-    let mut cur = Some(class.to_string());
-    while let Some(c) = cur {
-        if chain.len() > super::limits::MAX_CHAIN_DEPTH {
-            break;
-        }
-        cur = usmap.get(&c).and_then(|s| s.super_name.clone());
-        chain.push(c);
-    }
-    chain.reverse();
-    let why = tail_why();
-    let mut stopped = None;
-    for c in &chain {
-        // Nothing left to walk. A class-default object is block + trailer and
-        // no native tail at all, so running `AActor`'s arm on zero bytes made
-        // the walker refuse 1,801 exports the reader reads fine. An arm may
-        // legitimately consume nothing, but none can consume *less* than
-        // nothing, so stopping here cannot hide a tail that is really there —
-        // and if one were, the bytes-consumed check would still report it.
-        if r.o >= export.len() {
-            break;
-        }
-        let at = r.o;
-        let keep_going = read_class_native_tail(&mut r, c, &props, usmap, ctx, object_flags)
-            .with_context(|| format!("native tail of {c} (in {class})"))?;
-        if why {
-            eprintln!(
-                "  chain: {c} {at}..{}{}",
-                r.o,
-                if keep_going { "" } else { "  <- STOPPED" }
-            );
-        }
-        if !keep_going {
-            stopped = Some(TailStop {
-                class: c.clone(),
-                at: r.o,
-                remaining: export.len().saturating_sub(r.o),
-            });
-            break;
-        }
-    }
-    Ok(TailWalk { block: props, consumed: r.o, stopped })
 }
 
 /// The `UObject` trailer written after the property block.
@@ -477,18 +338,6 @@ pub(super) fn read_uobject_trailer(r: &mut Reader, _object_flags: u32) -> Result
 mod tests {
     use super::*;
     use crate::iostore::usmap::{PropertyType, UsmapProperty};
-
-    /// A rig hierarchy that does not read is reported as where the walk
-    /// stopped, not as an export walked to the end.
-    #[test]
-    fn an_unreadable_rig_hierarchy_is_a_stop_not_a_complete_walk() {
-        let usmap = Usmap::meteorite_shared().expect("bundled usmap");
-        let garbage = [0xFFu8; 6];
-        let walk = walk_export(&garbage, &[], usmap, "RigHierarchy", 0, &ExportContext::default()).unwrap();
-        let stopped = walk.stopped.expect("the hierarchy did not read");
-        assert_eq!((stopped.class.as_str(), stopped.at, stopped.remaining), ("RigHierarchy", 0, garbage.len()));
-        assert_eq!(walk.consumed, 0);
-    }
 
     /// A one-`int32` class, so an export is a two-byte header, four bytes of
     /// value, the trailer, then whatever the class serializes natively.

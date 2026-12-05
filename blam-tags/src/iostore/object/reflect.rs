@@ -277,17 +277,6 @@ pub(super) fn read_field_chain(r: &mut Reader) -> Result<Vec<UsmapProperty>> {
     Ok(props)
 }
 
-pub(super) fn try_read_struct_fields_and_script(r: &mut Reader) -> Result<()> {
-    r.struct_fields = Some(read_field_chain(r)?);
-    let _bytecode_size = r.i32()?;
-    let storage = r.i32()?;
-    if !(0..=16_000_000).contains(&storage) {
-        bail!("implausible ScriptStorageSize {storage}");
-    }
-    r.take(storage as usize)?;
-    Ok(())
-}
-
 /// Recover a `UStruct`-derived export's own property layout (in serialization
 /// order, `schema_index` assigned) from its cooked bytes, ready to
 /// [`Usmap::register_struct`]. `names` is the owning package's name map.
