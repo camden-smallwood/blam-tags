@@ -42,6 +42,7 @@ use crate::fields::TagFieldData;
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 mod collision;
+pub mod generation;
 mod markers;
 mod nodes;
 pub mod parse;
