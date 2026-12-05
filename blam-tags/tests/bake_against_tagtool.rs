@@ -596,9 +596,10 @@ fn bake_is_idempotent() {
     assert_eq!(first.overlays.len(), second.overlays.len());
 }
 
-/// MCC templates keep `available entry points` at 0 at the top level and the
-/// real bits in `other platforms[0]`; reading the top level because the field
-/// exists gave every Halo 3 template no entry points.
+/// MCC templates keep their entry points (the `available entry points` bits
+/// and the `entry points` block) empty at the top level and the real data in
+/// `other platforms[0]`; reading the top level because the field exists gave
+/// every Halo 3 template no entry points.
 #[test]
 fn a_templates_entry_points_come_from_its_platform_data_when_the_top_level_is_empty() {
     let Some(tags) = tags_root() else { return };
@@ -606,5 +607,5 @@ fn a_templates_entry_points_come_from_its_platform_data_when_the_top_level_is_em
         &tags.join("shaders/particle_templates/_5_3_0_0_0_1_0_1_0_0.render_method_template"),
     ))
     .expect("parse particle template");
-    assert!(!rmt2.available_entry_points.is_empty(), "no entry points read");
+    assert!(rmt2.entry_points.iter().any(|entry| entry.count() > 0), "no entry points read");
 }

@@ -2,34 +2,6 @@
 //! animated-parameter types, externs, sampler modes, blend modes and
 //! render-method classes.
 
-/// `entry_points_flags` (long_flags, rmt2 `available entry points*`) —
-/// bitmask of which engine entry points the compiled shader supports.
-#[derive(Clone, Copy, PartialEq, Eq, Debug,
-         num_derive::FromPrimitive, num_derive::ToPrimitive,
-         strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
-#[strum(ascii_case_insensitive)]
-#[repr(u32)]
-pub enum EntryPointFlags {
-    #[strum(serialize = "default")] Default = 0,
-    #[strum(serialize = "albedo")] Albedo = 1,
-    #[strum(serialize = "static_default")] StaticDefault = 2,
-    #[strum(serialize = "static_per_pixel")] StaticPerPixel = 3,
-    #[strum(serialize = "static_per_vertex")] StaticPerVertex = 4,
-    #[strum(serialize = "static_sh")] StaticSh = 5,
-    #[strum(serialize = "static_prt_ambient")] StaticPrtAmbient = 6,
-    #[strum(serialize = "static_prt_linear")] StaticPrtLinear = 7,
-    #[strum(serialize = "static_prt_quadratic")] StaticPrtQuadratic = 8,
-    #[strum(serialize = "dynamic_light")] DynamicLight = 9,
-    #[strum(serialize = "shadow_generate")] ShadowGenerate = 10,
-    #[strum(serialize = "shadow_apply")] ShadowApply = 11,
-    #[strum(serialize = "active_camo")] ActiveCamo = 12,
-    #[strum(serialize = "lightmap_debug_mode")] LightmapDebugMode = 13,
-    #[strum(serialize = "vertex color lighting")] VertexColorLighting = 14,
-    #[strum(serialize = "water tessellation")] WaterTessellation = 15,
-    #[strum(serialize = "water shading")] WaterShading = 16,
-    #[strum(serialize = "dynamic_light_cinematic")] DynamicLightCinematic = 17,
-}
-
 /// `global_render_method_flags_defintion` (word_flags, schema `shader
 /// flags*`). Readonly/tool-derived render-state hints.
 #[derive(Clone, Copy, PartialEq, Eq, Debug,
@@ -273,7 +245,9 @@ impl RenderMethodExtern {
 
 /// Rendering pass entry point. Mirrors Ares `e_entry_point` (18 H3
 /// values — schema spells some with spaces, e.g., "vertex color
-/// lighting").
+/// lighting"). Later games have more (Reach's `entry_points_flags` lists
+/// 30), so the packers take an entry index rather than this type: pass
+/// `EntryPoint::Albedo as usize` for a Halo 3 one.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, num_derive::FromPrimitive)]
 pub enum EntryPoint {

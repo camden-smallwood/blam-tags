@@ -6,7 +6,7 @@ use crate::api::{TagBlock, TagStruct};
 use crate::fields::TagFieldType;
 use crate::file::TagFile;
 use crate::math::ArgbColor;
-use crate::typed_enums::{EnumRead, Flags};
+use crate::typed_enums::EnumRead;
 
 const GROUP_RM:   [u8; 4] = *b"rm  ";
 const GROUP_RMDF: [u8; 4] = *b"rmdf";
@@ -326,14 +326,6 @@ impl RenderMethodTemplate {
                 .unwrap_or_default(),
             pixel_shader_path: s.read_tag_ref_path("pixel shader")
                 .or_else(|| pc_platform.as_ref().and_then(|p| p.read_tag_ref_path("pixel shader")))
-                .unwrap_or_default(),
-            // Like the blocks: MCC Halo 3, ODST and Reach templates hold 0 at
-            // the top level and the real bits in `other platforms[0]`, and
-            // `flags_named` is `Some` whenever the field exists, so an empty
-            // top-level value has to fall through rather than win.
-            available_entry_points: s.flags_named("available entry points")
-                .filter(|f: &Flags<EntryPointFlags, u32>| !f.is_empty())
-                .or_else(|| pc_platform.as_ref().and_then(|p| p.flags_named("available entry points")))
                 .unwrap_or_default(),
             entry_points: pick_block("entry points")
                 .map(|b| read_tag_block_index_block(&b))

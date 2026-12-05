@@ -1183,7 +1183,6 @@ mod tests {
         RenderMethodTemplate {
             vertex_shader_path: String::new(),
             pixel_shader_path: String::new(),
-            available_entry_points: Default::default(),
             entry_points: Vec::new(),
             passes: Vec::new(),
             routing_info: Vec::new(),

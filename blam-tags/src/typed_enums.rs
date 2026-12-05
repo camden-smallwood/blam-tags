@@ -515,7 +515,7 @@ mod storage_fit_tests {
     use super::*;
     use crate::bitmap::format::*;
     use crate::render_method::{
-        BitmapAddressMode, BitmapComparisonFunction, BitmapFilterMode, EntryPointFlags,
+        BitmapAddressMode, BitmapComparisonFunction, BitmapFilterMode,
         GlobalRenderMethodFlags, GlobalRenderMethodRuntimeFlags, GlobalSortLayer,
         RenderMethodAnimatedParameterType, RenderMethodExtern, RenderMethodParameterType,
     };
@@ -607,7 +607,6 @@ mod storage_fit_tests {
             BitmapMoreFlags => u8,
             BitmapUsageFlags => u8,
             CompressionFlags => u16,
-            EntryPointFlags => u32,
             GlobalRenderMethodFlags => u16,
             GlobalRenderMethodRuntimeFlags => u8,
             MeshFlags => u32,

@@ -364,9 +364,10 @@ pub struct RenderMethodPostprocessDefinition {
 pub struct RenderMethodTemplate {
     pub vertex_shader_path: String,
     pub pixel_shader_path: String,
-    pub available_entry_points: Flags<EntryPointFlags, u32>,
-    /// One `TagBlockIndex` per available entry point, indexing into
-    /// `passes`.
+    /// One `TagBlockIndex` per entry point, indexing into `passes`; a
+    /// count of 0 is an entry point the template doesn't support. (The
+    /// template's `available entry points` flags say the same and are not
+    /// read: Halo 3's 18 names couldn't hold Reach's 30.)
     pub entry_points: Vec<TagBlockIndex>,
     pub passes: Vec<RenderMethodTemplatePass>,
     pub routing_info: Vec<RenderMethodRoutingInfo>,

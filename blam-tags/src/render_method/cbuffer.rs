@@ -44,7 +44,7 @@
 use crate::tag_function::TagFunction;
 
 use super::types::{
-    EntryPoint, RenderMethod, RenderMethodAnimatedParameterType, RenderMethodOptionParameter,
+    RenderMethod, RenderMethodAnimatedParameterType, RenderMethodOptionParameter,
     RenderMethodParameter, RenderMethodParameterType, RenderMethodTemplate, TagBlockIndex,
 };
 use crate::math::ArgbColor;
@@ -607,13 +607,15 @@ const PARAMETERS_VS_POOL: u8 = 0x6E;
 /// `pixel_real_constants` routing range and lays out each source value
 /// at the byte offset its `destination_index` decodes to.
 ///
-/// Returns `None` if the rmt2 doesn't support the requested entry point
-/// (the engine path equivalent is a no-op submit).
+/// `entry_point` indexes the template's entry points (`e_entry_point`;
+/// [`EntryPoint`](crate::render_method::EntryPoint) names Halo 3's). Returns `None` if the rmt2 doesn't
+/// support the requested entry point (the engine path equivalent is a
+/// no-op submit).
 pub fn pack_pixel_cbuffer_at_time(
     rmsh: &RenderMethod,
     rmt2: &RenderMethodTemplate,
     rmop_params: &[RenderMethodOptionParameter],
-    entry_point: EntryPoint,
+    entry_point: usize,
     ctx: &dyn RenderMethodEvalContext,
 ) -> Option<ResolvedCbuffer> {
     pack_cbuffer_at_time(
@@ -634,7 +636,7 @@ pub fn pack_vertex_cbuffer_at_time(
     rmsh: &RenderMethod,
     rmt2: &RenderMethodTemplate,
     rmop_params: &[RenderMethodOptionParameter],
-    entry_point: EntryPoint,
+    entry_point: usize,
     ctx: &dyn RenderMethodEvalContext,
 ) -> Option<ResolvedCbuffer> {
     pack_cbuffer_at_time(
@@ -657,14 +659,14 @@ fn pack_cbuffer_at_time(
     rmsh: &RenderMethod,
     rmt2: &RenderMethodTemplate,
     rmop_params: &[RenderMethodOptionParameter],
-    entry_point: EntryPoint,
+    entry_point: usize,
     ctx: &dyn RenderMethodEvalContext,
     stage: Stage,
 ) -> Option<ResolvedCbuffer> {
     // Look up the entry_point → pass mapping. `entry_points[ep]` is a
     // TagBlockIndex; `.start()` is the pass index. `.count() == 0` means
     // the entry point isn't supported by this rmt2.
-    let entry_block = rmt2.entry_points.get(entry_point as usize)?;
+    let entry_block = rmt2.entry_points.get(entry_point)?;
     if entry_block.count() == 0 {
         return None;
     }
