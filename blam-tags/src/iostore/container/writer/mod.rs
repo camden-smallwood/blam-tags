@@ -42,10 +42,11 @@ pub use mod_container::{
 pub use new_package::{NewPackage, WrapperOrigin};
 pub use override_writer::{OverrideContainerWriter, patch_uasset_serial_size};
 
-/// `EIoChunkType` raw on-disk bytes (UE5 numbering, version 8).
-pub const CHUNK_TYPE_EXPORT_BUNDLE_DATA: u8 = 1;
+/// [`EIoChunkType::ExportBundleData`](crate::iostore::EIoChunkType) as its raw
+/// byte; the same value as [`crate::iostore::CHUNK_TYPE_EXPORT_BUNDLE`].
+pub const CHUNK_TYPE_EXPORT_BUNDLE_DATA: u8 = crate::iostore::CHUNK_TYPE_EXPORT_BUNDLE;
 pub use crate::iostore::CHUNK_TYPE_BULK_DATA;
-const CHUNK_TYPE_CONTAINER_HEADER: u8 = 6;
+const CHUNK_TYPE_CONTAINER_HEADER: u8 = crate::iostore::EIoChunkType::ContainerHeader as u8;
 
 /// Build a 12-byte `FIoChunkId`: `[package_id u64 LE][index u16 BE][0][type]`.
 ///

@@ -897,7 +897,7 @@ mod corpus {
     use std::path::PathBuf;
 
     /// `EIoChunkType::ContainerHeader`.
-    const CHUNK_TYPE_CONTAINER_HEADER: u8 = 6;
+    const CHUNK_TYPE_CONTAINER_HEADER: u8 = crate::iostore::EIoChunkType::ContainerHeader as u8;
 
     /// Report whether shipped containers carry the ordinal-keyed blocks that
     /// make adding or removing a package unsafe.

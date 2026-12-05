@@ -164,30 +164,70 @@ type Result<T> = std::result::Result<T, IoStoreError>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FIoChunkId(pub [u8; 12]);
 
-/// `EIoChunkType::ExportBundleData` — a package's `.uasset` payload.
-pub const CHUNK_TYPE_EXPORT_BUNDLE: u8 = 1;
-/// `EIoChunkType::BulkData` — a package's `.ubulk` payload.
-pub const CHUNK_TYPE_BULK_DATA: u8 = 2;
-/// `EIoChunkType::OptionalBulkData` — `.uptnl`.
-pub const CHUNK_TYPE_OPTIONAL_BULK_DATA: u8 = 3;
-/// `EIoChunkType::MemoryMappedBulkData` — `.m.ubulk`.
-pub const CHUNK_TYPE_MEMORY_MAPPED_BULK_DATA: u8 = 4;
+/// `EIoChunkType`: what a chunk holds, the last byte of its [`FIoChunkId`]
+/// (UE 5.5 numbering, TOC version 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::FromRepr)]
+#[repr(u8)]
+pub enum EIoChunkType {
+    /// Nothing constructs an id of this type, which is why a retired slot
+    /// takes it.
+    Invalid = 0,
+    /// A package's `.uasset` payload.
+    ExportBundleData = 1,
+    /// A package's `.ubulk` payload.
+    BulkData = 2,
+    /// `.uptnl`.
+    OptionalBulkData = 3,
+    /// `.m.ubulk`.
+    MemoryMappedBulkData = 4,
+    ScriptObjects = 5,
+    /// The container's package store (`FIoContainerHeader`).
+    ContainerHeader = 6,
+    ExternalFile = 7,
+    ShaderCodeLibrary = 8,
+    ShaderCode = 9,
+    PackageStoreEntry = 10,
+    DerivedData = 11,
+    EditorDerivedData = 12,
+    PackageResource = 13,
+}
+
+impl EIoChunkType {
+    /// The file extension a payload chunk of this type lands on, if it has one.
+    pub fn extension(self) -> Option<&'static str> {
+        match self {
+            Self::ExportBundleData => Some(".uasset"),
+            Self::BulkData => Some(".ubulk"),
+            Self::OptionalBulkData => Some(".uptnl"),
+            Self::MemoryMappedBulkData => Some(".m.ubulk"),
+            _ => None,
+        }
+    }
+}
+
+/// [`EIoChunkType::ExportBundleData`] as its raw byte.
+pub const CHUNK_TYPE_EXPORT_BUNDLE: u8 = EIoChunkType::ExportBundleData as u8;
+/// [`EIoChunkType::BulkData`] as its raw byte.
+pub const CHUNK_TYPE_BULK_DATA: u8 = EIoChunkType::BulkData as u8;
+/// [`EIoChunkType::OptionalBulkData`] as its raw byte.
+pub const CHUNK_TYPE_OPTIONAL_BULK_DATA: u8 = EIoChunkType::OptionalBulkData as u8;
+/// [`EIoChunkType::MemoryMappedBulkData`] as its raw byte.
+pub const CHUNK_TYPE_MEMORY_MAPPED_BULK_DATA: u8 = EIoChunkType::MemoryMappedBulkData as u8;
 
 /// The file extension a payload chunk type lands on, if it has one.
 fn chunk_type_extension(chunk_type: u8) -> Option<&'static str> {
-    match chunk_type {
-        CHUNK_TYPE_EXPORT_BUNDLE => Some(".uasset"),
-        CHUNK_TYPE_BULK_DATA => Some(".ubulk"),
-        CHUNK_TYPE_OPTIONAL_BULK_DATA => Some(".uptnl"),
-        CHUNK_TYPE_MEMORY_MAPPED_BULK_DATA => Some(".m.ubulk"),
-        _ => None,
-    }
+    EIoChunkType::from_repr(chunk_type).and_then(EIoChunkType::extension)
 }
 
 impl FIoChunkId {
     /// The `EIoChunkType` byte (e.g. ExportBundleData, BulkData).
     pub fn chunk_type(&self) -> u8 {
         self.0[11]
+    }
+
+    /// The chunk type, or `None` for a byte UE 5.5 does not define.
+    pub fn kind(&self) -> Option<EIoChunkType> {
+        EIoChunkType::from_repr(self.chunk_type())
     }
 
     /// The 8-byte `FPackageId` prefix. A package's `.uasset`
@@ -1217,5 +1257,25 @@ mod malformed {
         let name = std::io::Cursor::new(&bytes).de::<FMappedName>().expect("type 2");
         assert_eq!(name.kind(), crate::iostore::package::name_map::EMappedNameType::Global);
         assert_eq!(name.index(), 5);
+    }
+}
+
+#[cfg(test)]
+mod chunk_type_tests {
+    use super::*;
+
+    /// The raw constants Baboon and the writers use are the enum's values.
+    #[test]
+    fn the_chunk_type_constants_are_the_enum_values() {
+        assert_eq!(CHUNK_TYPE_EXPORT_BUNDLE, 1);
+        assert_eq!(CHUNK_TYPE_BULK_DATA, 2);
+        assert_eq!(CHUNK_TYPE_OPTIONAL_BULK_DATA, 3);
+        assert_eq!(CHUNK_TYPE_MEMORY_MAPPED_BULK_DATA, 4);
+        assert_eq!(EIoChunkType::ContainerHeader as u8, 6);
+        assert_eq!(EIoChunkType::from_repr(13), Some(EIoChunkType::PackageResource));
+        assert_eq!(EIoChunkType::from_repr(14), None);
+        assert_eq!(FIoChunkId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]).kind(), Some(EIoChunkType::BulkData));
+        assert_eq!(chunk_type_extension(4), Some(".m.ubulk"));
+        assert_eq!(chunk_type_extension(6), None);
     }
 }

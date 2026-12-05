@@ -51,7 +51,7 @@ pub(super) struct TocAppendPlan {
 /// [`make_chunk_id`] is only ever called with export-bundle, bulk-data, or
 /// container-header — so a retired id can never be resolved, and can never
 /// collide with a live chunk or with a later re-creation of the same package.
-pub(super) const RETIRED_CHUNK_TYPE: u8 = 0;
+pub(super) const RETIRED_CHUNK_TYPE: u8 = crate::iostore::EIoChunkType::Invalid as u8;
 
 /// Retire a chunk id in place, stashing the original type in the pad byte so a
 /// retired slot still says what it used to be.
