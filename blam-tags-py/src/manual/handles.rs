@@ -292,7 +292,7 @@ impl PyTagFile {
     /// The classic-engine identity, or `None` for a modern (MCC cache) tag.
     #[getter]
     fn classic_engine(&self) -> Option<String> {
-        self.0.classic_engine().map(|e| format!("{e:?}"))
+        self.0.classic_engine().map(|e| e.as_str().to_owned())
     }
 
     fn __repr__(&self) -> String {
@@ -959,7 +959,7 @@ impl PyTagFunction {
     /// The function's primary graph type, e.g. `"Constant"` or `"Linear"`.
     #[getter]
     fn function_type(&self) -> String {
-        format!("{:?}", self.0.function_type())
+        self.0.function_type().as_str().to_owned()
     }
 
     /// Whether the function evaluates to a single constant value.
@@ -1346,7 +1346,7 @@ impl PyTagResource {
     fn kind(&self, py: Python<'_>) -> PyResult<String> {
         let file = self.tag.borrow(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;
-        Ok(format!("{:?}", resolve_resource(&file, self.anchor, &self.path)?.kind()).to_lowercase())
+        Ok(resolve_resource(&file, self.anchor, &self.path)?.kind().as_str().to_owned())
     }
 
     /// This resource's path from its anchor.

@@ -4,6 +4,7 @@ struct/block extras, and the dependency-list / import-info anchors.
 """
 
 import os
+import struct
 
 import blam_tags as bt
 
@@ -144,6 +145,41 @@ def test_as_array_resource_function_are_none_for_scalars():
     assert flags.as_resource() is None
     assert flags.as_function() is None
     assert flags.is_function_data() is False
+
+
+def _definition(group):
+    return os.path.join(os.path.dirname(SCHEMA), group + ".json")
+
+
+def test_resource_kind_is_a_stable_lowercase_name():
+    """The kind is the engine's `as_str`, not a lowercased Debug print."""
+    tag = bt.TagFile.new(_definition("bink"))
+    resource = tag.root().field("bink resource").as_resource()
+    assert resource is not None
+    assert resource.kind == "null"
+
+
+def test_function_type_is_a_stable_name():
+    """The type is the engine's `as_str`, not a Debug print."""
+    tag = bt.TagFile.new(_definition("damage_effect"))
+    responses = tag.root().field("player responses").as_block()
+    index = responses.add()
+
+    def data():
+        element = tag.root().field("player responses").as_block()[index]
+        scale = element.field("sound effect").as_struct().field("effect scale function")
+        return scale.as_struct().field("data")
+
+    assert data().as_function().function_type == "Identity"
+    # A constant 0.5: type byte 1, then the value at byte 4.
+    data().set(bytes([1, 0, 0, 0]) + struct.pack("<f", 0.5) + bytes(24))
+    function = data().as_function()
+    assert function.function_type == "Constant"
+    assert function.as_constant() == 0.5
+
+
+def test_classic_engine_is_none_for_a_modern_tag():
+    assert _tag().classic_engine is None
 
 
 # --- anchors ----------------------------------------------------------------
