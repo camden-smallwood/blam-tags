@@ -266,3 +266,29 @@ fn a_real_halo2_vehicles_speed_reaches_halo3s_physics_block() {
     }
     assert_eq!(checked, 1, "no Halo 2 vehicle with an authored forward speed was converted");
 }
+
+/// A target field a reshape fills is not also counted as left at defaults.
+///
+/// Reach's `looping sounds` block has no Halo 3 namesake, so the matcher leaves
+/// it unpaired and counts it; the effect reshape fills it from H3's flat
+/// `looping sound`. The same struct pair walked under another group name skips
+/// that reshape (it is the effect group's), so the two walks differ by exactly
+/// that one field. Before reparents named what they filled, they did not
+/// differ at all.
+#[test]
+fn a_field_a_reshape_fills_is_not_counted_as_defaulted() {
+    let definitions = locate_definitions_root();
+    let source = TagFile::new(definitions.join("halo3_mcc/effect.json")).unwrap();
+    let defaulted = |group: &str| {
+        let mut target = TagFile::new(definitions.join("haloreach_mcc/effect.json")).unwrap();
+        let mut count = 0;
+        with_bare_context(group, "halo3_mcc", "haloreach_mcc", |context| {
+            convert_struct(source.root(), target.root_mut(), "", true, context);
+            count = context.report.defaulted_target();
+        });
+        count
+    };
+    let reshaped = defaulted("effect");
+    let not_reshaped = defaulted("not_an_effect");
+    assert_eq!(not_reshaped, reshaped + 1, "effect walk {reshaped}, other walk {not_reshaped}");
+}
