@@ -8,11 +8,11 @@
 //!
 //! Layout: each `files[i]` row carries the on-disk path the tool saw
 //! (`c:\mcc\release\h3\source\…\foo.JMS`) plus that file's bytes
-//! compressed with zlib. The path goes through the engine's
-//! [`blam_tags::paths::contained_path`] — drive letter stripped, separators
-//! normalized, anything that would climb out of `<output>` refused — and the
-//! decompressed bytes are written to `<output>/<that path>`. Default
-//! `<output>` is `./<tag_stem>/import_info/`.
+//! compressed with zlib. [`blam_tags::import_info`] reads the rows; each path
+//! goes through [`blam_tags::paths::contained_path`] — drive letter stripped,
+//! separators normalized, anything that would climb out of `<output>`
+//! refused — and the decompressed bytes are written to `<output>/<that path>`.
+//! Default `<output>` is `./<tag_stem>/import_info/`.
 //!
 //! `--list` prints the manifest (path, original size, compressed size,
 //! crc32) without writing anything — useful for verifying which source
@@ -23,23 +23,21 @@
 //! routinely carry these.
 //!
 //! `MAXIMUM_TAG_IMPORT_FILE_ZIPPED_DATA_SIZE_IN_BYTES` from the schema
-//! is 160 MiB, so a single source file can be very large; we stream
-//! the decompressor's output to disk via `BufWriter` rather than
-//! buffering in RAM.
+//! is 160 MiB, so a single source file can be very large; the engine
+//! streams the decompressor's output to disk rather than buffering it.
 //!
 //! Per the schema: `tag_import_file_zipped_data_definition` is the
 //! data-block definition for the compressed payload. Field name is
 //! literally `"zipped data"` with a space.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{anyhow, Context, Result};
-use flate2::read::ZlibDecoder;
 
 use crate::context::CliContext;
-use blam_tags::paths::{contained_path, tag_stem};
+use blam_tags::import_info::{files as import_files, ImportInfoHeader};
+use blam_tags::paths::tag_stem;
 
 pub fn run(
     ctx: &mut CliContext,
@@ -57,9 +55,7 @@ pub fn run(
              intended to author a tag from scratch."
         ))?;
 
-    let files = import_info
-        .field("files")
-        .and_then(|f| f.as_block())
+    let files = import_files(&import_info)
         .ok_or_else(|| anyhow!("`info` stream is missing the `files` block"))?;
 
     if files.is_empty() {
@@ -69,22 +65,13 @@ pub fn run(
 
     // Print header metadata so the user can correlate with the source-
     // tree layout (build / culprit / import date).
-    let build = import_info
-        .field("build")
-        .and_then(|f| f.value())
-        .and_then(|v| match v {
-            blam_tags::TagFieldData::LongInteger(n) => Some(n),
-            _ => None,
-        });
-    let version = read_string(&import_info, "version");
-    let import_date = read_string(&import_info, "import date");
-    let culprit = read_string(&import_info, "culprit");
+    let header = ImportInfoHeader::read(&import_info);
     println!(
         "tag built {} {} by {} (build={:?})",
-        version.as_deref().unwrap_or("?"),
-        import_date.as_deref().unwrap_or(""),
-        culprit.as_deref().unwrap_or("?"),
-        build,
+        header.version.as_deref().unwrap_or("?"),
+        header.import_date.as_deref().unwrap_or(""),
+        header.culprit.as_deref().unwrap_or("?"),
+        header.build,
     );
 
     let dest_root: Option<PathBuf> = if list_only {
@@ -108,11 +95,7 @@ pub fn run(
     if let Some(root) = &dest_root {
         let targets: Vec<(usize, PathBuf)> = files
             .iter()
-            .enumerate()
-            .filter_map(|(idx, file)| {
-                let rel = contained_path(&entry_path(&file, idx)).ok()?;
-                Some((idx, root.join(rel)))
-            })
+            .filter_map(|file| Some((file.index, root.join(file.relative_path().ok()?))))
             .collect();
         let paths: Vec<PathBuf> = targets.iter().map(|(_, p)| p.clone()).collect();
         if let Some((first, second)) = super::first_duplicate(&paths) {
@@ -131,45 +114,24 @@ pub fn run(
     let mut failed = 0usize;
     let mut refused = 0usize;
 
-    for (idx, file) in files.iter().enumerate() {
-        let path = entry_path(&file, idx);
-        let original_size = file
-            .field("size")
-            .and_then(|f| f.value())
-            .and_then(|v| match v {
-                blam_tags::TagFieldData::LongInteger(n) => Some(n as u64),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let crc32 = file
-            .field("checksum")
-            .and_then(|f| f.value())
-            .and_then(|v| match v {
-                blam_tags::TagFieldData::LongInteger(n) => Some(n as u32),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let zipped = file
-            .field("zipped data")
-            .and_then(|f| f.as_data())
-            .unwrap_or(&[]);
-
+    for file in &files {
+        let (idx, path, zipped) = (file.index, &file.path, file.zipped);
         total_compressed += zipped.len() as u64;
 
         if list_only {
             println!(
                 "  [{idx:>3}] {path} ({}/{} bytes, crc32={:08x})",
                 zipped.len(),
-                original_size,
-                crc32,
+                file.size,
+                file.checksum,
             );
             continue;
         }
 
         // The tag names where its own bytes go, so the path is untrusted
-        // data: `contained_path` makes it relative to `dest_root` or refuses
+        // data: `relative_path` makes it relative to `dest_root` or refuses
         // it. A refusal is reported and the other entries still extract.
-        let rel = match contained_path(&path) {
+        let rel = match file.relative_path() {
             Ok(rel) => rel,
             Err(why) => {
                 refused += 1;
@@ -177,14 +139,10 @@ pub fn run(
                 continue;
             }
         };
-        let target = dest_root.as_ref().unwrap().join(&rel);
+        let Some(root) = dest_root.as_ref() else { continue };
+        let target = root.join(&rel);
 
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
-        }
-
-        match decompress_to(zipped, &target) {
+        match file.write_to(&target) {
             Ok(decompressed_size) => {
                 total_decompressed += decompressed_size;
                 written += 1;
@@ -225,34 +183,4 @@ pub fn run(
         );
     }
     Ok(())
-}
-
-/// The path a `files[]` entry names, or `file_<idx>` when it names none.
-fn entry_path(file: &blam_tags::TagStruct<'_>, idx: usize) -> String {
-    read_string(file, "path").unwrap_or_else(|| format!("file_{idx}"))
-}
-
-fn read_string(s: &blam_tags::TagStruct<'_>, name: &str) -> Option<String> {
-    s.field(name).and_then(|f| f.value()).and_then(|v| match v {
-        blam_tags::TagFieldData::String(s) | blam_tags::TagFieldData::LongString(s) => Some(s),
-        _ => None,
-    })
-}
-
-fn decompress_to(zipped: &[u8], target: &Path) -> Result<u64> {
-    let mut decoder = ZlibDecoder::new(zipped);
-    // A corrupt stream fails partway; the partial file is removed.
-    super::write_or_remove(target, |writer| {
-        let mut buf = [0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = decoder.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-            total += n as u64;
-        }
-        Ok(total)
-    })
 }
