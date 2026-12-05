@@ -1,5 +1,6 @@
 use super::*;
 use super::directory_index::{encode_directory_fstring, serialize_directory_index};
+use super::override_writer::{OverrideContainerWriter, empty_pak_stub, patch_uasset_serial_size};
 use super::toc::{
     ExistingTocReplacement, FLAG_TOC_ENCRYPTED, FLAG_TOC_SIGNED, NewTocChunk, ParsedToc,
     RETIRED_CHUNK_TYPE, TOC_HEADER_SIZE, TOC_MAGIC_BYTES, TOC_META_SIZE, parse_toc, plan_toc_append,

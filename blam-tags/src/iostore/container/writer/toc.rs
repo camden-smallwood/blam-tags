@@ -1,8 +1,8 @@
 //! The `.utoc` model: parsing a TOC and planning an append to it.
 
 use crate::iostore::{Entry, FIoChunkId, IoStoreError, Result};
-use super::{encode_block, encode_offset_length};
 use super::directory_index::serialize_directory_index;
+use super::override_writer::{encode_block, encode_offset_length};
 
 pub(super) const TOC_MAGIC_BYTES: &[u8; 16] = b"-==--==--==--==-";
 pub(super) const FLAG_TOC_ENCRYPTED: u32 = 0x02;
