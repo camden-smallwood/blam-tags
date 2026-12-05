@@ -338,8 +338,12 @@ pub struct SkelStreamedData {
     pub vertex_num_vertices: i32,
     pub use_full_precision_uvs: u32,
     pub use_high_precision_tangent_basis: u32,
-    pub tangents: BulkArray,
-    pub uvs: BulkArray,
+    /// `FStaticMeshVertexBuffer` writes its tangents and UVs only while its
+    /// own strip flags (`vertex_strip`) keep audio-visual data
+    /// (StaticMeshVertexBuffer.cpp:219); `None` when they drop it. The same
+    /// rule holds for each buffer's payload below, against its own flags.
+    pub tangents: Option<BulkArray>,
+    pub uvs: Option<BulkArray>,
     pub skin_strip: StripDataFlags,
     pub variable_bones_per_vertex: u32,
     pub max_bone_influences: u32,
@@ -347,14 +351,20 @@ pub struct SkelStreamedData {
     pub skin_num_vertices: u32,
     pub use_16_bit_bone_index: u32,
     pub use_16_bit_bone_weight: u32,
-    pub skin_weights: BulkArray,
+    /// Against `skin_strip` (SkinWeightVertexBuffer.cpp:265-279).
+    pub skin_weights: Option<BulkArray>,
     pub lookup_strip: StripDataFlags,
     pub lookup_num_vertices: u32,
-    pub skin_weight_lookup: BulkArray,
+    /// Against `lookup_strip` (SkinWeightVertexBuffer.cpp:73-87).
+    pub skin_weight_lookup: Option<BulkArray>,
     /// Present only when the mesh declares vertex colours; the inner option is
-    /// the buffer, which serializes only when it has vertices.
+    /// the buffer, which serializes only when it has vertices and its strip
+    /// flags keep audio-visual data (ColorVertexBuffer.cpp:212).
     pub colors: Option<((StripDataFlags, i32, u32), Option<BulkArray>)>,
-    pub cloth: Option<(StripDataFlags, BulkArray, Vec<ClothBufferIndexMapping>)>,
+    /// Present only when a section carries cloth; the payload (the cloth
+    /// vertices and `ClothIndexMapping`) only while the strip flags keep
+    /// audio-visual data (SkeletalMeshVertexClothBuffer.cpp:128-150).
+    pub cloth: Option<(StripDataFlags, Option<(BulkArray, Vec<ClothBufferIndexMapping>)>)>,
     pub skin_weight_profiles: Vec<SkinWeightProfile>,
     /// `FRayTracingGeometry::RawData`.
     pub source_ray_tracing_geometry: Vec<u8>,
@@ -377,8 +387,9 @@ impl SkelStreamedData {
         let vertex_num_vertices = r.i32()?;
         let use_full_precision_uvs = r.u32()?;
         let use_high_precision_tangent_basis = r.u32()?;
-        let tangents = BulkArray::read(r, "tangents")?;
-        let uvs = BulkArray::read(r, "UVs")?;
+        let vertex_data = !vertex_strip.audio_visual_stripped();
+        let tangents = vertex_data.then(|| BulkArray::read(r, "tangents")).transpose()?;
+        let uvs = vertex_data.then(|| BulkArray::read(r, "UVs")).transpose()?;
         let skin_strip = StripDataFlags::read(r)?;
         let variable_bones_per_vertex = r.u32()?;
         let max_bone_influences = r.u32()?;
@@ -386,16 +397,20 @@ impl SkelStreamedData {
         let skin_num_vertices = r.u32()?;
         let use_16_bit_bone_index = r.u32()?;
         let use_16_bit_bone_weight = r.u32()?;
-        let skin_weights = BulkArray::read(r, "skin weights")?;
+        let skin_weights = (!skin_strip.audio_visual_stripped())
+            .then(|| BulkArray::read(r, "skin weights"))
+            .transpose()?;
         let lookup_strip = StripDataFlags::read(r)?;
         let lookup_num_vertices = r.u32()?;
-        let skin_weight_lookup = BulkArray::read(r, "skin weight lookup")?;
+        let skin_weight_lookup = (!lookup_strip.audio_visual_stripped())
+            .then(|| BulkArray::read(r, "skin weight lookup"))
+            .transpose()?;
         let colors = has_vertex_colors
             .then(|| -> Result<_> {
                 let strip = StripDataFlags::read(r)?;
                 let stride = r.i32()?;
                 let n = r.u32()?;
-                let buf = (n > 0)
+                let buf = (!strip.audio_visual_stripped() && n > 0)
                     .then(|| BulkArray::read(r, "vertex colors"))
                     .transpose()?;
                 Ok(((strip, stride, n), buf))
@@ -404,10 +419,14 @@ impl SkelStreamedData {
         let cloth = has_cloth
             .then(|| -> Result<_> {
                 let strip = StripDataFlags::read(r)?;
-                Ok((strip, BulkArray::read(r, "cloth vertices")?, {
-                    let n = bounded_count(r.i32()?, "ClothIndexMapping", r.o - 4)?;
-                    read_vec(r, "ClothIndexMapping", n)?
-                }))
+                let payload = (!strip.audio_visual_stripped())
+                    .then(|| -> Result<_> {
+                        let vertices = BulkArray::read(r, "cloth vertices")?;
+                        let n = bounded_count(r.i32()?, "ClothIndexMapping", r.o - 4)?;
+                        Ok((vertices, read_vec(r, "ClothIndexMapping", n)?))
+                    })
+                    .transpose()?;
+                Ok((strip, payload))
             })
             .transpose()?;
         let n = {
@@ -520,8 +539,14 @@ impl SkelStreamedData {
         ar.put_i32(self.vertex_num_vertices)?;
         ar.put_u32(self.use_full_precision_uvs)?;
         ar.put_u32(self.use_high_precision_tangent_basis)?;
-        self.tangents.write(ar)?;
-        self.uvs.write(ar)?;
+        match (&self.tangents, &self.uvs, !self.vertex_strip.audio_visual_stripped()) {
+            (Some(tangents), Some(uvs), true) => {
+                tangents.write(ar)?;
+                uvs.write(ar)?;
+            }
+            (None, None, false) => {}
+            _ => bail!("tangent/UV presence disagrees with the vertex strip flags"),
+        }
         self.skin_strip.write(ar)?;
         ar.put_u32(self.variable_bones_per_vertex)?;
         ar.put_u32(self.max_bone_influences)?;
@@ -529,29 +554,43 @@ impl SkelStreamedData {
         ar.put_u32(self.skin_num_vertices)?;
         ar.put_u32(self.use_16_bit_bone_index)?;
         ar.put_u32(self.use_16_bit_bone_weight)?;
-        self.skin_weights.write(ar)?;
+        match (&self.skin_weights, !self.skin_strip.audio_visual_stripped()) {
+            (Some(weights), true) => weights.write(ar)?,
+            (None, false) => {}
+            _ => bail!("skin weight presence disagrees with its strip flags"),
+        }
         self.lookup_strip.write(ar)?;
         ar.put_u32(self.lookup_num_vertices)?;
-        self.skin_weight_lookup.write(ar)?;
+        match (&self.skin_weight_lookup, !self.lookup_strip.audio_visual_stripped()) {
+            (Some(lookup), true) => lookup.write(ar)?,
+            (None, false) => {}
+            _ => bail!("skin weight lookup presence disagrees with its strip flags"),
+        }
         match (&self.colors, has_vertex_colors) {
             (Some(((strip, stride, n), buf)), true) => {
                 strip.write(ar)?;
                 ar.put_i32(*stride)?;
                 ar.put_u32(*n)?;
-                match (buf, *n > 0) {
+                match (buf, !strip.audio_visual_stripped() && *n > 0) {
                     (Some(b), true) => b.write(ar)?,
                     (None, false) => {}
-                    _ => bail!("colour buffer presence disagrees with its vertex count"),
+                    _ => bail!("colour buffer presence disagrees with its vertex count and strip flags"),
                 }
             }
             (None, false) => {}
             _ => bail!("vertex colour presence disagrees with the property block"),
         }
         match (&self.cloth, has_cloth) {
-            (Some((strip, verts, mapping)), true) => {
+            (Some((strip, payload)), true) => {
                 strip.write(ar)?;
-                verts.write(ar)?;
-                write_vec(ar, mapping)?;
+                match (payload, !strip.audio_visual_stripped()) {
+                    (Some((verts, mapping)), true) => {
+                        verts.write(ar)?;
+                        write_vec(ar, mapping)?;
+                    }
+                    (None, false) => {}
+                    _ => bail!("cloth payload presence disagrees with its strip flags"),
+                }
             }
             (None, false) => {}
             _ => bail!("cloth presence disagrees with the render sections"),
