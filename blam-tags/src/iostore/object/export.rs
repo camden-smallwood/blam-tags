@@ -422,10 +422,9 @@ mod tests {
     /// the trailer took that to 1.
     #[test]
     fn a_class_default_object_still_writes_a_trailer() {
-        const RF_CLASS_DEFAULT_OBJECT: u32 = 0x10;
         let usmap = probe();
         let raw = body(&[], &[0, 0, 0, 0, 7]);
-        let ex = read_export(&raw, &[], &usmap, "ExportProbe", RF_CLASS_DEFAULT_OBJECT)
+        let ex = read_export(&raw, &[], &usmap, "ExportProbe", crate::iostore::zen::EObjectFlags::CLASS_DEFAULT_OBJECT.bits())
             .expect("read");
         assert_eq!(ex.trailer, Trailer::NoGuid);
         assert_eq!(ex.tail, vec![7]);
