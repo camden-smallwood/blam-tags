@@ -222,8 +222,8 @@ fn report_halo_2_scenario_conversion_attempts() {
                 "OK   {}  [{}]  -> exact {} semantic {}",
                 path.display(),
                 filled.join(", "),
-                draft.report.copied_exact,
-                draft.report.converted_semantic
+                draft.report.copied_exact(),
+                draft.report.converted_semantic()
             ),
             Err(error) => eprintln!(
                 "FAIL {}  [{}]\n       {error}",
@@ -1506,8 +1506,8 @@ fn report_contrail_to_tracer_conversions() {
                         draft.target_extension
                     );
                     eprintln!("  exact={} semantic={} defaulted={} unsupported={}",
-                        draft.report.copied_exact, draft.report.converted_semantic,
-                        draft.report.defaulted_target, draft.report.unsupported_source);
+                        draft.report.copied_exact(), draft.report.converted_semantic(),
+                        draft.report.defaulted_target(), draft.report.unsupported_source());
                 }
             }
             Err(error) => {

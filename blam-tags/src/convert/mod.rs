@@ -430,9 +430,15 @@ pub const CAMPAIGN_EVOLVED_GENERATION: (i32, i32, u32) = (1, 2, u32::MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConversionIssueKind {
+    /// A source value the target could not hold. Counted by
+    /// [`TagConversionReport::unsupported_source`].
     Unsupported,
+    /// A block or array the target holds fewer elements of.
     Truncated,
     Warning,
+    /// A reference left empty, for the user to reconnect by hand. Counted by
+    /// [`TagConversionReport::dropped_references`].
+    DroppedReference,
 }
 
 #[derive(Clone, Debug)]
@@ -464,26 +470,23 @@ pub enum LossPolicy {
     Accept,
 }
 
+/// What a conversion did, and what it could not do.
+///
+/// `issues` is the record. The loss counts a reader sees beside it are read off
+/// that list ([`Self::unsupported_source`], [`Self::dropped_references`]), so
+/// they cannot disagree with it: a pass that withdraws or forgives an issue
+/// changes the count by doing so. The tallies of what arrived (fields copied,
+/// converted, aliased or left at their defaults, resources carried, elements
+/// truncated) have no issue per unit and are only changed through
+/// [`Self::tally`] and [`Self::record_truncated`].
 #[derive(Default)]
 pub struct TagConversionReport {
-    pub copied_exact: usize,
-    pub converted_semantic: usize,
-    pub mapped_aliases: usize,
-    pub defaulted_target: usize,
-    pub unsupported_source: usize,
-    pub truncated: usize,
-    /// Pageable resources carried across whole. Worth counting separately from
-    /// ordinary fields: one of these can be the bulk of the tag, and a reader
-    /// comparing an animation graph's before and after wants to see that its
-    /// payload went with it.
-    pub transferred_resources: usize,
-    /// References left empty because the target game has no such tag class.
-    ///
-    /// Counted apart from `unsupported_source` because it is a different kind
-    /// of fact: not a field the conversion failed to carry, but one the
-    /// destination has no home for by design. It is also the count a user acts
-    /// on — each one is something to reconnect by hand.
-    pub dropped_references: usize,
+    copied_exact: usize,
+    converted_semantic: usize,
+    mapped_aliases: usize,
+    defaulted_target: usize,
+    truncated: usize,
+    transferred_resources: usize,
     /// Field paths that would have refused this conversion under
     /// [`LossPolicy::FailClosed`], populated only under [`LossPolicy::Accept`].
     ///
@@ -494,20 +497,106 @@ pub struct TagConversionReport {
     pub issues: Vec<ConversionIssue>,
 }
 
+/// A count on [`TagConversionReport`] that no issue stands behind.
+#[derive(Clone, Copy)]
+enum Tally {
+    CopiedExact,
+    ConvertedSemantic,
+    MappedAlias,
+    DefaultedTarget,
+    TransferredResource,
+}
+
 impl TagConversionReport {
-    /// Add an earlier hop's loss counters to this report.
+    /// Source values copied to the target unchanged.
+    pub fn copied_exact(&self) -> usize {
+        self.copied_exact
+    }
+
+    /// Source values converted to the target's representation.
+    pub fn converted_semantic(&self) -> usize {
+        self.converted_semantic
+    }
+
+    /// Fields matched under a different name: an alias, not the same name.
+    pub fn mapped_aliases(&self) -> usize {
+        self.mapped_aliases
+    }
+
+    /// Target fields nothing in the source filled, left at their defaults.
+    pub fn defaulted_target(&self) -> usize {
+        self.defaulted_target
+    }
+
+    /// Source values the target could not hold: the
+    /// [`ConversionIssueKind::Unsupported`] issues.
+    pub fn unsupported_source(&self) -> usize {
+        self.issue_count(ConversionIssueKind::Unsupported)
+    }
+
+    /// Block and array elements the target had no room for, summed over the
+    /// [`ConversionIssueKind::Truncated`] issues (one issue can omit several).
+    pub fn truncated(&self) -> usize {
+        self.truncated
+    }
+
+    /// Pageable resources carried across whole. Worth counting separately from
+    /// ordinary fields: one of these can be the bulk of the tag, and a reader
+    /// comparing an animation graph's before and after wants to see that its
+    /// payload went with it.
+    pub fn transferred_resources(&self) -> usize {
+        self.transferred_resources
+    }
+
+    /// References left empty, the [`ConversionIssueKind::DroppedReference`]
+    /// issues.
+    ///
+    /// Counted apart from [`Self::unsupported_source`] because it is a different
+    /// kind of fact: not a field the conversion failed to carry, but one the
+    /// destination has no home for. It is also the count a user acts on — each
+    /// one is something to reconnect by hand.
+    pub fn dropped_references(&self) -> usize {
+        self.issue_count(ConversionIssueKind::DroppedReference)
+    }
+
+    fn issue_count(&self, kind: ConversionIssueKind) -> usize {
+        self.issues.iter().filter(|issue| issue.kind == kind).count()
+    }
+
+    /// Count one thing that arrived.
+    fn tally(&mut self, tally: Tally) {
+        self.tally_n(tally, 1);
+    }
+
+    fn tally_n(&mut self, tally: Tally, count: usize) {
+        let counter = match tally {
+            Tally::CopiedExact => &mut self.copied_exact,
+            Tally::ConvertedSemantic => &mut self.converted_semantic,
+            Tally::MappedAlias => &mut self.mapped_aliases,
+            Tally::DefaultedTarget => &mut self.defaulted_target,
+            Tally::TransferredResource => &mut self.transferred_resources,
+        };
+        *counter += count;
+    }
+
+    /// Record that `omitted` elements at `path` had no room in the target.
+    fn record_truncated(&mut self, path: String, message: String, omitted: usize) {
+        self.truncated += omitted;
+        self.issues.push(ConversionIssue { kind: ConversionIssueKind::Truncated, path, message });
+    }
+
+    /// Add an earlier hop's loss tallies to this report.
     ///
     /// A routed conversion carries every hop's issues into the final report,
-    /// so the counters a user reads beside them (the references to reconnect,
-    /// the fields that did not carry) have to cover the same hops. The tallies
-    /// of what arrived (`copied_exact`, `converted_semantic`, `mapped_aliases`,
-    /// `transferred_resources`) describe the final tag and are left to the last
-    /// hop: summing them would count the same field once per hop.
+    /// so the counts read off them already cover every hop. The tallies with no
+    /// issue per unit that are losses (fields left at defaults, elements
+    /// truncated) are added here. The tallies of what arrived (`copied_exact`,
+    /// `converted_semantic`, `mapped_aliases`, `transferred_resources`) describe
+    /// the final tag and are left to the last hop: summing them would count the
+    /// same field once per hop.
     fn absorb_losses(&mut self, earlier: &TagConversionReport) {
         self.defaulted_target += earlier.defaulted_target;
-        self.unsupported_source += earlier.unsupported_source;
         self.truncated += earlier.truncated;
-        self.dropped_references += earlier.dropped_references;
     }
 }
 
@@ -3834,7 +3923,6 @@ fn strip_cross_engine_scripts(target: &mut TagFile, context: &mut ConversionCont
         }
         !script
     });
-    context.report.unsupported_source = context.report.unsupported_source.saturating_sub(withdrawn.len());
     for path in withdrawn {
         if !emptied.contains(&path) {
             emptied.push(path);
@@ -4587,7 +4675,7 @@ fn validate_reference_fidelity(
         // reporting it — the same reasoning as a target that has no such class.
         let Some(source_group_name) = source_groups.by_tag.get(&reference.group_tag) else {
             report.issues.push(ConversionIssue {
-                kind: ConversionIssueKind::Warning,
+                kind: ConversionIssueKind::DroppedReference,
                 path: reference.field_path.clone(),
                 message: format!(
                     "{source_game} does not name group {}, so the reference to {} was left empty — reconnect it by hand",
@@ -4595,7 +4683,6 @@ fn validate_reference_fidelity(
                     reference.tag_path,
                 ),
             });
-            report.dropped_references += 1;
             continue;
         };
         let Some((target_group, _)) = resolve_target_group(
@@ -4618,7 +4705,7 @@ fn validate_reference_fidelity(
             // So report it, precisely enough to act on: the field to fill in
             // and the tag path that used to be there.
             report.issues.push(ConversionIssue {
-                kind: ConversionIssueKind::Warning,
+                kind: ConversionIssueKind::DroppedReference,
                 path: reference.field_path,
                 message: format!(
                     "{target_game} has no {source_group_name} group, so this reference to {} \
@@ -4626,7 +4713,6 @@ fn validate_reference_fidelity(
                     reference.tag_path,
                 ),
             });
-            report.dropped_references += 1;
             continue;
         };
         let entry = (target_group, reference.tag_path, reference.field_path);
@@ -4674,10 +4760,9 @@ fn validate_reference_fidelity(
         let reference_path = reference_issue_path(&field_path);
         let explained = issue_paths.iter().any(|issue_path| issue_explains(issue_path, &reference_path));
         if explained {
-            report.dropped_references += 1;
             issue_paths.push(reference_path);
             report.issues.push(ConversionIssue {
-                kind: ConversionIssueKind::Warning,
+                kind: ConversionIssueKind::DroppedReference,
                 path: field_path,
                 message: format!(
                     "Reference to {}:{tag_path} was left empty — reconnect it by hand if the target needs one",
@@ -5083,7 +5168,7 @@ fn convert_struct(
             continue;
         };
         if matched.aliased {
-            context.report.mapped_aliases += 1;
+            context.report.tally(Tally::MappedAlias);
         }
         if root {
             context.root_matches += 1;
@@ -5110,8 +5195,10 @@ fn convert_struct(
         family_filled += convert_flag_family(source, &mut target, family, path, context);
     }
 
-    context.report.defaulted_target +=
-        plan.defaulted.saturating_sub(lifted.filled + family_filled);
+    context.report.tally_n(
+        Tally::DefaultedTarget,
+        plan.defaulted.saturating_sub(lifted.filled + family_filled),
+    );
 }
 
 /// What [`lift_unmatched_source_structs`] did.
@@ -5547,7 +5634,6 @@ fn convert_legacy_melee_to_block(
                 context,
             );
         }
-        let mut removed_unsupported = 0;
         // With the separator, so element 1 does not also claim element 10.
         let element_prefix = format!("melee damage parameters[{index}]/");
         context.report.issues.retain(|issue| {
@@ -5555,15 +5641,8 @@ fn convert_legacy_melee_to_block(
                 && ["1st hit melee", "2nd hit melee", "3rd hit melee"]
                     .iter()
                     .any(|name| issue.path.contains(name));
-            if transferred_hit && issue.kind == ConversionIssueKind::Unsupported {
-                removed_unsupported += 1;
-            }
             !transferred_hit
         });
-        context.report.unsupported_source = context
-            .report
-            .unsupported_source
-            .saturating_sub(removed_unsupported);
         let Some(mut element) = target_block.element_mut(target_index) else {
             continue;
         };
@@ -5584,12 +5663,11 @@ fn convert_legacy_melee_to_block(
     }
     if unique_pair_count > maximum {
         let omitted = unique_pair_count - maximum;
-        context.report.truncated += omitted;
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Truncated,
-            path: "melee damage parameters".to_owned(),
-            message: format!("Target melee block limit omitted {omitted} unique damage pair(s)"),
-        });
+        context.report.record_truncated(
+            "melee damage parameters".to_owned(),
+            format!("Target melee block limit omitted {omitted} unique damage pair(s)"),
+            omitted,
+        );
     }
     HashSet::from([
         "player melee damage".to_owned(),
@@ -5630,14 +5708,13 @@ fn convert_block_melee_to_legacy(
     const LEGACY_HITS: usize = 3;
     if pairs.len() > LEGACY_HITS {
         let omitted = pairs.len() - LEGACY_HITS;
-        context.report.truncated += omitted;
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Truncated,
-            path: "melee damage parameters".to_owned(),
-            message: format!(
+        context.report.record_truncated(
+            "melee damage parameters".to_owned(),
+            format!(
                 "The target keeps {LEGACY_HITS} melee hits; omitted {omitted} damage/response pair(s)"
             ),
-        });
+            omitted,
+        );
     }
     if let Some(first) = source_block.element(0) {
         let Some(mut target_field) = target.field_at_mut(target_ordinal) else {
@@ -5657,17 +5734,11 @@ fn convert_block_melee_to_legacy(
         // legacy struct, so the walk reported them lost; the loop below carries
         // them into `1st hit …`, so the report must not claim the loss.
         let carried = ["melee damage parameters/melee damage", "melee damage parameters/melee response"];
-        let mut removed_unsupported = 0;
         context.report.issues.retain(|issue| {
             let transferred = issue.kind == ConversionIssueKind::Unsupported
                 && carried.contains(&issue.path.as_str());
-            if transferred {
-                removed_unsupported += 1;
-            }
             !transferred
         });
-        context.report.unsupported_source =
-            context.report.unsupported_source.saturating_sub(removed_unsupported);
     }
     for (index, pair) in pairs.into_iter().take(LEGACY_HITS).enumerate() {
         let Some(mut target_field) = target.field_at_mut(target_ordinal) else {
@@ -6108,7 +6179,7 @@ fn convert_local_animation_payload(
         used[target_index] = true;
         transferred.insert(key.clone());
         if key != target_info.key {
-            context.report.mapped_aliases += 1;
+            context.report.tally(Tally::MappedAlias);
         }
         if let Some(target_field) = payload.field_at_mut(target_info.ordinal) {
             // Reported at the source's own path (issue paths are source
@@ -6454,12 +6525,11 @@ fn convert_field(
             }
             if source_block.len() > count {
                 let omitted = source_block.len() - count;
-                context.report.truncated += omitted;
-                context.report.issues.push(ConversionIssue {
-                    kind: ConversionIssueKind::Truncated,
-                    path: path.to_owned(),
-                    message: format!("Target block limit omitted {omitted} element(s)"),
-                });
+                context.report.record_truncated(
+                    path.to_owned(),
+                    format!("Target block limit omitted {omitted} element(s)"),
+                    omitted,
+                );
             }
         }
         TagFieldType::Array => {
@@ -6489,12 +6559,11 @@ fn convert_field(
             }
             if source_array.len() > count {
                 let omitted = source_array.len() - count;
-                context.report.truncated += omitted;
-                context.report.issues.push(ConversionIssue {
-                    kind: ConversionIssueKind::Truncated,
-                    path: path.to_owned(),
-                    message: format!("Target array omitted {omitted} element(s)"),
-                });
+                context.report.record_truncated(
+                    path.to_owned(),
+                    format!("Target array omitted {omitted} element(s)"),
+                    omitted,
+                );
             }
         }
         TagFieldType::PageableResource => {
@@ -7024,7 +7093,7 @@ fn convert_function_mapping(
             return true;
         }
     }
-    context.report.copied_exact += 1;
+    context.report.tally(Tally::CopiedExact);
     true
 }
 
@@ -7085,7 +7154,7 @@ fn convert_enum(
         return;
     };
     if mapped_by_catalog {
-        context.report.mapped_aliases += 1;
+        context.report.tally(Tally::MappedAlias);
     }
     // The target's own spelling of the option, as reading the saved tag back
     // would give it: a loose or catalog match spells it differently from the
@@ -7201,7 +7270,7 @@ fn convert_flags(
             continue;
         };
         if mapped_by_catalog {
-            context.report.mapped_aliases += 1;
+            context.report.tally(Tally::MappedAlias);
         }
         let Some(mask) = flag_mask(option.bit) else {
             record_unsupported(
@@ -7478,7 +7547,7 @@ fn convert_flag_family(
                 continue;
             };
             if mapped_by_catalog {
-                context.report.mapped_aliases += 1;
+                context.report.tally(Tally::MappedAlias);
             }
             let Some(mask) = flag_mask(*bit) else {
                 record_unsupported(
@@ -7624,15 +7693,14 @@ fn set_converted(
         return false;
     }
     if exact {
-        context.report.copied_exact += 1;
+        context.report.tally(Tally::CopiedExact);
     } else {
-        context.report.converted_semantic += 1;
+        context.report.tally(Tally::ConvertedSemantic);
     }
     true
 }
 
 fn record_unsupported(context: &mut ConversionContext<'_>, path: String, message: String) {
-    context.report.unsupported_source += 1;
     context.report.issues.push(ConversionIssue {
         kind: ConversionIssueKind::Unsupported,
         path,

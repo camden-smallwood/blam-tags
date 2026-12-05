@@ -36,7 +36,7 @@ pub(super) fn transfer_resource(
 
     match target.copy_resource_from(&resource) {
         Ok(()) => {
-            context.report.transferred_resources += 1;
+            context.report.tally(Tally::TransferredResource);
             true
         }
         Err(error) => {
@@ -516,7 +516,7 @@ pub(super) fn carry_structure_resources(
     }
     // Read across and written inline, so it counts as carried like any
     // resource the ordinary transfer copies.
-    context.report.transferred_resources += forgive_resources(
+    let forgiven = forgive_resources(
         context,
         |path| clean_path_key(path) == clean_path_key("resource interface/tag_resources"),
         move |_| {
@@ -528,6 +528,7 @@ pub(super) fn carry_structure_resources(
             )
         },
     );
+    context.report.tally_n(Tally::TransferredResource, forgiven);
     // The cache-file resource is a different struct (surfaces, surface to
     // triangle mapping, pathfinding data, instance mopps, kd hierarchy) and
     // nothing above reads it. It was cleared with the other, so say plainly
@@ -764,27 +765,25 @@ pub(super) fn carry_animation_resources(
             .map(|(group, count)| format!("{count} in group {group}"))
             .collect::<Vec<_>>()
             .join(", ");
-        // Every other Truncated issue is counted beside its push, and the
-        // report's totals are read from the count.
-        context.report.truncated += animations_without_data.len();
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Truncated,
-            path: "tag resource groups".to_owned(),
-            message: format!(
+        // One issue for every animation, counted per animation.
+        context.report.record_truncated(
+            "tag resource groups".to_owned(),
+            format!(
                 "{} animation(s) are present but empty, because the build kept no data \
                  for them, only their description ({named}). They keep their places so the \
                  rest are still found by theirs; nothing recovers what they held -- the \
                  tag cache holds what was resident when it was captured",
                 animations_without_data.len(),
             ),
-        });
+            animations_without_data.len(),
+        );
     }
 
     let written_prefixes: Vec<String> = written_groups
         .iter()
         .map(|index| format!("tag resource groups[{index}]/"))
         .collect();
-    context.report.transferred_resources += forgive_resources(
+    let forgiven = forgive_resources(
         context,
         |path| written_prefixes.iter().any(|prefix| path.starts_with(prefix.as_str())),
         move |_| {
@@ -795,6 +794,7 @@ pub(super) fn carry_animation_resources(
             )
         },
     );
+    context.report.tally_n(Tally::TransferredResource, forgiven);
 }
 
 
@@ -1124,7 +1124,7 @@ pub(super) fn convert_x360_bitmap_pixels(
 
     // The pixels came across, detiled into the tag body, so each texture
     // resource counts as carried.
-    context.report.transferred_resources += forgive_resources(
+    let forgiven = forgive_resources(
         context,
         |path| path.starts_with("hardware textures"),
         |path| {
@@ -1134,6 +1134,7 @@ pub(super) fn convert_x360_bitmap_pixels(
             )
         },
     );
+    context.report.tally_n(Tally::TransferredResource, forgiven);
 }
 
 /// Whether every one of this bitmap's texture resources is still an unhydrated
@@ -1540,19 +1541,16 @@ fn forgive_resources(
     context
         .resources_left_behind
         .retain(|path| !forgiven.contains(path));
-    // Each rewritten issue was counted in `unsupported_source` when it was
-    // recorded; it is a warning now, so it comes out of that count too.
-    let mut rewritten = 0usize;
+    // A rewritten issue is a warning now, so it leaves `unsupported_source`,
+    // which is read off the issues, by being rewritten.
     for path in forgiven {
         for issue in &mut context.report.issues {
             if issue.path == path && issue.kind == ConversionIssueKind::Unsupported {
                 issue.kind = ConversionIssueKind::Warning;
                 issue.message = message(&path);
-                rewritten += 1;
             }
         }
     }
-    context.report.unsupported_source = context.report.unsupported_source.saturating_sub(rewritten);
     count
 }
 
@@ -1685,7 +1683,7 @@ mod tests {
                 |_| "carried another way".to_owned(),
             );
             assert_eq!(forgiven, 1);
-            assert_eq!(context.report.unsupported_source, 1);
+            assert_eq!(context.report.unsupported_source(), 1);
             assert_eq!(context.resources_left_behind, ["sound/resource"]);
             assert_eq!(forgive_resources(context, |_| false, |_| String::new()), 0);
         });

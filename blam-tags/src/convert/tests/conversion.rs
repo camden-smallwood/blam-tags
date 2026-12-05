@@ -1,31 +1,42 @@
 use super::*;
 
-/// A routed conversion's loss counters cover every hop, matching the
-/// issues it carries, while the tallies of what arrived stay the last
-/// hop's own.
+fn issue(kind: ConversionIssueKind, path: &str) -> ConversionIssue {
+    ConversionIssue { kind, path: path.to_owned(), message: String::new() }
+}
+
+/// A routed conversion's loss tallies cover every hop, while the tallies of
+/// what arrived stay the last hop's own. The counts read off issues cover
+/// every hop because the route carries every hop's issues.
 #[test]
 fn a_routes_loss_counters_include_its_earlier_hops() {
-    let earlier = TagConversionReport {
-        copied_exact: 10,
-        transferred_resources: 2,
-        defaulted_target: 1,
-        unsupported_source: 2,
-        truncated: 3,
-        dropped_references: 4,
-        ..TagConversionReport::default()
-    };
-    let mut last = TagConversionReport {
-        copied_exact: 7,
-        transferred_resources: 2,
-        dropped_references: 1,
-        ..TagConversionReport::default()
-    };
+    let mut earlier = TagConversionReport::default();
+    earlier.tally_n(Tally::CopiedExact, 10);
+    earlier.tally_n(Tally::TransferredResource, 2);
+    earlier.tally(Tally::DefaultedTarget);
+    earlier.record_truncated("block".to_owned(), String::new(), 3);
+    let mut last = TagConversionReport::default();
+    last.tally_n(Tally::CopiedExact, 7);
+    last.tally_n(Tally::TransferredResource, 2);
     last.absorb_losses(&earlier);
-    assert_eq!(
-        (last.defaulted_target, last.unsupported_source, last.truncated, last.dropped_references),
-        (1, 2, 3, 5)
-    );
-    assert_eq!((last.copied_exact, last.transferred_resources), (7, 2));
+    assert_eq!((last.defaulted_target(), last.truncated()), (1, 3));
+    assert_eq!((last.copied_exact(), last.transferred_resources()), (7, 2));
+}
+
+/// The loss counts are read off the issues, so a pass that withdraws an issue
+/// or forgives it into a warning changes the count by doing so.
+#[test]
+fn the_loss_counts_follow_the_issues() {
+    let mut report = TagConversionReport::default();
+    report.issues = vec![
+        issue(ConversionIssueKind::Unsupported, "a"),
+        issue(ConversionIssueKind::Unsupported, "b"),
+        issue(ConversionIssueKind::DroppedReference, "c"),
+        issue(ConversionIssueKind::Warning, "d"),
+    ];
+    assert_eq!((report.unsupported_source(), report.dropped_references()), (2, 1));
+    report.issues[0].kind = ConversionIssueKind::Warning;
+    report.issues.retain(|issue| issue.path != "c");
+    assert_eq!((report.unsupported_source(), report.dropped_references()), (1, 0));
 }
 
 /// A set bit the source schema has no name for is reported even when
@@ -1470,8 +1481,8 @@ fn halo3_weapon_converts_to_odst_and_reopens() {
     assert_eq!(draft.tag.header.build_version, 1);
     assert_eq!(draft.tag.header.build_number, 1);
     assert_eq!(draft.tag.header.version, u32::MAX);
-    assert!(draft.report.copied_exact > 0);
-    assert!(draft.report.converted_semantic > 0);
+    assert!(draft.report.copied_exact() > 0);
+    assert!(draft.report.converted_semantic() > 0);
     assert!(draft
         .tag
         .root()
@@ -2297,7 +2308,7 @@ fn particle_template_is_cleared_before_conversion() {
     assert!(draft.report.issues.iter().any(|issue| {
         issue.path == "target layout" && issue.message.contains("native particle layout")
     }));
-    assert!(draft.report.mapped_aliases > 0);
+    assert!(draft.report.mapped_aliases() > 0);
     assert!(draft.tag.root().fields().any(|field| {
         clean_field_key(field.name()) == "main flags"
             && matches!(field.value(), Some(TagFieldData::LongFlags { names, .. }) if names.iter().any(|(_, name)| name == "dies in water"))
@@ -2391,7 +2402,7 @@ fn particle_downport_rejects_unmatched_material_reference() {
     // so the author can rebuild that part with the older render-method
     // system — which is exactly what `docs/tag-conversion-mappings.md`
     // promises a down-port report will do.
-    assert!(draft.report.dropped_references > 0);
+    assert!(draft.report.dropped_references() > 0);
     assert!(
         draft
             .report
@@ -5898,12 +5909,12 @@ fn report_numbers_that_change_across_a_conversion() {
                 changed.len(),
                 missing.len(),
             );
-            if draft.report.truncated > 0 || draft.report.unsupported_source > 0 {
+            if draft.report.truncated() > 0 || draft.report.unsupported_source() > 0 {
                 eprintln!(
                     "   {:24} report: {} truncated, {} unsupported",
                     "",
-                    draft.report.truncated,
-                    draft.report.unsupported_source
+                    draft.report.truncated(),
+                    draft.report.unsupported_source()
                 );
             }
             let (curves, carried) = curves_carried(source.root(), draft.tag.root());
@@ -6344,7 +6355,7 @@ fn a_real_hrek_animation_graph_carries_its_payload_into_campaign_evolved() {
     .unwrap_or_else(|error| panic!("a real Reach animation graph must convert: {error}"));
 
     assert_eq!(
-        draft.report.transferred_resources, resources_in,
+        draft.report.transferred_resources(), resources_in,
         "every pageable resource the source carried has to arrive; the payload \
          is most of what an animation graph is",
     );
