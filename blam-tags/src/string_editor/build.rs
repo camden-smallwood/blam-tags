@@ -175,11 +175,34 @@ fn trace(editors: &StringEditors, steps: &[Step], ctx: &Context<'_>, source: &dy
 /// spelling of the first. Elements that reference different tags (HUD skins
 /// with their own text) need a context the menu doesn't have, so they are
 /// an error rather than a guess.
+/// A tag path as a key two spellings of the same tag share: trailing NULs
+/// dropped, `/` as `\`, and lowercase.
+fn tag_path_key(path: &str) -> String {
+    path.trim_end_matches('\0').replace('/', "\\").to_ascii_lowercase()
+}
+
+/// A multilingual string list's entries that have an id, each with its text
+/// in `language` (by name, any case) as the preview, sorted by id.
+fn entries_of(list: crate::string_list::StringList, language: &str) -> Vec<super::StringReferenceEntry> {
+    let language = list.languages.iter().position(|l| l.name.eq_ignore_ascii_case(language));
+    let mut entries: Vec<_> = list
+        .entries
+        .into_iter()
+        .filter_map(|entry| {
+            Some(super::StringReferenceEntry {
+                id: entry.id.filter(|id| !id.is_empty())?,
+                preview: language.and_then(|index| entry.texts.get(index).cloned().flatten()).filter(|text| !text.is_empty()),
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
+    entries
+}
+
 fn shared_block_reference(root: TagStruct<'_>, path: &str, field: &str) -> Result<(u32, String), String> {
     let block = inherited(root, path)
         .and_then(|field| field.as_block())
         .ok_or_else(|| format!("Source block '{path}' is unavailable."))?;
-    let normalize = |path: &str| path.trim_end_matches('\0').replace('/', "\\").to_ascii_lowercase();
     let mut target: Option<(u32, String)> = None;
     for element in block.iter() {
         let reference = element
@@ -188,7 +211,7 @@ fn shared_block_reference(root: TagStruct<'_>, path: &str, field: &str) -> Resul
             .filter(|(_, path)| !path.trim_end_matches('\0').is_empty())
             .ok_or_else(|| format!("A source '{path}' entry has no '{field}' reference."))?;
         match &target {
-            Some((group, existing)) if *group != reference.0 || normalize(existing) != normalize(&reference.1) => {
+            Some((group, existing)) if *group != reference.0 || tag_path_key(existing) != tag_path_key(&reference.1) => {
                 return Err(format!("Source '{path}' entries reference different tags in '{field}'."));
             }
             Some(_) => {}
@@ -1423,7 +1446,7 @@ fn english_language() -> String {
 }
 
 pub(crate) fn string_references(editors: &StringEditors, spec: &StringListSpec, ctx: &Context<'_>, source: &dyn TagSource) -> super::StringReferenceList {
-    use super::{StringReferenceEntry, StringReferenceList, StringReferenceSource};
+    use super::{StringReferenceList, StringReferenceSource};
     if let Some(lists) = &spec.lists {
         return string_reference_collection(editors, spec, lists, ctx, source);
     }
@@ -1463,24 +1486,13 @@ pub(crate) fn string_references(editors: &StringEditors, spec: &StringListSpec, 
         result.unavailable = Some("The source string list does not contain String IDs.".to_owned());
         return result;
     }
-    let language = list.languages.iter().position(|language| language.name.eq_ignore_ascii_case(&spec.language));
-    result.entries = list
-        .entries
-        .into_iter()
-        .filter_map(|entry| {
-            Some(StringReferenceEntry {
-                id: entry.id.filter(|id| !id.is_empty())?,
-                preview: language.and_then(|index| entry.texts.get(index).cloned().flatten()).filter(|text| !text.is_empty()),
-            })
-        })
-        .collect();
-    result.entries.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
+    result.entries = entries_of(list, &spec.language);
     result
 }
 
 /// Resolve a collection without changing the shared-target rule used by CHUD.
 fn string_reference_collection(editors: &StringEditors, spec: &StringListSpec, lists: &StringListReferences, ctx: &Context<'_>, source: &dyn TagSource) -> super::StringReferenceList {
-    use super::{StringReferenceEntry, StringReferenceGroup, StringReferenceList, StringReferenceSource};
+    use super::{StringReferenceGroup, StringReferenceList, StringReferenceSource};
     if !spec.source.is_empty() && !spec.sources.is_empty() {
         return StringReferenceList::unavailable("Use either source or sources, not both.");
     }
@@ -1512,7 +1524,7 @@ fn string_reference_collection(editors: &StringEditors, spec: &StringListSpec, l
             };
             let path = path.trim_end_matches('\0').to_owned();
             if path.is_empty() { continue; }
-            let key = (group_tag, path.replace('/', "\\").to_ascii_lowercase());
+            let key = (group_tag, tag_path_key(&path));
             if !seen.insert(key) { continue; }
             let start = result.entries.len();
             let loaded = source.tag(group_tag, &path)
@@ -1524,13 +1536,7 @@ fn string_reference_collection(editors: &StringEditors, spec: &StringListSpec, l
                 } else { Err(format!("Source '{path}' does not contain String IDs.")) });
             let unavailable = match loaded {
                 Ok(list) => {
-                    let language = list.languages.iter().position(|l| l.name.eq_ignore_ascii_case(&spec.language));
-                    let mut entries: Vec<_> = list.entries.into_iter().filter_map(|entry| Some(StringReferenceEntry {
-                        id: entry.id.filter(|id| !id.is_empty())?,
-                        preview: language.and_then(|i| entry.texts.get(i).cloned().flatten()).filter(|text| !text.is_empty()),
-                    })).collect();
-                    entries.sort_by(|a,b| a.id.as_bytes().cmp(b.id.as_bytes()));
-                    result.entries.extend(entries);
+                    result.entries.extend(entries_of(list, &spec.language));
                     None
                 }
                 Err(reason) => { errors.push(reason.clone()); Some(reason) }
