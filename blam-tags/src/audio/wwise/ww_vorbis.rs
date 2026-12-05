@@ -13,6 +13,9 @@
 //! codebooks, full setup, header triads, 6/8-byte headers) are intentionally
 //! not ported — they don't occur in these files.
 
+use crate::io::slice::{bytes, u16_at, u32_at};
+use crate::io::Endian::Le;
+
 /// External codebook library bundled into the binary (aoTuV 6.03 table, the
 /// standard for modern Wwise). Selected by 10-bit id from each `.wem`'s setup.
 static PACKED_CODEBOOKS: &[u8] = include_bytes!("packed_codebooks_aoTuV_603.bin");
@@ -298,25 +301,20 @@ impl CodebookLibrary {
     }
 
     fn load() -> Self {
+        // The library is bundled with the crate, so a malformed one is a build
+        // fault rather than bad input; it still reads as an empty library
+        // (every codebook missing) instead of indexing past its end.
         let bytes = PACKED_CODEBOOKS;
-        let n = bytes.len();
-        let offset_offset =
-            u32::from_le_bytes([bytes[n - 4], bytes[n - 3], bytes[n - 2], bytes[n - 1]]) as usize;
-        let count = (n - offset_offset) / 4;
-        let mut offsets = Vec::with_capacity(count);
-        for i in 0..count {
-            let p = offset_offset + i * 4;
-            offsets.push(u32::from_le_bytes([
-                bytes[p],
-                bytes[p + 1],
-                bytes[p + 2],
-                bytes[p + 3],
-            ]));
-        }
-        Self {
-            data: &bytes[..offset_offset],
-            offsets,
-        }
+        let offset_offset = bytes
+            .len()
+            .checked_sub(4)
+            .and_then(|at| u32_at(bytes, at, Le).ok())
+            .map_or(bytes.len(), |offset| offset as usize);
+        let Some((data, table)) = bytes.split_at_checked(offset_offset) else {
+            return Self { data: &[], offsets: Vec::new() };
+        };
+        let offsets = table.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+        Self { data, offsets }
     }
 
     /// Bytes of codebook `i` (valid for i in [0, count-1)).
@@ -737,7 +735,7 @@ impl WwiseVorbis<'_> {
         let end = self.data.len();
 
         while offset < end {
-            let (payload, size, next_offset) = self.packet_at(offset)?;
+            let (payload, _, next_offset) = self.packet_at(offset)?;
             os.set_granule(0); // no-granule packets
 
             if self.mod_packets {
@@ -771,9 +769,9 @@ impl WwiseVorbis<'_> {
                 // remaining bits of the first byte
                 os.write(remainder, 8 - mode_bits);
                 // rest of the packet bytes verbatim
-                os.write_bytes(&payload[1..size]);
+                os.write_bytes(payload.get(1..).unwrap_or_default());
             } else {
-                os.write_bytes(&payload[..size]);
+                os.write_bytes(payload);
             }
 
             offset = next_offset;
@@ -785,16 +783,10 @@ impl WwiseVorbis<'_> {
     /// Read a 2-byte-length (no-granule) packet whose header sits at
     /// `data[rel]`; return `(payload_slice, size, next_offset)`.
     fn packet_at(&self, rel: usize) -> Result<(&[u8], usize, usize), String> {
-        if rel + 2 > self.data.len() {
-            return Err("Wwise Vorbis: packet header truncated".into());
-        }
-        let size = u16::from_le_bytes([self.data[rel], self.data[rel + 1]]) as usize;
+        let size = u16_at(self.data, rel, Le).map_err(|_| "Wwise Vorbis: packet header truncated")? as usize;
         let start = rel + 2;
-        let stop = start
-            .checked_add(size)
-            .filter(|&s| s <= self.data.len())
-            .ok_or("Wwise Vorbis: packet body truncated")?;
-        Ok((&self.data[start..stop], size, stop))
+        let payload = bytes(self.data, start, size).map_err(|_| "Wwise Vorbis: packet body truncated")?;
+        Ok((payload, size, start + size))
     }
 
     /// Like `packet_at` but returns `(payload, size)` (for the setup packet).

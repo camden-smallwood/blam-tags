@@ -25,6 +25,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::io::slice::{bytes, u32_at, u64_at};
+use crate::io::Endian::Le;
+
 // --- Packed sample-header bitfields (FMOD fmod_codec_fsb5.h) ---------------
 const SUBSOUND_LENGTH_SHIFT: u64 = 34; // numSamples (30 bits)
 const SUBSOUND_OFFSET_SHIFT: u64 = 7; // data offset / 32 (27 bits)
@@ -92,14 +95,6 @@ pub struct Fsb5 {
 
 const FSB_INFO_RECORD_BYTES: usize = 280;
 
-fn rd_u32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
-fn rd_u64(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes([
-        b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7],
-    ])
-}
 
 fn channel_enum_to_count(e: u64) -> u32 {
     match e {
@@ -144,10 +139,10 @@ impl Fsb5 {
                 &hdr[0..4]
             ));
         }
-        let num_subsounds = rd_u32(&hdr, 8) as usize;
-        let header_chunk = rd_u32(&hdr, 12) as u64;
-        let names_chunk = rd_u32(&hdr, 16) as u64;
-        let data_format = rd_u32(&hdr, 24);
+        let num_subsounds = u32_at(&hdr, 8, Le)? as usize;
+        let header_chunk = u32_at(&hdr, 12, Le)? as u64;
+        let names_chunk = u32_at(&hdr, 16, Le)? as u64;
+        let data_format = u32_at(&hdr, 24, Le)?;
 
         let data_start = FSB5_HEADER_SIZE + header_chunk + names_chunk;
 
@@ -191,10 +186,8 @@ impl Fsb5 {
         let mut raws: Vec<Raw> = Vec::with_capacity(num_subsounds);
         let mut pos = 0usize;
         for _ in 0..num_subsounds {
-            if pos + 8 > sample_headers.len() {
-                return Err("sample header region truncated".into());
-            }
-            let t = rd_u64(&sample_headers, pos);
+            let t = u64_at(&sample_headers, pos, Le)
+                .map_err(|_| "sample header region truncated")?;
             pos += 8;
 
             let rel_offset = ((t >> SUBSOUND_OFFSET_SHIFT) & SUBSOUND_OFFSET_MASK) * 32;
@@ -209,23 +202,20 @@ impl Fsb5 {
             if has_metadata {
                 // Walk the 32-bit chunk-header chain.
                 loop {
-                    if pos + 4 > sample_headers.len() {
-                        return Err("metadata chunk header truncated".into());
-                    }
-                    let ch = rd_u32(&sample_headers, pos);
+                    let ch = u32_at(&sample_headers, pos, Le)
+                        .map_err(|_| "metadata chunk header truncated")?;
                     pos += 4;
                     let ctype = (ch >> METADATA_ID_SHIFT) & METADATA_ID_MASK;
                     let clen = ((ch >> METADATA_LENGTH_SHIFT) & METADATA_LENGTH_MASK) as usize;
                     let has_next = (ch & METADATA_NEXT_MASK) != 0;
-                    if pos + clen > sample_headers.len() {
-                        return Err("metadata chunk body truncated".into());
-                    }
-                    let body = &sample_headers[pos..pos + clen];
-                    match ctype {
-                        META_CHANNELS if !body.is_empty() => channels = body[0] as u32,
-                        META_CHANNEL_COUNT_U32 if body.len() >= 4 => channels = rd_u32(body, 0),
-                        META_FREQUENCY if body.len() >= 4 => frequency = rd_u32(body, 0),
-                        META_VORBIS_SETUP if body.len() >= 4 => setup_hash = rd_u32(body, 0),
+                    let body = bytes(&sample_headers, pos, clen)
+                        .map_err(|_| "metadata chunk body truncated")?;
+                    let leading_u32 = u32_at(body, 0, Le);
+                    match (ctype, body.first(), leading_u32) {
+                        (META_CHANNELS, Some(&count), _) => channels = count as u32,
+                        (META_CHANNEL_COUNT_U32, _, Ok(count)) => channels = count,
+                        (META_FREQUENCY, _, Ok(hz)) => frequency = hz,
+                        (META_VORBIS_SETUP, _, Ok(hash)) => setup_hash = hash,
                         _ => {}
                     }
                     pos += clen;
@@ -279,7 +269,7 @@ impl Fsb5 {
         let mut name_index = HashMap::new();
         if names_chunk as usize >= num_subsounds * 4 {
             for (i, ss) in subsounds.iter_mut().enumerate() {
-                let off = rd_u32(&names, i * 4) as usize;
+                let off = u32_at(&names, i * 4, Le)? as usize;
                 if off < names.len() {
                     let end = names[off..]
                         .iter()
@@ -474,11 +464,12 @@ fn load_info_indexes(
         );
         return (paths, ids);
     }
-    for i in 0..count {
-        let rec = &info[i * FSB_INFO_RECORD_BYTES..(i + 1) * FSB_INFO_RECORD_BYTES];
+    for (i, rec) in info.as_chunks::<FSB_INFO_RECORD_BYTES>().0.iter().enumerate() {
         // The subsound id hash is the record's leading u32.
-        ids.insert(rd_u32(rec, 0), i);
-        let path = &rec[24..];
+        let (head, path) = rec.split_at(24);
+        if let Ok(id) = u32_at(head, 0, Le) {
+            ids.insert(id, i);
+        }
         let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
         if end > 0 {
             paths.insert(info_path_key(&String::from_utf8_lossy(&path[..end])), i);
@@ -641,6 +632,42 @@ mod tests {
         let mut crowded = header(4, 16, 0);
         crowded.extend_from_slice(&[0u8; 16]);
         assert!(open("crowded", &crowded).unwrap_err().contains("cannot fit"));
+    }
+
+    /// A sample header cut off inside its metadata chain is refused by name,
+    /// whether the cut falls in a chunk header or a chunk body, and a whole
+    /// chain still reads: a frequency chunk sets the subsound's rate.
+    #[test]
+    fn a_metadata_chain_cut_short_is_an_error_not_a_panic() {
+        let dir = std::env::temp_dir();
+        let open = |name: &str, sample_headers: &[u8]| {
+            let path = dir.join(format!("blamtags_fsb5_metadata_{name}-{}.fsb", std::process::id()));
+            let mut bytes = vec![0u8; FSB5_HEADER_SIZE as usize];
+            bytes[..4].copy_from_slice(b"FSB5");
+            bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+            bytes[12..16].copy_from_slice(&(sample_headers.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(sample_headers);
+            std::fs::write(&path, bytes).unwrap();
+            let result = Fsb5::open(&path).map(|bank| bank.subsounds[0].frequency);
+            let _ = std::fs::remove_file(&path);
+            result
+        };
+        let with_metadata = SUBSOUND_METADATA_MASK.to_le_bytes();
+        let chunk = |kind: u32, len: u32| ((kind << METADATA_ID_SHIFT) | (len << METADATA_LENGTH_SHIFT)).to_le_bytes();
+
+        let mut cut_in_header = with_metadata.to_vec();
+        cut_in_header.extend_from_slice(&[0, 0]);
+        assert!(open("header", &cut_in_header).unwrap_err().contains("chunk header truncated"));
+
+        let mut cut_in_body = with_metadata.to_vec();
+        cut_in_body.extend_from_slice(&chunk(META_FREQUENCY, 4));
+        cut_in_body.extend_from_slice(&[0x44, 0xAC]);
+        assert!(open("body", &cut_in_body).unwrap_err().contains("chunk body truncated"));
+
+        let mut whole = with_metadata.to_vec();
+        whole.extend_from_slice(&chunk(META_FREQUENCY, 4));
+        whole.extend_from_slice(&44_100u32.to_le_bytes());
+        assert_eq!(open("whole", &whole), Ok(44_100));
     }
 
     /// Records map to subsounds by position, so a sidecar with a different

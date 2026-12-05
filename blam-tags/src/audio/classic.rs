@@ -7,6 +7,8 @@
 //! (Halo CE's inline Ogg Vorbis is handled by [`super::vorbis::decode_ogg_vorbis`].)
 
 use super::vorbis::DecodedPcm;
+use crate::io::slice::{bytes as slice_at, i16_at};
+use crate::io::Endian::Le;
 
 /// Opus is always 48 kHz internally.
 const OPUS_SAMPLE_RATE: u32 = 48_000;
@@ -43,17 +45,19 @@ pub fn decode_opus(bytes: &[u8], channels: u16) -> Result<DecodedPcm, String> {
     let mut frame = vec![0i16; OPUS_MAX_FRAME * nch];
     let mut pos = 0usize;
     let mut packet = 0usize;
-    while pos + 2 <= bytes.len() {
-        // The final packet's length is stored negated (`0xffd4` is the last 44
-        // bytes), so the prefix is signed. An Opus packet never nears 32 KiB.
-        let prefix = i16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+    // The final packet's length is stored negated (`0xffd4` is the last 44
+    // bytes), so the prefix is signed. An Opus packet never nears 32 KiB.
+    while let Ok(prefix) = i16_at(bytes, pos, Le) {
         let len = usize::from(prefix.unsigned_abs());
         pos += 2;
-        if len == 0 || pos + len > bytes.len() {
+        let Ok(payload) = slice_at(bytes, pos, len) else {
+            break;
+        };
+        if len == 0 {
             break;
         }
         let decoded = decoder
-            .decode(&bytes[pos..pos + len], &mut frame[..], false)
+            .decode(payload, &mut frame[..], false)
             .map_err(|e| format!("opus packet {packet} at byte {}: {e}", pos - 2))?;
         samples.extend_from_slice(&frame[..decoded * nch]);
         pos += len;
@@ -116,33 +120,26 @@ fn decode_xbox_pair(bytes: &[u8], ch: usize) -> Vec<Vec<i16>> {
     let block_align = 36 * ch;
     let header_len = 4 * ch;
     let mut per_channel: Vec<Vec<i16>> = vec![Vec::new(); ch];
-    let mut pos = 0;
-    while pos + block_align <= bytes.len() {
-        let block = &bytes[pos..pos + block_align];
+    for block in bytes.chunks_exact(block_align) {
+        let (headers, data) = block.split_at(header_len);
         let mut predictor = vec![0i32; ch];
         let mut index = vec![0i32; ch];
-        for c in 0..ch {
-            let h = &block[c * 4..c * 4 + 4];
-            predictor[c] = i16::from_le_bytes([h[0], h[1]]) as i32;
-            index[c] = (h[2] as i8 as i32).clamp(0, 88); // step index: signed i8, byte 3 reserved
+        for (c, &[p0, p1, step, _reserved]) in headers.as_chunks::<4>().0.iter().enumerate() {
+            predictor[c] = i16::from_le_bytes([p0, p1]) as i32;
+            index[c] = (step as i8 as i32).clamp(0, 88); // step index: signed i8, byte 3 reserved
             per_channel[c].push(predictor[c] as i16);
         }
-        let mut off = header_len;
-        let iters = (block_align - header_len) / (4 * ch);
-        for _ in 0..iters {
-            for c in 0..ch {
-                for _ in 0..4 {
-                    let byte = block[off];
-                    off += 1;
-                    per_channel[c].push(ima_expand(&mut predictor[c], &mut index[c], byte & 0x0f));
-                    per_channel[c].push(ima_expand(&mut predictor[c], &mut index[c], byte >> 4));
-                }
+        // Data runs in 4-byte (8-sample) groups, one per channel in turn.
+        for (group, bytes) in data.as_chunks::<4>().0.iter().enumerate() {
+            let c = group % ch;
+            for &byte in bytes {
+                per_channel[c].push(ima_expand(&mut predictor[c], &mut index[c], byte & 0x0f));
+                per_channel[c].push(ima_expand(&mut predictor[c], &mut index[c], byte >> 4));
             }
         }
         for channel in &mut per_channel {
             channel.pop();
         }
-        pos += block_align;
     }
     per_channel
 }
@@ -207,9 +204,9 @@ pub fn decode_pcm(
         .as_chunks::<2>().0.iter()
         .map(|b| {
             if big_endian {
-                i16::from_be_bytes([b[0], b[1]])
+                i16::from_be_bytes(*b)
             } else {
-                i16::from_le_bytes([b[0], b[1]])
+                i16::from_le_bytes(*b)
             }
         })
         .collect();
