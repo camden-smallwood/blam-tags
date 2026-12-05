@@ -1,10 +1,18 @@
 //! Classic inline sound codecs — Halo 2's `.sound` tags store audio in the tag
 //! itself (unlike Halo 3+, which page it out to FMOD banks).
 //!
-//! H2 remastered audio is **Opus** (majority) or **Xbox ADPCM**, both framed as
-//! a flat sequence of packets/blocks prefixed by a little-endian `u16` byte
-//! length (no Ogg pages). The codec is chosen by the tag's `compression` enum.
-//! (Halo CE's inline Ogg Vorbis is handled by [`super::vorbis::decode_ogg_vorbis`].)
+//! H2 remastered audio is one of three codecs, chosen by the tag's
+//! `compression` enum (no Ogg pages in any of them):
+//!
+//! - **Opus** (the majority): `[i16 le len][opus packet]…`, the last
+//!   packet's length negated.
+//! - **Xbox ADPCM**: fixed `36 * ch`-byte blocks, no length prefix; above
+//!   two channels, mono streams interleaved a word at a time.
+//! - **None**: raw 16-bit PCM, in either byte order.
+//!
+//! Each has a decoder and an encoder (`encode_opus`/`encode_opus_chunks`,
+//! `encode_xbox_adpcm`, `encode_pcm`). (Halo CE's inline Ogg Vorbis is
+//! handled by [`super::vorbis::decode_ogg_vorbis`].)
 
 use super::vorbis::DecodedPcm;
 use crate::io::slice::{bytes as slice_at, i16_at};
@@ -118,8 +126,9 @@ fn ima_expand(predictor: &mut i32, index: &mut i32, nibble: u8) -> i16 {
 /// Decode a 1- or 2-channel Xbox IMA stream into per-channel sample buffers.
 /// Per `36 * ch`-byte block: a 4-byte header per channel (predictor `le16` =
 /// sample 0, step index `le16`), then data interleaved in 4-byte (8-sample)
-/// chunks per channel; ffmpeg drops the last decoded sample per block. Verified
-/// byte-exact vs ffmpeg's `adpcm_ima_xbox` (mono/stereo) and vgmstream (`XBOX`).
+/// chunks per channel; the last decoded sample per block is dropped. The
+/// nibble expansion is vgmstream's (`XBOX`); ffmpeg's `adpcm_ima_xbox` rounds
+/// differently (see [`ima_expand`]), so it is not a byte-exact reference.
 #[allow(clippy::indexing_slicing, reason = "the state vectors are sized ch and every channel index is below ch")]
 fn decode_xbox_pair(bytes: &[u8], ch: usize) -> Vec<Vec<i16>> {
     let block_align = 36 * ch;
@@ -378,9 +387,11 @@ fn encode_xbox_pair(per_channel: &[Vec<i16>], ch: usize) -> Vec<u8> {
 /// Encode interleaved 16-bit PCM to an Xbox IMA-ADPCM stream (inverse of
 /// [`decode_xbox_adpcm`]). 1–2 ch = one interleaved stream; >2 ch = per-channel
 /// mono streams interleaved one 16-bit word at a time (matching the decoder).
+///
+/// The sample rate is carried by the tag, not the ADPCM stream, so it is not
+/// an input.
 #[allow(clippy::indexing_slicing, reason = "per_channel is sized ch and indexed modulo ch")]
-pub fn encode_xbox_adpcm(samples: &[i16], channels: u16, sample_rate: u32) -> Result<Vec<u8>, String> {
-    let _ = sample_rate; // rate is carried by the tag, not the ADPCM stream
+pub fn encode_xbox_adpcm(samples: &[i16], channels: u16) -> Result<Vec<u8>, String> {
     let ch = channels.max(1) as usize;
     if samples.len() < ch {
         return Err("no samples to encode".to_owned());
@@ -550,13 +561,16 @@ mod tests {
         }
     }
 
-    /// Verify the native IMA-Xbox decoder matches ffmpeg's `adpcm_ima_xbox`
-    /// output byte-for-byte. Prep: extract the blob (h2 dump probe) + decode the
-    /// reference with `ffmpeg -i <wav with fmt 0x0069> ref.wav`. Env: `ADPCM_BLOB`,
-    /// `ADPCM_REF` (ffmpeg pcm_s16le wav), `ADPCM_CH`.
+    /// Verify the native IMA-Xbox decoder matches a vgmstream (`XBOX`) decode
+    /// sample for sample, length included. ffmpeg's `adpcm_ima_xbox` is not a
+    /// valid reference: it expands nibbles by multiply-then-shift, which
+    /// rounds differently from [`ima_expand`] and compounds. Prep: extract the
+    /// blob (h2 dump probe) and decode the reference with `vgmstream-cli -o
+    /// ref.wav <wav with fmt 0x0069>`. Env: `ADPCM_BLOB`, `ADPCM_REF` (16-bit
+    /// PCM wav), `ADPCM_CH`.
     #[test]
     #[ignore]
-    fn ima_xbox_matches_ffmpeg() {
+    fn ima_xbox_matches_vgmstream() {
         let (Ok(blob), Ok(reff)) = (std::env::var("ADPCM_BLOB"), std::env::var("ADPCM_REF")) else {
             eprintln!("skip: set ADPCM_BLOB + ADPCM_REF");
             return;
@@ -593,7 +607,8 @@ mod tests {
         );
         eprintln!("mine[0..12]={:?}", &mine.samples[..12.min(mine.samples.len())]);
         eprintln!("ref [0..12]={:?}", &ref_pcm[..12.min(ref_pcm.len())]);
-        assert!(max_diff <= 1, "decode differs from ffmpeg by {max_diff}");
+        assert_eq!(mine.samples.len(), ref_pcm.len(), "decoded length differs from the reference");
+        assert_eq!(max_diff, 0, "decode differs from the reference by {max_diff}");
     }
 
     /// Decode a blob at N channels, downmix to stereo, write a WAV to listen.
@@ -822,7 +837,7 @@ mod tests {
                 input.push((s * a) as i16);
             }
         }
-        let enc = encode_xbox_adpcm(&input, 4, 22_050).expect("encode");
+        let enc = encode_xbox_adpcm(&input, 4).expect("encode");
         let pcm = decode_xbox_adpcm(&enc, 4, 22_050).expect("decode");
         assert_eq!(pcm.channels, 4);
         let rms = |c: usize, s: &[i16]| {
@@ -841,7 +856,7 @@ mod tests {
         // nibble 0 ramps by thousands per sample.
         let frames = 70;
         let input: Vec<i16> = (0..frames).map(|i| if i % 2 == 0 { 20_000 } else { -20_000 }).collect();
-        let enc = encode_xbox_adpcm(&input, 1, 22_050).expect("encode");
+        let enc = encode_xbox_adpcm(&input, 1).expect("encode");
         let pcm = decode_xbox_adpcm(&enc, 1, 22_050).expect("decode");
         let held = input[frames - 1];
         assert!(pcm.samples.len() > frames + 16);
@@ -870,7 +885,7 @@ mod tests {
                     input.push(if c == 0 { s } else { s / 2 });
                 }
             }
-            let enc = encode_xbox_adpcm(&input, ch, 22_050).expect("encode");
+            let enc = encode_xbox_adpcm(&input, ch).expect("encode");
             let pcm = decode_xbox_adpcm(&enc, ch, 22_050).expect("decode");
             assert_eq!(pcm.channels, ch);
             // Length within a block of the original (padding at the tail).

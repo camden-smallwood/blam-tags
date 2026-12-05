@@ -37,23 +37,12 @@ impl WwiseBanks {
     /// Localized languages available beside the tags tree: every subfolder of
     /// `<game>/sound/pc/` that contains a `.pck`, sorted. Cheap (directory scan).
     pub fn available_languages(tags_root: &Path) -> Vec<String> {
-        let base = tags_root
-            .parent()
-            .unwrap_or(tags_root)
-            .join("sound")
-            .join("pc");
+        let base = crate::audio::wwise_package_dir(tags_root);
         let mut langs = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&base) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                let has_pck = p.is_dir()
-                    && std::fs::read_dir(&p)
-                        .map(|rd| {
-                            rd.flatten()
-                                .any(|e| e.path().extension().is_some_and(|x| x == "pck"))
-                        })
-                        .unwrap_or(false);
-                if has_pck
+                if dir_has_pck(&p)
                     && let Some(name) = p.file_name() {
                         langs.push(name.to_string_lossy().into_owned());
                     }
@@ -73,11 +62,7 @@ impl WwiseBanks {
     /// packages (plus the shared top-level SFX packages). `language = None` uses
     /// `PREFERRED_LANGUAGE`.
     pub fn open_pc_language(tags_root: &Path, language: Option<&str>) -> Result<Self, String> {
-        let base = tags_root
-            .parent()
-            .unwrap_or(tags_root)
-            .join("sound")
-            .join("pc");
+        let base = crate::audio::wwise_package_dir(tags_root);
         // Shared SFX packages live at the top level (`sfxbank.pck` = event graph
         // + embedded media; `sfxstream.pck` = streamed media). Dialogue/campaign
         // events live in the per-language subfolders — but all six languages
@@ -241,18 +226,18 @@ fn pick_language_dir(base: &Path, language: Option<&str>) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && std::fs::read_dir(p)
-                    .map(|rd| {
-                        rd.flatten()
-                            .any(|e| e.path().extension().is_some_and(|x| x == "pck"))
-                    })
-                    .unwrap_or(false)
-        })
+        .filter(|p| dir_has_pck(p))
         .collect();
     dirs.sort();
     dirs.into_iter().next()
+}
+
+/// Whether `p` is a folder holding at least one `.pck` (a language folder).
+fn dir_has_pck(p: &Path) -> bool {
+    p.is_dir()
+        && std::fs::read_dir(p)
+            .map(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x == "pck")))
+            .unwrap_or(false)
 }
 
 #[cfg(test)]

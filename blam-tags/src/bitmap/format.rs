@@ -25,8 +25,9 @@
 /// TagTool's:
 ///
 /// - Formats with a clean legacy DDS pixelformat get written as DDS
-///   bit-exact (`Dxt1`, `Dxt3`, `Dxt5`, `Dxn`, the 8/16/32-bit
-///   uncompressed types, `Abgrfp16/32`).
+///   bit-exact (`Dxt1`, `Dxt3`, `Dxt5`, the 8/16/32-bit uncompressed
+///   types, `Abgrfp16/32`, and Xbox 360 `Dxn` as `ATI2`; on PC `dxn`
+///   resolves to `DxnSnorm`, which goes through DXT10).
 /// - Halo-only formats (`Ctx1`, `Dxt5nm`, the `Dxt3a*` and `Dxt5a*`
 ///   families, `DxnMonoAlpha`, etc.) are CPU-decoded to RGBA8 first
 ///   and then output as `A8r8g8b8` — TIFF is RGBA8 by default, DDS
@@ -353,9 +354,10 @@ impl BitmapFormat {
     }
 
     /// `(block_width, block_height, bytes_per_block)` for any format
-    /// the X360 detiler can handle. Returns `None` for unsupported /
-    /// schema-reserved variants. Compressed formats use 4×4 blocks;
-    /// uncompressed use 1×1.
+    /// the X360 detiler can handle. Returns `None` where
+    /// [`Self::bytes_per_pixel`] is 0. Compressed formats use 4×4 blocks;
+    /// uncompressed use 1×1 (`Depth24` and `SoftwareRgbfp32` included,
+    /// which detile but do not decode).
     pub fn block_dims_and_size(self) -> Option<(u32, u32, u32)> {
         if self.is_compressed() {
             Some((4, 4, self.block_bytes()))
@@ -366,8 +368,9 @@ impl BitmapFormat {
         }
     }
 
-    /// Bytes per pixel for uncompressed formats. 0 for compressed and
-    /// unsupported/reserved slots. Matches the canonical bits-per-pixel
+    /// Bytes per pixel for uncompressed formats, including `Depth24` (4)
+    /// and `SoftwareRgbfp32` (12), which have sizes but no decoder. 0 for
+    /// compressed formats and the remaining slots. Matches the canonical bits-per-pixel
     /// table read from MCC `ManagedBlam.dll` at `0x180C99010` and
     /// TagTool's `BitmapFormat.BitsPerPixelTable`.
     pub fn bytes_per_pixel(self) -> u32 {

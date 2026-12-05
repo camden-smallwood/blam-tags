@@ -70,8 +70,8 @@ pub enum BitmapError {
     /// `bitmaps[i].pixels offset/size` walks past the end of the
     /// `processed pixel data` blob.
     PixelSliceOutOfBounds { offset: u64, size: u64, available: u64 },
-    /// Bitmap type isn't 2D / cube / array — 3D textures aren't
-    /// modeled yet.
+    /// Bitmap type isn't 2D / cube / array. 3D textures are read per slice
+    /// ([`BitmapImage::volume_slice_bytes`]) but not exported to DDS/TIFF.
     UnsupportedTextureType(String),
     /// A bitmap type the TIFF writer has no layout for (3D textures; cube
     /// maps go to a cross and arrays to a strip).
@@ -1147,9 +1147,9 @@ impl<'a> BitmapImage<'a> {
         self.elem.read_enum_name("type")
     }
 
-    /// The per-image type, resolved by option name. `None` when the field
-    /// is missing or names no [`BitmapType`]; the classic schemas' lowercase
-    /// `2d texture`/`3d texture` resolve the same as gen3's spelling.
+    /// The per-image type, resolved by option name (compared without regard
+    /// to case, to be safe). `None` when the field is missing or names no
+    /// [`BitmapType`].
     pub fn texture_type(&self) -> Option<BitmapType> {
         texture_type_of(&self.elem)
     }
@@ -1336,9 +1336,9 @@ impl<'a> BitmapImage<'a> {
         let type_name = self.type_name();
         let is_cube = self.is_cube();
         let is_array = self.is_array();
-        // 3D textures aren't observed in either corpus and the
-        // layer / depth semantics need a different writer path —
-        // refuse for now.
+        // 3D textures are read per slice (`volume_slice_bytes`) but not
+        // exported: their layer / depth semantics need a different writer
+        // path, so they are refused here.
         // No type field at all reads as 2D; a type that names something
         // else is refused below.
         let is_2d = type_name.is_none() || self.texture_type() == Some(BitmapType::TwoDimensional);

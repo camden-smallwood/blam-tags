@@ -12,15 +12,6 @@ pub struct SoundBanks {
     paths: Vec<PathBuf>,
 }
 
-/// The `<game>/fmod/pc/` directory beside a tags tree.
-fn fmod_pc_dir(tags_root: &Path) -> PathBuf {
-    tags_root
-        .parent()
-        .unwrap_or(tags_root)
-        .join("fmod")
-        .join("pc")
-}
-
 /// Non-localized bank name (shared across languages).
 const SFX_BANK: &str = "sfx.fsb";
 
@@ -29,7 +20,7 @@ impl SoundBanks {
     /// under `<game>/fmod/pc/` except the shared `sfx.fsb`, sorted. Cheap (a
     /// directory scan; no bank is opened).
     pub fn available_languages(tags_root: &Path) -> Vec<String> {
-        let base = fmod_pc_dir(tags_root);
+        let base = super::fmod_bank_dir(tags_root);
         let mut langs = Vec::new();
         let Ok(entries) = std::fs::read_dir(&base) else {
             return langs;
@@ -56,7 +47,7 @@ impl SoundBanks {
     /// resolve priority. `language = None` opens the default set
     /// (`english.fsb` + `dialogue.fsb` + `sfx.fsb`).
     pub fn open_pc_language(tags_root: &Path, language: Option<&str>) -> Result<Self, String> {
-        let base = fmod_pc_dir(tags_root);
+        let base = super::fmod_bank_dir(tags_root);
         // Language bank first so it wins over sfx on a name clash.
         let candidates: Vec<String> = match language {
             Some(lang) => vec![format!("{lang}.fsb"), SFX_BANK.to_owned()],

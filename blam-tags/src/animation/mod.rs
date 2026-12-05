@@ -258,7 +258,7 @@ pub struct AnimationGroup<'a> {
     /// indices into this graph-shared pool. Shared (cheap `Rc` clone)
     /// across all groups of one tag; `None` for non-H4 / tags without it.
     /// See [`AnimationGroup::decode`]'s shared-static path.
-    pub shared_static: Option<std::rc::Rc<SharedStaticPool>>,
+    pub shared_static: Option<std::sync::Arc<SharedStaticPool>>,
 }
 
 impl<'a> AnimationGroup<'a> {
@@ -494,7 +494,7 @@ impl<'a> Animation<'a> {
 
         // Halo 4 graph-level shared-static value pool (read once; shared
         // across every animation in this tag via a cheap `Rc` clone).
-        let shared_static = read_shared_static_pool(&root).map(std::rc::Rc::new);
+        let shared_static = read_shared_static_pool(&root).map(std::sync::Arc::new);
 
         // Walk per-animation entries.
         let mut animations = Vec::with_capacity(animations_block.len());
@@ -541,7 +541,7 @@ impl<'a> Animation<'a> {
             // boolean parameter.
             let world_relative = flag_set(&metadata, "internal flags", "world relative");
 
-            let (mut checksum, mut codec_frame_count, mut movement_type, mut data_sizes, mut codec_byte, mut blob) =
+            let MemberPayload { mut checksum, mut codec_frame_count, mut movement_type, mut data_sizes, mut codec_byte, mut blob } =
                 resolve_member(&group_member_table, resource_group, resource_group_member);
 
             // Inline payload — older layouts skip the tgrc resource and
@@ -719,23 +719,31 @@ impl<'a> Animation<'a> {
     }
 }
 
-/// A resource member's frame count, codec, name, packed sizes, flags and blob.
-type ResolvedMember<'a> =
-    (Option<i32>, Option<i16>, Option<OptionName<MovementKind>>, Option<PackedDataSizes>, Option<u8>, &'a [u8]);
+/// What a resource member says about one animation: all empty when the
+/// member is not there.
+#[derive(Default)]
+struct MemberPayload<'a> {
+    checksum: Option<i32>,
+    codec_frame_count: Option<i16>,
+    movement_type: Option<OptionName<MovementKind>>,
+    data_sizes: Option<PackedDataSizes>,
+    codec_byte: Option<u8>,
+    blob: &'a [u8],
+}
 
 fn resolve_member<'a>(
     table: &[Option<Vec<TagStruct<'a>>>],
     rg: i16,
     rgm: i16,
-) -> ResolvedMember<'a> {
+) -> MemberPayload<'a> {
     if rg < 0 || rgm < 0 {
-        return (None, None, None, None, None, &[]);
+        return MemberPayload::default();
     }
     let Some(Some(members)) = table.get(rg as usize) else {
-        return (None, None, None, None, None, &[]);
+        return MemberPayload::default();
     };
     let Some(member) = members.get(rgm as usize) else {
-        return (None, None, None, None, None, &[]);
+        return MemberPayload::default();
     };
 
     let checksum = member.read_int_any("animation_checksum").map(|v| v as i32);
@@ -745,7 +753,7 @@ fn resolve_member<'a>(
     let blob = member.field("animation_data").and_then(|f| f.as_data()).unwrap_or(&[]);
     let codec_byte = blob.first().copied();
 
-    (checksum, codec_frame_count, movement_type, data_sizes, codec_byte, blob)
+    MemberPayload { checksum, codec_frame_count, movement_type, data_sizes, codec_byte, blob }
 }
 
 /// Inline `animation data` field on an `animations[i]` element —

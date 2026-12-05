@@ -1,8 +1,10 @@
 //! FSB5 (FMOD Sound Bank v5) container parser.
 //!
-//! Halo 3's audio ships in `<game>/fmod/pc/sfx.fsb` — a single FSB5 bank
-//! holding every cinematic dialogue line, music stem and foley sound as
-//! an FMOD-Vorbis subsound. Layout (all little-endian on PC):
+//! Reads any MCC Halo 3, ODST or Reach FSB5 bank under `<game>/fmod/pc/`:
+//! `sfx.fsb`, the shared non-localized bank of music, foley and SFX, and
+//! `<language>.fsb` (`english.fsb`, …), the localized dialogue. Each sound
+//! is an FMOD-Vorbis subsound; [`super::banks`] decides which banks are
+//! opened. Layout (all little-endian on PC):
 //!
 //! ```text
 //!   [ 60-byte FSB5_HEADER ]
@@ -17,7 +19,7 @@
 //! the CRC32 that selects the shared codebook setup (see
 //! [`super::vorbis`]).
 //!
-//! The bank is ~700 MB, so we parse only the header + name regions
+//! A bank is hundreds of MB, so we parse only the header + name regions
 //! (~1 MB) up front and read each subsound's compressed bytes lazily.
 
 use std::collections::HashMap;

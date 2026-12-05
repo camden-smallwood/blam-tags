@@ -3,7 +3,8 @@
 //! A `.wem` is a RIFF/WAVE whose `fmt ` codec tag selects the encoding. Halo 4
 //! (MCC/PC) uses two:
 //! - `0xFFFF` — Wwise-Vorbis (97% of media); rebuilt to standard Ogg by
-//!   [`super::ww_vorbis`] and decoded with `lewton`.
+//!   [`super::ww_vorbis`] and decoded by [`decode_ogg_vorbis`] (lewton, with
+//!   a libvorbis fallback).
 //! - `0xFFFE` — WAVEFORMATEXTENSIBLE PCM (the rest); interleaved 16-bit.
 //!
 //! XMA2 / xWMA (`0x0165`/`0x0166`) do not appear in the MCC repackage, so they
@@ -87,8 +88,10 @@ pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
             }
             let vorb = 0x18;
             let mod_signal = u32_at(fmt, vorb + 0x04, Le)?;
-            let mod_packets =
-                !matches!(mod_signal, 0x4A | 0x4B | 0x69 | 0x70);
+            // ww2ogg's rule (wwriff.cpp): these four signals mean standard
+            // Vorbis packets; any other value means Wwise's modified packets.
+            const WW2OGG_STANDARD_PACKET_SIGNALS: [u32; 4] = [0x4A, 0x4B, 0x69, 0x70];
+            let mod_packets = !WW2OGG_STANDARD_PACKET_SIGNALS.contains(&mod_signal);
             let setup_packet_offset = u32_at(fmt, vorb + 0x10, Le)?;
             let first_audio_packet_offset = u32_at(fmt, vorb + 0x14, Le)?;
             let blocksize_0_pow = u8_at(fmt, vorb + 0x28)?;
