@@ -877,7 +877,7 @@ mod tests {
     use crate::iostore::package::builder::read_payloads;
     use crate::iostore::package::zen::FZenPackageHeader;
     use crate::iostore::usmap::Usmap;
-    use crate::iostore::world::{CE_HEADER_VERSION, CE_TOC_VERSION, World};
+    use crate::iostore::world::{CE_HEADER_VERSION, CE_TOC_VERSION, PackageProvider, PackageRecord, World};
 
     fn texture(format: &str, width: i32, height: i32, payload: Vec<u8>) -> TextureChainTail {
         TextureChainTail {
@@ -1201,6 +1201,48 @@ mod tests {
         }
     }
 
+    /// Every package whose name contains `target` (any case; every package
+    /// when `None`) and whose active provider's header, read from the first
+    /// 4 MiB, lists a `Texture2D` export: the packages the two Campaign Evolved
+    /// texture corpus tests walk. A package with no provider or an unreadable
+    /// header prefix is skipped.
+    fn texture_packages<'w>(
+        world: &'w World,
+        target: Option<&'w str>,
+    ) -> impl Iterator<Item = (&'w PackageRecord, &'w PackageProvider)> + 'w {
+        world.packages().iter().filter_map(move |package| {
+            if target.is_some_and(|target| {
+                !package
+                    .name
+                    .to_ascii_lowercase()
+                    .contains(&target.to_ascii_lowercase())
+            }) {
+                return None;
+            }
+            let provider = package.active_provider()?;
+            let archive = &world.archives()[provider.container];
+            let prefix = archive.read_prefix(&provider.entry_path, 4 * 1024 * 1024).ok()?;
+            let prefix_header = FZenPackageHeader::deserialize(
+                &mut Cursor::new(&prefix),
+                None,
+                CE_TOC_VERSION,
+                CE_HEADER_VERSION,
+                None,
+            )
+            .ok()?;
+            prefix_header
+                .export_map
+                .iter()
+                .any(|export| {
+                    world
+                        .class_key(&prefix_header, export.class_index)
+                        .as_deref()
+                        == Some("Texture2D")
+                })
+                .then_some((package, provider))
+        })
+    }
+
     /// Opens real shipped packages, follows streaming bulk-data references and
     /// proves at least one cooked Texture2D reaches RGBA pixels.
     ///
@@ -1217,39 +1259,8 @@ mod tests {
         let mut decoded = 0usize;
         let mut failures = Vec::new();
 
-        'packages: for package in world.packages() {
-            if target.as_deref().is_some_and(|target| {
-                !package
-                    .name
-                    .to_ascii_lowercase()
-                    .contains(&target.to_ascii_lowercase())
-            }) {
-                continue;
-            }
-            let Some(provider) = package.active_provider() else {
-                continue;
-            };
+        'packages: for (package, provider) in texture_packages(&world, target.as_deref()) {
             let archive = &world.archives()[provider.container];
-            let Ok(prefix) = archive.read_prefix(&provider.entry_path, 4 * 1024 * 1024) else {
-                continue;
-            };
-            let Ok(prefix_header) = FZenPackageHeader::deserialize(
-                &mut Cursor::new(&prefix),
-                None,
-                CE_TOC_VERSION,
-                CE_HEADER_VERSION,
-                None,
-            ) else {
-                continue;
-            };
-            if !prefix_header.export_map.iter().any(|export| {
-                world
-                    .class_key(&prefix_header, export.class_index)
-                    .as_deref()
-                    == Some("Texture2D")
-            }) {
-                continue;
-            }
 
             let bytes = world.read_provider(provider).expect("read texture package");
             let header = FZenPackageHeader::deserialize(
@@ -1378,39 +1389,8 @@ mod tests {
             error.chain().last().map(ToString::to_string).unwrap_or_default()
         }
 
-        'packages: for package in world.packages() {
-            if target.as_deref().is_some_and(|target| {
-                !package
-                    .name
-                    .to_ascii_lowercase()
-                    .contains(&target.to_ascii_lowercase())
-            }) {
-                continue;
-            }
-            let Some(provider) = package.active_provider() else {
-                continue;
-            };
+        'packages: for (package, provider) in texture_packages(&world, target.as_deref()) {
             let archive = &world.archives()[provider.container];
-            let Ok(prefix) = archive.read_prefix(&provider.entry_path, 4 * 1024 * 1024) else {
-                continue;
-            };
-            let Ok(prefix_header) = FZenPackageHeader::deserialize(
-                &mut Cursor::new(&prefix),
-                None,
-                CE_TOC_VERSION,
-                CE_HEADER_VERSION,
-                None,
-            ) else {
-                continue;
-            };
-            if !prefix_header.export_map.iter().any(|export| {
-                world
-                    .class_key(&prefix_header, export.class_index)
-                    .as_deref()
-                    == Some("Texture2D")
-            }) {
-                continue;
-            }
 
             let Ok(bytes) = world.read_provider(provider) else {
                 continue;
