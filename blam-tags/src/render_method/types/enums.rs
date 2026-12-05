@@ -261,7 +261,7 @@ impl RenderMethodExtern {
 
     /// Map by index. **Only for raw integer fields that carry no embedded
     /// name**. The name-bearing rmop `source extern` field is resolved by
-    /// name instead (drift-immune) via the typed [`Enum`] wrapper. Discriminants 0..=49 match the JSON schema
+    /// name instead (drift-immune) via the typed [`Enum`](crate::typed_enums::Enum) wrapper. Discriminants 0..=49 match the JSON schema
     /// (including `emblem color background` at 20); 50 and above are the
     /// appended name-only variants, which this still maps (up to
     /// [`Self::COUNT`]) though an index-only field from the schema never
@@ -342,7 +342,7 @@ pub enum BitmapFilterMode {
 impl BitmapFilterMode {
     /// A stored mode by Halo 3's positions. Later games reuse positions 3, 5,
     /// 8 and 9 for other modes, so a mode's name for display comes from the
-    /// option's own [`RenderMethodOption::filter_mode_names`].
+    /// option's own [`RenderMethodOption::filter_mode_names`](super::RenderMethodOption::filter_mode_names).
     pub fn from_index(i: i128) -> Option<Self> {
         Some(match i {
             0 => Self::Trilinear,
@@ -445,7 +445,7 @@ impl BitmapComparisonFunction {
 /// The strum names match the `blend_mode` render-method category's
 /// option names exactly, but the engine reads an authored choice by
 /// prefix through a per-game table, so resolve one with
-/// [`super::RenderMethodChoices::blend_mode`] or [`super::BlendDialect`]
+/// [`RenderMethodChoices::blend_mode`](crate::render_method::RenderMethodChoices::blend_mode) or [`BlendDialect`](crate::render_method::BlendDialect)
 /// rather than by exact name; [`Self::from_index`] decodes the baked `i32`.
 ///
 /// Value order cross-checked against the dllcache packed-state words:
@@ -494,14 +494,14 @@ impl AlphaBlendMode {
     /// Decode the BAKED runtime index (rmt2 pass `alpha blend mode` /
     /// postprocess `blend mode` — plain integers, no embedded name).
     /// For the AUTHORED category choice, resolve by name via
-    /// [`super::RenderMethodChoices::blend_mode`] instead.
+    /// [`RenderMethodChoices::blend_mode`](crate::render_method::RenderMethodChoices::blend_mode) instead.
     pub fn from_index(i: i128) -> Option<Self> {
         <Self as num_traits::FromPrimitive>::from_i128(i)
     }
 }
 
 /// The concrete `rm**` subclass. A typed discriminator that replaces
-/// raw-fourcc dispatch on [`RenderMethod::group_tag`].
+/// raw-fourcc dispatch on [`RenderMethod::group_tag`](super::RenderMethod::group_tag).
 ///
 /// Standalone-present in the shipped H3 tag set (have on-disk files):
 /// Shader/Terrain/Water/Decal/Halogram/Cortana/Custom/Foliage + base.
