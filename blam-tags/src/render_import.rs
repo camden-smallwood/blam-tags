@@ -78,7 +78,7 @@ use crate::jms::JmsFile;
 use crate::jms_split::{material_base_name, material_is_precise, MaterialLabel};
 use crate::math::{RealPoint2d, RealPoint3d, RealVector3d};
 use crate::strip::stripify;
-use crate::tag_writer::{node_links, string_id, try_set, try_set_flags, try_set_index_run, try_set_option};
+use crate::tag_writer::{node_links, string_id, RootLinks, try_set, try_set_flags, try_set_index_run, try_set_option};
 use crate::tangent;
 use crate::weld::{weld, WeldError, WeldInput, WeldSection, WeldTolerances, WeldVertex};
 use crate::{TagFieldData, TagFile};
@@ -174,11 +174,20 @@ pub enum RenderError {
     /// The point welder failed, as tool's does when it has not converged
     /// in ten passes. See [`crate::weld`].
     Weld(WeldError),
+    /// The node graph has more than one root, which H3 tool refuses
+    /// ([`crate::jms::single_root`]).
+    TwoRoots(crate::jms::TwoRoots),
 }
 
 impl From<WeldError> for RenderError {
     fn from(error: WeldError) -> Self {
         Self::Weld(error)
+    }
+}
+
+impl From<crate::jms::TwoRoots> for RenderError {
+    fn from(error: crate::jms::TwoRoots) -> Self {
+        Self::TwoRoots(error)
     }
 }
 
@@ -192,6 +201,7 @@ impl std::fmt::Display for RenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Schema(m) => write!(f, "{m}"),
+            Self::TwoRoots(error) => write!(f, "{error}"),
             Self::MissingField(m) => write!(f, "the schema has no field {m:?}"),
             Self::MeshTooLarge { region, permutation, vertices, max } => write!(
                 f,
@@ -307,6 +317,7 @@ pub fn render_model_from_jms(
     if let Some((triangle, index)) = jms.first_bad_triangle() {
         return Err(RenderError::BadVertexIndex { triangle, index, vertices: jms.vertices.len() });
     }
+    crate::jms::single_root(&jms.nodes)?;
     // Tool's per-section cap for the schema's game, within the option's.
     let max_vertices = opts
         .max_vertices_per_mesh
@@ -793,7 +804,7 @@ fn point3(p: RealPoint3d) -> TagFieldData {
 
 fn write_nodes(tag: &mut TagFile, jms: &JmsFile, scale: f32) -> R<()> {
     let parents: Vec<i16> = jms.nodes.iter().map(|node| node.parent).collect();
-    let (first_child, sibling) = node_links(&parents);
+    let (first_child, sibling) = node_links(&parents, RootLinks::Unlinked);
     let mut root = tag.root_mut();
     with_block(&mut root, "nodes", |block| {
         for (i, node) in jms.nodes.iter().enumerate() {

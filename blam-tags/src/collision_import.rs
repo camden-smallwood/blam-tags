@@ -76,7 +76,7 @@ use crate::collision_codec::{
 use crate::jms::JmsFile;
 use crate::jms_split::{material_base_name, material_symbol_flags, MaterialLabel};
 use crate::math::{RealPlane2d, RealPlane3d, RealPoint3d, RealQuaternion, RealVector3d};
-use crate::tag_writer::{node_links, set_required, string_id, try_set};
+use crate::tag_writer::{node_links, set_required, RootLinks, string_id, try_set};
 use crate::weld::{weld, WeldInput, WeldTolerances, WeldVertex};
 use crate::{TagFieldData, TagFile};
 
@@ -182,11 +182,20 @@ pub enum CollisionError {
     /// The point welder failed, as tool's does when it has not converged
     /// in ten passes. See [`crate::weld`].
     Weld(crate::weld::WeldError),
+    /// The node graph has more than one root, which H3 tool refuses
+    /// ([`crate::jms::single_root`]).
+    TwoRoots(crate::jms::TwoRoots),
 }
 
 impl From<crate::weld::WeldError> for CollisionError {
     fn from(error: crate::weld::WeldError) -> Self {
         Self::Weld(error)
+    }
+}
+
+impl From<crate::jms::TwoRoots> for CollisionError {
+    fn from(error: crate::jms::TwoRoots) -> Self {
+        Self::TwoRoots(error)
     }
 }
 
@@ -200,6 +209,7 @@ impl std::fmt::Display for CollisionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Schema(m) => write!(f, "{m}"),
+            Self::TwoRoots(error) => write!(f, "{error}"),
             Self::MissingField(m) => write!(f, "the schema has no field {m:?}"),
             Self::TooLarge { what, count, max } => {
                 write!(f, "{count} {what}, over the {max} the small BSP format can encode")
@@ -357,6 +367,7 @@ pub fn collision_model_from_jms(
     if let Some((triangle, index)) = jms.first_bad_triangle() {
         return Err(CollisionError::BadVertexIndex { triangle, index, vertices: jms.vertices.len() });
     }
+    crate::jms::single_root(&jms.nodes)?;
     let mut report = CollisionReport::default();
 
     // ---- weld, once for the whole model -----------------------------
@@ -2089,7 +2100,7 @@ fn with_block<T>(
 
 fn write_nodes(tag: &mut TagFile, jms: &JmsFile) -> R<()> {
     let parents: Vec<i16> = jms.nodes.iter().map(|node| node.parent).collect();
-    let (first_child, sibling) = node_links(&parents);
+    let (first_child, sibling) = node_links(&parents, RootLinks::Unlinked);
     let mut root = tag.root_mut();
     with_block(&mut root, "nodes", |block| {
         for (i, node) in jms.nodes.iter().enumerate() {

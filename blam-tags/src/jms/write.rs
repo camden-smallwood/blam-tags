@@ -4,7 +4,8 @@ use std::io::Write;
 
 use crate::geometry::write_floats;
 
-use super::{derive_child_sibling, parent_relative_node, JmsError, JmsFile};
+use super::{parent_relative_node, JmsError, JmsFile};
+use crate::tag_writer::{node_links, RootLinks};
 
 /// A name as the writer puts it on its own line. The reader, like
 /// tool's, skips blank lines, so an empty name would drop a token and
@@ -122,13 +123,16 @@ impl JmsFile {
         writeln!(w, "{version}")?;
         writeln!(w, "0")?; // node list checksum (unused by importers)
 
-        let (children, siblings) = derive_child_sibling(&self.nodes);
+        // Roots chained as siblings, as this writer always has; Halo CE's
+        // multi-root rule is not settled (see `RootLinks::Chained`).
+        let parents: Vec<i16> = self.nodes.iter().map(|n| n.parent).collect();
+        let (children, siblings) = node_links(&parents, RootLinks::Chained);
         writeln!(w, "{}", self.nodes.len())?;
         for (i, n) in self.nodes.iter().enumerate() {
             let (rotation, translation) = parent_relative_node(&self.nodes, i);
             writeln!(w, "{}", name_token(&n.name))?;
-            writeln!(w, "{}", children[i])?;
-            writeln!(w, "{}", siblings[i])?;
+            writeln!(w, "{}", i32::from(children[i]))?;
+            writeln!(w, "{}", i32::from(siblings[i]))?;
             write_floats(w, &rotation.conjugate().to_array())?;
             write_floats(w, &translation.to_array())?;
         }
