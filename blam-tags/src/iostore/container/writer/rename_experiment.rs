@@ -41,7 +41,7 @@ fn header_of(bytes: &[u8]) -> Option<FZenPackageHeader> {
 
 /// Which tag packages nothing imports, and which pak each one is in.
 ///
-/// Read-only, and gated on `CE_PAKS` like every other corpus control,
+/// Read-only, and gated on `BLAM_TEST_CE_PAKS` like every other corpus control,
 /// because it only reads. It exists so the experiment does not have to take
 /// whatever candidate happens to sort first: that is in the largest pak, and
 /// restoring a 37 GB pak to undo a one-package edit is a bad trade. Pick a
@@ -50,13 +50,13 @@ fn header_of(bytes: &[u8]) -> Option<FZenPackageHeader> {
 /// The count is also the answer to a real design question — how much of the
 /// corpus a zero-referrer restriction would leave usable.
 ///
-///   CE_PAKS=/path/to/Meteorite/Content/Paks \
+///   BLAM_TEST_CE_PAKS=/path/to/Meteorite/Content/Paks \
 ///     cargo test --release --features iostore rename_experiment \
 ///       -- --ignored --nocapture report_packages
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn report_packages_nothing_imports() {
-    let root = std::env::var("CE_PAKS").expect("set CE_PAKS to the game's Content/Paks");
+    let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS to the game's Content/Paks");
     let utocs = utocs_under(&root);
     assert!(!utocs.is_empty(), "no pakchunk .utoc found under {root}");
 
@@ -231,7 +231,7 @@ fn report_packages_nothing_imports() {
         }
     }
 
-    assert!(!tags.is_empty(), "no tag package was found under CE_PAKS");
+    assert!(!tags.is_empty(), "no tag package was found under BLAM_TEST_CE_PAKS");
 }
 
 /// Move one package inside a copied install, and print what to watch for.
@@ -270,14 +270,14 @@ fn move_one_package_in_a_copied_install() {
     // The other gated tests read; this one writes. Pointing it at the
     // install every other test measures would corrupt the baseline every
     // later answer is compared against.
-    if let Ok(live) = std::env::var("CE_PAKS") {
+    if let Ok(live) = std::env::var("BLAM_TEST_CE_PAKS") {
         let same = std::fs::canonicalize(&root)
             .ok()
             .zip(std::fs::canonicalize(&live).ok())
             .is_some_and(|(a, b)| a == b);
         assert!(
             !same,
-            "CE_RENAME_EXPERIMENT points at the same directory as CE_PAKS.\n\
+            "CE_RENAME_EXPERIMENT points at the same directory as BLAM_TEST_CE_PAKS.\n\
              Copy the Paks folder first — this test rewrites a .utoc in place."
         );
     }

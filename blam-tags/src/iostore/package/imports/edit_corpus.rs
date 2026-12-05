@@ -31,12 +31,12 @@ fn class_for(group: &str) -> String {
 /// read back" would be equally true of a rebuild that quietly rewrote half
 /// the header.
 ///
-///   CE_PAKS=/path/to/Meteorite/Content/Paks \
+///   BLAM_TEST_CE_PAKS=/path/to/Meteorite/Content/Paks \
 ///     cargo test --features iostore imports::edit_corpus -- --ignored --nocapture
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn repointing_an_asset_reference_survives_a_rebuild() {
-    let root = std::env::var("CE_PAKS").expect("set CE_PAKS to the game's Content/Paks");
+    let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS to the game's Content/Paks");
     let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
         .expect("read paks dir")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -259,13 +259,13 @@ fn repointing_an_asset_reference_survives_a_rebuild() {
 /// lost. Chunk ids are the only handle, and the base container is where they
 /// come from.
 ///
-///   CE_PAKS=... cargo test --features iostore imports::edit_corpus -- --ignored --nocapture
+///   BLAM_TEST_CE_PAKS=... cargo test --features iostore imports::edit_corpus -- --ignored --nocapture
 #[test]
-#[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
+#[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn a_repointed_reference_survives_a_mod_container() {
     use crate::iostore::writer::{write_mod_container_full, TagOverride};
 
-    let root = std::env::var("CE_PAKS").expect("set CE_PAKS to the game's Content/Paks");
+    let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS to the game's Content/Paks");
     let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
         .expect("read paks dir")
         .filter_map(|e| e.ok().map(|e| e.path()))

@@ -257,7 +257,7 @@ fn a_truncated_modeled_tail_fails_the_gate() {
 /// install: every export with a tail model and a non-empty tail must re-emit
 /// its tail exactly. The last recorded run (1110fa5) was 884,304 of 884,304.
 ///
-/// Needs `CE_PAKS` set to the install's `Meteorite/Content/Paks`; without it
+/// Needs `BLAM_TEST_CE_PAKS` set to the install's `Meteorite/Content/Paks`; without it
 /// the test says so and passes, because the corpus is 100+ GB and not in CI.
 /// Classes with no model are not counted (`roundtrip_tail` returns `None`).
 #[test]
@@ -265,11 +265,11 @@ fn every_corpus_modeled_tail_round_trips() {
     use blam_tags::iostore::object::unversioned::{has_schema, roundtrip_tail, TailContext};
     use blam_tags::iostore::world::World;
 
-    let Some(paks) = std::env::var_os("CE_PAKS") else {
-        eprintln!("skipped: set CE_PAKS to a Campaign Evolved Meteorite/Content/Paks folder to run the corpus tail-model gate");
+    let Some(paks) = std::env::var_os("BLAM_TEST_CE_PAKS") else {
+        eprintln!("skipped: set BLAM_TEST_CE_PAKS to a Campaign Evolved Meteorite/Content/Paks folder to run the corpus tail-model gate");
         return;
     };
-    let mut world = World::open(&paks, usmap()).expect("mount CE_PAKS");
+    let mut world = World::open(&paks, usmap()).expect("mount BLAM_TEST_CE_PAKS");
     // Exports of Blueprint-generated classes have no schema until these are
     // registered, and would be skipped before being counted.
     world.register_generated_classes();
@@ -331,7 +331,7 @@ fn every_corpus_modeled_tail_round_trips() {
         }
     }
     eprintln!("{checked} modeled corpus tails checked");
-    assert!(checked > 0, "CE_PAKS held no modeled tail, so this gate checked nothing");
+    assert!(checked > 0, "BLAM_TEST_CE_PAKS held no modeled tail, so this gate checked nothing");
     assert!(
         failed == 0,
         "{failed} of {checked} modeled tails did not round trip; the first {}:\n{}",

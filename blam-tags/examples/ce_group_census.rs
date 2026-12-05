@@ -7,7 +7,7 @@
 //! group that is neither shipped nor derivable and so still needs a cross-group
 //! donor?
 //!
-//! Run: CE_PAKS=<install>/Meteorite/Content/Paks cargo run --release --features iostore --example ce_group_census
+//! Run: BLAM_TEST_CE_PAKS=<install>/Meteorite/Content/Paks cargo run --release --features iostore --example ce_group_census
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,10 +15,10 @@ use blam_tags::iostore::IoStoreArchive;
 use blam_tags::iostore::asset::tag_package::is_bare_group;
 use blam_tags::iostore::object::usmap::Usmap;
 
-/// The install's `Meteorite/Content/Paks` folder, from `CE_PAKS`.
+/// The install's `Meteorite/Content/Paks` folder, from `BLAM_TEST_CE_PAKS`.
 fn paks() -> std::path::PathBuf {
-    std::env::var_os("CE_PAKS").map(std::path::PathBuf::from).unwrap_or_else(|| {
-        eprintln!("set CE_PAKS to the Campaign Evolved install's Meteorite/Content/Paks folder");
+    std::env::var_os("BLAM_TEST_CE_PAKS").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        eprintln!("set BLAM_TEST_CE_PAKS to the Campaign Evolved install's Meteorite/Content/Paks folder");
         std::process::exit(2)
     })
 }

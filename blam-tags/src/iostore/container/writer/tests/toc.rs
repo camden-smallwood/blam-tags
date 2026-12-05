@@ -87,16 +87,16 @@ fn two_chunk_container_for_round_trip(label: &str) -> std::path::PathBuf {
     utoc
 }
 
-/// The corpus gate: every `.utoc` under `CE_PAKS`, plus `BLAM_TEST_CE_PAK0`,
+/// The corpus gate: every `.utoc` under `BLAM_TEST_CE_PAKS`, plus `BLAM_TEST_CE_PAK0`,
 /// parses and serializes back to its own bytes. The shipped TOCs carry the
 /// perfect-hash tables, overflow lists and directory indices the fixtures
 /// above can only imitate.
 #[test]
 fn every_corpus_toc_round_trips() {
     let mut tocs: Vec<std::path::PathBuf> = pak0().into_iter().collect();
-    if let Some(paks) = std::env::var_os("CE_PAKS") {
+    if let Some(paks) = std::env::var_os("BLAM_TEST_CE_PAKS") {
         let mut found: Vec<_> = std::fs::read_dir(&paks)
-            .expect("read CE_PAKS")
+            .expect("read BLAM_TEST_CE_PAKS")
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("utoc")))
             .collect();
@@ -105,7 +105,7 @@ fn every_corpus_toc_round_trips() {
     }
     if tocs.is_empty() {
         eprintln!(
-            "skipped: set CE_PAKS to a Campaign Evolved Meteorite/Content/Paks folder (or \
+            "skipped: set BLAM_TEST_CE_PAKS to a Campaign Evolved Meteorite/Content/Paks folder (or \
              BLAM_TEST_CE_PAK0 to its pakchunk0-WinGDK.utoc) to run the corpus TOC round trip"
         );
         return;

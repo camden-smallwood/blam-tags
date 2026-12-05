@@ -18,7 +18,7 @@
 //! be held to byte identity at all, because the import-map slot order is the
 //! cooker's linker order. Both are counted and named rather than filtered away.
 //!
-//! Run: CE_PAKS=<install>/Meteorite/Content/Paks cargo run --release --features iostore --example ce_synth_bytes
+//! Run: BLAM_TEST_CE_PAKS=<install>/Meteorite/Content/Paks cargo run --release --features iostore --example ce_synth_bytes
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -30,10 +30,10 @@ use blam_tags::iostore::ue_types::EIoStoreTocVersion;
 use blam_tags::iostore::zen::FZenPackageHeader;
 use blam_tags::iostore::IoStoreArchive;
 
-/// The install's `Meteorite/Content/Paks` folder, from `CE_PAKS`.
+/// The install's `Meteorite/Content/Paks` folder, from `BLAM_TEST_CE_PAKS`.
 fn paks() -> std::path::PathBuf {
-    std::env::var_os("CE_PAKS").map(std::path::PathBuf::from).unwrap_or_else(|| {
-        eprintln!("set CE_PAKS to the Campaign Evolved install's Meteorite/Content/Paks folder");
+    std::env::var_os("BLAM_TEST_CE_PAKS").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        eprintln!("set BLAM_TEST_CE_PAKS to the Campaign Evolved install's Meteorite/Content/Paks folder");
         std::process::exit(2)
     })
 }

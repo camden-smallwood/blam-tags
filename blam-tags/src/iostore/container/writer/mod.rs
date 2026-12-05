@@ -73,7 +73,7 @@ pub fn make_chunk_id(package_id: u64, index: u16, chunk_type: u8) -> FIoChunkId 
 /// that up and says what to look for.
 ///
 /// Runs only against a **copy** of an install, behind its own environment
-/// variable, and refuses to run against the same directory `CE_PAKS` names.
+/// variable, and refuses to run against the same directory `BLAM_TEST_CE_PAKS` names.
 /// Every other gated test in this crate reads paks; this one writes to them.
 #[cfg(test)]
 mod rename_experiment;
