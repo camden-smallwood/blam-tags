@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Result};
 
-use super::archive::{Ar, Reader};
+use super::archive::{Put, Reader};
 use super::value::PropValue;
 use super::limits::{bounded, MAX_CONTAINER_ELEMENTS, MAX_ELEMENT_SIZE, MAX_NATIVE_COUNT};
 
@@ -59,7 +59,7 @@ impl BulkArray {
         Ok(BulkArray { element_size, data: r.b[at + 8..r.o].to_vec() })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
         if self.element_size > 0 && !self.data.len().is_multiple_of(self.element_size as usize) {
             bail!(
                 "bulk array of {}-byte elements has {} bytes, not a whole number of elements",
@@ -72,13 +72,13 @@ impl BulkArray {
         if self.element_size <= 0 && !self.data.is_empty() {
             bail!("bulk array has data but an element size of {}", self.element_size);
         }
-        ar.i32(&mut self.element_size.to_owned())?;
+        ar.put_i32(self.element_size)?;
         let count = if self.element_size > 0 {
             (self.data.len() / self.element_size as usize) as i32
         } else {
             0
         };
-        ar.i32(&mut count.to_owned())?;
+        ar.put_i32(count)?;
         let n = self.data.len();
         ar.put_bytes(&self.data, n)
     }
@@ -113,16 +113,16 @@ impl WeightedRandomSampler {
         Ok(WeightedRandomSampler { prob, alias, total_weight: r.f32()? })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut (self.prob.len() as i32))?;
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_i32(self.prob.len() as i32)?;
         for v in &self.prob {
-            ar.f32(&mut v.to_owned())?;
+            ar.put_f32(*v)?;
         }
-        ar.i32(&mut (self.alias.len() as i32))?;
+        ar.put_i32(self.alias.len() as i32)?;
         for v in &self.alias {
-            ar.i32(&mut v.to_owned())?;
+            ar.put_i32(*v)?;
         }
-        ar.f32(&mut self.total_weight.to_owned())
+        ar.put_f32(self.total_weight)
     }
 
     /// Equality by bit pattern, so a NaN weight still equals itself.

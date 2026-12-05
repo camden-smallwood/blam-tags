@@ -155,9 +155,9 @@ impl TextureCookedData {
         }
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         self.strip_flags.clone().serialize(ar)?;
-        ar.u32(&mut u32::from(self.cooked))?;
+        ar.put_u32(u32::from(self.cooked))?;
         if !self.cooked {
             // Nothing follows an uncooked flag, so a model holding platform
             // data under it would lose it on write.
@@ -166,10 +166,10 @@ impl TextureCookedData {
             }
             return Ok(());
         }
-        if let Some(v) = self.serialize_mip_data { ar.u32(&mut u32::from(v))? }
+        if let Some(v) = self.serialize_mip_data { ar.put_u32(u32::from(v))? }
         let mip_data = self.serialize_mip_data.unwrap_or(true);
         for f in &self.formats {
-            ar.fname(&mut f.format_name.clone())?;
+            ar.put_fname(&f.format_name)?;
             // The skip offset is a delta to the end of this platform data, so
             // encode the body first and measure it.
             // A scratch buffer only, to measure the body before writing the
@@ -177,11 +177,11 @@ impl TextureCookedData {
             let mut body = super::super::archive::Writer::new();
             f.write_body(&mut body, mip_data)?;
             let body = body.into_bytes();
-            ar.u64(&mut ((body.len() + 8) as u64))?;
+            ar.put_u64((body.len() + 8) as u64)?;
             let n = body.len();
             ar.put_bytes(&body, n)?;
         }
-        ar.fname(&mut self.terminator.clone())?;
+        ar.put_fname(&self.terminator)?;
         Ok(())
     }
 }
@@ -254,20 +254,20 @@ impl TexturePlatformData {
         })
     }
 
-    fn write_body(&self, ar: &mut impl Ar, mip_data: bool) -> Result<()> {
-        ar.u8(&mut u8::from(self.using_derived_data))?;
-        ar.raw(&mut vec![0u8; Self::PLACEHOLDER], Self::PLACEHOLDER)?;
-        ar.i32(&mut self.size_x.to_owned())?;
-        ar.i32(&mut self.size_y.to_owned())?;
-        ar.u32(&mut self.packed_data.to_owned())?;
-        ar.fstring(&mut self.pixel_format.clone())?;
+    fn write_body(&self, ar: &mut impl Put, mip_data: bool) -> Result<()> {
+        ar.put_u8(u8::from(self.using_derived_data))?;
+        ar.put_bytes(&vec![0u8; Self::PLACEHOLDER], Self::PLACEHOLDER)?;
+        ar.put_i32(self.size_x)?;
+        ar.put_i32(self.size_y)?;
+        ar.put_u32(self.packed_data)?;
+        ar.put_fstring(&self.pixel_format)?;
         match (
             &self.opt_data,
             self.packed_data & Self::BIT_HAS_OPT_DATA != 0,
         ) {
             (Some(o), true) => {
-                ar.u32(&mut o.ext_data.to_owned())?;
-                ar.u32(&mut o.num_mips_in_tail.to_owned())?;
+                ar.put_u32(o.ext_data)?;
+                ar.put_u32(o.num_mips_in_tail)?;
             }
             (None, false) => {}
             _ => bail!("opt data presence disagrees with the packed-data bit"),
@@ -277,29 +277,29 @@ impl TexturePlatformData {
             self.packed_data & Self::BIT_HAS_CPU_COPY != 0,
         ) {
             (Some(c), true) => {
-                ar.i32(&mut c.size_x.to_owned())?;
-                ar.i32(&mut c.size_y.to_owned())?;
-                ar.i32(&mut c.num_slices.to_owned())?;
-                ar.u8(&mut c.format.to_owned())?;
-                ar.u8(&mut c.gamma_space.to_owned())?;
-                ar.u64(&mut (c.raw_data.len() as u64))?;
+                ar.put_i32(c.size_x)?;
+                ar.put_i32(c.size_y)?;
+                ar.put_i32(c.num_slices)?;
+                ar.put_u8(c.format)?;
+                ar.put_u8(c.gamma_space)?;
+                ar.put_u64(c.raw_data.len() as u64)?;
                 let n = c.raw_data.len();
                 ar.put_bytes(&c.raw_data, n)?;
             }
             (None, false) => {}
             _ => bail!("CPU copy presence disagrees with the packed-data bit"),
         }
-        ar.i32(&mut self.first_mip_to_serialize.to_owned())?;
-        ar.i32(&mut (self.mips.len() as i32))?;
+        ar.put_i32(self.first_mip_to_serialize)?;
+        ar.put_i32(self.mips.len() as i32)?;
         for m in &self.mips {
             m.write(ar, mip_data)?;
         }
         match &self.virtual_data {
             Some(v) => {
-                ar.u32(&mut 1)?;
+                ar.put_u32(1)?;
                 v.write(ar)
             }
-            None => ar.u32(&mut 0),
+            None => ar.put_u32(0),
         }
     }
 }
@@ -325,22 +325,22 @@ impl TextureMip {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar, mip_data: bool) -> Result<()> {
+    pub(super) fn write(&self, ar: &mut impl Put, mip_data: bool) -> Result<()> {
         // Without mip data the reader takes neither a bulk index nor a
         // payload, so a model carrying either would lose it silently.
         if !mip_data && (self.bulk_index != 0 || self.payload.is_some()) {
             bail!("texture mip carries bulk data where the platform data has none");
         }
         if mip_data {
-            ar.i32(&mut self.bulk_index.to_owned())?;
+            ar.put_i32(self.bulk_index)?;
             if let Some(p) = &self.payload {
                 let n = p.len();
                 ar.put_bytes(p, n)?;
             }
         }
-        ar.i32(&mut self.size_x.to_owned())?;
-        ar.i32(&mut self.size_y.to_owned())?;
-        ar.i32(&mut self.size_z.to_owned())
+        ar.put_i32(self.size_x)?;
+        ar.put_i32(self.size_y)?;
+        ar.put_i32(self.size_z)
     }
 }
 
@@ -508,7 +508,7 @@ impl VirtualTextureBuiltData {
         })
     }
 
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    fn write(&self, ar: &mut impl Put) -> Result<()> {
         // The reader takes every per-layer array's length from `num_layers`,
         // so one that disagrees would desync the stream on re-read.
         if !self.cooked {
@@ -521,23 +521,23 @@ impl VirtualTextureBuiltData {
         {
             bail!("virtual texture per-layer arrays disagree with its {layers} layers");
         }
-        ar.u32(&mut u32::from(self.cooked))?;
-        ar.u32(&mut self.num_layers.to_owned())?;
-        ar.u32(&mut self.width_in_blocks.to_owned())?;
-        ar.u32(&mut self.height_in_blocks.to_owned())?;
-        ar.u32(&mut self.tile_size.to_owned())?;
-        ar.u32(&mut self.tile_border_size.to_owned())?;
+        ar.put_u32(u32::from(self.cooked))?;
+        ar.put_u32(self.num_layers)?;
+        ar.put_u32(self.width_in_blocks)?;
+        ar.put_u32(self.height_in_blocks)?;
+        ar.put_u32(self.tile_size)?;
+        ar.put_u32(self.tile_border_size)?;
         write_u32_array(ar, &self.tile_data_offset_per_layer)?;
-        ar.u32(&mut self.num_mips.to_owned())?;
-        ar.u32(&mut self.width.to_owned())?;
-        ar.u32(&mut self.height.to_owned())?;
+        ar.put_u32(self.num_mips)?;
+        ar.put_u32(self.width)?;
+        ar.put_u32(self.height)?;
         write_u32_array(ar, &self.chunk_index_per_mip)?;
         write_u32_array(ar, &self.base_offset_per_mip)?;
-        ar.i32(&mut (self.tile_offset_data.len() as i32))?;
+        ar.put_i32(self.tile_offset_data.len() as i32)?;
         for t in &self.tile_offset_data {
-            ar.u32(&mut t.width.to_owned())?;
-            ar.u32(&mut t.height.to_owned())?;
-            ar.u32(&mut t.max_address.to_owned())?;
+            ar.put_u32(t.width)?;
+            ar.put_u32(t.height)?;
+            ar.put_u32(t.max_address)?;
             write_u32_array(ar, &t.addresses)?;
             write_u32_array(ar, &t.offsets)?;
         }
@@ -545,23 +545,23 @@ impl VirtualTextureBuiltData {
         write_u32_array(ar, &self.tile_index_per_mip)?;
         write_u32_array(ar, &self.tile_offset_in_chunk)?;
         for s in &self.layer_types {
-            ar.fstring(&mut s.clone())?;
+            ar.put_fstring(&s)?;
         }
         for c in &self.layer_fallback_colors {
             for v in c {
-                ar.f32(&mut v.to_owned())?;
+                ar.put_f32(*v)?;
             }
         }
-        ar.i32(&mut (self.chunks.len() as i32))?;
+        ar.put_i32(self.chunks.len() as i32)?;
         for c in &self.chunks {
             c.bulk_data_hash.clone().serialize(ar)?;
-            ar.u32(&mut c.size_in_bytes.to_owned())?;
-            ar.u32(&mut c.codec_payload_size.to_owned())?;
+            ar.put_u32(c.size_in_bytes)?;
+            ar.put_u32(c.codec_payload_size)?;
             for (ty, off) in &c.codecs {
-                ar.u8(&mut ty.to_owned())?;
-                ar.u32(&mut off.to_owned())?;
+                ar.put_u8(*ty)?;
+                ar.put_u32(*off)?;
             }
-            ar.i32(&mut c.bulk_index.to_owned())?;
+            ar.put_i32(c.bulk_index)?;
             if let Some(p) = &c.payload {
                 let n = p.len();
                 ar.put_bytes(p, n)?;
@@ -594,7 +594,7 @@ impl TextureChainTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         self.texture_strip_flags.clone().serialize(ar)?;
         self.cooked.write(ar)
     }

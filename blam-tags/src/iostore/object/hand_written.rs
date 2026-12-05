@@ -15,7 +15,7 @@
 use crate::io::limits::Depth;
 use anyhow::{Context, Result};
 
-use super::archive::{Ar, Reader};
+use super::archive::{Put, Reader};
 pub use super::common::{BulkArray, WeightedRandomSampler};
 use super::block::{flattened_schema, read_struct, write_block};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
@@ -959,15 +959,15 @@ impl TreeNode {
             data_id: r.i32()?,
         })
     }
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.u8(&mut self.range_lower_kind.to_owned())?;
-        ar.i32(&mut self.range_lower.to_owned())?;
-        ar.u8(&mut self.range_upper_kind.to_owned())?;
-        ar.i32(&mut self.range_upper.to_owned())?;
-        ar.i32(&mut self.parent_children_handle.to_owned())?;
-        ar.i32(&mut self.parent_index.to_owned())?;
-        ar.i32(&mut self.children_id.to_owned())?;
-        ar.i32(&mut self.data_id.to_owned())
+    fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_u8(self.range_lower_kind)?;
+        ar.put_i32(self.range_lower)?;
+        ar.put_u8(self.range_upper_kind)?;
+        ar.put_i32(self.range_upper)?;
+        ar.put_i32(self.parent_children_handle)?;
+        ar.put_i32(self.parent_index)?;
+        ar.put_i32(self.children_id)?;
+        ar.put_i32(self.data_id)
     }
 }
 
@@ -975,10 +975,10 @@ impl TreeEntry {
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(TreeEntry { start: r.i32()?, size: r.i32()?, capacity: r.i32()? })
     }
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut self.start.to_owned())?;
-        ar.i32(&mut self.size.to_owned())?;
-        ar.i32(&mut self.capacity.to_owned())
+    fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_i32(self.start)?;
+        ar.put_i32(self.size)?;
+        ar.put_i32(self.capacity)
     }
 }
 
@@ -1012,22 +1012,22 @@ impl ShaderValueType {
         };
         Ok(ShaderValueType { kind, is_dynamic_array, body })
     }
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.u8(&mut self.kind.to_owned())?;
-        ar.u32(&mut (self.is_dynamic_array as u32))?;
+    fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_u8(self.kind)?;
+        ar.put_u32(self.is_dynamic_array as u32)?;
         match &self.body {
             ShaderValueTypeBody::Struct { name, elements } => {
-                ar.fname(&mut name.clone())?;
-                ar.i32(&mut (elements.len() as i32))?;
+                ar.put_fname(&name)?;
+                ar.put_i32(elements.len() as i32)?;
                 for (n, t) in elements {
-                    ar.fname(&mut n.clone())?;
+                    ar.put_fname(&n)?;
                     t.write(ar)?;
                 }
             }
             ShaderValueTypeBody::Dimension { dimension, counts } => {
-                ar.u8(&mut dimension.to_owned())?;
+                ar.put_u8(*dimension)?;
                 for c in counts {
-                    ar.u8(&mut c.to_owned())?;
+                    ar.put_u8(*c)?;
                 }
             }
         }
@@ -1048,31 +1048,31 @@ impl TextFormatArgument {
             other => anyhow::bail!("FText format argument type {other} not modeled (@ {})", r.o - 1),
         })
     }
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    fn write(&self, ar: &mut impl Put) -> Result<()> {
         match self {
             TextFormatArgument::Int(v) => {
-                ar.u8(&mut 0)?;
-                ar.u64(&mut (*v as u64))
+                ar.put_u8(0)?;
+                ar.put_u64(*v as u64)
             }
             TextFormatArgument::UInt(v) => {
-                ar.u8(&mut 1)?;
-                ar.u64(&mut v.to_owned())
+                ar.put_u8(1)?;
+                ar.put_u64(*v)
             }
             TextFormatArgument::Float(v) => {
-                ar.u8(&mut 2)?;
-                ar.f32(&mut v.to_owned())
+                ar.put_u8(2)?;
+                ar.put_f32(*v)
             }
             TextFormatArgument::Double(v) => {
-                ar.u8(&mut 3)?;
-                ar.f64(&mut v.to_owned())
+                ar.put_u8(3)?;
+                ar.put_f64(*v)
             }
             TextFormatArgument::Text(t) => {
-                ar.u8(&mut 4)?;
+                ar.put_u8(4)?;
                 t.write(ar)
             }
             TextFormatArgument::Gender(v) => {
-                ar.u8(&mut 5)?;
-                ar.u64(&mut v.to_owned())
+                ar.put_u8(5)?;
+                ar.put_u64(*v)
             }
         }
     }
@@ -1096,7 +1096,7 @@ impl TextFormatArgument {
     }
     /// Write in the `FFormatArgumentData` encoding (see [`Self::read_data`]).
     /// A value that encoding cannot hold is refused rather than truncated.
-    fn write_data(&self, ar: &mut impl Ar) -> Result<()> {
+    fn write_data(&self, ar: &mut impl Put) -> Result<()> {
         match self {
             TextFormatArgument::UInt(v) => {
                 if *v != 0 {
@@ -1105,14 +1105,14 @@ impl TextFormatArgument {
                          the engine writes no value for that type"
                     );
                 }
-                ar.u8(&mut 1)
+                ar.put_u8(1)
             }
             TextFormatArgument::Gender(v) => {
-                let Ok(mut byte) = u8::try_from(*v) else {
+                let Ok(byte) = u8::try_from(*v) else {
                     anyhow::bail!("gender argument {v} does not fit the one byte ArgumentDataFormat stores");
                 };
-                ar.u8(&mut 5)?;
-                ar.u8(&mut byte)
+                ar.put_u8(5)?;
+                ar.put_u8(byte)
             }
             other => other.write(ar),
         }
@@ -1235,44 +1235,44 @@ impl TextValue {
         Ok(TextValue { flags, history })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.u32(&mut self.flags.to_owned())?;
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_u32(self.flags)?;
         match &self.history {
             TextHistory::None { culture_invariant } => {
-                ar.u8(&mut (-1i8 as u8))?;
+                ar.put_u8(-1i8 as u8)?;
                 match culture_invariant {
                     Some(s) => {
-                        ar.u32(&mut 1)?;
-                        ar.fstring(&mut s.clone())?;
+                        ar.put_u32(1)?;
+                        ar.put_fstring(&s)?;
                     }
-                    None => ar.u32(&mut 0)?,
+                    None => ar.put_u32(0)?,
                 }
             }
             TextHistory::Base { namespace, key, source } => {
-                ar.u8(&mut 0)?;
-                ar.fstring(&mut namespace.clone())?;
-                ar.fstring(&mut key.clone())?;
-                ar.fstring(&mut source.clone())?;
+                ar.put_u8(0)?;
+                ar.put_fstring(&namespace)?;
+                ar.put_fstring(&key)?;
+                ar.put_fstring(&source)?;
             }
             TextHistory::StringTableEntry { table_id, key } => {
-                ar.u8(&mut 11)?;
-                ar.fname(&mut table_id.clone())?;
-                ar.fstring(&mut key.clone())?;
+                ar.put_u8(11)?;
+                ar.put_fname(&table_id)?;
+                ar.put_fstring(&key)?;
             }
             TextHistory::OrderedFormat { source_fmt, arguments } => {
-                ar.u8(&mut 2)?;
+                ar.put_u8(2)?;
                 source_fmt.write(ar)?;
-                ar.i32(&mut (arguments.len() as i32))?;
+                ar.put_i32(arguments.len() as i32)?;
                 for a in arguments {
                     a.write(ar)?;
                 }
             }
             TextHistory::NamedFormat { kind, source_fmt, arguments } => {
-                ar.u8(&mut (*kind as u8))?;
+                ar.put_u8(*kind as u8)?;
                 source_fmt.write(ar)?;
-                ar.i32(&mut (arguments.len() as i32))?;
+                ar.put_i32(arguments.len() as i32)?;
                 for (name, a) in arguments {
-                    ar.fstring(&mut name.clone())?;
+                    ar.put_fstring(&name)?;
                     if *kind == 3 {
                         a.write_data(ar)?;
                     } else {
@@ -1287,33 +1287,33 @@ impl TextValue {
                 options,
                 target_culture,
             } => {
-                ar.u8(&mut (*kind as u8))?;
+                ar.put_u8(*kind as u8)?;
                 // Only `AsCurrency` carries one, so the pairing is checked
                 // rather than assumed.
                 match (currency_code, *kind == 6) {
-                    (Some(c), true) => ar.fstring(&mut c.clone())?,
+                    (Some(c), true) => ar.put_fstring(&c)?,
                     (None, false) => {}
                     _ => anyhow::bail!("currency code does not match FText history type {kind}"),
                 }
                 source_value.write(ar)?;
                 match options {
                     Some(o) => {
-                        ar.u32(&mut 1)?;
-                        ar.u32(&mut (o.always_sign as u32))?;
-                        ar.u32(&mut (o.use_grouping as u32))?;
-                        ar.u8(&mut o.rounding_mode.to_owned())?;
+                        ar.put_u32(1)?;
+                        ar.put_u32(o.always_sign as u32)?;
+                        ar.put_u32(o.use_grouping as u32)?;
+                        ar.put_u8(o.rounding_mode)?;
                         for v in [
                             o.minimum_integral_digits,
                             o.maximum_integral_digits,
                             o.minimum_fractional_digits,
                             o.maximum_fractional_digits,
                         ] {
-                            ar.i32(&mut v.to_owned())?;
+                            ar.put_i32(v)?;
                         }
                     }
-                    None => ar.u32(&mut 0)?,
+                    None => ar.put_u32(0)?,
                 }
-                ar.fstring(&mut target_culture.clone())?;
+                ar.put_fstring(&target_culture)?;
             }
             TextHistory::AsDateTime {
                 kind,
@@ -1324,39 +1324,39 @@ impl TextValue {
                 time_zone,
                 target_culture,
             } => {
-                ar.u8(&mut (*kind as u8))?;
-                ar.u64(&mut (*source_date_time as u64))?;
+                ar.put_u8(*kind as u8)?;
+                ar.put_u64(*source_date_time as u64)?;
                 // Which styles exist is decided by the history type, so a model
                 // that disagrees with its own kind would change the length.
                 match (date_style, *kind != 8) {
-                    (Some(v), true) => ar.u8(&mut (*v as u8))?,
+                    (Some(v), true) => ar.put_u8(*v as u8)?,
                     (None, false) => {}
                     _ => anyhow::bail!("date style does not match FText history type {kind}"),
                 }
                 match (time_style, *kind != 7) {
-                    (Some(v), true) => ar.u8(&mut (*v as u8))?,
+                    (Some(v), true) => ar.put_u8(*v as u8)?,
                     (None, false) => {}
                     _ => anyhow::bail!("time style does not match FText history type {kind}"),
                 }
                 match (custom_pattern, *kind == 9 && *date_style == Some(5)) {
-                    (Some(p), true) => ar.fstring(&mut p.clone())?,
+                    (Some(p), true) => ar.put_fstring(&p)?,
                     (None, false) => {}
                     _ => anyhow::bail!("custom pattern does not match the date style"),
                 }
-                ar.fstring(&mut time_zone.clone())?;
-                ar.fstring(&mut target_culture.clone())?;
+                ar.put_fstring(&time_zone)?;
+                ar.put_fstring(&target_culture)?;
             }
             TextHistory::Transform { source_text, transform_type } => {
-                ar.u8(&mut 10)?;
+                ar.put_u8(10)?;
                 source_text.write(ar)?;
-                ar.u8(&mut transform_type.to_owned())?;
+                ar.put_u8(*transform_type)?;
             }
             TextHistory::TextGenerator { generator_type_id, contents } => {
-                ar.u8(&mut 12)?;
-                ar.fname(&mut generator_type_id.clone())?;
+                ar.put_u8(12)?;
+                ar.put_fname(&generator_type_id)?;
                 match (contents, generator_type_id.as_str() != "None") {
                     (Some(c), true) => {
-                        ar.i32(&mut (c.len() as i32))?;
+                        ar.put_i32(c.len() as i32)?;
                         let n = c.len();
                         ar.put_bytes(c, n)?;
                     }
@@ -1470,19 +1470,19 @@ impl NiagaraGeneratedFunction {
         })
     }
 
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.fname(&mut self.definition_name.clone())?;
-        ar.fstring(&mut self.instance_name.clone())?;
-        ar.i32(&mut (self.specifiers.len() as i32))?;
+    fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_fname(&self.definition_name)?;
+        ar.put_fstring(&self.instance_name)?;
+        ar.put_i32(self.specifiers.len() as i32)?;
         for (k, v) in &self.specifiers {
-            ar.fname(&mut k.clone())?;
-            ar.fname(&mut v.clone())?;
+            ar.put_fname(&k)?;
+            ar.put_fname(&v)?;
         }
         for list in [&self.variadic_inputs, &self.variadic_outputs] {
-            ar.i32(&mut (list.len() as i32))?;
+            ar.put_i32(list.len() as i32)?;
             for e in list {
-                ar.fname(&mut e.name.clone())?;
-                ar.i32(&mut e.underlying_type.to_owned())?;
+                ar.put_fname(&e.name)?;
+                ar.put_i32(e.underlying_type)?;
             }
         }
         Ok(())
@@ -1511,10 +1511,10 @@ fn read_i32_array(r: &mut Reader, what: &str) -> Result<Vec<i32>> {
     }
     Ok(v)
 }
-fn write_i32_array(ar: &mut impl Ar, v: &[i32]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
+fn write_i32_array(ar: &mut impl Put, v: &[i32]) -> Result<()> {
+    ar.put_i32(v.len() as i32)?;
     for x in v {
-        ar.i32(&mut x.to_owned())?;
+        ar.put_i32(*x)?;
     }
     Ok(())
 }
@@ -1525,9 +1525,9 @@ fn read_f64s<const N: usize>(r: &mut Reader) -> Result<[f64; N]> {
     }
     Ok(out)
 }
-fn write_f64s(ar: &mut impl Ar, v: &[f64]) -> Result<()> {
+fn write_f64s(ar: &mut impl Put, v: &[f64]) -> Result<()> {
     for x in v {
-        ar.f64(&mut x.to_owned())?;
+        ar.put_f64(*x)?;
     }
     Ok(())
 }
@@ -1890,7 +1890,7 @@ impl HandWritten {
     }
 
     /// Write it back from the typed fields — not from a retained span.
-    pub(super) fn write(&self, ar: &mut impl Ar, name: &str, usmap: &Usmap) -> Result<()> {
+    pub(super) fn write(&self, ar: &mut impl Put, name: &str, usmap: &Usmap) -> Result<()> {
         // Each variant writes its own shape whatever `name` says, so a value
         // under a struct name that reads as another shape would write bytes
         // that load as something else.
@@ -1912,14 +1912,14 @@ impl HandWritten {
                 if !paired {
                     anyhow::bail!("{name} payload does not match its struct name");
                 }
-                ar.fname(&mut v.name.clone())?;
+                ar.put_fname(&v.name)?;
                 let flat = flattened_schema("NiagaraTypeDefinition", usmap)?;
                 write_block(ar, &v.type_def, &flat, usmap)?;
                 match &v.payload {
                     NiagaraPayload::None => {}
-                    NiagaraPayload::Offset(o) => ar.i32(&mut o.to_owned())?,
+                    NiagaraPayload::Offset(o) => ar.put_i32(*o)?,
                     NiagaraPayload::VarData(bytes) => {
-                        ar.i32(&mut (bytes.len() as i32))?;
+                        ar.put_i32(bytes.len() as i32)?;
                         let n = bytes.len();
                         ar.put_bytes(bytes, n)?;
                     }
@@ -1927,20 +1927,20 @@ impl HandWritten {
                 Ok(())
             }
             HandWritten::MovieSceneChannel(c) => {
-                ar.u8(&mut c.pre_infinity_extrap.to_owned())?;
-                ar.u8(&mut c.post_infinity_extrap.to_owned())?;
+                ar.put_u8(c.pre_infinity_extrap)?;
+                ar.put_u8(c.post_infinity_extrap)?;
                 c.times.write(ar)?;
                 c.values.write(ar)?;
                 // The channel's width is decided by its name, not by the value.
                 if name == "MovieSceneDoubleChannel" {
-                    ar.f64(&mut c.default_value.to_owned())?;
+                    ar.put_f64(c.default_value)?;
                 } else {
-                    ar.f32(&mut (c.default_value as f32))?;
+                    ar.put_f32(c.default_value as f32)?;
                 }
-                ar.u32(&mut (c.has_default_value as u32))?;
-                ar.i32(&mut c.tick_resolution_numerator.to_owned())?;
-                ar.i32(&mut c.tick_resolution_denominator.to_owned())?;
-                ar.u32(&mut (c.show_curve as u32))
+                ar.put_u32(c.has_default_value as u32)?;
+                ar.put_i32(c.tick_resolution_numerator)?;
+                ar.put_i32(c.tick_resolution_denominator)?;
+                ar.put_u32(c.show_curve as u32)
             }
             HandWritten::PcgPoint(p) => {
                 // The mask is derived from which fields are present, so adding
@@ -1952,10 +1952,10 @@ impl HandWritten {
                     | ((p.steepness.is_some() as u8) << 4)
                     | ((p.seed.is_some() as u8) << 5)
                     | ((p.metadata_entry.is_some() as u8) << 6);
-                ar.u8(&mut mask.to_owned())?;
+                ar.put_u8(mask)?;
                 write_f64s(ar, &p.transform)?;
                 if let Some(v) = p.density {
-                    ar.f32(&mut v.to_owned())?;
+                    ar.put_f32(v)?;
                 }
                 for v in [&p.bounds_min, &p.bounds_max].into_iter().flatten() {
                     write_f64s(ar, v)?;
@@ -1964,19 +1964,19 @@ impl HandWritten {
                     write_f64s(ar, v)?;
                 }
                 if let Some(v) = p.steepness {
-                    ar.f32(&mut v.to_owned())?;
+                    ar.put_f32(v)?;
                 }
                 if let Some(v) = p.seed {
-                    ar.i32(&mut v.to_owned())?;
+                    ar.put_i32(v)?;
                 }
                 if let Some(v) = p.metadata_entry {
-                    ar.u64(&mut v.to_owned())?;
+                    ar.put_u64(v)?;
                 }
                 Ok(())
             }
             HandWritten::Text(t) => t.write(ar),
             HandWritten::MovieSceneInlineValue(v) => {
-                ar.fstring(&mut v.type_name.clone())?;
+                ar.put_fstring(&v.type_name)?;
                 match (&v.payload, v.type_name.is_empty()) {
                     (Some(b), false) => {
                         let short = v.payload_struct().unwrap_or(&v.type_name).to_string();
@@ -1989,28 +1989,28 @@ impl HandWritten {
             }
             HandWritten::EvaluationTree(t) => {
                 t.root.write(ar)?;
-                ar.i32(&mut (t.child_entries.len() as i32))?;
+                ar.put_i32(t.child_entries.len() as i32)?;
                 for e in &t.child_entries {
                     e.write(ar)?;
                 }
-                ar.i32(&mut (t.child_nodes.len() as i32))?;
+                ar.put_i32(t.child_nodes.len() as i32)?;
                 for n in &t.child_nodes {
                     n.write(ar)?;
                 }
-                ar.i32(&mut (t.data_entries.len() as i32))?;
+                ar.put_i32(t.data_entries.len() as i32)?;
                 for e in &t.data_entries {
                     e.write(ar)?;
                 }
-                ar.i32(&mut (t.items.len() as i32))?;
+                ar.put_i32(t.items.len() as i32)?;
                 for item in &t.items {
                     match item {
                         TreeItem::EntityAndMetaDataIndex { entity, meta_data } => {
-                            ar.i32(&mut entity.to_owned())?;
-                            ar.i32(&mut meta_data.to_owned())?;
+                            ar.put_i32(*entity)?;
+                            ar.put_i32(*meta_data)?;
                         }
                         TreeItem::SubSequence { sequence_id, flags } => {
-                            ar.u32(&mut sequence_id.to_owned())?;
-                            ar.u8(&mut flags.to_owned())?;
+                            ar.put_u32(*sequence_id)?;
+                            ar.put_u8(*flags)?;
                         }
                     }
                 }
@@ -2018,34 +2018,34 @@ impl HandWritten {
             }
             HandWritten::ShaderValueType(t) => t.write(ar),
             HandWritten::PerQualityLevel(q) => {
-                ar.u32(&mut (q.cooked as u32))?;
-                ar.i32(&mut q.default_bits.to_owned())?;
-                ar.i32(&mut (q.overrides.len() as i32))?;
+                ar.put_u32(q.cooked as u32)?;
+                ar.put_i32(q.default_bits)?;
+                ar.put_i32(q.overrides.len() as i32)?;
                 for (k, v) in &q.overrides {
-                    ar.i32(&mut k.to_owned())?;
-                    ar.i32(&mut v.to_owned())?;
+                    ar.put_i32(*k)?;
+                    ar.put_i32(*v)?;
                 }
                 Ok(())
             }
             HandWritten::FontData(f) => {
                 // Only the cooked form is modeled, so the flag is a constant.
-                ar.u32(&mut 1)?;
-                ar.i32(&mut f.font_face_asset.to_owned())?;
+                ar.put_u32(1)?;
+                ar.put_i32(f.font_face_asset)?;
                 match (&f.inline_face, f.font_face_asset == 0) {
                     (Some(face), true) => {
-                        ar.fstring(&mut face.filename.clone())?;
-                        ar.u8(&mut face.hinting.to_owned())?;
-                        ar.u8(&mut face.loading_policy.to_owned())?;
+                        ar.put_fstring(&face.filename)?;
+                        ar.put_u8(face.hinting)?;
+                        ar.put_u8(face.loading_policy)?;
                     }
                     (Option::None, false) => {}
                     _ => anyhow::bail!("inline font face does not match the face asset index"),
                 }
-                ar.i32(&mut f.sub_face_index.to_owned())
+                ar.put_i32(f.sub_face_index)
             }
             HandWritten::MaterialOverrideNanite(m) => {
-                ar.i32(&mut (m.cooked as i32))?;
+                ar.put_i32(m.cooked as i32)?;
                 match (m.override_material, m.cooked) {
-                    (Some(o), true) => ar.i32(&mut o.to_owned())?,
+                    (Some(o), true) => ar.put_i32(o)?,
                     (Option::None, false) => {}
                     _ => anyhow::bail!("override material does not match the cooked flag"),
                 }
@@ -2054,8 +2054,8 @@ impl HandWritten {
             }
             HandWritten::TimeWarpVariant(v) => match v {
                 TimeWarpVariant::Literal(d) => {
-                    ar.u32(&mut 1)?;
-                    ar.u64(&mut d.to_bits())
+                    ar.put_u32(1)?;
+                    ar.put_u64(d.to_bits())
                 }
                 TimeWarpVariant::Typed { kind, object, payload } => {
                     // The kind decides what follows it, so check the pairing
@@ -2071,10 +2071,10 @@ impl HandWritten {
                             "EMovieSceneTimeWarpType {kind} does not match its object and payload"
                         ),
                     };
-                    ar.u32(&mut 0)?;
-                    ar.u8(&mut kind.to_owned())?;
+                    ar.put_u32(0)?;
+                    ar.put_u8(*kind)?;
                     if let Some(o) = object {
-                        ar.i32(&mut o.to_owned())?;
+                        ar.put_i32(*o)?;
                     }
                     if let (Some(s), Some(b)) = (schema, payload) {
                         let flat = flattened_schema(s, usmap)?;
@@ -2086,19 +2086,19 @@ impl HandWritten {
             HandWritten::InstancedPropertyBag(b) => {
                 match &b.descriptors {
                     Some(descs) => {
-                        ar.u32(&mut 1)?;
-                        ar.i32(&mut (descs.len() as i32))?;
+                        ar.put_u32(1)?;
+                        ar.put_i32(descs.len() as i32)?;
                         for d in descs {
-                            ar.i32(&mut d.value_type_object.to_owned())?;
+                            ar.put_i32(d.value_type_object)?;
                             d.id.clone().serialize(ar)?;
-                            ar.fname(&mut d.name.clone())?;
-                            ar.u8(&mut d.value_type.to_u8())?;
-                            ar.u8(&mut (d.container_types.len() as u8))?;
-                            let mut cts: Vec<u8> =
+                            ar.put_fname(&d.name)?;
+                            ar.put_u8(d.value_type.to_u8())?;
+                            ar.put_u8(d.container_types.len() as u8)?;
+                            let cts: Vec<u8> =
                                 d.container_types.iter().map(|c| c.to_u8()).collect();
                             let n = cts.len();
-                            ar.raw(&mut cts, n)?;
-                            ar.u32(&mut 0)?;
+                            ar.put_bytes(&cts, n)?;
+                            ar.put_u32(0)?;
                         }
                         let Some(values) = &b.values else {
                             anyhow::bail!("a property bag with descriptors has no values")
@@ -2108,7 +2108,7 @@ impl HandWritten {
                         // string or array value changes that length, so the
                         // block is written aside first and its real length
                         // emitted, never the size it had when it was read.
-                        let mut block = {
+                        let block = {
                             let resolver = ar.resolver();
                             let schema = property_bag_schema(descs, resolver)?;
                             let slots: Vec<(&UsmapProperty, u8, &str)> =
@@ -2117,34 +2117,34 @@ impl HandWritten {
                             write_block(&mut scratch, values, &slots, usmap)?;
                             scratch.into_bytes()
                         };
-                        let Ok(mut serial_size) = i32::try_from(block.len()) else {
+                        let Ok(serial_size) = i32::try_from(block.len()) else {
                             anyhow::bail!("property bag block of {} bytes is too large", block.len())
                         };
-                        ar.i32(&mut serial_size)?;
+                        ar.put_i32(serial_size)?;
                         let n = block.len();
-                        ar.raw(&mut block, n)?;
+                        ar.put_bytes(&block, n)?;
                     }
-                    Option::None => ar.u32(&mut 0)?,
+                    Option::None => ar.put_u32(0)?,
                 }
                 Ok(())
             }
             HandWritten::MaterialLayersTree(t) => {
-                ar.i32(&mut (t.nodes.len() as i32))?;
+                ar.put_i32(t.nodes.len() as i32)?;
                 for n in &t.nodes {
                     for v in n {
-                        ar.i32(&mut v.to_owned())?;
+                        ar.put_i32(*v)?;
                     }
                 }
-                ar.i32(&mut (t.payloads.len() as i32))?;
+                ar.put_i32(t.payloads.len() as i32)?;
                 for p in &t.payloads {
                     for v in p {
-                        ar.i32(&mut v.to_owned())?;
+                        ar.put_i32(*v)?;
                     }
                 }
-                ar.i32(&mut t.root.to_owned())
+                ar.put_i32(t.root)
             }
             HandWritten::LocatorFragment(f) => {
-                ar.fname(&mut f.fragment_type.clone())?;
+                ar.put_fname(&f.fragment_type)?;
                 if let Some(b) = &f.payload {
                     let s = super::text::locator_fragment_payload(&f.fragment_type)
                         .ok_or_else(|| anyhow::anyhow!("unmapped locator fragment"))?;
@@ -2154,9 +2154,9 @@ impl HandWritten {
                 Ok(())
             }
             HandWritten::NiagaraGpuParamInfo(p) => {
-                ar.fstring(&mut p.hlsl_symbol.clone())?;
-                ar.fstring(&mut p.di_class_name.clone())?;
-                ar.i32(&mut (p.generated_functions.len() as i32))?;
+                ar.put_fstring(&p.hlsl_symbol)?;
+                ar.put_fstring(&p.di_class_name)?;
+                ar.put_i32(p.generated_functions.len() as i32)?;
                 for f in &p.generated_functions {
                     f.write(ar)?;
                 }

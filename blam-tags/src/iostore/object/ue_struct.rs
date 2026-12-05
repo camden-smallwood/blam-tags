@@ -23,7 +23,7 @@
 
 use anyhow::{bail, Result};
 
-use super::archive::Ar;
+use super::archive::{Ar, Put};
 use super::value::FName;
 
 /// `FGuid` — four `int32`s named A, B, C, D (NoExportTypes.h:528).
@@ -1181,8 +1181,8 @@ pub fn read_vec<T: UeStruct, A: Ar>(ar: &mut A, what: &str, n: usize) -> Result<
 }
 
 /// Write a `TArray<T>`, count first.
-pub fn write_vec<T: UeStruct, A: Ar>(ar: &mut A, v: &[T]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
+pub fn write_vec<T: UeStruct, A: Put>(ar: &mut A, v: &[T]) -> Result<()> {
+    ar.put_i32(v.len() as i32)?;
     for t in v {
         t.clone().ser(ar)?;
     }

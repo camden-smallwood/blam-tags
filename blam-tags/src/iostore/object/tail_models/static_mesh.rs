@@ -21,10 +21,10 @@ impl RawStaticIndexBuffer {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.u32(&mut self.is_32_bit.to_owned())?;
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_u32(self.is_32_bit)?;
         self.indices.write(ar)?;
-        ar.u32(&mut self.should_expand_to_32_bit.to_owned())
+        ar.put_u32(self.should_expand_to_32_bit)
     }
 }
 
@@ -142,17 +142,17 @@ impl StaticMeshBuffers {
         })
     }
 
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.u8(&mut self.global_strip.to_owned())?;
-        ar.u8(&mut self.class_strip.to_owned())?;
-        ar.i32(&mut self.position_stride.to_owned())?;
-        ar.i32(&mut self.position_num_vertices.to_owned())?;
+    fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_u8(self.global_strip)?;
+        ar.put_u8(self.class_strip)?;
+        ar.put_i32(self.position_stride)?;
+        ar.put_i32(self.position_num_vertices)?;
         self.positions.write(ar)?;
         self.vertex_strip.clone().serialize(ar)?;
-        ar.i32(&mut self.num_tex_coords.to_owned())?;
-        ar.i32(&mut self.num_vertices.to_owned())?;
-        ar.u32(&mut self.use_full_precision_uvs.to_owned())?;
-        ar.u32(&mut self.use_high_precision_tangent_basis.to_owned())?;
+        ar.put_i32(self.num_tex_coords)?;
+        ar.put_i32(self.num_vertices)?;
+        ar.put_u32(self.use_full_precision_uvs)?;
+        ar.put_u32(self.use_high_precision_tangent_basis)?;
         match (&self.tangents_and_uvs, self.vertex_strip.global & 2 == 0) {
             (Some((t, u)), true) => {
                 t.write(ar)?;
@@ -162,8 +162,8 @@ impl StaticMeshBuffers {
             _ => bail!("tangent/UV presence disagrees with the vertex strip flags"),
         }
         self.color_strip.clone().serialize(ar)?;
-        ar.i32(&mut self.color_stride.to_owned())?;
-        ar.i32(&mut self.color_num_vertices.to_owned())?;
+        ar.put_i32(self.color_stride)?;
+        ar.put_i32(self.color_num_vertices)?;
         match (
             &self.colors,
             self.color_strip.global & 2 == 0 && self.color_num_vertices > 0,
@@ -191,7 +191,7 @@ impl StaticMeshBuffers {
 }
 
 fn write_optional_index_buffer(
-    ar: &mut impl Ar,
+    ar: &mut impl Put,
     buf: &Option<RawStaticIndexBuffer>,
     expected: bool,
 ) -> Result<()> {
@@ -297,17 +297,17 @@ impl StaticMeshLod {
         })
     }
 
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.u8(&mut self.global_strip.to_owned())?;
-        ar.u8(&mut self.class_strip.to_owned())?;
+    fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_u8(self.global_strip)?;
+        ar.put_u8(self.class_strip)?;
         write_vec(ar, &self.sections)?;
-        ar.f32(&mut self.max_deviation.to_owned())?;
-        ar.u32(&mut u32::from(self.is_lod_cooked_out))?;
-        ar.u32(&mut u32::from(self.is_inlined))?;
+        ar.put_f32(self.max_deviation)?;
+        ar.put_u32(u32::from(self.is_lod_cooked_out))?;
+        ar.put_u32(u32::from(self.is_inlined))?;
         let expected = self.global_strip & 2 == 0 && !self.is_lod_cooked_out;
         match (&self.render, expected) {
             (Some(rd), true) => {
-                ar.u32(&mut rd.has_ray_tracing_geometry.to_owned())?;
+                ar.put_u32(rd.has_ray_tracing_geometry)?;
                 match (&rd.buffers, self.is_inlined) {
                     (StaticMeshLodBuffers::Inline { buffers, samplers }, true) => {
                         buffers.write(ar)?;
@@ -331,9 +331,9 @@ impl StaticMeshLod {
                         },
                         false,
                     ) => {
-                        ar.i32(&mut bulk_index.to_owned())?;
-                        ar.raw(&mut depth_only_and_flags.to_vec(), 8)?;
-                        ar.raw(&mut buffer_metadata.to_vec(), 72)?;
+                        ar.put_i32(*bulk_index)?;
+                        ar.put_bytes(depth_only_and_flags, 8)?;
+                        ar.put_bytes(buffer_metadata, 72)?;
                     }
                     _ => bail!("buffer form disagrees with the inlined flag"),
                 }
@@ -438,11 +438,11 @@ impl NaniteResources {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
         self.strip_flags.clone().serialize(ar)?;
-        ar.u32(&mut self.resource_flags.to_owned())?;
-        ar.i32(&mut self.streamable_pages_index.to_owned())?;
-        ar.i32(&mut (self.root_data.len() as i32))?;
+        ar.put_u32(self.resource_flags)?;
+        ar.put_i32(self.streamable_pages_index)?;
+        ar.put_i32(self.root_data.len() as i32)?;
         let n = self.root_data.len();
         ar.put_bytes(&self.root_data, n)?;
         write_vec(ar, &self.page_streaming_states)?;
@@ -450,14 +450,14 @@ impl NaniteResources {
         write_u32_array(ar, &self.hierarchy_root_offsets)?;
         write_u32_array(ar, &self.page_dependencies)?;
         write_u16_array(ar, &self.imposter_atlas)?;
-        ar.u32(&mut self.num_root_pages.to_owned())?;
-        ar.i32(&mut self.position_precision.to_owned())?;
-        ar.i32(&mut self.normal_precision.to_owned())?;
-        ar.u32(&mut self.num_input_triangles.to_owned())?;
-        ar.u32(&mut self.num_input_vertices.to_owned())?;
-        ar.u16(&mut self.num_input_meshes.to_owned())?;
-        ar.u16(&mut self.num_input_tex_coords.to_owned())?;
-        ar.u32(&mut self.num_clusters.to_owned())
+        ar.put_u32(self.num_root_pages)?;
+        ar.put_i32(self.position_precision)?;
+        ar.put_i32(self.normal_precision)?;
+        ar.put_u32(self.num_input_triangles)?;
+        ar.put_u32(self.num_input_vertices)?;
+        ar.put_u16(self.num_input_meshes)?;
+        ar.put_u16(self.num_input_tex_coords)?;
+        ar.put_u32(self.num_clusters)
     }
 }
 
@@ -737,49 +737,49 @@ impl StaticMeshTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         self.strip_flags.clone().serialize(ar)?;
-        ar.u32(&mut self.cooked.to_owned())?;
-        ar.i32(&mut self.body_setup.to_owned())?;
-        ar.i32(&mut self.nav_collision.to_owned())?;
+        ar.put_u32(self.cooked)?;
+        ar.put_i32(self.body_setup)?;
+        ar.put_i32(self.nav_collision)?;
         self.lighting_guid.clone().serialize(ar)?;
-        ar.i32(&mut (self.sockets.len() as i32))?;
+        ar.put_i32(self.sockets.len() as i32)?;
         for s in &self.sockets {
-            ar.i32(&mut s.to_owned())?;
+            ar.put_i32(*s)?;
         }
-        ar.i32(&mut (self.lods.len() as i32))?;
+        ar.put_i32(self.lods.len() as i32)?;
         for l in &self.lods {
             l.write(ar)?;
         }
-        ar.u8(&mut self.num_inlined_lods.to_owned())?;
+        ar.put_u8(self.num_inlined_lods)?;
         self.nanite.write(ar)?;
 
         match &self.ray_tracing_proxy {
             Some(p) => {
-                ar.u32(&mut 1)?;
+                ar.put_u32(1)?;
                 p.strip_flags.clone().serialize(ar)?;
-                ar.u32(&mut p.using_rendering_lods.to_owned())?;
-                ar.i32(&mut (p.lods.len() as i32))?;
+                ar.put_u32(p.using_rendering_lods)?;
+                ar.put_i32(p.lods.len() as i32)?;
                 for l in &p.lods {
                     match &l.sections {
                         Some(sec) => {
-                            ar.u32(&mut 1)?;
-                            ar.i32(&mut (sec.len() as i32))?;
+                            ar.put_u32(1)?;
+                            ar.put_i32(sec.len() as i32)?;
                             for s in sec {
-                                ar.raw(&mut s.to_vec(), 40)?;
+                                ar.put_bytes(s, 40)?;
                             }
                         }
-                        None => ar.u32(&mut 0)?,
+                        None => ar.put_u32(0)?,
                     }
-                    ar.u32(&mut l.owns_ray_tracing_geometry.to_owned())?;
-                    ar.i32(&mut l.bulk_index.to_owned())?;
+                    ar.put_u32(l.owns_ray_tracing_geometry)?;
+                    ar.put_i32(l.bulk_index)?;
                     if let Some(p) = &l.payload {
                         let n = p.len();
                         ar.put_bytes(p, n)?;
                     }
                 }
             }
-            None => ar.u32(&mut 0)?,
+            None => ar.put_u32(0)?,
         }
 
         self.card_strip.clone().serialize(ar)?;
@@ -798,12 +798,12 @@ impl StaticMeshTail {
                 for c in v {
                     match c {
                         Some(c) => {
-                            ar.u32(&mut 1)?;
+                            ar.put_u32(1)?;
                             c.bounds.clone().serialize(ar)?;
-                            ar.u32(&mut c.mostly_two_sided.to_owned())?;
+                            ar.put_u32(c.mostly_two_sided)?;
                             write_vec(ar, &c.cards)?;
                         }
-                        None => ar.u32(&mut 0)?,
+                        None => ar.put_u32(0)?,
                     }
                 }
             }
@@ -823,18 +823,18 @@ impl StaticMeshTail {
                 for d in v {
                     match d {
                         Some(d) => {
-                            ar.u32(&mut 1)?;
+                            ar.put_u32(1)?;
                             d.local_space_mesh_bounds.clone().serialize(ar)?;
-                            ar.u32(&mut d.mostly_two_sided.to_owned())?;
+                            ar.put_u32(d.mostly_two_sided)?;
                             for m in &d.mips {
                                 m.clone().serialize(ar)?;
                             }
-                            ar.i32(&mut (d.always_loaded_mip.len() as i32))?;
+                            ar.put_i32(d.always_loaded_mip.len() as i32)?;
                             let n = d.always_loaded_mip.len();
                             ar.put_bytes(&d.always_loaded_mip, n)?;
-                            ar.i32(&mut d.streamable_mips_index.to_owned())?;
+                            ar.put_i32(d.streamable_mips_index)?;
                         }
-                        None => ar.u32(&mut 0)?,
+                        None => ar.put_u32(0)?,
                     }
                 }
             }
@@ -843,7 +843,7 @@ impl StaticMeshTail {
         }
 
         self.bounds.clone().serialize(ar)?;
-        ar.u32(&mut self.lods_share_static_lighting.to_owned())?;
+        ar.put_u32(self.lods_share_static_lighting)?;
         for v in &self.screen_sizes {
             v.clone().serialize(ar)?;
         }
@@ -851,7 +851,7 @@ impl StaticMeshTail {
         if self.has_speed_tree_wind != 0 {
             bail!("SpeedTree wind data is not modeled");
         }
-        ar.u32(&mut self.has_speed_tree_wind.to_owned())?;
+        ar.put_u32(self.has_speed_tree_wind)?;
         write_vec(ar, &self.materials)?;
         Ok(())
     }

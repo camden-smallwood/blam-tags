@@ -27,8 +27,8 @@ impl InlineBulkPayload {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut self.bulk_index.to_owned())?;
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_i32(self.bulk_index)?;
         if let Some(p) = &self.payload {
             let n = p.len();
             ar.put_bytes(p, n)?;
@@ -190,19 +190,19 @@ impl BodySetupTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         self.guid.clone().serialize(ar)?;
-        ar.u32(&mut u32::from(self.cooked))?;
+        ar.put_u32(u32::from(self.cooked))?;
         match (self.has_cooked_data, self.cooked) {
-            (Some(v), true) => ar.u32(&mut u32::from(v))?,
+            (Some(v), true) => ar.put_u32(u32::from(v))?,
             (None, false) if self.formats.is_empty() => return Ok(()),
             (None, false) => bail!("uncooked body setup carries cooked formats"),
             _ => bail!("cooked-data flag disagrees with the cooked flag"),
         }
-        ar.i32(&mut (self.formats.len() as i32))?;
+        ar.put_i32(self.formats.len() as i32)?;
         for f in &self.formats {
-            ar.fname(&mut f.format.clone())?;
-            ar.i32(&mut f.bulk_index.to_owned())?;
+            ar.put_fname(&f.format)?;
+            ar.put_i32(f.bulk_index)?;
             let n = f.payload.len();
             ar.put_bytes(&f.payload, n)?;
         }

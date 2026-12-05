@@ -78,12 +78,12 @@ pub(super) fn landscape_component_tail(tail: &[u8], names: &[String], input: &Ta
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
     base.write(&mut w, block)?;
-    w.i32(&mut own.num_elements.to_owned())?;
+    w.put_i32(own.num_elements)?;
     write_vec(&mut w, &own.grass_weight_offsets)?;
-    w.i32(&mut (own.height_weight_data.len() as i32))?;
+    w.put_i32(own.height_weight_data.len() as i32)?;
     let n = own.height_weight_data.len();
     w.put_bytes(&own.height_weight_data, n)?;
-    w.u32(&mut own.cooked.to_owned())?;
+    w.put_u32(own.cooked)?;
     Ok(w.into_bytes())
 }
 
@@ -104,10 +104,10 @@ pub(super) fn landscape_collision_tail(tail: &[u8], names: &[String], input: &Ta
     base.write(&mut w, block)?;
     match &own.cooked_collision_data {
         Some(d) => {
-            w.u32(&mut 1)?;
+            w.put_u32(1)?;
             d.write(&mut w)?;
         }
-        None => w.u32(&mut 0)?,
+        None => w.put_u32(0)?,
     }
     Ok(w.into_bytes())
 }
@@ -189,23 +189,23 @@ pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput
         .collect::<Result<_>>()?;
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
-    w.i32(&mut (attrs.len() as i32))?;
+    w.put_i32(attrs.len() as i32)?;
     for (name, type_id, entries, parent, name2, attribute_id, count, values) in &attrs {
-        w.fname(&mut name.clone())?;
-        w.i32(&mut type_id.to_owned())?;
+        w.put_fname(&name)?;
+        w.put_i32(*type_id)?;
         write_vec(&mut w, entries)?;
-        w.i32(&mut parent.to_owned())?;
-        w.fname(&mut name2.clone())?;
-        w.i32(&mut attribute_id.to_owned())?;
-        w.i32(&mut (*count as i32))?;
+        w.put_i32(*parent)?;
+        w.put_fname(&name2)?;
+        w.put_i32(*attribute_id)?;
+        w.put_i32(*count as i32)?;
         for v in values {
             let n = v.len();
             w.put_bytes(v, n)?;
         }
     }
-    w.i32(&mut (parent_keys.len() as i32))?;
+    w.put_i32(parent_keys.len() as i32)?;
     for k in &parent_keys {
-        w.u64(&mut (*k as u64))?;
+        w.put_u64(*k as u64)?;
     }
     Ok(w.into_bytes())
 }
@@ -246,7 +246,7 @@ pub(super) fn data_table_tail(tail: &[u8], names: &[String], input: &TailInput) 
     }
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
-    w.i32(&mut (rows.len() as i32))?;
+    w.put_i32(rows.len() as i32)?;
     // The rows were read here and are not needed afterwards, so
     // they are moved into the writer rather than cloned per row.
     let row_type = super::super::usmap::PropertyType::Struct(row_struct);
@@ -297,18 +297,18 @@ pub(super) fn string_table_tail(tail: &[u8], names: &[String], input: &TailInput
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
     w.fstring(&mut namespace)?;
-    w.i32(&mut (entries.len() as i32))?;
+    w.put_i32(entries.len() as i32)?;
     for (k, v) in &entries {
-        w.fstring(&mut k.clone())?;
-        w.fstring(&mut v.clone())?;
+        w.put_fstring(&k)?;
+        w.put_fstring(&v)?;
     }
-    w.i32(&mut (meta.len() as i32))?;
+    w.put_i32(meta.len() as i32)?;
     for (k, vals) in &meta {
-        w.fstring(&mut k.clone())?;
-        w.i32(&mut (vals.len() as i32))?;
+        w.put_fstring(&k)?;
+        w.put_i32(vals.len() as i32)?;
         for (id, v) in vals {
-            w.fname(&mut id.clone())?;
-            w.fstring(&mut v.clone())?;
+            w.put_fname(&id)?;
+            w.put_fstring(&v)?;
         }
     }
     Ok(w.into_bytes())
@@ -355,7 +355,7 @@ pub(super) fn user_defined_struct_tail(tail: &[u8], names: &[String], input: &Ta
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
     base.write(&mut w)?;
-    w.u32(&mut script_struct_flag.to_owned())?;
+    w.put_u32(script_struct_flag)?;
     if let Some((blk, fields)) = &defaults {
         write_block(&mut w, blk, &schema_of(fields), ctx.usmap)?;
     }
@@ -378,8 +378,8 @@ pub(super) fn recast_nav_mesh_tail(tail: &[u8], names: &[String], input: &TailIn
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
     actor.write(&mut w)?;
-    w.u32(&mut version.to_owned())?;
-    w.u32(&mut ((data.len() + 4) as u32))?;
+    w.put_u32(version)?;
+    w.put_u32((data.len() + 4) as u32)?;
     let n = data.len();
     w.put_bytes(&data, n)?;
     Ok(w.into_bytes())
@@ -407,14 +407,14 @@ pub(super) fn pcg_landscape_cache_tail(tail: &[u8], names: &[String], input: &Ta
     }
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
-    w.i32(&mut (entries.len() as i32))?;
+    w.put_i32(entries.len() as i32)?;
     for (key, half, stride, layers, bulk) in &entries {
         w.put_bytes(key, 24)?;
         w.put_bytes(half, 24)?;
-        w.i32(&mut stride.to_owned())?;
-        w.i32(&mut (layers.len() as i32))?;
+        w.put_i32(*stride)?;
+        w.put_i32(layers.len() as i32)?;
         for n in layers {
-            w.fname(&mut n.clone())?;
+            w.put_fname(&n)?;
         }
         bulk.write(&mut w)?;
     }
@@ -444,12 +444,12 @@ pub(super) fn instanced_foliage_actor_tail(tail: &[u8], names: &[String], input:
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
     actor.write(&mut w)?;
-    w.i32(&mut (infos.len() as i32))?;
+    w.put_i32(infos.len() as i32)?;
     for (ty, impl_type, component) in &infos {
-        w.i32(&mut ty.to_owned())?;
-        w.u8(&mut impl_type.to_owned())?;
+        w.put_i32(*ty)?;
+        w.put_u8(*impl_type)?;
         if let Some(c) = component {
-            w.i32(&mut c.to_owned())?;
+            w.put_i32(*c)?;
         }
     }
     Ok(w.into_bytes())
@@ -486,19 +486,19 @@ pub(super) fn compute_graph_tail(tail: &[u8], names: &[String], input: &TailInpu
     }
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
-    w.i32(&mut (kernels.len() as i32))?;
+    w.put_i32(kernels.len() as i32)?;
     for res in &kernels {
-        w.i32(&mut (res.len() as i32))?;
+        w.put_i32(res.len() as i32)?;
         for (cooked, map) in res {
-            w.u32(&mut u32::from(*cooked))?;
+            w.put_u32(u32::from(*cooked))?;
             // The cooked flag decides whether a map slot follows,
             // so a model that disagrees with it is refused.
             match (*cooked, map) {
                 (true, Some(Some(m))) => {
-                    w.u32(&mut 1)?;
+                    w.put_u32(1)?;
                     m.write(&mut w)?;
                 }
-                (true, Some(None)) => w.u32(&mut 0)?,
+                (true, Some(None)) => w.put_u32(0)?,
                 (false, None) => {}
                 _ => bail!("a compute kernel resource's shader map disagrees with its cooked flag"),
             }
@@ -526,7 +526,7 @@ pub(super) fn script_struct_tail(tail: &[u8], names: &[String], input: &TailInpu
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
     base.write(&mut w)?;
-    w.u32(&mut flag.to_owned())?;
+    w.put_u32(flag)?;
     Ok(w.into_bytes())
 }
 
@@ -550,7 +550,7 @@ pub(super) fn control_rig_class_tail(tail: &[u8], names: &[String], input: &Tail
     bp.write(&mut w)?;
     let n = rigvm.len();
     w.put_bytes(&rigvm, n)?;
-    w.i32(&mut public_functions.to_owned())?;
+    w.put_i32(public_functions)?;
     Ok(w.into_bytes())
 }
 
@@ -579,13 +579,13 @@ pub(super) fn rigvm_memory_storage_class_tail(tail: &[u8], names: &[String], inp
     let mut w = Writer::with_resolver(ctx.resolver);
     base.write(&mut w)?;
     cls.write(&mut w)?;
-    w.i32(&mut (paths.len() as i32))?;
+    w.put_i32(paths.len() as i32)?;
     for (idx, head, seg) in &paths {
-        w.i32(&mut idx.to_owned())?;
-        w.fstring(&mut head.clone())?;
-        w.fstring(&mut seg.clone())?;
+        w.put_i32(*idx)?;
+        w.put_fstring(&head)?;
+        w.put_fstring(&seg)?;
     }
-    w.u8(&mut memory_type.to_owned())?;
+    w.put_u8(memory_type)?;
     Ok(w.into_bytes())
 }
 
@@ -623,7 +623,7 @@ pub(super) fn niagara_system_tail(tail: &[u8], names: &[String], input: &TailInp
     }
     consumed_all(&r, tail)?;
     let mut w = Writer::with_resolver(ctx.resolver);
-    w.i32(&mut (compiled.len() as i32))?;
+    w.put_i32(compiled.len() as i32)?;
     let flat = flattened_schema("NiagaraEmitterCompiledData", ctx.usmap)?;
     for b in &compiled {
         write_block(&mut w, b, &flat, ctx.usmap)?;

@@ -57,17 +57,17 @@ impl StaticMeshComponentTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut (self.lod_data.len() as i32))?;
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_i32(self.lod_data.len() as i32)?;
         for lod in &self.lod_data {
             write_lod_info(ar, lod)?;
         }
         match self.mesh_paint_texture {
             Some(v) => {
-                ar.u32(&mut 1)?;
-                ar.i32(&mut v.to_owned())
+                ar.put_u32(1)?;
+                ar.put_i32(v)
             }
-            None => ar.u32(&mut 0),
+            None => ar.put_u32(0),
         }
     }
 }
@@ -111,11 +111,11 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
     })
 }
 
-fn write_lod_info(ar: &mut impl Ar, lod: &StaticMeshComponentLodInfo) -> Result<()> {
-    ar.u8(&mut lod.global_strip.to_owned())?;
-    ar.u8(&mut lod.class_strip.to_owned())?;
+fn write_lod_info(ar: &mut impl Put, lod: &StaticMeshComponentLodInfo) -> Result<()> {
+    ar.put_u8(lod.global_strip)?;
+    ar.put_u8(lod.class_strip)?;
     match (&lod.map_build_data, lod.global_strip & 2 == 0) {
-        (Some(id), true) => ar.raw(&mut id.to_vec(), 32)?,
+        (Some(id), true) => ar.put_bytes(id, 32)?,
         (None, false) => {}
         // The strip flags decide whether these bytes exist, so a model that
         // disagrees with its own flags would write a different length than it
@@ -125,13 +125,13 @@ fn write_lod_info(ar: &mut impl Ar, lod: &StaticMeshComponentLodInfo) -> Result<
     match (&lod.vertex_colors, lod.class_strip & 1 != 0) {
         (None, true) => {}
         (Some(v), false) => match v {
-            None => ar.u8(&mut 0)?,
+            None => ar.put_u8(0)?,
             Some(cb) => {
-                ar.u8(&mut 1)?;
-                ar.u8(&mut cb.global_strip.to_owned())?;
-                ar.u8(&mut cb.class_strip.to_owned())?;
-                ar.i32(&mut cb.stride.to_owned())?;
-                ar.i32(&mut cb.num_vertices.to_owned())?;
+                ar.put_u8(1)?;
+                ar.put_u8(cb.global_strip)?;
+                ar.put_u8(cb.class_strip)?;
+                ar.put_i32(cb.stride)?;
+                ar.put_i32(cb.num_vertices)?;
                 match (&cb.colors, cb.num_vertices > 0 && cb.global_strip & 2 == 0) {
                     (Some(a), true) => a.write(ar)?,
                     (None, false) => {}
@@ -226,7 +226,7 @@ impl SceneComponentChainTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar, block: &PropertyBlock) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put, block: &PropertyBlock) -> Result<()> {
         write_vec(ar, &self.actor_component.ucs_modified_properties)?;
         // The property block decides whether these bytes exist, so a model that
         // disagrees with it would change the tail's length.
@@ -236,10 +236,10 @@ impl SceneComponentChainTail {
         ) {
             (Some(b), true) => match b {
                 Some(bounds) => {
-                    ar.u32(&mut 1)?;
-                    ar.raw(&mut bounds.to_vec(), 56)?;
+                    ar.put_u32(1)?;
+                    ar.put_bytes(bounds, 56)?;
                 }
-                None => ar.u32(&mut 0)?,
+                None => ar.put_u32(0)?,
             },
             (None, false) => {}
             _ => bail!("scene component bounds disagree with the property block"),
@@ -258,7 +258,7 @@ impl StaticMeshComponentChainTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar, block: &PropertyBlock) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put, block: &PropertyBlock) -> Result<()> {
         write_vec(ar, &self.actor_component.ucs_modified_properties)?;
 
         // The property block decides whether these bytes exist at all, so a
@@ -269,10 +269,10 @@ impl StaticMeshComponentChainTail {
         ) {
             (Some(b), true) => match b {
                 Some(bounds) => {
-                    ar.u32(&mut 1)?;
-                    ar.raw(&mut bounds.to_vec(), 56)?;
+                    ar.put_u32(1)?;
+                    ar.put_bytes(bounds, 56)?;
                 }
-                None => ar.u32(&mut 0)?,
+                None => ar.put_u32(0)?,
             },
             (None, false) => {}
             _ => bail!("scene component bounds disagree with the property block"),
@@ -338,26 +338,26 @@ impl InstancedStaticMeshComponentTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.u32(&mut u32::from(self.cooked))?;
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_u32(u32::from(self.cooked))?;
         match &self.instances {
             Some(b) => {
-                ar.u32(&mut 1)?;
+                ar.put_u32(1)?;
                 b.transforms.write(ar, write_matrix)?;
                 b.custom_data.write(ar, |v| v.to_le_bytes().to_vec())?;
             }
-            None => ar.u32(&mut 0)?,
+            None => ar.put_u32(0)?,
         }
         // `cooked` decides whether the render flag exists at all, so a model
         // that disagrees with itself would write a different length.
         match (&self.render, self.cooked) {
             (Some(r), true) => match r {
                 Some((a, b)) => {
-                    ar.u32(&mut 1)?;
+                    ar.put_u32(1)?;
                     a.write(ar)?;
                     b.write(ar)?;
                 }
-                None => ar.u32(&mut 0)?,
+                None => ar.put_u32(0)?,
             },
             (None, false) => {}
             _ => bail!("render buffer presence disagrees with the cooked flag"),
@@ -465,7 +465,7 @@ impl InstancedStaticMeshComponentChainTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar, block: &PropertyBlock) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put, block: &PropertyBlock) -> Result<()> {
         StaticMeshComponentChainTail {
             actor_component: self.actor_component.clone(),
             scene_component: self.scene_component.clone(),
@@ -537,16 +537,16 @@ impl ModelComponentTail {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut self.model.to_owned())?;
-        ar.i32(&mut (self.elements.len() as i32))?;
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_i32(self.model)?;
+        ar.put_i32(self.elements.len() as i32)?;
         for e in &self.elements {
             e.map_build_data_id.clone().serialize(ar)?;
-            ar.i32(&mut e.component.to_owned())?;
-            ar.i32(&mut e.material.to_owned())?;
+            ar.put_i32(e.component)?;
+            ar.put_i32(e.material)?;
             write_u16_array(ar, &e.nodes)?;
         }
-        ar.u32(&mut self.component_index.to_owned())?;
+        ar.put_u32(self.component_index)?;
         write_u16_array(ar, &self.nodes)
     }
 }
@@ -578,13 +578,13 @@ impl ActorTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         match &self.name {
             Some(s) => {
-                ar.u32(&mut 1)?;
-                ar.fstring(&mut s.clone())?;
+                ar.put_u32(1)?;
+                ar.put_fstring(&s)?;
             }
-            None => ar.u32(&mut 0)?,
+            None => ar.put_u32(0)?,
         }
         self.actor_guid.clone().serialize(ar)?;
         self.actor_instance_guid.clone().serialize(ar)

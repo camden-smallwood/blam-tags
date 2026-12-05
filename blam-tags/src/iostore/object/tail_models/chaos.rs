@@ -48,15 +48,15 @@ impl ChaosPtr {
         })
     }
 
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    fn write(&self, ar: &mut impl Put) -> Result<()> {
         if !self.present {
-            return ar.u32(&mut 0);
+            return ar.put_u32(0);
         }
-        ar.u32(&mut 1)?;
+        ar.put_u32(1)?;
         let Some(tag) = self.tag else {
             bail!("a present Chaos pointer has no tag")
         };
-        ar.i32(&mut tag.to_owned())?;
+        ar.put_i32(tag)?;
         if let Some(p) = &self.payload {
             let n = p.len();
             ar.put_bytes(p, n)?;
@@ -319,30 +319,30 @@ impl ManagedArrayCollection {
         })
     }
 
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut self.version.to_owned())?;
-        ar.i32(&mut (self.groups.len() as i32))?;
+    fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_i32(self.version)?;
+        ar.put_i32(self.groups.len() as i32)?;
         for (name, version, size) in &self.groups {
-            ar.fname(&mut name.clone())?;
-            ar.i32(&mut version.to_owned())?;
-            ar.i32(&mut size.to_owned())?;
+            ar.put_fname(&name)?;
+            ar.put_i32(*version)?;
+            ar.put_i32(*size)?;
         }
-        ar.i32(&mut (self.attributes.len() as i32))?;
+        ar.put_i32(self.attributes.len() as i32)?;
         for a in &self.attributes {
-            ar.fname(&mut a.name.clone())?;
-            ar.fname(&mut a.group.clone())?;
-            ar.i32(&mut a.value_type_version.to_owned())?;
-            ar.i32(&mut a.type_id.to_owned())?;
-            ar.fname(&mut a.group_index_dependency.clone())?;
-            ar.u32(&mut a.persistent.to_owned())?;
-            ar.i32(&mut a.array_version.to_owned())?;
+            ar.put_fname(&a.name)?;
+            ar.put_fname(&a.group)?;
+            ar.put_i32(a.value_type_version)?;
+            ar.put_i32(a.type_id)?;
+            ar.put_fname(&a.group_index_dependency)?;
+            ar.put_u32(a.persistent)?;
+            ar.put_i32(a.array_version)?;
             match &a.values {
                 ManagedArrayValues::Vector {
                     element_size,
                     items,
                 } => {
                     check_managed_width(*element_size, items.len(), Vector3f::SIZE)?;
-                    ar.i32(&mut element_size.to_owned())?;
+                    ar.put_i32(*element_size)?;
                     write_run_counted(ar, items)?;
                 }
                 ManagedArrayValues::IntVector {
@@ -350,7 +350,7 @@ impl ManagedArrayCollection {
                     items,
                 } => {
                     check_managed_width(*element_size, items.len(), Int32Vector::SIZE)?;
-                    ar.i32(&mut element_size.to_owned())?;
+                    ar.put_i32(*element_size)?;
                     write_run_counted(ar, items)?;
                 }
                 ManagedArrayValues::Vector2D {
@@ -358,7 +358,7 @@ impl ManagedArrayCollection {
                     items,
                 } => {
                     check_managed_width(*element_size, items.len(), Vector2f::SIZE)?;
-                    ar.i32(&mut element_size.to_owned())?;
+                    ar.put_i32(*element_size)?;
                     write_run_counted(ar, items)?;
                 }
                 ManagedArrayValues::Int32 {
@@ -366,7 +366,7 @@ impl ManagedArrayCollection {
                     items,
                 } => {
                     check_managed_width(*element_size, items.len(), 4)?;
-                    ar.i32(&mut element_size.to_owned())?;
+                    ar.put_i32(*element_size)?;
                     write_i32_array(ar, items)?;
                 }
                 ManagedArrayValues::Bool {
@@ -374,7 +374,7 @@ impl ManagedArrayCollection {
                     items,
                 } => {
                     check_managed_width(*element_size, items.len(), 1)?;
-                    ar.i32(&mut element_size.to_owned())?;
+                    ar.put_i32(*element_size)?;
                     write_byte_array(ar, items)?;
                 }
                 ManagedArrayValues::Float {
@@ -382,16 +382,16 @@ impl ManagedArrayCollection {
                     items,
                 } => {
                     check_managed_width(*element_size, items.len(), 4)?;
-                    ar.i32(&mut element_size.to_owned())?;
-                    ar.i32(&mut (items.len() as i32))?;
+                    ar.put_i32(*element_size)?;
+                    ar.put_i32(items.len() as i32)?;
                     for v in items {
-                        ar.f32(&mut v.to_owned())?;
+                        ar.put_f32(*v)?;
                     }
                 }
                 ManagedArrayValues::Strings(v) => {
-                    ar.i32(&mut (v.len() as i32))?;
+                    ar.put_i32(v.len() as i32)?;
                     for x in v {
-                        ar.fstring(&mut x.clone())?;
+                        ar.put_fstring(&x)?;
                     }
                 }
                 ManagedArrayValues::LinearColor(v) => write_vec(ar, v)?,
@@ -403,19 +403,19 @@ impl ManagedArrayCollection {
                     } else {
                         Transform::SIZE_FLOAT
                     };
-                    ar.i32(&mut (items.len() as i32))?;
+                    ar.put_i32(items.len() as i32)?;
                     for t in items {
                         t.clone().serialize(ar, width)?;
                     }
                 }
                 ManagedArrayValues::IntArray(arrays) => {
-                    ar.i32(&mut (arrays.len() as i32))?;
+                    ar.put_i32(arrays.len() as i32)?;
                     for inner in arrays {
                         write_i32_array(ar, inner)?;
                     }
                 }
                 ManagedArrayValues::ChaosPointers(v) => {
-                    ar.i32(&mut (v.len() as i32))?;
+                    ar.put_i32(v.len() as i32)?;
                     for p in v {
                         p.write(ar)?;
                     }
@@ -567,28 +567,28 @@ impl GeometryCollectionTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.u32(&mut self.is_cooked_or_cooking.to_owned())?;
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_u32(self.is_cooked_or_cooking)?;
         self.collection.write(ar)?;
-        ar.u32(&mut u32::from(self.cooked))?;
+        ar.put_u32(u32::from(self.cooked))?;
         if !self.cooked {
             if self.mesh.is_some() || self.nanite.is_some() {
                 bail!("render data present on an uncooked geometry collection");
             }
             return Ok(());
         }
-        ar.u32(&mut u32::from(self.mesh.is_some()))?;
-        ar.u32(&mut u32::from(self.nanite.is_some()))?;
+        ar.put_u32(u32::from(self.mesh.is_some()))?;
+        ar.put_u32(u32::from(self.nanite.is_some()))?;
         if let Some(m) = &self.mesh {
             m.index_buffer.write(ar)?;
-            ar.i32(&mut m.position_stride.to_owned())?;
-            ar.i32(&mut m.position_num_vertices.to_owned())?;
+            ar.put_i32(m.position_stride)?;
+            ar.put_i32(m.position_num_vertices)?;
             m.positions.write(ar)?;
             m.vertex_strip.clone().serialize(ar)?;
-            ar.i32(&mut m.num_tex_coords.to_owned())?;
-            ar.i32(&mut m.vertex_num_vertices.to_owned())?;
-            ar.u32(&mut m.use_full_precision_uvs.to_owned())?;
-            ar.u32(&mut m.use_high_precision_tangent_basis.to_owned())?;
+            ar.put_i32(m.num_tex_coords)?;
+            ar.put_i32(m.vertex_num_vertices)?;
+            ar.put_u32(m.use_full_precision_uvs)?;
+            ar.put_u32(m.use_high_precision_tangent_basis)?;
             match (&m.tangents_and_uvs, m.vertex_strip.global & 2 == 0) {
                 (Some((t, u)), true) => {
                     t.write(ar)?;
@@ -598,8 +598,8 @@ impl GeometryCollectionTail {
                 _ => bail!("tangent/UV presence disagrees with the vertex strip flags"),
             }
             m.color_strip.clone().serialize(ar)?;
-            ar.i32(&mut m.color_stride.to_owned())?;
-            ar.i32(&mut m.color_num_vertices.to_owned())?;
+            ar.put_i32(m.color_stride)?;
+            ar.put_i32(m.color_num_vertices)?;
             match (
                 &m.colors,
                 m.color_strip.global & 2 == 0 && m.color_num_vertices > 0,
@@ -608,10 +608,10 @@ impl GeometryCollectionTail {
                 (None, false) => {}
                 _ => bail!("colour presence disagrees with the colour buffer's flags"),
             }
-            ar.i32(&mut m.bone_map_num_vertices.to_owned())?;
+            ar.put_i32(m.bone_map_num_vertices)?;
             m.bone_map.write(ar)?;
-            ar.i32(&mut m.description_num_vertices.to_owned())?;
-            ar.i32(&mut m.description_num_triangles.to_owned())?;
+            ar.put_i32(m.description_num_vertices)?;
+            ar.put_i32(m.description_num_triangles)?;
             m.pre_skinned_bounds.clone().serialize(ar)?;
             for s in &m.sections {
                 write_vec(ar, s)?;

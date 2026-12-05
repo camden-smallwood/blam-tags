@@ -243,7 +243,7 @@ pub(super) fn read_pieces(
 /// Write a piece sequence back. Errors rather than guessing if a value does not
 /// match the piece it was decoded from.
 pub(super) fn write_pieces(
-    ar: &mut impl Ar,
+    ar: &mut impl Put,
     values: &[TailValue],
     pieces: &[TailPiece],
     block: &PropertyBlock,
@@ -263,10 +263,10 @@ pub(super) fn write_pieces(
                 match (b, scene_component_writes_bounds(block)) {
                     (Some(b), true) => match b {
                         Some(bounds) => {
-                            ar.u32(&mut 1)?;
-                            ar.raw(&mut bounds.to_vec(), 56)?;
+                            ar.put_u32(1)?;
+                            ar.put_bytes(bounds, 56)?;
                         }
-                        None => ar.u32(&mut 0)?,
+                        None => ar.put_u32(0)?,
                     },
                     (None, false) => {}
                     _ => bail!("scene component bounds disagree with the property block"),
@@ -274,10 +274,10 @@ pub(super) fn write_pieces(
             }
             (TailValue::OptStr(s), TailPiece::OptStr) => match s {
                 Some(s) => {
-                    ar.u32(&mut 1)?;
-                    ar.fstring(&mut s.clone())?;
+                    ar.put_u32(1)?;
+                    ar.put_fstring(&s)?;
                 }
-                None => ar.u32(&mut 0)?,
+                None => ar.put_u32(0)?,
             },
             (TailValue::Bytes(b), TailPiece::Bytes(n)) => {
                 if b.len() != n {
@@ -286,45 +286,45 @@ pub(super) fn write_pieces(
                 ar.put_bytes(b, n)?;
             }
             (TailValue::Guid(g), TailPiece::Guid) => g.clone().serialize(ar)?,
-            (TailValue::I32(x), TailPiece::I32) => ar.i32(&mut x.to_owned())?,
-            (TailValue::U32(x), TailPiece::U32) => ar.u32(&mut x.to_owned())?,
-            (TailValue::U8(x), TailPiece::U8) => ar.u8(&mut x.to_owned())?,
+            (TailValue::I32(x), TailPiece::I32) => ar.put_i32(*x)?,
+            (TailValue::U32(x), TailPiece::U32) => ar.put_u32(*x)?,
+            (TailValue::U8(x), TailPiece::U8) => ar.put_u8(*x)?,
             (TailValue::Struct(b), TailPiece::Struct(name)) => {
                 let flat = flattened_schema(name, ctx.usmap)?;
                 write_block(ar, b, &flat, ctx.usmap)?;
             }
             (TailValue::ObjectArray(v), TailPiece::ObjectArray) => write_i32_array(ar, v)?,
             (TailValue::EnumNameArray(v), TailPiece::EnumNameArray) => {
-                ar.i32(&mut (v.len() as i32))?;
+                ar.put_i32(v.len() as i32)?;
                 for (n, value) in v {
-                    ar.fname(&mut n.clone())?;
-                    ar.u64(&mut (*value as u64))?;
+                    ar.put_fname(&n)?;
+                    ar.put_u64(*value as u64)?;
                 }
             }
             (TailValue::CollisionDisableArray(v), TailPiece::CollisionDisableArray) => {
-                ar.i32(&mut (v.len() as i32))?;
+                ar.put_i32(v.len() as i32)?;
                 for (a1, b1, c1) in v {
-                    ar.i32(&mut a1.to_owned())?;
-                    ar.i32(&mut b1.to_owned())?;
-                    ar.u32(&mut c1.to_owned())?;
+                    ar.put_i32(*a1)?;
+                    ar.put_i32(*b1)?;
+                    ar.put_u32(*c1)?;
                 }
             }
             (TailValue::Vector2fArray(v), TailPiece::Vector2fArray) => write_vec(ar, v)?,
             (TailValue::OptI32(x), TailPiece::OptI32) => match x {
                 Some(v) => {
-                    ar.u32(&mut 1)?;
-                    ar.i32(&mut v.to_owned())?;
+                    ar.put_u32(1)?;
+                    ar.put_i32(*v)?;
                 }
-                None => ar.u32(&mut 0)?,
+                None => ar.put_u32(0)?,
             },
             (TailValue::U16PairMap(v), TailPiece::U16PairMap) => {
-                ar.i32(&mut i32::try_from(v.len())?)?;
+                ar.put_i32(i32::try_from(v.len())?)?;
                 for (key, value) in v {
-                    ar.u16(&mut key.to_owned())?;
-                    ar.u16(&mut value.to_owned())?;
+                    ar.put_u16(*key)?;
+                    ar.put_u16(*value)?;
                 }
             }
-            (TailValue::Name(name), TailPiece::Name) => ar.fname(&mut name.clone())?,
+            (TailValue::Name(name), TailPiece::Name) => ar.put_fname(&name)?,
             (v, p) => bail!("tail value {v:?} does not match piece {p:?}"),
         }
     }

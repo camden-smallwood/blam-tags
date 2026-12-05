@@ -10,7 +10,7 @@ use crate::io::limits::Depth;
 use anyhow::{bail, Context, Result};
 use std::sync::Arc;
 
-use super::archive::{trace_enabled, Ar, Reader};
+use super::archive::{trace_enabled, Put, Reader};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
 use super::value::{BlockLayout, FName, PropValue, PropertyBlock, PropertyEntry, SchemaSlot};
 use super::native_bool::{bool_is_known, is_native_bool};
@@ -195,7 +195,7 @@ pub(super) fn write_header_inner(header: &Header, schema_len: usize) -> Vec<u8> 
 /// not name its own class: the caller reaches a nested one *through* the
 /// property whose type named it.
 pub(super) fn write_block(
-    ar: &mut impl Ar,
+    ar: &mut impl Put,
     block: &PropertyBlock,
     flat: &[(&UsmapProperty, u8, &str)],
     usmap: &Usmap,

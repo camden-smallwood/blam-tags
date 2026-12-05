@@ -97,7 +97,7 @@
 
 use anyhow::{Context, Result, bail};
 
-use super::archive::{Ar, Reader, Writer};
+use super::archive::{Ar, Put, Reader, Writer};
 use super::block::{flattened_schema, read_struct, write_block};
 use super::common::{bulk_entry, read_bulk_array};
 pub use super::common::{BulkArray, WeightedRandomSampler};
