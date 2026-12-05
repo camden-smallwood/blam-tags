@@ -353,9 +353,8 @@ impl PakArchive {
     }
 
     /// Read and decompress one file. `path` may be either the mounted path or
-    /// the container-relative one. The read is positional, so one archive can
-    /// serve several readers at once.
-    pub fn read(&self, path: &str) -> Result<Vec<u8>> {
+    /// the container-relative one.
+    pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
         let entry = {
             let f = self.lookup(path)?;
             decode_entry(&self.encoded, f.encoded_at)?
@@ -370,8 +369,9 @@ impl PakArchive {
         if data_at.checked_add(entry.size).is_none_or(|end| end > file_len) {
             return Err(IoStoreError::Truncated("pak entry past end of file"));
         }
+        self.file.seek(SeekFrom::Start(data_at))?;
         let mut raw = vec![0u8; entry.size as usize];
-        read_exact_at(&self.file, &mut raw, data_at)?;
+        self.file.read_exact(&mut raw)?;
 
         if entry.method == 0 {
             return Ok(raw);
@@ -379,8 +379,9 @@ impl PakArchive {
         let method = self
             .methods
             .get((entry.method as usize).wrapping_sub(1))
-            .ok_or(IoStoreError::Truncated("compression method index out of range"))?;
-        decode_blocks(&*self.codec, method, &raw, &entry)
+            .ok_or(IoStoreError::Truncated("compression method index out of range"))?
+            .clone();
+        decode_blocks(&*self.codec, &method, &raw, &entry)
     }
 }
 
@@ -389,37 +390,6 @@ impl PakArchive {
 /// The decoded size is the index's word and is not bounded by the payload, so
 /// buffers are reserved fallibly: a corrupt size is an error rather than an
 /// allocation failure that aborts. The blocks must produce exactly that size.
-/// Fill `buf` from `file` at `offset` without moving a shared cursor, so
-/// readers holding the same `&File` don't race.
-#[cfg(unix)]
-fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
-}
-
-/// Fill `buf` from `file` at `offset` without moving a shared cursor, so
-/// readers holding the same `&File` don't race.
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match file.seek_read(buf, offset) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "failed to fill whole buffer",
-                ));
-            }
-            Ok(n) => {
-                buf = &mut buf[n..];
-                offset += n as u64;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 fn decode_blocks(codec: &dyn OodleCodec, method: &str, raw: &[u8], entry: &PakEntry) -> Result<Vec<u8>> {
     // Single-block entries encode no block size; the block covers the whole
     // payload, so the uncompressed length is the output size.
@@ -557,13 +527,14 @@ impl PakSet {
 
     /// Read a file by mounted path (case-insensitive) from the container that
     /// wins it.
-    pub fn read(&self, mounted_path: &str) -> Result<Vec<u8>> {
+    pub fn read(&mut self, mounted_path: &str) -> Result<Vec<u8>> {
         let (i, cooked) = self
             .owner
             .get(&pak_set_key(mounted_path))
+            .cloned()
             .ok_or_else(|| IoStoreError::NotFound(mounted_path.to_string()))?;
         self.paks
-            .get(*i)
+            .get_mut(i)
             .ok_or_else(|| IoStoreError::NotFound(mounted_path.to_string()))?
             .read(&cooked)
     }

@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 
@@ -344,7 +345,7 @@ pub struct World {
     by_hash: HashMap<u64, String>,
     usmap: Usmap,
     diagnostics: Vec<WorldDiagnostic>,
-    pak_archives: Vec<PakArchive>,
+    pak_archives: Vec<Mutex<PakArchive>>,
     pak_containers: Vec<PakContainer>,
     pak_files: Vec<PakFileRecord>,
     by_pak_file: HashMap<String, usize>,
@@ -533,7 +534,7 @@ impl World {
                         read_order: read_order as u32,
                         file_count: archive.files().len(),
                     });
-                    pak_archives.push(archive);
+                    pak_archives.push(Mutex::new(archive));
                 }
                 Err(error) => diagnostics.push(WorldDiagnostic {
                     path,
@@ -622,6 +623,8 @@ impl World {
             .get(provider.container)
             .with_context(|| format!("legacy pak {} is not mounted", provider.container))?;
         archive
+            .lock()
+            .map_err(|_| anyhow::anyhow!("legacy pak lock is poisoned"))?
             .read(&provider.mounted_path)
             .map_err(anyhow::Error::from)
             .with_context(|| format!("read {}", provider.mounted_path))
