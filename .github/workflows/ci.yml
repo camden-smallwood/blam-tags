@@ -14,16 +14,15 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
-  # Report-only for now: the workspace has existing clippy warnings that have
-  # not been triaged. The job shows them on every run without failing it; turn
-  # `continue-on-error` off once the count reaches zero.
+  # Enforced: the workspace is at zero clippy warnings, and any new warning
+  # fails the job. Linted with and without every feature, so code gated on a
+  # feature is linted too.
   #
   # Only Linux is linted. The engine has no platform-gated code today; once it
   # does, add that platform's runner here so its code is linted too.
   clippy:
-    name: clippy (report only)
+    name: clippy
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,7 +40,10 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   rust:
     name: rust (${{ matrix.os }})
