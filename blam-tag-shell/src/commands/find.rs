@@ -15,7 +15,6 @@ use regex::Regex;
 use serde_json::json;
 
 use crate::context::CliContext;
-use crate::format::format_value;
 use crate::walk::{walk, FieldVisitor};
 
 /// Filters threaded into [`run`] from the `find` subcommand's clap
@@ -155,7 +154,7 @@ impl<'a> FieldVisitor for FindVisitor<'a> {
         if is_blob(&value) {
             return;
         }
-        let formatted = format_value(self.ctx, &value, false);
+        let formatted = self.ctx.format_value(&value, false);
         let matched = match self.value_re {
             Some(re) => re.is_match(&formatted),
             None => formatted.contains(self.query),

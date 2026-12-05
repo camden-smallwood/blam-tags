@@ -12,7 +12,6 @@ use blam_tags::{TagArray, TagBlock, TagField, TagResource, TagResourceKind, TagS
 use serde_json::{json, Value};
 
 use crate::context::CliContext;
-use crate::format::{format_value, value_to_json};
 use crate::walk::{walk, FieldVisitor, VisitControl};
 
 /// Name / value filtering options accepted by the `inspect` subcommand.
@@ -188,7 +187,7 @@ impl<'a> InspectText<'a> {
             _ => return false,
         };
         let value = only.value().unwrap();
-        let formatted = format_value(self.ctx, &value, false);
+        let formatted = self.ctx.format_value(&value, false);
         let name = only.name();
         println!("{}[{index}] {name}: {type_name} = {formatted}",
             self.indent(depth),
@@ -264,7 +263,7 @@ impl<'a> FieldVisitor for InspectText<'a> {
         let indent = if self.filters.is_active() { String::new() } else { self.indent(depth) };
         match field.value() {
             Some(value) => {
-                let formatted = format_value(self.ctx, &value, false);
+                let formatted = self.ctx.format_value(&value, false);
                 if !self.filters.is_active() || self.filters.leaf_matches(name, Some(&formatted)) {
                     println!("{indent}{}: {type_name} = {formatted}", self.leaf_label(path, name));
                 }
@@ -414,11 +413,11 @@ fn field_to_json(ctx: &CliContext, field: TagField<'_>, filters: &InspectFilters
             obj.insert("fields".into(), struct_to_json(ctx, header, filters, show_all, full));
         }
     } else if let Some(value) = field.value() {
-        let formatted = format_value(ctx, &value, false);
+        let formatted = ctx.format_value(&value, false);
         if filters.is_active() && !filters.leaf_matches(name, Some(&formatted)) {
             return None;
         }
-        obj.insert("value".into(), value_to_json(ctx, &value));
+        obj.insert("value".into(), ctx.value_to_json(&value));
     } else if filters.is_active() && !filters.leaf_matches(name, None) {
         return None;
     }

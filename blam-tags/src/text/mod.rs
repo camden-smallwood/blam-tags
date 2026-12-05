@@ -8,6 +8,7 @@
 //! - [`TagNameIndex`]: group tag ↔ group name, loaded from `_meta.json`.
 //! - [`format_value`]: one value as one line, shaped by [`FormatOptions`].
 //! - [`value_to_json`]: one value as JSON, references spelled the same way.
+//! - [`parse_value`]: typed text back into the value a field stores.
 //!
 //! The options carry what the two front ends disagree on: how an angle is
 //! shown, and what an unset reference reads as.
@@ -22,6 +23,10 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::{format_group_tag, parse_group_tag, StringIdData, TagFieldData, TagReferenceData};
+
+mod parse;
+
+pub use parse::{parse_tag_reference, parse_tag_value, parse_value, ParseError};
 
 /// The `definitions/` folder of Halo 5 Guardians. Halo 5 reuses some group
 /// tags (`weat`, `cmps`, `hsc*`) for other groups, so a cross-game index lets

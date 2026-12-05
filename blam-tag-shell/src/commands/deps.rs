@@ -12,7 +12,6 @@ use blam_tags::{TagField, TagFieldData, TagReferenceData};
 use serde_json::json;
 
 use crate::context::CliContext;
-use crate::format::write_tag_reference;
 use crate::walk::{walk, FieldVisitor};
 
 pub fn run(ctx: &mut CliContext, unique: bool, json_output: bool) -> Result<()> {
@@ -66,12 +65,7 @@ impl FieldVisitor for DepsVisitor<'_> {
         // Unset: an MCC null, or a classic reference that keeps its group
         // with an empty path. Neither names a dependency.
         if r.group_tag_and_name.as_ref().is_none_or(|(_, path)| path.is_empty()) { return; }
-        let mut rendered = String::new();
-        write_tag_reference(
-            self.ctx,
-            &mut rendered,
-            &TagReferenceData { group_tag_and_name: r.group_tag_and_name },
-        );
+        let rendered = self.ctx.format_reference(&TagReferenceData { group_tag_and_name: r.group_tag_and_name });
         self.refs.push((path.to_string(), rendered));
     }
 }

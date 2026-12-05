@@ -13,9 +13,10 @@ use blam_tags::classic::{read_classic_tag_file, ClassicHeader};
 use blam_tags::layout::TagLayout;
 use blam_tags::monolithic::MonolithicCache;
 use blam_tags::paths::{derive_tags_root, resolve_tag_path};
-use blam_tags::TagFile;
+use blam_tags::text::{self, FormatOptions};
+use blam_tags::{TagFieldData, TagFile, TagReferenceData};
 
-use crate::tag_index::TagIndex;
+use blam_tags::text::TagNameIndex;
 
 /// Per-invocation session state — the loaded tag (if any), the
 /// REPL navigation prefix, and the loaded `_meta.json` tag index.
@@ -31,7 +32,7 @@ pub struct CliContext {
     pub nav: Vec<String>,
     /// Game identifier (e.g. `"haloreach_mcc"`). Set once at startup
     /// from the global `--game` flag and used to scope schema lookups
-    /// and the [`TagIndex`]. `None` when invoked without `--game` —
+    /// and the [`TagNameIndex`]. `None` when invoked without `--game` —
     /// in that mode read commands work using each tag's embedded
     /// `blay` schema and tag-reference rendering falls back to raw
     /// 4-byte group tags; write/create commands that need an external
@@ -42,7 +43,7 @@ pub struct CliContext {
     /// `definitions/<game>/_meta.json`. Empty default when no
     /// `--game` is provided — render paths show the raw group tag in
     /// place of the friendly group name.
-    pub tag_index: TagIndex,
+    pub tag_index: TagNameIndex,
     /// Opened monolithic tag cache, when the global `--cache` flag
     /// is set. Reads of tag-file arguments resolve through this
     /// instead of opening files on disk.
@@ -71,14 +72,14 @@ impl CliContext {
     /// Build a context for the given game. When `game` is `Some`,
     /// eagerly loads `definitions/<game>/_meta.json` — errors if that
     /// file is missing or malformed. When `game` is `None`,
-    /// initializes with an empty [`TagIndex`]; read commands keep
+    /// initializes with an empty [`TagNameIndex`]; read commands keep
     /// working (using each tag's embedded `blay`) while write
     /// commands that need external schemas surface a typed error at
     /// dispatch time.
     pub fn new(game: Option<&str>, cache: Option<&str>) -> Result<Self> {
         let (game, tag_index) = match game {
-            Some(g) => (Some(g.to_owned()), TagIndex::load(Path::new("definitions"), g)?),
-            None => (None, TagIndex::default()),
+            Some(g) => (Some(g.to_owned()), TagNameIndex::load_game_folder(Path::new("definitions"), g)?),
+            None => (None, TagNameIndex::default()),
         };
         let cache = match cache {
             Some(p) => Some(
@@ -88,6 +89,28 @@ impl CliContext {
             None => None,
         };
         Ok(Self { loaded: None, nav: Vec::new(), game, tag_index, cache, defer_saves: false })
+    }
+
+    /// One value as one line, as the shell prints it: decimal integers
+    /// unless `hex`, angles in radians, `NONE` for an unset reference, and
+    /// references named by the [`TagNameIndex`].
+    pub fn format_value(&self, value: &TagFieldData, hex: bool) -> String {
+        text::format_value(&self.tag_index, value, FormatOptions { hex, ..FormatOptions::default() })
+    }
+
+    /// One value as JSON, references spelled as [`Self::format_value`]
+    /// spells them and an unset one as `null`.
+    pub fn value_to_json(&self, value: &TagFieldData) -> serde_json::Value {
+        text::value_to_json(&self.tag_index, value)
+    }
+
+    /// A tag reference as `<path>.<group name>` (or `<group tag>:<path>`
+    /// when the index lacks the group), `NONE` when unset.
+    pub fn format_reference(&self, reference: &TagReferenceData) -> String {
+        let mut out = String::new();
+        // Writing into a `String` cannot fail.
+        let _ = text::write_tag_reference(&mut out, &self.tag_index, reference, "NONE");
+        out
     }
 
     /// Return the game identifier, or an error referencing the
@@ -131,7 +154,7 @@ impl CliContext {
     /// Classic tags have no embedded `blay`; they're recognized by the
     /// engine word at offset 60 ([`ClassicHeader::parse`]). The group is
     /// taken from the **header's group tag** (offset 36), resolved to a
-    /// group name via the `--game` [`TagIndex`], and its
+    /// group name via the `--game` [`TagNameIndex`], and its
     /// `definitions/<game>/<name>.json` def is synthesized into a layout.
     pub fn read_tag_file(&self, path: &Path) -> Result<TagFile> {
         let bytes = std::fs::read(path)
@@ -165,7 +188,7 @@ impl CliContext {
 
     /// Split a `--cache`-mode tag path like
     /// `objects/elite/elite.biped` into `(group_tag, cache_relative_name)`.
-    /// Tries the [`TagIndex`] first (matching `biped` → `bipd`) so
+    /// Tries the [`TagNameIndex`] first (matching `biped` → `bipd`) so
     /// users can write the friendly extension when `--game` is set;
     /// falls back to a literal 4-char ASCII group tag otherwise.
     fn split_cache_tag_path(&self, path: &Path) -> Result<(u32, String)> {
@@ -193,7 +216,7 @@ impl CliContext {
     ///
     /// - **`--cache` set:** looks the tag up by `(group_tag, name)`
     ///   in the monolithic cache. The group tag is resolved from
-    ///   `group_ext` via [`TagIndex`] (friendly name) first, then
+    ///   `group_ext` via [`TagNameIndex`] (friendly name) first, then
     ///   [`blam_tags::parse_group_tag`] (4-char ASCII) as a fallback.
     /// - **filesystem mode:** derives a `tags/` root from the
     ///   currently-loaded tag's path and reads

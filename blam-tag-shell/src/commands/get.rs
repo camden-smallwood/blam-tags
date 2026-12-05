@@ -7,7 +7,6 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use crate::context::CliContext;
-use crate::format::{format_value, value_to_json};
 use crate::suggest::suggest_field_path;
 
 pub fn run(ctx: &mut CliContext, path: &str, raw_mode: bool, json_output: bool, hex_mode: bool) -> Result<()> {
@@ -44,12 +43,12 @@ pub fn run(ctx: &mut CliContext, path: &str, raw_mode: bool, json_output: bool, 
     let value = field.value().context("field has no parsed value")?;
 
     if json_output {
-        let out = json!({ "path": &resolved, "type": type_name, "value": value_to_json(ctx, &value) });
+        let out = json!({ "path": &resolved, "type": type_name, "value": ctx.value_to_json(&value) });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
-    let formatted = format_value(ctx, &value, hex_mode);
+    let formatted = ctx.format_value(&value, hex_mode);
     if raw_mode {
         println!("{formatted}");
     } else {
