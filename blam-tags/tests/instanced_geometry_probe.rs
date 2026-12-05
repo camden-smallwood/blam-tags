@@ -12,7 +12,7 @@ mod common;
 use std::path::PathBuf;
 
 use blam_tags::ass::{AssFile, AssObjectPayload};
-use blam_tags::sbsp_import::{role_of_material, MeshRole, SbspOptions};
+use blam_tags::sbsp_import::{mesh_role, MeshRole, SbspOptions};
 use blam_tags::TagFile;
 
 fn schema() -> PathBuf {
@@ -28,11 +28,7 @@ fn render_meshes(ass: &AssFile) -> Vec<Mesh<'_>> {
             AssObjectPayload::Mesh { vertices, triangles }
                 if !vertices.is_empty() && !triangles.is_empty() =>
             {
-                let role = triangles
-                    .first()
-                    .and_then(|t| ass.materials.get(t.material.max(0) as usize))
-                    .map(|m| role_of_material(&m.name))
-                    .unwrap_or(MeshRole::Render);
+                let role = mesh_role(ass, triangles);
                 (role == MeshRole::Render).then_some((vertices, triangles))
             }
             _ => None,
@@ -49,11 +45,7 @@ fn render_object_indices(ass: &AssFile) -> Vec<usize> {
             AssObjectPayload::Mesh { vertices, triangles }
                 if !vertices.is_empty() && !triangles.is_empty() =>
             {
-                let role = triangles
-                    .first()
-                    .and_then(|t| ass.materials.get(t.material.max(0) as usize))
-                    .map(|m| role_of_material(&m.name))
-                    .unwrap_or(MeshRole::Render);
+                let role = mesh_role(ass, triangles);
                 (role == MeshRole::Render).then_some(i)
             }
             _ => None,
@@ -82,11 +74,7 @@ fn placed_scene(ass: &AssFile) -> Vec<(usize, usize, Vec<[f32; 3]>, usize)> {
         if vertices.is_empty() || triangles.is_empty() {
             continue;
         }
-        let role = triangles
-            .first()
-            .and_then(|t| ass.materials.get(t.material.max(0) as usize))
-            .map(|m| role_of_material(&m.name))
-            .unwrap_or(MeshRole::Render);
+        let role = mesh_role(ass, triangles);
         if role != MeshRole::Render {
             continue;
         }
@@ -228,16 +216,12 @@ fn what_differs_about_instanced_geometry() {
                             .filter(|inst| inst.object_index == obj as i32)
                             .collect();
                         let moved = places.iter().any(|inst| {
-                            let t = &inst.local_translation;
-                            let q = &inst.local_rotation;
-                            (inst.local_scale - 1.0).abs() > 1e-5
-                                || t.x.abs() > 1e-5
-                                || t.y.abs() > 1e-5
-                                || t.z.abs() > 1e-5
-                                || q.i.abs() > 1e-5
-                                || q.j.abs() > 1e-5
-                                || q.k.abs() > 1e-5
-                                || (q.w.abs() - 1.0).abs() > 1e-5
+                            blam_tags::math::RealOrientation {
+                                rotation: inst.local_rotation,
+                                translation: inst.local_translation,
+                                scale: inst.local_scale,
+                            }
+                            .moves(1e-5)
                         });
                         // Does another source mesh carry the same
                         // geometry? The exporter collapses definitions
