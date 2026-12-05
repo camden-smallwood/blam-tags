@@ -194,26 +194,26 @@ impl ShaderMap {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
         self.layout_params.clone().serialize(ar)?;
-        ar.i32(&mut (self.frozen_image.len() as i32))?;
+        ar.put_i32(self.frozen_image.len() as i32)?;
         let n = self.frozen_image.len();
         ar.put_bytes(&self.frozen_image, n)?;
         write_vec(ar, &self.type_dependencies)?;
-        ar.i32(&mut (self.shader_types.len() as i32))?;
-        ar.i32(&mut (self.vertex_factory_types.len() as i32))?;
+        ar.put_i32(self.shader_types.len() as i32)?;
+        ar.put_i32(self.vertex_factory_types.len() as i32)?;
         for h in self.shader_types.iter().chain(&self.vertex_factory_types) {
             h.clone().serialize(ar)?;
         }
         if let Some(v) = &self.data_interface_types {
-            ar.i32(&mut (v.len() as i32))?;
+            ar.put_i32(v.len() as i32)?;
             for s in v {
-                ar.fstring(&mut s.clone())?;
+                ar.put_fstring(s)?;
             }
         }
-        ar.i32(&mut (self.vtable_patches.len() as i32))?;
-        ar.i32(&mut (self.script_name_patches.len() as i32))?;
-        ar.i32(&mut (self.image_name_patches.len() as i32))?;
+        ar.put_i32(self.vtable_patches.len() as i32)?;
+        ar.put_i32(self.script_name_patches.len() as i32)?;
+        ar.put_i32(self.image_name_patches.len() as i32)?;
         for t in &self.vtable_patches {
             t.type_name_hash.clone().serialize(ar)?;
             write_vec(ar, &t.patches)?;
@@ -223,28 +223,28 @@ impl ShaderMap {
             .iter()
             .chain(&self.image_name_patches)
         {
-            ar.fname(&mut t.name.clone())?;
+            ar.put_fname(&t.name)?;
             write_u32_array(ar, &t.offsets)?;
         }
         match &self.code {
             ShaderCode::Shared { hash } => {
-                ar.u32(&mut 1)?;
-                ar.fname(&mut self.shader_platform_name.clone())?;
-                ar.raw(&mut hash.to_vec(), 20)?;
+                ar.put_u32(1)?;
+                ar.put_fname(&self.shader_platform_name)?;
+                ar.put_bytes(hash, 20)?;
             }
             ShaderCode::Inline {
                 resource_hash,
                 shader_hashes,
                 resources,
             } => {
-                ar.u32(&mut 0)?;
-                ar.fname(&mut self.shader_platform_name.clone())?;
-                ar.raw(&mut resource_hash.to_vec(), 20)?;
+                ar.put_u32(0)?;
+                ar.put_fname(&self.shader_platform_name)?;
+                ar.put_bytes(resource_hash, 20)?;
                 write_vec(ar, shader_hashes)?;
-                ar.i32(&mut (resources.len() as i32))?;
+                ar.put_i32(resources.len() as i32)?;
                 for (a, b) in resources {
                     for buf in [a, b] {
-                        ar.u64(&mut (buf.len() as u64))?;
+                        ar.put_u64(buf.len() as u64)?;
                         let n = buf.len();
                         ar.put_bytes(buf, n)?;
                     }
@@ -309,21 +309,21 @@ impl NiagaraScriptTail {
         Ok(NiagaraScriptTail { resources })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut (self.resources.len() as i32))?;
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_i32(self.resources.len() as i32)?;
         for res in &self.resources {
-            ar.u32(&mut u32::from(res.cooked))?;
-            ar.i32(&mut res.num_permutations.to_owned())?;
-            ar.i32(&mut (res.base_compile_hash.len() as i32))?;
+            ar.put_u32(u32::from(res.cooked))?;
+            ar.put_i32(res.num_permutations)?;
+            ar.put_i32(res.base_compile_hash.len() as i32)?;
             let n = res.base_compile_hash.len();
             ar.put_bytes(&res.base_compile_hash, n)?;
             match (&res.shader_map, res.cooked) {
                 (Some(m), true) => match m {
                     Some(map) => {
-                        ar.u32(&mut 1)?;
+                        ar.put_u32(1)?;
                         map.write(ar)?;
                     }
-                    None => ar.u32(&mut 0)?,
+                    None => ar.put_u32(0)?,
                 },
                 (None, false) => {}
                 _ => bail!("shader map presence disagrees with the cooked flag"),
@@ -407,8 +407,8 @@ impl InlineShaderMaps {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut self.resources.to_owned())?;
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_i32(self.resources)?;
         if self.resources <= 0 {
             // Nothing follows a zero count, so anything the model still holds
             // would be dropped rather than written.
@@ -417,19 +417,19 @@ impl InlineShaderMaps {
             }
             return Ok(());
         }
-        ar.i32(&mut (self.names.len() as i32))?;
+        ar.put_i32(self.names.len() as i32)?;
         for (s, a, b) in &self.names {
-            ar.fstring(&mut s.clone())?;
-            ar.u16(&mut a.to_owned())?;
-            ar.u16(&mut b.to_owned())?;
+            ar.put_fstring(s)?;
+            ar.put_u16(*a)?;
+            ar.put_u16(*b)?;
         }
-        ar.i32(&mut (self.locs.len() as i32))?;
+        ar.put_i32(self.locs.len() as i32)?;
         for l in &self.locs {
-            ar.u32(&mut l.offset.to_owned())?;
-            ar.u8(&mut l.feature_level.to_owned())?;
-            ar.u8(&mut l.quality_level.to_owned())?;
+            ar.put_u32(l.offset)?;
+            ar.put_u8(l.feature_level)?;
+            ar.put_u8(l.quality_level)?;
         }
-        ar.u32(&mut (self.data.len() as u32))?;
+        ar.put_u32(self.data.len() as u32)?;
         let n = self.data.len();
         ar.put_bytes(&self.data, n)
     }
@@ -444,18 +444,18 @@ fn read_flagged_struct(r: &mut Reader, name: &str, usmap: &Usmap) -> Result<Opti
 }
 
 fn write_flagged_struct(
-    ar: &mut impl Ar,
+    ar: &mut impl Put,
     block: &Option<PropertyBlock>,
     name: &str,
     usmap: &Usmap,
 ) -> Result<()> {
     match block {
         Some(b) => {
-            ar.u32(&mut 1)?;
+            ar.put_u32(1)?;
             let flat = flattened_schema(name, usmap)?;
             write_block(ar, b, &flat, usmap)
         }
-        None => ar.u32(&mut 0),
+        None => ar.put_u32(0),
     }
 }
 
@@ -526,7 +526,7 @@ impl MaterialChainTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar, block: &PropertyBlock, ctx: TailContext) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put, block: &PropertyBlock, ctx: TailContext) -> Result<()> {
         write_flagged_struct(
             ar,
             &self.cached_expression_data,
@@ -550,7 +550,7 @@ impl MaterialChainTail {
             None => match (&self.shader_maps, self.force_nanite_usage) {
                 (Some(m), Some(n)) => {
                     m.write(ar)?;
-                    ar.i32(&mut n.to_owned())?;
+                    ar.put_i32(n)?;
                 }
                 _ => bail!("a UMaterial always writes inline shader maps and its bForceNaniteUsage flag"),
             },

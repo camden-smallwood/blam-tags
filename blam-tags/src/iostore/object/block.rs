@@ -10,7 +10,7 @@ use crate::io::limits::Depth;
 use anyhow::{bail, Context, Result};
 use std::sync::Arc;
 
-use super::archive::{trace_enabled, Ar, Reader};
+use super::archive::{trace_enabled, Put, Reader};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
 use super::value::{BlockLayout, FName, PropValue, PropertyBlock, PropertyEntry, SchemaSlot};
 use super::native_bool::{bool_is_known, is_native_bool};
@@ -195,7 +195,7 @@ pub(super) fn write_header_inner(header: &Header, schema_len: usize) -> Vec<u8> 
 /// not name its own class: the caller reaches a nested one *through* the
 /// property whose type named it.
 pub(super) fn write_block(
-    ar: &mut impl Ar,
+    ar: &mut impl Put,
     block: &PropertyBlock,
     flat: &[(&UsmapProperty, u8, &str)],
     usmap: &Usmap,
@@ -642,7 +642,7 @@ pub(super) fn read_struct_with_schema(
         // overwriting the other. Slots the block never mentions produce no
         // entry at all — absent, rather than given an invented value.
         entries.push(PropertyEntry {
-            name: Arc::from(prop.name.as_str()),
+            name: Arc::clone(&prop.name),
             value,
             slot: Some(SchemaSlot {
                 index: idx as u32,
@@ -846,13 +846,13 @@ mod tests {
                 UsmapProperty {
                     schema_index: 0,
                     array_dim: 1,
-                    name: "Tags".to_string(),
+                    name: "Tags".into(),
                     ty: PropertyType::Set(Box::new(PropertyType::Int)),
                 },
                 UsmapProperty {
                     schema_index: 1,
                     array_dim: 1,
-                    name: "Value".to_string(),
+                    name: "Value".into(),
                     ty: PropertyType::Int,
                 },
             ],
@@ -897,13 +897,13 @@ mod tests {
                 UsmapProperty {
                     schema_index: 0,
                     array_dim: 1,
-                    name: "ScreenSize".to_string(),
+                    name: "ScreenSize".into(),
                     ty: PropertyType::Struct("PerPlatformFloat".to_string()),
                 },
                 UsmapProperty {
                     schema_index: 1,
                     array_dim: 1,
-                    name: "LODHysteresis".to_string(),
+                    name: "LODHysteresis".into(),
                     ty: PropertyType::Float,
                 },
             ],
@@ -943,13 +943,13 @@ mod tests {
                 UsmapProperty {
                     schema_index: 0,
                     array_dim: 4,
-                    name: "Tints".to_string(),
+                    name: "Tints".into(),
                     ty: PropertyType::Int,
                 },
                 UsmapProperty {
                     schema_index: 1,
                     array_dim: 1,
-                    name: "After".to_string(),
+                    name: "After".into(),
                     ty: PropertyType::Int,
                 },
             ],
@@ -990,7 +990,7 @@ mod tests {
             vec![UsmapProperty {
                 schema_index: 0,
                 array_dim: 3,
-                name: "Slots".to_string(),
+                name: "Slots".into(),
                 ty: PropertyType::Int,
             }],
         );
@@ -1026,7 +1026,7 @@ mod tests {
             vec![UsmapProperty {
                 schema_index: 0,
                 array_dim: 1,
-                name: "Value".to_string(),
+                name: "Value".into(),
                 ty: PropertyType::Int,
             }],
         );
@@ -1065,13 +1065,13 @@ mod tests {
                 UsmapProperty {
                     schema_index: 0,
                     array_dim: 1,
-                    name: "Tags".to_string(),
+                    name: "Tags".into(),
                     ty: PropertyType::Set(Box::new(PropertyType::Int)),
                 },
                 UsmapProperty {
                     schema_index: 1,
                     array_dim: 1,
-                    name: "Value".to_string(),
+                    name: "Value".into(),
                     ty: PropertyType::Int,
                 },
             ],

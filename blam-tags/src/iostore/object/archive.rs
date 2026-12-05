@@ -7,8 +7,9 @@
 //! per layout — is two descriptions of one fact, and they drift.
 //!
 //! Values are passed as `&mut`: on load the callee fills them in, on save it
-//! reads them out. A caller that wants to *write* therefore prepares the value
-//! first and hands it over, rather than the archive returning anything.
+//! reads them out. A body that only *writes* takes [`Put`] instead, which
+//! borrows or copies each value in, so it never clones a name, string or
+//! payload just to lend it out as `&mut`.
 
 use anyhow::{bail, Context, Result};
 use std::sync::OnceLock;
@@ -58,6 +59,30 @@ pub trait Ar {
     fn resolver(&self) -> Option<&dyn PackageResolver> {
         None
     }
+}
+
+/// The writing half of [`Ar`] on its own: values go in by value or by
+/// reference, so a body that only writes never copies a field (a whole name,
+/// string or payload) just to satisfy [`Ar`]'s `&mut`.
+///
+/// Implemented by `Writer` only. A body that only writes takes `impl Put`;
+/// [`Ar`] stays for the symmetric layouts where one body serves both
+/// directions, and is a supertrait so a writer can still hand itself to one.
+/// Raw bytes go through [`Ar::put_bytes`], which already borrows. The scalars
+/// cannot fail; they return a `Result` like every other write so a sequence of
+/// them reads the same.
+pub trait Put: Ar {
+    fn put_u8(&mut self, v: u8) -> Result<()>;
+    fn put_u16(&mut self, v: u16) -> Result<()>;
+    fn put_i32(&mut self, v: i32) -> Result<()>;
+    fn put_u32(&mut self, v: u32) -> Result<()>;
+    fn put_u64(&mut self, v: u64) -> Result<()>;
+    fn put_f32(&mut self, v: f32) -> Result<()>;
+    fn put_f64(&mut self, v: f64) -> Result<()>;
+    /// An `FName` as its name-map index and instance number (see [`Ar::fname`]).
+    fn put_fname(&mut self, v: &FName) -> Result<()>;
+    /// An `FString` in the encoding it was read with (see [`Ar::fstring`]).
+    fn put_fstring(&mut self, v: &FStr) -> Result<()>;
 }
 
 // An `is_loading` / `pos` pair belongs on this trait the moment a *single* body
@@ -313,45 +338,41 @@ impl<'a> Writer<'a> {
     }
 }
 
-impl Ar for Writer<'_> {
-    fn resolver(&self) -> Option<&dyn PackageResolver> {
-        self.resolver
-    }
-
-    fn u8(&mut self, v: &mut u8) -> Result<()> {
-        self.b.push(*v);
+impl Put for Writer<'_> {
+    fn put_u8(&mut self, v: u8) -> Result<()> {
+        self.b.push(v);
         Ok(())
     }
-    fn u16(&mut self, v: &mut u16) -> Result<()> {
+    fn put_u16(&mut self, v: u16) -> Result<()> {
         self.b.extend_from_slice(&v.to_le_bytes());
         Ok(())
     }
-    fn i32(&mut self, v: &mut i32) -> Result<()> {
+    fn put_i32(&mut self, v: i32) -> Result<()> {
         self.b.extend_from_slice(&v.to_le_bytes());
         Ok(())
     }
-    fn u32(&mut self, v: &mut u32) -> Result<()> {
+    fn put_u32(&mut self, v: u32) -> Result<()> {
         self.b.extend_from_slice(&v.to_le_bytes());
         Ok(())
     }
-    fn u64(&mut self, v: &mut u64) -> Result<()> {
+    fn put_u64(&mut self, v: u64) -> Result<()> {
         self.b.extend_from_slice(&v.to_le_bytes());
         Ok(())
     }
-    fn f32(&mut self, v: &mut f32) -> Result<()> {
+    fn put_f32(&mut self, v: f32) -> Result<()> {
         self.b.extend_from_slice(&v.to_le_bytes());
         Ok(())
     }
-    fn f64(&mut self, v: &mut f64) -> Result<()> {
+    fn put_f64(&mut self, v: f64) -> Result<()> {
         self.b.extend_from_slice(&v.to_le_bytes());
         Ok(())
     }
-    fn fname(&mut self, v: &mut FName) -> Result<()> {
+    fn put_fname(&mut self, v: &FName) -> Result<()> {
         self.b.extend_from_slice(&v.index.to_le_bytes());
         self.b.extend_from_slice(&v.number.to_le_bytes());
         Ok(())
     }
-    fn fstring(&mut self, v: &mut FStr) -> Result<()> {
+    fn put_fstring(&mut self, v: &FStr) -> Result<()> {
         // Mirrors `FString::operator<<`: empty is a bare zero length; bytes with
         // a NUL, or UTF-16 with a negated character count. Which one is *not*
         // re-derived from the content — it is whatever the file used, so a
@@ -395,6 +416,40 @@ impl Ar for Writer<'_> {
             self.b.extend_from_slice(&v.trailing);
         }
         Ok(())
+    }
+}
+
+impl Ar for Writer<'_> {
+    fn resolver(&self) -> Option<&dyn PackageResolver> {
+        self.resolver
+    }
+
+    fn u8(&mut self, v: &mut u8) -> Result<()> {
+        self.put_u8(*v)
+    }
+    fn u16(&mut self, v: &mut u16) -> Result<()> {
+        self.put_u16(*v)
+    }
+    fn i32(&mut self, v: &mut i32) -> Result<()> {
+        self.put_i32(*v)
+    }
+    fn u32(&mut self, v: &mut u32) -> Result<()> {
+        self.put_u32(*v)
+    }
+    fn u64(&mut self, v: &mut u64) -> Result<()> {
+        self.put_u64(*v)
+    }
+    fn f32(&mut self, v: &mut f32) -> Result<()> {
+        self.put_f32(*v)
+    }
+    fn f64(&mut self, v: &mut f64) -> Result<()> {
+        self.put_f64(*v)
+    }
+    fn fname(&mut self, v: &mut FName) -> Result<()> {
+        self.put_fname(v)
+    }
+    fn fstring(&mut self, v: &mut FStr) -> Result<()> {
+        self.put_fstring(v)
     }
     fn raw(&mut self, v: &mut Vec<u8>, n: usize) -> Result<()> {
         self.put_bytes(v, n)

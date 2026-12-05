@@ -32,8 +32,7 @@ pub struct LandscapeCollisionTail {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `UModel::Serialize` (Model.cpp).
 pub struct ModelTail {
-    pub global_strip: u8,
-    pub class_strip: u8,
+    pub strip: StripDataFlags,
     pub bounds: BoxSphereBounds,
     pub vectors: BulkArray,
     pub points: BulkArray,
@@ -53,8 +52,7 @@ pub struct ModelTail {
 
 impl ModelTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
-        let global_strip = r.u8()?;
-        let class_strip = r.u8()?;
+        let strip = StripDataFlags::read(r)?;
         let bounds = {
             let mut b = BoxSphereBounds::default();
             b.serialize(r)?;
@@ -70,15 +68,14 @@ impl ModelTail {
         let root_outside = r.u32()?;
         let linked = r.u32()?;
         let num_unique_vertices = r.u32()?;
-        let vertex_buffer = (global_strip & 1 == 0 || class_strip & 1 == 0)
+        let vertex_buffer = (!strip.editor_data_stripped() || !strip.class_data_stripped(1))
             .then(|| -> Result<Vec<ModelVertex>> {
                 let n = bounded_count(r.i32()?, "model vertices", r.o - 4)?;
                 read_vec(r, "model vertices", n)
             })
             .transpose()?;
         Ok(ModelTail {
-            global_strip,
-            class_strip,
+            strip,
             bounds,
             vectors,
             points,
@@ -102,22 +99,21 @@ impl ModelTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.u8(&mut self.global_strip.to_owned())?;
-        ar.u8(&mut self.class_strip.to_owned())?;
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
+        self.strip.write(ar)?;
         self.bounds.clone().serialize(ar)?;
         self.vectors.write(ar)?;
         self.points.write(ar)?;
         self.nodes.write(ar)?;
         write_vec(ar, &self.surfs)?;
         self.verts.write(ar)?;
-        ar.i32(&mut self.num_shared_sides.to_owned())?;
-        ar.u32(&mut self.root_outside.to_owned())?;
-        ar.u32(&mut self.linked.to_owned())?;
-        ar.u32(&mut self.num_unique_vertices.to_owned())?;
+        ar.put_i32(self.num_shared_sides)?;
+        ar.put_u32(self.root_outside)?;
+        ar.put_u32(self.linked)?;
+        ar.put_u32(self.num_unique_vertices)?;
         match (
             &self.vertex_buffer,
-            self.global_strip & 1 == 0 || self.class_strip & 1 == 0,
+            !self.strip.editor_data_stripped() || !self.strip.class_data_stripped(1),
         ) {
             (Some(v), true) => write_vec(ar, v)?,
             (None, false) => {}
@@ -261,45 +257,45 @@ impl LevelTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         write_i32_array(ar, &self.actors)?;
         for s in &self.url_strings {
-            ar.fstring(&mut s.clone())?;
+            ar.put_fstring(s)?;
         }
-        ar.i32(&mut (self.url_options.len() as i32))?;
+        ar.put_i32(self.url_options.len() as i32)?;
         for s in &self.url_options {
-            ar.fstring(&mut s.clone())?;
+            ar.put_fstring(s)?;
         }
-        ar.i32(&mut self.port.to_owned())?;
-        ar.u32(&mut self.url_valid.to_owned())?;
-        ar.i32(&mut self.model.to_owned())?;
+        ar.put_i32(self.port)?;
+        ar.put_u32(self.url_valid)?;
+        ar.put_i32(self.model)?;
         write_i32_array(ar, &self.model_components)?;
-        ar.i32(&mut self.level_script_actor.to_owned())?;
-        ar.i32(&mut self.nav_list_start.to_owned())?;
-        ar.i32(&mut self.nav_list_end.to_owned())?;
+        ar.put_i32(self.level_script_actor)?;
+        ar.put_i32(self.nav_list_start)?;
+        ar.put_i32(self.nav_list_end)?;
         self.visibility_bucket_origin_xy.clone().serialize(ar)?;
-        ar.f32(&mut self.visibility_cell_size_xy.to_owned())?;
-        ar.f32(&mut self.visibility_cell_size_z.to_owned())?;
-        ar.i32(&mut self.visibility_cell_bucket_size_xy.to_owned())?;
-        ar.i32(&mut self.visibility_num_cell_buckets.to_owned())?;
-        ar.i32(&mut (self.visibility_buckets.len() as i32))?;
+        ar.put_f32(self.visibility_cell_size_xy)?;
+        ar.put_f32(self.visibility_cell_size_z)?;
+        ar.put_i32(self.visibility_cell_bucket_size_xy)?;
+        ar.put_i32(self.visibility_num_cell_buckets)?;
+        ar.put_i32(self.visibility_buckets.len() as i32)?;
         for b in &self.visibility_buckets {
-            ar.i32(&mut b.cell_data_size.to_owned())?;
+            ar.put_i32(b.cell_data_size)?;
             write_vec(ar, &b.cells)?;
-            ar.i32(&mut (b.chunks.len() as i32))?;
+            ar.put_i32(b.chunks.len() as i32)?;
             for c in &b.chunks {
-                ar.u32(&mut c.compressed.to_owned())?;
-                ar.i32(&mut c.uncompressed_size.to_owned())?;
-                ar.i32(&mut (c.data.len() as i32))?;
+                ar.put_u32(c.compressed)?;
+                ar.put_i32(c.uncompressed_size)?;
+                ar.put_i32(c.data.len() as i32)?;
                 let n = c.data.len();
                 ar.put_bytes(&c.data, n)?;
             }
         }
-        ar.f32(&mut self.volume_distance_field_scale.to_owned())?;
+        ar.put_f32(self.volume_distance_field_scale)?;
         self.volume_distance_field_box.clone().serialize(ar)?;
-        ar.i32(&mut self.volume_size_x.to_owned())?;
-        ar.i32(&mut self.volume_size_y.to_owned())?;
-        ar.i32(&mut self.volume_size_z.to_owned())?;
+        ar.put_i32(self.volume_size_x)?;
+        ar.put_i32(self.volume_size_y)?;
+        ar.put_i32(self.volume_size_z)?;
         write_u32_array(ar, &self.volume_distance_field_data)
     }
 }

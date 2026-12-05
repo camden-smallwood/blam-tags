@@ -6,7 +6,7 @@
 use crate::io::limits::Depth;
 use anyhow::{bail, Context, Result};
 
-use super::archive::{Ar, Reader, Writer};
+use super::archive::{Put, Reader, Writer};
 use super::block::{flattened_schema, read_struct, write_block};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
 use super::value::{BlockLayout, FStr, PropValue, SoftObjectPath};
@@ -73,7 +73,7 @@ fn read_narrow_string(r: &mut Reader, ty: &PropertyType) -> Result<String> {
 }
 
 /// The inverse of [`read_narrow_string`].
-fn write_narrow_string(ar: &mut impl Ar, ty: &PropertyType, text: &str) -> Result<()> {
+fn write_narrow_string(ar: &mut impl Put, ty: &PropertyType, text: &str) -> Result<()> {
     let bytes: Vec<u8> = if matches!(ty, PropertyType::AnsiStr) {
         text.chars()
             .map(|c| u8::try_from(u32::from(c)).map_err(|_| anyhow::anyhow!("{c:?} is not a Latin-1 character for {ty:?}")))
@@ -81,8 +81,8 @@ fn write_narrow_string(ar: &mut impl Ar, ty: &PropertyType, text: &str) -> Resul
     } else {
         text.as_bytes().to_vec()
     };
-    let mut len = i32::try_from(bytes.len()).context("string too long for its int32 length")?;
-    ar.i32(&mut len)?;
+    let len = i32::try_from(bytes.len()).context("string too long for its int32 length")?;
+    ar.put_i32(len)?;
     let n = bytes.len();
     ar.put_bytes(&bytes, n)
 }
@@ -296,22 +296,22 @@ fn split_removals(v: &PropValue) -> (Option<&Option<Vec<PropValue>>>, &PropValue
 
 /// Emit the `NumElementsToRemove`/`NumKeysToRemove` prefix and its entries.
 fn write_removals(
-    ar: &mut impl Ar,
+    ar: &mut impl Put,
     removals: Option<&Option<Vec<PropValue>>>,
     ty: &PropertyType,
     usmap: &Usmap,
 ) -> Result<()> {
     match removals {
         // `INDEX_NONE` replaces the container wholesale and carries no entries.
-        Some(None) => ar.i32(&mut -1),
+        Some(None) => ar.put_i32(-1),
         Some(Some(items)) => {
-            ar.i32(&mut (items.len() as i32))?;
+            ar.put_i32(items.len() as i32)?;
             for e in items {
                 write_value(ar, ty, e, true, usmap)?;
             }
             Ok(())
         }
-        None => ar.i32(&mut 0),
+        None => ar.put_i32(0),
     }
 }
 
@@ -329,7 +329,7 @@ fn write_removals(
 /// an integer that does not fit its slot, and a reader placeholder for a slot
 /// that holds no bytes.
 pub(super) fn write_value(
-    ar: &mut impl Ar,
+    ar: &mut impl Put,
     ty: &PropertyType,
     v: &PropValue,
     in_container: bool,
@@ -359,9 +359,9 @@ pub(super) fn write_value(
         {
             bail!("{t:?} slot holds no bytes (masked in the file, but not maskable)")
         }
-        (PropertyType::Bool, PropValue::Bool(b)) => ar.u8(&mut (*b as u8)),
+        (PropertyType::Bool, PropValue::Bool(b)) => ar.put_u8(*b as u8),
         (PropertyType::Byte { enum_name: Some(_) }, PropValue::Name(n)) if in_container => {
-            ar.fname(&mut n.clone())
+            ar.put_fname(n)
         }
         // The reader always takes an eight-byte `FName` here, so a one-byte
         // integer would desync every element after it.
@@ -372,27 +372,27 @@ pub(super) fn write_value(
         // `SerializeAsInteger` (UnversionedPropertySerialization.cpp:234) — the
         // same rule `read_value` reads by.
         (PropertyType::Byte { .. } | PropertyType::Int8, _) => {
-            ar.u8(&mut (int_of(v, ty)? as u8))
+            ar.put_u8(int_of(v, ty)? as u8)
         }
-        (PropertyType::Int, _) => ar.i32(&mut (int_of(v, ty)? as i32)),
-        (PropertyType::UInt32, _) => ar.u32(&mut (int_of(v, ty)? as u32)),
+        (PropertyType::Int, _) => ar.put_i32(int_of(v, ty)? as i32),
+        (PropertyType::UInt32, _) => ar.put_u32(int_of(v, ty)? as u32),
         (PropertyType::Int16 | PropertyType::UInt16, _) => {
-            ar.u16(&mut (int_of(v, ty)? as u16))
+            ar.put_u16(int_of(v, ty)? as u16)
         }
         (PropertyType::Int64 | PropertyType::UInt64, _) => {
-            ar.u64(&mut (int_of(v, ty)? as u64))
+            ar.put_u64(int_of(v, ty)? as u64)
         }
-        (PropertyType::Float, PropValue::Float(f)) => ar.f32(&mut narrow_to_f32(*f)?),
-        (PropertyType::Double, PropValue::Float(f)) => ar.f64(&mut f.to_owned()),
-        (PropertyType::Name, PropValue::Name(n)) => ar.fname(&mut n.clone()),
-        (PropertyType::Str, PropValue::Str(s)) => ar.fstring(&mut s.clone()),
+        (PropertyType::Float, PropValue::Float(f)) => ar.put_f32(narrow_to_f32(*f)?),
+        (PropertyType::Double, PropValue::Float(f)) => ar.put_f64(*f),
+        (PropertyType::Name, PropValue::Name(n)) => ar.put_fname(n),
+        (PropertyType::Str, PropValue::Str(s)) => ar.put_fstring(s),
         (PropertyType::Utf8Str | PropertyType::AnsiStr, PropValue::Str(s)) => {
             write_narrow_string(ar, ty, s.as_str())
         }
         (PropertyType::Enum { inner, .. }, _) => {
             if in_container {
                 match v {
-                    PropValue::Name(n) => ar.fname(&mut n.clone()),
+                    PropValue::Name(n) => ar.put_fname(n),
                     other => bail!("expected an enum name in a container, have {other:?}"),
                 }
             } else {
@@ -404,10 +404,10 @@ pub(super) fn write_value(
             | PropertyType::WeakObject
             | PropertyType::Interface,
             PropValue::Object(i),
-        ) => ar.i32(&mut i.to_owned()),
+        ) => ar.put_i32(*i),
         (PropertyType::LazyObject, PropValue::Native(guid @ NativeStruct::Guid(_))) => {
-            let mut bytes = guid.encode(LAZY_OBJECT_GUID)?;
-            ar.raw(&mut bytes, 16)
+            let bytes = guid.encode(LAZY_OBJECT_GUID)?;
+            ar.put_bytes(&bytes, 16)
         }
         // `FSoftObjectPath`/`FSoftClassPath` carry a custom serializer that
         // writes their parts back-to-back with no property header, so as a
@@ -420,18 +420,18 @@ pub(super) fn write_value(
             | PropertyType::Struct(_),
             PropValue::SoftObject(p),
         ) => {
-            ar.fname(&mut p.package.clone())?;
-            ar.fname(&mut p.asset.clone())?;
-            ar.fstring(&mut p.sub_path.clone())
+            ar.put_fname(&p.package)?;
+            ar.put_fname(&p.asset)?;
+            ar.put_fstring(&p.sub_path)
         }
         // A natively sized struct kept its bytes, so it goes back exactly.
         (PropertyType::Struct(name), PropValue::Native(n)) => {
-            let mut bytes = n.encode(name)?;
+            let bytes = n.encode(name)?;
             let size = bytes.len();
-            ar.raw(&mut bytes, size)
+            ar.put_bytes(&bytes, size)
         }
         (PropertyType::Array(inner), PropValue::Array(items)) => {
-            ar.i32(&mut (items.len() as i32))?;
+            ar.put_i32(items.len() as i32)?;
             for e in items {
                 write_value(ar, inner, e, true, usmap)?;
             }
@@ -451,7 +451,7 @@ pub(super) fn write_value(
                 other => bail!("expected set elements, have {other:?}"),
             };
             write_removals(ar, removals, inner, usmap)?;
-            ar.i32(&mut (items.len() as i32))?;
+            ar.put_i32(items.len() as i32)?;
             for e in items {
                 write_value(ar, inner, e, true, usmap)?;
             }
@@ -465,7 +465,7 @@ pub(super) fn write_value(
             };
             // A map's removals are *keys*, so they serialize as the key type.
             write_removals(ar, removals, k, usmap)?;
-            ar.i32(&mut (entries.len() as i32))?;
+            ar.put_i32(entries.len() as i32)?;
             for (key, value) in entries {
                 write_value(ar, k, key, true, usmap)?;
                 write_value(ar, val, value, true, usmap)?;
@@ -473,27 +473,27 @@ pub(super) fn write_value(
             Ok(())
         }
         (PropertyType::Delegate, PropValue::Delegate { object, function }) => {
-            ar.i32(&mut object.to_owned())?;
-            ar.fname(&mut function.clone())
+            ar.put_i32(*object)?;
+            ar.put_fname(function)
         }
         (PropertyType::MulticastDelegate, PropValue::MulticastDelegate(list)) => {
-            ar.i32(&mut (list.len() as i32))?;
+            ar.put_i32(list.len() as i32)?;
             for (object, function) in list {
-                ar.i32(&mut object.to_owned())?;
-                ar.fname(&mut function.clone())?;
+                ar.put_i32(*object)?;
+                ar.put_fname(function)?;
             }
             Ok(())
         }
         (PropertyType::FieldPath, PropValue::FieldPath { path, owner }) => {
-            ar.i32(&mut (path.len() as i32))?;
+            ar.put_i32(path.len() as i32)?;
             for n in path {
-                ar.fname(&mut n.clone())?;
+                ar.put_fname(n)?;
             }
-            ar.i32(&mut owner.to_owned())
+            ar.put_i32(*owner)
         }
-        (PropertyType::Optional(_), PropValue::Unset) => ar.u32(&mut 0),
+        (PropertyType::Optional(_), PropValue::Unset) => ar.put_u32(0),
         (PropertyType::Optional(inner), set) => {
-            ar.u32(&mut 1)?;
+            ar.put_u32(1)?;
             write_value(ar, inner, set, true, usmap)
         }
         // Anything the reader declined to interpret goes back as it came.
@@ -508,10 +508,10 @@ pub(super) fn write_value(
         (PropertyType::Struct(name), PropValue::Array(tags))
             if name == "GameplayTagContainer" =>
         {
-            ar.i32(&mut (tags.len() as i32))?;
+            ar.put_i32(tags.len() as i32)?;
             for t in tags {
                 match t {
-                    PropValue::Name(n) => ar.fname(&mut n.clone())?,
+                    PropValue::Name(n) => ar.put_fname(n)?,
                     other => bail!("expected a gameplay tag name, have {other:?}"),
                 }
             }

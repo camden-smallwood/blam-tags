@@ -43,13 +43,13 @@ impl StructTail {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut self.super_struct.to_owned())?;
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_i32(self.super_struct)?;
         write_i32_array(ar, &self.children)?;
         let n = self.field_chain.len();
         ar.put_bytes(&self.field_chain, n)?;
-        ar.i32(&mut self.bytecode_size.to_owned())?;
-        ar.i32(&mut (self.script.len() as i32))?;
+        ar.put_i32(self.bytecode_size)?;
+        ar.put_i32(self.script.len() as i32)?;
         let n = self.script.len();
         ar.put_bytes(&self.script, n)
     }
@@ -81,15 +81,15 @@ impl FunctionTail {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.u32(&mut self.function_flags.to_owned())?;
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
+        ar.put_u32(self.function_flags)?;
         match (self.rep_offset, self.function_flags & Self::FUNC_NET != 0) {
-            (Some(v), true) => ar.u16(&mut v.to_owned())?,
+            (Some(v), true) => ar.put_u16(v)?,
             (None, false) => {}
             _ => bail!("RepOffset presence disagrees with FUNC_Net"),
         }
-        ar.i32(&mut self.event_graph_function.to_owned())?;
-        ar.i32(&mut self.event_graph_call_offset.to_owned())
+        ar.put_i32(self.event_graph_function)?;
+        ar.put_i32(self.event_graph_call_offset)
     }
 }
 
@@ -131,17 +131,17 @@ impl ClassTail {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
         write_vec(ar, &self.func_map)?;
-        ar.u32(&mut self.class_flags.to_owned())?;
-        ar.i32(&mut self.class_within.to_owned())?;
-        ar.fname(&mut self.class_config_name.clone())?;
-        ar.i32(&mut self.class_generated_by.to_owned())?;
+        ar.put_u32(self.class_flags)?;
+        ar.put_i32(self.class_within)?;
+        ar.put_fname(&self.class_config_name)?;
+        ar.put_i32(self.class_generated_by)?;
         write_vec(ar, &self.interfaces)?;
-        ar.u32(&mut self.deprecated_flag.to_owned())?;
-        ar.fname(&mut self.deprecated_name.clone())?;
-        ar.u32(&mut self.cooked.to_owned())?;
-        ar.i32(&mut self.class_default_object.to_owned())
+        ar.put_u32(self.deprecated_flag)?;
+        ar.put_fname(&self.deprecated_name)?;
+        ar.put_u32(self.cooked)?;
+        ar.put_i32(self.class_default_object)
     }
 }
 
@@ -172,12 +172,12 @@ impl BlueprintGeneratedClassTail {
         Ok(BlueprintGeneratedClassTail { editor_tags })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
         let mut n = i32::try_from(self.editor_tags.len())?;
         ar.i32(&mut n)?;
         for (name, value) in &self.editor_tags {
-            ar.fname(&mut name.clone())?;
-            ar.fstring(&mut value.clone())?;
+            ar.put_fname(name)?;
+            ar.put_fstring(value)?;
         }
         Ok(())
     }

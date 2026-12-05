@@ -75,28 +75,28 @@ impl SoundWaveTail {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar, ctx: TailContext) -> Result<()> {
+    pub(super) fn write(&self, ar: &mut impl Put, ctx: TailContext) -> Result<()> {
         // The reader refuses an uncooked SoundWave, so writing one would make
         // bytes it cannot read back.
         if self.flags & 1 == 0 {
             bail!("uncooked SoundWave");
         }
-        ar.u32(&mut self.flags.to_owned())?;
-        ar.i32(&mut (self.cue_points.len() as i32))?;
+        ar.put_u32(self.flags)?;
+        ar.put_i32(self.cue_points.len() as i32)?;
         let flat = flattened_schema("SoundWaveCuePoint", ctx.usmap)?;
         for b in &self.cue_points {
             write_block(ar, b, &flat, ctx.usmap)?;
         }
         self.compressed_data_guid.clone().serialize(ar)?;
-        ar.i32(&mut (self.chunks.len() as i32))?;
-        ar.fname(&mut self.audio_format.clone())?;
+        ar.put_i32(self.chunks.len() as i32)?;
+        ar.put_fname(&self.audio_format)?;
         for c in &self.chunks {
-            ar.u32(&mut c.flags.to_owned())?;
+            ar.put_u32(c.flags)?;
             c.bulk.write(ar)?;
-            ar.i32(&mut c.data_size.to_owned())?;
-            ar.i32(&mut c.audio_data_size.to_owned())?;
+            ar.put_i32(c.data_size)?;
+            ar.put_i32(c.audio_data_size)?;
             match (c.seek_offset_in_audio_frames, c.flags & Self::SEEKABLE != 0) {
-                (Some(v), true) => ar.i32(&mut v.to_owned())?,
+                (Some(v), true) => ar.put_i32(v)?,
                 (None, false) => {}
                 _ => bail!("seek offset presence disagrees with the chunk flags"),
             }
@@ -128,12 +128,12 @@ impl AkAudioEventTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar, ctx: TailContext) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put, ctx: TailContext) -> Result<()> {
         let flat = flattened_schema("WwiseLocalizedEventCookedData", ctx.usmap)?;
         write_block(ar, &self.cooked_data, &flat, ctx.usmap)?;
-        ar.f32(&mut self.maximum_duration.to_owned())?;
-        ar.f32(&mut self.minimum_duration.to_owned())?;
-        ar.u32(&mut self.is_infinite.to_owned())?;
-        ar.f32(&mut self.max_attenuation_radius.to_owned())
+        ar.put_f32(self.maximum_duration)?;
+        ar.put_f32(self.minimum_duration)?;
+        ar.put_u32(self.is_infinite)?;
+        ar.put_f32(self.max_attenuation_radius)
     }
 }

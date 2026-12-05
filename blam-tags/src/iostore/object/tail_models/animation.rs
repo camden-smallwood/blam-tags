@@ -64,30 +64,25 @@ impl SkeletonTail {
             reference_skeleton,
             retarget_sources,
             guid,
-            strip_flags: {
-                let mut f = StripDataFlags::default();
-                f.serialize(r)?;
-                f
-            },
+            strip_flags: StripDataFlags::read(r)?,
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub(super) fn write(&self, ar: &mut impl Put) -> Result<()> {
         self.reference_skeleton.write(ar)?;
         let tsize = self.reference_skeleton.transform_size;
-        ar.i32(&mut (self.retarget_sources.len() as i32))?;
+        ar.put_i32(self.retarget_sources.len() as i32)?;
         for s in &self.retarget_sources {
-            ar.fname(&mut s.key.clone())?;
-            ar.fname(&mut s.pose_name.clone())?;
-            ar.i32(&mut (s.reference_pose.len() as i32))?;
+            ar.put_fname(&s.key)?;
+            ar.put_fname(&s.pose_name)?;
+            ar.put_i32(s.reference_pose.len() as i32)?;
             for t in &s.reference_pose {
                 t.clone().serialize(ar, tsize)?;
             }
         }
         self.guid.clone().serialize(ar)?;
-        ar.i32(&mut 0)?; // the deprecated SmartNames container, always empty
-        ar.u8(&mut self.strip_flags.global.to_owned())?;
-        ar.u8(&mut self.strip_flags.class.to_owned())
+        ar.put_i32(0)?; // the deprecated SmartNames container, always empty
+        self.strip_flags.write(ar)
     }
 }
 
@@ -165,20 +160,20 @@ impl BoneContainerTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         write_u16_array(ar, &self.bone_indices)?;
-        ar.i32(&mut self.bone_switch_bits.to_owned())?;
+        ar.put_i32(self.bone_switch_bits)?;
         for w in &self.bone_switch_words {
-            ar.u32(&mut w.to_owned())?;
+            ar.put_u32(*w)?;
         }
-        ar.i32(&mut self.asset.to_owned())?;
-        ar.i32(&mut self.asset_skeletal_mesh.to_owned())?;
-        ar.i32(&mut self.asset_skeleton.to_owned())?;
+        ar.put_i32(self.asset)?;
+        ar.put_i32(self.asset_skeletal_mesh)?;
+        ar.put_i32(self.asset_skeleton)?;
         write_i32_array(ar, &self.skeleton_to_pose_bone_index)?;
         write_i32_array(ar, &self.pose_to_skeleton_bone_index)?;
-        ar.u32(&mut self.disable_retargeting.to_owned())?;
-        ar.u32(&mut self.use_raw_data.to_owned())?;
-        ar.u32(&mut self.use_source_data.to_owned())
+        ar.put_u32(self.disable_retargeting)?;
+        ar.put_u32(self.use_raw_data)?;
+        ar.put_u32(self.use_source_data)
     }
 }
 
@@ -225,7 +220,7 @@ impl AnimSequenceChainTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         self.animation_asset_guid.clone().serialize(ar)?;
         self.sequence.write(ar)
     }
@@ -267,11 +262,7 @@ pub struct AnimSequenceTail {
 
 impl AnimSequenceTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
-        let strip_flags = {
-            let mut f = StripDataFlags::default();
-            f.serialize(r)?;
-            f
-        };
+        let strip_flags = StripDataFlags::read(r)?;
         let serialize_compressed_data = r.u32()? != 0;
         if !serialize_compressed_data {
             return Ok(AnimSequenceTail {
@@ -343,17 +334,17 @@ impl AnimSequenceTail {
         })
     }
 
-    pub fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        self.strip_flags.clone().serialize(ar)?;
-        ar.u32(&mut u32::from(self.serialize_compressed_data))?;
+    pub fn write(&self, ar: &mut impl Put) -> Result<()> {
+        self.strip_flags.write(ar)?;
+        ar.put_u32(u32::from(self.serialize_compressed_data))?;
         if !self.serialize_compressed_data {
             return Ok(());
         }
-        ar.i32(&mut self.compressed_raw_data_size.to_owned())?;
+        ar.put_i32(self.compressed_raw_data_size)?;
         write_i32_array(ar, &self.track_to_skeleton_map)?;
         write_name_array(ar, &self.indexed_curve_names)?;
-        ar.i32(&mut self.compressed_byte_stream_len.to_owned())?;
-        ar.u32(&mut u32::from(self.use_bulk))?;
+        ar.put_i32(self.compressed_byte_stream_len)?;
+        ar.put_u32(u32::from(self.use_bulk))?;
         match (&self.compressed_byte_stream, self.use_bulk) {
             (Some(s), false) => {
                 if s.len() as i32 != self.compressed_byte_stream_len {
@@ -369,27 +360,27 @@ impl AnimSequenceTail {
             (None, true) => {}
             _ => bail!("compressed stream presence disagrees with the bulk flag"),
         }
-        ar.fstring(&mut self.bone_codec.clone())?;
-        ar.fstring(&mut self.curve_codec.clone())?;
+        ar.put_fstring(&self.bone_codec)?;
+        ar.put_fstring(&self.curve_codec)?;
         write_byte_array(ar, &self.compressed_curve_byte_stream)?;
-        ar.i32(&mut self.compressed_number_of_keys.to_owned())?;
+        ar.put_i32(self.compressed_number_of_keys)?;
         match &self.codec_data {
             BoneCodecData::Acl { compression_failed } => {
-                ar.u32(&mut compression_failed.to_owned())?;
+                ar.put_u32(*compression_failed)?;
             }
             BoneCodecData::Ue {
                 formats,
                 view_counts,
                 strip_size,
             } => {
-                ar.raw(&mut formats.to_vec(), 4)?;
+                ar.put_bytes(formats, 4)?;
                 for v in view_counts {
-                    ar.i32(&mut v.to_owned())?;
+                    ar.put_i32(*v)?;
                 }
-                ar.i32(&mut strip_size.to_owned())?;
+                ar.put_i32(*strip_size)?;
             }
         }
-        ar.u32(&mut self.trailing_flag.to_owned())
+        ar.put_u32(self.trailing_flag)
     }
 }
 

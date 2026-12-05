@@ -52,11 +52,11 @@ impl<T> TypedBulkArray<T> {
         })
     }
 
-    pub(super) fn write(&self, ar: &mut impl Ar, f: impl Fn(&T) -> Vec<u8>) -> Result<()> {
-        ar.i32(&mut self.element_size.to_owned())?;
-        ar.i32(&mut (self.items.len() as i32))?;
+    pub(super) fn write(&self, ar: &mut impl Put, f: impl Fn(&T) -> Vec<u8>) -> Result<()> {
+        ar.put_i32(self.element_size)?;
+        ar.put_i32(self.items.len() as i32)?;
         for it in &self.items {
-            let mut b = f(it);
+            let b = f(it);
             if b.len() != self.element_size.max(0) as usize {
                 bail!(
                     "element encoded to {} bytes but the array declares {}",
@@ -65,7 +65,7 @@ impl<T> TypedBulkArray<T> {
                 );
             }
             let n = b.len();
-            ar.raw(&mut b, n)?;
+            ar.put_bytes(&b, n)?;
         }
         Ok(())
     }
@@ -108,10 +108,10 @@ pub(super) fn read_u32_array(r: &mut Reader, what: &str) -> Result<Vec<u32>> {
     (0..n).map(|_| r.u32()).collect()
 }
 
-pub(super) fn write_u32_array(ar: &mut impl Ar, v: &[u32]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
+pub(super) fn write_u32_array(ar: &mut impl Put, v: &[u32]) -> Result<()> {
+    ar.put_i32(v.len() as i32)?;
     for x in v {
-        ar.u32(&mut x.to_owned())?;
+        ar.put_u32(*x)?;
     }
     Ok(())
 }
@@ -123,10 +123,10 @@ pub(super) fn read_u16_array(r: &mut Reader, what: &str) -> Result<Vec<u16>> {
     (0..n).map(|_| r.u16()).collect()
 }
 
-pub(super) fn write_u16_array(ar: &mut impl Ar, v: &[u16]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
+pub(super) fn write_u16_array(ar: &mut impl Put, v: &[u16]) -> Result<()> {
+    ar.put_i32(v.len() as i32)?;
     for x in v {
-        ar.u16(&mut x.to_owned())?;
+        ar.put_u16(*x)?;
     }
     Ok(())
 }
@@ -138,18 +138,18 @@ pub(super) fn read_i32_array(r: &mut Reader, what: &str) -> Result<Vec<i32>> {
     (0..n).map(|_| r.i32()).collect()
 }
 
-pub(super) fn write_i32_array(ar: &mut impl Ar, v: &[i32]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
+pub(super) fn write_i32_array(ar: &mut impl Put, v: &[i32]) -> Result<()> {
+    ar.put_i32(v.len() as i32)?;
     for x in v {
-        ar.i32(&mut x.to_owned())?;
+        ar.put_i32(*x)?;
     }
     Ok(())
 }
 
 /// Write a count then a run of engine structs — the bulk form, where the
 /// element size has already been written by the caller.
-pub(super) fn write_run_counted<T: super::super::ue_struct::UeStruct, A: Ar>(ar: &mut A, v: &[T]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
+pub(super) fn write_run_counted<T: super::super::ue_struct::UeStruct, A: Put>(ar: &mut A, v: &[T]) -> Result<()> {
+    ar.put_i32(v.len() as i32)?;
     for t in v {
         t.clone().ser(ar)?;
     }
@@ -163,10 +163,10 @@ pub(super) fn read_byte_array(r: &mut Reader, what: &str) -> Result<Vec<u8>> {
     Ok(r.take(n)?.to_vec())
 }
 
-pub(super) fn write_byte_array(ar: &mut impl Ar, v: &[u8]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
+pub(super) fn write_byte_array(ar: &mut impl Put, v: &[u8]) -> Result<()> {
+    ar.put_i32(v.len() as i32)?;
     let n = v.len();
-    ar.raw(&mut v.to_vec(), n)
+    ar.put_bytes(v, n)
 }
 
 /// Read a `TArray<FName>` written with a bare count.
@@ -175,10 +175,10 @@ pub(super) fn read_name_array(r: &mut Reader, what: &str) -> Result<Vec<FName>> 
     (0..n).map(|_| r.fname()).collect()
 }
 
-pub(super) fn write_name_array(ar: &mut impl Ar, v: &[FName]) -> Result<()> {
-    ar.i32(&mut (v.len() as i32))?;
+pub(super) fn write_name_array(ar: &mut impl Put, v: &[FName]) -> Result<()> {
+    ar.put_i32(v.len() as i32)?;
     for x in v {
-        ar.fname(&mut x.clone())?;
+        ar.put_fname(x)?;
     }
     Ok(())
 }
