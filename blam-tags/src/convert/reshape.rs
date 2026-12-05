@@ -4,10 +4,10 @@ use super::*;
 
 /// The engines whose weapon melee and effect looping-sound layouts are the
 /// legacy shape (Halo 3 and ODST), shared by both reshapes.
-const LEGACY_GAMES: &[&str] = &["halo3_mcc", "halo3odst_mcc"];
+const LEGACY_GAMES: &[GameId] = &[GameId::Halo3, GameId::Halo3Odst];
 
 /// The engines whose same two layouts are the block shape (Reach and later).
-const BLOCK_GAMES: &[&str] = &["haloreach_mcc", "halo4_mcc", "halo2amp_mcc"];
+const BLOCK_GAMES: &[GameId] = &[GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
 
 pub(super) fn convert_weapon_melee_layout(
     source: TagStruct<'_>,
@@ -83,8 +83,8 @@ pub(super) fn set_mapped_reference(
         group_name,
         context.target_groups,
         context.mapping_catalog,
-        context.source_game,
-        context.target_game,
+        context.source_game.as_str(),
+        context.target_game.as_str(),
     ) else {
         record_unsupported(
             context,
@@ -414,9 +414,9 @@ pub(super) fn report_legacy_explicit_function(
              and the older form's type byte does not map onto the modern function \
              types, so the curve was left unset rather than guessed at. Reauthor it \
              in the target editor.",
-            context.source_game,
+            context.source_game.as_str(),
             values.len(),
-            context.target_game,
+            context.target_game.as_str(),
         ),
     );
     for field in source.fields() {
@@ -508,7 +508,7 @@ pub(super) fn convert_vehicle_physics_types(
             format!(
                 "{} has no {block_key} physics block, so this vehicle's physics \
                  values have no destination and need reauthoring",
-                context.target_game
+                context.target_game.as_str()
             ),
         );
         return consumed;

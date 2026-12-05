@@ -203,7 +203,7 @@ pub(super) fn convert_h3_player_responses_to_reach_companions(
     target: &mut TagStructMut<'_>,
     context: &mut ConversionContext<'_>,
 ) -> Result<HashSet<String>, String> {
-    if context.source_game != "halo3_mcc" || context.target_game != "haloreach_mcc" {
+    if context.source_game != GameId::Halo3 || context.target_game != GameId::HaloReach {
         return Ok(HashSet::new());
     }
     let Some(responses) = field_by_key(source, "player responses").and_then(|f| f.as_block())
@@ -495,7 +495,7 @@ fn set_companion_reference(
         .by_name
         .get(&group_name.to_ascii_lowercase())
         .copied()
-        .ok_or_else(|| format!("{} has no {group_name} group", context.target_game))?;
+        .ok_or_else(|| format!("{} has no {group_name} group", context.target_game.as_str()))?;
     let ordinal = field_ordinal_by_key(target.as_ref(), target_key)
         .ok_or_else(|| format!("Target companion layout has no {target_key} field"))?;
     let mut field = target

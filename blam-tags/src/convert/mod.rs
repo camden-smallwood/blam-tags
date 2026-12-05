@@ -6,6 +6,7 @@
 
 use crate::classic::{ClassicHeader, read_classic_tag_file};
 use crate::file::TagFileHeader;
+use crate::game::GameId;
 use crate::{
     ApiInteropData, Endian, FunctionFlags, FunctionType, StringIdData, TagBlock, TagField,
     TagFieldData, TagFieldMut, TagFieldType, TagFile, TagLayout, TagOptions,
@@ -464,8 +465,10 @@ struct ConversionContext<'a> {
     mapping_catalog: &'a ConversionMappingCatalog,
     definitions_root: &'a Path,
     native_templates: Option<&'a NativeTemplateIndex>,
-    source_game: &'a str,
-    target_game: &'a str,
+    /// The games converted between, parsed once from the ids the entry
+    /// points take (every definitions folder is a [`GameId`]).
+    source_game: GameId,
+    target_game: GameId,
     group_name: &'a str,
     report: TagConversionReport,
     companion_tags: Vec<CompanionTagDraft>,

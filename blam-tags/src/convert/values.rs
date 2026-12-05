@@ -32,8 +32,8 @@ pub(super) fn convert_enum(
         context.mapping_catalog.option_names_match(
             context.group_name,
             path,
-            context.source_game,
-            context.target_game,
+            context.source_game.as_str(),
+            context.target_game.as_str(),
             &source_name,
             name,
         )
@@ -142,8 +142,8 @@ pub(super) fn convert_flags(
                         context.mapping_catalog.option_names_match(
                             context.group_name,
                             path,
-                            context.source_game,
-                            context.target_game,
+                            context.source_game.as_str(),
+                            context.target_game.as_str(),
                             &source_name,
                             option.name,
                         )
@@ -422,8 +422,8 @@ pub(super) fn convert_flag_family(
                             context.mapping_catalog.option_names_match(
                                 context.group_name,
                                 &field_path,
-                                context.source_game,
-                                context.target_game,
+                                context.source_game.as_str(),
+                                context.target_game.as_str(),
                                 &source_name,
                                 name,
                             )

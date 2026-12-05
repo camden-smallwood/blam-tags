@@ -193,6 +193,9 @@ pub(super) fn analyze_conversion_inner(
     let template_option_counts =
         template_option_counts(target_template.as_ref(), target_game, definitions_root, groups.target_group_tag);
 
+    // Both games' definitions folders loaded above, and every definitions
+    // folder is a game id, so these name a game.
+    let game_id = |id: &str| GameId::from_id(id).ok_or_else(|| format!("{id} is not a game id"));
     let mut context = ConversionContext {
         source_groups: &source_groups,
         target_groups: &target_groups,
@@ -201,8 +204,8 @@ pub(super) fn analyze_conversion_inner(
         mapping_catalog: groups.mapping_catalog,
         definitions_root,
         native_templates,
-        source_game,
-        target_game,
+        source_game: game_id(source_game)?,
+        target_game: game_id(target_game)?,
         group_name: groups.source_group_name,
         report: TagConversionReport::default(),
         companion_tags: Vec::new(),
@@ -542,7 +545,7 @@ fn report_target_layout(
     built_without_a_template_body: bool,
     target_template: Option<&Path>,
 ) {
-    let (source_game, target_game) = (context.source_game, context.target_game);
+    let (source_game, target_game) = (context.source_game.as_str(), context.target_game.as_str());
     let byte_order_upgrade = kind.byte_order_upgrade;
     // Groups whose substance is compiled geometry, not authored fields.
     //
@@ -620,7 +623,7 @@ fn walk_source(
     context: &mut ConversionContext<'_>,
 ) -> Result<(), String> {
     let ResolvedGroups { source_group_name, mapping_catalog, target_group_name, .. } = groups;
-    let (source_game, target_game) = (context.source_game, context.target_game);
+    let (source_game, target_game) = (context.source_game.as_str(), context.target_game.as_str());
     if let Some((source_path, target_path)) =
         mapping_catalog.struct_mapping(source_group_name, source_game, target_game)
     {
@@ -682,7 +685,7 @@ fn check_root_matched(
     context: &ConversionContext<'_>,
     source_group_name: &str,
 ) -> Result<(), String> {
-    let (source_game, target_game) = (context.source_game, context.target_game);
+    let (source_game, target_game) = (context.source_game.as_str(), context.target_game.as_str());
     // Nothing matched at the root. Usually that means the two profiles disagree
     // about what this group even is, and writing the template out under the
     // source's name would be worse than refusing.

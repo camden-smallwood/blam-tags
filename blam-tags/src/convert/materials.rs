@@ -137,7 +137,7 @@ pub(super) fn restore_render_method_option_slots(
                  {now}); the missing slots were added unset. The option block has one entry \
                  per category of the render method definition, so a short one is a tag the \
                  destination's tools cannot open.",
-                context.source_game, context.target_game
+                context.source_game.as_str(), context.target_game.as_str()
             ),
         });
     }
@@ -174,20 +174,20 @@ pub(super) fn restore_render_method_option_slots(
 /// decal wants a normal map a Reach decal has no way to supply, and `base` is the
 /// one whose name says baseline. `light_volume_smooth` needs no such judgement —
 /// it is 232 of 236.
-pub(super) const DEFAULT_MATERIALS: &[(&str, &str, &str)] = &[
-    ("halo4_mcc", "particle", r"shaders\material_shaders\fx\particle_base"),
-    ("halo2amp_mcc", "particle", r"shaders\material_shaders\fx\particle_base"),
-    ("halo4_mcc", "contrail_system", r"shaders\material_shaders\fx\tracer_base"),
-    ("halo2amp_mcc", "contrail_system", r"shaders\material_shaders\fx\tracer_base"),
-    ("halo4_mcc", "decal_system", r"shaders\material_shaders\decals\base"),
-    ("halo2amp_mcc", "decal_system", r"shaders\material_shaders\decals\base"),
+pub(super) const DEFAULT_MATERIALS: &[(GameId, &str, &str)] = &[
+    (GameId::Halo4, "particle", r"shaders\material_shaders\fx\particle_base"),
+    (GameId::Halo2Amp, "particle", r"shaders\material_shaders\fx\particle_base"),
+    (GameId::Halo4, "contrail_system", r"shaders\material_shaders\fx\tracer_base"),
+    (GameId::Halo2Amp, "contrail_system", r"shaders\material_shaders\fx\tracer_base"),
+    (GameId::Halo4, "decal_system", r"shaders\material_shaders\decals\base"),
+    (GameId::Halo2Amp, "decal_system", r"shaders\material_shaders\decals\base"),
     (
-        "halo4_mcc",
+        GameId::Halo4,
         "light_volume_system",
         r"shaders\material_shaders\fx\light_volume_smooth",
     ),
     (
-        "halo2amp_mcc",
+        GameId::Halo2Amp,
         "light_volume_system",
         r"shaders\material_shaders\fx\light_volume_smooth",
     ),
@@ -297,7 +297,7 @@ pub(super) fn apply_default_material(target: &mut TagFile, context: &mut Convers
             "{} has no material for {} to carry across, so {applied} started on \
              `{default_path}` — the plain member of {}'s family for this group. Point them \
              somewhere else if the original wanted a palettized, scrolling or plasma look.",
-            context.source_game, context.group_name, context.target_game
+            context.source_game.as_str(), context.group_name, context.target_game.as_str()
         ),
     });
 }
@@ -377,8 +377,8 @@ pub(super) fn report_materials_without_a_shader(target: &TagFile, context: &mut 
          its material shader, so an effect like this can crash when it plays rather than \
          merely look wrong — point them at a material shader before using the tag.",
         empty.len(),
-        context.source_game,
-        context.target_game
+        context.source_game.as_str(),
+        context.target_game.as_str()
     );
     record_unsupported(context, empty[..shown].join(", "), message);
 }

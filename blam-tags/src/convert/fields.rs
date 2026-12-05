@@ -477,8 +477,8 @@ pub(super) fn convert_field(
                         source_name == target_name
                             || context.mapping_catalog.payload_alias_allows(
                                 context.group_name,
-                                context.source_game,
-                                context.target_game,
+                                context.source_game.as_str(),
+                                context.target_game.as_str(),
                                 source_name,
                                 target_name,
                             )
@@ -618,8 +618,8 @@ pub(super) fn convert_reference(
         group_name,
         context.target_groups,
         context.mapping_catalog,
-        context.source_game,
-        context.target_game,
+        context.source_game.as_str(),
+        context.target_game.as_str(),
     ) else {
         if !name.is_empty() {
             record_unsupported(
@@ -644,7 +644,7 @@ pub(super) fn convert_reference(
     {
         let lineage = group_lineage(
             context.definitions_root,
-            context.target_game,
+            context.target_game.as_str(),
             context.target_groups,
             target_group,
         );
@@ -657,7 +657,7 @@ pub(super) fn convert_reference(
                 format!(
                     "The {} reference to {name} was dropped: this field in {} accepts only {accepted}",
                     format_group_tag(target_group),
-                    context.target_game
+                    context.target_game.as_str()
                 ),
             );
             return;

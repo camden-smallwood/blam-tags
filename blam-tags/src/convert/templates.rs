@@ -315,10 +315,10 @@ pub(super) fn create_companion_tag(
         .by_name
         .get(&group_name.to_ascii_lowercase())
         .copied()
-        .ok_or_else(|| format!("{} has no {group_name} tag group", context.target_game))?;
+        .ok_or_else(|| format!("{} has no {group_name} tag group", context.target_game.as_str()))?;
     let schema = context
         .definitions_root
-        .join(context.target_game)
+        .join(context.target_game.as_str())
         .join(format!("{group_name}.json"));
     // The companion group's own table of engine-managed and editor-owned
     // fields: the main group's would keep the wrong fields of the template
@@ -333,7 +333,7 @@ pub(super) fn create_companion_tag(
             find_native_target_template(
                 templates,
                 group_tag,
-                context.target_game,
+                context.target_game.as_str(),
                 companion_aliases.as_deref(),
                 context.definitions_root,
                 &schema,
@@ -353,7 +353,7 @@ pub(super) fn create_companion_tag(
         crate::api::default_new_element_fields(tag.root_mut());
         (tag, None)
     };
-    apply_editing_kit_mcc_header(&mut tag, context.target_game)?;
+    apply_editing_kit_mcc_header(&mut tag, context.target_game.as_str())?;
     let extension = group_name.to_owned();
     Ok(CompanionTagDraft {
         key: key.to_owned(),
