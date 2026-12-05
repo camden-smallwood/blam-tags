@@ -15,6 +15,25 @@ use crate::math::{Matrix4, RealPoint2d, RealPoint3d, RealQuaternion, RealVector3
 
 const PSK_VERSION: i32 = 20_220_723;
 
+/// Unreal centimetres to JMS units: a JMS unit is 1/100 of a world unit, and a
+/// world unit is ten feet (304.8 cm).
+const UE_CM_TO_JMS: f32 = 100.0 / 304.8;
+
+/// An Unreal position in JMS space: scaled by [`UE_CM_TO_JMS`] and mirrored
+/// across Y, since Unreal is left-handed and JMS right-handed.
+fn ue_point_to_jms(position: [f32; 3]) -> RealPoint3d {
+    RealPoint3d {
+        x: position[0] * UE_CM_TO_JMS,
+        y: -position[1] * UE_CM_TO_JMS,
+        z: position[2] * UE_CM_TO_JMS,
+    }
+}
+
+/// An Unreal normal in JMS space: mirrored across Y like the positions.
+fn ue_normal_to_jms(normal: [f32; 3]) -> RealVector3d {
+    RealVector3d { i: normal[0], j: -normal[1], k: normal[2] }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorXFormat {
     Psk,
@@ -135,7 +154,6 @@ pub fn write_static_mesh<W: Write>(
 /// Convert a cooked Unreal skeletal mesh to a standalone modern JMS scene,
 /// using the mesh's own reference skeleton and bind pose.
 pub fn skeletal_mesh_to_jms(mesh: &SkeletalMesh, material_names: &[String]) -> JmsFile {
-    const CM_TO_JMS: f32 = 100.0 / 304.8;
     let mirror = Matrix4 {
         m: [
             [1.0, 0.0, 0.0, 0.0],
@@ -149,9 +167,9 @@ pub fn skeletal_mesh_to_jms(mesh: &SkeletalMesh, material_names: &[String]) -> J
         .zip(&mesh.bones)
         .map(|(world, bone)| {
             let (mut translation, rotation, _) = (mirror * *world * mirror).decompose();
-            translation.x *= CM_TO_JMS;
-            translation.y *= CM_TO_JMS;
-            translation.z *= CM_TO_JMS;
+            translation.x *= UE_CM_TO_JMS;
+            translation.y *= UE_CM_TO_JMS;
+            translation.z *= UE_CM_TO_JMS;
             JmsNode {
                 name: bone.name.clone(),
                 parent: bone.parent.clamp(-1, i16::MAX as i32) as i16,
@@ -187,16 +205,8 @@ pub fn skeletal_mesh_to_jms(mesh: &SkeletalMesh, material_names: &[String]) -> J
         .vertices
         .iter()
         .map(|vertex| JmsVertex {
-            position: RealPoint3d {
-                x: vertex.position[0] * CM_TO_JMS,
-                y: -vertex.position[1] * CM_TO_JMS,
-                z: vertex.position[2] * CM_TO_JMS,
-            },
-            normal: RealVector3d {
-                i: vertex.normal[0],
-                j: -vertex.normal[1],
-                k: vertex.normal[2],
-            },
+            position: ue_point_to_jms(vertex.position),
+            normal: ue_normal_to_jms(vertex.normal),
             tangent: None,
             binormal: None,
             node_sets: vertex
@@ -247,7 +257,6 @@ pub fn skeletal_mesh_to_jms(mesh: &SkeletalMesh, material_names: &[String]) -> J
 
 /// Convert a cooked Unreal static mesh to a rigid standalone modern JMS scene.
 pub fn static_mesh_to_jms(mesh: &StaticMesh, material_names: &[String]) -> JmsFile {
-    const CM_TO_JMS: f32 = 100.0 / 304.8;
     let nodes = vec![JmsNode {
         name: "root".to_owned(),
         parent: -1,
@@ -274,16 +283,8 @@ pub fn static_mesh_to_jms(mesh: &StaticMesh, material_names: &[String]) -> JmsFi
         .vertices
         .iter()
         .map(|vertex| JmsVertex {
-            position: RealPoint3d {
-                x: vertex.position[0] * CM_TO_JMS,
-                y: -vertex.position[1] * CM_TO_JMS,
-                z: vertex.position[2] * CM_TO_JMS,
-            },
-            normal: RealVector3d {
-                i: vertex.normal[0],
-                j: -vertex.normal[1],
-                k: vertex.normal[2],
-            },
+            position: ue_point_to_jms(vertex.position),
+            normal: ue_normal_to_jms(vertex.normal),
             tangent: None,
             binormal: None,
             node_sets: vec![(0, 1.0)],
