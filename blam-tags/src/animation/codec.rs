@@ -374,11 +374,7 @@ impl<'a> AnimationGroup<'a> {
                     (off, m)
                 }
             };
-            read_movement_at(
-                self.blob, off, size,
-                self.movement_type.as_deref().or(self.frame_info_type.as_deref()),
-                frame_count as usize,
-            )
+            read_movement_at(self.blob, off, size, self.movement_kind(), frame_count as usize)
         }).unwrap_or_default();
 
         Ok(AnimationClip {
@@ -462,10 +458,9 @@ fn read_movement_at(
     blob: &[u8],
     offset: usize,
     movement_bytes: usize,
-    frame_info_type: Option<&str>,
+    kind: MovementKind,
     frame_count: usize,
 ) -> MovementData {
-    let kind = frame_info_type.map(MovementKind::from_schema_name).unwrap_or(MovementKind::None);
     if kind == MovementKind::None || movement_bytes == 0 { return MovementData::default(); }
     let bpf = kind.bytes_per_frame();
     if bpf == 0 || !movement_bytes.is_multiple_of(bpf) { return MovementData::default(); }

@@ -48,7 +48,7 @@
 use crate::geometry::write_floats;
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
-use super::{MovementData, MovementFrame, NodeTransform, Pose, Skeleton};
+use super::{AnimationType, MovementData, MovementFrame, MovementKind, NodeTransform, Pose, Skeleton};
 
 /// JMA-family file extension — picked from the animation's
 /// `animation type` × `frame info type` × world-relative flag.
@@ -94,21 +94,21 @@ impl JmaKind {
         frame_info_type: Option<&str>,
         world_relative: bool,
     ) -> Self {
-        match animation_type.unwrap_or("base") {
-            "overlay" => return Self::Jmo,
-            "replacement" => return Self::Jmr,
-            _ => {}
+        match animation_type.map(AnimationType::from_schema_name).unwrap_or_default() {
+            AnimationType::Overlay => return Self::Jmo,
+            AnimationType::Replacement => return Self::Jmr,
+            AnimationType::Base => {}
         }
         if world_relative {
             return Self::Jmw;
         }
-        match frame_info_type.unwrap_or("none") {
-            "dx,dy" => Self::Jma,
-            "dx,dy,dyaw" => Self::Jmt,
+        match frame_info_type.map(MovementKind::from_schema_name).unwrap_or_default() {
+            MovementKind::DxDy => Self::Jma,
+            MovementKind::DxDyDyaw => Self::Jmt,
             // dz-bearing movement (incl. angle-axis and absolute) → JMZ
             // so the writer folds it into the root bone.
-            "dx,dy,dz,dyaw" | "dx,dy,dz,dangle-axis" | "x,y,z - absolute" => Self::Jmz,
-            _ => Self::Jmm,
+            MovementKind::DxDyDzDyaw | MovementKind::DxDyDzDangleAxis | MovementKind::XyzAbsolute => Self::Jmz,
+            MovementKind::None => Self::Jmm,
         }
     }
 

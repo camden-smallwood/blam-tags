@@ -372,6 +372,22 @@ impl<'a> AnimationGroup<'a> {
         }
     }
 
+    /// The `animation type`, resolved by option name. An absent or
+    /// unrecognized name (Reach's `none` among them) is a base animation.
+    pub fn kind(&self) -> AnimationType {
+        self.animation_type.as_deref().map(AnimationType::from_schema_name).unwrap_or_default()
+    }
+
+    /// The root-movement kind the codec decodes: the group_member's
+    /// `movement_data_type`, else the animation's `frame info type`.
+    pub fn movement_kind(&self) -> MovementKind {
+        self.movement_type
+            .as_deref()
+            .or(self.frame_info_type.as_deref())
+            .map(MovementKind::from_schema_name)
+            .unwrap_or_default()
+    }
+
     /// Codec byte for the **animated** stream that follows the static
     /// rest-pose stream. Engine-aware: H3 reads `default_data` (the
     /// static codec stream's size = animated stream offset); Reach
@@ -1076,6 +1092,39 @@ pub struct AnimationClip {
 pub struct MovementData {
     pub kind: MovementKind,
     pub frames: Vec<MovementFrame>,
+}
+
+/// An animation's `animation type`, resolved by option name: `base`,
+/// `overlay` or `replacement`. Reach onward adds `none`, which the game and
+/// tool treat as base, so it (and any name this does not know) reads as
+/// [`Self::Base`]. World-relative animations are base ones with
+/// [`AnimationGroup::world_relative`] set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnimationType {
+    #[default]
+    Base,
+    Overlay,
+    Replacement,
+}
+
+impl AnimationType {
+    /// Resolve a schema option name.
+    pub fn from_schema_name(name: &str) -> Self {
+        match name {
+            "overlay" => Self::Overlay,
+            "replacement" => Self::Replacement,
+            _ => Self::Base,
+        }
+    }
+
+    /// The schema option name.
+    pub fn schema_name(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Overlay => "overlay",
+            Self::Replacement => "replacement",
+        }
+    }
 }
 
 /// Kind of per-frame root movement encoded in the animation —
