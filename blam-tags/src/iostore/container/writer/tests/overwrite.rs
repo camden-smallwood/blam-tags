@@ -77,10 +77,10 @@ fn package_overwrite_updates_chunk_and_store_entry() {
     .expect("parse updated container header");
     // The entry must be the edited one, not merely present: it was present
     // before the write too. Shader map hashes are carried from the base.
-    let saved = container_header.get_store_entry(package_id).expect("store entry");
+    let saved = container_header.store_entry(package_id).expect("store entry");
     assert_eq!(
-        saved,
-        installed_store_entry(&edited_store, Some(saved.clone()))
+        *saved,
+        installed_store_entry(&edited_store, Some(saved))
             .as_stored(container_header.version)
     );
 
@@ -140,7 +140,7 @@ fn a_saved_package_keeps_its_shader_map_hashes() {
     let hashes_in = |utoc: &std::path::Path| {
         let archive = IoStoreArchive::open(utoc).expect("reopen");
         let (_, header) = read_store_header(&archive).expect("store header");
-        header.get_store_entry(package_id).expect("entry").shader_map_hashes.len()
+        header.store_entry(package_id).expect("entry").shader_map_hashes.len()
     };
     write_package_mod_container(
         &[PackageOverride {

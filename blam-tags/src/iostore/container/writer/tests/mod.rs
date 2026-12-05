@@ -18,7 +18,7 @@ use super::in_place::overwrite::{
     overwrite_chunks_in_place, overwrite_chunks_with_handle, overwrite_package_in_place_with,
 };
 use super::in_place::rename::{
-    content_relative, imported_by_another_package, rename_entry_path, retarget_chunk_id,
+    content_relative, rename_entry_path, retarget_chunk_id,
     set_sole_bulk_serial_size, split_package_path,
 };
 use super::in_place::validate::toc_overflow_contains;

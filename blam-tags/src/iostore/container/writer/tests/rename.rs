@@ -134,6 +134,10 @@ fn rename_moves_every_chunk_and_retires_the_old_slots() {
 
     let original = parse_toc(&std::fs::read(&utoc).expect("read")).expect("parse");
     let archive = IoStoreArchive::open(&utoc).expect("open fixture");
+    let store_before = container_header_of(&archive)
+        .store_entry(old_id)
+        .cloned()
+        .expect("the fixture's store entry");
     rename_package_in_place_with(&archive, &utoc, &rename_request(&old_package, new_package))
         .expect("rename");
     drop(archive);
@@ -185,8 +189,8 @@ fn rename_moves_every_chunk_and_retires_the_old_slots() {
 
     // The store entry moved, and the old name still resolves.
     let container = container_header_of(&reopened);
-    assert!(container.get_store_entry(new_id).is_some());
-    assert!(container.get_store_entry(old_id).is_none());
+    assert_eq!(container.store_entry(new_id), Some(&store_before), "the entry did not move intact");
+    assert!(!container.contains_package(old_id));
     assert_eq!(container.lookup_package_redirect(old_id), Some(new_id));
 
     drop(reopened);
@@ -627,8 +631,8 @@ fn a_package_another_package_imports_is_seen_as_imported() {
     header.add_package(a, StoreEntry::default());
     header.add_package(b, StoreEntry { imported_packages: vec![a], ..Default::default() });
     header.add_package(c, StoreEntry::default());
-    assert!(imported_by_another_package(&header, a));
-    assert!(!imported_by_another_package(&header, c));
+    assert_eq!(header.importers_of(a).collect::<Vec<_>>(), [b]);
+    assert_eq!(header.importers_of(c).count(), 0);
 }
 
 #[test]

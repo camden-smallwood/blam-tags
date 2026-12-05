@@ -18,7 +18,6 @@ use super::{
     DuplicateFailurePoint, FreshToc, InPlaceTagDeletion, append_ucas_items, atomic_replace_file,
     read_fresh_toc, restore_original_toc, serialize_aligned_container_header,
 };
-use super::rename::imported_by_another_package;
 use super::validate::validate_delete_result;
 
 pub(in crate::iostore::container::writer) struct ResolvedTagDeletion {
@@ -176,7 +175,7 @@ fn resolve_tag_deletion(
             "another package redirects to the package to delete",
         ));
     }
-    if imported_by_another_package(&container_header, package_id) {
+    if container_header.importers_of(package_id).next().is_some() {
         return Err(IoStoreError::Package(
             "another package in this container imports the package to delete",
         ));

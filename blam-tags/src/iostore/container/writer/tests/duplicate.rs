@@ -145,7 +145,21 @@ fn duplicate_tag_indexed_existing_header_preserves_package_and_directory() {
         None,
     )
     .expect("parse updated ContainerHeader");
-    assert!(container_header.get_store_entry(new_package_id).is_some());
+    // The entry the duplicate installed, not only its presence: its imports
+    // are the ones the new package's own header declares.
+    let new_bundle = reopened
+        .find_chunk(&make_chunk_id(new_package_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA))
+        .expect("new package chunk");
+    let new_header = FZenPackageHeader::deserialize(
+        &mut Cursor::new(reopened.read_chunk(new_bundle).unwrap()),
+        None,
+        crate::iostore::compat::CE_TOC_VERSION,
+        crate::iostore::compat::CE_CONTAINER_HEADER_VERSION,
+        None,
+    )
+    .expect("parse the new package");
+    let entry = container_header.store_entry(new_package_id).expect("the new package's store entry");
+    assert_eq!(entry.imported_packages, new_header.imported_packages);
     remove_duplicate_fixture(&utoc);
 }
 

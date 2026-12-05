@@ -147,18 +147,6 @@ pub(in crate::iostore::container::writer) fn content_relative(parent: &str) -> &
     }
 }
 
-/// Whether a package other than `package_id` in this container lists it among
-/// its store entry's `imported_packages`, the header's own record of who
-/// imports whom. Removing or renaming it would leave that import unresolvable.
-pub(in crate::iostore::container::writer) fn imported_by_another_package(header: &FIoContainerHeader, package_id: FPackageId) -> bool {
-    header.package_ids().any(|other| {
-        other != package_id
-            && header
-                .get_store_entry(other)
-                .is_some_and(|entry| entry.imported_packages.contains(&package_id))
-    })
-}
-
 /// Point a wrapper's only bulk-data entry at a tag body of `size` bytes.
 ///
 /// Refuses a map that is empty, holds more than one entry, or whose entry does
@@ -271,6 +259,8 @@ pub(in crate::iostore::container::writer) struct ResolvedPackageRename {
     pub(in crate::iostore::container::writer) header_index: u32,
     header_bytes: Vec<u8>,
     pub(in crate::iostore::container::writer) expected_package_ids: BTreeSet<FPackageId>,
+    /// The store entry the renamed package must read back with.
+    pub(in crate::iostore::container::writer) new_store: StoreEntry,
 }
 
 /// Establish what a rename would move, and prove it is safe, before anything is
@@ -515,12 +505,12 @@ fn resolve_package_rename(
     }
     // Another package's import would name an id that no longer exists, unless
     // the rename leaves a redirect from it.
-    if !request.redirect && imported_by_another_package(&container_header, old_id) {
+    if !request.redirect && container_header.importers_of(old_id).next().is_some() {
         return Err(IoStoreError::Package(
             "another package in this container imports the package to rename; rename with a redirect",
         ));
     }
-    if container_header.get_store_entry(new_id).is_some() {
+    if container_header.contains_package(new_id) {
         return Err(IoStoreError::Package(
             "the destination package is already in the package store",
         ));
@@ -529,7 +519,8 @@ fn resolve_package_rename(
     // the package's own name, and re-deriving one from a header parsed without
     // its store entry would silently drop every shader map hash it had.
     let store = container_header
-        .get_store_entry(old_id)
+        .store_entry(old_id)
+        .cloned()
         .ok_or(IoStoreError::Package(
             "the package to rename is not in the package store",
         ))?;
@@ -538,7 +529,7 @@ fn resolve_package_rename(
             "the package to rename is not in the package store",
         ));
     }
-    container_header.add_package(new_id, store);
+    container_header.add_package(new_id, store.clone());
     // Anything that pointed at the old id follows it, so a package can be
     // renamed more than once.
     container_header.retarget_package_redirect(old_id, new_id);
@@ -557,6 +548,7 @@ fn resolve_package_rename(
         header_index,
         header_bytes,
         expected_package_ids,
+        new_store: store,
     })
 }
 

@@ -288,8 +288,24 @@ impl FIoContainerHeader {
         self.package_redirect_lookup.get(&source_package_id).cloned()
     }
 
-    pub fn get_store_entry(&self, package_id: FPackageId) -> Option<StoreEntry> {
-        self.packages.get(package_id)
+    /// The store entry for `package_id`, borrowed.
+    pub fn store_entry(&self, package_id: FPackageId) -> Option<&StoreEntry> {
+        self.packages.0.get(&package_id)
+    }
+
+    /// Whether the package store holds `package_id`.
+    pub fn contains_package(&self, package_id: FPackageId) -> bool {
+        self.packages.0.contains_key(&package_id)
+    }
+
+    /// Every other package in this container whose store entry lists
+    /// `package_id` among its `imported_packages` — the header's own record of
+    /// who imports whom. Removing or renaming `package_id` without a redirect
+    /// would leave each of these with an import that resolves to nothing.
+    pub fn importers_of(&self, package_id: FPackageId) -> impl Iterator<Item = FPackageId> + '_ {
+        self.packages.0.iter().filter_map(move |(&other, entry)| {
+            (other != package_id && entry.imported_packages.contains(&package_id)).then_some(other)
+        })
     }
 
     /// Drop a package's store entry, reporting whether one was there.
@@ -601,25 +617,29 @@ impl StoreEntry {
 
 #[derive(Debug, Default, PartialEq)]
 struct StoreEntries(BTreeMap<FPackageId, StoreEntry>);
-impl StoreEntries {
-    fn get(&self, package_id: FPackageId) -> Option<StoreEntry> {
-        self.0.get(&package_id).cloned()
+/// `(offset_of(FFilePackageStoreEntry::imported_packages), sizeof(FFilePackageStoreEntry))`
+/// for a container header version: where an entry's array views sit, and how
+/// far apart entries are. Read and write must agree on it, so it is one table.
+fn store_entry_layout(version: EIoContainerHeaderVersion) -> (usize, usize) {
+    match version {
+        EIoContainerHeaderVersion::PreInitial => (8, 16),
+        EIoContainerHeaderVersion::Initial => (24, 32),
+        EIoContainerHeaderVersion::LocalizedPackages => (8, 24),
+        EIoContainerHeaderVersion::OptionalSegmentPackages => (8, 24),
+        EIoContainerHeaderVersion::NoExportInfo => (0, 16),
+        EIoContainerHeaderVersion::SoftPackageReferences => (0, 16),
+        EIoContainerHeaderVersion::SoftPackageReferencesOffset => (0, 16),
     }
+}
+
+impl StoreEntries {
     fn deserialize<S: Read>(s: &mut S, version: EIoContainerHeaderVersion) -> Result<Self> {
         let package_ids: Vec<FPackageId> = s.de()?;
 
         let buffer: Vec<u8> = s.de()?;
         let mut cur = Cursor::new(buffer);
 
-        let (member_offset, entry_size) = match version {
-            EIoContainerHeaderVersion::PreInitial => (8, 16),
-            EIoContainerHeaderVersion::Initial => (24, 32),
-            EIoContainerHeaderVersion::LocalizedPackages => (8, 24),
-            EIoContainerHeaderVersion::OptionalSegmentPackages => (8, 24),
-            EIoContainerHeaderVersion::NoExportInfo => (0, 16),
-            EIoContainerHeaderVersion::SoftPackageReferences => (0, 16),
-            EIoContainerHeaderVersion::SoftPackageReferencesOffset => (0, 16),
-        };
+        let (member_offset, entry_size) = store_entry_layout(version);
 
         let entries = read_array(package_ids.len(), &mut cur, |s| FFilePackageStoreEntry::deserialize(s, version))?;
 
@@ -674,15 +694,7 @@ impl StoreEntries {
         let mut buffer: Vec<u8> = vec![];
         let mut cur = Cursor::new(&mut buffer);
 
-        let (member_offset, entry_size) = match version {
-            EIoContainerHeaderVersion::PreInitial => (8, 16),
-            EIoContainerHeaderVersion::Initial => (24, 32),
-            EIoContainerHeaderVersion::LocalizedPackages => (8, 24),
-            EIoContainerHeaderVersion::OptionalSegmentPackages => (8, 24),
-            EIoContainerHeaderVersion::NoExportInfo => (0, 16),
-            EIoContainerHeaderVersion::SoftPackageReferences => (0, 16),
-            EIoContainerHeaderVersion::SoftPackageReferencesOffset => (0, 16),
-        };
+        let (member_offset, entry_size) = store_entry_layout(version);
 
         // calculate end of entries to start writing arrays
         let mut array_offset = self.0.len() * entry_size;

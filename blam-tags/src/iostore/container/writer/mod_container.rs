@@ -115,12 +115,12 @@ pub(super) fn read_store_header(archive: &IoStoreArchive) -> Result<(u32, FIoCon
 /// rebuilds with no shader map hashes, because the header keeps them only in
 /// the store entry. Installed as built, the entry would drop every hash a
 /// material package had -- in place, permanently, in the game's own container.
-pub(super) fn installed_store_entry(rebuilt: &StoreEntry, base: Option<StoreEntry>) -> StoreEntry {
+pub(super) fn installed_store_entry(rebuilt: &StoreEntry, base: Option<&StoreEntry>) -> StoreEntry {
     let mut entry = rebuilt.clone();
     if entry.shader_map_hashes.is_empty()
         && let Some(base) = base
     {
-        entry.shader_map_hashes = base.shader_map_hashes;
+        entry.shader_map_hashes.clone_from(&base.shader_map_hashes);
     }
     entry
 }
@@ -164,7 +164,7 @@ fn add_package_override_to_writer(
         .entry(std::ptr::from_ref(over.archive))
         .or_insert_with(|| read_store_header(over.archive).ok().map(|(_, header)| header))
         .as_ref()
-        .and_then(|header| header.get_store_entry(package_id));
+        .and_then(|header| header.store_entry(package_id));
     writer.add_package(id, over.bytes.clone(), package_id, installed_store_entry(&over.store, base));
     Ok(())
 }
@@ -195,7 +195,7 @@ pub fn package_store_entries(
         .iter()
         .map(|path| {
             let id = archive.chunk_id_for(path)?;
-            Ok(header.get_store_entry(FPackageId(u64::from_le_bytes(id.package_id()))))
+            Ok(header.store_entry(FPackageId(u64::from_le_bytes(id.package_id()))).cloned())
         })
         .collect()
 }

@@ -118,10 +118,20 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
             "rename did not move the package store entry",
         ));
     }
-    if header.get_store_entry(resolved.new_package_id).is_none() {
-        return Err(IoStoreError::Package(
-            "the renamed package is not in the package store",
-        ));
+    // The entry itself, not only its presence: a rename that installed the
+    // wrong entry under the right id would pass a presence check.
+    match header.store_entry(resolved.new_package_id) {
+        None => {
+            return Err(IoStoreError::Package(
+                "the renamed package is not in the package store",
+            ));
+        }
+        Some(saved) if *saved != resolved.new_store.as_stored(header.version) => {
+            return Err(IoStoreError::Package(
+                "the renamed package's store entry failed validation",
+            ));
+        }
+        Some(_) => {}
     }
     if request.redirect
         && header
@@ -226,7 +236,7 @@ pub(super) fn validate_delete_result(
     )
     .map_err(|e| IoStoreError::package_because("saved ContainerHeader did not parse", e))?;
     if saved_header.container_id.0 != original_toc.container_id()
-        || saved_header.get_store_entry(resolved.package_id).is_some()
+        || saved_header.contains_package(resolved.package_id)
     {
         return Err(IoStoreError::Package(
             "the deleted package is still in the package store",
@@ -328,7 +338,7 @@ pub(super) fn validate_duplicate_result(
     )
     .map_err(|e| IoStoreError::package_because("saved ContainerHeader did not parse", e))?;
     if saved_header.container_id.0 != original_toc.container_id()
-        || saved_header.get_store_entry(cloned.package_id) != Some(cloned.store.clone())
+        || saved_header.store_entry(cloned.package_id) != Some(&cloned.store.as_stored(saved_header.version))
     {
         return Err(IoStoreError::Package(
             "saved package-store entry is incorrect",

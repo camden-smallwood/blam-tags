@@ -71,7 +71,7 @@ pub fn overwrite_packages_in_place_with(
     // write, so checking only that they are present would pass a failed update.
     let mut expected_stores = Vec::with_capacity(packages.len());
     for (_, _, package_id, replacement) in &packages {
-        let Some(base) = header.get_store_entry(*package_id) else {
+        let Some(base) = header.store_entry(*package_id) else {
             return Err(IoStoreError::Package(
                 "package is absent from the container store",
             ));
@@ -125,8 +125,8 @@ pub fn overwrite_packages_in_place_with(
         for (package_id, installed) in &expected_stores {
             // Compare what the header's version can hold: fields it does not
             // write (`export_bundles_size` past `Initial`) read back as zero.
-            if saved_header.get_store_entry(*package_id)
-                != Some(installed.as_stored(saved_header.version))
+            if saved_header.store_entry(*package_id)
+                != Some(&installed.as_stored(saved_header.version))
             {
                 return Err(IoStoreError::Package(
                     "saved package-store entry failed validation",

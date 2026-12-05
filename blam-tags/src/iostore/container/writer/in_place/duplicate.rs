@@ -246,7 +246,7 @@ pub(super) fn duplicate_tag_in_place_impl(
         }
         crate::iostore::compat::check_writable_container_header_version(header.version)
             .map_err(|e| IoStoreError::package_because("unsupported container package-store header", e))?;
-        if header.get_store_entry(cloned.package_id).is_some() {
+        if header.contains_package(cloned.package_id) {
             return Err(IoStoreError::Package(
                 "destination package is already in the package store",
             ));

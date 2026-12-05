@@ -53,7 +53,7 @@ fn delete_tag_retires_the_duplicate_and_leaves_the_originals_readable() {
         None,
     )
     .expect("parse saved header");
-    assert!(header.get_store_entry(package_id).is_none());
+    assert!(!header.contains_package(package_id));
     remove_duplicate_fixture(&utoc);
 }
 
