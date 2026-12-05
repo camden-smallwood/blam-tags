@@ -8,7 +8,6 @@ use std::io::Cursor;
 use std::path::Path;
 use crate::iostore::container::writer::{
     CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA, make_chunk_id,
-    validate_duplicate_result,
 };
 use crate::iostore::container::writer::toc::{ExistingTocReplacement, NewTocChunk, plan_toc_append};
 use super::{
@@ -16,6 +15,7 @@ use super::{
     read_fresh_toc, restore_original_toc, serialize_aligned_container_header,
 };
 use super::rename::set_sole_bulk_serial_size;
+use super::validate::validate_duplicate_result;
 
 pub(in crate::iostore::container::writer) struct ClonedTagPackage {
     pub(in crate::iostore::container::writer) source_header: FZenPackageHeader,

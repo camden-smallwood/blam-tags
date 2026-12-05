@@ -1,4 +1,6 @@
 use super::*;
+use std::io::Cursor;
+use crate::iostore::Entry;
 use super::directory_index::{encode_directory_fstring, serialize_directory_index};
 use super::in_place::{
     DuplicateFailurePoint, InPlacePackageRename, InPlaceTagDeletion, InPlaceTagDuplicate,
@@ -11,6 +13,7 @@ use super::in_place::rename::{
     content_relative, imported_by_another_package, rename_entry_path, retarget_chunk_id,
     set_sole_bulk_serial_size, split_package_path,
 };
+use super::in_place::validate::toc_overflow_contains;
 use super::override_writer::{OverrideContainerWriter, empty_pak_stub, patch_uasset_serial_size};
 use super::toc::{
     ExistingTocReplacement, FLAG_TOC_ENCRYPTED, FLAG_TOC_SIGNED, NewTocChunk, ParsedToc,

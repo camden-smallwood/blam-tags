@@ -9,7 +9,6 @@ use std::io::Cursor;
 use std::path::Path;
 use crate::iostore::container::writer::{
     CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA, make_chunk_id,
-    validate_delete_result,
 };
 use crate::iostore::container::writer::toc::{
     ExistingTocReplacement, ParsedToc, RETIRED_CHUNK_TYPE, TocTombstone, plan_toc_append,
@@ -19,6 +18,7 @@ use super::{
     read_fresh_toc, restore_original_toc, serialize_aligned_container_header,
 };
 use super::rename::imported_by_another_package;
+use super::validate::validate_delete_result;
 
 pub(in crate::iostore::container::writer) struct ResolvedTagDeletion {
     pub(in crate::iostore::container::writer) package_id: FPackageId,

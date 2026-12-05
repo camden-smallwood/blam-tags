@@ -1,9 +1,10 @@
 //! In-place edits of an installed container: the request types, the `*_in_place_with`
 //! entry points, and the stale check and commit helpers they share.
 
-pub(super) mod delete;
+mod delete;
 pub(super) mod duplicate;
 pub(super) mod rename;
+pub(super) mod validate;
 
 use crate::io::atomic::{self, Commit};
 use crate::iostore::{IoStoreArchive, IoStoreError, Result};

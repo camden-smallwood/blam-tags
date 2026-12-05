@@ -9,7 +9,6 @@ use std::io::Cursor;
 use std::path::Path;
 use crate::iostore::container::writer::{
     CHUNK_TYPE_CONTAINER_HEADER, CHUNK_TYPE_EXPORT_BUNDLE_DATA, package_tail,
-    validate_rename_result,
 };
 use crate::iostore::container::writer::toc::{
     ExistingTocReplacement, NewTocChunk, ParsedToc, RETIRED_CHUNK_TYPE, TocTombstone,
@@ -20,6 +19,7 @@ use super::{
     read_fresh_toc, restore_original_toc, serialize_aligned_container_header,
 };
 use super::duplicate::valid_package_path;
+use super::validate::validate_rename_result;
 
 /// Move a chunk id to a different package, preserving everything else in it.
 ///
