@@ -14,7 +14,7 @@ use super::common::{read_container_removals, with_removals};
 use super::limits::{bounded, MAX_CONTAINER_ELEMENTS};
 use super::native::NativeStruct;
 use super::structs::{custom_struct, native_struct_size, read_native_variable_struct};
-use super::text::read_text;
+use super::hand_written::{HandWritten, TextValue};
 
 /// The native struct a lazy object pointer's `FGuid` is held as.
 pub(super) const LAZY_OBJECT_GUID: &str = "Guid";
@@ -263,7 +263,12 @@ pub(super) fn read_value(
             let owner = r.i32()?;
             PropValue::FieldPath { path, owner }
         }
-        PropertyType::Text => read_text(r, super::limits::TEXT_TOP)?,
+        // `FText`: `uint32 Flags`, an `int8` history type, then that history's
+        // own payload. The order was settled on `DA_VideoHDRSettingsItems`,
+        // whose whole 65-byte export resolves exactly: `00 00 00 00` (Flags),
+        // `0b` (history 11, `StringTableEntry`), the table `FName`, and the
+        // key. Read the other way round, Flags would be `0x0b000000`.
+        PropertyType::Text => PropValue::HandWritten(HandWritten::Text(TextValue::read(r, super::limits::TEXT_TOP)?)),
         // `FOptionalProperty::SerializeItem` (PropertyOptional.cpp:203) encodes
         // "is set" through `TryEnterField`, i.e. an `FArchive` bool — **four**
         // bytes — and then, when set, the inner value through its own
