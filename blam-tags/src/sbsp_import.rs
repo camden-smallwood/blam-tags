@@ -435,7 +435,7 @@ pub fn structure_bsp_from_ass_with(
     // mesh, and the duplicate's placements point at it.
     let Folded { meshes, clusters, definitions, alias } =
         fold_identical_definitions(meshes, clusters, definitions);
-    let (meshes, clusters, definitions) = definitions_first(meshes, clusters, definitions);
+    let (meshes, clusters, definitions) = definitions_first(&meshes, clusters, definitions);
     // Fold the duplicates' placements onto the survivor.
     let mut placements = placements;
     for (dup, first) in &alias {
@@ -2372,7 +2372,7 @@ fn tag_texcoord(v: &crate::ass::AssVertex) -> RealPoint2d {
 /// definitions keep their own order, which is the order the exporter emits
 /// them in.
 fn definitions_first<'a>(
-    meshes: Vec<MeshRef<'a>>,
+    meshes: &[MeshRef<'a>],
     clusters: Vec<MeshRef<'a>>,
     definitions: Vec<MeshRef<'a>>,
 ) -> (Vec<MeshRef<'a>>, Vec<MeshRef<'a>>, Vec<MeshRef<'a>>) {

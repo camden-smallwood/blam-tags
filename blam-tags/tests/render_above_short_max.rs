@@ -22,8 +22,11 @@ use blam_tags::render_import::{render_model_from_jms, RenderOptions};
 use blam_tags::TagFile;
 use std::path::PathBuf;
 
+/// Reach's render_model: tool allows 16,777,214 vertices a section there, so a
+/// mesh past a signed word's count is legal. Halo 3 and ODST tools refuse past
+/// 32,767 (`a_halo3_mesh_over_tools_section_cap_is_refused` pins that).
 fn schema() -> PathBuf {
-    common::definitions("halo3_mcc").join("render_model.json")
+    common::definitions("haloreach_mcc").join("render_model.json")
 }
 
 /// A strip of quads, `quads` wide, as one region and one material.
