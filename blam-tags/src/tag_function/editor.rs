@@ -1507,6 +1507,55 @@ mod tests {
         assert!(e.function().as_blob().unwrap().ranged_second().is_some());
     }
 
+    /// Every curve variant presents as the Curve master type, which writes
+    /// a MultiSpline (moved from Baboon's function editor tests).
+    #[test]
+    fn every_curve_variant_presents_as_the_curve_master_type() {
+        use FoundationMasterType as M;
+        assert_eq!(M::from_function_type(FunctionType::Constant), M::Basic);
+        assert_eq!(M::from_function_type(FunctionType::Periodic), M::Periodic);
+        assert_eq!(M::from_function_type(FunctionType::Exponent), M::Exponent);
+        assert_eq!(M::from_function_type(FunctionType::Transition), M::Transition);
+        for kind in [
+            FunctionType::Identity,
+            FunctionType::Linear,
+            FunctionType::LinearKey,
+            FunctionType::MultiLinearKey,
+            FunctionType::Spline,
+            FunctionType::MultiSpline,
+            FunctionType::Spline2,
+        ] {
+            assert_eq!(M::from_function_type(kind), M::Curve, "{kind:?} presents as a curve");
+        }
+        assert_eq!(M::Curve.function_type(), FunctionType::MultiSpline);
+    }
+
+    /// The logical-to-physical color slots: two colors use slots 0 and 3.
+    #[test]
+    fn color_slots_skip_to_slot_three() {
+        assert_eq!(color_slots(ColorGraphType::Scalar), &[] as &[usize]);
+        assert_eq!(color_slots(ColorGraphType::OneColor), &[0]);
+        assert_eq!(color_slots(ColorGraphType::TwoColor), &[0, 3]);
+        assert_eq!(color_slots(ColorGraphType::ThreeColor), &[0, 1, 3]);
+        assert_eq!(color_slots(ColorGraphType::FourColor), &[0, 1, 2, 3]);
+    }
+
+    /// A ranged curve with an inserted point and a spline segment survives a
+    /// parse round trip (moved from Baboon's function editor tests).
+    #[test]
+    fn a_ranged_curve_with_edited_segments_roundtrips() {
+        let mut e = constant_0_1();
+        e.set_master_type(FoundationMasterType::Curve).unwrap();
+        e.set_ranged(true).unwrap();
+        e.insert_curve_point(0, 0.5).unwrap();
+        e.set_curve_segment_type(0, 0, CurveSegmentType::Spline).unwrap();
+        let re = TagFunctionEditor::parse(&e.to_bytes()).unwrap();
+        assert_eq!(re.master_type(), FoundationMasterType::Curve);
+        assert_eq!(re.graph_count(), 2);
+        assert_eq!(re.curve_segment_count(0), Some(2));
+        assert_eq!(re.curve_segment_type(0, 0), Some(CurveSegmentType::Spline));
+    }
+
     /// The exclusion bounds are a header edit: bytes 20 and 24 change and
     /// every other byte is written as read. Non-finite bounds and Halo 2
     /// functions are refused without touching the function.
