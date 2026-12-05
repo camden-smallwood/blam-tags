@@ -1,6 +1,6 @@
 use super::*;
-use std::io::Cursor;
 use crate::iostore::Entry;
+use std::io::Cursor;
 use super::directory_index::{encode_directory_fstring, serialize_directory_index};
 use super::in_place::{
     DuplicateFailurePoint, InPlacePackageRename, InPlaceTagDeletion, InPlaceTagDuplicate,
@@ -8,6 +8,9 @@ use super::in_place::{
     duplicate_tag_in_place_with, duplicate_tag_in_place_with_failure_for_test,
     rename_package_in_place_with, rename_package_in_place_with_failure_for_test,
     rename_tag_in_place_with, restore_original_toc,
+};
+use super::in_place::overwrite::{
+    overwrite_chunks_in_place, overwrite_chunks_with_handle, overwrite_package_in_place_with,
 };
 use super::in_place::rename::{
     content_relative, imported_by_another_package, rename_entry_path, retarget_chunk_id,

@@ -1,6 +1,6 @@
 use super::*;
-use std::io::Cursor;
 use std::collections::HashSet;
+use std::io::Cursor;
 use std::path::PathBuf;
 use super::in_place::{InPlacePackageRename, rename_package_in_place_with};
 use super::in_place::rename::split_package_path;

@@ -3,6 +3,7 @@
 
 mod delete;
 pub(super) mod duplicate;
+pub(super) mod overwrite;
 pub(super) mod rename;
 pub(super) mod validate;
 
@@ -16,6 +17,11 @@ use delete::delete_tag_in_place_impl;
 use duplicate::duplicate_tag_in_place_impl;
 use rename::rename_package_in_place_impl;
 use super::toc::{ParsedToc, RETIRED_CHUNK_TYPE, TocAppendItem, parse_toc};
+pub use overwrite::{
+    PackageReplacement, overwrite_chunks_in_place, overwrite_package_in_place_with,
+    overwrite_packages_in_place_with, overwrite_tag_in_place, overwrite_tag_in_place_with,
+    plan_tag_overwrite, plan_tag_overwrite_with,
+};
 
 /// The complete input to [`duplicate_tag_in_place_with`].
 ///
