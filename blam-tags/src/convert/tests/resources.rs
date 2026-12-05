@@ -14,9 +14,9 @@ use super::*;
 #[test]
 fn a_real_halo_2_bitmap_carries_its_pixels_to_reach_through_halo_3() {
     let (Some(h2), Some(h3), Some(reach)) = (
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
-        kit_tags("BLAM_TEST_HREK", "HREK"),
+        kit_tags("BLAM_TEST_H2EK"),
+        kit_tags("BLAM_TEST_H3EK"),
+        kit_tags("BLAM_TEST_HREK"),
     ) else {
         eprintln!("skipping: needs H2EK, H3EK and HREK");
         return;
@@ -170,7 +170,7 @@ fn a_reach_animation_graph_converts_into_campaign_evolved() {
 /// come too, since a blob with no offsets is the version that crashed the tools.
 #[test]
 fn a_halo2_bitmaps_pixels_arrive_in_halo3() {
-    let Some(h2) = kit_tags("BLAM_TEST_H2EK", "H2EK") else {
+    let Some(h2) = kit_tags("BLAM_TEST_H2EK") else {
         eprintln!("skipping: needs H2EK");
         return;
     };
@@ -276,7 +276,7 @@ fn a_halo2_bitmaps_pixels_arrive_in_halo3() {
 fn report_native_bitmap_resource_shape() {
     let definitions = locate_definitions_root();
     for (kit, game) in [("H3EK", "halo3_mcc"), ("HREK", "haloreach_mcc")] {
-        let Some(tags) = kit_tags(&format!("BLAM_TEST_{kit}"), kit) else {
+        let Some(tags) = kit_tags(&format!("BLAM_TEST_{kit}")) else {
             continue;
         };
         let index = GameTagIndex::load(&definitions, game).unwrap();
@@ -363,8 +363,8 @@ fn describe_resources(value: TagStruct<'_>, prefix: &str, into: &mut Vec<String>
 #[test]
 fn a_halo1_bitmaps_color_plate_arrives_in_halo2() {
     let (Some(h1), Some(h2)) = (
-        kit_tags("BLAM_TEST_HCEEK", "HCEEK"),
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
+        kit_tags("BLAM_TEST_HCEEK"),
+        kit_tags("BLAM_TEST_H2EK"),
     ) else {
         eprintln!("skipping: needs HCEEK and H2EK");
         return;
@@ -467,8 +467,8 @@ fn a_halo1_bitmaps_color_plate_arrives_in_halo2() {
 #[test]
 fn a_halo1_bitmaps_pixels_arrive_in_halo2() {
     let (Some(h1), Some(h2)) = (
-        kit_tags("BLAM_TEST_HCEEK", "HCEEK"),
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
+        kit_tags("BLAM_TEST_HCEEK"),
+        kit_tags("BLAM_TEST_H2EK"),
     ) else {
         eprintln!("skipping: needs HCEEK and H2EK");
         return;
@@ -569,7 +569,7 @@ fn a_halo1_bitmaps_pixels_arrive_in_halo2() {
 /// crosses.
 #[test]
 fn a_real_hrek_animation_graph_carries_its_payload_into_campaign_evolved() {
-    let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else { return };
+    let Some(reach) = kit_tags("BLAM_TEST_HREK") else { return };
     let source_path = &reach.join(
         "cinematics/052lb_reflection/objects/052lb_reflection_030/elevator_1.model_animation_graph",
     );
@@ -633,7 +633,7 @@ fn count_non_null_resources(structure: TagStruct<'_>) -> usize {
 
 #[test]
 fn real_h3_animation_payload_is_rejected_instead_of_written_incomplete() {
-    let (Some(h3), Some(reach)) = (kit_tags("BLAM_TEST_H3EK", "H3EK"), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(h3), Some(reach)) = (kit_tags("BLAM_TEST_H3EK"), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs H3EK and HREK");
         return;

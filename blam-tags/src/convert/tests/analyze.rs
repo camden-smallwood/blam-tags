@@ -58,19 +58,11 @@ fn halo3_weapon_converts_to_odst_and_reopens() {
         Some(1)
     );
 
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "baboon_conversion_weapon_{}_{}.weapon",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = scratch("conversion_weapon");
+    let path = dir.join("converted.weapon");
     draft.tag.write_atomic(&path).unwrap();
     let reopened = TagFile::read(&path).unwrap();
     assert_eq!(reopened.group().tag, u32::from_be_bytes(*b"weap"));
-    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -107,7 +99,7 @@ fn halo3_weapon_analyzes_for_every_supported_later_profile() {
 #[test]
 #[ignore = "diagnostic; needs the editing kits"]
 fn report_runtime_versus_schema_struct_identity() {
-    let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else {
+    let Some(reach) = kit_tags("BLAM_TEST_HREK") else {
         eprintln!("skipping: no HREK");
         return;
     };
@@ -227,8 +219,8 @@ fn compare_struct_identity(
 #[test]
 fn every_classic_conversion_the_kits_can_make_survives_write_verification() {
     let (Some(h1), Some(h2)) = (
-        kit_tags("BLAM_TEST_HCEEK", "HCEEK"),
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
+        kit_tags("BLAM_TEST_HCEEK"),
+        kit_tags("BLAM_TEST_H2EK"),
     ) else {
         eprintln!("skipping: needs HCEEK and H2EK");
         return;
@@ -299,8 +291,8 @@ fn every_classic_conversion_the_kits_can_make_survives_write_verification() {
 #[ignore = "diagnostic; needs the editing kits"]
 fn report_predicted_classic_trailing_offsets() {
     let (Some(h1), Some(h2)) = (
-        kit_tags("BLAM_TEST_HCEEK", "HCEEK"),
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
+        kit_tags("BLAM_TEST_HCEEK"),
+        kit_tags("BLAM_TEST_H2EK"),
     ) else {
         eprintln!("skipping: needs HCEEK and H2EK");
         return;
@@ -388,7 +380,7 @@ fn report_predicted_classic_trailing_offsets() {
 #[test]
 #[ignore = "diagnostic; needs the editing kits"]
 fn report_which_stage_desyncs_a_classic_tag() {
-    let Some(h2) = kit_tags("BLAM_TEST_H2EK", "H2EK") else {
+    let Some(h2) = kit_tags("BLAM_TEST_H2EK") else {
         eprintln!("skipping: no H2EK");
         return;
     };

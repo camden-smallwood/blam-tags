@@ -146,8 +146,8 @@ fn a_flag_bit_that_moved_to_the_next_numbered_field_still_comes_across() {
 #[test]
 fn the_engineers_style_keeps_its_behaviours_in_halo_3() {
     let (Some(odst), Some(h3)) = (
-        kit_tags("BLAM_TEST_ODSTEK", "H3ODSTEK"),
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
+        kit_tags("BLAM_TEST_ODSTEK"),
+        kit_tags("BLAM_TEST_H3EK"),
     ) else {
         eprintln!("skipping: needs H3ODSTEK and H3EK");
         return;
@@ -193,8 +193,8 @@ fn the_engineers_style_keeps_its_behaviours_in_halo_3() {
 #[test]
 fn a_six_field_style_fills_halo_3s_seventh_behaviors_field() {
     let (Some(odst), Some(h3)) = (
-        kit_tags("BLAM_TEST_ODSTEK", "H3ODSTEK"),
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
+        kit_tags("BLAM_TEST_ODSTEK"),
+        kit_tags("BLAM_TEST_H3EK"),
     ) else {
         eprintln!("skipping: needs H3ODSTEK and H3EK");
         return;
@@ -218,8 +218,8 @@ fn a_six_field_style_fills_halo_3s_seventh_behaviors_field() {
 #[test]
 fn every_odst_style_keeps_the_behaviours_halo_3_has() {
     let (Some(odst), Some(h3)) = (
-        kit_tags("BLAM_TEST_ODSTEK", "H3ODSTEK"),
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
+        kit_tags("BLAM_TEST_ODSTEK"),
+        kit_tags("BLAM_TEST_H3EK"),
     ) else {
         eprintln!("skipping: needs H3ODSTEK and H3EK");
         return;
@@ -492,8 +492,8 @@ fn report_numbers_that_change_across_a_conversion() {
             continue;
         }
         let (Some(source_tags), Some(target_tags)) = (
-            kit_tags(&format!("BLAM_TEST_{source_kit}"), source_kit),
-            kit_tags(&format!("BLAM_TEST_{target_kit}"), target_kit),
+            kit_tags(&format!("BLAM_TEST_{source_kit}")),
+            kit_tags(&format!("BLAM_TEST_{target_kit}")),
         ) else {
             eprintln!("skipping {source_game} -> {target_game}: kit missing");
             continue;
@@ -772,11 +772,11 @@ fn report_numbers_that_change_across_a_conversion() {
 /// meet.
 #[test]
 fn a_real_odst_grenade_angle_arrives_in_reach_as_degrees() {
-    let Some(odst) = kit_tags("BLAM_TEST_ODSTEK", "H3ODSTEK") else {
+    let Some(odst) = kit_tags("BLAM_TEST_ODSTEK") else {
         eprintln!("skipping: no ODST kit (set BLAM_TEST_ODSTEK to the kit root, the folder holding `tags`)");
         return;
     };
-    let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else {
+    let Some(reach) = kit_tags("BLAM_TEST_HREK") else {
         eprintln!("skipping: no HREK kit (set BLAM_TEST_HREK to the kit root, the folder holding `tags`)");
         return;
     };

@@ -1,5 +1,6 @@
 use super::*;
 use crate::monolithic::MonolithicCache;
+use crate::test_kits::kit_tags;
 
 mod analyze;
 mod resources;
@@ -34,17 +35,10 @@ mod x360_shared;
 /// `analyze_conversion_inner`.
 mod x360;
 
-/// Where a scratch kit for a test lives. Named by process and clock so
-/// parallel test threads cannot collide.
-fn scratch(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "blam_convert_{label}_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
+/// A scratch kit for a test: a new, empty folder named for the test,
+/// removed when dropped, even when the test fails partway.
+fn scratch(label: &str) -> crate::test_kits::TempDir {
+    crate::test_kits::TempDir::new(&format!("blam_convert_{label}"))
 }
 
 /// Runs `body` against a context with nothing loaded but the catalog:
@@ -250,20 +244,6 @@ pub fn blob_bytes(tag: &TagFile) -> usize {
     let mut total = 0;
     walk(tag.root(), &mut total);
     total
-}
-
-/// An editing kit's `tags` directory, from `env_var` naming the kit root.
-/// `_kit` is the kit's name, kept so call sites read as they did when this
-/// also searched Steam libraries for it; kits come from the environment
-/// only now.
-pub fn kit_tags(env_var: &str, _kit: &str) -> Option<PathBuf> {
-    let Some(root) = std::env::var_os(env_var) else {
-        eprintln!("skipped: no {env_var}");
-        return None;
-    };
-    let tags = PathBuf::from(root).join("tags");
-    assert!(tags.is_dir(), "{env_var} names no kit root with a tags folder: {}", tags.display());
-    Some(tags)
 }
 
 /// Tags this harness wrote itself.

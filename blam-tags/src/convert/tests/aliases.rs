@@ -164,8 +164,8 @@ fn a_zero_guid_struct_is_keyed_by_name_so_classic_aliases_do_not_collide() {
 #[ignore = "diagnostic; needs the editing kits"]
 fn report_why_the_ground_fitting_alias_does_not_fire() {
     let (Some(h3), Some(reach)) = (
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
-        kit_tags("BLAM_TEST_HREK", "HREK"),
+        kit_tags("BLAM_TEST_H3EK"),
+        kit_tags("BLAM_TEST_HREK"),
     ) else {
         eprintln!("skipping: needs H3EK and HREK");
         return;

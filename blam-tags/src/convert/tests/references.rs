@@ -126,15 +126,7 @@ fn reach_animation_entries_default_unmapped_shared_reference_to_none() {
 #[test]
 fn particle_downport_rejects_unmatched_material_reference() {
     let definitions = locate_definitions_root();
-    let unique = format!(
-        "baboon_particle_downport_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let tags_root = std::env::temp_dir().join(unique);
+    let tags_root = scratch("particle_downport");
     fs::create_dir_all(&tags_root).unwrap();
     let mut template = TagFile::new(definitions.join("halo3_mcc/particle.json")).unwrap();
     apply_editing_kit_mcc_header(&mut template, "halo3_mcc").unwrap();

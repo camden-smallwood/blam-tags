@@ -51,8 +51,8 @@ fn the_loss_counts_follow_the_issues() {
 #[test]
 fn an_audited_loss_refuses_by_default_and_converts_when_accepted() {
     let (Some(h3), Some(reach)) = (
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
-        kit_tags("BLAM_TEST_HREK", "HREK"),
+        kit_tags("BLAM_TEST_H3EK"),
+        kit_tags("BLAM_TEST_HREK"),
     ) else {
         eprintln!("skipping: needs H3EK and HREK");
         return;

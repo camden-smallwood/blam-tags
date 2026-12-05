@@ -42,7 +42,7 @@ fn convert_into_reach(
 /// and reads them back.
 #[test]
 fn a_big_endian_cache_tag_converts_to_a_little_endian_reach_tag() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and HREK");
         return;
@@ -94,7 +94,7 @@ fn a_big_endian_cache_tag_converts_to_a_little_endian_reach_tag() {
 /// which is only correct if the vertices really did arrive.
 #[test]
 fn a_360_render_model_arrives_with_its_geometry_inline() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and HREK");
         return;
@@ -140,7 +140,7 @@ fn a_360_render_model_arrives_with_its_geometry_inline() {
 /// the base.
 #[test]
 fn a_360_bitmap_arrives_with_pc_shaped_pixels() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and HREK");
         return;
@@ -225,7 +225,7 @@ fn a_360_bitmap_arrives_with_pc_shaped_pixels() {
 /// difference there is this converter's.
 #[test]
 fn a_360_animation_graph_arrives_with_its_animations() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and HREK");
         return;
@@ -414,7 +414,7 @@ fn rest_pose_distance(
 /// and falling back to matching on field names.
 #[test]
 fn a_big_endian_tag_reads_the_same_struct_guids_as_a_little_endian_one() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and HREK");
         return;
@@ -470,7 +470,7 @@ fn a_big_endian_tag_reads_the_same_struct_guids_as_a_little_endian_one() {
 /// tag that had already converted completely.
 #[test]
 fn a_360_lighting_resource_converts_though_its_root_is_empty() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and HREK");
         return;
@@ -517,7 +517,7 @@ fn a_360_lighting_resource_converts_though_its_root_is_empty() {
 /// order -- took the rate to a fifth of this.
 #[test]
 fn a_360_bitmap_arrives_with_the_kits_own_pixels() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and an HREK");
         return;
@@ -649,7 +649,7 @@ fn a_360_bitmap_arrives_with_the_kits_own_pixels() {
 /// bipeds use the format.
 #[test]
 fn a_360_model_with_compressed_skinning_arrives_with_its_meshes() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and an HREK");
         return;
@@ -739,7 +739,7 @@ fn uses_compressed_skinning(tag: &TagFile) -> bool {
 /// two of its twenty-three animations.
 #[test]
 fn a_360_graph_missing_its_data_keeps_every_member_in_place() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and an HREK");
         return;
@@ -1079,7 +1079,7 @@ fn a_360_curve_stream_is_turned_round_whole() {
 /// `camera.model_animation_graph` is exactly that trap.
 #[test]
 fn a_360_animation_blob_matches_the_kits_own_bytes() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and an HREK");
         return;
@@ -1279,7 +1279,7 @@ fn empty_animation_member(tag: &TagFile, wanted: usize) -> bool {
 /// 4,456 mesh buffer indices, every one of them zero, and both blocks empty.
 #[test]
 fn a_360_tag_names_no_buffer_it_did_not_bring() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and an HREK");
         return;
@@ -1423,7 +1423,7 @@ const COMPILED_BUFFER_BLOCK_NAMES: [&str; 2] = [
 /// looks for buffers that are not there.
 #[test]
 fn a_360_bsp_arrives_described_as_uncompiled() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and an HREK");
         return;
@@ -1621,7 +1621,7 @@ fn a_360_bitmap_assembles_to_the_size_its_tag_declares() {
 /// carve-out honest.
 #[test]
 fn a_360_sound_arrives_with_its_audio_left_to_the_kit() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and HREK");
         return;
@@ -1673,7 +1673,7 @@ fn a_360_sound_arrives_with_its_audio_left_to_the_kit() {
 #[test]
 #[ignore = "reads a whole Xbox 360 build; run with --ignored"]
 fn every_class_in_a_360_build_reports_whether_it_converts() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else {
         eprintln!("skipping: needs BLAM_TEST_REACH_X360_CACHE and HREK");
         return;
@@ -1754,7 +1754,7 @@ fn every_class_in_a_360_build_reports_whether_it_converts() {
 /// that matched everything does not exist to be picked.
 #[test]
 fn a_chosen_template_is_the_closest_one_its_kit_has() {
-    let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else {
+    let Some(reach) = kit_tags("BLAM_TEST_HREK") else {
         eprintln!("skipping: needs HREK");
         return;
     };
@@ -1875,7 +1875,7 @@ fn a_chosen_template_is_the_closest_one_its_kit_has() {
 /// again.
 #[test]
 fn the_classes_a_kit_ships_in_bulk_find_a_template() {
-    let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else {
+    let Some(reach) = kit_tags("BLAM_TEST_HREK") else {
         eprintln!("skipping: needs HREK");
         return;
     };
@@ -1941,7 +1941,7 @@ fn a_probe_list_path_is_looked_up_in_the_cache_without_the_probe_folder() {
 fn convert_the_tags_a_probe_list_names() {
     let (Some(cache), Some(reach), Ok(list), Ok(out)) = (
         reach_x360_cache(),
-        kit_tags("BLAM_TEST_HREK", "HREK"),
+        kit_tags("BLAM_TEST_HREK"),
         std::env::var("PROBE_LIST"),
         std::env::var("PROBE_OUT"),
     ) else {
@@ -2053,7 +2053,7 @@ fn section_codecs(data: &[u8], sizes: &[i64]) -> Vec<u8> {
 fn scratch_animation_codecs() {
     let mut kit_codecs: std::collections::BTreeMap<u8, usize> = Default::default();
     let mut build_codecs: std::collections::BTreeMap<u8, usize> = Default::default();
-    if let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") {
+    if let Some(reach) = kit_tags("BLAM_TEST_HREK") {
         let cutoff =
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(SHIPPED_BEFORE_SECS);
         let mut seen = 0usize;
@@ -2138,7 +2138,7 @@ fn scratch_animation_codecs() {
 #[test]
 #[ignore = "diagnostic"]
 fn scratch_lost_fields() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else { return };
     let definitions = locate_definitions_root();
     let groups = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
@@ -2195,7 +2195,7 @@ fn scratch_lost_fields() {
 #[test]
 #[ignore = "diagnostic"]
 fn scratch_sweep_for_dangling_buffers() {
-    let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else { return };
+    let Some(reach) = kit_tags("BLAM_TEST_HREK") else { return };
     let root = std::env::var("SWEEP_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| reach.clone());
@@ -2277,7 +2277,7 @@ fn a_geometry_naming_a_buffer_it_lacks_is_found_per_geometry() {
 #[test]
 #[ignore = "diagnostic"]
 fn scratch_lbsp_settled() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else { return };
     let definitions = locate_definitions_root();
     let groups = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
@@ -2527,7 +2527,7 @@ fn scratch_curve_coverage() {
 #[test]
 #[ignore = "diagnostic"]
 fn scratch_curve_against_kit() {
-    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(cache), Some(reach)) = (reach_x360_cache(), kit_tags("BLAM_TEST_HREK"))
     else { return };
     let group = u32::from_be_bytes(*b"jmad");
     let mut compared = 0usize;

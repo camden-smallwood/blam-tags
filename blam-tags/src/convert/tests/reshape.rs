@@ -183,8 +183,8 @@ fn halo3_lens_flare_occlusion_enum_maps_to_reach_scale() {
 #[test]
 fn a_real_halo2_vehicles_speed_reaches_halo3s_physics_block() {
     let (Some(h2), Some(h3)) = (
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
+        kit_tags("BLAM_TEST_H2EK"),
+        kit_tags("BLAM_TEST_H3EK"),
     ) else {
         eprintln!("skipping: needs both H2EK and H3EK");
         return;

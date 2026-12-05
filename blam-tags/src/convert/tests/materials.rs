@@ -32,7 +32,7 @@ const SWEPT_PARTICLES: usize = 256;
 #[test]
 #[ignore = "requires the Halo Reach editing kit; set BLAM_TEST_HREK to its root"]
 fn a_reach_particle_converts_into_halo_4_with_its_render_method_described() {
-    let Some(tags) = kit_tags("BLAM_TEST_HREK", "HREK") else { return };
+    let Some(tags) = kit_tags("BLAM_TEST_HREK") else { return };
     let root = tags.display();
     let mut particles: Vec<PathBuf> = walk_files(&tags)
         .into_iter()
@@ -160,8 +160,8 @@ fn a_parameter_type_is_written_by_option_name() {
 #[test]
 fn a_short_reach_render_method_is_padded_for_halo_4() {
     let (Some(reach), Some(h4)) = (
-        kit_tags("BLAM_TEST_HREK", "HREK"),
-        kit_tags("BLAM_TEST_H4EK", "H4EK"),
+        kit_tags("BLAM_TEST_HREK"),
+        kit_tags("BLAM_TEST_H4EK"),
     ) else {
         eprintln!("skipping: needs HREK and H4EK");
         return;
@@ -320,8 +320,8 @@ fn a_short_reach_render_method_is_padded_for_halo_4() {
 #[test]
 fn a_particle_converted_into_halo_4_gets_a_default_material() {
     let (Some(reach), Some(h4)) = (
-        kit_tags("BLAM_TEST_HREK", "HREK"),
-        kit_tags("BLAM_TEST_H4EK", "H4EK"),
+        kit_tags("BLAM_TEST_HREK"),
+        kit_tags("BLAM_TEST_H4EK"),
     ) else {
         eprintln!("skipping: needs HREK and H4EK");
         return;
@@ -409,7 +409,7 @@ fn a_particle_converted_into_halo_4_gets_a_default_material() {
         return;
     };
     let (h4_path, h4_tag, original) = h4_source;
-    if let Some(h2a) = kit_tags("BLAM_TEST_H2AMPEK", "H2AMPEK") {
+    if let Some(h2a) = kit_tags("BLAM_TEST_H2AMPEK") {
         let groups = GameTagIndex::load(&definitions, "halo2amp_mcc").unwrap();
         let templates = NativeTemplateIndex::build(&h2a, &groups);
         let draft = analyze(
@@ -448,8 +448,8 @@ fn a_particle_converted_into_halo_4_gets_a_default_material() {
 #[test]
 fn a_ported_particle_gives_its_material_the_texture_it_came_with() {
     let (Some(reach), Some(h4)) = (
-        kit_tags("BLAM_TEST_HREK", "HREK"),
-        kit_tags("BLAM_TEST_H4EK", "H4EK"),
+        kit_tags("BLAM_TEST_HREK"),
+        kit_tags("BLAM_TEST_H4EK"),
     ) else {
         eprintln!("skipping: needs HREK and H4EK");
         return;
@@ -544,7 +544,7 @@ fn a_ported_particle_gives_its_material_the_texture_it_came_with() {
 /// kit is the point of the test.
 #[test]
 fn a_conversion_with_no_target_kit_still_seeds_the_material() {
-    let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else {
+    let Some(reach) = kit_tags("BLAM_TEST_HREK") else {
         eprintln!("skipping: needs HREK");
         return;
     };
@@ -631,8 +631,8 @@ fn a_conversion_with_no_target_kit_still_seeds_the_material() {
 #[test]
 fn a_converted_fx_tag_never_arrives_with_a_material_and_no_shader() {
     let (Some(reach), Some(h4)) = (
-        kit_tags("BLAM_TEST_HREK", "HREK"),
-        kit_tags("BLAM_TEST_H4EK", "H4EK"),
+        kit_tags("BLAM_TEST_HREK"),
+        kit_tags("BLAM_TEST_H4EK"),
     ) else {
         eprintln!("skipping: needs HREK and H4EK");
         return;
@@ -756,8 +756,8 @@ fn a_converted_fx_tag_never_arrives_with_a_material_and_no_shader() {
 #[test]
 fn seeding_does_not_touch_a_material_that_already_has_parameters() {
     let (Some(h4), Some(h2a)) = (
-        kit_tags("BLAM_TEST_H4EK", "H4EK"),
-        kit_tags("BLAM_TEST_H2AMPEK", "H2AMPEK"),
+        kit_tags("BLAM_TEST_H4EK"),
+        kit_tags("BLAM_TEST_H2AMPEK"),
     ) else {
         eprintln!("skipping: needs H4EK and H2AMPEK");
         return;
@@ -831,8 +831,8 @@ fn seeding_does_not_touch_a_material_that_already_has_parameters() {
 #[test]
 fn a_converted_reach_particle_keeps_a_render_method_definition() {
     let (Some(h3), Some(reach)) = (
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
-        kit_tags("BLAM_TEST_HREK", "HREK"),
+        kit_tags("BLAM_TEST_H3EK"),
+        kit_tags("BLAM_TEST_HREK"),
     ) else {
         eprintln!("skipping: needs H3EK and HREK");
         return;
@@ -926,8 +926,8 @@ fn a_converted_reach_particle_keeps_a_render_method_definition() {
 #[ignore = "diagnostic; needs the editing kits"]
 fn report_the_converted_reach_particle_render_method() {
     let (Some(h3), Some(reach)) = (
-        kit_tags("BLAM_TEST_H3EK", "H3EK"),
-        kit_tags("BLAM_TEST_HREK", "HREK"),
+        kit_tags("BLAM_TEST_H3EK"),
+        kit_tags("BLAM_TEST_HREK"),
     ) else {
         eprintln!("skipping: needs H3EK and HREK");
         return;
@@ -1016,8 +1016,8 @@ fn report_the_converted_reach_particle_render_method() {
 #[test]
 fn every_reach_shader_family_group_converts_into_a_halo4_material() {
     let (Some(reach), Some(h4)) = (
-        kit_tags("BLAM_TEST_HREK", "HREK"),
-        kit_tags("BLAM_TEST_H4EK", "H4EK"),
+        kit_tags("BLAM_TEST_HREK"),
+        kit_tags("BLAM_TEST_H4EK"),
     ) else {
         eprintln!("skipping: needs HREK and H4EK");
         return;

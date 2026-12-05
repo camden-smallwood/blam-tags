@@ -91,8 +91,8 @@ fn the_group_a_converted_tag_lands_in_is_answerable_before_converting() {
 #[test]
 fn a_reach_contrail_system_becomes_a_halo_4_tracer_system() {
     let (Some(reach), Some(h4)) = (
-        kit_tags("BLAM_TEST_HREK", "HREK"),
-        kit_tags("BLAM_TEST_H4EK", "H4EK"),
+        kit_tags("BLAM_TEST_HREK"),
+        kit_tags("BLAM_TEST_H4EK"),
     ) else {
         eprintln!("skipping: needs HREK and H4EK");
         return;
@@ -212,8 +212,8 @@ fn a_reach_contrail_system_becomes_a_halo_4_tracer_system() {
 #[test]
 fn repeated_field_names_pair_in_order() {
     let (Some(h1), Some(h2)) = (
-        kit_tags("BLAM_TEST_HCEEK", "HCEEK"),
-        kit_tags("BLAM_TEST_H2EK", "H2EK"),
+        kit_tags("BLAM_TEST_HCEEK"),
+        kit_tags("BLAM_TEST_H2EK"),
     ) else {
         eprintln!("skipping: needs HCEEK and H2EK");
         return;

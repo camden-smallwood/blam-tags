@@ -218,8 +218,7 @@ mod tests {
 
     #[test]
     fn a_file_decompresses_to_its_target_and_a_corrupt_one_leaves_nothing() {
-        let dir = std::env::temp_dir().join(format!("blam-tags-import-info-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_kits::TempDir::new("blam-tags-import-info");
         let zipped = zlib(b"version 8210\n");
         let target = dir.join("a").join("rock.JMS");
         assert_eq!(file("rock.JMS", &zipped).write_to(&target).unwrap(), 13);
@@ -235,6 +234,5 @@ mod tests {
         let bad = dir.join("bad.ass");
         assert!(file("bad.ass", b"not a zlib stream at all").write_to(&bad).is_err());
         assert!(!bad.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

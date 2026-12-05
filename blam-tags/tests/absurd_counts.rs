@@ -9,6 +9,8 @@
 
 #[path = "support/counting_alloc.rs"]
 mod counting_alloc;
+#[cfg(feature = "audio")]
+mod common;
 
 use counting_alloc::largest_allocation;
 
@@ -50,15 +52,17 @@ fn a_jms_count_larger_than_the_file_reserves_nothing_for_it() {
 
 #[cfg(feature = "audio")]
 mod audio {
+    use super::common::TempDir;
     use super::{LIMIT, largest_allocation};
     use std::path::PathBuf;
 
-    fn scratch(name: &str, bytes: &[u8]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("blam-tags-absurd-counts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
+    /// `bytes` written to `name` in a folder of its own, removed with the
+    /// returned guard.
+    fn scratch(name: &str, bytes: &[u8]) -> (TempDir, PathBuf) {
+        let dir = TempDir::new("absurd_counts");
+        let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
-        path
+        (dir, path)
     }
 
     /// An FSB5 header: magic, version, subsound count, sample-header and
@@ -81,16 +85,14 @@ mod audio {
             ("names.fsb", fsb5(0, 0, u32::MAX, &[])),
             ("subsounds.fsb", fsb5(u32::MAX, 8, 0, &[0; 8])),
         ] {
-            let path = scratch(name, &bytes);
+            let (_dir, path) = scratch(name, &bytes);
             let (result, largest) = largest_allocation(|| Fsb5::open(&path));
-            let _ = std::fs::remove_file(&path);
-            assert!(result.is_err(), "{name} opened");
+                assert!(result.is_err(), "{name} opened");
             assert!(largest < LIMIT, "{name} asked for {largest} bytes");
         }
         // One subsound with an 8-byte sample header and no data opens.
-        let path = scratch("one.fsb", &fsb5(1, 8, 0, &[0; 8]));
+        let (_dir, path) = scratch("one.fsb", &fsb5(1, 8, 0, &[0; 8]));
         let result = Fsb5::open(&path);
-        let _ = std::fs::remove_file(&path);
         assert_eq!(result.expect("one subsound").subsounds.len(), 1);
     }
 
@@ -109,26 +111,23 @@ mod audio {
     fn a_wwise_package_claiming_more_than_it_holds_reserves_nothing_for_it() {
         use blam_tags::audio::wwise::Pck;
         // Sections larger than the file.
-        let path = scratch("sections.pck", &akpk(u32::MAX, [0, u32::MAX / 2, 0], &[]));
+        let (_dir, path) = scratch("sections.pck", &akpk(u32::MAX, [0, u32::MAX / 2, 0], &[]));
         let (result, largest) = largest_allocation(|| Pck::open(&path));
-        let _ = std::fs::remove_file(&path);
         assert!(result.is_err());
         assert!(largest < LIMIT, "sections asked for {largest} bytes");
 
         // A bank table counting four billion entries in four bytes.
         let body = [0u32.to_le_bytes(), u32::MAX.to_le_bytes()].concat();
-        let path = scratch("count.pck", &akpk(24, [4, 4, 0], &body));
+        let (_dir, path) = scratch("count.pck", &akpk(24, [4, 4, 0], &body));
         let (result, largest) = largest_allocation(|| Pck::open(&path));
-        let _ = std::fs::remove_file(&path);
         assert!(result.is_err());
         assert!(largest < LIMIT, "file table asked for {largest} bytes");
 
         // An entry read past the end of the file.
-        let path = scratch("range.pck", &akpk(8, [4, 4, 0], &[0; 8]));
+        let (_dir, path) = scratch("range.pck", &akpk(8, [4, 4, 0], &[0; 8]));
         let pck = Pck::open(&path).expect("an empty package");
         let (result, largest) = largest_allocation(|| pck.read_range(0, u32::MAX as u64 * 16));
         let fits = pck.read_range(0, 8);
-        let _ = std::fs::remove_file(&path);
         assert!(result.is_err());
         assert!(largest < LIMIT, "read_range asked for {largest} bytes");
         assert_eq!(fits.expect("in range").len(), 8);

@@ -799,13 +799,10 @@ mod tests {
         bytes[..4].copy_from_slice(b"ucsh");
         bytes[4..8].copy_from_slice(&27u32.to_le_bytes());
         assert!(looks_like_halo5(&bytes));
-        let path = std::env::temp_dir().join(format!(
-            "blam-tags-halo5-dependencies-{}.tag",
-            std::process::id()
-        ));
+        let dir = crate::test_kits::TempDir::new("blam-tags-halo5-dependencies");
+        let path = dir.join("dependencies.tag");
         std::fs::write(&path, &bytes).unwrap();
         let read = crate::TagFile::read_dependency_references(&path);
-        let _ = std::fs::remove_file(&path);
         assert!(matches!(read, Ok(None)), "{read:?}");
     }
 
@@ -1320,11 +1317,10 @@ mod tests {
         let mut expected = bytes;
         expected[offset..offset + 4].copy_from_slice(&2.5f32.to_le_bytes());
         assert_eq!(tag.write_to_bytes().unwrap(), expected);
-        let output =
-            std::env::temp_dir().join(format!("halo5-rewrite-{}.biped", std::process::id()));
+        let dir = crate::test_kits::TempDir::new("halo5-rewrite");
+        let output = dir.join("rewrite.biped");
         tag.write_atomic(&output).unwrap();
         assert_eq!(std::fs::read(&output).unwrap(), expected);
-        std::fs::remove_file(output).unwrap();
         let snapshot = tag.write_to_bytes().unwrap();
         assert_eq!(
             read_halo5_tag_file(&snapshot, tag.tag_stream.layout.clone(), meta.tag)
@@ -1348,11 +1344,9 @@ mod tests {
             .as_block_mut()
             .unwrap()
             .add_element();
-        let protected =
-            std::env::temp_dir().join(format!("halo5-protected-{}.biped", std::process::id()));
+        let protected = dir.join("protected.biped");
         std::fs::write(&protected, &snapshot).unwrap();
         assert!(rejected.write_atomic(&protected).is_err());
         assert_eq!(std::fs::read(&protected).unwrap(), snapshot);
-        std::fs::remove_file(protected).unwrap();
     }
 }

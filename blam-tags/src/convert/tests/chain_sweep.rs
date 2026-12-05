@@ -124,8 +124,8 @@ fn write_converted_samples_into_kits() {
             continue;
         }
         let (Some(source_tags), Some(target_tags)) = (
-            kit_tags(&format!("BLAM_TEST_{source_kit}"), source_kit),
-            kit_tags(&format!("BLAM_TEST_{target_kit}"), target_kit),
+            kit_tags(&format!("BLAM_TEST_{source_kit}")),
+            kit_tags(&format!("BLAM_TEST_{target_kit}")),
         ) else {
             eprintln!("== {source_game} -> {target_game}: kit missing, skipped");
             continue;
@@ -265,7 +265,7 @@ fn sweep_the_whole_chain_hop_by_hop() {
     ];
     let definitions = locate_definitions_root();
     for (start_kit, start_game, group) in HOPS {
-        let Some(start_tags) = kit_tags(&format!("BLAM_TEST_{start_kit}"), start_kit) else {
+        let Some(start_tags) = kit_tags(&format!("BLAM_TEST_{start_kit}")) else {
             eprintln!("skipping: no {start_kit}");
             continue;
         };
@@ -288,7 +288,7 @@ fn sweep_the_whole_chain_hop_by_hop() {
         eprintln!("== chain for .{group}, from {}", path.display());
         let mut game = *start_game;
         for (kit, next_game) in CHAIN {
-            let Some(tags) = kit_tags(&format!("BLAM_TEST_{kit}"), kit) else {
+            let Some(tags) = kit_tags(&format!("BLAM_TEST_{kit}")) else {
                 eprintln!("   {game} -> {next_game}: no {kit}, chain stops");
                 break;
             };
@@ -337,8 +337,8 @@ fn sweep_adjacent_pair_conversions() {
     let definitions = locate_definitions_root();
     for (source_kit, source_game, target_kit, target_game) in CHAIN {
         let (Some(source_tags), Some(target_tags)) = (
-            kit_tags(&format!("BLAM_TEST_{source_kit}"), source_kit),
-            kit_tags(&format!("BLAM_TEST_{target_kit}"), target_kit),
+            kit_tags(&format!("BLAM_TEST_{source_kit}")),
+            kit_tags(&format!("BLAM_TEST_{target_kit}")),
         ) else {
             eprintln!("== {source_game} -> {target_game}: kit missing, skipped");
             continue;

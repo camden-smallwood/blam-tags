@@ -142,14 +142,7 @@ fn a_group_the_definitions_cannot_build_uses_a_native_layout_template() {
     let definitions = locate_definitions_root();
     {
         let group = "particle";
-        let tags_root = std::env::temp_dir().join(format!(
-            "baboon_{group}_template_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let tags_root = scratch(&format!("{group}_template"));
         fs::create_dir_all(&tags_root).unwrap();
 
         let mut template = TagFile::new(
@@ -192,15 +185,7 @@ fn a_group_the_definitions_cannot_build_uses_a_native_layout_template() {
 #[test]
 fn particle_template_is_cleared_before_conversion() {
     let definitions = locate_definitions_root();
-    let unique = format!(
-        "baboon_particle_template_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let tags_root = std::env::temp_dir().join(unique);
+    let tags_root = scratch("particle_template");
     fs::create_dir_all(&tags_root).unwrap();
 
     let mut template = TagFile::new(definitions.join("haloreach_mcc/particle.json")).unwrap();
@@ -388,14 +373,7 @@ fn halo3_player_response_generates_reach_companion_tags() {
             .any(|companion| companion.group_name == "rumble")
     );
 
-    let tags_root = std::env::temp_dir().join(format!(
-        "baboon_response_companions_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let tags_root = scratch("response_companions");
     fs::create_dir_all(tags_root.join("objects/test")).unwrap();
     let output = tags_root.join("objects/test/impact.damage_effect");
     let companion_outputs = prepare_companion_outputs(
@@ -417,7 +395,7 @@ fn halo3_player_response_generates_reach_companion_tags() {
 
 #[test]
 fn native_reach_contrail_fixed_arrays_open_without_panicking() {
-    let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else { return };
+    let Some(reach) = kit_tags("BLAM_TEST_HREK") else { return };
     let path = &reach.join("cinematics/020lb_halsey/fx/010/mac_projectile.contrail_system");
     if !path.is_file() {
         return;
@@ -449,8 +427,8 @@ fn native_reach_contrail_fixed_arrays_open_without_panicking() {
 #[test]
 fn a_conversion_starts_from_the_layout_revision_the_definition_declares() {
     let (Some(reach), Some(h4)) = (
-        kit_tags("BLAM_TEST_HREK", "HREK"),
-        kit_tags("BLAM_TEST_H4EK", "H4EK"),
+        kit_tags("BLAM_TEST_HREK"),
+        kit_tags("BLAM_TEST_H4EK"),
     ) else {
         eprintln!("skipping: needs HREK and H4EK");
         return;
@@ -540,8 +518,8 @@ fn a_conversion_starts_from_the_layout_revision_the_definition_declares() {
 #[test]
 fn a_kit_with_only_the_wrong_revision_still_supplies_a_template() {
     let (Some(reach), Some(h4)) = (
-        kit_tags("BLAM_TEST_HREK", "HREK"),
-        kit_tags("BLAM_TEST_H4EK", "H4EK"),
+        kit_tags("BLAM_TEST_HREK"),
+        kit_tags("BLAM_TEST_H4EK"),
     ) else {
         eprintln!("skipping: needs HREK and H4EK");
         return;
@@ -562,13 +540,7 @@ fn a_kit_with_only_the_wrong_revision_still_supplies_a_template() {
     };
 
     // A kit holding exactly one effect, of the wrong revision.
-    let scratch = std::env::temp_dir().join(format!(
-        "blam_wrong_revision_particle_{}_{}",
-        std::process::id(),
-        group_tag
-    ));
-    let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir_all(&scratch).unwrap();
+    let scratch = scratch(&format!("wrong_revision_particle_{group_tag}"));
     fs::copy(&wrong, scratch.join(wrong.file_name().unwrap())).unwrap();
     let templates = NativeTemplateIndex::build(&scratch, &groups);
 
@@ -604,7 +576,7 @@ fn a_kit_with_only_the_wrong_revision_still_supplies_a_template() {
 
 #[test]
 fn h3_contrail_uses_native_reach_layout_when_kits_are_available() {
-    let (Some(h3), Some(reach)) = (kit_tags("BLAM_TEST_H3EK", "H3EK"), kit_tags("BLAM_TEST_HREK", "HREK"))
+    let (Some(h3), Some(reach)) = (kit_tags("BLAM_TEST_H3EK"), kit_tags("BLAM_TEST_HREK"))
     else {
         return;
     };
@@ -639,7 +611,7 @@ fn h3_contrail_uses_native_reach_layout_when_kits_are_available() {
 /// Self-skips without the source kit.
 #[test]
 fn with_no_kit_a_buildable_target_still_converts() {
-    let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") else {
+    let Some(reach) = kit_tags("BLAM_TEST_HREK") else {
         eprintln!("skipping: needs HREK");
         return;
     };
