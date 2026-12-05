@@ -23,54 +23,44 @@ use crate::file::TagFile;
 use crate::tag_function::TagFunction;
 
 /// `material_shader_parameter_type_enum`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Read by option name, not position, as every typed enum is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq,
+         num_derive::FromPrimitive, num_derive::ToPrimitive,
+         strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(ascii_case_insensitive)]
 pub enum MaterialParameterType {
-    Bitmap,
-    Real,
-    Int,
-    Bool,
-    Color,
+    #[strum(serialize = "bitmap")] Bitmap = 0,
+    #[strum(serialize = "real")]   Real = 1,
+    #[strum(serialize = "int")]    Int = 2,
+    #[strum(serialize = "bool")]   Bool = 3,
+    #[strum(serialize = "color")]  Color = 4,
 }
 
 impl MaterialParameterType {
     pub const ALL: [Self; 5] = [Self::Bitmap, Self::Real, Self::Int, Self::Bool, Self::Color];
-
-    fn from_index(index: i128) -> Option<Self> {
-        Self::ALL.get(usize::try_from(index).ok()?).copied()
-    }
 }
 
 /// `material_animated_parameter_type_enum`: what a parameter's function
 /// drives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Read by option name, not position, as every typed enum is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq,
+         num_derive::FromPrimitive, num_derive::ToPrimitive,
+         strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(ascii_case_insensitive)]
 pub enum MaterialFunctionType {
-    Value,
-    Color,
-    ScaleUniform,
-    ScaleU,
-    ScaleV,
-    OffsetU,
-    OffsetV,
-    FrameIndex,
-    Alpha,
+    #[strum(serialize = "value")]         Value = 0,
+    #[strum(serialize = "color")]         Color = 1,
+    #[strum(serialize = "scale uniform")] ScaleUniform = 2,
+    #[strum(serialize = "scale u")]       ScaleU = 3,
+    #[strum(serialize = "scale v")]       ScaleV = 4,
+    #[strum(serialize = "offset u")]      OffsetU = 5,
+    #[strum(serialize = "offset v")]      OffsetV = 6,
+    #[strum(serialize = "frame index")]   FrameIndex = 7,
+    #[strum(serialize = "alpha")]         Alpha = 8,
 }
 
 impl MaterialFunctionType {
-    const ALL: [Self; 9] = [
-        Self::Value,
-        Self::Color,
-        Self::ScaleUniform,
-        Self::ScaleU,
-        Self::ScaleV,
-        Self::OffsetU,
-        Self::OffsetV,
-        Self::FrameIndex,
-        Self::Alpha,
-    ];
-
-    fn from_index(index: i128) -> Option<Self> {
-        Self::ALL.get(usize::try_from(index).ok()?).copied()
-    }
 
     /// A texture transform: scale or offset.
     pub fn is_transform(self) -> bool {
@@ -94,7 +84,7 @@ pub struct MaterialFunctionParameter {
 impl MaterialFunctionParameter {
     fn from_struct(s: &TagStruct<'_>) -> Option<Self> {
         Some(Self {
-            kind: MaterialFunctionType::from_index(s.read_int_any("type")?)?,
+            kind: s.enum_value::<MaterialFunctionType, i32>("type")?.known()?.get(),
             input_name: s.read_string_id("input name").unwrap_or_default(),
             range_name: s.read_string_id("range name").unwrap_or_default(),
             output_modifier: s.read_int_any("Output Modifier").unwrap_or(0) as u8,
@@ -160,7 +150,7 @@ impl MaterialParameter {
         let vector = s.read_vec3("vector");
         Some(Self {
             name: s.read_string_id("parameter name").unwrap_or_default(),
-            kind: MaterialParameterType::from_index(s.read_int_any("parameter type")?)?,
+            kind: s.enum_value::<MaterialParameterType, i32>("parameter type")?.known()?.get(),
             bitmap: s.read_tag_ref_path("bitmap").filter(|path| !path.is_empty()),
             bitmap_path: s.read_string_id("bitmap path").unwrap_or_default(),
             color,

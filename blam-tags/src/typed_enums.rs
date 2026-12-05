@@ -76,48 +76,6 @@ pub trait SchemaEnum: Copy + 'static + fmt::Debug + FromPrimitive + ToPrimitive 
     fn variants() -> &'static [Self];
 }
 
-/// Schema-name special characters, per `Bungie.Tags.TagFieldNameInfo`.
-/// The canonical field name is the substring BEFORE the first of these:
-/// `#` description, `&` display-name, `:` units, `!` hidden,
-/// `*` read-only, `^` block-element label. (`/` is path-normalized to
-/// `\` in the canonical name but isn't a terminator; it folds away as
-/// non-alphanumeric regardless.)
-const NAME_SPECIALS: [char; 6] = ['#', '&', ':', '!', '*', '^'];
-
-/// Fold a schema name to a comparison key.
-///
-/// Mirrors `TagFieldNameInfo`: take the text before the first special
-/// character (the metadata after it — tooltip / display name / units —
-/// is UI-only, carried in the source schema → our JSON, but NOT in tag
-/// files), then drop everything non-alphanumeric and lowercase so
-/// cosmetic spacing/dash/underscore/case differences also fold away.
-/// `"allow shadows and gels#CPU lights..."`, `"shader flags*"`,
-/// `"type^"`, `"N-Gon"` fold to `"allowshadowsandgels"`,
-/// `"shaderflags"`, `"type"`, `"ngon"`.
-fn fold(name: &str) -> String {
-    folded_chars(name).collect()
-}
-
-/// Whether `fold(name) == key`, compared character by character so a miss
-/// allocates nothing.
-fn folds_to(name: &str, key: &str) -> bool {
-    folded_chars(name).eq(key.chars())
-}
-
-/// The characters [`fold`] keeps, lazily.
-fn folded_chars(name: &str) -> impl Iterator<Item = char> + '_ {
-    // Strip Bungie field-name markers first, then any `{alternate name}`
-    // annotation. Enum option strings in the source schema list old /
-    // display alternates after the canonical name as `primary{alternate}`
-    // (e.g. `system age{emitter age}`); only the primary is canonical, and
-    // a tag may embed either form, so cut at the first `{` on both sides.
-    let base = name.split(NAME_SPECIALS).next().unwrap_or(name);
-    let base = base.split('{').next().unwrap_or(base);
-    base.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-}
-
 impl<T> SchemaEnum for T
 where
     T: Copy
@@ -133,11 +91,18 @@ where
         if let Ok(v) = name.parse::<T>() {
             return Some(v);
         }
-        let key = fold(name);
-        T::VARIANTS
-            .iter()
-            .copied()
-            .find(|v| folds_to((*v).into(), &key))
+        // Then the folded match (`crate::field_name::NameTier::Folded`),
+        // mirroring `TagFieldNameInfo`: the text before the first markup
+        // character (the tooltip, display name and units after it are
+        // UI-only, carried in the source schema but not in tag files), with
+        // everything non-alphanumeric dropped and the rest lowercased, so
+        // `"allow shadows and gels#CPU lights..."`, `"shader flags*"`,
+        // `"type^"` and `"N-Gon"` meet `allowshadowsandgels`, `shaderflags`,
+        // `type` and `ngon`. An `{alternate name}` is cut too: only the
+        // primary is canonical, and a tag may embed either form.
+        T::VARIANTS.iter().copied().find(|variant| {
+            crate::field_name::names_match((*variant).into(), name, crate::field_name::NameTier::Folded)
+        })
     }
 
     fn schema_name(self) -> &'static str {
@@ -213,8 +178,8 @@ fn discriminant<T: ToPrimitive + Copy>(v: T) -> u64 {
 #[repr(transparent)]
 pub struct Enum<T, U> {
     /// `resolved_variant.to_index()` in the storage int. By-name schema
-    /// resolution is baked in at [`Self::resolve`], so positional `from_u64`
-    /// here is drift-safe.
+    /// resolution is baked in at [`EnumRead`], so positional `from_u64` here
+    /// is drift-safe.
     raw: U,
     _t: PhantomData<T>,
 }
@@ -257,57 +222,95 @@ impl<T: SchemaEnum, U: TagInt> Enum<T, U> {
         self.get().schema_name()
     }
 
-    /// Resolve a raw value + its embedded name into a typed `Enum`, or `None`
-    /// when they name no variant: the value is out of range for the tag's option
-    /// list (no embedded name), or the name is one `T` has no variant for.
-    ///
-    /// This is the shape a reader needs. Both halves are facts about a file — a
-    /// corpus this old has an option nobody mapped, and a hand-edited or corrupt
-    /// tag has an index past the end of the list — and `try_read_enum` is the
-    /// accessor callers reach for precisely because a value may not resolve. Until
-    /// now it called `resolve`, so the accessor named "try" was the one that ended
-    /// the process (the audit's E01c-02), and every `.unwrap_or_default()` written
-    /// against it was unreachable.
-    ///
-    /// As in [`Self::resolve`], the resolved variant's CANONICAL discriminant is
-    /// stored rather than the wire value, which folds away bit-order drift.
-    pub(crate) fn try_resolve(_field: &str, _raw: U, name: Option<&str>) -> Option<Self> {
-        let variant = name.and_then(T::from_schema_name)?;
-        Some(Enum::from_variant(variant))
-    }
+}
 
-    /// Why [`Self::try_resolve`] said no, in the words [`Self::resolve`] panics
-    /// with: the schema names `T` does know, so a mapping gap is readable from the
-    /// message alone.
-    fn unresolved_reason(field: &str, raw: U, name: Option<&str>) -> String {
-        match name {
-            Some(n) => format!(
-                "enum field {field:?}: schema name {n:?} (raw {raw:?}) \
-                 has no matching {} variant; known: {:?}",
-                std::any::type_name::<T>(),
-                T::variants()
-                    .iter()
-                    .map(|v| v.schema_name())
-                    .collect::<Vec<_>>(),
-            ),
-            None => format!(
-                "enum field {field:?}: raw value {raw:?} has no embedded \
-                 schema name (out of range for the tag's option list); \
-                 cannot resolve to {}",
-                std::any::type_name::<T>()
-            ),
+/// What an enum field read as: a variant `T` has, or a value it has not.
+///
+/// The stored option name is the source of truth (see the module docs), so
+/// a value is [`EnumRead::Known`] when its name resolves to a variant of `T`
+/// and [`EnumRead::Unknown`] otherwise: a value past the end of the tag's
+/// option list (no name), or an option this build never mapped. Both are
+/// facts about a file, not bugs, so reading never panics; the caller decides
+/// what an unknown value means, with [`Self::known`] or [`Self::or_default`]
+/// or by reporting `raw` and `stored`.
+#[derive(Clone)]
+pub enum EnumRead<T, U> {
+    /// The stored name names a variant of `T`, held in its canonical
+    /// discriminant, which folds away option-order drift.
+    Known(Enum<T, U>),
+    /// The value names no variant of `T`.
+    Unknown {
+        /// The stored value, sign-extended from the field's width.
+        raw: i128,
+        /// The option name the tag's own layout gives the value, or `None`
+        /// when the value is past the end of its option list.
+        stored: Option<String>,
+    },
+}
+
+impl<T: SchemaEnum, U: TagInt> EnumRead<T, U> {
+    /// Resolve a stored value and its option name (as the field decoder hands
+    /// them back) by name.
+    pub(crate) fn resolve(raw: i128, stored: Option<String>) -> Self {
+        match stored.as_deref().and_then(T::from_schema_name) {
+            Some(variant) => EnumRead::Known(Enum::from_variant(variant)),
+            None => EnumRead::Unknown { raw, stored },
         }
     }
 
-    /// [`Self::try_resolve`], for a required enum.
-    ///
-    /// Panics, so it belongs on a path that has already proved the value resolves —
-    /// a value this crate wrote itself, say. Nothing that reads a shipped tag should
-    /// call it: use `TagStruct::try_read_enum`. `TagStruct::read_enum` is the strict
-    /// accessor and reaches it deliberately, for callers that want the panic.
-    pub(crate) fn resolve(field: &str, raw: U, name: Option<&str>) -> Self {
-        Self::try_resolve(field, raw, name)
-            .unwrap_or_else(|| panic!("{}", Self::unresolved_reason(field, raw, name)))
+    /// The variant, or `None` for a value `T` has no variant for.
+    pub fn known(self) -> Option<Enum<T, U>> {
+        match self {
+            EnumRead::Known(value) => Some(value),
+            EnumRead::Unknown { .. } => None,
+        }
+    }
+
+    /// Whether the value named a variant of `T`.
+    pub fn is_known(&self) -> bool {
+        matches!(self, EnumRead::Known(_))
+    }
+
+    /// The variant, or `T`'s `#[default]` for a value it has no variant for.
+    /// An unknown value cannot be told from a real default afterwards, so a
+    /// caller that can report it should match on `self` instead.
+    pub fn or_default(self) -> Enum<T, U>
+    where
+        T: Default,
+    {
+        self.known().unwrap_or_default()
+    }
+}
+
+impl<T: SchemaEnum, U: TagInt> fmt::Debug for EnumRead<T, U> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EnumRead::Known(value) => f.debug_tuple("Known").field(&value.get()).finish(),
+            EnumRead::Unknown { raw, stored } => {
+                f.debug_struct("Unknown").field("raw", raw).field("stored", stored).finish()
+            }
+        }
+    }
+}
+
+/// An unknown value says what was stored and which names `T` does know, so a
+/// mapping gap is readable from the message alone.
+impl<T: SchemaEnum, U: TagInt> fmt::Display for EnumRead<T, U> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EnumRead::Known(value) => fmt::Display::fmt(value, f),
+            EnumRead::Unknown { raw, stored: Some(name) } => write!(
+                f,
+                "option {name:?} (raw {raw}) has no matching {} variant; known: {:?}",
+                std::any::type_name::<T>(),
+                T::variants().iter().map(|v| v.schema_name()).collect::<Vec<_>>(),
+            ),
+            EnumRead::Unknown { raw, stored: None } => write!(
+                f,
+                "raw value {raw} is past the end of the tag's option list; cannot resolve to {}",
+                std::any::type_name::<T>(),
+            ),
+        }
     }
 }
 
@@ -327,9 +330,10 @@ impl<T: SchemaEnum, U: TagInt> fmt::Display for Enum<T, U> {
 }
 
 /// `Default` for explicit fallback construction only — NOT a decode
-/// path (decode always goes through `Enum::resolve`, which panics on
-/// an unresolved value). Requires `T: Default` (mark a `#[default]`
-/// variant). Lets walker structs keep `#[derive(Default)]`.
+/// path (decode goes through [`EnumRead`], which keeps an unresolved value
+/// apart). Requires `T: Default` (mark a `#[default]` variant). Lets walker
+/// structs keep `#[derive(Default)]`, and is what [`EnumRead::or_default`]
+/// falls back to.
 impl<T: SchemaEnum + Default, U: TagInt> Default for Enum<T, U> {
     fn default() -> Self {
         Enum::from_variant(T::default())
@@ -567,21 +571,6 @@ impl<T, U: fmt::UpperHex> fmt::UpperHex for Flags<T, U> {
 mod tests {
     use super::*;
 
-    /// The allocation-free comparison agrees with folding both names.
-    #[test]
-    fn comparing_folded_characters_agrees_with_folding() {
-        for (name, key) in [
-            ("allow shadows and gels!", "allowshadowsandgels"),
-            ("system age{emitter age}", "systemage"),
-            ("N-Gon", "ngon"),
-            ("N-Gon", "ngo"),
-            ("type^", "types"),
-            ("", ""),
-        ] {
-            assert_eq!(folds_to(name, key), fold(name) == key, "{name:?} vs {key:?}");
-        }
-    }
-
     #[derive(Clone, Copy, PartialEq, Eq, Debug, num_derive::FromPrimitive, num_derive::ToPrimitive)]
     #[repr(u8)]
     enum WideOption {
@@ -646,53 +635,47 @@ mod tests {
 
     #[test]
     fn enum_wrapper_resolves_and_keeps_raw() {
-        let e: Enum<BeamProfileShape, i8> =
-            Enum::resolve("profile shape", 2, Some("n-gon"));
+        let e = EnumRead::<BeamProfileShape, i8>::resolve(2, Some("n-gon".into()))
+            .known()
+            .expect("a known name resolves");
         assert_eq!(e.get(), BeamProfileShape::NGon);
         assert_eq!(e.raw(), 2i8);
         assert_eq!(e.name(), "n-gon");
         assert!(e == BeamProfileShape::NGon);
     }
 
+    /// Both ways a value can fail to resolve read as `Unknown`, keeping what
+    /// was stored: an out-of-range index (the decoder hands back no name at
+    /// all) and a name the Rust enum has no variant for. The second is the
+    /// case that used to abort a `render_model` read on a three-option H3
+    /// list with a fourth entry.
     #[test]
-    #[should_panic(expected = "no matching")]
-    fn enum_panics_on_unknown_name() {
-        let _: Enum<BeamProfileShape, i8> = Enum::resolve("profile shape", 9, Some("zorp"));
-    }
-
-    /// `try_resolve` says no where `resolve` panics.
-    ///
-    /// Both ways a value can fail to resolve are here: an out-of-range index (the
-    /// decoder hands back no name at all) and a name the Rust enum has no variant
-    /// for. The second is the case that used to abort a `render_model` read on a
-    /// three-option H3 list with a fourth entry, and `try_read_enum` — the accessor
-    /// every one of those 14 call sites uses — took the process down with it.
-    #[test]
-    fn try_resolve_reports_a_name_that_maps_to_no_variant() {
-        let good: Option<Enum<BeamProfileShape, i8>> =
-            Enum::try_resolve("profile shape", 2, Some("n-gon"));
-        assert_eq!(good.expect("a known name resolves").get(), BeamProfileShape::NGon);
-
-        let unknown: Option<Enum<BeamProfileShape, i8>> =
-            Enum::try_resolve("profile shape", 9, Some("zorp"));
-        assert!(unknown.is_none(), "a name with no variant resolved anyway");
-
-        let out_of_range: Option<Enum<BeamProfileShape, i8>> =
-            Enum::try_resolve("profile shape", 9, None);
-        assert!(out_of_range.is_none(), "an index past the option list resolved anyway");
-    }
-
-    /// The strict path still says why, in the same words: a mapping gap has to be
-    /// readable from the message, and this is the only place those names are worth
-    /// listing.
-    #[test]
-    #[should_panic(expected = "has no matching")]
-    fn resolve_still_names_the_variants_it_did_not_find() {
-        let reason = Enum::<BeamProfileShape, i8>::unresolved_reason(
-            "profile shape", 9i8, Some("zorp"),
+    fn a_value_with_no_variant_reads_as_unknown_and_keeps_what_was_stored() {
+        let unknown = EnumRead::<BeamProfileShape, i8>::resolve(9, Some("zorp".into()));
+        assert!(
+            matches!(&unknown, EnumRead::Unknown { raw: 9, stored: Some(name) } if name == "zorp"),
+            "{unknown:?}"
         );
-        assert!(reason.contains("known:"), "{reason}");
-        panic!("{reason}");
+        let message = unknown.to_string();
+        assert!(message.contains("zorp") && message.contains("known:"), "{message}");
+
+        let out_of_range = EnumRead::<BeamProfileShape, i8>::resolve(9, None);
+        assert!(matches!(out_of_range, EnumRead::Unknown { raw: 9, stored: None }), "{out_of_range:?}");
+        assert!(!out_of_range.is_known());
+        assert_eq!(
+            EnumRead::<WithDefault, i8>::resolve(9, None).or_default().get(),
+            WithDefault::Fallback
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default,
+             num_derive::FromPrimitive, num_derive::ToPrimitive,
+             strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+    #[repr(i8)]
+    enum WithDefault {
+        #[default]
+        #[strum(serialize = "fallback")] Fallback = 0,
+        #[strum(serialize = "other")]    Other = 1,
     }
 
     #[test]

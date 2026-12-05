@@ -333,6 +333,293 @@ fn range_hint(raw: &str, mut offset: usize) -> Option<&str> {
     None
 }
 
+/// How loosely two option names are compared: each tier sets more of a raw
+/// name aside than the one before it. Option and flag names are raw schema
+/// strings that carry the same markup as field names (`#help`, `*`, `!`,
+/// `{alias}`, an `&` override), so code that turns a typed name into an
+/// option never compares raw strings; it asks [`find_option`] or
+/// [`names_match`] at the tiers it means.
+///
+/// The tiers are ordered loosest last, and a search tries them in the order
+/// it is given, so a name that matches exactly is never beaten by one that
+/// only matches loosely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NameTier {
+    /// The raw strings are equal.
+    Exact,
+    /// The name as the editors show it ([`option_display_name`]), or its
+    /// `{alias}`: what a user typing an option's name means. Case-sensitive.
+    Shown,
+    /// Up to any `#help`, without the `*`/`!`/`^` markers or an `{alias}`,
+    /// trimmed and ASCII-lowercased: the option's current name, as a tag's
+    /// own layout stores it, whatever its case.
+    Stored,
+    /// [`NameTier::Stored`], with `_` and `-` read as spaces and whitespace
+    /// runs collapsed to one space.
+    Loose,
+    /// Any of the names an option answers to: the parts between its `{`, `}`
+    /// and `|`, each compared as [`NameTier::Loose`] compares, so
+    /// `resolved manually{resolved in postprocess|required by game}` answers
+    /// to all three.
+    Alias,
+    /// Alphanumerics only, lowercased, from the text before the first `#`,
+    /// `&`, `:`, `!`, `*`, `^` or `{`: how a typed enum's Rust variant name
+    /// meets a schema option (`N-Gon` and `ngon`).
+    Folded,
+}
+
+impl NameTier {
+    /// Every tier, strictest first.
+    pub const ALL: [NameTier; 6] = [
+        NameTier::Exact,
+        NameTier::Shown,
+        NameTier::Stored,
+        NameTier::Loose,
+        NameTier::Alias,
+        NameTier::Folded,
+    ];
+
+    /// The tiers a name typed by a user or a caller is looked up at: the
+    /// stored name, else the one option shown as (or once called) that name.
+    /// [`crate::TagField::option_index`], [`crate::TagField::flag`] and the
+    /// by-name setters search these.
+    pub const LOOKUP: &'static [NameTier] = &[NameTier::Exact, NameTier::Shown];
+}
+
+/// The text before an option name's `#help`.
+fn before_help(raw: &str) -> &str {
+    raw.split('#').next().unwrap_or(raw)
+}
+
+/// [`NameTier::Stored`]'s key.
+fn stored_key(raw: &str) -> String {
+    let mut depth = 0usize;
+    before_help(raw)
+        .chars()
+        .filter(|&character| {
+            match character {
+                '{' => depth += 1,
+                '}' if depth > 0 => {
+                    depth -= 1;
+                    return false;
+                }
+                _ => {}
+            }
+            depth == 0 && !matches!(character, '*' | '!' | '^')
+        })
+        .collect::<String>()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// [`NameTier::Loose`]'s key, in one pass into one string: enum and flag
+/// values are matched option by option, so this runs for every option of
+/// every value converted.
+fn loose_key(raw: &str) -> String {
+    let head = before_help(raw);
+    let mut out = String::with_capacity(head.len());
+    let mut pending_space = false;
+    for character in head.chars() {
+        let character = match character {
+            '*' | '!' | '^' => continue,
+            '_' | '-' => ' ',
+            other => other,
+        };
+        if character.is_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(character.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// [`NameTier::Alias`]'s keys: each non-empty `{`/`}`/`|`-separated part as
+/// [`NameTier::Loose`] keys it, without repeats.
+fn alias_keys(raw: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for part in raw.split(['{', '}', '|']) {
+        let key = loose_key(part);
+        if !key.is_empty() && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// The text [`NameTier::Folded`] keeps of a name, a character at a time.
+fn folded_chars(raw: &str) -> impl Iterator<Item = char> + '_ {
+    let base = raw.split(['#', '&', ':', '!', '*', '^']).next().unwrap_or(raw);
+    let base = base.split('{').next().unwrap_or(base);
+    base.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+}
+
+/// The keys `raw` is compared on at `tier`. Two names match at a tier when
+/// they share a key there; only [`NameTier::Shown`] and [`NameTier::Alias`]
+/// give more than one.
+fn tier_keys(raw: &str, tier: NameTier) -> Vec<Cow<'_, str>> {
+    match tier {
+        NameTier::Exact => vec![Cow::Borrowed(raw)],
+        NameTier::Shown => {
+            let info = parse_field_name(raw);
+            let mut keys = vec![info.clone().into_display()];
+            if let Some(alias) = info.alias {
+                keys.push(Cow::Borrowed(alias));
+            }
+            keys
+        }
+        NameTier::Stored => vec![Cow::Owned(stored_key(raw))],
+        NameTier::Loose => vec![Cow::Owned(loose_key(raw))],
+        NameTier::Alias => alias_keys(raw).into_iter().map(Cow::Owned).collect(),
+        NameTier::Folded => vec![Cow::Owned(folded_chars(raw).collect())],
+    }
+}
+
+/// The key `raw` is compared on at `tier`, for a tier with one key per name
+/// (every tier but [`NameTier::Shown`] and [`NameTier::Alias`], which give
+/// their first key).
+pub fn option_key(raw: &str, tier: NameTier) -> Cow<'_, str> {
+    tier_keys(raw, tier).into_iter().next().unwrap_or(Cow::Borrowed(""))
+}
+
+/// Every key `raw` is compared on, tier by tier, strictest first.
+pub fn option_keys(raw: &str) -> impl Iterator<Item = (NameTier, Cow<'_, str>)> {
+    NameTier::ALL
+        .into_iter()
+        .flat_map(move |tier| tier_keys(raw, tier).into_iter().map(move |key| (tier, key)))
+}
+
+/// Whether `left` and `right` name the same option at `tier`.
+pub fn names_match(left: &str, right: &str, tier: NameTier) -> bool {
+    if tier == NameTier::Folded {
+        // A miss allocates nothing.
+        return folded_chars(left).eq(folded_chars(right));
+    }
+    let right = tier_keys(right, tier);
+    tier_keys(left, tier).iter().any(|key| right.contains(key))
+}
+
+/// Whether `left` and `right` name the same option at any of `tiers`.
+pub fn names_match_any(left: &str, right: &str, tiers: &[NameTier]) -> bool {
+    tiers.iter().any(|&tier| names_match(left, right, tier))
+}
+
+/// Whether two raw option names name the same option once their markup,
+/// spelling and `{alias}`es are set aside: [`NameTier::Alias`], with two
+/// blank names counted as the same. The converter and the schema comparison
+/// both ask this, so they agree on what a lost option is.
+pub fn option_names_match(left: &str, right: &str) -> bool {
+    if left.trim().is_empty() || right.trim().is_empty() {
+        return left.trim().is_empty() && right.trim().is_empty();
+    }
+    names_match(left, right, NameTier::Alias)
+}
+
+/// The position in `names` of the option `wanted` names, and the tier it
+/// matched at.
+///
+/// `tiers` are tried in the order given, each across **every** option
+/// before the next tier is tried, so an option that matches strictly is
+/// never beaten by an earlier one that only matches loosely. An
+/// [`NameTier::Exact`] match takes the first option with that raw name (a
+/// list may repeat `unused`), and so does a match at any other tier when the
+/// options that answer differ only in case (`unused` and `UNUSED`). A name
+/// two *different* options answer to (`twin#one` and `twin#two` at
+/// [`NameTier::Shown`], two options sharing an `{alias}`) is refused rather
+/// than guessed, and the search stops there.
+pub fn find_option<'a, I>(names: I, wanted: &str, tiers: &[NameTier]) -> Option<(usize, NameTier)>
+where
+    I: IntoIterator<Item = &'a str>,
+    I::IntoIter: Clone,
+{
+    let names = names.into_iter();
+    for &tier in tiers {
+        if tier == NameTier::Exact {
+            if let Some(index) = names.clone().position(|name| name == wanted) {
+                return Some((index, tier));
+            }
+            continue;
+        }
+        let wanted_keys = tier_keys(wanted, tier);
+        if wanted_keys.is_empty() {
+            continue;
+        }
+        let mut matching = names
+            .clone()
+            .enumerate()
+            .filter(|(_, name)| tier_keys(name, tier).iter().any(|key| wanted_keys.contains(key)));
+        if let Some((index, first)) = matching.next() {
+            // Options whose raw names differ only in case are one name
+            // repeated (`unused` and `UNUSED`), and the first answers, as at
+            // `Exact`; options that differ otherwise (`twin#one` and
+            // `twin#two`) and still both answer are a guess, and refused.
+            return matching
+                .all(|(_, other)| other.eq_ignore_ascii_case(first))
+                .then_some((index, tier));
+        }
+    }
+    None
+}
+
+/// A field name reduced to the key the converter matches fields on.
+///
+/// Element indices and field ordinals come off, the markup grammar's
+/// annotations go, and the result is lowercased so two schemas that disagree
+/// only on capitalisation still pair. Every alias table the converter keeps
+/// is keyed with it; keying with anything else silently loses every rename
+/// whose name carries a capital, an underscore or a hyphen.
+pub fn field_key(name: &str) -> String {
+    // A plain field name (no path syntax, no markup) comes back from the
+    // parse/strip/render round trip trimmed at the end and nothing else.
+    // Nearly every name the converter keys is one, and it keys them per field
+    // per element, so skip the half-dozen allocations the round trip costs.
+    // `clean_field_key_is_the_round_trip_for_every_schema_name` holds the two
+    // together.
+    if !name.bytes().any(|b| {
+        matches!(b, b'/' | b':' | b'#' | b'[' | b']' | b'&' | b'{' | b'*' | b'!' | b'^' | b'|')
+    }) {
+        return name.trim_end().to_ascii_lowercase();
+    }
+    field_key_round_trip(name)
+}
+
+/// [`field_key`] the long way, through the field-path parser.
+pub(crate) fn field_key_round_trip(name: &str) -> String {
+    crate::field_path::TagFieldPath::parse(name)
+        .strip_node_indices()
+        .to_string()
+        .to_ascii_lowercase()
+}
+
+/// A schema field name reduced to the name shipped tags store in their
+/// embedded layout: cut at the first `:` (units) or `#` (help), `{alias}`
+/// annotations dropped (keeping the base name, as shipped tags do), and
+/// trailing `*`/`!`/`^` markers stripped.
+///
+/// This is a different rule from [`clean_field_name`], deliberately: it keeps
+/// `[range]` hints, an `&` override and a `|` suffix, because real tags do,
+/// and a layout built from the definitions has to match a kit's byte for
+/// byte. It is what a name looks like in a tag; [`clean_field_name`] is what
+/// a path addresses.
+pub fn blay_field_name(name: &str) -> String {
+    let cut = name.find([':', '#']).unwrap_or(name.len());
+    let mut s = name[..cut].to_string();
+    while let (Some(open), Some(close)) = (s.find('{'), s.find('}')) {
+        if open < close {
+            s.replace_range(open..=close, "");
+        } else {
+            break;
+        }
+    }
+    s.trim_end_matches(['*', '!', '^', ' ']).trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,5 +899,99 @@ mod tests {
             let once = clean(raw);
             assert_eq!(clean(&once), once, "idempotent for {raw:?}");
         }
+    }
+
+    /// The allocation-free folded comparison agrees with comparing folded keys.
+    #[test]
+    fn comparing_folded_characters_agrees_with_folding() {
+        for (name, key) in [
+            ("allow shadows and gels!", "allowshadowsandgels"),
+            ("system age{emitter age}", "systemage"),
+            ("N-Gon", "ngon"),
+            ("N-Gon", "ngo"),
+            ("type^", "types"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                names_match(name, key, NameTier::Folded),
+                option_key(name, NameTier::Folded) == key,
+                "{name:?} vs {key:?}"
+            );
+        }
+    }
+
+    /// Markup never stops a name from meeting its option: Reach stores
+    /// `processed*!`, and a caller asks for `processed`.
+    #[test]
+    fn a_marked_up_option_answers_to_its_bare_name() {
+        let names = ["available*!", "processed*!", "keep raw geometry*!"];
+        assert_eq!(find_option(names, "processed", NameTier::LOOKUP), Some((1, NameTier::Shown)));
+        assert_eq!(find_option(names, "processed*!", NameTier::LOOKUP), Some((1, NameTier::Exact)));
+        assert!(names_match("processed*!", "processed", NameTier::Stored));
+        assert!(names_match_any("processed*!", "processed", NameTier::LOOKUP));
+        // And the comparison is not one that always agrees.
+        assert_eq!(find_option(names, "compiled", &NameTier::ALL), None);
+        assert!(!names_match("processed*!", "available", NameTier::Alias));
+    }
+
+    /// Each tier is tried across every option before the next one, so a
+    /// strict match on a later option beats a loose one on an earlier.
+    #[test]
+    fn a_strict_match_beats_an_earlier_loose_one() {
+        let names = ["------ENGAGE------", "engage"];
+        assert_eq!(find_option(names, "Engage", &NameTier::ALL), Some((1, NameTier::Stored)));
+        let names = ["xRGB (gamma about 2.0){sRGB (gamma 2.2)}", "sRGB (gamma 2.2)"];
+        assert_eq!(find_option(names, "srgb_(gamma 2.2)", &NameTier::ALL), Some((1, NameTier::Loose)));
+        // Measured over every pair of same-named option lists in the
+        // definitions: these are what the strict-first search changed, and
+        // the old answer was wrong in each. A name that keeps its `#` meets
+        // itself before the `region` every option shares...
+        let names = ["region #00 damage", "region #01 damage"];
+        assert_eq!(find_option(names, "region #01 damage", &NameTier::ALL), Some((1, NameTier::Exact)));
+        // ...and an option's current name beats another's `{former name}`.
+        let names = ["normal{core}", "core{leader}", "search"];
+        let strict = &[NameTier::Exact, NameTier::Stored];
+        assert_eq!(find_option(names, "core", strict), Some((1, NameTier::Stored)));
+        assert_eq!(find_option(names, "Core", strict), Some((1, NameTier::Stored)));
+        // `Shown` counts the alias as much as the name, as the editors'
+        // lookup always has, so there it is two options and refused.
+        assert_eq!(find_option(names, "core", NameTier::LOOKUP), None);
+    }
+
+    /// A name two different options answer to at the same tier is refused,
+    /// not given to the first; a repeated name is the first's.
+    #[test]
+    fn two_options_sharing_an_alias_are_refused() {
+        let names = ["red{colour}", "blue{colour}"];
+        assert_eq!(find_option(names, "colour", &NameTier::ALL), None);
+        assert_eq!(find_option(names, "blue", &NameTier::ALL), Some((1, NameTier::Shown)));
+        let names = ["unused", "on", "unused"];
+        assert_eq!(find_option(names, "unused", &NameTier::ALL), Some((0, NameTier::Exact)));
+        let names = ["on", "UNUSED", "unused"];
+        assert_eq!(find_option(names, "Unused", &NameTier::ALL), Some((1, NameTier::Stored)));
+        let names = ["on", "UNUSED", "unused*"];
+        assert_eq!(find_option(names, "Unused", &NameTier::ALL), None, "a marker makes it another option");
+    }
+
+    #[test]
+    fn option_keys_list_every_tier_strictest_first() {
+        let keys: Vec<_> = option_keys("Resolved_Manually*{required by game}#help").collect();
+        let tiers: Vec<_> = keys.iter().map(|(tier, _)| *tier).collect();
+        assert!(tiers.windows(2).all(|pair| pair[0] <= pair[1]), "{tiers:?}");
+        assert!(keys.contains(&(NameTier::Shown, Cow::Borrowed("required by game"))));
+        assert!(keys.contains(&(NameTier::Loose, Cow::Borrowed("resolved manually{required by game}"))));
+        assert!(keys.contains(&(NameTier::Alias, Cow::Borrowed("required by game"))));
+        assert!(keys.contains(&(NameTier::Folded, Cow::Borrowed("resolvedmanually"))));
+        assert!(option_names_match(" ", ""));
+        assert!(!option_names_match(" ", "x"));
+    }
+
+    /// The name a tag stores keeps what the address drops.
+    #[test]
+    fn a_stored_layout_name_keeps_ranges_and_overrides() {
+        assert_eq!(blay_field_name("max sounds [1,16]:count#how many"), "max sounds [1,16]");
+        assert_eq!(blay_field_name("acoustics{background sounds}*!"), "acoustics");
+        assert_eq!(blay_field_name("bounds 480i&bounds 4x3"), "bounds 480i&bounds 4x3");
+        assert_eq!(clean_field_name("bounds 480i&bounds 4x3"), "bounds 480i");
     }
 }

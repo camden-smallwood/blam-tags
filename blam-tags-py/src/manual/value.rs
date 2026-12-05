@@ -278,9 +278,16 @@ where
         ));
     };
     // With the schema's full option list, a name resolves to its declaration
-    // index — the enum's stored value.
+    // index — the enum's stored value. Matched as the engine's by-name
+    // lookups match (the stored name, else the one option shown as it), since
+    // option names carry markup a caller does not type.
     if let Some(names) = enum_names {
-        if let Some(idx) = names.iter().position(|n| n == &wanted) {
+        let found = blam_tags::field_name::find_option(
+            names.iter().map(String::as_str),
+            &wanted,
+            blam_tags::field_name::NameTier::LOOKUP,
+        );
+        if let Some((idx, _)) = found {
             // `into_pyobject` for an integer is infallible. The generic slot's
             // `FromPyObject::Error` isn't known to convert to `PyErr`, so map a
             // width overflow explicitly rather than using `?`.
@@ -305,7 +312,15 @@ where
     // Without the option list, only the *current* variant's name is known, so
     // a name-based assignment can confirm a no-op but cannot resolve another.
     match name {
-        Some(current) if *current == wanted => Ok(()),
+        Some(current)
+            if blam_tags::field_name::names_match_any(
+                current,
+                &wanted,
+                blam_tags::field_name::NameTier::LOOKUP,
+            ) =>
+        {
+            Ok(())
+        }
         _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
             "cannot resolve enum name {wanted:?} from the parsed value; \
              assign the numeric option index instead"

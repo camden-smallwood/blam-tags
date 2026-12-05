@@ -920,7 +920,7 @@ impl RenderModel {
         let game = Game::of(tag);
         Ok(Self {
             name: root.read_string_id("name").unwrap_or_default(),
-            flags: root.try_read_flags("flags").unwrap_or_default(),
+            flags: root.flags_named("flags").unwrap_or_default(),
             regions: read_regions(&root, game)?,
             instance_placements: read_instance_placements(&root),
             instance_mesh_index: usize::try_from(root.read_int_any("instance mesh index").unwrap_or(-1)).ok(),
@@ -2551,7 +2551,7 @@ fn read_materials(root: &TagStruct<'_>) -> Result<Vec<Material>, RenderModelErro
             for j in 0..props.len() {
                 let p = props.element(j).unwrap();
                 properties.push(MaterialProperty {
-                    property_type: p.try_read_enum("type").unwrap_or_default(),
+                    property_type: p.enum_or_default("type"),
                     int_value: read_i16(&p, "int-value"),
                     long_value: read_i32(&p, "long-value"),
                     real_value: p.read_real("real-value").unwrap_or(0.0),
@@ -2581,7 +2581,7 @@ pub(crate) fn read_geometry(root: &TagStruct<'_>) -> Result<Geometry, RenderMode
 /// struct (the caller has navigated to the geometry-bearing field).
 fn read_geometry_from(geo: &TagStruct<'_>) -> Geometry {
     Geometry {
-        flags: geo.try_read_flags("runtime flags").unwrap_or_default(),
+        flags: geo.flags_named("runtime flags").unwrap_or_default(),
         meshes: read_meshes_schema(geo),
         compression_info: read_compression_info(geo),
         part_sorting_position: read_sorting_positions(geo),
@@ -2611,7 +2611,7 @@ fn read_meshes_schema(geo: &TagStruct<'_>) -> Vec<Mesh> {
                     subpart_start: read_i16(&p, "subpart start"),
                     subpart_count: read_i16(&p, "subpart count"),
                     part_type: GeometryPartType::from_raw(read_i8(&p, "part type")),
-                    part_flags: p.try_read_flags("part flags").unwrap_or_default(),
+                    part_flags: p.flags_named("part flags").unwrap_or_default(),
                     budget_vertex_count: read_i16(&p, "budget vertex count"),
                 });
             }
@@ -2650,11 +2650,11 @@ fn read_meshes_schema(geo: &TagStruct<'_>) -> Vec<Mesh> {
             vertex_buffer_indices,
             index_buffer_index: read_i16(&m, "index buffer index"),
             index_buffer_tessellation: read_i16(&m, "index buffer tessellation"),
-            mesh_flags: m.try_read_flags("mesh flags").unwrap_or_default(),
+            mesh_flags: m.flags_named("mesh flags").unwrap_or_default(),
             rigid_node_index: rigid_node_index_field(&m),
-            vertex_type: m.try_read_enum("vertex type").unwrap_or_default(),
-            prt_vertex_type: m.try_read_enum("PRT vertex type").unwrap_or_default(),
-            index_buffer_type: m.try_read_enum("index buffer type").unwrap_or_default(),
+            vertex_type: m.enum_or_default("vertex type"),
+            prt_vertex_type: m.enum_or_default("PRT vertex type"),
+            index_buffer_type: m.enum_or_default("index buffer type"),
             instance_buckets,
             water_indices_start: read_word_block(&m, "water indices start"),
         });
@@ -2670,7 +2670,7 @@ fn read_compression_info(geo: &TagStruct<'_>) -> Vec<CompressionInfo> {
     for i in 0..block.len() {
         let c = block.element(i).unwrap();
         out.push(CompressionInfo {
-            flags: c.try_read_flags("compression flags").unwrap_or_default(),
+            flags: c.flags_named("compression flags").unwrap_or_default(),
             position_bounds: [
                 c.read_point3d("position bounds 0"),
                 c.read_point3d("position bounds 1"),
@@ -2791,7 +2791,7 @@ fn read_per_mesh_temporary(geo: &TagStruct<'_>) -> Vec<PerMeshTemporary> {
             raw_water_data,
             parameterized_texture_width: read_i16(&p, "parameterized texture width"),
             parameterized_texture_height: read_i16(&p, "parameterized texture height"),
-            flags: p.try_read_flags("flags").unwrap_or_default(),
+            flags: p.flags_named("flags").unwrap_or_default(),
         });
     }
     out
@@ -3094,7 +3094,7 @@ where
 
         let rigid_node_index = mesh_rigid_node(&mesh);
 
-        let prt_vertex_type = mesh.try_read_enum("PRT vertex type").unwrap_or_default();
+        let prt_vertex_type = mesh.enum_or_default("PRT vertex type");
         let has_prt_vertex_stream = mesh
             .field("vertex buffer indices")
             .and_then(|f| f.as_array())
@@ -3107,7 +3107,7 @@ where
             })
             .unwrap_or(false);
 
-        let mesh_flags: Flags<MeshFlags, u32> = mesh.try_read_flags("mesh flags").unwrap_or_default();
+        let mesh_flags: Flags<MeshFlags, u32> = mesh.flags_named("mesh flags").unwrap_or_default();
         let has_vertex_color = mesh_flags.contains(MeshFlags::MeshHasVertexColor);
         let use_region_index_for_sorting =
             mesh_flags.contains(MeshFlags::UseRegionIndexForSorting);
@@ -3495,7 +3495,7 @@ fn read_raw_water_data(
     let mut parts: Vec<RawWaterPart> = Vec::new();
     for p in 0..parts_block.len() {
         let Some(part) = parts_block.element(p) else { continue };
-        let part_flags: Flags<PartFlags, u32> = part.try_read_flags("part flags").unwrap_or_default();
+        let part_flags: Flags<PartFlags, u32> = part.flags_named("part flags").unwrap_or_default();
         if !part_flags.contains(PartFlags::IsWaterSurface) {
             continue;
         }

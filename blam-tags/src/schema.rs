@@ -1089,7 +1089,7 @@ fn build_layout_from_schema(
             // of the schema wanted.
             let field_name_offset = match &field.name {
                 Some(n) if !explanation && !matches!(ty, TagFieldType::Custom) => {
-                    strings.intern(&clean_blay_field_name(n))
+                    strings.intern(&crate::field_name::blay_field_name(n))
                 }
                 _ => 0,
             };
@@ -1415,23 +1415,6 @@ fn new_layout_guid() -> [u8; 16] {
     guid[7] = (guid[7] & 0x0F) | 0x40;
     guid[8] = (guid[8] & 0x3F) | 0x80;
     guid
-}
-
-/// Reduce a schema field name to the bare display name shipped tags store in
-/// their embedded layout: cut at the first `:` (units) or `#` (help/tooltip),
-/// drop `{alias}` annotations (keeping the base name, as shipped tags do), and
-/// strip trailing `*`/`!` markers. Keeps `[range]` hints, matching real tags.
-fn clean_blay_field_name(name: &str) -> String {
-    let cut = name.find([':', '#']).unwrap_or(name.len());
-    let mut s = name[..cut].to_string();
-    while let (Some(open), Some(close)) = (s.find('{'), s.find('}')) {
-        if open < close {
-            s.replace_range(open..=close, "");
-        } else {
-            break;
-        }
-    }
-    s.trim_end_matches(['*', '!', '^', ' ']).trim().to_string()
 }
 
 /// Translate a field schema's `definition` value into the `u32` that
