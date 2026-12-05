@@ -245,7 +245,8 @@ fn fresnel_power_stays_in_its_display_range() {
     let set = |name: &str| MaterialParameter {
         display_minimum: 0.5,
         display_maximum: 4.0,
-        register_count: 1,
+        // A material's copy carries no registers; the clamp reads the shader's.
+        register_count: 0,
         functions: vec![function(MaterialFunctionType::Value, constant(9.0))],
         ..parameter(name, MaterialParameterType::Real)
     };
@@ -269,6 +270,22 @@ fn bools_set_their_bits_and_phase_masks_by_register() {
     assert_eq!(baked.bools.used, (1 << 3) | (1 << 5));
     assert_eq!(baked.bools.phase_mask, u32::MAX, "a parameter with no phases opens every phase");
     assert_eq!((baked.vertex_bools.values, baked.vertex_bools.used, baked.vertex_bools.phase_mask), (1 << 1, 1 << 1, 1));
+}
+
+/// E08-a-S6-01: a bool at a register outside both banks writes no bit, but
+/// `update_related` still runs, so `wireframe_outline` still sets its flag.
+#[test]
+fn a_bool_outside_both_banks_still_updates_related_properties() {
+    let outline = MaterialParameter {
+        register_index: 35,
+        register_count: 1,
+        ..parameter("wireframe_outline", MaterialParameterType::Bool)
+    };
+    let shader = shader(vec![outline]);
+    let on = MaterialParameter { int_bool: 1, ..parameter("wireframe_outline", MaterialParameterType::Bool) };
+    let baked = bake(&material(vec![on]), &shader, &any_bitmap);
+    assert_eq!((baked.bools.used, baked.vertex_bools.used), (0, 0), "no bank holds register 35");
+    assert_ne!(baked.flags & postprocess_flags::WIREFRAME_OUTLINE, 0);
 }
 
 #[test]

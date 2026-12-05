@@ -223,25 +223,30 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
                     }
                 }
                 MaterialParameterType::Bool => {
+                    // A register outside both banks writes no bool (the game writes
+                    // through a null group there, `sub_14087FAD0`), but the function
+                    // loop and `update_related` still run, as for every other kind.
                     let register = shader_parameter.register_index;
-                    let (group, bit) = match register {
-                        0..=31 => (&mut baked.bools, register),
+                    let target = match register {
+                        0..=31 => Some((&mut baked.bools, register)),
                         40..=47 => {
                             pixel = false;
-                            (&mut baked.vertex_bools, register - 40)
+                            Some((&mut baked.vertex_bools, register - 40))
                         }
-                        _ => continue,
+                        _ => None,
                     };
-                    group.phase_mask |= if shader_parameter.render_phases_used == 0 {
-                        u32::MAX
-                    } else {
-                        u32::from(shader_parameter.render_phases_used)
-                    };
-                    group.used |= 1 << bit;
-                    if source.int_bool != 0 {
-                        group.values |= 1 << bit;
-                    } else {
-                        group.values &= !(1 << bit);
+                    if let Some((group, bit)) = target {
+                        group.phase_mask |= if shader_parameter.render_phases_used == 0 {
+                            u32::MAX
+                        } else {
+                            u32::from(shader_parameter.render_phases_used)
+                        };
+                        group.used |= 1 << bit;
+                        if source.int_bool != 0 {
+                            group.values |= 1 << bit;
+                        } else {
+                            group.values &= !(1 << bit);
+                        }
                     }
                 }
                 // "Integer type not yet implemented properly".
@@ -354,8 +359,11 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
                         } else {
                             write_static(function.kind, curve.evaluate(0.0, 0.0), &mut write);
                         }
-                        // MCC only: these two stay inside their display range.
-                        if source.register_count == 1 && matches!(shader_parameter.name.as_str(), "fresnelpower" | "fresnel_inv")
+                        // MCC only: these two stay inside their display range. The
+                        // postprocess (`sub_14087FAD0`) copies the shader parameter's
+                        // register fields onto the material's copy first, so the count
+                        // it tests is the shader's; the range is the material's.
+                        if shader_parameter.register_count == 1 && matches!(shader_parameter.name.as_str(), "fresnelpower" | "fresnel_inv")
                             && let Some(slot) = lanes.get_mut(offset) {
                                 *slot = slot.max(source.display_minimum).min(source.display_maximum);
                             }
