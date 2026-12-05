@@ -89,8 +89,8 @@ enum Object {
 /// map is needed.
 #[derive(Default)]
 pub struct HircIndex {
-    objects: HashMap<u32, Object>,
-    types: HashMap<u32, u8>,
+    /// Each object's HIRC type byte and its parsed fields.
+    objects: HashMap<u32, (u8, Object)>,
     /// Resolved container children (filled in `finalize`).
     children: HashMap<u32, Vec<u32>>,
     /// Whether `finalize` has resolved the container children since the
@@ -128,10 +128,9 @@ impl HircIndex {
             // earlier `finalize` is stale and must run again.
             self.finalized = false;
             // First bank wins on duplicate ids (media banks repeat shared ids).
-            self.types.entry(id).or_insert(obj_type);
             self.objects
                 .entry(id)
-                .or_insert_with(|| parse_object(obj_type, body, bank_version));
+                .or_insert_with(|| (obj_type, parse_object(obj_type, body, bank_version)));
             p = body_end;
         }
     }
@@ -143,11 +142,11 @@ impl HircIndex {
         if self.finalized {
             return;
         }
-        let ids: HashSet<u32> = self.objects.keys().copied().collect();
         let mut children = HashMap::new();
-        for (&id, obj) in &self.objects {
+        let type_of = |id: u32| self.objects.get(&id).map(|(t, _)| *t);
+        for (&id, (_, obj)) in &self.objects {
             if let Object::Container { body } = obj {
-                children.insert(id, find_children(body, &ids, &self.types));
+                children.insert(id, find_children(body, type_of));
             }
         }
         self.children = children;
@@ -164,14 +163,14 @@ impl HircIndex {
     pub fn resolve_event_id(&self, event_id: u32) -> Vec<SoundSource> {
         let mut out = Vec::new();
         let mut seen_src = HashSet::new();
-        let Some(Object::Event { actions }) = self.objects.get(&event_id) else {
+        let Some((_, Object::Event { actions })) = self.objects.get(&event_id) else {
             return out;
         };
         for &aid in actions {
-            let Some(Object::Action {
+            let Some((_, Object::Action {
                 action_type,
                 target,
-            }) = self.objects.get(&aid)
+            })) = self.objects.get(&aid)
             else {
                 continue;
             };
@@ -194,7 +193,7 @@ impl HircIndex {
         if !visited.insert(id) {
             return;
         }
-        match self.objects.get(&id) {
+        match self.objects.get(&id).map(|(_, object)| object) {
             Some(Object::Sound { streamed, source_id }) => {
                 if seen_src.insert(*source_id) {
                     out.push(SoundSource {
@@ -260,7 +259,8 @@ fn parse_object(obj_type: u8, body: &[u8], version: u32) -> Object {
 
 /// Heuristically locate a container's child id-list: the longest run of valid
 /// object ids (all plausible child types) prefixed by a matching `u32` count.
-fn find_children(body: &[u8], ids: &HashSet<u32>, types: &HashMap<u32, u8>) -> Vec<u32> {
+/// `type_of` gives a known object's HIRC type, `None` for an unknown id.
+fn find_children(body: &[u8], type_of: impl Fn(u32) -> Option<u8>) -> Vec<u32> {
     const MAX_CHILDREN: usize = 1024;
     let n = body.len();
     let mut best: Vec<u32> = Vec::new();
@@ -276,7 +276,7 @@ fn find_children(body: &[u8], ids: &HashSet<u32>, types: &HashMap<u32, u8>) -> V
         let mut run = Vec::with_capacity(count);
         for child in list.as_chunks::<4>().0 {
             let cid = u32::from_le_bytes(*child);
-            if !ids.contains(&cid) || !is_child_type(types.get(&cid).copied().unwrap_or(0)) {
+            if !type_of(cid).is_some_and(is_child_type) {
                 ok = false;
                 break;
             }
@@ -301,25 +301,24 @@ mod tests {
     fn find_children_takes_the_longest_counted_run_of_known_child_ids() {
         let types: HashMap<u32, u8> =
             [(10, T_SOUND), (11, T_SOUND), (12, T_RANSEQ), (13, T_SWITCH), (99, 0)].into_iter().collect();
-        let ids: HashSet<u32> = types.keys().copied().collect();
         let mut body = 7u32.to_le_bytes().to_vec(); // the container's own id
         body.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // unaligned filler
         for word in [1u32, 10, 3, 11, 12, 13, 0] {
             body.extend_from_slice(&word.to_le_bytes());
         }
-        assert_eq!(find_children(&body, &ids, &types), [11, 12, 13]);
+        assert_eq!(find_children(&body, |id| types.get(&id).copied()), [11, 12, 13]);
 
         // An id of a type no container holds breaks the run.
         let mut bad = 7u32.to_le_bytes().to_vec();
         for word in [2u32, 10, 99] {
             bad.extend_from_slice(&word.to_le_bytes());
         }
-        assert!(find_children(&bad, &ids, &types).is_empty());
+        assert!(find_children(&bad, |id| types.get(&id).copied()).is_empty());
         // A count claiming more ids than the body holds is passed over.
         let mut short = 7u32.to_le_bytes().to_vec();
         short.extend_from_slice(&5u32.to_le_bytes());
         short.extend_from_slice(&10u32.to_le_bytes());
-        assert!(find_children(&short, &ids, &types).is_empty());
+        assert!(find_children(&short, |id| types.get(&id).copied()).is_empty());
     }
 
     #[test]
@@ -491,9 +490,9 @@ mod tests {
         index.finalize();
 
         let event_ids: Vec<u32> = index
-            .types
+            .objects
             .iter()
-            .filter(|&(_, &t)| t == T_EVENT)
+            .filter(|&(_, &(t, _))| t == T_EVENT)
             .map(|(&id, _)| id)
             .collect();
         let (mut one, mut multi, mut zero, mut max) = (0u32, 0u32, 0u32, 0usize);
