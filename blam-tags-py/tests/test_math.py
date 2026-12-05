@@ -72,6 +72,36 @@ def test_unsupported_operand_raises_typeerror():
         raise AssertionError("expected TypeError for unsupported operand")
 
 
+def test_an_unmatched_operand_falls_back_to_its_reflected_method():
+    # `__sub__` on RealPoint3d dispatches over several Rust impls; one that
+    # matches none returns NotImplemented, so Python asks the other side.
+    class Other:
+        def __rsub__(self, lhs):
+            return "reflected"
+
+    assert bt.RealPoint3d(0.0, 0.0, 0.0) - Other() == "reflected"
+
+
+def test_value_types_deepcopy_and_pickle():
+    import copy
+    import pickle
+
+    v = bt.RealVector3d(1.0, 2.0, 3.0)
+    [d] = copy.deepcopy([v])
+    assert d is not v
+    assert (d.i, d.j, d.k) == (1.0, 2.0, 3.0)
+    p = pickle.loads(pickle.dumps(v))
+    assert (p.i, p.j, p.k) == (1.0, 2.0, 3.0)
+
+
+def test_mirror_enums_are_not_enum_subclasses():
+    # The stubs say so; PyO3 simple enums are plain classes.
+    import enum
+
+    assert not isinstance(bt.Endian.Le, enum.Enum)
+    assert int(bt.Endian.Be) == 1
+
+
 def test_scalar_multiply_and_negate():
     v = bt.RealVector3d(1.0, -2.0, 3.0)
     assert (v * 2.0).j == -4.0
