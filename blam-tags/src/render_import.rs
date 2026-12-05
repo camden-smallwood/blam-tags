@@ -5,7 +5,8 @@
 //! A JMS has no mesh concept: one flat vertex list, one flat triangle
 //! list, and a material index per triangle. Sections come entirely from
 //! the material *definition line* — every distinct
-//! `(lod, permutation, region)` triple becomes one mesh. Verified against
+//! `(lod, permutation, region)` triple becomes one section, and each
+//! permutation writes one of its sections as its mesh. Verified against
 //! the shipped corpus: grouping this way reproduces the built tag's mesh
 //! count exactly on 86 of 87 comparable models.
 //!
@@ -331,7 +332,7 @@ pub fn render_model_from_jms(
     // ---- sections ---------------------------------------------------
     // A triangle's section is its material's, so each material's section
     // is worked out once here rather than a key built per triangle.
-    let (section_keys, section_of_material) = material_sections(jms);
+    let (section_keys, section_of_material) = material_sections(jms, &mut report.skipped);
     let section_of_triangle = |tri: &crate::jms::JmsTriangle| -> Option<usize> {
         section_of_material.get(usize::try_from(tri.material).ok()?).copied()
     };
@@ -715,15 +716,51 @@ pub fn render_model_from_jms(
 
 // ---------------------------------------------------------------- helpers
 
-/// Each JMS material's section (its `(lod, permutation, region)` key, case
-/// folded) as an index into the distinct keys, in material order.
-fn material_sections(jms: &JmsFile) -> (Vec<(String, String, String)>, Vec<usize>) {
-    let mut keys: Vec<(String, String, String)> = Vec::new();
+/// A section's key: tool's LOD index (`0` for `l1`, `1` for everything
+/// else), then the permutation and region, case folded.
+type SectionKey = (u8, String, String);
+
+/// Tool's LOD index for a material's LOD token, and whether the token is
+/// one tool knows. H3 MCC tool's material-name parser (`sub_14010FE80`)
+/// takes `l<n>` as LOD index `n - 1` and accepts only 0 and 1; any other is
+/// "material has unknown LOD index" and the token is dropped. The section
+/// builder (`sub_14010F250`) then gives a material with no LOD index LOD
+/// index 1. So `l1` is 0, and no token, `l2` and an unknown token are 1.
+fn tool_lod_index(lod: &str) -> (u8, bool) {
+    match lod {
+        "l1" => (0, true),
+        "" | "l2" => (1, true),
+        _ => (1, false),
+    }
+}
+
+/// How a section key reads in a report line: its LOD as tool's token
+/// (`l1` or `l2`), permutation and region.
+fn section_label((lod, permutation, region): &SectionKey) -> String {
+    format!("l{} {permutation} {region}", lod + 1)
+}
+
+/// Each JMS material's section (its [`SectionKey`]) as an index into the
+/// distinct keys, in material order. Materials whose LOD tokens tool reads
+/// as one LOD index share a section, as tool keys sections by that index
+/// (`sub_140101CB0`). An unknown LOD token is reported in `errors`, as
+/// tool reports it, and the material is LOD index 1.
+fn material_sections(jms: &JmsFile, errors: &mut Vec<String>) -> (Vec<SectionKey>, Vec<usize>) {
+    let mut keys: Vec<SectionKey> = Vec::new();
     let of_material = jms
         .materials
         .iter()
         .map(|m| {
-            let key = MaterialLabel::parse(&m.material_name).section_key();
+            let (lod, permutation, region) = MaterialLabel::parse(&m.material_name).section_key();
+            let (index, known) = tool_lod_index(&lod);
+            if !known {
+                errors.push(format!(
+                    "material '{}' has an unknown LOD index '{lod}': tool knows l1 and l2, and \
+                     reads it as no LOD index (l2)",
+                    m.material_name
+                ));
+            }
+            let key = (index, permutation, region);
             match keys.iter().position(|k| *k == key) {
                 Some(i) => i,
                 None => {
@@ -736,54 +773,49 @@ fn material_sections(jms: &JmsFile) -> (Vec<(String, String, String)>, Vec<usize
     (keys, of_material)
 }
 
-/// Keep one section per `(permutation, region)`, the first used, and say
-/// which LOD sections were not written.
+/// Keep one section per `(permutation, region)`: its LOD index 1 section,
+/// else its LOD index 0 one, and say which section was not written.
 ///
 /// Tool writes one render_model permutation per name in a region, with
-/// `mesh count` hard-coded to 1 (H3 MCC tool.exe `sub_140164DC0`, "writing
-/// regions"); it never writes two permutations with one name. Sections are
-/// keyed by LOD as well (`sub_140101CB0`), and an LOD token other than `l1`
-/// or `l2` is "material has unknown LOD index" to tool's material-name parser
-/// (`sub_14010FE80`). Which of a permutation's LOD sections tool makes its one
-/// mesh has not been traced, so the first used is kept and every other is
-/// reported rather than written as a second permutation of the same name.
+/// `mesh count` 1 and `mesh index` the permutation's `lod_section_index[1]`
+/// (H3 MCC tool.exe `sub_140164DC0`, "writing regions"). `sub_14010D490`
+/// fills `lod_section_index[highest LOD index]` with each section, then
+/// fills an empty slot from the other, so slot 1 is the LOD index 1 section
+/// (no token, or `l2`), or the `l1` section when there is none.
 fn one_section_per_permutation(
-    keys: &[(String, String, String)],
+    keys: &[SectionKey],
     buckets: &mut [Vec<usize>],
     order: &mut Vec<usize>,
     skipped: &mut Vec<String>,
 ) {
-    let label = |(lod, permutation, region): &(String, String, String)| {
-        if lod.is_empty() { format!("{permutation} {region}") } else { format!("{lod} {permutation} {region}") }
+    let same_permutation = |a: &SectionKey, b: &SectionKey| (&a.1, &a.2) == (&b.1, &b.2);
+    // The section each permutation keeps: LOD index 1 over LOD index 0.
+    let kept_for = |key: &SectionKey| -> Option<usize> {
+        order
+            .iter()
+            .copied()
+            .filter(|&other| keys.get(other).is_some_and(|k| same_permutation(k, key)))
+            .max_by_key(|&other| (keys[other].0, std::cmp::Reverse(other)))
     };
-    for key in keys {
-        if !key.0.is_empty() && !matches!(key.0.as_str(), "l1" | "l2") {
-            skipped.push(format!(
-                "material '{}' has an unknown LOD index '{}': tool knows l1 and l2",
-                label(key),
-                key.0
-            ));
-        }
-    }
     let mut kept: Vec<usize> = Vec::with_capacity(order.len());
     for &section in order.iter() {
         let Some(key) = keys.get(section) else { continue };
-        match kept.iter().find(|&&k| keys.get(k).is_some_and(|other| (&other.1, &other.2) == (&key.1, &key.2))) {
-            Some(&first) => {
+        match kept_for(key) {
+            Some(chosen) if chosen != section => {
                 let triangles = buckets.get(section).map_or(0, Vec::len);
                 skipped.push(format!(
-                    "section '{}' ({triangles} triangles) not written: permutation '{} {}' already has \
-                     its one mesh, from section '{}'",
-                    label(key),
+                    "section '{}' ({triangles} triangles) not written: permutation '{} {}' takes \
+                     its one mesh from section '{}', as tool does",
+                    section_label(key),
                     key.1,
                     key.2,
-                    keys.get(first).map(label).unwrap_or_default()
+                    section_label(&keys[chosen])
                 ));
                 if let Some(bucket) = buckets.get_mut(section) {
                     bucket.clear();
                 }
             }
-            None => kept.push(section),
+            _ => kept.push(section),
         }
     }
     *order = kept;
@@ -1452,9 +1484,42 @@ mod written_tests {
         let schema = crate::test_kits::definition("halo3_mcc/render_model.json");
         let (tag, report) = render_model_from_jms(&jms, &schema, &opts).expect("imports");
         assert_eq!((report.regions, report.permutations), (1, 1));
-        assert!(report.skipped.iter().any(|line| line.contains("'l2 base body'")), "{:?}", report.skipped);
+        assert!(report.skipped.iter().any(|line| line.contains("'l1 base body'")), "{:?}", report.skipped);
+        assert!(!report.skipped.iter().any(|line| line.contains("'l2 base body' (")), "{:?}", report.skipped);
         let permutations = tag.root().field_path("regions[0]/permutations").and_then(|f| f.as_block()).map(|b| b.len());
         assert_eq!(permutations, Some(1));
+    }
+
+    /// Tool keys sections by LOD index, and no token, `l2` and an unknown
+    /// token are all LOD index 1: they are one section (both triangles in
+    /// one mesh), and the unknown token is reported. An `l1` section beside
+    /// it is the one not written, whichever comes first.
+    #[test]
+    fn no_token_l2_and_unknown_tokens_are_one_lod_1_section() {
+        let mut jms = one_triangle();
+        jms.materials = vec![
+            JmsMaterial { name: "near".into(), material_name: "(1) l1 base body".into() },
+            JmsMaterial { name: "plain".into(), material_name: "(2) base body".into() },
+            JmsMaterial { name: "odd".into(), material_name: "(3) l7 base body".into() },
+        ];
+        let shifted = |z: f32| -> Vec<_> {
+            jms.vertices.iter().cloned().map(|mut v| {
+                v.position.z = z;
+                v
+            }).collect()
+        };
+        let (b, c) = (shifted(50.0), shifted(100.0));
+        jms.vertices.extend(b);
+        jms.vertices.extend(c);
+        jms.triangles.push(JmsTriangle { material: 1, v: [3, 4, 5], region: 0 });
+        jms.triangles.push(JmsTriangle { material: 2, v: [6, 7, 8], region: 0 });
+        let opts = RenderOptions { prt_samples: None, ..Default::default() };
+        let schema = crate::test_kits::definition("halo3_mcc/render_model.json");
+        let (_, report) = render_model_from_jms(&jms, &schema, &opts).expect("imports");
+        assert_eq!((report.permutations, report.meshes), (1, 1));
+        assert_eq!(report.per_mesh.first().map(|m| m.0), Some(2), "{:?}", report.per_mesh);
+        assert!(report.skipped.iter().any(|line| line.contains("unknown LOD index 'l7'")), "{:?}", report.skipped);
+        assert!(report.skipped.iter().any(|line| line.contains("'l1 base body'")), "{:?}", report.skipped);
     }
 
     /// E04c-S2-04: Halo 3's tool refuses a section over 32,767 vertices, so
