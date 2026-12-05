@@ -10,24 +10,14 @@
 
 mod common;
 
+use blam_tags::collision_codec::unpack_node3d;
 use blam_tags::TagFile;
 
-/// A shipped `bsp3d_node`: plane in bits 0..16, back in 16..40, front in
-/// 40..64, each child flagged in its top bit.
-fn children(packed: i64) -> (i64, i64) {
-    let v = packed as u64;
-    let back = (v >> 16) & 0xFF_FFFF;
-    let front = (v >> 40) & 0xFF_FFFF;
-    let un = |c: u64| -> i64 {
-        if c == 0xFF_FFFF {
-            -1 // no child
-        } else if c & 0x80_0000 != 0 {
-            -2 // a leaf: depth stops here
-        } else {
-            c as i64
-        }
-    };
-    (un(back), un(front))
+/// A shipped `bsp3d_node`'s children: `>= 0` a node; a leaf or no child
+/// (both negative) ends the depth there.
+fn children(packed: i64) -> (i32, i32) {
+    let (_, back, front) = unpack_node3d(packed);
+    (back, front)
 }
 
 fn depth_of(nodes: &[i64]) -> usize {
@@ -50,7 +40,7 @@ fn depth_of(nodes: &[i64]) -> usize {
                 }
             }
         } else {
-            let d = |c: i64| -> u32 {
+            let d = |c: i32| -> u32 {
                 if c >= 0 && (c as usize) < nodes.len() {
                     memo[c as usize]
                 } else {
