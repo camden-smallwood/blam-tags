@@ -661,7 +661,7 @@ pub fn should_save_as_zero(ty: &PropertyType, v: &PropValue, usmap: &Usmap) -> b
 /// The byte-slice counterpart to `read_value`, and the write half of this
 /// layer's public surface alongside
 /// [`emit_header`](super::block::emit_header). Errors — rather than guessing —
-/// on whatever [`write_value`] refuses.
+/// on whatever `write_value` refuses.
 pub fn emit_value(ty: &PropertyType, v: &PropValue, usmap: &Usmap) -> Result<Vec<u8>> {
     let mut w = Writer::new();
     write_value(&mut w, ty, v, false, usmap)?;

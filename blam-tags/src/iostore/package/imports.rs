@@ -30,7 +30,7 @@ use super::cityhash::lower_utf16_cityhash;
 use super::ue_types::{
     FPackageId, FPackageImportReference, FPackageObjectIndex, FPackageObjectIndexType,
 };
-use super::zen::FZenPackageHeader;
+use super::zen::{EObjectFlags, FZenPackageHeader};
 
 /// An imported object, named rather than indexed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1181,11 +1181,8 @@ const GENERATED_GROUPS: &[&str] = &[
     "structure_seams",
 ];
 
-/// The `EObjectFlags` and `EPackageFlags` bits a tag wrapper carries
-/// (ObjectMacros.h).
-const RF_PUBLIC: u32 = 0x1;
-const RF_STANDALONE: u32 = 0x2;
-const RF_TRANSACTIONAL: u32 = 0x8;
+/// The `EPackageFlags` bits a tag wrapper carries (ObjectMacros.h); its
+/// object flags are [`EObjectFlags`](super::zen::EObjectFlags).
 const PKG_COOKED: u32 = 0x200;
 const PKG_UNVERSIONED_PROPERTIES: u32 = 0x2000;
 const PKG_COOK_GENERATED: u32 = 0x0800_0000;
@@ -1202,12 +1199,12 @@ pub fn tag_package_flags(group_longname: &str) -> (u32, u32) {
     // one wrapper must come from the same reading of its group.
     if GENERATED_GROUPS.iter().any(|group| group.eq_ignore_ascii_case(group_longname)) {
         (
-            RF_PUBLIC,
+            EObjectFlags::PUBLIC.bits(),
             PKG_FILTER_EDITOR_ONLY | PKG_COOK_GENERATED | PKG_UNVERSIONED_PROPERTIES | PKG_COOKED,
         )
     } else {
         (
-            RF_PUBLIC | RF_STANDALONE | RF_TRANSACTIONAL,
+            (EObjectFlags::PUBLIC | EObjectFlags::STANDALONE | EObjectFlags::TRANSACTIONAL).bits(),
             PKG_FILTER_EDITOR_ONLY | PKG_UNVERSIONED_PROPERTIES | PKG_COOKED,
         )
     }

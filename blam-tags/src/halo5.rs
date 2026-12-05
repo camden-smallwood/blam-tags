@@ -38,10 +38,27 @@ struct Walk<'l> {
 }
 
 /// Where a block or struct sits: its field path, and how deep in blocks.
-#[derive(Clone, Copy)]
+///
+/// The path is one buffer the whole walk shares: each struct appends its
+/// field's segment and each block its element's index, and truncates back
+/// before returning, so a field's path costs no allocation of its own unless
+/// it is kept as a binding key.
 struct Place<'p> {
-    path: &'p str,
+    path: &'p mut String,
     depth: u32,
+}
+
+/// Append a field's `#ordinal` segment to a binding path.
+fn push_field_segment(path: &mut String, ordinal: usize) {
+    if !path.is_empty() {
+        path.push('/');
+    }
+    let _ = std::fmt::Write::write_fmt(path, format_args!("#{ordinal}"));
+}
+
+/// Append an element's `[index]` to a binding path.
+fn push_element_segment(path: &mut String, index: usize) {
+    let _ = std::fmt::Write::write_fmt(path, format_args!("[{index}]"));
 }
 
 #[derive(Clone, Debug)]
@@ -306,7 +323,7 @@ impl NativeTag {
         place: Place<'_>,
     ) -> Result<TagBlockData> {
         let layout = walk.layout;
-        let Place { path: prefix, depth } = place;
+        let Place { path, depth } = place;
         ensure!(
             depth <= MAX_BLOCK_NESTING,
             "blocks nest more than {MAX_BLOCK_NESTING} deep"
@@ -346,20 +363,21 @@ impl NativeTag {
         )?]
         .to_vec();
         let mut elements = Vec::new();
+        let prefix_len = path.len();
         for i in 0..count {
-            let path = if prefix.is_empty() {
-                String::new()
-            } else {
-                format!("{prefix}[{i}]")
-            };
+            // The root block's elements share its empty path.
+            if prefix_len != 0 {
+                push_element_segment(path, i);
+            }
             elements.push(self.structure(
                 walk,
                 si,
                 native_index,
                 i * size,
                 &mut raw[i * size..(i + 1) * size],
-                Place { path: &path, depth },
+                Place { path: &mut *path, depth },
             )?);
+            path.truncate(prefix_len);
         }
         Ok(TagBlockData {
             block_index: index,
@@ -382,7 +400,8 @@ impl NativeTag {
         place: Place<'_>,
     ) -> Result<TagStructData> {
         let layout = walk.layout;
-        let Place { path: prefix, depth } = place;
+        let Place { path, depth } = place;
+        let prefix_len = path.len();
         let first = layout.struct_layouts[si as usize].first_field_index as usize;
         let mut sub_chunks = Vec::new();
         for (ordinal, f) in layout.fields[first..]
@@ -390,12 +409,8 @@ impl NativeTag {
             .take_while(|f| f.field_type != TagFieldType::Terminator)
             .enumerate()
         {
-            let segment = format!("#{ordinal}");
-            let path = if prefix.is_empty() {
-                segment
-            } else {
-                format!("{prefix}/{segment}")
-            };
+            path.truncate(prefix_len);
+            push_field_segment(path, ordinal);
             let off = f.offset as usize;
             let address = self.blocks[native_index].address + base + off;
             let size = if matches!(
@@ -424,24 +439,27 @@ impl NativeTag {
                         native_index,
                         base + off,
                         &mut raw[region],
-                        Place { path: &path, depth },
+                        Place { path: &mut *path, depth },
                     )?))
                 }
                 TagFieldType::Array => {
                     let array = &layout.array_layouts[f.definition as usize];
                     let size = layout.struct_layouts[array.struct_index as usize].size;
                     let mut elements = Vec::new();
+                    let field_len = path.len();
                     for i in 0..array.count as usize {
                         let start = off + i * size;
                         let region = range(start, size, raw.len())?;
+                        push_element_segment(path, i);
                         elements.push(self.structure(
                             walk,
                             array.struct_index,
                             native_index,
                             base + start,
                             &mut raw[region],
-                            Place { path: &format!("{path}[{i}]"), depth },
+                            Place { path: &mut *path, depth },
                         )?);
+                        path.truncate(field_len);
                     }
                     Some(TagSubChunkContent::Array(elements))
                 }
@@ -457,7 +475,7 @@ impl NativeTag {
                         f.definition,
                         target,
                         n,
-                        Place { path: &path, depth: depth + 1 },
+                        Place { path: &mut *path, depth: depth + 1 },
                     )?))
                 }
                 TagFieldType::Data => {
@@ -538,7 +556,7 @@ impl NativeTag {
                 _ => None,
             };
             if !matches!(f.field_type, TagFieldType::Struct | TagFieldType::Array) {
-                self.bindings.insert(path, binding);
+                self.bindings.insert(path.clone(), binding);
             }
             if let Some(content) = content {
                 sub_chunks.push(TagSubChunkEntry {
@@ -547,6 +565,7 @@ impl NativeTag {
                 });
             }
         }
+        path.truncate(prefix_len);
         Ok(TagStructData {
             struct_index: si,
             classic_struct_header: None,
@@ -555,18 +574,18 @@ impl NativeTag {
     }
     pub(crate) fn write(&self, tag: &TagFile) -> std::io::Result<Vec<u8>> {
         let mut output = self.bytes.clone();
-        self.patch(tag.root(), "", &mut output)
+        self.patch(tag.root(), &mut String::new(), &mut output)
             .map_err(std::io::Error::other)?;
         Ok(output)
     }
-    fn patch(&self, value: TagStruct<'_>, prefix: &str, output: &mut [u8]) -> Result<()> {
+    /// Write `value`'s bound fields over `output`; `path` is `value`'s own
+    /// binding path, extended and truncated back in place as the walk goes.
+    fn patch(&self, value: TagStruct<'_>, path: &mut String, output: &mut [u8]) -> Result<()> {
+        let prefix_len = path.len();
         for f in value.fields_all() {
-            let path = if prefix.is_empty() {
-                format!("#{}", f.ordinal())
-            } else {
-                format!("{prefix}/#{}", f.ordinal())
-            };
-            if let Some(b) = self.bindings.get(&path) {
+            path.truncate(prefix_len);
+            push_field_segment(path, f.ordinal());
+            if let Some(b) = self.bindings.get(path.as_str()) {
                 match &b.kind {
                     BindingKind::Block(n) => ensure!(
                         f.as_block().context("block type changed")?.len() == *n,
@@ -628,17 +647,24 @@ impl NativeTag {
                 }
             }
             if let Some(child) = f.as_struct() {
-                self.patch(child, &path, output)?;
+                self.patch(child, path, output)?;
             } else if let Some(block) = f.as_block() {
+                let field_len = path.len();
                 for (i, child) in block.iter().enumerate() {
-                    self.patch(child, &format!("{path}[{i}]"), output)?;
+                    push_element_segment(path, i);
+                    self.patch(child, path, output)?;
+                    path.truncate(field_len);
                 }
             } else if let Some(array) = f.as_array() {
+                let field_len = path.len();
                 for (i, child) in array.iter().enumerate() {
-                    self.patch(child, &format!("{path}[{i}]"), output)?;
+                    push_element_segment(path, i);
+                    self.patch(child, path, output)?;
+                    path.truncate(field_len);
                 }
             }
         }
+        path.truncate(prefix_len);
         Ok(())
     }
 }
@@ -662,7 +688,7 @@ pub fn read_halo5_tag_file(bytes: &[u8], layout: TagLayout, group_tag: u32) -> R
         "Halo 5 root GUID does not match the supplied definitions"
     );
     let mut walk = Walk { layout: &layout, claimed: vec![false; native.blocks.len()] };
-    let data = native.block(&mut walk, root, Some(native.root_block), 1, Place { path: "", depth: 0 })?;
+    let data = native.block(&mut walk, root, Some(native.root_block), 1, Place { path: &mut String::new(), depth: 0 })?;
     Ok(TagFile::from_parts(
         TagFileHeader {
             pad: [0; 36],

@@ -145,7 +145,7 @@ pub struct ActorComponentTail {
 }
 
 /// `USceneComponent`'s tail: baked bounds, written only when the component asked
-/// for them to be computed once for game (see [`scene_component_writes_bounds`]
+/// for them to be computed once for game (see `scene_component_writes_bounds`
 /// for what the block can and cannot say about that).
 ///
 /// `None` means the property flag was clear, so *nothing* is written — not even

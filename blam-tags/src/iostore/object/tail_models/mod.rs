@@ -92,7 +92,7 @@
 //! `USceneComponent` writes its baked bounds only when `bComputeBoundsOnceForGame`
 //! is set on the live object, so the tail cannot be written without the property
 //! block — the two are not independent, and any tail model has to take the block
-//! as an input. See [`scene_component_writes_bounds`] for how far the block alone
+//! as an input. See `scene_component_writes_bounds` for how far the block alone
 //! can answer that.
 
 use anyhow::{Context, Result, bail};
@@ -185,9 +185,7 @@ impl TailContext<'_> {
 /// `UObject::IsTemplate()` on an export's raw `object_flags`:
 /// `RF_ClassDefaultObject | RF_ArchetypeObject`.
 pub(super) fn is_template_flags(object_flags: u32) -> bool {
-    const RF_CLASS_DEFAULT_OBJECT: u32 = 0x10;
-    const RF_ARCHETYPE_OBJECT: u32 = 0x20;
-    object_flags & (RF_CLASS_DEFAULT_OBJECT | RF_ARCHETYPE_OBJECT) != 0
+    crate::iostore::zen::EObjectFlags(object_flags).is_template()
 }
 
 /// Headline classes whose whole tail chain this module models.

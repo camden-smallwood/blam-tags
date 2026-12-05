@@ -342,16 +342,56 @@ pub enum EExportFilterFlags {
     NotForServer = 2,
 }
 
-// This is only a small set of object flags that we want to interpret
-#[derive(Debug, Clone, Copy, PartialEq, FromRepr)]
-#[repr(u32)]
-#[allow(unused)]
-pub enum EObjectFlags {
-    Public = 0x00000001,
-    Standalone = 0x00000002,
-    Transactional = 0x00000008,
-    ClassDefaultObject = 0x00000010,
-    ArchetypeObject = 0x00000020,
+/// An export's `EObjectFlags` (ObjectMacros.h), as the raw bits it stores.
+///
+/// Only the flags this crate interprets are named; any other bit is kept and
+/// written back as it was read. [`EObjectFlags::NAMED`] lists the named ones
+/// with their Unreal labels, for anything that displays or edits them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct EObjectFlags(pub u32);
+
+impl EObjectFlags {
+    pub const PUBLIC: Self = Self(0x0000_0001);
+    pub const STANDALONE: Self = Self(0x0000_0002);
+    pub const TRANSACTIONAL: Self = Self(0x0000_0008);
+    pub const CLASS_DEFAULT_OBJECT: Self = Self(0x0000_0010);
+    pub const ARCHETYPE_OBJECT: Self = Self(0x0000_0020);
+
+    /// The named flags with their Unreal names (`RF_` dropped), in bit order.
+    pub const NAMED: [(Self, &'static str); 5] = [
+        (Self::PUBLIC, "Public"),
+        (Self::STANDALONE, "Standalone"),
+        (Self::TRANSACTIONAL, "Transactional"),
+        (Self::CLASS_DEFAULT_OBJECT, "ClassDefaultObject"),
+        (Self::ARCHETYPE_OBJECT, "ArchetypeObject"),
+    ];
+
+    /// The raw bits.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether every bit of `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether any bit of `other` is set.
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// `UObject::IsTemplate()`: a class default object or an archetype.
+    pub const fn is_template(self) -> bool {
+        self.intersects(Self(Self::CLASS_DEFAULT_OBJECT.0 | Self::ARCHETYPE_OBJECT.0))
+    }
+}
+
+impl std::ops::BitOr for EObjectFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1533,6 +1573,22 @@ fn section_count<T>(start: i32, end: i32, what: &str) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The named flags are ObjectMacros.h's bits, each named once, and only a
+    /// class default object or an archetype is a template.
+    #[test]
+    fn object_flags_name_their_unreal_bits_and_only_cdos_and_archetypes_are_templates() {
+        let named: Vec<u32> = EObjectFlags::NAMED.iter().map(|(flag, _)| flag.bits()).collect();
+        assert_eq!(named, [0x1, 0x2, 0x8, 0x10, 0x20]);
+        assert_eq!(named.iter().fold(0, |all, bit| all | bit), named.iter().sum::<u32>());
+        let wrapper = EObjectFlags::PUBLIC | EObjectFlags::STANDALONE | EObjectFlags::TRANSACTIONAL;
+        assert_eq!(wrapper.bits(), 0xb);
+        assert!(wrapper.contains(EObjectFlags::STANDALONE));
+        assert!(!wrapper.contains(EObjectFlags::PUBLIC | EObjectFlags::CLASS_DEFAULT_OBJECT));
+        assert!(!wrapper.is_template());
+        assert!(EObjectFlags(0x10).is_template());
+        assert!(EObjectFlags(0x20 | 0x1).is_template());
+    }
 
     #[test]
     fn bytes_in_the_imported_package_names_are_attributed_to_that_section() {
