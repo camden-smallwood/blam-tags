@@ -348,6 +348,7 @@ pub fn render_model_from_jms(
             "{discarded} triangle(s) discarded for an invalid material index"
         ));
     }
+    one_section_per_permutation(&section_keys, &mut buckets, &mut order, &mut report.skipped);
 
     // ---- per-section vertex copies ----------------------------------
     // Tool splits the JMS into sections before it welds, and a JMS vertex
@@ -736,6 +737,59 @@ fn material_sections(jms: &JmsFile) -> (Vec<(String, String, String)>, Vec<usize
         })
         .collect();
     (keys, of_material)
+}
+
+/// Keep one section per `(permutation, region)`, the first used, and say
+/// which LOD sections were not written.
+///
+/// Tool writes one render_model permutation per name in a region, with
+/// `mesh count` hard-coded to 1 (H3 MCC tool.exe `sub_140164DC0`, "writing
+/// regions"); it never writes two permutations with one name. Sections are
+/// keyed by LOD as well (`sub_140101CB0`), and an LOD token other than `l1`
+/// or `l2` is "material has unknown LOD index" to tool's material-name parser
+/// (`sub_14010FE80`). Which of a permutation's LOD sections tool makes its one
+/// mesh has not been traced, so the first used is kept and every other is
+/// reported rather than written as a second permutation of the same name.
+fn one_section_per_permutation(
+    keys: &[(String, String, String)],
+    buckets: &mut [Vec<usize>],
+    order: &mut Vec<usize>,
+    skipped: &mut Vec<String>,
+) {
+    let label = |(lod, permutation, region): &(String, String, String)| {
+        if lod.is_empty() { format!("{permutation} {region}") } else { format!("{lod} {permutation} {region}") }
+    };
+    for key in keys {
+        if !key.0.is_empty() && !matches!(key.0.as_str(), "l1" | "l2") {
+            skipped.push(format!(
+                "material '{}' has an unknown LOD index '{}': tool knows l1 and l2",
+                label(key),
+                key.0
+            ));
+        }
+    }
+    let mut kept: Vec<usize> = Vec::with_capacity(order.len());
+    for &section in order.iter() {
+        let Some(key) = keys.get(section) else { continue };
+        match kept.iter().find(|&&k| keys.get(k).is_some_and(|other| (&other.1, &other.2) == (&key.1, &key.2))) {
+            Some(&first) => {
+                let triangles = buckets.get(section).map_or(0, Vec::len);
+                skipped.push(format!(
+                    "section '{}' ({triangles} triangles) not written: permutation '{} {}' already has \
+                     its one mesh, from section '{}'",
+                    label(key),
+                    key.1,
+                    key.2,
+                    keys.get(first).map(label).unwrap_or_default()
+                ));
+                if let Some(bucket) = buckets.get_mut(section) {
+                    bucket.clear();
+                }
+            }
+            None => kept.push(section),
+        }
+    }
+    *order = kept;
 }
 
 /// [`crate::tag_writer::with_block`], failing with this importer's error.
@@ -1340,6 +1394,31 @@ mod written_tests {
         assert!(set(&compression, "compression flags", "compressed texcoord"));
         let temporary = first("render geometry/per mesh temporary").expect("raw geometry");
         assert!(set(&temporary, "flags", "indices are triangle strips"));
+    }
+
+    /// E04c-S2-08: two LOD sections of one permutation are one permutation in
+    /// the region, as tool writes it, and the second section is reported, not
+    /// written as a second permutation of the same name.
+    #[test]
+    fn lod_sections_of_one_permutation_write_one_permutation() {
+        let mut jms = one_triangle();
+        jms.materials = vec![
+            JmsMaterial { name: "near".into(), material_name: "(1) l1 base body".into() },
+            JmsMaterial { name: "far".into(), material_name: "(2) l2 base body".into() },
+        ];
+        let far: Vec<_> = jms.vertices.iter().cloned().map(|mut v| {
+            v.position.z = 50.0;
+            v
+        }).collect();
+        jms.vertices.extend(far);
+        jms.triangles.push(JmsTriangle { material: 1, v: [3, 4, 5], region: 0 });
+        let opts = RenderOptions { prt_samples: None, ..Default::default() };
+        let schema = crate::test_kits::definition("halo3_mcc/render_model.json");
+        let (tag, report) = render_model_from_jms(&jms, &schema, &opts).expect("imports");
+        assert_eq!((report.regions, report.permutations), (1, 1));
+        assert!(report.skipped.iter().any(|line| line.contains("'l2 base body'")), "{:?}", report.skipped);
+        let permutations = tag.root().field_path("regions[0]/permutations").and_then(|f| f.as_block()).map(|b| b.len());
+        assert_eq!(permutations, Some(1));
     }
 
     /// E04c-S2-04: Halo 3's tool refuses a section over 32,767 vertices, so
