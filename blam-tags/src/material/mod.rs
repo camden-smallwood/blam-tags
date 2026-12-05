@@ -242,6 +242,25 @@ fn read_parameters(root: &TagStruct<'_>) -> Vec<MaterialParameter> {
         .unwrap_or_default()
 }
 
+/// A material parameter's `bitmap flags` (Halo 4 and Halo 2 Anniversary):
+/// the render-method bits ([`crate::render_method::bitmap_flags`], where
+/// `0x20` gates "bitmap sharpen mode" here) plus three of the material's own,
+/// as `c_material::postprocess` (`sub_14087FAD0`, halo2a_tag_test) reads them.
+pub mod bitmap_flags {
+    use crate::render_method::bitmap_flags as shared;
+
+    pub const FILTER: u16 = shared::FILTER as u16;
+    pub const ADDRESS: u16 = shared::ADDRESS as u16;
+    pub const ADDRESS_X: u16 = shared::ADDRESS_X as u16;
+    pub const ADDRESS_Y: u16 = shared::ADDRESS_Y as u16;
+    pub const EXTERN: u16 = shared::EXTERN as u16;
+    pub const SHARPEN: u16 = shared::COMPARISON_OR_SHARPEN as u16;
+    /// Pushes a dynamic-cubemap extern (`UpdateRelatedPostprocessProperties`).
+    pub const DYNAMIC_CUBEMAP: u16 = 0x40;
+    pub const MIN_MIP: u16 = 0x80;
+    pub const MAX_MIP: u16 = 0x100;
+}
+
 /// `material_shader_flags`.
 pub mod shader_flags {
     pub const IS_DISTORTION: u32 = 1 << 0;

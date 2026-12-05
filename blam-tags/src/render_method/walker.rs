@@ -264,7 +264,7 @@ fn resolve_bitmap(
     let texture = bake_texture(op_param, rm_param);
     // The unified mode is what the rmsh authored only when it applies.
     let address_mode = match rm_param {
-        Some(p) if p.bitmap_flags & 0x02 != 0 && !p.bitmap_path.is_empty() => p.bitmap_address_mode,
+        Some(p) if p.bitmap_flags & super::bitmap_flags::ADDRESS != 0 && !p.bitmap_path.is_empty() => p.bitmap_address_mode,
         _ => op_param.default_address_mode.get(),
     };
     BitmapBinding {

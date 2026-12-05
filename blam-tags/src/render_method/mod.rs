@@ -72,6 +72,25 @@ pub use cbuffer::{
 };
 pub use types::*;
 pub use version_update::SHADER_VERSION;
+
+/// `bitmap_flags` bits of a render-method bitmap parameter: each says the
+/// shader sets that sampler field itself rather than taking it from the
+/// option default or the reference.
+///
+/// Bit `0x20` is one bit whose gated slot is named per game: Halo 3 calls the
+/// slot "bitmap comparison function" (Ares `s_render_method_parameter` calls it
+/// `m_anisotropy_amount`, render_method_definitions.h:254-262); ODST, Reach,
+/// Halo 4 and Halo 2 Anniversary call it "bitmap sharpen mode". The bits are
+/// the same in every game; Halo 4's material adds three more
+/// (`crate::material::bitmap_flags`).
+pub mod bitmap_flags {
+    pub const FILTER: i16 = 0x01;
+    pub const ADDRESS: i16 = 0x02;
+    pub const ADDRESS_X: i16 = 0x04;
+    pub const ADDRESS_Y: i16 = 0x08;
+    pub const EXTERN: i16 = 0x10;
+    pub const COMPARISON_OR_SHARPEN: i16 = 0x20;
+}
 pub use walker::{
     build_rmop_param_list, BitmapBinding, ExternResolver, NullExternResolver, ParameterSource,
     ResolvedParameter, ResolvedRenderMethod, ResolvedValue,

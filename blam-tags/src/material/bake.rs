@@ -5,7 +5,7 @@
 use super::submit::{color_degamma, degamma_lanes, scalar_lanes};
 use super::{
     Material, MaterialFunctionParameter, MaterialFunctionType, MaterialParameter, MaterialParameterType, MaterialShader,
-    shader_flags,
+    bitmap_flags, shader_flags,
 };
 use crate::render_method::DEFAULT_BITMAP;
 
@@ -258,7 +258,7 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
                         bitmap,
                         sampler: shader_parameter.register_index & 0x1F,
                         vertex: shader_parameter.is_vertex(),
-                        extern_mode: if source.bitmap_flags & 0x10 != 0 { source.bitmap_extern_mode & 0x7 } else { 0 },
+                        extern_mode: if source.bitmap_flags & bitmap_flags::EXTERN != 0 { source.bitmap_extern_mode & 0x7 } else { 0 },
                         address_u: u8::from(cube),
                         address_v: u8::from(cube),
                         filter: 0,
@@ -286,26 +286,26 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
                     }
                     let flags = source.bitmap_flags;
                     if flags != 0 {
-                        if flags & 0x4 != 0 {
+                        if flags & bitmap_flags::ADDRESS_X != 0 {
                             texture.address_u = source.bitmap_address_mode_x as u8;
-                        } else if flags & 0x2 != 0 {
+                        } else if flags & bitmap_flags::ADDRESS != 0 {
                             texture.address_u = source.bitmap_address_mode as u8;
                         }
-                        if flags & 0x8 != 0 {
+                        if flags & bitmap_flags::ADDRESS_Y != 0 {
                             texture.address_v = source.bitmap_address_mode_y as u8;
-                        } else if flags & 0x2 != 0 {
+                        } else if flags & bitmap_flags::ADDRESS != 0 {
                             texture.address_v = source.bitmap_address_mode as u8;
                         }
-                        if flags & 0x1 != 0 {
+                        if flags & bitmap_flags::FILTER != 0 {
                             texture.filter = (source.bitmap_filter_mode & 0xF) as u8;
                         }
-                        if flags & 0x20 != 0 {
+                        if flags & bitmap_flags::SHARPEN != 0 {
                             texture.mip_bias_mode = (source.bitmap_sharpen_mode & 0xF) as u8;
                         }
-                        if flags & 0x80 != 0 {
+                        if flags & bitmap_flags::MIN_MIP != 0 {
                             texture.min_mip = source.bitmap_min_mipmap as i8;
                         }
-                        if flags & 0x100 != 0 {
+                        if flags & bitmap_flags::MAX_MIP != 0 {
                             texture.max_mip = source.bitmap_max_mipmap as i8;
                         }
                     }
@@ -441,7 +441,7 @@ fn update_related(
     if name == "wireframe_outline" && source.int_bool != 0 {
         baked.flags |= postprocess_flags::WIREFRAME_OUTLINE;
     }
-    if source.bitmap_flags & 0x40 != 0 {
+    if source.bitmap_flags & bitmap_flags::DYNAMIC_CUBEMAP != 0 {
         baked.externs.push([
             EXTERN_DYNAMIC_CUBEMAP,
             shader_parameter.register_index,

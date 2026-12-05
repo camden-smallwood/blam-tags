@@ -242,7 +242,7 @@ impl RenderMethod {
             // `sub_141188D40`: a bitmap's sharpen mode, under flag 0x20, moves
             // up past the eight modes inserted ahead of it.
             for parameter in &mut self.parameters {
-                if parameter.parameter_type.map(|t| t.get()) == Some(Bitmap) && parameter.bitmap_flags & 0x20 != 0 {
+                if parameter.parameter_type.map(|t| t.get()) == Some(Bitmap) && parameter.bitmap_flags & super::bitmap_flags::COMPARISON_OR_SHARPEN != 0 {
                     parameter.bitmap_sharpen_mode += 8;
                 }
             }

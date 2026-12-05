@@ -233,12 +233,7 @@ pub(super) fn bake_texture(
     op: &RenderMethodOptionParameter,
     rm: Option<&RenderMethodParameter>,
 ) -> RenderMethodPostprocessTexture {
-    const FLAG_FILTER: i16 = 0x01;
-    const FLAG_ADDRESS: i16 = 0x02;
-    const FLAG_ADDRESS_X: i16 = 0x04;
-    const FLAG_ADDRESS_Y: i16 = 0x08;
-    const FLAG_EXTERN: i16 = 0x10;
-    const FLAG_COMPARISON: i16 = 0x20;
+    use super::bitmap_flags::{ADDRESS, ADDRESS_X, ADDRESS_Y, COMPARISON_OR_SHARPEN, EXTERN, FILTER};
 
     let default_address = op.default_address_mode.get();
     let mut texture = RenderMethodPostprocessTexture {
@@ -256,23 +251,23 @@ pub(super) fn bake_texture(
         let set = |flag: i16| rm.bitmap_flags & flag != 0;
         texture.bitmap_path.clone_from(&rm.bitmap_path);
         texture.bitmap_index = rm.real_parameter as i32 as i16;
-        if set(FLAG_FILTER) {
+        if set(FILTER) {
             texture.filter_mode = rm.bitmap_filter_mode;
         }
-        if set(FLAG_COMPARISON) {
+        if set(COMPARISON_OR_SHARPEN) {
             texture.comparison_function = rm.bitmap_comparison_function;
         }
-        if set(FLAG_ADDRESS) {
+        if set(ADDRESS) {
             texture.address_mode_x = rm.bitmap_address_mode;
             texture.address_mode_y = rm.bitmap_address_mode;
         }
-        if set(FLAG_ADDRESS_X) {
+        if set(ADDRESS_X) {
             texture.address_mode_x = rm.bitmap_address_mode_x;
         }
-        if set(FLAG_ADDRESS_Y) {
+        if set(ADDRESS_Y) {
             texture.address_mode_y = rm.bitmap_address_mode_y;
         }
-        if set(FLAG_EXTERN) {
+        if set(EXTERN) {
             texture.extern_texture_mode = rm.bitmap_extern_mode;
         }
         for animated in &rm.animated_parameters {

@@ -23,13 +23,10 @@ use super::types::{
     RenderMethodParameterType,
 };
 
-/// `bitmap_flags` bits: each says the shader sets that sampler field itself.
-const FLAG_FILTER: i16 = 0x01;
-const FLAG_ADDRESS: i16 = 0x02;
-const FLAG_ADDRESS_X: i16 = 0x04;
-const FLAG_ADDRESS_Y: i16 = 0x08;
-const FLAG_EXTERN: i16 = 0x10;
-const FLAG_SHARPEN: i16 = 0x20;
+use super::bitmap_flags::{
+    ADDRESS as FLAG_ADDRESS, ADDRESS_X as FLAG_ADDRESS_X, ADDRESS_Y as FLAG_ADDRESS_Y,
+    COMPARISON_OR_SHARPEN as FLAG_SHARPEN, EXTERN as FLAG_EXTERN, FILTER as FLAG_FILTER,
+};
 
 impl RenderMethod {
     /// The reference shader's options and parameters laid under this one's,
