@@ -221,16 +221,7 @@ pub fn read_compression_bounds_at_path(
 /// (any two indices equal — these are splice triangles used to stitch
 /// strip pieces together).
 pub fn strip_to_list(strip: &[u16]) -> Vec<(u16, u16, u16)> {
-    let mut out = Vec::with_capacity(strip.len().saturating_sub(2));
-    for segment in strip.split(|&x| x == 0xFFFF) {
-        for i in 0..segment.len().saturating_sub(2) {
-            let (a, b, c) = (segment[i], segment[i + 1], segment[i + 2]);
-            if a == b || b == c || a == c { continue; }
-            if i % 2 == 0 { out.push((a, b, c)); }
-            else          { out.push((a, c, b)); }
-        }
-    }
-    out
+    strip_to_list_with(strip, 0xFFFF)
 }
 
 /// u32 sibling of [`strip_to_list`] — restart sentinel is `0xFFFFFFFF`
@@ -239,8 +230,13 @@ pub fn strip_to_list(strip: &[u16]) -> Vec<(u16, u16, u16)> {
 /// like `bigmuthafucka`). Same semantics: restart-aware, drops
 /// degenerate windows, flips winding parity per local position.
 pub fn strip_to_list_u32(strip: &[u32]) -> Vec<(u32, u32, u32)> {
+    strip_to_list_with(strip, 0xFFFFFFFF)
+}
+
+/// [`strip_to_list`] for any index width, with `restart` as the sentinel.
+fn strip_to_list_with<T: Copy + Eq>(strip: &[T], restart: T) -> Vec<(T, T, T)> {
     let mut out = Vec::with_capacity(strip.len().saturating_sub(2));
-    for segment in strip.split(|&x| x == 0xFFFFFFFF) {
+    for segment in strip.split(|&x| x == restart) {
         for i in 0..segment.len().saturating_sub(2) {
             let (a, b, c) = (segment[i], segment[i + 1], segment[i + 2]);
             if a == b || b == c || a == c { continue; }
@@ -289,6 +285,12 @@ pub(crate) fn h2_part_triangles(part: &TagStruct<'_>, indices: &[u16]) -> Vec<(u
 /// would cut a tag named `probe. multipurpose` down to `probe`.
 pub(crate) fn tag_path_basename(path: &str) -> Option<&str> {
     path.rsplit('\\').next().filter(|name| !name.is_empty())
+}
+
+/// The material name a shader reference gives an extracted JMS/ASS: its
+/// [`tag_path_basename`], or `default` for a null reference.
+pub(crate) fn shader_basename(path: &str) -> String {
+    tag_path_basename(path).unwrap_or("default").to_owned()
 }
 
 //================================================================================

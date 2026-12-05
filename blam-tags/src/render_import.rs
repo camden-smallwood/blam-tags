@@ -949,7 +949,7 @@ fn write_materials(tag: &mut TagFile, count: usize) -> R<usize> {
 }
 
 fn write_regions(tag: &mut TagFile, regions: &RegionTable, report: &mut RenderReport) -> R<()> {
-    if regions.len() > 16 {
+    if regions.len() > crate::tag_writer::MAX_REGIONS {
         return Err(RenderError::TooManyRegions(regions.len()));
     }
     report.regions = regions.len();

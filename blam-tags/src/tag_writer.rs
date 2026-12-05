@@ -8,6 +8,10 @@ use crate::fields::{StringIdData, TagFieldData};
 /// A field or block the schema was expected to have and didn't.
 pub(crate) struct MissingField(pub String);
 
+/// The most regions a model's region table holds (render and collision
+/// models alike); more is refused rather than written.
+pub(crate) const MAX_REGIONS: usize = 16;
+
 /// Run `f` on the block at `path` under `root`.
 ///
 /// `field_path_mut` borrows the struct and `as_block_mut` borrows the field,

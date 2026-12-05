@@ -1319,7 +1319,9 @@ impl RenderModel {
     /// `derive_render_meshes` emits one [`RenderMesh`] per geometry), materials
     /// from the `shaders` block, nodes for marker placement. Geometry lives in
     /// `geometries` (decoded by `derive_render_meshes`), so `render_geometry`
-    /// stays empty. CE markers (a separate block) aren't surfaced yet.
+    /// stays empty. CE markers, which live under each region's
+    /// permutations rather than in a top-level block, are grouped by name
+    /// into `marker_groups` ([`read_gbxmodel_markers`]).
     fn from_gbxmodel_tag(tag: &TagFile) -> Result<Self, RenderModelError> {
         let root = tag.root();
         let geometry_count = root

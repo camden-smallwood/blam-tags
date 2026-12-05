@@ -1780,7 +1780,7 @@ fn leaf_regions(
     let adj = bsp.leaf_adjacency(world);
     let total = adj.len();
     let mut joined = 0usize;
-    for (a, b, frag, plane) in &adj {
+    for crate::collision_import::LeafContact { back: a, front: b, fragment: frag, plane } in &adj {
         if *a as usize >= n_leaves || *b as usize >= n_leaves {
             continue;
         }
