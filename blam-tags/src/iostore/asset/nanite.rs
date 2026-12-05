@@ -11,7 +11,6 @@
 //! 256 triangles as bit-packed, delta-encoded, quantized vertex streams (an
 //! SOA low/mid/high byte layout in 5.4+) plus a strip-compressed index stream.
 
-#![allow(dead_code)]
 
 use crate::io::slice;
 use crate::io::Endian;
@@ -225,123 +224,6 @@ impl<'a> LmhStreamReader<'a> {
         value[count..4].copy_from_slice(&prev[count..4]);
         *prev = value;
         value
-    }
-}
-
-/// The aligned bit-stream reader used for 5.3-and-earlier attribute data and
-/// (5.6+) bone influences. Reads little-endian dwords lazily, shifting a
-/// 4-dword window. `max_remaining_bits` bounds the window refill logic.
-pub struct BitStreamReader<'a> {
-    data: &'a [u8],
-    aligned_byte_address: i64,
-    bit_offset_from_address: i64,
-    compile_time_max_remaining_bits: i64,
-    buffer_bits: [u32; 4],
-    buffer_offset: i64,
-    compile_time_min_buffer_bits: i64,
-    compile_time_min_dword_bits: i64,
-}
-
-impl<'a> BitStreamReader<'a> {
-    /// `byte_address` need not be 4-aligned; the offset is folded in.
-    pub fn new(data: &'a [u8], byte_address: i64, bit_offset: i64, max_remaining_bits: i64) -> Self {
-        let aligned = byte_address & !3;
-        let bit_offset = bit_offset + ((byte_address & 3) << 3);
-        Self {
-            data,
-            aligned_byte_address: aligned,
-            bit_offset_from_address: bit_offset,
-            compile_time_max_remaining_bits: max_remaining_bits,
-            buffer_bits: [0; 4],
-            buffer_offset: 0,
-            compile_time_min_buffer_bits: 0,
-            compile_time_min_dword_bits: 0,
-        }
-    }
-
-    /// Already-4-aligned variant (`CreateBitStreamReader_Aligned`).
-    pub fn new_aligned(
-        data: &'a [u8],
-        byte_address: i64,
-        bit_offset: i64,
-        max_remaining_bits: i64,
-    ) -> Self {
-        Self {
-            data,
-            aligned_byte_address: byte_address,
-            bit_offset_from_address: bit_offset,
-            compile_time_max_remaining_bits: max_remaining_bits,
-            buffer_bits: [0; 4],
-            buffer_offset: 0,
-            compile_time_min_buffer_bits: 0,
-            compile_time_min_dword_bits: 0,
-        }
-    }
-
-    pub fn read(&mut self, num_bits: u32, compile_time_max_bits: i64) -> u32 {
-        if compile_time_max_bits > self.compile_time_min_buffer_bits {
-            self.bit_offset_from_address += self.buffer_offset;
-            let address = self.aligned_byte_address + ((self.bit_offset_from_address >> 5) << 2);
-            let data: [u32; 4] = [
-                read_u32(self.data, address as usize),
-                read_u32(self.data, address as usize + 4),
-                read_u32(self.data, address as usize + 8),
-                read_u32(self.data, address as usize + 12),
-            ];
-            let off = self.bit_offset_from_address as u64;
-            self.buffer_bits[0] = bit_align_u32(data[1], data[0], off);
-            if self.compile_time_max_remaining_bits > 32 {
-                self.buffer_bits[1] = bit_align_u32(data[2], data[1], off);
-            }
-            if self.compile_time_max_remaining_bits > 64 {
-                self.buffer_bits[2] = bit_align_u32(data[3], data[2], off);
-            }
-            if self.compile_time_max_remaining_bits > 96 {
-                self.buffer_bits[3] = bit_align_u32(0, data[3], off);
-            }
-            self.buffer_offset = 0;
-            self.compile_time_min_dword_bits = 32.min(self.compile_time_max_remaining_bits);
-            self.compile_time_min_buffer_bits = 97.min(self.compile_time_max_remaining_bits);
-        } else if compile_time_max_bits > self.compile_time_min_dword_bits {
-            self.bit_offset_from_address += self.buffer_offset;
-            let offset32 = self.compile_time_min_dword_bits == 0 && self.buffer_offset == 32;
-            let bo = self.buffer_offset as u64;
-            self.buffer_bits[0] = if offset32 {
-                self.buffer_bits[1]
-            } else {
-                bit_align_u32(self.buffer_bits[1], self.buffer_bits[0], bo)
-            };
-            if self.compile_time_min_buffer_bits > 32 {
-                self.buffer_bits[1] = if offset32 {
-                    self.buffer_bits[2]
-                } else {
-                    bit_align_u32(self.buffer_bits[2], self.buffer_bits[1], bo)
-                };
-            }
-            if self.compile_time_min_buffer_bits > 64 {
-                self.buffer_bits[2] = if offset32 {
-                    self.buffer_bits[3]
-                } else {
-                    bit_align_u32(self.buffer_bits[3], self.buffer_bits[2], bo)
-                };
-            }
-            if self.compile_time_min_buffer_bits > 96 {
-                self.buffer_bits[3] = if offset32 {
-                    0
-                } else {
-                    bit_align_u32(0, self.buffer_bits[3], bo)
-                };
-            }
-            self.buffer_offset = 0;
-            self.compile_time_min_dword_bits = 32.min(self.compile_time_max_remaining_bits);
-        }
-
-        let result = get_bits(self.buffer_bits[0], num_bits, self.buffer_offset as u32);
-        self.buffer_offset += num_bits as i64;
-        self.compile_time_min_buffer_bits -= compile_time_max_bits;
-        self.compile_time_min_dword_bits -= compile_time_max_bits;
-        self.compile_time_max_remaining_bits -= compile_time_max_bits;
-        result
     }
 }
 
