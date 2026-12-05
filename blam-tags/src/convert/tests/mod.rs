@@ -2,6 +2,7 @@ use super::*;
 use crate::monolithic::MonolithicCache;
 
 mod conversion;
+mod walk;
 mod reshape;
 mod references;
 mod materials;
