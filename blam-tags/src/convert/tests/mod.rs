@@ -2,6 +2,14 @@ use super::*;
 
 mod chain_sweep;
 mod group_alias;
+/// A tag out of an Xbox 360 monolithic build, converted into the PC kit of the
+/// same engine.
+///
+/// This is the pair `conversion_pair_supported` refuses on purpose everywhere
+/// else: a profile to itself. It is legal here only because the source is
+/// big-endian, which is the one case where "Reach to Reach" is real work. See
+/// `analyze_conversion_inner`.
+mod x360;
 
 /// A routed conversion's loss counters cover every hop, matching the
 /// issues it carries, while the tallies of what arrived stay the last
