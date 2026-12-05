@@ -948,7 +948,7 @@ fn collect_from_field(f: &crate::TagField<'_>, out: &mut Vec<(u32, String)>) {
 }
 
 /// The definitions folder, and `_meta.json` game, of Halo 5 Guardians.
-const HALO5_GAME: &str = "halo5_guardians";
+const HALO5_GAME: &str = crate::game::GameId::Halo5.as_str();
 
 /// The profile names a schema may answer to, most specific first: the
 /// definitions folder it sits in (what every profile table is keyed by),

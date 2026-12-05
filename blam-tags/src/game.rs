@@ -58,10 +58,20 @@ pub enum GameId {
     /// Halo: Campaign Evolved (`haloce_evolved`): Reach-format tags, little
     /// endian, stored in Unreal IoStore containers. Not Halo CE in MCC.
     CampaignEvolved,
+    /// Halo 5: Guardians (`halo5_guardians`, its definitions folder and
+    /// `_meta.json` game): extracted native `ucsh` tags, read and patched in
+    /// place (see [`crate::halo5`]), never created. It has no editing kit, no
+    /// MCC tools and no installed game to mount, so it is not in
+    /// [`GameId::ALL`].
+    Halo5,
 }
 
 impl GameId {
-    /// Every game, in release order (Campaign Evolved last).
+    /// Every game that has an editing kit or an installed game to load, in
+    /// release order (Campaign Evolved last). [`GameId::Halo5`] is not here:
+    /// its tags are only ever opened as extracted files, so lists of kits,
+    /// tools, emblems or installs leave it out. [`GameId::from_id`] still
+    /// reads its id.
     pub const ALL: [GameId; 8] = [
         GameId::HaloCe,
         GameId::Halo2,
@@ -76,11 +86,11 @@ impl GameId {
     /// Parse a game id (`"halo4_mcc"`, `"haloce_evolved"`). Exact and
     /// case-sensitive, as ids are written; `None` for anything else.
     pub fn from_id(id: &str) -> Option<GameId> {
-        GameId::ALL.into_iter().find(|game| game.as_str() == id)
+        GameId::ALL.into_iter().chain([GameId::Halo5]).find(|game| game.as_str() == id)
     }
 
     /// The game id, as [`GameId::from_id`] reads it.
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             GameId::HaloCe => "haloce_mcc",
             GameId::Halo2 => "halo2_mcc",
@@ -90,10 +100,12 @@ impl GameId {
             GameId::HaloReach => "haloreach_mcc",
             GameId::Halo4 => "halo4_mcc",
             GameId::CampaignEvolved => "haloce_evolved",
+            GameId::Halo5 => "halo5_guardians",
         }
     }
 
-    /// The tag-format generation this game's tags use.
+    /// The tag-format generation this game's tags use. Halo 5 reads as
+    /// [`Game::Halo3`], as [`Game::of`] classifies its tags: not classic.
     pub fn generation(self) -> Game {
         match self {
             GameId::HaloCe => Game::Halo1,
@@ -110,6 +122,8 @@ impl GameId {
 
     /// Which `blay` payload version this game's layout writer emits: 4 for
     /// Halo 4 and Halo 2 Anniversary Multiplayer, 3 for every other game.
+    /// (Halo 5 tags save by patching their native bytes and never write a
+    /// layout; 3 is only the default.)
     /// A constant in each engine's writer, not in the schema; see the
     /// measurements on the definitions importer's `persist_layout_version`.
     pub fn layout_version(self) -> u32 {
@@ -139,6 +153,23 @@ impl GameId {
 impl std::fmt::Display for GameId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Written as its game id string, the same text prefs and `_meta.json` hold.
+impl serde::Serialize for GameId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// Read from its game id string; an id [`GameId::from_id`] does not know is
+/// an error naming it (read `Option<GameId>` or a `String` where newer ids
+/// must survive).
+impl<'de> serde::Deserialize<'de> for GameId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<GameId, D::Error> {
+        let id = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        GameId::from_id(&id).ok_or_else(|| serde::de::Error::custom(UnknownGameId(id.into_owned())))
     }
 }
 
@@ -221,12 +252,31 @@ mod tests {
 
     #[test]
     fn every_game_id_reads_back_as_itself() {
-        for game in GameId::ALL {
+        let every: Vec<GameId> = GameId::ALL.into_iter().chain([GameId::Halo5]).collect();
+        for &game in &every {
             assert_eq!(GameId::from_id(game.as_str()), Some(game));
             assert_eq!(game.to_string().parse::<GameId>(), Ok(game));
+            let json = serde_json::to_string(&game).unwrap();
+            assert_eq!(json, format!("\"{}\"", game.as_str()));
+            assert_eq!(serde_json::from_str::<GameId>(&json).unwrap(), game);
         }
-        let ids: std::collections::HashSet<_> = GameId::ALL.iter().map(|g| g.as_str()).collect();
-        assert_eq!(ids.len(), GameId::ALL.len());
+        let ids: std::collections::HashSet<_> = every.iter().map(|g| g.as_str()).collect();
+        assert_eq!(ids.len(), every.len());
+        assert_eq!(GameId::Halo5.as_str(), crate::text::HALO5_DEFINITIONS);
+    }
+
+    #[test]
+    fn halo_5_is_read_but_not_listed_with_the_kit_games() {
+        assert_eq!(GameId::from_id("halo5_guardians"), Some(GameId::Halo5));
+        assert!(!GameId::ALL.contains(&GameId::Halo5));
+        assert!(!GameId::Halo5.is_classic());
+        assert_eq!(GameId::Halo5.generation(), Game::Halo3);
+    }
+
+    #[test]
+    fn an_unknown_id_fails_to_deserialize_and_names_itself() {
+        let error = serde_json::from_str::<GameId>("\"halo6_mcc\"").unwrap_err();
+        assert!(error.to_string().contains("halo6_mcc"), "{error}");
     }
 
     #[test]
