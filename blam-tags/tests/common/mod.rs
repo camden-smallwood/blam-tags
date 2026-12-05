@@ -106,6 +106,18 @@ pub fn walk(root: &Path, ext: &str) -> Vec<PathBuf> {
     blam_tags::fs::walk_files(root, &blam_tags::fs::WalkOptions { extensions: &[ext] })
 }
 
+/// [`walk`], and a line for every folder it could not read, for a suite to
+/// whom a skipped folder is a count silently short.
+pub fn walk_reporting(root: &Path, ext: &str) -> (Vec<PathBuf>, Vec<String>) {
+    let (files, unreadable) =
+        blam_tags::fs::walk_files_reporting(root, &blam_tags::fs::WalkOptions { extensions: &[ext] });
+    let errors = unreadable
+        .into_iter()
+        .map(|(dir, error)| format!("{}: cannot be listed — {error}", dir.display()))
+        .collect();
+    (files, errors)
+}
+
 /// The one `.jms` an MCC tag's `import_info` stream carries, inflated and
 /// parsed: the source Tool built the tag from. `None` when the stream is
 /// missing, holds no `.jms` or more than one, or the file does not parse.

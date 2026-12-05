@@ -20,9 +20,7 @@ use std::path::{Path, PathBuf};
 use blam_tags::TagFile;
 
 fn schema(name: &str) -> Option<PathBuf> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../definitions/halo3_mcc")
-        .join(format!("{name}.json"));
+    let p = common::definitions("halo3_mcc").join(format!("{name}.json"));
     p.exists().then_some(p)
 }
 
@@ -32,41 +30,12 @@ fn schema(name: &str) -> Option<PathBuf> {
 /// The errors come back rather than being skipped. A directory this
 /// cannot open is source files that never reach the importer, and a
 /// silent skip there reads exactly like a clean pass — the count was two
-/// short of what the kit holds and nothing said so.
+/// short of what the kit holds and nothing said so. The extension is
+/// matched on the whole name, not `extension()`: the kit ships two 11 MB
+/// sources named exactly `.JMS`, with no stem, which `extension()` reads
+/// as having none.
 fn walk(root: &Path, ext: &str) -> (Vec<PathBuf>, Vec<String>) {
-    let mut out = Vec::new();
-    let mut errors = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let rd = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(e) => {
-                errors.push(format!("{}: cannot be listed — {e}", dir.display()));
-                continue;
-            }
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p
-                .file_name()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| {
-                    // Matched on the whole name, not `extension()`. The
-                    // kit ships two 11 MB sources named exactly `.JMS`,
-                    // with no stem, and a leading dot makes `extension()`
-                    // return None — so they were quietly not imported.
-                    let x = x.to_ascii_lowercase();
-                    x.len() > ext.len() && x.ends_with(&format!(".{}", ext.to_ascii_lowercase()))
-                })
-            {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    (out, errors)
+    common::walk_reporting(root, ext)
 }
 
 /// Which importer a source file belongs to, by the folder it sits in under

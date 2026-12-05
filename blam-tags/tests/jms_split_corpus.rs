@@ -26,16 +26,7 @@ use blam_tags::jms_split::{
 use blam_tags::TagFile;
 
 fn jms_files(root: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = blam_tags::convert::walk_files(root)
-        .into_iter()
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.len() >= 4 && n[n.len() - 4..].eq_ignore_ascii_case(".jms"))
-        })
-        .collect();
-    out.sort();
-    out
+    common::walk(root, "jms")
 }
 
 /// Count distinct sections the way the splitter does.

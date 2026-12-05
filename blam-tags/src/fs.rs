@@ -31,10 +31,25 @@ pub struct WalkOptions<'a> {
 ///
 /// A missing `root` yields nothing.
 pub fn walk_files(root: &Path, options: &WalkOptions<'_>) -> Vec<PathBuf> {
+    walk_files_reporting(root, options).0
+}
+
+/// [`walk_files`], and every folder it could not read with why: for a caller
+/// to whom a skipped folder is files that silently never arrive (a corpus
+/// test's count comes up short and nothing says so). A missing `root` is one
+/// of them.
+pub fn walk_files_reporting(root: &Path, options: &WalkOptions<'_>) -> (Vec<PathBuf>, Vec<(PathBuf, std::io::Error)>) {
     let mut out = Vec::new();
+    let mut unreadable = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else { continue };
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                unreadable.push((directory, error));
+                continue;
+            }
+        };
         for entry in entries.flatten() {
             // `DirEntry::file_type` does not follow a link.
             let Ok(kind) = entry.file_type() else { continue };
@@ -58,7 +73,7 @@ pub fn walk_files(root: &Path, options: &WalkOptions<'_>) -> Vec<PathBuf> {
         }
     }
     out.sort();
-    out
+    (out, unreadable)
 }
 
 /// Does `name` end in `.<ext>` for one of `extensions` (any, when empty)?

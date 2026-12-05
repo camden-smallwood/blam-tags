@@ -35,16 +35,7 @@ use blam_tags::jms_parse::JmsParseError;
 /// extension field case-folded, still offers them to the importer. Test
 /// what the importer would actually be handed.
 fn jms_files(root: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = blam_tags::convert::walk_files(root)
-        .into_iter()
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.len() >= 4 && n[n.len() - 4..].eq_ignore_ascii_case(".jms"))
-        })
-        .collect();
-    out.sort();
-    out
+    common::walk(root, "jms")
 }
 
 /// Every shipped JMS parses, consumes every token, and is internally
