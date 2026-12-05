@@ -274,6 +274,14 @@ impl Default for AssInstance {
     }
 }
 
+impl AssInstance {
+    /// INSTANCE 0 of every scene: "Scene Root", a parent-only marker
+    /// (`object_index = -1`, no parent) that every placement chains off.
+    pub fn scene_root() -> Self {
+        Self { object_index: -1, name: "Scene Root".to_owned(), unique_id: 0, parent_id: -1, ..Default::default() }
+    }
+}
+
 /// A reconstructed ASS file in memory.
 #[derive(Debug, Clone, Default)]
 pub struct AssFile {
@@ -383,20 +391,7 @@ impl AssFile {
         // chain off via parent_id. Matches the H3 source-tree
         // authoring convention from Maya/Max where every instance
         // is a child of the world Scene Root node.
-        instances.push(AssInstance {
-            object_index: -1,
-            name: "Scene Root".to_owned(),
-            unique_id: 0,
-            parent_id: -1,
-            inheritance_flag: 0,
-            local_rotation: RealQuaternion::IDENTITY,
-            local_translation: RealPoint3d::ZERO,
-            local_scale: 1.0,
-            pivot_rotation: RealQuaternion::IDENTITY,
-            pivot_translation: RealPoint3d::ZERO,
-            pivot_scale: 1.0,
-            bone_groups: Vec::new(),
-        });
+        instances.push(AssInstance::scene_root());
 
         // Clusters → MESH OBJECTs at origin.
         // Per the H3 sbsp partitioning rule (verified empirically by
@@ -434,49 +429,7 @@ impl AssFile {
         // portal as a `+portal`-named MESH so the compiler re-extracts
         // it into `cluster_portals[]`. Vertices are stored in
         // world-space (ASS cm = tag world units × 100).
-        let portal_mat_idx = ensure_special_material(&mut materials, "+portal") as i32;
-        if let Some(portals) = root.field_path("cluster portals").and_then(|f| f.as_block()) {
-            for pi in 0..portals.len() {
-                let portal = portals.element(pi).unwrap();
-                let verts_block = match portal.field("vertices").and_then(|f| f.as_block()) {
-                    Some(b) => b, None => continue,
-                };
-                if verts_block.len() < 3 { continue; }
-                let mut verts: Vec<AssVertex> = Vec::with_capacity(verts_block.len());
-                for vi in 0..verts_block.len() {
-                    let pe = verts_block.element(vi).unwrap();
-                    let p = pe.read_point3d("point");
-                    verts.push(AssVertex {
-                        position: p * SCALE,
-                        normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
-                        color: RealRgbColor::default(),
-                        node_set: Vec::new(),
-                        uvs: vec![RealPoint3d::ZERO],
-                    });
-                }
-                // Triangle-fan the convex polygon.
-                let mut tris: Vec<AssTriangle> = Vec::with_capacity(verts.len().saturating_sub(2));
-                for k in 1..verts.len() - 1 {
-                    tris.push(AssTriangle {
-                        material: portal_mat_idx,
-                        v: [0, k as u32, k as u32 + 1],
-                    });
-                }
-                let object_index = objects.len() as i32;
-                objects.push(AssObject {
-                    xref_filepath: String::new(),
-                    xref_objectname: String::new(),
-                    payload: AssObjectPayload::Mesh { vertices: verts, triangles: tris },
-                });
-                instances.push(AssInstance {
-                    object_index,
-                    name: format!("+portal_{pi}"),
-                    unique_id: instances.len() as i32,
-                    parent_id: 0, // Scene Root
-                    ..Default::default()
-                });
-            }
-        }
+        push_portals(&root, &mut materials, &mut objects, &mut instances);
 
         // Instanced geometries definitions → OBJECTs +
         // instanced geometry instances → INSTANCEs.
@@ -699,13 +652,7 @@ impl AssFile {
         let mut instances: Vec<AssInstance> = Vec::new();
 
         // INSTANCE 0 = Scene Root (parent-only marker).
-        instances.push(AssInstance {
-            object_index: -1,
-            name: "Scene Root".to_owned(),
-            unique_id: 0,
-            parent_id: -1,
-            ..Default::default()
-        });
+        instances.push(AssInstance::scene_root());
 
         // Clusters → MESH OBJECTs at origin. H2 cluster geometry is a
         // single section under `cluster data[0]/section`.
@@ -729,43 +676,7 @@ impl AssFile {
         }
 
         // Cluster portals → `+portal`-named MESHes (recompile markers).
-        let portal_mat_idx = ensure_special_material(&mut materials, "+portal") as i32;
-        if let Some(portals) = root.field_path("cluster portals").and_then(|f| f.as_block()) {
-            for pi in 0..portals.len() {
-                let portal = portals.element(pi).unwrap();
-                let verts_block = match portal.field("vertices").and_then(|f| f.as_block()) {
-                    Some(b) => b, None => continue,
-                };
-                if verts_block.len() < 3 { continue; }
-                let mut verts: Vec<AssVertex> = Vec::with_capacity(verts_block.len());
-                for vi in 0..verts_block.len() {
-                    let p = verts_block.element(vi).unwrap().read_point3d("point");
-                    verts.push(AssVertex {
-                        position: p * SCALE,
-                        normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
-                        color: RealRgbColor::default(),
-                        node_set: Vec::new(),
-                        uvs: vec![RealPoint3d::ZERO],
-                    });
-                }
-                let tris: Vec<AssTriangle> = (1..verts.len() - 1)
-                    .map(|k| AssTriangle { material: portal_mat_idx, v: [0, k as u32, k as u32 + 1] })
-                    .collect();
-                let object_index = objects.len() as i32;
-                objects.push(AssObject {
-                    xref_filepath: String::new(),
-                    xref_objectname: String::new(),
-                    payload: AssObjectPayload::Mesh { vertices: verts, triangles: tris },
-                });
-                instances.push(AssInstance {
-                    object_index,
-                    name: format!("+portal_{pi}"),
-                    unique_id: instances.len() as i32,
-                    parent_id: 0,
-                    ..Default::default()
-                });
-            }
-        }
+        push_portals(&root, &mut materials, &mut objects, &mut instances);
 
         // Instanced geometries → one MESH per definition (content-deduped)
         // + one INSTANCE per placement. H2 IGD geometry is a section under
@@ -922,14 +833,7 @@ impl AssFile {
         let mut instances: Vec<AssInstance> = Vec::new();
 
         // INSTANCE 0: Scene Root.
-        instances.push(AssInstance {
-            object_index: -1,
-            name: "Scene Root".to_owned(),
-            unique_id: 0,
-            parent_id: -1,
-            inheritance_flag: 0,
-            ..Default::default()
-        });
+        instances.push(AssInstance::scene_root());
 
         // Bones: emit one frame INSTANCE per render_model node, with
         // parent_id chained through the node hierarchy. Indices into
@@ -2120,6 +2024,56 @@ fn append_collision_surfaces(
                 v: [base_for_fan, base_for_fan + k, base_for_fan + k + 1],
             });
         }
+    }
+}
+
+/// Each cluster portal as a `+portal`-named MESH OBJECT (the convex polygon
+/// triangle-fanned, in world space scaled to ASS centimetres) and an INSTANCE
+/// parented to Scene Root, so Tool.exe re-extracts them into
+/// `cluster_portals[]`. A portal with fewer than three vertices is skipped.
+fn push_portals(
+    root: &TagStruct<'_>,
+    materials: &mut Vec<AssMaterial>,
+    objects: &mut Vec<AssObject>,
+    instances: &mut Vec<AssInstance>,
+) {
+    let portal_mat_idx = ensure_special_material(materials, "+portal") as i32;
+    let Some(portals) = root.field_path("cluster portals").and_then(|f| f.as_block()) else {
+        return;
+    };
+    for pi in 0..portals.len() {
+        let portal = portals.element(pi).unwrap();
+        let verts_block = match portal.field("vertices").and_then(|f| f.as_block()) {
+            Some(b) => b, None => continue,
+        };
+        if verts_block.len() < 3 { continue; }
+        let mut verts: Vec<AssVertex> = Vec::with_capacity(verts_block.len());
+        for vi in 0..verts_block.len() {
+            let p = verts_block.element(vi).unwrap().read_point3d("point");
+            verts.push(AssVertex {
+                position: p * SCALE,
+                normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+                color: RealRgbColor::default(),
+                node_set: Vec::new(),
+                uvs: vec![RealPoint3d::ZERO],
+            });
+        }
+        let tris: Vec<AssTriangle> = (1..verts.len() - 1)
+            .map(|k| AssTriangle { material: portal_mat_idx, v: [0, k as u32, k as u32 + 1] })
+            .collect();
+        let object_index = objects.len() as i32;
+        objects.push(AssObject {
+            xref_filepath: String::new(),
+            xref_objectname: String::new(),
+            payload: AssObjectPayload::Mesh { vertices: verts, triangles: tris },
+        });
+        instances.push(AssInstance {
+            object_index,
+            name: format!("+portal_{pi}"),
+            unique_id: instances.len() as i32,
+            parent_id: 0, // Scene Root
+            ..Default::default()
+        });
     }
 }
 
