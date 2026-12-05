@@ -50,7 +50,7 @@ const COLOR_SLOTS: [[usize; 4]; 5] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 3, 0, 0], 
 
 /// The physical header slots of a color graph type's colors, in index order
 /// (none for a scalar graph).
-pub(crate) fn color_slots(cgt: ColorGraphType) -> &'static [usize] {
+pub fn color_slots(cgt: ColorGraphType) -> &'static [usize] {
     let count = cgt as usize;
     COLOR_SLOTS.get(count).and_then(|slots| slots.get(..count)).unwrap_or(&[])
 }
