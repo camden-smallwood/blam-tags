@@ -242,25 +242,21 @@ impl Fsb5 {
             f_len.saturating_sub(data_start)
         };
         let mut subsounds = Vec::with_capacity(num_subsounds);
-        for i in 0..raws.len() {
-            let start = raws[i].rel_offset;
+        for (i, raw) in raws.iter().enumerate() {
+            let start = raw.rel_offset;
             // A neighbour's offset bounds this subsound, but only as far as the
             // file actually goes: the offsets are 27-bit values read out of the
             // bank header, and taking one at its word here is what let a corrupt
             // bank claim gigabytes of payload.
-            let end = if i + 1 < raws.len() {
-                raws[i + 1].rel_offset.min(total_data)
-            } else {
-                total_data
-            };
+            let end = raws.get(i + 1).map_or(total_data, |next| next.rel_offset.min(total_data));
             subsounds.push(SubSound {
                 name: String::new(),
-                channels: raws[i].channels,
-                frequency: raws[i].frequency,
+                channels: raw.channels,
+                frequency: raw.frequency,
                 data_offset: data_start + start,
                 data_len: end.saturating_sub(start),
-                num_samples: raws[i].num_samples,
-                setup_hash: raws[i].setup_hash,
+                num_samples: raw.num_samples,
+                setup_hash: raw.setup_hash,
             });
         }
 
@@ -270,13 +266,9 @@ impl Fsb5 {
         if names_chunk as usize >= num_subsounds * 4 {
             for (i, ss) in subsounds.iter_mut().enumerate() {
                 let off = u32_at(&names, i * 4, Le)? as usize;
-                if off < names.len() {
-                    let end = names[off..]
-                        .iter()
-                        .position(|&b| b == 0)
-                        .map(|p| off + p)
-                        .unwrap_or(names.len());
-                    let name = String::from_utf8_lossy(&names[off..end]).into_owned();
+                if let Some(rest) = names.get(off..).filter(|rest| !rest.is_empty()) {
+                    let text = rest.split(|&b| b == 0).next().unwrap_or_default();
+                    let name = String::from_utf8_lossy(text).into_owned();
                     name_index.insert(name.to_ascii_lowercase(), i);
                     ss.name = name;
                 }
@@ -470,9 +462,9 @@ fn load_info_indexes(
         if let Ok(id) = u32_at(head, 0, Le) {
             ids.insert(id, i);
         }
-        let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
-        if end > 0 {
-            paths.insert(info_path_key(&String::from_utf8_lossy(&path[..end])), i);
+        let text = path.split(|&b| b == 0).next().unwrap_or_default();
+        if !text.is_empty() {
+            paths.insert(info_path_key(&String::from_utf8_lossy(text)), i);
         }
     }
     (paths, ids)
@@ -517,7 +509,7 @@ pub fn fmod_bank_subsound_id_hash(
 
     // djb2 over the path minus the constant `data\sound\` prefix (11 bytes).
     let bytes = s.as_bytes();
-    let tail = if bytes.len() > 11 { &bytes[11..] } else { bytes };
+    let tail = bytes.get(11..).filter(|tail| !tail.is_empty()).unwrap_or(bytes);
     let mut hash: u32 = 5381;
     for &b in tail {
         hash = (b as u32).wrapping_add(hash.wrapping_mul(33));

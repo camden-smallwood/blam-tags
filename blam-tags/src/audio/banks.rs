@@ -101,7 +101,7 @@ impl SoundBanks {
             banks.len(),
             paths
                 .iter()
-                .map(|p| p.file_name().unwrap().to_string_lossy())
+                .map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy())
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -135,6 +135,7 @@ impl SoundBanks {
         None
     }
 
+    #[allow(clippy::indexing_slicing, reason = "the index is a bank index resolve or resolve_by_id returned; a stray one is a caller's bug, as with slice indexing")]
     pub fn bank(&self, index: usize) -> &Fsb5 {
         &self.banks[index]
     }

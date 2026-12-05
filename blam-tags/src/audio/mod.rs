@@ -14,6 +14,12 @@
 //! bank bytes into [`DecodedPcm`]; the caller drives playback. Everything is
 //! pure Rust (only `lewton`), gated behind the `audio` cargo feature.
 
+// Data reaches every reader here, so none of them may end the process on it:
+// a malformed file is an error. Tests may panic; that is how they say no. The
+// source scan in `crate::panic_scan` keeps the rule in the test suite too.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable)]
+#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable))]
+
 pub mod banks;
 pub mod classic;
 pub mod fsb5;
@@ -46,4 +52,14 @@ pub fn bank_path_from_tags_root(tags_root: &Path) -> PathBuf {
         .join("fmod")
         .join("pc")
         .join("sfx.fsb")
+}
+
+#[cfg(test)]
+mod never_panics_on_data {
+    /// Product code in this module reports malformed data instead of ending
+    /// the process; a site data cannot reach carries a `data-invariant:` note.
+    #[test]
+    fn nothing_in_this_module_panics_on_data() {
+        crate::panic_scan::assert_module_never_panics("audio", 10);
+    }
 }

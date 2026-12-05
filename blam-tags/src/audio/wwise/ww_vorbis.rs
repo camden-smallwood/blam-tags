@@ -207,8 +207,10 @@ impl OggWriter {
         page.extend_from_slice(lacing);
         page.extend_from_slice(body);
 
-        let crc = ogg_checksum(&page[start..]);
-        page[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+        let crc = ogg_checksum(page.get(start..).unwrap_or_default());
+        if let Some(field) = page.get_mut(start + 22..start + 26) {
+            field.copy_from_slice(&crc.to_le_bytes());
+        }
 
         self.seqno += 1;
         self.first = false;
@@ -216,17 +218,19 @@ impl OggWriter {
 }
 
 /// Ogg page CRC (poly 0x04c11db7, MSB-first, no reflection, init 0).
+#[allow(clippy::indexing_slicing, reason = "a u8 index into a 256-entry table")]
 fn ogg_checksum(data: &[u8]) -> u32 {
     let mut reg: u32 = 0;
     for &b in data {
         let idx = ((reg >> 24) as u8) ^ b;
-        reg = (reg << 8) ^ OGG_CRC_TABLE[idx as usize];
+        reg = (reg << 8) ^ OGG_CRC_TABLE[usize::from(idx)];
     }
     reg
 }
 
 static OGG_CRC_TABLE: [u32; 256] = build_crc_table();
 
+#[allow(clippy::indexing_slicing, reason = "a const fn filling a 256-entry table with i below 256")]
 const fn build_crc_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     let mut i = 0usize;
@@ -319,11 +323,8 @@ impl CodebookLibrary {
 
     /// Bytes of codebook `i` (valid for i in [0, count-1)).
     fn codebook(&self, i: usize) -> Option<&[u8]> {
-        if i + 1 >= self.offsets.len() {
-            return None;
-        }
-        let a = self.offsets[i] as usize;
-        let b = self.offsets[i + 1] as usize;
+        let a = *self.offsets.get(i)? as usize;
+        let b = *self.offsets.get(i + 1)? as usize;
         self.data.get(a..b)
     }
 
@@ -525,7 +526,9 @@ impl WwiseVorbis<'_> {
             for j in 0..=maximum_class {
                 let dims_less1 = ss.read(3)?;
                 os.write(dims_less1, 3);
-                class_dimensions[j as usize] = dims_less1 + 1;
+                if let Some(slot) = class_dimensions.get_mut(j as usize) {
+                    *slot = dims_less1 + 1;
+                }
 
                 let subclasses = ss.read(2)?;
                 os.write(subclasses, 2);
@@ -552,7 +555,7 @@ impl WwiseVorbis<'_> {
             os.write(rangebits, 4);
 
             for &pc in &partition_class_list {
-                for _ in 0..class_dimensions[pc as usize] {
+                for _ in 0..class_dimensions.get(pc as usize).copied().unwrap_or(0) {
                     let x = ss.read(rangebits)?;
                     os.write(x, rangebits);
                 }

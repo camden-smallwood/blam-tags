@@ -59,7 +59,10 @@ pub fn decode_opus(bytes: &[u8], channels: u16) -> Result<DecodedPcm, String> {
         let decoded = decoder
             .decode(payload, &mut frame[..], false)
             .map_err(|e| format!("opus packet {packet} at byte {}: {e}", pos - 2))?;
-        samples.extend_from_slice(&frame[..decoded * nch]);
+        let decoded = frame
+            .get(..decoded * nch)
+            .ok_or_else(|| format!("opus packet {packet} decoded {decoded} frames, past the buffer"))?;
+        samples.extend_from_slice(decoded);
         pos += len;
         packet += 1;
     }
@@ -91,6 +94,7 @@ const IMA_INDEX: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 
 /// Uses the accumulated-shift delta form (matches vgmstream `std_ima_expand_nibble`
 /// / the actual game — this rounds differently than ffmpeg's multiply-then-shift,
 /// and the difference compounds into audible divergence if wrong).
+#[allow(clippy::indexing_slicing, reason = "every writer keeps the step index in 0..=88, the table's range, and the nibble is four bits")]
 fn ima_expand(predictor: &mut i32, index: &mut i32, nibble: u8) -> i16 {
     let step = IMA_STEP[*index as usize];
     let mut delta = step >> 3;
@@ -116,6 +120,7 @@ fn ima_expand(predictor: &mut i32, index: &mut i32, nibble: u8) -> i16 {
 /// sample 0, step index `le16`), then data interleaved in 4-byte (8-sample)
 /// chunks per channel; ffmpeg drops the last decoded sample per block. Verified
 /// byte-exact vs ffmpeg's `adpcm_ima_xbox` (mono/stereo) and vgmstream (`XBOX`).
+#[allow(clippy::indexing_slicing, reason = "the state vectors are sized ch and every channel index is below ch")]
 fn decode_xbox_pair(bytes: &[u8], ch: usize) -> Vec<Vec<i16>> {
     let block_align = 36 * ch;
     let header_len = 4 * ch;
@@ -146,6 +151,7 @@ fn decode_xbox_pair(bytes: &[u8], ch: usize) -> Vec<Vec<i16>> {
 
 /// Interleave per-channel sample buffers (truncated to the shortest) into a
 /// single [`DecodedPcm`].
+#[allow(clippy::indexing_slicing, reason = "frames is the shortest channel's length")]
 fn interleave(per_channel: &[Vec<i16>], sample_rate: u32) -> Result<DecodedPcm, String> {
     let ch = per_channel.len();
     let frames = per_channel.iter().map(Vec::len).min().unwrap_or(0);
@@ -175,6 +181,7 @@ fn interleave(per_channel: &[Vec<i16>], sample_rate: u32) -> Result<DecodedPcm, 
 /// deinterleaves the PCM, ACM-encodes each channel to mono ADPCM, then writes the
 /// compressed output back one word per channel). We reverse that: gather each
 /// channel's words, decode each as mono, and recombine. `sample_rate` from the tag.
+#[allow(clippy::indexing_slicing, reason = "channel_bytes is sized ch and indexed modulo ch")]
 pub fn decode_xbox_adpcm(bytes: &[u8], channels: u16, sample_rate: u32) -> Result<DecodedPcm, String> {
     let ch = channels.max(1) as usize;
     if ch <= 2 {
@@ -243,6 +250,7 @@ pub const H2_OPUS_CHUNK_PCM_BYTES: usize = 262_080;
 /// padded with silence, as the tool rounds a permutation up to whole frames.
 /// Input must already be 48 kHz (Opus is always 48 kHz; the extractor writes
 /// 48 kHz) and mono or stereo.
+#[allow(clippy::indexing_slicing, reason = "a run is a chunk of the frame's length, n is what the encoder wrote into the packet buffer, and the prefix at was pushed a line above")]
 pub fn encode_opus_chunks(samples: &[i16], channels: u16) -> Result<Vec<Vec<u8>>, String> {
     use opus::{Application, Encoder};
     let (opus_channels, nch) = opus_channels(channels)?;
@@ -289,6 +297,7 @@ pub fn encode_opus(samples: &[i16], channels: u16) -> Result<Vec<u8>, String> {
 /// Choose the IMA nibble for `sample` given the running predictor/step, then
 /// advance the state via the *same* [`ima_expand`] the decoder uses — so an
 /// encode→decode round-trip stays bit-synchronised.
+#[allow(clippy::indexing_slicing, reason = "every writer keeps the step index in 0..=88, the table's range")]
 fn encode_ima_nibble(predictor: &mut i32, index: &mut i32, sample: i16) -> u8 {
     let step = IMA_STEP[*index as usize];
     let mut diff = sample as i32 - *predictor;
@@ -318,6 +327,7 @@ fn encode_ima_nibble(predictor: &mut i32, index: &mut i32, sample: i16) -> u8 {
 /// data chunks. Each block spans 64 samples/ch (first verbatim + 63 nibbles + 1
 /// padding nibble, matching the decoder's drop-last). Step index carries across
 /// blocks for quality.
+#[allow(clippy::indexing_slicing, reason = "the state vectors are sized ch, every channel index is below ch, sample indices are clamped below frames, and nibble indices stay below 64")]
 fn encode_xbox_pair(per_channel: &[Vec<i16>], ch: usize) -> Vec<u8> {
     let frames = per_channel.iter().map(Vec::len).min().unwrap_or(0);
     let mut out = Vec::new();
@@ -368,6 +378,7 @@ fn encode_xbox_pair(per_channel: &[Vec<i16>], ch: usize) -> Vec<u8> {
 /// Encode interleaved 16-bit PCM to an Xbox IMA-ADPCM stream (inverse of
 /// [`decode_xbox_adpcm`]). 1–2 ch = one interleaved stream; >2 ch = per-channel
 /// mono streams interleaved one 16-bit word at a time (matching the decoder).
+#[allow(clippy::indexing_slicing, reason = "per_channel is sized ch and indexed modulo ch")]
 pub fn encode_xbox_adpcm(samples: &[i16], channels: u16, sample_rate: u32) -> Result<Vec<u8>, String> {
     let _ = sample_rate; // rate is carried by the tag, not the ADPCM stream
     let ch = channels.max(1) as usize;
