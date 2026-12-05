@@ -415,87 +415,46 @@ impl<'a> TagStruct<'a> {
         }
     }
 
-    /// Extract `(raw_value_i128, set_bit_names)` from a flags field, or
-    /// `None` if the field is absent / not a (non-block) flags field.
-    fn flags_raw_and_names(&self, name: &str) -> Option<(i128, Vec<(u32, String)>)> {
-        match self.field(name)?.value()? {
-            TagFieldData::ByteFlags { value, names } => Some((value as i128, names)),
-            TagFieldData::WordFlags { value, names } => Some((value as i128, names)),
-            TagFieldData::LongFlags { value, names } => Some((value as i128, names)),
-            _ => None,
-        }
-    }
-
-    /// Read a single-choice enum field, resolved by schema NAME into the
-    /// canonical typed variant, panicking if it will not resolve.
-    ///
-    /// That is the right answer for a field the caller has already proved exists
-    /// and maps, and the wrong one for a tag: an out-of-range index or a schema
-    /// option this build never mapped is data, and a panic in a read path is
-    /// indistinguishable from the aborts around it. Nothing in this crate's own
-    /// readers uses it; use [`Self::try_read_enum`].
-    #[deprecated(
-        note = "panics on a stored option the typed enum lacks or an out-of-range value; \
-                use `try_read_enum` and default what does not resolve"
-    )]
-    pub fn read_enum<T, U>(&self, name: &str) -> crate::typed_enums::Enum<T, U>
+    /// An enum field, resolved by its stored option NAME into `T`: `None`
+    /// when the field is absent or not an enum, else
+    /// [`EnumRead::Known`](crate::typed_enums::EnumRead::Known) or, for a
+    /// value past the end of the tag's option list or an option `T` has no
+    /// variant for, [`EnumRead::Unknown`](crate::typed_enums::EnumRead::Unknown)
+    /// with what was stored. Never panics: both are facts about a file (the
+    /// audit's E01c-02 measured 2,817 of the six kits' 49,392 bitmaps with
+    /// one), and the caller decides what they mean.
+    pub fn enum_value<T, U>(&self, name: &str) -> Option<crate::typed_enums::EnumRead<T, U>>
     where
         T: crate::typed_enums::SchemaEnum,
         U: crate::typed_enums::TagInt,
     {
-        let (raw, embedded) = self.enum_raw_and_name(name).unwrap_or_else(|| {
-            panic!("enum field {name:?}: absent or not an enum field")
-        });
-        crate::typed_enums::Enum::resolve(name, U::from_i128(raw), embedded.as_deref())
+        let (raw, stored) = self.enum_raw_and_name(name)?;
+        Some(crate::typed_enums::EnumRead::resolve(raw, stored))
     }
 
-    /// The field's enum, resolved by name — and `None` whenever it cannot be
-    /// resolved, whether the field is absent, holds a value past the end of the
-    /// tag's option list, or names an option `T` has no variant for.
-    ///
-    /// It used to panic in the last two cases (the audit's E01c-02): every caller
-    /// in this crate reads through here and defaults what it cannot resolve, and
-    /// 14 of them had written `.unwrap_or_default()` against an accessor that never
-    /// returned `None` for data. Those defaults are live now.
-    ///
-    /// A degraded read is a fact worth reporting, so callers that can should say
-    /// which field defaulted — the converter's issue counters (ENGINE-16) are where
-    /// that belongs, rather than a panic on the way past it.
-    pub fn try_read_enum<T, U>(&self, name: &str) -> Option<crate::typed_enums::Enum<T, U>>
+    /// [`Self::enum_value`], with an absent field and an unknown value both
+    /// read as `T`'s `#[default]`, for a reader that has nothing better to
+    /// do with either. The default cannot be told from a real value
+    /// afterwards; a caller that can report the difference uses
+    /// [`Self::enum_value`].
+    pub fn enum_or_default<T, U>(&self, name: &str) -> crate::typed_enums::Enum<T, U>
+    where
+        T: crate::typed_enums::SchemaEnum + Default,
+        U: crate::typed_enums::TagInt,
+    {
+        self.enum_value(name).map(crate::typed_enums::EnumRead::or_default).unwrap_or_default()
+    }
+
+    /// A flags field, each set bit resolved by its stored NAME into `T`'s
+    /// canonical bit; `None` when the field is absent or not a flags field.
+    /// A set bit past the tag's option list, one whose name `T` has no
+    /// variant for, and one past `U`'s width are dropped.
+    pub fn flags_named<T, U>(&self, name: &str) -> Option<crate::typed_enums::Flags<T, U>>
     where
         T: crate::typed_enums::SchemaEnum,
         U: crate::typed_enums::TagInt,
     {
-        let (raw, embedded) = self.enum_raw_and_name(name)?;
-        crate::typed_enums::Enum::try_resolve(name, U::from_i128(raw), embedded.as_deref())
-    }
-
-    /// Read a flags field, resolving each set bit by schema NAME into the
-    /// canonical typed set. Panics if the field is absent. A set bit past
-    /// the schema's name list, or one whose name `T` has no variant for, is
-    /// dropped.
-    /// Use [`Self::try_read_flags`] for optional fields.
-    #[deprecated(note = "panics when the field is absent; use `try_read_flags`")]
-    pub fn read_flags<T, U>(&self, name: &str) -> crate::typed_enums::Flags<T, U>
-    where
-        T: crate::typed_enums::SchemaEnum + PartialEq,
-        U: crate::typed_enums::TagInt,
-    {
-        let (_, names) = self.flags_raw_and_names(name).unwrap_or_else(|| {
-            panic!("flags field {name:?}: absent or not a flags field")
-        });
-        crate::typed_enums::Flags::resolve(&names)
-    }
-
-    /// Like [`Self::read_flags`] but returns `None` if the field is
-    /// absent.
-    pub fn try_read_flags<T, U>(&self, name: &str) -> Option<crate::typed_enums::Flags<T, U>>
-    where
-        T: crate::typed_enums::SchemaEnum + PartialEq,
-        U: crate::typed_enums::TagInt,
-    {
-        let (_, names) = self.flags_raw_and_names(name)?;
-        Some(crate::typed_enums::Flags::resolve(&names))
+        Some(crate::typed_enums::Flags::resolve(&self.read_flag_names(name)?))
     }
 
     /// Read a `tag_reference` field's relative path. Returns `None`
@@ -2887,7 +2846,7 @@ mod set_type_tests {
 
 #[cfg(test)]
 mod enum_reads {
-    use crate::Enum;
+    use crate::EnumRead;
     use crate::fields::TagFieldData;
     use crate::TagFile;
 
@@ -2937,7 +2896,7 @@ mod enum_reads {
     ///
     /// This is the case the audit measured against the H3 corpus: three
     /// `profile shape` options in the layout and a fourth value in the tag. Every
-    /// reader here goes through `try_read_enum`, and the call sites that wrote
+    /// reader here goes through `enum_value`, and the call sites that wrote
     /// `.unwrap_or_default()` were written for a degraded read that could never
     /// happen — the accessor panicked on the way to `None`, taking the tag read and
     /// anything walking a folder of them with it. On b4e48a9 this test aborts in
@@ -2947,16 +2906,19 @@ mod enum_reads {
         let mut tag = one_beam();
         set_profile_shape(&mut tag, 3, None);
 
-        let read: Option<Enum<BeamProfileShape, i8>> = {
+        let read: Option<EnumRead<BeamProfileShape, i8>> = {
             let root = tag.root();
             root.field("beams")
                 .and_then(|beams| beams.as_block())
                 .and_then(|beams| beams.element(0))
                 .expect("the beam")
-                .try_read_enum("profile shape")
+                .enum_value("profile shape")
         };
 
-        assert!(read.is_none(), "an out-of-range value resolved to {read:?}");
+        assert!(
+            matches!(read, Some(EnumRead::Unknown { raw: 3, stored: None })),
+            "an out-of-range value read as {read:?}"
+        );
     }
 
     /// A name the layout knows and this build has no variant for is the other half
@@ -2985,16 +2947,19 @@ mod enum_reads {
         // In range for the layout: the value keeps its embedded name.
         set_profile_shape(&mut tag, 2, Some("n-gon"));
 
-        let read: Option<Enum<PartialProfileShape, i8>> = {
+        let read: Option<EnumRead<PartialProfileShape, i8>> = {
             let root = tag.root();
             root.field("beams")
                 .and_then(|beams| beams.as_block())
                 .and_then(|beams| beams.element(0))
                 .expect("the beam")
-                .try_read_enum("profile shape")
+                .enum_value("profile shape")
         };
 
-        assert!(read.is_none(), "an unmapped option name resolved to {read:?}");
+        assert!(
+            matches!(&read, Some(EnumRead::Unknown { raw: 2, stored: Some(name) }) if name == "n-gon"),
+            "an unmapped option name read as {read:?}"
+        );
     }
 
     /// And a value that is in range still resolves, so this cannot quietly become
@@ -3010,9 +2975,10 @@ mod enum_reads {
                 .and_then(|beams| beams.as_block())
                 .and_then(|beams| beams.element(0))
                 .expect("the beam")
-                .try_read_enum::<BeamProfileShape, i8>("profile shape")
+                .enum_value::<BeamProfileShape, i8>("profile shape")
         };
 
+        let read = read.and_then(EnumRead::known);
         assert_eq!(read.expect("a known option resolves").get(), BeamProfileShape::NGon);
     }
 }

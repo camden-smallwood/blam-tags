@@ -6,7 +6,7 @@
 //! corresponding Rust struct.
 
 use crate::api::{TagBlock, TagStruct};
-use crate::typed_enums::{Enum, Flags};
+use crate::typed_enums::{Enum, EnumRead, Flags};
 
 /// `entry_points_flags` (long_flags, rmt2 `available entry points*`) —
 /// bitmask of which engine entry points the compiled shader supports.
@@ -1216,9 +1216,9 @@ impl RenderMethod {
         // Field-name lookups are markup-insensitive (field_name_matches cleans
         // both sides), so the bare name matches whether a tag stored the clean
         // form or kept a `*`/`!` marker — no need to try both forms.
-        let flags = s.try_read_flags("shader flags").unwrap_or_default();
-        let sort_layer = s.try_read_enum("sort layer").unwrap_or_default();
-        let runtime_flags = s.try_read_flags("runtime flags").unwrap_or_default();
+        let flags = s.flags_named("shader flags").unwrap_or_default();
+        let sort_layer = s.enum_or_default("sort layer");
+        let runtime_flags = s.flags_named("runtime flags").unwrap_or_default();
         let custom_fog_setting_index = s.read_int_any("Custom fog setting index")
             .unwrap_or(0) as i32;
         let prediction_atom_index = s.read_int_any("prediction atom index")
@@ -1325,7 +1325,7 @@ impl RenderMethodDefinitionCategoryOption {
 /// 5, 8 and 9 for other modes. A field the schema does not name falls back to
 /// Halo 3's positions.
 fn read_filter_mode(s: &TagStruct<'_>, field: &str) -> BitmapFilterMode {
-    if let Some(mode) = s.try_read_enum::<BitmapFilterMode, i16>(field) {
+    if let Some(mode) = s.enum_value::<BitmapFilterMode, i16>(field).and_then(EnumRead::known) {
         return mode.get();
     }
     s.read_int_any(field).and_then(BitmapFilterMode::from_index).unwrap_or_default()
@@ -1369,19 +1369,17 @@ impl RenderMethodOptionParameter {
         };
         Ok(Self {
             parameter_name: s.read_string_id("parameter name").unwrap_or_default(),
-            parameter_type: s.try_read_enum("parameter type"),
-            source_extern: s.try_read_enum("source extern"),
+            parameter_type: s.enum_value("parameter type").and_then(EnumRead::known),
+            source_extern: s.enum_value("source extern").and_then(EnumRead::known),
             default_bitmap_path: s.read_tag_ref_path("default bitmap").unwrap_or_default(),
             default_real_value: s.read_real("default real value").unwrap_or(0.0),
             default_int_bool_value: s.read_int_any("default int/bool value").unwrap_or(0) as i32,
             flags: s.read_int_any("flags").unwrap_or(0) as i16,
             // rmop defaults are true schema enums — resolve by embedded
             // name (drift-immune).
-            default_filter_mode: s.try_read_enum("default filter mode").unwrap_or_default(),
-            default_comparison_function: s
-                .try_read_enum("default comparison function")
-                .unwrap_or_default(),
-            default_address_mode: s.try_read_enum("default address mode").unwrap_or_default(),
+            default_filter_mode: s.enum_or_default("default filter mode"),
+            default_comparison_function: s.enum_or_default("default comparison function"),
+            default_address_mode: s.enum_or_default("default address mode"),
             default_filter_mode_index: s.read_int_any("default filter mode").unwrap_or(0) as i16,
             default_address_mode_index: s.read_int_any("default address mode").unwrap_or(0) as i16,
             anisotropy_amount: s.read_int_any("anisotropy amount").unwrap_or(0) as i16,
@@ -1435,13 +1433,13 @@ impl RenderMethodTemplate {
                 .unwrap_or_default(),
             // Like the blocks: MCC Halo 3, ODST and Reach templates hold 0 at
             // the top level and the real bits in `other platforms[0]`, and
-            // `try_read_flags` is `Some` whenever the field exists, so an empty
+            // `flags_named` is `Some` whenever the field exists, so an empty
             // top-level value has to fall through rather than win.
-            available_entry_points: s.try_read_flags("available entry points")
-                .or_else(|| s.try_read_flags("available entry points*"))
+            available_entry_points: s.flags_named("available entry points")
+                .or_else(|| s.flags_named("available entry points*"))
                 .filter(|f: &Flags<EntryPointFlags, u32>| !f.is_empty())
-                .or_else(|| pc_platform.as_ref().and_then(|p| p.try_read_flags("available entry points")))
-                .or_else(|| pc_platform.as_ref().and_then(|p| p.try_read_flags("available entry points*")))
+                .or_else(|| pc_platform.as_ref().and_then(|p| p.flags_named("available entry points")))
+                .or_else(|| pc_platform.as_ref().and_then(|p| p.flags_named("available entry points*")))
                 .unwrap_or_default(),
             entry_points: pick_block("entry points")
                 .map(|b| read_tag_block_index_block(&b))
@@ -1629,7 +1627,7 @@ impl RenderMethodLockedParameter {
     fn from_struct(s: &TagStruct<'_>) -> Result<Self, RenderMethodError> {
         Ok(Self {
             parameter_name: s.read_string_id("parameter name").unwrap_or_default(),
-            parameter_type: s.try_read_enum("parameter type"),
+            parameter_type: s.enum_value("parameter type").and_then(EnumRead::known),
             animated_parameter_flags: s.read_int_any("animated parameter flags").unwrap_or(0) as u32,
         })
     }
@@ -1644,7 +1642,7 @@ impl RenderMethodParameter {
 
         Ok(Self {
             parameter_name: s.read_string_id("parameter name").unwrap_or_default(),
-            parameter_type: s.try_read_enum("parameter type"),
+            parameter_type: s.enum_value("parameter type").and_then(EnumRead::known),
             bitmap_path: s.read_tag_ref_path("bitmap").unwrap_or_default(),
             real_parameter: s.read_real("real").unwrap_or(0.0),
             int_parameter: s.read_int_any("int/bool").unwrap_or(0) as i32,
@@ -1679,7 +1677,7 @@ impl RenderMethodParameter {
 impl RenderMethodAnimatedParameter {
     fn from_struct(s: &TagStruct<'_>) -> Result<Self, RenderMethodError> {
         Ok(Self {
-            parameter_type: s.try_read_enum("type"),
+            parameter_type: s.enum_value("type").and_then(EnumRead::known),
             input_name: s.read_string_id("input name").unwrap_or_default(),
             range_name: s.read_string_id("range name").unwrap_or_default(),
             // Schema field name is `"time period"` (no suffix). The
