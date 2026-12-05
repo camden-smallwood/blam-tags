@@ -1246,10 +1246,25 @@ mod tests {
     /// demanding a citation would only invite a fake one.
     #[test]
     fn every_tail_model_cites_its_engine_serializer() {
-        check_citations(
-            include_str!("tail_models.rs"),
-            &["TailContext", "Result2", "TailPiece", "TailValue"],
-        );
+        for src in [
+            include_str!("tail_models/mod.rs"),
+            include_str!("tail_models/primitives.rs"),
+            include_str!("tail_models/components.rs"),
+            include_str!("tail_models/texture.rs"),
+            include_str!("tail_models/static_mesh.rs"),
+            include_str!("tail_models/skeletal_mesh.rs"),
+            include_str!("tail_models/audio.rs"),
+            include_str!("tail_models/animation.rs"),
+            include_str!("tail_models/reflection.rs"),
+            include_str!("tail_models/composed.rs"),
+            include_str!("tail_models/chaos.rs"),
+            include_str!("tail_models/shader.rs"),
+            include_str!("tail_models/level.rs"),
+            include_str!("tail_models/misc.rs"),
+            include_str!("tail_models/rows.rs"),
+        ] {
+            check_citations(src, &["TailContext", "Result2", "TailPiece", "TailValue"]);
+        }
     }
 
     fn check_citations(src: &str, exempt: &[&str]) {
