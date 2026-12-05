@@ -13,7 +13,7 @@ use anyhow::{bail, Result};
 
 use crate::iostore::object::ue_struct::MeshToMeshVertData;
 
-use super::vertex_buffers::{decode_normal, decode_uv};
+use super::vertex_buffers::{read_position_buffer, MeshReader, TangentUvBuffer};
 
 /// One bone of the mesh's reference skeleton.
 #[derive(Debug, Clone)]
@@ -71,79 +71,8 @@ pub struct SkeletalMesh {
     pub vertices: Vec<SkelVertex>,
 }
 
-struct R<'a> {
-    b: &'a [u8],
-    p: usize,
-}
-impl<'a> R<'a> {
-    fn new(b: &'a [u8], p: usize) -> Self {
-        Self { b, p }
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let s = self.p.checked_add(n).and_then(|end| self.b.get(self.p..end)).ok_or_else(|| {
-            anyhow::anyhow!("skeletal mesh: read past end at {} (+{n})", self.p)
-        })?;
-        self.p += n;
-        Ok(s)
-    }
-    /// A count word, refused when negative. The counts come from package
-    /// data, so a misread one must be an error, not a cast to a huge `usize`
-    /// that a reservation aborts on or a multiply wraps.
-    fn count(&mut self, what: &str) -> Result<usize> {
-        let n = self.i32()?;
-        usize::try_from(n).map_err(|_| anyhow::anyhow!("skeletal mesh: {what} is negative ({n})"))
-    }
-    /// `count` elements of `elem` bytes each, with the product checked.
-    fn take_n(&mut self, count: usize, elem: usize) -> Result<&'a [u8]> {
-        let n = count
-            .checked_mul(elem)
-            .ok_or_else(|| anyhow::anyhow!("skeletal mesh: element run overflows ({count} x {elem})"))?;
-        self.take(n)
-    }
-    /// Whether `count` elements of at least `elem` bytes could still follow:
-    /// the bound a reservation is checked against before it is made.
-    fn fits(&self, count: usize, elem: usize) -> Result<()> {
-        let left = self.b.len().saturating_sub(self.p);
-        if count.checked_mul(elem).is_none_or(|n| n > left) {
-            bail!("skeletal mesh: {count} elements of {elem} bytes do not fit the {left} left");
-        }
-        Ok(())
-    }
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-    fn i16(&mut self) -> Result<i16> {
-        Ok(i16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
-    fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
-    fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn f64(&mut self) -> Result<f64> {
-        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-    fn f32(&mut self) -> Result<f32> {
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    /// `FArchive` serializes `bool` as `int32`.
-    fn boolean(&mut self) -> Result<bool> {
-        Ok(self.i32()? != 0)
-    }
-    fn skip(&mut self, n: usize) -> Result<()> {
-        self.take(n)?;
-        Ok(())
-    }
-    fn peek_i32(&self, off: usize) -> Option<i32> {
-        self.b
-            .get(self.p + off..self.p + off + 4)
-            .map(|s| i32::from_le_bytes(s.try_into().unwrap()))
-    }
-}
+/// The name the reader's errors carry.
+const WHAT: &str = "skeletal mesh";
 
 /// The `USkeletalMesh` export's native tail, and where its `FReferenceSkeleton`
 /// starts inside it.
@@ -186,7 +115,7 @@ fn skeletal_mesh_tail(package_bytes: &[u8], names: &[String], header_size: usize
     let usmap = Usmap::meteorite_shared().ok_or_else(|| anyhow::anyhow!("bundled usmap"))?;
     let tail = read_export(payload, names, usmap, "SkeletalMesh", export.object_flags)?.tail;
 
-    let mut r = R::new(&tail, 0);
+    let mut r = MeshReader::new(&tail, 0, WHAT);
     r.skip(2)?; // FStripDataFlags
     r.skip(56)?; // ImportedBounds: FBoxSphereBounds, LWC doubles
     let materials = r.count("material count")?;
@@ -200,7 +129,7 @@ fn skeletal_mesh_tail(package_bytes: &[u8], names: &[String], header_size: usize
         }
         r.skip(24)?; // FMeshUVChannelInfo: two 32-bit bools and four floats
     }
-    let anchor = r.p;
+    let anchor = r.position();
     Ok((tail, anchor))
 }
 
@@ -215,7 +144,7 @@ impl SkeletalMesh {
     /// `header_size` is `FZenPackageSummary::header_size` (export data start).
     pub fn from_package(package_bytes: &[u8], names: &[String], header_size: usize) -> Result<Self> {
         let (tail, anchor) = skeletal_mesh_tail(package_bytes, names, header_size)?;
-        let mut r = R::new(&tail, anchor);
+        let mut r = MeshReader::new(&tail, anchor, WHAT);
 
         // FReferenceSkeleton: FMeshBoneInfo[], FTransform[] refpose, TMap.
         let nbones = r.count("bone count")?;
@@ -352,32 +281,9 @@ impl SkeletalMesh {
         }
         let _ = idx_elem;
 
-        // FPositionVertexBuffer
-        let _pos_stride = r.i32()?;
-        let _pos_numverts = r.i32()?;
-        let pos_elem = r.count("position element size")?;
-        let pos_count = r.count("position count")?;
-        if pos_elem != 12 {
-            bail!("unexpected position element size {pos_elem}");
-        }
-        let positions: Vec<[f32; 3]> = r
-            .take_n(pos_count, 12)?
-            .as_chunks::<12>().0.iter()
-            .map(|p| [0, 4, 8].map(|o| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]])))
-            .collect();
-
-        // FStaticMeshVertexBuffer (tangents + UVs)
-        r.skip(2)?; // FStripDataFlags
-        let num_uv = r.count("UV channel count")?;
-        let _vb_numverts = r.i32()?;
-        let _full_uv = r.boolean()?;
-        let high_tangent = r.boolean()?;
-        let tan_elem = r.count("tangent element size")?;
-        let tan_count = r.count("tangent count")?;
-        let tan_data = r.take_n(tan_count, tan_elem)?;
-        let uv_elem = r.count("UV element size")?;
-        let uv_count = r.count("UV count")?;
-        let uv_data = r.take_n(uv_count, uv_elem)?;
+        // FPositionVertexBuffer, then FStaticMeshVertexBuffer (tangents + UVs).
+        let positions = read_position_buffer(&mut r)?;
+        let tangents_uvs = TangentUvBuffer::read(&mut r)?;
 
         // FSkinWeightVertexBuffer
         r.skip(2)?; // FStripDataFlags
@@ -398,7 +304,7 @@ impl SkeletalMesh {
         let sw_data = r.take_n(sw_count, sw_elem)?;
 
         // Assemble vertices.
-        let nverts = pos_count;
+        let nverts = positions.len();
         let idx_bytes = if use16_idx { 2 } else { 1 };
         let wt_bytes = if use16_wt { 2 } else { 1 };
         let stride = sw_maxinfl.saturating_mul(idx_bytes + wt_bytes);
@@ -409,10 +315,13 @@ impl SkeletalMesh {
             // Normal from tangent Z (second FPackedNormal / FPackedRGBA16N),
             // and UV from the first set: both bounds-checked by the shared
             // decoders, so a short buffer is an error rather than a panic.
-            let normal = decode_normal(tan_data, v, tan_elem, high_tangent)
-                .ok_or_else(|| anyhow::anyhow!("skeletal mesh: vertex {v} past the tangent buffer"))?;
-            let uv = decode_uv(uv_data, v * num_uv, uv_elem)
-                .ok_or_else(|| anyhow::anyhow!("skeletal mesh: vertex {v} past the UV buffer"))?;
+            let normal = tangents_uvs
+                .normal(v)
+                .ok_or_else(|| anyhow::anyhow!("{WHAT}: vertex {v} past the tangent buffer"))?;
+            let uv = v
+                .checked_mul(tangents_uvs.num_uv)
+                .and_then(|item| tangents_uvs.uv(item))
+                .ok_or_else(|| anyhow::anyhow!("{WHAT}: vertex {v} past the UV buffer"))?;
             // Skin influences via the owning section's bone map.
             let sec = section_of(&sections, v as u32);
             let influences = decode_influences(
@@ -489,27 +398,10 @@ mod tests {
         };
         assert!(section_of(std::slice::from_ref(&section), u32::MAX).is_some_and(|s| s.base_vertex == u32::MAX - 1));
         let bytes = (-5i32).to_le_bytes();
-        let mut r = R::new(&bytes, 0);
+        let mut r = MeshReader::new(&bytes, 0, WHAT);
         assert!(r.count("bone count").is_err());
-        let r = R::new(&[0u8; 8], 0);
+        let r = MeshReader::new(&[0u8; 8], 0, WHAT);
         assert!(r.fits(usize::MAX, 2).is_err());
         assert!(r.fits(4, 2).is_ok());
-    }
-
-    #[test]
-    fn modern_packed_normals_rebase_the_signed_bit_pattern() {
-        let low_positive_x = [0, 0, 0, 0, 0x7f, 0, 0, 0];
-        let normal = decode_normal(&low_positive_x, 0, 8, false).unwrap();
-        assert!(normal[0] > 0.999);
-        assert!(normal[1].abs() < 0.01 && normal[2].abs() < 0.01);
-
-        let mut high_positive_x = [0u8; 16];
-        high_positive_x[8..10].copy_from_slice(&0x7fffu16.to_le_bytes());
-        let normal = decode_normal(&high_positive_x, 0, 16, true).unwrap();
-        assert!(normal[0] > 0.999);
-        assert!(normal[1].abs() < 0.001 && normal[2].abs() < 0.001);
-
-        let low_negative_x = [0, 0, 0, 0, 0x80, 0, 0, 0];
-        assert!(decode_normal(&low_negative_x, 0, 8, false).unwrap()[0] < -0.999);
     }
 }
