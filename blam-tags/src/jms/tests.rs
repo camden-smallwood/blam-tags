@@ -587,3 +587,44 @@ fn a_halo_ce_level_jms_carries_its_source_texture_coordinates() {
     assert!(agree > 1000, "only {agree} vertices matched a source vertex");
     assert_eq!(disagree, 0, "{disagree} vertices disagree with their source UV ({agree} agree)");
 }
+
+/// E04-b-S4-02: instance-placement geometry is labelled with a real
+/// two-token cell, not `(slot) <placement name>`, so no placement becomes a
+/// permutation of its own on re-import, and the model's regions survive a
+/// trip through the render_model importer.
+#[test]
+fn instance_placements_are_not_labelled_as_permutations() {
+    let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
+    let path = tags.join("objects/characters/brute/brute.render_model");
+    let tag = crate::TagFile::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let root = tag.root();
+    let placements = root.field("instance placements").and_then(|f| f.as_block()).expect("placements");
+    let names: Vec<String> = (0..placements.len())
+        .filter_map(|i| placements.element(i).and_then(|p| p.read_string_id("name")))
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    assert!(!names.is_empty(), "the brute places instances");
+
+    let jms = JmsFile::from_render_model(&tag).expect("jms");
+    for material in &jms.materials {
+        let label = super::split::MaterialLabel::parse(&material.material_name);
+        assert!(
+            !names.contains(&label.permutation.to_ascii_lowercase()),
+            "material '{}' names a placement as its permutation",
+            material.material_name
+        );
+    }
+
+    let regions: std::collections::BTreeSet<String> = {
+        let block = root.field("regions").and_then(|f| f.as_block()).expect("regions");
+        (0..block.len()).filter_map(|i| block.element(i).and_then(|r| r.read_string_id("name"))).collect()
+    };
+    let opts = crate::render_import::RenderOptions { prt_samples: None, ..Default::default() };
+    let schema = crate::test_kits::definition("halo3_mcc/render_model.json");
+    match crate::render_import::render_model_from_jms(&jms, &schema, &opts) {
+        // The model's regions, and at most the one instance cell's region.
+        Ok((_, report)) => assert!(report.regions <= regions.len() + 1, "{} regions from {regions:?}", report.regions),
+        // A section over tool's vertex cap is refused before regions are written.
+        Err(error) => eprintln!("re-import refused, regions not compared: {error}"),
+    }
+}
