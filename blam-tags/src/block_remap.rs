@@ -168,7 +168,7 @@ pub fn remap_block_index_references(
     let root = tag.root();
     let target_path = path_without_field_ordinals(target_path);
     let mut edits = Vec::new();
-    collect_block_index_edits(&root, "", root, &target_path, remap, &mut edits, targets);
+    collect_block_index_edits(root, &target_path, remap, &mut edits, targets);
 
     let count = edits.len();
     let mut root = tag.root_mut();
@@ -192,93 +192,132 @@ fn field_segment(struct_path: &str, field: &crate::TagField<'_>) -> String {
     }
 }
 
+/// Call `visit` with every struct in the tree under `tag_struct` (itself
+/// first) and its path, entering blocks, arrays and inline structs: the walk
+/// the index rewrites share.
+fn for_each_struct<'a>(tag_struct: TagStruct<'a>, struct_path: &str, visit: &mut dyn FnMut(TagStruct<'a>, &str)) {
+    visit(tag_struct, struct_path);
+    for field in tag_struct.fields_all() {
+        if let Some(block) = field.as_block() {
+            let field_path = field_segment(struct_path, &field);
+            for (index, element) in block.iter().enumerate() {
+                for_each_struct(element, &format!("{field_path}[{index}]"), visit);
+            }
+        } else if let Some(array) = field.as_array() {
+            let field_path = field_segment(struct_path, &field);
+            for (index, element) in array.iter().enumerate() {
+                for_each_struct(element, &format!("{field_path}[{index}]"), visit);
+            }
+        } else if let Some(nested) = field.as_struct() {
+            for_each_struct(nested, &field_segment(struct_path, &field), visit);
+        }
+    }
+}
+
+/// Whether `field` is a block index or block flags field: one with a declared
+/// target, or a custom index (whose target only an annotation names).
+fn is_index_field(field: &crate::TagField<'_>) -> bool {
+    let definition = field.definition();
+    definition.block_index_target().is_some()
+        || definition.block_flags_target().is_some()
+        || matches!(
+            field.field_type(),
+            TagFieldType::CustomCharBlockIndex
+                | TagFieldType::CustomShortBlockIndex
+                | TagFieldType::CustomLongBlockIndex
+        )
+}
+
 fn collect_block_index_edits(
-    tag_struct: &TagStruct<'_>,
-    struct_path: &str,
     root: TagStruct<'_>,
     target_path: &str,
     remap: &BlockElementRemap,
     edits: &mut Vec<BlockIndexEdit>,
     targets: &IndexTargets,
 ) {
-    // New elements keep what they were given; existing references are
-    // resolved against the same table the editor's picker uses.
-    let is_new_element = remap
-        .excluded_new_elements
-        .as_ref()
-        .is_some_and(|range| path_is_within_target_element(struct_path, target_path, range));
-    // Unannotated fields sharing a declared target resolve alike, so that is
-    // worked out once per struct: resolution descends from the root once per
-    // ancestor, and this runs over the whole tag on every structural edit.
-    let mut declared: HashMap<String, Option<bool>> = HashMap::new();
-    for field in tag_struct.fields_all() {
-        let definition = field.definition();
-        let declared_target = definition
-            .block_index_target()
-            .or_else(|| definition.block_flags_target());
-        let is_index = declared_target.is_some()
-            || matches!(
-                field.field_type(),
-                TagFieldType::CustomCharBlockIndex
-                    | TagFieldType::CustomShortBlockIndex
-                    | TagFieldType::CustomLongBlockIndex
-            );
-        let is_target = || {
-            targets
-                .resolve_field(root, *tag_struct, struct_path, field)
-                .map(|target| path_without_field_ordinals(&target.path) == target_path)
-        };
-        let declared_state = if is_new_element || !is_index {
-            None
-        } else {
-            match declared_target {
-                Some(target) if !targets.is_annotated(*tag_struct, field) => {
+    for_each_struct(root, "", &mut |tag_struct, struct_path| {
+        // New elements keep what they were given; existing references are
+        // resolved against the same table the editor's picker uses.
+        let is_new_element = remap
+            .excluded_new_elements
+            .as_ref()
+            .is_some_and(|range| path_is_within_target_element(struct_path, target_path, range));
+        if is_new_element {
+            return;
+        }
+        // Unannotated fields sharing a declared target resolve alike, so that is
+        // worked out once per struct: resolution descends from the root once per
+        // ancestor, and this runs over the whole tag on every structural edit.
+        let mut declared: HashMap<String, Option<bool>> = HashMap::new();
+        for field in tag_struct.fields_all() {
+            if !is_index_field(&field) {
+                continue;
+            }
+            let definition = field.definition();
+            let declared_target = definition
+                .block_index_target()
+                .or_else(|| definition.block_flags_target());
+            let is_target = || {
+                targets
+                    .resolve_field(root, tag_struct, struct_path, field)
+                    .map(|target| path_without_field_ordinals(&target.path) == target_path)
+            };
+            let declared_state = match declared_target {
+                Some(target) if !targets.is_annotated(tag_struct, field) => {
                     *declared.entry(target.name().to_owned()).or_insert_with(is_target)
                 }
                 _ => is_target(),
+            };
+            if declared_state == Some(true)
+                && let Some(value) = field.value()
+                && let Some(new) = remapped_value(&value, remap)
+            {
+                edits.push(BlockIndexEdit {
+                    path: field_segment(struct_path, &field),
+                    value: new,
+                });
             }
-        };
-        if declared_state == Some(true)
-            && let Some(value) = field.value()
-            && let Some(new) = remapped_value(&value, remap)
-        {
-            edits.push(BlockIndexEdit {
-                path: field_segment(struct_path, &field),
-                value: new,
-            });
         }
+    });
+}
 
-        if let Some(block) = field.as_block() {
-            let field_path = field_segment(struct_path, &field);
-            for (index, element) in block.iter().enumerate() {
-                collect_block_index_edits(
-                    &element,
-                    &format!("{field_path}[{index}]"),
-                    root,
-                    target_path,
-                    remap,
-                    edits,
-                    targets,
-                );
+/// Set every block index in `tag` that names an element past the end of its
+/// target block to NONE, as a converter must after cutting a block to the
+/// target's maximum: the indices into the cut elements would otherwise be
+/// written dangling. Targets resolve through `targets`, custom indices
+/// included. Returns each rewritten field's path and the block it pointed
+/// into. Block flags are left alone: a bit past the end names no element and
+/// reads as unset.
+pub fn clear_block_indices_past_the_end(tag: &mut TagFile, targets: &IndexTargets) -> Result<Vec<(String, String)>, String> {
+    let root = tag.root();
+    let mut cleared = Vec::new();
+    for_each_struct(root, "", &mut |tag_struct, struct_path| {
+        for field in tag_struct.fields_all() {
+            if !is_index_field(&field) {
+                continue;
             }
-        } else if let Some(array) = field.as_array() {
-            let field_path = field_segment(struct_path, &field);
-            for (index, element) in array.iter().enumerate() {
-                collect_block_index_edits(
-                    &element,
-                    &format!("{field_path}[{index}]"),
-                    root,
-                    target_path,
-                    remap,
-                    edits,
-                    targets,
-                );
+            let Some(value) = field.value() else { continue };
+            let Some(index) = value.block_index().and_then(|index| usize::try_from(index).ok()) else { continue };
+            let Some(target) = targets.resolve_field(root, tag_struct, struct_path, field) else { continue };
+            if index >= target.len
+                && let Some(none) = remapped_value(&value, &BlockElementRemap::removed_all(index + 1))
+            {
+                cleared.push((BlockIndexEdit { path: field_segment(struct_path, &field), value: none }, target.path));
             }
-        } else if let Some(nested) = field.as_struct() {
-            let field_path = field_segment(struct_path, &field);
-            collect_block_index_edits(&nested, &field_path, root, target_path, remap, edits, targets);
         }
+    });
+    let mut root = tag.root_mut();
+    let mut paths = Vec::with_capacity(cleared.len());
+    for (edit, target) in cleared {
+        let mut field = root
+            .field_path_mut(&edit.path)
+            .ok_or_else(|| format!("{} no longer resolves", edit.path))?;
+        field
+            .set(edit.value)
+            .map_err(|error| format!("could not rewrite {}: {error:?}", edit.path))?;
+        paths.push((edit.path, target));
     }
+    Ok(paths)
 }
 
 /// `value` with its element number (or flags) moved through `remap`, in the
@@ -395,6 +434,34 @@ mod tests {
         assert!(BlockElementRemap::reordered(&[2, 0, 1]).is_some());
         assert!(BlockElementRemap::reordered(&[0, 0, 1]).is_none());
         assert!(BlockElementRemap::reordered(&[0, 3, 1]).is_none());
+    }
+
+    /// An index past its block's end becomes NONE and is listed; one in range
+    /// and one already NONE are left alone.
+    #[test]
+    fn an_index_past_the_end_of_its_block_is_cleared_and_listed() {
+        let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut("nodes").unwrap();
+            let mut nodes = field.as_block_mut().unwrap();
+            nodes.resize(2);
+        }
+        let set = |tag: &mut TagFile, path: &str, value: i16| {
+            let mut root = tag.root_mut();
+            root.field_path_mut(path).unwrap().set(TagFieldData::ShortBlockIndex(value)).unwrap();
+        };
+        set(&mut tag, "nodes[0]/parent node", 5);
+        set(&mut tag, "nodes[1]/parent node", 0);
+        set(&mut tag, "nodes[1]/first child node", -1);
+        let cleared = clear_block_indices_past_the_end(&mut tag, &IndexTargets::default()).unwrap();
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(path_without_field_ordinals(&cleared[0].0), "nodes[0]/parent node");
+        assert_eq!(path_without_field_ordinals(&cleared[0].1), "nodes");
+        let read = |path: &str| tag.root().field_path(path).and_then(|field| field.value()).and_then(|value| value.block_index());
+        assert_eq!(read("nodes[0]/parent node"), Some(-1));
+        assert_eq!(read("nodes[1]/parent node"), Some(0));
+        assert_eq!(read("nodes[1]/first child node"), Some(-1));
     }
 
     #[test]

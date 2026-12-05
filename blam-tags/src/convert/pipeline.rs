@@ -106,6 +106,16 @@ pub(super) const PASSES: &[Pass] = &[
             Ok(())
         },
     },
+    // After the walk has cut every block to the target's maximum.
+    Pass {
+        name: "clear_indices_past_truncated_blocks",
+        stage: Stage::Rewrite,
+        applies: always,
+        run: |cx| {
+            clear_indices_past_truncated_blocks(cx.target, cx.context);
+            Ok(())
+        },
+    },
     Pass {
         name: "restore_render_method_option_slots",
         stage: Stage::Rewrite,
@@ -244,6 +254,39 @@ pub(super) fn run_passes(gate: PassGate, cx: &mut PassCx<'_, '_>) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// Set to NONE every block index left pointing past the end of its block once
+/// the walk cut a source block to the target's maximum, and report each one.
+/// The walk copies an index's number as it is, so an index into a cut element
+/// would otherwise be written dangling, which the target's own post-processing
+/// asserts on. Only runs when something was truncated; a conversion into
+/// Campaign Evolved is left as it was.
+fn clear_indices_past_truncated_blocks(target: &mut TagFile, context: &mut ConversionContext<'_>) {
+    if context.report.truncated() == 0 || context.target_game == CAMPAIGN_EVOLVED_GAME {
+        return;
+    }
+    let game_dir = context.definitions_root.join(context.target_game);
+    let cleared = crate::index_targets::IndexTargets::load(&game_dir)
+        .and_then(|targets| crate::block_remap::clear_block_indices_past_the_end(target, &targets));
+    match cleared {
+        Ok(cleared) => {
+            for (path, block) in cleared {
+                context.report.issues.push(ConversionIssue {
+                    kind: ConversionIssueKind::Warning,
+                    path,
+                    message: format!(
+                        "Pointed past the end of {block}, which was cut to the target's limit; set to NONE"
+                    ),
+                });
+            }
+        }
+        Err(error) => context.report.issues.push(ConversionIssue {
+            kind: ConversionIssueKind::Warning,
+            path: "block indices".to_owned(),
+            message: format!("Indices into truncated blocks were not checked: {error}"),
+        }),
+    }
 }
 
 /// Rebuild the target's dependency list from the references it holds now.
