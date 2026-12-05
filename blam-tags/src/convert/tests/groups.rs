@@ -19,7 +19,7 @@ fn compute_shader_group_fourcc_remaps_for_reach() {
 fn missing_target_group_is_rejected() {
     let root = locate_definitions_root();
     let source = TagFile::new(root.join("halo3_mcc/gui_button_key_definition.json")).unwrap();
-    let error = analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &root, None)
+    let error = analyze_with_kit(&source, "halo3_mcc", "haloreach_mcc", &root, None)
         .err()
         .expect("group should be absent");
     assert!(error.contains("has no gui_button_key_definition tag group"));
@@ -231,7 +231,7 @@ fn repeated_field_names_pair_in_order() {
         group_tag,
     )
     .unwrap();
-    let draft = analyze_conversion(
+    let draft = analyze_with_kit(
         &source,
         "haloce_mcc",
         "halo2_mcc",

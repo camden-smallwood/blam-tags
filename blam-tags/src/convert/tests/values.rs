@@ -799,7 +799,7 @@ fn a_real_odst_grenade_angle_arrives_in_reach_as_degrees() {
         return;
     };
 
-    let draft = analyze_conversion(
+    let draft = analyze_with_kit(
         &source,
         "halo3odst_mcc",
         "haloreach_mcc",

@@ -111,7 +111,7 @@ fn a_reach_animation_graph_converts_into_campaign_evolved() {
     )
     .expect("build a Reach animation graph from its schema");
 
-    let draft = analyze_conversion(
+    let draft = analyze_with_kit(
         &source,
         "haloreach_mcc",
         CAMPAIGN_EVOLVED_GAME,
@@ -207,7 +207,7 @@ fn a_halo2_bitmaps_pixels_arrive_in_halo3() {
         // walks 97k files and costs two minutes, and the payload carry does not
         // depend on the template. The template path is exercised by the
         // adjacent-pair sweep.
-        let draft = match analyze_conversion(
+        let draft = match analyze_with_kit(
             &source,
             "halo2_mcc",
             "halo3_mcc",
@@ -386,7 +386,7 @@ fn a_halo1_bitmaps_color_plate_arrives_in_halo2() {
         if plate.is_some() && with_plate >= 5 || plate.is_none() && without_plate >= 5 {
             continue;
         }
-        let draft = match analyze_conversion(
+        let draft = match analyze_with_kit(
             &source,
             "haloce_mcc",
             "halo2_mcc",
@@ -505,7 +505,7 @@ fn a_halo1_bitmaps_pixels_arrive_in_halo2() {
         if pixels.len() < 64 || entries < 2 {
             continue;
         }
-        let draft = match analyze_conversion(
+        let draft = match analyze_with_kit(
             &source,
             "haloce_mcc",
             "halo2_mcc",
@@ -586,7 +586,7 @@ fn a_real_hrek_animation_graph_carries_its_payload_into_campaign_evolved() {
         "this fixture must actually carry a payload, or the assertions below \
          are 0 == 0 and prove nothing",
     );
-    let draft = analyze_conversion(
+    let draft = analyze_with_kit(
         &source,
         "haloreach_mcc",
         CAMPAIGN_EVOLVED_GAME,
@@ -646,7 +646,7 @@ fn real_h3_animation_payload_is_rejected_instead_of_written_incomplete() {
     }
     let definitions = locate_definitions_root();
     let source = TagFile::read(source_path).unwrap();
-    let error = analyze_conversion(
+    let error = analyze_with_kit(
         &source,
         "halo3_mcc",
         "haloreach_mcc",

@@ -26,7 +26,7 @@ fn a_flat_halo_2_vehicles_flags_stay_out_of_its_physics_block() {
         assert!(value.set_flag_bit(0, true), "flags is a flags field");
         flags.set(value).expect("set flags");
     }
-    let draft = analyze_conversion(&source, "halo2_mcc", "halo3_mcc", &definitions, None)
+    let draft = analyze_with_kit(&source, "halo2_mcc", "halo3_mcc", &definitions, None)
         .expect("a Halo 2 vehicle converts to Halo 3");
     let stray: Vec<_> = draft
         .report
@@ -83,7 +83,7 @@ fn halo3_melee_hit_references_map_to_unique_reach_block_entries() {
     }
 
     let draft =
-        analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
+        analyze_with_kit(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
     let melee_block = draft
         .tag
         .root()
@@ -127,7 +127,7 @@ fn halo3_effect_looping_sound_maps_into_reach_block() {
     }
 
     let draft =
-        analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
+        analyze_with_kit(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
     let looping = field_by_key(draft.tag.root(), "looping sounds")
         .and_then(|field| field.as_block())
         .unwrap();
@@ -165,7 +165,7 @@ fn halo3_lens_flare_occlusion_enum_maps_to_reach_scale() {
         .unwrap();
 
     let draft =
-        analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
+        analyze_with_kit(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
     assert!(matches!(
         field_by_key(draft.tag.root(), "occlusion inner radius scale")
             .and_then(|field| field.value()),
@@ -213,7 +213,7 @@ fn a_real_halo2_vehicles_speed_reaches_halo3s_physics_block() {
         if speed == 0.0 {
             continue;
         }
-        let Ok(draft) = analyze_conversion(
+        let Ok(draft) = analyze_with_kit(
             &source,
             "halo2_mcc",
             "halo3_mcc",

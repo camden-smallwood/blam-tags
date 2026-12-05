@@ -1,4 +1,4 @@
-use super::kit_tags;
+use super::{analyze_with_kit, kit_tags};
 use crate::convert::*;
 
 /// A converted particle must carry the format version the kit writes.
@@ -28,7 +28,7 @@ fn a_particle_converted_into_reach_keeps_an_initialised_version() {
         return;
     };
     let source = TagFile::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let draft = analyze_conversion(
+    let draft = analyze_with_kit(
         &source,
         "halo3_mcc",
         "haloreach_mcc",
@@ -144,7 +144,7 @@ fn a_halo_2_bitmap_or_shader_is_refused_rather_than_written_unusable() {
             continue;
         };
         for target in targets {
-            let error = analyze_conversion(
+            let error = analyze_with_kit(
                 &source,
                 "halo2_mcc",
                 target,
@@ -201,7 +201,7 @@ fn an_h2_attachment_contrail_is_reported_rather_than_written_where_halo_3_refuse
         if expected.0 != crate::parse_group_tag("cont").unwrap() {
             continue;
         }
-        let draft = analyze_conversion(
+        let draft = analyze_with_kit(
             &source,
             "halo2_mcc",
             "halo3_mcc",

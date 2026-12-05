@@ -1068,7 +1068,7 @@ fn every_reach_shader_family_group_converts_into_a_halo4_material() {
         if parameters == 0 {
             continue;
         }
-        let draft = match analyze_conversion(
+        let draft = match analyze_with_kit(
             &source,
             "haloreach_mcc",
             "halo4_mcc",

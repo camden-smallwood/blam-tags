@@ -144,7 +144,7 @@ fn a_byte_order_upgrade_is_not_refused_by_the_routed_entry_point() {
     let definitions = locate_definitions_root();
     let mut source = TagFile::new(definitions.join("halo3_mcc/weapon.json")).unwrap();
     source.endian = Endian::Be;
-    let direct = analyze_conversion(&source, "halo3_mcc", "halo3_mcc", &definitions, None);
+    let direct = analyze_with_kit(&source, "halo3_mcc", "halo3_mcc", &definitions, None);
     let routed = analyze_routed(&source, "halo3_mcc", "halo3_mcc", &definitions, &(), &ConversionOptions::default());
     if let Err(error) = &routed {
         assert_ne!(error, &unsupported_pair_message("halo3_mcc", "halo3_mcc"));

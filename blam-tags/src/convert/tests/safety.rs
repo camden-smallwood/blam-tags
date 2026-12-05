@@ -227,7 +227,7 @@ fn runtime_sensitive_groups_fail_instead_of_dropping_authored_fields() {
         .set(TagFieldData::Real(0.75))
         .unwrap();
 
-    let error = analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None)
+    let error = analyze_with_kit(&source, "halo3_mcc", "haloreach_mcc", &definitions, None)
         .err()
         .unwrap();
     assert!(error.contains("light conversion would lose 1 meaningful"));

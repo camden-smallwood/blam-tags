@@ -61,7 +61,7 @@ fn reach_animation_entries_default_unmapped_shared_reference_to_none() {
     );
 
     let draft =
-        analyze_conversion(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
+        analyze_with_kit(&source, "halo3_mcc", "haloreach_mcc", &definitions, None).unwrap();
     let target_definitions = struct_at_path(draft.tag.root(), "definitions").unwrap();
     let target_animations = target_definitions
         .fields()
@@ -172,7 +172,7 @@ fn particle_downport_rejects_unmatched_material_reference() {
         }))
         .unwrap();
 
-    let draft = analyze_conversion(
+    let draft = analyze_with_kit(
         &source,
         "halo4_mcc",
         "halo3_mcc",
