@@ -10,7 +10,7 @@
 //! Two consequences follow. First, a field's value crosses as the most
 //! natural Python type — `float`, `int`, `str`, `bytes`, a tuple — rather
 //! than as a tagged wrapper object. Second, writes never *choose* a variant:
-//! [`apply`] reads the field's current [`TagFieldData`] to learn its shape
+//! [`apply_with_enum_names`] reads the field's current [`TagFieldData`] to learn its shape
 //! and substitutes only the payload, so a Python value can never change a
 //! field's on-disk type.
 //!
@@ -128,13 +128,10 @@ pub fn to_py(py: Python<'_>, data: &TagFieldData) -> PyResult<Py<PyAny>> {
     }
 }
 
-/// Substitute a Python value into an existing [`TagFieldData`], preserving
-/// its variant.
-///
-/// The variant is never chosen from the Python value — it comes from what is
+/// Assign `value` into `data`, preserving the field's on-disk variant. The
+/// variant is never chosen from the Python value — it comes from what is
 /// already stored — so writing can change a field's contents but never its
 /// type.
-/// Assign `value` into `data`, preserving the field's on-disk variant.
 ///
 /// `enum_names` is the schema's full option list for an enum field, letting a
 /// name be resolved to its index even when the stored value differs; pass
@@ -260,7 +257,7 @@ fn set_enum<T>(
     enum_names: Option<&[String]>,
 ) -> PyResult<()>
 where
-    T: for<'a, 'p> FromPyObject<'a, 'p>,
+    T: for<'a, 'p> FromPyObject<'a, 'p> + TryFrom<i64>,
 {
     if let Ok(raw) = value.extract::<T>() {
         *slot = raw;
@@ -288,11 +285,8 @@ where
             blam_tags::field_name::NameTier::LOOKUP,
         );
         if let Some((idx, _)) = found {
-            // `into_pyobject` for an integer is infallible. The generic slot's
-            // `FromPyObject::Error` isn't known to convert to `PyErr`, so map a
-            // width overflow explicitly rather than using `?`.
-            let obj = (idx as i64).into_pyobject(value.py()).unwrap();
-            match obj.extract::<T>() {
+            // A width overflow is reported rather than wrapped.
+            match T::try_from(idx as i64) {
                 Ok(v) => {
                     *slot = v;
                     return Ok(());
