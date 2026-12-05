@@ -193,14 +193,15 @@ pub struct AnimationGroup<'a> {
     pub index: usize,
     /// Resolved `name` string-id.
     pub name: Option<String>,
-    /// `animation type` enum name (`base`, `overlay`, `replacement`, and
-    /// on Reach onward `none`, which is read as base). World-relative
-    /// animations are base ones with [`Self::world_relative`] set.
-    pub animation_type: Option<String>,
-    /// `frame info type` enum name from `animations[i]`. The matching
-    /// resource group_member's `movement_data_type` should agree;
-    /// disagreement is surfaced via [`Self::movement_type_mismatch`].
-    pub frame_info_type: Option<String>,
+    /// `animation type` (`base`, `overlay`, `replacement`, and on Reach
+    /// onward `none`, which is kept as [`OptionName::Other`] and read as
+    /// base by [`Self::kind`]). World-relative animations are base ones
+    /// with [`Self::world_relative`] set.
+    pub animation_type: Option<OptionName<AnimationType>>,
+    /// `frame info type` from `animations[i]`. The matching resource
+    /// group_member's `movement_data_type` should agree; disagreement is
+    /// surfaced via [`Self::movement_type_mismatch`].
+    pub frame_info_type: Option<OptionName<MovementKind>>,
     /// Engine-recorded `frame count` (from `animations[i]`).
     pub frame_count: i16,
     /// `loop frame index`: the frame a looping animation continues from
@@ -227,8 +228,8 @@ pub struct AnimationGroup<'a> {
     /// in the screen, not the playback length). Falls back to
     /// `frame_count` when the group_member isn't resolved.
     pub codec_frame_count: Option<i16>,
-    /// `movement_data_type` enum name from the matching group_member.
-    pub movement_type: Option<String>,
+    /// `movement_data_type` from the matching group_member.
+    pub movement_type: Option<OptionName<MovementKind>>,
     /// `data sizes` struct from the matching group_member.
     pub data_sizes: Option<PackedDataSizes>,
     /// First byte of the `animation_data` blob — the codec enum value
@@ -291,6 +292,7 @@ impl<'a> AnimationGroup<'a> {
         node_count: i8,
         movement_type: Option<String>,
     ) -> Self {
+        let movement_type = movement_type.map(OptionName::parse);
         Self {
             index: 0,
             name: None,
@@ -375,16 +377,23 @@ impl<'a> AnimationGroup<'a> {
     /// The `animation type`, resolved by option name. An absent or
     /// unrecognized name (Reach's `none` among them) is a base animation.
     pub fn kind(&self) -> AnimationType {
-        self.animation_type.as_deref().map(AnimationType::from_schema_name).unwrap_or_default()
+        self.animation_type.as_ref().and_then(OptionName::known).unwrap_or_default()
+    }
+
+    /// The `frame info type` alone, resolved by option name; an absent or
+    /// unrecognized name is [`MovementKind::None`]. This is what picks the
+    /// JMA-family extension ([`JmaKind::from_kinds`]).
+    pub fn frame_info_kind(&self) -> MovementKind {
+        self.frame_info_type.as_ref().and_then(OptionName::known).unwrap_or_default()
     }
 
     /// The root-movement kind the codec decodes: the group_member's
     /// `movement_data_type`, else the animation's `frame info type`.
     pub fn movement_kind(&self) -> MovementKind {
         self.movement_type
-            .as_deref()
-            .or(self.frame_info_type.as_deref())
-            .map(MovementKind::from_schema_name)
+            .as_ref()
+            .or(self.frame_info_type.as_ref())
+            .and_then(OptionName::known)
             .unwrap_or_default()
     }
 
@@ -511,8 +520,9 @@ impl<'a> Animation<'a> {
             // Older layouts (e.g. mongoose, version ~4601) call this
             // field `type`; newer ones name it `animation type`.
             let animation_type = metadata.read_enum_name("animation type")
-                .or_else(|| metadata.read_enum_name("type"));
-            let frame_info_type = metadata.read_enum_name("frame info type");
+                .or_else(|| metadata.read_enum_name("type"))
+                .map(OptionName::parse);
+            let frame_info_type = metadata.read_enum_name("frame info type").map(OptionName::parse);
             let frame_count = metadata.read_int_any("frame count").unwrap_or(0) as i16;
             let loop_frame_index = metadata
                 .read_int_any("loop frame index")
@@ -697,7 +707,7 @@ impl<'a> Animation<'a> {
             let Some(base_group) = self.get(idx) else { continue };
             // Only base/none-type animations are valid composition bases
             // (Foundry's `_resolved_base_candidates` filter).
-            if matches!(base_group.animation_type.as_deref(), Some("overlay") | Some("replacement")) {
+            if matches!(base_group.kind(), AnimationType::Overlay | AnimationType::Replacement) {
                 continue;
             }
             let Ok(base_clip) = base_group.decode() else { continue };
@@ -710,7 +720,8 @@ impl<'a> Animation<'a> {
 }
 
 /// A resource member's frame count, codec, name, packed sizes, flags and blob.
-type ResolvedMember<'a> = (Option<i32>, Option<i16>, Option<String>, Option<PackedDataSizes>, Option<u8>, &'a [u8]);
+type ResolvedMember<'a> =
+    (Option<i32>, Option<i16>, Option<OptionName<MovementKind>>, Option<PackedDataSizes>, Option<u8>, &'a [u8]);
 
 fn resolve_member<'a>(
     table: &[Option<Vec<TagStruct<'a>>>],
@@ -729,7 +740,7 @@ fn resolve_member<'a>(
 
     let checksum = member.read_int_any("animation_checksum").map(|v| v as i32);
     let codec_frame_count = member.read_int_any("frame count").map(|v| v as i16);
-    let movement_type = member.read_enum_name("movement_data_type");
+    let movement_type = member.read_enum_name("movement_data_type").map(OptionName::parse);
     let data_sizes = read_packed_data_sizes(member);
     let blob = member.field("animation_data").and_then(|f| f.as_data()).unwrap_or(&[]);
     let codec_byte = blob.first().copied();
@@ -1094,6 +1105,58 @@ pub struct MovementData {
     pub frames: Vec<MovementFrame>,
 }
 
+/// An enum an [`OptionName`] can resolve: each value's schema option name,
+/// and the value a name spells.
+pub trait SchemaOption: Copy + Sized {
+    /// The value whose schema option name is exactly `name`, if any.
+    fn from_option_name(name: &str) -> Option<Self>;
+    /// The schema option name.
+    fn option_name(self) -> &'static str;
+}
+
+/// An enum field read by option name: the typed value when the name is one
+/// [`K`](SchemaOption) knows, otherwise the name as the tag spelled it.
+///
+/// A name is [`Known`](Self::Known) only when it is exactly the value's
+/// [`option_name`](SchemaOption::option_name), so [`name`](Self::name) always
+/// gives back what the tag held: a listing or a JSON dump prints the same
+/// text it did when these fields were strings, an option a later game adds
+/// (Reach's `none` animation type) is kept rather than folded into a
+/// default, and two readings compare equal exactly when their names do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionName<K> {
+    /// A name `K` resolves.
+    Known(K),
+    /// A name `K` does not know, kept as read.
+    Other(String),
+}
+
+impl<K: SchemaOption> OptionName<K> {
+    /// Resolve a schema option name, keeping it when `K` does not know it.
+    pub fn parse(name: String) -> Self {
+        match K::from_option_name(&name) {
+            Some(known) => Self::Known(known),
+            None => Self::Other(name),
+        }
+    }
+
+    /// The option name, as the tag spelled it.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Known(known) => known.option_name(),
+            Self::Other(name) => name,
+        }
+    }
+
+    /// The typed value, or `None` for a name `K` does not know.
+    pub fn known(&self) -> Option<K> {
+        match self {
+            Self::Known(known) => Some(*known),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 /// An animation's `animation type`, resolved by option name: `base`,
 /// `overlay` or `replacement`. Reach onward adds `none`, which the game and
 /// tool treat as base, so it (and any name this does not know) reads as
@@ -1124,6 +1187,16 @@ impl AnimationType {
             Self::Overlay => "overlay",
             Self::Replacement => "replacement",
         }
+    }
+}
+
+impl SchemaOption for AnimationType {
+    fn from_option_name(name: &str) -> Option<Self> {
+        [Self::Base, Self::Overlay, Self::Replacement].into_iter().find(|kind| kind.schema_name() == name)
+    }
+
+    fn option_name(self) -> &'static str {
+        self.schema_name()
     }
 }
 
@@ -1177,6 +1250,30 @@ impl MovementKind {
             "x,y,z - absolute" => Self::XyzAbsolute,
             _ => Self::None,
         }
+    }
+
+    /// The `frame_info_type_enum` schema option name.
+    pub fn schema_name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::DxDy => "dx,dy",
+            Self::DxDyDyaw => "dx,dy,dyaw",
+            Self::DxDyDzDyaw => "dx,dy,dz,dyaw",
+            Self::DxDyDzDangleAxis => "dx,dy,dz,dangle-axis",
+            Self::XyzAbsolute => "x,y,z - absolute",
+        }
+    }
+}
+
+impl SchemaOption for MovementKind {
+    fn from_option_name(name: &str) -> Option<Self> {
+        [Self::None, Self::DxDy, Self::DxDyDyaw, Self::DxDyDzDyaw, Self::DxDyDzDangleAxis, Self::XyzAbsolute]
+            .into_iter()
+            .find(|kind| kind.schema_name() == name)
+    }
+
+    fn option_name(self) -> &'static str {
+        self.schema_name()
     }
 }
 
@@ -1275,5 +1372,30 @@ mod never_panics_on_data {
     #[test]
     fn nothing_in_this_module_panics_on_data() {
         crate::panic_scan::assert_module_never_panics("animation", 9);
+    }
+}
+
+#[cfg(test)]
+mod option_name_tests {
+    use super::{AnimationType, MovementKind, OptionName};
+
+    /// A known name resolves and an unknown one is kept, and either way the
+    /// name reads back exactly as the tag spelled it, which is what keeps the
+    /// shell's listings unchanged.
+    #[test]
+    fn an_option_name_reads_back_as_spelled() {
+        for name in ["base", "overlay", "replacement", "none", "Base", ""] {
+            let parsed = OptionName::<AnimationType>::parse(name.to_owned());
+            assert_eq!(parsed.name(), name);
+            assert_eq!(parsed.known().is_some(), ["base", "overlay", "replacement"].contains(&name), "{name:?}");
+        }
+        for name in ["none", "dx,dy", "dx,dy,dyaw", "dx,dy,dz,dyaw", "dx,dy,dz,dangle-axis", "x,y,z - absolute"] {
+            let parsed = OptionName::<MovementKind>::parse(name.to_owned());
+            assert_eq!(parsed.name(), name);
+            assert_eq!(parsed.known(), Some(MovementKind::from_schema_name(name)));
+        }
+        let unknown = OptionName::<MovementKind>::parse("dx,dy,dz".to_owned());
+        assert_eq!(unknown, OptionName::Other("dx,dy,dz".to_owned()));
+        assert_eq!(unknown.name(), "dx,dy,dz");
     }
 }

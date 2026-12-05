@@ -63,6 +63,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use blam_tags::animation::classic::{CeAnimation, CeAnimations};
+use blam_tags::animation::OptionName;
 use blam_tags::extract::animation::{
     additional_node_data_is_object_space, build_defaults, halo_bone_reorientation, jma_extension_for,
     anim_filename, ce_skeleton, display_name, resolve_animation_inputs, resolve_ce_animation_graph,
@@ -291,11 +292,7 @@ fn run_ce(
     // sanitize to one file fail loudly instead of overwriting each other.
     let mut destinations = Vec::with_capacity(groups.len());
     for group in &groups {
-        let kind = JmaKind::from_metadata(
-            group.animation_type.as_deref(),
-            group.frame_info_type.as_deref(),
-            group.world_relative,
-        );
+        let kind = JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative);
         let name = group.name.clone().unwrap_or_else(|| format!("anim_{}", group.index));
         let ext = match format { Format::Json => "json", Format::Jma => kind.extension() };
         let filename = anim_filename(group.name.as_deref(), group.index, ext);
@@ -318,8 +315,9 @@ fn run_ce(
         if matches!(format, Format::Json) {
             ensure_parent_dir(&dest)?;
             let json = serde_json::to_string_pretty(&json!({
-                "name": group.name, "type": group.animation_type,
-                "frame_info_type": group.frame_info_type, "frame_count": group.frame_count,
+                "name": group.name, "type": group.animation_type.as_ref().map(OptionName::name),
+                "frame_info_type": group.frame_info_type.as_ref().map(OptionName::name),
+                "frame_count": group.frame_count,
                 "node_count": group.node_count, "world_relative": group.world_relative,
             }))?;
             fs::write(&dest, json).with_context(|| format!("write {}", dest.display()))?;

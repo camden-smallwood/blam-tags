@@ -35,8 +35,8 @@ use crate::io::slice::{f32_at, i16_at, u16_at, u32_at};
 use crate::math::{RealPoint3d, RealQuaternion};
 
 use super::{
-    AnimatedStreamStatus, AnimationClip, AnimationTracks, BitArray, Codec, MovementData,
-    MovementFrame, MovementKind, NodeFlags,
+    AnimatedStreamStatus, AnimationClip, AnimationTracks, AnimationType, BitArray, Codec, MovementData,
+    MovementFrame, MovementKind, NodeFlags, OptionName,
 };
 
 /// Engine dequantization factor for the 16-bit rotation components, taken
@@ -51,10 +51,10 @@ pub struct CeAnimation<'a> {
     pub index: usize,
     pub name: Option<String>,
     /// `base` / `overlay` / `replacement`.
-    pub animation_type: Option<String>,
+    pub animation_type: Option<OptionName<AnimationType>>,
     /// Movement kind, in the comma form (`dx,dy`) the shared
     /// [`JmaKind`](super::JmaKind) / [`MovementKind`] expect.
-    pub frame_info_type: Option<String>,
+    pub frame_info_type: Option<OptionName<MovementKind>>,
     /// `flags / world relative` (bit 1) — selects JMW for base animations.
     pub world_relative: bool,
     pub frame_count: u16,
@@ -112,8 +112,8 @@ impl<'a> CeAnimations<'a> {
             animations.push(CeAnimation {
                 index: i,
                 name: e.read_string("name").or_else(|| e.read_string_id("name")),
-                animation_type: e.read_enum_name("type"),
-                frame_info_type: e.read_enum_name("frame info type"),
+                animation_type: e.read_enum_name("type").map(OptionName::parse),
+                frame_info_type: e.read_enum_name("frame info type").map(OptionName::parse),
                 world_relative: super::flag_set(&e, "flags", "world relative"),
                 frame_count: e.read_int_any("frame count").unwrap_or(0).max(0) as u16,
                 loop_frame_index: e.read_int_any("loop frame index").unwrap_or(0).max(0) as u16,
@@ -144,6 +144,17 @@ impl<'a> CeAnimations<'a> {
 }
 
 impl<'a> CeAnimation<'a> {
+    /// The `type`, resolved by option name; absent or unrecognized is base.
+    pub fn kind(&self) -> AnimationType {
+        self.animation_type.as_ref().and_then(OptionName::known).unwrap_or_default()
+    }
+
+    /// The `frame info type`, resolved by option name; absent or
+    /// unrecognized is [`MovementKind::None`].
+    pub fn frame_info_kind(&self) -> MovementKind {
+        self.frame_info_type.as_ref().and_then(OptionName::known).unwrap_or_default()
+    }
+
     /// Decode into the shared [`AnimationClip`]. Static-flagged components
     /// populate `static_tracks` (one frame); animated-flagged components
     /// populate `animated_tracks` (`frame_count` frames). Both are packed
@@ -321,8 +332,7 @@ impl<'a> CeAnimation<'a> {
     /// Per-frame root movement from the `frame info` blob (per-frame deltas,
     /// same local-space layout as gen3: dx,dy / dx,dy,dyaw / dx,dy,dz,dyaw).
     fn movement(&self) -> MovementData {
-        let kind = self.frame_info_type.as_deref()
-            .map(MovementKind::from_schema_name).unwrap_or(MovementKind::None);
+        let kind = self.frame_info_kind();
         let bpf = kind.bytes_per_frame();
         if bpf == 0 || self.frame_info.len() < bpf { return MovementData::default(); }
         let endian = self.endian;

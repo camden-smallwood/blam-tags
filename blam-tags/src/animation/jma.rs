@@ -94,7 +94,18 @@ impl JmaKind {
         frame_info_type: Option<&str>,
         world_relative: bool,
     ) -> Self {
-        match animation_type.map(AnimationType::from_schema_name).unwrap_or_default() {
+        Self::from_kinds(
+            animation_type.map(AnimationType::from_schema_name).unwrap_or_default(),
+            frame_info_type.map(MovementKind::from_schema_name).unwrap_or_default(),
+            world_relative,
+        )
+    }
+
+    /// [`from_metadata`](Self::from_metadata) over names already resolved:
+    /// an animation's [`kind`](super::AnimationGroup::kind) and
+    /// [`frame_info_kind`](super::AnimationGroup::frame_info_kind).
+    pub fn from_kinds(animation_type: AnimationType, frame_info_type: MovementKind, world_relative: bool) -> Self {
+        match animation_type {
             AnimationType::Overlay => return Self::Jmo,
             AnimationType::Replacement => return Self::Jmr,
             AnimationType::Base => {}
@@ -102,7 +113,7 @@ impl JmaKind {
         if world_relative {
             return Self::Jmw;
         }
-        match frame_info_type.map(MovementKind::from_schema_name).unwrap_or_default() {
+        match frame_info_type {
             MovementKind::DxDy => Self::Jma,
             MovementKind::DxDyDyaw => Self::Jmt,
             // dz-bearing movement (incl. angle-axis and absolute) → JMZ

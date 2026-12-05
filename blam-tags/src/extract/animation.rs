@@ -202,11 +202,7 @@ fn ce_animations_to_dir(
     let mut seen: HashMap<PathBuf, ()> = HashMap::new();
 
     for group in animations.iter() {
-        let kind = JmaKind::from_metadata(
-            group.animation_type.as_deref(),
-            group.frame_info_type.as_deref(),
-            group.world_relative,
-        );
+        let kind = JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative);
         let name = group
             .name
             .clone()
@@ -626,11 +622,7 @@ pub fn additional_node_data_is_object_space(animation: &Animation<'_>) -> bool {
 
 /// Pick the JMA-family kind for a gen3 animation group from its metadata.
 pub fn jma_kind_for(group: &AnimationGroup<'_>) -> JmaKind {
-    JmaKind::from_metadata(
-        group.animation_type.as_deref(),
-        group.frame_info_type.as_deref(),
-        group.world_relative,
-    )
+    JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative)
 }
 
 /// The file extension to write a gen3 animation group under: its
@@ -726,11 +718,7 @@ pub fn write_ce_group_jma(
     dest: &Path,
     version: u16,
 ) -> Result<(), ExtractError> {
-    let kind = JmaKind::from_metadata(
-        group.animation_type.as_deref(),
-        group.frame_info_type.as_deref(),
-        group.world_relative,
-    );
+    let kind = JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative);
     // CE has no per-graph base resolution; overlays/replacements compose
     // onto the skeleton rest pose (aim/look overlays are the common case).
     let (mut pose, mut leading) = match kind {
