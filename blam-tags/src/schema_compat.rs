@@ -762,6 +762,18 @@ pub enum TypeEquivalence {
     SameStringId,
 }
 
+impl TypeEquivalence {
+    /// A stable name for the equivalence, for output kept as data (reports,
+    /// databases). It does not follow a rename of the variant.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TypeEquivalence::SameWidthInteger => "SameWidthInteger",
+            TypeEquivalence::SameWidthReal => "SameWidthReal",
+            TypeEquivalence::SameStringId => "SameStringId",
+        }
+    }
+}
+
 impl FieldVerdict {
     /// How much this verdict costs.
     pub fn severity(&self) -> CompatSeverity {

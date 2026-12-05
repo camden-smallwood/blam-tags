@@ -1464,6 +1464,18 @@ pub enum TagResourceKind {
     Xsync,
 }
 
+impl TagResourceKind {
+    /// A stable lowercase name for the kind: `"null"`, `"exploded"` or
+    /// `"xsync"`, for output kept as data (bindings, reports).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TagResourceKind::Null => "null",
+            TagResourceKind::Exploded => "exploded",
+            TagResourceKind::Xsync => "xsync",
+        }
+    }
+}
+
 /// Enum or flags option set, as surfaced to the CLI `options`
 /// command and to "did you mean?" value parsing.
 pub enum TagOptions<'a> {

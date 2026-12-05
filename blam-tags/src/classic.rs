@@ -71,6 +71,18 @@ pub enum ClassicEngine {
 }
 
 impl ClassicEngine {
+    /// A stable name for the engine, for output kept as data (bindings,
+    /// reports). It does not follow a rename of the variant.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ClassicEngine::HaloCe => "HaloCe",
+            ClassicEngine::Halo2V1 => "Halo2V1",
+            ClassicEngine::Halo2V2 => "Halo2V2",
+            ClassicEngine::Halo2V3 => "Halo2V3",
+            ClassicEngine::Halo2V4 => "Halo2V4",
+        }
+    }
+
     /// Numeric body fields (ints/floats/counts/lengths) byte order.
     /// **CE is big-endian** (MCC's CE tag set is the CEA / Xbox-360
     /// PowerPC-derived form — HABT reads H1 with `file_endian=">"`).
