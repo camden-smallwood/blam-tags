@@ -683,7 +683,12 @@ impl ElementLabels {
         upgraded: Option<&str>,
     ) -> Option<String> {
         let (field, holder) = match upgraded {
-            Some(current) => self.find_field_named(element, &self.markers_by_name.get(current)?.first()?.clean_name)?,
+            // A struct whose `^` sits in an inline struct records no marker
+            // of its own; walk its inline structs as the normal path does.
+            Some(current) => match self.markers_by_name.get(current).and_then(|markers| markers.first()) {
+                Some(marker) => self.find_field_named(element, &marker.clean_name)?,
+                None => self.find_marked_field(element)?,
+            },
             None => self.find_marked_field(element)?,
         };
         let mut chain = ancestors.to_vec();
