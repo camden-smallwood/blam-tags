@@ -150,7 +150,7 @@ fn resolve_path(
         // No outer: this is a root, i.e. the `/Script/Module` package itself.
         return Some(name);
     };
-    let outer_entry = &entries[*outer];
+    let outer_entry = entries.get(*outer)?;
     let parent = resolve_path(outer_entry, entries, by_index, names, depth.enter("script object outer").ok()?)?;
     // `UObjectBaseUtility::GetPathName`: `:` only when the outer is not a
     // package but the outer's outer is, so a package's children and anything
@@ -161,7 +161,8 @@ fn resolve_path(
         '.'
     } else if by_index
         .get(&outer_entry.outer_index.raw_index())
-        .is_some_and(|&grand| is_package(&entries[grand]))
+        .and_then(|&grand| entries.get(grand))
+        .is_some_and(is_package)
     {
         ':'
     } else {

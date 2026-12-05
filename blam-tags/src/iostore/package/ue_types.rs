@@ -207,7 +207,13 @@ impl FPackageObjectIndex {
         self.type_and_id & Self::INDEX_MASK
     }
     pub fn kind(self) -> FPackageObjectIndexType {
-        FPackageObjectIndexType::from_repr((self.type_and_id >> Self::TYPE_SHIFT) as usize).unwrap()
+        // The type is the top two bits, and all four values name a variant.
+        match self.type_and_id >> Self::TYPE_SHIFT {
+            0 => FPackageObjectIndexType::Export,
+            1 => FPackageObjectIndexType::ScriptImport,
+            2 => FPackageObjectIndexType::PackageImport,
+            _ => FPackageObjectIndexType::Null,
+        }
     }
     pub fn value(self) -> Option<u64> {
         (self.kind() != FPackageObjectIndexType::Null).then_some(self.type_and_id)
@@ -265,9 +271,9 @@ impl Writeable for FPackageObjectIndex {
 impl std::fmt::Debug for FPackageObjectIndex {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self.kind() {
-            FPackageObjectIndexType::Export => write!(f, "FPackageObjectIndex::Export({:X?})", self.export().unwrap()),
+            FPackageObjectIndexType::Export => write!(f, "FPackageObjectIndex::Export({:X?})", self.type_and_id as u32),
             FPackageObjectIndexType::ScriptImport => write!(f, "FPackageObjectIndex::ScriptImport({:X?})", self.raw_index()),
-            FPackageObjectIndexType::PackageImport => write!(f, "FPackageObjectIndex::PackageImport({:X?})", self.package_import().unwrap()),
+            FPackageObjectIndexType::PackageImport => write!(f, "FPackageObjectIndex::PackageImport({:X?})", self.package_import().unwrap_or_default()),
             FPackageObjectIndexType::Null => write!(f, "FPackageObjectIndex::Null"),
         }
     }

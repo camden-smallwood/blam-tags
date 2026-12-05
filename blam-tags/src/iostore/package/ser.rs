@@ -286,14 +286,14 @@ pub fn read_string_data<S: Read>(len: i32, stream: &mut S) -> Result<String> {
             bail!("FString length {len} has no UTF-16 character count");
         };
         let chars = read_array(count as usize, stream, |r| Ok(r.read_u16::<LE>()?))?;
-        let length = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
+        let text = chars.split(|&c| c == 0).next().unwrap_or_default();
         // Lossy, not `unwrap`: a corrupt package is an error to report, not a
         // reason to unwind out of a parser.
-        Ok(String::from_utf16_lossy(&chars[..length]))
+        Ok(String::from_utf16_lossy(text))
     } else {
         let chars = read_exact_bounded(stream, len as usize)?;
-        let length = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
-        Ok(String::from_utf8_lossy(&chars[..length]).into_owned())
+        let text = chars.split(|&c| c == 0).next().unwrap_or_default();
+        Ok(String::from_utf8_lossy(text).into_owned())
     }
 }
 
