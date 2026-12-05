@@ -1574,6 +1574,22 @@ fn section_count<T>(start: i32, end: i32, what: &str) -> Result<usize> {
 mod tests {
     use super::*;
 
+    /// The named flags are ObjectMacros.h's bits, each named once, and only a
+    /// class default object or an archetype is a template.
+    #[test]
+    fn object_flags_name_their_unreal_bits_and_only_cdos_and_archetypes_are_templates() {
+        let named: Vec<u32> = EObjectFlags::NAMED.iter().map(|(flag, _)| flag.bits()).collect();
+        assert_eq!(named, [0x1, 0x2, 0x8, 0x10, 0x20]);
+        assert_eq!(named.iter().fold(0, |all, bit| all | bit), named.iter().sum::<u32>());
+        let wrapper = EObjectFlags::PUBLIC | EObjectFlags::STANDALONE | EObjectFlags::TRANSACTIONAL;
+        assert_eq!(wrapper.bits(), 0xb);
+        assert!(wrapper.contains(EObjectFlags::STANDALONE));
+        assert!(!wrapper.contains(EObjectFlags::PUBLIC | EObjectFlags::CLASS_DEFAULT_OBJECT));
+        assert!(!wrapper.is_template());
+        assert!(EObjectFlags(0x10).is_template());
+        assert!(EObjectFlags(0x20 | 0x1).is_template());
+    }
+
     #[test]
     fn bytes_in_the_imported_package_names_are_attributed_to_that_section() {
         let summary = FZenPackageSummary {
