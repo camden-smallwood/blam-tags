@@ -17,7 +17,7 @@ use crate::layout::TagLayout;
 /// a `blay` block layout followed by a `bdat` block data. The chunk
 /// signature is passed in by the caller since it determines *which*
 /// stream is being read, not *how* it's shaped.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct TagStream {
     /// The `blay` chunk — the schema (structs, blocks, fields, types)
     /// used to interpret `data`.

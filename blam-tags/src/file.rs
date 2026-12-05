@@ -39,7 +39,7 @@ pub enum TagContainer {
 ///
 /// Layout: `pad[36] + build_version + build_number + version +
 /// group_tag + group_version + checksum + signature`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TagFileHeader {
     /// 36 bytes (9 × u32) of zero padding. Preserved verbatim — no
     /// semantic meaning observed.
@@ -168,7 +168,14 @@ pub const BIG_ENDIAN_UNSAVEABLE_REASON: &str = "Only little-endian MCC tags can 
 /// fixed order: `dependency_list_stream` (`want`), `import_info_stream`
 /// (`info`), `asset_depot_storage_stream` (`assd`). Missing optional
 /// streams simply end the file.
-#[derive(Debug)]
+///
+/// `Clone` copies the tag in memory, keeping everything a byte round trip
+/// through [`TagFile::write_to_bytes`] and [`TagFile::read_from_bytes`] would
+/// lose (whether it came from a monolithic build, its read warnings, a
+/// hydrated resource's xsync state) and costing no serialization. The clone
+/// writes the same bytes as the original, and an edit to one never reaches
+/// the other.
+#[derive(Debug, Clone)]
 pub struct TagFile {
     pub header: TagFileHeader,
     /// On-disk container format. Determines how [`TagFile::write`]
@@ -1152,5 +1159,61 @@ mod big_endian_write {
         assert!(left_behind.is_empty(), "a temp file was written before the refusal: {left_behind:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod clone {
+    use super::TagFile;
+
+    /// A tag is shared between threads (an editor's document read by a preview
+    /// or save worker), so it has to stay `Send + Sync`.
+    #[test]
+    fn a_tag_file_is_send_and_sync() {
+        fn shareable<T: Send + Sync>() {}
+        shareable::<TagFile>();
+    }
+
+    /// A clone is the same tag: it writes the bytes the original writes,
+    /// keeps what a byte round trip drops, and an edit to it leaves the
+    /// original alone.
+    #[test]
+    fn a_clone_writes_the_same_bytes_and_edits_to_it_stay_in_it() {
+        let mut original = TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json"))
+            .expect("a new Halo 3 tag");
+        original.from_monolithic_build = true;
+        original.read_warnings.push("a warning the read raised".to_owned());
+        let before = original.write_to_bytes().expect("the original writes");
+
+        let mut copy = original.clone();
+        assert_eq!(copy.write_to_bytes().expect("the clone writes"), before);
+        assert!(copy.is_from_monolithic_build(), "the clone forgot where it came from");
+        assert_eq!(copy.read_warnings(), original.read_warnings());
+
+        copy.root_mut()
+            .field_path_mut("materials")
+            .expect("collision_model has materials")
+            .as_block_mut()
+            .expect("materials is a block")
+            .add_element();
+        copy.header.build_number += 1;
+        let materials = |tag: &TagFile| tag.root().field_path("materials").unwrap().as_block().unwrap().len();
+        assert_eq!(materials(&copy), 1);
+        assert_eq!(materials(&original), 0, "an edit to the clone reached the original");
+        assert_eq!(original.write_to_bytes().unwrap(), before, "the original's bytes changed");
+        assert_ne!(copy.write_to_bytes().unwrap(), before);
+    }
+
+    /// A clone of a tag read from disk writes what the file holds.
+    #[test]
+    fn a_clone_of_a_kit_tag_writes_the_file_back() {
+        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_H3EK") else { return };
+        let path = tags.join("objects/characters/masterchief/masterchief.biped");
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("skipping: {} is missing", path.display());
+            return;
+        };
+        let tag = TagFile::read_from_bytes(&bytes).expect("the kit tag reads");
+        assert_eq!(tag.clone().write_to_bytes().unwrap(), tag.write_to_bytes().unwrap());
     }
 }
