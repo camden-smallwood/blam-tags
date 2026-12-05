@@ -118,6 +118,21 @@ pub(crate) enum RegistryKind {
     Interop,
 }
 
+impl RegistryKind {
+    /// The registry's name in error text.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Struct => "struct",
+            Self::Block => "block",
+            Self::Array => "array",
+            Self::EnumFlags => "enum_or_flags",
+            Self::Data => "data",
+            Self::Resource => "resource",
+            Self::Interop => "interop",
+        }
+    }
+}
+
 /// One field type's facts. Every per-type table reads [`FIELD_TYPES`].
 struct FieldTypeRow {
     ty: TagFieldType,

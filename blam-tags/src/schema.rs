@@ -147,11 +147,19 @@ impl TagSchema {
     /// `u32` indexes the binary layout records.
     fn struct_index(&self, name: &str) -> Option<u32> { index_of(&self.structs, name) }
     fn block_index(&self, name: &str) -> Option<u32> { index_of(&self.blocks, name) }
-    fn array_index(&self, name: &str) -> Option<u32> { index_of(&self.arrays, name) }
-    fn enum_index(&self, name: &str) -> Option<u32> { index_of(&self.enums_flags, name) }
-    fn data_index(&self, name: &str) -> Option<u32> { index_of(&self.datas, name) }
-    fn resource_index(&self, name: &str) -> Option<u32> { index_of(&self.resources, name) }
-    fn interop_index(&self, name: &str) -> Option<u32> { index_of(&self.interops, name) }
+
+    /// Position of `name` in the registry `kind` names.
+    fn index_of_kind(&self, kind: RegistryKind, name: &str) -> Option<u32> {
+        match kind {
+            RegistryKind::Struct => self.struct_index(name),
+            RegistryKind::Block => self.block_index(name),
+            RegistryKind::Array => index_of(&self.arrays, name),
+            RegistryKind::EnumFlags => index_of(&self.enums_flags, name),
+            RegistryKind::Data => index_of(&self.datas, name),
+            RegistryKind::Resource => index_of(&self.resources, name),
+            RegistryKind::Interop => index_of(&self.interops, name),
+        }
+    }
 }
 
 fn index_of<V>(map: &BTreeMap<String, V>, name: &str) -> Option<u32> {
@@ -1459,60 +1467,6 @@ fn resolve_field_definition(
         return Ok(0);
     }
 
-    // Primitives & no-definition types: return 0.
-    if matches!(
-        ty,
-        TagFieldType::Unknown
-            | TagFieldType::String
-            | TagFieldType::LongString
-            | TagFieldType::StringId
-            | TagFieldType::OldStringId
-            | TagFieldType::CharInteger
-            | TagFieldType::ShortInteger
-            | TagFieldType::LongInteger
-            | TagFieldType::Int64Integer
-            | TagFieldType::ByteInteger
-            | TagFieldType::WordInteger
-            | TagFieldType::DwordInteger
-            | TagFieldType::QwordInteger
-            | TagFieldType::Angle
-            | TagFieldType::Tag
-            | TagFieldType::Point2d
-            | TagFieldType::Rectangle2d
-            | TagFieldType::RgbColor
-            | TagFieldType::ArgbColor
-            | TagFieldType::Real
-            | TagFieldType::RealSlider
-            | TagFieldType::RealFraction
-            | TagFieldType::RealPoint2d
-            | TagFieldType::RealPoint3d
-            | TagFieldType::RealVector2d
-            | TagFieldType::RealVector3d
-            | TagFieldType::RealQuaternion
-            | TagFieldType::RealEulerAngles2d
-            | TagFieldType::RealEulerAngles3d
-            | TagFieldType::RealPlane2d
-            | TagFieldType::RealPlane3d
-            | TagFieldType::RealRgbColor
-            | TagFieldType::RealArgbColor
-            | TagFieldType::RealHsvColor
-            | TagFieldType::RealAhsvColor
-            | TagFieldType::ShortIntegerBounds
-            | TagFieldType::AngleBounds
-            | TagFieldType::RealBounds
-            | TagFieldType::FractionBounds
-            | TagFieldType::VertexBuffer
-            | TagFieldType::Pointer
-            | TagFieldType::RealMatrix3x3
-            | TagFieldType::CustomCharBlockIndex
-            | TagFieldType::CustomShortBlockIndex
-            | TagFieldType::CustomLongBlockIndex
-            | TagFieldType::Terminator
-            | TagFieldType::NonCacheRuntimeValue,
-    ) {
-        return Ok(0);
-    }
-
     // Pad/skip/useless_pad: definition is a byte count integer.
     if matches!(ty, TagFieldType::Pad | TagFieldType::UselessPad | TagFieldType::Skip) {
         return def
@@ -1543,54 +1497,18 @@ fn resolve_field_definition(
         return Ok(0);
     }
 
-    // Named-registry types: resolve by name.
+    // Named-registry types: resolve by name. Every other type (the
+    // primitives, the custom block indices, `terminator`, `unknown`) has no
+    // definition: 0.
+    let Some(kind) = ty.registry_kind() else {
+        return Ok(0);
+    };
     let name = def.as_str().ok_or_else(|| TagSchemaError::BadFieldDefinition {
         field: field.name.clone().unwrap_or_default(),
         ty: field.ty.clone(),
     })?;
-    let lookup = match ty {
-        TagFieldType::Struct => schema.struct_index(name),
-        TagFieldType::Block
-        | TagFieldType::LongBlockFlags
-        | TagFieldType::WordBlockFlags
-        | TagFieldType::ByteBlockFlags
-        | TagFieldType::CharBlockIndex
-        | TagFieldType::ShortBlockIndex
-        | TagFieldType::LongBlockIndex => schema.block_index(name),
-        TagFieldType::Array => schema.array_index(name),
-        TagFieldType::CharEnum
-        | TagFieldType::ShortEnum
-        | TagFieldType::LongEnum
-        | TagFieldType::LongFlags
-        | TagFieldType::WordFlags
-        | TagFieldType::ByteFlags => schema.enum_index(name),
-        TagFieldType::Data => schema.data_index(name),
-        TagFieldType::PageableResource => schema.resource_index(name),
-        TagFieldType::ApiInterop => schema.interop_index(name),
-        _ => None,
-    };
-    lookup.ok_or_else(|| TagSchemaError::UnknownReference {
-        kind: match ty {
-            TagFieldType::Struct => "struct",
-            TagFieldType::Block
-            | TagFieldType::LongBlockFlags
-            | TagFieldType::WordBlockFlags
-            | TagFieldType::ByteBlockFlags
-            | TagFieldType::CharBlockIndex
-            | TagFieldType::ShortBlockIndex
-            | TagFieldType::LongBlockIndex => "block",
-            TagFieldType::Array => "array",
-            TagFieldType::CharEnum
-            | TagFieldType::ShortEnum
-            | TagFieldType::LongEnum
-            | TagFieldType::LongFlags
-            | TagFieldType::WordFlags
-            | TagFieldType::ByteFlags => "enum_or_flags",
-            TagFieldType::Data => "data",
-            TagFieldType::PageableResource => "resource",
-            TagFieldType::ApiInterop => "interop",
-            _ => "?",
-        },
+    schema.index_of_kind(kind, name).ok_or_else(|| TagSchemaError::UnknownReference {
+        kind: kind.label(),
         name: name.to_owned(),
     })
 }
@@ -1974,37 +1892,25 @@ impl EngineOrderBuilder {
                 let name = Self::string_at(layout, field.name_offset);
                 let name_offset = self.add_string(&name);
                 let type_index = self.add_field_type(layout, field.type_index as usize);
-                let definition = match field.field_type {
-                    TagFieldType::Struct => self.add_struct(layout, field.definition as usize),
-                    TagFieldType::Block
-                    | TagFieldType::LongBlockFlags
-                    | TagFieldType::WordBlockFlags
-                    | TagFieldType::ByteBlockFlags
-                    | TagFieldType::CharBlockIndex
-                    | TagFieldType::ShortBlockIndex
-                    | TagFieldType::LongBlockIndex => {
-                        self.add_block(layout, field.definition as usize)
+                let old = field.definition as usize;
+                let definition = match field.field_type.registry_kind() {
+                    Some(RegistryKind::Struct) => self.add_struct(layout, old),
+                    Some(RegistryKind::Block) => self.add_block(layout, old),
+                    Some(RegistryKind::Array) => self.add_array(layout, old),
+                    Some(RegistryKind::EnumFlags) => self.add_string_list(layout, old),
+                    Some(RegistryKind::Data) => self.add_data_definition(layout, old),
+                    Some(RegistryKind::Resource) => self.add_resource(layout, old),
+                    Some(RegistryKind::Interop) => self.add_interop(layout, old),
+                    None if matches!(
+                        field.field_type,
+                        TagFieldType::CustomCharBlockIndex
+                            | TagFieldType::CustomShortBlockIndex
+                            | TagFieldType::CustomLongBlockIndex
+                    ) =>
+                    {
+                        self.add_custom_search_name(layout, old)
                     }
-                    TagFieldType::Array => self.add_array(layout, field.definition as usize),
-                    TagFieldType::CharEnum
-                    | TagFieldType::ShortEnum
-                    | TagFieldType::LongEnum
-                    | TagFieldType::LongFlags
-                    | TagFieldType::WordFlags
-                    | TagFieldType::ByteFlags => {
-                        self.add_string_list(layout, field.definition as usize)
-                    }
-                    TagFieldType::Data => self.add_data_definition(layout, field.definition as usize),
-                    TagFieldType::PageableResource => {
-                        self.add_resource(layout, field.definition as usize)
-                    }
-                    TagFieldType::ApiInterop => self.add_interop(layout, field.definition as usize),
-                    TagFieldType::CustomCharBlockIndex
-                    | TagFieldType::CustomShortBlockIndex
-                    | TagFieldType::CustomLongBlockIndex => {
-                        self.add_custom_search_name(layout, field.definition as usize)
-                    }
-                    _ => field.definition,
+                    None => field.definition,
                 };
                 built.push((
                     field_index,
