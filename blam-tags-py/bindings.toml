@@ -191,6 +191,10 @@ reason = "not bound yet (parity gap; see parity.toml)"
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
+[module.collision_codec]
+strategy = "skip"
+reason = "packing helpers behind collision_import; not bound yet (parity gap; see parity.toml)"
+
 [module.collision_verify]
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
