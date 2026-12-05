@@ -609,6 +609,11 @@ impl PyRealOrientation {
     /// added. This is the engine's orientation product as tool uses it to
     /// chain an ASS instance onto its parent and its pivot onto it.
     fn multiply(&self, child: PyRealOrientation) -> PyRealOrientation { PyRealOrientation(self.0.multiply(child.0)) }
+    /// The orientation that undoes this one: `self.multiply(self.inverse())`
+    /// is identity. The rotation is conjugated (a unit quaternion's
+    /// inverse), the scale inverted, and the translation turned back and
+    /// scaled down.
+    fn inverse(&self) -> PyRealOrientation { PyRealOrientation(self.0.inverse()) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
     fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
