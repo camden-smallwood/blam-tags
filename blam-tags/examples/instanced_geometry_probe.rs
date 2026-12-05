@@ -1,12 +1,13 @@
 //! What happens to instanced geometry across the trip.
 //!
-//! Diagnostic. Run with `--ignored --nocapture`.
+//! Diagnostic. Run with `cargo run --release --example instanced_geometry_probe`.
 //!
 //! The round-trip test keeps `instanced_geometry` off because the
 //! geometry does not come back unchanged with it on. This one turns it
 //! on and asks what specifically differs, which is the thing that has to
 //! be known before it can be fixed.
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use std::path::PathBuf;
@@ -69,8 +70,6 @@ fn centre(m: &Mesh<'_>) -> [f32; 3] {
     })
 }
 
-#[test]
-#[ignore = "diagnostic; run with --ignored"]
 fn what_differs_about_instanced_geometry() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
     let schema = schema();
@@ -258,4 +257,10 @@ fn what_differs_about_instanced_geometry() {
         );
         eprintln!("  {unpaired} source meshes did not come back; {unmatched_returned} returned meshes matched nothing");
     }
+}
+
+fn main() {
+    common::run_probes(&[
+        ("what_differs_about_instanced_geometry", what_differs_about_instanced_geometry),
+    ]);
 }

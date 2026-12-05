@@ -7,9 +7,34 @@
 use std::path::{Path, PathBuf};
 
 pub mod placed;
+pub mod render;
 pub mod synthetic;
 #[cfg(feature = "iostore")]
 pub mod ce;
+
+/// A diagnostic example's `main`: runs each probe named on the command line
+/// (`cargo run --release --example <file> -- <probe>…`), or every probe when
+/// none is named. A name that is not a probe is refused with the list.
+///
+/// The examples are the investigations that print what they measure rather
+/// than assert it; kept out of the test targets so `cargo test -- --ignored`
+/// runs only gated tests. They share this module through `#[path]`.
+pub fn run_probes(probes: &[(&str, fn())]) {
+    let wanted: Vec<String> = std::env::args().skip(1).collect();
+    for name in &wanted {
+        if !probes.iter().any(|(probe, _)| probe == name) {
+            let names: Vec<&str> = probes.iter().map(|(probe, _)| *probe).collect();
+            eprintln!("no probe named {name}; there are: {}", names.join(", "));
+            std::process::exit(2);
+        }
+    }
+    for (name, probe) in probes {
+        if wanted.is_empty() || wanted.iter().any(|w| w == name) {
+            eprintln!("== {name}");
+            probe();
+        }
+    }
+}
 
 /// The `definitions/` submodule at the workspace root.
 pub fn definitions_root() -> PathBuf {
