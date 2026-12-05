@@ -86,6 +86,24 @@ fn type_has_compact(t: FunctionType) -> bool {
 }
 
 impl FunctionType {
+    /// A stable name for the type, for output kept as data (bindings,
+    /// reports). It does not follow a rename of the variant.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Identity => "Identity",
+            Self::Constant => "Constant",
+            Self::Transition => "Transition",
+            Self::Periodic => "Periodic",
+            Self::Linear => "Linear",
+            Self::LinearKey => "LinearKey",
+            Self::MultiLinearKey => "MultiLinearKey",
+            Self::Spline => "Spline",
+            Self::MultiSpline => "MultiSpline",
+            Self::Exponent => "Exponent",
+            Self::Spline2 => "Spline2",
+        }
+    }
+
     pub fn from_byte(b: u8) -> Option<Self> {
         Some(match b {
             0 => Self::Identity,
