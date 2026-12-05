@@ -107,6 +107,7 @@ pub mod jmi;
 pub mod ass;
 pub mod ass_parse;
 pub mod sbsp_import;
+pub mod shader_collections;
 pub mod particle_model;
 pub mod physics_import;
 pub mod extract;
