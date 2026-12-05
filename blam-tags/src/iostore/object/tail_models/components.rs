@@ -195,7 +195,7 @@ pub struct SceneComponentChainTail {
 
 impl SceneComponentChainTail {
     pub fn read(r: &mut Reader, block: &PropertyBlock) -> Result<Self> {
-        let n = bounded_count(r.i32()?, "UCSModifiedProperties", r.o - 4)?;
+        let n = native_count(r, "UCSModifiedProperties")?;
         let ucs_modified_properties: Vec<UcsModifiedProperty> =
             read_vec(r, "UCSModifiedProperties", n)?;
         let bounds = if scene_component_writes_bounds(block) {

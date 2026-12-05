@@ -80,7 +80,7 @@ impl ShaderMap {
                 .with_context(|| format!("negative frozen memory image size {n} @ {}", r.o - 4))?
         };
         let frozen_image = r.take(n)?.to_vec();
-        let n = bounded_count(r.i32()?, "memory image type dependencies", r.o - 4)?;
+        let n = native_count(r, "memory image type dependencies")?;
         let type_dependencies: Vec<MemoryImageTypeDependency> =
             read_vec(r, "memory image type dependencies", n)?;
         let n_types = native_count(r, "shader types")?;
@@ -120,7 +120,7 @@ impl ShaderMap {
                     h
                 },
                 patches: {
-                    let n = bounded_count(r.i32()?, "vtable patches", r.o - 4)?;
+                    let n = native_count(r, "vtable patches")?;
                     read_vec(r, "vtable patches", n)?
                 },
             });
@@ -131,7 +131,7 @@ impl ShaderMap {
                 out.push(NamePatchTable {
                     name: r.fname()?,
                     offsets: {
-                        let n = bounded_count(r.i32()?, "name patches", r.o - 4)?;
+                        let n = native_count(r, "name patches")?;
                         (0..n).map(|_| r.u32()).collect::<Result<_>>()?
                     },
                 });
@@ -148,7 +148,7 @@ impl ShaderMap {
             }
         } else {
             let resource_hash = r.array::<20>()?;
-            let n = bounded_count(r.i32()?, "shader hashes", r.o - 4)?;
+            let n = native_count(r, "shader hashes")?;
             let shader_hashes: Vec<ShaHash> = read_vec(r, "shader hashes", n)?;
             let n = native_count(r, "shader code resources")?;
             let mut resources = Vec::with_capacity(n.min(64));

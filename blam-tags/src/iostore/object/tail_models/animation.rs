@@ -127,8 +127,9 @@ impl BoneContainerTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
         let bone_indices = read_u16_array(r, "FBoneContainer::BoneIndicesArray")?;
         let bone_switch_bits = r.i32()?;
-        let words = bounded_count(
+        let words = super::super::limits::bounded(
             ((bone_switch_bits.max(0) as i64 + 31) / 32) as i32,
+            MAX_NATIVE_COUNT,
             "FBoneContainer::BoneSwitchArray",
             r.o - 4,
         )?;

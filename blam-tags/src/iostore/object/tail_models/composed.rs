@@ -168,7 +168,7 @@ pub(super) fn read_pieces(
     for p in pieces {
         out.push(match *p {
             TailPiece::UcsProperties => {
-                let n = bounded_count(r.i32()?, "UCSModifiedProperties", r.o - 4)?;
+                let n = native_count(r, "UCSModifiedProperties")?;
                 TailValue::UcsProperties(read_vec(r, "UCSModifiedProperties", n)?)
             }
             TailPiece::SceneBounds => {
@@ -206,7 +206,7 @@ pub(super) fn read_pieces(
             TailPiece::Struct(name) => TailValue::Struct(read_struct(r, name, ctx.usmap, super::super::limits::TOP)?),
             TailPiece::ObjectArray => TailValue::ObjectArray(read_i32_array(r, "object array")?),
             TailPiece::EnumNameArray => {
-                let n = bounded_count(r.i32()?, "Enum Names", r.o - 4)?;
+                let n = native_count(r, "Enum Names")?;
                 let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     v.push((r.fname()?, r.u64()? as i64));
@@ -214,7 +214,7 @@ pub(super) fn read_pieces(
                 TailValue::EnumNameArray(v)
             }
             TailPiece::CollisionDisableArray => {
-                let n = bounded_count(r.i32()?, "CollisionDisableTable", r.o - 4)?;
+                let n = native_count(r, "CollisionDisableTable")?;
                 let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     v.push((r.i32()?, r.i32()?, r.u32()?));
@@ -222,12 +222,12 @@ pub(super) fn read_pieces(
                 TailValue::CollisionDisableArray(v)
             }
             TailPiece::Vector2fArray => {
-                let n = bounded_count(r.i32()?, "BoundingGeometry", r.o - 4)?;
+                let n = native_count(r, "BoundingGeometry")?;
                 TailValue::Vector2fArray(read_vec(r, "BoundingGeometry", n)?)
             }
             TailPiece::OptI32 => TailValue::OptI32((r.u32()? != 0).then(|| r.i32()).transpose()?),
             TailPiece::U16PairMap => {
-                let n = bounded_count(r.i32()?, "uint16 map", r.o - 4)?;
+                let n = native_count(r, "uint16 map")?;
                 let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     v.push((r.u16()?, r.u16()?));

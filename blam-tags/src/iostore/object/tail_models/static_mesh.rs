@@ -233,7 +233,7 @@ pub enum StaticMeshLodBuffers {
 impl StaticMeshLod {
     fn read(r: &mut Reader) -> Result<Self> {
         let strip = StripDataFlags::read(r)?;
-        let n = bounded_count(r.i32()?, "mesh sections", r.o - 4)?;
+        let n = native_count(r, "mesh sections")?;
         let sections: Vec<StaticMeshSection> = read_vec(r, "mesh sections", n)?;
         let max_deviation = r.f32()?;
         let is_lod_cooked_out = r.u32()? != 0;
@@ -637,7 +637,7 @@ impl StaticMeshTail {
         if has_speed_tree_wind != 0 {
             bail!("SpeedTree wind data is not modeled");
         }
-        let n = bounded_count(r.i32()?, "StaticMaterials", r.o - 4)?;
+        let n = native_count(r, "StaticMaterials")?;
         let materials: Vec<StaticMaterial> = read_vec(r, "StaticMaterials", n)?;
 
         Ok(StaticMeshTail {

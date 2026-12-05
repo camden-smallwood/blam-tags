@@ -61,7 +61,7 @@ impl ModelTail {
         let vectors = BulkArray::read(r, "Vectors")?;
         let points = BulkArray::read(r, "Points")?;
         let nodes = BulkArray::read(r, "Nodes")?;
-        let n = bounded_count(r.i32()?, "Surfs", r.o - 4)?;
+        let n = native_count(r, "Surfs")?;
         let surfs: Vec<BspSurf> = read_vec(r, "Surfs", n)?;
         let verts = BulkArray::read(r, "Verts")?;
         let num_shared_sides = r.i32()?;
@@ -70,7 +70,7 @@ impl ModelTail {
         let num_unique_vertices = r.u32()?;
         let vertex_buffer = (!strip.editor_data_stripped() || !strip.class_data_stripped(1))
             .then(|| -> Result<Vec<ModelVertex>> {
-                let n = bounded_count(r.i32()?, "model vertices", r.o - 4)?;
+                let n = native_count(r, "model vertices")?;
                 read_vec(r, "model vertices", n)
             })
             .transpose()?;
@@ -93,7 +93,7 @@ impl ModelTail {
                 g
             },
             lightmass_settings: {
-                let n = bounded_count(r.i32()?, "LightmassSettings", r.o - 4)?;
+                let n = native_count(r, "LightmassSettings")?;
                 read_vec(r, "LightmassSettings", n)?
             },
         })
@@ -195,7 +195,7 @@ impl LevelTail {
         let mut visibility_buckets = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             let cell_data_size = r.i32()?;
-            let n = bounded_count(r.i32()?, "visibility cells", r.o - 4)?;
+            let n = native_count(r, "visibility cells")?;
             let cells: Vec<PrecomputedVisibilityCell> = read_vec(r, "visibility cells", n)?;
             let m = native_count(r, "visibility chunks")?;
             let mut chunks = Vec::with_capacity(m.min(64));

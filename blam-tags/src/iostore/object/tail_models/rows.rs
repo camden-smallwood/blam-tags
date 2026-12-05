@@ -62,7 +62,7 @@ pub(super) fn landscape_component_tail(tail: &[u8], names: &[String], input: &Ta
     let mut r = reader(tail, names, ctx);
     let base = SceneComponentChainTail::read(&mut r, block)?;
     let num_elements = r.i32()?;
-    let n = bounded_count(r.i32()?, "grass weight offsets", r.o - 4)?;
+    let n = native_count(&mut r, "grass weight offsets")?;
     let grass_weight_offsets: Vec<GrassWeightOffset> =
         read_vec(&mut r, "grass weight offsets", n)?;
     let n = native_count(&mut r, "HeightWeightData")?;
@@ -123,7 +123,7 @@ pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput
     for _ in 0..n {
         let name = r.fname()?;
         let type_id = r.i32()?;
-        let n = bounded_count(r.i32()?, "EntryToValueKeyMap", r.o - 4)?;
+        let n = native_count(&mut r, "EntryToValueKeyMap")?;
         let entries: Vec<EntryToValueKey> = read_vec(&mut r, "EntryToValueKeyMap", n)?;
         let parent = r.i32()?;
         let name2 = r.fname()?;
@@ -179,7 +179,7 @@ pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput
     }
     // `ParentKeys` closes the metadata — an `int64` per entry.
     // `FPCGMetadataEntryKey` is an `int64`.
-    let n = bounded_count(r.i32()?, "ParentKeys", r.o - 4)?;
+    let n = native_count(&mut r, "ParentKeys")?;
     let parent_keys: Vec<i64> = (0..n)
         .map(|_| r.u64().map(|v| v as i64))
         .collect::<Result<_>>()?;
@@ -380,7 +380,7 @@ pub(super) fn pcg_landscape_cache_tail(tail: &[u8], names: &[String], input: &Ta
         let key: Vec<u8> = r.take(24)?.to_vec(); // FGuid + FIntPoint
         let half_size: Vec<u8> = r.take(24)?.to_vec(); // FVector
         let stride = r.i32()?;
-        let n = bounded_count(r.i32()?, "LayerDataNames", r.o - 4)?;
+        let n = native_count(&mut r, "LayerDataNames")?;
         let layer_names: Vec<FName> =
             (0..n).map(|_| r.fname()).collect::<Result<_>>()?;
         let bulk = InlineBulkPayload::read(&mut r, ctx, "landscape cache entry")?;

@@ -50,7 +50,7 @@ impl MorphTargetTail {
                 Result2::A(r.i32()?)
             } else {
                 Result2::B({
-                    let n = bounded_count(r.i32()?, "morph vertices", r.o - 4)?;
+                    let n = native_count(r, "morph vertices")?;
                     read_vec(r, "morph vertices", n)?
                 })
             };
@@ -111,7 +111,7 @@ pub struct ReferenceSkeleton {
 
 impl ReferenceSkeleton {
     pub(super) fn read(r: &mut Reader) -> Result<Self> {
-        let n = bounded_count(r.i32()?, "RawRefBoneInfo", r.o - 4)?;
+        let n = native_count(r, "RawRefBoneInfo")?;
         let bone_info: Vec<MeshBoneInfo> = read_vec(r, "RawRefBoneInfo", n)?;
         let nbones = bone_info.len();
         let npose = native_count(r, "RawRefBonePose")?;
@@ -139,7 +139,7 @@ impl ReferenceSkeleton {
             transform_size,
             bone_pose,
             name_to_index: {
-                let n = bounded_count(r.i32()?, "RawRefBoneNameToIndexMap", r.o - 4)?;
+                let n = native_count(r, "RawRefBoneNameToIndexMap")?;
                 read_vec(r, "RawRefBoneNameToIndexMap", n)?
             },
         })
@@ -206,7 +206,7 @@ impl SkelRenderSection {
         let n = native_count(r, "ClothMappingDataLODs")?;
         let mut cloth_mapping_lods = Vec::with_capacity(n.min(16));
         for _ in 0..n {
-            let m = bounded_count(r.i32()?, "cloth mapping data", r.o - 4)?;
+            let m = native_count(r, "cloth mapping data")?;
             cloth_mapping_lods.push(read_vec(r, "cloth mapping data", m)?);
         }
         let bone_map = read_u16_array(r, "BoneMap")?;
@@ -221,7 +221,7 @@ impl SkelRenderSection {
         let dup_verts = (!strip.class_data_stripped(1))
             .then(|| -> Result<(Vec<u32>, Vec<DuplicatedVertexIndex>)> {
                 let a = read_u32_array(r, "DupVertData")?;
-                let n = bounded_count(r.i32()?, "DupVertIndexData", r.o - 4)?;
+                let n = native_count(r, "DupVertIndexData")?;
                 Ok((a, read_vec(r, "DupVertIndexData", n)?))
             })
             .transpose()?;
@@ -396,7 +396,7 @@ impl SkelStreamedData {
             .then(|| -> Result<_> {
                 let strip = StripDataFlags::read(r)?;
                 Ok((strip, BulkArray::read(r, "cloth vertices")?, {
-                    let n = bounded_count(r.i32()?, "ClothIndexMapping", r.o - 4)?;
+                    let n = native_count(r, "ClothIndexMapping")?;
                     read_vec(r, "ClothIndexMapping", n)?
                 }))
             })
@@ -411,7 +411,7 @@ impl SkelStreamedData {
                 num_weights_per_vertex: r.u8()?,
                 vertex_index_to_influence_offset: {
                     let n =
-                        bounded_count(r.i32()?, "profile VertexIndexToInfluenceOffset", r.o - 4)?;
+                        native_count(r, "profile VertexIndexToInfluenceOffset")?;
                     read_vec(r, "profile VertexIndexToInfluenceOffset", n)?
                 },
             });
@@ -422,11 +422,11 @@ impl SkelStreamedData {
                 Ok(MorphTargetData {
                     morph_data: read_u32_array(r, "MorphData")?,
                     minimum_value_per_morph: {
-                        let n = bounded_count(r.i32()?, "MinimumValuePerMorph", r.o - 4)?;
+                        let n = native_count(r, "MinimumValuePerMorph")?;
                         read_vec(r, "MinimumValuePerMorph", n)?
                     },
                     maximum_value_per_morph: {
-                        let n = bounded_count(r.i32()?, "MaximumValuePerMorph", r.o - 4)?;
+                        let n = native_count(r, "MaximumValuePerMorph")?;
                         read_vec(r, "MaximumValuePerMorph", n)?
                     },
                     batch_start_offset_per_morph: read_u32_array(r, "BatchStartOffsetPerMorph")?,
@@ -635,7 +635,7 @@ impl SkelAvailabilityInfo {
         let lookup_num_vertices = r.u32()?;
         let cloth = has_cloth
             .then(|| -> Result<_> {
-                let n = bounded_count(r.i32()?, "ClothIndexMapping", r.o - 4)?;
+                let n = native_count(r, "ClothIndexMapping")?;
                 Ok((read_vec(r, "ClothIndexMapping", n)?, r.i32()?, r.u32()?))
             })
             .transpose()?;

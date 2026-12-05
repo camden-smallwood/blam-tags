@@ -149,7 +149,7 @@ impl ManagedArrayCollection {
     fn read(r: &mut Reader) -> Result<Self> {
         use super::super::tails::{ManagedArrayType, read_bvh_particles, read_chaos_implicit_object};
         let version = r.i32()?;
-        let n = bounded_count(r.i32()?, "collection groups", r.o - 4)?;
+        let n = native_count(r, "collection groups")?;
         let mut groups = Vec::with_capacity(n.min(256));
         for _ in 0..n {
             groups.push((r.fname()?, r.i32()?, r.i32()?));
@@ -239,19 +239,19 @@ impl ManagedArrayCollection {
                     }
                 }
                 Some(ManagedArrayType::String) => {
-                    let n = bounded_count(r.i32()?, "collection strings", r.o - 4)?;
+                    let n = native_count(r, "collection strings")?;
                     ManagedArrayValues::Strings((0..n).map(|_| r.fstring()).collect::<Result<_>>()?)
                 }
                 Some(ManagedArrayType::LinearColor) => {
-                    let n = bounded_count(r.i32()?, ty, r.o - 4)?;
+                    let n = native_count(r, ty)?;
                     ManagedArrayValues::LinearColor(read_vec(r, ty, n)?)
                 }
                 Some(ManagedArrayType::MeshSection) => {
-                    let n = bounded_count(r.i32()?, ty, r.o - 4)?;
+                    let n = native_count(r, ty)?;
                     ManagedArrayValues::MeshSection(read_vec(r, ty, n)?)
                 }
                 Some(ManagedArrayType::Box) => {
-                    let n = bounded_count(r.i32()?, ty, r.o - 4)?;
+                    let n = native_count(r, ty)?;
                     ManagedArrayValues::Box(read_vec(r, ty, n)?)
                 }
                 Some(ManagedArrayType::Transform) | Some(ManagedArrayType::Transform3f) => {
@@ -261,7 +261,7 @@ impl ManagedArrayCollection {
                     } else {
                         Transform::SIZE_FLOAT
                     };
-                    let n = bounded_count(r.i32()?, ty, r.o - 4)?;
+                    let n = native_count(r, ty)?;
                     let mut items = Vec::with_capacity(crate::io::limits::prealloc(n));
                     for _ in 0..n {
                         let mut t = Transform::default();
@@ -271,7 +271,7 @@ impl ManagedArrayCollection {
                     ManagedArrayValues::Transform { double, items }
                 }
                 Some(ManagedArrayType::IntArray) => {
-                    let n = bounded_count(r.i32()?, "collection nested array", r.o - 4)?;
+                    let n = native_count(r, "collection nested array")?;
                     let mut arrays = Vec::with_capacity(n.min(256));
                     for _ in 0..n {
                         arrays.push(read_i32_array(r, "collection nested element")?);
@@ -279,7 +279,7 @@ impl ManagedArrayCollection {
                     ManagedArrayValues::IntArray(arrays)
                 }
                 Some(ManagedArrayType::ImplicitObjectRefCountedPtr) | Some(ManagedArrayType::ConvexRefCountedPtr) => {
-                    let n = bounded_count(r.i32()?, "collection implicit objects", r.o - 4)?;
+                    let n = native_count(r, "collection implicit objects")?;
                     let mut ptrs = Vec::with_capacity(n.min(256));
                     for _ in 0..n {
                         ptrs.push(ChaosPtr::read(r, &mut seen, read_chaos_implicit_object)?);
@@ -287,7 +287,7 @@ impl ManagedArrayCollection {
                     ManagedArrayValues::ChaosPointers(ptrs)
                 }
                 Some(ManagedArrayType::BVHParticlesFloat3UniquePointer) => {
-                    let n = bounded_count(r.i32()?, "collection BVH particles", r.o - 4)?;
+                    let n = native_count(r, "collection BVH particles")?;
                     let mut ptrs = Vec::with_capacity(n.min(256));
                     for _ in 0..n {
                         ptrs.push(ChaosPtr::read(r, &mut seen, read_bvh_particles)?);
@@ -515,7 +515,7 @@ impl GeometryCollectionTail {
                         .iter_mut()
                         .zip(["Sections", "SectionsNoInternal", "SubSections"])
                 {
-                    let n = bounded_count(r.i32()?, what, r.o - 4)?;
+                    let n = native_count(r, what)?;
                     *slot = read_vec(r, what, n)?;
                 }
                 mesh = Some(GeometryCollectionMesh {

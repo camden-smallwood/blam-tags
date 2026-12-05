@@ -21,7 +21,7 @@
 //! encodes to a different length than it decoded from is a bug the gate catches
 //! immediately.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 use super::archive::{Ar, Put};
 use super::value::FName;
@@ -1221,14 +1221,6 @@ pub fn write_run<T: UeStruct, A: Ar>(ar: &mut A, v: &[T]) -> Result<()> {
         t.clone().ser(ar)?;
     }
     Ok(())
-}
-
-/// Guard a count read off the wire before it is used to allocate.
-pub fn bounded_count(n: i32, what: &str, at: usize) -> Result<usize> {
-    if !(0..=super::limits::MAX_NATIVE_COUNT).contains(&n) {
-        bail!("implausible {what} count {n} @ {at}");
-    }
-    Ok(n as usize)
 }
 
 #[cfg(test)]
