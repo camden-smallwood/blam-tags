@@ -101,6 +101,21 @@ pub fn property_type_for_slot_with(
     resolver: Option<&dyn PackageResolver>,
 ) -> Result<PropertyType> {
     let flat = schema_slots(class, usmap, resolver)?;
+    slot_type(class, &flat, slot).cloned()
+}
+
+/// The declared type of `slot` in `class`'s schema, already flattened (by
+/// [`schema_slots`], or by [`flattened_schema`] with its names dropped).
+///
+/// The rule [`property_type_for_slot_with`] applies, for a caller that types
+/// many slots of one class and so flattens once rather than per slot. Refuses
+/// a slot past the schema's end, and one whose static-array index is not the
+/// schema's.
+pub fn slot_type<'a, P: std::borrow::Borrow<UsmapProperty>>(
+    class: &str,
+    flat: &'a [(P, u8)],
+    slot: SchemaSlot,
+) -> Result<&'a PropertyType> {
     let (property, array_index) = flat
         .get(slot.index as usize)
         .ok_or_else(|| anyhow::anyhow!("class {class} has no schema slot {}", slot.index))?;
@@ -112,7 +127,7 @@ pub fn property_type_for_slot_with(
             slot.array_index
         );
     }
-    Ok(property.ty.clone())
+    Ok(&property.borrow().ty)
 }
 
 /// Every editable reflected slot declared for a class, in serialized schema
@@ -1171,9 +1186,25 @@ mod tests {
                 ("Gamma".to_owned(), 3, 0, PropertyType::Name),
             ]
         );
-        for (_, slot, ty) in slots {
-            assert_eq!(property_type_for_slot("CatalogProbe", slot, &usmap).unwrap(), ty);
+        for (_, slot, ty) in &slots {
+            assert_eq!(&property_type_for_slot("CatalogProbe", *slot, &usmap).unwrap(), ty);
         }
+        // Typing every slot from one flattening, owned or borrowed, gives the
+        // same answers and the same refusals.
+        let owned = schema_slots("CatalogProbe", &usmap, None).unwrap();
+        let borrowed: Vec<_> = crate::iostore::object::block::flattened_schema("CatalogProbe", &usmap)
+            .unwrap()
+            .into_iter()
+            .map(|(property, array_index, _)| (property, array_index))
+            .collect();
+        for (_, slot, ty) in &slots {
+            assert_eq!(slot_type("CatalogProbe", &owned, *slot).unwrap(), ty);
+            assert_eq!(slot_type("CatalogProbe", &borrowed, *slot).unwrap(), ty);
+            let wrong_index = SchemaSlot { array_index: slot.array_index + 1, ..*slot };
+            assert!(slot_type("CatalogProbe", &owned, wrong_index).is_err());
+        }
+        let past_end = SchemaSlot { index: 4, array_index: 0, zero_masked: false };
+        assert!(slot_type("CatalogProbe", &borrowed, past_end).is_err());
     }
 }
 #[cfg(test)]
