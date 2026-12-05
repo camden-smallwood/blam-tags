@@ -30,15 +30,9 @@ impl Schema {
         let mut groups = HashMap::new();
         let mut enums = std::collections::HashSet::new();
         let mut raw = Vec::new();
-        for entry in std::fs::read_dir(game_dir)? {
-            let path = entry?.path();
-            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            if !name.ends_with(".json") || name.starts_with('_') {
-                continue;
-            }
-            let value: Value = serde_json::from_slice(&std::fs::read(&path)?)
-                .map_err(|error| ElementLabelsError::Json(path.clone(), error))?;
-            let file = name.trim_end_matches(".json").to_owned();
+        for group_file in crate::definitions_folder::group_files(game_dir)? {
+            let value: Value = group_file.read()?;
+            let file = group_file.stem;
             let map = |key: &str| -> HashMap<String, String> {
                 value[key]
                     .as_object()
@@ -340,12 +334,7 @@ fn guarded_group(when: &str, group_files: &HashMap<String, String>) -> Option<St
 pub fn check(game_dir: impl AsRef<Path>, require_coverage: bool) -> Result<Vec<String>, ElementLabelsError> {
     let game_dir = game_dir.as_ref();
     let (schema, raw) = Schema::load(game_dir)?;
-    let meta_path = game_dir.join("_meta.json");
-    let meta: Value = match std::fs::read(&meta_path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| ElementLabelsError::Json(meta_path.clone(), error))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
-        Err(error) => return Err(error.into()),
-    };
+    let meta: Value = crate::definitions_folder::read_meta(game_dir)?;
     let shared_maps: Vec<String> =
         meta["element_labels"]["maps"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
     let shared_entries = meta["element_labels"]["entries"].as_object().cloned().unwrap_or_default();

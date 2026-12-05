@@ -124,6 +124,7 @@ pub mod typed_enums;
 pub mod text;
 pub mod weld;
 mod sort;
+mod definitions_folder;
 mod tag_writer;
 mod fast_hash;
 #[cfg(test)]

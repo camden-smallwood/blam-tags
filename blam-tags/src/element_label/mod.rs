@@ -143,7 +143,7 @@ enum FlagsStyle {
 }
 
 /// `_meta.json`, for the keys this module reads.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Meta {
     #[serde(default)]
     element_labels: Option<serde_json::Value>,
@@ -321,6 +321,15 @@ impl From<std::io::Error> for ElementLabelsError {
     fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
+impl From<crate::definitions_folder::ReadError> for ElementLabelsError {
+    fn from(error: crate::definitions_folder::ReadError) -> Self {
+        match error.into_io() {
+            Ok(error) => Self::Io(error),
+            Err((path, error)) => Self::Json(path, error),
+        }
+    }
+}
+
 impl ElementLabels {
     /// Load one game's rules from its definitions folder
     /// (`definitions/halo3_mcc`): the settings from `_meta.json`'s
@@ -328,13 +337,8 @@ impl ElementLabels {
     /// with no settings gets gen3's rules.
     pub fn load(game_dir: impl AsRef<Path>) -> Result<Self, ElementLabelsError> {
         let game_dir = game_dir.as_ref();
-        let meta_path = game_dir.join("_meta.json");
-        let meta = match std::fs::read(&meta_path) {
-            Ok(bytes) => serde_json::from_slice::<Meta>(&bytes)
-                .map_err(|error| ElementLabelsError::Json(meta_path.clone(), error))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Meta { element_labels: None, tag_index: HashMap::new() },
-            Err(error) => return Err(error.into()),
-        };
+        let meta_path = crate::definitions_folder::meta_path(game_dir);
+        let meta: Meta = crate::definitions_folder::read_meta(game_dir)?;
         let json = |error| ElementLabelsError::Json(meta_path.clone(), error);
         let (settings, shared) = match meta.element_labels {
             Some(value) => (
@@ -369,16 +373,9 @@ impl ElementLabels {
                 labels.group_names.insert(tag, name);
             }
         }
-        for entry in std::fs::read_dir(game_dir)? {
-            let path = entry?.path();
-            let is_group = path.extension().is_some_and(|ext| ext == "json")
-                && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('_'));
-            if !is_group {
-                continue;
-            }
-            let group: GroupNames = serde_json::from_slice(&std::fs::read(&path)?)
-                .map_err(|error| ElementLabelsError::Json(path.clone(), error))?;
-            let file = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        for group_file in crate::definitions_folder::group_files(game_dir)? {
+            let group: GroupNames = group_file.read()?;
+            let crate::definitions_folder::GroupFile { path, stem: file } = group_file;
             if let Some(parent) = &group.parent_tag
                 && parent.len() == 4
                 && let Some(tag) = crate::fields::parse_group_tag(parent)

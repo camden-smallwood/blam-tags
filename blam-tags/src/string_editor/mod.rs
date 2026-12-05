@@ -190,7 +190,16 @@ impl From<std::io::Error> for StringEditorsError {
     fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
-#[derive(Deserialize)]
+impl From<crate::definitions_folder::ReadError> for StringEditorsError {
+    fn from(error: crate::definitions_folder::ReadError) -> Self {
+        match error.into_io() {
+            Ok(error) => Self::Io(error),
+            Err((path, error)) => Self::Json(path, error),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
 struct Meta {
     /// Editor name → its spec, which may be `{"like": "<editor>", ...}`:
     /// that editor's spec with these keys replacing its own.
@@ -275,12 +284,8 @@ impl StringEditors {
     /// loads empty.
     pub fn load(game_dir: impl AsRef<Path>) -> Result<Self, StringEditorsError> {
         let game_dir = game_dir.as_ref();
-        let meta_path = game_dir.join("_meta.json");
-        let meta: Meta = match std::fs::read(&meta_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| StringEditorsError::Json(meta_path.clone(), error))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Meta { string_editors: Default::default(), tag_index: HashMap::new(), placement_palettes: HashMap::new() },
-            Err(error) => return Err(error.into()),
-        };
+        let meta_path = crate::definitions_folder::meta_path(game_dir);
+        let meta: Meta = crate::definitions_folder::read_meta(game_dir)?;
         let mut specs = HashMap::new();
         for (name, value) in &meta.string_editors {
             let merged = resolve_like(&meta.string_editors, value, 0).ok_or_else(|| StringEditorsError::BadLike { file: meta_path.clone(), editor: name.clone() })?;
@@ -294,19 +299,9 @@ impl StringEditors {
                 editors.group_names.insert(tag, name.clone());
             }
         }
-        let mut entries: Vec<_> = std::fs::read_dir(game_dir)?.collect::<Result<_, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else { continue };
-            if !file_name.ends_with(".json") || file_name.starts_with('_') {
-                continue;
-            }
-            let bytes = std::fs::read(&path)?;
-            let text = String::from_utf8_lossy(&bytes);
-            let group: GroupFile = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-                .map_err(|error| StringEditorsError::Json(path.clone(), error))?;
+        for group_file in crate::definitions_folder::group_files(game_dir)? {
+            let group: GroupFile = group_file.read()?;
+            let path = group_file.path;
             if let (Some(tag), Some(parent)) = (group.tag.as_deref().and_then(crate::fields::parse_group_tag), group.parent_tag.as_deref().and_then(crate::fields::parse_group_tag)) {
                 editors.parents.insert(tag, parent);
             }

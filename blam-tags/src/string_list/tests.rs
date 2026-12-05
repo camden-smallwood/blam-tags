@@ -935,6 +935,10 @@ fn halo4_kit_substitution_pairs_rebuild_unchanged() {
 fn loading_reads_string_text_from_meta_and_refuses_bad_code_points() {
     let dir = crate::test_kits::TempDir::new("string_text_load");
     let meta = dir.join("_meta.json");
+    // No `_meta.json` reads as a game with no string text, as the other
+    // definitions loaders read it.
+    let missing = TextSyntax::load(&*dir).unwrap();
+    assert!(missing.has_glyphs() && missing.glyph_names().is_empty() && !missing.markup().has_pipes());
     std::fs::write(&meta, r#"{"game": "x"}"#).unwrap();
     let unknown = TextSyntax::load(&*dir).unwrap();
     assert!(unknown.has_glyphs() && unknown.glyph_names().is_empty() && !unknown.markup().has_pipes());

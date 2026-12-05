@@ -92,23 +92,10 @@ impl IndexTargets {
     /// Missing folders, malformed annotations and conflicting rules are errors.
     pub fn load(game_dir: impl AsRef<Path>) -> Result<Self, String> {
         let game_dir = game_dir.as_ref();
-        let mut entries = std::fs::read_dir(game_dir)
-            .map_err(|e| format!("{}: {e}", game_dir.display()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        entries.sort_by_key(|entry| entry.file_name());
         let mut table = Self::default();
-        for entry in entries {
-            let path = entry.path();
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.ends_with(".json") || name.starts_with('_') {
-                continue;
-            }
-            let text =
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let group: Group = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+        for group_file in crate::definitions_folder::group_files(game_dir).map_err(|e| e.to_string())? {
+            let group: Group = group_file.read().map_err(|e| e.to_string())?;
+            let path = group_file.path;
             for (name, structure) in group.structs {
                 let mut occurrences = HashMap::<String, usize>::new();
                 let mut annotations = Vec::new();
