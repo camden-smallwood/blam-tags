@@ -68,14 +68,56 @@ impl MaterialFunctionType {
     }
 }
 
+/// `materialFunctionOutputModEnum`: how a function's output combines with
+/// the value its `Output Modifier Input` names.
+/// Read by option name, not position, as every typed enum is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default,
+         num_derive::FromPrimitive, num_derive::ToPrimitive,
+         strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(ascii_case_insensitive)]
+pub enum MaterialOutputModifier {
+    /// The blank option: the output is used as it is.
+    #[default]
+    #[strum(serialize = " ")]        None = 0,
+    #[strum(serialize = "Add")]      Add = 1,
+    #[strum(serialize = "Multiply")] Multiply = 2,
+}
+
+/// `register_set_enum`: which constant table a parameter's register is in,
+/// the four pixel-stage tables then the same four for the vertex stage.
+/// Read by option name, not position, as every typed enum is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default,
+         num_derive::FromPrimitive, num_derive::ToPrimitive,
+         strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(ascii_case_insensitive)]
+pub enum RegisterSet {
+    #[default]
+    #[strum(serialize = "bool")]           Bool = 0,
+    #[strum(serialize = "int")]            Int = 1,
+    #[strum(serialize = "float")]          Float = 2,
+    #[strum(serialize = "sampler")]        Sampler = 3,
+    #[strum(serialize = "vertex_bool")]    VertexBool = 4,
+    #[strum(serialize = "vertex_int")]     VertexInt = 5,
+    #[strum(serialize = "vertex_float")]   VertexFloat = 6,
+    #[strum(serialize = "vertex_sampler")] VertexSampler = 7,
+}
+
+impl RegisterSet {
+    /// One of the four vertex-stage tables.
+    pub fn is_vertex(self) -> bool {
+        matches!(self, Self::VertexBool | Self::VertexInt | Self::VertexFloat | Self::VertexSampler)
+    }
+}
+
 /// One `function parameters` element of a parameter.
 #[derive(Debug, Clone)]
 pub struct MaterialFunctionParameter {
     pub kind: MaterialFunctionType,
     pub input_name: String,
     pub range_name: String,
-    /// `materialFunctionOutputModEnum`: 0 none, 1 add, 2 multiply.
-    pub output_modifier: u8,
+    /// An absent field or an option this build has no variant for reads as
+    /// [`MaterialOutputModifier::None`].
+    pub output_modifier: MaterialOutputModifier,
     pub output_modifier_input: String,
     pub time_period: f32,
     pub function: Option<TagFunction>,
@@ -87,7 +129,7 @@ impl MaterialFunctionParameter {
             kind: s.enum_value::<MaterialFunctionType, i32>("type")?.known()?.get(),
             input_name: s.read_string_id("input name").unwrap_or_default(),
             range_name: s.read_string_id("range name").unwrap_or_default(),
-            output_modifier: s.read_int_any("Output Modifier").unwrap_or(0) as u8,
+            output_modifier: s.enum_or_default::<MaterialOutputModifier, i8>("Output Modifier").get(),
             output_modifier_input: s.read_string_id("Output Modifier Input").unwrap_or_default(),
             time_period: s.read_real("time period").or_else(|| s.read_real("time period:seconds")).unwrap_or(0.0),
             function: s
@@ -102,7 +144,7 @@ impl MaterialFunctionParameter {
     /// unmodified (`c_material::postprocess`).
     pub fn is_dynamic(&self) -> bool {
         let constant = self.function.as_ref().is_none_or(TagFunction::is_constant);
-        !constant || (self.output_modifier != 0 && !self.output_modifier_input.is_empty())
+        !constant || (self.output_modifier != MaterialOutputModifier::None && !self.output_modifier_input.is_empty())
     }
 }
 
@@ -134,9 +176,9 @@ pub struct MaterialParameter {
     pub register_index: u8,
     pub register_offset: u8,
     pub register_count: u8,
-    /// `register_set_enum`: 0–3 pixel (bool, int, float, sampler), 4–7 the
-    /// same for the vertex stage.
-    pub register_set: u8,
+    /// An absent field or an option this build has no variant for reads as
+    /// [`RegisterSet::Bool`].
+    pub register_set: RegisterSet,
 }
 
 impl MaterialParameter {
@@ -177,13 +219,13 @@ impl MaterialParameter {
             register_index: byte("register index"),
             register_offset: byte("register offset"),
             register_count: byte("register count"),
-            register_set: byte("register set"),
+            register_set: s.enum_or_default::<RegisterSet, i8>("register set").get(),
         })
     }
 
-    /// Set 4 and up: a vertex-stage register.
+    /// A vertex-stage register.
     pub fn is_vertex(&self) -> bool {
-        self.register_set >= 4
+        self.register_set.is_vertex()
     }
 
     /// The phase mask the parameter's records carry: its `render phases
