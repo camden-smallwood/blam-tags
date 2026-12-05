@@ -31,8 +31,8 @@ fn __seq_to_array<T, const N: usize>(v: Vec<T>) -> PyResult<[T; N]> {
 /// three named fields are convenience accessors over the common case.
 /// `endian` is the wire endian the payload was read in — needed to
 /// decode the `u32` accessors for X360 / BE tags.
-#[pyclass(name = "ApiInteropData", module = "blam_tags", eq)]
-#[derive(PartialEq)]
+#[pyclass(name = "ApiInteropData", module = "blam_tags", from_py_object, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyApiInteropData(pub blam_tags::fields::ApiInteropData);
 
 #[pymethods]
@@ -1085,8 +1085,8 @@ impl PyShortBounds {
 /// Parsed form of a `tgsi` string-id chunk payload. Used for both
 /// [`TagFieldType::StringId`] and [`TagFieldType::OldStringId`].
 /// Empty content represents `string_id::NONE`.
-#[pyclass(name = "StringIdData", module = "blam_tags", eq)]
-#[derive(PartialEq)]
+#[pyclass(name = "StringIdData", module = "blam_tags", from_py_object, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyStringIdData(pub blam_tags::fields::StringIdData);
 
 #[pymethods]
@@ -1440,8 +1440,8 @@ impl PyTagFileHeader {
 /// path))`, where `path` is the UTF-8 tag path relative to the tag
 /// root. On disk the payload is the group (in the file's byte order), the
 /// path, and a NUL; the NUL is stripped from the path held here.
-#[pyclass(name = "TagReferenceData", module = "blam_tags", eq)]
-#[derive(PartialEq)]
+#[pyclass(name = "TagReferenceData", module = "blam_tags", from_py_object, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyTagReferenceData(pub blam_tags::fields::TagReferenceData);
 
 #[pymethods]
