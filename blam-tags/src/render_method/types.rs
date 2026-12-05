@@ -1069,7 +1069,7 @@ fn check_group(tag: &TagFile, allowed: &[[u8; 4]]) -> Result<(), RenderMethodErr
     if allowed.iter().any(|g| g == &actual) {
         Ok(())
     } else {
-        Err(RenderMethodError::WrongGroup { expected: allowed[0], actual })
+        Err(RenderMethodError::WrongGroup { expected: allowed.first().copied().unwrap_or_default(), actual })
     }
 }
 

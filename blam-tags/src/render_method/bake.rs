@@ -294,7 +294,7 @@ fn bake_texture_constant(
     rmt2_real_param_names: &[String],
     texture_name: &str,
 ) -> RenderMethodPostprocessTexture {
-    let Some(&op_idx) = rmop_idx_by_name.get(texture_name) else {
+    let Some((op_idx, op)) = rmop_idx_by_name.get(texture_name).and_then(|&at| Some((at, rmop_chain.get(at)?))) else {
         // The engine logs a SHADER LINK ERROR and leaves the slot zeroed.
         return RenderMethodPostprocessTexture {
             bitmap_path: String::new(),
@@ -308,7 +308,6 @@ fn bake_texture_constant(
             texture_transform_overlay_indices: TagBlockIndex::default(),
         };
     };
-    let op = &rmop_chain[op_idx];
     let mut texture = bake_texture(op, find_rmsh_override(rmsh, op));
     // 0xFF (-1) means no xform applies (e.g., cubemap parameter).
     texture.texture_transform_constant_index = rmt2_real_param_names
@@ -335,10 +334,9 @@ fn bake_real_constant(
     name: &str,
     ctx: &dyn RenderMethodEvalContext,
 ) -> [f32; 4] {
-    let Some(&op_idx) = rmop_idx_by_name.get(name) else {
+    let Some(op) = rmop_idx_by_name.get(name).and_then(|&at| rmop_chain.get(at)) else {
         return [0.0; 4];
     };
-    let op = &rmop_chain[op_idx];
     let rm = find_rmsh_override(rmsh, op);
     let (slot, _is_xform) = compile_real_constant_at_time(op, rm, ctx);
     slot
@@ -352,10 +350,9 @@ fn bake_int_constant(
     rmop_idx_by_name: &HashMap<&str, usize>,
     name: &str,
 ) -> u32 {
-    let Some(&op_idx) = rmop_idx_by_name.get(name) else {
+    let Some(op) = rmop_idx_by_name.get(name).and_then(|&at| rmop_chain.get(at)) else {
         return 0;
     };
-    let op = &rmop_chain[op_idx];
     let kind = op.parameter_type.map(|kind| kind.get());
     if !matches!(kind, Some(RenderMethodParameterType::Int | RenderMethodParameterType::Bool)) {
         return 0;
@@ -375,10 +372,9 @@ fn bake_bool_constant(
     rmop_idx_by_name: &HashMap<&str, usize>,
     name: &str,
 ) -> bool {
-    let Some(&op_idx) = rmop_idx_by_name.get(name) else {
+    let Some(op) = rmop_idx_by_name.get(name).and_then(|&at| rmop_chain.get(at)) else {
         return false;
     };
-    let op = &rmop_chain[op_idx];
     if op.parameter_type.map(|kind| kind.get()) != Some(RenderMethodParameterType::Bool) {
         return false;
     }
@@ -444,7 +440,9 @@ fn populate_queryable_properties(
         for name in *candidates {
             if let Some(idx) = pool.iter().position(|n| n == *name)
                 && let Ok(idx_i16) = i16::try_from(idx) {
-                    pp.runtime_queryable_properties[slot] = idx_i16;
+                    if let Some(property) = pp.runtime_queryable_properties.get_mut(slot) {
+                        *property = idx_i16;
+                    }
                     break;
                 }
         }
@@ -592,7 +590,7 @@ pub fn resolve_reach_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefiniti
         return if rmsh.group_tag == GROUP_SHADER_GLASS { 3 } else { 0 };
     };
     let option = rmsh.options.get(at).copied().unwrap_or(0);
-    let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories[at].options.get(o)) else {
+    let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories.get(at)?.options.get(o)) else {
         return 0;
     };
     BlendDialect::Reach.mode_index(&option.option_name) as i32
@@ -606,7 +604,7 @@ pub fn resolve_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefinition) ->
         return 0;
     };
     let option = rmsh.options.get(at).copied().unwrap_or(0);
-    let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories[at].options.get(o)) else {
+    let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories.get(at)?.options.get(o)) else {
         return 0;
     };
     BlendDialect::Halo3.mode_index(&option.option_name) as i32
@@ -663,8 +661,7 @@ fn filter_routing_pass(
         // Resolve param name via rmt2's source-name table.
         let Some(param_name) = rmt2_param_names.get(rt.source_index as usize) else { continue };
         // Find this name in the rmop chain.
-        let Some(&op_idx) = rmop_idx_by_name.get(param_name.as_str()) else { continue };
-        let op = &rmop_chain[op_idx];
+        let Some((op_idx, op)) = rmop_idx_by_name.get(param_name.as_str()).and_then(|&at| Some((at, rmop_chain.get(at)?))) else { continue };
         let Some(ptype) = op.parameter_type.map(|e| e.get()) else { continue };
         // Filter by parameter_type (engine encodes `a4` as a bitmask).
         if (type_filter & (1u32 << (ptype as u32))) == 0 {
@@ -755,15 +752,14 @@ fn populate_routing_from_rmt2(
     // visited by an entry-point.
     pp.passes.resize(rmt2.passes.len(), super::types::RenderMethodPostprocessPass::default());
 
-    for entry_point_idx in 0..rmt2.entry_points.len() {
-        let ep = rmt2.entry_points[entry_point_idx];
+    for &ep in &rmt2.entry_points {
         let pass_start = ep.start() as usize;
         let pass_count = ep.count() as usize;
         for pass_idx in pass_start..(pass_start + pass_count) {
-            if visited.get(pass_idx).copied().unwrap_or(true) {
-                continue;
+            match visited.get_mut(pass_idx) {
+                Some(seen) if !*seen => *seen = true,
+                _ => continue,
             }
-            visited[pass_idx] = true;
             let Some(rmt2_pass) = rmt2.passes.get(pass_idx) else { continue };
 
             let sources = RoutingSources {
@@ -810,7 +806,8 @@ fn populate_routing_from_rmt2(
                     TagBlockIndex::new(start, count)
                 }
             }
-            pp.passes[pass_idx] = super::types::RenderMethodPostprocessPass {
+            let Some(pass_slot) = pp.passes.get_mut(pass_idx) else { continue };
+            *pass_slot = super::types::RenderMethodPostprocessPass {
                 bitmaps:               pack(routing_start_t,  count_t),
                 vertex_real_constants: pack(routing_start_vr, count_vr),
                 pixel_real_constants:  pack(routing_start_pr, count_pr),
