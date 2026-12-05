@@ -1,9 +1,5 @@
 use super::*;
 
-fn issue(kind: ConversionIssueKind, path: &str) -> ConversionIssue {
-    ConversionIssue { kind, path: path.to_owned(), message: String::new() }
-}
-
 /// A routed conversion's loss tallies cover every hop, while the tallies of
 /// what arrived stay the last hop's own. The counts read off issues cover
 /// every hop because the route carries every hop's issues.
@@ -6005,39 +6001,6 @@ fn report_numbers_that_change_across_a_conversion() {
     for (_, line) in ranked.iter().take(30) {
         eprintln!("   {line}");
     }
-}
-
-/// The first real-scalar field anywhere under `value` whose cleaned name is
-/// `key`, as `(f32, TagFieldType)`.
-fn find_real_by_key(value: TagStruct<'_>, key: &str) -> Option<(f32, TagFieldType)> {
-    for field in value.fields() {
-        if clean_field_key(field.name()) == key
-            && is_real_scalar(field.field_type())
-            && let Some(number) = field.value().as_ref().and_then(real_value)
-        {
-            return Some((number, field.field_type()));
-        }
-        if let Some(child) = field.as_struct()
-            && let Some(found) = find_real_by_key(child, key)
-        {
-            return Some(found);
-        }
-        if let Some(block) = field.as_block() {
-            for element in block.iter() {
-                if let Some(found) = find_real_by_key(element, key) {
-                    return Some(found);
-                }
-            }
-        }
-        if let Some(array) = field.as_array() {
-            for element in array.iter() {
-                if let Some(found) = find_real_by_key(element, key) {
-                    return Some(found);
-                }
-            }
-        }
-    }
-    None
 }
 
 /// The radians-to-degrees rescale, proved on a tag the kit authored.
