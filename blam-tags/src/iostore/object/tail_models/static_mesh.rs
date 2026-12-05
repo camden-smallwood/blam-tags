@@ -459,8 +459,6 @@ pub struct RayTracingProxyLod {
 pub struct RayTracingProxy {
     pub strip_flags: StripDataFlags,
     pub using_rendering_lods: u32,
-    /// Empty, and not written at all, when `strip_flags` drops audio-visual
-    /// data.
     pub lods: Vec<RayTracingProxyLod>,
 }
 
@@ -548,12 +546,7 @@ impl StaticMeshTail {
             .then(|| -> Result<RayTracingProxy> {
                 let strip_flags = StripDataFlags::read(r)?;
                 let using_rendering_lods = r.u32()?;
-                // `FStaticMeshRayTracingProxy::Serialize` writes the LOD array
-                // only when the proxy's own audio-visual data is kept
-                // (StaticMesh.cpp:1856-1863); a stripped proxy ends here.
-                let n = if strip_flags.audio_visual_stripped() {
-                    0
-                } else {
+                let n = {
                     let n = r.i32()?;
                     super::super::limits::bounded(n, MAX_NATIVE_COUNT, "ray tracing proxy LODs", r.o - 4)?
                 };
@@ -726,13 +719,7 @@ impl StaticMeshTail {
                 ar.put_u32(1)?;
                 p.strip_flags.write(ar)?;
                 ar.put_u32(p.using_rendering_lods)?;
-                if p.strip_flags.audio_visual_stripped() {
-                    if !p.lods.is_empty() {
-                        bail!("ray tracing proxy has LODs but its strip flags say audio-visual data is stripped");
-                    }
-                } else {
-                    ar.put_i32(p.lods.len() as i32)?;
-                }
+                ar.put_i32(p.lods.len() as i32)?;
                 for l in &p.lods {
                     match &l.sections {
                         Some(sec) => {
