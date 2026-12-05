@@ -33,10 +33,7 @@ impl SoundWaveTail {
         if flags & 1 == 0 {
             bail!("uncooked SoundWave");
         }
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "CuePoints", r.o - 4)?
-        };
+        let n = native_count(r, "CuePoints")?;
         let mut cue_points = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             cue_points.push(read_struct(r, "SoundWaveCuePoint", ctx.usmap, super::super::limits::TOP)?);
@@ -46,10 +43,7 @@ impl SoundWaveTail {
             g.serialize(r)?;
             g
         };
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "audio chunks", r.o - 4)?
-        };
+        let n = native_count(r, "audio chunks")?;
         // The format name comes *after* the chunk count, not before it.
         let audio_format = r.fname()?;
         let mut chunks = Vec::with_capacity(n.min(64));

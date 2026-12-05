@@ -101,10 +101,7 @@ pub(super) fn check_managed_width(element_size: i32, len: usize, expect: usize) 
 /// then the elements, with no element size. Distinct from [`BulkArray`], which
 /// is what `BulkSerialize` writes.
 pub(super) fn read_u32_array(r: &mut Reader, what: &str) -> Result<Vec<u32>> {
-    let n = {
-        let n = r.i32()?;
-        super::super::limits::bounded(n, MAX_NATIVE_COUNT, what, r.o - 4)?
-    };
+    let n = native_count(r, what)?;
     (0..n).map(|_| r.u32()).collect()
 }
 
@@ -136,14 +133,6 @@ pub(super) fn write_u16_array(ar: &mut impl Put, v: &[u16]) -> Result<()> {
 pub(super) fn read_i32_array(r: &mut Reader, what: &str) -> Result<Vec<i32>> {
     let n = bounded_count(r.i32()?, what, r.o - 4)?;
     (0..n).map(|_| r.i32()).collect()
-}
-
-pub(super) fn write_i32_array(ar: &mut impl Put, v: &[i32]) -> Result<()> {
-    ar.put_i32(v.len() as i32)?;
-    for x in v {
-        ar.put_i32(*x)?;
-    }
-    Ok(())
 }
 
 /// Write a count then a run of engine structs — the bulk form, where the

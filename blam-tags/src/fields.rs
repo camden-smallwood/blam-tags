@@ -278,6 +278,18 @@ impl TagFieldType {
         row.inline.then_some(row.size as usize)
     }
 
+    /// `true` for the types that carry no user-visible value: pad,
+    /// useless pad, skip, explanation and unknown.
+    /// [`TagStruct::fields`](crate::TagStruct::fields) and its mutable
+    /// mirrors skip these;
+    /// a terminator ends the walk before this is asked.
+    pub fn is_hidden(self) -> bool {
+        matches!(
+            self,
+            Self::Pad | Self::UselessPad | Self::Skip | Self::Explanation | Self::Unknown,
+        )
+    }
+
     /// Parse a field-type name string (as stored in the layout's
     /// `string_data`) into the dispatch enum. Unknown names are
     /// tolerated and returned as [`TagFieldType::Unknown`] — this is
@@ -842,34 +854,13 @@ impl TagFieldData {
 
 #[inline] fn write_i8(raw: &mut [u8], o: usize, v: i8) { raw[o] = v as u8 }
 #[inline] fn write_u8(raw: &mut [u8], o: usize, v: u8) { raw[o] = v }
-#[inline] fn write_i16(raw: &mut [u8], o: usize, v: i16, e: Endian) {
-    let b = match e { Endian::Le => v.to_le_bytes(), Endian::Be => v.to_be_bytes() };
-    raw[o..o + 2].copy_from_slice(&b);
-}
-#[inline] fn write_u16(raw: &mut [u8], o: usize, v: u16, e: Endian) {
-    let b = match e { Endian::Le => v.to_le_bytes(), Endian::Be => v.to_be_bytes() };
-    raw[o..o + 2].copy_from_slice(&b);
-}
-#[inline] fn write_i32(raw: &mut [u8], o: usize, v: i32, e: Endian) {
-    let b = match e { Endian::Le => v.to_le_bytes(), Endian::Be => v.to_be_bytes() };
-    raw[o..o + 4].copy_from_slice(&b);
-}
-#[inline] fn write_u32(raw: &mut [u8], o: usize, v: u32, e: Endian) {
-    let b = match e { Endian::Le => v.to_le_bytes(), Endian::Be => v.to_be_bytes() };
-    raw[o..o + 4].copy_from_slice(&b);
-}
-#[inline] fn write_i64(raw: &mut [u8], o: usize, v: i64, e: Endian) {
-    let b = match e { Endian::Le => v.to_le_bytes(), Endian::Be => v.to_be_bytes() };
-    raw[o..o + 8].copy_from_slice(&b);
-}
-#[inline] fn write_u64(raw: &mut [u8], o: usize, v: u64, e: Endian) {
-    let b = match e { Endian::Le => v.to_le_bytes(), Endian::Be => v.to_be_bytes() };
-    raw[o..o + 8].copy_from_slice(&b);
-}
-#[inline] fn write_f32(raw: &mut [u8], o: usize, v: f32, e: Endian) {
-    let b = match e { Endian::Le => v.to_le_bytes(), Endian::Be => v.to_be_bytes() };
-    raw[o..o + 4].copy_from_slice(&b);
-}
+#[inline] fn write_i16(raw: &mut [u8], o: usize, v: i16, e: Endian) { slice::put_u16(raw, o, v as u16, e) }
+#[inline] fn write_u16(raw: &mut [u8], o: usize, v: u16, e: Endian) { slice::put_u16(raw, o, v, e) }
+#[inline] fn write_i32(raw: &mut [u8], o: usize, v: i32, e: Endian) { slice::put_u32(raw, o, v as u32, e) }
+#[inline] fn write_u32(raw: &mut [u8], o: usize, v: u32, e: Endian) { slice::put_u32(raw, o, v, e) }
+#[inline] fn write_i64(raw: &mut [u8], o: usize, v: i64, e: Endian) { slice::put_u64(raw, o, v as u64, e) }
+#[inline] fn write_u64(raw: &mut [u8], o: usize, v: u64, e: Endian) { slice::put_u64(raw, o, v, e) }
+#[inline] fn write_f32(raw: &mut [u8], o: usize, v: f32, e: Endian) { slice::put_u32(raw, o, v.to_bits(), e) }
 
 /// Read a fixed-size null-padded UTF-8 string out of `bytes`. Stops at
 /// the first NUL; invalid UTF-8 sequences are replaced.

@@ -83,14 +83,8 @@ impl ShaderMap {
         let n = bounded_count(r.i32()?, "memory image type dependencies", r.o - 4)?;
         let type_dependencies: Vec<MemoryImageTypeDependency> =
             read_vec(r, "memory image type dependencies", n)?;
-        let n_types = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "shader types", r.o - 4)?
-        };
-        let n_vf = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "vertex factory types", r.o - 4)?
-        };
+        let n_types = native_count(r, "shader types")?;
+        let n_vf = native_count(r, "vertex factory types")?;
         let hashed = |r: &mut Reader, n: usize| -> Result<Vec<HashedName>> {
             (0..n)
                 .map(|_| {
@@ -104,10 +98,7 @@ impl ShaderMap {
         let vertex_factory_types = hashed(r, n_vf)?;
         let data_interface_types = niagara_pointer_table
             .then(|| -> Result<Vec<FStr>> {
-                let n = {
-                    let n = r.i32()?;
-                    super::super::limits::bounded(n, MAX_NATIVE_COUNT, "data interface types", r.o - 4)?
-                };
+                let n = native_count(r, "data interface types")?;
                 (0..n).map(|_| r.fstring()).collect()
             })
             .transpose()?;
@@ -159,10 +150,7 @@ impl ShaderMap {
             let resource_hash = r.array::<20>()?;
             let n = bounded_count(r.i32()?, "shader hashes", r.o - 4)?;
             let shader_hashes: Vec<ShaHash> = read_vec(r, "shader hashes", n)?;
-            let n = {
-                let n = r.i32()?;
-                super::super::limits::bounded(n, MAX_NATIVE_COUNT, "shader code resources", r.o - 4)?
-            };
+            let n = native_count(r, "shader code resources")?;
             let mut resources = Vec::with_capacity(n.min(64));
             for _ in 0..n {
                 let mut buf = || -> Result<Vec<u8>> {
@@ -279,18 +267,12 @@ pub struct NiagaraScriptTail {
 
 impl NiagaraScriptTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "Niagara shader resources", r.o - 4)?
-        };
+        let n = native_count(r, "Niagara shader resources")?;
         let mut resources = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             let cooked = r.u32()? != 0;
             let num_permutations = r.i32()?;
-            let h = {
-                let h = r.i32()?;
-                super::super::limits::bounded(h, MAX_NATIVE_COUNT, "BaseCompileHash", r.o - 4)?
-            };
+            let h = native_count(r, "BaseCompileHash")?;
             let base_compile_hash = r.take(h)?.to_vec();
             let shader_map = cooked
                 .then(|| -> Result<Option<Box<ShaderMap>>> {
@@ -378,18 +360,12 @@ impl InlineShaderMaps {
         if resources > 1024 {
             bail!("implausible inline shader map resource count {resources}");
         }
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "shader map names", r.o - 4)?
-        };
+        let n = native_count(r, "shader map names")?;
         let mut names = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             names.push((r.fstring()?, r.u16()?, r.u16()?));
         }
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "material resource locs", r.o - 4)?
-        };
+        let n = native_count(r, "material resource locs")?;
         let mut locs = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             locs.push(MaterialResourceLoc {

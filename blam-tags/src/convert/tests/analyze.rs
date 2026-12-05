@@ -236,7 +236,7 @@ fn every_classic_conversion_the_kits_can_make_survives_write_verification() {
     let definitions = locate_definitions_root();
     let source_index = GameTagIndex::load(&definitions, "haloce_mcc").unwrap();
     let by_ext = chain_sweep::extension_to_group_tag(&source_index);
-    let scratch = std::env::temp_dir().join("baboon-classic-verify");
+    let scratch = scratch("classic_verify");
     let mut written = 0usize;
     let mut failures = Vec::new();
     for group in ["sky", "weapon", "scenario", "projectile", "camera_track", "biped"] {
@@ -282,6 +282,7 @@ fn every_classic_conversion_the_kits_can_make_survives_write_verification() {
         }
         let _ = fs::remove_file(&output);
     }
+    let _ = fs::remove_dir_all(&scratch);
     assert!(written > 0, "no Halo CE tag converted; are the kits installed?");
     assert!(failures.is_empty(), "classic conversions refused or failed verification: {failures:#?}");
 }

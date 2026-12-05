@@ -102,22 +102,20 @@ pub(super) fn restore_render_method_option_slots(
                             }
                         }
             }
-        let field_count = value.as_ref().fields().count();
-        for ordinal in 0..field_count {
-            let name = match value.as_ref().fields().nth(ordinal) {
-                Some(field) if field.as_struct().is_some() => field.name().to_owned(),
-                _ => continue,
+        value.for_each_field_mut(|mut field| {
+            let name = match field.as_ref() {
+                view if view.as_struct().is_some() => view.name().to_owned(),
+                _ => return,
             };
             let path = if prefix.is_empty() {
                 name
             } else {
                 format!("{prefix}/{name}")
             };
-            if let Some(mut field) = value.field_at_mut(ordinal)
-                && let Some(nested) = field.as_struct_mut() {
-                    walk(nested, &path, counts, padded);
-                }
-        }
+            if let Some(nested) = field.as_struct_mut() {
+                walk(nested, &path, counts, padded);
+            }
+        });
     }
     walk(target.root_mut(), "", template_counts, &mut padded);
     for (path, had, now, not_unset) in padded {
@@ -268,32 +266,23 @@ pub(super) fn apply_default_material(target: &mut TagFile, context: &mut Convers
                     }
                 }
         }
-        let field_count = value.as_ref().fields().count();
-        for ordinal in 0..field_count {
-            let kind = match value.as_ref().fields().nth(ordinal) {
-                Some(field) => field.field_type(),
-                None => continue,
-            };
-            match kind {
-                TagFieldType::Struct => {
-                    if let Some(mut field) = value.field_at_mut(ordinal)
-                        && let Some(nested) = field.as_struct_mut() {
-                            walk(nested, default_path, group, applied);
-                        }
+        value.for_each_field_mut(|mut field| match field.as_ref().field_type() {
+            TagFieldType::Struct => {
+                if let Some(nested) = field.as_struct_mut() {
+                    walk(nested, default_path, group, applied);
                 }
-                TagFieldType::Block => {
-                    if let Some(mut field) = value.field_at_mut(ordinal)
-                        && let Some(mut block) = field.as_block_mut() {
-                            for index in 0..block.len() {
-                                if let Some(element) = block.element_mut(index) {
-                                    walk(element, default_path, group, applied);
-                                }
-                            }
-                        }
-                }
-                _ => {}
             }
-        }
+            TagFieldType::Block => {
+                if let Some(mut block) = field.as_block_mut() {
+                    for index in 0..block.len() {
+                        if let Some(element) = block.element_mut(index) {
+                            walk(element, default_path, group, applied);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        });
     }
 
     let mut applied = 0usize;

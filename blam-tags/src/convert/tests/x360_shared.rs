@@ -133,19 +133,6 @@ fn diff_struct_fields(
     }
 }
 
-/// Every file under a folder, depth first.
-pub(super) fn collect_files(at: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(at) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
-}
-
 /// Every geometry struct under `value` whose meshes name a vertex buffer
 /// it does not have, as `(highest index, buffer count)`.
 ///

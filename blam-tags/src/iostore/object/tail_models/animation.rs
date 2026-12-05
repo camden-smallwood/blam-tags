@@ -27,18 +27,12 @@ impl SkeletonTail {
         // Retarget poses use the same `FTransform` width the reference skeleton
         // had to discover, which is why that answer is worth keeping.
         let tsize = reference_skeleton.transform_size;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "AnimRetargetSources", r.o - 4)?
-        };
+        let n = native_count(r, "AnimRetargetSources")?;
         let mut retarget_sources = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             let key = r.fname()?;
             let pose_name = r.fname()?;
-            let m = {
-                let m = r.i32()?;
-                super::super::limits::bounded(m, MAX_NATIVE_COUNT, "FReferencePose", r.o - 4)?
-            };
+            let m = native_count(r, "FReferencePose")?;
             let mut reference_pose = Vec::with_capacity(crate::io::limits::prealloc(m));
             for _ in 0..m {
                 let mut t = Transform::default();

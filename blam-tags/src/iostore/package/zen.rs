@@ -445,18 +445,6 @@ impl Writeable for FExportMapEntry {
     }
 }
 
-impl FExportMapEntry {
-    // Reinterprets public export hash as global import index. Only valid for legacy zen packages before UE5.0
-    pub fn legacy_global_import_index(&self) -> FPackageObjectIndex {
-        FPackageObjectIndex::create_from_raw(self.public_export_hash)
-    }
-    // Returns true if this is a public export
-    pub fn is_public_export(&self) -> bool {
-        // Even if this is a new style export, the risk of collision here is so low that we can check both the new style hash and the old style global import index
-        // FPackageObjectIndex::create_null() returns u64 that has all bits set, and the chances of the export hash having ALL of its bits set are the same as the chances of it having none of its bits set(e.g. being 0)
-        self.public_export_hash != 0 && self.legacy_global_import_index() != FPackageObjectIndex::create_null()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[repr(C)] // Needed to determine the number of cell export entries
@@ -625,37 +613,10 @@ impl ZenScriptCellsStore {
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Hash)]
 pub struct FPackageIndex {
-    pub index: i32, // positive is index into the export map, negative is index into import map, zero is none
-}
-impl FPackageIndex {
-    pub fn create_null() -> FPackageIndex {
-        FPackageIndex { index: 0 }
-    }
-    pub fn create_import(import_index: u32) -> FPackageIndex {
-        FPackageIndex { index: -(import_index as i32) - 1 }
-    }
-    pub fn create_export(export_index: u32) -> FPackageIndex {
-        FPackageIndex { index: (export_index as i32) + 1 }
-    }
-
-    pub fn is_import(&self) -> bool {
-        self.index < 0
-    }
-    pub fn is_export(&self) -> bool {
-        self.index > 0
-    }
-    pub fn is_null(&self) -> bool {
-        self.index == 0
-    }
-
-    pub fn to_import_index(self) -> u32 {
-        assert!(self.index < 0);
-        (-self.index - 1) as u32
-    }
-    pub fn to_export_index(self) -> u32 {
-        assert!(self.index > 0);
-        (self.index - 1) as u32
-    }
+    /// Positive is an export-map index plus one, negative an import slot
+    /// (`crate::iostore::imports::import_package_index` /
+    /// `import_slot_of` convert), zero is none.
+    pub index: i32,
 }
 impl Readable for FPackageIndex {
     fn de<S: Read>(s: &mut S) -> Result<Self> {

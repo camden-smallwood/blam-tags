@@ -298,6 +298,114 @@ pub fn import_slot_of(package_index: i32) -> Option<usize> {
     (package_index < 0).then_some((!package_index) as usize)
 }
 
+/// The wrapper class the cook gives a tag of `group_longname`.
+///
+/// `biped` → `/Script/BlamSynchronization.BlamBipedTagDataAsset`. All 101
+/// shipped groups follow this mechanically. It is a *candidate*: a caller with
+/// the package in hand should hash it and check
+/// `FPackageObjectIndex::create_script_import(..) == export.class_index` rather
+/// than trust the name, because decoding against a wrong class does not error —
+/// it produces plausible values.
+pub fn tag_wrapper_class_path(group_longname: &str) -> String {
+    format!(
+        "{TAG_WRAPPER_MODULE_PATH}.Blam{}TagDataAsset",
+        tag_wrapper_class_stem(group_longname)
+    )
+}
+
+/// The class-default object of [`tag_wrapper_class_path`] — every tag export's
+/// `template_index`.
+///
+/// The `Default__` prefix goes on the *object* name, not the module path, so
+/// this is not a prefix of the class path and cannot be derived by string
+/// concatenation from it.
+pub fn tag_wrapper_cdo_path(group_longname: &str) -> String {
+    format!(
+        "{TAG_WRAPPER_MODULE_PATH}.Default__Blam{}TagDataAsset",
+        tag_wrapper_class_stem(group_longname)
+    )
+}
+
+/// The module package every tag wrapper imports alongside its class and CDO.
+/// Those three are the entire script-import set of a shipped tag — 12,290 of
+/// 12,291, the exception being `player_model_customization_globals` at five.
+pub const TAG_WRAPPER_MODULE_PATH: &str = "/Script/BlamSynchronization";
+
+/// `frame_event_list` → `FrameEventList`. Shared by the class and its CDO so
+/// the two spellings cannot drift apart.
+fn tag_wrapper_class_stem(group_longname: &str) -> String {
+    let mut pascal = String::with_capacity(group_longname.len());
+    for word in group_longname.split('_').filter(|w| !w.is_empty()) {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            pascal.extend(first.to_uppercase());
+            pascal.push_str(&chars.as_str().to_ascii_lowercase());
+        }
+    }
+    pascal
+}
+
+/// The groups the cook emits as `_Generated_` level content, which carry
+/// `PKG_CookGenerated` and drop `RF_Standalone`/`RF_Transactional`.
+///
+/// All 312 of them live in per-level paks, never `pakchunk0`.
+const GENERATED_GROUPS: &[&str] = &[
+    "scenario",
+    "scenario_structure_bsp",
+    "scenario_structure_lighting_info",
+    "structure_design",
+    "structure_seams",
+];
+
+/// The `EPackageFlags` bits a tag wrapper carries (ObjectMacros.h); its
+/// object flags are [`EObjectFlags`](super::zen::EObjectFlags).
+pub(crate) const PKG_COOKED: u32 = 0x200;
+pub(crate) const PKG_UNVERSIONED_PROPERTIES: u32 = 0x2000;
+pub(crate) const PKG_COOK_GENERATED: u32 = 0x0800_0000;
+pub(crate) const PKG_FILTER_EDITOR_ONLY: u32 = 0x8000_0000;
+
+/// `(object_flags, package_flags)` for a tag wrapper of `group_longname`.
+///
+/// Measured over all 12,291 shipped tag packages: `0xb`/`0x80002200` for every
+/// group except the five in `GENERATED_GROUPS`. 2,563 `sound` and one
+/// `ai_mission_dialogue` ship `0x3` instead, dropping `RF_Transactional`, which
+/// is inert in a cooked build — so the majority value is used for them too.
+pub fn tag_package_flags(group_longname: &str) -> (u32, u32) {
+    // Case-insensitive, as `tag_wrapper_class_stem` is: the class and flags of
+    // one wrapper must come from the same reading of its group.
+    if GENERATED_GROUPS.iter().any(|group| group.eq_ignore_ascii_case(group_longname)) {
+        (
+            EObjectFlags::PUBLIC.bits(),
+            PKG_FILTER_EDITOR_ONLY | PKG_COOK_GENERATED | PKG_UNVERSIONED_PROPERTIES | PKG_COOKED,
+        )
+    } else {
+        (
+            (EObjectFlags::PUBLIC | EObjectFlags::STANDALONE | EObjectFlags::TRANSACTIONAL).bits(),
+            PKG_FILTER_EDITOR_ONLY | PKG_UNVERSIONED_PROPERTIES | PKG_COOKED,
+        )
+    }
+}
+
+/// Split a cooked tag package path into `(halo-relative path, group long name)`.
+///
+/// `/Game/Tags/objects/characters/elite/elite-biped` →
+/// `("objects/characters/elite/elite", "biped")`. Splits on the **last** hyphen:
+/// tag names contain hyphens, group long names do not contain slashes.
+pub fn split_tag_package(package: &str) -> Option<(&str, &str)> {
+    // Package names compare case-insensitively, so any spelling of the prefix
+    // names the same folder.
+    const PREFIX: &str = "/Game/Tags/";
+    let rest = package
+        .get(..PREFIX.len())
+        .filter(|head| head.eq_ignore_ascii_case(PREFIX))
+        .map(|_| &package[PREFIX.len()..])?;
+    let (path, group) = rest.rsplit_once('-')?;
+    if path.is_empty() || group.is_empty() || group.contains('/') {
+        return None;
+    }
+    Some((path, group))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,15 +824,7 @@ mod edit_corpus {
     const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
 
     fn class_for(group: &str) -> String {
-        let mut pascal = String::new();
-        for word in group.split('_').filter(|w| !w.is_empty()) {
-            let mut chars = word.chars();
-            if let Some(first) = chars.next() {
-                pascal.extend(first.to_uppercase());
-                pascal.push_str(&chars.as_str().to_ascii_lowercase());
-            }
-        }
-        format!("Blam{pascal}TagDataAsset")
+        format!("Blam{}TagDataAsset", super::tag_wrapper_class_stem(group))
     }
 
     /// Repoint `AssetReference` on every shipped tag that has one, rebuild the
@@ -1120,114 +1220,6 @@ mod edit_corpus {
         payloads[0] = payload;
         write_package(&header, &payloads, HV).ok().map(|(bytes, _)| bytes)
     }
-}
-
-/// The wrapper class the cook gives a tag of `group_longname`.
-///
-/// `biped` → `/Script/BlamSynchronization.BlamBipedTagDataAsset`. All 101
-/// shipped groups follow this mechanically. It is a *candidate*: a caller with
-/// the package in hand should hash it and check
-/// `FPackageObjectIndex::create_script_import(..) == export.class_index` rather
-/// than trust the name, because decoding against a wrong class does not error —
-/// it produces plausible values.
-pub fn tag_wrapper_class_path(group_longname: &str) -> String {
-    format!(
-        "{TAG_WRAPPER_MODULE_PATH}.Blam{}TagDataAsset",
-        tag_wrapper_class_stem(group_longname)
-    )
-}
-
-/// The class-default object of [`tag_wrapper_class_path`] — every tag export's
-/// `template_index`.
-///
-/// The `Default__` prefix goes on the *object* name, not the module path, so
-/// this is not a prefix of the class path and cannot be derived by string
-/// concatenation from it.
-pub fn tag_wrapper_cdo_path(group_longname: &str) -> String {
-    format!(
-        "{TAG_WRAPPER_MODULE_PATH}.Default__Blam{}TagDataAsset",
-        tag_wrapper_class_stem(group_longname)
-    )
-}
-
-/// The module package every tag wrapper imports alongside its class and CDO.
-/// Those three are the entire script-import set of a shipped tag — 12,290 of
-/// 12,291, the exception being `player_model_customization_globals` at five.
-pub const TAG_WRAPPER_MODULE_PATH: &str = "/Script/BlamSynchronization";
-
-/// `frame_event_list` → `FrameEventList`. Shared by the class and its CDO so
-/// the two spellings cannot drift apart.
-fn tag_wrapper_class_stem(group_longname: &str) -> String {
-    let mut pascal = String::with_capacity(group_longname.len());
-    for word in group_longname.split('_').filter(|w| !w.is_empty()) {
-        let mut chars = word.chars();
-        if let Some(first) = chars.next() {
-            pascal.extend(first.to_uppercase());
-            pascal.push_str(&chars.as_str().to_ascii_lowercase());
-        }
-    }
-    pascal
-}
-
-/// The groups the cook emits as `_Generated_` level content, which carry
-/// `PKG_CookGenerated` and drop `RF_Standalone`/`RF_Transactional`.
-///
-/// All 312 of them live in per-level paks, never `pakchunk0`.
-const GENERATED_GROUPS: &[&str] = &[
-    "scenario",
-    "scenario_structure_bsp",
-    "scenario_structure_lighting_info",
-    "structure_design",
-    "structure_seams",
-];
-
-/// The `EPackageFlags` bits a tag wrapper carries (ObjectMacros.h); its
-/// object flags are [`EObjectFlags`](super::zen::EObjectFlags).
-const PKG_COOKED: u32 = 0x200;
-const PKG_UNVERSIONED_PROPERTIES: u32 = 0x2000;
-const PKG_COOK_GENERATED: u32 = 0x0800_0000;
-const PKG_FILTER_EDITOR_ONLY: u32 = 0x8000_0000;
-
-/// `(object_flags, package_flags)` for a tag wrapper of `group_longname`.
-///
-/// Measured over all 12,291 shipped tag packages: `0xb`/`0x80002200` for every
-/// group except the five in `GENERATED_GROUPS`. 2,563 `sound` and one
-/// `ai_mission_dialogue` ship `0x3` instead, dropping `RF_Transactional`, which
-/// is inert in a cooked build — so the majority value is used for them too.
-pub fn tag_package_flags(group_longname: &str) -> (u32, u32) {
-    // Case-insensitive, as `tag_wrapper_class_stem` is: the class and flags of
-    // one wrapper must come from the same reading of its group.
-    if GENERATED_GROUPS.iter().any(|group| group.eq_ignore_ascii_case(group_longname)) {
-        (
-            EObjectFlags::PUBLIC.bits(),
-            PKG_FILTER_EDITOR_ONLY | PKG_COOK_GENERATED | PKG_UNVERSIONED_PROPERTIES | PKG_COOKED,
-        )
-    } else {
-        (
-            (EObjectFlags::PUBLIC | EObjectFlags::STANDALONE | EObjectFlags::TRANSACTIONAL).bits(),
-            PKG_FILTER_EDITOR_ONLY | PKG_UNVERSIONED_PROPERTIES | PKG_COOKED,
-        )
-    }
-}
-
-/// Split a cooked tag package path into `(halo-relative path, group long name)`.
-///
-/// `/Game/Tags/objects/characters/elite/elite-biped` →
-/// `("objects/characters/elite/elite", "biped")`. Splits on the **last** hyphen:
-/// tag names contain hyphens, group long names do not contain slashes.
-pub fn split_tag_package(package: &str) -> Option<(&str, &str)> {
-    // Package names compare case-insensitively, so any spelling of the prefix
-    // names the same folder.
-    const PREFIX: &str = "/Game/Tags/";
-    let rest = package
-        .get(..PREFIX.len())
-        .filter(|head| head.eq_ignore_ascii_case(PREFIX))
-        .map(|_| &package[PREFIX.len()..])?;
-    let (path, group) = rest.rsplit_once('-')?;
-    if path.is_empty() || group.is_empty() || group.contains('/') {
-        return None;
-    }
-    Some((path, group))
 }
 
 #[cfg(test)]

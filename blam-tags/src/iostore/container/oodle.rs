@@ -1,11 +1,11 @@
 //! Oodle codec abstraction for IoStore compression blocks.
 //!
-//! Reading a UE5 IoStore container only needs *decode*. Writing/repacking
-//! (a later phase) needs *encode*, which no pure-Rust library provides — that
-//! path will add a second backend (the proprietary `oo2core` via
-//! `oodle_loader`) behind this same trait. Keeping the codec behind a trait
-//! means the reader never hard-codes a backend and the encode path can drop in
-//! without touching call sites.
+//! Reading a UE5 IoStore container only needs *decode*, and that is all this
+//! module does. The container writer (`container::writer`) stores every chunk
+//! uncompressed (compression method 0), so it needs no encoder; compressed
+//! writing would need a second backend (no pure-Rust library encodes Oodle).
+//! Keeping the codec behind a trait means the reader never hard-codes a
+//! backend.
 //!
 //! The default backend here is [`OozextractCodec`]: pure-Rust, decode-only,
 //! covering the Kraken/Mermaid/Selkie/Leviathan family UE ships.

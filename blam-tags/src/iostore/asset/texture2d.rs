@@ -1328,8 +1328,9 @@ mod tests {
     /// Diagnostic sweep over every shipped `Texture2D`.
     ///
     /// This reports rather than asserts: it exists to say *why* a texture does
-    /// not reach mip 0, which the decoder itself cannot say because it silently
-    /// falls through to a smaller mip. For each export it prints the platform
+    /// not reach mip 0, which a caller that falls through to a smaller mip
+    /// (the preview wrapper does) never sees. For each export it prints the
+    /// platform
     /// data, every mip's stored length against the length its format requires,
     /// and the bulk-data flags behind any streaming mip.
     ///
@@ -1338,10 +1339,9 @@ mod tests {
     #[test]
     #[ignore = "requires a Campaign Evolved install; set CE_PAKS"]
     fn campaign_evolved_texture_survey() {
-        let Ok(root) = std::env::var("CE_PAKS") else {
-            eprintln!("skipping: set CE_PAKS to a Campaign Evolved Content/Paks folder");
-            return;
-        };
+        // Ignored and run by hand, so a missing install is a mistake to say
+        // loudly, as the sibling corpus test does.
+        let root = std::env::var("CE_PAKS").expect("set CE_PAKS");
         let target = std::env::var("CE_TEXTURE_PACKAGE").ok();
         let limit = std::env::var("CE_TEXTURE_LIMIT")
             .ok()

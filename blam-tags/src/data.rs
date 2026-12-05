@@ -498,7 +498,7 @@ impl TagStructData {
     ///
     /// `struct_raw` is the slice of the enclosing block's `raw_data`
     /// that covers exactly this struct's bytes — typically obtained
-    /// via [`crate::path::lookup`] or a caller-computed offset. For
+    /// via `crate::path::lookup_from_struct` or a caller-computed offset. For
     /// sub-chunk leaf fields (string_id / tag_reference / data),
     /// walks `self.sub_chunks` to find the matching payload.
     pub(crate) fn parse_field(
@@ -804,16 +804,7 @@ impl TagStructData {
         layout.fields[start..]
             .iter()
             .take_while(|f| f.field_type != TagFieldType::Terminator)
-            .filter(|f| {
-                !matches!(
-                    f.field_type,
-                    TagFieldType::Pad
-                        | TagFieldType::UselessPad
-                        | TagFieldType::Skip
-                        | TagFieldType::Explanation
-                        | TagFieldType::Unknown,
-                )
-            })
+            .filter(|f| !f.field_type.is_hidden())
             .filter_map(|f| layout.get_string(f.name_offset))
             .filter(|name| !name.is_empty())
     }

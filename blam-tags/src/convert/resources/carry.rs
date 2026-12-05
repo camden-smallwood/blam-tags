@@ -176,9 +176,11 @@ pub(in crate::convert) fn carry_structure_resources(
 /// be read out of the one shape and written into the other, and the streams
 /// turned round on the way.
 ///
-/// All or nothing per tag. A graph with half its animations is worse than one
-/// that says why it did not convert, and the streams that refuse are the four
-/// in a 2011 build whose sections claim bytes the blob does not have.
+/// All or nothing per tag for streams that will not turn round: one that
+/// refuses (the four in a 2011 build whose sections claim bytes the blob does
+/// not have) leaves the whole graph unconverted, with the reason. A member the
+/// build kept no bytes for is not a refusal: it is emptied in place and
+/// reported, so a graph missing some of its animations still converts.
 pub(in crate::convert) fn carry_animation_resources(
     source: &TagFile,
     target: &mut TagFile,

@@ -16,6 +16,7 @@ use crate::io::limits::Depth;
 use anyhow::{Context, Result};
 
 use super::archive::{Put, Reader};
+use super::common::{container_count, f64_bits_eq, write_i32_array};
 pub use super::common::{BulkArray, WeightedRandomSampler};
 use super::block::{flattened_schema, read_struct, write_block};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
@@ -931,8 +932,9 @@ pub enum NiagaraPayload {
     VarData(Vec<u8>),
 }
 
-/// The struct names this module models. Anything not listed still takes the
-/// retained-span path in [`super::structs`].
+/// The struct names this module models: `structs::custom_struct` routes each
+/// to its hand-written serializer. Anything not listed is read as ordinary
+/// reflected properties (or by the other custom serializers there).
 pub const MODELED: &[&str] = &[
     "NiagaraVariableBase",
     "NiagaraVariable",
@@ -1004,7 +1006,7 @@ impl ShaderValueType {
         let is_dynamic_array = r.u32()? != 0;
         let body = if kind == STRUCT {
             let name = r.fname()?;
-            let n = count(r, "shader value type struct elements")?;
+            let n = container_count(r, "shader value type struct elements")?;
             let mut elements = Vec::with_capacity(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 elements.push((r.fname()?, ShaderValueType::read(r, depth.enter("shader value type")?)?));
@@ -1162,7 +1164,7 @@ impl TextValue {
             11 => TextHistory::StringTableEntry { table_id: r.fname()?, key: r.fstring()? },
             2 => {
                 let source_fmt = Box::new(TextValue::read(r, depth.enter("FText")?)?);
-                let n = count(r, "FText ordered arguments")?;
+                let n = container_count(r, "FText ordered arguments")?;
                 let mut arguments = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     arguments.push(TextFormatArgument::read(r, depth.enter("FText")?)?);
@@ -1171,7 +1173,7 @@ impl TextValue {
             }
             1 | 3 => {
                 let source_fmt = Box::new(TextValue::read(r, depth.enter("FText")?)?);
-                let n = count(r, "FText arguments")?;
+                let n = container_count(r, "FText arguments")?;
                 let mut arguments = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     let name = r.fstring()?;
@@ -1459,14 +1461,14 @@ impl NiagaraGeneratedFunction {
     fn read(r: &mut Reader) -> Result<Self> {
         let definition_name = r.fname()?;
         let instance_name = r.fstring()?;
-        let n = count(r, "Specifiers")?;
+        let n = container_count(r, "Specifiers")?;
         let mut specifiers = Vec::with_capacity(crate::io::limits::prealloc(n));
         for _ in 0..n {
             specifiers.push((r.fname()?, r.fname()?));
         }
         let mut refs = [Vec::new(), Vec::new()];
         for slot in refs.iter_mut() {
-            let n = count(r, "variadic references")?;
+            let n = container_count(r, "variadic references")?;
             slot.reserve(crate::io::limits::prealloc(n));
             for _ in 0..n {
                 slot.push(NiagaraVariableCommonReference {
@@ -1513,25 +1515,13 @@ impl NiagaraGeneratedFunction {
 }
 
 /// A count read from the file, bounded before it is trusted.
-fn count(r: &mut Reader, what: &str) -> Result<usize> {
-    let n = r.i32()?;
-    super::limits::bounded(n, super::limits::MAX_CONTAINER_ELEMENTS, what, r.o - 4)
-}
-
 fn read_i32_array(r: &mut Reader, what: &str) -> Result<Vec<i32>> {
-    let n = count(r, what)?;
+    let n = container_count(r, what)?;
     let mut v = Vec::with_capacity(crate::io::limits::prealloc(n));
     for _ in 0..n {
         v.push(r.i32()?);
     }
     Ok(v)
-}
-fn write_i32_array(ar: &mut impl Put, v: &[i32]) -> Result<()> {
-    ar.put_i32(v.len() as i32)?;
-    for x in v {
-        ar.put_i32(*x)?;
-    }
-    Ok(())
 }
 fn read_f64s<const N: usize>(r: &mut Reader) -> Result<[f64; N]> {
     let mut out = [0.0; N];
@@ -1545,9 +1535,6 @@ fn write_f64s(ar: &mut impl Put, v: &[f64]) -> Result<()> {
         ar.put_f64(*x)?;
     }
     Ok(())
-}
-fn f64_bits_eq(a: &[f64], b: &[f64]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 impl HandWritten {
@@ -1701,22 +1688,22 @@ impl HandWritten {
             }
             "MovieSceneEvaluationFieldEntityTree" | "MovieSceneSubSequenceTree" => {
                 let root = TreeNode::read(r)?;
-                let n = count(r, "child node entries")?;
+                let n = container_count(r, "child node entries")?;
                 let mut child_entries = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     child_entries.push(TreeEntry::read(r)?);
                 }
-                let n = count(r, "child nodes")?;
+                let n = container_count(r, "child nodes")?;
                 let mut child_nodes = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     child_nodes.push(TreeNode::read(r)?);
                 }
-                let n = count(r, "data entries")?;
+                let n = container_count(r, "data entries")?;
                 let mut data_entries = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     data_entries.push(TreeEntry::read(r)?);
                 }
-                let n = count(r, "data items")?;
+                let n = container_count(r, "data items")?;
                 let mut items = Vec::with_capacity(crate::io::limits::prealloc(n));
                 let sub = name == "MovieSceneSubSequenceTree";
                 for _ in 0..n {
@@ -1740,7 +1727,7 @@ impl HandWritten {
             "PerQualityLevelInt" | "PerQualityLevelFloat" => {
                 let cooked = r.u32()? != 0;
                 let default_bits = r.i32()?;
-                let n = count(r, "PerQuality overrides")?;
+                let n = container_count(r, "PerQuality overrides")?;
                 let mut overrides = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     overrides.push((r.i32()?, r.i32()?));
@@ -1811,7 +1798,7 @@ impl HandWritten {
             }
             "InstancedPropertyBag" => {
                 let (descriptors, serial_size, values) = if r.u32()? != 0 {
-                    let n = count(r, "property bag descriptors")?;
+                    let n = container_count(r, "property bag descriptors")?;
                     let mut descs = Vec::with_capacity(crate::io::limits::prealloc(n));
                     for _ in 0..n {
                         let value_type_object = r.i32()?;
@@ -1862,12 +1849,12 @@ impl HandWritten {
                 }))
             }
             "MaterialLayersFunctionsTree" => {
-                let n = count(r, "layer tree nodes")?;
+                let n = container_count(r, "layer tree nodes")?;
                 let mut nodes = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     nodes.push([r.i32()?, r.i32()?, r.i32()?, r.i32()?]);
                 }
-                let n = count(r, "layer tree payloads")?;
+                let n = container_count(r, "layer tree payloads")?;
                 let mut payloads = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     payloads.push([r.i32()?, r.i32()?]);
@@ -1881,7 +1868,7 @@ impl HandWritten {
             "NiagaraDataInterfaceGPUParamInfo" => {
                 let hlsl_symbol = r.fstring()?;
                 let di_class_name = r.fstring()?;
-                let n = count(r, "GeneratedFunctions")?;
+                let n = container_count(r, "GeneratedFunctions")?;
                 let mut generated_functions = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     generated_functions.push(NiagaraGeneratedFunction::read(r)?);
@@ -2332,19 +2319,6 @@ impl HandWritten {
                     && a.vertices == b.vertices
             }
             _ => false,
-        }
-    }
-
-    /// Bytes still untyped inside this value. What `ce_decode_coverage` counts.
-    ///
-    /// Only `FInstancedPropertyBag`'s payload is left: its layout is described
-    /// by the bag's own descriptors, and nothing in the corpus ships one to
-    /// model it against.
-    pub fn untyped_bytes(&self) -> usize {
-        match self {
-            // Nothing: the bag's values are a property block now, not a span.
-            HandWritten::InstancedPropertyBag(_) => 0,
-            _ => 0,
         }
     }
 }

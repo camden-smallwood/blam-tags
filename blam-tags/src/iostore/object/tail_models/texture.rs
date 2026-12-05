@@ -224,10 +224,7 @@ impl TexturePlatformData {
             None
         };
         let first_mip_to_serialize = r.i32()?;
-        let num_mips = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "texture mips", r.o - 4)?
-        };
+        let num_mips = native_count(r, "texture mips")?;
         let mut mips = Vec::with_capacity(num_mips.min(32));
         for _ in 0..num_mips {
             mips.push(TextureMip::read(r, ctx, mip_data)?);
@@ -416,10 +413,7 @@ impl VirtualTextureBuiltData {
         let height = r.u32()?;
         let chunk_index_per_mip = read_u32_array(r, "ChunkIndexPerMip")?;
         let base_offset_per_mip = read_u32_array(r, "BaseOffsetPerMip")?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "TileOffsetData", r.o - 4)?
-        };
+        let n = native_count(r, "TileOffsetData")?;
         let mut tile_offset_data = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             tile_offset_data.push(VirtualTextureTileOffsetData {
@@ -450,10 +444,7 @@ impl VirtualTextureBuiltData {
             layer_fallback_colors.push([r.f32()?, r.f32()?, r.f32()?, r.f32()?]);
         }
 
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "virtual texture chunks", r.o - 4)?
-        };
+        let n = native_count(r, "virtual texture chunks")?;
         let mut chunks = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             let bulk_data_hash = {

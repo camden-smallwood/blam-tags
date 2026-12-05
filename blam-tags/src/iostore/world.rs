@@ -679,7 +679,10 @@ impl World {
     ///
     /// The synthetic `pkg#hash` and `pkg.object` forms match what
     /// [`PkgResolver::struct_name`] produces, so a class registered under one
-    /// is found through the other.
+    /// is found through the other. Registration is opt-in: those keys resolve
+    /// against the `.usmap` only after [`World::register_generated_classes`]
+    /// has run, which decompresses every package and which Baboon does not
+    /// call today.
     pub fn class_key(
         &self,
         header: &FZenPackageHeader,
@@ -697,7 +700,7 @@ impl World {
                 let hash = *header
                     .imported_public_export_hashes
                     .get(r.imported_public_export_hash_index as usize)?;
-                Some(format!("{pkg}#{hash:016x}"))
+                Some(import_key(pkg, hash))
             }
             FPackageObjectIndexType::Export => {
                 let ex = header.export_map.get(class.raw_index() as usize)?;
@@ -793,7 +796,7 @@ impl World {
                         &ctx,
                     ) {
                         Ok((super_index, props)) => found.push((
-                            format!("{}#{:016x}", h.package_name(), ex.public_export_hash),
+                            import_key(&h.package_name(), ex.public_export_hash),
                             key,
                             resolver.struct_name(super_index),
                             props,
@@ -912,7 +915,7 @@ impl PackageResolver for PkgResolver<'_> {
                     .header
                     .imported_public_export_hashes
                     .get(r.imported_public_export_hash_index as usize)?;
-                Some(format!("{pkg}#{hash:016x}"))
+                Some(import_key(pkg, hash))
             }
             _ => None,
         }
@@ -992,6 +995,13 @@ impl PackageResolver for PkgResolver<'_> {
     fn struct_layout_failure(&self, name: &str) -> Option<String> {
         self.layouts.borrow().get(name).and_then(|hit| hit.as_ref().err().cloned())
     }
+}
+
+/// The key a class reached by package import is registered and looked up
+/// under: the package name and the export's public hash, `pkg#0123…cdef`.
+/// [`World::register_generated_classes`] writes it and `class_key` reads it.
+fn import_key(package: &str, public_export_hash: u64) -> String {
+    format!("{package}#{public_export_hash:016x}")
 }
 
 /// The key a package's own export is known by: `package.object`, with the

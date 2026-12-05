@@ -192,6 +192,28 @@ pub(super) fn native_count(r: &mut Reader, what: &str) -> Result<usize> {
     bounded(n, MAX_NATIVE_COUNT, what, r.o - 4)
 }
 
+/// A tagged-property container count (`TArray`/`TSet`/`TMap` and their kin),
+/// with the property layer's guard. Tails use [`native_count`]'s looser one.
+pub(super) fn container_count(r: &mut Reader, what: &str) -> Result<usize> {
+    let n = r.i32()?;
+    bounded(n, MAX_CONTAINER_ELEMENTS, what, r.o - 4)
+}
+
+/// Write an `i32` count, then the elements: the `TArray<int32>` form.
+pub(super) fn write_i32_array(ar: &mut impl Put, v: &[i32]) -> Result<()> {
+    ar.put_i32(v.len() as i32)?;
+    for x in v {
+        ar.put_i32(*x)?;
+    }
+    Ok(())
+}
+
+/// Whether two `f64` runs are equal bit for bit: `-0.0` differs from `0.0`
+/// and a NaN equals itself, as the round-trip contract needs.
+pub(super) fn f64_bits_eq(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

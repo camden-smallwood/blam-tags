@@ -314,8 +314,8 @@ pub fn emit_block_in(
     Ok(w.into_bytes())
 }
 
-/// Read an `FUnversionedHeader`, returning `(present_schema_indices, ...)`
-/// where each present index is paired with whether its value is non-zero (a
+/// Read an `FUnversionedHeader` into a [`Header`], whose `present` list pairs
+/// each present schema index with whether its value is non-zero (a
 /// zero-masked property serializes no bytes — it is the zero value).
 pub(super) fn read_header(r: &mut Reader) -> Result<Header> {
     Ok(read_header_walked(r)?.0)
@@ -397,7 +397,8 @@ pub(super) fn read_header_walked(r: &mut Reader) -> Result<(Header, usize)> {
 
 
 /// Read a full reflected struct/class instance (its unversioned property
-/// block) named `class`, returning present property name→value.
+/// block) named `class`, returning its [`PropertyBlock`]: the present
+/// properties and their values.
 pub(super) fn read_struct(r: &mut Reader, class: &str, usmap: &Usmap, depth: Depth) -> Result<PropertyBlock> {
     // A `UUserDefinedStruct` used as a property type is in no `.usmap` under
     // any name; its layout has to come back out of the package that defines it.

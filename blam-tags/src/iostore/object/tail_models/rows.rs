@@ -65,10 +65,7 @@ pub(super) fn landscape_component_tail(tail: &[u8], names: &[String], input: &Ta
     let n = bounded_count(r.i32()?, "grass weight offsets", r.o - 4)?;
     let grass_weight_offsets: Vec<GrassWeightOffset> =
         read_vec(&mut r, "grass weight offsets", n)?;
-    let n = {
-        let n = r.i32()?;
-        super::super::limits::bounded(n, MAX_NATIVE_COUNT, "HeightWeightData", r.o - 4)?
-    };
+    let n = native_count(&mut r, "HeightWeightData")?;
     let own = LandscapeComponentTail {
         num_elements,
         grass_weight_offsets,
@@ -121,10 +118,7 @@ pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput
     let ctx = input.ctx;
     use super::super::tails::{pcg_array_element_size, pcg_value_size};
     let mut r = reader(tail, names, ctx);
-    let n = {
-        let n = r.i32()?;
-        super::super::limits::bounded(n, MAX_NATIVE_COUNT, "PCG attributes", r.o - 4)?
-    };
+    let n = native_count(&mut r, "PCG attributes")?;
     let mut attrs = Vec::with_capacity(n.min(1024));
     for _ in 0..n {
         let name = r.fname()?;
@@ -134,10 +128,7 @@ pub(super) fn pcg_metadata_tail(tail: &[u8], names: &[String], input: &TailInput
         let parent = r.i32()?;
         let name2 = r.fname()?;
         let attribute_id = r.i32()?;
-        let count = {
-            let c = r.i32()?;
-            super::super::limits::bounded(c, MAX_NATIVE_COUNT, "PCG values", r.o - 4)?
-        };
+        let count = native_count(&mut r, "PCG values")?;
         // `Values` then a single `DefaultValue`, both of that type.
         let values: Vec<Vec<u8>> = match pcg_value_size(type_id) {
             Some(size) => {
@@ -233,10 +224,7 @@ pub(super) fn data_table_tail(tail: &[u8], names: &[String], input: &TailInput) 
             resolver: Some(resolver),
         },
     );
-    let n = {
-        let n = r.i32()?;
-        super::super::limits::bounded(n, MAX_NATIVE_COUNT, "DataTable rows", r.o - 4)?
-    };
+    let n = native_count(&mut r, "DataTable rows")?;
     let mut rows = Vec::with_capacity(crate::io::limits::prealloc(n));
     for i in 0..n {
         let key = r.fname()?;
@@ -269,25 +257,16 @@ pub(super) fn string_table_tail(tail: &[u8], names: &[String], input: &TailInput
     let ctx = input.ctx;
     let mut r = reader(tail, names, ctx);
     let mut namespace = r.fstring()?;
-    let n = {
-        let n = r.i32()?;
-        super::super::limits::bounded(n, MAX_NATIVE_COUNT, "StringTable entries", r.o - 4)?
-    };
+    let n = native_count(&mut r, "StringTable entries")?;
     let mut entries = Vec::with_capacity(crate::io::limits::prealloc(n));
     for _ in 0..n {
         entries.push((r.fstring()?, r.fstring()?));
     }
-    let n = {
-        let n = r.i32()?;
-        super::super::limits::bounded(n, MAX_NATIVE_COUNT, "meta-data keys", r.o - 4)?
-    };
+    let n = native_count(&mut r, "meta-data keys")?;
     let mut meta = Vec::with_capacity(crate::io::limits::prealloc(n));
     for _ in 0..n {
         let key = r.fstring()?;
-        let m = {
-            let m = r.i32()?;
-            super::super::limits::bounded(m, MAX_NATIVE_COUNT, "meta-data entries", r.o - 4)?
-        };
+        let m = native_count(&mut r, "meta-data entries")?;
         let mut vals = Vec::with_capacity(m.min(64));
         for _ in 0..m {
             vals.push((r.fname()?, r.fstring()?));
@@ -390,10 +369,7 @@ pub(super) fn recast_nav_mesh_tail(tail: &[u8], names: &[String], input: &TailIn
 pub(super) fn pcg_landscape_cache_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
     let ctx = input.ctx;
     let mut r = reader(tail, names, ctx);
-    let n = {
-        let n = r.i32()?;
-        super::super::limits::bounded(n, MAX_NATIVE_COUNT, "PCG cache entries", r.o - 4)?
-    };
+    let n = native_count(&mut r, "PCG cache entries")?;
     let mut entries = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         let key: Vec<u8> = r.take(24)?.to_vec(); // FGuid + FIntPoint
@@ -426,10 +402,7 @@ pub(super) fn instanced_foliage_actor_tail(tail: &[u8], names: &[String], input:
     let ctx = input.ctx;
     let mut r = reader(tail, names, ctx);
     let actor = ActorTail::read(&mut r)?;
-    let n = {
-        let n = r.i32()?;
-        super::super::limits::bounded(n, MAX_NATIVE_COUNT, "FoliageInfos", r.o - 4)?
-    };
+    let n = native_count(&mut r, "FoliageInfos")?;
     let mut infos = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         let ty = r.i32()?;
@@ -460,16 +433,10 @@ pub(super) fn instanced_foliage_actor_tail(tail: &[u8], names: &[String], input:
 pub(super) fn compute_graph_tail(tail: &[u8], names: &[String], input: &TailInput) -> Result<Vec<u8>> {
     let ctx = input.ctx;
     let mut r = reader(tail, names, ctx);
-    let n = {
-        let n = r.i32()?;
-        super::super::limits::bounded(n, MAX_NATIVE_COUNT, "compute kernels", r.o - 4)?
-    };
+    let n = native_count(&mut r, "compute kernels")?;
     let mut kernels = Vec::with_capacity(n.min(64));
     for _ in 0..n {
-        let m = {
-            let m = r.i32()?;
-            super::super::limits::bounded(m, MAX_NATIVE_COUNT, "kernel resources", r.o - 4)?
-        };
+        let m = native_count(&mut r, "kernel resources")?;
         let mut res = Vec::with_capacity(m.min(64));
         for _ in 0..m {
             let cooked = r.u32()? != 0;

@@ -273,11 +273,7 @@ impl FNameMap {
             return None;
         }
         let base = self.names.get(name.index() as usize)?;
-        Some(if name.number != 0 {
-            format!("{base}_{}", name.number - 1).into()
-        } else {
-            base.into()
-        })
+        Some(display_name(base, name.number))
     }
 
     /// Rewrite the entry at `index`, in place.
@@ -388,6 +384,17 @@ impl Writeable for FMappedName {
         stream.ser(&self.index_and_type)?;
         stream.ser(&self.number)?;
         Ok(())
+    }
+}
+
+/// An `FName`'s display text: `base`, or `base_{number - 1}` for a non-zero
+/// instance number, per UE convention. Lossy (`Foo_0` could be either form),
+/// so only for text that is shown or compared, never stored for writing.
+pub(crate) fn display_name(base: &str, number: u32) -> Cow<'_, str> {
+    if number != 0 {
+        format!("{base}_{}", number - 1).into()
+    } else {
+        base.into()
     }
 }
 

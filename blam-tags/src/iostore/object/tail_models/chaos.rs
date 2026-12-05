@@ -154,10 +154,7 @@ impl ManagedArrayCollection {
         for _ in 0..n {
             groups.push((r.fname()?, r.i32()?, r.i32()?));
         }
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "collection attributes", r.o - 4)?
-        };
+        let n = native_count(r, "collection attributes")?;
         // One dedup set for the whole collection: a Chaos tag seen under one
         // attribute is a back-reference when it reappears under another.
         let mut seen = std::collections::HashSet::new();

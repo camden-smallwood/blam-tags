@@ -96,6 +96,8 @@ class GameId:
         """The tag-format generation this game's tags use."""
     def is_classic(self) -> bool:
         """Whether this game's tags are classic (Halo CE or Halo 2 in MCC): headers and layouts that predate the self-describing MCC format."""
+    def layout_version(self) -> int:
+        """Which `blay` payload version this game's layout writer emits: 4 for Halo 4 and Halo 2 Anniversary Multiplayer, 3 for every other game. A constant in each engine's writer, not in the schema; see the measurements on the definitions importer's `persist_layout_version`."""
     def is_campaign_evolved(self) -> bool:
         """Whether this is Halo: Campaign Evolved."""
     def __repr__(self) -> str: ...
@@ -565,6 +567,8 @@ class TagFieldType:
     def __int__(self) -> int: ...
     def inline_width(self) -> int | None:
         """How many bytes the value codec reads or writes in the element itself, for a type whose width is the type's own rather than the layout's."""
+    def is_hidden(self) -> bool:
+        """`true` for the types that carry no user-visible value: pad, useless pad, skip, explanation and unknown. [`TagStruct::fields`](blam_tags::TagStruct::fields) and its mutable mirrors skip these; a terminator ends the walk before this is asked."""
     @staticmethod
     def from_name(name: str) -> TagFieldType:
         """Parse a field-type name string (as stored in the layout's `string_data`) into the dispatch enum. Unknown names are tolerated and returned as `TagFieldType::Unknown` — this is how we detect new or unhandled type names without panicking."""

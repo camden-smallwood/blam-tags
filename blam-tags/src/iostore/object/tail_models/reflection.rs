@@ -161,10 +161,7 @@ pub struct BlueprintGeneratedClassTail {
 
 impl BlueprintGeneratedClassTail {
     pub(super) fn read(r: &mut Reader) -> Result<Self> {
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "EditorTags", r.o - 4)?
-        };
+        let n = native_count(r, "EditorTags")?;
         let mut editor_tags = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             editor_tags.push((r.fname()?, r.fstring()?));

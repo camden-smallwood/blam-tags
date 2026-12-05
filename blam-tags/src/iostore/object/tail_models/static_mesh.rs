@@ -367,35 +367,17 @@ impl NaniteResources {
         let strip_flags = StripDataFlags::read(r)?;
         let resource_flags = r.u32()?;
         let streamable_pages_index = r.i32()?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "Nanite RootData", r.o - 4)?
-        };
+        let n = native_count(r, "Nanite RootData")?;
         let root_data = r.take(n)?.to_vec();
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "PageStreamingStates", r.o - 4)?
-        };
+        let n = native_count(r, "PageStreamingStates")?;
         let page_streaming_states: Vec<PageStreamingState> = read_vec(r, "PageStreamingStates", n)?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "HierarchyNodes", r.o - 4)?
-        };
+        let n = native_count(r, "HierarchyNodes")?;
         let hierarchy_nodes: Vec<PackedHierarchyNode> = read_vec(r, "HierarchyNodes", n)?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "HierarchyRootOffsets", r.o - 4)?
-        };
+        let n = native_count(r, "HierarchyRootOffsets")?;
         let hierarchy_root_offsets = (0..n).map(|_| r.u32()).collect::<Result<Vec<_>>>()?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "PageDependencies", r.o - 4)?
-        };
+        let n = native_count(r, "PageDependencies")?;
         let page_dependencies = (0..n).map(|_| r.u32()).collect::<Result<Vec<_>>>()?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "ImposterAtlas", r.o - 4)?
-        };
+        let n = native_count(r, "ImposterAtlas")?;
         let imposter_atlas = (0..n).map(|_| r.u16()).collect::<Result<Vec<_>>>()?;
         Ok(NaniteResources {
             strip_flags,
@@ -526,15 +508,9 @@ impl StaticMeshTail {
             g.serialize(r)?;
             g
         };
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "Sockets", r.o - 4)?
-        };
+        let n = native_count(r, "Sockets")?;
         let sockets = (0..n).map(|_| r.i32()).collect::<Result<Vec<_>>>()?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "LODs", r.o - 4)?
-        };
+        let n = native_count(r, "LODs")?;
         let mut lods = Vec::with_capacity(n.min(16));
         for _ in 0..n {
             lods.push(StaticMeshLod::read(r)?);
@@ -546,10 +522,7 @@ impl StaticMeshTail {
             .then(|| -> Result<RayTracingProxy> {
                 let strip_flags = StripDataFlags::read(r)?;
                 let using_rendering_lods = r.u32()?;
-                let n = {
-                    let n = r.i32()?;
-                    super::super::limits::bounded(n, MAX_NATIVE_COUNT, "ray tracing proxy LODs", r.o - 4)?
-                };
+                let n = native_count(r, "ray tracing proxy LODs")?;
                 let mut proxy_lods = Vec::with_capacity(n.min(16));
                 for _ in 0..n {
                     let sections = (r.u32()? != 0)
@@ -604,10 +577,7 @@ impl StaticMeshTail {
                             b
                         };
                         let mostly_two_sided = r.u32()?;
-                        let n = {
-                            let n = r.i32()?;
-                            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "CardBuildData", r.o - 4)?
-                        };
+                        let n = native_count(r, "CardBuildData")?;
                         let cards: Vec<LumenCardBuildData> = read_vec(r, "CardBuildData", n)?;
                         Ok(Some(CardRepresentation {
                             bounds,
@@ -638,10 +608,7 @@ impl StaticMeshTail {
                         for m in &mut mips {
                             m.serialize(r)?;
                         }
-                        let n = {
-                            let n = r.i32()?;
-                            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "AlwaysLoadedMip", r.o - 4)?
-                        };
+                        let n = native_count(r, "AlwaysLoadedMip")?;
                         Ok(Some(DistanceFieldVolume {
                             local_space_mesh_bounds,
                             mostly_two_sided,

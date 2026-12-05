@@ -47,9 +47,11 @@ pub(super) fn promote_unshipped_format(
 /// tag holds them. Each image is written with the mip count it actually
 /// carries.
 ///
-/// All or nothing: an image that will not decode leaves the whole tag untouched
-/// and its resources on the lost list, so the tag is held back rather than
-/// written with some images blank.
+/// All or nothing: an image that will not decode leaves the pixel data
+/// unwritten and the tag's resources on the lost list, so the tag is held back
+/// rather than written with some images blank. (A tag with only the 360
+/// mirror may already have had its `bitmaps` block described from it by
+/// then; the refusal still stands.)
 pub(in crate::convert) fn convert_x360_bitmap_pixels(
     source: &TagFile,
     target: &mut TagFile,
@@ -108,8 +110,6 @@ pub(in crate::convert) fn convert_x360_bitmap_pixels(
         }
     };
 
-    // The whole blob is built before anything is written, so a failure part way
-    // through cannot leave the tag describing pixels it does not have.
     // What the destination says each image is, read before anything is built:
     // a 360 tag carries both mirrors, and the PC one is the statement of what
     // a PC pixel blob should hold. A tag with the 360 mirror alone is given
@@ -118,6 +118,8 @@ pub(in crate::convert) fn convert_x360_bitmap_pixels(
     // skip the promotion below and land in whatever the 360 stored.
     let target_formats = image_formats_after_describing(source, target);
 
+    // The whole blob is built before anything is written, so a failure part way
+    // through cannot leave the tag describing pixels it does not have.
     let mut blob: Vec<u8> = Vec::new();
     let mut slices: Vec<(i32, i32)> = Vec::with_capacity(bitmap.len());
     let mut mip_counts: Vec<i64> = Vec::with_capacity(bitmap.len());

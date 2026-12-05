@@ -18,6 +18,7 @@ use super::usmap::UsmapProperty;
 use crate::io::Endian;
 use crate::io::slice::{self, OutOfBounds};
 use super::value::{FName, FStr};
+use crate::iostore::package::name_map::display_name;
 
 /// A bidirectional byte archive.
 ///
@@ -168,7 +169,8 @@ impl<'a> Reader<'a> {
             .ok()
             .and_then(|i| self.names.get(i))
             .with_context(|| format!("FName index {idx} out of range (@ {at})"))?;
-        let text = if number > 0 { format!("{base}_{}", number - 1) } else { base.clone() };
+        // A negative number reads as none, like zero.
+        let text = display_name(base, number.max(0) as u32).into_owned();
         Ok(FName::new(idx as u32, number as u32, text))
     }
 
@@ -182,11 +184,7 @@ impl<'a> Reader<'a> {
             .ok()
             .and_then(|i| self.names.get(i))
             .with_context(|| format!("FName index {idx} out of range (@ {})", self.o - 8))?;
-        Ok(if number > 0 {
-            format!("{base}_{}", number - 1)
-        } else {
-            base.clone()
-        })
+        Ok(display_name(base, number.max(0) as u32).into_owned())
     }
     /// `FString`: `i32 len`; positive = UTF-8 (NUL-terminated), negative =
     /// UTF-16 (len is negated char count).

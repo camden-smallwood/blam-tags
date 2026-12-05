@@ -108,6 +108,17 @@ impl GameId {
         matches!(self, GameId::HaloCe | GameId::Halo2)
     }
 
+    /// Which `blay` payload version this game's layout writer emits: 4 for
+    /// Halo 4 and Halo 2 Anniversary Multiplayer, 3 for every other game.
+    /// A constant in each engine's writer, not in the schema; see the
+    /// measurements on the definitions importer's `persist_layout_version`.
+    pub fn layout_version(self) -> u32 {
+        match self {
+            GameId::Halo4 | GameId::Halo2Amp => 4,
+            _ => 3,
+        }
+    }
+
     /// Whether this is Halo: Campaign Evolved.
     pub fn is_campaign_evolved(self) -> bool {
         self == GameId::CampaignEvolved

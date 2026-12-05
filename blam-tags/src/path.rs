@@ -11,8 +11,9 @@
 //! - `Type:` — optional case-insensitive filter on the field-type
 //!   name (e.g. `Block:regions`), used to disambiguate fields that
 //!   share a name across types.
-//! - `name` — case-sensitive field name, looked up against the
-//!   containing struct's fields via `layout.get_string`.
+//! - `name` — field name, matched against the containing struct's fields
+//!   after cleaning Guerilla markup on both sides (see
+//!   `crate::data::field_name_matches`).
 //! - `#ordinal` — optional 0-based field position within the containing
 //!   struct (`field_index - first_field_index`). When present, resolution
 //!   targets that exact field (Foundation-style positional addressing),
@@ -24,8 +25,8 @@
 //!   segment (the caller decides what to do with it).
 //!
 //! Fields that are *not* the last segment must resolve to a container
-//! (struct/block/array/resource); a same-named non-container leaf (e.g.
-//! the H2 particle "Mapping" custom placeholder) is skipped on descent.
+//! (struct/block/array/resource); a same-named non-container leaf is
+//! skipped on descent.
 //!
 //! Lookups return a `TagFieldCursor` / `TagFieldCursorMut` bundling the
 //! enclosing block's `raw_data` slice, the containing

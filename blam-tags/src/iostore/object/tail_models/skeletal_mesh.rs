@@ -42,10 +42,7 @@ impl MorphTargetTail {
                 lods: None,
             });
         }
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "MorphLODModels", r.o - 4)?
-        };
+        let n = native_count(r, "MorphLODModels")?;
         let mut lods = Vec::with_capacity(n.min(16));
         for _ in 0..n {
             let stripped = r.u32()? != 0;
@@ -117,10 +114,7 @@ impl ReferenceSkeleton {
         let n = bounded_count(r.i32()?, "RawRefBoneInfo", r.o - 4)?;
         let bone_info: Vec<MeshBoneInfo> = read_vec(r, "RawRefBoneInfo", n)?;
         let nbones = bone_info.len();
-        let npose = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "RawRefBonePose", r.o - 4)?
-        };
+        let npose = native_count(r, "RawRefBonePose")?;
         let transform_size = if npose == 0 {
             80
         } else {
@@ -209,10 +203,7 @@ impl SkelRenderSection {
         let cast_shadow = r.u32()?;
         let visible_in_ray_tracing = r.u32()?;
         let base_vertex_index = r.u32()?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "ClothMappingDataLODs", r.o - 4)?
-        };
+        let n = native_count(r, "ClothMappingDataLODs")?;
         let mut cloth_mapping_lods = Vec::with_capacity(n.min(16));
         for _ in 0..n {
             let m = bounded_count(r.i32()?, "cloth mapping data", r.o - 4)?;
@@ -410,10 +401,7 @@ impl SkelStreamedData {
                 }))
             })
             .transpose()?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "SkinWeightProfiles", r.o - 4)?
-        };
+        let n = native_count(r, "SkinWeightProfiles")?;
         let mut skin_weight_profiles = Vec::with_capacity(n.min(16));
         for _ in 0..n {
             skin_weight_profiles.push(SkinWeightProfile {
@@ -449,10 +437,7 @@ impl SkelStreamedData {
                 })
             })
             .transpose()?;
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "VertexAttributeBuffers", r.o - 4)?
-        };
+        let n = native_count(r, "VertexAttributeBuffers")?;
         let mut vertex_attributes = Vec::with_capacity(n.min(16));
         for _ in 0..n {
             vertex_attributes.push(VertexAttributeBuffer {
@@ -759,10 +744,7 @@ impl SkeletalMeshLod {
                 render: None,
             });
         }
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "RenderSections", r.o - 4)?
-        };
+        let n = native_count(r, "RenderSections")?;
         let mut sections = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             sections.push(SkelRenderSection::read(r)?);
@@ -884,10 +866,7 @@ impl SkeletalMeshTail {
             b.serialize(r)?;
             b
         };
-        let n = {
-            let n = r.i32()?;
-            super::super::limits::bounded(n, MAX_NATIVE_COUNT, "Materials", r.o - 4)?
-        };
+        let n = native_count(r, "Materials")?;
         let mut materials = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             let material_interface = r.i32()?;
@@ -908,10 +887,7 @@ impl SkeletalMeshTail {
         let cooked = r.u32()?;
         let render = (cooked != 0)
             .then(|| -> Result<SkeletalMeshRenderData> {
-                let n = {
-                    let n = r.i32()?;
-                    super::super::limits::bounded(n, MAX_NATIVE_COUNT, "LODRenderData", r.o - 4)?
-                };
+                let n = native_count(r, "LODRenderData")?;
                 let mut lods = Vec::with_capacity(n.min(16));
                 for _ in 0..n {
                     lods.push(SkeletalMeshLod::read(r, ctx, flag("bHasVertexColors"))?);

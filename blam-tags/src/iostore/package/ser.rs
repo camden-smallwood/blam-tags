@@ -297,32 +297,6 @@ pub fn read_string_data<S: Read>(len: i32, stream: &mut S) -> Result<String> {
     }
 }
 
-/// Write string data only. Do not write length prefix
-pub fn write_string_data<S: Write>(stream: &mut S, value: &str) -> Result<()> {
-    if value.is_empty() {
-    } else if value.is_ascii() {
-        stream.write_all(value.as_bytes())?;
-        stream.write_u8(0)?;
-    } else {
-        let chars: Vec<u16> = value.encode_utf16().collect();
-        for c in chars {
-            stream.write_u16::<LE>(c)?;
-        }
-        stream.write_u16::<LE>(0)?;
-    }
-    Ok(())
-}
-
-pub fn serialized_string_len<S: Write>(_stream: &mut S, value: &str) -> Result<i32> {
-    Ok(if value.is_empty() {
-        0
-    } else if value.is_ascii() {
-        value.len() as i32 + 1
-    } else {
-        -(value.encode_utf16().count() as i32 + 1)
-    })
-}
-
 /// Decode a UE `FString` from `bytes` at `*cursor`, advancing past it.
 ///
 /// The one slice-based FString decoder: the `.utoc` directory index, its

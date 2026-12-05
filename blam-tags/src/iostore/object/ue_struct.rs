@@ -439,8 +439,9 @@ impl ClothingSectionData {
 
 /// A fixed-width engine struct that serializes the same way in both directions.
 ///
-/// `SIZE` is not decoration: it is the width the corpus measured before the
-/// conversion, and [`read_vec`] uses it to bound a count before allocating.
+/// `SIZE` is the width the corpus measured before the conversion. Nothing
+/// sizes an allocation from it: [`read_vec`] caps its reservation with
+/// `io::limits::prealloc` whatever the element width.
 pub trait UeStruct: Default + Clone {
     const SIZE: usize;
     fn ser<A: Ar>(&mut self, ar: &mut A) -> Result<()>;
@@ -1192,8 +1193,9 @@ ue_structs!(
 
 /// Read a `TArray<T>` written with a bare count.
 pub fn read_vec<T: UeStruct, A: Ar>(ar: &mut A, what: &str, n: usize) -> Result<Vec<T>> {
-    // `SIZE` bounds the allocation: a count is untrusted input, and reserving
-    // from it is how a corrupt file turns into an out-of-memory abort.
+    // The reservation is capped (`prealloc`), not taken from the count: a
+    // count is untrusted input, and reserving from it is how a corrupt file
+    // turns into an out-of-memory abort.
     let mut out = Vec::with_capacity(crate::io::limits::prealloc(n));
     for _ in 0..n {
         let mut t = T::default();

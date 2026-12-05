@@ -65,7 +65,7 @@ pub enum TagSchemaError {
     UnknownFieldType(String),
     /// Guid string wasn't a valid 32-char hex sequence.
     BadGuid(String),
-    /// Group tag string wasn't 1–4 ASCII chars.
+    /// Group tag string wasn't exactly 4 ASCII chars.
     BadGroupTag(String),
     /// The walker computed a struct size that disagreed with the
     /// schema's declared size — caught early since downstream readers
@@ -537,30 +537,14 @@ fn merge_parent_schemas(schema: &mut TagSchema, defs_dir: &Path) {
             break;
         };
 
-        for (k, v) in parent_schema.blocks {
-            schema.blocks.entry(k).or_insert(v);
-        }
-        for (k, v) in parent_schema.structs {
-            schema.structs.entry(k).or_insert(v);
-        }
-        for (k, v) in parent_schema.arrays {
-            schema.arrays.entry(k).or_insert(v);
-        }
-        for (k, v) in parent_schema.enums_flags {
-            schema.enums_flags.entry(k).or_insert(v);
-        }
-        for (k, v) in parent_schema.datas {
-            schema.datas.entry(k).or_insert(v);
-        }
-        for (k, v) in parent_schema.resources {
-            schema.resources.entry(k).or_insert(v);
-        }
-        for (k, v) in parent_schema.interops {
-            schema.interops.entry(k).or_insert(v);
-        }
-        for (k, v) in parent_schema.struct_versions {
-            schema.struct_versions.entry(k).or_insert(v);
-        }
+        absorb_registry(&mut schema.blocks, parent_schema.blocks, None);
+        absorb_registry(&mut schema.structs, parent_schema.structs, None);
+        absorb_registry(&mut schema.arrays, parent_schema.arrays, None);
+        absorb_registry(&mut schema.enums_flags, parent_schema.enums_flags, None);
+        absorb_registry(&mut schema.datas, parent_schema.datas, None);
+        absorb_registry(&mut schema.resources, parent_schema.resources, None);
+        absorb_registry(&mut schema.interops, parent_schema.interops, None);
+        absorb_registry(&mut schema.struct_versions, parent_schema.struct_versions, None);
 
         current_parent = parent_schema.parent_tag;
     }
@@ -681,18 +665,16 @@ fn fold_template_bases(schema: &mut TagSchema, defs_dir: &Path) {
                 .fold(root_struct_name, |name, (_, old, new)| if *old == name { new.clone() } else { name });
             let Some(root_struct) = ancestor.structs.get(&root_struct_name) else { continue };
             base_size = base_size.saturating_add(root_struct.size);
-            // Renamed per ancestor, before joining the accumulated prefix: two
-            // ancestors' rename maps are keyed by the same names, so a second
-            // pass over fields the first already rewrote would rewrite them
-            // again under the wrong qualifier.
-            let mut base_fields: Vec<TagFieldSchema> = root_struct
-                .fields
-                .iter()
-                .filter(|field| field.ty != "terminator")
-                .cloned()
-                .collect();
-            rename_field_references(&mut base_fields, &renames);
-            prefix.extend(base_fields);
+            // `qualify_colliding_definitions` has already rewritten every
+            // struct's fields in `ancestor`, this root struct's included, so
+            // the copied fields name the new keys as they stand.
+            prefix.extend(
+                root_struct
+                    .fields
+                    .iter()
+                    .filter(|field| field.ty != "terminator")
+                    .cloned(),
+            );
             folded_any = true;
             merge_template_base_registries(schema, ancestor, &root_struct_name);
         }
@@ -796,8 +778,10 @@ type DefinitionRenames = Vec<(RegistryKind, String, String)>;
 
 /// Re-key every definition in `ancestor` that collides with a *different*
 /// definition of the same name already in `schema`, and rewrite the ancestor's
-/// own references to match. Returns the renames so the caller can rewrite the
-/// base's field list too.
+/// own references to match, the fields of every struct in `ancestor` (its root
+/// struct included) among them, so a caller copying those fields need not
+/// rewrite them again. Returns the renames so the caller can follow the root
+/// struct's own re-key.
 ///
 /// An identical collision is left alone — `mapping_function` and `g_null_block`
 /// are the same definition in both groups, and merging them is what
@@ -918,33 +902,24 @@ fn merge_template_base_registries(
     ancestor: TagSchema,
     root_struct_name: &str,
 ) {
-    let root_block_name = ancestor.block.clone();
-    for (k, v) in ancestor.blocks {
-        if k == root_block_name {
+    absorb_registry(&mut schema.blocks, ancestor.blocks, Some(&ancestor.block));
+    absorb_registry(&mut schema.structs, ancestor.structs, Some(root_struct_name));
+    absorb_registry(&mut schema.arrays, ancestor.arrays, None);
+    absorb_registry(&mut schema.enums_flags, ancestor.enums_flags, None);
+    absorb_registry(&mut schema.datas, ancestor.datas, None);
+    absorb_registry(&mut schema.resources, ancestor.resources, None);
+    absorb_registry(&mut schema.interops, ancestor.interops, None);
+}
+
+/// Add every entry of `from` that `into` lacks, leaving `into`'s own entries
+/// as they are, and skipping the key `skip` names. The one merge rule both
+/// the parent-chain merge and the template-base fold use.
+fn absorb_registry<V>(into: &mut BTreeMap<String, V>, from: BTreeMap<String, V>, skip: Option<&str>) {
+    for (k, v) in from {
+        if skip == Some(k.as_str()) {
             continue;
         }
-        schema.blocks.entry(k).or_insert(v);
-    }
-    for (k, v) in ancestor.structs {
-        if k == root_struct_name {
-            continue;
-        }
-        schema.structs.entry(k).or_insert(v);
-    }
-    for (k, v) in ancestor.arrays {
-        schema.arrays.entry(k).or_insert(v);
-    }
-    for (k, v) in ancestor.enums_flags {
-        schema.enums_flags.entry(k).or_insert(v);
-    }
-    for (k, v) in ancestor.datas {
-        schema.datas.entry(k).or_insert(v);
-    }
-    for (k, v) in ancestor.resources {
-        schema.resources.entry(k).or_insert(v);
-    }
-    for (k, v) in ancestor.interops {
-        schema.interops.entry(k).or_insert(v);
+        into.entry(k).or_insert(v);
     }
 }
 
@@ -1197,16 +1172,11 @@ fn build_layout_from_schema(
         });
     }
 
-    // Pull root-block index. Its struct's guid/size become the layout-
-    // level guid/root_data_size (matching `TagLayout::read`).
+    // The root block's index goes in the header. The layout-level guid and
+    // root size are the ones an authored layout carries, set at the end.
     let root_block_index = schema.block_index(&schema.block).ok_or_else(|| {
         TagSchemaError::UnknownReference { kind: "block", name: schema.block.clone() }
     })?;
-    let root_struct_index = block_layouts[root_block_index as usize].struct_index as usize;
-    let root_struct = &struct_layouts[root_struct_index];
-    let layout_guid = root_struct.guid;
-    let schema_root_size = schema.structs.iter().nth(root_struct_index).map(|(_, s)| s.size).unwrap_or(0);
-
 
     // Classic Halo 2 inline-struct tags (0 = no on-disk header), parallel
     // to struct_layouts order.
@@ -1251,8 +1221,8 @@ fn build_layout_from_schema(
 
     let has_versioned_structs = struct_tags.iter().any(|tag| *tag != 0);
     let mut result = TagLayout {
-        root_data_size: schema_root_size,
-        guid: layout_guid,
+        root_data_size: u32::MAX,
+        guid: [0; 16],
         version: 3, // H3 MCC — layout payload version 3
         // Only the root block index is state; every count is derived from
         // its table just below, so none can disagree with what is written.
@@ -1410,9 +1380,16 @@ fn build_layout_from_schema(
 /// Whether `defs_dir` holds a classic game's definitions (Halo CE or Halo 2),
 /// whose tags are read and written without a `blay`.
 fn is_classic_game(defs_dir: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(defs_dir.join("_meta.json")) else { return false };
-    let Ok(meta): Result<serde_json::Value, _> = serde_json::from_slice(&bytes) else { return false };
-    matches!(meta.get("game").and_then(|value| value.as_str()), Some("haloce_mcc") | Some("halo2_mcc"))
+    meta_game(defs_dir).is_some_and(crate::game::GameId::is_classic)
+}
+
+/// The game `defs_dir`'s `_meta.json` names, or `None` when the file is
+/// missing, unparseable, or names a game [`crate::game::GameId`] does not
+/// know (Halo 5 among them).
+fn meta_game(defs_dir: &Path) -> Option<crate::game::GameId> {
+    let bytes = std::fs::read(defs_dir.join("_meta.json")).ok()?;
+    let meta: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    crate::game::GameId::from_id(meta.get("game")?.as_str()?)
 }
 
 /// Which `blay` payload version the engine of this profile writes.
@@ -1429,12 +1406,7 @@ fn is_classic_game(defs_dir: &Path) -> bool {
 /// reads it, and the two differ only in whether `stv4`'s per-struct version
 /// field is present.
 fn persist_layout_version(defs_dir: &Path) -> u32 {
-    let Ok(bytes) = std::fs::read(defs_dir.join("_meta.json")) else { return 3 };
-    let Ok(meta): Result<serde_json::Value, _> = serde_json::from_slice(&bytes) else { return 3 };
-    match meta.get("game").and_then(|value| value.as_str()) {
-        Some("halo4_mcc") | Some("halo2amp_mcc") => 4,
-        _ => 3,
-    }
+    meta_game(defs_dir).map_or(3, crate::game::GameId::layout_version)
 }
 
 /// A fresh identifier for a layout this library authored.
@@ -1494,10 +1466,10 @@ fn new_layout_guid() -> [u8; 16] {
 ///   resource/interop): string → index into the matching table.
 /// - `pad`/`useless_pad`/`skip`: integer → byte count (stored in the
 ///   `definition` slot verbatim).
-/// - `tag_reference`: object → would normally store flags+allowed,
-///   but blay only stores flags here (just flags slot).
-/// - `explanation`: string → stored as a string offset into
-///   string_data.
+/// - `tag_reference`: object → 0; neither its flags nor its `allowed`
+///   groups go into the layout record.
+/// - `explanation`: 0 (the importer turns explanations into zero-width
+///   `custom` fields before it gets here).
 /// - primitives / `terminator`: 0.
 fn resolve_field_definition(
     field: &TagFieldSchema,

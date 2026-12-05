@@ -449,25 +449,20 @@ pub(super) fn seed_material_parameters(
             }
         }
 
-        let field_count = value.as_ref().fields().count();
-        for ordinal in 0..field_count {
-            let (kind, name) = match value.as_ref().fields().nth(ordinal) {
-                Some(field) => (field.field_type(), clean_field_key(field.name())),
-                None => continue,
+        value.for_each_field_mut(|mut field| {
+            let (kind, name) = {
+                let view = field.as_ref();
+                (view.field_type(), clean_field_key(view.name()))
             };
             match kind {
                 TagFieldType::Struct => {
-                    if let Some(mut field) = value.field_at_mut(ordinal)
-                        && let Some(nested) = field.as_struct_mut()
-                    {
+                    if let Some(nested) = field.as_struct_mut() {
                         // A struct does not move the path; only a block does.
                         walk(nested, path, by_path, seeding, seeded);
                     }
                 }
                 TagFieldType::Block => {
-                    if let Some(mut field) = value.field_at_mut(ordinal)
-                        && let Some(mut block) = field.as_block_mut()
-                    {
+                    if let Some(mut block) = field.as_block_mut() {
                         for index in 0..block.len() {
                             if let Some(element) = block.element_mut(index) {
                                 let child = format!("{path}/{name}[{index}]");
@@ -478,7 +473,7 @@ pub(super) fn seed_material_parameters(
                 }
                 _ => {}
             }
-        }
+        });
     }
 
     let mut seeded = Vec::new();

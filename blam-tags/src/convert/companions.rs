@@ -181,24 +181,13 @@ pub(super) fn convert_h3_player_responses_to_reach_companions(
         return Ok(HashSet::new());
     }
 
-    let camera_fields = [
-        "impulse duration",
-        "rotation",
-        "pushback",
-        "jitter",
-        "shake duration",
-        "random translation",
-        "random rotation",
-        "wobble function period",
-        "wobble weight",
-        "wobble function",
-    ];
-    let has_camera = camera_fields
+    let has_camera = CAMERA_IMPULSE_FIELDS
         .iter()
+        .chain(CAMERA_SHAKE_FIELDS)
         .any(|key| field_by_key(source, key).is_some_and(field_has_meaningful_value));
 
     let mut camera = if has_camera {
-        let mut draft = create_companion_tag("camera", "__camera_shake", "camera_shake", context)?;
+        let mut draft = create_companion_tag("camera", "__camera_shake", CAMERA_SHAKE_GROUP, context)?;
         populate_camera_shake(source, &mut draft.tag, context);
         record_companion_layout(&draft, context);
         Some(draft)
@@ -253,7 +242,7 @@ pub(super) fn convert_h3_player_responses_to_reach_companions(
     let rumbles = context.companion_tags.len() - companions_before;
     record_companion_layout(&response, context);
 
-    set_companion_reference(target, "damage response", "response", context)?;
+    set_companion_reference(target, "damage response", &response.key, &response.group_name, context)?;
     context.companion_tags.push(response);
     let made_camera = camera.is_some();
     if let Some(camera) = camera.take() {
@@ -268,23 +257,31 @@ pub(super) fn convert_h3_player_responses_to_reach_companions(
         ),
     });
 
-    Ok(HashSet::from([
-        "player responses".to_owned(),
-        "damage response".to_owned(),
-        "impulse duration".to_owned(),
-        "fade function".to_owned(),
-        "rotation".to_owned(),
-        "pushback".to_owned(),
-        "jitter".to_owned(),
-        "shake duration".to_owned(),
-        "falloff function".to_owned(),
-        "random translation".to_owned(),
-        "random rotation".to_owned(),
-        "wobble function".to_owned(),
-        "wobble function period".to_owned(),
-        "wobble weight".to_owned(),
-    ]))
+    Ok(["player responses", "damage response", "fade function", "falloff function"]
+        .into_iter()
+        .chain(CAMERA_IMPULSE_FIELDS.iter().copied())
+        .chain(CAMERA_SHAKE_FIELDS.iter().copied())
+        .map(str::to_owned)
+        .collect())
 }
+
+/// The H3 player-response fields Reach keeps in a camera shake's `camera
+/// impulse` section.
+const CAMERA_IMPULSE_FIELDS: &[&str] = &["impulse duration", "rotation", "pushback", "jitter"];
+
+/// The H3 player-response fields Reach keeps in a camera shake's `camera
+/// shake` section.
+const CAMERA_SHAKE_FIELDS: &[&str] = &[
+    "shake duration",
+    "random translation",
+    "random rotation",
+    "wobble function period",
+    "wobble weight",
+    "wobble function",
+];
+
+/// The group a generated camera-shake companion is made in.
+const CAMERA_SHAKE_GROUP: &str = "camera_shake";
 
 /// The companion tags a player-response conversion made, as the summary
 /// names them: the damage response always, rumble and camera shake only when
@@ -344,12 +341,12 @@ fn populate_response_class(
                 context,
             );
         }
-        set_companion_reference(target, "rumble", &key, context)?;
+        set_companion_reference(target, "rumble", &rumble.key, &rumble.group_name, context)?;
         record_companion_layout(&rumble, context);
         context.companion_tags.push(rumble);
     }
     if has_camera {
-        set_companion_reference(target, "camera shake", "camera", context)?;
+        set_companion_reference(target, "camera shake", "camera", CAMERA_SHAKE_GROUP, context)?;
     }
 
     if let Some(sound) = struct_field_by_key(source, "sound effect")
@@ -378,23 +375,7 @@ fn populate_camera_shake(
     context: &mut ConversionContext<'_>,
 ) {
     let mut root = target.root_mut();
-    for (section, fields) in [
-        (
-            "camera impulse",
-            &["impulse duration", "rotation", "pushback", "jitter"][..],
-        ),
-        (
-            "camera shake",
-            &[
-                "shake duration",
-                "random translation",
-                "random rotation",
-                "wobble function period",
-                "wobble weight",
-                "wobble function",
-            ][..],
-        ),
-    ] {
+    for (section, fields) in [("camera impulse", CAMERA_IMPULSE_FIELDS), ("camera shake", CAMERA_SHAKE_FIELDS)] {
         let Some(ordinal) = field_ordinal_by_key(root.as_ref(), section) else {
             continue;
         };
@@ -467,22 +448,19 @@ fn constant_mapping_bytes(value: f32) -> Vec<u8> {
     function.to_bytes()
 }
 
+/// Point `target_key` at the companion `companion_key`, made in the group
+/// `group_name` (looked up as `create_companion_tag` looks it up).
 fn set_companion_reference(
     target: &mut TagStructMut<'_>,
     target_key: &str,
     companion_key: &str,
+    group_name: &str,
     context: &ConversionContext<'_>,
 ) -> Result<(), String> {
-    let group_name = match companion_key {
-        "response" => "damage_response_definition",
-        "camera" => "camera_shake",
-        key if key.starts_with("rumble_") => "rumble",
-        _ => return Err(format!("Unknown companion reference {companion_key}")),
-    };
     let group = context
         .target_groups
         .by_name
-        .get(group_name)
+        .get(&group_name.to_ascii_lowercase())
         .copied()
         .ok_or_else(|| format!("{} has no {group_name} group", context.target_game))?;
     let ordinal = field_ordinal_by_key(target.as_ref(), target_key)

@@ -3,23 +3,32 @@ use crate::convert::*;
 use super::x360_shared::*;
 use crate::monolithic::MonolithicCache;
 
+/// 2020-01-01 in Unix seconds. A kit tag modified before it is one the kit
+/// shipped; a newer one may be this converter's own output.
+const SHIPPED_BEFORE_SECS: u64 = 1_577_836_800;
+
 fn read_cache_tag(cache: &MonolithicCache, group: [u8; 4], name: &str) -> Option<TagFile> {
     cache.read_tag_by_name(u32::from_be_bytes(group), name).ok()
 }
 
+/// The Reach kit's template index, built once per test: the build walks the
+/// whole HREK, and its byte cache is what later conversions reuse.
+fn reach_templates(reach: &Path, definitions: &Path) -> NativeTemplateIndex {
+    let groups = GameTagIndex::load(definitions, "haloreach_mcc").expect("load the Reach group index");
+    NativeTemplateIndex::build(reach, &groups)
+}
+
 fn convert_into_reach(
     source: &TagFile,
-    reach: &Path,
+    templates: &NativeTemplateIndex,
     definitions: &Path,
 ) -> Result<TagConversionDraft, String> {
-    let groups = GameTagIndex::load(definitions, "haloreach_mcc")?;
-    let templates = NativeTemplateIndex::build(reach, &groups);
     analyze(
         source,
         "haloreach_mcc",
         "haloreach_mcc",
         definitions,
-        Some(&templates),
+        Some(templates),
         &ConversionOptions::default(),
     )
 }
@@ -39,6 +48,7 @@ fn a_big_endian_cache_tag_converts_to_a_little_endian_reach_tag() {
         return;
     };
     let definitions = locate_definitions_root();
+    let templates = reach_templates(&reach, &definitions);
     let mut converted = 0;
     let mut refusals = Vec::new();
     for entry in cache.iter_tags().filter(|entry| {
@@ -48,7 +58,7 @@ fn a_big_endian_cache_tag_converts_to_a_little_endian_reach_tag() {
             continue;
         };
         assert_eq!(source.endian, Endian::Be, "{} is not a 360 tag", entry.name);
-        match convert_into_reach(&source, &reach, &definitions) {
+        match convert_into_reach(&source, &templates, &definitions) {
             Ok(draft) => {
                 assert_eq!(
                     draft.tag.endian,
@@ -90,6 +100,7 @@ fn a_360_render_model_arrives_with_its_geometry_inline() {
         return;
     };
     let definitions = locate_definitions_root();
+    let templates = reach_templates(&reach, &definitions);
     let mut checked = 0;
     for entry in cache.iter_tags().filter(|entry| {
         entry.group_tag == u32::from_be_bytes(*b"mode") && !entry.name.is_empty()
@@ -102,7 +113,7 @@ fn a_360_render_model_arrives_with_its_geometry_inline() {
         if crate::render_geometry::author_geometry_populated(&source) != Some(true) {
             continue;
         }
-        let draft = convert_into_reach(&source, &reach, &definitions)
+        let draft = convert_into_reach(&source, &templates, &definitions)
             .unwrap_or_else(|error| panic!("{} refused: {error}", entry.name));
         assert_eq!(
             crate::render_geometry::author_geometry_populated(&draft.tag),
@@ -135,6 +146,7 @@ fn a_360_bitmap_arrives_with_pc_shaped_pixels() {
         return;
     };
     let definitions = locate_definitions_root();
+    let templates = reach_templates(&reach, &definitions);
     let mut checked = 0;
     for entry in cache.iter_tags().filter(|entry| {
         entry.group_tag == u32::from_be_bytes(*b"bitm") && !entry.name.is_empty()
@@ -142,7 +154,7 @@ fn a_360_bitmap_arrives_with_pc_shaped_pixels() {
         let Some(source) = read_cache_tag(&cache, *b"bitm", &entry.name) else {
             continue;
         };
-        let Ok(draft) = convert_into_reach(&source, &reach, &definitions) else {
+        let Ok(draft) = convert_into_reach(&source, &templates, &definitions) else {
             continue;
         };
         let Ok(bitmap) = crate::bitmap::Bitmap::new(&source) else {
@@ -225,7 +237,7 @@ fn a_360_animation_graph_arrives_with_its_animations() {
     };
     let templates = NativeTemplateIndex::build(&reach, &groups);
     let cutoff =
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(SHIPPED_BEFORE_SECS);
     // Only a kit tag the kit shipped: an imported one is this converter's
     // own output and proves nothing.
     let shared: Vec<_> = cache
@@ -408,7 +420,7 @@ fn a_big_endian_tag_reads_the_same_struct_guids_as_a_little_endian_one() {
         return;
     };
     let cutoff =
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(SHIPPED_BEFORE_SECS);
     let (mut compared, mut agreed) = (0usize, 0usize);
     let mut differing: Vec<String> = Vec::new();
     for entry in cache.iter_tags().step_by(701).take(80) {
@@ -519,7 +531,7 @@ fn a_360_bitmap_arrives_with_the_kits_own_pixels() {
     // Only tags the kit has not had written over by an import of its own:
     // one of those is this converter's output, not an oracle.
     let cutoff =
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(SHIPPED_BEFORE_SECS);
     let shared: Vec<_> = cache
         .iter_tags()
         .filter(|entry| entry.group_tag == u32::from_be_bytes(*b"bitm"))
@@ -780,7 +792,7 @@ fn a_360_graph_missing_its_data_keeps_every_member_in_place() {
             // there -- one removed moves all the rest, and a member is
             // found by its position.
             (true, Ok(draft)) => {
-                let written = count_animation_members(&draft.tag, false);
+                let written = count_animation_members(&draft.tag);
                 assert_eq!(
                     written, declared,
                     "{} came across with {written} member(s) where the build has {declared}; \
@@ -808,7 +820,7 @@ fn a_360_graph_missing_its_data_keeps_every_member_in_place() {
                 if carried > 0 {
                     continue;
                 }
-                let written = count_animation_members(&draft.tag, false);
+                let written = count_animation_members(&draft.tag);
                 assert_eq!(
                     written, declared,
                     "{} came across with {written} member(s) where the build has {declared}; \
@@ -893,9 +905,8 @@ fn source_animation_members(tag: &TagFile) -> usize {
     total
 }
 
-/// Every `group_members` element a converted graph carries, or only the
-/// ones holding nothing when `empty_only`.
-fn count_animation_members(tag: &TagFile, empty_only: bool) -> usize {
+/// Every `group_members` element a converted graph carries.
+fn count_animation_members(tag: &TagFile) -> usize {
     let Some(groups) = tag
         .root()
         .field_path("tag resource groups")
@@ -918,17 +929,7 @@ fn count_animation_members(tag: &TagFile, empty_only: bool) -> usize {
         else {
             continue;
         };
-        for member in 0..list.len() {
-            let blob = list
-                .element(member)
-                .and_then(|element| element.field("animation_data"))
-                .and_then(|field| field.as_data())
-                .map(|data| data.len())
-                .unwrap_or(0);
-            if !empty_only || blob == 0 {
-                total += 1;
-            }
-        }
+        total += list.len();
     }
     total
 }
@@ -1093,16 +1094,13 @@ fn a_360_animation_blob_matches_the_kits_own_bytes() {
         if cache.resolve_tag_block(entry).is_none() {
             continue;
         }
-        let twin = reach.join(format!(
-            "{}.model_animation_graph",
-            entry.name.replace(char::from(92), "/"),
-        ));
+        let twin = crate::paths::resolve_tag_path(&reach, &entry.name, "model_animation_graph");
         let Ok(meta) = std::fs::metadata(&twin) else { continue };
         let shipped = meta
             .modified()
             .ok()
             .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
-            .is_some_and(|age| age.as_secs() < 1_577_836_800);
+            .is_some_and(|age| age.as_secs() < SHIPPED_BEFORE_SECS);
         if !shipped {
             continue;
         }
@@ -1633,6 +1631,7 @@ fn a_360_sound_arrives_with_its_audio_left_to_the_kit() {
         return;
     };
     let definitions = locate_definitions_root();
+    let templates = reach_templates(&reach, &definitions);
     let mut checked = 0;
     for entry in cache
         .iter_tags()
@@ -1642,7 +1641,7 @@ fn a_360_sound_arrives_with_its_audio_left_to_the_kit() {
         let Some(source) = read_cache_tag(&cache, *b"snd!", &entry.name) else {
             continue;
         };
-        let draft = convert_into_reach(&source, &reach, &definitions)
+        let draft = convert_into_reach(&source, &templates, &definitions)
             .unwrap_or_else(|error| panic!("{} refused: {error}", entry.name));
         assert_eq!(draft.tag.endian, Endian::Le);
         // Null, not carried: 360 audio under a Reach MCC header would be a
@@ -2060,7 +2059,7 @@ fn scratch_animation_codecs() {
     let mut build_codecs: std::collections::BTreeMap<u8, usize> = Default::default();
     if let Some(reach) = kit_tags("BLAM_TEST_HREK", "HREK") {
         let cutoff =
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(SHIPPED_BEFORE_SECS);
         let mut seen = 0usize;
         for path in walk_files(&reach) {
             if path.extension().and_then(|e| e.to_str()) != Some("model_animation_graph") {
@@ -2211,8 +2210,7 @@ fn scratch_sweep_for_dangling_buffers() {
                 .and_then(|raw| raw.parse().ok())
                 .unwrap_or(0),
         );
-    let mut files = Vec::new();
-    collect_files(&root, &mut files);
+    let mut files = walk_files(&root);
     // Tags only: a kit's `.tif`, `.wav` and `.jms` sources would each be
     // counted as an unreadable tag otherwise.
     let Ok(groups) = GameTagIndex::load(&locate_definitions_root(), "haloreach_mcc") else { return };
@@ -2547,16 +2545,13 @@ fn scratch_curve_against_kit() {
         if cache.resolve_tag_block(entry).is_none() {
             continue;
         }
-        let twin = reach.join(format!(
-            "{}.model_animation_graph",
-            entry.name.replace(char::from(92), "/"),
-        ));
+        let twin = crate::paths::resolve_tag_path(&reach, &entry.name, "model_animation_graph");
         let Ok(meta) = std::fs::metadata(&twin) else { continue };
         let shipped = meta
             .modified()
             .ok()
             .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
-            .is_some_and(|age| age.as_secs() < 1_577_836_800);
+            .is_some_and(|age| age.as_secs() < SHIPPED_BEFORE_SECS);
         if !shipped {
             continue;
         }
