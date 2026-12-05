@@ -35,6 +35,11 @@ pub enum BakeError {
     /// `rmt2.bool_constants.len() > 32` would overflow the packed
     /// `bool_constants` u32. The engine has the same assert.
     TooManyBooleanConstants,
+    /// A packed index the bake writes does not fit its field: a
+    /// `TagBlockIndex` start past 1023 or count past 63, or an overlay index
+    /// past 255 in a routing entry's one-byte source. Only a pathological
+    /// tag (over a thousand overlays or routing entries) gets here.
+    IndexOverflow,
 }
 
 impl std::fmt::Display for BakeError {
@@ -44,6 +49,7 @@ impl std::fmt::Display for BakeError {
             Self::TooManyBooleanConstants => {
                 f.write_str("rmt2.bool_constants.len() > 32 (engine cap)")
             }
+            Self::IndexOverflow => f.write_str("a packed overlay or routing index does not fit its field"),
         }
     }
 }
@@ -87,7 +93,7 @@ impl OverlayMap {
 fn split_animated_parameters(
     rmsh: &RenderMethod,
     rmop_chain: &[RenderMethodOptionParameter],
-) -> OverlayMap {
+) -> Result<OverlayMap, BakeError> {
     let mut overlays: Vec<RenderMethodAnimatedParameter> = Vec::new();
     let mut per_rmop_param: Vec<TagBlockIndex> = Vec::with_capacity(rmop_chain.len());
 
@@ -115,12 +121,12 @@ fn split_animated_parameters(
         let packed = if count == 0 {
             TagBlockIndex::default()
         } else {
-            TagBlockIndex::new(start as u16, count as u16)
+            TagBlockIndex::try_new(start, count).ok_or(BakeError::IndexOverflow)?
         };
         per_rmop_param.push(packed);
     }
 
-    OverlayMap { overlays, per_rmop_param }
+    Ok(OverlayMap { overlays, per_rmop_param })
 }
 
 // =============================================================================
@@ -650,10 +656,10 @@ fn filter_routing_pass(
     rmt2_pass_field: TagBlockIndex,
     rmt2_param_names: &[String],
     filter: RoutingFilter,
-) -> u16 {
+) -> Result<usize, BakeError> {
     let RoutingSources { rmt2_routing_info, rmop_chain, rmop_idx_by_name, overlay_map } = sources;
     let RoutingFilter { types: type_filter, animated_types: anim_type_filter } = filter;
-    let mut emitted: u16 = 0;
+    let mut emitted = 0usize;
     let rmt2_start = rmt2_pass_field.start() as usize;
     let rmt2_count = rmt2_pass_field.count() as usize;
     for rmt2_i in rmt2_start..(rmt2_start + rmt2_count) {
@@ -680,13 +686,13 @@ fn filter_routing_pass(
             // Emit one repacked routing entry.
             pp_routing_info.push(super::types::RenderMethodRoutingInfo {
                 destination_index: rt.destination_index,
-                source_index:      ov_i as u8,            // overlay index
+                source_index:      u8::try_from(ov_i).map_err(|_| BakeError::IndexOverflow)?, // overlay index
                 type_specific:     rt.source_index,       // original rmop param index
             });
-            emitted = emitted.saturating_add(1);
+            emitted += 1;
         }
     }
-    emitted
+    Ok(emitted)
 }
 
 /// Mirror of `sub_140C4D8D0`. Inherits `entry_points` and `passes` *count*
@@ -717,7 +723,7 @@ fn populate_routing_from_rmt2(
     rmop_chain: &[RenderMethodOptionParameter],
     rmop_idx_by_name: &HashMap<&str, usize>,
     overlay_map: &OverlayMap,
-) {
+) -> Result<(), BakeError> {
     // Engine gate: no overlays → no entry_points/passes/routing_info.
     // Without this gate we'd populate everything from rmt2 unconditionally,
     // which diverges from tagtool dumps of any shader without dynamic
@@ -726,7 +732,7 @@ fn populate_routing_from_rmt2(
         pp.entry_points.clear();
         pp.passes.clear();
         pp.routing_info.clear();
-        return;
+        return Ok(());
     }
 
     // Engine bitmasks (verbatim from sub_140C4D8D0 / sub_140C50660 args).
@@ -769,51 +775,52 @@ fn populate_routing_from_rmt2(
                 overlay_map,
             };
             // textures field
-            let routing_start_t = pp.routing_info.len() as u16;
+            let routing_start_t = pp.routing_info.len();
             let count_t = filter_routing_pass(
                 &mut pp.routing_info,
                 sources,
                 rmt2_pass.bitmaps,
                 &rmt2.textures,
                 RoutingFilter { types: TEXTURE_TYPE_FILTER, animated_types: TEXTURE_ANIM_FILTER },
-            );
+            )?;
             // vertex_real field
-            let routing_start_vr = pp.routing_info.len() as u16;
+            let routing_start_vr = pp.routing_info.len();
             let count_vr = filter_routing_pass(
                 &mut pp.routing_info,
                 sources,
                 rmt2_pass.vertex_real_constants,
                 &rmt2.float_constants,
                 RoutingFilter { types: REAL_TYPE_FILTER, animated_types: REAL_ANIM_FILTER },
-            );
+            )?;
             // pixel_real field
-            let routing_start_pr = pp.routing_info.len() as u16;
+            let routing_start_pr = pp.routing_info.len();
             let count_pr = filter_routing_pass(
                 &mut pp.routing_info,
                 sources,
                 rmt2_pass.pixel_real_constants,
                 &rmt2.float_constants,
                 RoutingFilter { types: REAL_TYPE_FILTER, animated_types: REAL_ANIM_FILTER },
-            );
+            )?;
 
             // Engine semantic (mirrors sub_140C4F690 overlay packing):
             // when `count == 0`, the start field is also zero. Avoids
             // leaking the "next free routing slot" into idle pass fields.
-            fn pack(start: u16, count: u16) -> TagBlockIndex {
+            fn pack(start: usize, count: usize) -> Result<TagBlockIndex, BakeError> {
                 if count == 0 {
-                    TagBlockIndex::default()
+                    Ok(TagBlockIndex::default())
                 } else {
-                    TagBlockIndex::new(start, count)
+                    TagBlockIndex::try_new(start, count).ok_or(BakeError::IndexOverflow)
                 }
             }
             let Some(pass_slot) = pp.passes.get_mut(pass_idx) else { continue };
             *pass_slot = super::types::RenderMethodPostprocessPass {
-                bitmaps:               pack(routing_start_t,  count_t),
-                vertex_real_constants: pack(routing_start_vr, count_vr),
-                pixel_real_constants:  pack(routing_start_pr, count_pr),
+                bitmaps:               pack(routing_start_t,  count_t)?,
+                vertex_real_constants: pack(routing_start_vr, count_vr)?,
+                pixel_real_constants:  pack(routing_start_pr, count_pr)?,
             };
         }
     }
+    Ok(())
 }
 
 // =============================================================================
@@ -894,7 +901,7 @@ impl RenderMethod {
         }
 
         // Phase 3: animated overlay split (static-vs-dynamic)
-        let overlays = split_animated_parameters(self, &rmop_chain);
+        let overlays = split_animated_parameters(self, &rmop_chain)?;
 
         // Phase 5: four parameter bake loops
         let textures: Vec<RenderMethodPostprocessTexture> = rmt2
@@ -944,10 +951,13 @@ impl RenderMethod {
             rmdf.categories.len(),
         ).unwrap_or(template_path);
 
-        // Phase 6: entry_points / passes / routing_info copy from rmt2
+        // Phase 6: entry_points / passes / routing_info copy from rmt2.
+        // Cloned rather than taken, so a routing overflow leaves the
+        // unbaked definition in place; unbaked, it holds little more than
+        // the template path.
         let mut pp = self
             .postprocess_definition
-            .take()
+            .clone()
             .unwrap_or_default();
         pp.template_path = canonical_path;
         pp.textures = textures;
@@ -964,7 +974,7 @@ impl RenderMethod {
             &rmop_chain,
             &rmop_idx_by_name,
             &overlays,
-        );
+        )?;
         pp.overlays = overlays.overlays;
         populate_queryable_properties(&mut pp, rmt2);
 
@@ -1286,5 +1296,16 @@ locked_parameters: Vec::new(),
         // detail_map2: start=2, count=2 → tagtool dumps 2050 = 0x802.
         let bi = TagBlockIndex::new(2, 2);
         assert_eq!(bi.0, 0x802);
+    }
+
+    /// A start or count past its bit field is refused rather than packed
+    /// with its high bits lost.
+    #[test]
+    fn block_index_refuses_what_its_fields_cannot_hold() {
+        assert_eq!(TagBlockIndex::try_new(2, 2), Some(TagBlockIndex::new(2, 2)));
+        assert_eq!(TagBlockIndex::try_new(1023, 63), Some(TagBlockIndex::new(1023, 63)));
+        assert_eq!(TagBlockIndex::try_new(1024, 1), None);
+        assert_eq!(TagBlockIndex::try_new(0, 64), None);
+        assert_eq!(TagBlockIndex::try_new(70_000, 1), None);
     }
 }

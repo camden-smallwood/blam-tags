@@ -626,10 +626,21 @@ impl RenderMethodClass {
 pub struct TagBlockIndex(pub u16);
 
 impl TagBlockIndex {
+    /// Pack `start` and `count`, which must fit their 10 and 6 bits; out of
+    /// range is a debug-build panic, and in release the high bits are lost.
+    /// Use [`Self::try_new`] where the values come from tag data.
     pub fn new(start: u16, count: u16) -> Self {
         debug_assert!(start < 1024);
         debug_assert!(count < 64);
         Self((count << 10) | (start & 0x3FF))
+    }
+
+    /// Pack `start` and `count`, or `None` when either is too large for its
+    /// field (`start` 1023, `count` 63 at most).
+    pub fn try_new(start: usize, count: usize) -> Option<Self> {
+        let start = u16::try_from(start).ok().filter(|start| *start < 1024)?;
+        let count = u16::try_from(count).ok().filter(|count| *count < 64)?;
+        Some(Self((count << 10) | start))
     }
 
     pub fn start(self) -> u16 { self.0 & 0x3FF }
