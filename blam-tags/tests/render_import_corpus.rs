@@ -81,6 +81,10 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
     let mut weld_ratio_worst = 0.0f64;
     let mut weld_ratio_best = f64::MAX;
     let mut rows: Vec<String> = Vec::new();
+    // Every model whose position bounds miss tool's, with the worst axis.
+    let mut bound_misses: Vec<String> = Vec::new();
+    // Every model's welded vertex count next to tool's.
+    let mut weld_rows: Vec<String> = Vec::new();
 
     for tag_path in common::walk(&kit.tags(), "render_model").iter().take(120) {
         let Ok(tag) = TagFile::read(tag_path) else { continue };
@@ -109,6 +113,16 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
                     mats_ok += 1;
                 }
                 let want_verts = tag_vertex_count(&tag);
+                let model = tag_path.strip_prefix(kit.tags()).unwrap_or(tag_path).display().to_string();
+                weld_rows.push(format!(
+                    "{model:<60} welded {:>6}  tool {want_verts:>6}{}",
+                    report.welded_vertices,
+                    if want_verts > 0 {
+                        format!("  ({:.3}x)", report.welded_vertices as f64 / want_verts as f64)
+                    } else {
+                        String::new()
+                    }
+                ));
                 if want_verts > 0 {
                     weld_compared += 1;
                     let r = report.welded_vertices as f64 / want_verts as f64;
@@ -130,6 +144,13 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
                     worst_bound = worst_bound.max(worst);
                     if worst < 1e-4 {
                         bounds_ok += 1;
+                    } else {
+                        const AXES: [&str; 6] = ["min x", "min y", "min z", "max x", "max y", "max z"];
+                        let misses: Vec<String> = (0..6)
+                            .filter(|&k| (a[k] - b[k]).abs() >= 1e-4)
+                            .map(|k| format!("{} tool {} ours {}", AXES[k], a[k], b[k]))
+                            .collect();
+                        bound_misses.push(format!("{model}: off by {worst:.6} ({})", misses.join(", ")));
                     }
                 }
                 // The texcoord bounds are where a missing or doubled V flip
@@ -199,6 +220,16 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
     for r in &rows {
         eprintln!("  {r}");
     }
+    if !bound_misses.is_empty() {
+        eprintln!("  position bounds that miss tool's ({}):", bound_misses.len());
+        for m in &bound_misses {
+            eprintln!("    {m}");
+        }
+    }
+    eprintln!("  welded vertices per model, ours against tool's:");
+    for w in &weld_rows {
+        eprintln!("    {w}");
+    }
 
     assert!(compared > 0, "nothing was rebuilt — the harness is broken, not the writer");
     assert!(
@@ -213,7 +244,8 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
     );
     assert!(
         bounds_ok * 10 >= compared * 9,
-        "compression bounds should match on almost every model: {bounds_ok}/{compared}"
+        "compression bounds should match on almost every model: {bounds_ok}/{compared}; missing:\n{}",
+        bound_misses.join("\n")
     );
     assert!(
         uv_bounds_ok * 10 >= compared * 9,
