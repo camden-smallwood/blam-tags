@@ -12,7 +12,9 @@
 //! The pipeline is:
 //!
 //! 1. **Weld** the whole model at once ([`crate::weld`]) — the point
-//!    welder runs across sections, so it cannot be done per mesh.
+//!    welder runs across sections, so it cannot be done per mesh. As
+//!    tool does, a JMS vertex two sections use goes in once per section,
+//!    and triangles the weld makes degenerate are dropped.
 //! 2. **Tangent space** ([`crate::tangent`]) over the welded vertices.
 //! 3. **Split into meshes** by material label, remapping to a local
 //!    vertex list per mesh.
@@ -78,7 +80,7 @@ use crate::math::{RealPoint2d, RealPoint3d, RealVector3d};
 use crate::strip::stripify;
 use crate::tag_writer::{node_links, string_id, try_set, try_set_flags, try_set_index_run, try_set_option};
 use crate::tangent;
-use crate::weld::{weld_sectioned, WeldTolerances, WeldVertex};
+use crate::weld::{weld, WeldError, WeldInput, WeldSection, WeldTolerances, WeldVertex};
 use crate::{TagFieldData, TagFile};
 
 /// JMS units are hundredths of a world unit.
@@ -165,6 +167,15 @@ pub enum RenderError {
     Empty,
     /// A triangle names a vertex past the end of the vertex list.
     BadVertexIndex { triangle: usize, index: u32, vertices: usize },
+    /// The point welder failed, as tool's does when it has not converged
+    /// in ten passes. See [`crate::weld`].
+    Weld(WeldError),
+}
+
+impl From<WeldError> for RenderError {
+    fn from(error: WeldError) -> Self {
+        Self::Weld(error)
+    }
 }
 
 impl From<crate::tag_writer::MissingField> for RenderError {
@@ -198,6 +209,7 @@ impl std::fmt::Display for RenderError {
                 f,
                 "triangle {triangle} names vertex {index}, but there are only {vertices} vertices"
             ),
+            Self::Weld(error) => write!(f, "{error}"),
         }
     }
 }
@@ -218,7 +230,11 @@ pub struct RenderReport {
     /// Vertices before and after welding.
     pub source_vertices: usize,
     pub welded_vertices: usize,
+    /// Source triangles.
     pub triangles: usize,
+    /// Triangles left once welding has collapsed the degenerate ones, and
+    /// those with an invalid material are gone.
+    pub welded_triangles: usize,
     pub indices: usize,
     pub largest_mesh_vertices: usize,
     /// Per built mesh, `(source triangles, welded vertices, indices)`.
@@ -272,134 +288,17 @@ pub fn render_model_from_jms(
         ..Default::default()
     };
 
-    // ---- weld -------------------------------------------------------
-    // Scale first: the tolerances are in world units.
-    let s = opts.scale;
-    let source: Vec<WeldVertex> = jms
-        .vertices
-        .iter()
-        .map(|v| WeldVertex {
-            position: RealPoint3d { x: v.position.x * s, y: v.position.y * s, z: v.position.z * s },
-            normal: v.normal,
-            // V is flipped on the way in, and it is flipped here rather
-            // than at encode time so the welder compares what the tag
-            // will actually store.
-            texcoords: v.uvs.iter().map(|t| RealPoint2d { x: t.x, y: 1.0 - t.y }).collect(),
-            // As the tag can hold them: at most four, the heaviest, summing
-            // to 1, with zero weights dropped so a vertex bound to one node
-            // reads as rigid below.
-            influences: crate::render_model::heaviest_four_influences(
-                v.node_sets.iter().map(|&(node, weight)| (i32::from(node), weight)),
-            )
-            .into_iter()
-            .map(|(node, weight)| (i16::from(node), weight))
-            .collect(),
-            color: v.color,
-        })
-        .collect();
-
-    let extent = {
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for v in &source {
-            for (a, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
-                lo[a] = lo[a].min(c);
-                hi[a] = hi[a].max(c);
-            }
-        }
-        (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a]))
-    };
-    // Which section each vertex belongs to, for the welder's second
-    // pass. A vertex used by two sections belongs to neither, which is
-    // what tool does to a point the moment a weld crosses a section.
-    //
+    // ---- sections ---------------------------------------------------
     // A triangle's section is its material's, so each material's section
     // is worked out once here rather than a key built per triangle.
     let (section_keys, section_of_material) = material_sections(jms);
     let section_of_triangle = |tri: &crate::jms::JmsTriangle| -> Option<usize> {
         section_of_material.get(usize::try_from(tri.material).ok()?).copied()
     };
-    let section_of_vertex: Vec<i32> = {
-        let mut of = vec![i32::MIN; jms.vertices.len()];
-        for tri in &jms.triangles {
-            let Some(idx) = section_of_triangle(tri) else { continue };
-            let idx = idx as i32;
-            for &v in &tri.v {
-                let Some(slot) = of.get_mut(v as usize) else { continue };
-                *slot = if *slot == i32::MIN || *slot == idx { idx } else { -1 };
-            }
-        }
-        of.iter().map(|s| if *s == i32::MIN { -1 } else { *s }).collect()
-    };
-
-    // Which vertices came from a precise material. `sub_1400FE9E0`:
-    // for each triangle whose material carries the flag, mark all three
-    // corners — and their points — precise, so they weld only at the
-    // tight tolerance.
-    let precise_vertex: Vec<bool> = {
-        let precise_material: Vec<bool> =
-            jms.materials.iter().map(|m| material_is_precise(&m.name)).collect();
-        let mut of = vec![false; jms.vertices.len()];
-        for tri in &jms.triangles {
-            if !precise_material
-                .get(usize::try_from(tri.material).unwrap_or(usize::MAX))
-                .copied()
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            for &v in &tri.v {
-                if let Some(slot) = of.get_mut(v as usize) {
-                    *slot = true;
-                }
-            }
-        }
-        of
-    };
-
-    // The coarse tolerance scales with the model, so it can only be
-    // settled once the geometry is in hand.
-    let tol = WeldTolerances {
-        coarse_position: crate::weld::coarse_position_tolerance(extent),
-        ..opts.weld
-    };
-    let welded = weld_sectioned(&source, &tol, &precise_vertex, &section_of_vertex);
-    report.welded_vertices = welded.vertices.len();
-
-    // ---- tangent space ----------------------------------------------
-    let positions: Vec<RealPoint3d> = welded.vertices.iter().map(|v| v.position).collect();
-    let normals: Vec<RealVector3d> = welded.vertices.iter().map(|v| v.normal).collect();
-    let uv0: Vec<RealPoint2d> = welded
-        .vertices
-        .iter()
-        .map(|v| v.texcoords.first().copied().unwrap_or(RealPoint2d { x: 0.0, y: 0.0 }))
-        .collect();
-    let global_tris: Vec<[u32; 3]> = jms
-        .triangles
-        .iter()
-        .map(|t| {
-            [
-                welded.remap[t.v[0] as usize],
-                welded.remap[t.v[1] as usize],
-                welded.remap[t.v[2] as usize],
-            ]
-        })
-        .collect();
-    // The triangles that will be written: one with an out-of-range
-    // material is dropped below, so it must not bend its neighbours'
-    // tangents here or shadow the model in the transfer solve.
-    let kept_tris: Vec<[u32; 3]> = jms
-        .triangles
-        .iter()
-        .zip(&global_tris)
-        .filter(|(t, _)| usize::try_from(t.material).is_ok_and(|m| m < jms.materials.len()))
-        .map(|(_, g)| *g)
-        .collect();
-    let basis = tangent::build(&positions, &normals, &uv0, &kept_tris);
-
-    // ---- split into meshes ------------------------------------------
-    // Section -> triangles, sections in first-use order so output is stable.
-    let mut order: Vec<usize> = Vec::new();
+    // Section -> its triangles, in JMS order.
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); section_keys.len()];
+    // Mesh order: sections in first-use order, so output is stable.
+    let mut order: Vec<usize> = Vec::new();
     let mut discarded = 0usize;
     for (i, tri) in jms.triangles.iter().enumerate() {
         // Tool treats an out-of-range material as a *repair*, not a
@@ -415,25 +314,156 @@ pub fn render_model_from_jms(
         }
         buckets[section].push(i);
     }
-
     if discarded > 0 {
         report.skipped.push(format!(
             "{discarded} triangle(s) discarded for an invalid material index"
         ));
     }
 
+    // ---- per-section vertex copies ----------------------------------
+    // Tool splits the JMS into sections before it welds, and a JMS vertex
+    // used by two sections is copied once per section (`sub_14010C4E0`,
+    // "copying vertices"): section by section, each vertex in the order
+    // the section's triangles first use it. The welder takes geometry in
+    // that shape, so a vertex is never in two sections.
+    let mut copy_source: Vec<u32> = Vec::new();
+    let mut copy_section: Vec<u32> = Vec::new();
+    // The welder's triangles, section by section, and the JMS triangle
+    // each one is.
+    let mut weld_triangles: Vec<[u32; 3]> = Vec::with_capacity(jms.triangles.len());
+    let mut weld_triangle_source: Vec<usize> = Vec::with_capacity(jms.triangles.len());
+    let mut weld_triangles_of_section: Vec<std::ops::Range<usize>> = Vec::with_capacity(buckets.len());
+    {
+        let mut local: Vec<u32> = vec![u32::MAX; jms.vertices.len()];
+        for (section, tris) in buckets.iter().enumerate() {
+            let first_copy = copy_source.len();
+            let first_triangle = weld_triangles.len();
+            for &t in tris {
+                let corners = jms.triangles[t].v.map(|v| {
+                    let slot = &mut local[v as usize];
+                    if *slot == u32::MAX {
+                        *slot = copy_source.len() as u32;
+                        copy_source.push(v);
+                        copy_section.push(section as u32);
+                    }
+                    *slot
+                });
+                weld_triangles.push(corners);
+                weld_triangle_source.push(t);
+            }
+            weld_triangles_of_section.push(first_triangle..weld_triangles.len());
+            for &v in &copy_source[first_copy..] {
+                local[v as usize] = u32::MAX;
+            }
+        }
+    }
+
+    // ---- weld -------------------------------------------------------
+    // Scale first: the tolerances are in world units.
+    let s = opts.scale;
+    let source: Vec<WeldVertex> = copy_source
+        .iter()
+        .map(|&i| {
+            let v = &jms.vertices[i as usize];
+            WeldVertex {
+                position: RealPoint3d { x: v.position.x * s, y: v.position.y * s, z: v.position.z * s },
+                normal: v.normal,
+                // V is flipped on the way in, and it is flipped here rather
+                // than at encode time so the welder compares what the tag
+                // will actually store.
+                texcoords: v.uvs.iter().map(|t| RealPoint2d { x: t.x, y: 1.0 - t.y }).collect(),
+                // As the tag can hold them: at most four, the heaviest,
+                // summing to 1, with zero weights dropped. The welder makes
+                // them canonical as tool does.
+                influences: crate::render_model::heaviest_four_influences(
+                    v.node_sets.iter().map(|&(node, weight)| (i32::from(node), weight)),
+                )
+                .into_iter()
+                .map(|(node, weight)| (i16::from(node), weight))
+                .collect(),
+                color: v.color,
+            }
+        })
+        .collect();
+
+    let extent = {
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for v in &jms.vertices {
+            for (a, c) in [v.position.x * s, v.position.y * s, v.position.z * s].into_iter().enumerate() {
+                lo[a] = lo[a].min(c);
+                hi[a] = hi[a].max(c);
+            }
+        }
+        (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a]))
+    };
+
+    // Which copies came from a precise material. `sub_1400FE9E0`: for
+    // each triangle whose material carries the flag, mark all three
+    // corners (and their points) precise.
+    let precise_vertex: Vec<bool> = {
+        let precise_material: Vec<bool> =
+            jms.materials.iter().map(|m| material_is_precise(&m.name)).collect();
+        let mut of = vec![false; copy_source.len()];
+        for (corners, &t) in weld_triangles.iter().zip(&weld_triangle_source) {
+            let material = usize::try_from(jms.triangles[t].material).unwrap_or(usize::MAX);
+            if precise_material.get(material).copied().unwrap_or(false) {
+                for &v in corners {
+                    of[v as usize] = true;
+                }
+            }
+        }
+        of
+    };
+
+    // The coarse tolerance scales with the model, so it can only be
+    // settled once the geometry is in hand.
+    let tol = WeldTolerances {
+        coarse_position: crate::weld::coarse_position_tolerance(extent),
+        ..opts.weld
+    };
+    // Every section ordinary and skinned: render-model sections come
+    // from no instanced mesh definition, and the importer settles rigid
+    // against skinned per mesh after welding (`write_mesh`).
+    let sections = vec![WeldSection::default(); section_keys.len()];
+    let welded = weld(
+        &WeldInput {
+            vertex_sections: &copy_section,
+            sections: &sections,
+            precise: &precise_vertex,
+            node_count: jms.nodes.len() as i32,
+            ..WeldInput::new(&source, &weld_triangles)
+        },
+        &tol,
+    )?;
+    report.welded_vertices = welded.vertices.len();
+    report.welded_triangles = welded.kept_triangles().count();
+
+    // ---- tangent space ----------------------------------------------
+    let positions: Vec<RealPoint3d> = welded.vertices.iter().map(|v| v.position).collect();
+    let normals: Vec<RealVector3d> = welded.vertices.iter().map(|v| v.normal).collect();
+    let uv0: Vec<RealPoint2d> = welded
+        .vertices
+        .iter()
+        .map(|v| v.texcoords.first().copied().unwrap_or(RealPoint2d { x: 0.0, y: 0.0 }))
+        .collect();
+    // The triangles that will be written: every one the weld kept (one
+    // with an out-of-range material never reached it).
+    let kept_tris: Vec<[u32; 3]> = welded.kept_triangles().map(|(_, g)| g).collect();
+    let basis = tangent::build(&positions, &normals, &uv0, &kept_tris);
+
+    // ---- split into meshes ------------------------------------------
     let mut meshes: Vec<Mesh> = Vec::new();
     for &section in &order {
         let key = &section_keys[section];
-        let tri_ids = &buckets[section];
         // Local vertex list, in first-use order.
         let mut local: BTreeMap<u32, u32> = BTreeMap::new();
         let mut vertices: Vec<u32> = Vec::new();
         let mut by_material: BTreeMap<i16, Vec<[u32; 3]>> = BTreeMap::new();
         let mut material_order: Vec<i16> = Vec::new();
 
-        for &t in tri_ids {
-            let g = global_tris[t];
+        for w in weld_triangles_of_section[section].clone() {
+            // A triangle the weld collapsed draws nothing.
+            let Some(g) = welded.triangles[w] else { continue };
             let mut l = [0u32; 3];
             for k in 0..3 {
                 let next = vertices.len() as u32;
@@ -443,11 +473,15 @@ pub fn render_model_from_jms(
                 });
                 l[k] = idx;
             }
-            let m = jms.triangles[t].material as i16;
+            let m = jms.triangles[weld_triangle_source[w]].material as i16;
             if !by_material.contains_key(&m) {
                 material_order.push(m);
             }
             by_material.entry(m).or_default().push(l);
+        }
+        if vertices.is_empty() {
+            // Every triangle of the section collapsed.
+            continue;
         }
 
         if vertices.len() > opts.max_vertices_per_mesh {

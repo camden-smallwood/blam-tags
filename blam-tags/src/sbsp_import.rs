@@ -74,6 +74,15 @@ pub enum SbspError {
     BadVertexIndex { object: usize, index: u32, vertices: usize },
     /// The scene needs more elements in a block than the schema allows.
     TooMany { block: &'static str, count: usize, max: usize },
+    /// The point welder failed on the structure collision, as tool's does
+    /// when it has not converged in ten passes. See [`crate::weld`].
+    Weld(crate::weld::WeldError),
+}
+
+impl From<crate::weld::WeldError> for SbspError {
+    fn from(error: crate::weld::WeldError) -> Self {
+        Self::Weld(error)
+    }
 }
 
 impl From<crate::tag_writer::MissingField> for SbspError {
@@ -108,6 +117,7 @@ impl std::fmt::Display for SbspError {
                 f,
                 "object {object} has a triangle naming vertex {index}, but only {vertices} vertices"
             ),
+            Self::Weld(error) => write!(f, "{error}"),
         }
     }
 }
@@ -553,13 +563,16 @@ fn dropped_placements_note<V>(
     })
 }
 
+/// Positions, and triangles as corners plus a material.
+type Soup = (Vec<RealPoint3d>, Vec<([u32; 3], i16)>);
+
 /// One point per position, at the collision path's own tolerances (positions
 /// only; collision does not split on normals), with the triangles renumbered
-/// onto them.
+/// onto them and those the weld collapsed dropped.
 fn weld_collision_soup(
     positions: &[RealPoint3d],
     tris: &[([u32; 3], i16)],
-) -> (Vec<RealPoint3d>, Vec<([u32; 3], i16)>) {
+) -> Result<Soup, crate::weld::WeldError> {
     let source: Vec<crate::weld::WeldVertex> = positions
         .iter()
         .map(|&position| crate::weld::WeldVertex {
@@ -570,13 +583,16 @@ fn weld_collision_soup(
             color: None,
         })
         .collect();
-    let welded = crate::weld::weld(&source, &crate::collision_import::CollisionOptions::default().weld);
+    let corners: Vec<[u32; 3]> = tris.iter().map(|(corners, _)| *corners).collect();
+    let welded = crate::collision_import::weld_collision(
+        &source,
+        &corners,
+        &crate::collision_import::CollisionOptions::default().weld,
+    )?;
     let positions = welded.vertices.iter().map(|vertex| vertex.position).collect();
-    let tris = tris
-        .iter()
-        .map(|(corners, material)| (corners.map(|corner| welded.remap[corner as usize]), *material))
-        .collect();
-    (positions, tris)
+    // A triangle the weld collapsed is gone.
+    let tris = welded.kept_triangles().map(|(i, corners)| (corners, tris[i].1)).collect();
+    Ok((positions, tris))
 }
 
 /// Build and write the sealed world from the collision-marked meshes.
@@ -625,7 +641,7 @@ fn write_structure_collision(
     // nothing could merge into a polygon, every triangle stayed a surface
     // with three edges of its own, and a level Tool fits in the small format
     // (bunkerworld: 41,710 edges) came out at 89,721 and was refused.
-    let (positions, tris) = weld_collision_soup(&positions, &tris);
+    let (positions, tris) = weld_collision_soup(&positions, &tris)?;
 
     let planes: Vec<([f32; 3], f32)> = portals
         .iter()

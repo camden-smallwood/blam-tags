@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use blam_tags::jms::JmsFile;
 use blam_tags::render_import::{render_model_from_jms, RenderError, RenderOptions};
-use blam_tags::weld::{weld, WeldTolerances, WeldVertex};
+use blam_tags::weld::{weld, WeldInput, WeldTolerances, WeldVertex};
 use blam_tags::TagFile;
 use flate2::read::ZlibDecoder;
 
@@ -246,6 +246,84 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
         "{too_large} of {} models were refused as too large for one mesh",
         compared + too_large
     );
+}
+
+/// Triangles a tag's meshes draw: every mesh's `raw indices` read as one
+/// strip, degenerates skipped. The same reading for a built tag and a
+/// shipped one, so the two counts compare like for like.
+fn strip_triangle_count(tag: &TagFile) -> usize {
+    let Some(b) = tag
+        .root()
+        .field_path("render geometry/per mesh temporary")
+        .and_then(|f| f.as_block())
+    else {
+        return 0;
+    };
+    b.iter()
+        .filter_map(|el| el.field("raw indices").and_then(|f| f.as_block()))
+        .map(|ib| {
+            let words: Vec<u32> = ib
+                .iter()
+                .map(|e| (e.read_int_any("word").unwrap_or(0) as i64 & 0xFFFF) as u32)
+                .collect();
+            blam_tags::strip::destripify(&words).len()
+        })
+        .sum()
+}
+
+/// Per model: vertices and triangles this importer writes against the
+/// shipped tag's, over the same models
+/// [`we_rebuild_shipped_render_models_from_their_own_source`] covers.
+///
+/// Diagnostic. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "diagnostic; needs an H3EK install"]
+fn weld_counts_against_tool() {
+    let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
+    let schema = schema();
+    let opts = RenderOptions { prt_samples: None, ..RenderOptions::default() };
+    println!(
+        "{:<40} {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8} | {:>10} | source",
+        "model", "src v", "src t", "verts", "tool", "tris", "tool", "bound err"
+    );
+    let (mut v_exact, mut t_exact, mut n) = (0usize, 0usize, 0usize);
+    for tag_path in common::walk(&kit.tags(), "render_model").iter().take(120) {
+        let Ok(tag) = TagFile::read(tag_path) else { continue };
+        let Some(jms) = source_jms(&tag) else { continue };
+        if block_len(&tag, "render geometry/meshes") == 0 {
+            continue;
+        }
+        let name = tag_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match render_model_from_jms(&jms, &schema, &opts) {
+            Ok((built, report)) => {
+                let (tv, tt) = (tag_vertex_count(&tag), strip_triangle_count(&tag));
+                let bt = strip_triangle_count(&built);
+                let bounds = source_matches_tag(&tag, &jms);
+                // The largest position-bound difference, as the rebuild
+                // test measures it.
+                let bound_err = match (position_bounds(&tag), position_bounds(&built)) {
+                    (Some(a), Some(b)) => (0..6).fold(0.0f32, |m, k| m.max((a[k] - b[k]).abs())),
+                    _ => f32::NAN,
+                };
+                n += 1;
+                v_exact += usize::from(report.welded_vertices == tv);
+                t_exact += usize::from(bt == tt);
+                println!(
+                    "{name:<40} {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8} | {:>10.2e} | {}",
+                    report.source_vertices,
+                    report.triangles,
+                    report.welded_vertices,
+                    tv,
+                    bt,
+                    tt,
+                    bound_err,
+                    if bounds { "built the tag" } else { "stale" }
+                );
+            }
+            Err(e) => println!("{name:<40} refused: {e}"),
+        }
+    }
+    println!("{n} models: vertex count exact on {v_exact}, triangle count exact on {t_exact}");
 }
 
 /// How many indices does a source triangle actually cost?
@@ -565,6 +643,14 @@ fn tol_for(jms: &JmsFile) -> WeldTolerances {
     WeldTolerances::for_render_model(extent)
 }
 
+/// How many vertices `source` welds to, over `jms`'s triangles. The
+/// diagnostics weld the JMS vertex list as it is, without the importer's
+/// per-section copies; a weld that does not converge counts as none.
+fn welded_count(jms: &JmsFile, source: &[WeldVertex], tol: &WeldTolerances) -> usize {
+    let triangles: Vec<[u32; 3]> = jms.triangles.iter().map(|t| t.v).collect();
+    weld(&WeldInput::new(source, &triangles), tol).map_or(0, |w| w.vertices.len())
+}
+
 /// Does a tag's `info` stream JMS describe the geometry that built it?
 ///
 /// `compression info` holds the position bounds tool quantised the
@@ -683,7 +769,7 @@ fn what_splits_vertices_tool_keeps() {
         };
 
         let base = tol_for(&jms);
-        let count = |t: WeldTolerances| weld(&source, &t).vertices.len();
+        let count = |t: WeldTolerances| welded_count(&jms, &source, &t);
 
         let both = count(base);
         let no_normal = count(WeldTolerances { normal_degrees: 180.0, ..base });
@@ -744,7 +830,7 @@ fn fit_weld_tolerances_against_tool() {
 
     // (source vertices, tool's vertex count, name, the importer's own
     // tolerances for that model)
-    let mut cases: Vec<(Vec<WeldVertex>, usize, String, WeldTolerances)> = Vec::new();
+    let mut cases: Vec<(Vec<WeldVertex>, usize, String, WeldTolerances, JmsFile)> = Vec::new();
     for path in common::walk(&kit.tags(), "render_model").iter().take(400) {
         let Ok(tag) = TagFile::read(path) else { continue };
         let root = tag.root();
@@ -801,7 +887,7 @@ fn fit_weld_tolerances_against_tool() {
         if source.is_empty() {
             continue;
         }
-        cases.push((source, theirs, path.file_name().unwrap().to_string_lossy().into_owned(), tol_for(&jms)));
+        cases.push((source, theirs, path.file_name().unwrap().to_string_lossy().into_owned(), tol_for(&jms), jms));
     }
 
     println!("fitting against {} single-mesh single-part models", cases.len());
@@ -815,9 +901,9 @@ fn fit_weld_tolerances_against_tool() {
         for &tc in &[0.000488281f32, 0.0009765625, 0.001953125] {
             let mut ratios: Vec<f64> = cases
                 .iter()
-                .map(|(src, theirs, _, base)| {
+                .map(|(src, theirs, _, base, jms)| {
                     let tol = WeldTolerances { normal_degrees: deg, texcoord: [tc, tc, 0.0, 0.0], ..*base };
-                    weld(src, &tol).vertices.len() as f64 / *theirs as f64
+                    welded_count(jms, src, &tol) as f64 / *theirs as f64
                 })
                 .collect();
             ratios.sort_unstable_by(f64::total_cmp);
@@ -976,7 +1062,7 @@ fn does_tool_split_on_tangents_or_colour() {
         let mut ratios: Vec<f64> = cases
             .iter()
             .map(|(jms, theirs, _)| {
-                weld(&build(jms, extra), &tol_for(jms)).vertices.len() as f64 / *theirs as f64
+                welded_count(jms, &build(jms, extra), &tol_for(jms)) as f64 / *theirs as f64
             })
             .collect();
         ratios.sort_unstable_by(f64::total_cmp);
@@ -985,36 +1071,12 @@ fn does_tool_split_on_tangents_or_colour() {
         println!("  {label:<12} median {median:.3}  within 2%: {within}/{}", ratios.len());
     }
 
-    // Does the driver's second pass — one weld_points per section at 70%
-    // of both tolerances — actually merge anything? It is *tighter* than
-    // the first, so it can only catch points that the first pass's
-    // position averaging moved newly within reach.
-    {
-        let (mut differ, mut saved) = (0usize, 0i64);
-        for (jms, _, _) in &cases {
-            let src = build(jms, 0);
-            let secs: Vec<i32> = vec![0; src.len()];
-            let a = weld(&src, &tol_for(jms)).vertices.len();
-            let b = blam_tags::weld::weld_sectioned(&src, &tol_for(jms), &[], &secs)
-                .vertices
-                .len();
-            if a != b {
-                differ += 1;
-            }
-            saved += a as i64 - b as i64;
-        }
-        println!(
-            "  second pass (per section, 70%): changes {differ} of {} models, {saved} vertices",
-            cases.len()
-        );
-    }
-
     // Which models agree and which do not, with enough shape to see what
     // separates them.
     let mut rows: Vec<(f64, usize, usize, usize, String)> = cases
         .iter()
         .map(|(jms, theirs, name)| {
-            let mine = weld(&build(jms, 0), &tol_for(jms)).vertices.len();
+            let mine = welded_count(jms, &build(jms, 0), &tol_for(jms));
             (mine as f64 / *theirs as f64, mine, *theirs, jms.triangles.len(), name.clone())
         })
         .collect();
@@ -1059,7 +1121,7 @@ fn does_tool_split_on_tangents_or_colour() {
         print!("    {:<44}", format!("{name} [{theirs}]"));
         for pos in positions {
             let t = WeldTolerances { position: pos, ..tol_for(jms) };
-            print!(" {:>10}", weld(&build(jms, 0), &t).vertices.len());
+            print!(" {:>10}", welded_count(jms, &build(jms, 0), &t));
         }
         println!();
     }
@@ -1076,7 +1138,7 @@ fn does_tool_split_on_tangents_or_colour() {
         print!("    {:<44}", format!("{name} [{theirs}]"));
         for d in degrees {
             let t = WeldTolerances { normal_degrees: d, ..tol_for(jms) };
-            print!(" {:>8}", weld(&build(jms, 0), &t).vertices.len());
+            print!(" {:>8}", welded_count(jms, &build(jms, 0), &t));
         }
         println!();
     }

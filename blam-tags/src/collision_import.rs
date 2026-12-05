@@ -72,7 +72,7 @@ use crate::jms::JmsFile;
 use crate::jms_split::{material_base_name, material_symbol_flags, MaterialLabel};
 use crate::math::{RealPlane3d, RealPoint3d, RealQuaternion, RealVector3d};
 use crate::tag_writer::{node_links, set_required, string_id, try_set};
-use crate::weld::{weld, WeldTolerances, WeldVertex};
+use crate::weld::{weld, WeldInput, WeldTolerances, WeldVertex};
 use crate::{TagFieldData, TagFile};
 
 /// JMS units are hundredths of a world unit.
@@ -118,7 +118,9 @@ const EPS_2D: f64 = 1.0 / 8192.0;
 pub struct CollisionOptions {
     pub scale: f32,
     /// Weld tolerances. The collision path passes a node-weight
-    /// tolerance of 0, meaning skinning is not considered.
+    /// tolerance of 0, which tool's welder reads as "weights must match
+    /// exactly"; collision vertices carry no influences, so every point
+    /// binds node 0 alike and skinning never keeps two apart.
     pub weld: WeldTolerances,
 }
 
@@ -170,6 +172,15 @@ pub enum CollisionError {
     Empty,
     /// A triangle names a vertex past the end of the vertex list.
     BadVertexIndex { triangle: usize, index: u32, vertices: usize },
+    /// The point welder failed, as tool's does when it has not converged
+    /// in ten passes. See [`crate::weld`].
+    Weld(crate::weld::WeldError),
+}
+
+impl From<crate::weld::WeldError> for CollisionError {
+    fn from(error: crate::weld::WeldError) -> Self {
+        Self::Weld(error)
+    }
 }
 
 impl From<crate::tag_writer::MissingField> for CollisionError {
@@ -206,6 +217,7 @@ impl std::fmt::Display for CollisionError {
                 f,
                 "triangle {triangle} names vertex {index}, but there are only {vertices} vertices"
             ),
+            Self::Weld(error) => write!(f, "{error}"),
         }
     }
 }
@@ -342,20 +354,7 @@ pub fn collision_model_from_jms(
 
     // ---- weld, once for the whole model -----------------------------
     let s = opts.scale;
-    let source: Vec<WeldVertex> = jms
-        .vertices
-        .iter()
-        .map(|v| WeldVertex {
-            position: RealPoint3d { x: v.position.x * s, y: v.position.y * s, z: v.position.z * s },
-            normal: v.normal,
-            texcoords: Vec::new(),
-            // The collision weld merges by position alone
-            // (`node_weight` 0), so the influences are never consulted.
-            influences: Vec::new(),
-            color: None,
-        })
-        .collect();
-    let welded = weld(&source, &opts.weld);
+    let welded = weld_jms(jms, opts)?;
 
     // ---- group triangles into BSPs ----------------------------------
     // A BSP is keyed by (region, permutation, node): each carries its own
@@ -506,6 +505,44 @@ fn to_node_space(
     (rotation_inverse * offset).as_point()
 }
 
+/// Weld a collision JMS: every JMS triangle, positions only.
+fn weld_jms(jms: &JmsFile, opts: &CollisionOptions) -> R<crate::weld::Welded> {
+    let s = opts.scale;
+    let source: Vec<WeldVertex> = jms
+        .vertices
+        .iter()
+        .map(|v| WeldVertex {
+            position: RealPoint3d { x: v.position.x * s, y: v.position.y * s, z: v.position.z * s },
+            normal: v.normal,
+            texcoords: Vec::new(),
+            // No influences: every point binds node 0 at full weight, so
+            // skinning never keeps two collision points apart.
+            influences: Vec::new(),
+            color: None,
+        })
+        .collect();
+    let triangles: Vec<[u32; 3]> = jms.triangles.iter().map(|t| t.v).collect();
+    Ok(weld_collision(&source, &triangles, &opts.weld)?)
+}
+
+/// The point and vertex welders over collision geometry, with every point
+/// precise.
+///
+/// The collision tolerances give one stage (precise equal to coarse), and
+/// tool's welder runs a precise stage only when some point is precise, so
+/// without the flag nothing would weld. Marking every point keeps this
+/// importer welding everything at that tolerance, as it always has. It is
+/// not a claim about tool's collision path, whose tolerances are not
+/// settled (see [`CollisionOptions::default`] on its 1/256).
+pub(crate) fn weld_collision(
+    vertices: &[WeldVertex],
+    triangles: &[[u32; 3]],
+    tol: &WeldTolerances,
+) -> Result<crate::weld::Welded, crate::weld::WeldError> {
+    let precise = vec![true; vertices.len()];
+    weld(&WeldInput { precise: &precise, ..WeldInput::new(vertices, triangles) }, tol)
+}
+
 /// Surfaces, edges and vertices for one group of triangles.
 fn build_geometry(
     jms: &JmsFile,
@@ -525,9 +562,11 @@ fn build_geometry(
     let mut prepared: Vec<([u32; 3], i16)> = Vec::with_capacity(tris.len());
     for &t in tris {
         let tri = &jms.triangles[t];
+        // A triangle the weld collapsed draws nothing.
+        let Some(corners) = welded.triangles[t] else { continue };
         let mut r = [0u32; 3];
         for k in 0..3 {
-            let g = welded.remap[tri.v[k] as usize];
+            let g = corners[k];
             let next = positions.len() as u32;
             let idx = *local.entry(g).or_insert_with(|| {
                 // JMS positions are model space; this BSP is read in its node's
@@ -3472,23 +3511,7 @@ mod real_geometry_tests {
         jms: &JmsFile,
         opts: &CollisionOptions,
     ) -> (crate::weld::Welded, WeldedGroups) {
-        let s = opts.scale;
-        let source: Vec<WeldVertex> = jms
-            .vertices
-            .iter()
-            .map(|v| WeldVertex {
-                position: RealPoint3d {
-                    x: v.position.x * s,
-                    y: v.position.y * s,
-                    z: v.position.z * s,
-                },
-                normal: v.normal,
-                texcoords: Vec::new(),
-                influences: Vec::new(),
-                color: None,
-            })
-            .collect();
-        let welded = weld(&source, &opts.weld);
+        let welded = weld_jms(jms, opts).expect("the weld converges");
 
         let labels: Vec<MaterialLabel> =
             jms.materials.iter().map(|m| MaterialLabel::parse(&m.material_name)).collect();

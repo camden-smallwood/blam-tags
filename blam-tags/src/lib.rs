@@ -119,6 +119,7 @@ pub mod material;
 pub mod paths;
 pub mod typed_enums;
 pub mod weld;
+mod sort;
 mod tag_writer;
 mod fast_hash;
 #[cfg(test)]
