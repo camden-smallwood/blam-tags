@@ -38,6 +38,7 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
     if saved_toc.partition_size() != original_toc.partition_size()
         || saved_toc.container_id() != original_toc.container_id()
         || saved_toc.block_size() != original_toc.block_size()
+        || saved_toc.compression_methods_raw() != original_toc.compression_methods_raw()
     {
         return Err(IoStoreError::Package("rename changed TOC header fields"));
     }
@@ -46,6 +47,12 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
             "rename rewrote existing compression blocks",
         ));
     }
+    // Only the moved members' old slots and the rewritten ContainerHeader may
+    // differ; every other chunk must still address the bytes it did, as the
+    // delete and duplicate validators require.
+    let mut touched: Vec<u32> = resolved.members.iter().map(|member| member.old_index).collect();
+    touched.push(resolved.header_index);
+    validate_untouched_chunks(original_toc, &saved_toc, &touched)?;
 
     // Each retired slot keeps its position and its retired marker, so the
     // surviving chunks' indices — and the perfect hash's modulo base — are
@@ -70,10 +77,15 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
 
     let reopened = IoStoreArchive::open(utoc_path)?;
     for member in &resolved.members {
-        if reopened.find_chunk(&member.new_id).is_none() {
+        let Some(index) = reopened.find_chunk(&member.new_id) else {
             return Err(IoStoreError::Package(
                 "a renamed chunk is missing from the reopened container",
             ));
+        };
+        // Read back, not only found: the moved payload must be the bytes the
+        // plan wrote, as a duplicate's new chunks are checked.
+        if reopened.read_chunk(index)? != member.bytes {
+            return Err(IoStoreError::Package("a renamed chunk's bytes failed validation"));
         }
         let old_id = original_toc
             .chunk_id(member.old_index)
@@ -101,13 +113,17 @@ pub(in crate::iostore::container::writer) fn validate_rename_result(
                 ));
             }
         }
+        // Each surviving path must still resolve to the chunk it named, not
+        // merely still be listed.
         for entry in &resolved.surviving_entries {
-            if !reopened
-                .entries()
-                .iter()
-                .any(|saved| saved.path == entry.path)
-            {
+            let expected = original_toc
+                .chunk_id(entry.chunk_index)
+                .ok_or(IoStoreError::Package("a surviving directory entry has a bad chunk index"))?;
+            if !reopened.contains(&entry.path) {
                 return Err(IoStoreError::Package("rename dropped a surviving entry"));
+            }
+            if reopened.chunk_id_for(&entry.path)? != expected {
+                return Err(IoStoreError::Package("a surviving directory entry changed"));
             }
         }
     }

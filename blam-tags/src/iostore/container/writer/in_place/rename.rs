@@ -248,7 +248,7 @@ fn retarget_package_identity(
 pub(in crate::iostore::container::writer) struct RenamedMember {
     pub(in crate::iostore::container::writer) old_index: u32,
     pub(in crate::iostore::container::writer) new_id: FIoChunkId,
-    bytes: Vec<u8>,
+    pub(in crate::iostore::container::writer) bytes: Vec<u8>,
     pub(in crate::iostore::container::writer) new_path: Option<String>,
 }
 
