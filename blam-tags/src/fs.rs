@@ -46,8 +46,12 @@ pub fn walk_files(root: &Path, options: &WalkOptions<'_>) -> Vec<PathBuf> {
             if !(kind.is_file() || (kind.is_symlink() && path.is_file())) {
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-            if name == ".DS_Store" || !has_extension(name, options.extensions) {
+            let Some(name) = path.file_name() else { continue };
+            // A name that is not UTF-8 is kept when no extension is asked
+            // for: only the extension match needs it as text.
+            let wanted = options.extensions.is_empty()
+                || name.to_str().is_some_and(|name| has_extension(name, options.extensions));
+            if name == ".DS_Store" || !wanted {
                 continue;
             }
             out.push(path);

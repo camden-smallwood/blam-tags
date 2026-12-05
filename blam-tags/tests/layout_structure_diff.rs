@@ -42,22 +42,7 @@ fn kit(name: &str) -> Option<PathBuf> {
 }
 
 fn walk_files(root: &std::path::Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file() {
-                out.push(entry.path());
-            }
-        }
-    }
-    out
+    blam_tags::convert::walk_files(root)
 }
 
 /// `(name, type)` for every field, in order.
