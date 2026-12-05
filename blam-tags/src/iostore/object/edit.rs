@@ -393,7 +393,7 @@ pub fn validate_value_for_type_in(
                 _ => None,
             };
             if let Some(removed) = removed {
-                for value in removals.iter().flatten() {
+                for value in removals.keys() {
                     validate_value_for_type_in(removed, value, true)?;
                 }
             }
@@ -728,7 +728,7 @@ mod tests {
     fn a_set_removal_of_the_wrong_element_type_fails_validation() {
         let ty = PropertyType::Set(Box::new(PropertyType::Int));
         let with = |removal: PropValue| PropValue::WithRemovals {
-            removals: Some(vec![removal]),
+            removals: crate::iostore::object::value::Removals::Keys(vec![removal]),
             inner: Box::new(PropValue::Set(vec![PropValue::Int(1)])),
         };
         assert!(validate_value_for_type(&ty, &with(PropValue::Int(2))).is_ok());
