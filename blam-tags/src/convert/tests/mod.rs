@@ -5,6 +5,7 @@ mod group_alias;
 mod per_game_group_names;
 mod embedded_catalog;
 mod compiled_shader_groups;
+mod schema_markup_scope;
 
 /// A tag out of an Xbox 360 monolithic build, converted into the PC kit of the
 /// same engine.
