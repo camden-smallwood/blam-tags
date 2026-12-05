@@ -10,12 +10,19 @@ use super::*;
 /// what lets a single pointer be written without replaying the whole graph.
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FChaosArchive` shared-pointer tagging (ChaosArchive.h).
-pub struct ChaosPtr {
-    pub present: bool,
-    pub tag: Option<i32>,
-    /// The object's own bytes — Chaos's recursive implicit-object or BVH
-    /// encoding, kept whole. Its own serializer owns the interior.
-    pub payload: Option<Vec<u8>>,
+pub enum ChaosPtr {
+    /// A null pointer: the present flag is clear and nothing follows.
+    Null,
+    /// A tag already seen in this collection: a back-reference with nothing
+    /// behind it.
+    Reference { tag: i32 },
+    /// A tag's first appearance, followed by the object.
+    Object {
+        tag: i32,
+        /// The object's own bytes — Chaos's recursive implicit-object or BVH
+        /// encoding, kept whole. Its own serializer owns the interior.
+        payload: Vec<u8>,
+    },
 }
 
 impl ChaosPtr {
@@ -25,43 +32,33 @@ impl ChaosPtr {
         read_body: impl FnOnce(&mut Reader) -> Result<()>,
     ) -> Result<Self> {
         if r.u32()? == 0 {
-            return Ok(ChaosPtr {
-                present: false,
-                tag: None,
-                payload: None,
-            });
+            return Ok(ChaosPtr::Null);
         }
         let tag = r.i32()?;
         if !seen.insert(tag) {
-            return Ok(ChaosPtr {
-                present: true,
-                tag: Some(tag),
-                payload: None,
-            });
+            return Ok(ChaosPtr::Reference { tag });
         }
         let at = r.o;
         read_body(r)?;
-        Ok(ChaosPtr {
-            present: true,
-            tag: Some(tag),
-            payload: Some(r.b[at..r.o].to_vec()),
+        Ok(ChaosPtr::Object {
+            tag,
+            payload: r.b[at..r.o].to_vec(),
         })
     }
 
     fn write(&self, ar: &mut impl Put) -> Result<()> {
-        if !self.present {
-            return ar.put_u32(0);
+        match self {
+            ChaosPtr::Null => ar.put_u32(0),
+            ChaosPtr::Reference { tag } => {
+                ar.put_u32(1)?;
+                ar.put_i32(*tag)
+            }
+            ChaosPtr::Object { tag, payload } => {
+                ar.put_u32(1)?;
+                ar.put_i32(*tag)?;
+                ar.put_bytes(payload, payload.len())
+            }
         }
-        ar.put_u32(1)?;
-        let Some(tag) = self.tag else {
-            bail!("a present Chaos pointer has no tag")
-        };
-        ar.put_i32(tag)?;
-        if let Some(p) = &self.payload {
-            let n = p.len();
-            ar.put_bytes(p, n)?;
-        }
-        Ok(())
     }
 }
 

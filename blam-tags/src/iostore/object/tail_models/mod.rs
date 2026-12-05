@@ -56,12 +56,12 @@
 //! | `DistanceFieldVolume::always_loaded_mip` | `TArray<uint8>` brick data |
 //! | `StructTail::field_chain` | the `FField` chain — structured, but with no writer in this crate |
 //! | `StructTail::script` | Kismet bytecode, a `TArray<uint8>` |
-//! | `ChaosPtr::payload` | Chaos's recursive implicit-object or BVH encoding |
+//! | `ChaosPtr::Object::payload` | Chaos's recursive implicit-object or BVH encoding |
 //! | `ShaderMap::frozen_image`, `InlineShaderMaps::data` | a frozen memory image and compiled shader bytecode |
 //! | `NiagaraShaderResource::base_compile_hash` | `TArray<uint8>` |
 //! | `LandscapeComponentTail::height_weight_data` | packed height/weight samples, `TArray<uint8>` |
 //! | `VisibilityChunk::data` | compressed visibility, `TArray<uint8>` |
-//! | `AnimSequenceTail::compressed_byte_stream`, `compressed_curve_byte_stream` | ACL clips, `TArray<uint8>` |
+//! | `CompressedAnimData::compressed_byte_stream`, `compressed_curve_byte_stream` | ACL clips, `TArray<uint8>` |
 //! | `DnaAssetTail::behavior`, `geometry` | RigLogic DNA streams |
 //! | `SkinWeightProfile::bone_ids`, `bone_weights`, `SkelStreamedData::source_ray_tracing_geometry` | `TArray<uint8>` |
 //! | the RigVM, `URigHierarchy` and dynamic-mesh spans (`rows.rs`) | read to their end and kept whole: formats with no writer here |
@@ -153,6 +153,37 @@ mod misc;
 pub use misc::*;
 mod rows;
 use rows::*;
+
+/// A payload behind a present flag that may itself not be written.
+///
+/// Several tails gate a flag on something outside it — the strip flags, the
+/// property block, a cooked flag, the export's class — and the flag then gates
+/// the payload. That is three states on the wire, and this names them rather
+/// than nesting two `Option`s.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Gated<T> {
+    /// The gate was closed: not even the flag is written.
+    Absent,
+    /// The flag is written and clear; nothing follows it.
+    Off,
+    /// The flag is written and set, and the payload follows.
+    On(T),
+}
+
+impl<T> Gated<T> {
+    /// Whether the flag is written at all.
+    pub fn is_present(&self) -> bool {
+        !matches!(self, Gated::Absent)
+    }
+
+    /// The payload, when the flag is set.
+    pub fn payload(&self) -> Option<&T> {
+        match self {
+            Gated::On(t) => Some(t),
+            Gated::Absent | Gated::Off => None,
+        }
+    }
+}
 
 
 /// What a tail model needs beyond its own bytes.
@@ -622,7 +653,7 @@ mod tests {
         };
         let tail = MaterialChainTail {
             cached_expression_data: None,
-            instance_cached_data: Some(None),
+            instance_cached_data: Gated::Off,
             shader_maps: None,
             force_nanite_usage: Some(0),
         };

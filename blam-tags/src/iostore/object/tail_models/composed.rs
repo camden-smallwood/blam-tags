@@ -50,7 +50,7 @@ pub enum TailPiece {
 #[derive(Debug, Clone)]
 pub enum TailValue {
     UcsProperties(Vec<UcsModifiedProperty>),
-    SceneBounds(Option<Option<BoxSphereBounds>>),
+    SceneBounds(Gated<BoxSphereBounds>),
     OptStr(Option<FStr>),
     Bytes(Vec<u8>),
     Guid(Guid),

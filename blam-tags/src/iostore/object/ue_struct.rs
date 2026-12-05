@@ -1280,7 +1280,7 @@ mod tests {
     /// rather than engine structs.
     ///
     /// The exemptions are this crate's own plumbing — a context object, a
-    /// two-way choice, and the piece/value pair that lets a flat tail be
+    /// gated three-state payload, and the piece/value pair that lets a flat tail be
     /// declared as data. None of them corresponds to anything in the engine, so
     /// demanding a citation would only invite a fake one.
     #[test]
@@ -1302,7 +1302,7 @@ mod tests {
             include_str!("tail_models/misc.rs"),
             include_str!("tail_models/rows.rs"),
         ] {
-            check_citations(src, &["TailContext", "Result2", "TailPiece", "TailValue"]);
+            check_citations(src, &["TailContext", "Gated", "TailPiece", "TailValue"]);
         }
     }
 

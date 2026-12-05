@@ -6,10 +6,9 @@ use super::*;
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `FMorphTargetLODModel` (MorphTarget.h).
 pub struct MorphLodModel {
-    /// `true` when the vertex array was stripped and only its count is written.
-    pub stripped: bool,
-    /// The count when stripped, or the deltas themselves when not.
-    pub vertices: Result2<i32, Vec<MorphTargetDelta>>,
+    /// The count when the vertex array was stripped, or the deltas themselves
+    /// when not; the leading `bVerticesAreStripped` flag is which one.
+    pub vertices: MorphVertices,
     pub num_base_mesh_verts: i32,
     pub section_indices: Vec<i32>,
     pub generated_by_engine: u32,
@@ -17,11 +16,15 @@ pub struct MorphLodModel {
     pub source_filename: FStr,
 }
 
-/// A two-way choice that is not an error — named to avoid reading as `Result`.
+/// A morph LOD's vertices, as `FMorphTargetLODModel`'s serializer writes them
+/// after its `bVerticesAreStripped` flag.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Result2<A, B> {
-    A(A),
-    B(B),
+/// Mirrors `operator<<(FArchive&, FMorphTargetLODModel&)` (MorphTarget.cpp).
+pub enum MorphVertices {
+    /// Stripped: only the vertex count is written.
+    Stripped { count: i32 },
+    /// The deltas themselves.
+    Deltas(Vec<MorphTargetDelta>),
 }
 
 /// `UMorphTarget::Serialize`.
@@ -45,17 +48,13 @@ impl MorphTargetTail {
         let n = native_count(r, "MorphLODModels")?;
         let mut lods = Vec::with_capacity(n.min(16));
         for _ in 0..n {
-            let stripped = r.u32()? != 0;
-            let vertices = if stripped {
-                Result2::A(r.i32()?)
+            let vertices = if r.u32()? != 0 {
+                MorphVertices::Stripped { count: r.i32()? }
             } else {
-                Result2::B({
-                    let n = native_count(r, "morph vertices")?;
-                    read_vec(r, "morph vertices", n)?
-                })
+                let n = native_count(r, "morph vertices")?;
+                MorphVertices::Deltas(read_vec(r, "morph vertices", n)?)
             };
             lods.push(MorphLodModel {
-                stripped,
                 vertices,
                 num_base_mesh_verts: r.i32()?,
                 section_indices: read_i32_array(r, "SectionIndices")?,
@@ -79,11 +78,15 @@ impl MorphTargetTail {
         let lods = self.lods.as_ref().expect("checked above");
         ar.put_i32(lods.len() as i32)?;
         for l in lods {
-            ar.put_u32(u32::from(l.stripped))?;
-            match (&l.vertices, l.stripped) {
-                (Result2::A(n), true) => ar.put_i32(*n)?,
-                (Result2::B(a), false) => write_vec(ar, a)?,
-                _ => bail!("morph vertex form disagrees with the stripped flag"),
+            match &l.vertices {
+                MorphVertices::Stripped { count } => {
+                    ar.put_u32(1)?;
+                    ar.put_i32(*count)?;
+                }
+                MorphVertices::Deltas(deltas) => {
+                    ar.put_u32(0)?;
+                    write_vec(ar, deltas)?;
+                }
             }
             ar.put_i32(l.num_base_mesh_verts)?;
             write_i32_array(ar, &l.section_indices)?;
@@ -949,5 +952,40 @@ impl SkeletalMeshTail {
             _ => bail!("body setup presence disagrees with the property block"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lod(out: &mut Vec<u8>, stripped: bool) {
+        out.extend_from_slice(&u32::from(stripped).to_le_bytes());
+        out.extend_from_slice(&if stripped { 5i32 } else { 0 }.to_le_bytes()); // count, or no deltas
+        out.extend_from_slice(&9i32.to_le_bytes()); // NumBaseMeshVerts
+        out.extend_from_slice(&0i32.to_le_bytes()); // no SectionIndices
+        out.extend_from_slice(&1u32.to_le_bytes()); // bGeneratedByEngine
+        out.extend_from_slice(&2i32.to_le_bytes());
+        out.extend_from_slice(b"a\0");
+    }
+
+    /// The stripped flag is which `MorphVertices` a LOD holds, and it writes
+    /// back as the same flag.
+    #[test]
+    fn a_morph_lod_writes_its_stripped_flag_from_its_vertices() {
+        let mut bytes = 0u16.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        lod(&mut bytes, true);
+        lod(&mut bytes, false);
+        let names: Vec<String> = Vec::new();
+        let mut r = Reader::new(&bytes, &names);
+        let tail = MorphTargetTail::read(&mut r).unwrap();
+        assert_eq!(r.o, bytes.len());
+        let lods = tail.lods.as_ref().unwrap();
+        assert_eq!(lods[0].vertices, MorphVertices::Stripped { count: 5 });
+        assert_eq!(lods[1].vertices, MorphVertices::Deltas(Vec::new()));
+        let mut w = Writer::new();
+        tail.write(&mut w).unwrap();
+        assert_eq!(w.into_bytes(), bytes);
     }
 }

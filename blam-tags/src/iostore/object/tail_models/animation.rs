@@ -219,11 +219,19 @@ impl AnimSequenceChainTail {
 /// string here — it is ACL's own container, and decoding it is work item H.
 /// Everything that describes and addresses it is a value.
 #[derive(Debug, Clone, PartialEq)]
-/// Mirrors `FCompressedAnimSequence::SerializeCompressedData` (AnimSequence.cpp).
+/// Mirrors `UAnimSequence::Serialize` (AnimSequence.cpp).
 pub struct AnimSequenceTail {
     pub strip_flags: StripDataFlags,
-    /// `bSerializeCompressedData`. When clear the tail ends here.
-    pub serialize_compressed_data: bool,
+    /// Behind `bSerializeCompressedData`: `None` when the flag is clear, and
+    /// the tail ends at it.
+    pub compressed: Option<CompressedAnimData>,
+}
+
+/// The compressed data a `UAnimSequence` writes when `bSerializeCompressedData`
+/// is set, and the sequence's trailing flag after it.
+#[derive(Debug, Clone, PartialEq)]
+/// Mirrors `FCompressedAnimSequence::SerializeCompressedData` (AnimSequence.cpp).
+pub struct CompressedAnimData {
     pub compressed_raw_data_size: i32,
     pub track_to_skeleton_map: Vec<i32>,
     /// `FAnimCompressedCurveIndexedName` serializes **only** its `CurveName`;
@@ -250,25 +258,10 @@ pub struct AnimSequenceTail {
 impl AnimSequenceTail {
     pub fn read(r: &mut Reader) -> Result<Self> {
         let strip_flags = StripDataFlags::read(r)?;
-        let serialize_compressed_data = r.u32()? != 0;
-        if !serialize_compressed_data {
+        if r.u32()? == 0 {
             return Ok(AnimSequenceTail {
                 strip_flags,
-                serialize_compressed_data,
-                compressed_raw_data_size: 0,
-                track_to_skeleton_map: Vec::new(),
-                indexed_curve_names: Vec::new(),
-                compressed_byte_stream_len: 0,
-                use_bulk: false,
-                compressed_byte_stream: None,
-                bone_codec: FStr::default(),
-                curve_codec: FStr::default(),
-                compressed_curve_byte_stream: Vec::new(),
-                compressed_number_of_keys: 0,
-                codec_data: BoneCodecData::Acl {
-                    compression_failed: 0,
-                },
-                trailing_flag: 0,
+                compressed: None,
             });
         }
         let compressed_raw_data_size = r.i32()?;
@@ -303,9 +296,7 @@ impl AnimSequenceTail {
         } else {
             bail!("unmodeled bone compression codec {codec_name:?}");
         };
-        Ok(AnimSequenceTail {
-            strip_flags,
-            serialize_compressed_data,
+        let compressed = CompressedAnimData {
             compressed_raw_data_size,
             track_to_skeleton_map,
             indexed_curve_names,
@@ -318,27 +309,31 @@ impl AnimSequenceTail {
             compressed_number_of_keys,
             codec_data,
             trailing_flag: r.u32()?,
+        };
+        Ok(AnimSequenceTail {
+            strip_flags,
+            compressed: Some(compressed),
         })
     }
 
     pub fn write(&self, ar: &mut impl Put) -> Result<()> {
         self.strip_flags.write(ar)?;
-        ar.put_u32(u32::from(self.serialize_compressed_data))?;
-        if !self.serialize_compressed_data {
+        ar.put_u32(u32::from(self.compressed.is_some()))?;
+        let Some(c) = &self.compressed else {
             return Ok(());
-        }
-        ar.put_i32(self.compressed_raw_data_size)?;
-        write_i32_array(ar, &self.track_to_skeleton_map)?;
-        write_name_array(ar, &self.indexed_curve_names)?;
-        ar.put_i32(self.compressed_byte_stream_len)?;
-        ar.put_u32(u32::from(self.use_bulk))?;
-        match (&self.compressed_byte_stream, self.use_bulk) {
+        };
+        ar.put_i32(c.compressed_raw_data_size)?;
+        write_i32_array(ar, &c.track_to_skeleton_map)?;
+        write_name_array(ar, &c.indexed_curve_names)?;
+        ar.put_i32(c.compressed_byte_stream_len)?;
+        ar.put_u32(u32::from(c.use_bulk))?;
+        match (&c.compressed_byte_stream, c.use_bulk) {
             (Some(s), false) => {
-                if s.len() as i32 != self.compressed_byte_stream_len {
+                if s.len() as i32 != c.compressed_byte_stream_len {
                     bail!(
                         "compressed stream is {} bytes but its length field says {}",
                         s.len(),
-                        self.compressed_byte_stream_len
+                        c.compressed_byte_stream_len
                     );
                 }
                 let n = s.len();
@@ -347,11 +342,11 @@ impl AnimSequenceTail {
             (None, true) => {}
             _ => bail!("compressed stream presence disagrees with the bulk flag"),
         }
-        ar.put_fstring(&self.bone_codec)?;
-        ar.put_fstring(&self.curve_codec)?;
-        write_byte_array(ar, &self.compressed_curve_byte_stream)?;
-        ar.put_i32(self.compressed_number_of_keys)?;
-        match &self.codec_data {
+        ar.put_fstring(&c.bone_codec)?;
+        ar.put_fstring(&c.curve_codec)?;
+        write_byte_array(ar, &c.compressed_curve_byte_stream)?;
+        ar.put_i32(c.compressed_number_of_keys)?;
+        match &c.codec_data {
             BoneCodecData::Acl { compression_failed } => {
                 ar.put_u32(*compression_failed)?;
             }
@@ -367,7 +362,7 @@ impl AnimSequenceTail {
                 ar.put_i32(*strip_size)?;
             }
         }
-        ar.put_u32(self.trailing_flag)
+        ar.put_u32(c.trailing_flag)
     }
 }
 

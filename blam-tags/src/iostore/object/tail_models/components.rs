@@ -27,10 +27,10 @@ pub struct StaticMeshComponentLodInfo {
     /// audio-visual data was not stripped (global strip bit 1).
     pub map_build_data: Option<[Guid; 2]>,
     /// Three states, and they are genuinely distinct on the wire:
-    /// `None` — the class strip flags say override colours are gone, so not
-    /// even a flag byte is written; `Some(None)` — the flag is written and
-    /// zero; `Some(Some(..))` — the flag is one and a buffer follows.
-    pub vertex_colors: Option<Option<ColorVertexBuffer>>,
+    /// `Absent` — the class strip flags say override colours are gone, so not
+    /// even a flag byte is written; `Off` — the flag byte is written and is
+    /// not 1; `On` — the flag is one and a buffer follows.
+    pub vertex_colors: Gated<ColorVertexBuffer>,
 }
 
 /// The `UStaticMeshComponent` tail: 126,158 exports, median 16 bytes.
@@ -80,9 +80,9 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
         None
     };
     let vertex_colors = if strip.class_data_stripped(1) {
-        None
+        Gated::Absent
     } else if r.u8()? != 1 {
-        Some(None)
+        Gated::Off
     } else {
         let cb_strip = StripDataFlags::read(r)?;
         let stride = r.i32()?;
@@ -92,12 +92,12 @@ fn read_lod_info(r: &mut Reader) -> Result<StaticMeshComponentLodInfo> {
         } else {
             None
         };
-        Some(Some(ColorVertexBuffer {
+        Gated::On(ColorVertexBuffer {
             strip: cb_strip,
             stride,
             num_vertices,
             colors,
-        }))
+        })
     };
     Ok(StaticMeshComponentLodInfo {
         strip,
@@ -121,21 +121,19 @@ fn write_lod_info(ar: &mut impl Put, lod: &StaticMeshComponentLodInfo) -> Result
         _ => bail!("map build data presence disagrees with the strip flags"),
     }
     match (&lod.vertex_colors, lod.strip.class_data_stripped(1)) {
-        (None, true) => {}
-        (Some(v), false) => match v {
-            None => ar.put_u8(0)?,
-            Some(cb) => {
-                ar.put_u8(1)?;
-                cb.strip.write(ar)?;
-                ar.put_i32(cb.stride)?;
-                ar.put_i32(cb.num_vertices)?;
-                match (&cb.colors, cb.num_vertices > 0 && !cb.strip.audio_visual_stripped()) {
-                    (Some(a), true) => a.write(ar)?,
-                    (None, false) => {}
-                    _ => bail!("override colour presence disagrees with the buffer's flags"),
-                }
+        (Gated::Absent, true) => {}
+        (Gated::Off, false) => ar.put_u8(0)?,
+        (Gated::On(cb), false) => {
+            ar.put_u8(1)?;
+            cb.strip.write(ar)?;
+            ar.put_i32(cb.stride)?;
+            ar.put_i32(cb.num_vertices)?;
+            match (&cb.colors, cb.num_vertices > 0 && !cb.strip.audio_visual_stripped()) {
+                (Some(a), true) => a.write(ar)?,
+                (None, false) => {}
+                _ => bail!("override colour presence disagrees with the buffer's flags"),
             }
-        },
+        }
         _ => bail!("vertex colour presence disagrees with the strip flags"),
     }
     Ok(())
@@ -159,7 +157,7 @@ pub struct ActorComponentTail {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `USceneComponent::Serialize` (SceneComponent.cpp).
 pub struct SceneComponentTail {
-    pub bounds: Option<Option<BoxSphereBounds>>,
+    pub bounds: Gated<BoxSphereBounds>,
 }
 
 /// Read `USceneComponent`'s bounds: nothing at all unless the property block
@@ -167,15 +165,13 @@ pub struct SceneComponentTail {
 pub(super) fn read_scene_bounds(
     r: &mut Reader,
     block: &PropertyBlock,
-) -> Result<Option<Option<BoxSphereBounds>>> {
-    Ok(if scene_component_writes_bounds(block) {
-        Some(if r.u32()? != 0 {
-            Some(read_one::<BoxSphereBounds>(r)?)
-        } else {
-            None
-        })
+) -> Result<Gated<BoxSphereBounds>> {
+    Ok(if !scene_component_writes_bounds(block) {
+        Gated::Absent
+    } else if r.u32()? != 0 {
+        Gated::On(read_one::<BoxSphereBounds>(r)?)
     } else {
-        None
+        Gated::Off
     })
 }
 
@@ -185,17 +181,15 @@ pub(super) fn read_scene_bounds(
 pub(super) fn write_scene_bounds(
     ar: &mut impl Put,
     block: &PropertyBlock,
-    bounds: &Option<Option<BoxSphereBounds>>,
+    bounds: &Gated<BoxSphereBounds>,
 ) -> Result<()> {
     match (bounds, scene_component_writes_bounds(block)) {
-        (Some(b), true) => match b {
-            Some(bounds) => {
-                ar.put_u32(1)?;
-                bounds.clone().serialize(ar)?;
-            }
-            None => ar.put_u32(0)?,
-        },
-        (None, false) => {}
+        (Gated::On(bounds), true) => {
+            ar.put_u32(1)?;
+            bounds.clone().serialize(ar)?;
+        }
+        (Gated::Off, true) => ar.put_u32(0)?,
+        (Gated::Absent, false) => {}
         _ => bail!("scene component bounds disagree with the property block"),
     }
     Ok(())
@@ -297,14 +291,23 @@ impl StaticMeshComponentChainTail {
 #[derive(Debug, Clone, PartialEq)]
 /// Mirrors `UInstancedStaticMeshComponent::Serialize` (InstancedStaticMesh.cpp).
 pub struct InstancedStaticMeshComponentTail {
-    pub cooked: bool,
     /// The authoring instance buffers, written when the component did not skip
     /// serializing them.
     pub instances: Option<InstanceBuffers>,
-    /// The cooked render buffers. Empty in every export measured, so the element
-    /// type is not yet known and these stay `BulkArray` — the one place in this
-    /// model that would retain bytes, and it has never had any to retain.
-    pub render: Option<Option<(BulkArray, BulkArray)>>,
+    /// The cooked render buffers, behind the leading `bCooked` flag: `Absent`
+    /// when the component is not cooked. Empty in every export measured, so the
+    /// element type is not yet known and these stay `BulkArray` — the one place
+    /// in this model that would retain bytes, and it has never had any to
+    /// retain.
+    pub render: Gated<(BulkArray, BulkArray)>,
+}
+
+impl InstancedStaticMeshComponentTail {
+    /// The leading `bCooked` flag, which decides whether the render flag is
+    /// written at all.
+    pub fn cooked(&self) -> bool {
+        self.render.is_present()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -325,27 +328,21 @@ impl InstancedStaticMeshComponentTail {
         } else {
             None
         };
-        let render = if cooked {
-            Some(if r.u32()? != 0 {
-                Some((
-                    BulkArray::read(r, "instance render data")?,
-                    BulkArray::read(r, "instance render data")?,
-                ))
-            } else {
-                None
-            })
+        let render = if !cooked {
+            Gated::Absent
+        } else if r.u32()? != 0 {
+            Gated::On((
+                BulkArray::read(r, "instance render data")?,
+                BulkArray::read(r, "instance render data")?,
+            ))
         } else {
-            None
+            Gated::Off
         };
-        Ok(InstancedStaticMeshComponentTail {
-            cooked,
-            instances,
-            render,
-        })
+        Ok(InstancedStaticMeshComponentTail { instances, render })
     }
 
     pub fn write(&self, ar: &mut impl Put) -> Result<()> {
-        ar.put_u32(u32::from(self.cooked))?;
+        ar.put_u32(u32::from(self.cooked()))?;
         match &self.instances {
             Some(b) => {
                 ar.put_u32(1)?;
@@ -354,19 +351,14 @@ impl InstancedStaticMeshComponentTail {
             }
             None => ar.put_u32(0)?,
         }
-        // `cooked` decides whether the render flag exists at all, so a model
-        // that disagrees with itself would write a different length.
-        match (&self.render, self.cooked) {
-            (Some(r), true) => match r {
-                Some((a, b)) => {
-                    ar.put_u32(1)?;
-                    a.write(ar)?;
-                    b.write(ar)?;
-                }
-                None => ar.put_u32(0)?,
-            },
-            (None, false) => {}
-            _ => bail!("render buffer presence disagrees with the cooked flag"),
+        match &self.render {
+            Gated::On((a, b)) => {
+                ar.put_u32(1)?;
+                a.write(ar)?;
+                b.write(ar)?;
+            }
+            Gated::Off => ar.put_u32(0)?,
+            Gated::Absent => {}
         }
         Ok(())
     }

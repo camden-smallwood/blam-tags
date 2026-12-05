@@ -488,15 +488,15 @@ pub(super) fn compute_graph_tail(tail: &[u8], names: &[String], input: &TailInpu
         let m = native_count(&mut r, "kernel resources")?;
         let mut res = Vec::with_capacity(m.min(64));
         for _ in 0..m {
-            let cooked = r.u32()? != 0;
-            let map = cooked
-                .then(|| -> Result<Option<Box<ShaderMap>>> {
-                    (r.u32()? != 0)
-                        .then(|| ShaderMap::read(&mut r, false).map(Box::new))
-                        .transpose()
-                })
-                .transpose()?;
-            res.push((cooked, map));
+            // `bCooked`, then behind it whether a shader map follows.
+            let map = if r.u32()? == 0 {
+                Gated::Absent
+            } else if r.u32()? != 0 {
+                Gated::On(Box::new(ShaderMap::read(&mut r, false)?))
+            } else {
+                Gated::Off
+            };
+            res.push(map);
         }
         kernels.push(res);
     }
@@ -505,18 +505,15 @@ pub(super) fn compute_graph_tail(tail: &[u8], names: &[String], input: &TailInpu
     w.put_i32(kernels.len() as i32)?;
     for res in &kernels {
         w.put_i32(res.len() as i32)?;
-        for (cooked, map) in res {
-            w.put_u32(u32::from(*cooked))?;
-            // The cooked flag decides whether a map slot follows,
-            // so a model that disagrees with it is refused.
-            match (*cooked, map) {
-                (true, Some(Some(m))) => {
+        for map in res {
+            w.put_u32(u32::from(map.is_present()))?;
+            match map {
+                Gated::On(m) => {
                     w.put_u32(1)?;
                     m.write(&mut w)?;
                 }
-                (true, Some(None)) => w.put_u32(0)?,
-                (false, None) => {}
-                _ => bail!("a compute kernel resource's shader map disagrees with its cooked flag"),
+                Gated::Off => w.put_u32(0)?,
+                Gated::Absent => {}
             }
         }
     }
