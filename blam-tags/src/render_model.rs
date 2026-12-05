@@ -3377,7 +3377,7 @@ fn region_token(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::{RealOrientation, RealPoint3d, RealQuaternion};
+    use crate::math::{RealPoint3d, RealQuaternion};
 
     /// The Halo 2 skinning rule the preview and the JMS exporter share:
     /// tool's adjusted compound node wins, through the node map, and a rigid
@@ -3627,14 +3627,6 @@ mod tests {
         assert_eq!(pose[0].rotation, rot);
         assert_eq!(pose[0].translation, tx);
         assert_eq!(pose[0].scale, 1.0, "derived bind-pose scale defaults to 1.0");
-    }
-
-    /// `RealOrientation` import is used by the derived bind-pose path.
-    #[test]
-    fn bind_pose_returns_real_orientation() {
-        let rm = RenderModel::default();
-        let pose: Vec<RealOrientation> = rm.node_bind_pose();
-        assert!(pose.is_empty());
     }
 
     /// Each Halo 2 permutation gets the section its own `L1..L6 section index`
