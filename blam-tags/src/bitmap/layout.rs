@@ -81,16 +81,7 @@ fn layer_mip0_bytes<'a>(
         layer_index,
         0,
     ) as usize;
-    let end = start + mip0_bytes;
-
-    if end > bytes.len() {
-        return Err(BitmapError::PixelSliceOutOfBounds {
-            offset: start as u64,
-            size: mip0_bytes as u64,
-            available: bytes.len() as u64,
-        });
-    }
-    Ok(&bytes[start..end])
+    Ok(crate::io::slice::bytes(bytes, start, mip0_bytes)?)
 }
 
 /// Decode `image`'s six cube-map faces and compose them into the

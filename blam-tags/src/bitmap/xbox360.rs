@@ -16,6 +16,8 @@
 //! Ported from TagTool's `XboxGraphics.XGAddress2DTiledOffset` and
 //! `XGEndianSwapSurface` (Xbox-360 SDK reference implementations).
 
+use crate::io::slice;
+
 /// Compute the BLOCK offset of `(x, y)` inside a tiled buffer.
 /// `width_in_blocks` is the texture's per-row block count rounded
 /// up to the nearest 32 (the tile width). `texel_pitch` is the byte
@@ -79,9 +81,11 @@ pub fn detile_blocks(
             let src_block = xg_address_2d_tiled_offset(x, y, width_in_blocks, texel_pitch);
             let src_off = src_block as usize * pitch;
             let dst_off = ((y * width_in_blocks + x) as usize) * pitch;
-            if src_off + pitch <= tiled.len() {
-                linear[dst_off..dst_off + pitch]
-                    .copy_from_slice(&tiled[src_off..src_off + pitch]);
+            // A block past the end of a short tiled buffer stays zero.
+            if let Ok(block) = slice::bytes(tiled, src_off, pitch)
+                && let Some(destination) = linear.get_mut(dst_off..dst_off + pitch)
+            {
+                destination.copy_from_slice(block);
             }
         }
     }
@@ -492,13 +496,14 @@ pub fn level_data(
         (primary, level_offset(def, array_index, level, def.high_res_in_secondary))
     };
     let offset = offset.ok_or_else(overflow)? as usize;
-    if offset >= buffer.len() {
+    let Some(rest) = buffer.get(offset..).filter(|rest| !rest.is_empty()) else {
         return Err(out_of_bounds(offset as u64, size_u64));
-    }
+    };
 
+    // A level the buffer ends inside reads its missing tail as zero.
     let mut data = vec![0u8; size];
-    let available = (buffer.len() - offset).min(size);
-    data[..available].copy_from_slice(&buffer[offset..offset + available]);
+    let available = rest.len().min(size);
+    data[..available].copy_from_slice(&rest[..available]);
 
     if def.tiled {
         let block_columns = aligned_width / def.block_width;
@@ -521,15 +526,17 @@ pub fn level_data(
     } else {
         for row in 0..out_rows {
             for column in 0..out_columns {
-                let from =
-                    (((row + point_y) * slice_columns) + column + point_x) * texel_pitch;
-                let to = ((row * out_columns) + column) * texel_pitch;
-                let (from, to) = (from as usize, to as usize);
-                if from + texel_pitch as usize > data.len() {
-                    continue;
+                let pitch = texel_pitch as usize;
+                let from = (((row + point_y) as usize * slice_columns as usize)
+                    + (column + point_x) as usize)
+                    * pitch;
+                let to = ((row * out_columns) + column) as usize * pitch;
+                // A texel past the end of the level's tiles stays zero.
+                if let Ok(texel) = slice::bytes(&data, from, pitch)
+                    && let Some(destination) = out.get_mut(to..to + pitch)
+                {
+                    destination.copy_from_slice(texel);
                 }
-                out[to..to + texel_pitch as usize]
-                    .copy_from_slice(&data[from..from + texel_pitch as usize]);
             }
         }
     }
@@ -599,6 +606,27 @@ mod tests {
                 assert!(offset >= 0x800, "offset {offset}");
             }
             other => panic!("unexpected error {other}"),
+        }
+    }
+
+    /// Cut anywhere, a level's buffer gives the level with its missing tail
+    /// as zero, or (cut before the level starts) an out-of-bounds error;
+    /// neither panics in the copy, the detile or the crop to a packed mip.
+    #[test]
+    fn a_buffer_cut_at_any_length_reads_short_or_is_out_of_bounds() {
+        let def = dxt1(64, 64, 4);
+        let whole: Vec<u8> = (0..0x10000u32).map(|i| (i * 7) as u8).collect();
+        for level in 0..4 {
+            let full = level_data(&def, &whole, &[], level, 0).expect("the whole buffer reads");
+            for length in (0..whole.len()).step_by(13) {
+                match level_data(&def, &whole[..length], &[], level, 0) {
+                    Ok(data) => assert_eq!(data.len(), full.len(), "level {level} cut at {length}"),
+                    Err(error) => assert!(
+                        matches!(error, super::super::BitmapError::X360LevelOutOfBounds { .. }),
+                        "level {level} cut at {length}: {error}"
+                    ),
+                }
+            }
         }
     }
 

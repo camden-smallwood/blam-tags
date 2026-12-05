@@ -141,6 +141,16 @@ impl Clone for BitmapError {
 
 impl std::error::Error for BitmapError {}
 
+impl From<crate::io::slice::OutOfBounds> for BitmapError {
+    fn from(error: crate::io::slice::OutOfBounds) -> Self {
+        Self::PixelSliceOutOfBounds {
+            offset: error.offset as u64,
+            size: error.size as u64,
+            available: error.length as u64,
+        }
+    }
+}
+
 impl From<std::io::Error> for BitmapError {
     fn from(value: std::io::Error) -> Self { Self::Io(value) }
 }
@@ -892,7 +902,8 @@ fn x360_buffers<'a>(resource: &crate::api::TagResource<'a>) -> (&'a [u8], &'a [u
         return (payload, &[]);
     };
     let secondary_len = (state.header.optional_location_size as usize).min(payload.len());
-    (&payload[secondary_len..], &payload[..secondary_len])
+    let (secondary, primary) = payload.split_at(secondary_len);
+    (primary, secondary)
 }
 
 /// A bitmap tag's **color plate** — the artist's original source sheet
@@ -1381,7 +1392,7 @@ impl<'a> BitmapImage<'a> {
                 let side = |side: u32| format::mip_extent(side, level);
                 let size = format.level_bytes(side(self.width()), side(self.height())) as usize;
                 let face_start = level_start + slot as usize * size;
-                chains.extend_from_slice(&pixels[face_start..face_start + size]);
+                chains.extend_from_slice(crate::io::slice::bytes(pixels, face_start, size)?);
                 level_start += size * CUBE_FACE_SLOTS.len();
             }
         }
@@ -1413,15 +1424,8 @@ impl<'a> BitmapImage<'a> {
                 let w = format::mip_extent(width, level);
                 let h = format::mip_extent(height, level);
                 let level_size = format.level_bytes(w, h) as usize;
-                if cursor + level_size > bytes.len() {
-                    return Err(BitmapError::PixelSliceOutOfBounds {
-                        offset: cursor as u64,
-                        size: level_size as u64,
-                        available: bytes.len() as u64,
-                    });
-                }
-                let decoded =
-                    decode::decode_to_rgba8(format, w, h, &bytes[cursor..cursor + level_size], self.p8_palette)?;
+                let level = crate::io::slice::bytes(bytes, cursor, level_size)?;
+                let decoded = decode::decode_to_rgba8(format, w, h, level, self.p8_palette)?;
                 out.extend_from_slice(&decoded);
                 cursor += level_size;
             }

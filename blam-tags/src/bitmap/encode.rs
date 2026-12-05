@@ -107,22 +107,9 @@ pub fn transcode_levels(
             let level_width = super::format::mip_extent(width, level);
             let level_height = super::format::mip_extent(height, level);
             let size = source.level_bytes(level_width, level_height) as usize;
-            let end = offset + size;
-            if end > data.len() {
-                return Err(BitmapError::PixelSliceOutOfBounds {
-                    offset: offset as u64,
-                    size: size as u64,
-                    available: data.len() as u64,
-                });
-            }
-            let rgba = super::decode::decode_to_rgba8(
-                source,
-                level_width,
-                level_height,
-                &data[offset..end],
-                p8_palette,
-            )?;
-            offset = end;
+            let level = crate::io::slice::bytes(data, offset, size)?;
+            let rgba = super::decode::decode_to_rgba8(source, level_width, level_height, level, p8_palette)?;
+            offset += size;
             let packed = pack_from_rgba8(target, &rgba)
                 .ok_or(BitmapError::FormatNotSupported(format!("{target:?}")))?;
             out.extend_from_slice(&packed);
