@@ -330,54 +330,87 @@ pub fn ambient_transfer(
     triangles: &[[u32; 3]],
     opts: &PrtOptions,
 ) -> Vec<f32> {
-    let tris: Vec<[[f32; 3]; 3]> = triangles
-        .iter()
-        .filter_map(|t| {
-            let g = |i: u32| positions.get(i as usize).map(|p| [p.x, p.y, p.z]);
-            Some([g(t[0])?, g(t[1])?, g(t[2])?])
-        })
-        .collect();
-    let bvh = Bvh::build(&tris);
-
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for p in positions {
-        for (a, c) in [p.x, p.y, p.z].into_iter().enumerate() {
-            lo[a] = lo[a].min(c);
-            hi[a] = hi[a].max(c);
-        }
-    }
-    let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a])).max(1e-6);
-    let bias = extent * opts.bias;
-    let reach = extent * 2.0;
-
-    // A fixed low-discrepancy set, so the same mesh always gets the same
-    // answer: a stochastic solve that moves between runs cannot be
-    // compared against anything, including itself.
-    let dirs = cosine_hemisphere(opts.samples);
-
+    let scene = Occluders::new(positions, triangles, opts);
     per_vertex(positions.len().min(normals.len()), opts.threads, |i, stack| {
-        let (p, n) = (&positions[i], &normals[i]);
+        let Some(frame) = scene.frame(&positions[i], &normals[i]) else {
+            return 1.0;
+        };
+        let open = scene.dirs.iter().filter(|d| !scene.occluded(&frame, d, stack)).count();
+        open as f32 / scene.dirs.len().max(1) as f32
+    })
+}
+
+/// What both solves cast rays against: the mesh's triangles in a BVH, the
+/// ray bias and reach scaled to the mesh's extent, and the sample
+/// directions.
+struct Occluders {
+    bvh: Bvh,
+    bias: f32,
+    reach: f32,
+    /// A fixed low-discrepancy set, so the same mesh always gets the same
+    /// answer: a stochastic solve that moves between runs cannot be
+    /// compared against anything, including itself.
+    dirs: Vec<[f32; 3]>,
+}
+
+/// A vertex's sampling frame: the biased ray origin and the tangent,
+/// bitangent and normal the samples (built around +Z) are turned by.
+struct SampleFrame {
+    origin: [f32; 3],
+    t: [f32; 3],
+    b: [f32; 3],
+    up: [f32; 3],
+}
+
+impl Occluders {
+    fn new(positions: &[RealPoint3d], triangles: &[[u32; 3]], opts: &PrtOptions) -> Self {
+        let tris: Vec<[[f32; 3]; 3]> = triangles
+            .iter()
+            .filter_map(|t| {
+                let g = |i: u32| positions.get(i as usize).map(|p| [p.x, p.y, p.z]);
+                Some([g(t[0])?, g(t[1])?, g(t[2])?])
+            })
+            .collect();
+        let bvh = Bvh::build(&tris);
+
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in positions {
+            for (a, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                lo[a] = lo[a].min(c);
+                hi[a] = hi[a].max(c);
+            }
+        }
+        let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a])).max(1e-6);
+        Self { bvh, bias: extent * opts.bias, reach: extent * 2.0, dirs: cosine_hemisphere(opts.samples) }
+    }
+
+    /// The frame a vertex samples in, or `None` for a zero normal.
+    fn frame(&self, p: &RealPoint3d, n: &RealVector3d) -> Option<SampleFrame> {
         let nl = (n.i * n.i + n.j * n.j + n.k * n.k).sqrt();
         if nl <= 0.0 {
-            return 1.0;
+            return None;
         }
         let up = [n.i / nl, n.j / nl, n.k / nl];
         let (t, b) = basis_from(up);
-        let o = [p.x + up[0] * bias, p.y + up[1] * bias, p.z + up[2] * bias];
+        let bias = self.bias;
+        let origin = [p.x + up[0] * bias, p.y + up[1] * bias, p.z + up[2] * bias];
+        Some(SampleFrame { origin, t, b, up })
+    }
 
-        let mut open = 0usize;
-        for d in &dirs {
-            let dir = [
-                t[0] * d[0] + b[0] * d[1] + up[0] * d[2],
-                t[1] * d[0] + b[1] * d[1] + up[1] * d[2],
-                t[2] * d[0] + b[2] * d[1] + up[2] * d[2],
-            ];
-            if !bvh.occluded(o, dir, reach, stack) {
-                open += 1;
-            }
-        }
-        open as f32 / dirs.len().max(1) as f32
-    })
+    /// Sample direction `d` turned into object space by `frame`.
+    fn direction(frame: &SampleFrame, d: &[f32; 3]) -> [f32; 3] {
+        let SampleFrame { t, b, up, .. } = frame;
+        [
+            t[0] * d[0] + b[0] * d[1] + up[0] * d[2],
+            t[1] * d[0] + b[1] * d[1] + up[1] * d[2],
+            t[2] * d[0] + b[2] * d[1] + up[2] * d[2],
+        ]
+    }
+
+    /// Whether the ray from `frame` along sample `d` is blocked.
+    fn occluded(&self, frame: &SampleFrame, d: &[f32; 3], stack: &mut Vec<usize>) -> bool {
+        self.bvh.occluded(frame.origin, Self::direction(frame, d), self.reach, stack)
+    }
 }
 
 
@@ -427,57 +460,27 @@ pub fn sh_transfer(
     opts: &PrtOptions,
 ) -> Vec<Vec<f32>> {
     let coeffs = coefficients_for(order);
-    let tris: Vec<[[f32; 3]; 3]> = triangles
-        .iter()
-        .filter_map(|t| {
-            let g = |i: u32| positions.get(i as usize).map(|p| [p.x, p.y, p.z]);
-            Some([g(t[0])?, g(t[1])?, g(t[2])?])
-        })
-        .collect();
-    let bvh = Bvh::build(&tris);
-
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for p in positions {
-        for (a, c) in [p.x, p.y, p.z].into_iter().enumerate() {
-            lo[a] = lo[a].min(c);
-            hi[a] = hi[a].max(c);
-        }
-    }
-    let extent = (0..3).fold(0.0f32, |m, a| m.max(hi[a] - lo[a])).max(1e-6);
-    let bias = extent * opts.bias;
-    let reach = extent * 2.0;
-    let dirs = cosine_hemisphere(opts.samples);
-
+    let scene = Occluders::new(positions, triangles, opts);
     per_vertex(positions.len().min(normals.len()), opts.threads, |i, stack| {
-        let (p, nv) = (&positions[i], &normals[i]);
         let mut acc = vec![0.0f32; coeffs];
-        let nl = (nv.i * nv.i + nv.j * nv.j + nv.k * nv.k).sqrt();
-        if nl <= 0.0 {
+        let Some(frame) = scene.frame(&positions[i], &normals[i]) else {
             acc[0] = Y00;
             return acc;
-        }
-        let up = [nv.i / nl, nv.j / nl, nv.k / nl];
-        let (t, b) = basis_from(up);
-        let o = [p.x + up[0] * bias, p.y + up[1] * bias, p.z + up[2] * bias];
+        };
 
         let mut basis = vec![0.0f32; coeffs];
-        for d in &dirs {
+        for d in &scene.dirs {
             // Into object space: the samples are built around +Z and
             // the coefficients are not tangent-frame.
-            let dir = [
-                t[0] * d[0] + b[0] * d[1] + up[0] * d[2],
-                t[1] * d[0] + b[1] * d[1] + up[1] * d[2],
-                t[2] * d[0] + b[2] * d[1] + up[2] * d[2],
-            ];
-            if bvh.occluded(o, dir, reach, stack) {
+            if scene.occluded(&frame, d, stack) {
                 continue;
             }
-            sh_basis(dir, &mut basis);
+            sh_basis(Occluders::direction(&frame, d), &mut basis);
             for (a, v) in acc.iter_mut().zip(&basis) {
                 *a += *v;
             }
         }
-        let inv = 1.0 / dirs.len().max(1) as f32;
+        let inv = 1.0 / scene.dirs.len().max(1) as f32;
         for a in acc.iter_mut() {
             *a *= inv;
         }

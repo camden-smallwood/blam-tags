@@ -1,7 +1,7 @@
 use super::physics::four_vector_run;
 use super::ue::section_indices;
 use super::markers::marker_display_name;
-use super::render::material_slot;
+use super::render::MaterialTable;
 use super::{overlay_skeleton, JmsFile, JmsNode};
 use crate::math::{RealPoint3d, RealQuaternion};
 
@@ -91,6 +91,7 @@ fn a_shared_mesh_keeps_the_first_cells_label_and_leaves_no_orphan_material() {
         }
     }
     let (materials, parts, order) = super::render::build_materials(&tag.root()).unwrap();
+    let materials = materials.into_vec();
     assert_eq!(order, vec![0]);
     let labels: Vec<&str> = materials.iter().map(|m| m.material_name.as_str()).collect();
     assert_eq!(materials.len(), 1, "{labels:?}");
@@ -297,12 +298,15 @@ fn a_negative_or_oversized_four_vector_count_is_clamped_to_the_block() {
 /// (`active shield` vs `inactive shield`, from instantcover).
 #[test]
 fn a_material_cell_is_matched_exactly() {
-    let mut materials = Vec::new();
-    assert_eq!(material_slot(&mut materials, "glow".into(), "inactive shield"), 0);
-    assert_eq!(material_slot(&mut materials, "glow".into(), "active shield"), 1);
-    assert_eq!(material_slot(&mut materials, "glow".into(), "inactive shield"), 0);
-    assert_eq!(material_slot(&mut materials, "base".into(), "active shield"), 2);
+    let mut table = MaterialTable::default();
+    assert_eq!(table.slot("glow".into(), "inactive shield"), 0);
+    assert_eq!(table.slot("glow".into(), "active shield"), 1);
+    assert_eq!(table.slot("glow".into(), "inactive shield"), 0);
+    assert_eq!(table.slot("base".into(), "active shield"), 2);
+    assert_eq!(table.slot("base".into(), ""), 3);
+    let materials = table.into_vec();
     assert_eq!(materials[1].material_name, "(2) active shield");
+    assert_eq!(materials[3].material_name, "(4)", "no cell, no label");
 }
 
 fn node(name: &str, x: f32) -> JmsNode {

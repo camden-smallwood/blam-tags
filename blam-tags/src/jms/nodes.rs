@@ -9,35 +9,41 @@ use crate::math::Matrix4;
 
 use super::{read_point_or_vec, JmsError, JmsFile, JmsNode};
 
-/// Derive the (first-child, next-sibling) index pair for each node from
-/// the flat parent links — the form the old 8197 JMS node section uses.
-/// `-1` where there is no child / sibling.
-pub(super) fn derive_child_sibling(nodes: &[JmsNode]) -> (Vec<i32>, Vec<i32>) {
-    let n = nodes.len();
-    let mut child = vec![-1i32; n];
-    let mut sibling = vec![-1i32; n];
-    for i in 0..n {
-        // First child: the first node whose parent is `i`.
-        // `j` is the child recorded, not just an element.
-        #[allow(clippy::needless_range_loop)]
-        for j in 0..n {
-            if nodes[j].parent as i32 == i as i32 {
-                child[i] = j as i32;
-                break;
-            }
-        }
-        // Next sibling: the next node after `i` sharing its parent.
-        let p = nodes[i].parent;
-        // `j` is the sibling recorded, not just an element.
-        #[allow(clippy::needless_range_loop)]
-        for j in (i + 1)..n {
-            if nodes[j].parent == p {
-                sibling[i] = j as i32;
-                break;
-            }
-        }
+/// A node graph with more than one root, which gen3 tool refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwoRoots {
+    /// The first root's name.
+    pub first: String,
+    /// The second root's name.
+    pub second: String,
+}
+
+impl std::fmt::Display for TwoRoots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "node graph has two roots at '{}' and '{}'", self.first, self.second)
     }
-    (child, sibling)
+}
+
+impl std::error::Error for TwoRoots {}
+
+/// Refuse a node list with more than one root, as H3 tool's
+/// `intermediate_skeleton::find_root_node` (`sub_1401901F0`, and the ASS
+/// importer's `sub_1400F73B0`) does: "node graph has two roots". From parent
+/// indices a root's sibling can only be another root, so this is also its
+/// "root node has a sibling" refusal. A root is a node
+/// `tag_writer::node_links` links as one: no parent, or a parent that is
+/// not an earlier node.
+pub fn single_root(nodes: &[JmsNode]) -> Result<(), TwoRoots> {
+    let mut roots = nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, node)| usize::try_from(node.parent).map_or(true, |p| p >= *i));
+    match (roots.next(), roots.next()) {
+        (Some((_, first)), Some((_, second))) => {
+            Err(TwoRoots { first: first.name.clone(), second: second.name.clone() })
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn read_nodes(root: &TagStruct<'_>) -> Result<Vec<JmsNode>, JmsError> {
@@ -306,5 +312,31 @@ impl JmsFile {
                 hull.translation = RealPoint3d::ZERO + c * hull.translation.as_vector();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{single_root, JmsNode, TwoRoots};
+
+    fn node(name: &str, parent: i16) -> JmsNode {
+        JmsNode {
+            name: name.to_owned(),
+            parent,
+            rotation: Default::default(),
+            translation: Default::default(),
+        }
+    }
+
+    /// A second root is refused with tool's message; a single root, or none,
+    /// passes, and a forward-parented node counts as a root.
+    #[test]
+    fn a_node_graph_with_two_roots_is_refused() {
+        assert_eq!(single_root(&[node("a", -1), node("b", 0)]), Ok(()));
+        assert_eq!(single_root(&[]), Ok(()));
+        let refused = single_root(&[node("a", -1), node("b", 0), node("c", -1)]).unwrap_err();
+        assert_eq!(refused, TwoRoots { first: "a".into(), second: "c".into() });
+        assert_eq!(refused.to_string(), "node graph has two roots at 'a' and 'c'");
+        assert!(single_root(&[node("a", -1), node("b", 2), node("c", 0)]).is_err());
     }
 }

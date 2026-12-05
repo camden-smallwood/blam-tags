@@ -539,8 +539,9 @@ pub const REACH_BLEND_MODES: [&str; 18] = [
 ];
 
 /// Which game's rule turns the chosen `blend_mode` option into a blend mode.
-/// Halo 3 and ODST compare against [`BLEND_MODES`] ignoring case; Reach
-/// compares against its longer [`REACH_BLEND_MODES`] case and all, and gives
+/// Both compare the name as a prefix, case and all, first match wins: Halo 3
+/// and ODST against [`BLEND_MODES`] (H3 tool `blend_mode_from_string`, a
+/// `strncmp` loop), Reach against its longer [`REACH_BLEND_MODES`]; Reach also gives
 /// `shader_glass` alpha blend when its definition has no `blend_mode`
 /// category (ManagedBlam Reach `c_render_method::postprocess`, sub_1807F2490).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -554,16 +555,11 @@ impl BlendDialect {
     /// The option name's index into this dialect's table: the first entry
     /// the name starts with, or 0 (`opaque`) when none does.
     pub fn mode_index(self, option_name: &str) -> usize {
-        match self {
-            Self::Halo3 => {
-                let name = option_name.to_ascii_lowercase();
-                BLEND_MODES.iter().position(|mode| name.starts_with(mode)).unwrap_or(0)
-            }
-            Self::Reach => REACH_BLEND_MODES
-                .iter()
-                .position(|mode| option_name.starts_with(mode))
-                .unwrap_or(0),
-        }
+        let table: &[&str] = match self {
+            Self::Halo3 => &BLEND_MODES,
+            Self::Reach => &REACH_BLEND_MODES,
+        };
+        table.iter().position(|mode| option_name.starts_with(mode)).unwrap_or(0)
     }
 
     /// The blend mode `rmsh` bakes to under this dialect's rule.
@@ -594,7 +590,7 @@ pub fn resolve_reach_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefiniti
 
 /// The chosen `blend_mode` option as an index into [`BLEND_MODES`], which is
 /// not the option's own index. The engine compares each entry as a prefix, in
-/// order, ignoring case, so the longest name in the table can never match.
+/// order, case and all, so the longest name in the table can never match.
 pub fn resolve_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefinition) -> i32 {
     let Some(at) = rmdf.categories.iter().position(|c| c.category_name == "blend_mode") else {
         return 0;
@@ -1153,8 +1149,17 @@ mod tests {
         let mut rmdf = definition(0, "", &[&["opaque", "pre_multiplied_alpha", "ADDITIVE"]]);
         rmdf.categories[0].category_name = "blend_mode".to_owned();
         assert_eq!(resolve_blend_mode(&method(&[1]), &rmdf), 5);
-        assert_eq!(resolve_blend_mode(&method(&[2]), &rmdf), 1);
+        assert_eq!(resolve_blend_mode(&method(&[2]), &rmdf), 0, "case and all, so ADDITIVE matches nothing");
         assert_eq!(resolve_blend_mode(&method(&[7]), &rmdf), 0);
+    }
+
+    /// H3 tool's `blend_mode_from_string` (via `render_method_update_postprocess`
+    /// 0x140C52530) is a `strncmp` over its table, case and all, so a
+    /// capitalised option name matches nothing and bakes as `opaque`.
+    #[test]
+    fn halo3_matches_case_and_all() {
+        assert_eq!(BlendDialect::Halo3.mode_index("Alpha_blend"), 0);
+        assert_eq!(BlendDialect::Halo3.mode_index("alpha_blend"), 3);
     }
 
     #[test]
@@ -1168,8 +1173,8 @@ mod tests {
     fn reach_matches_case_and_all_and_takes_the_first_prefix() {
         let mut rmdf = definition(0, "", &[&["opaque", "ADDITIVE", "alpha_blend_constant", "minimum", "pre_multiplied_alpha"]]);
         rmdf.categories[0].category_name = "blend_mode".to_owned();
-        assert_eq!(resolve_reach_blend_mode(&method(&[1]), &rmdf), 0, "Halo 3 ignores case; Reach does not");
-        assert_eq!(resolve_blend_mode(&method(&[1]), &rmdf), 1);
+        assert_eq!(resolve_reach_blend_mode(&method(&[1]), &rmdf), 0, "neither game ignores case");
+        assert_eq!(resolve_blend_mode(&method(&[1]), &rmdf), 0);
         assert_eq!(resolve_reach_blend_mode(&method(&[2]), &rmdf), 3, "alpha_blend comes first");
         assert_eq!(resolve_reach_blend_mode(&method(&[3]), &rmdf), 17);
         assert_eq!(resolve_reach_blend_mode(&method(&[4]), &rmdf), 5);

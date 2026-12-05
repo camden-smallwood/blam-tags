@@ -15,7 +15,7 @@
 //! Default `<output>` is `./<tag_stem>/import_info/`.
 //!
 //! `--list` prints the manifest (path, original size, compressed size,
-//! crc32) without writing anything — useful for verifying which source
+//! checksum) without writing anything — useful for verifying which source
 //! files Bungie's importer recorded before deciding what to extract.
 //!
 //! Tag must have an `info` stream, or for a classic Halo 2 tag a root
@@ -37,7 +37,7 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Context, Result};
 
 use crate::context::CliContext;
-use blam_tags::import_info::{files as import_files, import_info_struct, ImportInfoHeader};
+use blam_tags::import_info::{import_info_struct, tag_files, ImportInfoHeader};
 use blam_tags::paths::tag_stem;
 
 pub fn run(
@@ -56,7 +56,9 @@ pub fn run(
              intended to author a tag from scratch."
         ))?;
 
-    let files = import_files(&import_info)
+    // The gen3 `info` stream's files are checked against their recorded
+    // size and checksum as they extract.
+    let files = tag_files(&loaded.tag)
         .ok_or_else(|| anyhow!("`info` stream is missing the `files` block"))?;
 
     if files.is_empty() {
@@ -115,6 +117,7 @@ pub fn run(
     let mut failed = 0usize;
     let mut refused = 0usize;
     let mut without_bytes = 0usize;
+    let mut mismatched = 0usize;
 
     for file in &files {
         let (idx, path, zipped) = (file.index, &file.path, file.zipped);
@@ -122,7 +125,7 @@ pub fn run(
 
         if list_only {
             println!(
-                "  [{idx:>3}] {path} ({}/{} bytes, crc32={:08x})",
+                "  [{idx:>3}] {path} ({}/{} bytes, checksum={:08x})",
                 zipped.len(),
                 file.size,
                 file.checksum,
@@ -156,8 +159,13 @@ pub fn run(
             continue;
         }
 
-        match file.write_to(&target) {
-            Ok(decompressed_size) => {
+        match file.write_to_checked(&target) {
+            Ok(extracted) => {
+                let decompressed_size = extracted.size;
+                if let Some(mismatch) = extracted.mismatch {
+                    mismatched += 1;
+                    eprintln!("  {}: {mismatch}", target.display());
+                }
                 total_decompressed += decompressed_size;
                 written += 1;
                 println!(
@@ -175,9 +183,10 @@ pub fn run(
     }
 
     println!(
-        "{} files: {} written, {} failed, {} refused, {} stored no bytes; {} bytes compressed → {} bytes decompressed",
+        "{} files: {} written ({} not matching their recorded size or checksum), {} failed, {} refused, {} stored no bytes; {} bytes compressed → {} bytes decompressed",
         files.len(),
         written,
+        mismatched,
         failed,
         refused,
         without_bytes,

@@ -68,7 +68,7 @@ use crate::io::Endian;
 use crate::io::slice;
 
 use crate::jms::{JmsFile, JmsMarker, JmsMaterial, JmsNode, JmsTriangle, JmsVertex};
-use crate::math::{RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
+use crate::math::{Matrix4, RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
 
 /// Multiply glTF metres by this to get JMS units, assuming Halo's world
 /// unit of 3.048 m (ten feet). `100 / 3.048`.
@@ -533,51 +533,44 @@ fn percent_decode(uri: &str) -> String {
 
 // ------------------------------------------------------------------ maths
 
-/// Column-major 4x4, glTF's own layout.
-type Mat4 = [f32; 16];
+/// A node transform: [`Matrix4`], row-major and applied to column vectors.
+/// glTF stores its matrices column-major; [`from_column_major`] reads them.
+type Mat4 = Matrix4;
 
-const IDENTITY: Mat4 = [
-    1.0, 0.0, 0.0, 0.0, //
-    0.0, 1.0, 0.0, 0.0, //
-    0.0, 0.0, 1.0, 0.0, //
-    0.0, 0.0, 0.0, 1.0,
-];
+const IDENTITY: Mat4 = Matrix4::IDENTITY;
 
-fn mat_mul(a: &Mat4, b: &Mat4) -> Mat4 {
-    let mut out = [0.0f32; 16];
-    for c in 0..4 {
-        for r in 0..4 {
-            let mut sum = 0.0;
-            for k in 0..4 {
-                sum += a[k * 4 + r] * b[c * 4 + k];
-            }
-            out[c * 4 + r] = sum;
+/// A matrix from glTF's 16 column-major floats.
+fn from_column_major(a: &[f32; 16]) -> Mat4 {
+    let mut m = IDENTITY;
+    for (c, column) in a.chunks_exact(4).enumerate() {
+        for (r, value) in column.iter().enumerate() {
+            m.m[r][c] = *value;
         }
     }
-    out
+    m
 }
 
 fn mat_point(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
+    let m = &m.m;
     [
-        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
-        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
-        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
     ]
 }
 
 fn mat_dir(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
+    let m = &m.m;
     [
-        m[0] * p[0] + m[4] * p[1] + m[8] * p[2],
-        m[1] * p[0] + m[5] * p[1] + m[9] * p[2],
-        m[2] * p[0] + m[6] * p[1] + m[10] * p[2],
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
     ]
 }
 
 /// Determinant of the upper 3x3: negative for a transform that mirrors.
 fn mat_det3(m: &Mat4) -> f32 {
-    let (a, b, c) = (m[0], m[4], m[8]);
-    let (d, e, f) = (m[1], m[5], m[9]);
-    let (g, h, i) = (m[2], m[6], m[10]);
+    let [[a, b, c, _], [d, e, f, _], [g, h, i, _], _] = m.m;
     a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
 }
 
@@ -585,54 +578,13 @@ fn mat_det3(m: &Mat4) -> f32 {
 /// `m` itself it keeps them perpendicular to the surface under a
 /// non-uniform scale. The result wants normalising afterwards.
 fn normal_matrix(m: &Mat4) -> Mat4 {
-    let inv = mat_invert_affine(m);
+    let inv = m.inverse();
     let mut out = IDENTITY;
-    for c in 0..3 {
-        for r in 0..3 {
-            out[c * 4 + r] = inv[r * 4 + c];
+    for r in 0..3 {
+        for c in 0..3 {
+            out.m[r][c] = inv.m[c][r];
         }
     }
-    out
-}
-
-/// Invert an affine 4x4 (the bottom row is assumed `0 0 0 1`, which is
-/// true of every transform glTF can express). Returns identity if the
-/// upper 3x3 is singular, which only a degenerate file produces.
-fn mat_invert_affine(m: &Mat4) -> Mat4 {
-    let (a, b, c) = (m[0], m[4], m[8]);
-    let (d, e, f) = (m[1], m[5], m[9]);
-    let (g, h, i) = (m[2], m[6], m[10]);
-    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-    if det.abs() < 1e-20 {
-        return IDENTITY;
-    }
-    let inv = 1.0 / det;
-    // Inverse of the upper 3x3, written column-major.
-    let r = [
-        (e * i - f * h) * inv,
-        -(d * i - f * g) * inv,
-        (d * h - e * g) * inv,
-        -(b * i - c * h) * inv,
-        (a * i - c * g) * inv,
-        -(a * h - b * g) * inv,
-        (b * f - c * e) * inv,
-        -(a * f - c * d) * inv,
-        (a * e - b * d) * inv,
-    ];
-    let t = [m[12], m[13], m[14]];
-    let mut out = IDENTITY;
-    out[0] = r[0];
-    out[1] = r[1];
-    out[2] = r[2];
-    out[4] = r[3];
-    out[5] = r[4];
-    out[6] = r[5];
-    out[8] = r[6];
-    out[9] = r[7];
-    out[10] = r[8];
-    out[12] = -(r[0] * t[0] + r[3] * t[1] + r[6] * t[2]);
-    out[13] = -(r[1] * t[0] + r[4] * t[1] + r[7] * t[2]);
-    out[14] = -(r[2] * t[0] + r[5] * t[1] + r[8] * t[2]);
     out
 }
 
@@ -640,53 +592,38 @@ fn mat_invert_affine(m: &Mat4) -> Mat4 {
 fn mat_to_quat(m: &Mat4) -> RealQuaternion {
     // Normalise each basis column so a scaled matrix still yields a unit
     // quaternion — Halo's node transforms carry no scale.
-    let col = |c: usize| {
-        let v = [m[c * 4], m[c * 4 + 1], m[c * 4 + 2]];
+    let column = |c: usize| {
+        let v = [m.m[0][c], m.m[1][c], m.m[2][c]];
         let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if len > 1e-20 { [v[0] / len, v[1] / len, v[2] / len] } else { [0.0, 0.0, 0.0] }
+        let v = if len > 1e-20 { [v[0] / len, v[1] / len, v[2] / len] } else { [0.0; 3] };
+        RealVector3d { i: v[0], j: v[1], k: v[2] }
     };
-    let (x, y, z) = (col(0), col(1), col(2));
-    let (m00, m01, m02) = (x[0], y[0], z[0]);
-    let (m10, m11, m12) = (x[1], y[1], z[1]);
-    let (m20, m21, m22) = (x[2], y[2], z[2]);
-
-    let trace = m00 + m11 + m22;
-    let (i, j, k, w) = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
-        ((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
-    } else if m00 > m11 && m00 > m22 {
-        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
-        (0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
-    } else if m11 > m22 {
-        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
-        ((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
-    } else {
-        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
-        ((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
-    };
-    let len = (i * i + j * j + k * k + w * w).sqrt();
+    let q = RealQuaternion::from_basis_columns(column(0), column(1), column(2));
+    let len = (q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w).sqrt();
     if len > 1e-20 {
-        RealQuaternion { i: i / len, j: j / len, k: k / len, w: w / len }
+        RealQuaternion { i: q.i / len, j: q.j / len, k: q.k / len, w: q.w / len }
     } else {
         RealQuaternion { i: 0.0, j: 0.0, k: 0.0, w: 1.0 }
     }
 }
 
 /// Y-up → Z-up: a +90° rotation about X. `(x, y, z) → (x, −z, y)`.
-const Y_UP_TO_Z_UP: Mat4 = [
-    1.0, 0.0, 0.0, 0.0, //
-    0.0, 0.0, 1.0, 0.0, //
-    0.0, -1.0, 0.0, 0.0, //
-    0.0, 0.0, 0.0, 1.0,
-];
+const Y_UP_TO_Z_UP: Mat4 = Matrix4 {
+    m: [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ],
+};
 
 fn node_local_matrix(node: &Value) -> Mat4 {
     if let Some(m) = node.get("matrix").and_then(Value::as_array) {
-        let mut out = IDENTITY;
-        for (i, slot) in out.iter_mut().enumerate() {
+        let mut columns = [0.0f32; 16];
+        for (i, slot) in columns.iter_mut().enumerate() {
             *slot = m.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32;
         }
-        return out;
+        return from_column_major(&columns);
     }
     let t = node
         .get("translation")
@@ -723,21 +660,32 @@ fn node_local_matrix(node: &Value) -> Mat4 {
         })
         .unwrap_or([1.0; 3]);
 
+    // T * R * S with a per-axis scale, each column of R scaled by its
+    // axis.
     let (x, y, z, w) = (r[0], r[1], r[2], r[3]);
-    let mut m = IDENTITY;
-    m[0] = (1.0 - 2.0 * (y * y + z * z)) * s[0];
-    m[1] = (2.0 * (x * y + z * w)) * s[0];
-    m[2] = (2.0 * (x * z - y * w)) * s[0];
-    m[4] = (2.0 * (x * y - z * w)) * s[1];
-    m[5] = (1.0 - 2.0 * (x * x + z * z)) * s[1];
-    m[6] = (2.0 * (y * z + x * w)) * s[1];
-    m[8] = (2.0 * (x * z + y * w)) * s[2];
-    m[9] = (2.0 * (y * z - x * w)) * s[2];
-    m[10] = (1.0 - 2.0 * (x * x + y * y)) * s[2];
-    m[12] = t[0];
-    m[13] = t[1];
-    m[14] = t[2];
-    m
+    Matrix4 {
+        m: [
+            [
+                (1.0 - 2.0 * (y * y + z * z)) * s[0],
+                (2.0 * (x * y - z * w)) * s[1],
+                (2.0 * (x * z + y * w)) * s[2],
+                t[0],
+            ],
+            [
+                (2.0 * (x * y + z * w)) * s[0],
+                (1.0 - 2.0 * (x * x + z * z)) * s[1],
+                (2.0 * (y * z - x * w)) * s[2],
+                t[1],
+            ],
+            [
+                (2.0 * (x * z - y * w)) * s[0],
+                (2.0 * (y * z + x * w)) * s[1],
+                (1.0 - 2.0 * (x * x + y * y)) * s[2],
+                t[2],
+            ],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    }
 }
 
 // -------------------------------------------------------------- conversion
@@ -777,7 +725,7 @@ impl Document {
             }
             for (joint, m) in joints.iter().zip(&rows) {
                 let Some(joint) = joint.as_u64().map(|j| j as usize) else { continue };
-                bind.insert(joint, mat_invert_affine(m));
+                bind.insert(joint, m.inverse());
             }
         }
 
@@ -840,7 +788,7 @@ impl Document {
             if opts.y_up_to_z_up {
                 // Change of basis: B * M * B^-1, so the transform means
                 // the same thing expressed in Halo's axes.
-                mat_mul(&mat_mul(&Y_UP_TO_Z_UP, m), &mat_invert_affine(&Y_UP_TO_Z_UP))
+                Y_UP_TO_Z_UP * *m * Y_UP_TO_Z_UP.inverse()
             } else {
                 *m
             }
@@ -858,7 +806,7 @@ impl Document {
         let mut used_names = BTreeSet::new();
         for &n in &skeleton {
             let converted = convert(&world[n]);
-            let t = [converted[12], converted[13], converted[14]];
+            let t = converted.translation();
             // Parent must point at a JMS index; a marker parent is
             // skipped over to the nearest real ancestor.
             let p = skeleton_ancestor(parent[n], parent, &jms_index);
@@ -894,7 +842,7 @@ impl Document {
             // marker's world transform is taken back through the same bind
             // pose the node was written with.
             let local = match skeleton.get(node_index) {
-                Some(&n) => mat_mul(&mat_invert_affine(&world[n]), &world[i]),
+                Some(&n) => world[n].inverse() * world[i],
                 // No skeleton: the synthetic root is at the origin.
                 None => world[i],
             };
@@ -904,9 +852,9 @@ impl Document {
                 node_index: node_index as i16,
                 rotation: mat_to_quat(&converted),
                 translation: RealPoint3d {
-                    x: converted[12] * opts.scale,
-                    y: converted[13] * opts.scale,
-                    z: converted[14] * opts.scale,
+                    x: converted.m[0][3] * opts.scale,
+                    y: converted.m[1][3] * opts.scale,
+                    z: converted.m[2][3] * opts.scale,
                 },
                 radius: 0.0,
             });
@@ -1210,9 +1158,7 @@ impl Document {
         Ok(rows
             .as_chunks::<16>().0.iter()
             .map(|c| {
-                let mut m = IDENTITY;
-                m.copy_from_slice(c);
-                m
+                from_column_major(c)
             })
             .collect())
     }
@@ -1290,7 +1236,7 @@ impl Document {
             let m = bind
                 .get(&i)
                 .copied()
-                .unwrap_or_else(|| mat_mul(&parent, &node_local_matrix(node)));
+                .unwrap_or_else(|| parent * node_local_matrix(node));
             out[i] = m;
             for c in arr(node, "children") {
                 if let Some(c) = c.as_u64() {
@@ -1550,13 +1496,32 @@ mod tests {
         assert!((jms.vertices[1].position.x - 20.0).abs() < 1e-4);
     }
 
+    /// The identity as glTF stores a MAT4: 16 column-major floats.
+    const IDENTITY_COLUMNS: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+
+    /// A column-major glTF matrix reads with its translation in the last
+    /// column and its basis vectors as columns.
+    #[test]
+    fn a_column_major_matrix_reads_row_major() {
+        let mut columns = IDENTITY_COLUMNS;
+        columns[12] = 5.0;
+        columns[4] = 2.0; // column 1, row 0
+        let m = from_column_major(&columns);
+        assert_eq!(m.translation(), [5.0, 0.0, 0.0]);
+        assert_eq!(m.m[0][1], 2.0);
+        assert_eq!(mat_point(&Y_UP_TO_Z_UP, [1.0, 2.0, 3.0]), [1.0, -3.0, 2.0]);
+    }
+
     #[test]
     fn the_axis_change_preserves_handedness() {
         // determinant of the 3x3 must be +1, or winding flips and every
         // triangle faces inward.
-        let m = Y_UP_TO_Z_UP;
-        let det = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2])
-            + m[8] * (m[1] * m[6] - m[5] * m[2]);
+        let det = mat_det3(&Y_UP_TO_Z_UP);
         assert!((det - 1.0).abs() < 1e-6, "determinant is {det}, not +1");
     }
 
@@ -1567,9 +1532,10 @@ mod tests {
             "rotation": [0.2, 0.3, 0.1, 0.927],
             "scale": [2.0, 2.0, 2.0]
         }));
-        let product = mat_mul(&m, &mat_invert_affine(&m));
-        for (i, expected) in IDENTITY.iter().enumerate() {
-            assert!((product[i] - expected).abs() < 1e-4, "slot {i}: {}", product[i]);
+        let product = m * m.inverse();
+        for (r, c) in (0..4).flat_map(|r| (0..4).map(move |c| (r, c))) {
+            let (got, expected) = (product.m[r][c], IDENTITY.m[r][c]);
+            assert!((got - expected).abs() < 1e-4, "[{r}][{c}]: {got}");
         }
     }
 
@@ -1578,8 +1544,8 @@ mod tests {
         let m = node_local_matrix(&json!({"rotation": [0.2, 0.3, 0.1, 0.927]}));
         let q = mat_to_quat(&m);
         let back = node_local_matrix(&json!({"rotation": [q.i, q.j, q.k, q.w]}));
-        for i in [0, 1, 2, 4, 5, 6, 8, 9, 10] {
-            assert!((m[i] - back[i]).abs() < 1e-3, "slot {i}: {} vs {}", m[i], back[i]);
+        for (r, c) in (0..3).flat_map(|r| (0..3).map(move |c| (r, c))) {
+            assert!((m.m[r][c] - back.m[r][c]).abs() < 1e-3, "[{r}][{c}]: {} vs {}", m.m[r][c], back.m[r][c]);
         }
     }
 
@@ -1806,8 +1772,8 @@ mod tests {
         push_f32(&mut bin, &[0.5, 0.5, 0.0, 0.0]);
         // inverseBindMatrices: joint 0 identity, joint 1 = translate(0,-2,0)
         let ibm_off = bin.len();
-        push_f32(&mut bin, &IDENTITY);
-        let mut ibm1 = IDENTITY;
+        push_f32(&mut bin, &IDENTITY_COLUMNS);
+        let mut ibm1 = IDENTITY_COLUMNS;
         ibm1[13] = -2.0;
         push_f32(&mut bin, &ibm1);
 
@@ -1911,7 +1877,7 @@ mod tests {
             }
         }
         let positions_len = bin.len();
-        for f in IDENTITY {
+        for f in IDENTITY_COLUMNS {
             bin.extend_from_slice(&f.to_le_bytes());
         }
         doc["buffers"][0] = json!({"byteLength": bin.len(), "uri": format!("data:application/octet-stream;base64,{}", encode_base64(&bin))});
