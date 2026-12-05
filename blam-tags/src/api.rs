@@ -832,7 +832,7 @@ impl<'a> TagField<'a> {
             return None;
         }
         let elements = self.sub_chunk().and_then(|c| match c {
-            TagSubChunkContent::Array(elements) => Some(elements.as_slice()),
+            TagSubChunkContent::Array(elements) => Some(&elements[..]),
             _ => None,
         })?;
         let array_layout_index = field.definition;
@@ -1909,7 +1909,7 @@ impl<'a> TagFieldMut<'a> {
             .iter_mut()
             .find(|e| e.field_index == Some(field_index as u32))
             .and_then(|e| match &mut e.content {
-                TagSubChunkContent::Array(elements) => Some(elements.as_mut_slice()),
+                TagSubChunkContent::Array(elements) => Some(&mut elements[..]),
                 _ => None,
             })?;
         // Clamp against a truncated parent element exactly as `as_array`
@@ -1951,8 +1951,7 @@ impl<'a> TagFieldMut<'a> {
             Some(entry) => entry.content = content,
             None => self
                 .struct_data
-                .sub_chunks
-                .push(crate::data::TagSubChunkEntry { field_index: Some(field_index), content }),
+                .push_sub_chunk(crate::data::TagSubChunkEntry { field_index: Some(field_index), content }),
         }
     }
 
@@ -1986,7 +1985,7 @@ impl<'a> TagFieldMut<'a> {
         let (exploded, struct_data) = match source.chunk {
             // Clearing is the honest translation of "the source had none".
             TagResourceChunk::Null => {
-                self.set_sub_chunk(TagSubChunkContent::Resource(TagResourceChunk::Null));
+                self.set_sub_chunk(TagSubChunkContent::Resource(Box::new(TagResourceChunk::Null)));
                 return Ok(());
             }
             TagResourceChunk::Xsync { .. } => return Err(TagResourceCopyError::XsyncNotSupported),
@@ -2014,14 +2013,14 @@ impl<'a> TagFieldMut<'a> {
             inline.copy_from_slice(&source.inline_bytes()[..width]);
         }
 
-        self.set_sub_chunk(TagSubChunkContent::Resource(TagResourceChunk::Exploded {
+        self.set_sub_chunk(TagSubChunkContent::Resource(Box::new(TagResourceChunk::Exploded {
             exploded: exploded.clone(),
             struct_data: retargeted,
             // Dropped on purpose: it describes where a monolithic cache kept
             // the payload, it is never written back, and the hydrated form
             // serializes as a plain `tgrc` regardless.
             xsync_state: None,
-        }));
+        })));
         Ok(())
     }
 
@@ -2044,11 +2043,12 @@ impl<'a> TagFieldMut<'a> {
             .find(|entry| entry.field_index == Some(field_index))
             .and_then(|entry| match &mut entry.content {
                 // A hydrated monolithic resource has no header struct.
-                TagSubChunkContent::Resource(TagResourceChunk::Exploded {
-                    exploded,
-                    struct_data,
-                    xsync_state: None,
-                }) => Some((exploded, struct_data)),
+                TagSubChunkContent::Resource(resource) => match &mut **resource {
+                    TagResourceChunk::Exploded { exploded, struct_data, xsync_state: None } => {
+                        Some((exploded, struct_data))
+                    }
+                    _ => None,
+                },
                 _ => None,
             })?;
         // Unlike every other struct, an exploded resource's header bytes live at
@@ -2090,11 +2090,11 @@ impl<'a> TagFieldMut<'a> {
         // `as_resource_struct_mut` is read and written.
         let struct_data =
             crate::data::TagStructData::new_default(self.layout, struct_index, self.endian);
-        self.set_sub_chunk(TagSubChunkContent::Resource(TagResourceChunk::Exploded {
+        self.set_sub_chunk(TagSubChunkContent::Resource(Box::new(TagResourceChunk::Exploded {
             exploded: vec![0u8; struct_size],
             struct_data,
             xsync_state: None,
-        }));
+        })));
         Ok(())
     }
 
@@ -2103,7 +2103,7 @@ impl<'a> TagFieldMut<'a> {
         if self.resource_definition().is_none() {
             return Err(TagResourceCopyError::NotAResourceField);
         }
-        self.set_sub_chunk(TagSubChunkContent::Resource(TagResourceChunk::Null));
+        self.set_sub_chunk(TagSubChunkContent::Resource(Box::new(TagResourceChunk::Null)));
         Ok(())
     }
 
@@ -2124,11 +2124,11 @@ impl<'a> TagFieldMut<'a> {
         let struct_size = self.layout.struct_layouts[struct_index].size;
         let mut exploded = vec![0u8; struct_size];
         exploded.extend_from_slice(payload);
-        self.set_sub_chunk(TagSubChunkContent::Resource(TagResourceChunk::Exploded {
+        self.set_sub_chunk(TagSubChunkContent::Resource(Box::new(TagResourceChunk::Exploded {
             exploded,
             struct_data: TagStructData::new_default(self.layout, struct_index, self.endian),
             xsync_state: None,
-        }));
+        })));
         Some(())
     }
 }
@@ -2422,7 +2422,9 @@ impl<'a> TagArrayMut<'a> {
             return Err(TagPasteError::OutOfRange { index, len });
         };
         raw.copy_from_slice(&element.raw);
-        self.elements[index] = element.data.clone();
+        if !self.elements[index].keeps_tree_on_paste_of(&element.data) {
+            self.elements[index] = element.data.clone();
+        }
         Ok(())
     }
 

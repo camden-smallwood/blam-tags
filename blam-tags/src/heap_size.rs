@@ -8,9 +8,9 @@
 //! the process's real use is somewhat higher, and a Halo 5 tag's hash maps are
 //! counted by their capacity, not by the table the standard library allocates.
 
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 
-use crate::data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent, TagSubChunkEntry};
+use crate::data::{TagBlockData, TagBlockElements, TagResourceChunk, TagStructData, TagSubChunkContent, TagSubChunkEntry};
 use crate::file::{TagContainer, TagFile};
 use crate::layout::TagLayout;
 use crate::stream::TagStream;
@@ -77,37 +77,48 @@ fn vec_bytes<T>(vec: &Vec<T>) -> usize {
     vec.capacity() * size_of::<T>()
 }
 
+fn slice_bytes<T>(slice: &[T]) -> usize {
+    size_of_val(slice)
+}
+
 fn optional_bytes(bytes: &Option<Vec<u8>>) -> usize {
     bytes.as_ref().map_or(0, Vec::capacity)
 }
 
 fn block_heap_size(block: &TagBlockData) -> usize {
     block.raw_data.capacity()
-        + vec_bytes(&block.elements)
-        + block.elements.iter().map(struct_heap_size).sum::<usize>()
+        + elements_heap_size(&block.elements)
         + optional_bytes(&block.classic_block_header)
         + optional_bytes(&block.classic_trailing)
 }
 
+/// A uniform block's shared tree counts once, as it is held.
+fn elements_heap_size(elements: &TagBlockElements) -> usize {
+    match elements {
+        TagBlockElements::Tree(trees) => vec_bytes(trees) + trees.iter().map(struct_heap_size).sum::<usize>(),
+        TagBlockElements::Uniform { scaffold, .. } => size_of::<TagStructData>() + struct_heap_size(scaffold),
+    }
+}
+
 fn struct_heap_size(structure: &TagStructData) -> usize {
-    optional_bytes(&structure.classic_struct_header)
-        + vec_bytes::<TagSubChunkEntry>(&structure.sub_chunks)
+    structure.classic_struct_header.as_ref().map_or(0, |header| size_of::<Vec<u8>>() + header.capacity())
+        + slice_bytes::<TagSubChunkEntry>(&structure.sub_chunks)
         + structure.sub_chunks.iter().map(|entry| content_heap_size(&entry.content)).sum::<usize>()
 }
 
 fn content_heap_size(content: &TagSubChunkContent) -> usize {
     match content {
         TagSubChunkContent::Struct(structure) => struct_heap_size(structure),
-        TagSubChunkContent::Block(block) => block_heap_size(block),
+        TagSubChunkContent::Block(block) => size_of::<TagBlockData>() + block_heap_size(block),
         TagSubChunkContent::Array(elements) => {
-            vec_bytes(elements) + elements.iter().map(struct_heap_size).sum::<usize>()
+            slice_bytes(elements) + elements.iter().map(struct_heap_size).sum::<usize>()
         }
         TagSubChunkContent::TagReference(bytes)
         | TagSubChunkContent::StringId(bytes)
         | TagSubChunkContent::OldStringId(bytes)
         | TagSubChunkContent::Data(bytes)
         | TagSubChunkContent::ApiInterop(bytes) => bytes.capacity(),
-        TagSubChunkContent::Resource(resource) => resource_heap_size(resource),
+        TagSubChunkContent::Resource(resource) => size_of::<TagResourceChunk>() + resource_heap_size(resource),
         TagSubChunkContent::EmptyPlaceholder => 0,
     }
 }

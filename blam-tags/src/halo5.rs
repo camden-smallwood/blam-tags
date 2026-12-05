@@ -406,7 +406,7 @@ impl NativeTag {
             flags: 0,
             raw_data: raw,
             endian: Endian::Le,
-            elements,
+            elements: elements.into(),
             classic_block_header: None,
             classic_structural_dirty: false,
             classic_trailing: None,
@@ -483,7 +483,7 @@ impl NativeTag {
                         )?);
                         path.truncate(field_len);
                     }
-                    Some(TagSubChunkContent::Array(elements))
+                    Some(TagSubChunkContent::Array(elements.into()))
                 }
                 TagFieldType::Block => {
                     let n = count(&self.bytes, address + 16)?;
@@ -492,13 +492,13 @@ impl NativeTag {
                         .get(&(native_index as i32, base + off))
                         .copied();
                     binding.kind = BindingKind::Block(n);
-                    Some(TagSubChunkContent::Block(self.block(
+                    Some(TagSubChunkContent::Block(Box::new(self.block(
                         walk,
                         f.definition,
                         target,
                         n,
                         Place { path: &mut *path, depth: depth + 1 },
-                    )?))
+                    )?)))
                 }
                 TagFieldType::Data => {
                     let len = count(&self.bytes, address + 24)?;
@@ -591,7 +591,7 @@ impl NativeTag {
         Ok(TagStructData {
             struct_index: si,
             classic_struct_header: None,
-            sub_chunks,
+            sub_chunks: sub_chunks.into(),
         })
     }
     pub(crate) fn write(&self, tag: &TagFile) -> std::io::Result<Vec<u8>> {

@@ -428,7 +428,7 @@ fn hydrate_block(
     block: &mut TagBlockData,
     cache_bytes: &[u8],
 ) -> Result<(), TagReadError> {
-    for element in &mut block.elements {
+    for element in block.elements.stored_mut() {
         hydrate_struct(element, cache_bytes)?;
     }
     Ok(())
@@ -455,7 +455,7 @@ fn hydrate_struct(
                 hydrate_resource_chunk(chunk, cache_bytes)?;
                 // After hydration the resource may have its own
                 // nested struct_data to recurse into.
-                if let TagResourceChunk::Exploded { struct_data, .. } = chunk {
+                if let TagResourceChunk::Exploded { struct_data, .. } = &mut **chunk {
                     hydrate_struct(struct_data, cache_bytes)?;
                 }
             }
@@ -537,7 +537,7 @@ fn hydrate_resource_chunk(
     // `TagResource::exploded_payload()`.
     let struct_data = TagStructData {
         struct_index: 0,
-        sub_chunks: Vec::new(),
+        sub_chunks: Box::default(),
         classic_struct_header: None,
     };
 

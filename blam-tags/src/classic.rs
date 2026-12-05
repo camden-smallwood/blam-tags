@@ -873,7 +873,7 @@ pub(crate) fn read_classic_body(
     for i in 0..count {
         let elem_raw = slice::bytes(&raw_data, i * elem_size, elem_size)?;
         let sub = decode_struct_element(layout, struct_index, elem_raw, &mut cur, engine, endian)?;
-        elements.push(TagStructData { struct_index, sub_chunks: sub, classic_struct_header: None });
+        elements.push(TagStructData { struct_index, sub_chunks: sub.into(), classic_struct_header: None });
     }
 
     // Bytes after the structured body are appended sample/cache data that
@@ -896,7 +896,7 @@ pub(crate) fn read_classic_body(
         flags: 0,
         raw_data,
         endian,
-        elements,
+        elements: elements.into(),
         classic_block_header: header,
         classic_structural_dirty: false,
         classic_trailing,
@@ -974,8 +974,8 @@ fn decode_struct_trailing(
                 field_index: Some(fi as u32),
                 content: TagSubChunkContent::Struct(TagStructData {
                     struct_index: child_si,
-                    sub_chunks: child_sub,
-                    classic_struct_header: struct_header,
+                    sub_chunks: child_sub.into(),
+                    classic_struct_header: struct_header.map(Box::new),
                 }),
             });
             fi += 1;
@@ -991,13 +991,13 @@ fn decode_struct_trailing(
                 let sub = decode_struct_trailing(layout, asi, raw, off, cur, engine, endian)?;
                 elems.push(TagStructData {
                     struct_index: asi,
-                    sub_chunks: sub,
+                    sub_chunks: sub.into(),
                     classic_struct_header: None,
                 });
             }
             entries.push(TagSubChunkEntry {
                 field_index: Some(fi as u32),
-                content: TagSubChunkContent::Array(elems),
+                content: TagSubChunkContent::Array(elems.into()),
             });
             fi += 1;
             continue;
@@ -1025,7 +1025,7 @@ fn decode_struct_trailing(
                 let block = decode_block(layout, field.definition, count, cur, engine, endian)?;
                 entries.push(TagSubChunkEntry {
                     field_index: Some(fi as u32),
-                    content: TagSubChunkContent::Block(block),
+                    content: TagSubChunkContent::Block(Box::new(block)),
                 });
             }
             TagFieldType::Data => {
@@ -1118,7 +1118,7 @@ fn decode_block(
             flags: 0,
             raw_data: Vec::new(),
             endian,
-            elements: Vec::new(),
+            elements: Default::default(),
             classic_block_header: None,
             classic_structural_dirty: false,
             classic_trailing: None,
@@ -1167,7 +1167,7 @@ fn decode_block(
     for i in 0..count {
         let elem_raw = slice::bytes(&raw_data, i * elem_size, elem_size)?;
         let sub = decode_struct_element(layout, struct_index, elem_raw, cur, engine, endian)?;
-        elements.push(TagStructData { struct_index, sub_chunks: sub, classic_struct_header: None });
+        elements.push(TagStructData { struct_index, sub_chunks: sub.into(), classic_struct_header: None });
     }
 
     Ok(TagBlockData {
@@ -1175,7 +1175,7 @@ fn decode_block(
         flags: 0,
         raw_data,
         endian,
-        elements,
+        elements: elements.into(),
         classic_block_header: header,
         classic_structural_dirty: false,
         classic_trailing: None,
@@ -1989,7 +1989,7 @@ mod tests {
             flags: 0,
             raw_data: Vec::new(),
             endian: Endian::Le,
-            elements: Vec::new(),
+            elements: Default::default(),
             classic_block_header: None,
             classic_structural_dirty: false,
             classic_trailing: None,
