@@ -845,8 +845,11 @@ fn read_h2_animation_data<'a>(anim: &TagStruct<'a>) -> Option<&'a [u8]> {
 /// Read Halo 4's graph-level shared-static value pool from
 /// `codec data/shared_static_codec/{rotations,translations,scale}`.
 /// Returns `None` when the field is absent (non-H4 / no shared-static).
-/// Rotations are 4×int16/0x7FFF quaternions (`c_quantized_quaternion_8byte`),
-/// translations are `(x,y,z)` f32, scales are f32.
+/// Rotations are read as 4×int16/0x7FFF quaternions, then normalized. The
+/// schema names the element `c_quantized_quaternion_8byte_revised`; whether
+/// the revised form decodes differently from `c_quantized_quaternion_8byte`
+/// has not been checked against the engine. Translations are `(x,y,z)` f32,
+/// scales are f32.
 fn read_shared_static_pool(root: &TagStruct<'_>) -> Option<SharedStaticPool> {
     let base = "codec data/shared_static_codec";
     let rotations = root

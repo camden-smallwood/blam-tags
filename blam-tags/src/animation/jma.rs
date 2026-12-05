@@ -260,8 +260,12 @@ impl Pose {
         // Optional leading rest-pose frame for JMR/JMO. Movement
         // accumulation hasn't started yet, so the rest pose is
         // emitted unmodified.
+        // One set of buffers for every frame written, rather than a few
+        // allocated per frame.
+        let mut scratch = FrameScratch::default();
         if kind.prepends_rest_pose() {
-            write_frame(writer, skeleton, defaults, version)?;
+            scratch.composed.extend_from_slice(defaults);
+            write_frame(writer, skeleton, version, &mut scratch)?;
         }
 
         // Movement folding state — accumulated through every codec
@@ -274,19 +278,16 @@ impl Pose {
         let mut accumulated_rotation = RealQuaternion::IDENTITY;
         let movement_absolute = movement.map(|m| m.kind.is_absolute()).unwrap_or(false);
 
-        let compose = |frame: &[NodeTransform], translation: RealPoint3d, rotation: RealQuaternion| {
-            frame
-                .iter()
-                .enumerate()
-                .map(|(bone_idx, transform)| {
-                    compose_frame_bone(*transform, bone_idx, translation, rotation, kind)
-                })
-                .collect::<Vec<_>>()
+        let compose = |composed: &mut Vec<NodeTransform>, frame: &[NodeTransform], translation: RealPoint3d, rotation: RealQuaternion| {
+            composed.clear();
+            composed.extend(frame.iter().enumerate().map(|(bone_idx, transform)| {
+                compose_frame_bone(*transform, bone_idx, translation, rotation, kind)
+            }));
         };
 
         for (frame_idx, frame) in self.frames.iter().enumerate() {
-            let composed = compose(frame, accumulated_translation, accumulated_rotation);
-            write_frame(writer, skeleton, &composed, version)?;
+            compose(&mut scratch.composed, frame, accumulated_translation, accumulated_rotation);
+            write_frame(writer, skeleton, version, &mut scratch)?;
 
             // Advance AFTER writing so the next frame reflects this
             // frame's delta (Foundry's frame-0-is-rest convention).
@@ -307,8 +308,8 @@ impl Pose {
         if kind.appends_held_frame()
             && let Some(last_frame) = self.frames.last()
         {
-            let composed = compose(last_frame, accumulated_translation, accumulated_rotation);
-            write_frame(writer, skeleton, &composed, version)?;
+            compose(&mut scratch.composed, last_frame, accumulated_translation, accumulated_rotation);
+            write_frame(writer, skeleton, version, &mut scratch)?;
         }
 
         writer.flush()?;
@@ -323,34 +324,53 @@ impl Pose {
 /// 16393.
 pub const JMA_ABSOLUTE_VERSION: u16 = 16394;
 
-/// Write one frame of parent-relative transforms in `version`'s layout.
+/// The buffers [`write_frame`] works in, kept across the frames of one
+/// animation.
+#[derive(Default)]
+struct FrameScratch {
+    /// The frame to write, parent-relative.
+    composed: Vec<NodeTransform>,
+    /// Object-space transforms, filled by [`object_space_frame`].
+    resolved: Vec<Option<NodeTransform>>,
+    /// [`object_space_frame`]'s walk up a node's parents.
+    chain: Vec<usize>,
+}
+
+/// Write `scratch.composed`, one frame of parent-relative transforms, in
+/// `version`'s layout.
 fn write_frame<W: std::io::Write>(
     writer: &mut W,
     skeleton: &Skeleton,
-    frame: &[NodeTransform],
     version: u16,
+    scratch: &mut FrameScratch,
 ) -> std::io::Result<()> {
     if version < JMA_ABSOLUTE_VERSION {
-        for transform in frame {
+        for transform in &scratch.composed {
             write_transform(writer, *transform, true)?;
         }
         return Ok(());
     }
-    for transform in object_space_frame(skeleton, frame) {
-        write_transform(writer, transform, false)?;
+    object_space_frame(skeleton, &scratch.composed, &mut scratch.resolved, &mut scratch.chain);
+    for transform in &scratch.resolved {
+        write_transform(writer, transform.unwrap_or(NodeTransform::IDENTITY), false)?;
     }
     Ok(())
 }
 
 /// Compose a frame of parent-relative transforms into object space, each node
-/// through its chain of parents. A node with no parent, or a parent outside
-/// the frame, is already in object space.
+/// through its chain of parents, into `resolved` (one entry per node; `None`
+/// stands for the identity). A node with no parent, or a parent outside the
+/// frame, is already in object space. `chain` is a walk buffer, passed in so
+/// a caller writing many frames allocates it once.
 #[allow(clippy::indexing_slicing, reason = "every index is a node checked to be below frame.len(), and resolved has frame.len() entries")]
-pub(crate) fn object_space_frame(skeleton: &Skeleton, frame: &[NodeTransform]) -> Vec<NodeTransform> {
-    let mut resolved: Vec<Option<NodeTransform>> = vec![None; frame.len()];
-    // One walk buffer for every node rather than one allocated per node,
-    // since this runs for every frame written.
-    let mut chain: Vec<usize> = Vec::with_capacity(frame.len());
+pub(crate) fn object_space_frame(
+    skeleton: &Skeleton,
+    frame: &[NodeTransform],
+    resolved: &mut Vec<Option<NodeTransform>>,
+    chain: &mut Vec<usize>,
+) {
+    resolved.clear();
+    resolved.resize(frame.len(), None);
     for index in 0..frame.len() {
         // Walk up to the nearest resolved ancestor (or the root), then come
         // back down composing. Bounded by the node count, so a malformed
@@ -380,7 +400,6 @@ pub(crate) fn object_space_frame(skeleton: &Skeleton, frame: &[NodeTransform]) -
             });
         }
     }
-    resolved.into_iter().map(|t| t.unwrap_or(NodeTransform::IDENTITY)).collect()
 }
 
 /// `parent * child`, as Halo 2 tool.exe composes a real orientation

@@ -131,10 +131,10 @@ fn document_engine(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// The engine features `blam-tags-py` enables by default, comma-separated:
-/// each of its default features that forwards to `blam-tags/<name>`. Read
-/// from its manifest, since the bindings have to describe the engine the
-/// wheel is built against, and a module behind a missing feature would be
-/// invisible to the policy check.
+/// every `blam-tags/<name>` its default features reach, directly or through
+/// other features of its own. Read from its manifest, since the bindings have
+/// to describe the engine the wheel is built against, and a module behind a
+/// missing feature would be invisible to the policy check.
 fn python_crate_features(manifest: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(manifest)
         .map_err(|e| format!("reading {}: {e}", manifest.display()))?;
@@ -148,17 +148,31 @@ fn python_crate_features(manifest: &Path) -> Result<String, String> {
             .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
             .unwrap_or_default()
     };
-    let engine: Vec<String> = list("default")
-        .iter()
-        .flat_map(|feature| list(feature))
-        .filter_map(|item| item.strip_prefix("blam-tags/").map(str::to_owned))
-        .collect();
+    let mut engine: Vec<String> = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut pending = vec!["default".to_owned()];
+    while let Some(feature) = pending.pop() {
+        if !visited.insert(feature.clone()) {
+            continue;
+        }
+        for item in list(&feature) {
+            if let Some(name) = item.strip_prefix("blam-tags/") {
+                if !engine.iter().any(|known| known == name) {
+                    engine.push(name.to_owned());
+                }
+            } else if !item.contains('/') && !item.starts_with("dep:") {
+                // Another of this crate's own features.
+                pending.push(item);
+            }
+        }
+    }
     if engine.is_empty() {
         return Err(format!(
             "{}: no default feature forwards to blam-tags",
             manifest.display()
         ));
     }
+    engine.sort();
     Ok(engine.join(","))
 }
 

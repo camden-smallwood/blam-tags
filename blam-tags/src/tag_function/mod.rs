@@ -322,10 +322,11 @@ fn swap_words(bytes: &mut [u8]) {
 /// structure itself: the header has to name a type, the compact has to be
 /// exactly the size the header declares (one fixed struct per graph, or a
 /// multi_part walk that ends there), and the editor trailer has to be a
-/// whole number of editor structs for that type. A blob that satisfies all
-/// three and is not a curve would be a remarkable coincidence, which is what
-/// makes this safe to point at every `data` field in a tag rather than only at
-/// fields called `function`.
+/// whole number of editor structs for that type. That is not proof on its
+/// own: a short blob (32 bytes of Identity or Constant need no compact and no
+/// trailer) can pass by chance. So the caller offers only fields the schema
+/// declares as function data (`TagField::is_function_data`), never every
+/// `data` field in a tag.
 ///
 /// Needed because a function blob is opaque to the field walk: it crosses a
 /// conversion verbatim, and every multi-byte value inside it -- the clamp

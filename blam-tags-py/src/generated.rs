@@ -57,7 +57,7 @@ impl PyApiInteropData {
     /// address=UINT_MAX, definition_address=0 }`. 12 bytes, LE.
     #[staticmethod]
     fn reset() -> PyApiInteropData { PyApiInteropData(blam_tags::fields::ApiInteropData::reset()) }
-    /// The bytes of [`Self::reset`] in `endian`: the one pattern every new
+    /// The bytes of `Self::reset` in `endian`: the one pattern every new
     /// interop value starts from, whether a converter resets it or a new tag,
     /// element or resource payload is built with it.
     #[staticmethod]
@@ -72,6 +72,7 @@ impl PyApiInteropData {
     /// has the canonical 12-byte shape.
     fn definition_address(&self) -> Option<u32> { self.0.definition_address() }
     fn __repr__(&self) -> String { "<ApiInteropData object>".to_string() }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<u8> = self.0.raw.clone(); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: PyEndian = PyEndian::from(self.0.endian); v }, py)?]) }
 }
 
 /// 8-bit-per-channel ARGB color, packed into a single `u32`. The engine
@@ -91,21 +92,25 @@ impl PyArgbColor {
     fn new(value: u32) -> Self { Self(blam_tags::math::ArgbColor(value)) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.0; v }, py)?]) }
 }
 
 /// Wire byte order. Carried at the top of every read function so the
-/// dispatching primitive helpers ([`read_u16`], [`read_u32`], etc.)
+/// dispatching primitive helpers (`read_u16`, `read_u32`, etc.)
 /// pick the right `from_le_bytes` / `from_be_bytes` path.
 /// 
-/// Detected once per file in [`crate::TagFile::read`] by peeking the
+/// Detected once per file in `blam_tags::TagFile::read` by peeking the
 /// fixed `BLAM` signature in both orientations, then threaded through
 /// the entire read tree. The value is also stored on the parsed
-/// [`crate::TagFile`]: the classic writers keep it, while the MCC writer
+/// `blam_tags::TagFile`: the classic writers keep it, while the MCC writer
 /// emits little-endian only and refuses a big-endian tag.
 #[pyclass(name = "Endian", module = "blam_tags", from_py_object, eq, eq_int, frozen)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PyEndian {
+    /// Little-endian (PC / MCC). The common case.
     Le,
+    /// Big-endian (Xbox 360 / legacy debug builds).
     Be,
 }
 
@@ -136,8 +141,15 @@ impl PyEndian {
 #[pyclass(name = "Game", module = "blam_tags", from_py_object, eq, eq_int, frozen)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PyGame {
+    /// Halo 1 / Combat Evolved (Anniversary). `gbxmodel` render geometry,
+    /// JMS version 8200, no ASS (its BSP source is also JMS).
     Halo1,
+    /// Halo 2. `render_model` (section-based) geometry, JMS version 8210,
+    /// ASS version 2.
     Halo2,
+    /// Halo 3 and the later gen3/gen4 MCC engines (ODST, Reach, Halo 4,
+    /// H2A) — they share `render_model` (per-mesh-temporary) geometry,
+    /// JMS version 8213, and ASS version 7.
     Halo3,
 }
 
@@ -184,7 +196,7 @@ impl PyGame {
     ///   "may have problems later".
     /// 
     /// 16394 is a different layout, not a renumbering; see
-    /// [`crate::animation::JMA_ABSOLUTE_VERSION`]. The later 16395 only adds
+    /// `blam_tags::animation::JMA_ABSOLUTE_VERSION`. The later 16395 only adds
     /// an optional per-frame root transform block, which extraction does not
     /// need.
     fn jma_version(&self) -> u16 { blam_tags::game::Game::from(*self).jma_version() }
@@ -195,7 +207,7 @@ impl PyGame {
 /// kit folder name (`"halo4_mcc"`), or `"haloce_evolved"` for Halo: Campaign
 /// Evolved.
 /// 
-/// This is a *different axis* from [`Game`]: [`Game`] is the tag-format
+/// This is a *different axis* from `Game`: `Game` is the tag-format
 /// generation derived from the tag bytes, and H3, ODST, Reach, H4 and H2A all
 /// share `Game::Halo3` because their `render_model`/JMS/ASS structures are
 /// identical. The game id captures which of those engines a tag set is for —
@@ -207,13 +219,22 @@ impl PyGame {
 #[pyclass(name = "GameId", module = "blam_tags", from_py_object, eq, eq_int, frozen)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PyGameId {
+    /// Halo: Combat Evolved in MCC (`haloce_mcc`): classic big-endian tags.
     HaloCe,
+    /// Halo 2 in MCC (`halo2_mcc`): classic tags.
     Halo2,
+    /// Halo 2 Anniversary Multiplayer (`halo2amp_mcc`).
     Halo2Amp,
+    /// Halo 3 (`halo3_mcc`).
     Halo3,
+    /// Halo 3: ODST (`halo3odst_mcc`).
     Halo3Odst,
+    /// Halo: Reach (`haloreach_mcc`).
     HaloReach,
+    /// Halo 4 (`halo4_mcc`).
     Halo4,
+    /// Halo: Campaign Evolved (`haloce_evolved`): Reach-format tags, little
+    /// endian, stored in Unreal IoStore containers. Not Halo CE in MCC.
     CampaignEvolved,
 }
 
@@ -253,7 +274,7 @@ impl PyGameId {
     /// case-sensitive, as ids are written; `None` for anything else.
     #[staticmethod]
     fn from_id(id: String) -> Option<PyGameId> { blam_tags::game::GameId::from_id(id.as_str()).map(|v| PyGameId::from(v)) }
-    /// The game id, as [`GameId::from_id`] reads it.
+    /// The game id, as `GameId::from_id` reads it.
     fn as_str(&self) -> String { blam_tags::game::GameId::from(*self).as_str().to_string() }
     /// The tag-format generation this game's tags use.
     fn generation(&self) -> PyGame { PyGame::from(blam_tags::game::GameId::from(*self).generation()) }
@@ -303,6 +324,8 @@ impl PyMatrix4 {
     fn __mul__(&self, rhs: PyMatrix4) -> PyMatrix4 { PyMatrix4(self.0 * rhs.0) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<Vec<f32>> = self.0.m.to_vec().into_iter().map(|v| v.to_vec()).collect(); v }, py)?]) }
 }
 
 /// 2D point (integer).
@@ -324,6 +347,8 @@ impl PyPoint2d {
     fn new(x: i16, y: i16) -> Self { Self(blam_tags::math::Point2d { x: x, y: y }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.x; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.y; v }, py)?]) }
 }
 
 /// AHSV color (float).
@@ -353,6 +378,8 @@ impl PyRealAhsvColor {
     fn new(alpha: f32, hue: f32, saturation: f32, value: f32) -> Self { Self(blam_tags::math::RealAhsvColor { alpha: alpha, hue: hue, saturation: saturation, value: value }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.alpha; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.hue; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.saturation; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.value; v }, py)?]) }
 }
 
 /// ARGB color (float, 0.0–1.0).
@@ -382,6 +409,8 @@ impl PyRealArgbColor {
     fn new(alpha: f32, red: f32, green: f32, blue: f32) -> Self { Self(blam_tags::math::RealArgbColor { alpha: alpha, red: red, green: green, blue: blue }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.alpha; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.red; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.green; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.blue; v }, py)?]) }
 }
 
 /// Bounds (min/max pair).
@@ -407,6 +436,8 @@ impl PyRealBounds {
     fn range(&self) -> f32 { self.0.range() }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.lower; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.upper; v }, py)?]) }
 }
 
 /// 2D euler angles.
@@ -428,6 +459,8 @@ impl PyRealEulerAngles2d {
     fn new(yaw: f32, pitch: f32) -> Self { Self(blam_tags::math::RealEulerAngles2d { yaw: yaw, pitch: pitch }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.yaw; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.pitch; v }, py)?]) }
 }
 
 /// 3D euler angles.
@@ -453,6 +486,8 @@ impl PyRealEulerAngles3d {
     fn new(yaw: f32, pitch: f32, roll: f32) -> Self { Self(blam_tags::math::RealEulerAngles3d { yaw: yaw, pitch: pitch, roll: roll }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.yaw; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.pitch; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.roll; v }, py)?]) }
 }
 
 /// HSV color (float).
@@ -478,6 +513,8 @@ impl PyRealHsvColor {
     fn new(hue: f32, saturation: f32, value: f32) -> Self { Self(blam_tags::math::RealHsvColor { hue: hue, saturation: saturation, value: value }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.hue; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.saturation; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.value; v }, py)?]) }
 }
 
 /// `real_matrix4x3` — engine source `math/real_math.h:198-215` (52 B).
@@ -518,6 +555,8 @@ impl PyRealMatrix4x3 {
     fn new(scale: f32, forward: PyRealVector3d, left: PyRealVector3d, up: PyRealVector3d, position: PyRealPoint3d) -> Self { Self(blam_tags::math::RealMatrix4x3 { scale: scale, forward: forward.0, left: left.0, up: up.0, position: position.0 }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.scale; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: PyRealVector3d = PyRealVector3d(self.0.forward); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: PyRealVector3d = PyRealVector3d(self.0.left); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: PyRealVector3d = PyRealVector3d(self.0.up); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: PyRealPoint3d = PyRealPoint3d(self.0.position); v }, py)?]) }
 }
 
 /// Engine `real_orientation` (`math/real_math.h`, 32 bytes). A
@@ -563,6 +602,8 @@ impl PyRealOrientation {
     fn multiply(&self, child: PyRealOrientation) -> PyRealOrientation { PyRealOrientation(self.0.multiply(child.0)) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: PyRealQuaternion = PyRealQuaternion(self.0.rotation); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: PyRealPoint3d = PyRealPoint3d(self.0.translation); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.scale; v }, py)?]) }
 }
 
 /// 2D plane.
@@ -588,6 +629,8 @@ impl PyRealPlane2d {
     fn new(i: f32, j: f32, d: f32) -> Self { Self(blam_tags::math::RealPlane2d { i: i, j: j, d: d }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.i; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.j; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.d; v }, py)?]) }
 }
 
 /// 3D plane.
@@ -631,6 +674,8 @@ impl PyRealPlane3d {
     fn triple_intersection(a: PyRealPlane3d, b: PyRealPlane3d, c: PyRealPlane3d) -> Option<PyRealPoint3d> { blam_tags::math::RealPlane3d::triple_intersection(a.0, b.0, c.0).map(|v| PyRealPoint3d(v)) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.i; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.j; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.k; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.d; v }, py)?]) }
 }
 
 /// 2D point (float).
@@ -674,10 +719,12 @@ impl PyRealPoint2d {
         if let Ok(v) = rhs.extract::<PyRealVector2d>() {
             return Ok(PyRealPoint2d(self.0 - v.0).into_pyobject(rhs.py())?.into_any());
         }
-        Err(pyo3::exceptions::PyTypeError::new_err("unsupported operand type for __sub__"))
+        Ok(rhs.py().NotImplemented().into_bound(rhs.py()))
     }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.x; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.y; v }, py)?]) }
 }
 
 /// 3D point (float).
@@ -707,7 +754,7 @@ impl PyRealPoint3d {
     /// Treat this point's coordinates as a free vector. Useful when
     /// you need vector arithmetic on a coordinate triple that the
     /// schema modeled as a point — and for converting an offset that
-    /// came in via `RealPoint3d` so it can feed [`RealQuaternion::rotate`]
+    /// came in via `RealPoint3d` so it can feed `RealQuaternion::rotate`
     /// or vector-only operations.
     fn as_vector(&self) -> PyRealVector3d { PyRealVector3d(self.0.as_vector()) }
     /// Distance to another point.
@@ -727,14 +774,16 @@ impl PyRealPoint3d {
         if let Ok(v) = rhs.extract::<PyRealVector3d>() {
             return Ok(PyRealPoint3d(self.0 - v.0).into_pyobject(rhs.py())?.into_any());
         }
-        Err(pyo3::exceptions::PyTypeError::new_err("unsupported operand type for __sub__"))
+        Ok(rhs.py().NotImplemented().into_bound(rhs.py()))
     }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.x; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.y; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.z; v }, py)?]) }
 }
 
 /// Quaternion. **Note**: the derived `Default` returns the zero quat
-/// `(0, 0, 0, 0)`, **not** the identity. Use [`RealQuaternion::IDENTITY`]
+/// `(0, 0, 0, 0)`, **not** the identity. Use `RealQuaternion::IDENTITY`
 /// when you mean a no-op rotation.
 #[pyclass(name = "RealQuaternion", module = "blam_tags", from_py_object, eq)]
 #[derive(Clone, Copy, PartialEq)]
@@ -800,11 +849,11 @@ impl PyRealQuaternion {
     #[staticmethod]
     fn from_yaw(yaw: f32) -> PyRealQuaternion { PyRealQuaternion(blam_tags::math::RealQuaternion::from_yaw(yaw)) }
     /// The rotation matrix as its three columns, each `[x, y, z]` — the
-    /// inverse of [`Self::from_basis_columns`].
+    /// inverse of `Self::from_basis_columns`.
     fn to_basis_columns(&self) -> Vec<Vec<f32>> { self.0.to_basis_columns().to_vec().into_iter().map(|v| v.to_vec()).collect() }
-    /// Rotate a point through the rotation matrix ([`Self::to_basis_columns`]).
+    /// Rotate a point through the rotation matrix (`Self::to_basis_columns`).
     /// 
-    /// The same rotation as [`Self::rotate`], computed another way — and the
+    /// The same rotation as `Self::rotate`, computed another way — and the
     /// two round differently, so code whose output must stay byte-for-byte
     /// keeps to the one it was written with. The importers use this one.
     fn rotate_point(&self, p: PyRealPoint3d) -> PyRealPoint3d { PyRealPoint3d(self.0.rotate_point(p.0)) }
@@ -818,11 +867,13 @@ impl PyRealQuaternion {
         if let Ok(v) = rhs.extract::<PyRealVector3d>() {
             return Ok(PyRealVector3d(self.0 * v.0).into_pyobject(rhs.py())?.into_any());
         }
-        Err(pyo3::exceptions::PyTypeError::new_err("unsupported operand type for __mul__"))
+        Ok(rhs.py().NotImplemented().into_bound(rhs.py()))
     }
     fn __neg__(&self) -> PyRealQuaternion { PyRealQuaternion(-self.0) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.i; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.j; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.k; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.w; v }, py)?]) }
 }
 
 /// `real_rectangle2d` — engine source `math/real_math.h:239-250` (16 B).
@@ -855,6 +906,8 @@ impl PyRealRectangle2d {
     fn new(x0: f32, x1: f32, y0: f32, y1: f32) -> Self { Self(blam_tags::math::RealRectangle2d { x0: x0, x1: x1, y0: y0, y1: y1 }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.x0; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.x1; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.y0; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.y1; v }, py)?]) }
 }
 
 /// `real_rectangle3d` — engine source `math/real_math.h:253-266` (24 B).
@@ -894,6 +947,8 @@ impl PyRealRectangle3d {
     fn new(x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32) -> Self { Self(blam_tags::math::RealRectangle3d { x0: x0, x1: x1, y0: y0, y1: y1, z0: z0, z1: z1 }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.x0; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.x1; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.y0; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.y1; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.z0; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.z1; v }, py)?]) }
 }
 
 /// RGB color (float, 0.0–1.0).
@@ -919,6 +974,8 @@ impl PyRealRgbColor {
     fn new(red: f32, green: f32, blue: f32) -> Self { Self(blam_tags::math::RealRgbColor { red: red, green: green, blue: blue }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.red; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.green; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.blue; v }, py)?]) }
 }
 
 /// 2D vector (float).
@@ -947,7 +1004,7 @@ impl PyRealVector2d {
     fn length_squared(&self) -> f32 { self.0.length_squared() }
     /// Euclidean length.
     fn length(&self) -> f32 { self.0.length() }
-    /// Length-normalize, returning [`Self::ZERO`] for near-zero vectors
+    /// Length-normalize, returning `Self::ZERO` for near-zero vectors
     /// rather than NaNs.
     fn normalized(&self) -> PyRealVector2d { PyRealVector2d(self.0.normalized()) }
     /// Reinterpret this vector's coordinates as a point.
@@ -960,6 +1017,8 @@ impl PyRealVector2d {
     fn __sub__(&self, rhs: PyRealVector2d) -> PyRealVector2d { PyRealVector2d(self.0 - rhs.0) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.i; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.j; v }, py)?]) }
 }
 
 /// 3D vector (float).
@@ -994,7 +1053,7 @@ impl PyRealVector3d {
     fn length_squared(&self) -> f32 { self.0.length_squared() }
     /// Euclidean length.
     fn length(&self) -> f32 { self.0.length() }
-    /// Length-normalize, returning [`Self::ZERO`] for near-zero vectors
+    /// Length-normalize, returning `Self::ZERO` for near-zero vectors
     /// rather than NaNs.
     fn normalized(&self) -> PyRealVector3d { PyRealVector3d(self.0.normalized()) }
     /// Reinterpret this vector's coordinates as a point. Useful when
@@ -1011,6 +1070,8 @@ impl PyRealVector3d {
     fn __sub__(&self, rhs: PyRealVector3d) -> PyRealVector3d { PyRealVector3d(self.0 - rhs.0) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.i; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.j; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.k; v }, py)?]) }
 }
 
 /// 2D rectangle (integer).
@@ -1040,6 +1101,8 @@ impl PyRectangle2d {
     fn new(top: i16, left: i16, bottom: i16, right: i16) -> Self { Self(blam_tags::math::Rectangle2d { top: top, left: left, bottom: bottom, right: right }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.top; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.left; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.bottom; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.right; v }, py)?]) }
 }
 
 /// 8-bit-per-channel RGB color, packed into a single `u32`. The engine
@@ -1059,6 +1122,8 @@ impl PyRgbColor {
     fn new(value: u32) -> Self { Self(blam_tags::math::RgbColor(value)) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.0; v }, py)?]) }
 }
 
 /// Bounds (min/max pair).
@@ -1080,10 +1145,12 @@ impl PyShortBounds {
     fn new(lower: i16, upper: i16) -> Self { Self(blam_tags::math::Bounds::<i16> { lower: lower, upper: upper }) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }
     fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.lower; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.upper; v }, py)?]) }
 }
 
 /// Parsed form of a `tgsi` string-id chunk payload. Used for both
-/// [`TagFieldType::StringId`] and [`TagFieldType::OldStringId`].
+/// `TagFieldType::StringId` and `TagFieldType::OldStringId`.
 /// Empty content represents `string_id::NONE`.
 #[pyclass(name = "StringIdData", module = "blam_tags", from_py_object, eq)]
 #[derive(Clone, PartialEq)]
@@ -1103,12 +1170,13 @@ impl PyStringIdData {
     /// Serialize back to a `tgsi` payload (caller writes the header).
     fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
     fn __repr__(&self) -> String { "<StringIdData object>".to_string() }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: String = self.0.string.clone(); v }, py)?]) }
 }
 
 /// Resolved type of a layout field.
 /// 
-/// Computed once per [`crate::layout::TagFieldLayout`] during
-/// [`crate::layout::TagLayout::read`] by [`TagFieldType::from_name`], so
+/// Computed once per `blam_tags::layout::TagFieldLayout` during
+/// `blam_tags::layout::TagLayout::read` by `TagFieldType::from_name`, so
 /// the hot read/write paths can dispatch on an enum instead of comparing
 /// type-name strings on every field.
 /// 
@@ -1176,7 +1244,9 @@ pub enum PyTagFieldType {
     CustomLongBlockIndex,
     Data,
     VertexBuffer,
+    /// Classic (Halo CE / H2) 4-byte cache pointer — opaque, raw-only.
     Pointer,
+    /// Classic 3x3 float matrix (36 bytes) — raw-only for now.
     RealMatrix3x3,
     Pad,
     UselessPad,
@@ -1361,12 +1431,12 @@ impl PyTagFieldType {
     fn inline_width(&self) -> Option<usize> { blam_tags::fields::TagFieldType::from(*self).inline_width() }
     /// Parse a field-type name string (as stored in the layout's
     /// `string_data`) into the dispatch enum. Unknown names are
-    /// tolerated and returned as [`TagFieldType::Unknown`] — this is
+    /// tolerated and returned as `TagFieldType::Unknown` — this is
     /// how we detect new or unhandled type names without panicking.
     #[staticmethod]
     fn from_name(name: String) -> PyTagFieldType { PyTagFieldType::from(blam_tags::fields::TagFieldType::from_name(name.as_str())) }
     /// The field-type name as the layout's `string_data` stores it — the
-    /// inverse of [`Self::from_name`]. [`TagFieldType::Unknown`] reads as
+    /// inverse of `Self::from_name`. `TagFieldType::Unknown` reads as
     /// `"unknown"`.
     fn name(&self) -> String { blam_tags::fields::TagFieldType::from(*self).name().to_string() }
     fn __repr__(&self) -> String { format!("{:?}", blam_tags::fields::TagFieldType::from(*self)) }
@@ -1381,22 +1451,31 @@ pub struct PyTagFileHeader(pub blam_tags::file::TagFileHeader);
 
 #[pymethods]
 impl PyTagFileHeader {
+    /// 36 bytes (9 × u32) of zero padding. Preserved verbatim — no
+    /// semantic meaning observed.
     #[getter(pad)]
     fn get_pad(&self) -> Vec<u8> { self.0.pad.to_vec() }
     #[setter(pad)]
     fn set_pad(&mut self, value: Vec<u8>) -> PyResult<()> { self.0.pad = __seq_to_array::<_, 36>(value)?; Ok(()) }
+    /// Authoring-toolset build version.
     #[getter(build_version)]
     fn get_build_version(&self) -> i32 { self.0.build_version }
     #[setter(build_version)]
     fn set_build_version(&mut self, value: i32) { self.0.build_version = value; }
+    /// Authoring-toolset build number.
     #[getter(build_number)]
     fn get_build_number(&self) -> i32 { self.0.build_number }
     #[setter(build_number)]
     fn set_build_number(&mut self, value: i32) { self.0.build_number = value; }
+    /// Tag-file format version (C++: `single_tag_file_version`).
+    /// Distinct from `group_version` and from the per-blay layout
+    /// version.
     #[getter(version)]
     fn get_version(&self) -> u32 { self.0.version }
     #[setter(version)]
     fn set_version(&mut self, value: u32) { self.0.version = value; }
+    /// 4-byte tag group (e.g. `b"scnr"` for scenario). BE-packed u32
+    /// matching the convention used for chunk signatures.
     #[getter(group_tag)]
     fn get_group_tag(&self) -> u32 { self.0.group_tag }
     #[setter(group_tag)]
@@ -1409,6 +1488,7 @@ impl PyTagFileHeader {
     fn get_checksum(&self) -> u32 { self.0.checksum }
     #[setter(checksum)]
     fn set_checksum(&mut self, value: u32) { self.0.checksum = value; }
+    /// Always `b"BLAM"`. Used to validate that this is a tag file.
     #[getter(signature)]
     fn get_signature(&self) -> u32 { self.0.signature }
     #[setter(signature)]
@@ -1431,6 +1511,7 @@ impl PyTagFileHeader {
     #[staticmethod]
     fn peek(path: std::path::PathBuf) -> PyResult<(PyTagFileHeader, PyEndian)> { Ok({ let __t = blam_tags::file::TagFileHeader::peek(path).map_err(|e| crate::errors::TagReadError::new_err(e.to_string()))?; (PyTagFileHeader(__t.0), PyEndian::from(__t.1)) }) }
     fn __repr__(&self) -> String { "<TagFileHeader object>".to_string() }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<u8> = self.0.pad.to_vec(); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i32 = self.0.build_version; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i32 = self.0.build_number; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.version; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.group_tag; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.group_version; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.checksum; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.signature; v }, py)?]) }
 }
 
 /// Parsed form of a `tgrf` tag-reference chunk payload.
@@ -1461,18 +1542,19 @@ impl PyTagReferenceData {
     fn from_bytes(payload: Vec<u8>, endian: PyEndian) -> PyTagReferenceData { PyTagReferenceData(blam_tags::fields::TagReferenceData::from_bytes(&payload, blam_tags::io::Endian::from(endian))) }
     /// Serialize back to a `tgrf` payload (caller writes the header). The
     /// group FOURCC is emitted in the file's wire `endian`, mirroring
-    /// [`Self::from_bytes`], so a re-serialized reference round-trips instead
+    /// `Self::from_bytes`, so a re-serialized reference round-trips instead
     /// of reversing the tag class. Halo CE tags are big-endian and store the
     /// reference group forward on disk (`mod2`); a hardcoded little-endian
     /// write turned it into `2dom` the moment a reference was edited, which
     /// corrupted the on-disk tag and made reverse-dependency lookups miss. The
     /// path is re-emitted NUL-terminated (the terminator stripped by
-    /// [`Self::from_bytes`]).
+    /// `Self::from_bytes`).
     fn to_bytes(&self, endian: PyEndian) -> Vec<u8> { self.0.to_bytes(blam_tags::io::Endian::from(endian)) }
     fn __repr__(&self) -> String { "<TagReferenceData object>".to_string() }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Option<(u32, String)> = self.0.group_tag_and_name.clone().map(|v| { let __t = v; (__t.0, __t.1) }); v }, py)?]) }
 }
 
-/// A game id that [`GameId::from_id`] does not know.
+/// A game id that `GameId::from_id` does not know.
 #[pyclass(name = "UnknownGameId", module = "blam_tags", from_py_object, eq)]
 #[derive(Clone, PartialEq)]
 pub struct PyUnknownGameId(pub blam_tags::game::UnknownGameId);
@@ -1486,21 +1568,27 @@ impl PyUnknownGameId {
     #[new]
     fn new(value: String) -> Self { Self(blam_tags::game::UnknownGameId(value)) }
     fn __repr__(&self) -> String { "<UnknownGameId object>".to_string() }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: String = self.0.0.clone(); v }, py)?]) }
 }
 
 /// Parse an ASCII group-tag string (1-4 chars, e.g. `"bipd"` or
 /// `"mo"`) into the BE-packed `u32` form used on disk. Short tags are
 /// right-padded with spaces to 4 bytes. Returns `None` if the input
-/// is longer than 4 bytes. Inverse of [`format_group_tag`].
+/// is longer than 4 bytes. Inverse of `format_group_tag`.
 #[pyfunction]
 pub fn parse_group_tag(s: String) -> Option<u32> { blam_tags::fields::parse_group_tag(s.as_str()) }
 
 /// Render a 4-byte group tag (stored as a BE-packed `u32` with
 /// trailing-space padding for short tags) as its ASCII form, with
 /// trailing spaces and NULs stripped. Matches the convention used
-/// throughout the tag-file wire format. Inverse of [`parse_group_tag`].
+/// throughout the tag-file wire format. Inverse of `parse_group_tag`.
 #[pyfunction]
 pub fn format_group_tag(tag: u32) -> String { blam_tags::fields::format_group_tag(tag) }
+
+const _: fn() = || { let _ = std::mem::size_of::<PyTagBlock>(); };
+const _: fn() = || { let _ = std::mem::size_of::<PyTagField>(); };
+const _: fn() = || { let _ = std::mem::size_of::<PyTagFile>(); };
+const _: fn() = || { let _ = std::mem::size_of::<PyTagStruct>(); };
 
 /// Register every generated class on the extension module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

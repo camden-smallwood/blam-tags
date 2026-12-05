@@ -29,9 +29,10 @@ pub struct Target {
     /// `true` if this mirrors a fieldless enum rather than wrapping a struct.
     pub is_enum: bool,
     /// `true` if the wrapper is hand-written. Such a type is still registered
-    /// so generated code can refer to it by name, but no class is emitted —
-    /// and if `manual/` fails to define it, the build breaks loudly rather
-    /// than the type silently disappearing from the API.
+    /// so generated code can refer to it by name, but no class is emitted.
+    /// The generated code names every such wrapper once (a `size_of` check),
+    /// so if `manual/` fails to define it the build breaks loudly rather than
+    /// the type silently disappearing from the API.
     pub is_manual: bool,
 }
 
@@ -128,6 +129,16 @@ impl Mapped {
         }
     }
 
+    /// `true` if a borrow appears anywhere in this type.
+    fn holds_ref(&self) -> bool {
+        match self {
+            Mapped::Ref(_) => true,
+            Mapped::Seq(inner, _) | Mapped::Opt(inner) => inner.holds_ref(),
+            Mapped::Tup(parts) => parts.iter().any(Mapped::holds_ref),
+            Mapped::Prim(_) | Mapped::Str(_) | Mapped::Wrapper(_) | Mapped::EnumWrapper { .. } | Mapped::Path => false,
+        }
+    }
+
     /// The type as written in the generated `#[pymethods]` signature.
     pub fn rust_sig(&self) -> String {
         match self {
@@ -195,9 +206,16 @@ impl Mapped {
             }
             Mapped::Path => format!("{expr}.to_path_buf()"),
             // A returned `&[T]` has to be copied out; the borrow cannot
-            // outlive the call.
-            Mapped::Ref(inner) => match **inner {
-                Mapped::Seq(_, _) => format!("{expr}.to_vec()"),
+            // outlive the call. Its elements then convert as an owned
+            // sequence's do.
+            Mapped::Ref(inner) => match &**inner {
+                Mapped::Seq(element, _) => match **element {
+                    Mapped::Prim(_) => format!("{expr}.to_vec()"),
+                    _ => format!(
+                        "{expr}.to_vec().into_iter().map(|v| {}).collect()",
+                        element.wrap_native("v")
+                    ),
+                },
                 _ => inner.wrap_native(expr),
             },
         }
@@ -233,6 +251,11 @@ impl Mapped {
             Mapped::EnumWrapper { rust_path, .. } => format!("{rust_path}::from({expr})"),
             Mapped::Seq(inner, len) => {
                 let elems = match &**inner {
+                    // Python hands over owned strings; a `&str` element needs
+                    // a `Vec<&str>` borrowed from them.
+                    Mapped::Str(StrKind::Borrowed) => {
+                        format!("{expr}.iter().map(String::as_str).collect::<Vec<_>>()")
+                    }
                     Mapped::Prim(_) | Mapped::Str(_) => expr.to_string(),
                     _ if inner.needs_try() => format!(
                         "{expr}.into_iter().map(|v| Ok({})).collect::<PyResult<Vec<_>>>()?",
@@ -250,6 +273,14 @@ impl Mapped {
             }
             Mapped::Opt(inner) => match **inner {
                 Mapped::Prim(_) => expr.into(),
+                // `.map(|v| v.as_str())` would return a borrow of the
+                // closure's own argument.
+                Mapped::Str(StrKind::Borrowed) => format!("{expr}.as_deref()"),
+                // A fallible conversion's `?` cannot sit in a plain closure.
+                _ if inner.needs_try() => format!(
+                    "{expr}.map(|v| -> PyResult<_> {{ Ok({}) }}).transpose()?",
+                    inner.to_native("v")
+                ),
                 _ => format!("{expr}.map(|v| {})", inner.to_native("v")),
             },
             Mapped::Tup(parts) if parts.is_empty() => expr.into(),
@@ -331,7 +362,13 @@ pub struct Emitter<'a> {
     krate: &'a Crate,
     policy: &'a Policy,
     /// Rust type name → target, for resolving references between wrappers.
+    /// A monomorphized type is keyed by its Python name.
     registry: HashMap<String, Target>,
+    /// A monomorphized type's alias (a Rust type alias such as
+    /// `AngleBounds`) → its registry key, so a signature spelled with the
+    /// alias resolves too. Kept apart from the registry, which lists each
+    /// class once.
+    aliases: HashMap<String, String>,
     /// Items reached but deliberately or unavoidably not generated.
     pub skipped: Vec<(String, String)>,
     /// Crate error types encountered in `Result` returns, each of which
@@ -347,6 +384,7 @@ impl<'a> Emitter<'a> {
     /// Build a registry of every type the policy selects for generation.
     pub fn new(krate: &'a Crate, policy: &'a Policy) -> Self {
         let mut registry = HashMap::new();
+        let mut aliases = HashMap::new();
         let mut skipped = Vec::new();
 
         for id in krate.ids_of_kind("struct").chain(krate.ids_of_kind("enum")) {
@@ -444,6 +482,9 @@ impl<'a> Emitter<'a> {
                         .cloned()
                         .zip(mono.args.iter().cloned())
                         .collect();
+                    for alias in &mono.aliases {
+                        aliases.insert(alias.clone(), mono.name.clone());
+                    }
                     registry.insert(
                         // Keyed by Python name so each instantiation is
                         // independently addressable from the registry.
@@ -496,6 +537,7 @@ impl<'a> Emitter<'a> {
             krate,
             policy,
             registry,
+            aliases,
             skipped,
             exceptions: std::cell::RefCell::new(BTreeSet::new()),
             wrapper_flags,
@@ -556,6 +598,57 @@ impl<'a> Emitter<'a> {
             Mapped::Ref(inner) if matches!(**inner, Mapped::Wrapper(_)) => true,
             other => self.wrappers_clonable(other),
         }
+    }
+
+    /// A return type in the form a `#[pymethods]` function can hand back,
+    /// and whether the call's result must be cloned out of a borrow first.
+    ///
+    /// A borrowed scalar or wrapper (`&T`) is cloned out, which needs `T`
+    /// to be `Copy` or `Clone`. A borrow anywhere deeper (`Option<&T>`, a
+    /// tuple holding one) has no owned form here, so the member is reported
+    /// as skipped rather than emitted as code that does not compile.
+    fn returnable(&self, mapped: Mapped) -> Result<(Mapped, bool), String> {
+        if let Mapped::Ref(inner) = &mapped {
+            match &**inner {
+                Mapped::Prim(_) => return Ok(((**inner).clone(), true)),
+                Mapped::Wrapper(w) | Mapped::EnumWrapper { wrapper: w, .. } => {
+                    return if self.wrapper_flags.get(w).is_some_and(|(copy, clone)| *copy || *clone) {
+                        Ok(((**inner).clone(), true))
+                    } else {
+                        Err(format!(
+                            "returns a borrowed `{}`, which is neither Copy nor Clone",
+                            w.trim_start_matches("Py")
+                        ))
+                    };
+                }
+                // `&[T]` is copied out element by element (`wrap_native`).
+                Mapped::Seq(element, _) if !element.holds_ref() => return Ok((mapped, false)),
+                _ => {}
+            }
+        }
+        if mapped.holds_ref() {
+            return Err("return type holds a borrow, which has no owned Python form".into());
+        }
+        Ok((mapped, false))
+    }
+
+    /// Rustdoc text made fit for a generated Rust doc comment. Intra-doc
+    /// links are written for the engine, where `crate::` is `blam_tags`; in
+    /// the generated crate it means `blam_tags_py`, so the link brackets are
+    /// dropped (the code span stays) and `crate::` is spelled out.
+    fn rust_doc(&self, docs: &str) -> String {
+        strip_intra_doc_links(docs).replace("crate::", &format!("{}::", self.policy.options.krate))
+    }
+
+    /// Rustdoc text for a `.pyi` docstring: as [`Self::rust_doc`].
+    fn py_doc(&self, docs: &str) -> String {
+        self.rust_doc(docs)
+    }
+
+    /// The first paragraph of `docs`, on one line, for a stub docstring;
+    /// `None` when there is no doc.
+    fn py_summary(&self, docs: &str) -> Option<String> {
+        doc_summary(&self.py_doc(docs))
     }
 
     /// Map a rustdoc type description onto its Python-facing form.
@@ -638,10 +731,25 @@ impl<'a> Emitter<'a> {
                 }
                 _ => {}
             }
-            // A reference to another generated wrapper. Generic types are
-            // registered under their Python names, so try both.
+            // A reference to another generated wrapper: by its name, by a
+            // monomorphized type's alias (`AngleBounds`), or, for a generic
+            // written out (`Bounds<f32>`), by the instantiation whose
+            // arguments match. Monomorphized types are registered under
+            // their Python names, so the plain name alone misses them.
             if let Some(t) = self.registry.get(last) {
                 return Some(t.as_mapped());
+            }
+            if let Some(t) = self.aliases.get(last).and_then(|key| self.registry.get(key)) {
+                return Some(t.as_mapped());
+            }
+            let args = type_arg_names(rp);
+            if !args.is_empty() {
+                let suffix = format!("::{last}");
+                return self
+                    .registry
+                    .values()
+                    .find(|t| t.rust_path.ends_with(&suffix) && t.generic_args == args)
+                    .map(Target::as_mapped);
             }
             return None;
         }
@@ -712,6 +820,19 @@ impl<'a> Emitter<'a> {
         unmapped.extend(fn_skips);
 
         let exceptions = self.exceptions.borrow().clone();
+
+        // Every hand-written wrapper the policy promises must exist, whether
+        // or not a generated signature happens to name it.
+        for target in &targets {
+            if target.is_manual {
+                let _ = writeln!(
+                    rs,
+                    "const _: fn() = || {{ let _ = std::mem::size_of::<{}>(); }};",
+                    target.wrapper
+                );
+            }
+        }
+        let _ = writeln!(rs);
 
         // Module registration.
         let _ = writeln!(rs, "/// Register every generated class on the extension module.");
@@ -789,7 +910,7 @@ impl<'a> Emitter<'a> {
                 Ok((code, stub)) => {
                     rs.push_str(&code);
                     pyi.push_str(&stub);
-                    names.push(name.to_string());
+                    names.push(sanitize_py_ident(name));
                 }
                 Err(why) => skips.push((format!("{module}::{name}"), why)),
             }
@@ -826,17 +947,8 @@ impl<'a> Emitter<'a> {
         rust_path: &str,
     ) -> Result<(String, String), String> {
         let func = &item["inner"]["function"];
-        let mut locals: BTreeMap<String, Mapped> = BTreeMap::new();
-        for param in func["generics"]["params"].as_array().into_iter().flatten() {
-            let pname = param["name"].as_str().unwrap_or("");
-            if bound_is_as_ref_path(param) {
-                locals.insert(pname.to_string(), Mapped::Path);
-            } else {
-                return Err(format!(
-                    "generic parameter `{pname}` needs a policy-declared instantiation"
-                ));
-            }
-        }
+        let locals = generic_locals(func)?;
+        let py_name = sanitize_py_ident(name);
 
         // `Self` cannot occur in a free function, so the placeholder target
         // it resolves against is never consulted.
@@ -880,13 +992,14 @@ impl<'a> Emitter<'a> {
             Some((ok, err)) => (ok, Some(self.exception_for(&err))),
             None => (raw_out.clone(), None),
         };
-        let mapped_out = if out_owned.is_null() {
-            None
+        let (mapped_out, clone_out) = if out_owned.is_null() {
+            (None, false)
         } else {
-            Some(
-                self.map_type_in(&out_owned, &placeholder, &locals)
-                    .ok_or("return type has no Python mapping")?,
-            )
+            let mapped = self
+                .map_type_in(&out_owned, &placeholder, &locals)
+                .ok_or("return type has no Python mapping")?;
+            let (mapped, clone) = self.returnable(mapped)?;
+            (Some(mapped), clone)
         };
         let (ret_sig, ret_py) = match &mapped_out {
             None => ("()".to_string(), "None".to_string()),
@@ -898,6 +1011,7 @@ impl<'a> Emitter<'a> {
             None => inner_call,
             Some(exc) => format!("{inner_call}.map_err(|e| {exc}::new_err(e.to_string()))?"),
         };
+        let call_expr = if clone_out { format!("{call_expr}.clone()") } else { call_expr };
         let body = match &mapped_out {
             None => call_expr,
             Some(m) => m.wrap_native(&call_expr),
@@ -908,25 +1022,30 @@ impl<'a> Emitter<'a> {
                 .filter_map(|i| self.map_type_in(&i[1], &placeholder, &locals))
                 .any(|m| m.needs_try());
 
+        let docs = Crate::docs(item).unwrap_or("");
         let mut rs = String::new();
-        for line in Crate::docs(item).unwrap_or("").lines() {
+        for line in self.rust_doc(docs).lines() {
             let _ = writeln!(rs, "/// {line}");
         }
         let _ = writeln!(rs, "#[pyfunction]");
         if fallible {
             let _ = writeln!(
                 rs,
-                "pub fn {name}({}) -> PyResult<{ret_sig}> {{ Ok({body}) }}\n",
+                "pub fn {py_name}({}) -> PyResult<{ret_sig}> {{ Ok({body}) }}\n",
                 args.join(", ")
             );
         } else {
             let _ = writeln!(
                 rs,
-                "pub fn {name}({}) -> {ret_sig} {{ {body} }}\n",
+                "pub fn {py_name}({}) -> {ret_sig} {{ {body} }}\n",
                 args.join(", ")
             );
         }
-        let pyi = format!("def {name}({}) -> {ret_py}: ...\n", stub_args.join(", "));
+        let pyi = format!(
+            "def {py_name}({}) -> {ret_py}:{}\n",
+            stub_args.join(", "),
+            stub_body(&self.py_doc(docs), "    ")
+        );
         Ok((rs, pyi))
     }
 
@@ -978,18 +1097,27 @@ impl<'a> Emitter<'a> {
             class_opts.push("eq".into());
         }
 
-        for line in target.docs.lines() {
+        for line in self.rust_doc(&target.docs).lines() {
             let _ = writeln!(rs, "/// {line}");
         }
+        let variants = if target.is_enum { enum_variants(self.krate, item) } else { Vec::new() };
         if target.is_enum {
             // A fieldless enum mirrors as a PyO3 "simple enum": the variants
             // are redeclared rather than wrapped, so `From` in both
             // directions is what carries values across the boundary.
-            let variants = enum_variants(self.krate, item);
             let _ = writeln!(rs, "#[pyclass({}, eq_int, frozen)]", class_opts.join(", "));
             let _ = writeln!(rs, "#[derive(Clone, Copy, PartialEq, Eq)]");
             let _ = writeln!(rs, "pub enum {wrapper} {{");
-            for v in &variants {
+            for (v, docs) in &variants {
+                for line in self.rust_doc(docs).lines() {
+                    let _ = writeln!(rs, "    /// {line}");
+                }
+                // `None`, `True` and `False` are fine Rust variants but not
+                // Python attribute names.
+                let py_variant = sanitize_py_ident(v);
+                if py_variant != *v {
+                    let _ = writeln!(rs, "    #[pyo3(name = \"{py_variant}\")]");
+                }
                 let _ = writeln!(rs, "    {v},");
             }
             let _ = writeln!(rs, "}}\n");
@@ -997,7 +1125,7 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(rs, "impl From<{path}> for {wrapper} {{");
             let _ = writeln!(rs, "    fn from(v: {path}) -> Self {{");
             let _ = writeln!(rs, "        match v {{");
-            for v in &variants {
+            for (v, _) in &variants {
                 let _ = writeln!(rs, "            {expr_path}::{v} => Self::{v},");
             }
             let _ = writeln!(rs, "        }}\n    }}\n}}\n");
@@ -1005,7 +1133,7 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(rs, "impl From<{wrapper}> for {path} {{");
             let _ = writeln!(rs, "    fn from(v: {wrapper}) -> Self {{");
             let _ = writeln!(rs, "        match v {{");
-            for v in &variants {
+            for (v, _) in &variants {
                 let _ = writeln!(rs, "            {wrapper}::{v} => Self::{v},");
             }
             let _ = writeln!(rs, "        }}\n    }}\n}}\n");
@@ -1019,15 +1147,22 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(rs, "#[pymethods]");
         let _ = writeln!(rs, "impl {wrapper} {{");
 
-        let base = if target.is_enum { "(enum.Enum)" } else { "" };
-        let _ = writeln!(pyi, "\nclass {}{base}:", target.py_name);
-        if !target.docs.is_empty() {
-            let _ = writeln!(pyi, "    \"\"\"{}\"\"\"", target.docs.replace('\n', " ").trim());
+        // A PyO3 simple enum is a plain class whose variants are class
+        // attributes, not an `enum.Enum`: `isinstance(v, enum.Enum)` and
+        // `X["V"]` fail at runtime, so the stub does not claim them.
+        let _ = writeln!(pyi, "\nclass {}:", target.py_name);
+        if !target.docs.trim().is_empty() {
+            let doc = self.py_doc(&target.docs).replace('\n', " ");
+            let _ = writeln!(pyi, "    {}", py_docstring(doc.trim()));
         }
         if target.is_enum {
-            for (i, v) in enum_variants(self.krate, item).iter().enumerate() {
-                let _ = writeln!(pyi, "    {v} = {i}");
+            for (v, docs) in &variants {
+                let _ = writeln!(pyi, "    {}: ClassVar[{}]", sanitize_py_ident(v), target.py_name);
+                if let Some(doc) = self.py_summary(docs) {
+                    let _ = writeln!(pyi, "    {}", py_docstring(&doc));
+                }
             }
+            let _ = writeln!(pyi, "    def __int__(self) -> int: ...");
         }
 
         // ---- fields → constructor + properties ----
@@ -1035,7 +1170,13 @@ impl<'a> Emitter<'a> {
         let fields = if target.is_enum { Vec::new() } else { struct_fields(self.krate, item) };
         let mut ctor_args = Vec::new();
         let mut ctor_init = Vec::new();
-        let is_tuple = fields.iter().all(|(n, _)| n.chars().all(char::is_numeric));
+        let is_tuple = fields.iter().all(|(n, _, _)| n.chars().all(char::is_numeric));
+        // The Python names of the field properties, which no method may
+        // reuse: the method would silently replace the property.
+        let mut field_names = BTreeSet::new();
+        // What `__getnewargs__` hands back: each constructor argument, read
+        // the way its getter reads it.
+        let mut newargs = Vec::new();
 
         // A struct with private fields cannot be built from its public ones,
         // so no constructor is derived — callers go through its associated
@@ -1043,7 +1184,7 @@ impl<'a> Emitter<'a> {
         let has_private_fields = struct_has_stripped_fields(item);
         let mut all_fields_exposed = true;
 
-        for (fname, fty) in &fields {
+        for (fname, fty, fdocs) in &fields {
             let Some(mapped) = self.map_type(fty, target) else {
                 skips.push((
                     format!("{}.{fname}", target.py_name),
@@ -1065,11 +1206,19 @@ impl<'a> Emitter<'a> {
                 continue;
             };
             // Tuple-struct fields are positional in Rust but need a name in
-            // Python; a single-field newtype reads best as `.value`.
-            let py_field =
-                if is_tuple && fields.len() == 1 { "value".to_string() } else { fname.clone() };
+            // Python; a single-field newtype reads best as `.value`. A field
+            // named for a Python keyword gets the parameter rename.
+            let py_field = if is_tuple && fields.len() == 1 {
+                "value".to_string()
+            } else {
+                sanitize_py_ident(fname)
+            };
             let sig = mapped.rust_sig();
+            field_names.insert(py_field.clone());
 
+            for line in self.rust_doc(fdocs).lines() {
+                let _ = writeln!(rs, "    /// {line}");
+            }
             let _ = writeln!(rs, "    #[getter({py_field})]");
             let _ = writeln!(
                 rs,
@@ -1103,10 +1252,27 @@ impl<'a> Emitter<'a> {
                 }
                 ctor_args.push(format!("{py_field}: {sig}"));
                 ctor_init.push(format!("{fname}: {}", mapped.to_native(&py_field)));
+                newargs.push((sig.clone(), mapped.wrap_native(&access)));
             } else {
                 all_fields_exposed = false;
             }
-            let _ = writeln!(pyi, "    {py_field}: {}", mapped.py_type());
+            let summary = self.py_summary(fdocs);
+            if settable {
+                let _ = writeln!(pyi, "    {py_field}: {}", mapped.py_type());
+                if let Some(doc) = &summary {
+                    let _ = writeln!(pyi, "    {}", py_docstring(doc));
+                }
+            } else {
+                // No setter, so the stub must not claim the attribute is
+                // assignable.
+                let _ = writeln!(pyi, "    @property");
+                let _ = writeln!(
+                    pyi,
+                    "    def {py_field}(self) -> {}:{}",
+                    mapped.py_type(),
+                    stub_body(&self.py_doc(fdocs), "        ")
+                );
+            }
         }
 
         if has_private_fields || !all_fields_exposed {
@@ -1124,7 +1290,7 @@ impl<'a> Emitter<'a> {
         if !ctor_args.is_empty() {
             let ctor_fallible = fields
                 .iter()
-                .filter_map(|(_, t)| self.map_type(t, target))
+                .filter_map(|(_, t, _)| self.map_type(t, target))
                 .any(|m| m.needs_try());
             let _ = writeln!(rs, "    #[new]");
             let body = if is_tuple {
@@ -1154,10 +1320,13 @@ impl<'a> Emitter<'a> {
             }
             let stub_args: Vec<String> = fields
                 .iter()
-                .filter_map(|(n, t)| {
+                .filter_map(|(n, t, _)| {
                     let m = self.map_type(t, target)?;
-                    let name =
-                        if is_tuple && fields.len() == 1 { "value".into() } else { n.clone() };
+                    let name = if is_tuple && fields.len() == 1 {
+                        "value".into()
+                    } else {
+                        sanitize_py_ident(n)
+                    };
                     Some(format!("{name}: {}", m.py_param_type()))
                 })
                 .collect();
@@ -1168,6 +1337,20 @@ impl<'a> Emitter<'a> {
         for imp in impls.get(&target.id).into_iter().flatten() {
             let inner = &imp["inner"]["impl"];
             if impl_trait_name(inner).is_some() || !impl_applies(inner, target) {
+                continue;
+            }
+            // `impl<T: Float> Bounds<T>` applies only to the instantiations
+            // that meet its bounds, and nothing here checks them; binding it
+            // to `Bounds<i16>` would emit methods that type does not have.
+            if !target.generic_args.is_empty() && impl_is_bounded_blanket(inner) {
+                for f in impl_members(self.krate, inner, "function") {
+                    skips.push((
+                        format!("{}::{}", target.py_name, Crate::name(f).unwrap_or("?")),
+                        "in a blanket impl with trait bounds, which the generator cannot \
+                         check against this instantiation"
+                            .into(),
+                    ));
+                }
                 continue;
             }
             for c in impl_members(self.krate, inner, "assoc_const") {
@@ -1204,7 +1387,7 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(pyi, "    {cname}: {}", target.py_name);
             }
             for f in impl_members(self.krate, inner, "function") {
-                match self.emit_method(f, target, &expr_path, !ctor_args.is_empty()) {
+                match self.emit_method(f, target, &expr_path, !ctor_args.is_empty(), &field_names) {
                     Ok((code, stub)) => {
                         rs.push_str(&code);
                         pyi.push_str(&stub);
@@ -1252,6 +1435,37 @@ impl<'a> Emitter<'a> {
         if traits.contains("Copy") && !target.is_enum {
             let _ = writeln!(rs, "    fn __copy__(&self) -> Self {{ *self }}");
             let _ = writeln!(pyi, "    def __copy__(self) -> {}: ...", target.py_name);
+            // Without it `copy.deepcopy` falls back to pickling, which a
+            // native class with no state hook refuses.
+            let _ = writeln!(
+                rs,
+                "    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {{ *self }}"
+            );
+            let _ = writeln!(
+                pyi,
+                "    def __deepcopy__(self, memo: object) -> {}: ...",
+                target.py_name
+            );
+        }
+        // A class with a field-derived constructor pickles through it: the
+        // constructor arguments are the state.
+        if !ctor_args.is_empty() && !target.is_enum {
+            let items = newargs
+                .iter()
+                // Typed through a `let`, as the getter's return type types
+                // it: a `.collect()` has nothing else to infer from.
+                .map(|(sig, e)| {
+                    format!("pyo3::IntoPyObjectExt::into_bound_py_any({{ let v: {sig} = {e}; v }}, py)?")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                rs,
+                "    fn __getnewargs__<'py>(&self, py: Python<'py>) -> \
+                 PyResult<Bound<'py, pyo3::types::PyTuple>> {{ \
+                 pyo3::types::PyTuple::new(py, [{items}]) }}"
+            );
+            let _ = writeln!(pyi, "    def __getnewargs__(self) -> tuple[object, ...]: ...");
         }
 
         let _ = writeln!(rs, "}}\n");
@@ -1265,23 +1479,23 @@ impl<'a> Emitter<'a> {
         target: &Target,
         expr_path: &str,
         has_ctor: bool,
+        field_names: &BTreeSet<String>,
     ) -> Result<(String, String), String> {
         let name = Crate::name(f).ok_or("unnamed")?;
         let func = &f["inner"]["function"];
 
-        // Most generic methods need a policy-declared instantiation, but the
-        // `P: AsRef<Path>` shape is by far the most common one in this crate
-        // and has a single obvious Python form.
-        let mut locals: BTreeMap<String, Mapped> = BTreeMap::new();
-        for param in func["generics"]["params"].as_array().into_iter().flatten() {
-            let pname = param["name"].as_str().unwrap_or("");
-            if bound_is_as_ref_path(param) {
-                locals.insert(pname.to_string(), Mapped::Path);
-            } else {
-                return Err(format!(
-                    "generic parameter `{pname}` needs a policy-declared instantiation"
-                ));
-            }
+        let locals = generic_locals(func)?;
+        // A Rust method may be named for a Python keyword (`from`); the
+        // Python-facing name gets the same rename as a parameter.
+        let py_name = sanitize_py_ident(name);
+        if field_names.contains(&py_name)
+            || ["get_", "set_"].iter().any(|prefix| {
+                py_name.strip_prefix(prefix).is_some_and(|field| field_names.contains(field))
+            })
+        {
+            return Err(format!(
+                "method name collides with a field property of the class (`{py_name}`)"
+            ));
         }
 
         let sig = &func["sig"];
@@ -1328,13 +1542,14 @@ impl<'a> Emitter<'a> {
         };
         let out = &out_owned;
 
-        let mapped_out = if out.is_null() {
-            None
+        let (mapped_out, clone_out) = if out.is_null() {
+            (None, false)
         } else {
-            Some(
-                self.map_type_in(out, target, &locals)
-                    .ok_or("return type has no Python mapping")?,
-            )
+            let mapped = self
+                .map_type_in(out, target, &locals)
+                .ok_or("return type has no Python mapping")?;
+            let (mapped, clone) = self.returnable(mapped)?;
+            (Some(mapped), clone)
         };
         let (ret_sig, ret_py) = match &mapped_out {
             None => ("()".to_string(), "None".to_string()),
@@ -1356,13 +1571,15 @@ impl<'a> Emitter<'a> {
                 format!("{inner_call}.map_err(|e| {exc}::new_err(e.to_string()))?")
             }
         };
+        let call_expr = if clone_out { format!("{call_expr}.clone()") } else { call_expr };
         let body = match &mapped_out {
             None => call_expr,
             Some(m) => m.wrap_native(&call_expr),
         };
 
+        let docs = Crate::docs(f).unwrap_or("");
         let mut rs = String::new();
-        for line in Crate::docs(f).unwrap_or("").lines() {
+        for line in self.rust_doc(docs).lines() {
             let _ = writeln!(rs, "    /// {line}");
         }
         // `&mut self` in Rust must stay `&mut self` here, or the generated
@@ -1397,10 +1614,10 @@ impl<'a> Emitter<'a> {
         if fallible {
             let _ = writeln!(
                 rs,
-                "    fn {name}({arglist}) -> PyResult<{ret_sig}> {{ Ok({body}) }}"
+                "    fn {py_name}({arglist}) -> PyResult<{ret_sig}> {{ Ok({body}) }}"
             );
         } else {
-            let _ = writeln!(rs, "    fn {name}({arglist}) -> {ret_sig} {{ {body} }}");
+            let _ = writeln!(rs, "    fn {py_name}({arglist}) -> {ret_sig} {{ {body} }}");
         }
 
         let stub_self = match (takes_self, stub_args.is_empty()) {
@@ -1409,7 +1626,10 @@ impl<'a> Emitter<'a> {
             (false, _) => stub_args.join(", "),
         };
         let decorator = if takes_self { "" } else { "    @staticmethod\n" };
-        let pyi = format!("{decorator}    def {name}({stub_self}) -> {ret_py}: ...\n");
+        let pyi = format!(
+            "{decorator}    def {py_name}({stub_self}) -> {ret_py}:{}\n",
+            stub_body(&self.py_doc(docs), "        ")
+        );
         Ok((rs, pyi))
     }
 
@@ -1523,10 +1743,12 @@ impl<'a> Emitter<'a> {
                     );
                     let _ = writeln!(rs, "        }}");
                 }
+                // `NotImplemented` rather than a `TypeError`, so Python goes
+                // on to try the other operand's reflected method, as it does
+                // for a single-impl dunder whose argument fails to extract.
                 let _ = writeln!(
                     rs,
-                    "        Err(pyo3::exceptions::PyTypeError::new_err(\
-                     \"unsupported operand type for {dunder}\"))"
+                    "        Ok(rhs.py().NotImplemented().into_bound(rhs.py()))"
                 );
                 let _ = writeln!(rs, "    }}");
                 let union = variants
@@ -1558,14 +1780,20 @@ impl<'a> Emitter<'a> {
             "Generated by `blam-tags-bindgen`. Do not edit by hand — \
              regenerate with `cargo run -p blam-tags-bindgen`.\n"
         );
-        let _ = writeln!(out, "## Generated classes ({})\n", targets.len());
-        for t in targets {
+        let (manual, generated): (Vec<&Target>, Vec<&Target>) =
+            targets.iter().copied().partition(|t| t.is_manual);
+        let _ = writeln!(out, "## Generated classes ({})\n", generated.len());
+        for t in &generated {
             let alias = if t.aliases.is_empty() {
                 String::new()
             } else {
                 format!(" (aliases: {})", t.aliases.join(", "))
             };
             let _ = writeln!(out, "- `{}` ← `{}`{alias}", t.py_name, t.concrete_path());
+        }
+        let _ = writeln!(out, "\n## Hand-written classes ({})\n", manual.len());
+        for t in &manual {
+            let _ = writeln!(out, "- `{}` ← `{}` (`{}` in `src/manual/`)", t.py_name, t.concrete_path(), t.wrapper);
         }
         let _ = writeln!(out, "\n## Not generated ({})\n", self.skipped.len());
         let mut sk = self.skipped.clone();
@@ -1604,7 +1832,13 @@ fn trait_set<'a>(
 /// neither. Without this filter every instantiation inherits every impl and
 /// the generated code fails to compile — or worse, compiles against the
 /// wrong one. A blanket `impl<T> Bounds<T>`, which is what the derives
-/// produce, applies to all instantiations.
+/// produce, is taken to apply to all instantiations *whatever its bounds*:
+/// a derive's `T: Clone` is met by every instantiation the policy declares,
+/// and trait impls are kept on that assumption. An inherent blanket impl
+/// with bounds is excluded separately (see [`impl_is_bounded_blanket`]).
+///
+/// Only type arguments count: a lifetime-only type has none, and its impls
+/// (`impl<'a> Foo<'a>`) apply to it as a whole.
 fn impl_applies(imp_inner: &Value, target: &Target) -> bool {
     let args = imp_inner
         .get("for")
@@ -1614,6 +1848,7 @@ fn impl_applies(imp_inner: &Value, target: &Target) -> bool {
         .and_then(|a| a.get("args"))
         .and_then(Value::as_array);
     let Some(args) = args else { return true };
+    let args: Vec<&Value> = args.iter().filter(|arg| arg.get("type").is_some()).collect();
     if args.is_empty() {
         return true;
     }
@@ -1633,6 +1868,105 @@ fn impl_applies(imp_inner: &Value, target: &Target) -> bool {
     })
 }
 
+/// `true` if an impl is generic over its type's parameter (`impl<T>
+/// Bounds<T>`) and constrains it, through a bound on the parameter or a
+/// `where` clause. Whether a given instantiation meets those constraints is
+/// not something the generator can tell.
+fn impl_is_bounded_blanket(imp_inner: &Value) -> bool {
+    let generics = &imp_inner["generics"];
+    let bounded_param = generics["params"].as_array().into_iter().flatten().any(|p| {
+        p["kind"]["type"]["bounds"].as_array().is_some_and(|b| !b.is_empty())
+    });
+    let has_where = generics["where_predicates"].as_array().is_some_and(|w| !w.is_empty());
+    let over_param = imp_inner["for"]["resolved_path"]["args"]["angle_bracketed"]["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|a| a["type"].get("generic").is_some());
+    over_param && (bounded_param || has_where)
+}
+
+/// A function's own generic parameters, resolved for Python.
+///
+/// Most need a policy-declared instantiation, but `P: AsRef<Path>` is by far
+/// the most common shape in this crate and has a single obvious Python form.
+/// Lifetime parameters (`fn x<'a>(&'a self) -> &'a str`) need nothing.
+fn generic_locals(func: &Value) -> Result<BTreeMap<String, Mapped>, String> {
+    let mut locals = BTreeMap::new();
+    for param in func["generics"]["params"].as_array().into_iter().flatten() {
+        if param["kind"].get("lifetime").is_some() {
+            continue;
+        }
+        let pname = param["name"].as_str().unwrap_or("");
+        if bound_is_as_ref_path(param) {
+            locals.insert(pname.to_string(), Mapped::Path);
+        } else {
+            return Err(format!("generic parameter `{pname}` needs a policy-declared instantiation"));
+        }
+    }
+    Ok(locals)
+}
+
+/// `text` with intra-doc link brackets removed: ``[`x`]`` becomes `` `x` ``.
+/// A link with an explicit target (`[`x`](…)`, `[`x`][…]`) is left alone.
+fn strip_intra_doc_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("[`") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after[1..].find("`]") {
+            Some(close) => {
+                let span = &after[..close + 2];
+                let next = after[close + 3..].chars().next();
+                if matches!(next, Some('(' | '[')) {
+                    out.push('[');
+                    out.push_str(span);
+                    out.push(']');
+                } else {
+                    out.push_str(span);
+                }
+                rest = &after[close + 3..];
+            }
+            None => {
+                out.push_str(&rest[open..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The first paragraph of a doc, on one line; `None` when it is empty.
+fn doc_summary(docs: &str) -> Option<String> {
+    let first = docs.trim().split("\n\n").next()?;
+    let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then_some(line)
+}
+
+/// `text` as a Python triple-quoted string literal. A backslash (as in a tag
+/// path, `objects\characters`) would otherwise start an escape, and a `"""`
+/// or a closing `"` would end the literal early.
+fn py_docstring(text: &str) -> String {
+    let mut escaped = text.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"");
+    if escaped.ends_with('"') {
+        escaped.pop();
+        escaped.push_str("\\\"");
+    }
+    format!("\"\"\"{escaped}\"\"\"")
+}
+
+/// A stub `def`'s body after its `:`: ` ...` with no doc, or the summary of
+/// `docs` (already through `Emitter::py_doc`) as a docstring on the next line
+/// at `indent`.
+fn stub_body(docs: &str, indent: &str) -> String {
+    match doc_summary(docs) {
+        None => " ...".to_string(),
+        Some(summary) => format!("\n{indent}{}", py_docstring(&summary)),
+    }
+}
+
 /// `true` if the item declares type parameters.
 fn type_is_generic(item: &Value) -> bool {
     let kind = Crate::kind(item).unwrap_or("");
@@ -1646,8 +1980,8 @@ fn type_is_generic(item: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// A struct's public fields as `(name, type)` pairs.
-fn struct_fields(krate: &Crate, item: &Value) -> Vec<(String, Value)> {
+/// A struct's public fields as `(name, type, docs)`.
+fn struct_fields(krate: &Crate, item: &Value) -> Vec<(String, Value, String)> {
     let Some(kind) = item["inner"]["struct"]["kind"].as_object() else {
         return Vec::new();
     };
@@ -1675,9 +2009,38 @@ fn struct_fields(krate: &Crate, item: &Value) -> Vec<(String, Value)> {
             } else {
                 Crate::name(f)?.to_string()
             };
-            Some((name, f["inner"]["struct_field"].clone()))
+            let docs = Crate::docs(f).unwrap_or("").to_string();
+            Some((name, f["inner"]["struct_field"].clone(), docs))
         })
         .collect()
+}
+
+/// A resolved path's type arguments as the policy spells a monomorphization's
+/// (`Bounds<f32>` → `["f32"]`): a primitive by name, a path by its last
+/// segment. Empty when any argument is something else.
+fn type_arg_names(rp: &Value) -> Vec<String> {
+    let Some(args) = rp
+        .get("args")
+        .and_then(|a| a.get("angle_bracketed"))
+        .and_then(|a| a.get("args"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let names: Option<Vec<String>> = args
+        .iter()
+        .filter_map(|a| a.get("type"))
+        .map(|t| {
+            t.get("primitive").and_then(Value::as_str).map(str::to_string).or_else(|| {
+                t.get("resolved_path")
+                    .and_then(|r| r.get("path"))
+                    .and_then(Value::as_str)
+                    .and_then(|p| p.rsplit("::").next())
+                    .map(str::to_string)
+            })
+        })
+        .collect();
+    names.unwrap_or_default()
 }
 
 /// The first concrete type argument of a resolved path (`Vec<T>` → `T`).
@@ -1736,7 +2099,7 @@ fn header(rs: &mut String, pyi: &mut String, module: &str) {
         pyi,
         "# @generated by blam-tags-bindgen. DO NOT EDIT.\n\
          # Python type stubs for `{module}`.\n\
-         \nimport enum\nimport os\n"
+         \nimport os\nfrom typing import ClassVar\n"
     );
 }
 
@@ -1772,14 +2135,17 @@ fn enum_is_fieldless(krate: &Crate, item: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// An enum's variant names, in declaration order.
-fn enum_variants(krate: &Crate, item: &Value) -> Vec<String> {
+/// An enum's variants as `(name, docs)`, in declaration order.
+fn enum_variants(krate: &Crate, item: &Value) -> Vec<(String, String)> {
     item["inner"]["enum"]["variants"]
         .as_array()
         .map(|vs| {
             vs.iter()
                 .filter_map(|vid| krate.item(&rdoc::id_key(vid)?))
-                .filter_map(|v| Crate::name(v).map(str::to_string))
+                .filter_map(|v| {
+                    let name = Crate::name(v)?.to_string();
+                    Some((name, Crate::docs(v).unwrap_or("").to_string()))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -1865,5 +2231,47 @@ mod tests {
         assert_eq!(nested.wrappers(), ["PyTagFile", "PyTagFile"]);
         let mirror = Mapped::EnumWrapper { wrapper: "PyGame".to_owned(), rust_path: "Game".to_owned() };
         assert!(Mapped::Opt(Box::new(mirror)).wrappers().is_empty());
+    }
+
+    /// Link brackets go, the code span stays, and an explicit link target is
+    /// left alone.
+    #[test]
+    fn intra_doc_links_lose_their_brackets() {
+        assert_eq!(strip_intra_doc_links("see [`Self::reset`] and [`read_u16`]."), "see `Self::reset` and `read_u16`.");
+        assert_eq!(strip_intra_doc_links("[`x`](https://e.com) [`y`][z]"), "[`x`](https://e.com) [`y`][z]");
+        assert_eq!(strip_intra_doc_links("an [`unclosed"), "an [`unclosed");
+        assert_eq!(strip_intra_doc_links("plain [text]"), "plain [text]");
+    }
+
+    /// A backslash, a `"""` or a closing quote would break the literal.
+    #[test]
+    fn docstrings_are_escaped() {
+        assert_eq!(py_docstring(r"objects\characters"), r#""""objects\\characters""""#);
+        assert_eq!(py_docstring(r#"a """ b"#), r#""""a \"\"\" b""""#);
+        assert_eq!(py_docstring(r#"say "hi""#), r#""""say "hi\"""""#);
+    }
+
+    /// `Option<&str>`, an `Option` of a fallible conversion and `&[&str]`
+    /// each need their own conversion, or the generated call does not compile.
+    #[test]
+    fn borrowed_and_fallible_parameters_convert() {
+        let opt_str = Mapped::Opt(Box::new(Mapped::Str(StrKind::Borrowed)));
+        assert_eq!(opt_str.to_native("a"), "a.as_deref()");
+        let array = Mapped::Seq(Box::new(Mapped::Prim("f32".to_owned())), Some(3));
+        let opt_array = Mapped::Opt(Box::new(array));
+        assert_eq!(
+            opt_array.to_native("a"),
+            "a.map(|v| -> PyResult<_> { Ok(__seq_to_array::<_, 3>(v)?) }).transpose()?"
+        );
+        let strs = Mapped::Ref(Box::new(Mapped::Seq(Box::new(Mapped::Str(StrKind::Borrowed)), None)));
+        assert_eq!(strs.to_native("a"), "&a.iter().map(String::as_str).collect::<Vec<_>>()");
+    }
+
+    /// A Python keyword gets a trailing underscore; anything else is kept.
+    #[test]
+    fn python_keywords_are_renamed() {
+        assert_eq!(sanitize_py_ident("from"), "from_");
+        assert_eq!(sanitize_py_ident("None"), "None_");
+        assert_eq!(sanitize_py_ident("value"), "value");
     }
 }

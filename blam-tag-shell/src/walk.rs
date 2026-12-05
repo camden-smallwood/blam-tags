@@ -120,22 +120,48 @@ fn walk_struct<V: FieldVisitor>(
     depth: usize,
     visitor: &mut V,
 ) {
-    // Two loops rather than one over a collected Vec: `find` walks whole
-    // corpora, and this runs once per struct and block element.
+    // Two loops rather than one over a collected Vec of fields: `find` walks
+    // whole corpora, and this runs once per struct and block element. The
+    // names are collected, though: a name two fields share (Halo 2's weapon
+    // barrels repeat several) would give both the same path, so those fields
+    // get a positional `#ordinal` that the path resolver reads back.
     if visitor.include_padding() {
+        let repeated = RepeatedNames::of(s.fields_all());
         for field in s.fields_all() {
-            walk_field(field, path, depth, visitor);
+            walk_field(field, repeated.contains(field.name()), path, depth, visitor);
         }
     } else {
+        let repeated = RepeatedNames::of(s.fields());
         for field in s.fields() {
-            walk_field(field, path, depth, visitor);
+            walk_field(field, repeated.contains(field.name()), path, depth, visitor);
         }
     }
 }
 
-fn walk_field<V: FieldVisitor>(field: TagField<'_>, path: &mut String, depth: usize, visitor: &mut V) {
+/// The non-empty field names that occur more than once in one struct.
+struct RepeatedNames<'a>(Vec<&'a str>);
+
+impl<'a> RepeatedNames<'a> {
+    fn of(fields: impl Iterator<Item = TagField<'a>>) -> Self {
+        let mut names: Vec<&'a str> = fields.map(|field| field.name()).filter(|name| !name.is_empty()).collect();
+        names.sort_unstable();
+        let mut repeated: Vec<&'a str> = names.windows(2).filter(|pair| pair[0] == pair[1]).map(|pair| pair[0]).collect();
+        repeated.dedup();
+        Self(repeated)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        !self.0.is_empty() && self.0.binary_search(&name).is_ok()
+    }
+}
+
+fn walk_field<V: FieldVisitor>(field: TagField<'_>, repeated: bool, path: &mut String, depth: usize, visitor: &mut V) {
     let saved = path.len();
     append_segment(path, field.name());
+    if repeated {
+        use std::fmt::Write;
+        let _ = write!(path, "#{}", field.ordinal());
+    }
 
     if let Some(nested) = field.as_struct() {
         if matches!(visitor.enter_struct(path, depth, field), VisitControl::Descend) {

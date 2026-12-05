@@ -60,14 +60,14 @@ reason = "TagReadError surfaces as a generated Python exception, not a class"
 [module.fields]
 strategy = "auto"
 
-# 57 variants, none of them fieldless. It is also unreachable on its own — the
-# only way to obtain one is `api::TagField::value`, and the only way to
-# consume one is `TagFieldMut::set`, both of which need the lifetime-based
-# facade. Binding it before that facade exists would mean guessing at the
-# Python shape with nothing to test it against, so it waits.
+# 57 variants, none of them fieldless. It is never a Python class: the
+# hand-written `TagField.value` and `TagField.set` (manual/value.rs) turn it
+# into and out of native Python values. Skipped rather than `manual`, since a
+# `manual` type promises a `Py` wrapper in manual/ and the generated code
+# checks that one exists.
 [types.TagFieldData]
-strategy = "manual"
-reason = "57 data-carrying variants; shape depends on the api facade, bound with it"
+strategy = "skip"
+reason = "57 data-carrying variants; crosses as native Python values through the hand-written TagField.value / TagField.set, not as a class"
 
 # The `io` module is primitive read/write helpers — Python has `struct` — but
 # `Endian` is a fieldless enum that several `from_bytes`/`to_bytes` methods
