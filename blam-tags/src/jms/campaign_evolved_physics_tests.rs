@@ -200,14 +200,14 @@ fn a_gen3_physics_sphere_exports_its_radius_and_its_centre() {
     assert_eq!(spheres.len(), 1);
     let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
     assert!(
-        near(spheres[0].radius, 1.64 * super::SCALE),
+        near(spheres[0].radius, 1.64 * crate::geometry::SCALE),
         "sphere radius read as {}, not the {} in `sphere shape/radius`",
         spheres[0].radius,
-        1.64 * super::SCALE,
+        1.64 * crate::geometry::SCALE,
     );
     assert!(
-        near(spheres[0].translation.x, 0.5 * super::SCALE)
-            && near(spheres[0].translation.y, 0.25 * super::SCALE),
+        near(spheres[0].translation.x, 0.5 * crate::geometry::SCALE)
+            && near(spheres[0].translation.y, 0.25 * crate::geometry::SCALE),
         "sphere centre read as {:?}, not the {} in `translate shape/translation`",
         spheres[0].translation,
         "0.5, 0.25",

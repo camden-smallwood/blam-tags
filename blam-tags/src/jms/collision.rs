@@ -4,9 +4,10 @@ use crate::file::TagFile;
 use crate::geometry::{walk_surface_ring, SCALE};
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
+use super::render::material_slot;
 use super::{
-    material_slot, overlay_skeleton, read_nodes, read_phmo_nodes, read_point_or_vec, JmsError,
-    JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex,
+    overlay_skeleton, read_nodes, read_phmo_nodes, read_point_or_vec, JmsError, JmsFile,
+    JmsMaterial, JmsNode, JmsTriangle, JmsVertex,
 };
 
 /// The region a Halo CE JMS names when the tag gives it none to name: a

@@ -1,7 +1,7 @@
 use super::physics::four_vector_run;
 use super::ue::section_indices;
 use super::markers::marker_display_name;
-use super::material_slot;
+use super::render::material_slot;
 use super::{overlay_skeleton, JmsFile, JmsNode};
 use crate::math::{RealPoint3d, RealQuaternion};
 
@@ -27,7 +27,7 @@ fn a_gen3_raw_vertex_keeps_its_colour() {
     let raw = root.field_path("render geometry/per mesh temporary").unwrap().as_block().unwrap();
     let mesh = raw.element(0).unwrap();
     let vertex = mesh.field("raw vertices").unwrap().as_block().unwrap().element(0).unwrap();
-    let jms = super::read_vertex(&vertex, &crate::geometry::CompressionBounds::identity());
+    let jms = super::render::read_vertex(&vertex, &crate::geometry::CompressionBounds::identity());
     assert_eq!(jms.color, Some(color));
 }
 
@@ -51,7 +51,7 @@ fn a_marker_exports_its_scale_as_a_radius_and_keeps_a_high_node() {
         marker.field_mut("node index").unwrap().set(TagFieldData::CharInteger(-1)).unwrap();
     }
     let markers = super::read_markers(&tag.root()).unwrap();
-    assert!((markers[0].radius - 1.0 * super::SCALE).abs() < 1e-4, "{}", markers[0].radius);
+    assert!((markers[0].radius - 1.0 * crate::geometry::SCALE).abs() < 1e-4, "{}", markers[0].radius);
     assert_eq!(markers[0].node_index, 255);
 }
 
@@ -90,7 +90,7 @@ fn a_shared_mesh_keeps_the_first_cells_label_and_leaves_no_orphan_material() {
             perm.field_mut("mesh count").unwrap().set(TagFieldData::ShortInteger(1)).unwrap();
         }
     }
-    let (materials, parts, order) = super::build_materials(&tag.root()).unwrap();
+    let (materials, parts, order) = super::render::build_materials(&tag.root()).unwrap();
     assert_eq!(order, vec![0]);
     let labels: Vec<&str> = materials.iter().map(|m| m.material_name.as_str()).collect();
     assert_eq!(materials.len(), 1, "{labels:?}");
@@ -170,7 +170,7 @@ fn halo_ce_collision_triangles_name_a_region_the_file_lists() {
 
     let sbsp = crate::file::TagFile::new(crate::test_kits::definition("haloce_mcc/scenario_structure_bsp.json")).unwrap();
     let collision = JmsFile::from_scenario_structure_bsp_ce_collision(&sbsp).unwrap();
-    assert_eq!(collision.regions, [super::CE_UNNAMED_REGION]);
+    assert_eq!(collision.regions, [super::collision::CE_UNNAMED_REGION]);
 }
 
 /// A kit's tags folder from the environment variable `var` (a kit root,
