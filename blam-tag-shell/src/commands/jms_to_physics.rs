@@ -35,7 +35,7 @@ pub fn run(
     overwrite: bool,
 ) -> Result<()> {
     let game = ctx.require_game("jms-to-physics")?;
-    let schema = PathBuf::from("definitions").join(game).join("physics_model.json");
+    let schema = crate::context::CliContext::definitions_path(game, "physics_model.json");
     if !schema.exists() {
         return Err(anyhow!(
             "schema not found: {} (run from the workspace root, or check `definitions/{}/`)",

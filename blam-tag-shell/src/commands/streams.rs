@@ -14,7 +14,7 @@ use anyhow::{anyhow, Result};
 use crate::context::CliContext;
 
 fn schema_path(game: &str, stem: &str) -> PathBuf {
-    PathBuf::from("definitions").join(game).join(format!("{stem}.json"))
+    crate::context::CliContext::definitions_path(game, &format!("{stem}.json"))
 }
 
 fn require_schema(game: &str, stem: &str, kind: &str) -> Result<PathBuf> {
