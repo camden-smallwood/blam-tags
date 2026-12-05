@@ -655,6 +655,10 @@ impl PyTagField {
 
     /// The field's value as a native Python object, or `None` for structural
     /// fields (blocks, arrays, structs) that hold no scalar value.
+    ///
+    /// A new object on every read: changing a math value in place
+    /// (`f.value.x = 1.0`) changes only that copy, never the tag. Pass the
+    /// changed value to `set` to write it.
     #[getter]
     fn value(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let file = self.tag.borrow(py);

@@ -221,6 +221,22 @@ node = tag.root().field_path("some/translation")   # a real point 3d field
 node.set(bt.RealPoint3d(1.0, 2.0, 3.0))
 ```
 
+Every read hands out a **copy**. `.value` builds a new object each time, and
+so does a math class's own field read (`m.forward` on a `RealMatrix4x3`).
+Changing that copy in place succeeds and changes nothing else: neither the
+tag nor the object it was read from. Change the copy, then write it back:
+
+```python
+p = node.value
+p.x = 5.0          # changes p only
+node.set(p)        # now the tag has it
+
+m = bt.RealMatrix4x3(...)
+fwd = m.forward
+fwd.i = 1.0        # changes fwd only
+m.forward = fwd    # now m has it
+```
+
 ---
 
 ## Enums
