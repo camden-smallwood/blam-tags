@@ -2374,21 +2374,9 @@ fn write_regions(
     report: &mut CollisionReport,
 ) -> R<()> {
     // region -> permutation -> the BSPs under it
-    type Permutations = Vec<(String, Vec<usize>)>;
-    let mut regions: Vec<(String, Permutations)> = Vec::new();
-    for (i, ((region, perm), _)) in built.iter().enumerate() {
-        let r = match regions.iter_mut().find(|(n, _)| n == region) {
-            Some(r) => r,
-            None => {
-                regions.push((region.clone(), Vec::new()));
-                regions.last_mut().expect("just pushed")
-            }
-        };
-        match r.1.iter_mut().find(|(n, _)| n == perm) {
-            Some((_, list)) => list.push(i),
-            None => r.1.push((perm.clone(), vec![i])),
-        }
-    }
+    let regions = crate::tag_writer::group_by_region_permutation(
+        built.iter().enumerate().map(|(i, ((region, perm), _))| (region.clone(), perm.clone(), i)),
+    );
     if regions.len() > crate::tag_writer::MAX_REGIONS {
         return Err(CollisionError::TooManyRegions(regions.len()));
     }

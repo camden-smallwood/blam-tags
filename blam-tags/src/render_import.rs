@@ -893,14 +893,20 @@ fn local_transform(jms: &JmsFile, i: usize, scale: f32) -> (RealPoint3d, crate::
 type RegionTable = Vec<(String, Vec<(String, usize)>)>;
 
 fn region_table(meshes: &[Mesh]) -> RegionTable {
-    let mut regions: RegionTable = Vec::new();
-    for (mi, m) in meshes.iter().enumerate() {
-        match regions.iter_mut().find(|(n, _)| *n == m.region) {
-            Some((_, perms)) => perms.push((m.permutation.clone(), mi)),
-            None => regions.push((m.region.clone(), vec![(m.permutation.clone(), mi)])),
-        }
-    }
-    regions
+    // A permutation has one mesh ([`one_section_per_permutation`]), so each
+    // permutation's list is one long.
+    crate::tag_writer::group_by_region_permutation(
+        meshes.iter().enumerate().map(|(mi, m)| (m.region.clone(), m.permutation.clone(), mi)),
+    )
+    .into_iter()
+    .map(|(region, permutations)| {
+        let permutations = permutations
+            .into_iter()
+            .flat_map(|(name, list)| list.into_iter().map(move |mi| (name.clone(), mi)))
+            .collect();
+        (region, permutations)
+    })
+    .collect()
 }
 
 /// A marker's `(permutation region)` scope as the region and permutation

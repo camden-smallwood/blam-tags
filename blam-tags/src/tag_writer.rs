@@ -108,6 +108,30 @@ pub(crate) fn string_id(value: &str) -> TagFieldData {
     TagFieldData::StringId(StringIdData { string: value.to_owned() })
 }
 
+/// Items grouped by region and then permutation, each list in first-use
+/// order: the order the importers write `regions` and their `permutations`
+/// in, so a position here is the index the tag gives it.
+pub(crate) fn group_by_region_permutation<T>(
+    items: impl IntoIterator<Item = (String, String, T)>,
+) -> Vec<(String, Vec<(String, Vec<T>)>)> {
+    let mut regions: Vec<(String, Vec<(String, Vec<T>)>)> = Vec::new();
+    for (region, permutation, item) in items {
+        let at = match regions.iter().position(|(name, _)| *name == region) {
+            Some(at) => at,
+            None => {
+                regions.push((region, Vec::new()));
+                regions.len() - 1
+            }
+        };
+        let permutations = &mut regions[at].1;
+        match permutations.iter_mut().find(|(name, _)| *name == permutation) {
+            Some((_, list)) => list.push(item),
+            None => permutations.push((permutation, vec![item])),
+        }
+    }
+    regions
+}
+
 /// Whether [`node_links`] links a node graph's roots to each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootLinks {
@@ -173,7 +197,7 @@ pub(crate) fn set_model_node_links(
 
 #[cfg(test)]
 mod tests {
-    use super::{node_links, try_set_flags, try_set_option, RootLinks};
+    use super::{group_by_region_permutation, node_links, try_set_flags, try_set_option, RootLinks};
     use crate::fields::TagFieldData;
 
     /// Enum options and flag bits are written by name, and a name the
@@ -217,6 +241,26 @@ mod tests {
         let (first_child, sibling) = node_links(&[-1, 4, 0, 3, 0], RootLinks::Unlinked);
         assert_eq!(first_child, vec![2, -1, -1, -1, -1]);
         assert_eq!(sibling, vec![-1, -1, 4, -1, -1]);
+    }
+
+    /// Regions and permutations come out in first-use order, each item under
+    /// the pair it names.
+    #[test]
+    fn items_group_by_region_then_permutation_in_first_use_order() {
+        let s = |x: &str| x.to_owned();
+        let grouped = group_by_region_permutation([
+            (s("body"), s("base"), 0),
+            (s("head"), s("base"), 1),
+            (s("body"), s("damaged"), 2),
+            (s("body"), s("base"), 3),
+        ]);
+        assert_eq!(
+            grouped,
+            vec![
+                (s("body"), vec![(s("base"), vec![0, 3]), (s("damaged"), vec![2])]),
+                (s("head"), vec![(s("base"), vec![1])]),
+            ]
+        );
     }
 
     /// Chained roots link lowest first, as the CE 8197 writer always has;
