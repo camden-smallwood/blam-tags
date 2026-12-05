@@ -675,19 +675,7 @@ fn write_structure_collision(
 
 
     let mut root = tag.root_mut();
-    with_block(&mut root, "resource interface/raw_resources", |raw| {
-        let ri = if !raw.is_empty() { 0 } else { raw.add_element() };
-        let mut res = raw.element_mut(ri).ok_or_else(|| {
-            SbspError::MissingField("resource interface/raw_resources element".into())
-        })?;
-        // `raw_items` is a struct, not a block — the resource holds one
-        // set of items, not a list of them.
-        let mut items_f = res
-            .field_mut("raw_items")
-            .ok_or_else(|| SbspError::MissingField("raw_items".into()))?;
-        let mut item = items_f
-            .as_struct_mut()
-            .ok_or_else(|| SbspError::MissingField("raw_items (not a struct)".into()))?;
+    with_raw_items(&mut root, |item| {
         let mut cf = item
             .field_mut("collision bsp")
             .ok_or_else(|| SbspError::MissingField("collision bsp".into()))?;
@@ -1168,19 +1156,8 @@ fn write_instanced_geometry(
     let mut over_definition_limit = None;
 
     let mut root = tag.root_mut();
-    with_block(&mut root, "resource interface/raw_resources", |raw| {
-        let ri = if !raw.is_empty() { 0 } else { raw.add_element() };
-        let mut res = raw.element_mut(ri).ok_or_else(|| {
-            SbspError::MissingField("resource interface/raw_resources element".into())
-        })?;
-        let mut items_f = res
-            .field_mut("raw_items")
-            .ok_or_else(|| SbspError::MissingField("raw_items".into()))?;
-        // A struct, not a block: the resource holds one set of items.
-        let mut item = items_f
-            .as_struct_mut()
-            .ok_or_else(|| SbspError::MissingField("raw_items (not a struct)".into()))?;
-        with_block(&mut item, "instanced geometries definitions", |defs| {
+    with_raw_items(&mut root, |item| {
+        with_block(item, "instanced geometries definitions", |defs| {
             let limit = defs.definition().max_count() as usize;
             if definitions.len() > limit {
                 over_definition_limit = Some(limit);
@@ -2063,6 +2040,29 @@ fn with_block<T>(
     crate::tag_writer::with_block(root, path, f)
 }
 
+/// Run `f` on the structure's `raw_items`, in the first
+/// `resource interface/raw_resources` element (added when there is none).
+/// `raw_items` is a struct, not a block: the resource holds one set of
+/// items, not a list of them.
+fn with_raw_items<T>(
+    root: &mut crate::TagStructMut<'_>,
+    f: impl FnOnce(&mut crate::TagStructMut<'_>) -> R<T>,
+) -> R<T> {
+    with_block(root, "resource interface/raw_resources", |raw| {
+        let ri = if !raw.is_empty() { 0 } else { raw.add_element() };
+        let mut res = raw.element_mut(ri).ok_or_else(|| {
+            SbspError::MissingField("resource interface/raw_resources element".into())
+        })?;
+        let mut items_f = res
+            .field_mut("raw_items")
+            .ok_or_else(|| SbspError::MissingField("raw_items".into()))?;
+        let mut item = items_f
+            .as_struct_mut()
+            .ok_or_else(|| SbspError::MissingField("raw_items (not a struct)".into()))?;
+        f(&mut item)
+    })
+}
+
 fn write_materials(tag: &mut TagFile, ass: &AssFile, report: &mut SbspReport) -> R<()> {
     let mut root = tag.root_mut();
     with_block(&mut root, "materials", |block| {
@@ -2402,10 +2402,10 @@ fn write_render_geometry(
         // gets a nonsense index and silently reassembles the mesh out of
         // the wrong vertices. Refuse rather than emit something whose
         // correctness depends on how the reader widens a word.
-        if verts.len() > 32_767 {
+        if verts.len() > MAX_VERTICES_PER_MESH {
             return Err(SbspError::TooManyVertices { object, vertices: verts.len() });
         }
-        if indices.len() > 65_535 {
+        if indices.len() > MAX_INDICES_PER_MESH {
             return Err(SbspError::TooManyIndices { object, indices: indices.len() });
         }
 

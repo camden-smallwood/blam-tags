@@ -492,11 +492,11 @@ pub fn sh_transfer(
 /// floats repeats the first to within a fraction of a percent, which is
 /// three nearly-equal colour channels rather than four coefficients of
 /// one.
-pub fn sh_pca_data(per_vertex: &[Vec<f32>]) -> Vec<u8> {
+pub fn sh_pca_data<V: AsRef<[f32]>>(per_vertex: &[V]) -> Vec<u8> {
     let mut out = Vec::new();
     for v in per_vertex {
         for _ in 0..3 {
-            for c in v {
+            for c in v.as_ref() {
                 out.extend_from_slice(&c.to_le_bytes());
             }
         }

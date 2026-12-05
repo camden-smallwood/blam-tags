@@ -115,6 +115,11 @@ pub struct RenderOptions {
     /// JMS units to world units, for vertices, nodes and markers alike.
     pub scale: f32,
     /// Weld tolerances. See [`crate::weld`].
+    ///
+    /// `coarse_position` is not read: tool scales the coarse tolerance with
+    /// the model's bounding box, so the importer always replaces it with
+    /// [`crate::weld::coarse_position_tolerance`] of the geometry's extent.
+    /// The other tolerances are used as given.
     pub weld: WeldTolerances,
     /// Refuse a mesh above this many welded vertices. Defaults to
     /// [`MAX_VERTICES_PER_MESH`], the 65,535 the format can index.
@@ -630,11 +635,10 @@ pub fn render_model_from_jms(
     // the mesh it happens to belong to.
     let order = opts.prt_order.min(2);
     let visibility: Option<Vec<Vec<f32>>> = opts.prt_samples.filter(|s| *s > 0).map(|samples| {
-        let pos: Vec<RealPoint3d> = welded.vertices.iter().map(|v| v.position).collect();
-        let nrm: Vec<RealVector3d> = welded.vertices.iter().map(|v| v.normal).collect();
+        // The welded positions and normals the tangent pass collected.
         crate::prt::sh_transfer(
-            &pos,
-            &nrm,
+            &positions,
+            &normals,
             &kept_tris,
             order,
             &crate::prt::PrtOptions { samples, threads: opts.prt_threads, ..Default::default() },
@@ -673,8 +677,8 @@ pub fn render_model_from_jms(
             .as_block_mut()
             .ok_or_else(|| RenderError::MissingField("per_mesh_prt_data".into()))?;
         for mesh in &meshes {
-            let vis: Vec<Vec<f32>> =
-                mesh.vertices.iter().map(|g| visibility[*g as usize].clone()).collect();
+            let vis: Vec<&[f32]> =
+                mesh.vertices.iter().map(|g| visibility[*g as usize].as_slice()).collect();
             let bytes = crate::prt::sh_pca_data(&vis);
             let i = block.add_element();
             let mut e = block.element_mut(i).expect("just added");
