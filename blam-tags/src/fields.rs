@@ -980,16 +980,8 @@ fn resolve_enum_name(layout: &TagLayout, field: &TagFieldLayout, value: i64) -> 
 /// the field has no string list or no option matches.
 pub(crate) fn find_option_index(layout: &TagLayout, field: &TagFieldLayout, name: &str) -> Option<u32> {
     let offsets = checked_string_list_offsets(layout, field)?;
-    let names = || offsets.iter().map(|&offset| layout.get_string(offset).unwrap_or(""));
-    let bit = names().position(|raw| raw == name).or_else(|| {
-        let answers = |raw: &str| {
-            crate::field_name::option_display_name(raw) == name
-                || crate::field_name::parse_field_name(raw).alias == Some(name)
-        };
-        let mut matching = names().enumerate().filter(|(_, raw)| answers(raw));
-        let (bit, _) = matching.next()?;
-        matching.next().is_none().then_some(bit)
-    })?;
+    let names = offsets.iter().map(|&offset| layout.get_string(offset).unwrap_or(""));
+    let (bit, _) = crate::field_name::find_option(names, name, crate::field_name::NameTier::LOOKUP)?;
     u32::try_from(bit).ok()
 }
 

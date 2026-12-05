@@ -1600,6 +1600,37 @@ impl<'a> TagStructMut<'a> {
         }
     }
 
+    /// Set (`on`) or clear the bits of flags field `field` that `names` name,
+    /// each matched as [`TagField::flag`] matches, leaving every other bit as
+    /// it was. Returns how many of `names` named a bit and were written: 0
+    /// when the field is absent, is not a flags field, or could not be
+    /// written. A name no bit answers to is skipped.
+    pub fn set_flags(&mut self, field: &str, names: &[&str], on: bool) -> usize {
+        let Some(mut field) = self.field_mut(field) else {
+            return 0;
+        };
+        let view = field.as_ref();
+        let Some(mut value) = view.value() else {
+            return 0;
+        };
+        if !matches!(
+            value,
+            TagFieldData::ByteFlags { .. } | TagFieldData::WordFlags { .. } | TagFieldData::LongFlags { .. }
+        ) {
+            return 0;
+        }
+        let layout_field = &view.layout.fields[view.field_index];
+        let written = names
+            .iter()
+            .filter_map(|name| find_option_index(view.layout, layout_field, name))
+            .filter(|&bit| value.set_flag_bit(bit, on))
+            .count();
+        if written == 0 || field.set(value).is_err() {
+            return 0;
+        }
+        written
+    }
+
     /// Resolve a single field by name (case-sensitive, no path
     /// descent).
     pub fn field_mut(&mut self, name: &str) -> Option<TagFieldMut<'_>> {
@@ -1799,6 +1830,38 @@ impl<'a> TagFieldMut<'a> {
         let fits = coerced.integer() == Some(number);
         let same_width = integer_width(value) == integer_width(&coerced);
         (fits || same_width).then_some(coerced)
+    }
+
+    /// Point an enum field at the option named `name`, matched as
+    /// [`TagField::option_index`] matches: the stored name, else the one
+    /// option shown as (or once called) `name`. Option names carry markup,
+    /// so this is how a typed name becomes a stored value, never a raw
+    /// comparison.
+    ///
+    /// [`TagSetError::NoSuchOption`] when the field is not an enum, no option
+    /// answers to `name`, several different ones do, or the option's index
+    /// does not fit the field's width; nothing is written then.
+    pub fn set_option(&mut self, name: &str) -> Result<(), TagSetError> {
+        let no_such_option = || TagSetError::NoSuchOption { name: name.to_owned() };
+        let field = &self.layout.fields[self.field_index];
+        let index = find_option_index(self.layout, field, name).ok_or_else(no_such_option)?;
+        let stored = Some(self.as_ref().flag_from_bit(index).to_owned());
+        let value = match field.field_type {
+            TagFieldType::CharEnum => TagFieldData::CharEnum {
+                value: i8::try_from(index).map_err(|_| no_such_option())?,
+                name: stored,
+            },
+            TagFieldType::ShortEnum => TagFieldData::ShortEnum {
+                value: i16::try_from(index).map_err(|_| no_such_option())?,
+                name: stored,
+            },
+            TagFieldType::LongEnum => TagFieldData::LongEnum {
+                value: i32::try_from(index).map_err(|_| no_such_option())?,
+                name: stored,
+            },
+            _ => return Err(no_such_option()),
+        };
+        self.set(value)
     }
 
     /// Look up a single flag by name and return a mutable handle.
@@ -2480,6 +2543,10 @@ pub enum TagSetError {
     /// classic element stored shorter than its definition — or the
     /// sub-chunk that holds its value is missing.
     Absent,
+    /// A by-name write ([`TagFieldMut::set_option`]) named no option of the
+    /// field: it has no options, none answers to the name, several
+    /// different ones do, or the option's index does not fit the field.
+    NoSuchOption { name: String },
 }
 
 impl std::fmt::Display for TagSetError {
@@ -2489,6 +2556,7 @@ impl std::fmt::Display for TagSetError {
             Self::NotAssignable => f.write_str("a struct, block, array or resource field cannot be assigned a value"),
             Self::SizeMismatch { expected, got } => write!(f, "expected {expected} bytes, got {got}"),
             Self::Absent => f.write_str("the field's storage is not present in this element"),
+            Self::NoSuchOption { name } => write!(f, "the field has no option named {name:?}"),
         }
     }
 }
@@ -3149,5 +3217,59 @@ mod element_paste_tests {
         let (holder, name) = find_vector(tag.root(), 4).expect("a real_vector_3d in the biped");
         assert!(holder.field(&name).is_some(), "{name} must resolve for this to test anything");
         assert_eq!(holder.read_point3d(&name), crate::math::RealPoint3d::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod by_name_writes {
+    use super::TagSetError;
+    use crate::fields::TagFieldData;
+    use crate::TagFile;
+
+    fn bitmap() -> TagFile {
+        TagFile::new(crate::test_kits::definition("haloreach_mcc/bitmap.json")).expect("a Reach bitmap")
+    }
+
+    /// An enum is pointed at an option by the name the editors show, its
+    /// `#help` left out, and a name no option has is refused, not guessed.
+    #[test]
+    fn set_option_writes_the_option_its_name_shows() {
+        let mut tag = bitmap();
+        let mut root = tag.root_mut();
+        let mut field = root.field_mut("curve mode").expect("curve mode");
+        field.set_option("force PRETTY").expect("an option the field has");
+        assert!(matches!(field.as_ref().value(), Some(TagFieldData::CharEnum { value: 2, .. })));
+        assert!(field.as_ref().enum_is("force PRETTY"));
+        assert!(matches!(
+            field.set_option("force UGLY"),
+            Err(TagSetError::NoSuchOption { name }) if name == "force UGLY"
+        ));
+        assert!(matches!(field.as_ref().value(), Some(TagFieldData::CharEnum { value: 2, .. })));
+        let mut usage = root.field_mut("curve mode").expect("curve mode");
+        usage.set_option("choose best").expect("the first option");
+        assert!(matches!(usage.as_ref().value(), Some(TagFieldData::CharEnum { value: 0, .. })));
+    }
+
+    /// Flags are set and cleared by name, markup and all: Reach spells the
+    /// interop bit `using tag_interop and tag_resource!*#FOR INTERNAL USE ONLY`.
+    #[test]
+    fn set_flags_touches_only_the_named_bits() {
+        let mut tag = bitmap();
+        let mut root = tag.root_mut();
+        root.field_mut("Flags")
+            .expect("Flags")
+            .set(TagFieldData::WordFlags { value: 0b1_0011, names: Vec::new() })
+            .expect("a word flags value");
+        assert_eq!(root.set_flags("Flags", &["using tag_interop and tag_resource", "no such bit"], false), 1);
+        let value = |root: &crate::TagStructMut<'_>| match root.as_ref().field("Flags").and_then(|f| f.value()) {
+            Some(TagFieldData::WordFlags { value, .. }) => value,
+            other => panic!("Flags read {other:?}"),
+        };
+        assert_eq!(value(&root), 0b0_0011);
+        assert_eq!(root.set_flags("Flags", &["dither when compressing"], true), 1);
+        assert_eq!(value(&root), 0b0_0111);
+        assert_eq!(root.set_flags("Flags", &["no such bit"], true), 0);
+        assert_eq!(root.set_flags("no such field", &["dither when compressing"], true), 0);
+        assert_eq!(root.set_flags("curve mode", &["force FAST"], true), 0, "an enum is not flags");
     }
 }
