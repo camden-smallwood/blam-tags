@@ -66,9 +66,12 @@ pub enum SbspError {
     /// instanced geometry and nothing is left to be a cluster, which a
     /// structure needs. Importing with instancing off bakes them instead.
     NoClusters,
-    /// A mesh needs more indices than the block can address.
+    /// A mesh needs more indices than the block can address. Not produced:
+    /// objects are split under the limit before any mesh is written.
     TooManyIndices { object: usize, indices: usize },
-    /// A mesh has more vertices than a signed-word index can name.
+    /// A mesh has more vertices than tool's per-section cap
+    /// ([`crate::geometry::tool_section_vertex_limit`]). Not produced:
+    /// objects are split under the cap before any mesh is written.
     TooManyVertices { object: usize, vertices: usize },
     /// A mesh triangle names a vertex past the end of its object's list.
     BadVertexIndex { object: usize, index: u32, vertices: usize },
@@ -111,7 +114,7 @@ impl std::fmt::Display for SbspError {
             ),
             Self::TooManyVertices { object, vertices } => write!(
                 f,
-                "object {object} has {vertices} vertices, over the 32,767 an index can name without going negative in a signed word"
+                "object {object} has {vertices} vertices, over tool's per-section limit ('section has too many vertices')"
             ),
             Self::BadVertexIndex { object, index, vertices } => write!(
                 f,
@@ -274,6 +277,8 @@ pub fn structure_bsp_from_ass_with(
             schema.display()
         ))
     })?;
+    // Tool's per-section vertex cap for the schema's game; objects split at it.
+    let max_vertices = crate::geometry::max_vertices_per_mesh(crate::geometry::game_of_definition(schema));
 
     // Every MESH that carries geometry becomes one cluster. A real
     // importer partitions space into clusters by visibility, which this
@@ -353,7 +358,7 @@ pub fn structure_bsp_from_ass_with(
         .collect();
     let big: Vec<bool> = meshes
         .iter()
-        .map(|(_, v, t)| t.len() * 3 > MAX_INDICES_PER_MESH || v.len() > MAX_VERTICES_PER_MESH)
+        .map(|(_, v, t)| t.len() * 3 > MAX_INDICES_PER_MESH || v.len() > max_vertices)
         .collect();
     let split: Vec<Vec<(Vec<crate::ass::AssVertex>, Vec<crate::ass::AssTriangle>)>> = meshes
         .iter()
@@ -362,13 +367,13 @@ pub fn structure_bsp_from_ass_with(
         .map(|(((_, v, t), place), &big)| {
             match (big, place) {
                 (false, None) => Vec::new(),
-                (true, None) => split_object(v, t),
+                (true, None) => split_object(v, t, max_vertices),
                 (big, Some(x)) => {
                     let moved: Vec<crate::ass::AssVertex> =
                         v.iter().map(|vert| x.apply(vert)).collect();
                     let tris = x.place_triangles(t);
                     if big {
-                        split_object(&moved, &tris)
+                        split_object(&moved, &tris, max_vertices)
                     } else {
                         vec![(moved, tris)]
                     }
@@ -456,7 +461,7 @@ pub fn structure_bsp_from_ass_with(
     }
     write_materials(&mut tag, ass, &mut report)?;
     write_world_bounds(&mut tag, &clusters)?;
-    write_render_geometry(&mut tag, &meshes, &mut report)?;
+    write_render_geometry(&mut tag, &meshes, max_vertices, &mut report)?;
     write_clusters(&mut tag, &clusters, &mut report)?;
     // A sealed world, from whatever the scene offers.
     //
@@ -2221,14 +2226,12 @@ struct MeshRef<'a> {
     tris: &'a Vec<crate::ass::AssTriangle>,
 }
 
-/// The most a single mesh can address.
-///
-/// Indices are unsigned words and a vertex index is a signed one, so a
-/// mesh holds at most 65,535 indices — 21,845 triangles — over at most
-/// 32,767 vertices.
+/// The most indices a single mesh can address: indices are unsigned words,
+/// so 65,535 — 21,845 triangles. The vertex cap is tool's per-section one
+/// for the schema's game ([`crate::geometry::max_vertices_per_mesh`]:
+/// 32,767 for Halo 3 and ODST, the format's 65,535 for Reach).
 const MAX_INDICES_PER_MESH: usize = 65_535;
 const MAX_TRIANGLES_PER_MESH: usize = MAX_INDICES_PER_MESH / 3;
-const MAX_VERTICES_PER_MESH: usize = 32_767;
 
 /// Cut an authored object into as many meshes as it needs.
 ///
@@ -2245,6 +2248,7 @@ const MAX_VERTICES_PER_MESH: usize = 32_767;
 fn split_object(
     verts: &[crate::ass::AssVertex],
     tris: &[crate::ass::AssTriangle],
+    max_vertices: usize,
 ) -> Vec<(Vec<crate::ass::AssVertex>, Vec<crate::ass::AssTriangle>)> {
     let mut out = Vec::new();
     let mut local: std::collections::HashMap<u32, u32> = Default::default();
@@ -2256,7 +2260,7 @@ fn split_object(
         let fresh = t.v.iter().filter(|c| !local.contains_key(c)).count();
         if !pt.is_empty()
             && (pt.len() + 1 > MAX_TRIANGLES_PER_MESH
-                || pv.len() + fresh > MAX_VERTICES_PER_MESH)
+                || pv.len() + fresh > max_vertices)
         {
             out.push((std::mem::take(&mut pv), std::mem::take(&mut pt)));
             local.clear();
@@ -2358,6 +2362,7 @@ fn tag_texcoord(v: &crate::ass::AssVertex) -> RealPoint2d {
 fn write_render_geometry(
     tag: &mut TagFile,
     meshes: &[MeshRef<'_>],
+    max_vertices: usize,
     report: &mut SbspReport,
 ) -> R<()> {
     for m in meshes {
@@ -2388,18 +2393,11 @@ fn write_render_geometry(
                 ranges.push((*m, start, indices.len() - start));
             }
         }
-        // `raw indices` is a `short_integer`. The bit pattern of a
-        // vertex index above 32,767 is correct as a `u16`, but any reader
-        // that sign-extends it — including this crate's own exporter —
-        // gets a nonsense index and silently reassembles the mesh out of
-        // the wrong vertices. Refuse rather than emit something whose
-        // correctness depends on how the reader widens a word.
-        if verts.len() > MAX_VERTICES_PER_MESH {
-            return Err(SbspError::TooManyVertices { object, vertices: verts.len() });
-        }
-        if indices.len() > MAX_INDICES_PER_MESH {
-            return Err(SbspError::TooManyIndices { object, indices: indices.len() });
-        }
+        // `split_object` keeps every mesh under both limits, so these hold
+        // by construction: tool's per-section vertex cap ("section has too
+        // many vertices") and the index count a word can address.
+        debug_assert!(verts.len() <= max_vertices, "object {object}: {} vertices over {max_vertices}", verts.len());
+        debug_assert!(indices.len() <= MAX_INDICES_PER_MESH, "object {object}: {} indices", indices.len());
 
         // A tangent frame per vertex, built as the render importer builds
         // it, from the positions, normals and the first UV set as the tag

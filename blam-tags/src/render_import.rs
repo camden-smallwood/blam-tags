@@ -87,18 +87,15 @@ use crate::{TagFieldData, TagFile};
 pub use crate::geometry::JMS_TO_WORLD;
 /// The minimum width the compression bounds are widened to.
 pub const MIN_BOUND_WIDTH: f32 = 0.01;
-/// The per-mesh vertex ceiling.
+/// The format's per-mesh vertex ceiling,
+/// [`crate::geometry::FORMAT_MAX_VERTICES_PER_MESH`], and the default of
+/// [`RenderOptions::max_vertices_per_mesh`].
 ///
-/// 65,535, which is what the format allows: `raw_vertex_block`'s
-/// `max_count` is `UNSIGNED_SHORT_MAX`. The 32,767 this used to sit at
-/// is `SHORT_MAX`, and that cap belongs to `subpart_block` rather than
-/// to vertices — half the real ceiling, refusing models the format
-/// holds perfectly well.
-///
-/// An index may then reach 65,534. `0xFFFF` stays out of reach as the
-/// strip-restart sentinel, which is exactly where the packer draws its
-/// own line.
-pub const MAX_VERTICES_PER_MESH: usize = 65_535;
+/// Tool's own cap is lower for Halo 3 and ODST: 32,767, refused as "section
+/// has too many vertices" ([`crate::geometry::tool_section_vertex_limit`]).
+/// [`render_model_from_jms`] applies that cap for the game the schema
+/// belongs to on top of the option.
+pub const MAX_VERTICES_PER_MESH: usize = crate::geometry::FORMAT_MAX_VERTICES_PER_MESH;
 /// A mesh gets at most this many indices.
 pub const MAX_INDICES_PER_MESH: usize = 65_535;
 /// The most indices one part may name.
@@ -122,7 +119,9 @@ pub struct RenderOptions {
     /// The other tolerances are used as given.
     pub weld: WeldTolerances,
     /// Refuse a mesh above this many welded vertices. Defaults to
-    /// [`MAX_VERTICES_PER_MESH`], the 65,535 the format can index.
+    /// [`MAX_VERTICES_PER_MESH`], the 65,535 the format can index; the
+    /// game's tool cap ([`crate::geometry::max_vertices_per_mesh`], 32,767 for
+    /// Halo 3 and ODST) applies as well, whichever is lower.
     pub max_vertices_per_mesh: usize,
     /// Rays per vertex for the ambient PRT solve, or `None` to write
     /// every mesh as `No PRT`.
@@ -308,6 +307,10 @@ pub fn render_model_from_jms(
     if let Some((triangle, index)) = jms.first_bad_triangle() {
         return Err(RenderError::BadVertexIndex { triangle, index, vertices: jms.vertices.len() });
     }
+    // Tool's per-section cap for the schema's game, within the option's.
+    let max_vertices = opts
+        .max_vertices_per_mesh
+        .min(crate::geometry::max_vertices_per_mesh(crate::geometry::game_of_definition(schema)));
     let mut report = RenderReport {
         source_vertices: jms.vertices.len(),
         triangles: jms.triangles.len(),
@@ -487,12 +490,12 @@ pub fn render_model_from_jms(
             continue;
         }
 
-        if vertices.len() > opts.max_vertices_per_mesh {
+        if vertices.len() > max_vertices {
             return Err(RenderError::MeshTooLarge {
                 region: key.2.clone(),
                 permutation: key.1.clone(),
                 vertices: vertices.len(),
-                max: opts.max_vertices_per_mesh,
+                max: max_vertices,
             });
         }
 
@@ -1337,6 +1340,39 @@ mod written_tests {
         assert!(set(&compression, "compression flags", "compressed texcoord"));
         let temporary = first("render geometry/per mesh temporary").expect("raw geometry");
         assert!(set(&temporary, "flags", "indices are triangle strips"));
+    }
+
+    /// E04c-S2-04: Halo 3's tool refuses a section over 32,767 vertices, so
+    /// a Halo 3 mesh of 33,124 is refused at that cap, not at the format's
+    /// 65,535 (where it would only fail later, on its index count).
+    #[test]
+    fn a_halo3_mesh_over_tools_section_cap_is_refused() {
+        const N: usize = 182;
+        let mut jms = one_triangle();
+        let template = jms.vertices[0].clone();
+        jms.vertices = (0..N * N)
+            .map(|i| crate::jms::JmsVertex {
+                position: RealPoint3d { x: (i % N) as f32 * 10.0, y: (i / N) as f32 * 10.0, z: 0.0 },
+                uvs: vec![RealPoint2d { x: (i % N) as f32 / N as f32, y: (i / N) as f32 / N as f32 }],
+                ..template.clone()
+            })
+            .collect();
+        jms.triangles = (0..N - 1)
+            .flat_map(|y| (0..N - 1).map(move |x| (y * N + x) as u32))
+            .flat_map(|a| {
+                let n = N as u32;
+                [[a, a + 1, a + n], [a + 1, a + n + 1, a + n]]
+            })
+            .map(|v| JmsTriangle { material: 0, v, region: 0 })
+            .collect();
+        let opts = RenderOptions { prt_samples: None, ..Default::default() };
+        let schema = crate::test_kits::definition("halo3_mcc/render_model.json");
+        match render_model_from_jms(&jms, &schema, &opts) {
+            Err(super::RenderError::MeshTooLarge { vertices, max, .. }) => {
+                assert_eq!((vertices, max), (N * N, 32_767));
+            }
+            other => panic!("expected the section cap, got {:?}", other.map(|(_, report)| report.meshes)),
+        }
     }
 }
 

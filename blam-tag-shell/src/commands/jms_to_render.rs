@@ -114,8 +114,13 @@ pub fn run(ctx: &CliContext, args: &crate::JmsToRenderArgs) -> Result<()> {
     );
 
     if split {
-        let budget =
-            SplitBudget { max_vertices_per_section: opts.max_vertices_per_mesh, ..Default::default() };
+        // Split at the cap the import enforces: the option within tool's own
+        // per-section cap for the schema's game.
+        let cap = blam_tags::geometry::max_vertices_per_mesh(blam_tags::geometry::game_of_definition(&schema));
+        let budget = SplitBudget {
+            max_vertices_per_section: opts.max_vertices_per_mesh.min(cap),
+            ..Default::default()
+        };
         let sr = split_oversized_sections(&mut jms, &budget)
             .map_err(|e| anyhow!("cannot split {input}: {e}"))?;
         if sr.changed() {

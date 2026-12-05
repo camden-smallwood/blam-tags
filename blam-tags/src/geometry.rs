@@ -42,6 +42,48 @@ pub(crate) const SCALE: f32 = 100.0;
 pub const JMS_TO_WORLD: f32 = 1.0 / SCALE;
 
 //================================================================================
+// Per-mesh vertex limits
+//================================================================================
+
+/// The format's own per-mesh vertex ceiling: `raw_vertex_block`'s `max_count`
+/// is `UNSIGNED_SHORT_MAX`, and an index may then reach 65,534 with `0xFFFF`
+/// left as the strip-restart sentinel. The importers' writers store indices
+/// in words, so no game goes past this here.
+pub const FORMAT_MAX_VERTICES_PER_MESH: usize = 65_535;
+
+/// Tool's per-section vertex cap, one check shared by render models,
+/// structures and instanced geometry: "section '%s' has too many vertices
+/// (count=%d, max=%d)". Halo 3 and ODST refuse a count over `0x7FFF`
+/// (H3 MCC tool.exe `sub_14015E100`, reached from `sub_14015BDD0` by
+/// `import_render_model`, the structure importer and
+/// `structure_build_instanced_geometries`; ODST MCC `sub_140161750`); Reach
+/// refuses one over 16,777,214 (Reach MCC tool.exe `sub_1402B8DF0`), and
+/// Campaign Evolved writes Reach-format tags. `None` for a game whose tool
+/// has not been read.
+pub fn tool_section_vertex_limit(game: crate::game::GameId) -> Option<usize> {
+    use crate::game::GameId;
+    match game {
+        GameId::Halo3 | GameId::Halo3Odst => Some(0x7FFF),
+        GameId::HaloReach | GameId::CampaignEvolved => Some(16_777_214),
+        _ => None,
+    }
+}
+
+/// The most vertices an importer puts in one mesh for `game`: tool's own
+/// cap ([`tool_section_vertex_limit`]) within the format's
+/// ([`FORMAT_MAX_VERTICES_PER_MESH`]). An unknown game gets the format's.
+pub fn max_vertices_per_mesh(game: Option<crate::game::GameId>) -> usize {
+    game.and_then(tool_section_vertex_limit)
+        .map_or(FORMAT_MAX_VERTICES_PER_MESH, |limit| limit.min(FORMAT_MAX_VERTICES_PER_MESH))
+}
+
+/// The game a definition file belongs to, from the folder it sits in
+/// (`definitions/halo3_mcc/render_model.json` is Halo 3's).
+pub fn game_of_definition(schema: &std::path::Path) -> Option<crate::game::GameId> {
+    schema.parent()?.file_name()?.to_str().and_then(crate::game::GameId::from_id)
+}
+
+//================================================================================
 // CompressionBounds
 //================================================================================
 
@@ -522,6 +564,19 @@ pub(crate) fn write_floats<W: std::io::Write>(w: &mut W, values: &[f32]) -> std:
 
 #[cfg(test)]
 mod tests {
+
+    /// Tool's per-section vertex cap: 32,767 for Halo 3 and ODST, within the
+    /// format's 65,535 for Reach, the format's for a game not read.
+    #[test]
+    fn the_per_mesh_vertex_cap_is_tools_for_the_game() {
+        use crate::game::GameId;
+        assert_eq!(max_vertices_per_mesh(Some(GameId::Halo3)), 32_767);
+        assert_eq!(max_vertices_per_mesh(Some(GameId::Halo3Odst)), 32_767);
+        assert_eq!(max_vertices_per_mesh(Some(GameId::HaloReach)), 65_535);
+        assert_eq!(max_vertices_per_mesh(None), 65_535);
+        let schema = std::path::Path::new("definitions/halo3odst_mcc/scenario_structure_bsp.json");
+        assert_eq!(game_of_definition(schema), Some(GameId::Halo3Odst));
+    }
     use super::*;
     use crate::{TagFieldData, TagFile};
 
