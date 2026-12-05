@@ -509,12 +509,17 @@ impl<T: SchemaEnum, U: TagInt> Flags<T, U> {
     /// away at read time. A set bit with NO embedded name (past the schema's
     /// string list — a runtime/over-range bit) cannot be typed and is dropped,
     /// as is a named bit `T` has no variant for; that is tolerated, unlike
-    /// enums.
+    /// enums. So is a variant whose index is past `U::BITS`: the storage
+    /// word has no bit for it, so it is refused here rather than truncated
+    /// away when the word is narrowed.
     pub(crate) fn resolve(names: &[(u32, String)]) -> Self {
         let mut bits = 0u64;
         for (_bit, n) in names {
             if let Some(v) = T::from_schema_name(n) {
-                bits |= flag_mask(u64::from(v.to_index()));
+                let index = v.to_index();
+                if index < U::BITS {
+                    bits |= flag_mask(u64::from(index));
+                }
             }
         }
         Flags {
@@ -706,6 +711,28 @@ mod tests {
         // canonical re-pack uses T discriminants (0 and 1), NOT the embedded bit 5:
         // only the canonical bits are stored (the wire pattern is not retained).
         assert_eq!(f.canonical_bits(), 0b11);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug,
+             num_derive::FromPrimitive, num_derive::ToPrimitive,
+             strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+    #[strum(ascii_case_insensitive)]
+    #[repr(u8)]
+    enum WideFlags {
+        #[strum(serialize = "low")]  Low = 1,
+        #[strum(serialize = "wide")] Wide = 9,
+    }
+
+    /// A named flag whose variant index is past the storage width is
+    /// refused; the flags that fit are kept.
+    #[test]
+    fn flags_resolve_refuses_a_variant_past_the_storage_width() {
+        let names = vec![(1u32, "low".to_string()), (9u32, "wide".to_string())];
+        let narrow: Flags<WideFlags, u8> = Flags::resolve(&names);
+        assert_eq!(narrow.get(), vec![WideFlags::Low]);
+        assert_eq!(narrow.canonical_bits(), 0b10);
+        let wide: Flags<WideFlags, u16> = Flags::resolve(&names);
+        assert_eq!(wide.get(), vec![WideFlags::Low, WideFlags::Wide]);
     }
 
     #[test]
