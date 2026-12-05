@@ -2,12 +2,41 @@ use super::*;
 
 pub const COMPANION_REFERENCE_PREFIX: &str = "__baboon_companion__/";
 
+/// A converted tag and its companions, each encoded once, as
+/// [`TagFile::write_atomic`] would write it, and checked to read back before
+/// any of them is written.
+#[derive(Debug, Clone)]
+pub struct PreparedConversionOutputs {
+    /// The converted tag's bytes, for [`TagFile::write_atomic_from_bytes`].
+    pub main_bytes: Vec<u8>,
+    /// Each companion's output path and bytes, in
+    /// [`TagConversionDraft::companion_tags`] order.
+    pub companions: Vec<(PathBuf, Vec<u8>)>,
+}
+
+/// [`prepare_conversion_outputs`], keeping only the companions' paths. A
+/// caller that writes the tags itself should take the bytes from
+/// [`prepare_conversion_outputs`] instead of encoding each tag again.
 pub fn prepare_companion_outputs(
     draft: &mut TagConversionDraft,
     main_output: &Path,
     target_tags_root: &Path,
     dependency_schema: &Path,
 ) -> Result<Vec<PathBuf>, String> {
+    let prepared = prepare_conversion_outputs(draft, main_output, target_tags_root, dependency_schema)?;
+    Ok(prepared.companions.into_iter().map(|(path, _)| path).collect())
+}
+
+/// Name each companion beside `main_output`, point the converted tag's
+/// companion references at them, rebuild every dependency list, and encode
+/// the tag and its companions, refusing the lot if any of them does not
+/// read back, so a pair is refused before either file is written.
+pub fn prepare_conversion_outputs(
+    draft: &mut TagConversionDraft,
+    main_output: &Path,
+    target_tags_root: &Path,
+    dependency_schema: &Path,
+) -> Result<PreparedConversionOutputs, String> {
     let parent = main_output
         .parent()
         .ok_or_else(|| format!("{} has no parent folder", main_output.display()))?;
@@ -60,11 +89,13 @@ pub fn prepare_companion_outputs(
                 })?;
         }
     }
-    verify_roundtrip(&draft.tag, main_output)?;
-    for (companion, output) in draft.companion_tags.iter().zip(&outputs) {
-        verify_roundtrip(&companion.tag, output)?;
+    let main_bytes = encode_verified(&draft.tag, main_output)?;
+    let mut companions = Vec::with_capacity(outputs.len());
+    for (companion, output) in draft.companion_tags.iter().zip(outputs) {
+        let bytes = encode_verified(&companion.tag, &output)?;
+        companions.push((output, bytes));
     }
-    Ok(outputs)
+    Ok(PreparedConversionOutputs { main_bytes, companions })
 }
 
 fn output_reference_path(output: &Path, target_tags_root: &Path) -> Result<String, String> {
@@ -146,9 +177,11 @@ fn resolve_companion_references(
     Ok(())
 }
 
-fn verify_roundtrip(tag: &TagFile, output: &Path) -> Result<(), String> {
+/// The bytes [`TagFile::write_atomic`] would write for `tag`, once they are
+/// known to read back.
+fn encode_verified(tag: &TagFile, output: &Path) -> Result<Vec<u8>, String> {
     let bytes = tag
-        .write_to_bytes()
+        .write_atomic_bytes()
         .map_err(|error| format!("Could not serialize {}: {error}", output.display()))?;
     // A classic tag carries no embedded layout, so `read_from_bytes` cannot parse
     // one back — it needs the game's JSON schema, which this function has no way
@@ -158,11 +191,11 @@ fn verify_roundtrip(tag: &TagFile, output: &Path) -> Result<(), String> {
     // restoring the original on failure. Checking here with the wrong reader
     // only refused 26 Halo CE tags that had converted cleanly.
     if tag.classic_engine().is_some() {
-        return Ok(());
+        return Ok(bytes);
     }
     TagFile::read_from_bytes(&bytes)
         .map_err(|error| format!("Could not reopen {}: {error}", output.display()))?;
-    Ok(())
+    Ok(bytes)
 }
 
 pub(super) fn convert_h3_player_responses_to_reach_companions(

@@ -539,13 +539,24 @@ impl TagFile {
         // Encoded before the temp file exists, so a refused encode leaves
         // nothing behind.
         let bytes = self.write_atomic_bytes()?;
+        self.write_atomic_from_bytes(path, &bytes)
+    }
+
+    /// [`Self::write_atomic`] with the bytes already encoded, for a caller
+    /// that encoded the tag to check it before writing (a conversion refusing
+    /// a pair before either file lands) and should not encode it again.
+    ///
+    /// `bytes` must be what [`Self::write_atomic_bytes`] returned for this
+    /// tag as it is now; the temp file is still read back the way this tag's
+    /// container is read and refused, leaving `path` alone, if that fails.
+    pub fn write_atomic_from_bytes<P: AsRef<Path>>(&self, path: P, bytes: &[u8]) -> std::io::Result<()> {
         create_parent_dir(path.as_ref())?;
         // The freshly written temp file must parse before it replaces the
         // original: a bad encode must never clobber the user's tag on disk.
         replace_file(
             path.as_ref(),
             Commit::CopyOver,
-            |writer| writer.write_all(&bytes),
+            |writer| writer.write_all(bytes),
             |temp_path| self.verify_saved(temp_path),
         )
     }
@@ -604,7 +615,10 @@ impl TagFile {
         Ok(())
     }
 
-    fn write_atomic_bytes(&self) -> std::io::Result<Vec<u8>> {
+    /// The bytes [`Self::write_atomic`] writes: [`Self::write_to_bytes`]'s,
+    /// except that an MCC tag's header checksum is the live-reload CRC.
+    /// Hand them to [`Self::write_atomic_from_bytes`] to save them.
+    pub fn write_atomic_bytes(&self) -> std::io::Result<Vec<u8>> {
         if !matches!(self.container, TagContainer::Mcc) {
             return self.write_to_bytes();
         }
@@ -1154,6 +1168,31 @@ mod big_endian_write {
             assert_eq!(entries, ["collision.model"], "{name} left something behind");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving the bytes `write_atomic_bytes` gave writes the file
+    /// `write_atomic` writes, through the same read-back, and bytes that do
+    /// not read back are refused with the destination left alone.
+    #[test]
+    fn saving_pre_encoded_bytes_writes_what_the_atomic_save_writes() {
+        let tag = TagFile::new(crate::test_kits::definition("halo3_mcc/collision_model.json"))
+            .expect("a new Halo 3 tag");
+        let dir = crate::test_kits::TempDir::new("blam-tags-save-from-bytes");
+        let atomic = dir.join("atomic.collision_model");
+        let from_bytes = dir.join("from_bytes.collision_model");
+        tag.write_atomic(&atomic).expect("the atomic save");
+        let bytes = tag.write_atomic_bytes().expect("the bytes the atomic save writes");
+        tag.write_atomic_from_bytes(&from_bytes, &bytes).expect("the save from bytes");
+        assert_eq!(std::fs::read(&from_bytes).unwrap(), std::fs::read(&atomic).unwrap());
+        assert_eq!(std::fs::read(&from_bytes).unwrap(), bytes);
+
+        let original = b"what was already on disk".to_vec();
+        std::fs::write(&from_bytes, &original).expect("seed the destination");
+        let error = tag
+            .write_atomic_from_bytes(&from_bytes, &bytes[..bytes.len() / 2])
+            .expect_err("bytes that do not read back are refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&from_bytes).unwrap(), original, "the refused save changed the file");
     }
 
     #[test]

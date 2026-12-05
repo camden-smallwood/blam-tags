@@ -398,13 +398,20 @@ fn halo3_player_response_generates_reach_companion_tags() {
     ));
     fs::create_dir_all(tags_root.join("objects/test")).unwrap();
     let output = tags_root.join("objects/test/impact.damage_effect");
-    let companion_outputs = prepare_companion_outputs(
+    let prepared = prepare_conversion_outputs(
         &mut draft,
         &output,
         &tags_root,
         &definitions.join("haloreach_mcc/tag_dependency_list.json"),
     )
     .unwrap();
+    // Each tag is encoded once, as the atomic save writes it, in the draft's
+    // companion order (E02a-15).
+    assert_eq!(prepared.main_bytes, draft.tag.write_atomic_bytes().unwrap());
+    for (companion, (_, bytes)) in draft.companion_tags.iter().zip(&prepared.companions) {
+        assert_eq!(bytes, &companion.tag.write_atomic_bytes().unwrap());
+    }
+    let companion_outputs: Vec<_> = prepared.companions.iter().map(|(path, _)| path.clone()).collect();
     assert_eq!(companion_outputs.len(), 2);
     assert!(companion_outputs.iter().any(|path| {
         path.file_name()
