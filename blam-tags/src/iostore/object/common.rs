@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Result};
 
-use super::archive::Reader;
+use super::archive::{Ar, Reader};
 use super::value::PropValue;
 use super::limits::{bounded, MAX_CONTAINER_ELEMENTS, MAX_ELEMENT_SIZE, MAX_NATIVE_COUNT};
 
@@ -32,6 +32,105 @@ pub(super) fn read_bulk_array(r: &mut Reader, what: &str) -> Result<usize> {
             Ok(n as usize)
         }
         _ => bail!("implausible {what} count {n} (elem {elem}, {remaining} left) @ {at}"),
+    }
+}
+
+/// A `TArray` written with `BulkSerialize` (`TArray::BulkSerialize`,
+/// Array.h): element size, count, then `count × size` blittable bytes, kept as
+/// they are because the element type lives in the owner's build settings, not
+/// the stream.
+///
+/// The one definition for the hand-written structs and the class tails: it is
+/// read with `read_bulk_array`'s bounds (element size at most
+/// `MAX_ELEMENT_SIZE`, the count bounded by the bytes left).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkArray {
+    pub element_size: i32,
+    pub data: Vec<u8>,
+}
+
+impl BulkArray {
+    pub(super) fn read(r: &mut Reader, what: &str) -> Result<Self> {
+        let at = r.o;
+        read_bulk_array(r, what)?;
+        // `read_bulk_array` has validated and consumed the whole run, so its
+        // header and payload are the span it covered.
+        let element_size = i32::from_le_bytes([r.b[at], r.b[at + 1], r.b[at + 2], r.b[at + 3]]);
+        Ok(BulkArray { element_size, data: r.b[at + 8..r.o].to_vec() })
+    }
+
+    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
+        if self.element_size > 0 && !self.data.len().is_multiple_of(self.element_size as usize) {
+            bail!(
+                "bulk array of {}-byte elements has {} bytes, not a whole number of elements",
+                self.element_size,
+                self.data.len()
+            );
+        }
+        // With no element size the count goes out as 0, so any bytes after it
+        // would be read as whatever follows the array.
+        if self.element_size <= 0 && !self.data.is_empty() {
+            bail!("bulk array has data but an element size of {}", self.element_size);
+        }
+        ar.i32(&mut self.element_size.to_owned())?;
+        let count = if self.element_size > 0 {
+            (self.data.len() / self.element_size as usize) as i32
+        } else {
+            0
+        };
+        ar.i32(&mut count.to_owned())?;
+        let n = self.data.len();
+        ar.put_bytes(&self.data, n)
+    }
+}
+
+/// An `FWeightedRandomSampler` (WeightedRandomSampler.h): parallel probability
+/// and alias tables, then the total weight. The one definition for the
+/// hand-written structs and the class tails.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeightedRandomSampler {
+    pub prob: Vec<f32>,
+    pub alias: Vec<i32>,
+    pub total_weight: f32,
+}
+
+impl WeightedRandomSampler {
+    pub(super) fn read(r: &mut Reader) -> Result<Self> {
+        // One entry per triangle for an area-weighted sampler, so the ceiling
+        // is the native one; the bytes left bound it more tightly.
+        let table = |r: &mut Reader, what: &str| -> Result<usize> {
+            let at = r.o;
+            let n = bounded(r.i32()?, MAX_NATIVE_COUNT, what, at)?;
+            if n.saturating_mul(4) > r.b.len().saturating_sub(r.o) {
+                bail!("implausible {what} count {n} ({} bytes left) @ {at}", r.b.len().saturating_sub(r.o));
+            }
+            Ok(n)
+        };
+        let n = table(r, "sampler prob")?;
+        let prob = (0..n).map(|_| r.f32()).collect::<Result<Vec<_>>>()?;
+        let n = table(r, "sampler alias")?;
+        let alias = (0..n).map(|_| r.i32()).collect::<Result<Vec<_>>>()?;
+        Ok(WeightedRandomSampler { prob, alias, total_weight: r.f32()? })
+    }
+
+    pub(super) fn write(&self, ar: &mut impl Ar) -> Result<()> {
+        ar.i32(&mut (self.prob.len() as i32))?;
+        for v in &self.prob {
+            ar.f32(&mut v.to_owned())?;
+        }
+        ar.i32(&mut (self.alias.len() as i32))?;
+        for v in &self.alias {
+            ar.i32(&mut v.to_owned())?;
+        }
+        ar.f32(&mut self.total_weight.to_owned())
+    }
+
+    /// Equality by bit pattern, so a NaN weight still equals itself.
+    pub(super) fn semantic_eq(&self, o: &WeightedRandomSampler) -> bool {
+        self.prob.len() == o.prob.len()
+            && self.prob.iter().zip(&o.prob).all(|(a, b)| a.to_bits() == b.to_bits())
+            && self.alias == o.alias
+            && self.total_weight.to_bits() == o.total_weight.to_bits()
     }
 }
 
@@ -96,6 +195,48 @@ pub(super) fn native_count(r: &mut Reader, what: &str) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The merged bulk array keeps the stricter reader's bounds: an element
+    /// size past `MAX_ELEMENT_SIZE`, or a count the bytes left cannot hold, is
+    /// refused; a well-formed one reads its payload and writes it back.
+    #[test]
+    fn a_bulk_array_reads_within_its_bounds_and_round_trips() {
+        let mut big = (MAX_ELEMENT_SIZE + 1).to_le_bytes().to_vec();
+        big.extend_from_slice(&0i32.to_le_bytes());
+        assert!(BulkArray::read(&mut Reader::new(&big, &[]), "test").is_err());
+        let mut short = 4i32.to_le_bytes().to_vec();
+        short.extend_from_slice(&3i32.to_le_bytes());
+        short.extend_from_slice(&[0; 8]);
+        assert!(BulkArray::read(&mut Reader::new(&short, &[]), "test").is_err());
+        let mut ok = 2i32.to_le_bytes().to_vec();
+        ok.extend_from_slice(&2i32.to_le_bytes());
+        ok.extend_from_slice(&[1, 2, 3, 4, 0xEE]);
+        let mut r = Reader::new(&ok, &[]);
+        let array = BulkArray::read(&mut r, "test").unwrap();
+        assert_eq!((array.element_size, array.data.as_slice(), r.o), (2, &[1u8, 2, 3, 4][..], 12));
+        let mut w = super::super::archive::Writer::with_resolver(None);
+        array.write(&mut w).unwrap();
+        assert_eq!(w.into_bytes(), &ok[..12]);
+    }
+
+    /// A sampler table longer than the bytes left is refused before anything
+    /// is read; a well-formed sampler round-trips.
+    #[test]
+    fn a_weighted_random_sampler_is_bounded_by_the_bytes_left_and_round_trips() {
+        let mut long = 1000i32.to_le_bytes().to_vec();
+        long.extend_from_slice(&[0; 16]);
+        assert!(WeightedRandomSampler::read(&mut Reader::new(&long, &[])).is_err());
+        let mut ok = 1i32.to_le_bytes().to_vec();
+        ok.extend_from_slice(&0.5f32.to_le_bytes());
+        ok.extend_from_slice(&1i32.to_le_bytes());
+        ok.extend_from_slice(&7i32.to_le_bytes());
+        ok.extend_from_slice(&2.0f32.to_le_bytes());
+        let sampler = WeightedRandomSampler::read(&mut Reader::new(&ok, &[])).unwrap();
+        assert_eq!((sampler.prob.as_slice(), sampler.alias.as_slice(), sampler.total_weight), (&[0.5f32][..], &[7][..], 2.0));
+        let mut w = super::super::archive::Writer::with_resolver(None);
+        sampler.write(&mut w).unwrap();
+        assert_eq!(w.into_bytes(), ok);
+    }
 
     #[test]
     fn a_bulk_array_of_zero_sized_elements_with_a_count_is_refused() {

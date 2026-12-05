@@ -100,6 +100,7 @@ use anyhow::{Context, Result, bail};
 use super::archive::{Ar, Reader, Writer};
 use super::block::{flattened_schema, read_struct, write_block};
 use super::common::{bulk_entry, read_bulk_array};
+pub use super::common::{BulkArray, WeightedRandomSampler};
 use super::limits::MAX_NATIVE_COUNT;
 use super::ue_struct::{
     Box3d, Box3f, BoxSphereBounds, BspSurf, ClothBufferIndexMapping, ClothingSectionData,
@@ -116,52 +117,6 @@ use super::ue_struct::{
 use super::usmap::Usmap;
 use super::value::{FName, FStr, PropValue, PropertyBlock};
 
-/// A `TArray` written with `BulkSerialize`: element size, count, then
-/// `count × size` blittable bytes.
-#[derive(Debug, Clone, PartialEq)]
-/// Mirrors `TArray::BulkSerialize` (Array.h).
-pub struct BulkArray {
-    pub element_size: i32,
-    pub data: Vec<u8>,
-}
-
-impl BulkArray {
-    fn read(r: &mut Reader, what: &str) -> Result<Self> {
-        let at = r.o;
-        let element_size =
-            r.b.get(at..at + 4)
-                .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
-        let count = read_bulk_array(r, what)?;
-        let element_size = element_size.unwrap_or(0);
-        // `read_bulk_array` has already validated and consumed the whole run;
-        // take the payload back out of the span it covered.
-        let data_start = at + 8;
-        let data_len = count * element_size.max(0) as usize;
-        Ok(BulkArray {
-            element_size,
-            data: r.b[data_start..data_start + data_len].to_vec(),
-        })
-    }
-
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        if self.element_size > 0 && !self.data.len().is_multiple_of(self.element_size as usize) {
-            bail!(
-                "bulk array of {}-byte elements has {} bytes, not a whole number of elements",
-                self.element_size,
-                self.data.len()
-            );
-        }
-        ar.i32(&mut self.element_size.to_owned())?;
-        let count = if self.element_size > 0 {
-            (self.data.len() / self.element_size as usize) as i32
-        } else {
-            0
-        };
-        ar.i32(&mut count.to_owned())?;
-        let n = self.data.len();
-        ar.put_bytes(&self.data, n)
-    }
-}
 
 /// An `FColorVertexBuffer` inside a component's per-LOD override colours.
 #[derive(Debug, Clone, PartialEq)]
@@ -1371,46 +1326,6 @@ impl VirtualTextureBuiltData {
     }
 }
 
-/// An `FWeightedRandomSampler`: two float arrays and a total weight.
-#[derive(Debug, Clone, PartialEq)]
-/// Mirrors `FWeightedRandomSampler` (WeightedRandomSampler.h).
-pub struct WeightedRandomSampler {
-    pub prob: Vec<f32>,
-    pub alias: Vec<i32>,
-    pub total_weight: f32,
-}
-
-impl WeightedRandomSampler {
-    fn read(r: &mut Reader) -> Result<Self> {
-        let n = {
-            let n = r.i32()?;
-            super::limits::bounded(n, MAX_NATIVE_COUNT, "sampler prob", r.o - 4)?
-        };
-        let prob = (0..n).map(|_| r.f32()).collect::<Result<Vec<_>>>()?;
-        let n = {
-            let n = r.i32()?;
-            super::limits::bounded(n, MAX_NATIVE_COUNT, "sampler alias", r.o - 4)?
-        };
-        let alias = (0..n).map(|_| r.i32()).collect::<Result<Vec<_>>>()?;
-        Ok(WeightedRandomSampler {
-            prob,
-            alias,
-            total_weight: r.f32()?,
-        })
-    }
-
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut (self.prob.len() as i32))?;
-        for v in &self.prob {
-            ar.f32(&mut v.to_owned())?;
-        }
-        ar.i32(&mut (self.alias.len() as i32))?;
-        for v in &self.alias {
-            ar.i32(&mut v.to_owned())?;
-        }
-        ar.f32(&mut self.total_weight.to_owned())
-    }
-}
 
 /// An `FRawStaticIndexBuffer`: a 32-bit flag, the indices as a bulk array, and
 /// the "should expand to 32 bit" flag.

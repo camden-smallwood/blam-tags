@@ -15,6 +15,7 @@
 use anyhow::{Context, Result};
 
 use super::archive::{Ar, Reader};
+pub use super::common::{BulkArray, WeightedRandomSampler};
 use super::block::{flattened_schema, read_struct, write_block};
 use super::usmap::{PropertyType, Usmap, UsmapProperty};
 use super::value::{FName, FStr, PropertyBlock};
@@ -863,14 +864,6 @@ pub struct MovieSceneChannel {
     pub show_curve: bool,
 }
 
-/// A `TArray` written with `BulkSerialize`: element size, count, then the
-/// elements back to back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BulkArray {
-    pub element_size: i32,
-    pub data: Vec<u8>,
-}
-
 /// `FPCGPoint`. Every field after the transform is optional, and the leading
 /// mask says which are present — so a missing field and a zero field are
 /// different things on the wire.
@@ -887,15 +880,6 @@ pub struct PcgPoint {
     pub steepness: Option<f32>,
     pub seed: Option<i32>,
     pub metadata_entry: Option<u64>,
-}
-
-/// `FWeightedRandomSampler` — parallel probability and alias tables, then the
-/// total weight.
-#[derive(Debug, Clone)]
-pub struct WeightedRandomSampler {
-    pub prob: Vec<f32>,
-    pub alias: Vec<i32>,
-    pub total_weight: f32,
 }
 
 /// `FSkeletalMeshSamplingRegionBuiltData`.
@@ -1522,74 +1506,6 @@ impl NiagaraGeneratedFunction {
 fn count(r: &mut Reader, what: &str) -> Result<usize> {
     let n = r.i32()?;
     super::limits::bounded(n, super::limits::MAX_CONTAINER_ELEMENTS, what, r.o - 4)
-}
-
-impl BulkArray {
-    fn read(r: &mut Reader, what: &str) -> Result<Self> {
-        let element_size = r.i32()?;
-        let n = count(r, what)?;
-        // `BulkSerialize` writes `sizeof(T)`. With no positive size the count
-        // could not be kept, and would be written back as 0.
-        if element_size <= 0 && n > 0 {
-            anyhow::bail!("{what}: {n} elements of size {element_size}");
-        }
-        let bytes = n
-            .checked_mul(element_size.max(0) as usize)
-            .ok_or_else(|| anyhow::anyhow!("{what} size overflow"))?;
-        Ok(BulkArray { element_size, data: r.take(bytes)?.to_vec() })
-    }
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        if self.element_size > 0 && !self.data.len().is_multiple_of(self.element_size as usize) {
-            anyhow::bail!("bulk array data is not a whole number of elements");
-        }
-        // With no element size the count goes out as 0, so any bytes after it
-        // would be read as whatever follows the array.
-        if self.element_size <= 0 && !self.data.is_empty() {
-            anyhow::bail!("bulk array has data but an element size of {}", self.element_size);
-        }
-        ar.i32(&mut self.element_size.to_owned())?;
-        let n = if self.element_size > 0 {
-            (self.data.len() / self.element_size as usize) as i32
-        } else {
-            0
-        };
-        ar.i32(&mut n.to_owned())?;
-        let len = self.data.len();
-        ar.put_bytes(&self.data, len)
-    }
-}
-
-impl WeightedRandomSampler {
-    fn read(r: &mut Reader) -> Result<Self> {
-        let n = count(r, "sampler prob")?;
-        let mut prob = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
-        for _ in 0..n {
-            prob.push(r.f32()?);
-        }
-        let n = count(r, "sampler alias")?;
-        let mut alias = Vec::with_capacity(n.min(super::limits::PREALLOC_CAP));
-        for _ in 0..n {
-            alias.push(r.i32()?);
-        }
-        Ok(WeightedRandomSampler { prob, alias, total_weight: r.f32()? })
-    }
-    fn write(&self, ar: &mut impl Ar) -> Result<()> {
-        ar.i32(&mut (self.prob.len() as i32))?;
-        for p in &self.prob {
-            ar.f32(&mut p.to_owned())?;
-        }
-        ar.i32(&mut (self.alias.len() as i32))?;
-        for a in &self.alias {
-            ar.i32(&mut a.to_owned())?;
-        }
-        ar.f32(&mut self.total_weight.to_owned())
-    }
-    fn semantic_eq(&self, o: &WeightedRandomSampler) -> bool {
-        self.prob.len() == o.prob.len()
-            && self.prob.iter().zip(&o.prob).all(|(a, b)| a.to_bits() == b.to_bits())
-            && self.alias == o.alias
-            && self.total_weight.to_bits() == o.total_weight.to_bits()
-    }
 }
 
 fn read_i32_array(r: &mut Reader, what: &str) -> Result<Vec<i32>> {
