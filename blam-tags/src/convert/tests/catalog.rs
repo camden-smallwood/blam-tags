@@ -471,6 +471,94 @@ fn every_accepted_payload_drop_names_a_blob_both_sides_declare() {
     }
 }
 
+/// A one-element synthetic group, `flatten_probe`, whose root is `fields`
+/// (each `(type, name)`, a struct naming `flash`), with a `flash` struct of
+/// two reals, `duration` and `lost`. Written under `dir` as `file`.
+fn flatten_probe_schema(dir: &Path, file: &str, guid: u32, fields: &[(&str, &str)]) -> TagFile {
+    let mut root_fields: Vec<serde_json::Value> = fields
+        .iter()
+        .map(|&(kind, name)| match kind {
+            "struct" => serde_json::json!({"type": "struct", "name": name, "definition": "flash"}),
+            _ => serde_json::json!({"type": kind, "name": name}),
+        })
+        .collect();
+    root_fields.push(serde_json::json!({"type": "terminator", "name": null}));
+    let size = fields.iter().map(|&(kind, _)| if kind == "struct" { 8 } else { 4 }).sum::<usize>();
+    let schema = serde_json::json!({
+        "name": "flatten_probe",
+        "tag": "flpr",
+        "version": 1,
+        "flags": 0,
+        "block": "root_block",
+        "blocks": {"root_block": {"max_count": 1, "max_count_string": "1", "struct": "root"}},
+        "structs": {
+            "root": {"guid": format!("{guid:032x}"), "size": size, "size_string": "", "flags": 0, "fields": root_fields},
+            "flash": {
+                "guid": format!("{:032x}", guid + 1),
+                "size": 8,
+                "size_string": "",
+                "flags": 0,
+                "fields": [
+                    {"type": "real", "name": "duration"},
+                    {"type": "real", "name": "lost"},
+                    {"type": "terminator", "name": null}
+                ]
+            }
+        },
+    });
+    let path = dir.join(format!("{file}.json"));
+    std::fs::write(&path, serde_json::to_vec(&schema).unwrap()).unwrap();
+    TagFile::new(&path).unwrap_or_else(|error| panic!("build {}: {error}", path.display()))
+}
+
+/// The flattening mechanism, driven through a synthetic pair because no
+/// shipped pair needs a rule: a source `screen flash` struct the target keeps
+/// one level up. With the rule declared, its `duration` lands in the target's
+/// root `duration` and its `lost`, which has no home, is reported on its own;
+/// without it, the struct is not opened and the target's `duration` keeps its
+/// default.
+#[test]
+fn a_declared_flattened_struct_lifts_its_children_one_level_up() {
+    let dir = scratch("flattened_struct");
+    let mut source = flatten_probe_schema(&dir, "source", 0x10, &[("struct", "screen flash"), ("real", "scale")]);
+    {
+        let mut root = source.root_mut();
+        root.field_path_mut("screen flash/duration").unwrap().set(TagFieldData::Real(2.5)).unwrap();
+        root.field_path_mut("screen flash/lost").unwrap().set(TagFieldData::Real(7.0)).unwrap();
+        root.field_path_mut("scale").unwrap().set(TagFieldData::Real(3.0)).unwrap();
+    }
+    let convert = |catalog: &ConversionMappingCatalog| {
+        let mut target = flatten_probe_schema(&dir, "target", 0x20, &[("real", "duration"), ("real", "scale")]);
+        let mut issues = Vec::new();
+        with_bare_context_and_catalog("flatten_probe", "halo2_mcc", "halo3_mcc", catalog, |context| {
+            convert_struct(source.root(), target.root_mut(), "", true, context);
+            issues = context.report.issues.iter().map(|issue| issue.path.clone()).collect();
+        });
+        let root = target.root();
+        (root.read_real("duration"), root.read_real("scale"), issues)
+    };
+
+    let mut declared = ConversionMappingCatalog::parse().unwrap();
+    declared.flattened_structs.push(
+        serde_json::from_value(serde_json::json!({
+            "group": "flatten_probe",
+            "source_games": ["halo2_mcc"],
+            "target_games": ["halo3_mcc"],
+            "source_path": "screen flash",
+            "reason": "a synthetic pair for the mechanism's own test",
+        }))
+        .unwrap(),
+    );
+    let (duration, scale, issues) = convert(&declared);
+    assert_eq!((duration, scale), (Some(2.5), Some(3.0)), "the child lands one level up");
+    assert!(issues.iter().any(|path| path == "screen flash/lost"), "the homeless child is reported: {issues:?}");
+    assert!(!issues.iter().any(|path| path == "screen flash"), "an opened struct is not also reported whole: {issues:?}");
+
+    let (duration, scale, issues) = convert(ConversionMappingCatalog::load().unwrap());
+    assert_eq!((duration, scale), (Some(0.0), Some(3.0)), "without the rule nothing is lifted");
+    assert!(!issues.iter().any(|path| path == "screen flash/lost"), "an unopened struct reports no child: {issues:?}");
+}
+
 /// A declared flattening must name a struct the source has and the target
 /// does not, and every named field in it must have a home one level up on
 /// the target. A rule for a struct the target also declares would be
