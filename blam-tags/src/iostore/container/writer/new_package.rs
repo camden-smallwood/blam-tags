@@ -1,7 +1,7 @@
 //! Assembling new and overriding tag packages for an override container from a donor wrapper.
 
 use crate::iostore::{CHUNK_TYPE_BULK_DATA, IoStoreArchive, IoStoreError, Result};
-use crate::iostore::container::header::{EIoContainerHeaderVersion, StoreEntry};
+use crate::iostore::container::header::{StoreEntry};
 use crate::iostore::imports::ImportTarget;
 use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::ue_types::FPackageObjectIndex;
@@ -144,10 +144,9 @@ pub(super) fn package_tail<'a>(header: &FZenPackageHeader, bytes: &'a [u8], what
 /// an optional redirect) to an in-progress override container writer.
 pub(super) fn add_new_package_to_writer(w: &mut OverrideContainerWriter, pkg: &NewPackage) -> Result<()> {
     use crate::iostore::package::imports::split_tag_package;
-    use crate::iostore::package::ue_types::EIoStoreTocVersion;
+    use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION as HV, CE_TOC_VERSION};
     use crate::iostore::package::zen::FZenPackageHeader;
-    const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
-    let cv = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
+    let cv = CE_TOC_VERSION;
 
     // The new name is hashed into the package id and registered in the
     // container header, so it takes the same forms the duplicate path accepts,
@@ -264,7 +263,7 @@ fn finish_new_package(
     export_data: &[u8],
     group: &str,
 ) -> Result<()> {
-    const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
+    use crate::iostore::compat::CE_CONTAINER_HEADER_VERSION as HV;
     retarget_wrapper_to_group(&mut hdr, group)?;
 
     let new_obj = pkg

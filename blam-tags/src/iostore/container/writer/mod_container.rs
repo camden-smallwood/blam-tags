@@ -1,7 +1,7 @@
 //! Writing override (mod) containers: single tags, new tags, rebuilt packages, and the combined ladder.
 
 use crate::iostore::{IoStoreArchive, IoStoreError, Result};
-use crate::iostore::container::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
+use crate::iostore::container::header::{FIoContainerHeader, StoreEntry};
 use crate::iostore::package::ue_types::FPackageId;
 use std::collections::HashMap;
 use super::CHUNK_TYPE_CONTAINER_HEADER;
@@ -132,10 +132,8 @@ fn add_package_override_to_writer(
     over: &PackageOverride<'_>,
     base_headers: &mut HashMap<*const IoStoreArchive, Option<FIoContainerHeader>>,
 ) -> Result<()> {
-    use crate::iostore::package::ue_types::EIoStoreTocVersion;
+    use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION as HV, CE_TOC_VERSION as CV};
     use crate::iostore::package::zen::FZenPackageHeader;
-    const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
-    const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 
     let id = over.archive.chunk_id_for(over.uasset_path)?;
     // The package's own name is the identity the store is keyed by, and it is

@@ -527,16 +527,15 @@ impl IoStoreArchive {
     /// into a container-relative path. `None` if the chunk will not parse as a
     /// Zen package.
     fn package_path_from_chunk(&self, chunk_index: u32, prefix: Option<&str>) -> Option<String> {
-        use container_header::EIoContainerHeaderVersion;
-        use ue_types::EIoStoreTocVersion;
+        use compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
         use zen::FZenPackageHeader;
 
         let bytes = self.read_chunk(chunk_index).ok()?;
         let header = FZenPackageHeader::deserialize(
             &mut std::io::Cursor::new(&bytes[..]),
             None,
-            EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash,
-            EIoContainerHeaderVersion::SoftPackageReferences,
+            CE_TOC_VERSION,
+            CE_CONTAINER_HEADER_VERSION,
             None,
         )
         .ok()?;

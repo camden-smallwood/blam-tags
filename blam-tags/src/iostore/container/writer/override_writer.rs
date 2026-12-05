@@ -2,7 +2,8 @@
 
 use crate::io::atomic::{self, Commit};
 use crate::iostore::{FIoChunkId, IoStoreError, Result};
-use crate::iostore::container::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
+use crate::iostore::compat::CE_CONTAINER_HEADER_VERSION;
+use crate::iostore::container::header::{FIoContainerHeader, StoreEntry};
 use crate::iostore::container::toc::{TOC_META_SIZE, TocSections, encode_block, encode_offset_length};
 use crate::iostore::package::cityhash::container_id_from_name;
 use crate::iostore::package::ue_types::{FIoContainerId, FPackageId};
@@ -89,7 +90,7 @@ impl OverrideContainerWriter {
                 // A version the target build rejects would escape silently from
                 // here; nothing downstream checks it.
                 if crate::iostore::compat::check_writable_container_header_version(
-                    EIoContainerHeaderVersion::SoftPackageReferences,
+                    CE_CONTAINER_HEADER_VERSION,
                 )
                 .is_err()
                 {
@@ -98,7 +99,7 @@ impl OverrideContainerWriter {
                     ));
                 }
                 let mut header = FIoContainerHeader::new(
-                    EIoContainerHeaderVersion::SoftPackageReferences,
+                    CE_CONTAINER_HEADER_VERSION,
                     FIoContainerId(container_id),
                 );
                 for (pid, store) in &self.packages {

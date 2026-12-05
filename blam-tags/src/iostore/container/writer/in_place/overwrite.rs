@@ -1,7 +1,7 @@
 //! Overwriting chunks of an installed container with rebuilt tags and packages.
 
 use crate::iostore::{FIoChunkId, IoStoreArchive, IoStoreError, Result};
-use crate::iostore::container::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
+use crate::iostore::container::header::{FIoContainerHeader, StoreEntry};
 use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::zen::FZenPackageHeader;
 use crate::iostore::container::writer::CHUNK_TYPE_EXPORT_BUNDLE_DATA;
@@ -28,11 +28,8 @@ pub fn overwrite_packages_in_place_with(
     utoc_path: &std::path::Path,
     replacements: &[PackageReplacement<'_>],
 ) -> Result<()> {
-    use crate::iostore::package::ue_types::EIoStoreTocVersion;
+    use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION as HV, CE_TOC_VERSION as CV};
     use std::io::Cursor;
-
-    const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
-    const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 
     if replacements.is_empty() {
         return Ok(());

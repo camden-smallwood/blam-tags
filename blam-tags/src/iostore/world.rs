@@ -25,21 +25,18 @@ use anyhow::{Context, Result};
 
 use super::IoStoreArchive;
 use super::container::pak::PakArchive;
-use super::container_header::EIoContainerHeaderVersion;
 use super::object::archive::PackageResolver;
 use super::object::reflect::{read_userdefined_struct_layout, read_ustruct_layout};
 use super::object::unversioned::ExportContext;
 use super::package::ue_types::{FPackageObjectIndex, FPackageObjectIndexType};
 use super::script_objects::ScriptObjects;
-use super::ue_types::EIoStoreTocVersion;
 use super::usmap::{Usmap, UsmapProperty};
 use super::zen::{FExportMapEntry, FZenPackageHeader};
 
-/// Container and header versions Campaign Evolved ships.
-pub const CE_TOC_VERSION: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
-/// See [`CE_TOC_VERSION`].
-pub const CE_HEADER_VERSION: EIoContainerHeaderVersion =
-    EIoContainerHeaderVersion::SoftPackageReferences;
+/// Container and header versions Campaign Evolved ships: the ones
+/// [`compat`](super::compat) defines, under the names this module has always
+/// exported them by.
+pub use super::compat::{CE_CONTAINER_HEADER_VERSION as CE_HEADER_VERSION, CE_TOC_VERSION};
 
 /// Every file with `extension` beneath `root`, recursively.
 ///
