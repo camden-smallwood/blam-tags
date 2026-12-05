@@ -4989,8 +4989,8 @@ mod tests {
         const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
         const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
         let tag_package =
-            include_bytes!("../../../tests/fixtures/ce/leading-empty.uasset").to_vec();
-        let ordinary_package = include_bytes!("../../../tests/fixtures/ce/text.uasset").to_vec();
+            include_bytes!("../../../../tests/fixtures/ce/leading-empty.uasset").to_vec();
+        let ordinary_package = include_bytes!("../../../../tests/fixtures/ce/text.uasset").to_vec();
         let parse = |bytes: &[u8]| {
             let header =
                 FZenPackageHeader::deserialize(&mut Cursor::new(bytes), None, CV, HV, None)
@@ -5119,7 +5119,7 @@ mod tests {
 
         const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
         const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
-        let original = include_bytes!("../../../tests/fixtures/ce/text.uasset").to_vec();
+        let original = include_bytes!("../../../../tests/fixtures/ce/text.uasset").to_vec();
         let header =
             FZenPackageHeader::deserialize(&mut Cursor::new(&original), None, CV, HV, None)
                 .expect("parse fixture package");
@@ -5212,7 +5212,7 @@ mod tests {
 
         const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
         const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
-        let original = include_bytes!("../../../tests/fixtures/ce/text.uasset").to_vec();
+        let original = include_bytes!("../../../../tests/fixtures/ce/text.uasset").to_vec();
         let header =
             FZenPackageHeader::deserialize(&mut Cursor::new(&original), None, CV, HV, None)
                 .expect("parse fixture package");
@@ -5469,7 +5469,7 @@ mod tests {
     #[test]
     fn a_donor_whose_header_claims_more_than_its_bytes_is_refused_not_sliced() {
         use crate::iostore::compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
-        let source = include_bytes!("../../../tests/fixtures/ce/leading-empty.uasset");
+        let source = include_bytes!("../../../../tests/fixtures/ce/leading-empty.uasset");
         let header = FZenPackageHeader::deserialize(&mut Cursor::new(&source[..]), None, CE_TOC_VERSION, CE_CONTAINER_HEADER_VERSION, None)
             .expect("parse fixture");
         let header_size = header.summary.header_size as usize;
@@ -5933,7 +5933,7 @@ mod tests {
         use crate::iostore::package::builder::{read_payloads, write_package};
 
         let source_uasset =
-            include_bytes!("../../../tests/fixtures/ce/leading-empty.uasset").to_vec();
+            include_bytes!("../../../../tests/fixtures/ce/leading-empty.uasset").to_vec();
         let source_header = FZenPackageHeader::deserialize(
             &mut Cursor::new(&source_uasset),
             None,
