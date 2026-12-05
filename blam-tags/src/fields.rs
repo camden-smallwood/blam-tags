@@ -1216,6 +1216,54 @@ pub(crate) fn read_option_value(
 // deserialize_field / serialize_field
 //================================================================================
 
+/// A math composite's wire form: its components in order, each at its
+/// type's width from the field's offset. One impl per type (by
+/// `wire_value!`) gives [`deserialize_field`] and [`serialize_field`] one
+/// line per composite instead of a read or write per component.
+trait WireValue: Sized {
+    fn read(raw: &[u8], offset: usize, endian: Endian) -> Option<Self>;
+    fn write(&self, raw: &mut [u8], offset: usize, endian: Endian);
+}
+
+/// Implement [`WireValue`] for `$ty`, whose `$field`s are all `$read`/`$write`
+/// components `$width` bytes apart, in wire order.
+macro_rules! wire_value {
+    ($ty:ty, $read:ident, $write:ident, $width:expr; $($field:ident),+) => {
+        impl WireValue for $ty {
+            // The cursor's last step past the final component is never read.
+            #[allow(unused_assignments)]
+            fn read(raw: &[u8], offset: usize, endian: Endian) -> Option<Self> {
+                let mut at = offset;
+                // Struct-expression fields are evaluated in the order written.
+                Some(Self { $($field: { let value = $read(raw, at, endian)?; at += $width; value }),+ })
+            }
+            #[allow(unused_assignments)]
+            fn write(&self, raw: &mut [u8], offset: usize, endian: Endian) {
+                let mut at = offset;
+                $( $write(raw, at, self.$field, endian); at += $width; )+
+            }
+        }
+    };
+}
+
+wire_value!(math::Point2d, read_i16, write_i16, 2; x, y);
+wire_value!(math::Rectangle2d, read_i16, write_i16, 2; top, left, bottom, right);
+wire_value!(math::RealPoint2d, read_f32, write_f32, 4; x, y);
+wire_value!(math::RealPoint3d, read_f32, write_f32, 4; x, y, z);
+wire_value!(math::RealVector2d, read_f32, write_f32, 4; i, j);
+wire_value!(math::RealVector3d, read_f32, write_f32, 4; i, j, k);
+wire_value!(math::RealQuaternion, read_f32, write_f32, 4; i, j, k, w);
+wire_value!(math::RealEulerAngles2d, read_f32, write_f32, 4; yaw, pitch);
+wire_value!(math::RealEulerAngles3d, read_f32, write_f32, 4; yaw, pitch, roll);
+wire_value!(math::RealPlane2d, read_f32, write_f32, 4; i, j, d);
+wire_value!(math::RealPlane3d, read_f32, write_f32, 4; i, j, k, d);
+wire_value!(math::RealRgbColor, read_f32, write_f32, 4; red, green, blue);
+wire_value!(math::RealArgbColor, read_f32, write_f32, 4; alpha, red, green, blue);
+wire_value!(math::RealHsvColor, read_f32, write_f32, 4; hue, saturation, value);
+wire_value!(math::RealAhsvColor, read_f32, write_f32, 4; alpha, hue, saturation, value);
+wire_value!(math::ShortBounds, read_i16, write_i16, 2; lower, upper);
+wire_value!(math::Bounds<f32>, read_f32, write_f32, 4; lower, upper);
+
 /// Parse the value of a single field.
 ///
 /// `raw_struct` is the slice of the enclosing block's `raw_data`
@@ -1340,104 +1388,31 @@ pub(crate) fn deserialize_field(
         TagFieldType::RealFraction => Some(TagFieldData::RealFraction(read_f32(raw_struct, offset, endian)?)),
 
         // Math composites.
-        TagFieldType::Point2d => Some(TagFieldData::Point2d(math::Point2d {
-            x: read_i16(raw_struct, offset, endian)?,
-            y: read_i16(raw_struct, offset + 2, endian)?,
-        })),
-        TagFieldType::Rectangle2d => Some(TagFieldData::Rectangle2d(math::Rectangle2d {
-            top: read_i16(raw_struct, offset, endian)?,
-            left: read_i16(raw_struct, offset + 2, endian)?,
-            bottom: read_i16(raw_struct, offset + 4, endian)?,
-            right: read_i16(raw_struct, offset + 6, endian)?,
-        })),
-        TagFieldType::RealPoint2d => Some(TagFieldData::RealPoint2d(math::RealPoint2d {
-            x: read_f32(raw_struct, offset, endian)?,
-            y: read_f32(raw_struct, offset + 4, endian)?,
-        })),
-        TagFieldType::RealPoint3d => Some(TagFieldData::RealPoint3d(math::RealPoint3d {
-            x: read_f32(raw_struct, offset, endian)?,
-            y: read_f32(raw_struct, offset + 4, endian)?,
-            z: read_f32(raw_struct, offset + 8, endian)?,
-        })),
-        TagFieldType::RealVector2d => Some(TagFieldData::RealVector2d(math::RealVector2d {
-            i: read_f32(raw_struct, offset, endian)?,
-            j: read_f32(raw_struct, offset + 4, endian)?,
-        })),
-        TagFieldType::RealVector3d => Some(TagFieldData::RealVector3d(math::RealVector3d {
-            i: read_f32(raw_struct, offset, endian)?,
-            j: read_f32(raw_struct, offset + 4, endian)?,
-            k: read_f32(raw_struct, offset + 8, endian)?,
-        })),
-        TagFieldType::RealQuaternion => Some(TagFieldData::RealQuaternion(math::RealQuaternion {
-            i: read_f32(raw_struct, offset, endian)?,
-            j: read_f32(raw_struct, offset + 4, endian)?,
-            k: read_f32(raw_struct, offset + 8, endian)?,
-            w: read_f32(raw_struct, offset + 12, endian)?,
-        })),
-        TagFieldType::RealEulerAngles2d => Some(TagFieldData::RealEulerAngles2d(math::RealEulerAngles2d {
-            yaw: read_f32(raw_struct, offset, endian)?,
-            pitch: read_f32(raw_struct, offset + 4, endian)?,
-        })),
-        TagFieldType::RealEulerAngles3d => Some(TagFieldData::RealEulerAngles3d(math::RealEulerAngles3d {
-            yaw: read_f32(raw_struct, offset, endian)?,
-            pitch: read_f32(raw_struct, offset + 4, endian)?,
-            roll: read_f32(raw_struct, offset + 8, endian)?,
-        })),
-        TagFieldType::RealPlane2d => Some(TagFieldData::RealPlane2d(math::RealPlane2d {
-            i: read_f32(raw_struct, offset, endian)?,
-            j: read_f32(raw_struct, offset + 4, endian)?,
-            d: read_f32(raw_struct, offset + 8, endian)?,
-        })),
-        TagFieldType::RealPlane3d => Some(TagFieldData::RealPlane3d(math::RealPlane3d {
-            i: read_f32(raw_struct, offset, endian)?,
-            j: read_f32(raw_struct, offset + 4, endian)?,
-            k: read_f32(raw_struct, offset + 8, endian)?,
-            d: read_f32(raw_struct, offset + 12, endian)?,
-        })),
+        TagFieldType::Point2d => Some(TagFieldData::Point2d(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::Rectangle2d => Some(TagFieldData::Rectangle2d(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealPoint2d => Some(TagFieldData::RealPoint2d(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealPoint3d => Some(TagFieldData::RealPoint3d(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealVector2d => Some(TagFieldData::RealVector2d(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealVector3d => Some(TagFieldData::RealVector3d(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealQuaternion => Some(TagFieldData::RealQuaternion(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealEulerAngles2d => Some(TagFieldData::RealEulerAngles2d(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealEulerAngles3d => Some(TagFieldData::RealEulerAngles3d(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealPlane2d => Some(TagFieldData::RealPlane2d(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealPlane3d => Some(TagFieldData::RealPlane3d(WireValue::read(raw_struct, offset, endian)?)),
 
         // Colors.
         TagFieldType::RgbColor => Some(TagFieldData::RgbColor(math::RgbColor(read_u32(raw_struct, offset, endian)?))),
         TagFieldType::ArgbColor => Some(TagFieldData::ArgbColor(math::ArgbColor(read_u32(raw_struct, offset, endian)?))),
-        TagFieldType::RealRgbColor => Some(TagFieldData::RealRgbColor(math::RealRgbColor {
-            red: read_f32(raw_struct, offset, endian)?,
-            green: read_f32(raw_struct, offset + 4, endian)?,
-            blue: read_f32(raw_struct, offset + 8, endian)?,
-        })),
-        TagFieldType::RealArgbColor => Some(TagFieldData::RealArgbColor(math::RealArgbColor {
-            alpha: read_f32(raw_struct, offset, endian)?,
-            red: read_f32(raw_struct, offset + 4, endian)?,
-            green: read_f32(raw_struct, offset + 8, endian)?,
-            blue: read_f32(raw_struct, offset + 12, endian)?,
-        })),
-        TagFieldType::RealHsvColor => Some(TagFieldData::RealHsvColor(math::RealHsvColor {
-            hue: read_f32(raw_struct, offset, endian)?,
-            saturation: read_f32(raw_struct, offset + 4, endian)?,
-            value: read_f32(raw_struct, offset + 8, endian)?,
-        })),
-        TagFieldType::RealAhsvColor => Some(TagFieldData::RealAhsvColor(math::RealAhsvColor {
-            alpha: read_f32(raw_struct, offset, endian)?,
-            hue: read_f32(raw_struct, offset + 4, endian)?,
-            saturation: read_f32(raw_struct, offset + 8, endian)?,
-            value: read_f32(raw_struct, offset + 12, endian)?,
-        })),
+        TagFieldType::RealRgbColor => Some(TagFieldData::RealRgbColor(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealArgbColor => Some(TagFieldData::RealArgbColor(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealHsvColor => Some(TagFieldData::RealHsvColor(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealAhsvColor => Some(TagFieldData::RealAhsvColor(WireValue::read(raw_struct, offset, endian)?)),
 
         // Bounds.
-        TagFieldType::ShortIntegerBounds => Some(TagFieldData::ShortIntegerBounds(math::ShortBounds {
-            lower: read_i16(raw_struct, offset, endian)?,
-            upper: read_i16(raw_struct, offset + 2, endian)?,
-        })),
-        TagFieldType::AngleBounds => Some(TagFieldData::AngleBounds(math::AngleBounds {
-            lower: read_f32(raw_struct, offset, endian)?,
-            upper: read_f32(raw_struct, offset + 4, endian)?,
-        })),
-        TagFieldType::RealBounds => Some(TagFieldData::RealBounds(math::RealBounds {
-            lower: read_f32(raw_struct, offset, endian)?,
-            upper: read_f32(raw_struct, offset + 4, endian)?,
-        })),
-        TagFieldType::FractionBounds => Some(TagFieldData::FractionBounds(math::FractionBounds {
-            lower: read_f32(raw_struct, offset, endian)?,
-            upper: read_f32(raw_struct, offset + 4, endian)?,
-        })),
+        TagFieldType::ShortIntegerBounds => Some(TagFieldData::ShortIntegerBounds(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::AngleBounds => Some(TagFieldData::AngleBounds(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::RealBounds => Some(TagFieldData::RealBounds(WireValue::read(raw_struct, offset, endian)?)),
+        TagFieldType::FractionBounds => Some(TagFieldData::FractionBounds(WireValue::read(raw_struct, offset, endian)?)),
 
         // Custom: variable-size opaque bytes. The width is the field's own
         // (`byte_width`: a `tmpl` hole's expansion size), not its type's 0.
@@ -1565,121 +1540,29 @@ pub(crate) fn serialize_field(
         TagFieldData::RealSlider(v) => { write_f32(raw_struct, offset, *v, endian); None }
         TagFieldData::RealFraction(v) => { write_f32(raw_struct, offset, *v, endian); None }
 
-        TagFieldData::Point2d(p) => {
-            write_i16(raw_struct, offset, p.x, endian);
-            write_i16(raw_struct, offset + 2, p.y, endian);
-            None
-        }
-        TagFieldData::Rectangle2d(r) => {
-            write_i16(raw_struct, offset, r.top, endian);
-            write_i16(raw_struct, offset + 2, r.left, endian);
-            write_i16(raw_struct, offset + 4, r.bottom, endian);
-            write_i16(raw_struct, offset + 6, r.right, endian);
-            None
-        }
-        TagFieldData::RealPoint2d(p) => {
-            write_f32(raw_struct, offset, p.x, endian);
-            write_f32(raw_struct, offset + 4, p.y, endian);
-            None
-        }
-        TagFieldData::RealPoint3d(p) => {
-            write_f32(raw_struct, offset, p.x, endian);
-            write_f32(raw_struct, offset + 4, p.y, endian);
-            write_f32(raw_struct, offset + 8, p.z, endian);
-            None
-        }
-        TagFieldData::RealVector2d(v) => {
-            write_f32(raw_struct, offset, v.i, endian);
-            write_f32(raw_struct, offset + 4, v.j, endian);
-            None
-        }
-        TagFieldData::RealVector3d(v) => {
-            write_f32(raw_struct, offset, v.i, endian);
-            write_f32(raw_struct, offset + 4, v.j, endian);
-            write_f32(raw_struct, offset + 8, v.k, endian);
-            None
-        }
-        TagFieldData::RealQuaternion(q) => {
-            write_f32(raw_struct, offset, q.i, endian);
-            write_f32(raw_struct, offset + 4, q.j, endian);
-            write_f32(raw_struct, offset + 8, q.k, endian);
-            write_f32(raw_struct, offset + 12, q.w, endian);
-            None
-        }
-        TagFieldData::RealEulerAngles2d(a) => {
-            write_f32(raw_struct, offset, a.yaw, endian);
-            write_f32(raw_struct, offset + 4, a.pitch, endian);
-            None
-        }
-        TagFieldData::RealEulerAngles3d(a) => {
-            write_f32(raw_struct, offset, a.yaw, endian);
-            write_f32(raw_struct, offset + 4, a.pitch, endian);
-            write_f32(raw_struct, offset + 8, a.roll, endian);
-            None
-        }
-        TagFieldData::RealPlane2d(p) => {
-            write_f32(raw_struct, offset, p.i, endian);
-            write_f32(raw_struct, offset + 4, p.j, endian);
-            write_f32(raw_struct, offset + 8, p.d, endian);
-            None
-        }
-        TagFieldData::RealPlane3d(p) => {
-            write_f32(raw_struct, offset, p.i, endian);
-            write_f32(raw_struct, offset + 4, p.j, endian);
-            write_f32(raw_struct, offset + 8, p.k, endian);
-            write_f32(raw_struct, offset + 12, p.d, endian);
-            None
-        }
+        TagFieldData::Point2d(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::Rectangle2d(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealPoint2d(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealPoint3d(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealVector2d(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealVector3d(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealQuaternion(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealEulerAngles2d(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealEulerAngles3d(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealPlane2d(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealPlane3d(v) => { v.write(raw_struct, offset, endian); None }
 
         TagFieldData::RgbColor(c) => { write_u32(raw_struct, offset, c.0, endian); None }
         TagFieldData::ArgbColor(c) => { write_u32(raw_struct, offset, c.0, endian); None }
-        TagFieldData::RealRgbColor(c) => {
-            write_f32(raw_struct, offset, c.red, endian);
-            write_f32(raw_struct, offset + 4, c.green, endian);
-            write_f32(raw_struct, offset + 8, c.blue, endian);
-            None
-        }
-        TagFieldData::RealArgbColor(c) => {
-            write_f32(raw_struct, offset, c.alpha, endian);
-            write_f32(raw_struct, offset + 4, c.red, endian);
-            write_f32(raw_struct, offset + 8, c.green, endian);
-            write_f32(raw_struct, offset + 12, c.blue, endian);
-            None
-        }
-        TagFieldData::RealHsvColor(c) => {
-            write_f32(raw_struct, offset, c.hue, endian);
-            write_f32(raw_struct, offset + 4, c.saturation, endian);
-            write_f32(raw_struct, offset + 8, c.value, endian);
-            None
-        }
-        TagFieldData::RealAhsvColor(c) => {
-            write_f32(raw_struct, offset, c.alpha, endian);
-            write_f32(raw_struct, offset + 4, c.hue, endian);
-            write_f32(raw_struct, offset + 8, c.saturation, endian);
-            write_f32(raw_struct, offset + 12, c.value, endian);
-            None
-        }
+        TagFieldData::RealRgbColor(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealArgbColor(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealHsvColor(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealAhsvColor(v) => { v.write(raw_struct, offset, endian); None }
 
-        TagFieldData::ShortIntegerBounds(b) => {
-            write_i16(raw_struct, offset, b.lower, endian);
-            write_i16(raw_struct, offset + 2, b.upper, endian);
-            None
-        }
-        TagFieldData::AngleBounds(b) => {
-            write_f32(raw_struct, offset, b.lower, endian);
-            write_f32(raw_struct, offset + 4, b.upper, endian);
-            None
-        }
-        TagFieldData::RealBounds(b) => {
-            write_f32(raw_struct, offset, b.lower, endian);
-            write_f32(raw_struct, offset + 4, b.upper, endian);
-            None
-        }
-        TagFieldData::FractionBounds(b) => {
-            write_f32(raw_struct, offset, b.lower, endian);
-            write_f32(raw_struct, offset + 4, b.upper, endian);
-            None
-        }
+        TagFieldData::ShortIntegerBounds(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::AngleBounds(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::RealBounds(v) => { v.write(raw_struct, offset, endian); None }
+        TagFieldData::FractionBounds(v) => { v.write(raw_struct, offset, endian); None }
 
         TagFieldData::Custom(bytes) => {
             let size = bytes.len();
