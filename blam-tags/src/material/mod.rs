@@ -151,6 +151,10 @@ impl MaterialFunctionParameter {
 /// One `material parameters` element, of a material or its shader.
 #[derive(Debug, Clone)]
 pub struct MaterialParameter {
+    /// The element's index in its `material parameters` block. An element
+    /// whose `parameter type` can't be read is left out, so this is not
+    /// always the parameter's position in the parsed list.
+    pub index: usize,
     pub name: String,
     pub kind: MaterialParameterType,
     pub bitmap: Option<String>,
@@ -182,7 +186,7 @@ pub struct MaterialParameter {
 }
 
 impl MaterialParameter {
-    fn from_struct(s: &TagStruct<'_>) -> Option<Self> {
+    fn from_struct(s: &TagStruct<'_>, index: usize) -> Option<Self> {
         let byte = |name: &str| s.read_int_any(name).unwrap_or(0) as u8;
         let word = |name: &str| s.read_int_any(name).unwrap_or(0) as u16;
         let color = match s.field("color").and_then(|field| field.value()) {
@@ -191,6 +195,7 @@ impl MaterialParameter {
         };
         let vector = s.read_vec3("vector");
         Some(Self {
+            index,
             name: s.read_string_id("parameter name").unwrap_or_default(),
             kind: s.enum_value::<MaterialParameterType, i32>("parameter type")?.known()?.get(),
             bitmap: s.read_tag_ref_path("bitmap").filter(|path| !path.is_empty()),
@@ -238,7 +243,13 @@ impl MaterialParameter {
 fn read_parameters(root: &TagStruct<'_>) -> Vec<MaterialParameter> {
     root.field("material parameters")
         .and_then(|field| field.as_block())
-        .map(|block| block.iter().filter_map(|element| MaterialParameter::from_struct(&element)).collect())
+        .map(|block| {
+            block
+                .iter()
+                .enumerate()
+                .filter_map(|(index, element)| MaterialParameter::from_struct(&element, index))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
