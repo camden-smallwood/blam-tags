@@ -139,7 +139,7 @@ pub fn editable_schema_slots_with(
         .enumerate()
         .map(|(index, (property, array_index))| {
             (
-                property.name.clone(),
+                property.name.to_string(),
                 SchemaSlot {
                     index: index as u32,
                     array_index: *array_index,
@@ -505,7 +505,7 @@ pub fn set_property_slot_with(
     let flat = schema_slots(class, usmap, resolver)?;
     let schema_index = flat
         .iter()
-        .position(|(p, slot)| p.name == property && *slot == array_index)
+        .position(|(p, slot)| *p.name == *property && *slot == array_index)
         .with_context(|| {
             if array_index == 0 {
                 format!("class {class} has no property {property}")
@@ -1115,7 +1115,7 @@ pub fn set_object_property(
     // cannot carry.
     let declared = schema_slots(class, usmap, None)?
         .into_iter()
-        .find(|(p, _)| p.name == property)
+        .find(|(p, _)| *p.name == *property)
         .map(|(p, _)| p.ty)
         .with_context(|| format!("class {class} has no property {property}"))?;
     if !matches!(
@@ -1456,7 +1456,7 @@ mod user_defined_struct_tests {
         UsmapProperty {
             schema_index: index,
             array_dim: 1,
-            name: name.to_owned(),
+            name: name.into(),
             ty,
         }
     }
@@ -1498,7 +1498,7 @@ mod user_defined_struct_tests {
             schema_slots(UDS, &usmap, Some(&resolver))
                 .expect("the defining package supplies the layout")
                 .iter()
-                .map(|(p, _)| p.name.as_str())
+                .map(|(p, _)| &*p.name)
                 .collect::<Vec<_>>(),
             vec!["X", "Y"],
         );

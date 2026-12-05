@@ -332,7 +332,7 @@ pub fn property_bag_schema(
         .enumerate()
         .map(|(i, d)| {
             Ok(UsmapProperty {
-                name: d.name.as_str().to_string(),
+                name: d.name.as_str().into(),
                 schema_index: i as u16,
                 array_dim: 1,
                 ty: property_bag_type(d, resolver)?,

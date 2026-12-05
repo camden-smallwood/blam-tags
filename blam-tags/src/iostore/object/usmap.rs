@@ -16,6 +16,7 @@
 
 use crate::io::limits::Depth;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::io::{Cursor, Read};
 
 use anyhow::{bail, Context, Result};
@@ -75,7 +76,9 @@ pub struct UsmapProperty {
     pub schema_index: u16,
     /// Static array dimension (`1` for a plain property).
     pub array_dim: u8,
-    pub name: String,
+    /// Shared, so a decoded block's entries take a reference rather than a
+    /// copy of the name per property.
+    pub name: Arc<str>,
     pub ty: PropertyType,
 }
 
@@ -398,7 +401,7 @@ impl Usmap {
                 let array_dim = c.read_u8()?;
                 let pname = usmap_name(c.read_i32::<LittleEndian>()?, &names)?.unwrap_or_default();
                 let ty = read_property_type(&mut c, &names, TOP)?;
-                properties.push(UsmapProperty { schema_index, array_dim, name: pname, ty });
+                properties.push(UsmapProperty { schema_index, array_dim, name: pname.into(), ty });
             }
             by_name.insert(name.clone(), structs.len());
             structs.push(UsmapStruct { name, super_name, prop_count, properties });
@@ -555,7 +558,7 @@ pub fn register_editor_plugin_classes(usmap: &mut Usmap) {
     let obj = |index: u16, name: &str, ty: PropertyType| UsmapProperty {
         schema_index: index,
         array_dim: 1,
-        name: name.to_string(),
+        name: name.into(),
         ty,
     };
 
@@ -684,7 +687,7 @@ mod tests {
         let prop = |index: u16, array_dim: u8| UsmapProperty {
             schema_index: index,
             array_dim,
-            name: format!("P{index}"),
+            name: format!("P{index}").into(),
             ty: PropertyType::Int,
         };
         usmap.register_struct("SlotCountProbe", Some("Object".into()), vec![prop(0, 3), prop(3, 1)]);
@@ -740,10 +743,10 @@ mod tests {
         let sk = m.get("SkeletalMesh").expect("SkeletalMesh schema");
         assert_eq!(sk.super_name.as_deref(), Some("SkinnedAsset"));
         assert_eq!(sk.properties.len(), 33);
-        assert_eq!(sk.properties[0].name, "Skeleton");
+        assert_eq!(&*sk.properties[0].name, "Skeleton");
         assert!(matches!(sk.properties[0].ty, PropertyType::Object));
         // Materials: ArrayProperty<StructProperty<SkeletalMaterial>>
-        let mats = sk.properties.iter().find(|p| p.name == "Materials").unwrap();
+        let mats = sk.properties.iter().find(|p| &*p.name == "Materials").unwrap();
         match &mats.ty {
             PropertyType::Array(inner) => {
                 assert!(matches!(inner.as_ref(), PropertyType::Struct(n) if n == "SkeletalMaterial"));

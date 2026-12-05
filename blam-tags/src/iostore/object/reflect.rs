@@ -269,7 +269,7 @@ pub(super) fn read_field_chain(r: &mut Reader) -> Result<Vec<UsmapProperty>> {
             read_single_field(r)?.with_context(|| format!("null field at index {i}"))?;
         let schema_index = u16::try_from(slot)
             .with_context(|| format!("field {i} starts at schema slot {slot}, past u16"))?;
-        props.push(UsmapProperty { schema_index, array_dim, name: deguid(&name), ty });
+        props.push(UsmapProperty { schema_index, array_dim, name: deguid(&name).into(), ty });
         slot += usize::from(array_dim.max(1));
     }
     Ok(props)

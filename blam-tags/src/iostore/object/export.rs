@@ -349,7 +349,7 @@ mod tests {
             vec![UsmapProperty {
                 schema_index: 0,
                 array_dim: 1,
-                name: "Value".to_string(),
+                name: "Value".into(),
                 ty: PropertyType::Int,
             }],
         );
