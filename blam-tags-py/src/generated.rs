@@ -281,6 +281,11 @@ impl PyGameId {
     /// Whether this game's tags are classic (Halo CE or Halo 2 in MCC):
     /// headers and layouts that predate the self-describing MCC format.
     fn is_classic(&self) -> bool { blam_tags::game::GameId::from(*self).is_classic() }
+    /// Which `blay` payload version this game's layout writer emits: 4 for
+    /// Halo 4 and Halo 2 Anniversary Multiplayer, 3 for every other game.
+    /// A constant in each engine's writer, not in the schema; see the
+    /// measurements on the definitions importer's `persist_layout_version`.
+    fn layout_version(&self) -> u32 { blam_tags::game::GameId::from(*self).layout_version() }
     /// Whether this is Halo: Campaign Evolved.
     fn is_campaign_evolved(&self) -> bool { blam_tags::game::GameId::from(*self).is_campaign_evolved() }
     fn __repr__(&self) -> String { format!("{:?}", blam_tags::game::GameId::from(*self)) }
@@ -1429,6 +1434,12 @@ impl PyTagFieldType {
     /// codec bounds itself by the larger of the two rather than trusting the
     /// file's number.
     fn inline_width(&self) -> Option<usize> { blam_tags::fields::TagFieldType::from(*self).inline_width() }
+    /// `true` for the types that carry no user-visible value: pad,
+    /// useless pad, skip, explanation and unknown.
+    /// [`TagStruct::fields`](blam_tags::TagStruct::fields) and its mutable
+    /// mirrors skip these;
+    /// a terminator ends the walk before this is asked.
+    fn is_hidden(&self) -> bool { blam_tags::fields::TagFieldType::from(*self).is_hidden() }
     /// Parse a field-type name string (as stored in the layout's
     /// `string_data`) into the dispatch enum. Unknown names are
     /// tolerated and returned as `TagFieldType::Unknown` — this is
