@@ -71,7 +71,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::collision_codec::{
-    flag_ref, pack_node3d, pack_s15, plane2d_from_line, projection_of, projection_row, ref_index,
+    flag_ref, flagged, pack_node3d, pack_s15, plane2d_from_line, projection_of, projection_row, ref_index,
 };
 use crate::jms::JmsFile;
 use crate::jms_split::{material_base_name, material_symbol_flags, MaterialLabel};
@@ -1577,8 +1577,7 @@ fn leaves_touching(bsp: &Bsp, si: usize, poly: &[V3], out: &mut Vec<u32>) {
             return;
         }
         if at < 0 {
-            let leaf = (at as u32 & 0x7FFF_FFFF) as usize;
-            if leaf < bsp.leaves.len() {
+            if let Some(leaf) = flagged(at).filter(|&leaf| leaf < bsp.leaves.len()) {
                 out.push(leaf as u32);
             }
             return;
