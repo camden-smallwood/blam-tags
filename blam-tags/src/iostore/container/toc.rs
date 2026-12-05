@@ -638,4 +638,57 @@ mod tests {
             assert!(Toc::parse(bytes).is_err(), "{what} was accepted");
         }
     }
+
+    /// A bounded, deterministic fuzz of the one parser: every single-byte
+    /// change to the header and to each section boundary, every truncation,
+    /// and a run of pseudo-random header words. None may panic, and whatever
+    /// is accepted must serialize back to exactly its own bytes: the property
+    /// the codec exists for, over inputs nobody wrote by hand.
+    #[test]
+    fn mutated_tocs_never_panic_and_accepted_ones_round_trip() {
+        let mut signed = every_section();
+        let flags = FLAG_TOC_INDEXED | FLAG_TOC_SIGNED;
+        signed.header[field::FLAGS..field::FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
+        signed.signatures = [2i32.to_le_bytes().as_slice(), &[0x51; 4], &[0x52; 60]].concat();
+        let seeds = [every_section().to_bytes().unwrap(), signed.to_bytes().unwrap()];
+
+        let mut accepted = 0usize;
+        let mut check = |bytes: Vec<u8>| {
+            let original = bytes.clone();
+            if let Ok(toc) = Toc::parse(bytes) {
+                accepted += 1;
+                assert_eq!(toc.serialize().expect("an accepted TOC serializes"), original);
+                for index in 0..toc.entry_count() {
+                    let _ = (toc.chunk_id(index), toc.offset_length(index));
+                }
+                let _ = (toc.compression_method_names(), toc.block(0), toc.sections());
+            }
+        };
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for seed in &seeds {
+            for at in 0..seed.len() {
+                for value in [0x00, 0x01, 0x7F, 0x80, 0xFF] {
+                    let mut bytes = seed.clone();
+                    bytes[at] = value;
+                    check(bytes);
+                }
+            }
+            for len in 0..seed.len() {
+                check(seed[..len].to_vec());
+            }
+            for _ in 0..2000 {
+                let mut bytes = seed.clone();
+                let word = (next() as usize % (TOC_HEADER_SIZE / 4)) * 4;
+                bytes[word..word + 4].copy_from_slice(&(next() as u32).to_le_bytes());
+                check(bytes);
+            }
+        }
+        assert!(accepted > 0, "the fuzz accepted nothing, so it checked no round trip");
+    }
 }
