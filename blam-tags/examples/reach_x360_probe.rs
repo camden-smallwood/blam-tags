@@ -2910,8 +2910,7 @@ fn scratch_kit_jmad_resource_blocks() {
     let mut without = 0usize;
     let mut counts: std::collections::BTreeMap<usize, usize> = Default::default();
     let mut examples: Vec<String> = Vec::new();
-    let mut files = Vec::new();
-    collect_files(&reach, &mut files);
+    let files = walk_files(&reach);
     for path in &files {
         if path.extension().and_then(|e| e.to_str()) != Some("model_animation_graph")
             || !shipped_kit_tag(path)
@@ -2952,9 +2951,7 @@ fn scratch_kit_jmad_empty_members() {
         .ok()
         .and_then(|raw| raw.parse().ok())
         .unwrap_or(400);
-    let mut files = Vec::new();
-    collect_files(&reach, &mut files);
-    files.sort();
+    let files = walk_files(&reach);
     let (mut looked, mut members, mut empty, mut zero_sizes) = (0usize, 0usize, 0usize, 0usize);
     let mut examples: Vec<String> = Vec::new();
     for path in &files {
@@ -3316,9 +3313,7 @@ fn scratch_kit_animation_codecs() {
         .ok()
         .and_then(|raw| raw.parse().ok())
         .unwrap_or(600);
-    let mut files = Vec::new();
-    collect_files(&reach, &mut files);
-    files.sort();
+    let files = walk_files(&reach);
     let mut codecs: std::collections::BTreeMap<u8, usize> = Default::default();
     let mut curve_example: Option<(String, Vec<u8>)> = None;
     let mut looked = 0usize;
@@ -3726,8 +3721,7 @@ fn scratch_pixel_format_histogram() {
         .unwrap_or(3000);
 
     let mut kit: std::collections::BTreeMap<String, usize> = Default::default();
-    let mut files = Vec::new();
-    collect_files(&reach, &mut files);
+    let files = walk_files(&reach);
     let mut looked = 0usize;
     for path in &files {
         if looked >= limit {

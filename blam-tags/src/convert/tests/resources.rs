@@ -496,8 +496,8 @@ fn a_halo1_bitmaps_pixels_arrive_in_halo2() {
         else {
             continue;
         };
-        // A multi-entry group is the one that proves the offset rename: with a
-        // single bitmap the offset is 0 either way.
+        // A multi-entry group is the one that proves the offsets survive: with
+        // a single bitmap the offset is 0 either way.
         let entries = field_by_key(source.root(), "bitmaps")
             .and_then(|field| field.as_block())
             .map(|block| block.len())
@@ -527,18 +527,28 @@ fn a_halo1_bitmaps_pixels_arrive_in_halo2() {
             pixels.len(),
             landed.len()
         );
-        // At least one entry past the first must carry a non-zero offset.
-        let offsets: Vec<i128> = field_by_key(draft.tag.root(), "bitmaps")
-            .and_then(|field| field.as_block())
-            .map(|block| {
-                block
-                    .iter()
-                    .filter_map(|element| {
-                        field_by_key(element, "pixels offset")?.value().and_then(|v| v.integer())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Every entry's offset must arrive as the source stored it, and at
+        // least one past the first must be non-zero.
+        let pixel_offsets = |tag: &TagFile| -> Vec<i128> {
+            field_by_key(tag.root(), "bitmaps")
+                .and_then(|field| field.as_block())
+                .map(|block| {
+                    block
+                        .iter()
+                        .filter_map(|element| {
+                            field_by_key(element, "pixels offset")?.value().and_then(|v| v.integer())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let offsets = pixel_offsets(&draft.tag);
+        assert_eq!(
+            offsets,
+            pixel_offsets(&source),
+            "{} changed its pixels offsets",
+            path.display()
+        );
         assert!(
             offsets.iter().any(|offset| *offset != 0),
             "{} carried {entries} bitmaps but every pixels offset is 0",

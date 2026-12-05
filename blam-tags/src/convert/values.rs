@@ -735,10 +735,10 @@ pub fn is_real_scalar(value: TagFieldType) -> bool {
 /// can be typed `angle` in one game and `real` in the next, and copying the bits
 /// across is wrong by 180/pi.
 ///
-/// Six fields do exactly this across the shipped definitions: `unit`'s three
-/// `grenade angle …:degrees` (ODST `angle` -> Reach/H4/H2A/CE `real`),
-/// `vehicle`'s `fixed gun pitch`/`fixed gun yaw` (H3/ODST `real` -> Reach+
-/// `angle`), and `scenario`'s `local north` (H1 `real` -> H2/CE `angle`).
+/// Five fields do exactly this across the shipped definitions: `unit`'s three
+/// `grenade angle …:degrees` (ODST `angle` -> Reach/H4/H2A/CE `real`), and
+/// `vehicle`'s `fixed gun pitch`/`fixed gun yaw` (H1/H2/H3/ODST `real` ->
+/// Reach+ `angle`).
 /// Only a matching `:units` annotation on both sides justifies rescaling. Where
 /// the schemas say nothing, the bits move — which is what the shipped tags show
 /// is right: `vehicle`'s `fixed gun pitch` is `real` 0.25 in H3EK/H3ODSTEK and

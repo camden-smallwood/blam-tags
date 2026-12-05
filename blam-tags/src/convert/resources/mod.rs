@@ -1,4 +1,7 @@
-//! Carrying a pageable `tag_resource` across a profile pair.
+//! Carrying a pageable `tag_resource` across a profile pair, plus the
+//! 360-to-PC fix-up passes that run after the walk: bitmap pixels
+//! (`bitmap`), animation streams (`carry`), compiled geometry and PRT data
+//! (`geometry`), and the function-curve byte swap here.
 //! It owns deciding whether a resource can cross and reporting when it cannot;
 //! field matching and the conversion walk belong to the parent module.
 
