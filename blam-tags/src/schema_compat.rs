@@ -710,7 +710,7 @@ pub enum FieldVerdict {
     SourceOnly,
     /// Present only on the target side. Left at its default.
     TargetOnly,
-    /// Padding or a zero-byte sentinel on one side only. Not data loss, but
+    /// Padding on one side only. Not data loss, but
     /// recorded so that offset differences further down are explainable.
     StructuralOnly,
     /// Two blocks whose maximum element counts differ. Widening is lossless;
@@ -744,8 +744,8 @@ pub enum BlockReason {
     DataDefinition { source: String, target: String },
     /// `api_interop` fields naming different runtime types.
     ApiInteropGuid,
-    /// `custom` bytes, vertex buffers, classic pointers — opaque, with no
-    /// portable meaning.
+    /// Vertex buffers, classic pointers and non-cache runtime values —
+    /// opaque, with no portable meaning.
     OpaqueBytes,
 }
 
@@ -918,7 +918,7 @@ pub fn compare_group_layouts(
     aliases: &AliasIndex,
 ) -> GroupComparison {
     let mut builder =
-        Builder { structs: Vec::new(), interned: HashMap::new(), aliases: aliases.clone() };
+        Builder { structs: Vec::new(), interned: HashMap::new(), aliases };
     builder.walk(source, target);
     let severity = builder
         .structs
@@ -929,16 +929,16 @@ pub fn compare_group_layouts(
     GroupComparison { structs: builder.structs, severity }
 }
 
-struct Builder {
+struct Builder<'a> {
     structs: Vec<StructComparison>,
     interned: HashMap<(usize, usize), StructPairId>,
     /// Aliases from either side's schema, merged. Which file an alias came from
     /// does not matter: it records that two names are the same field, and that
     /// is symmetric.
-    aliases: AliasIndex,
+    aliases: &'a AliasIndex,
 }
 
-impl Builder {
+impl Builder<'_> {
     fn walk(
         &mut self,
         source: TagStructDefinition<'_>,
@@ -1058,35 +1058,31 @@ impl Builder {
         a: &[WireField<'_>],
         b: &[WireField<'_>],
     ) -> Vec<(Option<usize>, Option<usize>)> {
-        let mut rows = rows;
+        // Each row pairs with the first later row not yet taken whose field
+        // is its alias; the pair lands where the earlier row stood.
+        let mut taken = vec![false; rows.len()];
         let mut out: Vec<(Option<usize>, Option<usize>)> = Vec::with_capacity(rows.len());
-        while !rows.is_empty() {
-            let row = rows.remove(0);
-            let partner = match row {
-                (Some(i), None) => rows
-                    .iter()
-                    .position(|other| {
-                        matches!(other, (None, Some(j)) if self.aliased(guids, &a[i], &b[*j]))
-                    })
-                    .map(|position| (i, position)),
-                (None, Some(j)) => rows
-                    .iter()
-                    .position(|other| {
-                        matches!(other, (Some(i), None) if self.aliased(guids, &a[*i], &b[j]))
-                    })
-                    .map(|position| (j, position)),
-                _ => None,
-            };
-            match (row, partner) {
-                ((Some(i), None), Some((_, position))) => {
-                    let (None, Some(j)) = rows.remove(position) else { unreachable!() };
-                    out.push((Some(i), Some(j)));
+        for k in 0..rows.len() {
+            if taken[k] {
+                continue;
+            }
+            taken[k] = true;
+            let row = rows[k];
+            let partner = (k + 1..rows.len()).find(|&m| {
+                !taken[m]
+                    && match (row, rows[m]) {
+                        ((Some(i), None), (None, Some(j))) | ((None, Some(j)), (Some(i), None)) => {
+                            self.aliased(guids, &a[i], &b[j])
+                        }
+                        _ => false,
+                    }
+            });
+            match partner {
+                Some(m) => {
+                    taken[m] = true;
+                    out.push((row.0.or(rows[m].0), row.1.or(rows[m].1)));
                 }
-                ((None, Some(j)), Some((_, position))) => {
-                    let (Some(i), None) = rows.remove(position) else { unreachable!() };
-                    out.push((Some(i), Some(j)));
-                }
-                _ => out.push(row),
+                None => out.push(row),
             }
         }
         out

@@ -42,8 +42,8 @@ impl TagStream {
     ) -> Result<Self, TagReadError> {
         // Outer chunk: one of tag!/want/info/assd. Errors name it "tag
         // stream" since the dynamic name can't be a `&'static str`.
-        let chunk_header = read_expected_chunk_header(reader, chunk_signature, 0, "tag stream", endian)?;
-        let chunk_offset = reader.stream_position()?;
+        // Its size is read but not checked; see the note after `bdat`.
+        let _chunk_header = read_expected_chunk_header(reader, chunk_signature, 0, "tag stream", endian)?;
 
         //
         // Now we're inside the chunk, read the 'blay' chunk
@@ -74,7 +74,6 @@ impl TagStream {
         // position, so the strictly-validated inner chunks above are the
         // truth and the callers all continue from the reader's position, not
         // from this size.
-        let _ = (chunk_offset, chunk_header.size);
 
         Ok(Self {
             layout,
