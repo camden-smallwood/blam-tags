@@ -28,6 +28,15 @@ pub(crate) const UE_CM_TO_JMS: f32 = 100.0 / 304.8;
 /// Unreal centimetres to world units (ten feet, 304.8 cm).
 pub(crate) const UE_CM_TO_WORLD: f32 = 1.0 / 304.8;
 
+/// Whether a triangle repeats a corner, so it has no area and draws nothing.
+///
+/// Unreal index buffers carry occasional collapsed triangles. Every Unreal mesh
+/// writer drops them: emitted, a zero-area face sharing vertices with real
+/// faces corrupts Blender's custom-normal encoder.
+pub(crate) fn is_degenerate_triangle(triangle: &[u32; 3]) -> bool {
+    triangle[0] == triangle[1] || triangle[1] == triangle[2] || triangle[0] == triangle[2]
+}
+
 /// An Unreal position in classic space at `unit` per centimetre: scaled and
 /// mirrored across Y.
 #[inline]

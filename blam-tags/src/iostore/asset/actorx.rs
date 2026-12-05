@@ -8,9 +8,9 @@ use std::io::Write;
 
 use anyhow::{Result, bail};
 
-use super::skeletal_mesh::{SkelBone, SkeletalMesh};
-use super::static_mesh::StaticMesh;
-use crate::iostore::bake::{UE_CM_TO_JMS, ue_normal_to_jms, ue_point_to_jms};
+use super::skeletal_mesh::{SkelBone, SkelVertex, SkeletalMesh};
+use super::static_mesh::{StaticMesh, StaticVertex};
+use crate::iostore::bake::{UE_CM_TO_JMS, is_degenerate_triangle, ue_normal_to_jms, ue_point_to_jms};
 use crate::jms::{JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex, ue_bind_world};
 use crate::math::{Matrix4, RealPoint2d, RealPoint3d, RealQuaternion};
 
@@ -55,24 +55,9 @@ pub fn write_skeletal_mesh<W: Write>(
                 .unwrap_or_else(|| format!("material_{}", section.material_index))
         })
         .collect::<Vec<_>>();
-    let positions = mesh
-        .vertices
-        .iter()
-        .map(|vertex| vertex.position)
-        .collect::<Vec<_>>();
-    let normals = mesh
-        .vertices
-        .iter()
-        .map(|vertex| vertex.normal)
-        .collect::<Vec<_>>();
-    let uvs = mesh
-        .vertices
-        .iter()
-        // SkelVertex retains the raw Unreal UV convention, which is what ActorX
-        // stores (its importers flip V themselves) — same as `write_static_mesh`.
-        .map(|vertex| vertex.uv)
-        .collect::<Vec<_>>();
-    let streams = VertexStreams { positions: &positions, normals: &normals, uvs: &uvs, indices: &mesh.indices };
+    // SkelVertex retains the raw Unreal UV convention, which is what ActorX
+    // stores (its importers flip V themselves) — same as `write_static_mesh`.
+    let streams = VertexStreams { vertices: &mesh.vertices, indices: &mesh.indices };
     write_common(writer, streams, &sections, &materials, Some(mesh), format)
 }
 
@@ -82,22 +67,6 @@ pub fn write_static_mesh<W: Write>(
     format: ActorXFormat,
     writer: &mut W,
 ) -> Result<()> {
-    let positions = mesh
-        .vertices
-        .iter()
-        .map(|vertex| vertex.position)
-        .collect::<Vec<_>>();
-    let normals = mesh
-        .vertices
-        .iter()
-        .map(|vertex| vertex.normal)
-        .collect::<Vec<_>>();
-    let uvs = mesh
-        .vertices
-        .iter()
-        // StaticVertex retains the raw Unreal UV convention.
-        .map(|vertex| vertex.uv)
-        .collect::<Vec<_>>();
     let sections = [Section {
         material: 0,
         first_index: 0,
@@ -109,7 +78,8 @@ pub fn write_static_mesh<W: Write>(
             .cloned()
             .unwrap_or_else(|| "material_0".to_owned()),
     ];
-    let streams = VertexStreams { positions: &positions, normals: &normals, uvs: &uvs, indices: &mesh.indices };
+    // StaticVertex retains the raw Unreal UV convention.
+    let streams = VertexStreams { vertices: &mesh.vertices, indices: &mesh.indices };
     write_common(writer, streams, &sections, &materials, None, format)
 }
 
@@ -277,35 +247,61 @@ pub fn static_mesh_to_jms(mesh: &StaticMesh, material_names: &[String]) -> JmsFi
     }
 }
 
-/// A mesh's per-wedge vertex streams (parallel, one entry per wedge) and its
-/// triangle-list indices, as [`write_common`] takes them.
-#[derive(Clone, Copy)]
-struct VertexStreams<'a> {
-    positions: &'a [[f32; 3]],
-    normals: &'a [[f32; 3]],
-    uvs: &'a [[f32; 2]],
+/// A wedge as ActorX writes it: a position, a normal and one UV in Unreal's
+/// own convention, read straight off the decoded mesh's vertex.
+trait Wedge {
+    fn position(&self) -> [f32; 3];
+    fn normal(&self) -> [f32; 3];
+    fn uv(&self) -> [f32; 2];
+}
+
+impl Wedge for SkelVertex {
+    fn position(&self) -> [f32; 3] {
+        self.position
+    }
+    fn normal(&self) -> [f32; 3] {
+        self.normal
+    }
+    fn uv(&self) -> [f32; 2] {
+        self.uv
+    }
+}
+
+impl Wedge for StaticVertex {
+    fn position(&self) -> [f32; 3] {
+        self.position
+    }
+    fn normal(&self) -> [f32; 3] {
+        self.normal
+    }
+    fn uv(&self) -> [f32; 2] {
+        self.uv
+    }
+}
+
+/// A mesh's wedges (one vertex each) and its triangle-list indices, as
+/// [`write_common`] takes them.
+struct VertexStreams<'a, V> {
+    vertices: &'a [V],
     indices: &'a [u32],
 }
 
 /// Write an ActorX file. A skeletal mesh brings its bones and influences;
 /// without one the skeleton and weights chunks are empty.
-fn write_common<W: Write>(
+fn write_common<W: Write, V: Wedge>(
     writer: &mut W,
-    streams: VertexStreams<'_>,
+    streams: VertexStreams<'_, V>,
     sections: &[Section],
     material_names: &[String],
     skeletal: Option<&SkeletalMesh>,
     format: ActorXFormat,
 ) -> Result<()> {
-    let VertexStreams { positions, normals, uvs, indices } = streams;
+    let VertexStreams { vertices, indices } = streams;
     let bones: &[SkelBone] = skeletal.map_or(&[], |mesh| &mesh.bones);
-    if positions.len() != normals.len() || positions.len() != uvs.len() {
-        bail!("ActorX mesh vertex streams have different lengths");
-    }
-    if format == ActorXFormat::Psk && positions.len() > u16::MAX as usize + 1 {
+    if format == ActorXFormat::Psk && vertices.len() > u16::MAX as usize + 1 {
         bail!(
             "mesh has {} wedges; PSK supports at most 65536, choose PSKX",
-            positions.len()
+            vertices.len()
         );
     }
     if sections.len() > u8::MAX as usize + 1 {
@@ -316,12 +312,13 @@ fn write_common<W: Write>(
     }
 
     chunk(writer, "ACTRHEAD", PSK_VERSION, 0, 0)?;
-    chunk(writer, "PNTS0000", 0, 12, positions.len())?;
-    for [x, y, z] in positions {
-        floats(writer, &[*x, -*y, *z])?;
+    chunk(writer, "PNTS0000", 0, 12, vertices.len())?;
+    for vertex in vertices {
+        let [x, y, z] = vertex.position();
+        floats(writer, &[x, -y, z])?;
     }
 
-    let mut wedge_material = vec![0u8; positions.len()];
+    let mut wedge_material = vec![0u8; vertices.len()];
     for section in sections {
         let end = section
             .first_index
@@ -333,10 +330,10 @@ fn write_common<W: Write>(
             }
         }
     }
-    chunk(writer, "VTXW0000", 0, 16, positions.len())?;
-    for (index, uv) in uvs.iter().enumerate() {
+    chunk(writer, "VTXW0000", 0, 16, vertices.len())?;
+    for (index, vertex) in vertices.iter().enumerate() {
         writer.write_all(&(index as i32).to_le_bytes())?;
-        floats(writer, uv)?;
+        floats(writer, &vertex.uv())?;
         writer.write_all(&[wedge_material.get(index).copied().unwrap_or(0), 0])?;
         writer.write_all(&0i16.to_le_bytes())?;
     }
@@ -352,7 +349,7 @@ fn write_common<W: Write>(
                 .get(section.first_index.min(indices.len())..end)
                 .unwrap_or_default()
                 .as_chunks::<3>().0.iter()
-                .filter(move |face| is_writable_face(face, positions.len()))
+                .filter(move |face| is_writable_face(face, vertices.len()))
                 .map(move |face| ([face[1], face[0], face[2]], section.material))
         })
         .collect::<Vec<_>>();
@@ -390,8 +387,8 @@ fn write_common<W: Write>(
         writer.write_all(&0i32.to_le_bytes())?;
     }
 
-    chunk(writer, "VTXNORMS", 0, 12, normals.len())?;
-    for normal in normals {
+    chunk(writer, "VTXNORMS", 0, 12, vertices.len())?;
+    for normal in vertices.iter().map(Wedge::normal) {
         let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
             .sqrt()
             .max(1.0e-8);
@@ -452,10 +449,7 @@ fn write_common<W: Write>(
 /// Whether a face can be written: every corner names a vertex that exists,
 /// and no two corners are the same (a degenerate face draws nothing).
 fn is_writable_face(face: &[u32; 3], vertex_count: usize) -> bool {
-    face.iter().all(|&index| (index as usize) < vertex_count)
-        && face[0] != face[1]
-        && face[1] != face[2]
-        && face[0] != face[2]
+    face.iter().all(|&index| (index as usize) < vertex_count) && !is_degenerate_triangle(face)
 }
 
 fn chunk<W: Write>(
@@ -493,7 +487,18 @@ fn floats<W: Write>(writer: &mut W, values: &[f32]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::iostore::skeletal_mesh::{Influence, SkelSection, SkelVertex};
+    use crate::iostore::skeletal_mesh::{Influence, SkelSection};
+
+    /// A face is written when every corner exists and no corner repeats.
+    #[test]
+    fn a_face_is_writable_only_when_in_range_and_not_degenerate() {
+        assert!(is_writable_face(&[0, 1, 2], 3));
+        assert!(!is_writable_face(&[0, 1, 3], 3));
+        for degenerate in [[0, 0, 1], [0, 1, 1], [1, 0, 1]] {
+            assert!(is_degenerate_triangle(&degenerate));
+            assert!(!is_writable_face(&degenerate, 3));
+        }
+    }
 
     fn sample() -> SkeletalMesh {
         SkeletalMesh {
