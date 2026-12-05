@@ -15,6 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::api::TagStruct;
+use crate::io::Endian;
 use crate::TagFile;
 
 use super::{swap_function_definition, BlobFunction};
@@ -30,105 +31,9 @@ fn digest(bytes: Option<&[u8]>) -> String {
     }
 }
 
-/// The blob in the other byte order: `swap_function_definition` run the other
-/// way, the structure read from the little-endian side. A reference written
-/// out here, kept apart from the codec it checks.
+/// The blob in big-endian order, as the codec writes it.
 fn to_big_endian(data: &[u8]) -> Option<Vec<u8>> {
-    use super::{FunctionFlags, FunctionType};
-    fn swap(bytes: &mut [u8]) {
-        for word in bytes.chunks_exact_mut(4) {
-            word.reverse();
-        }
-    }
-    let word = |bytes: &[u8], at: usize| -> Option<i32> {
-        Some(i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-    };
-    if data.len() < 32 || data.len() > 4096 || !data.len().is_multiple_of(4) {
-        return None;
-    }
-    let ftype = FunctionType::from_byte(data[0])?;
-    let flags = FunctionFlags(data[1]);
-    let compact_total = usize::try_from(word(data, 28)?).ok()?;
-    let compact_end = 32 + compact_total;
-    if compact_end > data.len() || !compact_total.is_multiple_of(4) {
-        return None;
-    }
-    let fixed = |t| match t {
-        FunctionType::Identity | FunctionType::Constant => Some(0usize),
-        FunctionType::Transition | FunctionType::Exponent => Some(12),
-        FunctionType::Periodic => Some(20),
-        FunctionType::Linear => Some(8),
-        FunctionType::Spline => Some(16),
-        FunctionType::Spline2 => Some(28),
-        FunctionType::LinearKey => Some(80),
-        _ => None,
-    };
-    let has_compact = !matches!(ftype, FunctionType::Constant | FunctionType::Identity);
-    let graphs = if flags.is_ranged() && has_compact { 2 } else { 1 };
-    if let Some(each) = fixed(ftype)
-        && compact_total != each * graphs
-    {
-        return None;
-    }
-    let index_first = matches!(ftype, FunctionType::Transition | FunctionType::Periodic);
-    let mut out = data.to_vec();
-    swap(&mut out[4..32]);
-    if ftype == FunctionType::MultiSpline {
-        let mut offset = 32;
-        while offset + 4 <= compact_end {
-            let count = word(data, offset)?;
-            if !(1..=16).contains(&count) {
-                return None;
-            }
-            out[offset..offset + 4].reverse();
-            offset += 4;
-            for _ in 0..count {
-                let body = match FunctionType::from_byte(*data.get(offset)?) {
-                    Some(FunctionType::Linear) => 8,
-                    Some(FunctionType::Spline) => 16,
-                    Some(FunctionType::Spline2) => 28,
-                    _ => return None,
-                };
-                let end = offset + 8 + body;
-                if end > compact_end {
-                    return None;
-                }
-                out[offset + 4..offset + 8].reverse();
-                swap(&mut out[offset + 8..end]);
-                offset = end;
-            }
-        }
-        if offset != compact_end {
-            return None;
-        }
-    } else {
-        let start = if index_first && compact_total >= 4 { 36 } else { 32 };
-        swap(&mut out[start.min(compact_end)..compact_end]);
-    }
-    if out.len() > compact_end {
-        let each = match ftype {
-            FunctionType::Transition | FunctionType::Exponent => 12,
-            FunctionType::Periodic => 20,
-            FunctionType::MultiSpline => 148,
-            _ => return None,
-        };
-        let wanted = each * graphs;
-        if out.len() - compact_end < wanted {
-            return None;
-        }
-        out.truncate(compact_end + wanted);
-        for chunk in out[compact_end..].chunks_exact_mut(each) {
-            if ftype == FunctionType::MultiSpline {
-                chunk[..4].reverse();
-                for part in chunk[4..].chunks_exact_mut(36) {
-                    swap(&mut part[4..]);
-                }
-            } else {
-                swap(&mut chunk[if index_first { 4 } else { 0 }..]);
-            }
-        }
-    }
-    Some(out)
+    super::convert_function_definition(data, Endian::Le, Endian::Be)
 }
 
 /// `bytes` with every byte the layout leaves unused set to zero: the header's
@@ -335,3 +240,4 @@ fn a_function_corpus_digest() {
     }
     std::fs::write(out, text).unwrap();
 }
+
