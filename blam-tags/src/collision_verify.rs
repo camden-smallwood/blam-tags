@@ -34,6 +34,11 @@
 //! discovery, and having that control available is worth more than the
 //! convenience of checking an in-memory tree.
 
+use crate::collision_codec::{
+    flagged, plane2d_distance, projection_of, projection_row, ref_index, unpack_node3d, unpack_s15,
+    NONE,
+};
+use crate::math::RealPlane2d;
 use crate::TagFile;
 
 /// How near a polygon's rim counts as clipping it, in world units.
@@ -92,6 +97,12 @@ struct Decoded {
     planes: Vec<[f32; 4]>,
     /// Packed `bsp3d_node` values.
     nodes: Vec<i64>,
+    /// Each bsp2d node's plane and its left and right children, in the
+    /// [`crate::collision_codec`] reference convention.
+    bsp2d: Vec<(RealPlane2d, i32, i32)>,
+    /// Each bsp2d reference's plane (flagged when the surfaces face its
+    /// back) and the bsp2d child it starts at.
+    bsp2d_refs: Vec<(i32, i32)>,
     /// Surfaces each leaf indexes, through its bsp2d references.
     leaf_surfaces: Vec<Vec<u32>>,
     /// Deepest root-to-leaf path.
@@ -323,21 +334,18 @@ pub fn leaf_centres(
             continue;
         }
         if at < 0 {
-            if at != i32::MIN {
-                let leaf = !at as usize;
-                if let Some(slot) = out.get_mut(leaf)
-                    && slot.is_none() {
-                        *slot = Some([
-                            0.5 * (box_[0][0] + box_[0][1]),
-                            0.5 * (box_[1][0] + box_[1][1]),
-                            0.5 * (box_[2][0] + box_[2][1]),
-                        ]);
-                    }
-            }
+            if let Some(slot) = flagged(at).and_then(|leaf| out.get_mut(leaf))
+                && slot.is_none() {
+                    *slot = Some([
+                        0.5 * (box_[0][0] + box_[0][1]),
+                        0.5 * (box_[1][0] + box_[1][1]),
+                        0.5 * (box_[2][0] + box_[2][1]),
+                    ]);
+                }
             continue;
         }
         let Some(&packed) = d.nodes.get(at as usize) else { continue };
-        let (pi, back, front) = children(packed);
+        let (pi, back, front) = unpack_node3d(packed);
         let Some(pl) = d.planes.get(pi as usize) else { continue };
 
         // Split the box on the axis the plane most nearly faces. An
@@ -386,15 +394,13 @@ pub fn dangling_leaf_refs(bsp: &crate::TagStruct<'_>) -> Option<(usize, usize, u
     let mut dangling = 0usize;
     let mut worst = 0usize;
     for &packed in &d.nodes {
-        let (_, back, front) = children(packed);
+        let (_, back, front) = unpack_node3d(packed);
         for c in [back, front] {
-            if c < 0 && c != i32::MIN {
-                let li = !c as usize;
-                if li >= d.leaf_surfaces.len() {
+            if let Some(li) = flagged(c)
+                && li >= d.leaf_surfaces.len() {
                     dangling += 1;
                     worst = worst.max(li);
                 }
-            }
         }
     }
     Some((dangling, worst, d.leaf_surfaces.len()))
@@ -479,48 +485,23 @@ fn check_one_bsp(
 /// shipped H3 collision models: 2 of 20,124 surfaces misroute (degenerate
 /// slivers), and no other sign, child order or projection gets past 9,699.
 pub fn bsp2d_misroutes(bsp: &crate::TagStruct<'_>) -> Option<(usize, usize)> {
-    use crate::collision_codec::{dominant_axis, PROJECTION};
-    let d = decode(bsp)?;
-    let blk = |n: &str| bsp.field(n).and_then(|f| f.as_block());
-    let s15 = |v: i128| -> i32 {
-        let u = v as i64 as u16;
-        if u == 0xFFFF {
-            return i32::MIN;
-        }
-        let i = (u & 0x7FFF) as i32;
-        if u & 0x8000 != 0 { !i } else { i }
-    };
-    let mut nodes: Vec<([f32; 3], i32, i32)> = Vec::new();
-    if let Some(b) = blk("bsp2d nodes") {
-        for e in b.iter() {
-            let plane = match e.field("plane").and_then(|f| f.value()) {
-                Some(crate::TagFieldData::RealPlane2d(p)) => [p.i, p.j, p.d],
-                _ => [0.0; 3],
-            };
-            nodes.push((
-                plane,
-                e.read_int_any("left child").map(s15).unwrap_or(i32::MIN),
-                e.read_int_any("right child").map(s15).unwrap_or(i32::MIN),
-            ));
-        }
-    }
-    let children: Vec<(i32, i32)> = nodes.iter().map(|n| (n.1, n.2)).collect();
+    Some(misroutes(&decode(bsp)?))
+}
+
+/// [`bsp2d_misroutes`] over a decoded BSP.
+fn misroutes(d: &Decoded) -> (usize, usize) {
     let (mut misrouted, mut tested) = (0usize, 0usize);
-    for e in blk("bsp2d references")?.iter() {
-        let plane = e.read_int_any("plane").map(s15).unwrap_or(i32::MIN);
-        let node = e.read_int_any("bsp2d node").map(s15).unwrap_or(i32::MIN);
-        if node < 0 || plane == i32::MIN {
+    for &(plane, node) in &d.bsp2d_refs {
+        if node < 0 || plane == NONE {
             continue;
         }
-        let (index, flipped) = if plane < 0 { (!plane, true) } else { (plane, false) };
-        let Some(pl) = d.planes.get(index as usize) else { continue };
+        let Some(pl) = d.planes.get(ref_index(plane)) else { continue };
         let n = [f64::from(pl[0]), f64::from(pl[1]), f64::from(pl[2])];
-        let axis = dominant_axis(n);
-        let sign = (n[axis] > 0.0) != flipped;
-        let t = PROJECTION[2 * axis + usize::from(sign)];
+        let (axis, sign) = projection_of(n, plane < 0);
+        let t = projection_row(axis, sign);
         let mut under = Vec::new();
         let mut budget = 4096;
-        collect_2d(&children, node, &mut under, &mut budget);
+        collect_2d(&d.bsp2d, node, &mut under, &mut budget);
         for surface in under {
             let Some(ring) = d.rings.get(surface as usize).filter(|ring| ring.len() >= 3) else { continue };
             let mut c = [0.0f32; 3];
@@ -536,19 +517,19 @@ pub fn bsp2d_misroutes(bsp: &crate::TagStruct<'_>) -> Option<(usize, usize)> {
                 if at < 0 {
                     break;
                 }
-                let Some((p, left, right)) = nodes.get(at as usize) else {
-                    at = i32::MIN;
+                let Some((p, left, right)) = d.bsp2d.get(at as usize) else {
+                    at = NONE;
                     break;
                 };
-                at = if p[0] * q[0] + p[1] * q[1] - p[2] >= 0.0 { *right } else { *left };
+                at = if plane2d_distance(p, q) >= 0.0 { *right } else { *left };
             }
             tested += 1;
-            if at >= 0 || at == i32::MIN || (!at) as u32 != surface {
+            if flagged(at) != Some(surface as usize) {
                 misrouted += 1;
             }
         }
     }
-    Some((misrouted, tested))
+    (misrouted, tested)
 }
 
 // ------------------------------------------------------------- decoding
@@ -658,8 +639,8 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
         // nearly collinear it is not: it reported 54 of `anchor_point`'s
         // rings sitting up to 4.4 mm off their own plane, when the
         // builder had them within 6 microns.
-        let raw = sf.read_int_any("plane").unwrap_or(0) as i64 as u16;
-        facing.push(((raw & 0x7FFF) as u32, raw & 0x8000 != 0));
+        let plane = unpack_s15(sf.read_int_any("plane").unwrap_or(0) as i16);
+        facing.push(if plane == NONE { (u32::MAX, false) } else { (ref_index(plane) as u32, plane < 0) });
         // At the field's own width, as the edge links are: a structure
         // BSP has more than 32,767 edges (read signed, this walk stopped
         // before it started), and a large BSP stores the field as a long,
@@ -675,31 +656,28 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
     // bit 15 says the low 15 bits are a surface rather than a node.
     // Reading it as a 32-bit value sign-extends the flag and the index
     // comes out as a nonsense 0x7FFF-something.
-    let s15 = |v: i128| -> i32 {
-        let u = v as i64 as u16;
-        if u == 0xFFFF {
-            return i32::MIN;
-        }
-        let idx = (u & 0x7FFF) as i32;
-        if u & 0x8000 != 0 {
-            !idx
-        } else {
-            idx
-        }
-    };
-    let mut bsp2d: Vec<(i32, i32)> = Vec::new();
+    let s15 = |v: i128| unpack_s15(v as i16);
+    let mut bsp2d: Vec<(RealPlane2d, i32, i32)> = Vec::new();
     if let Some(b) = blk("bsp2d nodes") {
         for e in b.iter() {
+            let plane = match e.field("plane").and_then(|f| f.value()) {
+                Some(crate::TagFieldData::RealPlane2d(p)) => p,
+                _ => RealPlane2d::default(),
+            };
             bsp2d.push((
-                e.read_int_any("left child").map(s15).unwrap_or(i32::MIN),
-                e.read_int_any("right child").map(s15).unwrap_or(i32::MIN),
+                plane,
+                e.read_int_any("left child").map(s15).unwrap_or(NONE),
+                e.read_int_any("right child").map(s15).unwrap_or(NONE),
             ));
         }
     }
-    let mut refs: Vec<i32> = Vec::new();
+    let mut bsp2d_refs: Vec<(i32, i32)> = Vec::new();
     if let Some(b) = blk("bsp2d references") {
         for e in b.iter() {
-            refs.push(e.read_int_any("bsp2d node").map(s15).unwrap_or(i32::MIN));
+            bsp2d_refs.push((
+                e.read_int_any("plane").map(s15).unwrap_or(NONE),
+                e.read_int_any("bsp2d node").map(s15).unwrap_or(NONE),
+            ));
         }
     }
 
@@ -714,7 +692,7 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
             let mut list = Vec::new();
             let start = usize::try_from(first).unwrap_or(usize::MAX);
             let take = usize::try_from(count).unwrap_or(0);
-            for &node in refs.iter().skip(start).take(take) {
+            for &(_, node) in bsp2d_refs.iter().skip(start).take(take) {
                 let mut budget = 4096u32;
                 collect_2d(&bsp2d, node, &mut list, &mut budget);
             }
@@ -771,8 +749,18 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
         polys.push(Poly { first, count, normal, d, lo, hi, tag_plane });
     }
 
-    let mut d =
-        Decoded { vertices, rings, flat, polys, planes, nodes, leaf_surfaces, max_depth: 0 };
+    let mut d = Decoded {
+        vertices,
+        rings,
+        flat,
+        polys,
+        planes,
+        nodes,
+        bsp2d,
+        bsp2d_refs,
+        leaf_surfaces,
+        max_depth: 0,
+    };
     d.max_depth = depth_of(&d);
     Some(d)
 }
@@ -783,39 +771,21 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
 /// depth guard alone leaves a mis-decoded cycle costing 2^depth rather
 /// than looping — which reads as a hang on a model small enough that
 /// nothing else could be slow.
-fn collect_2d(nodes: &[(i32, i32)], at: i32, out: &mut Vec<u32>, budget: &mut u32) {
+fn collect_2d(nodes: &[(RealPlane2d, i32, i32)], at: i32, out: &mut Vec<u32>, budget: &mut u32) {
     if *budget == 0 {
         return;
     }
     *budget -= 1;
-    if at == i32::MIN {
+    if at == NONE {
         return;
     }
-    if at < 0 {
-        // A surface: the s15 unpack above turned the flag into `!index`.
-        out.push(!at as u32);
+    if let Some(surface) = flagged(at) {
+        out.push(surface as u32);
         return;
     }
-    let Some(&(l, r)) = nodes.get(at as usize) else { return };
+    let Some(&(_, l, r)) = nodes.get(at as usize) else { return };
     collect_2d(nodes, l, out, budget);
     collect_2d(nodes, r, out, budget);
-}
-
-/// A packed `bsp3d_node`'s children: `>= 0` a node, `< 0` a leaf as
-/// `!leaf`, or `i32::MIN` for none.
-fn children(packed: i64) -> (u32, i32, i32) {
-    let v = packed as u64;
-    let plane = (v & 0xFFFF) as u32;
-    let un = |c: u64| -> i32 {
-        if c == 0xFF_FFFF {
-            i32::MIN
-        } else if c & 0x80_0000 != 0 {
-            !((c & 0x7F_FFFF) as i32)
-        } else {
-            c as i32
-        }
-    };
-    (plane, un((v >> 16) & 0xFF_FFFF), un((v >> 40) & 0xFF_FFFF))
 }
 
 /// Can the tree get from its root to any leaf at all?
@@ -826,7 +796,7 @@ fn reaches_a_leaf(d: &Decoded) -> bool {
     let mut seen = vec![false; d.nodes.len()];
     let mut stack = vec![0i32];
     while let Some(at) = stack.pop() {
-        if at == i32::MIN {
+        if at == NONE {
             continue;
         }
         if at < 0 {
@@ -837,7 +807,7 @@ fn reaches_a_leaf(d: &Decoded) -> bool {
             continue;
         }
         seen[idx] = true;
-        let (_, back, front) = children(d.nodes[idx]);
+        let (_, back, front) = unpack_node3d(d.nodes[idx]);
         stack.push(back);
         stack.push(front);
     }
@@ -857,7 +827,7 @@ fn depth_of(d: &Decoded) -> usize {
         if at >= d.nodes.len() {
             continue;
         }
-        let (_, back, front) = children(d.nodes[at]);
+        let (_, back, front) = unpack_node3d(d.nodes[at]);
         if !expanded {
             if memo[at] != u32::MAX {
                 continue;
@@ -1061,13 +1031,13 @@ fn visit_cells(
         return;
     }
     if at < 0 {
-        if at != i32::MIN {
-            out(!at as usize);
+        if let Some(leaf) = flagged(at) {
+            out(leaf);
         }
         return;
     }
     let Some(&packed) = d.nodes.get(at as usize) else { return };
-    let (pi, back, front) = children(packed);
+    let (pi, back, front) = unpack_node3d(packed);
     let Some(pl) = d.planes.get(pi as usize) else { return };
 
     let nrm = [pl[0], pl[1], pl[2]];
@@ -1109,13 +1079,13 @@ fn descend_point(d: &Decoded, x: [f32; 3]) -> i32 {
         if at < 0 {
             return at;
         }
-        let Some(&packed) = d.nodes.get(at as usize) else { return i32::MIN };
-        let (pi, back, front) = children(packed);
-        let Some(pl) = d.planes.get(pi as usize) else { return i32::MIN };
+        let Some(&packed) = d.nodes.get(at as usize) else { return NONE };
+        let (pi, back, front) = unpack_node3d(packed);
+        let Some(pl) = d.planes.get(pi as usize) else { return NONE };
         let dist = dot([pl[0], pl[1], pl[2]], x) - pl[3];
         at = if dist >= 0.0 { front } else { back };
     }
-    i32::MIN
+    NONE
 }
 
 
@@ -1253,8 +1223,7 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                                 o[2] + dir[2] * (a.t + m),
                             ];
                             let c = descend_point(d, q);
-                            if c < 0 && c != i32::MIN {
-                                let li = !c as usize;
+                            if let Some(li) = flagged(c) {
                                 (
                                     li as i64,
                                     d.leaf_surfaces
@@ -1304,14 +1273,9 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                         o[2] + dir[2] * a.t,
                     ];
                     let leaf = descend_point(d, x);
-                    let knows = if leaf < 0 && leaf != i32::MIN {
-                        d.leaf_surfaces
-                            .get(!leaf as usize)
-                            .map(|l| l.contains(&a.surface))
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
+                    let knows = flagged(leaf)
+                        .and_then(|li| d.leaf_surfaces.get(li))
+                        .is_some_and(|l| l.contains(&a.surface));
                     let offered = walk.offered(a.surface);
                     let n_cand = walk.candidates.len();
 
@@ -1329,7 +1293,7 @@ fn check(d: &Decoded, rays: usize, report: &mut VerifyReport) {
                         a.surface,
                         a.t,
                         if offered { "which DO" } else { "which do NOT" },
-                        if leaf == i32::MIN { -1 } else { !leaf },
+                        flagged(leaf).map_or(-1, |li| li as i64),
                         if knows { "does" } else { "does NOT" }
                     ));
                 }
@@ -1472,6 +1436,7 @@ mod bsp2d_routing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collision_codec::flag_ref;
 
     /// A triangle's three edges, surface 0 on the left of each, walk to its
     /// ring; an edge that names neither side as surface 0, or a walk that
@@ -1539,9 +1504,35 @@ mod tests {
             polys,
             planes,
             nodes: vec![packed_root],
+            bsp2d: Vec::new(),
+            bsp2d_refs: Vec::new(),
             leaf_surfaces: vec![leaf],
             max_depth: 1,
         }
+    }
+
+    /// Two coplanar floors either side of `x = 25` under one bsp2d node on
+    /// that line, written with the tag constant `d`: the line is `x = 25`
+    /// only when `d` is `+25`, the game reading `n·q − d`.
+    fn halves_split_by(d: f32) -> Decoded {
+        let mut decoded = floors(&[0.0], vec![], 0);
+        let (left, right) = ([[20.0, 0.0, 0.0], [25.0, 0.0, 0.0], [25.0, 10.0, 0.0], [20.0, 10.0, 0.0]],
+            [[25.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 10.0, 0.0], [25.0, 10.0, 0.0]]);
+        decoded.vertices = left.iter().chain(&right).copied().collect();
+        decoded.rings = vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]];
+        decoded.bsp2d =
+            vec![(RealPlane2d { i: 1.0, j: 0.0, d }, flag_ref(0), flag_ref(1))];
+        decoded.bsp2d_refs = vec![(0, 0)];
+        decoded
+    }
+
+    /// The 2D check reads the tag's plane with the game's sign, so it
+    /// passes the correctly signed line and catches the mirrored one: a
+    /// check that agreed with both would not be checking the sign.
+    #[test]
+    fn a_mirrored_bsp2d_plane_misroutes_and_the_right_one_does_not() {
+        assert_eq!(misroutes(&halves_split_by(25.0)), (0, 2), "the correctly signed line");
+        assert_eq!(misroutes(&halves_split_by(-25.0)), (1, 2), "the line mirrored through the origin");
     }
 
     /// Node 0 on plane 0 with both children leaf 0.
