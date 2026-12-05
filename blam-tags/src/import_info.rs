@@ -112,8 +112,27 @@ impl ImportFile<'_> {
         contained_path(&self.path)
     }
 
+    /// Whether the tag lists this file but stores none of its bytes: an empty
+    /// `zipped data` (any file, even an empty one, compresses to a zlib
+    /// header). Reach's shipped characters keep each source's path and size
+    /// and strip the data.
+    pub fn stores_no_bytes(&self) -> bool {
+        self.zipped.is_empty()
+    }
+
+    /// The error [`decompress`](Self::decompress) and
+    /// [`write_to`](Self::write_to) return for a file that
+    /// [stores no bytes](Self::stores_no_bytes), instead of zlib's
+    /// "incomplete deflate stream".
+    fn no_bytes_error(&self) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, NO_BYTES)
+    }
+
     /// The file's bytes, decompressed in full.
     pub fn decompress(&self) -> io::Result<Vec<u8>> {
+        if self.stores_no_bytes() {
+            return Err(self.no_bytes_error());
+        }
         let mut bytes = Vec::new();
         ZlibDecoder::new(self.zipped).read_to_end(&mut bytes)?;
         Ok(bytes)
@@ -127,6 +146,9 @@ impl ImportFile<'_> {
     /// through leaves whatever was at `target` before, never a truncated file
     /// that looks like a source file.
     pub fn write_to(&self, target: &Path) -> io::Result<u64> {
+        if self.stores_no_bytes() {
+            return Err(self.no_bytes_error());
+        }
         create_parent_dir(target)?;
         let mut decoder = ZlibDecoder::new(self.zipped);
         let mut total = 0u64;
@@ -149,6 +171,9 @@ impl ImportFile<'_> {
         Ok(total)
     }
 }
+
+/// What a file that [stores no bytes](ImportFile::stores_no_bytes) reports.
+pub const NO_BYTES: &str = "the tag lists this file but stores none of its bytes";
 
 fn read_string(s: &TagStruct<'_>, name: &str) -> Option<String> {
     s.field(name).and_then(|f| f.value()).and_then(|v| match v {
@@ -200,6 +225,12 @@ mod tests {
         assert_eq!(file("rock.JMS", &zipped).write_to(&target).unwrap(), 13);
         assert_eq!(std::fs::read(&target).unwrap(), b"version 8210\n");
         assert_eq!(file("rock.JMS", &zipped).decompress().unwrap(), b"version 8210\n");
+
+        let stripped = dir.join("stripped.JMS");
+        let error = file("stripped.JMS", &[]).write_to(&stripped).unwrap_err();
+        assert_eq!(error.to_string(), NO_BYTES);
+        assert_eq!(file("stripped.JMS", &[]).decompress().unwrap_err().to_string(), NO_BYTES);
+        assert!(!stripped.exists());
 
         let bad = dir.join("bad.ass");
         assert!(file("bad.ass", b"not a zlib stream at all").write_to(&bad).is_err());
