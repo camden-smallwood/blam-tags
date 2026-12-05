@@ -704,8 +704,15 @@ pub fn render_model_from_jms(
         if geometry.field_mut("runtime flags").is_none() {
             return Err(RenderError::MissingField("render geometry/runtime flags".into()));
         }
-        let _ = try_set_flags(&mut geometry, "runtime flags", &["version 2"])
+        let named = try_set_flags(&mut geometry, "runtime flags", &["version 2"])
             || try_set_flags(&mut geometry, "runtime flags", &["has valid budgets (really)"]);
+        if !named {
+            report.skipped.push(
+                "render geometry/runtime flags: the schema names neither `version 2` nor \
+                 `has valid budgets (really)`, so the bit was not set"
+                    .into(),
+            );
+        }
     }
     if visibility.is_none() {
         report.skipped.push("PRT — meshes are written as `No PRT`".into());
