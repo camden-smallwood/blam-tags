@@ -1,31 +1,44 @@
 use super::*;
 
-/// A routed conversion's loss counters cover every hop, matching the
-/// issues it carries, while the tallies of what arrived stay the last
-/// hop's own.
+fn issue(kind: ConversionIssueKind, path: &str) -> ConversionIssue {
+    ConversionIssue { kind, path: path.to_owned(), message: String::new() }
+}
+
+/// A routed conversion's loss tallies cover every hop, while the tallies of
+/// what arrived stay the last hop's own. The counts read off issues cover
+/// every hop because the route carries every hop's issues.
 #[test]
 fn a_routes_loss_counters_include_its_earlier_hops() {
-    let earlier = TagConversionReport {
-        copied_exact: 10,
-        transferred_resources: 2,
-        defaulted_target: 1,
-        unsupported_source: 2,
-        truncated: 3,
-        dropped_references: 4,
-        ..TagConversionReport::default()
-    };
-    let mut last = TagConversionReport {
-        copied_exact: 7,
-        transferred_resources: 2,
-        dropped_references: 1,
-        ..TagConversionReport::default()
-    };
+    let mut earlier = TagConversionReport::default();
+    earlier.tally_n(Tally::CopiedExact, 10);
+    earlier.tally_n(Tally::TransferredResource, 2);
+    earlier.tally(Tally::DefaultedTarget);
+    earlier.record_truncated("block".to_owned(), String::new(), 3);
+    let mut last = TagConversionReport::default();
+    last.tally_n(Tally::CopiedExact, 7);
+    last.tally_n(Tally::TransferredResource, 2);
     last.absorb_losses(&earlier);
-    assert_eq!(
-        (last.defaulted_target, last.unsupported_source, last.truncated, last.dropped_references),
-        (1, 2, 3, 5)
-    );
-    assert_eq!((last.copied_exact, last.transferred_resources), (7, 2));
+    assert_eq!((last.defaulted_target(), last.truncated()), (1, 3));
+    assert_eq!((last.copied_exact(), last.transferred_resources()), (7, 2));
+}
+
+/// The loss counts are read off the issues, so a pass that withdraws an issue
+/// or forgives it into a warning changes the count by doing so.
+#[test]
+fn the_loss_counts_follow_the_issues() {
+    let mut report = TagConversionReport {
+        issues: vec![
+            issue(ConversionIssueKind::Unsupported, "a"),
+            issue(ConversionIssueKind::Unsupported, "b"),
+            issue(ConversionIssueKind::DroppedReference, "c"),
+            issue(ConversionIssueKind::Warning, "d"),
+        ],
+        ..TagConversionReport::default()
+    };
+    assert_eq!((report.unsupported_source(), report.dropped_references()), (2, 1));
+    report.issues[0].kind = ConversionIssueKind::Warning;
+    report.issues.retain(|issue| issue.path != "c");
+    assert_eq!((report.unsupported_source(), report.dropped_references()), (1, 0));
 }
 
 /// A set bit the source schema has no name for is reported even when
@@ -214,12 +227,13 @@ fn a_reach_particle_converts_into_halo_4_with_its_render_method_described() {
         let mut source_references = Vec::new();
         collect_reference_values(source.root(), "", &mut source_references);
 
-        let draft = analyze_conversion_with_templates(
+        let draft = analyze(
             &source,
             "haloreach_mcc",
             "halo4_mcc",
             &locate_definitions_root(),
             None,
+            &ConversionOptions::default(),
         )
         .unwrap_or_else(|e| panic!("convert {}: {e}", path.display()));
         // No template index was offered, so the generated path is what is
@@ -425,7 +439,7 @@ fn a_flag_bit_goes_to_its_own_name_before_a_heading_that_reads_the_same() {
     let mut source = TagFile::new(definitions.join("halo3odst_mcc/style.json")).unwrap();
     let wanted = ["engage", "search", "retreat", "alert", "idle", "------ENGAGE------"];
     set_style_behaviors(&mut source, &wanted[..5]);
-    let draft = analyze_conversion_with_templates(&source, "halo3odst_mcc", "halo3_mcc", &definitions, None)
+    let draft = analyze(&source, "halo3odst_mcc", "halo3_mcc", &definitions, None, &ConversionOptions::default())
         .unwrap();
     let landed = style_behaviors(&draft.tag);
     for name in &wanted[..5] {
@@ -447,7 +461,7 @@ fn a_flag_bit_that_moved_to_the_next_numbered_field_still_comes_across() {
     let definitions = locate_definitions_root();
     let mut source = TagFile::new(definitions.join("halo3odst_mcc/style.json")).unwrap();
     set_style_behaviors(&mut source, &["go_to", "activity", "cure_isolation", "engineer_control"]);
-    let draft = analyze_conversion_with_templates(&source, "halo3odst_mcc", "halo3_mcc", &definitions, None)
+    let draft = analyze(&source, "halo3odst_mcc", "halo3_mcc", &definitions, None, &ConversionOptions::default())
         .unwrap();
     let landed = style_behaviors(&draft.tag);
     assert_eq!(landed, ["go_to", "activity", "cure_isolation"]);
@@ -481,12 +495,13 @@ fn the_engineers_style_keeps_its_behaviours_in_halo_3() {
     let source = read_tag_for_conversion(&path, Some("halo3odst_mcc"), Some(&definitions), group_tag).unwrap();
     let groups = GameTagIndex::load(&definitions, "halo3_mcc").unwrap();
     let templates = NativeTemplateIndex::build(&h3, &groups);
-    let draft = analyze_conversion_with_templates(
+    let draft = analyze(
         &source,
         "halo3odst_mcc",
         "halo3_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .unwrap();
     let had = style_behaviors(&source);
@@ -596,12 +611,13 @@ fn convert_kit_style(path: &Path, h3: &Path, definitions: &Path) -> (TagFile, Ta
     let source = read_tag_for_conversion(path, Some("halo3odst_mcc"), Some(definitions), group_tag).unwrap();
     let groups = GameTagIndex::load(definitions, "halo3_mcc").unwrap();
     let templates = NativeTemplateIndex::build(h3, &groups);
-    let draft = analyze_conversion_with_templates(
+    let draft = analyze(
         &source,
         "halo3odst_mcc",
         "halo3_mcc",
         definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .unwrap();
     (source, draft)
@@ -620,12 +636,13 @@ fn a_halo_2_bitmap_reaches_reach_through_halo_3() {
     let definitions = locate_definitions_root();
     let source = TagFile::new(definitions.join("halo2_mcc/bitmap.json")).unwrap();
 
-    let direct = analyze_conversion_with_templates(
+    let direct = analyze(
         &source,
         "halo2_mcc",
         "haloreach_mcc",
         &definitions,
         None,
+        &ConversionOptions::default(),
     );
     let Err(refusal) = direct else {
         panic!("the direct pair should be refused by the catalog");
@@ -636,12 +653,13 @@ fn a_halo_2_bitmap_reaches_reach_through_halo_3() {
         "the refusal should already name the way round: {refusal}"
     );
 
-    let routed = analyze_conversion_routed(
+    let routed = analyze_routed(
         &source,
         "halo2_mcc",
         "haloreach_mcc",
         &definitions,
         &(),
+        &ConversionOptions::default(),
     )
     .expect("routing through Halo 3 carries it");
     assert_eq!(
@@ -701,12 +719,13 @@ fn a_real_halo_2_bitmap_carries_its_pixels_to_reach_through_halo_3() {
         templates.insert(game.to_owned(), NativeTemplateIndex::build(root, &groups));
     }
 
-    let draft = analyze_conversion_routed(
+    let draft = analyze_routed(
         &source,
         "halo2_mcc",
         "haloreach_mcc",
         &definitions,
         &templates,
+        &ConversionOptions::default(),
     )
     .unwrap_or_else(|error| panic!("{}: {error}", source_path.display()));
 
@@ -725,12 +744,13 @@ fn a_real_halo_2_bitmap_carries_its_pixels_to_reach_through_halo_3() {
     // Attribute any change in payload size to the hop that caused it, rather
     // than reporting a number with no owner. The Halo 2 to Halo 3 blob carry
     // is reviewed; a change appearing only at the second hop would not be.
-    let midpoint = analyze_conversion_with_templates(
+    let midpoint = analyze(
         &source,
         "halo2_mcc",
         "halo3_mcc",
         &definitions,
         templates.templates_for("halo3_mcc"),
+        &ConversionOptions::default(),
     )
     .map(|hop| blob_bytes(&hop.tag))
     .unwrap_or(0);
@@ -801,12 +821,13 @@ fn a_halo_2_scenario_converts_without_its_compiled_scripts() {
 
     let groups = GameTagIndex::load(&definitions, "halo3_mcc").unwrap();
     let templates = NativeTemplateIndex::build(&h3, &groups);
-    let draft = analyze_conversion_with_templates(
+    let draft = analyze(
         &source,
         "halo2_mcc",
         "halo3_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
 
@@ -903,12 +924,13 @@ fn a_halo_ce_scenario_reaches_halo_2_despite_its_editor_blob() {
 
     let groups = GameTagIndex::load(&definitions, "halo2_mcc").unwrap();
     let templates = NativeTemplateIndex::build(&h2, &groups);
-    let draft = analyze_conversion_with_templates(
+    let draft = analyze(
         &source,
         "haloce_mcc",
         "halo2_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     // A classic target has to come from a kit tag; if that stopped working
@@ -990,12 +1012,13 @@ fn an_audited_loss_refuses_by_default_and_converts_when_accepted() {
             let tag =
                 read_tag_for_conversion(&path, Some("halo3_mcc"), Some(&definitions), group_tag)
                     .ok()?;
-            analyze_conversion_with_templates(
+            analyze(
                 &tag,
                 "halo3_mcc",
                 "haloreach_mcc",
                 &definitions,
                 Some(&templates),
+                &ConversionOptions::default(),
             )
             .err()
             .map(|error| (path, tag, error))
@@ -1012,13 +1035,13 @@ fn an_audited_loss_refuses_by_default_and_converts_when_accepted() {
         path.display()
     );
 
-    let draft = analyze_conversion_with_policy(
+    let draft = analyze(
         &source,
         "halo3_mcc",
         "haloreach_mcc",
         &definitions,
         Some(&templates),
-        LossPolicy::Accept,
+        &ConversionOptions { loss: LossPolicy::Accept, ..ConversionOptions::default() },
     )
     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
 
@@ -1105,13 +1128,13 @@ fn accepting_loss_does_not_change_a_clean_conversion() {
     let definitions = locate_definitions_root();
     let source = TagFile::new(definitions.join("halo3_mcc/light.json")).unwrap();
     let draft = |policy| {
-        analyze_conversion_with_policy(
+        analyze(
             &source,
             "halo3_mcc",
             "haloreach_mcc",
             &definitions,
             None,
-            policy,
+            &ConversionOptions { loss: policy, ..ConversionOptions::default() },
         )
         .unwrap_or_else(|error| panic!("{policy:?} refused a clean light: {error}"))
     };
@@ -1126,12 +1149,13 @@ fn accepting_loss_does_not_change_a_clean_conversion() {
 fn a_direct_conversion_is_not_routed() {
     let definitions = locate_definitions_root();
     let source = TagFile::new(definitions.join("halo3_mcc/weapon.json")).unwrap();
-    let draft = analyze_conversion_routed(
+    let draft = analyze_routed(
         &source,
         "halo3_mcc",
         "haloreach_mcc",
         &definitions,
         &(),
+        &ConversionOptions::default(),
     )
     .unwrap();
     assert!(
@@ -1317,7 +1341,7 @@ fn a_byte_order_upgrade_is_not_refused_by_the_routed_entry_point() {
     let mut source = TagFile::new(definitions.join("halo3_mcc/weapon.json")).unwrap();
     source.endian = Endian::Be;
     let direct = analyze_conversion(&source, "halo3_mcc", "halo3_mcc", &definitions, None);
-    let routed = analyze_conversion_routed(&source, "halo3_mcc", "halo3_mcc", &definitions, &());
+    let routed = analyze_routed(&source, "halo3_mcc", "halo3_mcc", &definitions, &(), &ConversionOptions::default());
     if let Err(error) = &routed {
         assert_ne!(error, &unsupported_pair_message("halo3_mcc", "halo3_mcc"));
     }
@@ -1331,12 +1355,13 @@ fn a_pair_with_no_route_says_what_to_do_instead() {
     let definitions = locate_definitions_root();
     let source = TagFile::new(definitions.join("halo3_mcc/weapon.json")).unwrap();
     // Campaign Evolved pairs only with Reach, so this has no route at all.
-    let Err(error) = analyze_conversion_routed(
+    let Err(error) = analyze_routed(
         &source,
         "halo3_mcc",
         CAMPAIGN_EVOLVED_GAME,
         &definitions,
         &(),
+        &ConversionOptions::default(),
     ) else {
         panic!("Halo 3 cannot reach Campaign Evolved");
     };
@@ -1430,12 +1455,13 @@ fn the_native_template_search_stops_after_a_bounded_number_of_candidates() {
     let source = TagFile::new(definitions.join("halo3_mcc/particle.json")).unwrap();
     let analyze = |tags_root: &Path| {
         let templates = NativeTemplateIndex::build(tags_root, &groups);
-        analyze_conversion_with_templates(
+        analyze(
             &source,
             "halo3_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         )
         .map(|draft| draft.native_layout_template)
     };
@@ -1470,8 +1496,8 @@ fn halo3_weapon_converts_to_odst_and_reopens() {
     assert_eq!(draft.tag.header.build_version, 1);
     assert_eq!(draft.tag.header.build_number, 1);
     assert_eq!(draft.tag.header.version, u32::MAX);
-    assert!(draft.report.copied_exact > 0);
-    assert!(draft.report.converted_semantic > 0);
+    assert!(draft.report.copied_exact() > 0);
+    assert!(draft.report.converted_semantic() > 0);
     assert!(draft
         .tag
         .root()
@@ -2297,7 +2323,7 @@ fn particle_template_is_cleared_before_conversion() {
     assert!(draft.report.issues.iter().any(|issue| {
         issue.path == "target layout" && issue.message.contains("native particle layout")
     }));
-    assert!(draft.report.mapped_aliases > 0);
+    assert!(draft.report.mapped_aliases() > 0);
     assert!(draft.tag.root().fields().any(|field| {
         clean_field_key(field.name()) == "main flags"
             && matches!(field.value(), Some(TagFieldData::LongFlags { names, .. }) if names.iter().any(|(_, name)| name == "dies in water"))
@@ -2391,7 +2417,7 @@ fn particle_downport_rejects_unmatched_material_reference() {
     // so the author can rebuild that part with the older render-method
     // system — which is exactly what `docs/tag-conversion-mappings.md`
     // promises a down-port report will do.
-    assert!(draft.report.dropped_references > 0);
+    assert!(draft.report.dropped_references() > 0);
     assert!(
         draft
             .report
@@ -2790,12 +2816,13 @@ fn a_conversion_starts_from_the_layout_revision_the_definition_declares() {
             group_tag,
         )
         .unwrap();
-        let draft = analyze_conversion_with_templates(
+        let draft = analyze(
             &source,
             "haloreach_mcc",
             "halo4_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         )
         .unwrap_or_else(|error| panic!("{}: {error}", source_path.display()));
         let picked = draft
@@ -2872,12 +2899,13 @@ fn a_kit_with_only_the_wrong_revision_still_supplies_a_template() {
         group_tag,
     )
     .unwrap();
-    let draft = analyze_conversion_with_templates(
+    let draft = analyze(
         &source,
         "haloreach_mcc",
         "halo4_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .unwrap_or_else(|error| panic!("{}: {error}", source_path.display()));
     assert!(
@@ -3364,7 +3392,7 @@ fn compare_struct_identity(
     }
 }
 
-/// Run a real Halo 3 biped into Reach with `BLAM_DEBUG_FIELD` set, so the
+/// Run a real Halo 3 biped into Reach tracing one field, so the
 /// matcher prints why `root offset max scale` finds no home.
 ///
 /// Every precondition for the `{former name}` alias was verified separately and
@@ -3430,16 +3458,22 @@ fn report_why_the_ground_fitting_alias_does_not_fire() {
                 eprintln!("      source field {:?}", field.name());
             }
         }
-        match analyze_conversion_with_templates(
+        match analyze(
             &source,
             "halo3_mcc",
             "haloreach_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions {
+                trace_field: Some("root offset max scale".to_owned()),
+                ..ConversionOptions::default()
+            },
         ) {
             Ok(draft) => {
                 for issue in &draft.report.issues {
-                    if issue.path.contains("ground fitting") || issue.path.contains("root offset")
+                    if issue.path == "trace"
+                        || issue.path.contains("ground fitting")
+                        || issue.path.contains("root offset")
                     {
                         eprintln!("   issue at {:?}: {}", issue.path, issue.message);
                     }
@@ -3499,12 +3533,13 @@ fn a_nan_in_the_source_does_not_reach_the_converted_tag() {
         "the synthetic source should carry a NaN"
     );
 
-    let draft = analyze_conversion_with_templates(
+    let draft = analyze(
         &source,
         "halo3_mcc",
         "haloreach_mcc",
         &definitions,
         None,
+        &ConversionOptions::default(),
     )
     .expect("halo3 -> reach weapon converts");
     let mut after = Vec::new();
@@ -3633,12 +3668,13 @@ fn a_short_reach_render_method_is_padded_for_halo_4() {
     });
     assert!(source_options < required, "the source must be short of {required}");
 
-    let draft = analyze_conversion_with_templates(
+    let draft = analyze(
         &source,
         "haloreach_mcc",
         "halo4_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
 
@@ -3670,12 +3706,13 @@ fn a_short_reach_render_method_is_padded_for_halo_4() {
             options_of(&tag).filter(|count| *count == required).map(|_| tag)
         });
     if let Some(full) = full {
-        let draft = analyze_conversion_with_templates(
+        let draft = analyze(
             &full,
             "haloreach_mcc",
             "halo4_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         )
         .unwrap();
         assert_eq!(options_of(&draft.tag), Some(required));
@@ -3758,12 +3795,13 @@ fn a_particle_converted_into_halo_4_gets_a_default_material() {
 
     let groups = GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
     let templates = NativeTemplateIndex::build(&h4, &groups);
-    let draft = analyze_conversion_with_templates(
+    let draft = analyze(
         &source,
         "haloreach_mcc",
         "halo4_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .unwrap_or_else(|error| panic!("{}: {error}", source_path.display()));
 
@@ -3799,12 +3837,13 @@ fn a_particle_converted_into_halo_4_gets_a_default_material() {
     if let Some(h2a) = kit_tags("BLAM_TEST_H2AMPEK", "H2AMPEK") {
         let groups = GameTagIndex::load(&definitions, "halo2amp_mcc").unwrap();
         let templates = NativeTemplateIndex::build(&h2a, &groups);
-        let draft = analyze_conversion_with_templates(
+        let draft = analyze(
             &h4_tag,
             "halo4_mcc",
             "halo2amp_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         )
         .unwrap_or_else(|error| panic!("{}: {error}", h4_path.display()));
         assert_eq!(
@@ -3930,12 +3969,13 @@ fn a_ported_particle_gives_its_material_the_texture_it_came_with() {
         else {
             continue;
         };
-        let draft = match analyze_conversion_with_templates(
+        let draft = match analyze(
             &source,
             "haloreach_mcc",
             "halo4_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => draft,
             Err(error) => {
@@ -3967,7 +4007,7 @@ fn a_ported_particle_gives_its_material_the_texture_it_came_with() {
 /// The empty-kit case, which is what this fallback exists for: no template
 /// index at all, and the tag is built from the target's own definitions and
 /// filled from the source. Preferring this even when a kit *is* available is
-/// the intended end state and is behind `BLAM_BUILD_FROM_DEFINITIONS` until
+/// the intended end state and is behind `ConversionOptions::prefer_definitions` until
 /// it is proven against Halo 4's own tools.
 ///
 /// Self-skips without the source kit.
@@ -4003,12 +4043,13 @@ fn with_no_kit_a_buildable_target_still_converts() {
             group_tag,
         )
         .unwrap();
-        let Ok(draft) = analyze_conversion_with_templates(
+        let Ok(draft) = analyze(
             &source,
             "haloreach_mcc",
             "halo4_mcc",
             &definitions,
             None,
+            &ConversionOptions::default(),
         ) else {
             eprintln!("skipping {group}: did not convert");
             continue;
@@ -4082,12 +4123,13 @@ fn a_conversion_with_no_target_kit_still_seeds_the_material() {
         else {
             continue;
         };
-        let Ok(draft) = analyze_conversion_with_templates(
+        let Ok(draft) = analyze(
             &source,
             "haloreach_mcc",
             "halo4_mcc",
             &definitions,
             None,
+            &ConversionOptions::default(),
         ) else {
             continue;
         };
@@ -4192,12 +4234,13 @@ fn a_converted_fx_tag_never_arrives_with_a_material_and_no_shader() {
             ) else {
                 continue;
             };
-            let draft = match analyze_conversion_with_templates(
+            let draft = match analyze(
                 &source,
                 "haloreach_mcc",
                 "halo4_mcc",
                 &definitions,
                 Some(&templates),
+                &ConversionOptions::default(),
             ) {
                 Ok(draft) => draft,
                 Err(error) => {
@@ -4285,12 +4328,13 @@ fn seeding_does_not_touch_a_material_that_already_has_parameters() {
         if before.is_empty() {
             continue;
         }
-        let Ok(draft) = analyze_conversion_with_templates(
+        let Ok(draft) = analyze(
             &source,
             "halo4_mcc",
             "halo2amp_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) else {
             continue;
         };
@@ -4361,12 +4405,13 @@ fn a_reach_contrail_system_becomes_a_halo_4_tracer_system() {
 
     let groups = GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
     let templates = NativeTemplateIndex::build(&h4, &groups);
-    let draft = analyze_conversion_with_templates(
+    let draft = analyze(
         &source,
         "haloreach_mcc",
         "halo4_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
 
@@ -4509,12 +4554,13 @@ fn a_converted_reach_particle_keeps_a_render_method_definition() {
         "could not clear the source definition; the sample changed and this test no longer proves the fallback"
     );
 
-    let draft = analyze_conversion_with_templates(
+    let draft = analyze(
         &source,
         "halo3_mcc",
         "haloreach_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .expect("halo3 -> reach particle converts");
     let shader = struct_at_path(draft.tag.root(), "actual shader?")
@@ -4603,12 +4649,13 @@ fn report_the_converted_reach_particle_render_method() {
         return;
     };
     eprintln!("== converted from {}", path.display());
-    match analyze_conversion_with_templates(
+    match analyze(
         &source,
         "halo3_mcc",
         "haloreach_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     ) {
         Ok(draft) => {
             eprintln!("   template: {:?}", draft.native_layout_template);
@@ -5723,12 +5770,13 @@ fn report_numbers_that_change_across_a_conversion() {
                 eprintln!("   {group:24} source unreadable");
                 continue;
             };
-            let draft = match analyze_conversion_with_templates(
+            let draft = match analyze(
                 &source,
                 source_game,
                 target_game,
                 &definitions,
                 Some(&templates),
+                &ConversionOptions::default(),
             ) {
                 Ok(draft) => draft,
                 Err(error) => {
@@ -5898,12 +5946,12 @@ fn report_numbers_that_change_across_a_conversion() {
                 changed.len(),
                 missing.len(),
             );
-            if draft.report.truncated > 0 || draft.report.unsupported_source > 0 {
+            if draft.report.truncated() > 0 || draft.report.unsupported_source() > 0 {
                 eprintln!(
                     "   {:24} report: {} truncated, {} unsupported",
                     "",
-                    draft.report.truncated,
-                    draft.report.unsupported_source
+                    draft.report.truncated(),
+                    draft.report.unsupported_source()
                 );
             }
             let (curves, carried) = curves_carried(source.root(), draft.tag.root());
@@ -6344,7 +6392,7 @@ fn a_real_hrek_animation_graph_carries_its_payload_into_campaign_evolved() {
     .unwrap_or_else(|error| panic!("a real Reach animation graph must convert: {error}"));
 
     assert_eq!(
-        draft.report.transferred_resources, resources_in,
+        draft.report.transferred_resources(), resources_in,
         "every pageable resource the source carried has to arrive; the payload \
          is most of what an animation graph is",
     );
@@ -6469,3 +6517,44 @@ fn catalogued_legacy_model_reference_drop_is_one_way() {
 // The folder-conversion worker test stayed in the editor alongside
 // run_folder_conversion_job: walking a folder, deciding destinations and
 // reporting progress to the UI thread is workflow, not conversion.
+
+/// A byte-order upgrade refuses a schema-built start whatever the options
+/// ask for: preferring the definitions must not get around the refusal.
+#[test]
+fn preferring_the_definitions_does_not_lift_the_byte_order_refusal() {
+    let definitions = locate_definitions_root();
+    let mut source = TagFile::new(definitions.join("haloreach_mcc").join("light.json"))
+        .expect("a Reach light from the schema");
+    source.endian = Endian::Be;
+    for prefer_definitions in [false, true] {
+        let options = ConversionOptions { prefer_definitions, ..ConversionOptions::default() };
+        let refusal = analyze(&source, "haloreach_mcc", "haloreach_mcc", &definitions, None, &options)
+            .err()
+            .unwrap_or_else(|| panic!("converted with prefer_definitions = {prefer_definitions}"));
+        assert!(refusal.contains("ships no light to start from"), "{refusal}");
+    }
+}
+
+/// A traced field's matcher candidates land on the report, not on stderr.
+#[test]
+fn a_traced_field_is_reported_at_the_trace_path() {
+    let definitions = locate_definitions_root();
+    let source = TagFile::new(definitions.join("halo3_mcc").join("light.json"))
+        .expect("a Halo 3 light from the schema");
+    let plain = analyze(&source, "halo3_mcc", "haloreach_mcc", &definitions, None, &ConversionOptions::default())
+        .expect("the light converts");
+    assert!(plain.report.issues.iter().all(|issue| issue.path != "trace"));
+    let key = source
+        .root()
+        .fields()
+        .map(|field| clean_field_key(field.name()))
+        .find(|key| !key.is_empty())
+        .expect("a named field");
+    let options = ConversionOptions { trace_field: Some(key.clone()), ..ConversionOptions::default() };
+    let traced = analyze(&source, "halo3_mcc", "haloreach_mcc", &definitions, None, &options)
+        .expect("the light converts");
+    let trace: Vec<&ConversionIssue> =
+        traced.report.issues.iter().filter(|issue| issue.path == "trace").collect();
+    assert!(trace.first().is_some_and(|issue| issue.message.contains(&format!("{key:?}"))), "{key}");
+    assert_eq!(traced.tag.write_to_bytes().map(|b| b.len()).ok(), plain.tag.write_to_bytes().map(|b| b.len()).ok());
+}

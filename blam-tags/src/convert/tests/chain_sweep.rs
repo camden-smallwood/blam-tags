@@ -164,12 +164,13 @@ fn write_converted_samples_into_kits() {
                 continue;
             };
             let analyzed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                analyze_conversion_with_templates(
+                analyze(
                     &source,
                     source_game,
                     target_game,
                     &definitions,
                     Some(&templates),
+                    &ConversionOptions::default(),
                 )
             }));
             let mut draft = match analyzed {
@@ -294,23 +295,24 @@ fn sweep_the_whole_chain_hop_by_hop() {
             let target_index = GameTagIndex::load(&definitions, next_game).unwrap();
             let templates = NativeTemplateIndex::build(&tags, &target_index);
             let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                analyze_conversion_with_templates(
+                analyze(
                     &carried,
                     game,
                     next_game,
                     &definitions,
                     Some(&templates),
+                    &ConversionOptions::default(),
                 )
             }));
             match converted {
                 Ok(Ok(draft)) => {
                     eprintln!(
                         "   {game} -> {next_game}  exact={} semantic={} default={} unsupported={} dropped_refs={}",
-                        draft.report.copied_exact,
-                        draft.report.converted_semantic,
-                        draft.report.defaulted_target,
-                        draft.report.unsupported_source,
-                        draft.report.dropped_references,
+                        draft.report.copied_exact(),
+                        draft.report.converted_semantic(),
+                        draft.report.defaulted_target(),
+                        draft.report.unsupported_source(),
+                        draft.report.dropped_references(),
                     );
                     carried = draft.tag;
                     game = next_game;
@@ -383,20 +385,21 @@ fn sweep_adjacent_pair_conversions() {
                 }
             };
             let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                analyze_conversion_with_templates(
+                analyze(
                     &source,
                     source_game,
                     target_game,
                     &definitions,
                     Some(&templates),
+                    &ConversionOptions::default(),
                 )
                 .map(|draft| {
                     (
-                        draft.report.copied_exact,
-                        draft.report.converted_semantic,
-                        draft.report.defaulted_target,
-                        draft.report.unsupported_source,
-                        draft.report.dropped_references,
+                        draft.report.copied_exact(),
+                        draft.report.converted_semantic(),
+                        draft.report.defaulted_target(),
+                        draft.report.unsupported_source(),
+                        draft.report.dropped_references(),
                     )
                 })
             }));

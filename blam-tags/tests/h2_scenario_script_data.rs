@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use blam_tags::{TagFieldData, TagFieldType, TagFile, TagStruct};
+use blam_tags::convert::ConversionOptions;
 
 /// An editing kit's `tags` directory, from `BLAM_TEST_<KIT>` (the kit root,
 /// as every other kit-gated suite takes it).
@@ -211,19 +212,20 @@ fn report_halo_2_scenario_conversion_attempts() {
             .filter(|(_, len)| *len > 0)
             .map(|(path, len)| format!("{path}={len}"))
             .collect();
-        match blam_tags::convert::analyze_conversion_with_templates(
+        match blam_tags::convert::analyze(
             &source,
             "halo2_mcc",
             "halo3_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => eprintln!(
                 "OK   {}  [{}]  -> exact {} semantic {}",
                 path.display(),
                 filled.join(", "),
-                draft.report.copied_exact,
-                draft.report.converted_semantic
+                draft.report.copied_exact(),
+                draft.report.converted_semantic()
             ),
             Err(error) => eprintln!(
                 "FAIL {}  [{}]\n       {error}",
@@ -387,12 +389,13 @@ fn report_whether_compiled_script_datums_cross() {
         if datums == 0 && strings == 0 {
             continue;
         }
-        match blam_tags::convert::analyze_conversion_with_templates(
+        match blam_tags::convert::analyze(
             &source,
             "halo2_mcc",
             "halo3_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) {
             Ok(draft) => {
                 let out_datums = block_len(&draft.tag, "hs syntax datums");
@@ -444,12 +447,13 @@ fn report_scenario_conversions_across_the_chain() {
             ) else {
                 continue;
             };
-            match blam_tags::convert::analyze_conversion_with_templates(
+            match blam_tags::convert::analyze(
                 &tag,
                 source_game,
                 target_game,
                 &definitions,
                 Some(&templates),
+                &ConversionOptions::default(),
             ) {
                 Ok(_) => ok += 1,
                 Err(error) => {
@@ -565,12 +569,13 @@ fn report_how_many_h3_lights_are_refused_for_audited_loss() {
             ) else {
                 continue;
             };
-            match blam_tags::convert::analyze_conversion_with_templates(
+            match blam_tags::convert::analyze(
                 &tag,
                 "halo3_mcc",
                 "haloreach_mcc",
                 &definitions,
                 Some(&templates),
+                &ConversionOptions::default(),
             ) {
                 Ok(_) => ok += 1,
                 Err(error) if error.contains("was not written") => {
@@ -658,12 +663,13 @@ fn report_a_converted_reach_particle_beside_a_native_halo_4_one() {
 
     let groups = blam_tags::convert::GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
     let templates = blam_tags::convert::NativeTemplateIndex::build(&h4, &groups);
-    let draft = match blam_tags::convert::analyze_conversion_with_templates(
+    let draft = match blam_tags::convert::analyze(
         &source,
         "haloreach_mcc",
         "halo4_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     ) {
         Ok(draft) => draft,
         Err(error) => {
@@ -754,12 +760,13 @@ fn report_inside_a_converted_halo_4_particle_shader_structs() {
     .unwrap();
     let groups = blam_tags::convert::GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
     let templates = blam_tags::convert::NativeTemplateIndex::build(&h4, &groups);
-    let draft = blam_tags::convert::analyze_conversion_with_templates(
+    let draft = blam_tags::convert::analyze(
         &source,
         "haloreach_mcc",
         "halo4_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .unwrap();
     let native_path = draft.native_layout_template.clone().unwrap();
@@ -1034,12 +1041,13 @@ fn report_where_the_tenth_particle_option_goes() {
     .unwrap();
     let groups = blam_tags::convert::GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
     let templates = blam_tags::convert::NativeTemplateIndex::build(&h4, &groups);
-    let draft = blam_tags::convert::analyze_conversion_with_templates(
+    let draft = blam_tags::convert::analyze(
         &source,
         "haloreach_mcc",
         "halo4_mcc",
         &definitions,
         Some(&templates),
+        &ConversionOptions::default(),
     )
     .unwrap();
     eprintln!(
@@ -1169,8 +1177,9 @@ fn report_reach_to_halo_4_fx_option_counts() {
             let Ok(source) = blam_tags::convert::read_tag_for_conversion(
                 &path, Some("haloreach_mcc"), Some(&definitions), group_tag) else { continue };
             let src_options = options_of(&source);
-            match blam_tags::convert::analyze_conversion_with_templates(
-                &source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates)) {
+            match blam_tags::convert::analyze(
+                &source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates),
+                &ConversionOptions::default()) {
                 Ok(draft) => {
                     converted += 1;
                     let out = options_of(&draft.tag);
@@ -1309,8 +1318,9 @@ fn report_blocks_halo_4_fixes_that_conversion_gets_wrong() {
     for path in find(&reach, "particle", 250) {
         let Ok(source) = blam_tags::convert::read_tag_for_conversion(
             &path, Some("haloreach_mcc"), Some(&definitions), group_tag) else { continue };
-        let Ok(draft) = blam_tags::convert::analyze_conversion_with_templates(
-            &source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates)) else { continue };
+        let Ok(draft) = blam_tags::convert::analyze(
+            &source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default()) else { continue };
         checked += 1;
         for (name, len) in block_lengths(&draft.tag) {
             if let Some(&wanted) = fixed.get(&name)
@@ -1489,8 +1499,9 @@ fn report_contrail_to_tracer_conversions() {
         let src_entries = source.root().fields()
             .find(|f| f.name().eq_ignore_ascii_case("contrails"))
             .and_then(|f| f.as_block()).map(|b| b.len()).unwrap_or(0);
-        match blam_tags::convert::analyze_conversion_with_templates(
-            &source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates)) {
+        match blam_tags::convert::analyze(
+            &source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default()) {
             Ok(draft) => {
                 ok += 1;
                 let out_entries = draft.tag.root().fields()
@@ -1506,8 +1517,8 @@ fn report_contrail_to_tracer_conversions() {
                         draft.target_extension
                     );
                     eprintln!("  exact={} semantic={} defaulted={} unsupported={}",
-                        draft.report.copied_exact, draft.report.converted_semantic,
-                        draft.report.defaulted_target, draft.report.unsupported_source);
+                        draft.report.copied_exact(), draft.report.converted_semantic(),
+                        draft.report.defaulted_target(), draft.report.unsupported_source());
                 }
             }
             Err(error) => {
@@ -1571,8 +1582,9 @@ fn report_tracer_entry_materials() {
     for path in find(&reach, "contrail_system", 60) {
         let Ok(source) = blam_tags::convert::read_tag_for_conversion(
             &path, Some("haloreach_mcc"), Some(&definitions), u32::from_be_bytes(*b"cntl")) else { continue };
-        let Ok(draft) = blam_tags::convert::analyze_conversion_with_templates(
-            &source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates)) else { continue };
+        let Ok(draft) = blam_tags::convert::analyze(
+            &source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates),
+            &ConversionOptions::default()) else { continue };
         for name in shaders_in(&draft.tag) { *converted.entry(name).or_default() += 1; }
     }
     eprintln!("\nconverted tracer entry materials: {converted:?}");

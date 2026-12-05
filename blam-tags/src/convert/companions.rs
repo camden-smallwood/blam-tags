@@ -241,15 +241,14 @@ pub(super) fn convert_h3_player_responses_to_reach_companions(
         populate_response_class(source_response, &mut class, index, has_camera, context)?;
     }
     if responses.len() > count {
-        context.report.truncated += responses.len() - count;
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Truncated,
-            path: "player responses".to_owned(),
-            message: format!(
+        context.report.record_truncated(
+            "player responses".to_owned(),
+            format!(
                 "Reach damage response supports {count} classes; omitted {} H3 response(s)",
                 responses.len() - count
             ),
-        });
+            responses.len() - count,
+        );
     }
     let rumbles = context.companion_tags.len() - companions_before;
     record_companion_layout(&response, context);

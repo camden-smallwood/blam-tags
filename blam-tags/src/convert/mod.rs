@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 mod companions;
 pub use companions::*;
+mod pipeline;
+use pipeline::*;
 mod resources;
 use resources::*;
 
@@ -428,9 +430,15 @@ pub const CAMPAIGN_EVOLVED_GENERATION: (i32, i32, u32) = (1, 2, u32::MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConversionIssueKind {
+    /// A source value the target could not hold. Counted by
+    /// [`TagConversionReport::unsupported_source`].
     Unsupported,
+    /// A block or array the target holds fewer elements of.
     Truncated,
     Warning,
+    /// A reference left empty, for the user to reconnect by hand. Counted by
+    /// [`TagConversionReport::dropped_references`].
+    DroppedReference,
 }
 
 #[derive(Clone, Debug)]
@@ -462,26 +470,23 @@ pub enum LossPolicy {
     Accept,
 }
 
+/// What a conversion did, and what it could not do.
+///
+/// `issues` is the record. The loss counts a reader sees beside it are read off
+/// that list ([`Self::unsupported_source`], [`Self::dropped_references`]), so
+/// they cannot disagree with it: a pass that withdraws or forgives an issue
+/// changes the count by doing so. The tallies of what arrived (fields copied,
+/// converted, aliased or left at their defaults, resources carried, elements
+/// truncated) have no issue per unit and are only changed through the
+/// converter's tally and truncation helpers.
 #[derive(Default)]
 pub struct TagConversionReport {
-    pub copied_exact: usize,
-    pub converted_semantic: usize,
-    pub mapped_aliases: usize,
-    pub defaulted_target: usize,
-    pub unsupported_source: usize,
-    pub truncated: usize,
-    /// Pageable resources carried across whole. Worth counting separately from
-    /// ordinary fields: one of these can be the bulk of the tag, and a reader
-    /// comparing an animation graph's before and after wants to see that its
-    /// payload went with it.
-    pub transferred_resources: usize,
-    /// References left empty because the target game has no such tag class.
-    ///
-    /// Counted apart from `unsupported_source` because it is a different kind
-    /// of fact: not a field the conversion failed to carry, but one the
-    /// destination has no home for by design. It is also the count a user acts
-    /// on — each one is something to reconnect by hand.
-    pub dropped_references: usize,
+    copied_exact: usize,
+    converted_semantic: usize,
+    mapped_aliases: usize,
+    defaulted_target: usize,
+    truncated: usize,
+    transferred_resources: usize,
     /// Field paths that would have refused this conversion under
     /// [`LossPolicy::FailClosed`], populated only under [`LossPolicy::Accept`].
     ///
@@ -492,20 +497,106 @@ pub struct TagConversionReport {
     pub issues: Vec<ConversionIssue>,
 }
 
+/// A count on [`TagConversionReport`] that no issue stands behind.
+#[derive(Clone, Copy)]
+enum Tally {
+    CopiedExact,
+    ConvertedSemantic,
+    MappedAlias,
+    DefaultedTarget,
+    TransferredResource,
+}
+
 impl TagConversionReport {
-    /// Add an earlier hop's loss counters to this report.
+    /// Source values copied to the target unchanged.
+    pub fn copied_exact(&self) -> usize {
+        self.copied_exact
+    }
+
+    /// Source values converted to the target's representation.
+    pub fn converted_semantic(&self) -> usize {
+        self.converted_semantic
+    }
+
+    /// Fields matched under a different name: an alias, not the same name.
+    pub fn mapped_aliases(&self) -> usize {
+        self.mapped_aliases
+    }
+
+    /// Target fields nothing in the source filled, left at their defaults.
+    pub fn defaulted_target(&self) -> usize {
+        self.defaulted_target
+    }
+
+    /// Source values the target could not hold: the
+    /// [`ConversionIssueKind::Unsupported`] issues.
+    pub fn unsupported_source(&self) -> usize {
+        self.issue_count(ConversionIssueKind::Unsupported)
+    }
+
+    /// Block and array elements the target had no room for, summed over the
+    /// [`ConversionIssueKind::Truncated`] issues (one issue can omit several).
+    pub fn truncated(&self) -> usize {
+        self.truncated
+    }
+
+    /// Pageable resources carried across whole. Worth counting separately from
+    /// ordinary fields: one of these can be the bulk of the tag, and a reader
+    /// comparing an animation graph's before and after wants to see that its
+    /// payload went with it.
+    pub fn transferred_resources(&self) -> usize {
+        self.transferred_resources
+    }
+
+    /// References left empty, the [`ConversionIssueKind::DroppedReference`]
+    /// issues.
+    ///
+    /// Counted apart from [`Self::unsupported_source`] because it is a different
+    /// kind of fact: not a field the conversion failed to carry, but one the
+    /// destination has no home for. It is also the count a user acts on — each
+    /// one is something to reconnect by hand.
+    pub fn dropped_references(&self) -> usize {
+        self.issue_count(ConversionIssueKind::DroppedReference)
+    }
+
+    fn issue_count(&self, kind: ConversionIssueKind) -> usize {
+        self.issues.iter().filter(|issue| issue.kind == kind).count()
+    }
+
+    /// Count one thing that arrived.
+    fn tally(&mut self, tally: Tally) {
+        self.tally_n(tally, 1);
+    }
+
+    fn tally_n(&mut self, tally: Tally, count: usize) {
+        let counter = match tally {
+            Tally::CopiedExact => &mut self.copied_exact,
+            Tally::ConvertedSemantic => &mut self.converted_semantic,
+            Tally::MappedAlias => &mut self.mapped_aliases,
+            Tally::DefaultedTarget => &mut self.defaulted_target,
+            Tally::TransferredResource => &mut self.transferred_resources,
+        };
+        *counter += count;
+    }
+
+    /// Record that `omitted` elements at `path` had no room in the target.
+    fn record_truncated(&mut self, path: String, message: String, omitted: usize) {
+        self.truncated += omitted;
+        self.issues.push(ConversionIssue { kind: ConversionIssueKind::Truncated, path, message });
+    }
+
+    /// Add an earlier hop's loss tallies to this report.
     ///
     /// A routed conversion carries every hop's issues into the final report,
-    /// so the counters a user reads beside them (the references to reconnect,
-    /// the fields that did not carry) have to cover the same hops. The tallies
-    /// of what arrived (`copied_exact`, `converted_semantic`, `mapped_aliases`,
-    /// `transferred_resources`) describe the final tag and are left to the last
-    /// hop: summing them would count the same field once per hop.
+    /// so the counts read off them already cover every hop. The tallies with no
+    /// issue per unit that are losses (fields left at defaults, elements
+    /// truncated) are added here. The tallies of what arrived (`copied_exact`,
+    /// `converted_semantic`, `mapped_aliases`, `transferred_resources`) describe
+    /// the final tag and are left to the last hop: summing them would count the
+    /// same field once per hop.
     fn absorb_losses(&mut self, earlier: &TagConversionReport) {
         self.defaulted_target += earlier.defaulted_target;
-        self.unsupported_source += earlier.unsupported_source;
         self.truncated += earlier.truncated;
-        self.dropped_references += earlier.dropped_references;
     }
 }
 
@@ -686,6 +777,8 @@ struct ConversionContext<'a> {
     wire_identical: HashMap<(u64, u32, u32), bool>,
     /// [`MatchPlan`]s by [`struct_pair_shape_key`].
     match_plans: HashMap<u64, std::rc::Rc<MatchPlan>>,
+    /// [`ConversionOptions::trace_field`].
+    trace_field: Option<&'a str>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2053,36 +2146,18 @@ impl TemplateSource for HashMap<String, NativeTemplateIndex> {
 ///
 /// Every hop's issues are kept, tagged with the hop that raised them. A routed
 /// conversion loses more than a direct one and the report has to show where.
-pub fn analyze_conversion_routed(
-    source: &TagFile,
-    source_game: &str,
-    target_game: &str,
-    definitions_root: &Path,
-    templates: &dyn TemplateSource,
-) -> Result<TagConversionDraft, String> {
-    analyze_conversion_routed_with_policy(
-        source,
-        source_game,
-        target_game,
-        definitions_root,
-        templates,
-        LossPolicy::default(),
-    )
-}
-
-/// [`analyze_conversion_routed`] under an explicit loss policy.
 ///
-/// The policy applies to every hop. A route exists to get a tag somewhere the
+/// The options apply to every hop. A route exists to get a tag somewhere the
 /// direct pair could not take it, and accepting a loss on the last hop while
 /// refusing one on the first would mean the answer depended on which engine the
 /// field happened to go missing in.
-pub fn analyze_conversion_routed_with_policy(
+pub fn analyze_routed(
     source: &TagFile,
     source_game: &str,
     target_game: &str,
     definitions_root: &Path,
     templates: &dyn TemplateSource,
-    policy: LossPolicy,
+    options: &ConversionOptions,
 ) -> Result<TagConversionDraft, String> {
     let mut routes = conversion_routes(source_game, target_game);
     if routes.is_empty() && source_game == target_game && source.endian != Endian::Le {
@@ -2097,7 +2172,7 @@ pub fn analyze_conversion_routed_with_policy(
     }
     let mut refusals = Vec::new();
     for route in &routes {
-        match run_conversion_route(source, route, definitions_root, templates, policy) {
+        match run_conversion_route(source, route, definitions_root, templates, options) {
             Ok(draft) => return Ok(draft),
             Err(error) => refusals.push(format!("{}: {error}", route.join(" \u{2192} "))),
         }
@@ -2112,13 +2187,52 @@ pub fn analyze_conversion_routed_with_policy(
     ))
 }
 
+/// [`analyze_routed`] with the default options.
+#[deprecated(note = "use `analyze_routed` with `ConversionOptions::default()`")]
+pub fn analyze_conversion_routed(
+    source: &TagFile,
+    source_game: &str,
+    target_game: &str,
+    definitions_root: &Path,
+    templates: &dyn TemplateSource,
+) -> Result<TagConversionDraft, String> {
+    analyze_routed(
+        source,
+        source_game,
+        target_game,
+        definitions_root,
+        templates,
+        &ConversionOptions::default(),
+    )
+}
+
+/// [`analyze_routed`] under an explicit loss policy.
+#[deprecated(note = "use `analyze_routed` with `ConversionOptions { loss, .. }`")]
+pub fn analyze_conversion_routed_with_policy(
+    source: &TagFile,
+    source_game: &str,
+    target_game: &str,
+    definitions_root: &Path,
+    templates: &dyn TemplateSource,
+    policy: LossPolicy,
+) -> Result<TagConversionDraft, String> {
+    analyze_routed(
+        source,
+        source_game,
+        target_game,
+        definitions_root,
+        templates,
+        &ConversionOptions { loss: policy, ..ConversionOptions::default() },
+    )
+}
+
 /// Run one route end to end, or fail saying which hop broke.
 fn run_conversion_route(
     source: &TagFile,
     route: &[String],
     definitions_root: &Path,
     templates: &dyn TemplateSource,
-    policy: LossPolicy,
+    options: &ConversionOptions,
 ) -> Result<TagConversionDraft, String> {
     let mut carried: Option<TagFile> = None;
     let mut earlier_issues: Vec<ConversionIssue> = Vec::new();
@@ -2130,14 +2244,7 @@ fn run_conversion_route(
     for (index, hop) in route.windows(2).enumerate() {
         let (from, to) = (hop[0].as_str(), hop[1].as_str());
         let input = carried.as_ref().unwrap_or(source);
-        let mut draft = analyze_conversion_with_policy(
-            input,
-            from,
-            to,
-            definitions_root,
-            templates.templates_for(to),
-            policy,
-        )
+        let mut draft = analyze(input, from, to, definitions_root, templates.templates_for(to), options)
         .map_err(|error| format!("{from} \u{2192} {to} failed: {error}"))?;
 
         let final_hop = index + 2 == route.len();
@@ -2214,6 +2321,59 @@ fn reparse_intermediate(
     TagFile::read_from_bytes(bytes).map_err(|error| error.to_string())
 }
 
+/// How a conversion runs.
+///
+/// Everything that changes a conversion's output is here, passed in, rather
+/// than read from the environment: the same input and options give the same
+/// tag. The default fails closed, starts from a kit template when there is one,
+/// and traces nothing.
+#[derive(Clone, Debug, Default)]
+pub struct ConversionOptions {
+    /// Whether a tag that loses audited data may be written.
+    pub loss: LossPolicy,
+    /// Build the target from the target game's own definitions even when the
+    /// kit has a template to start from.
+    ///
+    /// This is the better design and the one the converter is heading for:
+    /// nothing reaches the tag except what the source gave it, and the result
+    /// does not depend on what a user has installed. It is not the default yet,
+    /// because effects and particles built this way were reported failing to
+    /// open, and crashing, in Halo 4's own tools, where kit-seeded ones opened.
+    /// Never applied to a byte-order upgrade, which refuses a schema-built
+    /// start whatever this says.
+    pub prefer_definitions: bool,
+    /// One cleaned source field name to trace through the matcher. Every target
+    /// candidate considered for it is written to the report as a
+    /// [`ConversionIssueKind::Warning`] at path `trace`, with each half of the
+    /// match condition evaluated separately.
+    pub trace_field: Option<String>,
+}
+
+/// Convert `source` from `source_game` into `target_game`.
+///
+/// `native_templates` is the target kit's tags, which a conversion starts from
+/// when it holds a tag of the right group; without one, the target is built
+/// from the target game's definitions where that is possible.
+pub fn analyze(
+    source: &TagFile,
+    source_game: &str,
+    target_game: &str,
+    definitions_root: &Path,
+    native_templates: Option<&NativeTemplateIndex>,
+    options: &ConversionOptions,
+) -> Result<TagConversionDraft, String> {
+    analyze_conversion_inner(
+        source,
+        source_game,
+        target_game,
+        definitions_root,
+        native_templates,
+        options,
+    )
+}
+
+/// [`analyze`] with the default options, indexing the target kit's tags
+/// folder for templates on every call.
 pub fn analyze_conversion(
     source: &TagFile,
     source_game: &str,
@@ -2224,20 +2384,18 @@ pub fn analyze_conversion(
     let target_groups = GameTagIndex::load_cached(definitions_root, target_game)?;
     let native_templates =
         target_tags_root.map(|root| NativeTemplateIndex::build(root, &target_groups));
-    analyze_conversion_with_templates(
+    analyze(
         source,
         source_game,
         target_game,
         definitions_root,
         native_templates.as_ref(),
+        &ConversionOptions::default(),
     )
 }
 
-/// [`analyze_conversion_with_templates`] under an explicit loss policy.
-///
-/// The plain form fails closed, which is right for anything unattended. This one
-/// exists for a caller that has shown the user what would be lost and been told
-/// to go ahead.
+/// [`analyze`] under an explicit loss policy.
+#[deprecated(note = "use `analyze` with `ConversionOptions { loss, .. }`")]
 pub fn analyze_conversion_with_policy(
     source: &TagFile,
     source_game: &str,
@@ -2246,16 +2404,18 @@ pub fn analyze_conversion_with_policy(
     native_templates: Option<&NativeTemplateIndex>,
     policy: LossPolicy,
 ) -> Result<TagConversionDraft, String> {
-    analyze_conversion_inner(
+    analyze(
         source,
         source_game,
         target_game,
         definitions_root,
         native_templates,
-        policy,
+        &ConversionOptions { loss: policy, ..ConversionOptions::default() },
     )
 }
 
+/// [`analyze`] with the default options.
+#[deprecated(note = "use `analyze` with `ConversionOptions::default()`")]
 pub fn analyze_conversion_with_templates(
     source: &TagFile,
     source_game: &str,
@@ -2263,13 +2423,13 @@ pub fn analyze_conversion_with_templates(
     definitions_root: &Path,
     native_templates: Option<&NativeTemplateIndex>,
 ) -> Result<TagConversionDraft, String> {
-    analyze_conversion_inner(
+    analyze(
         source,
         source_game,
         target_game,
         definitions_root,
         native_templates,
-        LossPolicy::default(),
+        &ConversionOptions::default(),
     )
 }
 
@@ -2279,7 +2439,7 @@ fn analyze_conversion_inner(
     target_game: &str,
     definitions_root: &Path,
     native_templates: Option<&NativeTemplateIndex>,
-    policy: LossPolicy,
+    options: &ConversionOptions,
 ) -> Result<TagConversionDraft, String> {
     // Byte order is not a barrier in either container. Reading dispatches on
     // `TagFile::endian` all the way down (see `crate::fields`), and the target is
@@ -2406,7 +2566,7 @@ fn analyze_conversion_inner(
     //
     // A user with an *empty* kit gets the definitions either way, which is the
     // case that started this: it is a fallback, not a preference.
-    let prefer_definitions = std::env::var_os("BLAM_BUILD_FROM_DEFINITIONS").is_some();
+    let prefer_definitions = options.prefer_definitions;
     // Built only when it can win: with a kit template and no preference for
     // the definitions, the template is used and a schema build (a layout parse,
     // a fresh tag and every default element, once per tag in a folder run)
@@ -2465,7 +2625,7 @@ fn analyze_conversion_inner(
     let (mut target, target_template) = match (from_definitions, native_target) {
         (Some(target), None) => (target, None),
         // Never for a byte-order upgrade: the schema-built start is the tag the
-        // refusal above exists to prevent, whatever the variable asks for.
+        // refusal above exists to prevent, whatever the options ask for.
         (Some(target), Some(_)) if prefer_definitions && !byte_order_upgrade => (target, None),
         (Some(target), Some((template, template_path))) => {
             let _ = target;
@@ -2539,6 +2699,7 @@ fn analyze_conversion_inner(
         match_plans: HashMap::new(),
         payloads_left_behind: Vec::new(),
         resources_left_behind: Vec::new(),
+        trace_field: options.trace_field.as_deref(),
     };
     // Groups whose substance is compiled geometry, not authored fields.
     //
@@ -2684,68 +2845,17 @@ fn analyze_conversion_inner(
         }
     }
 
-    validate_reference_fidelity(
-        ReferenceSide { tag: source, game: source_game, groups: &source_groups },
-        ReferenceSide { tag: &target, game: target_game, groups: &target_groups },
-        source_group_name,
-        mapping_catalog,
-        &mut context.report,
+    let gate = PassGate { byte_order_upgrade, big_endian_source };
+    run_passes(
+        gate,
+        &mut PassCx {
+            source,
+            target: &mut target,
+            context: &mut context,
+            template_option_counts: &template_option_counts,
+            policy: options.loss,
+        },
     )?;
-    strip_cross_engine_scripts(&mut target, &mut context);
-    restore_render_method_option_slots(&mut target, &template_option_counts, &mut context);
-    apply_default_material(&mut target, &mut context);
-    // After the default, because the material it names is what decides which
-    // inputs there are to seed.
-    seed_material_parameters(&mut target, source, &mut context);
-    report_materials_without_a_shader(&target, &mut context);
-    // Before the safety check, and only ever after the walk: it reads what the
-    // target ended up with, and its whole job is to take a resource back off the
-    // lost list.
-    forgive_hydrated_geometry(&target, &mut context);
-    settle_uncompiled_geometry(big_endian_source, &mut target, &mut context);
-    // Before the passes below, which write fresh little-endian data: a curve
-    // swap after them would offer their bytes (a bitmap's pixels, an animation
-    // graph's streams) to the curve validator too.
-    swap_function_curves(big_endian_source, &mut target, &mut context);
-    carry_animation_resources(byte_order_upgrade, source, &mut target, &mut context);
-    carry_structure_resources(byte_order_upgrade, source, &mut target, &mut context);
-    convert_x360_bitmap_pixels(source, &mut target, &mut context);
-    forgive_externally_stored_payload(byte_order_upgrade, &mut target, &mut context);
-    swap_geometry_user_data(big_endian_source, &mut target, &mut context);
-    // Last of the passes that write the tag, because the list is rebuilt from
-    // the references the tag holds at that moment: the default material and
-    // the seeded material parameters above both add references, and a list
-    // built before them leaves those out of the tag that gets written.
-    let dependency_schema = definitions_root
-        .join(target_game)
-        .join("tag_dependency_list.json");
-    if dependency_schema.is_file() {
-        target
-            .rebuild_dependency_list(&dependency_schema)
-            .map_err(|error| format!("Could not rebuild target dependencies: {error}"))?;
-    } else {
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Warning,
-            path: "dependency list".to_owned(),
-            message: format!(
-                "Target dependency schema is missing: {}",
-                dependency_schema.display()
-            ),
-        });
-    }
-    let fail_closed_losses = validate_critical_runtime_safety(&context, policy)?;
-    if !fail_closed_losses.is_empty() {
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Warning,
-            path: fail_closed_losses.join(", "),
-            message: format!(
-                "Imported with {} audited field(s) lost, because that was asked for. {} has no counterpart for them.",
-                fail_closed_losses.len(),
-                context.target_game
-            ),
-        });
-    }
-    context.report.fail_closed_losses = fail_closed_losses;
 
     let target_extension = target_group_name.clone();
     Ok(TagConversionDraft {
@@ -2768,10 +2878,7 @@ fn analyze_conversion_inner(
 fn render_method_option_counts(tag: &TagFile) -> HashMap<String, usize> {
     fn walk(value: TagStruct<'_>, prefix: &str, out: &mut HashMap<String, usize>) {
         if is_render_method_struct(value)
-            && let Some(options) = value
-                .fields()
-                .find(|field| clean_field_key(field.name()) == "options")
-                .and_then(|field| field.as_block())
+            && let Some(options) = field_by_key(value, "options").and_then(|field| field.as_block())
             {
                 out.insert(prefix.to_owned(), options.len());
             }
@@ -2839,10 +2946,7 @@ fn restore_render_method_option_slots(
     ) {
         if is_render_method_struct(value.as_ref())
             && let Some(&wanted) = counts.get(prefix) {
-                let ordinal = value
-                    .as_ref()
-                    .fields()
-                    .position(|field| clean_field_key(field.name()) == "options");
+                let ordinal = field_ordinal_by_key(value.as_ref(), "options");
                 if let Some(ordinal) = ordinal
                     && let Some(mut field) = value.field_at_mut(ordinal)
                         && let Some(mut options) = field.as_block_mut() {
@@ -2965,11 +3069,7 @@ const DEFAULT_MATERIALS: &[(&str, &str, &str)] = &[
 /// shader` alone is not distinctive enough to blanket-match on, and the group is
 /// not the right key when the same struct appears in several.
 fn is_material_struct(value: TagStruct<'_>) -> bool {
-    let has = |name: &str| {
-        value
-            .fields()
-            .any(|field| clean_field_key(field.name()) == name)
-    };
+    let has = |name: &str| field_by_key(value, name).is_some();
     has("material shader") && has("material parameters") && has("physics material name")
 }
 
@@ -3014,10 +3114,7 @@ fn apply_default_material(target: &mut TagFile, context: &mut ConversionContext<
         applied: &mut usize,
     ) {
         if is_material_struct(value.as_ref()) {
-            let shader_ordinal = value
-                .as_ref()
-                .fields()
-                .position(|field| clean_field_key(field.name()) == "material shader");
+            let shader_ordinal = field_ordinal_by_key(value.as_ref(), "material shader");
             if let Some(ordinal) = shader_ordinal
                 && let Some(mut shader) = value.field_at_mut(ordinal) {
                     let empty = match shader.as_ref().value() {
@@ -3100,9 +3197,7 @@ fn apply_default_material(target: &mut TagFile, context: &mut ConversionContext<
 fn report_materials_without_a_shader(target: &TagFile, context: &mut ConversionContext<'_>) {
     fn walk(value: TagStruct<'_>, prefix: &str, empty: &mut Vec<String>) {
         if is_material_struct(value) {
-            let shader = value
-                .fields()
-                .find(|field| clean_field_key(field.name()) == "material shader")
+            let shader = field_by_key(value, "material shader")
                 .and_then(|field| match field.value() {
                     Some(TagFieldData::TagReference(reference)) => reference
                         .group_tag_and_name
@@ -3330,11 +3425,7 @@ fn inferred_parameter_type(fields: &[(String, TagFieldData)]) -> Option<String> 
 /// field's own option list, never by a remembered index. Leaves the field as
 /// it is when it has no such option.
 fn set_named_enum_option(element: &mut TagStructMut<'_>, key: &str, option: &str) {
-    let Some(ordinal) = element
-        .as_ref()
-        .fields()
-        .position(|field| clean_field_key(field.name()) == key)
-    else {
+    let Some(ordinal) = field_ordinal_by_key(element.as_ref(), key) else {
         return;
     };
     let Some(mut field) = element.field_at_mut(ordinal) else {
@@ -3397,10 +3488,7 @@ fn squashed_parameter_name(name: &str) -> String {
 
 /// Every element of `block_name`, as its parameter name plus its field values.
 fn parameter_elements(value: TagStruct<'_>, block_name: &str) -> Vec<ParameterFields> {
-    let Some(block) = value
-        .fields()
-        .find(|field| clean_field_key(field.name()) == block_name)
-        .and_then(|field| field.as_block())
+    let Some(block) = field_by_key(value, block_name).and_then(|field| field.as_block())
     else {
         return Vec::new();
     };
@@ -3587,11 +3675,7 @@ fn seed_material_parameters(
                 .fields()
                 .nth(material_ordinal)
                 .and_then(|field| field.as_struct())
-                .and_then(|material| {
-                    material
-                        .fields()
-                        .find(|field| clean_field_key(field.name()) == "material shader")
-                })
+                .and_then(|material| field_by_key(material, "material shader"))
                 .and_then(|field| match field.value() {
                     Some(TagFieldData::TagReference(reference)) => {
                         reference.group_tag_and_name.map(|(_, path)| path)
@@ -3629,10 +3713,7 @@ fn seed_material_parameters(
                     && let Some(mut field) = value.field_at_mut(material_ordinal)
                     && let Some(mut material) = field.as_struct_mut()
                 {
-                    let block_ordinal = material
-                        .as_ref()
-                        .fields()
-                        .position(|field| clean_field_key(field.name()) == "material parameters");
+                    let block_ordinal = field_ordinal_by_key(material.as_ref(), "material parameters");
                     if let Some(block_ordinal) = block_ordinal
                         && let Some(mut block_field) = material.field_at_mut(block_ordinal)
                         && let Some(mut block) = block_field.as_block_mut()
@@ -3788,11 +3869,7 @@ fn collect_render_parameters(
 /// most of their fields but not all, and a field the material's element does not
 /// have is one the material shader has no use for.
 fn set_named_field(element: &mut TagStructMut<'_>, key: &str, data: TagFieldData) {
-    let Some(ordinal) = element
-        .as_ref()
-        .fields()
-        .position(|field| clean_field_key(field.name()) == key)
-    else {
+    let Some(ordinal) = field_ordinal_by_key(element.as_ref(), key) else {
         return;
     };
     if let Some(mut field) = element.field_at_mut(ordinal) {
@@ -3883,7 +3960,6 @@ fn strip_cross_engine_scripts(target: &mut TagFile, context: &mut ConversionCont
         }
         !script
     });
-    context.report.unsupported_source = context.report.unsupported_source.saturating_sub(withdrawn.len());
     for path in withdrawn {
         if !emptied.contains(&path) {
             emptied.push(path);
@@ -3892,10 +3968,7 @@ fn strip_cross_engine_scripts(target: &mut TagFile, context: &mut ConversionCont
     if emptied.is_empty() {
         return;
     }
-    let sources = target
-        .root()
-        .fields()
-        .find(|field| clean_field_key(field.name()) == "source files")
+    let sources = field_by_key(target.root(), "source files")
         .and_then(|field| field.as_block())
         .map(|block| block.len())
         .unwrap_or(0);
@@ -4122,10 +4195,7 @@ fn validate_critical_runtime_safety(
 
 fn struct_at_path<'a>(mut structure: TagStruct<'a>, path: &str) -> Option<TagStruct<'a>> {
     for component in path.split('/').filter(|component| !component.is_empty()) {
-        structure = structure
-            .fields()
-            .find(|field| clean_field_key(field.name()) == clean_field_key(component))?
-            .as_struct()?;
+        structure = field_by_key(structure, component)?.as_struct()?;
     }
     Some(structure)
 }
@@ -4153,12 +4223,7 @@ fn convert_to_struct_path(
         return true;
     };
     let remainder = components.collect::<Vec<_>>().join("/");
-    let ordinal = target
-        .as_ref()
-        .fields()
-        .enumerate()
-        .find(|(_, field)| clean_field_key(field.name()) == clean_field_key(component))
-        .map(|(ordinal, _)| ordinal);
+    let ordinal = field_ordinal_by_key(target.as_ref(), component);
     let Some(ordinal) = ordinal else {
         return false;
     };
@@ -4636,7 +4701,7 @@ fn validate_reference_fidelity(
         // reporting it — the same reasoning as a target that has no such class.
         let Some(source_group_name) = source_groups.by_tag.get(&reference.group_tag) else {
             report.issues.push(ConversionIssue {
-                kind: ConversionIssueKind::Warning,
+                kind: ConversionIssueKind::DroppedReference,
                 path: reference.field_path.clone(),
                 message: format!(
                     "{source_game} does not name group {}, so the reference to {} was left empty — reconnect it by hand",
@@ -4644,7 +4709,6 @@ fn validate_reference_fidelity(
                     reference.tag_path,
                 ),
             });
-            report.dropped_references += 1;
             continue;
         };
         let Some((target_group, _)) = resolve_target_group(
@@ -4667,7 +4731,7 @@ fn validate_reference_fidelity(
             // So report it, precisely enough to act on: the field to fill in
             // and the tag path that used to be there.
             report.issues.push(ConversionIssue {
-                kind: ConversionIssueKind::Warning,
+                kind: ConversionIssueKind::DroppedReference,
                 path: reference.field_path,
                 message: format!(
                     "{target_game} has no {source_group_name} group, so this reference to {} \
@@ -4675,7 +4739,6 @@ fn validate_reference_fidelity(
                     reference.tag_path,
                 ),
             });
-            report.dropped_references += 1;
             continue;
         };
         let entry = (target_group, reference.tag_path, reference.field_path);
@@ -4723,10 +4786,9 @@ fn validate_reference_fidelity(
         let reference_path = reference_issue_path(&field_path);
         let explained = issue_paths.iter().any(|issue_path| issue_explains(issue_path, &reference_path));
         if explained {
-            report.dropped_references += 1;
             issue_paths.push(reference_path);
             report.issues.push(ConversionIssue {
-                kind: ConversionIssueKind::Warning,
+                kind: ConversionIssueKind::DroppedReference,
                 path: field_path,
                 message: format!(
                     "Reference to {}:{tag_path} was left empty — reconnect it by hand if the target needs one",
@@ -5022,14 +5084,6 @@ fn default_field_value(value: TagFieldData) -> Option<TagFieldData> {
     })
 }
 
-/// One cleaned field name to trace through the matcher, from `BLAM_DEBUG_FIELD`.
-///
-/// A field that fails to map is the converter's characteristic failure, and its
-/// four match clauses can each look satisfied in isolation while the whole
-/// condition does not hold. This prints what the matcher sees instead.
-static DEBUG_FIELD: std::sync::LazyLock<Option<String>> =
-    std::sync::LazyLock::new(|| std::env::var("BLAM_DEBUG_FIELD").ok());
-
 fn convert_struct(
     source: TagStruct<'_>,
     mut target: TagStructMut<'_>,
@@ -5074,39 +5128,20 @@ fn convert_struct(
             }
         }
     };
-    let mut reparented_fields = if context.group_name == "model_animation_graph"
-        && path.contains("animations")
-        && source
-            .fields()
-            .all(|field| !clean_field_key(field.name()).starts_with("shared animation data"))
-    {
-        convert_local_animation_payload(source, &mut target, path, context)
-    } else {
-        HashSet::new()
-    };
-    if root && context.group_name.eq_ignore_ascii_case("weapon") {
-        reparented_fields.extend(convert_weapon_melee_layout(source, &mut target, context));
-    }
-    if root && context.group_name.eq_ignore_ascii_case("effect") {
-        reparented_fields.extend(convert_effect_looping_sound_layout(
-            source,
-            &mut target,
-            context,
-        ));
-    }
-    reparented_fields.extend(report_legacy_explicit_function(source, &target, path, context));
-    if root && context.group_name.eq_ignore_ascii_case("vehicle") {
-        reparented_fields.extend(convert_vehicle_physics_types(source, &mut target, context));
-    }
-    if root && context.group_name.eq_ignore_ascii_case("damage_effect") {
-        match convert_h3_player_responses_to_reach_companions(source, &mut target, context) {
-            Ok(fields) => reparented_fields.extend(fields),
-            Err(error) => context.fatal_error = Some(error),
-        }
-    }
+    // The plan is schema only, so it is the same before and after the
+    // reparents below change the target's values.
     let plan = match_plan(source, target.as_ref(), source_guid, target_guid, same_guid, context);
-    let lifted = lift_unmatched_source_structs(source, &mut target, &plan, path, context);
-    reparented_fields.extend(lifted.consumed);
+    let mut reparents = ReparentCx {
+        source,
+        target: &mut target,
+        plan: &plan,
+        path,
+        context,
+        consumed: HashSet::new(),
+        filled: 0,
+    };
+    run_reparents(root, &mut reparents);
+    let ReparentCx { consumed: reparented_fields, filled: reparent_filled, .. } = reparents;
     let families = flag_families(source, target.as_ref(), &plan);
     let in_family: HashSet<usize> = families
         .iter()
@@ -5132,7 +5167,7 @@ fn convert_struct(
             continue;
         };
         if matched.aliased {
-            context.report.mapped_aliases += 1;
+            context.report.tally(Tally::MappedAlias);
         }
         if root {
             context.root_matches += 1;
@@ -5159,8 +5194,141 @@ fn convert_struct(
         family_filled += convert_flag_family(source, &mut target, family, path, context);
     }
 
-    context.report.defaulted_target +=
-        plan.defaulted.saturating_sub(lifted.filled + family_filled);
+    context.report.tally_n(
+        Tally::DefaultedTarget,
+        plan.defaulted.saturating_sub(reparent_filled + family_filled),
+    );
+}
+
+/// A group-specific helper that fills part of the target from source fields
+/// the ordinary matcher cannot pair: a struct moved into a block, a block
+/// folded into a struct, a struct flattened into its parent.
+///
+/// Each runs from [`convert_struct`] before the main field loop, in [`REPARENTS`]
+/// order, and records in [`ReparentCx::consumed`] the source keys it placed or
+/// reported itself, so the loop does not also report them unmatched.
+struct Reparent {
+    /// The group it is for, or `None` for every group.
+    group: Option<&'static str>,
+    /// Runs only on the tag's root struct.
+    root_only: bool,
+    run: fn(&mut ReparentCx<'_, '_, '_, '_>) -> Result<(), String>,
+}
+
+/// What a [`Reparent`] works on, and what it reports back.
+struct ReparentCx<'r, 's, 't, 'c> {
+    source: TagStruct<'s>,
+    target: &'r mut TagStructMut<'t>,
+    /// The ordinary matcher's plan for this struct pair.
+    plan: &'r MatchPlan,
+    /// The struct's source path; issues are reported under it.
+    path: &'r str,
+    context: &'r mut ConversionContext<'c>,
+    /// Source keys a reparent placed or reported itself.
+    consumed: HashSet<String>,
+    /// Target fields a reparent filled that the plan counted as defaulted.
+    filled: usize,
+}
+
+const REPARENTS: &[Reparent] = &[
+    // Local animation payload.
+    Reparent {
+        group: Some("model_animation_graph"),
+        root_only: false,
+        run: |cx| {
+            if cx.path.contains("animations")
+                && cx
+                    .source
+                    .fields()
+                    .all(|field| !clean_field_key(field.name()).starts_with("shared animation data"))
+            {
+                let consumed = convert_local_animation_payload(cx.source, cx.target, cx.path, cx.context);
+                cx.consumed.extend(consumed);
+            }
+            Ok(())
+        },
+    },
+    // Weapon melee layout.
+    Reparent {
+        group: Some("weapon"),
+        root_only: true,
+        run: |cx| {
+            let consumed = convert_weapon_melee_layout(cx.source, cx.target, cx.context);
+            cx.consumed.extend(consumed);
+            Ok(())
+        },
+    },
+    // Effect looping sound layout.
+    Reparent {
+        group: Some("effect"),
+        root_only: true,
+        run: |cx| {
+            let consumed = convert_effect_looping_sound_layout(cx.source, cx.target, cx.context);
+            cx.consumed.extend(consumed);
+            Ok(())
+        },
+    },
+    // Legacy explicit function.
+    Reparent {
+        group: None,
+        root_only: false,
+        run: |cx| {
+            let consumed = report_legacy_explicit_function(cx.source, cx.target, cx.path, cx.context);
+            cx.consumed.extend(consumed);
+            Ok(())
+        },
+    },
+    // Vehicle physics types.
+    Reparent {
+        group: Some("vehicle"),
+        root_only: true,
+        run: |cx| {
+            let consumed = convert_vehicle_physics_types(cx.source, cx.target, cx.context);
+            cx.consumed.extend(consumed);
+            Ok(())
+        },
+    },
+    // H3 player responses to Reach companions.
+    Reparent {
+        group: Some("damage_effect"),
+        root_only: true,
+        run: |cx| {
+            let consumed =
+                convert_h3_player_responses_to_reach_companions(cx.source, cx.target, cx.context)?;
+            cx.consumed.extend(consumed);
+            Ok(())
+        },
+    },
+    // Last: it opens only source structs the plan left unmatched, and fills
+    // only target fields the plan left unmatched.
+    // Lift unmatched source structs.
+    Reparent {
+        group: None,
+        root_only: false,
+        run: |cx| {
+            let lifted = lift_unmatched_source_structs(cx.source, cx.target, cx.plan, cx.path, cx.context);
+            cx.consumed.extend(lifted.consumed);
+            cx.filled += lifted.filled;
+            Ok(())
+        },
+    },
+];
+
+/// Run every [`Reparent`] that applies to this struct. A refusal is the
+/// conversion's fatal error; the rest still run, as the walk does.
+fn run_reparents(root: bool, cx: &mut ReparentCx<'_, '_, '_, '_>) {
+    for reparent in REPARENTS {
+        if (reparent.root_only && !root)
+            || reparent
+                .group
+                .is_some_and(|group| !cx.context.group_name.eq_ignore_ascii_case(group))
+        {
+            continue;
+        }
+        if let Err(error) = (reparent.run)(cx) {
+            cx.context.fatal_error = Some(error);
+        }
+    }
 }
 
 /// What [`lift_unmatched_source_structs`] did.
@@ -5303,8 +5471,8 @@ fn match_plan(
     same_guid: bool,
     context: &mut ConversionContext<'_>,
 ) -> std::rc::Rc<MatchPlan> {
-    // `BLAM_DEBUG_FIELD` prints from inside the matcher, so it has to run.
-    if DEBUG_FIELD.is_some() {
+    // A trace is written from inside the matcher, so it has to run.
+    if context.trace_field.is_some() {
         return std::rc::Rc::new(build_match_plan(source, target, source_guid, target_guid, same_guid, context));
     }
     let key = struct_pair_shape_key(source, target, source_guid, target_guid);
@@ -5344,7 +5512,7 @@ fn build_match_plan(
     source_guid: [u8; 16],
     target_guid: [u8; 16],
     same_guid: bool,
-    context: &ConversionContext<'_>,
+    context: &mut ConversionContext<'_>,
 ) -> MatchPlan {
     let source_struct_name = source.definition().name().to_owned();
     let target_struct_name = target.definition().name().to_owned();
@@ -5363,14 +5531,14 @@ fn build_match_plan(
 
     for source_field in source.fields() {
         let key = clean_field_key(source_field.name());
-        // `BLAM_DEBUG_FIELD=<cleaned source name>` dumps every target candidate for
-        // that one field with each half of the match condition evaluated separately.
-        // Reasoning about the clauses in isolation proved every precondition true
-        // while the match still did not fire, so print what the matcher itself sees
-        // rather than what the schemas say it should. Read once — this is the
-        // matcher's inner loop, once per source field per struct element.
-        if DEBUG_FIELD.as_deref() == Some(key.as_str()) {
-            eprintln!(
+        // `ConversionOptions::trace_field` names one cleaned source field, and
+        // every target candidate for it is written to the report with each half
+        // of the match condition evaluated separately. Reasoning about the
+        // clauses in isolation proved every precondition true while the match
+        // still did not fire, so the trace shows what the matcher itself sees
+        // rather than what the schemas say it should.
+        if context.trace_field == Some(key.as_str()) {
+            let mut lines = vec![format!(
                 "DEBUG {key:?}: source struct {source_struct_name:?} -> target struct \
                  {target_struct_name:?} (target guid {}), {} candidate(s)",
                 target_guid
@@ -5378,9 +5546,9 @@ fn build_match_plan(
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>(),
                 target_fields.len(),
-            );
+            )];
             for (index, candidate) in target_fields.iter().enumerate() {
-                eprintln!(
+                lines.push(format!(
                     "   cand[{index}] used={} name={:?} key={:?} name_match={} alias_target={} \
                      alias_source={} shape={}",
                     used[index],
@@ -5400,7 +5568,14 @@ fn build_match_plan(
                         &candidate.key,
                     ),
                     compatible_field_shapes(source_field.field_type(), candidate.field_type),
-                );
+                ));
+            }
+            for message in lines {
+                context.report.issues.push(ConversionIssue {
+                    kind: ConversionIssueKind::Warning,
+                    path: "trace".to_owned(),
+                    message,
+                });
             }
         }
         let pair = StructPair {
@@ -5452,25 +5627,19 @@ fn convert_weapon_melee_layout(
 
 type ReferencePair = (Option<(u32, String)>, Option<(u32, String)>);
 
+/// The ordinal of `structure`'s first field whose [`clean_field_key`] is
+/// `key`'s, as `TagStructMut::field_at_mut` takes it.
 fn field_ordinal_by_key(structure: TagStruct<'_>, key: &str) -> Option<usize> {
-    structure
-        .fields()
-        .enumerate()
-        .find(|(_, field)| clean_field_key(field.name()) == clean_field_key(key))
-        .map(|(ordinal, _)| ordinal)
+    let key = clean_field_key(key);
+    structure.fields().position(|field| clean_field_key(field.name()) == key)
 }
 
 fn struct_field_by_key<'a>(structure: TagStruct<'a>, key: &str) -> Option<TagStruct<'a>> {
-    structure
-        .fields()
-        .find(|field| clean_field_key(field.name()) == clean_field_key(key))?
-        .as_struct()
+    field_by_key(structure, key)?.as_struct()
 }
 
 fn reference_by_key(structure: TagStruct<'_>, key: &str) -> Option<(u32, String)> {
-    let field = structure
-        .fields()
-        .find(|field| clean_field_key(field.name()) == clean_field_key(key))?;
+    let field = field_by_key(structure, key)?;
     let TagFieldData::TagReference(reference) = field.value()? else {
         return None;
     };
@@ -5596,7 +5765,6 @@ fn convert_legacy_melee_to_block(
                 context,
             );
         }
-        let mut removed_unsupported = 0;
         // With the separator, so element 1 does not also claim element 10.
         let element_prefix = format!("melee damage parameters[{index}]/");
         context.report.issues.retain(|issue| {
@@ -5604,15 +5772,8 @@ fn convert_legacy_melee_to_block(
                 && ["1st hit melee", "2nd hit melee", "3rd hit melee"]
                     .iter()
                     .any(|name| issue.path.contains(name));
-            if transferred_hit && issue.kind == ConversionIssueKind::Unsupported {
-                removed_unsupported += 1;
-            }
             !transferred_hit
         });
-        context.report.unsupported_source = context
-            .report
-            .unsupported_source
-            .saturating_sub(removed_unsupported);
         let Some(mut element) = target_block.element_mut(target_index) else {
             continue;
         };
@@ -5633,12 +5794,11 @@ fn convert_legacy_melee_to_block(
     }
     if unique_pair_count > maximum {
         let omitted = unique_pair_count - maximum;
-        context.report.truncated += omitted;
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Truncated,
-            path: "melee damage parameters".to_owned(),
-            message: format!("Target melee block limit omitted {omitted} unique damage pair(s)"),
-        });
+        context.report.record_truncated(
+            "melee damage parameters".to_owned(),
+            format!("Target melee block limit omitted {omitted} unique damage pair(s)"),
+            omitted,
+        );
     }
     HashSet::from([
         "player melee damage".to_owned(),
@@ -5652,10 +5812,7 @@ fn convert_block_melee_to_legacy(
     target: &mut TagStructMut<'_>,
     context: &mut ConversionContext<'_>,
 ) -> HashSet<String> {
-    let Some(source_field) = source
-        .fields()
-        .find(|field| clean_field_key(field.name()) == "melee damage parameters")
-    else {
+    let Some(source_field) = field_by_key(source, "melee damage parameters") else {
         return HashSet::new();
     };
     let Some(source_block) = source_field.as_block() else {
@@ -5679,14 +5836,13 @@ fn convert_block_melee_to_legacy(
     const LEGACY_HITS: usize = 3;
     if pairs.len() > LEGACY_HITS {
         let omitted = pairs.len() - LEGACY_HITS;
-        context.report.truncated += omitted;
-        context.report.issues.push(ConversionIssue {
-            kind: ConversionIssueKind::Truncated,
-            path: "melee damage parameters".to_owned(),
-            message: format!(
+        context.report.record_truncated(
+            "melee damage parameters".to_owned(),
+            format!(
                 "The target keeps {LEGACY_HITS} melee hits; omitted {omitted} damage/response pair(s)"
             ),
-        });
+            omitted,
+        );
     }
     if let Some(first) = source_block.element(0) {
         let Some(mut target_field) = target.field_at_mut(target_ordinal) else {
@@ -5706,17 +5862,11 @@ fn convert_block_melee_to_legacy(
         // legacy struct, so the walk reported them lost; the loop below carries
         // them into `1st hit …`, so the report must not claim the loss.
         let carried = ["melee damage parameters/melee damage", "melee damage parameters/melee response"];
-        let mut removed_unsupported = 0;
         context.report.issues.retain(|issue| {
             let transferred = issue.kind == ConversionIssueKind::Unsupported
                 && carried.contains(&issue.path.as_str());
-            if transferred {
-                removed_unsupported += 1;
-            }
             !transferred
         });
-        context.report.unsupported_source =
-            context.report.unsupported_source.saturating_sub(removed_unsupported);
     }
     for (index, pair) in pairs.into_iter().take(LEGACY_HITS).enumerate() {
         let Some(mut target_field) = target.field_at_mut(target_ordinal) else {
@@ -5744,10 +5894,10 @@ fn convert_block_melee_to_legacy(
     HashSet::from(["melee damage parameters".to_owned()])
 }
 
+/// `structure`'s first field whose [`clean_field_key`] is `key`'s.
 fn field_by_key<'a>(structure: TagStruct<'a>, key: &str) -> Option<TagField<'a>> {
-    structure
-        .fields()
-        .find(|field| clean_field_key(field.name()) == clean_field_key(key))
+    let key = clean_field_key(key);
+    structure.fields().find(|field| clean_field_key(field.name()) == key)
 }
 
 /// Copy every value `target` can hold from a *flat* `source` struct, descending
@@ -6157,7 +6307,7 @@ fn convert_local_animation_payload(
         used[target_index] = true;
         transferred.insert(key.clone());
         if key != target_info.key {
-            context.report.mapped_aliases += 1;
+            context.report.tally(Tally::MappedAlias);
         }
         if let Some(target_field) = payload.field_at_mut(target_info.ordinal) {
             // Reported at the source's own path (issue paths are source
@@ -6503,12 +6653,11 @@ fn convert_field(
             }
             if source_block.len() > count {
                 let omitted = source_block.len() - count;
-                context.report.truncated += omitted;
-                context.report.issues.push(ConversionIssue {
-                    kind: ConversionIssueKind::Truncated,
-                    path: path.to_owned(),
-                    message: format!("Target block limit omitted {omitted} element(s)"),
-                });
+                context.report.record_truncated(
+                    path.to_owned(),
+                    format!("Target block limit omitted {omitted} element(s)"),
+                    omitted,
+                );
             }
         }
         TagFieldType::Array => {
@@ -6538,12 +6687,11 @@ fn convert_field(
             }
             if source_array.len() > count {
                 let omitted = source_array.len() - count;
-                context.report.truncated += omitted;
-                context.report.issues.push(ConversionIssue {
-                    kind: ConversionIssueKind::Truncated,
-                    path: path.to_owned(),
-                    message: format!("Target array omitted {omitted} element(s)"),
-                });
+                context.report.record_truncated(
+                    path.to_owned(),
+                    format!("Target array omitted {omitted} element(s)"),
+                    omitted,
+                );
             }
         }
         TagFieldType::PageableResource => {
@@ -7073,7 +7221,7 @@ fn convert_function_mapping(
             return true;
         }
     }
-    context.report.copied_exact += 1;
+    context.report.tally(Tally::CopiedExact);
     true
 }
 
@@ -7134,7 +7282,7 @@ fn convert_enum(
         return;
     };
     if mapped_by_catalog {
-        context.report.mapped_aliases += 1;
+        context.report.tally(Tally::MappedAlias);
     }
     // The target's own spelling of the option, as reading the saved tag back
     // would give it: a loose or catalog match spells it differently from the
@@ -7250,7 +7398,7 @@ fn convert_flags(
             continue;
         };
         if mapped_by_catalog {
-            context.report.mapped_aliases += 1;
+            context.report.tally(Tally::MappedAlias);
         }
         let Some(mask) = flag_mask(option.bit) else {
             record_unsupported(
@@ -7527,7 +7675,7 @@ fn convert_flag_family(
                 continue;
             };
             if mapped_by_catalog {
-                context.report.mapped_aliases += 1;
+                context.report.tally(Tally::MappedAlias);
             }
             let Some(mask) = flag_mask(*bit) else {
                 record_unsupported(
@@ -7673,15 +7821,14 @@ fn set_converted(
         return false;
     }
     if exact {
-        context.report.copied_exact += 1;
+        context.report.tally(Tally::CopiedExact);
     } else {
-        context.report.converted_semantic += 1;
+        context.report.tally(Tally::ConvertedSemantic);
     }
     true
 }
 
 fn record_unsupported(context: &mut ConversionContext<'_>, path: String, message: String) {
-    context.report.unsupported_source += 1;
     context.report.issues.push(ConversionIssue {
         kind: ConversionIssueKind::Unsupported,
         path,

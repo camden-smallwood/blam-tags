@@ -288,12 +288,13 @@ fn a_reach_reference_to_a_contrail_system_lands_on_halo_4s_tracer_system() {
         if wanted.is_empty() {
             continue;
         }
-        let Ok(draft) = analyze_conversion_with_templates(
+        let Ok(draft) = analyze(
             &source,
             "haloreach_mcc",
             "halo4_mcc",
             &definitions,
             Some(&templates),
+            &ConversionOptions::default(),
         ) else {
             continue;
         };

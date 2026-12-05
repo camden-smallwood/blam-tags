@@ -74,7 +74,9 @@ pub fn collision_verify() {
 
 pub fn conversion() {
     let _ = blam_tags::convert::analyze_conversion;
-    let _ = blam_tags::convert::analyze_conversion_routed;
+    let _ = blam_tags::convert::analyze_routed;
+    let _ = blam_tags::convert::analyze;
+    use blam_tags::convert::ConversionOptions as _;
     let _ = blam_tags::convert::conversion_routes;
     let _ = blam_tags::convert::conversion_targets_for;
     let _ = blam_tags::convert::read_tag_for_conversion;
