@@ -1391,17 +1391,6 @@ impl BlobFunction {
         1 + self.is_ranged() as usize
     }
 
-    /// The function type of graph `slot` (0 = primary, 1 = ranged second).
-    /// Both graphs always share the header type; returns `None` for an
-    /// out-of-range slot or a slot-1 query on an unranged function.
-    pub fn graph_kind(&self, slot: usize) -> Option<FunctionType> {
-        match slot {
-            0 => Some(self.function_type()),
-            1 if self.ranged_second.is_some() => Some(self.function_type()),
-            _ => None,
-        }
-    }
-
     /// Internal per-slot access to the decoded curve (0 = primary, 1 = ranged
     /// second). Used by [`TagFunctionEditor`] to edit both graphs uniformly.
     pub(crate) fn graph(&self, slot: usize) -> Option<&FunctionCurve> {
@@ -1581,10 +1570,8 @@ impl BlobFunction {
     /// map an ALREADY-evaluated normalized scalar to an RGB color through the
     /// `m_colors[4]` ARGB gradient. Unlike [`Self::evaluate_color`] this does
     /// NOT re-run the scalar curve — `normalized_output` is used directly as the
-    /// gradient position. Callers that pre-evaluate the property (e.g. particle
-    /// tint, where the engine passes `property.evaluate(states)` in) need this
-    /// to avoid double-evaluating.
-    pub fn map_to_color_range_legacy(&self, normalized_output: f32) -> RealRgbColor {
+    /// gradient position.
+    fn map_to_color_range_legacy(&self, normalized_output: f32) -> RealRgbColor {
         let h = self.header();
         let colors = h.colors();
         let unpack = |c: u32| RealRgbColor {
@@ -1772,59 +1759,6 @@ impl BlobFunction {
     pub fn set_color(&mut self, slot: usize, argb: u32) {
         self.header_mut().set_color(slot, argb);
     }
-
-    /// Replace the function type, resetting to a default compact for the
-    /// new type. Clears any RANGE second curve (the old one no longer fits).
-    ///
-    /// NOTE: this is the low-level type switch; it invalidates the editor-data
-    /// trailer (cleared here). Faithful, Foundation-compatible conversion —
-    /// including a valid identity `MultiSpline` and consistent ranged-second
-    /// handling — is done by [`crate::tag_function::editor::TagFunctionEditor::set_master_type`].
-    pub fn set_function_type(&mut self, target: FunctionType) {
-        if self.function_type() == target {
-            return;
-        }
-        let header = &mut self.header;
-        header.function_type = target;
-        // The second graph is dropped below, so a type with a compact can no
-        // longer claim RANGE (the engine would size the blob for two graphs).
-        // Constant and Identity carry RANGE with no second graph, so keep it.
-        if type_has_compact(target) {
-            header.flags.0 &= !FunctionFlags::RANGE;
-        }
-        self.curve = FunctionCurve::default_for(target);
-        self.header.compact_size = self.curve.compact_to_bytes().len() as i32;
-        self.ranged_second = None;
-        self.editor_data.clear();
-        self.mark_dirty();
-    }
-
-    /// The 4 LinearKey graph points (padding-filled past the active count),
-    /// or `None` for non-LinearKey functions.
-    #[cfg(test)]
-    pub(crate) fn linear_key_points(&self) -> Option<[(f32, f32); 4]> {
-        match &self.curve {
-            FunctionCurve::LinearKey(compact) => {
-                Some(compact.graph_points)
-            }
-            _ => None,
-        }
-    }
-
-    /// Overwrite LinearKey graph point `i` and recompute the eval caches.
-    #[cfg(test)]
-    pub(crate) fn set_linear_key_point(&mut self, i: usize, x: f32, y: f32) {
-        // Dirty only once something changed: a dirty save rebuilds the blob,
-        // and a no-op call on another type has no business doing that.
-        if let FunctionCurve::LinearKey(compact) =
-            &mut self.curve
-            && i < 4
-        {
-            compact.graph_points[i] = (x, y);
-            compact.recompute_vectors();
-            self.dirty = true;
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1847,7 +1781,7 @@ pub enum FunctionEncoding {
 /// A decoded `mapping_function`, in its game's encoding.
 ///
 /// The read/evaluate surface is shared and dispatches per encoding. Editing,
-/// and the blob's own structure (header, compacts, linear-key points), are
+/// and the blob's own structure (header, compacts), are
 /// reached through [`Self::as_blob`] / [`Self::as_blob_mut`].
 #[derive(Debug, Clone)]
 pub enum TagFunction {
@@ -1943,14 +1877,6 @@ impl TagFunction {
     /// Number of graph slots: 2 when ranged, else 1.
     pub fn graph_count(&self) -> usize {
         1 + self.is_ranged() as usize
-    }
-
-    /// The function type of graph `slot` (0 = primary, 1 = ranged second).
-    pub fn graph_kind(&self, slot: usize) -> Option<FunctionType> {
-        match self {
-            Self::Blob(f) => f.graph_kind(slot),
-            Self::H2(f) => (slot < self.graph_count()).then(|| f.function_type()),
-        }
     }
 
     /// Number of populated color slots (0 = scalar).
@@ -2141,7 +2067,6 @@ mod tests {
         assert_eq!(f.as_constant(), None);
         assert!((f.evaluate(0.0, 0.5) - 0.5).abs() < 1e-6);
         assert_eq!(f.graph_count(), 2);
-        assert_eq!(f.graph_kind(1), Some(FunctionType::Constant));
 
         // Two colors: the color graph type is the flags' high nibble.
         let f = TagFunction::parse_encoded(FunctionEncoding::H2, &h2_block(1, 2 << 4, 0, [0.0, 0.0], &[1.0, 1.0])).unwrap();
@@ -2299,24 +2224,6 @@ mod tests {
     }
 
     #[test]
-    fn set_function_type_clears_range_second_and_resizes() {
-        let mut f = BlobFunction::parse(&linear_blob(FunctionFlags::RANGE, &[(1.0, 0.0), (3.0, 1.0)]))
-            .unwrap();
-        assert!(f.ranged_second.is_some());
-        f.set_function_type(FunctionType::Spline);
-        assert_eq!(f.function_type(), FunctionType::Spline);
-        assert!(f.ranged_second.is_none(), "stale second curve survived a type change");
-        assert_eq!(f.header().compact_size, 16);
-        assert!(!f.header().flags.is_ranged(), "the header must not claim a second graph");
-        // Still serializes to a valid, re-parseable blob that keeps its value
-        // at full range rather than fading toward a missing second curve.
-        let reparsed = BlobFunction::parse(&f.to_bytes()).unwrap();
-        assert_eq!(reparsed.function_type(), FunctionType::Spline);
-        assert!(!reparsed.header().flags.is_ranged());
-        assert_eq!(reparsed.evaluate(0.5, 1.0), f.evaluate(0.5, 0.0));
-    }
-
-    #[test]
     fn the_range_flag_follows_the_graphs_on_a_compact_type() {
         let mut f = BlobFunction::parse(&linear_blob(0, &[(1.0, 0.0)])).unwrap();
         f.set_flag(FunctionFlags::RANGE, true);
@@ -2328,7 +2235,7 @@ mod tests {
     }
 
     #[test]
-    fn linear_key_edit_reflects_in_evaluation() {
+    fn a_default_linear_key_is_an_identity_ramp() {
         let mut blob = vec![0u8; 32];
         blob[0] = FunctionType::LinearKey as u8;
         FunctionCurve::default_for(FunctionType::LinearKey).write(Endian::Le, &mut blob);
@@ -2340,18 +2247,14 @@ mod tests {
         // once the caches are laid out the way the engine reads them.
         assert!((f.evaluate_legacy(0.5, 0.0) - 0.5).abs() < 1e-4, "{}", f.evaluate_legacy(0.5, 0.0));
         assert!((f.evaluate_legacy(0.25, 0.0) - 0.25).abs() < 1e-4);
-
-        // Move the second key down to y=0; the ramp up to it is now flat.
-        f.set_linear_key_point(1, 1.0, 0.0);
-        assert_eq!(f.linear_key_points().unwrap()[1], (1.0, 0.0));
-        assert!(f.evaluate_legacy(0.5, 0.0).abs() < 1e-4, "{}", f.evaluate_legacy(0.5, 0.0));
         // Coincident keys ramp over the 0.001 postprocess keeps between them,
-        // so just past the second key the curve is back at the third key's y.
+        // so past the second key the curve holds at its y.
         assert!((f.evaluate_legacy(1.0025, 0.0) - 1.0).abs() < 1e-3, "{}", f.evaluate_legacy(1.0025, 0.0));
-        // Round-trips, and what it wrote evaluates the same way.
+        // A rebuild round-trips, and what it wrote evaluates the same way.
+        f.set_flag(FunctionFlags::CYCLIC, false); // already clear: only forces the rebuild
         let back = BlobFunction::parse(&f.to_bytes()).unwrap();
         assert_eq!(back.function_type(), FunctionType::LinearKey);
-        assert!(back.evaluate_legacy(0.5, 0.0).abs() < 1e-4);
+        assert!((back.evaluate_legacy(0.5, 0.0) - 0.5).abs() < 1e-4);
     }
 
     /// With EXCLUSION set, the editor holds the authored amplitudes and the
@@ -2395,11 +2298,6 @@ mod tests {
         assert_eq!(crate::io::slice::i32_at(&written, 28, crate::io::Endian::Le).unwrap(), 4);
         let back = BlobFunction::parse(&written).unwrap();
         assert_eq!(back.evaluate(0.0, 0.0), 2.0, "the header edit was written");
-
-        // A linear-key edit on another type changes nothing and dirties nothing.
-        let mut untouched = BlobFunction::parse(&blob).unwrap();
-        untouched.set_linear_key_point(0, 0.5, 0.5);
-        assert_eq!(untouched.to_bytes(), blob);
     }
 
     /// A ranged multi_linear_key carries 32 floats per graph (256 bytes here),
@@ -2429,8 +2327,7 @@ mod tests {
     /// linear key's 80 bytes.
     #[test]
     fn a_new_multi_linear_key_is_one_thirty_two_float_graph() {
-        let mut f = BlobFunction::parse(&linear_blob(0, &[(1.0, 0.0)])).unwrap();
-        f.set_function_type(FunctionType::MultiLinearKey);
+        let f = BlobFunction::new(FunctionType::MultiLinearKey);
         assert_eq!(f.header().compact_size, 128);
         let written = f.to_bytes();
         assert_eq!(written.len(), 32 + 128);
