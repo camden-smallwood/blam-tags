@@ -335,12 +335,7 @@ pub fn write_string_list(tag: &mut TagFile, list: &StringList) -> Result<(), Str
             .field_path_mut(REFERENCES_BLOCK)
             .ok_or("the tag has no string references")?;
         let mut block = field.as_block_mut().ok_or("string references is not a block")?;
-        while block.len() > list.entries.len() {
-            block.delete_element(block.len() - 1).map_err(|error| error.to_string())?;
-        }
-        while block.len() < list.entries.len() {
-            block.add_element();
-        }
+        block.resize(list.entries.len());
         match list.storage {
             Storage::HudMessages => unreachable!("handled above"),
             Storage::Classic => {
@@ -551,12 +546,7 @@ pub fn rebuild_substitution_pairs(tag: &mut TagFile, list: &StringList) -> Resul
         return Ok(());
     };
     let mut block = field.as_block_mut().ok_or("substitution pairs is not a block")?;
-    while block.len() > pairs.len() {
-        block.delete_element(block.len() - 1).map_err(|error| error.to_string())?;
-    }
-    while block.len() < pairs.len() {
-        block.add_element();
-    }
+    block.resize(pairs.len());
     for (index, (first, second, value)) in pairs.into_iter().enumerate() {
         let mut element = block.element_mut(index).ok_or("substitution pair out of range")?;
         set(&mut element, FIRST_STRING_ID, TagFieldData::StringId(StringIdData { string: first }))?;
