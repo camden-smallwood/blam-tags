@@ -25,7 +25,7 @@ pub fn write_tag_override(
     new_tag_bytes: &[u8],
     out_utoc: &std::path::Path,
 ) -> Result<()> {
-    let mut writer = OverrideContainerWriter::new("../../../");
+    let mut writer = OverrideContainerWriter::new();
     add_override_to_writer(&mut writer, base, ubulk_path, new_tag_bytes, None)?;
     writer.write(out_utoc)
 }
@@ -54,7 +54,7 @@ pub fn write_new_tag_container(
     origin: WrapperOrigin,
     out_utoc: &std::path::Path,
 ) -> Result<()> {
-    let mut w = OverrideContainerWriter::new("../../../");
+    let mut w = OverrideContainerWriter::new();
     add_new_package_to_writer(
         &mut w,
         &NewPackage {
@@ -272,7 +272,7 @@ pub fn write_combined_mod_container(
     new_packages: &[NewPackage],
     out_utoc: &std::path::Path,
 ) -> Result<()> {
-    let mut w = OverrideContainerWriter::new("../../../");
+    let mut w = OverrideContainerWriter::new();
     for over in tag_overrides {
         add_override_to_writer(
             &mut w,

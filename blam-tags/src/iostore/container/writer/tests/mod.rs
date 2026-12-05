@@ -125,7 +125,7 @@ fn duplicate_fixture(
         std::process::id(),
         source_id.0
     ));
-    let mut writer = OverrideContainerWriter::new("../../../");
+    let mut writer = OverrideContainerWriter::new();
     if with_header {
         writer.add_package(
             make_chunk_id(source_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
@@ -250,7 +250,7 @@ fn a_bulk_chunk_built_with_a_nonzero_index_is_the_one_read_bulk_for_finds() {
         "blamtags_bulk_index_test-{}_P.utoc",
         std::process::id()
     ));
-    let mut writer = OverrideContainerWriter::new("../../../");
+    let mut writer = OverrideContainerWriter::new();
     writer.add_chunk(
         make_chunk_id(package_id, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
         vec![1; 64],

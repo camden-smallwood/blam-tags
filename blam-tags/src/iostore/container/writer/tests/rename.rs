@@ -617,7 +617,7 @@ fn a_new_tag_with_a_malformed_path_or_redirect_is_refused_before_anything_is_wri
             asset_reference: None,
             origin: WrapperOrigin::Template,
         };
-        let mut w = OverrideContainerWriter::new("../../../");
+        let mut w = OverrideContainerWriter::new();
         let error = add_new_package_to_writer(&mut w, &pkg).unwrap_err();
         assert!(error.to_string().contains("valid /Game/"), "{path:?}: {error}");
     }
@@ -657,7 +657,7 @@ fn a_container_holding_one_chunk_id_twice_is_refused() {
         std::process::id()
     ));
     let id = make_chunk_id(9, 0, CHUNK_TYPE_BULK_DATA);
-    let mut writer = OverrideContainerWriter::new("../../../");
+    let mut writer = OverrideContainerWriter::new();
     writer.add_chunk(id, vec![1; 16]);
     writer.add_chunk(id, vec![2; 16]);
     let result = writer.write(&utoc);

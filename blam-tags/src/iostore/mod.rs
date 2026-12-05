@@ -1125,7 +1125,7 @@ mod malformed {
             "blamtags_block_count_test-{}_P.utoc",
             std::process::id()
         ));
-        let mut writer = writer::OverrideContainerWriter::new("../../../");
+        let mut writer = writer::OverrideContainerWriter::new();
         writer.add_chunk(writer::make_chunk_id(7, 0, CHUNK_TYPE_BULK_DATA), vec![3; 64]);
         writer.write(&utoc).expect("write container");
         let archive = IoStoreArchive::open(&utoc).expect("open container");

@@ -364,7 +364,7 @@ impl FIoContainerHeader {
     }
 
     pub fn lookup_package_redirect(&self, source_package_id: FPackageId) -> Option<FPackageId> {
-        self.package_redirect_lookup.get(&source_package_id).cloned()
+        self.package_redirect_lookup.get(&source_package_id).copied()
     }
 
     /// The store entry for `package_id`, borrowed.
@@ -523,7 +523,8 @@ impl FIoContainerHeader {
                     .any(|(source, localized)| *source == package_id || *localized == package_id)
             })
     }
-    pub fn package_ids(&self) -> std::iter::Copied<std::collections::btree_map::Keys<'_, FPackageId, StoreEntry>> {
+    /// Every package id in the package store, in id order.
+    pub fn package_ids(&self) -> impl ExactSizeIterator<Item = FPackageId> + '_ {
         self.packages.0.keys().copied()
     }
 }
