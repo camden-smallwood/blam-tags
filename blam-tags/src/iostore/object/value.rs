@@ -133,6 +133,12 @@ pub struct FStr {
     /// The file's declared length held no terminator: every unit is text.
     /// Writing one back would grow the field by a unit, so it is not written.
     pub unterminated: bool,
+    /// The file's text units, kept only when they did not decode cleanly:
+    /// narrow bytes that are not UTF-8 (UE's narrow form is ANSI), or UTF-16
+    /// with an unpaired surrogate. `text` then holds a lossy decoding with
+    /// U+FFFD in it, which would re-encode as different bytes (and a narrow
+    /// one as UTF-16). Written back verbatim until the text is replaced.
+    raw_text: Option<Vec<u8>>,
 }
 
 impl FStr {
@@ -147,6 +153,7 @@ impl FStr {
             wide,
             trailing: Vec::new(),
             unterminated: false,
+            raw_text: None,
         }
     }
 
@@ -162,6 +169,7 @@ impl FStr {
             empty_has_terminator,
             trailing: Vec::new(),
             unterminated: false,
+            raw_text: None,
         }
     }
     pub fn as_str(&self) -> &str {
@@ -175,6 +183,7 @@ impl FStr {
     /// bytes even when the user only changed one character.
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
+        self.raw_text = None;
         if !self.text.is_empty() {
             self.empty_has_terminator = true;
         }
@@ -187,7 +196,18 @@ impl FStr {
     /// exactly that second condition, so an authored string still gets the
     /// encoding the engine would have picked.
     pub fn is_wide(&self) -> bool {
-        self.wide || !self.text.is_ascii()
+        // Undecodable narrow bytes stay narrow: their lossy text is not
+        // ASCII, but the bytes going back out are the file's own.
+        self.wide || (self.raw_text.is_none() && !self.text.is_ascii())
+    }
+    /// The file's own text units when they did not decode cleanly (see the
+    /// field): bytes for a narrow string, little-endian UTF-16 for a wide one.
+    pub(super) fn raw_text(&self) -> Option<&[u8]> {
+        self.raw_text.as_deref()
+    }
+    /// Record the file's text units for a string whose decoding was lossy.
+    pub(super) fn keep_raw_text(&mut self, units: Vec<u8>) {
+        self.raw_text = Some(units);
     }
 }
 

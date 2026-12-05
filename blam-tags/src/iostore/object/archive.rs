@@ -201,11 +201,14 @@ impl<'a> Reader<'a> {
             let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
             // A positive length means a terminator was written, which is what
             // distinguishes an empty string here from one stored as length 0.
-            let mut s = FStr::with_terminator(
-                String::from_utf8_lossy(&bytes[..end]).into_owned(),
-                false,
-                true,
-            );
+            let text = &bytes[..end];
+            let mut s = FStr::with_terminator(String::from_utf8_lossy(text).into_owned(), false, true);
+            // Non-ASCII narrow bytes are ANSI to UE, not UTF-8: kept as read,
+            // so they neither change under a lossy decoding nor go back out
+            // as UTF-16 because the decoded text is not ASCII.
+            if !text.is_ascii() {
+                s.keep_raw_text(text.to_vec());
+            }
             // Anything past the terminator. UE stops reading at the NUL, so this
             // never changes the text — but the bytes are in the field and a
             // writer that dropped them would shorten it.
@@ -218,11 +221,10 @@ impl<'a> Reader<'a> {
             let units: Vec<u16> =
                 bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
-            let mut s = FStr::with_terminator(
-                String::from_utf16_lossy(&units[..end]),
-                true,
-                true,
-            );
+            let mut s = FStr::with_terminator(String::from_utf16_lossy(&units[..end]), true, true);
+            if String::from_utf16(&units[..end]).is_err() {
+                s.keep_raw_text(bytes[..end * 2].to_vec());
+            }
             s.trailing = bytes.get((end + 1) * 2..).unwrap_or(&[]).to_vec();
             s.unterminated = end == units.len();
             Ok(s)
@@ -393,14 +395,18 @@ impl Put for Writer<'_> {
             // so its declared length does not grow by the NUL.
             let terminator = i32::from(!v.unterminated);
             let extra = v.trailing.len() as i32;
-            self.b.extend_from_slice(&(v.len() as i32 + terminator + extra).to_le_bytes());
-            self.b.extend_from_slice(v.as_bytes());
+            let text = v.raw_text().unwrap_or(v.as_bytes());
+            self.b.extend_from_slice(&(text.len() as i32 + terminator + extra).to_le_bytes());
+            self.b.extend_from_slice(text);
             if !v.unterminated {
                 self.b.push(0);
             }
             self.b.extend_from_slice(&v.trailing);
         } else {
-            let chars: Vec<u16> = v.encode_utf16().collect();
+            let chars: Vec<u16> = match v.raw_text() {
+                Some(raw) => raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect(),
+                None => v.encode_utf16().collect(),
+            };
             if !v.trailing.len().is_multiple_of(2) {
                 bail!("a wide string's trailing bytes are not whole code units");
             }
@@ -654,6 +660,39 @@ mod tests {
             Ar::fstring(&mut r, &mut back).unwrap();
             assert_eq!(back, s, "string did not survive a round trip");
             assert_eq!(r.o, bytes.len(), "wrong length consumed for {s:?}");
+        }
+    }
+
+    /// Narrow bytes that are not ASCII (Latin-1 here, not valid UTF-8) and a
+    /// UTF-16 string with an unpaired surrogate both decode lossily, and both
+    /// must still go back out as the bytes that were read, in their own
+    /// encoding. Replacing the text drops the kept bytes.
+    #[test]
+    fn an_undecodable_string_goes_back_out_as_read() {
+        let mut narrow = Vec::new();
+        narrow.extend_from_slice(&6i32.to_le_bytes());
+        narrow.extend_from_slice(b"caf\xe9!\0");
+        let mut wide = Vec::new();
+        wide.extend_from_slice(&(-3i32).to_le_bytes());
+        for unit in [0x0041u16, 0xD800, 0] {
+            wide.extend_from_slice(&unit.to_le_bytes());
+        }
+        for bytes in [narrow, wide] {
+            let mut r = Reader::new(&bytes, &[]);
+            let mut back = FStr::default();
+            Ar::fstring(&mut r, &mut back).unwrap();
+            assert!(back.contains('\u{FFFD}'), "the decoding should be lossy");
+            let mut w = Writer::new();
+            w.fstring(&mut back.clone()).unwrap();
+            assert_eq!(w.into_bytes(), bytes, "the string's bytes changed");
+
+            back.set_text("plain");
+            let mut w = Writer::new();
+            w.fstring(&mut back).unwrap();
+            let mut r = Reader::new(&w.b, &[]);
+            let mut edited = FStr::default();
+            Ar::fstring(&mut r, &mut edited).unwrap();
+            assert_eq!(edited.as_str(), "plain");
         }
     }
 
