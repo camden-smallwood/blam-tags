@@ -699,6 +699,21 @@ fn time_warp_struct(kind: u8) -> Option<&'static str> {
     })
 }
 
+/// The payload struct a universal-object-locator fragment type serializes, by
+/// its registered `FName`. An empty name means the fragment carries no payload.
+///
+/// `subobj` is the type this build's content uses — swept across all 121
+/// `LevelSequence` packages — and `actor` is mapped as well. Anything else
+/// surfaces as an error naming the unmapped type rather than silently
+/// mis-consuming the stream.
+pub(super) fn locator_fragment_payload(fragment_type: &str) -> Option<&'static str> {
+    Some(match fragment_type {
+        "subobj" => "SubObjectLocator",
+        "actor" => "ActorLocatorFragment",
+        _ => return None,
+    })
+}
+
 /// `FUniversalObjectLocatorFragment` — polymorphic on a registered `FName`.
 #[derive(Debug, Clone)]
 pub struct LocatorFragment {
@@ -711,7 +726,7 @@ impl LocatorFragment {
     /// fragment's registered type name (`subobj` is `SubObjectLocator`);
     /// `None` for an unmapped or empty type.
     pub fn payload_struct(&self) -> Option<&'static str> {
-        super::text::locator_fragment_payload(self.fragment_type.as_str())
+        locator_fragment_payload(self.fragment_type.as_str())
     }
 }
 
@@ -1785,7 +1800,7 @@ impl HandWritten {
             )),
             "UniversalObjectLocatorFragment" => {
                 let fragment_type = r.fname()?;
-                let payload = match super::text::locator_fragment_payload(&fragment_type) {
+                let payload = match locator_fragment_payload(&fragment_type) {
                     Some("") => Option::None,
                     Some(s) => Some(read_struct(r, s, usmap, depth.enter("unversioned struct")?)?),
                     Option::None => anyhow::bail!(
@@ -2146,7 +2161,7 @@ impl HandWritten {
             HandWritten::LocatorFragment(f) => {
                 ar.put_fname(&f.fragment_type)?;
                 if let Some(b) = &f.payload {
-                    let s = super::text::locator_fragment_payload(&f.fragment_type)
+                    let s = locator_fragment_payload(&f.fragment_type)
                         .ok_or_else(|| anyhow::anyhow!("unmapped locator fragment"))?;
                     let flat = flattened_schema(s, usmap)?;
                     write_block(ar, b, &flat, usmap)?;

@@ -18,8 +18,8 @@ const COMPRESSION_BLOCK_SIZE: u64 = 0x10000;
 
 /// Accumulates chunks (id + uncompressed bytes) and writes a `.utoc`/`.ucas`
 /// override container.
+#[derive(Default)]
 pub struct OverrideContainerWriter {
-    mount_point: String,
     chunks: Vec<(FIoChunkId, Vec<u8>)>,
     /// Packages this container declares (for the ContainerHeader's package
     /// store). Needed so a *new* package is locatable by the engine.
@@ -30,15 +30,10 @@ pub struct OverrideContainerWriter {
 }
 
 impl OverrideContainerWriter {
-    /// `mount_point` is stored in the header only for completeness; an id-based
-    /// override doesn't need a directory index. `"../../../"` matches the game.
-    pub fn new(mount_point: impl Into<String>) -> Self {
-        Self {
-            mount_point: mount_point.into(),
-            chunks: Vec::new(),
-            packages: Vec::new(),
-            redirects: Vec::new(),
-        }
+    /// An empty writer. It takes no mount point: an id-based override container
+    /// writes no directory index, so there is nothing a mount point would name.
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Add a chunk, reusing the original `id` verbatim (as read from the base
@@ -211,8 +206,6 @@ impl OverrideContainerWriter {
         ucas.get_ref().sync_all()?;
         drop(ucas);
 
-        // mount_point kept for API symmetry; unused without a directory index.
-        let _ = &self.mount_point;
         toc.to_bytes()
     }
 }

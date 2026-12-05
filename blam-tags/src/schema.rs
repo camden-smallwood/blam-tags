@@ -388,11 +388,32 @@ pub(crate) fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     Some((metadata.len(), metadata.modified().ok()?))
 }
 
-/// Stamp `path`, its `_meta.json` and its ancestor definitions.
+/// Stamp `path`, its `_meta.json`, its ancestor definitions, and every
+/// template group a `tmpl` hole in any of them names, with that template's own
+/// ancestors: the build reads all of them (`merge_parent_schemas`,
+/// `fold_template_bases`, `tmpl_expansion_size`), so an edit to any one has to
+/// make a cached layout stale.
 pub(crate) fn definition_stamp(path: &Path) -> DefinitionStamp {
     let mut files = vec![path.to_path_buf()];
     files.extend(path.parent().map(|dir| dir.join("_meta.json")));
-    files.extend(ancestor_definitions(path).into_iter().map(|(file, _)| file));
+    let ancestors = ancestor_definitions(path);
+    let own = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let mut templates: Vec<String> = Vec::new();
+    for value in own.iter().chain(ancestors.iter().map(|(_, value)| value)) {
+        for tag in template_group_tags(value) {
+            if !templates.contains(&tag) {
+                templates.push(tag);
+            }
+        }
+    }
+    files.extend(ancestors.into_iter().map(|(file, _)| file));
+    if let Some(dir) = path.parent() {
+        for file in template_definition_files(dir, &templates) {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
     DefinitionStamp(
         files
             .into_iter()
@@ -431,6 +452,52 @@ pub(crate) fn ancestor_definitions(path: &Path) -> Vec<(std::path::PathBuf, serd
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { break };
         current = parent_of(&value);
         out.push((file, value));
+    }
+    out
+}
+
+/// The group tags a definition's `tmpl` customs name.
+fn template_group_tags(value: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    let Some(structs) = value.get("structs").and_then(Value::as_object) else { return Vec::new() };
+    structs
+        .values()
+        .filter_map(|structure| structure.get("fields").and_then(Value::as_array))
+        .flatten()
+        .filter(|field| {
+            field.get("type").and_then(Value::as_str) == Some("custom")
+                && field.get("group_tag").and_then(Value::as_str) == Some("tmpl")
+        })
+        .filter_map(|field| field.get("definition").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+/// The definition files of each template group in `templates` and of every
+/// group above it, as `template_ancestor_schemas` and `group_root_struct_size`
+/// read them: looked up through `dir`'s `_meta.json`, missing links skipped.
+fn template_definition_files(dir: &Path, templates: &[String]) -> Vec<std::path::PathBuf> {
+    use serde_json::Value;
+    if templates.is_empty() {
+        return Vec::new();
+    }
+    let Ok(meta_bytes) = std::fs::read(dir.join("_meta.json")) else { return Vec::new() };
+    let Ok(meta) = serde_json::from_slice::<Value>(&meta_bytes) else { return Vec::new() };
+    let Some(index) = meta.get("tag_index").and_then(Value::as_object) else { return Vec::new() };
+    let mut out = Vec::new();
+    for template in templates {
+        let mut current = Some(template.clone());
+        for _ in 0..32 {
+            let Some(tag) = current.take() else { break };
+            let Some(name) = index.get(&tag).and_then(Value::as_str) else { break };
+            let file = dir.join(format!("{name}.json"));
+            current = std::fs::read(&file)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|value| value.get("parent_tag").and_then(Value::as_str).map(str::to_owned));
+            if !out.contains(&file) {
+                out.push(file);
+            }
+        }
     }
     out
 }
@@ -1999,6 +2066,33 @@ mod tests {
         // resolution.
         std::fs::write(dir.join("parent.json"), r#"{"tag":"prnt","version":2}"#).unwrap();
         assert!(!stamp.is_current(), "the parent changed under the child's cached build");
+    }
+
+    /// A cached build reads the template groups its `tmpl` holes name and
+    /// their ancestors, so an edit to either makes its stamp stale.
+    #[test]
+    fn an_edited_template_definition_makes_the_stamp_stale() {
+        let dir = crate::test_kits::TempDir::new("definition-stamp-template");
+        std::fs::write(
+            dir.join("_meta.json"),
+            r#"{"tag_index":{"user":"user","tplt":"template","base":"base"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("user.json"),
+            r#"{"tag":"user","structs":{"root":{"fields":[{"type":"custom","name":"shader","group_tag":"tmpl","definition":"tplt"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("template.json"), r#"{"tag":"tplt","parent_tag":"base"}"#).unwrap();
+        std::fs::write(dir.join("base.json"), r#"{"tag":"base"}"#).unwrap();
+        let user = dir.join("user.json");
+        let stamp = definition_stamp(&user);
+        assert!(stamp.is_current());
+        std::fs::write(dir.join("base.json"), r#"{"tag":"base","version":2}"#).unwrap();
+        assert!(!stamp.is_current(), "the template's parent changed under the cached build");
+        let stamp = definition_stamp(&user);
+        std::fs::write(dir.join("template.json"), r#"{"tag":"tplt","parent_tag":"base","v":2}"#).unwrap();
+        assert!(!stamp.is_current(), "the template changed under the cached build");
     }
 
     /// A `tmpl` hole reports the width it really takes in the layout, after

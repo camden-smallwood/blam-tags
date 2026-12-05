@@ -1009,12 +1009,18 @@ fn a_360_curve_stream_is_turned_round_whole() {
                         continue;
                     }
                     let frames = if section == 0 { 1 } else { member.frame_count.max(1) as u16 };
+                    streams += 1;
+                    // A curve stream the walker cannot get through is the
+                    // walker failing, not a stream to leave out of the count.
                     let Some(words) = crate::animation::codec::curve_word_offsets(
                         stream, codec, frames, revised,
                     ) else {
+                        gappy += 1;
+                        first.get_or_insert_with(|| {
+                            format!("{} group {index}: the walk did not get through", entry.name)
+                        });
                         continue;
                     };
-                    streams += 1;
                     let mut painted = vec![false; size];
                     // The codec byte and the three node counts are single
                     // bytes and stay as they are.
@@ -1112,12 +1118,13 @@ fn a_360_animation_blob_matches_the_kits_own_bytes() {
             if blob.len() != yours.len() {
                 continue;
             }
-            if crate::animation::byte_order::swap_animation_blob(&mut blob, &sizes, frames)
-                .is_err()
-            {
+            compared += 1;
+            // The swap is what is under test: one that errors counts against
+            // it rather than dropping the blob from the comparison.
+            if let Err(error) = crate::animation::byte_order::swap_animation_blob(&mut blob, &sizes, frames) {
+                first_bad.get_or_insert_with(|| format!("{} {key:?} did not swap: {error}", entry.name));
                 continue;
             }
-            compared += 1;
             if blob == *yours {
                 identical += 1;
             } else {

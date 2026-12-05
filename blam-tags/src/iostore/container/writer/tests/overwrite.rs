@@ -22,7 +22,7 @@ fn package_overwrite_updates_chunk_and_store_entry() {
         "blamtags_package_inplace_{}.utoc",
         std::process::id()
     ));
-    let mut writer = OverrideContainerWriter::new("../../../");
+    let mut writer = OverrideContainerWriter::new();
     writer.add_package(
         make_chunk_id(package_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
         original,
@@ -114,7 +114,7 @@ fn a_saved_package_keeps_its_shader_map_hashes() {
     let dir = std::env::temp_dir();
     let base_utoc = dir.join(format!("blamtags_shadermaps_base_{}.utoc", std::process::id()));
     let mod_utoc = dir.join(format!("blamtags_shadermaps_mod_{}.utoc", std::process::id()));
-    let mut writer = OverrideContainerWriter::new("../../../");
+    let mut writer = OverrideContainerWriter::new();
     writer.add_package(
         make_chunk_id(package_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
         original,
@@ -173,7 +173,7 @@ fn overwrite_chunk_in_place_roundtrips() {
     let utoc = std::env::temp_dir().join("blamtags_inplace_test.utoc");
     let id0 = make_chunk_id(0x1111, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA);
     let id1 = make_chunk_id(0x1111, 0, CHUNK_TYPE_BULK_DATA);
-    let mut w = OverrideContainerWriter::new("../../../");
+    let mut w = OverrideContainerWriter::new();
     w.add_chunk(id0, vec![0xAA; 100]);
     w.add_chunk(id1, vec![0xBB; 200]);
     w.write(&utoc).unwrap();
@@ -233,7 +233,7 @@ fn two_chunk_container(label: &str) -> std::path::PathBuf {
     ));
     let id0 = two_chunk_package();
     let id1 = two_chunk_bulk();
-    let mut w = OverrideContainerWriter::new("../../../");
+    let mut w = OverrideContainerWriter::new();
     w.add_chunk(id0, vec![0xAA; 100]);
     w.add_chunk(id1, vec![0xBB; 200]);
     w.write(&utoc).unwrap();
@@ -263,7 +263,7 @@ fn an_overwrite_follows_its_chunk_id_when_the_chunk_moves_on_disk() {
     drop(planned);
 
     // Rewrite the container with the two chunks in the other order.
-    let mut swapped = OverrideContainerWriter::new("../../../");
+    let mut swapped = OverrideContainerWriter::new();
     swapped.add_chunk(two_chunk_bulk(), vec![0xBB; 200]);
     swapped.add_chunk(two_chunk_package(), vec![0xAA; 100]);
     swapped.write(&utoc).unwrap();
@@ -470,7 +470,7 @@ fn only_a_plan_that_moves_a_slot_gives_up_the_perfect_hash() {
 fn rewriting_a_container_replaces_the_triplet_through_staging_files() {
     use crate::iostore::IoStoreArchive;
     let utoc = two_chunk_container("restage");
-    let mut writer = OverrideContainerWriter::new("../../../");
+    let mut writer = OverrideContainerWriter::new();
     writer.add_chunk(make_chunk_id(0x3333, 0, CHUNK_TYPE_BULK_DATA), vec![0x77; 300]);
     writer.write(&utoc).expect("rewrite over the existing container");
     let reopened = IoStoreArchive::open(&utoc).unwrap();
@@ -542,7 +542,7 @@ fn a_package_overwrite_rolls_back_the_utoc_after_each_injected_failure_point() {
         "blamtags_package_rollback_{}.utoc",
         std::process::id()
     ));
-    let mut writer = OverrideContainerWriter::new("../../../");
+    let mut writer = OverrideContainerWriter::new();
     writer.add_package(
         make_chunk_id(package_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
         original.clone(),

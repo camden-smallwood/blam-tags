@@ -25,7 +25,7 @@ fn override_container_roundtrip() {
 
     let dir = std::env::temp_dir();
     let utoc = dir.join("blamtags_override_test-WinGDK_P.utoc");
-    let mut w = OverrideContainerWriter::new("../../../");
+    let mut w = OverrideContainerWriter::new();
     w.add_chunk(id, bytes.clone());
     w.write(&utoc).expect("write override");
 
@@ -59,7 +59,7 @@ fn a_released_partition_can_be_replaced_and_mapped_again() {
         std::process::id()
     ));
     let write_with = |payload: &[u8]| {
-        let mut writer = OverrideContainerWriter::new("../../../");
+        let mut writer = OverrideContainerWriter::new();
         writer.add_chunk(id, payload.to_vec());
         writer.write(&utoc).expect("write container");
     };
@@ -146,7 +146,7 @@ fn empty_pak_stub_structure() {
 #[test]
 fn write_emits_pak_stub_sibling() {
     let utoc = std::env::temp_dir().join("blamtags_pakstub-WinGDK_P.utoc");
-    let mut w = OverrideContainerWriter::new("../../../");
+    let mut w = OverrideContainerWriter::new();
     w.add_chunk(
         make_chunk_id(0x1234_5678, 0, CHUNK_TYPE_BULK_DATA),
         vec![1, 2, 3, 4],
@@ -207,7 +207,7 @@ fn combined_mod_carries_tag_and_ordinary_package_overrides() {
         "blamtags_combined_output_{}_P.utoc",
         std::process::id()
     ));
-    let mut base_writer = OverrideContainerWriter::new("../../../");
+    let mut base_writer = OverrideContainerWriter::new();
     base_writer.add_package(
         make_chunk_id(tag_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
         tag_package,
@@ -418,7 +418,7 @@ fn size_changing_override_roundtrip() {
 
         // Write override with BOTH chunks.
         let utoc = std::env::temp_dir().join("blamtags_sizechange-WinGDK_P.utoc");
-        let mut w = OverrideContainerWriter::new("../../../");
+        let mut w = OverrideContainerWriter::new();
         w.add_chunk(ua_id, ua.clone());
         w.add_chunk(ub_id, new_ubulk.clone());
         w.write(&utoc).unwrap();

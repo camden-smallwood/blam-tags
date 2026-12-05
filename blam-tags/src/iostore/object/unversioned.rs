@@ -17,7 +17,7 @@
 //! | [`super::block`] | the `FUnversionedHeader` codec and the property-block walk |
 //! | [`super::property`] | one property value, by schema type |
 //! | [`super::structs`] | engine structs that serialize natively |
-//! | [`super::text`] | `FText` |
+//! | [`super::hand_written`] | engine structs serialized by hand, `FText` among them |
 //! | [`super::tail_models`] | each class's natively serialized tail, as values |
 //! | [`super::tails`] | skip readers for the tail interiors no model writes |
 //! | [`super::export`] | a whole export, end to end |

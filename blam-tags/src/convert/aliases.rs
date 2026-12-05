@@ -24,25 +24,27 @@ pub(super) fn field_name_aliases(name: &str) -> Vec<String> {
 /// classic game onto one bucket and leaks aliases between unrelated structs. Fall
 /// back to the struct's own name there, which is a JSON object key and therefore
 /// unique within the group.
-pub(super) fn schema_struct_key(guid: [u8; 16], struct_name: &str) -> String {
+pub(super) fn schema_struct_key(guid: [u8; 16], struct_name: &str) -> StructKey {
     if guid == [0u8; 16] {
-        format!("name:{}", struct_name.to_ascii_lowercase())
+        StructKey::Name(struct_name.to_ascii_lowercase())
     } else {
-        // One allocation, not one per byte: this runs for every candidate
-        // pair the field matcher tries.
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut key = String::with_capacity(32);
-        for byte in guid {
-            key.push(char::from(HEX[usize::from(byte >> 4)]));
-            key.push(char::from(HEX[usize::from(byte & 0x0F)]));
-        }
-        key
+        StructKey::Guid(guid)
     }
+}
+
+/// A struct's key in the alias tables: [`schema_struct_key`]. A GUID key costs
+/// no allocation, which matters because the field matcher builds one for every
+/// candidate pair it tries.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum StructKey {
+    Guid([u8; 16]),
+    /// The lowercased struct name, for the all-zero GUID of the classic profiles.
+    Name(String),
 }
 
 #[derive(Default)]
 pub(super) struct SchemaFieldAliases {
-    pub(super) by_struct: HashMap<String, HashMap<String, HashSet<String>>>,
+    pub(super) by_struct: HashMap<StructKey, HashMap<String, HashSet<String>>>,
     /// Cleaned field key -> the `:units` annotation the *schema* gives it.
     ///
     /// A tag's own layout stores the display name only — `crate::field_name::blay_field_name`
@@ -64,20 +66,20 @@ pub(super) struct SchemaFieldAliases {
     /// a group reuses plain names for unrelated fields. Keyed group-wide, a
     /// scenario's split-resource `effect scenery*` reference marked the root's
     /// `effect scenery` placement block as well.
-    editor_owned: HashMap<String, HashSet<String>>,
+    editor_owned: HashMap<StructKey, HashSet<String>>,
     /// Cleaned keys whose *schema* name carries `!` — engine-managed / not in
     /// cache — by struct, as `editor_owned` is. Stripped from a tag's own
     /// layout, so it too must come from here.
-    engine_managed: HashMap<String, HashSet<String>>,
+    engine_managed: HashMap<StructKey, HashSet<String>>,
     /// Each tag reference's `allowed` groups, by struct and then cleaned field
     /// key. A layout drops the list from its field records, so the schema is
     /// the only place that says which classes a reference field may hold.
-    reference_groups: HashMap<String, HashMap<String, Vec<u32>>>,
+    reference_groups: HashMap<StructKey, HashMap<String, Vec<u32>>>,
 }
 
 /// [`schema_struct_key`] for a struct definition, as the per-struct tables
 /// are looked up with.
-pub(super) fn struct_definition_key(definition: crate::TagStructDefinition<'_>) -> String {
+pub(super) fn struct_definition_key(definition: crate::TagStructDefinition<'_>) -> StructKey {
     schema_struct_key(definition.guid(), definition.name())
 }
 
@@ -225,19 +227,19 @@ impl SchemaFieldAliases {
     }
 
     /// Whether the struct `struct_key` names marks its field `key` with `*`.
-    pub(super) fn is_editor_owned(&self, struct_key: &str, key: &str) -> bool {
+    pub(super) fn is_editor_owned(&self, struct_key: &StructKey, key: &str) -> bool {
         self.marked(&self.editor_owned, struct_key, key)
     }
 
     /// Whether the struct `struct_key` names marks its field `key` with `!`
     /// or `runtime `.
-    pub(super) fn is_engine_managed(&self, struct_key: &str, key: &str) -> bool {
+    pub(super) fn is_engine_managed(&self, struct_key: &StructKey, key: &str) -> bool {
         self.marked(&self.engine_managed, struct_key, key)
     }
 
     /// The groups the reference field `key` of the struct `struct_key` names
     /// may hold, or `None` when the schema does not say.
-    pub(super) fn allowed_reference_groups(&self, struct_key: &str, key: &str) -> Option<&[u32]> {
+    pub(super) fn allowed_reference_groups(&self, struct_key: &StructKey, key: &str) -> Option<&[u32]> {
         self.reference_groups.get(struct_key)?.get(key).map(Vec::as_slice)
     }
 
@@ -245,7 +247,7 @@ impl SchemaFieldAliases {
     /// these schemas do not declare at all (a template saved under an older
     /// layout, whose struct GUID has since changed) has nothing per struct to
     /// go on, so for it a mark on that name anywhere in the group still counts.
-    fn marked(&self, table: &HashMap<String, HashSet<String>>, struct_key: &str, key: &str) -> bool {
+    fn marked(&self, table: &HashMap<StructKey, HashSet<String>>, struct_key: &StructKey, key: &str) -> bool {
         match table.get(struct_key) {
             Some(keys) => keys.contains(key),
             None if self.by_struct.contains_key(struct_key) => false,

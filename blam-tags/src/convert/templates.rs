@@ -5,20 +5,25 @@ use super::*;
 /// How many of a group's shipped tags to consider before concluding the kit has
 /// no usable template for it.
 ///
-/// A bound is needed because *proving there is none* is the expensive case, and
-/// it is a real case: Halo Reach ships 10,675 bitmaps and not one carries a
-/// source revision, so the search rejects every last one. Opening a file costs
-/// far more than reading its header — 10,675 opens is ~15 seconds here even at
-/// 64 bytes each — so the count, not the bytes, is what has to be capped.
+/// A bound is needed because opening a file costs far more than reading its
+/// header — 10,675 opens is ~15 seconds here even at 64 bytes each — so the
+/// count, not the bytes, is what has to be capped. For an MCC target the header
+/// sift ([`accepts_native_header`]) no longer rules anything out on revision,
+/// only on byte order and group, so every candidate up to the cap that gets
+/// that far is parsed and reset.
 ///
-/// 256 is chosen against measurement rather than taste. In every Halo Reach
-/// group that has an acceptable tag at all, the first one sits at index 1 or 2,
-/// and between 15% and 90% of the group qualifies. The cap is two orders of
-/// magnitude past where the answer has ever been found.
+/// 256 was chosen when the search took the first acceptable tag, and then the
+/// first one sat at index 1 or 2 in every Halo Reach group that had one. The
+/// search now ranks candidates by root size and by how many nested structs
+/// disagree, and that measurement predates the ranking: when the early
+/// candidates all disagree somewhere, the scan reads up to 256 whole tags, and
+/// a revision that agrees everywhere but sorts past the cap is never seen. Not
+/// re-measured against the kits since.
 ///
-/// The cost of being wrong is bounded and visible: the conversion falls back to
-/// a generated layout and the report says so, which is exactly what a group with
-/// no acceptable tag already gets.
+/// The cost of being wrong is bounded and visible: the conversion keeps the
+/// best-ranked candidate it did see, or falls back to a generated layout and the
+/// report says so, which is exactly what a group with no acceptable tag already
+/// gets.
 pub(super) const NATIVE_TEMPLATE_SCAN_LIMIT: usize = 256;
 
 /// Whether a candidate's header marks it as a kit-authored tag worth starting
@@ -227,13 +232,10 @@ pub(super) fn find_native_target_template(
     // one that agrees about both.
     let mut best: Option<(usize, TagFile, PathBuf)> = None;
     for path in paths.iter().take(NATIVE_TEMPLATE_SCAN_LIMIT) {
-        // Sift on the 64-byte header first. Every candidate has to be *ruled
-        // out* somehow, and for a group the kit ships in bulk the ruled-out ones
-        // are nearly all of them: Halo Reach ships 10,675 bitmaps, 6.4 GB, and
-        // not one carries a source revision — so a scan that parsed each to read
-        // its header spent half a minute proving there was nothing to find. The
-        // full checks below still run on whatever survives; this only decides
-        // what is worth opening.
+        // Sift on the 64-byte header first, so a candidate of the wrong byte
+        // order or group is never opened whole. For an MCC target that is all
+        // the sift rules out (see `accepts_native_header`); the full checks
+        // below run on whatever survives.
         let Ok((header, endian)) = TagFileHeader::peek(path) else {
             continue;
         };

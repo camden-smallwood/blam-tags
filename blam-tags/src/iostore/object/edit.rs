@@ -611,6 +611,111 @@ pub fn set_string_property(
     set_property(block, class, property, PropValue::Str(text.into()), usmap)
 }
 
+/// Repoint an object property at a different package, adjusting the package's
+/// import structures to match.
+///
+/// This is what "rebind this tag to a different Blueprint" is: `AssetReference`
+/// on a Campaign Evolved tag wrapper holds an `FPackageIndex` into the import
+/// map, and the map does not name a package — three parallel arrays behind it
+/// do. Setting the property alone would leave it pointing at whatever the old
+/// slot still says.
+///
+/// `block` must be the package's **only** export's block, or at least every
+/// block that can reference an import, because deciding whether a slot may be
+/// rewritten in place means knowing whether anything else points at it. For a CE
+/// tag wrapper that is exactly satisfied: all 12,291 have precisely one export.
+///
+/// A slot referenced only by this property is retargeted in place, keeping the
+/// import map's length and slot order — which is what lets every other
+/// `FPackageIndex` in the payload stay valid. A slot something *else* also
+/// points at gets a new slot appended instead, because rewriting it would
+/// silently repoint the other reference too.
+pub fn set_object_property(
+    header: &mut FZenPackageHeader,
+    block: &mut PropertyBlock,
+    property: &str,
+    target: ImportTarget,
+    class: &str,
+    usmap: &Usmap,
+) -> Result<()> {
+    // Absent is the normal case, not an error: the cooker omits any property
+    // equal to its class default, and a tag that binds nothing has no
+    // `AssetReference` at all. Refusing here made "give this tag an actor"
+    // impossible for exactly the tags that need it most.
+    //
+    // Nothing is changed until everything that can fail has: the import map is
+    // read first, and an inserted property is taken back out if the map then
+    // cannot be written.
+    let mut slots = read_import_slots(header)?;
+    // The value written is an `FPackageIndex`, which only an object reference
+    // holds. Without this check a property of any other type was inserted as
+    // an object index (insertion takes whatever value it is given) and then
+    // written over with the import slot, giving the writer a value its slot
+    // cannot carry.
+    let declared = schema_slots(class, usmap, None)?
+        .into_iter()
+        .find(|(p, _)| *p.name == *property)
+        .map(|(p, _)| p.ty)
+        .with_context(|| format!("class {class} has no property {property}"))?;
+    if !matches!(
+        declared,
+        PropertyType::Object | PropertyType::Interface | PropertyType::WeakObject
+    ) {
+        bail!("{property} is not an object reference (it is declared {declared:?})");
+    }
+    let inserted = !block.entries.iter().any(|e| &*e.name == property);
+    if inserted {
+        set_property(block, class, property, PropValue::Object(0), usmap)
+            .with_context(|| format!("inserting {property}"))?;
+    }
+    let Some(entry) = block.entries.iter().position(|e| &*e.name == property) else {
+        bail!("the block has no property named {property}");
+    };
+    let current = match block.entries[entry].value.unwrapped() {
+        PropValue::Object(index) => *index,
+        other => bail!("{property} is not an object reference (it is {other:?})"),
+    };
+
+    let slot = match import_slot_of(current) {
+        // Already an import, and nothing else uses it: retarget in place, so
+        // the import map keeps its length and every other index stays valid.
+        Some(slot)
+            if slot < slots.len()
+                && matches!(slots[slot], ImportSlot::Package(_))
+                && count_object_references(block, current) == 1 =>
+        {
+            slots[slot] = ImportSlot::Package(target);
+            slot
+        }
+        // Null, an export, out of range, or a slot shared with another
+        // reference — take a fresh slot rather than disturb anything.
+        _ => {
+            slots.push(ImportSlot::Package(target));
+            slots.len() - 1
+        }
+    };
+
+    if let Err(error) = write_import_slots(header, &slots) {
+        if inserted {
+            block.entries.retain(|e| &*e.name != property);
+        }
+        return Err(error);
+    }
+    block.entries[entry].value = PropValue::Object(import_package_index(slot));
+    Ok(())
+}
+
+/// How many object references in `block`, at any depth, name `package_index`.
+///
+/// Nested on purpose: `CookedAssetsReferencedByTag` is an array of references,
+/// so a top-level-only count would report zero for exactly the properties most
+/// likely to share a slot.
+pub fn count_object_references(block: &PropertyBlock, package_index: i32) -> usize {
+    let mut count = 0;
+    block.visit_object_refs(&mut |index| count += usize::from(index == package_index));
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1070,111 +1175,6 @@ mod tests {
             assert_eq!(property_type_for_slot("CatalogProbe", slot, &usmap).unwrap(), ty);
         }
     }
-}
-
-/// Repoint an object property at a different package, adjusting the package's
-/// import structures to match.
-///
-/// This is what "rebind this tag to a different Blueprint" is: `AssetReference`
-/// on a Campaign Evolved tag wrapper holds an `FPackageIndex` into the import
-/// map, and the map does not name a package — three parallel arrays behind it
-/// do. Setting the property alone would leave it pointing at whatever the old
-/// slot still says.
-///
-/// `block` must be the package's **only** export's block, or at least every
-/// block that can reference an import, because deciding whether a slot may be
-/// rewritten in place means knowing whether anything else points at it. For a CE
-/// tag wrapper that is exactly satisfied: all 12,291 have precisely one export.
-///
-/// A slot referenced only by this property is retargeted in place, keeping the
-/// import map's length and slot order — which is what lets every other
-/// `FPackageIndex` in the payload stay valid. A slot something *else* also
-/// points at gets a new slot appended instead, because rewriting it would
-/// silently repoint the other reference too.
-pub fn set_object_property(
-    header: &mut FZenPackageHeader,
-    block: &mut PropertyBlock,
-    property: &str,
-    target: ImportTarget,
-    class: &str,
-    usmap: &Usmap,
-) -> Result<()> {
-    // Absent is the normal case, not an error: the cooker omits any property
-    // equal to its class default, and a tag that binds nothing has no
-    // `AssetReference` at all. Refusing here made "give this tag an actor"
-    // impossible for exactly the tags that need it most.
-    //
-    // Nothing is changed until everything that can fail has: the import map is
-    // read first, and an inserted property is taken back out if the map then
-    // cannot be written.
-    let mut slots = read_import_slots(header)?;
-    // The value written is an `FPackageIndex`, which only an object reference
-    // holds. Without this check a property of any other type was inserted as
-    // an object index (insertion takes whatever value it is given) and then
-    // written over with the import slot, giving the writer a value its slot
-    // cannot carry.
-    let declared = schema_slots(class, usmap, None)?
-        .into_iter()
-        .find(|(p, _)| *p.name == *property)
-        .map(|(p, _)| p.ty)
-        .with_context(|| format!("class {class} has no property {property}"))?;
-    if !matches!(
-        declared,
-        PropertyType::Object | PropertyType::Interface | PropertyType::WeakObject
-    ) {
-        bail!("{property} is not an object reference (it is declared {declared:?})");
-    }
-    let inserted = !block.entries.iter().any(|e| &*e.name == property);
-    if inserted {
-        set_property(block, class, property, PropValue::Object(0), usmap)
-            .with_context(|| format!("inserting {property}"))?;
-    }
-    let Some(entry) = block.entries.iter().position(|e| &*e.name == property) else {
-        bail!("the block has no property named {property}");
-    };
-    let current = match block.entries[entry].value.unwrapped() {
-        PropValue::Object(index) => *index,
-        other => bail!("{property} is not an object reference (it is {other:?})"),
-    };
-
-    let slot = match import_slot_of(current) {
-        // Already an import, and nothing else uses it: retarget in place, so
-        // the import map keeps its length and every other index stays valid.
-        Some(slot)
-            if slot < slots.len()
-                && matches!(slots[slot], ImportSlot::Package(_))
-                && count_object_references(block, current) == 1 =>
-        {
-            slots[slot] = ImportSlot::Package(target);
-            slot
-        }
-        // Null, an export, out of range, or a slot shared with another
-        // reference — take a fresh slot rather than disturb anything.
-        _ => {
-            slots.push(ImportSlot::Package(target));
-            slots.len() - 1
-        }
-    };
-
-    if let Err(error) = write_import_slots(header, &slots) {
-        if inserted {
-            block.entries.retain(|e| &*e.name != property);
-        }
-        return Err(error);
-    }
-    block.entries[entry].value = PropValue::Object(import_package_index(slot));
-    Ok(())
-}
-
-/// How many object references in `block`, at any depth, name `package_index`.
-///
-/// Nested on purpose: `CookedAssetsReferencedByTag` is an array of references,
-/// so a top-level-only count would report zero for exactly the properties most
-/// likely to share a slot.
-pub fn count_object_references(block: &PropertyBlock, package_index: i32) -> usize {
-    let mut count = 0;
-    block.visit_object_refs(&mut |index| count += usize::from(index == package_index));
-    count
 }
 #[cfg(test)]
 mod reference_count_tests {

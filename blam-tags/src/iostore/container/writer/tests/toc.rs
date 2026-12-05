@@ -80,7 +80,7 @@ fn two_chunk_container_for_round_trip(label: &str) -> std::path::PathBuf {
         "blamtags_toc_round_trip_{label}-{}.utoc",
         std::process::id()
     ));
-    let mut writer = OverrideContainerWriter::new("../../../");
+    let mut writer = OverrideContainerWriter::new();
     writer.add_chunk(make_chunk_id(0x3333, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA), vec![0xAA; 100]);
     writer.add_chunk(make_chunk_id(0x3333, 0, CHUNK_TYPE_BULK_DATA), vec![0xBB; 200]);
     writer.write(&utoc).unwrap();
