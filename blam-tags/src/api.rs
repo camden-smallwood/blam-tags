@@ -713,23 +713,6 @@ impl<'a> TagField<'a> {
         crate::field_name::parse_field_name(self.name())
     }
 
-    /// For an `explanation` field, its body text (the schema `definition`
-    /// string), or `None` for non-explanation fields / empty bodies.
-    ///
-    /// No layout the engine builds or reads holds an `explanation` field
-    /// today: the JSON importer turns each one into an unnamed zero-width
-    /// `custom` with `definition = 0`, and kit layouts write `custom` there
-    /// too. So this returns `None` for every field in practice.
-    pub fn explanation(&self) -> Option<&'a str> {
-        let field = &self.layout.fields[self.field_index];
-        if field.field_type != TagFieldType::Explanation {
-            return None;
-        }
-        self.layout
-            .get_string(field.definition)
-            .filter(|text| !text.is_empty())
-    }
-
     /// The schema type's display name (e.g. `"short_integer"`).
     pub fn type_name(&self) -> &'a str {
         self.definition().type_name()

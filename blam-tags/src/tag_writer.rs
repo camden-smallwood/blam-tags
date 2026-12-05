@@ -132,6 +132,23 @@ pub(crate) fn node_links(parents: &[i16]) -> (Vec<i16>, Vec<i16>) {
     (first_child, sibling)
 }
 
+/// Fill a render or collision model `nodes` element from JMS node `index`:
+/// its lowercased name (the model binds render, collision and physics nodes
+/// by string_id) and its parent, first-child and next-sibling links from
+/// [`node_links`]. Fields the schema lacks are skipped.
+pub(crate) fn set_model_node_links(
+    element: &mut TagStructMut<'_>,
+    node: &crate::jms::JmsNode,
+    index: usize,
+    first_child: &[i16],
+    sibling: &[i16],
+) {
+    try_set(element, "name", string_id(&node.name.to_ascii_lowercase()));
+    try_set(element, "parent node", TagFieldData::ShortBlockIndex(node.parent));
+    try_set(element, "first child node", TagFieldData::ShortBlockIndex(first_child[index]));
+    try_set(element, "next sibling node", TagFieldData::ShortBlockIndex(sibling[index]));
+}
+
 #[cfg(test)]
 mod tests {
     use super::{node_links, try_set_flags, try_set_option};

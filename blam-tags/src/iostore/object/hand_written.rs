@@ -731,6 +731,58 @@ impl LocatorFragment {
     }
 }
 
+/// `ETextHistoryType` (TextHistory.h), the byte that leads an `FText`'s
+/// history. The [`TextHistory`] variants that share a body keep the raw byte as
+/// their `kind`; this names the values the reader and writer compare it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i8)]
+enum TextHistoryType {
+    None = -1,
+    Base = 0,
+    NamedFormat = 1,
+    OrderedFormat = 2,
+    ArgumentDataFormat = 3,
+    AsNumber = 4,
+    AsPercent = 5,
+    AsCurrency = 6,
+    AsDate = 7,
+    AsTime = 8,
+    AsDateTime = 9,
+    Transform = 10,
+    StringTableEntry = 11,
+    TextGenerator = 12,
+}
+
+impl TextHistoryType {
+    /// The type a history byte names, or `None` for one the engine doesn't
+    /// define.
+    fn from_i8(value: i8) -> Option<Self> {
+        use TextHistoryType::*;
+        Some(match value {
+            -1 => None,
+            0 => Base,
+            1 => NamedFormat,
+            2 => OrderedFormat,
+            3 => ArgumentDataFormat,
+            4 => AsNumber,
+            5 => AsPercent,
+            6 => AsCurrency,
+            7 => AsDate,
+            8 => AsTime,
+            9 => AsDateTime,
+            10 => Transform,
+            11 => StringTableEntry,
+            12 => TextGenerator,
+            _ => return Option::None,
+        })
+    }
+
+    /// The byte the writer emits.
+    fn byte(self) -> u8 {
+        self as i8 as u8
+    }
+}
+
 /// `FText`: flags, then a history whose type byte decides everything after it.
 #[derive(Debug, Clone)]
 pub struct TextValue {
@@ -1152,17 +1204,22 @@ impl TextValue {
     pub(super) fn read(r: &mut Reader, depth: Depth) -> Result<Self> {
         let flags = r.u32()?;
         let kind = r.u8()? as i8;
-        let history = match kind {
-            -1 => TextHistory::None {
+        let Some(ty) = TextHistoryType::from_i8(kind) else {
+            anyhow::bail!("FText history type {kind} not modeled (@ {})", r.o - 1);
+        };
+        let history = match ty {
+            TextHistoryType::None => TextHistory::None {
                 culture_invariant: if r.u32()? != 0 { Some(r.fstring()?) } else { None },
             },
-            0 => TextHistory::Base {
+            TextHistoryType::Base => TextHistory::Base {
                 namespace: r.fstring()?,
                 key: r.fstring()?,
                 source: r.fstring()?,
             },
-            11 => TextHistory::StringTableEntry { table_id: r.fname()?, key: r.fstring()? },
-            2 => {
+            TextHistoryType::StringTableEntry => {
+                TextHistory::StringTableEntry { table_id: r.fname()?, key: r.fstring()? }
+            }
+            TextHistoryType::OrderedFormat => {
                 let source_fmt = Box::new(TextValue::read(r, depth.enter("FText")?)?);
                 let n = container_count(r, "FText ordered arguments")?;
                 let mut arguments = Vec::with_capacity(crate::io::limits::prealloc(n));
@@ -1171,13 +1228,13 @@ impl TextValue {
                 }
                 TextHistory::OrderedFormat { source_fmt, arguments }
             }
-            1 | 3 => {
+            TextHistoryType::NamedFormat | TextHistoryType::ArgumentDataFormat => {
                 let source_fmt = Box::new(TextValue::read(r, depth.enter("FText")?)?);
                 let n = container_count(r, "FText arguments")?;
                 let mut arguments = Vec::with_capacity(crate::io::limits::prealloc(n));
                 for _ in 0..n {
                     let name = r.fstring()?;
-                    let value = if kind == 3 {
+                    let value = if ty == TextHistoryType::ArgumentDataFormat {
                         TextFormatArgument::read_data(r, depth.enter("FText")?)?
                     } else {
                         TextFormatArgument::read(r, depth.enter("FText")?)?
@@ -1186,8 +1243,8 @@ impl TextValue {
                 }
                 TextHistory::NamedFormat { kind, source_fmt, arguments }
             }
-            4..=6 => {
-                let currency_code = if kind == 6 { Some(r.fstring()?) } else { None };
+            TextHistoryType::AsNumber | TextHistoryType::AsPercent | TextHistoryType::AsCurrency => {
+                let currency_code = if ty == TextHistoryType::AsCurrency { Some(r.fstring()?) } else { None };
                 let source_value = TextFormatArgument::read(r, depth.enter("FText")?)?;
                 let options = if r.u32()? != 0 {
                     Some(NumberFormattingOptions {
@@ -1211,11 +1268,13 @@ impl TextValue {
                 }
             }
             // `EDateTimeStyle::Custom` is 5 (Text.h:133).
-            7..=9 => {
+            TextHistoryType::AsDate | TextHistoryType::AsTime | TextHistoryType::AsDateTime => {
                 let source_date_time = r.u64()? as i64;
-                let date_style = (kind != 8).then(|| r.u8().map(|v| v as i8)).transpose()?;
-                let time_style = (kind != 7).then(|| r.u8().map(|v| v as i8)).transpose()?;
-                let custom_pattern = (kind == 9 && date_style == Some(5))
+                let date_style =
+                    (ty != TextHistoryType::AsTime).then(|| r.u8().map(|v| v as i8)).transpose()?;
+                let time_style =
+                    (ty != TextHistoryType::AsDate).then(|| r.u8().map(|v| v as i8)).transpose()?;
+                let custom_pattern = (ty == TextHistoryType::AsDateTime && date_style == Some(5))
                     .then(|| r.fstring())
                     .transpose()?;
                 TextHistory::AsDateTime {
@@ -1228,11 +1287,11 @@ impl TextValue {
                     target_culture: r.fstring()?,
                 }
             }
-            10 => TextHistory::Transform {
+            TextHistoryType::Transform => TextHistory::Transform {
                 source_text: Box::new(TextValue::read(r, depth.enter("FText")?)?),
                 transform_type: r.u8()?,
             },
-            12 => {
+            TextHistoryType::TextGenerator => {
                 let generator_type_id = r.fname()?;
                 let contents = (generator_type_id.as_str() != "None")
                     .then(|| -> Result<Vec<u8>> {
@@ -1247,7 +1306,6 @@ impl TextValue {
                     .transpose()?;
                 TextHistory::TextGenerator { generator_type_id, contents }
             }
-            other => anyhow::bail!("FText history type {other} not modeled (@ {})", r.o - 1),
         };
         Ok(TextValue { flags, history })
     }
@@ -1256,7 +1314,7 @@ impl TextValue {
         ar.put_u32(self.flags)?;
         match &self.history {
             TextHistory::None { culture_invariant } => {
-                ar.put_u8(-1i8 as u8)?;
+                ar.put_u8(TextHistoryType::None.byte())?;
                 match culture_invariant {
                     Some(s) => {
                         ar.put_u32(1)?;
@@ -1266,18 +1324,18 @@ impl TextValue {
                 }
             }
             TextHistory::Base { namespace, key, source } => {
-                ar.put_u8(0)?;
+                ar.put_u8(TextHistoryType::Base.byte())?;
                 ar.put_fstring(namespace)?;
                 ar.put_fstring(key)?;
                 ar.put_fstring(source)?;
             }
             TextHistory::StringTableEntry { table_id, key } => {
-                ar.put_u8(11)?;
+                ar.put_u8(TextHistoryType::StringTableEntry.byte())?;
                 ar.put_fname(table_id)?;
                 ar.put_fstring(key)?;
             }
             TextHistory::OrderedFormat { source_fmt, arguments } => {
-                ar.put_u8(2)?;
+                ar.put_u8(TextHistoryType::OrderedFormat.byte())?;
                 source_fmt.write(ar)?;
                 ar.put_i32(arguments.len() as i32)?;
                 for a in arguments {
@@ -1290,7 +1348,7 @@ impl TextValue {
                 ar.put_i32(arguments.len() as i32)?;
                 for (name, a) in arguments {
                     ar.put_fstring(name)?;
-                    if *kind == 3 {
+                    if *kind == TextHistoryType::ArgumentDataFormat as i8 {
                         a.write_data(ar)?;
                     } else {
                         a.write(ar)?;
@@ -1307,7 +1365,7 @@ impl TextValue {
                 ar.put_u8(*kind as u8)?;
                 // Only `AsCurrency` carries one, so the pairing is checked
                 // rather than assumed.
-                match (currency_code, *kind == 6) {
+                match (currency_code, *kind == TextHistoryType::AsCurrency as i8) {
                     (Some(c), true) => ar.put_fstring(c)?,
                     (None, false) => {}
                     _ => anyhow::bail!("currency code does not match FText history type {kind}"),
@@ -1345,17 +1403,17 @@ impl TextValue {
                 ar.put_u64(*source_date_time as u64)?;
                 // Which styles exist is decided by the history type, so a model
                 // that disagrees with its own kind would change the length.
-                match (date_style, *kind != 8) {
+                match (date_style, *kind != TextHistoryType::AsTime as i8) {
                     (Some(v), true) => ar.put_u8(*v as u8)?,
                     (None, false) => {}
                     _ => anyhow::bail!("date style does not match FText history type {kind}"),
                 }
-                match (time_style, *kind != 7) {
+                match (time_style, *kind != TextHistoryType::AsDate as i8) {
                     (Some(v), true) => ar.put_u8(*v as u8)?,
                     (None, false) => {}
                     _ => anyhow::bail!("time style does not match FText history type {kind}"),
                 }
-                match (custom_pattern, *kind == 9 && *date_style == Some(5)) {
+                match (custom_pattern, *kind == TextHistoryType::AsDateTime as i8 && *date_style == Some(5)) {
                     (Some(p), true) => ar.put_fstring(p)?,
                     (None, false) => {}
                     _ => anyhow::bail!("custom pattern does not match the date style"),
@@ -1364,12 +1422,12 @@ impl TextValue {
                 ar.put_fstring(target_culture)?;
             }
             TextHistory::Transform { source_text, transform_type } => {
-                ar.put_u8(10)?;
+                ar.put_u8(TextHistoryType::Transform.byte())?;
                 source_text.write(ar)?;
                 ar.put_u8(*transform_type)?;
             }
             TextHistory::TextGenerator { generator_type_id, contents } => {
-                ar.put_u8(12)?;
+                ar.put_u8(TextHistoryType::TextGenerator.byte())?;
                 ar.put_fname(generator_type_id)?;
                 match (contents, generator_type_id.as_str() != "None") {
                     (Some(c), true) => {

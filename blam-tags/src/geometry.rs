@@ -348,6 +348,29 @@ pub(crate) fn index_count(count: i128) -> usize {
     index_start(count)
 }
 
+/// The span of `indices` a raw `index start` / `index count` pair names
+/// (unwrapped by [`index_start`] and [`index_count`]), clamped to the buffer,
+/// or `None` for an empty span or one that starts past the end.
+pub(crate) fn index_range(indices: &[u32], start: i128, count: i128) -> Option<&[u32]> {
+    let start = index_start(start);
+    let count = index_count(count);
+    if count == 0 || start >= indices.len() {
+        return None;
+    }
+    let end = start.saturating_add(count).min(indices.len());
+    Some(&indices[start..end])
+}
+
+/// [`index_range`] for a part or subpart element's `index start` and `index
+/// count` fields (0 when absent).
+pub(crate) fn part_index_range<'i>(indices: &'i [u32], part: &TagStruct<'_>) -> Option<&'i [u32]> {
+    index_range(
+        indices,
+        part.read_int_any("index start").unwrap_or(0),
+        part.read_int_any("index count").unwrap_or(0),
+    )
+}
+
 /// A mesh's index buffer read for the way it draws: [`read_mesh_strip_indices`]
 /// for a strip, so a 16-bit restart splits the strip in
 /// [`strip_to_list_u32`] instead of naming vertex 65,535, and

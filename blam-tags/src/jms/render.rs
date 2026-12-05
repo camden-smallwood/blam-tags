@@ -6,7 +6,7 @@ use crate::api::TagStruct;
 use crate::fields::TagFieldData;
 use crate::file::TagFile;
 use crate::geometry::{
-    h2_part_triangles, index_count, index_start, mesh_is_triangle_strip, read_compression_bounds,
+    h2_part_triangles, part_index_range, mesh_is_triangle_strip, read_compression_bounds,
     read_mesh_indices_for, strip_to_list, strip_to_list_u32, CompressionBounds, SCALE,
 };
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
@@ -143,52 +143,19 @@ fn build_geometry(
         for pi in 0..parts.len() {
             let part = parts.element(pi).unwrap();
             let material_index = part_material_map.get(&(mi, pi)).copied().unwrap_or(0);
-            // `index start` / `index count` field types differ per
-            // engine: H3 declares them as `short_integer` (signed
-            // i16, where values >32767 wrap to negative); H4 widened
-            // them to `long_integer` (signed i32, no wrap below 2^31).
-            // If the raw value is negative, fall back to the H3 u16
-            // wrap; otherwise use it directly. This handles both
-            // builds without per-engine branching.
-            // The count wraps the same way, so a negative one is a part of
-            // more than 32,767 indices, not an empty part.
-            let start = index_start(part.read_int_any("index start").unwrap_or(0));
-            let count = index_count(part.read_int_any("index count").unwrap_or(0));
-            if count == 0 || start >= indices.len() { continue; }
-            let end = start.saturating_add(count).min(indices.len());
-            let part_indices = &indices[start..end];
-
-            let tris: Vec<(u32, u32, u32)> = if is_strip {
-                strip_to_list_u32(part_indices)
-            } else {
-                part_indices.as_chunks::<3>().0.iter().map(|c| (c[0], c[1], c[2])).collect()
-            };
-
-            for (a, b, c) in tris {
-                let corners = [a, b, c];
-                // All three corners or none: a triangle's indices assume three
-                // vertices were pushed for it.
-                if !corners.iter().all(|&vi| decoded.contains(vi)) { continue; }
-                let base = vertices.len() as u32;
-                for vi in corners {
-                    let mut jv = decoded.get(vi).clone();
-                    if let Some(node) = rigid_node {
-                        jv.node_sets = vec![(node, 1.0)];
-                    } else if !node_map.is_empty() {
-                        for (node, _) in &mut jv.node_sets {
-                            if let Some(&global) = usize::try_from(*node).ok().and_then(|l| node_map.get(l)) {
-                                *node = global as i16;
-                            }
+            let Some(part_indices) = part_index_range(&indices, &part) else { continue };
+            let out = TriangleSink { vertices: &mut vertices, triangles: &mut triangles };
+            emit_part_triangles(part_indices, is_strip, &mut decoded, material_index, false, out, |jv| {
+                if let Some(node) = rigid_node {
+                    jv.node_sets = vec![(node, 1.0)];
+                } else if !node_map.is_empty() {
+                    for (node, _) in &mut jv.node_sets {
+                        if let Some(&global) = usize::try_from(*node).ok().and_then(|l| node_map.get(l)) {
+                            *node = global as i16;
                         }
                     }
-                    vertices.push(jv);
                 }
-                triangles.push(JmsTriangle {
-                    material: material_index,
-                    v: [base, base + 1, base + 2],
-                                region: 0,
-                });
-            }
+            });
         }
     }
     Ok((vertices, triangles))
@@ -273,13 +240,7 @@ fn append_instance_geometry(
         // never happen in practice).
         let subpart = match subparts.element(ii) { Some(s) => s, None => continue };
         let part_index = subpart.read_int_any("part index").unwrap_or(-1);
-        // H3: short_integer (i16, may wrap negative); H4: long_integer
-        // (i32, no wrap < 2^31). See `build_geometry` for the same fix.
-        let start = index_start(subpart.read_int_any("index start").unwrap_or(0));
-        let count = index_count(subpart.read_int_any("index count").unwrap_or(0));
-        if count == 0 || start >= indices.len() { continue; }
-        let end = start.saturating_add(count).min(indices.len());
-        let part_indices = &indices[start..end];
+        let Some(part_indices) = part_index_range(&indices, &subpart) else { continue };
 
         // Resolve the shader name via parts[part_index].render method
         // index. Falls back to "default" so we never lose triangles
@@ -301,54 +262,77 @@ fn append_instance_geometry(
             material_name: format!("({}) {}", slot, name),
         });
 
-        let tris: Vec<(u32, u32, u32)> = if is_strip {
-            strip_to_list_u32(part_indices)
-        } else {
-            part_indices.as_chunks::<3>().0.iter().map(|c| (c[0], c[1], c[2])).collect()
-        };
-
-        for (a, b, c) in tris {
-            let corners = [a, b, c];
-            // All three corners or none: a triangle's indices assume three
-            // vertices were pushed for it.
-            if !corners.iter().all(|&vi| decoded.contains(vi)) { continue; }
-            let base = vertices.len() as u32;
-            for vi in corners {
-                let mut jv = decoded.get(vi).clone();
-                // Transform vertex by placement basis. Foundry packs
-                // `(forward, left, up)` as columns of the 3×3 rotation,
-                // i.e. `new = forward*x + left*y + up*z + position`,
-                // with the vertex pre-scaled.
-                let p = jv.position;
-                let sx = p.x * scale; let sy = p.y * scale; let sz = p.z * scale;
-                jv.position = crate::math::RealPoint3d {
-                    x: forward.i * sx + left.i * sy + up.i * sz + position.x,
-                    y: forward.j * sx + left.j * sy + up.j * sz + position.y,
-                    z: forward.k * sx + left.k * sy + up.k * sz + position.z,
-                };
-                let n = jv.normal;
-                jv.normal = crate::math::RealVector3d {
-                    i: (forward.i * n.i + left.i * n.j + up.i * n.k) * normal_sign,
-                    j: (forward.j * n.i + left.j * n.j + up.j * n.k) * normal_sign,
-                    k: (forward.k * n.i + left.k * n.j + up.k * n.k) * normal_sign,
-                };
-                // Override skin weights — instance is rigidly attached
-                // to its placement bone, regardless of mesh-N's original
-                // multi-bone weights.
-                jv.node_sets.clear();
-                if node_index >= 0 {
-                    jv.node_sets.push((node_index, 1.0));
-                }
-                vertices.push(jv);
+        let out = TriangleSink { vertices: &mut *vertices, triangles: &mut *triangles };
+        emit_part_triangles(part_indices, is_strip, &mut decoded, material_index, mirrored, out, |jv| {
+            // Transform vertex by placement basis. Foundry packs
+            // `(forward, left, up)` as columns of the 3×3 rotation,
+            // i.e. `new = forward*x + left*y + up*z + position`,
+            // with the vertex pre-scaled.
+            let p = jv.position;
+            let sx = p.x * scale; let sy = p.y * scale; let sz = p.z * scale;
+            jv.position = crate::math::RealPoint3d {
+                x: forward.i * sx + left.i * sy + up.i * sz + position.x,
+                y: forward.j * sx + left.j * sy + up.j * sz + position.y,
+                z: forward.k * sx + left.k * sy + up.k * sz + position.z,
+            };
+            let n = jv.normal;
+            jv.normal = crate::math::RealVector3d {
+                i: (forward.i * n.i + left.i * n.j + up.i * n.k) * normal_sign,
+                j: (forward.j * n.i + left.j * n.j + up.j * n.k) * normal_sign,
+                k: (forward.k * n.i + left.k * n.j + up.k * n.k) * normal_sign,
+            };
+            // Override skin weights — instance is rigidly attached
+            // to its placement bone, regardless of mesh-N's original
+            // multi-bone weights.
+            jv.node_sets.clear();
+            if node_index >= 0 {
+                jv.node_sets.push((node_index, 1.0));
             }
-            triangles.push(JmsTriangle {
-                material: material_index,
-                v: if mirrored { [base, base + 2, base + 1] } else { [base, base + 1, base + 2] },
-                                region: 0,
-            });
-        }
+        });
     }
     Ok(())
+}
+
+/// Where [`emit_part_triangles`] appends: the JMS's unwelded vertex and
+/// triangle lists.
+struct TriangleSink<'o> {
+    vertices: &'o mut Vec<JmsVertex>,
+    triangles: &'o mut Vec<JmsTriangle>,
+}
+
+/// Append one part's triangles, every corner its own vertex copy passed
+/// through `map_vertex` first. A strip is decoded to a list. A triangle with a
+/// corner past the mesh's vertices is dropped whole, since its indices assume
+/// three vertices were pushed for it. `mirrored` reverses the winding.
+fn emit_part_triangles(
+    part_indices: &[u32],
+    is_strip: bool,
+    decoded: &mut DecodedVertices<'_, '_>,
+    material: i32,
+    mirrored: bool,
+    out: TriangleSink<'_>,
+    mut map_vertex: impl FnMut(&mut JmsVertex),
+) {
+    let tris: Vec<(u32, u32, u32)> = if is_strip {
+        strip_to_list_u32(part_indices)
+    } else {
+        part_indices.as_chunks::<3>().0.iter().map(|c| (c[0], c[1], c[2])).collect()
+    };
+    for (a, b, c) in tris {
+        let corners = [a, b, c];
+        if !corners.iter().all(|&vi| decoded.contains(vi)) { continue; }
+        let base = out.vertices.len() as u32;
+        for vi in corners {
+            let mut jv = decoded.get(vi).clone();
+            map_vertex(&mut jv);
+            out.vertices.push(jv);
+        }
+        out.triangles.push(JmsTriangle {
+            material,
+            v: if mirrored { [base, base + 2, base + 1] } else { [base, base + 1, base + 2] },
+            region: 0,
+        });
+    }
 }
 
 /// The JMS material slot for `shader_name` in the cell `cell_label`

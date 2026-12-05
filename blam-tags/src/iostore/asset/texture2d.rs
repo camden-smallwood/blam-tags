@@ -336,16 +336,12 @@ fn virtual_texture_surfaces(
                     let height = (texture.height >> level.min(31)).max(1);
                     let data = virtual_texture_mip(
                         texture,
-                        layer,
-                        level,
-                        width,
-                        height,
-                        &pixel_format,
+                        VirtualMip { layer, level, width, height, pixel_format: &pixel_format },
                         &mut chunk_cache,
                         external_payload,
                     );
                     match data {
-                        Ok((format, bytes, missing_tiles)) => TextureSurface {
+                        Ok(ReassembledMip { format, bytes, missing_tiles }) => TextureSurface {
                             width,
                             height,
                             pixel_format: format,
@@ -517,22 +513,35 @@ type ChunkPayload<'t> = std::rc::Rc<Result<Cow<'t, [u8]>, String>>;
 /// A [`ChunkPayload`] slot, empty until the chunk is first needed.
 type CachedChunk<'t> = Option<ChunkPayload<'t>>;
 
-/// A reassembled mip: its pixel format, its bytes, and the tiles that were missing.
-type ReassembledMip = (UePixelFormat, Vec<u8>, Vec<(u32, u32)>);
+/// A reassembled mip.
+struct ReassembledMip {
+    /// The pixel format the bytes are in: the stored one, or RGBA8 when the
+    /// tiles could not be cropped in block space.
+    format: UePixelFormat,
+    bytes: Vec<u8>,
+    /// The tiles that were missing.
+    missing_tiles: Vec<(u32, u32)>,
+}
 
-/// Reassemble one mip of one layer, keeping the stored pixel format when the
-/// tile geometry allows it.
-#[allow(clippy::too_many_arguments)]
-fn virtual_texture_mip<'t>(
-    texture: &'t VirtualTextureBuiltData,
+/// Which mip of which layer [`virtual_texture_mip`] reassembles, and its size
+/// and stored pixel format.
+struct VirtualMip<'p> {
     layer: usize,
     level: usize,
     width: u32,
     height: u32,
-    pixel_format: &UePixelFormat,
+    pixel_format: &'p UePixelFormat,
+}
+
+/// Reassemble one mip of one layer, keeping the stored pixel format when the
+/// tile geometry allows it.
+fn virtual_texture_mip<'t>(
+    texture: &'t VirtualTextureBuiltData,
+    mip: VirtualMip<'_>,
     chunk_cache: &mut [CachedChunk<'t>],
     external_payload: &mut impl FnMut(i32) -> Result<Vec<u8>>,
 ) -> Result<ReassembledMip> {
+    let VirtualMip { layer, level, width, height, pixel_format } = mip;
     let grid = virtual_mip_grid(texture, level)?;
     let physical = texture
         .tile_size
@@ -717,7 +726,7 @@ fn virtual_texture_mip<'t>(
     if let Some(error) = last_error {
         return Err(error.context("virtual texture mip is incomplete"));
     }
-    Ok((out_format, out, missing_tiles))
+    Ok(ReassembledMip { format: out_format, bytes: out, missing_tiles })
 }
 
 /// The colour a constant `EVirtualTextureCodec` stands for, if it is one.
@@ -868,7 +877,7 @@ mod tests {
     use crate::iostore::package::builder::read_payloads;
     use crate::iostore::package::zen::FZenPackageHeader;
     use crate::iostore::usmap::Usmap;
-    use crate::iostore::world::{CE_HEADER_VERSION, CE_TOC_VERSION, World};
+    use crate::iostore::world::{CE_HEADER_VERSION, CE_TOC_VERSION, PackageProvider, PackageRecord, World};
 
     fn texture(format: &str, width: i32, height: i32, payload: Vec<u8>) -> TextureChainTail {
         TextureChainTail {
@@ -1192,6 +1201,48 @@ mod tests {
         }
     }
 
+    /// Every package whose name contains `target` (any case; every package
+    /// when `None`) and whose active provider's header, read from the first
+    /// 4 MiB, lists a `Texture2D` export: the packages the two Campaign Evolved
+    /// texture corpus tests walk. A package with no provider or an unreadable
+    /// header prefix is skipped.
+    fn texture_packages<'w>(
+        world: &'w World,
+        target: Option<&'w str>,
+    ) -> impl Iterator<Item = (&'w PackageRecord, &'w PackageProvider)> + 'w {
+        world.packages().iter().filter_map(move |package| {
+            if target.is_some_and(|target| {
+                !package
+                    .name
+                    .to_ascii_lowercase()
+                    .contains(&target.to_ascii_lowercase())
+            }) {
+                return None;
+            }
+            let provider = package.active_provider()?;
+            let archive = &world.archives()[provider.container];
+            let prefix = archive.read_prefix(&provider.entry_path, 4 * 1024 * 1024).ok()?;
+            let prefix_header = FZenPackageHeader::deserialize(
+                &mut Cursor::new(&prefix),
+                None,
+                CE_TOC_VERSION,
+                CE_HEADER_VERSION,
+                None,
+            )
+            .ok()?;
+            prefix_header
+                .export_map
+                .iter()
+                .any(|export| {
+                    world
+                        .class_key(&prefix_header, export.class_index)
+                        .as_deref()
+                        == Some("Texture2D")
+                })
+                .then_some((package, provider))
+        })
+    }
+
     /// Opens real shipped packages, follows streaming bulk-data references and
     /// proves at least one cooked Texture2D reaches RGBA pixels.
     ///
@@ -1208,39 +1259,8 @@ mod tests {
         let mut decoded = 0usize;
         let mut failures = Vec::new();
 
-        'packages: for package in world.packages() {
-            if target.as_deref().is_some_and(|target| {
-                !package
-                    .name
-                    .to_ascii_lowercase()
-                    .contains(&target.to_ascii_lowercase())
-            }) {
-                continue;
-            }
-            let Some(provider) = package.active_provider() else {
-                continue;
-            };
+        'packages: for (package, provider) in texture_packages(&world, target.as_deref()) {
             let archive = &world.archives()[provider.container];
-            let Ok(prefix) = archive.read_prefix(&provider.entry_path, 4 * 1024 * 1024) else {
-                continue;
-            };
-            let Ok(prefix_header) = FZenPackageHeader::deserialize(
-                &mut Cursor::new(&prefix),
-                None,
-                CE_TOC_VERSION,
-                CE_HEADER_VERSION,
-                None,
-            ) else {
-                continue;
-            };
-            if !prefix_header.export_map.iter().any(|export| {
-                world
-                    .class_key(&prefix_header, export.class_index)
-                    .as_deref()
-                    == Some("Texture2D")
-            }) {
-                continue;
-            }
 
             let bytes = world.read_provider(provider).expect("read texture package");
             let header = FZenPackageHeader::deserialize(
@@ -1369,39 +1389,8 @@ mod tests {
             error.chain().last().map(ToString::to_string).unwrap_or_default()
         }
 
-        'packages: for package in world.packages() {
-            if target.as_deref().is_some_and(|target| {
-                !package
-                    .name
-                    .to_ascii_lowercase()
-                    .contains(&target.to_ascii_lowercase())
-            }) {
-                continue;
-            }
-            let Some(provider) = package.active_provider() else {
-                continue;
-            };
+        'packages: for (package, provider) in texture_packages(&world, target.as_deref()) {
             let archive = &world.archives()[provider.container];
-            let Ok(prefix) = archive.read_prefix(&provider.entry_path, 4 * 1024 * 1024) else {
-                continue;
-            };
-            let Ok(prefix_header) = FZenPackageHeader::deserialize(
-                &mut Cursor::new(&prefix),
-                None,
-                CE_TOC_VERSION,
-                CE_HEADER_VERSION,
-                None,
-            ) else {
-                continue;
-            };
-            if !prefix_header.export_map.iter().any(|export| {
-                world
-                    .class_key(&prefix_header, export.class_index)
-                    .as_deref()
-                    == Some("Texture2D")
-            }) {
-                continue;
-            }
 
             let Ok(bytes) = world.read_provider(provider) else {
                 continue;

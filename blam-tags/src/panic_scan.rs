@@ -167,7 +167,7 @@ mod tests {
     /// keep no rule at all.
     #[test]
     fn the_scan_flags_only_unmarked_product_code() {
-        let dir = std::env::temp_dir().join(format!("blam-tags-panic-scan-{}", std::process::id()));
+        let dir = crate::test_kits::TempDir::new("blam-tags-panic-scan");
         std::fs::create_dir_all(dir.join("inner")).unwrap();
         std::fs::write(
             dir.join("inner").join("reader.rs"),
@@ -185,7 +185,6 @@ mod tests {
         std::fs::write(dir.join("probe.rs"), "fn f() { panic!() }\n").unwrap();
         let mut scan = PanicScan::default();
         scan_dir(&dir, &dir, &mut scan);
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(scan.files, 2, "inner/reader.rs and mod.rs; probe.rs and tests.rs are test code");
         assert_eq!(scan.marked, 1);
         assert_eq!(scan.unmarked.len(), 1, "{:?}", scan.unmarked);

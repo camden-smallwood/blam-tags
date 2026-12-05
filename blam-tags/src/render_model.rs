@@ -794,6 +794,32 @@ pub struct RenderMesh {
     pub has_lightmap_uvs: bool,
 }
 
+impl RenderMesh {
+    /// A mesh from a format with no subparts, water, PRT or mesh flags: every
+    /// derived field at its empty or false default.
+    pub fn new(
+        vertices: Vec<RenderVertex>,
+        indices: Vec<u32>,
+        parts: Vec<RenderMeshPart>,
+        rigid_node_index: Option<i16>,
+    ) -> Self {
+        Self {
+            subparts: Vec::new(),
+            vertices,
+            indices,
+            parts,
+            rigid_node_index,
+            water_data: None,
+            prt_vertex_type: Enum::default(),
+            has_prt_vertex_stream: false,
+            prt_ambient_stream: Vec::new(),
+            has_vertex_color: false,
+            use_region_index_for_sorting: false,
+            has_lightmap_uvs: false,
+        }
+    }
+}
+
 /// Per-mesh water-surface data, resolved at parse time. Each triangle's
 /// 3 control points carry `(regular_idx, water_idx)` pairs already
 /// de-referenced through `raw_indices` / `raw_water_indices`.
@@ -1188,20 +1214,7 @@ impl RenderModel {
                 BakedBinding::Static(node) => Some(i16::from(node as u8)),
                 BakedBinding::Skinned | BakedBinding::World(_) => None,
             };
-            let mesh = RenderMesh {
-                subparts: Vec::new(),
-                vertices,
-                indices: part.indices.to_vec(),
-                parts: mesh_parts,
-                rigid_node_index,
-                water_data: None,
-                prt_vertex_type: Enum::default(),
-                has_prt_vertex_stream: false,
-                prt_ambient_stream: Vec::new(),
-                has_vertex_color: false,
-                use_region_index_for_sorting: false,
-                has_lightmap_uvs: false,
-            };
+            let mesh = RenderMesh::new(vertices, part.indices.to_vec(), mesh_parts, rigid_node_index);
             // Prefer the caller's authoritative (region, permutation) — from the
             // hlmt variant data — falling back to name-matching when unset. A
             // MetaHuman world part always carries its own.
@@ -1727,20 +1740,7 @@ fn read_h2_section(section: &TagStruct<'_>) -> RenderMesh {
         }
     }
 
-    RenderMesh {
-        subparts: Vec::new(),
-        vertices,
-        indices,
-        parts,
-        rigid_node_index: skin.rigid_node,
-        water_data: None,
-        prt_vertex_type: Enum::default(),
-        has_prt_vertex_stream: false,
-        prt_ambient_stream: Vec::new(),
-        has_vertex_color: false,
-        use_region_index_for_sorting: false,
-        has_lightmap_uvs: false,
-    }
+    RenderMesh::new(vertices, indices, parts, skin.rigid_node)
 }
 
 /// A raw vertex's influences as global node indices, by the rule tool.exe
@@ -2150,20 +2150,7 @@ fn read_gbxmodel_geometry(geo: &TagStruct<'_>, uv_scale: [f32; 2], local_nodes: 
         }
     }
 
-    RenderMesh {
-        subparts: Vec::new(),
-        vertices,
-        indices,
-        parts,
-        rigid_node_index: None,
-        water_data: None,
-        prt_vertex_type: Enum::default(),
-        has_prt_vertex_stream: false,
-        prt_ambient_stream: Vec::new(),
-        has_vertex_color: false,
-        use_region_index_for_sorting: false,
-        has_lightmap_uvs: false,
-    }
+    RenderMesh::new(vertices, indices, parts, None)
 }
 
 /// One CE `uncompressed vertices[i]` → [`RenderVertex`]. Full-float object-space
@@ -2719,14 +2706,18 @@ pub enum IndexFormatPolicy {
 pub fn extract_render_geometry_meshes(
     root: &TagStruct<'_>,
 ) -> Result<Vec<RenderMesh>, RenderModelError> {
-    extract_render_geometry_meshes_with_bounds(root, |mi| {
-        let bounds = crate::geometry::read_compression_bounds_at(root, mi);
-        if bounds.pos_compressed || bounds.uv_compressed {
-            bounds
-        } else {
-            crate::geometry::CompressionBounds::identity()
-        }
-    })
+    read_meshes_per_mesh(
+        root,
+        |mi| {
+            let bounds = crate::geometry::read_compression_bounds_at(root, mi);
+            if bounds.pos_compressed || bounds.uv_compressed {
+                bounds
+            } else {
+                crate::geometry::CompressionBounds::identity()
+            }
+        },
+        IndexFormatPolicy::PerMeshSchema,
+    )
 }
 
 /// Decode a model's render geometry held under another field than `render
@@ -2741,18 +2732,6 @@ pub fn extract_render_geometry_meshes_at(
     read_meshes_at_path(root, geometry_path, |_| bounds, IndexFormatPolicy::PerMeshSchema)
 }
 
-/// As [`extract_render_geometry_meshes`] but the caller picks the
-/// compression bounds per mesh.
-pub fn extract_render_geometry_meshes_with_bounds<F>(
-    root: &TagStruct<'_>,
-    bounds_for: F,
-) -> Result<Vec<RenderMesh>, RenderModelError>
-where
-    F: Fn(usize) -> CompressionBounds,
-{
-    read_meshes_per_mesh(root, bounds_for, IndexFormatPolicy::PerMeshSchema)
-}
-
 /// sbsp-specific extractor: forces triangle-list interpretation on every
 /// mesh (the schema enum lies about strip-vs-list for sbsp).
 pub fn extract_sbsp_render_geometry_meshes<F>(
@@ -2763,18 +2742,6 @@ where
     F: Fn(usize) -> CompressionBounds,
 {
     read_meshes_per_mesh(root, bounds_for, IndexFormatPolicy::ForceTriangleList)
-}
-
-/// Walk the lightmap tag's `imported geometry` (vertex-aligned copy of
-/// the sbsp `render geometry`, carrying the real lightmap UVs).
-pub fn extract_imported_geometry_meshes<F>(
-    root: &TagStruct<'_>,
-    bounds_for: F,
-) -> Result<Vec<RenderMesh>, RenderModelError>
-where
-    F: Fn(usize) -> CompressionBounds,
-{
-    read_meshes_at_path(root, "imported geometry", bounds_for, IndexFormatPolicy::ForceTriangleList)
 }
 
 fn read_meshes_per_mesh<F>(
@@ -3682,12 +3649,7 @@ mod tests {
         assert_eq!(named.len(), 2);
     }
 
-    /// A kit's `tags` directory from its env var (the kit root or its `tags`).
-    fn kit_tags(env_var: &str) -> Option<std::path::PathBuf> {
-        let path = std::path::PathBuf::from(std::env::var(env_var).ok()?);
-        let tags = path.join("tags");
-        Some(if tags.is_dir() { tags } else { path })
-    }
+    use crate::test_kits::kit_tags;
 
     fn read_kit_tag(tags: &std::path::Path, game: &str, relative: &str, group: &str) -> TagFile {
         let path = tags.join(relative);

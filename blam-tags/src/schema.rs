@@ -140,30 +140,56 @@ struct TagSchema {
     #[serde(default)] struct_versions: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-impl TagSchema {
-    /// Position of `name` in `self.structs` (alphabetical via
-    /// `BTreeMap` iteration order). Used by the schema importer to
-    /// translate name references in field `definition` slots into the
-    /// `u32` indexes the binary layout records.
-    fn struct_index(&self, name: &str) -> Option<u32> { index_of(&self.structs, name) }
-    fn block_index(&self, name: &str) -> Option<u32> { index_of(&self.blocks, name) }
+/// Each registry's names mapped to their positions (alphabetical, the
+/// `BTreeMap` iteration order), built once per layout build. The schema
+/// importer translates the name references in field `definition` slots into
+/// the `u32` indexes the binary layout records; a linear search per
+/// reference made the build quadratic in registry size.
+struct RegistryIndex<'a> {
+    structs: HashMap<&'a str, u32>,
+    blocks: HashMap<&'a str, u32>,
+    arrays: HashMap<&'a str, u32>,
+    enums_flags: HashMap<&'a str, u32>,
+    datas: HashMap<&'a str, u32>,
+    resources: HashMap<&'a str, u32>,
+    interops: HashMap<&'a str, u32>,
+}
+
+impl<'a> RegistryIndex<'a> {
+    fn new(schema: &'a TagSchema) -> Self {
+        Self {
+            structs: positions(&schema.structs),
+            blocks: positions(&schema.blocks),
+            arrays: positions(&schema.arrays),
+            enums_flags: positions(&schema.enums_flags),
+            datas: positions(&schema.datas),
+            resources: positions(&schema.resources),
+            interops: positions(&schema.interops),
+        }
+    }
+
+    /// Position of `name` in the schema's `structs`.
+    fn struct_index(&self, name: &str) -> Option<u32> { self.structs.get(name).copied() }
+    /// Position of `name` in the schema's `blocks`.
+    fn block_index(&self, name: &str) -> Option<u32> { self.blocks.get(name).copied() }
 
     /// Position of `name` in the registry `kind` names.
     fn index_of_kind(&self, kind: RegistryKind, name: &str) -> Option<u32> {
-        match kind {
-            RegistryKind::Struct => self.struct_index(name),
-            RegistryKind::Block => self.block_index(name),
-            RegistryKind::Array => index_of(&self.arrays, name),
-            RegistryKind::EnumFlags => index_of(&self.enums_flags, name),
-            RegistryKind::Data => index_of(&self.datas, name),
-            RegistryKind::Resource => index_of(&self.resources, name),
-            RegistryKind::Interop => index_of(&self.interops, name),
-        }
+        let map = match kind {
+            RegistryKind::Struct => &self.structs,
+            RegistryKind::Block => &self.blocks,
+            RegistryKind::Array => &self.arrays,
+            RegistryKind::EnumFlags => &self.enums_flags,
+            RegistryKind::Data => &self.datas,
+            RegistryKind::Resource => &self.resources,
+            RegistryKind::Interop => &self.interops,
+        };
+        map.get(name).copied()
     }
 }
 
-fn index_of<V>(map: &BTreeMap<String, V>, name: &str) -> Option<u32> {
-    map.keys().position(|k| k == name).map(|i| i as u32)
+fn positions<V>(map: &BTreeMap<String, V>) -> HashMap<&str, u32> {
+    map.keys().enumerate().map(|(i, k)| (k.as_str(), i as u32)).collect()
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -350,15 +376,16 @@ impl TagLayout {
         // resolve. Child wins on key collision (defensive — the dedupe
         // tool guarantees no overlap, but if a future override appears
         // we don't silently drop it).
-        merge_parent_schemas(&mut schema, defs_dir);
+        let defs = DefinitionsDir::open(defs_dir);
+        merge_parent_schemas(&mut schema, &defs);
 
         // A `tmpl` custom stands in for a template group that inherits from
         // another; the inherited fields belong to the struct the custom
         // introduces, not to the parent as padding. Fold them in before the
         // build so the layout describes them.
-        fold_template_bases(&mut schema, defs_dir);
+        fold_template_bases(&mut schema, &defs);
 
-        let layout = build_layout_from_schema(&schema, defs_dir)?;
+        let layout = build_layout_from_schema(&schema, &defs)?;
         Ok((layout, meta))
     }
 }
@@ -473,7 +500,7 @@ fn template_group_tags(value: &serde_json::Value) -> Vec<String> {
 }
 
 /// The definition files of each template group in `templates` and of every
-/// group above it, as `template_ancestor_schemas` and `group_root_struct_size`
+/// group above it, as `template_ancestor_schemas` and `DefinitionsDir::group_root`
 /// read them: looked up through `dir`'s `_meta.json`, missing links skipped.
 fn template_definition_files(dir: &Path, templates: &[String]) -> Vec<std::path::PathBuf> {
     use serde_json::Value;
@@ -513,29 +540,110 @@ fn cached_layout(key: &Path) -> Option<(TagLayout, TagGroupMeta)> {
     cached_stamp.is_current().then(|| (layout.clone(), meta.clone()))
 }
 
+/// A definitions folder as one layout build reads it: its `_meta.json`
+/// parsed once (the group tag → file name index and the game), and each
+/// group's root-struct size and parent cached the first time a `tmpl` hole or
+/// a template fold asks. A build used to re-read and re-parse `_meta.json` and
+/// the ancestor chain for every `tmpl` field.
+///
+/// A missing or unparseable `_meta.json` reads as an empty index, so every
+/// lookup fails the way it did when each helper read the file itself.
+struct DefinitionsDir<'a> {
+    dir: &'a Path,
+    tag_index: serde_json::Map<String, serde_json::Value>,
+    game: Option<crate::game::GameId>,
+    roots: std::cell::RefCell<HashMap<String, Option<GroupRoot>>>,
+}
+
+/// What [`DefinitionsDir::group_root`] keeps of a group's definition.
+#[derive(Clone)]
+struct GroupRoot {
+    /// The declared size of the root block's struct, `None` when the
+    /// definition names a root block or struct it doesn't hold.
+    root_size: Option<u32>,
+    parent_tag: Option<String>,
+}
+
+impl<'a> DefinitionsDir<'a> {
+    fn open(dir: &'a Path) -> Self {
+        let meta: Option<serde_json::Value> =
+            std::fs::read(dir.join("_meta.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let tag_index = meta
+            .as_ref()
+            .and_then(|meta| meta.get("tag_index"))
+            .and_then(|index| index.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let game = meta
+            .as_ref()
+            .and_then(|meta| meta.get("game"))
+            .and_then(|game| game.as_str())
+            .and_then(crate::game::GameId::from_id);
+        Self { dir, tag_index, game, roots: Default::default() }
+    }
+
+    /// The parsed definition of `group_tag`, or `None` when the index doesn't
+    /// list it or its file is missing or unparseable.
+    fn read_schema(&self, group_tag: &str) -> Option<TagSchema> {
+        let name = self.tag_index.get(group_tag)?.as_str()?;
+        let bytes = std::fs::read(self.dir.join(format!("{name}.json"))).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// `group_tag`'s root-struct size and parent, read once per build.
+    fn group_root(&self, group_tag: &str) -> Option<GroupRoot> {
+        if let Some(cached) = self.roots.borrow().get(group_tag) {
+            return cached.clone();
+        }
+        let root = self.read_schema(group_tag).map(|schema| GroupRoot {
+            root_size: schema
+                .blocks
+                .get(&schema.block)
+                .and_then(|block| schema.structs.get(&block.struct_name))
+                .map(|root| root.size),
+            parent_tag: schema.parent_tag,
+        });
+        self.roots.borrow_mut().insert(group_tag.to_owned(), root.clone());
+        root
+    }
+
+    /// Whether these are a classic game's definitions (Halo CE or Halo 2),
+    /// whose tags are read and written without a `blay`. `false` when
+    /// `_meta.json` is missing or names a game [`crate::game::GameId`] does
+    /// not know (Halo 5 among them).
+    fn is_classic(&self) -> bool {
+        self.game.is_some_and(crate::game::GameId::is_classic)
+    }
+
+    /// Which `blay` payload version the engine of this profile writes.
+    ///
+    /// Not in the schema — it is a constant in each engine's layout writer
+    /// (`c_tag_layout_builder(builder, 4)` in Halo 4's), so it is read off the
+    /// profile name in `_meta.json`. Measured against the kits: 3,719 of 3,965
+    /// sampled Halo 4 tags are version 4, 3,998 of 3,999 Reach and 3,966 of 3,979
+    /// Halo 3 are version 3. The minority in each case are tags an older build
+    /// wrote and nothing has re-saved since.
+    ///
+    /// Version 3 is the safe answer for a profile we have not measured: it is what
+    /// this importer emitted for every group before, every engine from Halo 3 on
+    /// reads it, and the two differ only in whether `stv4`'s per-struct version
+    /// field is present.
+    fn persist_layout_version(&self) -> u32 {
+        self.game.map_or(3, crate::game::GameId::layout_version)
+    }
+}
+
 /// Walk `schema.parent_tag` recursively (via `_meta.json` for the
 /// group-tag → filename mapping) and merge each ancestor's registries
 /// into `schema`. Child entries take precedence; ancestor entries
 /// fill in the gaps. Tolerates missing `_meta.json`, missing parent
 /// files, or bogus group tags by silently treating them as "no
 /// parent" — same posture as `tmpl_expansion_size`.
-fn merge_parent_schemas(schema: &mut TagSchema, defs_dir: &Path) {
-    let Ok(meta_bytes) = std::fs::read(defs_dir.join("_meta.json")) else { return };
-    let Ok(meta_value): Result<serde_json::Value, _> = serde_json::from_slice(&meta_bytes) else {
-        return;
-    };
-    let Some(tag_index) = meta_value.get("tag_index").and_then(|v| v.as_object()) else {
-        return;
-    };
-
+fn merge_parent_schemas(schema: &mut TagSchema, defs: &DefinitionsDir<'_>) {
     let mut current_parent = schema.parent_tag.clone();
     for _ in 0..32 {
         let Some(pt) = current_parent.take() else { break };
-        let Some(name) = tag_index.get(&pt).and_then(|v| v.as_str()) else { break };
-        let Ok(bytes) = std::fs::read(defs_dir.join(format!("{name}.json"))) else { break };
-        let Ok(parent_schema): Result<TagSchema, _> = serde_json::from_slice(&bytes) else {
-            break;
-        };
+        let Some(parent_schema) = defs.read_schema(&pt) else { break };
 
         absorb_registry(&mut schema.blocks, parent_schema.blocks, None);
         absorb_registry(&mut schema.structs, parent_schema.structs, None);
@@ -589,7 +697,7 @@ fn merge_parent_schemas(schema: &mut TagSchema, defs_dir: &Path) {
 /// over from the Halo 2 legacy field-set setup that Halo 4 and earlier still
 /// run at initialization — when it should name the combined struct the modern
 /// tag layout uses. Folding the base back in reconstructs that combined struct.
-fn fold_template_bases(schema: &mut TagSchema, defs_dir: &Path) {
+fn fold_template_bases(schema: &mut TagSchema, defs: &DefinitionsDir<'_>) {
     // (template group tag, name of the struct field that follows it). Collected
     // before mutating because the walk borrows `schema.structs`.
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -615,7 +723,7 @@ fn fold_template_bases(schema: &mut TagSchema, defs_dir: &Path) {
         if folded_targets.contains(&target_name) {
             continue;
         }
-        let ancestors = template_ancestor_schemas(defs_dir, &template_tag);
+        let ancestors = template_ancestor_schemas(defs, &template_tag);
         if ancestors.is_empty() {
             continue;
         }
@@ -635,7 +743,7 @@ fn fold_template_bases(schema: &mut TagSchema, defs_dir: &Path) {
                 Some(ancestor.structs.get(&root.struct_name)?.size)
             })
             .sum();
-        let Some(template_root_size) = group_root_struct_size(defs_dir, &template_tag) else {
+        let Some(template_root_size) = defs.group_root(&template_tag).and_then(|root| root.root_size) else {
             continue;
         };
         let Some(local_size) = schema.structs.get(&target_name).map(|s| s.size) else { continue };
@@ -706,39 +814,16 @@ fn fold_template_bases(schema: &mut TagSchema, defs_dir: &Path) {
     }
 }
 
-/// The declared size of a group's root struct, or `None` if the group cannot be
-/// resolved. What a template's *whole* struct measures, against which
-/// [`fold_template_bases`] checks whether the base is already inline.
-fn group_root_struct_size(defs_dir: &Path, group_tag: &str) -> Option<u32> {
-    let meta_bytes = std::fs::read(defs_dir.join("_meta.json")).ok()?;
-    let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).ok()?;
-    let name = meta.get("tag_index")?.get(group_tag)?.as_str()?;
-    let bytes = std::fs::read(defs_dir.join(format!("{name}.json"))).ok()?;
-    let schema: TagSchema = serde_json::from_slice(&bytes).ok()?;
-    let root_block = schema.blocks.get(&schema.block)?;
-    Some(schema.structs.get(&root_block.struct_name)?.size)
-}
-
 /// The schemas of every group above `target_tag` in its `parent_tag` chain,
 /// outermost first. The target itself is excluded — [`fold_template_bases`]
 /// folds what the template *inherits*, not what it declares. Empty when the
 /// chain cannot be walked, which is the same "leave it alone" answer a template
 /// with no parent gives.
-fn template_ancestor_schemas(defs_dir: &Path, target_tag: &str) -> Vec<TagSchema> {
-    let Ok(meta_bytes) = std::fs::read(defs_dir.join("_meta.json")) else { return Vec::new() };
-    let Ok(meta): Result<serde_json::Value, _> = serde_json::from_slice(&meta_bytes) else {
-        return Vec::new();
-    };
-    let Some(tag_index) = meta.get("tag_index").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
-
+fn template_ancestor_schemas(defs: &DefinitionsDir<'_>, target_tag: &str) -> Vec<TagSchema> {
     let mut chain: Vec<TagSchema> = Vec::new();
     let mut cur = target_tag.to_owned();
     for _ in 0..32 {
-        let Some(name) = tag_index.get(&cur).and_then(|v| v.as_str()) else { break };
-        let Ok(bytes) = std::fs::read(defs_dir.join(format!("{name}.json"))) else { break };
-        let Ok(schema): Result<TagSchema, _> = serde_json::from_slice(&bytes) else { break };
+        let Some(schema) = defs.read_schema(&cur) else { break };
         let parent = schema.parent_tag.clone();
         // Skip the target itself — only its ancestors contribute.
         if cur != target_tag {
@@ -929,28 +1014,19 @@ fn absorb_registry<V>(into: &mut BTreeMap<String, V>, from: BTreeMap<String, V>,
 /// tmpl custom. Returns 0 if the target can't be resolved (dead
 /// templates like `ssfx` with no `_meta.json` entry).
 ///
-/// Loads `_meta.json` to map group_tag → filename, then walks up the
-/// chain reading each ancestor's JSON on demand.
-fn tmpl_expansion_size(defs_dir: &Path, target_tag: &str) -> u32 {
-    let Ok(meta_bytes) = std::fs::read(defs_dir.join("_meta.json")) else { return 0 };
-    let Ok(meta): Result<serde_json::Value, _> = serde_json::from_slice(&meta_bytes) else {
-        return 0;
-    };
-    let Some(tag_index) = meta.get("tag_index").and_then(|v| v.as_object()) else { return 0 };
-
+/// Walks up the chain through `defs`, which reads each ancestor's JSON once
+/// per build.
+fn tmpl_expansion_size(defs: &DefinitionsDir<'_>, target_tag: &str) -> u32 {
     let mut sum: u32 = 0;
     let mut cur = target_tag.to_owned();
     for _ in 0..32 {
-        let Some(name) = tag_index.get(&cur).and_then(|v| v.as_str()) else { break };
-        let Ok(bytes) = std::fs::read(defs_dir.join(format!("{name}.json"))) else { break };
-        let Ok(schema): Result<TagSchema, _> = serde_json::from_slice(&bytes) else { break };
+        let Some(root) = defs.group_root(&cur) else { break };
         // Skip the target itself — we only add parent chain sizes.
         if cur != target_tag {
-            let Some(block) = schema.blocks.get(&schema.block) else { break };
-            let Some(rs) = schema.structs.get(&block.struct_name) else { break };
-            sum = sum.saturating_add(rs.size);
+            let Some(size) = root.root_size else { break };
+            sum = sum.saturating_add(size);
         }
-        let Some(parent) = schema.parent_tag else { break };
+        let Some(parent) = root.parent_tag else { break };
         cur = parent;
     }
     sum
@@ -958,9 +1034,10 @@ fn tmpl_expansion_size(defs_dir: &Path, target_tag: &str) -> u32 {
 
 fn build_layout_from_schema(
     schema: &TagSchema,
-    defs_dir: &Path,
+    defs: &DefinitionsDir<'_>,
 ) -> Result<TagLayout, TagSchemaError> {
     let _ = parse_group_tag(&schema.tag)?; // validate early
+    let registry = RegistryIndex::new(schema);
 
     let mut strings = StringTable::new();
 
@@ -1024,7 +1101,7 @@ fn build_layout_from_schema(
     // Helper for the four lookups below — array/resource/interop/block
     // each name a struct, and we want a uniform "unknown struct" error.
     let resolve_struct_name = |name: &str| -> Result<u32, TagSchemaError> {
-        schema
+        registry
             .struct_index(name)
             .ok_or_else(|| TagSchemaError::UnknownReference { kind: "struct", name: name.to_owned() })
     };
@@ -1150,7 +1227,7 @@ fn build_layout_from_schema(
                     }
                 }
             } else {
-                resolve_field_definition(field, json_ty, schema)?
+                resolve_field_definition(field, json_ty, &registry)?
             };
 
             fields.push(TagFieldLayout {
@@ -1174,7 +1251,7 @@ fn build_layout_from_schema(
 
     // The root block's index goes in the header. The layout-level guid and
     // root size are the ones an authored layout carries, set at the end.
-    let root_block_index = schema.block_index(&schema.block).ok_or_else(|| {
+    let root_block_index = registry.block_index(&schema.block).ok_or_else(|| {
         TagSchemaError::UnknownReference { kind: "block", name: schema.block.clone() }
     })?;
 
@@ -1202,7 +1279,7 @@ fn build_layout_from_schema(
         .keys()
         .map(|name| {
             let vmap = schema.struct_versions.get(name)?;
-            let base_idx = schema.struct_index(name)?;
+            let base_idx = registry.struct_index(name)?;
             let max_ver = vmap
                 .keys()
                 .filter_map(|k| k.parse::<usize>().ok())
@@ -1210,7 +1287,7 @@ fn build_layout_from_schema(
                 .unwrap_or(0);
             let mut v = vec![base_idx; max_ver + 1];
             for (ver_str, variant) in vmap {
-                if let (Ok(ver), Some(idx)) = (ver_str.parse::<usize>(), schema.struct_index(variant))
+                if let (Ok(ver), Some(idx)) = (ver_str.parse::<usize>(), registry.struct_index(variant))
                     && ver < v.len() {
                         v[ver] = idx;
                     }
@@ -1272,7 +1349,7 @@ fn build_layout_from_schema(
                 if field.ty == "custom"
                     && field.group_tag.as_deref() == Some("tmpl")
                     && let Some(target) = field.definition.as_str() {
-                        let exp = if field.folded { 0 } else { tmpl_expansion_size(defs_dir, target) };
+                        let exp = if field.folded { 0 } else { tmpl_expansion_size(defs, target) };
                         // A template whose tag is unparseable is not recorded
                         // rather than recorded as zero: an unknown identity and
                         // a known-empty one are different claims.
@@ -1367,46 +1444,14 @@ fn build_layout_from_schema(
     // `LAMB`, `MLAB`) forms store at its real length. Without it the classic
     // reader read those tags 40 or 96 bytes early: `ai/all.style` took a flags
     // word for a block count and ran off the end of the file.
-    if !is_classic_game(defs_dir) {
+    if !defs.is_classic() {
         reemit_in_engine_order(&mut result);
     }
-    result.version = persist_layout_version(defs_dir);
+    result.version = defs.persist_layout_version();
     result.root_data_size = u32::MAX;
     result.guid = new_layout_guid();
 
     Ok(result)
-}
-
-/// Whether `defs_dir` holds a classic game's definitions (Halo CE or Halo 2),
-/// whose tags are read and written without a `blay`.
-fn is_classic_game(defs_dir: &Path) -> bool {
-    meta_game(defs_dir).is_some_and(crate::game::GameId::is_classic)
-}
-
-/// The game `defs_dir`'s `_meta.json` names, or `None` when the file is
-/// missing, unparseable, or names a game [`crate::game::GameId`] does not
-/// know (Halo 5 among them).
-fn meta_game(defs_dir: &Path) -> Option<crate::game::GameId> {
-    let bytes = std::fs::read(defs_dir.join("_meta.json")).ok()?;
-    let meta: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    crate::game::GameId::from_id(meta.get("game")?.as_str()?)
-}
-
-/// Which `blay` payload version the engine of this profile writes.
-///
-/// Not in the schema — it is a constant in each engine's layout writer
-/// (`c_tag_layout_builder(builder, 4)` in Halo 4's), so it is read off the
-/// profile name in `_meta.json`. Measured against the kits: 3,719 of 3,965
-/// sampled Halo 4 tags are version 4, 3,998 of 3,999 Reach and 3,966 of 3,979
-/// Halo 3 are version 3. The minority in each case are tags an older build
-/// wrote and nothing has re-saved since.
-///
-/// Version 3 is the safe answer for a profile we have not measured: it is what
-/// this importer emitted for every group before, every engine from Halo 3 on
-/// reads it, and the two differ only in whether `stv4`'s per-struct version
-/// field is present.
-fn persist_layout_version(defs_dir: &Path) -> u32 {
-    meta_game(defs_dir).map_or(3, crate::game::GameId::layout_version)
 }
 
 /// A fresh identifier for a layout this library authored.
@@ -1474,7 +1519,7 @@ fn new_layout_guid() -> [u8; 16] {
 fn resolve_field_definition(
     field: &TagFieldSchema,
     ty: TagFieldType,
-    schema: &TagSchema,
+    registry: &RegistryIndex<'_>,
 ) -> Result<u32, TagSchemaError> {
     let def = &field.definition;
 
@@ -1527,7 +1572,7 @@ fn resolve_field_definition(
         field: field.name.clone().unwrap_or_default(),
         ty: field.ty.clone(),
     })?;
-    schema.index_of_kind(kind, name).ok_or_else(|| TagSchemaError::UnknownReference {
+    registry.index_of_kind(kind, name).ok_or_else(|| TagSchemaError::UnknownReference {
         kind: kind.label(),
         name: name.to_owned(),
     })
@@ -2093,9 +2138,10 @@ mod tests {
         let defs_dir = path.parent().expect("definitions folder");
         let mut schema: TagSchema =
             serde_json::from_slice(&std::fs::read(path).expect("H2 biped definition")).expect("schema JSON");
-        merge_parent_schemas(&mut schema, defs_dir);
-        fold_template_bases(&mut schema, defs_dir);
-        assert!(build_layout_from_schema(&schema, defs_dir).is_ok(), "the untouched schema builds");
+        let defs = DefinitionsDir::open(defs_dir);
+        merge_parent_schemas(&mut schema, &defs);
+        fold_template_bases(&mut schema, &defs);
+        assert!(build_layout_from_schema(&schema, &defs).is_ok(), "the untouched schema builds");
 
         let tagged = schema
             .structs
@@ -2104,7 +2150,7 @@ mod tests {
             .expect("a Halo 2 struct with a classic tag");
         tagged.tag = Some("too long".to_owned());
         assert!(matches!(
-            build_layout_from_schema(&schema, defs_dir),
+            build_layout_from_schema(&schema, &defs),
             Err(TagSchemaError::BadGroupTag(tag)) if tag == "too long"
         ));
     }
@@ -2367,8 +2413,7 @@ mod tests {
     /// A cached layout is rebuilt once its definition changes on disk.
     #[test]
     fn an_edited_definition_is_not_served_from_the_layout_cache() {
-        let dir = std::env::temp_dir().join(format!("blam_layout_cache_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_kits::TempDir::new("blam_layout_cache");
         let source = std::fs::read_to_string(crate::test_kits::definition("haloce_mcc/color_table.json")).unwrap();
         std::fs::copy(crate::test_kits::definition("haloce_mcc/_meta.json"), dir.join("_meta.json")).unwrap();
         let path = dir.join("color_table.json");
@@ -2377,7 +2422,6 @@ mod tests {
         let (_, before) = TagLayout::from_json_with_meta(&path).unwrap();
         std::fs::write(&path, source.replacen("\"version\": 1,", "\"version\": 22,", 1)).unwrap();
         let (_, after) = TagLayout::from_json_with_meta(&path).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(before.version, 1);
         assert_eq!(after.version, 22, "the edit (and its size change) is seen");

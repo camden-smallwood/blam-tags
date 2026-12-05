@@ -154,6 +154,31 @@ fn read_vertex_buffers(
     control: &[u8],
     (count, addr): (u32, FixupAddress),
 ) -> Option<Vec<VertexBufferDescriptor>> {
+    read_elements(control, (count, addr), 16, |off| {
+        let element = slice::bytes(control, off, 16).ok()?;
+        let decl = slice::u8_at(element, 0).ok()?;
+        let stride = slice::u8_at(element, 1).ok()?;
+        let cnt = read_be_u32(element, 4)?;
+        Some(VertexBufferDescriptor {
+            vertex_count: cnt,
+            declaration: decl as u16,
+            stride: stride as u16,
+            data_size: 0,
+            data_address: FixupAddress(0),
+        })
+    })
+}
+
+/// Read the `count` elements of `elem_size` bytes a tag block's address
+/// names in the control data, `read` getting each element's offset. A null or
+/// empty block, or one outside the control tier, reads as no elements; any
+/// element `read` refuses fails the whole list.
+fn read_elements<T>(
+    control: &[u8],
+    (count, addr): (u32, FixupAddress),
+    elem_size: usize,
+    mut read: impl FnMut(usize) -> Option<T>,
+) -> Option<Vec<T>> {
     if addr.is_null() || count == 0 {
         return Some(Vec::new());
     }
@@ -161,20 +186,9 @@ fn read_vertex_buffers(
         return Some(Vec::new());
     }
     let base = addr.offset() as usize;
-    let elem_size = 16;
     let mut out = Vec::with_capacity(capacity_for(count, control.len(), base, elem_size));
     for i in 0..count as usize {
-        let element = slice::bytes(control, base + i * elem_size, elem_size).ok()?;
-        let decl = slice::u8_at(element, 0).ok()?;
-        let stride = slice::u8_at(element, 1).ok()?;
-        let cnt = read_be_u32(element, 4)?;
-        out.push(VertexBufferDescriptor {
-            vertex_count: cnt,
-            declaration: decl as u16,
-            stride: stride as u16,
-            data_size: 0,
-            data_address: FixupAddress(0),
-        });
+        out.push(read(base + i * elem_size)?);
     }
     Some(out)
 }
@@ -193,29 +207,19 @@ fn read_index_buffers(
     control: &[u8],
     (count, addr): (u32, FixupAddress),
 ) -> Option<Vec<IndexBufferDescriptor>> {
-    if addr.is_null() || count == 0 {
-        return Some(Vec::new());
-    }
-    if addr.tier() != FixupTier::Control {
-        return Some(Vec::new());
-    }
-    let base = addr.offset() as usize;
-    let elem_size = 12;
-    let mut out = Vec::with_capacity(capacity_for(count, control.len(), base, elem_size));
-    for i in 0..count as usize {
-        let element = slice::bytes(control, base + i * elem_size, elem_size).ok()?;
+    read_elements(control, (count, addr), 12, |off| {
+        let element = slice::bytes(control, off, 12).ok()?;
         let stride = slice::u8_at(element, 1).ok()?;
         let cnt = read_be_u32(element, 4)?;
         // The block stores an index count and its stride; the descriptor
         // carries bytes and the index width, as the Xenon one does.
-        out.push(IndexBufferDescriptor {
+        Some(IndexBufferDescriptor {
             primitive_type: 0,
             is_index32: stride == 4,
             data_size: cnt.saturating_mul(u32::from(stride)),
             data_address: FixupAddress(0),
-        });
-    }
-    Some(out)
+        })
+    })
 }
 
 /// Xenon vertex buffers — each element is the schema's
@@ -229,36 +233,22 @@ fn read_xenon_vertex_buffers(
     control: &[u8],
     (count, addr): (u32, FixupAddress),
 ) -> Option<Vec<VertexBufferDescriptor>> {
-    if addr.is_null() || count == 0 {
-        return Some(Vec::new());
-    }
-    if addr.tier() != FixupTier::Control {
-        return Some(Vec::new());
-    }
-    let base = addr.offset() as usize;
-    let elem_size = 12;
-    let mut out = Vec::with_capacity(capacity_for(count, control.len(), base, elem_size));
-    for i in 0..count as usize {
-        let off = base + i * elem_size;
-        let desc_addr = read_be_u32(control, off)?;
-        let desc_addr = FixupAddress(desc_addr);
+    read_elements(control, (count, addr), 12, |off| {
+        let desc_addr = FixupAddress(read_be_u32(control, off)?);
         if desc_addr.tier() != FixupTier::Control {
             // Meshes name these buffers by position, so one that cannot
             // be read still holds its place: an empty buffer, rather than
             // every later mesh landing on its neighbour's.
-            out.push(VertexBufferDescriptor {
+            return Some(VertexBufferDescriptor {
                 vertex_count: 0,
                 declaration: 0,
                 stride: 0,
                 data_size: 0,
                 data_address: FixupAddress(0),
             });
-            continue;
         }
-        let desc = parse_vertex_descriptor(control, desc_addr.offset() as usize)?;
-        out.push(desc);
-    }
-    Some(out)
+        parse_vertex_descriptor(control, desc_addr.offset() as usize)
+    })
 }
 
 /// Xenon index buffers — same wrapper shape as vertex buffers,
@@ -268,35 +258,21 @@ fn read_xenon_index_buffers(
     control: &[u8],
     (count, addr): (u32, FixupAddress),
 ) -> Option<Vec<IndexBufferDescriptor>> {
-    if addr.is_null() || count == 0 {
-        return Some(Vec::new());
-    }
-    if addr.tier() != FixupTier::Control {
-        return Some(Vec::new());
-    }
-    let base = addr.offset() as usize;
-    let elem_size = 12;
-    let mut out = Vec::with_capacity(capacity_for(count, control.len(), base, elem_size));
-    for i in 0..count as usize {
-        let off = base + i * elem_size;
-        let desc_addr = read_be_u32(control, off)?;
-        let desc_addr = FixupAddress(desc_addr);
+    read_elements(control, (count, addr), 12, |off| {
+        let desc_addr = FixupAddress(read_be_u32(control, off)?);
         if desc_addr.tier() != FixupTier::Control {
             // Meshes name these buffers by position, so one that cannot
             // be read still holds its place: an empty buffer, rather than
             // every later mesh landing on its neighbour's.
-            out.push(IndexBufferDescriptor {
+            return Some(IndexBufferDescriptor {
                 primitive_type: 0,
                 is_index32: false,
                 data_size: 0,
                 data_address: FixupAddress(0),
             });
-            continue;
         }
-        let desc = parse_index_descriptor(control, desc_addr.offset() as usize)?;
-        out.push(desc);
-    }
-    Some(out)
+        parse_index_descriptor(control, desc_addr.offset() as usize)
+    })
 }
 
 /// Parse the 28-byte vertex-buffer descriptor at `at`. Schema

@@ -72,18 +72,8 @@ pub fn write_skeletal_mesh<W: Write>(
         // stores (its importers flip V themselves) — same as `write_static_mesh`.
         .map(|vertex| vertex.uv)
         .collect::<Vec<_>>();
-    write_common(
-        writer,
-        &positions,
-        &normals,
-        &uvs,
-        &mesh.indices,
-        &sections,
-        &materials,
-        &mesh.bones,
-        Some(mesh),
-        format,
-    )
+    let streams = VertexStreams { positions: &positions, normals: &normals, uvs: &uvs, indices: &mesh.indices };
+    write_common(writer, streams, &sections, &materials, Some(mesh), format)
 }
 
 pub fn write_static_mesh<W: Write>(
@@ -119,18 +109,8 @@ pub fn write_static_mesh<W: Write>(
             .cloned()
             .unwrap_or_else(|| "material_0".to_owned()),
     ];
-    write_common(
-        writer,
-        &positions,
-        &normals,
-        &uvs,
-        &mesh.indices,
-        &sections,
-        &materials,
-        &[],
-        None,
-        format,
-    )
+    let streams = VertexStreams { positions: &positions, normals: &normals, uvs: &uvs, indices: &mesh.indices };
+    write_common(writer, streams, &sections, &materials, None, format)
 }
 
 /// Convert a cooked Unreal skeletal mesh to a standalone modern JMS scene,
@@ -297,19 +277,27 @@ pub fn static_mesh_to_jms(mesh: &StaticMesh, material_names: &[String]) -> JmsFi
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A mesh's per-wedge vertex streams (parallel, one entry per wedge) and its
+/// triangle-list indices, as [`write_common`] takes them.
+struct VertexStreams<'a> {
+    positions: &'a [[f32; 3]],
+    normals: &'a [[f32; 3]],
+    uvs: &'a [[f32; 2]],
+    indices: &'a [u32],
+}
+
+/// Write an ActorX file. A skeletal mesh brings its bones and influences;
+/// without one the skeleton and weights chunks are empty.
 fn write_common<W: Write>(
     writer: &mut W,
-    positions: &[[f32; 3]],
-    normals: &[[f32; 3]],
-    uvs: &[[f32; 2]],
-    indices: &[u32],
+    streams: VertexStreams<'_>,
     sections: &[Section],
     material_names: &[String],
-    bones: &[SkelBone],
     skeletal: Option<&SkeletalMesh>,
     format: ActorXFormat,
 ) -> Result<()> {
+    let VertexStreams { positions, normals, uvs, indices } = streams;
+    let bones: &[SkelBone] = skeletal.map_or(&[], |mesh| &mesh.bones);
     if positions.len() != normals.len() || positions.len() != uvs.len() {
         bail!("ActorX mesh vertex streams have different lengths");
     }

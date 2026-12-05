@@ -328,6 +328,12 @@ impl PakFileRecord {
     }
 }
 
+/// The key [`World::package`] and [`World::pak_file`] look a path up by:
+/// forward slashes, ASCII-lowercased.
+fn lookup_key(path: &str) -> String {
+    path.replace('\\', "/").to_ascii_lowercase()
+}
+
 /// Every `.utoc` in an installation, mounted, plus the reflection schema.
 pub struct World {
     archives: Vec<IoStoreArchive>,
@@ -595,7 +601,7 @@ impl World {
     pub fn pak_file(&self, path: &str) -> Option<&PakFileRecord> {
         let index = *self
             .by_pak_file
-            .get(&path.replace('\\', "/").to_ascii_lowercase())?;
+            .get(&lookup_key(path))?;
         self.pak_files.get(index)
     }
 
@@ -628,7 +634,7 @@ impl World {
     pub fn package(&self, package: &str) -> Option<&PackageRecord> {
         let index = *self
             .by_pkg
-            .get(&package.replace('\\', "/").to_ascii_lowercase())?;
+            .get(&lookup_key(package))?;
         self.packages.get(index)
     }
 

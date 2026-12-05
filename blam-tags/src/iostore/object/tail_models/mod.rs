@@ -40,10 +40,10 @@
 //!
 //! # Every remaining `Vec<u8>`, and why
 //!
-//! No field here is an anonymous byte run any more: every scalar, name, object
-//! reference, index and engine struct is a type. What is still `Vec<u8>` is
-//! only what Unreal itself types that way — a `TArray<uint8>` or the output of a
-//! codec that owns its own interior. The full list, so the claim can be checked
+//! Most of what is still `Vec<u8>` is what Unreal itself types that way — a
+//! `TArray<uint8>` or the output of a codec that owns its own interior. A few
+//! are spans or values this crate has not typed yet; they are listed too, with
+//! the fixed-size byte arrays after the table, so the list can be checked
 //! rather than trusted:
 //!
 //! | field | what it is |
@@ -64,6 +64,18 @@
 //! | `AnimSequenceTail::compressed_byte_stream`, `compressed_curve_byte_stream` | ACL clips, `TArray<uint8>` |
 //! | `DnaAssetTail::behavior`, `geometry` | RigLogic DNA streams |
 //! | `SkinWeightProfile::bone_ids`, `bone_weights`, `SkelStreamedData::source_ray_tracing_geometry` | `TArray<uint8>` |
+//! | the RigVM, `URigHierarchy` and dynamic-mesh spans (`rows.rs`) | read to their end and kept whole: formats with no writer here |
+//! | PCG metadata values (`rows.rs`) | one `Vec<u8>` per value, its width set by the attribute's `EPCGMetadataTypes` id |
+//! | PCG landscape cache `key` and `half_size` (`rows.rs`) | an `FGuid` + `FIntPoint` and an `FVector`, 24 bytes each, not typed yet |
+//! | `TailValue::Bytes` | a dispatch-table piece read as raw bytes |
+//! | `UnknownSchemaTail::zero_mask`, `values` | a property block whose schema is missing, so its meaning is unknown |
+//!
+//! Fixed-size byte arrays not typed yet: `SceneComponentTail::bounds` and
+//! `TailValue::SceneBounds` (`[u8; 56]`, an `FBoxSphereBounds`),
+//! `StaticMeshComponentLodInfo::map_build_data` (`[u8; 32]`, two `FGuid`s),
+//! `StaticMeshLodBuffers::Streamed`'s
+//! `depth_only_and_flags` and `buffer_metadata` (`[u8; 8]`, `[u8; 72]`) and
+//! `RayTracingProxyLod::sections` (`[u8; 40]` each).
 //!
 //! # Payloads another serializer owns
 //!
