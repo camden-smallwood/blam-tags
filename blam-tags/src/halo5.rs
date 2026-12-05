@@ -670,7 +670,15 @@ impl NativeTag {
 }
 
 /// Decode a native tag with an external layout, as `read_classic_tag_file` does.
-pub fn read_halo5_tag_file(bytes: &[u8], layout: TagLayout, group_tag: u32) -> Result<TagFile> {
+///
+/// `layout` may be owned or shared ([`TagLayout::from_json_shared`]): a Halo 5
+/// tag never writes its layout, so the cached build serves as it is.
+pub fn read_halo5_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
+    bytes: &[u8],
+    layout: L,
+    group_tag: u32,
+) -> Result<TagFile> {
+    let layout = layout.into();
     let root = layout.header.tag_group_block_index;
     let root_size =
         layout.struct_layouts[layout.block_layouts[root as usize].struct_index as usize].size;

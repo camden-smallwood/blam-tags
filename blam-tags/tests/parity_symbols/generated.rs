@@ -55,7 +55,7 @@ pub fn classic_new() {
 }
 
 pub fn classic_read() {
-    let _ = blam_tags::classic::read_classic_tag_file;
+    let _ = blam_tags::classic::read_classic_tag_file::<blam_tags::TagLayout>;
     use blam_tags::classic::ClassicEngine as _;
     use blam_tags::classic::ClassicHeader as _;
     let _ = blam_tags::classic::classic_roundtrip;

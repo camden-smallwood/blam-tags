@@ -236,7 +236,7 @@ shell = ["header"]
 python = ["TagFileHeader.peek", "TagFile.group_tag", "TagFile.group_version"]
 
 [engine.classic-read]
-symbols = ["blam_tags::classic::read_classic_tag_file", "blam_tags::classic::ClassicEngine", "blam_tags::classic::ClassicHeader", "blam_tags::classic::classic_roundtrip", "blam_tags::TagFile::classic_engine"]
+symbols = ["blam_tags::classic::read_classic_tag_file::<blam_tags::TagLayout>", "blam_tags::classic::ClassicEngine", "blam_tags::classic::ClassicHeader", "blam_tags::classic::classic_roundtrip", "blam_tags::TagFile::classic_engine"]
 shell = ["inspect"]
 python_gap = "TagFile.read reads MCC-layout tags only; nothing binds read_classic_tag_file, which needs a layout from --game."
 

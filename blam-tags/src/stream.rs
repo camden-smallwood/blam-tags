@@ -5,6 +5,7 @@
 //! import info, asset depot storage).
 
 use std::io::{Read, Seek};
+use std::sync::Arc;
 
 use crate::data::TagBlockData;
 use crate::error::TagReadError;
@@ -21,7 +22,13 @@ use crate::layout::TagLayout;
 pub(crate) struct TagStream {
     /// The `blay` chunk — the schema (structs, blocks, fields, types)
     /// used to interpret `data`.
-    pub(crate) layout: TagLayout,
+    ///
+    /// Shared: a layout is never changed once built, so a cloned tag and
+    /// every tag read through one cached definition hold the same one. The
+    /// rare caller that does change it (the classic reader's per-engine
+    /// sizes) goes through [`Arc::make_mut`], which copies it only while it
+    /// is shared.
+    pub(crate) layout: Arc<TagLayout>,
     /// The `bdat` chunk — the root block whose elements are the actual
     /// tag values, shaped by `layout`.
     pub(crate) data: TagBlockData,
@@ -76,7 +83,7 @@ impl TagStream {
         // from this size.
 
         Ok(Self {
-            layout,
+            layout: Arc::new(layout),
             data: tag_block_data,
         })
     }
@@ -84,7 +91,8 @@ impl TagStream {
     /// Build a new stream containing the given layout and a root
     /// block with exactly one zero-filled default element. Used by
     /// `TagFile::new` when creating a tag from a schema.
-    pub(crate) fn new_default(layout: TagLayout) -> Self {
+    pub(crate) fn new_default(layout: impl Into<Arc<TagLayout>>) -> Self {
+        let layout = layout.into();
         let root_block_index = layout.header.tag_group_block_index;
         // MCC tags are written little-endian.
         let data = TagBlockData::new_root_default(&layout, root_block_index, Endian::Le);

@@ -525,10 +525,14 @@ fn classic_struct_size(layout: &TagLayout, struct_index: u32, engine: ClassicEng
 /// same time, because they all go through those two numbers. The width of the
 /// `old_string_id` field *type* is updated too: it is what tells a reader with
 /// no engine in hand that the string is inline rather than in a sub-chunk.
-fn adjust_layout_for_engine(layout: &mut TagLayout, engine: ClassicEngine) {
+///
+/// A shared layout (one a cache or another tag holds too) is copied before
+/// it is changed, and only for an engine that needs the change.
+fn adjust_layout_for_engine(layout: &mut std::sync::Arc<TagLayout>, engine: ClassicEngine) {
     if !engine.legacy_strings() && !engine.legacy_padding() {
         return;
     }
+    let layout = std::sync::Arc::make_mut(layout);
     if engine.legacy_strings() {
         for field in &layout.fields {
             if field.field_type == TagFieldType::OldStringId {
@@ -585,7 +589,14 @@ pub fn classic_roundtrip(
 ///
 /// Returns [`ClassicError::NotClassic`] if the offset-60 engine word
 /// isn't a known classic engine (caller should route to the MCC reader).
-pub fn read_classic_tag_file(bytes: &[u8], mut layout: TagLayout) -> Result<TagFile, ClassicError> {
+///
+/// `layout` may be owned or shared ([`TagLayout::from_json_shared`]); a
+/// shared one is copied only for a legacy engine whose widths differ.
+pub fn read_classic_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
+    bytes: &[u8],
+    layout: L,
+) -> Result<TagFile, ClassicError> {
+    let mut layout = layout.into();
     let (header, engine) = ClassicHeader::parse(bytes).ok_or(ClassicError::NotClassic)?;
     // Point the layout at the widths this engine actually uses before anything
     // reads a field through it.
@@ -695,7 +706,9 @@ impl TagFile {
         if !matches!(engine, ClassicEngine::HaloCe | ClassicEngine::Halo2V4) {
             return Err(NewClassicTagError::LegacyEngine(engine));
         }
-        let (layout, meta) = TagLayout::from_json_with_meta(schema_path)?;
+        // A classic tag has no `blay`, so the cached build's layout serves as
+        // it is; there is no layout identifier to make fresh.
+        let (layout, meta) = TagLayout::from_json_shared(schema_path)?;
         let root_block_index = layout.header.tag_group_block_index;
         // A Halo 2 body opens with the root block's header; the encoder builds
         // it from the element the block holds (signature, the variant's

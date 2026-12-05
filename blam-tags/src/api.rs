@@ -3061,7 +3061,7 @@ mod element_paste_tests {
         let first = renamed.tag_stream.layout.struct_layouts[seats_struct_index(&renamed)]
             .first_field_index as usize;
         let other_name = renamed.tag_stream.layout.fields[first + 1].name_offset;
-        renamed.tag_stream.layout.fields[first].name_offset = other_name;
+        std::sync::Arc::make_mut(&mut renamed.tag_stream.layout).fields[first].name_offset = other_name;
         {
             let mut root = renamed.root_mut();
             let mut field = root.field_path_mut(SEATS).expect("seats");
@@ -3072,10 +3072,11 @@ mod element_paste_tests {
         // A field whose type changed does not.
         let mut drifted = biped();
         let other_type = drifted.tag_stream.layout.fields[first + 1].type_index;
-        if drifted.tag_stream.layout.fields[first].type_index == other_type {
-            drifted.tag_stream.layout.fields[first].type_index = other_type.wrapping_add(1);
+        let drifted_layout = std::sync::Arc::make_mut(&mut drifted.tag_stream.layout);
+        if drifted_layout.fields[first].type_index == other_type {
+            drifted_layout.fields[first].type_index = other_type.wrapping_add(1);
         } else {
-            drifted.tag_stream.layout.fields[first].type_index = other_type;
+            drifted_layout.fields[first].type_index = other_type;
         }
         let mut root = drifted.root_mut();
         let mut field = root.field_path_mut(SEATS).expect("seats");

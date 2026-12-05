@@ -334,25 +334,44 @@ impl TagLayout {
     /// of it, `_meta.json` and every ancestor definition it merges (see
     /// `definition_stamp`), so reading many tags of one group builds its layout
     /// once. A cache hit is a copy with a fresh layout guid, as every build
-    /// gets one (see `new_layout_guid`).
+    /// gets one (see `new_layout_guid`): use this for a layout a tag will
+    /// write as its `blay`. [`TagLayout::from_json_shared`] hands out the
+    /// cached layout itself, without the copy.
     pub fn from_json_with_meta(
         path: impl AsRef<Path>,
     ) -> Result<(Self, TagGroupMeta), TagSchemaError> {
+        let (shared, meta) = Self::from_json_shared(path)?;
+        let mut layout = Self::clone(&shared);
+        layout.guid = new_layout_guid();
+        Ok((layout, meta))
+    }
+
+    /// Like [`TagLayout::from_json_with_meta`], but the layout is the cached
+    /// build itself, shared rather than copied. Every caller of one
+    /// definition gets the same layout, and so the same layout guid.
+    ///
+    /// For a layout that is only read through, or written where no `blay`
+    /// carries its guid: a classic (Halo CE / Halo 2) tag, a Halo 5 tag,
+    /// a comparison. A tag that will write the layout as its own `blay`
+    /// wants the fresh guid [`TagLayout::from_json_with_meta`] gives, as the
+    /// engine's writer gives every layout it authors one.
+    pub fn from_json_shared(
+        path: impl AsRef<Path>,
+    ) -> Result<(std::sync::Arc<Self>, TagGroupMeta), TagSchemaError> {
         let path = path.as_ref();
         let key = std::fs::canonicalize(path)?;
-        if let Some((layout, meta)) = cached_layout(&key) {
-            let mut layout = layout;
-            layout.guid = new_layout_guid();
-            return Ok((layout, meta));
+        if let Some(hit) = cached_layout(&key) {
+            return Ok(hit);
         }
         // Taken before the build, so a file edited during it reads as stale
         // next time rather than as the version that was built.
         let stamp = definition_stamp(&key);
         let (layout, meta) = Self::build_from_json_with_meta(path)?;
+        let layout = std::sync::Arc::new(layout);
         LAYOUT_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, (stamp, layout.clone(), meta.clone()));
+            .insert(key, (stamp, std::sync::Arc::clone(&layout), meta.clone()));
         Ok((layout, meta))
     }
 
@@ -529,15 +548,15 @@ fn template_definition_files(dir: &Path, templates: &[String]) -> Vec<std::path:
     out
 }
 
-type CachedLayout = (DefinitionStamp, TagLayout, TagGroupMeta);
+type CachedLayout = (DefinitionStamp, std::sync::Arc<TagLayout>, TagGroupMeta);
 
 static LAYOUT_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<std::path::PathBuf, CachedLayout>>> =
     std::sync::LazyLock::new(Default::default);
 
-fn cached_layout(key: &Path) -> Option<(TagLayout, TagGroupMeta)> {
+fn cached_layout(key: &Path) -> Option<(std::sync::Arc<TagLayout>, TagGroupMeta)> {
     let cache = LAYOUT_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (cached_stamp, layout, meta) = cache.get(key)?;
-    cached_stamp.is_current().then(|| (layout.clone(), meta.clone()))
+    cached_stamp.is_current().then(|| (std::sync::Arc::clone(layout), meta.clone()))
 }
 
 /// A definitions folder as one layout build reads it: its `_meta.json`
@@ -2329,6 +2348,26 @@ mod tests {
         let first = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/particle.json")).unwrap();
         let second = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/particle.json")).unwrap();
         assert_ne!(first.guid, second.guid);
+    }
+
+    /// A shared layout is the cached build itself: asking twice hands out the
+    /// same one, a tag cloned from another holds its layout too, and the owned
+    /// form is still a copy with its own identifier.
+    #[test]
+    fn a_shared_layout_is_one_layout_and_an_owned_one_is_a_copy() {
+        let path = crate::test_kits::definition("halo3_mcc/collision_model.json");
+        let (first, _) = TagLayout::from_json_shared(&path).unwrap();
+        let (second, _) = TagLayout::from_json_shared(&path).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second), "the cache built or copied the layout again");
+        let owned = TagLayout::from_json(&path).unwrap();
+        assert_ne!(owned.guid, first.guid, "an owned layout carries a fresh identifier");
+
+        let tag = crate::TagFile::new(&path).unwrap();
+        let copy = tag.clone();
+        assert!(
+            std::sync::Arc::ptr_eq(&tag.tag_stream.layout, &copy.tag_stream.layout),
+            "a clone copied its layout"
+        );
     }
 
     /// The custom block index fields of `layout`, as (struct, field, search name).
