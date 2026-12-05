@@ -553,7 +553,7 @@ pub(super) fn decode_p8(input: &[u8], out: &mut [u8], palette: P8Palette) {
         P8Palette::Halo2 => &P8_PALETTE_HALO2,
     };
     for (px, &idx) in out.as_chunks_mut::<4>().0.iter_mut().zip(input.iter()) {
-        let [a, r, g, b] = table[idx as usize];
+        let [a, r, g, b] = table.get(usize::from(idx)).copied().unwrap_or_default();
         px[0] = r;
         px[1] = g;
         px[2] = b;

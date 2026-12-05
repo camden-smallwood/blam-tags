@@ -23,6 +23,12 @@
 //! resource instead; those are detiled and byte-swapped through
 //! [`xbox360`] into the same linear layout, whole mip chain included.
 
+// Data reaches every reader here, so none of them may end the process on it:
+// a malformed file is an error. Tests may panic; that is how they say no. The
+// source scan in `crate::panic_scan` keeps the rule in the test suite too.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable)]
+#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::unreachable))]
+
 use std::io::{Read, Write};
 
 use flate2::read::ZlibDecoder;
@@ -319,9 +325,9 @@ impl<'a> Bitmap<'a> {
         let x360 = self.x360;
         self.bitmaps.iter().enumerate().map(move |(i, elem)| BitmapImage {
             elem,
-            pixels: per_image[i].as_ref(),
-            pixel_error: errors[i].as_ref(),
-            mip_override: overrides[i],
+            pixels: per_image.get(i).map_or(&[][..], |pixels| pixels.as_ref()),
+            pixel_error: errors.get(i).and_then(Option::as_ref),
+            mip_override: overrides.get(i).copied().flatten(),
             p8_palette,
             x360,
         })
@@ -377,8 +383,8 @@ impl BitmapSequence {
     pub fn frame_bitmap(&self, frame: usize) -> usize {
         let index = if self.bitmap_count > 0 {
             i64::from(self.first_bitmap_index) + (frame % self.bitmap_count as usize) as i64
-        } else if !self.sprites.is_empty() {
-            i64::from(self.sprites[frame % self.sprites.len()].bitmap_index)
+        } else if let Some(sprite) = self.sprites.get(frame.checked_rem(self.sprites.len()).unwrap_or(0)) {
+            i64::from(sprite.bitmap_index)
         } else {
             -1
         };
@@ -1226,14 +1232,11 @@ impl<'a> BitmapImage<'a> {
         };
 
         let pixels = self.pixels()?;
-        if expected > pixels.len() {
-            return Err(BitmapError::PixelSliceOutOfBounds {
-                offset: 0,
-                size: expected as u64,
-                available: pixels.len() as u64,
-            });
-        }
-        Ok(&pixels[..expected])
+        pixels.get(..expected).ok_or(BitmapError::PixelSliceOutOfBounds {
+            offset: 0,
+            size: expected as u64,
+            available: pixels.len() as u64,
+        })
     }
 
     /// The top level of one cube face, `face` counted in the DirectX order
@@ -1610,5 +1613,15 @@ mod tests {
         let mut texels = vec![0xFF, 0x10, 0x00, 0x80, 0x01, 0x02, 0x03, 0x04];
         rgba_to_bgra_in_place(&mut texels);
         assert_eq!(texels, [0x00, 0x10, 0xFF, 0x80, 0x03, 0x02, 0x01, 0x04]);
+    }
+}
+
+#[cfg(test)]
+mod never_panics_on_data {
+    /// Product code in this module reports malformed data instead of ending
+    /// the process; a site data cannot reach carries a `data-invariant:` note.
+    #[test]
+    fn nothing_in_this_module_panics_on_data() {
+        crate::panic_scan::assert_module_never_panics("bitmap", 8);
     }
 }

@@ -501,9 +501,8 @@ pub fn level_data(
     };
 
     // A level the buffer ends inside reads its missing tail as zero.
-    let mut data = vec![0u8; size];
-    let available = rest.len().min(size);
-    data[..available].copy_from_slice(&rest[..available]);
+    let mut data = rest.get(..size).unwrap_or(rest).to_vec();
+    data.resize(size, 0);
 
     if def.tiled {
         let block_columns = aligned_width / def.block_width;

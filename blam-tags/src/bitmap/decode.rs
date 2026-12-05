@@ -349,26 +349,28 @@ fn a16b16g16r16([_, r, _, g, _, b, _, a]: [u8; 8]) -> [u8; 4] { [r, g, b, a] }
 
 /// `signedr16g16b16a16`: 4×i16 LE in memory order `[R, G, B, A]`.
 /// Bias by `+32768`, then truncate to high byte.
-fn signedr16g16b16a16(pixel: [u8; 8]) -> [u8; 4] {
-    let channel = |at: usize| ((i16::from_le_bytes([pixel[at], pixel[at + 1]]) as i32 + 32768) >> 8) as u8;
-    [channel(0), channel(2), channel(4), channel(6)]
+fn signedr16g16b16a16([r0, r1, g0, g1, b0, b1, a0, a1]: [u8; 8]) -> [u8; 4] {
+    let channel = |lo: u8, hi: u8| ((i16::from_le_bytes([lo, hi]) as i32 + 32768) >> 8) as u8;
+    [channel(r0, r1), channel(g0, g1), channel(b0, b1), channel(a0, a1)]
 }
 
 /// `abgrfp16`: 4×half-float in memory order `[R, G, B, A]`. Clamp
 /// `[0, 1]`, scale to 255. Lossy for HDR — float TIFF will skip
 /// this path.
-fn abgrfp16(pixel: [u8; 8]) -> [u8; 4] {
-    let channel = |at: usize| clamp_unit_to_u8(half_to_f32(u16::from_le_bytes([pixel[at], pixel[at + 1]])));
-    [channel(0), channel(2), channel(4), channel(6)]
+fn abgrfp16([r0, r1, g0, g1, b0, b1, a0, a1]: [u8; 8]) -> [u8; 4] {
+    let channel = |lo: u8, hi: u8| clamp_unit_to_u8(half_to_f32(u16::from_le_bytes([lo, hi])));
+    [channel(r0, r1), channel(g0, g1), channel(b0, b1), channel(a0, a1)]
 }
 
 /// `abgrfp32`: 4×f32 in memory order `[R, G, B, A]`. Same clamp as
 /// `abgrfp16`.
 fn abgrfp32(pixel: [u8; 16]) -> [u8; 4] {
-    let channel = |at: usize| {
-        clamp_unit_to_u8(f32::from_le_bytes([pixel[at], pixel[at + 1], pixel[at + 2], pixel[at + 3]]))
-    };
-    [channel(0), channel(4), channel(8), channel(12)]
+    let (channels, _) = pixel.as_chunks::<4>();
+    let mut rgba = [0u8; 4];
+    for (out, bytes) in rgba.iter_mut().zip(channels) {
+        *out = clamp_unit_to_u8(f32::from_le_bytes(*bytes));
+    }
+    rgba
 }
 
 //================================================================================
@@ -430,6 +432,7 @@ fn decode_blocks<const BLOCK: usize, S>(
 
 /// A codec `bcdec_rs` decodes straight to RGBA8: each block into a 4×4
 /// staging buffer, whose texels are copied out.
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 fn decode_bcdec_rgba<const BLOCK: usize>(
     input: &[u8],
     width: u32,
@@ -498,6 +501,7 @@ fn halves(block: &[u8; 16]) -> ([u8; 8], [u8; 8]) {
 /// by `mask`, with the unselected channels zeroed. Matches TagTool's
 /// `DecompressDXT5aX` family — different masks produce `Dxt5a` (all),
 /// `Dxt5aMono` (RGB), and `Dxt5aAlpha` (alpha-only).
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 fn decode_bc4_rgba(
     input: &[u8],
     width: u32,
@@ -519,6 +523,7 @@ fn decode_bc4_rgba(
 /// single channel's two's-complement values re-biased by [`bias_signed`] and
 /// splatted to grey, opaque, as unsigned BC4 reads through
 /// [`ChannelMask::MONO`].
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 pub(crate) fn decode_bc4_snorm_mono(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
     decode_blocks::<8, _>(
         input,
@@ -541,6 +546,7 @@ pub(crate) fn decode_bc4_snorm_mono(input: &[u8], width: u32, height: u32, out: 
 /// and tone mapping is a viewer's decision, so each channel is clamped to
 /// `[0, 1]` the way the float formats above are rather than put through an
 /// invented curve. Opaque.
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 pub(crate) fn decode_bc6h(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
     decode_blocks::<16, _>(
         input,
@@ -568,6 +574,7 @@ pub(crate) fn decode_bc6h(input: &[u8], width: u32, height: u32, out: &mut [u8])
 /// [`BitmapFormat::Dxn`]. `bcdec_rs` hands back the signed values as
 /// two's-complement bytes, so they take the same `+128` bias that
 /// [`decode_v8u8`] applies.
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 fn decode_bc5(input: &[u8], width: u32, height: u32, out: &mut [u8], signed: bool) {
     decode_blocks::<16, _>(
         input,
@@ -600,6 +607,7 @@ pub(crate) fn bias_signed(v: u8) -> u8 {
 /// BC4-style sub-blocks back to back: `red` carries luminance,
 /// `green` carries alpha. Output `(L, L, L, A)`. Mirrors TagTool's
 /// `BitmapCompression.DecompressDXNMonoAlpha`.
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 fn decode_dxn_mono_alpha_rgba(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
     decode_blocks::<16, _>(
         input,
@@ -663,6 +671,7 @@ fn decode_dxt3a_1111(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
 /// half carries the X (red) component, the color-block green carries
 /// Y, and Z (blue) is reconstructed from `sqrt(1 - x² - y²)`. Alpha
 /// is forced to `255`.
+#[allow(clippy::indexing_slicing, reason = "decode_blocks hands the texel step t < 16, and each block decodes into a fixed 16-texel buffer")]
 fn decode_dxt5nm(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
     decode_blocks::<16, _>(
         input,
@@ -718,7 +727,7 @@ fn decode_ctx1(input: &[u8], width: u32, height: u32, out: &mut [u8]) {
             (endpoints, indices)
         },
         |(endpoints, indices), t| {
-            let [r, g] = endpoints[((indices >> (2 * t)) & 0x3) as usize];
+            let [r, g] = endpoints.get(((indices >> (2 * t)) & 0x3) as usize).copied().unwrap_or_default();
             [r, g, calculate_normal_z(r, g), 255]
         },
     );
@@ -744,7 +753,9 @@ fn decode_bc3_single_channel(
         |block| bc4_texels(halves(block).0),
         |texels, t| {
             let mut rgba = [0, 0, 0, 255];
-            rgba[target] = texels[t];
+            if let (Some(channel), Some(&value)) = (rgba.get_mut(target), texels.get(t)) {
+                *channel = value;
+            }
             rgba
         },
     );

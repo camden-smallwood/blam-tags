@@ -112,14 +112,14 @@ pub fn write_image_tiff(
         let height = image.height();
         let bytes = image.pixel_bytes()?;
         let mip0_len = format.level_bytes(width, height) as usize;
-        if bytes.len() < mip0_len {
+        let Some(mip0) = bytes.get(..mip0_len) else {
             return Err(BitmapError::PixelSliceOutOfBounds {
                 offset: 0,
                 size: mip0_len as u64,
                 available: bytes.len() as u64,
             });
-        }
-        let rgba = decode_to_rgba8(format, width, height, &bytes[..mip0_len], image.p8_palette)?;
+        };
+        let rgba = decode_to_rgba8(format, width, height, mip0, image.p8_palette)?;
         (width, height, rgba)
     };
 

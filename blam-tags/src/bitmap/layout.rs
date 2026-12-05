@@ -33,10 +33,6 @@
 use super::decode::decode_to_rgba8;
 use super::{BitmapError, BitmapImage};
 
-/// Number of faces in a cube map. Mirrors `k_cube_map_faces_count`
-/// from H3 source `bitmaps.h`.
-const CUBE_FACE_COUNT: u32 = 6;
-
 /// DX cube cross — `(column, row, storage_face_index)` for each of
 /// the 6 occupied cells. Columns 0..3, rows 0..2. Storage faces
 /// follow `e_cube_map_face` order:
@@ -99,12 +95,6 @@ pub fn compose_cube_cross(
     let mut out = make_filled(out_w, out_h, CROSS_BG);
 
     for &(col, row, face) in &CUBE_CROSS_CELLS {
-        if face >= CUBE_FACE_COUNT {
-            // Defensive — `CUBE_CROSS_CELLS` is a constant under
-            // our control, but a bad edit shouldn't write off the
-            // end of the source bytes.
-            unreachable!("cube-cross cell points at out-of-range face {face}");
-        }
         let layer_bytes = layer_mip0_bytes(image, face)?;
         let face_rgba = decode_to_rgba8(format, cell_w, cell_h, layer_bytes, image.p8_palette)?;
 
@@ -165,8 +155,13 @@ fn blit_rgba(
     for y in 0..src_h {
         let src_offset = (y as usize) * row_bytes;
         let dst_offset = ((dst_y + y) as usize) * (dst_w as usize) * 4 + (dst_x as usize) * 4;
-        dst[dst_offset..dst_offset + row_bytes]
-            .copy_from_slice(&src[src_offset..src_offset + row_bytes]);
+        let (Some(to), Some(from)) = (
+            dst.get_mut(dst_offset..dst_offset + row_bytes),
+            src.get(src_offset..src_offset + row_bytes),
+        ) else {
+            continue;
+        };
+        to.copy_from_slice(from);
     }
 }
 
