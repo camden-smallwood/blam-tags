@@ -6,6 +6,10 @@
 //! corresponding Rust struct.
 
 use crate::api::{TagBlock, TagStruct};
+use crate::fields::TagFieldType;
+use crate::file::TagFile;
+use crate::math::ArgbColor;
+use crate::tag_function::TagFunction;
 use crate::typed_enums::{Enum, EnumRead, Flags};
 
 /// `entry_points_flags` (long_flags, rmt2 `available entry points*`) —
@@ -79,10 +83,6 @@ pub enum GlobalSortLayer {
 pub enum GlobalRenderMethodRuntimeFlags {
     #[strum(serialize = "use VS with misc")] UseVsWithMisc = 0,
 }
-use crate::fields::TagFieldType;
-use crate::file::TagFile;
-use crate::math::ArgbColor;
-use crate::tag_function::TagFunction;
 
 // =============================================================================
 // Errors
@@ -1686,51 +1686,31 @@ where
 }
 
 fn read_short_block(block: &TagBlock<'_>) -> Vec<i16> {
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        if let Some(elem) = block.element(i) {
-            out.push(elem.read_int_any("short").unwrap_or(0) as i16);
-        }
-    }
-    out
+    read_block_vec_infallible(block, |elem| elem.read_int_any("short").unwrap_or(0) as i16)
 }
 
 fn read_int_block(block: &TagBlock<'_>) -> Vec<i32> {
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        if let Some(elem) = block.element(i) {
-            out.push(elem.read_int_any("int value").unwrap_or(0) as i32);
-        }
-    }
-    out
+    read_block_vec_infallible(block, |elem| elem.read_int_any("int value").unwrap_or(0) as i32)
 }
 
 fn read_tag_block_index_block(block: &TagBlock<'_>) -> Vec<TagBlockIndex> {
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        if let Some(elem) = block.element(i) {
-            // The schema wraps each value as { struct "block index" { short_integer "block index data" } }
-            let packed = elem
-                .descend("block index")
-                .and_then(|inner| inner.read_int_any("block index data"))
-                .or_else(|| elem.read_int_any("block index data"))
-                .unwrap_or(0) as u16;
-            out.push(TagBlockIndex(packed));
-        }
-    }
-    out
+    read_block_vec_infallible(block, |elem| {
+        // The schema wraps each value as { struct "block index" { short_integer "block index data" } }
+        let packed = elem
+            .descend("block index")
+            .and_then(|inner| inner.read_int_any("block index data"))
+            .or_else(|| elem.read_int_any("block index data"))
+            .unwrap_or(0) as u16;
+        TagBlockIndex(packed)
+    })
 }
 
 fn read_real_vector4d_block(block: &TagBlock<'_>) -> Vec<[f32; 4]> {
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        if let Some(elem) = block.element(i) {
-            let v = elem.read_vec3("vector");
-            let w = elem.read_real("vector w").unwrap_or(0.0);
-            out.push([v.i, v.j, v.k, w]);
-        }
-    }
-    out
+    read_block_vec_infallible(block, |elem| {
+        let v = elem.read_vec3("vector");
+        let w = elem.read_real("vector w").unwrap_or(0.0);
+        [v.i, v.j, v.k, w]
+    })
 }
 
 fn read_packed_block_index(s: &TagStruct<'_>, name: &str) -> TagBlockIndex {
@@ -1741,13 +1721,7 @@ fn read_constant_table(s: &TagStruct<'_>, field_name: &str) -> Vec<String> {
     let Some(block) = s.field(field_name).and_then(|f| f.as_block()) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        if let Some(elem) = block.element(i) {
-            out.push(elem.read_string_id("parameter name").unwrap_or_default());
-        }
-    }
-    out
+    read_block_vec_infallible(&block, |elem| elem.read_string_id("parameter name").unwrap_or_default())
 }
 
 #[cfg(test)]
