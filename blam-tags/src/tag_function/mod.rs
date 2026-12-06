@@ -1655,12 +1655,6 @@ impl BlobFunction {
         &mut self.header
     }
 
-    /// The normalized curve shape before output-range remapping. Alias for
-    /// [`Self::evaluate_legacy`] for editors that draw the raw curve.
-    pub fn evaluate_shape(&self, input: f32, range: f32) -> f32 {
-        self.evaluate_legacy(input, range)
-    }
-
     /// Serialize back to the raw `mapping_function` `data` blob:
     /// `header + compact(s) + editor-data trailer` (matching [`Self::parse`]).
     ///
@@ -1972,11 +1966,6 @@ impl TagFunction {
         }
     }
 
-    /// Alias for [`Self::evaluate_legacy`] for editors that draw the raw curve.
-    pub fn evaluate_shape(&self, input: f32, range: f32) -> f32 {
-        self.evaluate_legacy(input, range)
-    }
-
     /// Color output at `(input, range)`: the color gradient indexed by the
     /// normalized curve.
     pub fn evaluate_color(&self, input: f32, range: f32) -> RealRgbColor {
@@ -2103,7 +2092,7 @@ mod tests {
         assert!(f.as_blob().is_none());
         assert_eq!(f.function_type(), FunctionType::Linear);
         assert_eq!(f.graph_count(), 1);
-        assert!((f.evaluate_shape(0.4, 0.0) - 0.4).abs() < 1e-6);
+        assert!((f.evaluate_legacy(0.4, 0.0) - 0.4).abs() < 1e-6);
         assert!((f.evaluate(0.4, 0.0) - 4.0).abs() < 1e-5, "mapped through the clamp range");
         assert_eq!(f.to_bytes(), bytes);
 
@@ -3146,7 +3135,6 @@ mod truncation_tests {
         for input in [0.0, 0.5, 1.0] {
             let _ = function.evaluate(input, 0.5);
             let _ = function.evaluate_legacy(input, 0.5);
-            let _ = function.evaluate_shape(input, 0.5);
             let _ = function.evaluate_color(input, 0.5);
         }
         let _ = function.to_bytes();
