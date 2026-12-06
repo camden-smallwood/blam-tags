@@ -1662,7 +1662,18 @@ mod tests {
             reach.definitions().root_struct(),
         )
         .expect_err("Halo 3 and Reach scenarios are not interchangeable");
-        assert!(!error.path().is_empty(), "{error}");
+        // The first difference is the root itself: the two scenario structs
+        // are 1920 and 2136 bytes, so the walk stops before any member and
+        // the root's own name is the exact place (a `contains('/')` check
+        // would be wrong here).
+        assert!(
+            matches!(
+                &error,
+                WireMismatch::StructSize { path, source: 1920, target: 2136 }
+                    if path == "scenario_struct_definition"
+            ),
+            "a refusal has to say where: {error:?}",
+        );
     }
 
     /// Find a struct pair by source name in a group comparison.
