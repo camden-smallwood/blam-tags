@@ -21,6 +21,25 @@ use common::source_jms;
 use blam_tags::render_import::{render_model_from_jms, RenderError, RenderOptions};
 use blam_tags::TagFile;
 
+/// How far a rebuilt position bound may sit from tool's: eight f32
+/// epsilons of the model's largest coordinate magnitude, and never under
+/// the 1e-4 the comparison used before.
+///
+/// A fixed 1e-4 is finer than f32 holds on a sky: one ulp at 8,192 units is
+/// 9.8e-4, so two values of the same bound can differ by more than the bar
+/// with nothing wrong. Measured on H3EK, eleven of the twelve models that
+/// missed 1e-4 are skies, off by at most 4.9 epsilons of their largest
+/// coordinate (construct: 0.0049 at 8,329), about 5 ulps; eight epsilons
+/// is that with headroom, still a relative 9.5e-7. A real divergence is orders of
+/// magnitude past it: the armory sky's dropped triangles moved a bound by
+/// 1,816 units (0.17 of the coordinate), and a missed 0.01 scale is 99%.
+/// The one outlier, `descent/sky/scarab_inc` at 12 epsilons of 128.7
+/// units, stays a reported miss rather than widening the bar for it.
+fn position_bound_tolerance(tool: &[f32; 6]) -> f32 {
+    let largest = tool.iter().fold(0.0f32, |m, c| m.max(c.abs()));
+    (8.0 * f32::EPSILON * largest).max(1e-4)
+}
+
 #[test]
 fn we_rebuild_shipped_render_models_from_their_own_source() {
     let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
@@ -99,15 +118,20 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
                         worst = worst.max((a[k] - b[k]).abs());
                     }
                     worst_bound = worst_bound.max(worst);
-                    if worst < 1e-4 {
+                    let tolerance = position_bound_tolerance(&a);
+                    if worst < tolerance {
                         bounds_ok += 1;
                     } else {
-                        const AXES: [&str; 6] = ["min x", "min y", "min z", "max x", "max y", "max z"];
+                        // `position_bounds` reads the three (min, max) pairs.
+                        const AXES: [&str; 6] = ["min x", "max x", "min y", "max y", "min z", "max z"];
                         let misses: Vec<String> = (0..6)
-                            .filter(|&k| (a[k] - b[k]).abs() >= 1e-4)
+                            .filter(|&k| (a[k] - b[k]).abs() >= tolerance)
                             .map(|k| format!("{} tool {} ours {}", AXES[k], a[k], b[k]))
                             .collect();
-                        bound_misses.push(format!("{model}: off by {worst:.6} ({})", misses.join(", ")));
+                        bound_misses.push(format!(
+                            "{model}: off by {worst:.6}, tolerance {tolerance:.6} ({})",
+                            misses.join(", ")
+                        ));
                     }
                 }
                 // The texcoord bounds are where a missing or doubled V flip
