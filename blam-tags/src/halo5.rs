@@ -18,6 +18,23 @@ const SUPPORTED_VERSIONS: [u32; 2] = [23, 27];
 /// Extracted Halo 5 tags are little-endian throughout.
 const LE: Endian = Endian::Le;
 
+/// The path a reference reads as when its tag id is not in the file's
+/// reference table, so no path can be named for it: `<unresolved tag 0x…>`
+/// with the id. An id of 0 reads this way too; only `u32::MAX` is none.
+pub fn unresolved_reference_path(id: u32) -> String {
+    format!("<unresolved tag 0x{id:08X}>")
+}
+
+/// The tag id of a reference that reads as an [`unresolved_reference_path`],
+/// or `None` for a reference that names a path.
+pub fn unresolved_reference_id(path: &str) -> Option<u32> {
+    let hex = path.strip_prefix("<unresolved tag 0x")?.strip_suffix('>')?;
+    if hex.len() != 8 {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
 #[derive(Clone, Debug)]
 enum BindingKind {
     Raw,
@@ -542,7 +559,7 @@ impl NativeTag {
                             );
                             Some((group, r.path.clone()))
                         } else {
-                            Some((group, format!("<unresolved tag 0x{id:08X}>")))
+                            Some((group, unresolved_reference_path(id)))
                         }
                     };
                     let mut data = Vec::new();
@@ -791,6 +808,19 @@ mod tests {
     fn definitions() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../definitions/halo5_guardians")
     }
+    /// An unresolved reference's path gives its id back, id 0 included; a
+    /// path that only looks like one does not.
+    #[test]
+    fn an_unresolved_reference_path_gives_its_id_back() {
+        for id in [0, 1, 0xDEAD_BEEF, u32::MAX - 1] {
+            assert_eq!(unresolved_reference_id(&unresolved_reference_path(id)), Some(id));
+        }
+        assert_eq!(unresolved_reference_path(0), "<unresolved tag 0x00000000>");
+        for path in ["", "objects\\shader", "<unresolved tag 0x0>", "<unresolved tag 0x0000000G>", "<unresolved tag 0x00000000"] {
+            assert_eq!(unresolved_reference_id(path), None, "{path}");
+        }
+    }
+
     /// A Halo 5 tag answers "no dependency-list stream", as a classic tag
     /// does, rather than failing on the `BLAM` header it does not have.
     #[test]
