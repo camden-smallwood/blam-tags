@@ -98,10 +98,6 @@ pub enum JmsParseError {
     /// Tokens remained after the last section. Almost always means an
     /// earlier count was misread and the whole parse is off.
     TrailingTokens { remaining: usize, line: usize },
-    /// A triangle names a vertex the VERTICES section does not have.
-    /// `tool.exe` would discard the triangle; every builder here indexes
-    /// by it, so it is refused instead.
-    BadVertexIndex { triangle: usize, index: i64, vertices: usize },
 }
 
 impl std::fmt::Display for JmsParseError {
@@ -134,10 +130,6 @@ impl std::fmt::Display for JmsParseError {
                 f,
                 "line {line}: {remaining} tokens left over after the last section - an earlier \
                  count was probably misread"
-            ),
-            Self::BadVertexIndex { triangle, index, vertices } => write!(
-                f,
-                "TRIANGLES {triangle} names vertex {index}, but the file has {vertices} vertices"
             ),
         }
     }
@@ -495,22 +487,20 @@ impl JmsFile {
 
         // ### TRIANGLES ###  material, v0 v1 v2. The modern format folds
         // region into the material label, so `region` stays 0 — same
-        // convention the writer uses.
+        // convention the writer uses. A corner naming a vertex the file
+        // does not have is kept as read (a negative one as its bit pattern,
+        // past any vertex list, which the writer spells back as negative):
+        // tool's loader discards that triangle with a warning rather than
+        // refusing the file, and every importer does the same through
+        // [`JmsFile::as_loaded`].
         let n = r.count("TRIANGLES")?;
         out.triangles.reserve(r.hint(n, 4));
-        for triangle in 0..n {
+        for _ in 0..n {
             let material = r.i32("TRIANGLES", "material index")?;
             let mut v = [0u32; 3];
             for slot in &mut v {
                 let index = r.i32("TRIANGLES", "vertex index")?;
-                *slot = u32::try_from(index)
-                    .ok()
-                    .filter(|&i| (i as usize) < out.vertices.len())
-                    .ok_or(JmsParseError::BadVertexIndex {
-                        triangle,
-                        index: i64::from(index),
-                        vertices: out.vertices.len(),
-                    })?;
+                *slot = index as u32;
             }
             out.triangles.push(JmsTriangle { material, v, region: 0 });
         }
@@ -762,24 +752,25 @@ mod tests {
         assert_eq!(jms.nodes[0].parent, -1);
     }
 
-    /// A triangle naming a vertex the file does not have is refused with
-    /// the triangle and index, not stored for a builder to index past the end.
+    /// A triangle naming a vertex the file does not have is read, not
+    /// refused: tool's loader discards just that triangle, so the file must
+    /// reach [`JmsFile::as_loaded`]. A negative corner is kept as its bit
+    /// pattern, past any vertex list, and written back as the same number.
     #[test]
-    fn a_triangle_past_the_vertex_list_is_refused() {
+    fn a_triangle_past_the_vertex_list_is_read_for_the_loader_to_discard() {
         let src = empty_8213().replace(
             ";### TRIANGLES ###\n0\n",
-            ";### TRIANGLES ###\n1\n0\n0\t1\t2\n",
+            ";### TRIANGLES ###\n2\n0\n0\t1\t2\n0\n-1\t0\t0\n",
         );
-        let err = JmsFile::parse(&src).unwrap_err();
-        assert_eq!(err, JmsParseError::BadVertexIndex { triangle: 0, index: 0, vertices: 0 });
-        let negative = empty_8213().replace(
-            ";### TRIANGLES ###\n0\n",
-            ";### TRIANGLES ###\n1\n0\n-1\t0\t0\n",
-        );
-        assert!(matches!(
-            JmsFile::parse(&negative).unwrap_err(),
-            JmsParseError::BadVertexIndex { index: -1, .. }
-        ));
+        let (jms, _) = JmsFile::parse(&src).expect("a bad corner does not refuse the file");
+        assert_eq!(jms.triangles.len(), 2);
+        assert_eq!(jms.triangles[0].v, [0, 1, 2]);
+        assert_eq!(jms.triangles[1].v, [u32::MAX, 0, 0]);
+        assert_eq!(jms.invalid_vertex_triangles(), 2);
+        let mut written = Vec::new();
+        jms.write(&mut written, 8213).expect("write");
+        let (again, _) = JmsFile::parse(std::str::from_utf8(&written).unwrap()).expect("re-read");
+        assert_eq!(again.triangles[1].v, [u32::MAX, 0, 0]);
     }
 
     #[test]
