@@ -28,12 +28,12 @@ use crate::monolithic::XSyncState;
 pub(crate) struct TagStructData {
     /// Index into [`TagLayout::struct_layouts`].
     pub(crate) struct_index: u32,
-    /// Classic **Halo 2** only: the 16-byte block-style header that
-    /// precedes a tag'd inline struct's fields on disk (e.g. `MAPP`).
-    /// `None` for MCC, Halo CE, and untagged H2 structs. Preserved
-    /// verbatim for byte-exact write. Boxed so the struct holds one
-    /// pointer, not a whole `Vec`, for what almost no struct has.
-    pub(crate) classic_struct_header: Option<Box<Vec<u8>>>,
+    /// Classic **Halo 2** only: the block-style header that precedes a
+    /// tag'd inline struct's fields on disk (e.g. `MAPP`). `None` for MCC,
+    /// Halo CE, and untagged H2 structs. Preserved verbatim for byte-exact
+    /// write. Boxed so the struct holds one pointer for what almost no
+    /// struct has.
+    pub(crate) classic_struct_header: Option<Box<ClassicStructHeader>>,
     /// Sub-chunks emitted inside this struct's `tgst` chunk, in
     /// emission order. Only populated for fields whose type needs a
     /// sub-chunk. The tgst chunk itself has no raw bytes of its
@@ -41,6 +41,33 @@ pub(crate) struct TagStructData {
     /// the list is built whole and almost never grows afterwards (see
     /// [`Self::push_sub_chunk`]).
     pub(crate) sub_chunks: Box<[TagSubChunkEntry]>,
+}
+
+/// A classic Halo 2 inline struct's on-disk header, held inline: 16 bytes
+/// (4cc, version, count, size), or 12 in the legacy layout whose version is
+/// an `i16`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClassicStructHeader {
+    bytes: [u8; ClassicStructHeader::MAX_LEN],
+    len: u8,
+}
+
+impl ClassicStructHeader {
+    /// The longest header either layout writes.
+    pub(crate) const MAX_LEN: usize = 16;
+
+    /// The header of `bytes`, or `None` when they are longer than any
+    /// header layout.
+    pub(crate) fn new(bytes: &[u8]) -> Option<Self> {
+        let mut header = Self { bytes: [0; Self::MAX_LEN], len: u8::try_from(bytes.len()).ok()? };
+        header.bytes.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        Some(header)
+    }
+
+    /// The header's bytes, as they stand on disk.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.bytes.get(..usize::from(self.len)).unwrap_or(&self.bytes)
+    }
 }
 
 /// One entry in a `tgst` chunk's sub-chunk list. Pairs an owning

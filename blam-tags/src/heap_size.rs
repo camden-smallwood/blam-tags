@@ -101,7 +101,7 @@ fn elements_heap_size(elements: &TagBlockElements) -> usize {
 }
 
 fn struct_heap_size(structure: &TagStructData) -> usize {
-    structure.classic_struct_header.as_ref().map_or(0, |header| size_of::<Vec<u8>>() + header.capacity())
+    structure.classic_struct_header.as_ref().map_or(0, |_| size_of::<crate::data::ClassicStructHeader>())
         + slice_bytes::<TagSubChunkEntry>(&structure.sub_chunks)
         + structure.sub_chunks.iter().map(|entry| content_heap_size(&entry.content)).sum::<usize>()
 }

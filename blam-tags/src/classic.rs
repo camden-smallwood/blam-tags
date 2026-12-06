@@ -38,7 +38,7 @@
 //! every byte verbatim (fixed bytes in `raw_data`, blobs/paths/children
 //! in `sub_chunks`), so read→write is byte-exact by construction.
 
-use crate::data::{TagBlockData, TagStructData, TagSubChunkContent, TagSubChunkEntry};
+use crate::data::{ClassicStructHeader, TagBlockData, TagStructData, TagSubChunkContent, TagSubChunkEntry};
 use crate::fields::TagFieldType;
 use crate::file::{TagContainer, TagFile, TagFileHeader};
 use crate::io::Endian;
@@ -975,7 +975,7 @@ fn decode_struct_trailing(
                 content: TagSubChunkContent::Struct(TagStructData {
                     struct_index: child_si,
                     sub_chunks: child_sub.into(),
-                    classic_struct_header: struct_header.map(Box::new),
+                    classic_struct_header: struct_header.as_deref().and_then(ClassicStructHeader::new).map(Box::new),
                 }),
             });
             fi += 1;
@@ -1413,7 +1413,7 @@ fn encode_struct_trailing(
                         // new `mapping_function` decodes as `__v0`, corrupting
                         // the tag on the next open).
                         if let Some(hdr) = &child.classic_struct_header {
-                            out.extend_from_slice(hdr);
+                            out.extend_from_slice(hdr.as_bytes());
                         } else if let Some(hdr) =
                             synthesize_h2_struct_header(layout, field.definition, child, engine)
                         {
