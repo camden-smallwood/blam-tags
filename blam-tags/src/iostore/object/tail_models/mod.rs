@@ -224,7 +224,7 @@ impl TailContext<'_> {
 /// `UObject::IsTemplate()` on an export's raw `object_flags`:
 /// `RF_ClassDefaultObject | RF_ArchetypeObject`.
 pub(super) fn is_template_flags(object_flags: u32) -> bool {
-    crate::iostore::zen::EObjectFlags(object_flags).is_template()
+    crate::iostore::package::zen::EObjectFlags(object_flags).is_template()
 }
 
 /// Headline classes whose whole tail chain this module models.

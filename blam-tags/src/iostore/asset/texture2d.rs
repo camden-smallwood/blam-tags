@@ -877,7 +877,7 @@ mod tests {
     use crate::iostore::object::value::{FName, FStr};
     use crate::iostore::package::builder::read_payloads;
     use crate::iostore::package::zen::FZenPackageHeader;
-    use crate::iostore::usmap::Usmap;
+    use crate::iostore::object::usmap::Usmap;
     use crate::iostore::world::{CE_HEADER_VERSION, CE_TOC_VERSION, PackageProvider, PackageRecord, World};
 
     fn texture(format: &str, width: i32, height: i32, payload: Vec<u8>) -> TextureChainTail {

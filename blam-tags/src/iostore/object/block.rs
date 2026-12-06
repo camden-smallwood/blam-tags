@@ -877,7 +877,7 @@ mod tests {
         assert_eq!(roundtrip(&present, 40, 0).len(), 2);
     }
     use super::super::export::{read_export_struct, read_export_struct_len};
-    use crate::iostore::usmap::UsmapProperty;
+    use crate::iostore::object::usmap::UsmapProperty;
 
     /// Build a two-property schema — a `TSet` followed by an `int32` — and
     /// decode a hand-written stream through it.

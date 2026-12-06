@@ -337,7 +337,7 @@ pub(super) fn read_uobject_trailer(r: &mut Reader, _object_flags: u32) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::iostore::usmap::{PropertyType, UsmapProperty};
+    use crate::iostore::object::usmap::{PropertyType, UsmapProperty};
 
     /// A one-`int32` class, so an export is a two-byte header, four bytes of
     /// value, the trailer, then whatever the class serializes natively.
@@ -424,7 +424,7 @@ mod tests {
     fn a_class_default_object_still_writes_a_trailer() {
         let usmap = probe();
         let raw = body(&[], &[0, 0, 0, 0, 7]);
-        let ex = read_export(&raw, &[], &usmap, "ExportProbe", crate::iostore::zen::EObjectFlags::CLASS_DEFAULT_OBJECT.bits())
+        let ex = read_export(&raw, &[], &usmap, "ExportProbe", crate::iostore::package::zen::EObjectFlags::CLASS_DEFAULT_OBJECT.bits())
             .expect("read");
         assert_eq!(ex.trailer, Trailer::NoGuid);
         assert_eq!(ex.tail, vec![7]);

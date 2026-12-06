@@ -21,13 +21,13 @@ use std::io::Cursor;
 
 use common::ce::{fixture_dir, load, FIXTURES};
 
-use blam_tags::iostore::container_header::EIoContainerHeaderVersion;
+use blam_tags::iostore::container::header::EIoContainerHeaderVersion;
 use blam_tags::iostore::object::block::emit_block;
 use blam_tags::iostore::object::unversioned::{read_export, write_export, PropValue};
 use blam_tags::iostore::package::builder::{read_payloads, write_package, PACKAGE_FILE_TAG};
-use blam_tags::iostore::ue_types::EIoStoreTocVersion;
-use blam_tags::iostore::usmap::Usmap;
-use blam_tags::iostore::zen::FZenPackageHeader;
+use blam_tags::iostore::package::ue_types::EIoStoreTocVersion;
+use blam_tags::iostore::object::usmap::Usmap;
+use blam_tags::iostore::package::zen::FZenPackageHeader;
 
 const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;

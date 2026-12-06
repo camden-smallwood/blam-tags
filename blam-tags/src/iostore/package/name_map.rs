@@ -401,10 +401,10 @@ pub(crate) fn display_name(base: &str, number: u32) -> Cow<'_, str> {
 #[cfg(test)]
 mod corpus {
     use crate::iostore::IoStoreArchive;
-    use crate::iostore::container_header::EIoContainerHeaderVersion;
+    use crate::iostore::container::header::EIoContainerHeaderVersion;
     use crate::iostore::package::builder::{read_payloads, write_package};
     use crate::iostore::package::zen::FZenPackageHeader;
-    use crate::iostore::ue_types::EIoStoreTocVersion;
+    use crate::iostore::package::ue_types::EIoStoreTocVersion;
     use std::io::Cursor;
     use std::path::PathBuf;
 

@@ -26,7 +26,7 @@ fn classic_node_pos(world_nodes: &[JmsNode], name: &str) -> Option<[f32; 3]> {
 /// transforms) to world, in UE space (cm, left-handed). Used to re-target a
 /// mesh's skinned vertices from its own bind pose onto the tag skeleton.
 #[cfg(feature = "iostore")]
-pub fn ue_bind_world(bones: &[crate::iostore::skeletal_mesh::SkelBone]) -> Vec<Matrix4> {
+pub fn ue_bind_world(bones: &[crate::iostore::asset::skeletal_mesh::SkelBone]) -> Vec<Matrix4> {
     let mut out: Vec<Matrix4> = Vec::with_capacity(bones.len());
     for b in bones {
         let local = Matrix4::from_loc_rot_scale(
@@ -81,7 +81,7 @@ impl JmsFile {
     /// [`crate::render_model::RenderModel::from_ue_meshes`]) and bound rigidly
     /// to that bone (weight 1). The static geometry is the full-resolution
     /// Nanite mesh when the caller loads it via
-    /// [`crate::iostore::static_mesh::StaticMesh::from_package_preferring_nanite`].
+    /// [`crate::iostore::asset::static_mesh::StaticMesh::from_package_preferring_nanite`].
     #[cfg(feature = "iostore")]
     pub fn from_ue_meshes(
         parts: &[UeMeshPart<'_>],

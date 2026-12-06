@@ -13,13 +13,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
-use blam_tags::iostore::actorx::static_mesh_to_jms;
+use blam_tags::iostore::asset::actorx::static_mesh_to_jms;
 use blam_tags::iostore::compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
-use blam_tags::iostore::nanite::{decode_nanite, NaniteResources};
-use blam_tags::iostore::static_mesh::StaticMesh;
-use blam_tags::iostore::usmap::Usmap;
+use blam_tags::iostore::asset::nanite::{decode_nanite, NaniteResources};
+use blam_tags::iostore::asset::static_mesh::StaticMesh;
+use blam_tags::iostore::object::usmap::Usmap;
 use blam_tags::iostore::world::World;
-use blam_tags::iostore::zen::FZenPackageHeader;
+use blam_tags::iostore::package::zen::FZenPackageHeader;
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]

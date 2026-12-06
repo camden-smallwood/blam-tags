@@ -407,7 +407,7 @@ for entry in archive.ublock_entries() {
 For **modding**, the module can either overwrite a tag inside its own pak *in place*, or write higher-priority *override containers* the game loads on top of the base:
 
 ```rust
-use blam_tags::iostore::writer::{
+use blam_tags::iostore::container::writer::{
     overwrite_tag_in_place, write_mod_container, write_tag_override, write_new_tag_container,
 };
 
@@ -437,7 +437,7 @@ write_new_tag_container(
 )?;
 ```
 
-The `.uasset` mutation uses a byte-exact port of UE5's Zen-package (de)serializer ([`iostore::zen`](src/iostore/zen.rs)); all ids/hashes derive from names via `CityHash64` ([`iostore::writer::container_id_from_name`](src/iostore/writer.rs)), matching the game's own hashing.
+The `.uasset` mutation uses a byte-exact port of UE5's Zen-package (de)serializer ([`iostore::package::zen`](src/iostore/package/zen.rs)); all ids/hashes derive from names via `CityHash64` ([`iostore::container::writer::container_id_from_name`](src/iostore/container/writer/mod.rs)), matching the game's own hashing.
 
 ### Optional streams (want / info / assd)
 

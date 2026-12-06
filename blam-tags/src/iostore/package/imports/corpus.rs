@@ -1,6 +1,6 @@
 use super::*;
-use crate::iostore::container_header::EIoContainerHeaderVersion;
-use crate::iostore::ue_types::EIoStoreTocVersion;
+use crate::iostore::container::header::EIoContainerHeaderVersion;
+use crate::iostore::package::ue_types::EIoStoreTocVersion;
 use crate::iostore::IoStoreArchive;
 use std::io::Cursor;
 use std::path::PathBuf;

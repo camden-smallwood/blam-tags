@@ -13,8 +13,8 @@ use std::io::Cursor;
 use blam_tags::iostore::compat::{CE_CONTAINER_HEADER_VERSION as HV, CE_TOC_VERSION as CV};
 use blam_tags::iostore::object::unversioned::read_export;
 use blam_tags::iostore::package::builder::read_payloads;
-use blam_tags::iostore::usmap::Usmap;
-use blam_tags::iostore::zen::FZenPackageHeader;
+use blam_tags::iostore::object::usmap::Usmap;
+use blam_tags::iostore::package::zen::FZenPackageHeader;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

@@ -440,7 +440,8 @@ iostore/
 
 `iostore::unversioned` and the other current paths stay as deprecated re-export
 shims for one release, so Baboon (7 call sites) and the 40 example probes keep
-building while they migrate.
+building while they migrate. (The shims are gone now: every caller uses the
+layered path, e.g. `iostore::object::unversioned`, `iostore::package::zen`.)
 
 ---
 
@@ -457,7 +458,8 @@ signature).
 `unversioned.rs` went from **5,241 lines to 32** — a facade that re-exports the
 public API so `iostore::unversioned::…` keeps resolving for Baboon's 7 call sites
 and the 40 example probes. The old flat paths (`iostore::zen`, `iostore::usmap`,
-…) survive as aliases on `iostore` itself.
+…) survived as aliases on `iostore` itself until every caller in both repos
+moved to the layered paths; the aliases are now removed.
 
 Four deviations from §3 as written, each deliberate:
 

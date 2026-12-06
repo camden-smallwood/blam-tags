@@ -165,7 +165,7 @@ pub struct JmsTriangle {
 /// [`JmsFile::from_ue_skeletal_meshes`].
 #[cfg(feature = "iostore")]
 pub struct UeMeshPart<'a> {
-    pub mesh: &'a crate::iostore::skeletal_mesh::SkeletalMesh,
+    pub mesh: &'a crate::iostore::asset::skeletal_mesh::SkeletalMesh,
     /// Region name (e.g. `body`, `head`) — a hint; the render-model
     /// synthesis re-derives the region/permutation from the mesh name against
     /// the skeleton_model's taxonomy.
@@ -184,7 +184,7 @@ pub struct UeMeshPart<'a> {
 /// bone's rest transform by [`crate::render_model::RenderModel::from_ue_meshes`].
 #[cfg(feature = "iostore")]
 pub struct UeStaticPart<'a> {
-    pub mesh: &'a crate::iostore::static_mesh::StaticMesh,
+    pub mesh: &'a crate::iostore::asset::static_mesh::StaticMesh,
     /// Skeleton node the piece rides on (`RuntimeStaticMesh.ParentBoneName`).
     pub bone_name: String,
     pub region: String,
@@ -193,7 +193,7 @@ pub struct UeStaticPart<'a> {
     pub material_names: Vec<String>,
     /// The component's transform relative to `bone_name` (from
     /// `RuntimeStaticMesh.Transform`); `MeshTransform::default` = identity.
-    pub rel_transform: crate::iostore::unversioned::MeshTransform,
+    pub rel_transform: crate::iostore::object::unversioned::MeshTransform,
     /// When `Some(_)`, the piece is a MetaHuman hat/helmet authored
     /// **world-aligned** at a head socket, in the local frame of the MetaHuman
     /// face rig's `head` bone (NOT the classic skeleton). Each vertex is placed
@@ -218,7 +218,7 @@ pub struct UeStaticPart<'a> {
 /// (and, for these meshes, not reliably decodable), so they are ignored.
 #[cfg(feature = "iostore")]
 pub struct UeWorldPart<'a> {
-    pub mesh: &'a crate::iostore::skeletal_mesh::SkeletalMesh,
+    pub mesh: &'a crate::iostore::asset::skeletal_mesh::SkeletalMesh,
     /// Classic skeleton node to bind every vertex to (e.g. `head`).
     pub node_name: String,
     /// The MetaHuman rig's `head` bone world position in UE cm (its anatomical

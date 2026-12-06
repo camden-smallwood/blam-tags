@@ -676,7 +676,7 @@ impl StoreEntry {
     /// the previous entry's are carried unless the rebuilt header has its own.
     /// Everything else is carried from `previous`; at the container header
     /// version Campaign Evolved ships, nothing else is stored.
-    pub fn rebuilt_from(header: &crate::iostore::zen::FZenPackageHeader, previous: &StoreEntry) -> StoreEntry {
+    pub fn rebuilt_from(header: &crate::iostore::package::zen::FZenPackageHeader, previous: &StoreEntry) -> StoreEntry {
         StoreEntry {
             imported_packages: header.imported_packages.clone(),
             shader_map_hashes: if header.shader_map_hashes.is_empty() {

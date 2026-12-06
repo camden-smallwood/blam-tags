@@ -3,7 +3,7 @@
 use crate::iostore::{Entry, FIoChunkId, IoStoreArchive, IoStoreError, Result};
 use crate::iostore::container::header::FIoContainerHeader;
 use crate::iostore::package::ue_types::FPackageId;
-use crate::iostore::zen::FZenPackageHeader;
+use crate::iostore::package::zen::FZenPackageHeader;
 use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::path::Path;

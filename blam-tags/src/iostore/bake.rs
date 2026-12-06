@@ -16,8 +16,8 @@
 
 use std::collections::HashMap;
 
-use crate::iostore::skeletal_mesh::SkelBone;
-use crate::iostore::unversioned::MeshTransform;
+use crate::iostore::asset::skeletal_mesh::SkelBone;
+use crate::iostore::object::unversioned::MeshTransform;
 use crate::jms::{UeMeshPart, UeStaticPart, UeWorldPart, ue_bind_world, xform_dir, xform_point};
 use crate::math::{Matrix4, RealPoint3d, RealQuaternion, RealVector3d};
 

@@ -765,8 +765,8 @@ mod tests {
     /// refused before the import map or the block changes.
     #[test]
     fn set_object_property_repoints_an_object_and_refuses_any_other_type() {
-        use crate::iostore::container_header::EIoContainerHeaderVersion;
-        use crate::iostore::ue_types::EIoStoreTocVersion;
+        use crate::iostore::container::header::EIoContainerHeaderVersion;
+        use crate::iostore::package::ue_types::EIoStoreTocVersion;
         use std::io::Cursor;
 
         let package = include_bytes!("../../../tests/fixtures/ce/leading-empty.uasset");

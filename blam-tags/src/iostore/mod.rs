@@ -40,14 +40,6 @@ pub mod object;
 pub mod package;
 pub mod world;
 
-// Back-compatible aliases for the pre-layering paths. Every one of these is the
-// same module under its old name, so existing `iostore::zen::…` imports keep
-// resolving while callers migrate. Deprecated; remove after one release.
-pub use asset::{actorx, nanite, skeletal_mesh, static_mesh, wwise_event};
-pub use container::{header as container_header, oodle, pak, writer};
-pub use object::{unversioned, usmap};
-pub use package::{imports, name_map, script_objects, ser, ue_types, zen};
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
@@ -357,7 +349,7 @@ impl IoStoreArchive {
     /// Open the container whose `.utoc` is at `utoc_path`; the sibling `.ucas`
     /// is opened automatically. Uses the default pure-Rust decode codec.
     pub fn open(utoc_path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_codec(utoc_path, oodle::default_codec())
+        Self::open_with_codec(utoc_path, container::oodle::default_codec())
     }
 
     /// Open with an explicit codec backend (e.g. an encode-capable one).
@@ -537,7 +529,7 @@ impl IoStoreArchive {
     /// Zen package.
     fn package_path_from_chunk(&self, chunk_index: u32, prefix: Option<&str>) -> Option<String> {
         use compat::{CE_CONTAINER_HEADER_VERSION, CE_TOC_VERSION};
-        use zen::FZenPackageHeader;
+        use package::zen::FZenPackageHeader;
 
         let bytes = self.read_chunk(chunk_index).ok()?;
         let header = FZenPackageHeader::deserialize(
@@ -583,9 +575,9 @@ impl IoStoreArchive {
     /// header parses from. A prefix shorter than asked for is the whole
     /// package, so its error stands; a header longer than every prefix is
     /// read from the whole package.
-    pub fn read_zen_header(&self, path: &str) -> Result<zen::FZenPackageHeader> {
+    pub fn read_zen_header(&self, path: &str) -> Result<package::zen::FZenPackageHeader> {
         let parse = |bytes: &[u8]| {
-            zen::FZenPackageHeader::from_ce_bytes(bytes)
+            package::zen::FZenPackageHeader::from_ce_bytes(bytes)
                 .map_err(|error| IoStoreError::PackageCause { what: "zen package header", cause: error.to_string() })
         };
         for max_bytes in ZEN_HEADER_PREFIXES {
@@ -660,7 +652,7 @@ impl IoStoreArchive {
         let pkg = self.chunk_id(package_chunk_index)?;
         let mut package_id = [0u8; 8];
         package_id.copy_from_slice(&pkg.0[..8]);
-        let bulk_id = writer::make_chunk_id(
+        let bulk_id = container::writer::make_chunk_id(
             u64::from_le_bytes(package_id),
             bulk_chunk_index,
             CHUNK_TYPE_BULK_DATA,
@@ -1022,7 +1014,7 @@ mod tests {
         let packages: Vec<&Entry> = archive.entries().iter().filter(|e| e.path.ends_with(".uasset")).take(300).collect();
         assert!(packages.len() > 100, "expected many packages");
         for entry in packages {
-            let whole = zen::FZenPackageHeader::from_ce_bytes(&archive.read(&entry.path).expect("read")).expect("parse whole");
+            let whole = package::zen::FZenPackageHeader::from_ce_bytes(&archive.read(&entry.path).expect("read")).expect("parse whole");
             let ladder = archive.read_zen_header(&entry.path).expect("read header");
             assert_eq!(ladder.name_map.copy_raw_names(), whole.name_map.copy_raw_names(), "{}", entry.path);
             assert_eq!(ladder.export_map.len(), whole.export_map.len(), "{}", entry.path);
@@ -1125,8 +1117,8 @@ mod malformed {
             "blamtags_block_count_test-{}_P.utoc",
             std::process::id()
         ));
-        let mut writer = writer::OverrideContainerWriter::new();
-        writer.add_chunk(writer::make_chunk_id(7, 0, CHUNK_TYPE_BULK_DATA), vec![3; 64]);
+        let mut writer = container::writer::OverrideContainerWriter::new();
+        writer.add_chunk(container::writer::make_chunk_id(7, 0, CHUNK_TYPE_BULK_DATA), vec![3; 64]);
         writer.write(&utoc).expect("write container");
         let archive = IoStoreArchive::open(&utoc).expect("open container");
         let first = archive.block(0);

@@ -1,11 +1,11 @@
 use super::*;
-use crate::iostore::container_header::EIoContainerHeaderVersion;
+use crate::iostore::container::header::EIoContainerHeaderVersion;
 use crate::iostore::object::export::read_export;
 use crate::iostore::object::value::PropValue;
 use crate::iostore::package::builder::read_payloads;
-use crate::iostore::ue_types::EIoStoreTocVersion;
-use crate::iostore::usmap::Usmap;
-use crate::iostore::writer::{write_new_tag_container, NewPackage, WrapperOrigin};
+use crate::iostore::package::ue_types::EIoStoreTocVersion;
+use crate::iostore::object::usmap::Usmap;
+use crate::iostore::container::writer::{write_new_tag_container, NewPackage, WrapperOrigin};
 use crate::iostore::IoStoreArchive;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -115,7 +115,7 @@ fn a_new_tag_does_not_inherit_its_donors_bindings() {
         let out = dir.join("probe-WinGDK_P.utoc");
         // Through `NewPackage` rather than `write_new_tag_container`, so the
         // "chosen" case actually sets a binding instead of asserting nothing.
-        crate::iostore::writer::write_mod_container_ex(
+        crate::iostore::container::writer::write_mod_container_ex(
             &[],
             &[NewPackage {
                 template_uasset: &template,
@@ -138,7 +138,7 @@ fn a_new_tag_does_not_inherit_its_donors_bindings() {
 
         // Read the wrapper back out of the container it was written into.
         let modded = IoStoreArchive::open(&out).expect("open the new container");
-        let id = crate::iostore::writer::make_chunk_id(
+        let id = crate::iostore::container::writer::make_chunk_id(
             FPackageId::from_name(NEW_PKG).0,
             0,
             crate::iostore::CHUNK_TYPE_EXPORT_BUNDLE,
@@ -311,7 +311,7 @@ fn a_copied_tag_keeps_its_own_bindings() {
     // The control that disagrees: as a donated template this is exactly the
     // refusal users hit, so a copy passing means the origin was read, not
     // that the guard stopped applying.
-    let stripped = crate::iostore::writer::write_mod_container_ex(
+    let stripped = crate::iostore::container::writer::write_mod_container_ex(
         &[],
         &[package(WrapperOrigin::Template)],
         &dir.join("as-template.utoc"),
@@ -323,7 +323,7 @@ fn a_copied_tag_keeps_its_own_bindings() {
     );
     println!("as a template: {}", stripped.unwrap_err());
 
-    crate::iostore::writer::write_mod_container_ex(
+    crate::iostore::container::writer::write_mod_container_ex(
         &[],
         &[package(WrapperOrigin::Copy)],
         &out,
@@ -332,7 +332,7 @@ fn a_copied_tag_keeps_its_own_bindings() {
 
     // Read the copy back out of the container.
     let modded = IoStoreArchive::open(&out).expect("open the new container");
-    let id = crate::iostore::writer::make_chunk_id(
+    let id = crate::iostore::container::writer::make_chunk_id(
         FPackageId::from_name(NEW_PKG).0,
         0,
         crate::iostore::CHUNK_TYPE_EXPORT_BUNDLE,
@@ -488,7 +488,7 @@ fn a_group_with_no_shipped_tag_can_still_be_created() {
     .expect("a group with no shipped tag must still build");
 
     let modded = IoStoreArchive::open(&out).expect("open the new container");
-    let id = crate::iostore::writer::make_chunk_id(
+    let id = crate::iostore::container::writer::make_chunk_id(
         FPackageId::from_name(NEW_PKG).0,
         0,
         crate::iostore::CHUNK_TYPE_EXPORT_BUNDLE,
@@ -578,7 +578,7 @@ fn a_retarget_onto_a_generated_group_takes_that_groups_flags() {
         .expect("a retarget onto a generated group builds");
 
     let modded = IoStoreArchive::open(&out).expect("open the new container");
-    let id = crate::iostore::writer::make_chunk_id(
+    let id = crate::iostore::container::writer::make_chunk_id(
         FPackageId::from_name(NEW_PKG).0,
         0,
         crate::iostore::CHUNK_TYPE_EXPORT_BUNDLE,

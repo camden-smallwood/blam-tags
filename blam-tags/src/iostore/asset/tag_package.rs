@@ -26,7 +26,7 @@
 
 use anyhow::{bail, Result};
 
-use crate::iostore::container_header::{EIoContainerHeaderVersion, StoreEntry};
+use crate::iostore::container::header::{EIoContainerHeaderVersion, StoreEntry};
 use crate::iostore::object::block::flattened_schema;
 use crate::iostore::object::export::{write_export, Export, ExportBlock, Trailer};
 use crate::iostore::object::usmap::Usmap;
@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn a_bare_group_builds_a_package_that_parses_back() {
         use crate::iostore::package::zen::FZenPackageHeader;
-        use crate::iostore::ue_types::EIoStoreTocVersion;
+        use crate::iostore::package::ue_types::EIoStoreTocVersion;
         use std::io::Cursor;
 
         let package = "/Game/Tags/cinematics/test-cinematic_scene";

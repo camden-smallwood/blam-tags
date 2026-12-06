@@ -2,10 +2,10 @@
 
 use crate::iostore::{CHUNK_TYPE_BULK_DATA, IoStoreArchive, IoStoreError, Result};
 use crate::iostore::container::header::{StoreEntry};
-use crate::iostore::imports::ImportTarget;
+use crate::iostore::package::imports::ImportTarget;
 use crate::iostore::package::ue_types::FPackageId;
-use crate::iostore::ue_types::FPackageObjectIndex;
-use crate::iostore::zen::FZenPackageHeader;
+use crate::iostore::package::ue_types::FPackageObjectIndex;
+use crate::iostore::package::zen::FZenPackageHeader;
 use super::{CHUNK_TYPE_EXPORT_BUNDLE_DATA, make_chunk_id};
 use super::in_place::duplicate::valid_package_path;
 use super::in_place::rename::set_sole_bulk_serial_size;
@@ -395,7 +395,7 @@ fn sanitize_donated_export(
         ImportSlot, read_import_slots, split_tag_package, tag_wrapper_class_path,
         write_import_slots,
     };
-    use crate::iostore::usmap::Usmap;
+    use crate::iostore::object::usmap::Usmap;
 
     // Without a group the donor cannot be shown to match, so it takes the
     // cross-group path and its stricter checks.

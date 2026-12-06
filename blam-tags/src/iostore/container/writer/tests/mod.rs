@@ -3,7 +3,7 @@ use crate::iostore::{IoStoreArchive, IoStoreError};
 use crate::iostore::container::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
 use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::Entry;
-use crate::iostore::zen::FZenPackageHeader;
+use crate::iostore::package::zen::FZenPackageHeader;
 use std::io::Cursor;
 use super::directory_index::serialize_directory_index;
 use crate::iostore::package::ser::encode_fstring;

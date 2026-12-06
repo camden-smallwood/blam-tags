@@ -992,7 +992,7 @@ impl RenderModel {
     /// [`RenderMesh`]es) from Halo: Campaign Evolved's UE5 render geometry —
     /// the CampaignEvolved analog of `Self::from_gbxmodel_tag`. Geometry
     /// (positions/UVs/normals/skin) comes from one or more UE
-    /// [`SkeletalMesh`](crate::iostore::skeletal_mesh::SkeletalMesh)es (a
+    /// [`SkeletalMesh`](crate::iostore::asset::skeletal_mesh::SkeletalMesh)es (a
     /// character's body/head/armor pieces); the node skeleton, markers, and
     /// region/permutation names come from the classic `skeleton_model`
     /// (`skel`) — which reuses the same node/marker readers as a

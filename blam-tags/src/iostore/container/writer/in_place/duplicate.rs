@@ -3,7 +3,7 @@
 use crate::iostore::{CHUNK_TYPE_BULK_DATA, FIoChunkId, IoStoreArchive, IoStoreError, Result};
 use crate::iostore::container::header::{FIoContainerHeader, StoreEntry};
 use crate::iostore::package::ue_types::{FIoContainerId, FPackageId};
-use crate::iostore::zen::FZenPackageHeader;
+use crate::iostore::package::zen::FZenPackageHeader;
 use std::io::Cursor;
 use std::path::Path;
 use crate::iostore::container::writer::{

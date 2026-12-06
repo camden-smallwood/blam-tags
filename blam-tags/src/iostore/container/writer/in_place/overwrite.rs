@@ -3,7 +3,7 @@
 use crate::iostore::{FIoChunkId, IoStoreArchive, IoStoreError, Result};
 use crate::iostore::container::header::{FIoContainerHeader, StoreEntry};
 use crate::iostore::package::ue_types::FPackageId;
-use crate::iostore::zen::FZenPackageHeader;
+use crate::iostore::package::zen::FZenPackageHeader;
 use crate::iostore::container::writer::CHUNK_TYPE_EXPORT_BUNDLE_DATA;
 use crate::iostore::container::writer::mod_container::installed_store_entry;
 use crate::iostore::container::writer::override_writer::patch_uasset_serial_size;
@@ -205,7 +205,7 @@ pub fn plan_tag_overwrite(
 }
 
 /// As [`plan_tag_overwrite`], optionally replacing the paired `.uasset` with a
-/// rebuilt one -- see [`TagOverride::uasset_bytes`](crate::iostore::writer::TagOverride::uasset_bytes).
+/// rebuilt one -- see [`TagOverride::uasset_bytes`](crate::iostore::container::writer::TagOverride::uasset_bytes).
 pub fn plan_tag_overwrite_with(
     archive: &IoStoreArchive,
     ubulk_rel_path: &str,

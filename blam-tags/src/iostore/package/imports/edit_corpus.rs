@@ -1,11 +1,11 @@
 use super::*;
-use crate::iostore::container_header::EIoContainerHeaderVersion;
+use crate::iostore::container::header::EIoContainerHeaderVersion;
 use crate::iostore::object::edit::set_object_property;
 use crate::iostore::object::export::{read_export, write_export, Export};
 use crate::iostore::object::value::PropValue;
 use crate::iostore::package::builder::{read_payloads, write_package};
-use crate::iostore::ue_types::EIoStoreTocVersion;
-use crate::iostore::usmap::Usmap;
+use crate::iostore::package::ue_types::EIoStoreTocVersion;
+use crate::iostore::object::usmap::Usmap;
 use crate::iostore::IoStoreArchive;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -263,7 +263,7 @@ fn repointing_an_asset_reference_survives_a_rebuild() {
 #[test]
 #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn a_repointed_reference_survives_a_mod_container() {
-    use crate::iostore::writer::{write_mod_container_full, TagOverride};
+    use crate::iostore::container::writer::{write_mod_container_full, TagOverride};
 
     let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS to the game's Content/Paks");
     let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)

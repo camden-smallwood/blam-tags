@@ -18,9 +18,9 @@
 use std::path::PathBuf;
 
 use blam_tags::fields::{StringIdData, TagFieldData};
-use blam_tags::iostore::skeletal_mesh::{Influence, SkelBone, SkelSection, SkelVertex, SkeletalMesh};
-use blam_tags::iostore::static_mesh::{StaticMesh, StaticVertex};
-use blam_tags::iostore::unversioned::MeshTransform;
+use blam_tags::iostore::asset::skeletal_mesh::{Influence, SkelBone, SkelSection, SkelVertex, SkeletalMesh};
+use blam_tags::iostore::asset::static_mesh::{StaticMesh, StaticVertex};
+use blam_tags::iostore::object::unversioned::MeshTransform;
 use blam_tags::jms::{UeMeshPart, UeStaticPart, UeWorldPart};
 use blam_tags::math::{RealPoint3d, RealQuaternion};
 use blam_tags::render_model::RenderModel;

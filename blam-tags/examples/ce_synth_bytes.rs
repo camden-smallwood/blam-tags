@@ -24,10 +24,10 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use blam_tags::iostore::asset::tag_package::{build_bare_tag_package, empty_tag_export, group_to_class, is_bare_group};
-use blam_tags::iostore::container_header::{EIoContainerHeaderVersion, StoreEntry};
+use blam_tags::iostore::container::header::{EIoContainerHeaderVersion, StoreEntry};
 use blam_tags::iostore::object::usmap::Usmap;
-use blam_tags::iostore::ue_types::EIoStoreTocVersion;
-use blam_tags::iostore::zen::FZenPackageHeader;
+use blam_tags::iostore::package::ue_types::EIoStoreTocVersion;
+use blam_tags::iostore::package::zen::FZenPackageHeader;
 use blam_tags::iostore::IoStoreArchive;
 
 /// The install's `Meteorite/Content/Paks` folder, from `BLAM_TEST_CE_PAKS`.

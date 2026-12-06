@@ -29,9 +29,9 @@ use super::object::archive::PackageResolver;
 use super::object::reflect::{read_userdefined_struct_layout, read_ustruct_layout};
 use super::object::unversioned::ExportContext;
 use super::package::ue_types::{FPackageObjectIndex, FPackageObjectIndexType};
-use super::script_objects::ScriptObjects;
-use super::usmap::{Usmap, UsmapProperty};
-use super::zen::{FExportMapEntry, FZenPackageHeader};
+use super::package::script_objects::ScriptObjects;
+use super::object::usmap::{Usmap, UsmapProperty};
+use super::package::zen::{FExportMapEntry, FZenPackageHeader};
 
 /// Container and header versions Campaign Evolved ships: the ones
 /// [`compat`](super::compat) defines, under the names this module has always
@@ -120,7 +120,7 @@ fn note(skipped: &mut Vec<WorldDiagnostic>, path: &Path, message: String) {
 }
 
 /// Every `.pak` beneath `dir`. A folder below it that cannot be read is passed
-/// over, as [`crate::iostore::pak::PakSet::open_dir`] passes over a pak that
+/// over, as [`crate::iostore::container::pak::PakSet::open_dir`] passes over a pak that
 /// will not open.
 pub(crate) fn collect_paks(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     collect_by_extension(dir, "pak", out, &mut Vec::new())
@@ -892,7 +892,7 @@ impl PackageResolver for PkgResolver<'_> {
             let ex = self.header.export_map.get(package_index as usize - 1)?;
             return export_key(self.header, ex);
         }
-        let oi = *self.header.import_map.get(crate::iostore::imports::import_slot_of(package_index)?)?;
+        let oi = *self.header.import_map.get(crate::iostore::package::imports::import_slot_of(package_index)?)?;
         match oi.kind() {
             FPackageObjectIndexType::ScriptImport => Some(
                 self.world

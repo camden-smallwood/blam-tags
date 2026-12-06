@@ -6,7 +6,7 @@
 //! wrong only for shapes the shipped corpus lacks shows up here and nowhere
 //! else.
 use blam_tags::iostore::object::unversioned::{read_export, write_export};
-use blam_tags::iostore::usmap::Usmap;
+use blam_tags::iostore::object::usmap::Usmap;
 use libfuzzer_sys::fuzz_target;
 
 /// Built once: rebuilding the names per input was pure overhead.

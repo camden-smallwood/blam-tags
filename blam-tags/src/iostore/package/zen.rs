@@ -614,7 +614,7 @@ impl ZenScriptCellsStore {
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Hash)]
 pub struct FPackageIndex {
     /// Positive is an export-map index plus one, negative an import slot
-    /// (`crate::iostore::imports::import_package_index` /
+    /// (`crate::iostore::package::imports::import_package_index` /
     /// `import_slot_of` convert), zero is none.
     pub index: i32,
 }

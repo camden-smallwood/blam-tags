@@ -27,12 +27,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use common::ce::FIXTURES;
 
-use blam_tags::iostore::container_header::EIoContainerHeaderVersion;
+use blam_tags::iostore::container::header::EIoContainerHeaderVersion;
 use blam_tags::iostore::object::unversioned::read_export;
 use blam_tags::iostore::package::builder::read_payloads;
-use blam_tags::iostore::ue_types::EIoStoreTocVersion;
-use blam_tags::iostore::usmap::Usmap;
-use blam_tags::iostore::zen::FZenPackageHeader;
+use blam_tags::iostore::package::ue_types::EIoStoreTocVersion;
+use blam_tags::iostore::object::usmap::Usmap;
+use blam_tags::iostore::package::zen::FZenPackageHeader;
 
 /// No read of a package under a megabyte has any business asking for more
 /// than a gibibyte. One that does has trusted a count from the input, which

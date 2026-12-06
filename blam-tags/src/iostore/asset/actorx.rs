@@ -487,7 +487,7 @@ fn floats<W: Write>(writer: &mut W, values: &[f32]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::iostore::skeletal_mesh::{Influence, SkelSection};
+    use crate::iostore::asset::skeletal_mesh::{Influence, SkelSection};
 
     /// A face is written when every corner exists and no corner repeats.
     #[test]
@@ -562,7 +562,7 @@ mod tests {
         let static_mesh = StaticMesh {
             indices: vec![0, 1, 2],
             vertices: (0..3)
-                .map(|index| crate::iostore::static_mesh::StaticVertex {
+                .map(|index| crate::iostore::asset::static_mesh::StaticVertex {
                     position: [index as f32, 0.0, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [0.25, 0.75],
@@ -609,7 +609,7 @@ mod tests {
         let static_mesh = StaticMesh {
             indices: vec![0, 1, 7],
             vertices: (0..3)
-                .map(|index| crate::iostore::static_mesh::StaticVertex {
+                .map(|index| crate::iostore::asset::static_mesh::StaticVertex {
                     position: [index as f32, 0.0, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [0.0; 2],

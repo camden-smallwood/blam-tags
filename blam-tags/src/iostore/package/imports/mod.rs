@@ -414,8 +414,8 @@ mod tests {
     /// cooker stored, and a nested export's hash covers its outers' names.
     #[test]
     fn a_public_export_hash_is_of_the_package_relative_path() {
-        use crate::iostore::container_header::EIoContainerHeaderVersion;
-        use crate::iostore::ue_types::EIoStoreTocVersion;
+        use crate::iostore::container::header::EIoContainerHeaderVersion;
+        use crate::iostore::package::ue_types::EIoStoreTocVersion;
         let package = include_bytes!("../../../../tests/fixtures/ce/multi-export.uasset");
         let mut header = FZenPackageHeader::deserialize(
             &mut std::io::Cursor::new(&package[..]),
