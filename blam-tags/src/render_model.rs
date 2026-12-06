@@ -8,23 +8,22 @@
 //! names are snake_case.
 //!
 //! On top of the faithful tree, a **render-oriented derived layer**
-//! ([`RenderMesh`] + [`RenderVertex`] + [`RawWaterData`]) is provided
-//! via [`RenderModel::derive_render_meshes`] and the `extract_*` free
+//! ([`RenderMesh`] + [`RenderVertex`]) is provided via
+//! [`RenderModel::derive_render_meshes`] and the `extract_*` free
 //! functions. The derived layer does what a renderer actually needs and
 //! the raw schema tree does not: decompress vertex positions/texcoords
 //! through the per-mesh compression bounds, decode triangle strips to
-//! triangle lists (per-subpart when a part declares subparts), resolve
-//! the water append-pool sequential indexing, extract the PRT-ambient
-//! per-vertex transfer stream from `per_mesh_prt_data`, and surface the
-//! `has_vertex_color` / `has_prt_vertex_stream` / `has_lightmap_uvs`
-//! engine signals. The derived layer is also reusable on
+//! triangle lists (per-subpart when a part declares subparts), and
+//! resolve each part's transparent sort position. It carries only what a
+//! caller reads: water, PRT and the other per-mesh signals stay on the
+//! faithful tree. The derived layer is also reusable on
 //! `scenario_structure_bsp` (sbsp) and the per-BSP lightmap tag, since
 //! all three share the `s_render_geometry` schema.
 //!
 //! Targets H3 / Reach MCC tags where every render mesh stores its
 //! buffers inline under `render geometry/per mesh temporary[i]`.
 
-use crate::api::{TagBlock, TagStruct};
+use crate::api::TagStruct;
 use crate::fields::TagFieldData;
 use crate::file::TagFile;
 use crate::game::Game;
@@ -666,8 +665,7 @@ pub struct RawVertex {
 }
 
 /// `raw_water_block` — schema-faithful form (parallel index + append
-/// pools, unresolved). The renderer-facing resolved form is
-/// [`RawWaterData`].
+/// pools, unresolved).
 #[derive(Debug, Clone, Default)]
 pub struct RawWaterDataSchema {
     pub indices: Vec<u16>,
@@ -770,19 +768,6 @@ pub struct RenderMesh {
     /// For rigid meshes, the single bone all vertices bind to. `None` for
     /// skinned meshes whose vertices carry per-vertex weights.
     pub rigid_node_index: Option<i16>,
-    /// Resolved water data (`None` for non-water meshes).
-    pub water_data: Option<RawWaterData>,
-    /// `meshes[i].PRT vertex type` — author-declared PRT variant.
-    pub prt_vertex_type: Enum<PrtVertexType, i8>,
-    /// True iff `vertex_buffer_indices[3] != 0xFFFF` (runtime PRT vertex
-    /// buffer present).
-    pub has_prt_vertex_stream: bool,
-    /// Pre-baked PRT Ambient per-vertex transfer scalar (grayscale). One
-    /// `f32` per vertex; from `per_mesh_prt_data[i].mesh pca data`
-    /// (3 floats RGB per vertex, averaged). Empty when no PRT data.
-    pub prt_ambient_stream: Vec<f32>,
-    /// `mesh->flags & _mesh_has_vertex_color_bit`.
-    pub has_vertex_color: bool,
     /// `mesh->flags & _mesh_use_region_index_for_sorting_bit` (MeshFlags bit 1).
     /// When set, the engine sorts this transparent mesh by REGION INDEX
     /// (constant `global_origin3d` centroid + `region*0.1` offset) instead of
@@ -790,13 +775,11 @@ pub struct RenderMesh {
     /// a waterfall's liquid/sheet/mist) composited in a fixed, view-independent
     /// order. Engine `submit_object_mesh_parts @ 0x1806E1BF0` checks `& 2`.
     pub use_region_index_for_sorting: bool,
-    /// True iff at least one vertex's lightmap UV is non-zero.
-    pub has_lightmap_uvs: bool,
 }
 
 impl RenderMesh {
-    /// A mesh from a format with no subparts, water, PRT or mesh flags: every
-    /// derived field at its empty or false default.
+    /// A mesh from a format with no subparts or mesh flags: every derived
+    /// field at its empty or false default.
     pub fn new(
         vertices: Vec<RenderVertex>,
         indices: Vec<u32>,
@@ -809,52 +792,9 @@ impl RenderMesh {
             indices,
             parts,
             rigid_node_index,
-            water_data: None,
-            prt_vertex_type: Enum::default(),
-            has_prt_vertex_stream: false,
-            prt_ambient_stream: Vec::new(),
-            has_vertex_color: false,
             use_region_index_for_sorting: false,
-            has_lightmap_uvs: false,
         }
     }
-}
-
-/// Per-mesh water-surface data, resolved at parse time. Each triangle's
-/// 3 control points carry `(regular_idx, water_idx)` pairs already
-/// de-referenced through `raw_indices` / `raw_water_indices`.
-#[derive(Debug, Clone, Default)]
-pub struct RawWaterData {
-    /// One entry per source water triangle, ordered by source part.
-    pub triangles: Vec<RawWaterTriangle>,
-    /// `raw water vertices` append pool — `RawWaterControlPoint::water_idx`
-    /// indexes into this.
-    pub vertices: Vec<RawWaterAppend>,
-    /// Per-part triangle ranges within [`Self::triangles`].
-    pub parts: Vec<RawWaterPart>,
-}
-
-/// One water-flagged part's triangle range within [`RawWaterData::triangles`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RawWaterPart {
-    /// Index into [`RenderMesh::parts`] — gives the rmw material.
-    pub mesh_part_index: u16,
-    pub triangle_start: u32,
-    pub triangle_count: u32,
-}
-
-/// One source water triangle — 3 control points pulling from two pools.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RawWaterTriangle {
-    pub control_points: [RawWaterControlPoint; 3],
-}
-
-/// One control point in a water triangle. `regular_idx` indexes
-/// [`RenderMesh::vertices`]; `water_idx` indexes [`RawWaterData::vertices`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RawWaterControlPoint {
-    pub regular_idx: u16,
-    pub water_idx: u16,
 }
 
 /// Decompressed render vertex. UV is **unflipped**.
@@ -893,13 +833,10 @@ pub struct RenderMeshPart {
     /// `e_geometry_part_type` — drives per-part render-pass routing /
     /// the `part_is_renderable` gate. See [`GeometryPartType`].
     pub part_type: GeometryPartType,
-    /// `part_block.transparent sorting index` — index into the geometry's
-    /// `part sorting position` block. `-1` when the part has no authored
-    /// sort position (opaque parts, or transparent parts the tool didn't
-    /// emit one for). Drives the engine's back-to-front transparent sort.
-    pub transparent_sorting_index: i16,
-    /// Resolved [`SortingPosition`] for this part (`None` when
-    /// `transparent_sorting_index < 0` or out of range). The engine feeds
+    /// The [`SortingPosition`] the part's `transparent sorting index` names
+    /// in the geometry's `part sorting position` block (`None` when the
+    /// index is NONE or out of range: opaque parts, or transparent parts the
+    /// tool emitted no position for). The engine feeds
     /// `position` (centroid) + `plane` to `c_transparency_renderer::add_element`
     /// as the transparent sort key. Carried here so the render-ready
     /// [`RenderMesh`] is self-contained — no second walk of the raw
@@ -1205,7 +1142,6 @@ impl RenderModel {
                         index_start,
                         index_count,
                         part_type: GeometryPartType::OpaqueNonShadowing,
-                        transparent_sorting_index: -1,
                         sort_position: None,
                     }
                 })
@@ -1733,7 +1669,6 @@ fn read_h2_section(section: &TagStruct<'_>) -> RenderMesh {
                     index_start,
                     index_count: indices.len() as u32 - index_start,
                     part_type,
-                    transparent_sorting_index: -1,
                     sort_position: None,
                 });
             }
@@ -2144,7 +2079,6 @@ fn read_gbxmodel_geometry(geo: &TagStruct<'_>, uv_scale: [f32; 2], local_nodes: 
                 index_start,
                 index_count: indices.len() as u32 - index_start,
                 part_type: GeometryPartType::OpaqueNonShadowing,
-                transparent_sorting_index: -1,
                 sort_position: Some(gbxmodel_part_sort_position(&part)),
             });
         }
@@ -2775,9 +2709,6 @@ where
         .and_then(|f| f.as_block())
         .ok_or_else(|| RenderModelError::MissingPath(meshes_path.clone()))?;
 
-    let prt_path = format!("{path_prefix}/per_mesh_prt_data");
-    let prt_data_block = root.field_path(&prt_path).and_then(|f| f.as_block());
-
     // Geometry-level transparent sort positions (one `SortingPosition` per
     // entry). Each transparent part references one by `transparent sorting
     // index`. Read once here so the per-part loop can resolve + attach it to
@@ -2823,21 +2754,7 @@ where
 
         let rigid_node_index = mesh_rigid_node(&mesh);
 
-        let prt_vertex_type = mesh.enum_or_default("PRT vertex type");
-        let has_prt_vertex_stream = mesh
-            .field("vertex buffer indices")
-            .and_then(|f| f.as_array())
-            .and_then(|arr| arr.element(3))
-            .and_then(|e| e.fields().next())
-            .and_then(|f| f.value())
-            .map(|v| match v {
-                TagFieldData::ShortInteger(s) => (s as u16) != 0xFFFF,
-                _ => false,
-            })
-            .unwrap_or(false);
-
         let mesh_flags: Flags<MeshFlags, u32> = mesh.flags_named("mesh flags").unwrap_or_default();
-        let has_vertex_color = mesh_flags.contains(MeshFlags::MeshHasVertexColor);
         let use_region_index_for_sorting =
             mesh_flags.contains(MeshFlags::UseRegionIndexForSorting);
 
@@ -2847,13 +2764,7 @@ where
             indices: Vec::new(),
             parts: Vec::new(),
             rigid_node_index,
-            water_data: None,
-            prt_vertex_type,
-            has_prt_vertex_stream,
-            prt_ambient_stream: Vec::new(),
-            has_vertex_color,
             use_region_index_for_sorting,
-            has_lightmap_uvs: false,
         };
         let Some(pmt) = pmt_block.element(mi) else {
             out.push(empty_mesh());
@@ -2904,9 +2815,6 @@ where
         // summary and decodes WRONG for multi-subpart parts. Fall back to
         // the part's own range when subparts are absent.
         let subparts_block = mesh.field("subparts").and_then(|f| f.as_block());
-        // Read before the list branch below moves the raw buffer into
-        // `indices`, so it is not copied just to be read here.
-        let water_data = read_raw_water_data(&mesh, &pmt, &raw_index_list, &parts_block);
 
         let mut indices: Vec<u32> = Vec::new();
         let mut parts: Vec<RenderMeshPart> = Vec::with_capacity(parts_block.len());
@@ -2965,10 +2873,7 @@ where
                 let sort_position = if transparent_sorting_index >= 0 {
                     sort_positions.get(transparent_sorting_index as usize).copied()
                 } else { None };
-                parts.push(RenderMeshPart {
-                    material_index, index_start, index_count, part_type,
-                    transparent_sorting_index, sort_position,
-                });
+                parts.push(RenderMeshPart { material_index, index_start, index_count, part_type, sort_position });
             }
         } else {
             // Triangle-strip (object render_model) meshes: de-strip per subpart
@@ -3024,33 +2929,10 @@ where
                     index_start: part_index_start,
                     index_count: part_index_count,
                     part_type,
-                    transparent_sorting_index,
                     sort_position,
                 });
             }
         }
-
-        // PRT Ambient bake: `per_mesh_prt_data[mi].mesh pca data` = 3
-        // little-endian floats RGB per vertex, averaged to grayscale.
-        let prt_ambient_stream: Vec<f32> = prt_data_block
-            .as_ref()
-            .and_then(|blk| blk.element(mi))
-            .and_then(|e| e.field("mesh pca data").and_then(|f| f.as_data()))
-            .filter(|bytes| !bytes.is_empty() && bytes.len() == 12 * vertices.len())
-            .and_then(|bytes| {
-                let mut rgb = crate::io::slice::Cursor::new(bytes, 0, crate::io::Endian::Le);
-                (0..vertices.len())
-                    .map(|_| {
-                        let (r, g, b) = (rgb.f32().ok()?, rgb.f32().ok()?, rgb.f32().ok()?);
-                        Some((r + g + b) * (1.0 / 3.0))
-                    })
-                    .collect::<Option<Vec<f32>>>()
-            })
-            .unwrap_or_default();
-
-        let has_lightmap_uvs = vertices
-            .iter()
-            .any(|v| v.lightmap_texcoord.x != 0.0 || v.lightmap_texcoord.y != 0.0);
 
         out.push(RenderMesh {
             subparts,
@@ -3058,13 +2940,7 @@ where
             indices,
             parts,
             rigid_node_index,
-            water_data,
-            prt_vertex_type,
-            has_prt_vertex_stream,
-            prt_ambient_stream,
-            has_vertex_color,
             use_region_index_for_sorting,
-            has_lightmap_uvs,
         });
     }
     Ok(out)
@@ -3154,111 +3030,6 @@ pub fn extract_per_instance_lightmap_uvs(root: &TagStruct<'_>) -> Vec<PerInstanc
         out.push(PerInstanceLightmapUvs { block_index: i, uvs });
     }
     out
-}
-
-/// Whether a water part's `count` indices fit both buffers from their bases.
-/// The count is a whole number of triangles; the sums are checked so a huge
-/// count cannot wrap past the length tests.
-fn water_part_in_range(
-    regular_base: usize,
-    water_base: usize,
-    count: usize,
-    regular_len: usize,
-    water_len: usize,
-) -> bool {
-    count != 0
-        && count.is_multiple_of(3)
-        && water_base.checked_add(count).is_some_and(|end| end <= water_len)
-        && regular_base.checked_add(count).is_some_and(|end| end <= regular_len)
-}
-
-/// Walk water-flagged parts and produce already-resolved per-triangle
-/// `(regular_idx, water_idx)` control-point pairs. Mirrors the cache-build
-/// walk in `?create_mesh_water_vertex_buffer @ 0x82e094e8`.
-fn read_raw_water_data(
-    mesh: &TagStruct<'_>,
-    pmt: &TagStruct<'_>,
-    raw_index_list: &[u32],
-    parts_block: &TagBlock<'_>,
-) -> Option<RawWaterData> {
-    let block = pmt.field("raw water data").and_then(|f| f.as_block())?;
-    if block.is_empty() {
-        return None;
-    }
-    let elem = block.element(0)?;
-    let water_indices_block = elem.field("raw water indices").and_then(|f| f.as_block())?;
-    let vertices_block = elem.field("raw water vertices").and_then(|f| f.as_block())?;
-    if water_indices_block.is_empty() && vertices_block.is_empty() {
-        return None;
-    }
-
-    let mut raw_water_indices: Vec<u16> = Vec::with_capacity(water_indices_block.len());
-    for k in 0..water_indices_block.len() {
-        let Some(e) = water_indices_block.element(k) else { continue };
-        raw_water_indices.push(e.read_int_any("word").unwrap_or(0) as u16);
-    }
-
-    let mut vertices: Vec<RawWaterAppend> = Vec::with_capacity(vertices_block.len());
-    for k in 0..vertices_block.len() {
-        let Some(e) = vertices_block.element(k) else { continue };
-        vertices.push(RawWaterAppend {
-            local_info: e.read_point3d("local info"),
-            water_velocity: e.read_point3d("water velocity"),
-            base_texcoord: e.read_point3d("base texcoord"),
-        });
-    }
-
-    let water_starts_block = mesh.field("water indices start").and_then(|f| f.as_block())?;
-    let mut water_indices_start: Vec<u16> = Vec::with_capacity(water_starts_block.len());
-    for k in 0..water_starts_block.len() {
-        let Some(e) = water_starts_block.element(k) else { continue };
-        water_indices_start.push(e.read_int_any("word").unwrap_or(0) as u16);
-    }
-    if water_indices_start.is_empty() {
-        return None;
-    }
-
-    let mut triangles: Vec<RawWaterTriangle> = Vec::new();
-    let mut parts: Vec<RawWaterPart> = Vec::new();
-    for p in 0..parts_block.len() {
-        let Some(part) = parts_block.element(p) else { continue };
-        let part_flags: Flags<PartFlags, u32> = part.flags_named("part flags").unwrap_or_default();
-        if !part_flags.contains(PartFlags::IsWaterSurface) {
-            continue;
-        }
-        let regular_base = crate::geometry::index_start(part.read_int_any("index start").unwrap_or(0));
-        let count = crate::geometry::index_count(part.read_int_any("index count").unwrap_or(0));
-        let Some(&water_base) = water_indices_start.get(p) else { continue };
-        if !water_part_in_range(regular_base, water_base as usize, count, raw_index_list.len(), raw_water_indices.len()) {
-            continue;
-        }
-        let water_base = water_base as usize;
-        let triangles_in_part = count / 3;
-        let triangle_start = triangles.len() as u32;
-        for tri in 0..triangles_in_part {
-            let mut control_points = [RawWaterControlPoint::default(); 3];
-            for (j, point) in control_points.iter_mut().enumerate() {
-                let off = tri * 3 + j;
-                *point = RawWaterControlPoint {
-                    // Water meshes are 16-bit; a widened restart narrows back.
-                    regular_idx: raw_index_list[regular_base + off] as u16,
-                    water_idx: raw_water_indices[water_base + off],
-                };
-            }
-            triangles.push(RawWaterTriangle { control_points });
-        }
-        parts.push(RawWaterPart {
-            mesh_part_index: p as u16,
-            triangle_start,
-            triangle_count: triangles_in_part as u32,
-        });
-    }
-
-    if triangles.is_empty() && vertices.is_empty() {
-        return None;
-    }
-
-    Some(RawWaterData { triangles, vertices, parts })
 }
 
 fn decode_render_vertex(
@@ -3529,20 +3300,6 @@ mod tests {
         assert_eq!(mesh_rigid_node(&meshes.element(0).unwrap()), Some(200));
         assert_eq!(mesh_rigid_node(&meshes.element(1).unwrap()), None);
     }
-
-    /// A water part whose count would run past either buffer, or whose sum
-    /// would wrap, is skipped rather than indexed.
-    #[test]
-    fn a_water_part_running_past_its_buffers_is_skipped() {
-        assert!(water_part_in_range(0, 0, 6, 6, 6));
-        assert!(!water_part_in_range(3, 0, 6, 6, 6));
-        assert!(!water_part_in_range(0, 3, 6, 6, 6));
-        assert!(!water_part_in_range(0, 0, usize::MAX - 2, 6, 6));
-        assert!(!water_part_in_range(usize::MAX, 0, 3, 6, 6));
-        assert!(!water_part_in_range(0, 0, 4, 6, 6));
-        assert!(!water_part_in_range(0, 0, 0, 6, 6));
-    }
-
 
     fn node(tx: RealPoint3d, rot: RealQuaternion) -> Node {
         Node {
