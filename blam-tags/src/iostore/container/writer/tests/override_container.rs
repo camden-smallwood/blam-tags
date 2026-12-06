@@ -23,8 +23,7 @@ fn override_container_roundtrip() {
     let flip = bytes.len() - 1;
     bytes[flip] ^= 0xff;
 
-    let dir = std::env::temp_dir();
-    let utoc = dir.join("blamtags_override_test-WinGDK_P.utoc");
+    let utoc = TempContainer::new("override_test", "-WinGDK_P.utoc");
     let mut w = OverrideContainerWriter::new();
     w.add_chunk(id, bytes.clone());
     w.write(&utoc).expect("write override");
@@ -34,9 +33,6 @@ fn override_container_roundtrip() {
     assert_eq!(over.chunk_id(0).unwrap(), id, "chunk id preserved");
     let got = over.read_chunk(0).expect("read override chunk");
     assert_eq!(got, bytes, "override bytes round-trip");
-
-    let _ = std::fs::remove_file(&utoc);
-    let _ = std::fs::remove_file(utoc.with_extension("ucas"));
 }
 
 
@@ -54,10 +50,7 @@ fn a_released_partition_can_be_replaced_and_mapped_again() {
     id_bytes[11] = CHUNK_TYPE_BULK_DATA;
     let id = FIoChunkId(id_bytes);
 
-    let utoc = std::env::temp_dir().join(format!(
-        "blamtags_release_test-{}_P.utoc",
-        std::process::id()
-    ));
+    let utoc = TempContainer::new("release_test", "_P.utoc");
     let write_with = |payload: &[u8]| {
         let mut writer = OverrideContainerWriter::new();
         writer.add_chunk(id, payload.to_vec());
@@ -92,10 +85,6 @@ fn a_released_partition_can_be_replaced_and_mapped_again() {
     // Idempotent: a caller that cannot tell whether it released may say so
     // twice.
     archive.remap_partition().expect("remap is idempotent");
-
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
 }
 
 /// The clean-room empty pak stub matches the shipped 339-byte layout: right
@@ -145,7 +134,7 @@ fn empty_pak_stub_structure() {
 /// `.utoc`/`.ucas`, and the stub is the valid empty pak. No game files.
 #[test]
 fn write_emits_pak_stub_sibling() {
-    let utoc = std::env::temp_dir().join("blamtags_pakstub-WinGDK_P.utoc");
+    let utoc = TempContainer::new("pakstub", "-WinGDK_P.utoc");
     let mut w = OverrideContainerWriter::new();
     w.add_chunk(
         make_chunk_id(0x1234_5678, 0, CHUNK_TYPE_BULK_DATA),
@@ -158,10 +147,6 @@ fn write_emits_pak_stub_sibling() {
     }
     let pak = std::fs::read(utoc.with_extension("pak")).expect("read pak");
     assert_eq!(pak, empty_pak_stub(), "sibling is the empty stub");
-
-    for ext in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(ext));
-    }
 }
 
 #[test]
@@ -199,14 +184,8 @@ fn combined_mod_carries_tag_and_ordinary_package_overrides() {
     let mut new_tag = old_tag.clone();
     new_tag[old_tag_len / 2] ^= 0xff;
 
-    let base_utoc = std::env::temp_dir().join(format!(
-        "blamtags_combined_base_{}.utoc",
-        std::process::id()
-    ));
-    let out_utoc = std::env::temp_dir().join(format!(
-        "blamtags_combined_output_{}_P.utoc",
-        std::process::id()
-    ));
+    let base_utoc = TempContainer::new("combined_base", ".utoc");
+    let out_utoc = TempContainer::new("combined_output", "_P.utoc");
     let mut base_writer = OverrideContainerWriter::new();
     base_writer.add_package(
         make_chunk_id(tag_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
@@ -287,12 +266,6 @@ fn combined_mod_carries_tag_and_ordinary_package_overrides() {
         .expect("combined package chunk");
     assert_eq!(output.read_chunk(tag_chunk).unwrap(), new_tag);
     assert_eq!(output.read_chunk(package_chunk).unwrap(), ordinary_package);
-
-    for path in [&base_utoc, &out_utoc] {
-        for extension in ["utoc", "ucas", "pak"] {
-            let _ = std::fs::remove_file(path.with_extension(extension));
-        }
-    }
 }
 
 /// Patch `.uasset` SerialSize to a new length, confirm it changed, patch
@@ -417,7 +390,7 @@ fn size_changing_override_roundtrip() {
             .unwrap_or_else(|e| panic!("{tag_name}: patch failed: {e}"));
 
         // Write override with BOTH chunks.
-        let utoc = std::env::temp_dir().join("blamtags_sizechange-WinGDK_P.utoc");
+        let utoc = TempContainer::new("sizechange", "-WinGDK_P.utoc");
         let mut w = OverrideContainerWriter::new();
         w.add_chunk(ua_id, ua.clone());
         w.add_chunk(ub_id, new_ubulk.clone());
@@ -448,8 +421,6 @@ fn size_changing_override_roundtrip() {
             new_ubulk.len(),
             new_ubulk.len() as i64 - old_ubulk.len() as i64
         );
-        let _ = std::fs::remove_file(&utoc);
-        let _ = std::fs::remove_file(utoc.with_extension("ucas"));
         return; // one success is enough
     }
     panic!("no tag with a root block found to test");
@@ -496,7 +467,7 @@ fn native_create_tag_container() {
     let tag_bytes = base.read(&ub).unwrap();
 
     let new_pkg = "/Game/Tags/Default/mynewbiped-biped";
-    let utoc = std::env::temp_dir().join("blamtags_native_create-WinGDK_P.utoc");
+    let utoc = TempContainer::new("native_create", "-WinGDK_P.utoc");
     write_new_tag_container(
         &template,
         &tag_bytes,
@@ -524,9 +495,6 @@ fn native_create_tag_container() {
     );
     // The generated .ubulk still parses as a Reach tag.
     TagFile::read_from_bytes(&c.read_chunk(1).unwrap()).expect("ubulk is a tag");
-
-    let _ = std::fs::remove_file(&utoc);
-    let _ = std::fs::remove_file(utoc.with_extension("ucas"));
 }
 
 /// The one-call `write_tag_override` helper: a size-changing edit produces a
@@ -561,7 +529,7 @@ fn write_tag_override_helper_works() {
     }
     let new = tag.write_to_bytes().unwrap();
 
-    let utoc = std::env::temp_dir().join("blamtags_helper-WinGDK_P.utoc");
+    let utoc = TempContainer::new("helper", "-WinGDK_P.utoc");
     write_tag_override(&base, &ub_path, &new, &utoc).expect("write override");
 
     let over = IoStoreArchive::open(&utoc).unwrap();
@@ -572,7 +540,4 @@ fn write_tag_override_helper_works() {
         base.chunk_id_for(&ub_path).unwrap()
     );
     assert_eq!(over.read_chunk(1).unwrap(), new);
-
-    let _ = std::fs::remove_file(&utoc);
-    let _ = std::fs::remove_file(utoc.with_extension("ucas"));
 }

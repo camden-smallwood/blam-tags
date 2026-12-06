@@ -1,5 +1,6 @@
 use super::*;
 use crate::iostore::{IoStoreArchive, IoStoreError};
+use crate::iostore::test_support::TempContainer;
 use crate::iostore::container::header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry};
 use crate::iostore::package::ue_types::FPackageId;
 use crate::iostore::Entry;
@@ -36,6 +37,21 @@ use crate::iostore::container::toc::{
 use super::toc::{
     ExistingTocReplacement, NewTocChunk, RETIRED_CHUNK_TYPE, plan_toc_append, retire_chunk_id,
 };
+
+/// The message of the `IoStoreError::Package` refusal `result` holds; panics
+/// naming what came back instead, so a refusal test says which refusal it
+/// expects rather than taking any error.
+#[track_caller]
+fn refusal_message(result: crate::iostore::Result<()>) -> &'static str {
+    match result {
+        Err(IoStoreError::Package(message)) => message,
+        other => panic!("expected a package refusal, got {other:?}"),
+    }
+}
+
+/// The refusal an in-place edit gives a handle opened before the `.utoc` was
+/// rewritten under it.
+const STALE_HANDLE: &str = "archive handle is stale or targets another container";
 
 /// Parse a test container's `.utoc` the way the in-place editors do.
 fn parse_toc(bytes: &[u8]) -> crate::iostore::Result<Toc> {
@@ -94,7 +110,7 @@ fn duplicate_fixture(
     with_header: bool,
     indexed: bool,
 ) -> (
-    std::path::PathBuf,
+    TempContainer,
     Vec<u8>,
     FZenPackageHeader,
     String,
@@ -120,11 +136,7 @@ fn duplicate_fixture(
             .expect("source store");
     let source_id = FPackageId::from_name(&source_header.package_name());
     let old_bulk = vec![0x31; 73];
-    let utoc = std::env::temp_dir().join(format!(
-        "blamtags_duplicate_{name}_{}_{}.utoc",
-        std::process::id(),
-        source_id.0
-    ));
+    let utoc = TempContainer::new(&format!("duplicate_{name}"), &format!("_{}.utoc", source_id.0));
     let mut writer = OverrideContainerWriter::new();
     if with_header {
         writer.add_package(
@@ -178,12 +190,6 @@ fn duplicate_fixture(
     )
 }
 
-fn remove_duplicate_fixture(utoc: &std::path::Path) {
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
-}
-
 const DELETE_FIXTURE_PACKAGE: &str = "/Game/Tags/Fixture/clone-leading-empty";
 const DELETE_FIXTURE_UASSET: &str = "Meteorite/Content/Tags/Fixture/clone-leading-empty.uasset";
 const DELETE_FIXTURE_UBULK: &str = "Meteorite/Content/Tags/Fixture/clone-leading-empty.ubulk";
@@ -195,7 +201,7 @@ fn fixture_with_one_duplicate(
     name: &str,
     with_header: bool,
     indexed: bool,
-) -> (std::path::PathBuf, Vec<u8>, Vec<u8>, String, String) {
+) -> (TempContainer, Vec<u8>, Vec<u8>, String, String) {
     let (utoc, source_uasset, _source_header, old_uasset_path, old_ubulk_path, _old_bulk) =
         duplicate_fixture(name, with_header, indexed);
     let before_duplicate = std::fs::read(&utoc).expect("pre-duplicate TOC");
@@ -246,10 +252,7 @@ fn a_bulk_chunk_built_with_a_nonzero_index_is_the_one_read_bulk_for_finds() {
     // UE stores the index in network order.
     assert_eq!(&bulk_id.0[8..10], &[0, 3]);
 
-    let utoc = std::env::temp_dir().join(format!(
-        "blamtags_bulk_index_test-{}_P.utoc",
-        std::process::id()
-    ));
+    let utoc = TempContainer::new("bulk_index_test", "_P.utoc");
     let mut writer = OverrideContainerWriter::new();
     writer.add_chunk(
         make_chunk_id(package_id, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
@@ -263,8 +266,5 @@ fn a_bulk_chunk_built_with_a_nonzero_index_is_the_one_read_bulk_for_finds() {
         .expect("package chunk");
     let bulk = archive.read_bulk_for(package, 3);
     drop(archive);
-    for extension in ["utoc", "ucas"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
     assert_eq!(bulk.expect("bulk chunk"), vec![7; 64]);
 }

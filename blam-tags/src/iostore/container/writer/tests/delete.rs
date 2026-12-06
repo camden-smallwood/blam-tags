@@ -54,7 +54,6 @@ fn delete_tag_retires_the_duplicate_and_leaves_the_originals_readable() {
     )
     .expect("parse saved header");
     assert!(!header.contains_package(package_id));
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -107,7 +106,6 @@ fn delete_tag_keeps_every_surviving_chunk_on_its_own_index() {
         duplicated.block_slots(),
         "existing compression blocks are preserved"
     );
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -153,7 +151,6 @@ fn delete_tag_works_on_an_indexless_headerless_overlay() {
             .is_some(),
         "the synthesized container header is never removed"
     );
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -206,7 +203,6 @@ fn a_deleted_package_path_can_be_duplicated_again() {
     .expect("a third generation after two identical retirements");
     let reopened = IoStoreArchive::open(&utoc).expect("reopen after the third create");
     assert_eq!(reopened.read(DELETE_FIXTURE_UBULK).unwrap(), vec![0x44; 32]);
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -250,7 +246,10 @@ fn delete_tag_refuses_shipped_chunks_and_unknown_packages() {
         expected_uasset_path: None,
         expected_ubulk_path: None,
     };
-    assert!(delete_tag_in_place_with(&archive, &utoc, &absent).is_err());
+    assert_eq!(
+        refusal_message(delete_tag_in_place_with(&archive, &utoc, &absent)),
+        "the package to delete is not in this container"
+    );
 
     // The right package under the wrong path.
     let wrong_path = InPlaceTagDeletion {
@@ -259,7 +258,10 @@ fn delete_tag_refuses_shipped_chunks_and_unknown_packages() {
         expected_uasset_path: Some("Meteorite/Content/Tags/Fixture/elsewhere.uasset"),
         expected_ubulk_path: None,
     };
-    assert!(delete_tag_in_place_with(&archive, &utoc, &wrong_path).is_err());
+    assert_eq!(
+        refusal_message(delete_tag_in_place_with(&archive, &utoc, &wrong_path)),
+        "the package to delete is at a different path"
+    );
 
     assert_eq!(
         std::fs::read(&utoc).expect("TOC after refusals"),
@@ -271,7 +273,6 @@ fn delete_tag_refuses_shipped_chunks_and_unknown_packages() {
         ucas_len,
         "a refused delete does not touch the UCAS"
     );
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -313,6 +314,5 @@ fn delete_tag_rolls_back_utoc_after_each_injected_failure_point() {
         );
         let reopened = IoStoreArchive::open(&utoc).expect("reopen after rollback");
         assert!(reopened.contains(DELETE_FIXTURE_UBULK), "{failure:?}");
-        remove_duplicate_fixture(&utoc);
     }
 }

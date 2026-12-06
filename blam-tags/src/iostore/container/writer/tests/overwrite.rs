@@ -18,10 +18,7 @@ fn package_overwrite_updates_chunk_and_store_entry() {
     let (_, original_store) =
         write_package(&header, &payloads, HV).expect("rebuild original package");
     let package_id = FPackageId::from_name(&header.package_name());
-    let utoc = std::env::temp_dir().join(format!(
-        "blamtags_package_inplace_{}.utoc",
-        std::process::id()
-    ));
+    let utoc = TempContainer::new("package_inplace", ".utoc");
     let mut writer = OverrideContainerWriter::new();
     writer.add_package(
         make_chunk_id(package_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
@@ -83,10 +80,6 @@ fn package_overwrite_updates_chunk_and_store_entry() {
         installed_store_entry(&edited_store, Some(saved))
             .as_stored(container_header.version)
     );
-
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
 }
 
 /// A rebuilt package's store entry keeps the shader map hashes its base
@@ -111,9 +104,8 @@ fn a_saved_package_keeps_its_shader_map_hashes() {
     let (_, mut base_store) = write_package(&header, &payloads, HV).expect("rebuild");
     base_store.shader_map_hashes = vec![FSHAHash::default(); 3];
     let package_id = FPackageId::from_name(&header.package_name());
-    let dir = std::env::temp_dir();
-    let base_utoc = dir.join(format!("blamtags_shadermaps_base_{}.utoc", std::process::id()));
-    let mod_utoc = dir.join(format!("blamtags_shadermaps_mod_{}.utoc", std::process::id()));
+    let base_utoc = TempContainer::new("shadermaps_base", ".utoc");
+    let mod_utoc = TempContainer::new("shadermaps_mod", ".utoc");
     let mut writer = OverrideContainerWriter::new();
     writer.add_package(
         make_chunk_id(package_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
@@ -158,19 +150,13 @@ fn a_saved_package_keeps_its_shader_map_hashes() {
         .expect("overwrite in place");
     drop(archive);
     assert_eq!(hashes_in(&base_utoc), 3, "the in-place entry lost its shader maps");
-
-    for utoc in [base_utoc, mod_utoc] {
-        for extension in ["utoc", "ucas", "pak"] {
-            let _ = std::fs::remove_file(utoc.with_extension(extension));
-        }
-    }
 }
 
 /// In-place chunk overwrite: append + repoint, other chunks untouched.
 #[test]
 fn overwrite_chunk_in_place_roundtrips() {
     use crate::iostore::IoStoreArchive;
-    let utoc = std::env::temp_dir().join("blamtags_inplace_test.utoc");
+    let utoc = TempContainer::new("inplace_test", ".utoc");
     let id0 = make_chunk_id(0x1111, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA);
     let id1 = make_chunk_id(0x1111, 0, CHUNK_TYPE_BULK_DATA);
     let mut w = OverrideContainerWriter::new();
@@ -192,9 +178,6 @@ fn overwrite_chunk_in_place_roundtrips() {
         "chunk 0 untouched"
     );
     assert_eq!(a.read_chunk(1).unwrap(), new_bytes, "chunk 1 overwritten");
-
-    let _ = std::fs::remove_file(&utoc);
-    let _ = std::fs::remove_file(utoc.with_extension("ucas"));
 }
 
 /// An overwrite resolved against a handle on an older copy of the TOC is
@@ -218,19 +201,13 @@ fn an_overwrite_through_a_stale_handle_is_refused_and_writes_nothing() {
     let fresh = IoStoreArchive::open(&utoc).unwrap();
     overwrite_chunks_with_handle(&fresh, &utoc, &[(two_chunk_bulk(), vec![0xCC; 8])]).expect("a fresh handle writes");
     drop((archive, fresh));
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
 }
 
 /// Write a two-chunk override container and hand back its `.utoc` path. Each
 /// caller gets its own file name so a test can corrupt one without touching
 /// another's.
-fn two_chunk_container(label: &str) -> std::path::PathBuf {
-    let utoc = std::env::temp_dir().join(format!(
-        "blamtags_inplace_{label}-{}.utoc",
-        std::process::id()
-    ));
+fn two_chunk_container(label: &str) -> TempContainer {
+    let utoc = TempContainer::new(&format!("inplace_{label}"), ".utoc");
     let id0 = two_chunk_package();
     let id1 = two_chunk_bulk();
     let mut w = OverrideContainerWriter::new();
@@ -275,9 +252,6 @@ fn an_overwrite_follows_its_chunk_id_when_the_chunk_moves_on_disk() {
     assert_eq!(reopened.read_chunk(0).unwrap(), vec![0xCC; 8], "the moved chunk was not rewritten");
     assert_eq!(reopened.read_chunk(1).unwrap(), vec![0xAA; 100], "the chunk now at the old index was overwritten");
     drop(reopened);
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
 }
 
 /// An id the container no longer holds (or never did) is refused before
@@ -294,9 +268,6 @@ fn an_overwrite_of_a_chunk_the_container_does_not_hold_is_refused_and_writes_not
     assert!(matches!(refused, Err(IoStoreError::Package(message)) if message.contains("not in the container")));
     assert_eq!(std::fs::read(&utoc).unwrap(), toc_before);
     assert_eq!(std::fs::metadata(utoc.with_extension("ucas")).unwrap().len(), ucas_before);
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
 }
 
 /// Lay one field of a written TOC's header wrong and say what the edit makes
@@ -322,23 +293,34 @@ fn corrupt_toc_header(utoc: &std::path::Path, offset: usize, value: u32) {
 /// this replaces could not be trusted to slice it.
 #[test]
 fn an_in_place_overwrite_refuses_a_toc_whose_sections_do_not_fit_inside_it() {
-    for (what, offset, value) in [
-        ("the chunk count", 24usize, u32::MAX),
-        ("the compressed-block count", 28, u32::MAX),
-        ("the compressed-block entry size", 32, 8),
-        ("the directory index size", 48, 1 << 28),
-        ("the partition count", 52, 2),
-        ("the perfect-hash seed count", 84, 1 << 24),
-        ("the overflow-list count", 96, 1 << 24),
+    for (what, offset, value, refusal) in [
+        ("the chunk count", 24usize, u32::MAX, IoStoreError::Truncated("chunk ids")),
+        ("the compressed-block count", 28, u32::MAX, IoStoreError::Truncated("compression blocks")),
+        (
+            "the compressed-block entry size",
+            32,
+            8,
+            IoStoreError::Truncated("unsupported compressed-block entry size"),
+        ),
+        ("the directory index size", 48, 1 << 28, IoStoreError::Truncated("directory index")),
+        ("the partition count", 52, 2, IoStoreError::MultiPartition(2)),
+        ("the perfect-hash seed count", 84, 1 << 24, IoStoreError::Truncated("perfect-hash seeds")),
+        (
+            "the overflow-list count",
+            96,
+            1 << 24,
+            IoStoreError::Truncated("chunks without perfect hash"),
+        ),
     ] {
         let utoc = two_chunk_container("lie");
         corrupt_toc_header(&utoc, offset, value);
 
         let outcome = overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 8])]);
 
-        assert!(outcome.is_err(), "{what} at {offset} = {value} was accepted");
-        let _ = std::fs::remove_file(&utoc);
-        let _ = std::fs::remove_file(utoc.with_extension("ucas"));
+        let Err(error) = outcome else {
+            panic!("{what} at {offset} = {value} was accepted");
+        };
+        assert_eq!(error.to_string(), refusal.to_string(), "{what}");
     }
 }
 
@@ -352,10 +334,10 @@ fn an_in_place_overwrite_refuses_a_zero_compression_block_size() {
     let utoc = two_chunk_container("zero-block");
     corrupt_toc_header(&utoc, 44, 0);
 
-    assert!(overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 8])]).is_err());
-
-    let _ = std::fs::remove_file(&utoc);
-    let _ = std::fs::remove_file(utoc.with_extension("ucas"));
+    assert!(matches!(
+        overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 8])]),
+        Err(IoStoreError::Truncated("unsupported compression block size"))
+    ));
 }
 
 /// A signed TOC keeps its hash table and two signatures between the method
@@ -371,14 +353,18 @@ fn an_in_place_overwrite_refuses_a_zero_compression_block_size() {
 /// into a container that would no longer open.
 #[test]
 fn an_in_place_overwrite_refuses_a_signed_or_encrypted_container() {
-    for (what, flag, lengthen_methods) in [
-        ("signed", FLAG_TOC_SIGNED, false),
+    // The flags are refused before any section is walked, so a lying method
+    // length beside the signed flag still says "signed".
+    let signed = IoStoreError::Package("signed TOCs are unsupported for in-place duplication");
+    for (what, flag, lengthen_methods, refusal) in [
+        ("signed", FLAG_TOC_SIGNED, false, signed.to_string()),
         (
             "signed with an inflated method length",
             FLAG_TOC_SIGNED,
             true,
+            signed.to_string(),
         ),
-        ("encrypted", FLAG_TOC_ENCRYPTED, false),
+        ("encrypted", FLAG_TOC_ENCRYPTED, false, IoStoreError::Encrypted.to_string()),
     ] {
         let utoc = two_chunk_container("signed");
         let mut bytes = std::fs::read(&utoc).unwrap();
@@ -391,9 +377,10 @@ fn an_in_place_overwrite_refuses_a_signed_or_encrypted_container() {
 
         let outcome = overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 8])]);
 
-        assert!(outcome.is_err(), "a {what} container was overwritten in place");
-        let _ = std::fs::remove_file(&utoc);
-        let _ = std::fs::remove_file(utoc.with_extension("ucas"));
+        let Err(error) = outcome else {
+            panic!("a {what} container was overwritten in place");
+        };
+        assert_eq!(error.to_string(), refusal, "{what}");
     }
 }
 
@@ -487,9 +474,6 @@ fn rewriting_a_container_replaces_the_triplet_through_staging_files() {
         })
         .count();
     assert_eq!(leftovers, 0, "no staging file survives a successful write");
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
 }
 
 /// Every injected failure in a chunk overwrite puts the original `.utoc` back:
@@ -519,9 +503,6 @@ fn a_chunk_overwrite_rolls_back_the_utoc_after_each_injected_failure_point() {
     overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 300])]).unwrap();
     assert_ne!(std::fs::read(&utoc).unwrap(), original_toc);
     assert_eq!(IoStoreArchive::open(&utoc).unwrap().read_chunk(1).unwrap(), vec![0xCC; 300]);
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
 }
 
 /// The package overwrite (chunk plus package-store header) rolls back at every
@@ -538,10 +519,7 @@ fn a_package_overwrite_rolls_back_the_utoc_after_each_injected_failure_point() {
     let payloads = read_payloads(&header, &original).expect("read fixture payloads");
     let (_, original_store) = write_package(&header, &payloads, HV).expect("rebuild original");
     let package_id = FPackageId::from_name(&header.package_name());
-    let utoc = std::env::temp_dir().join(format!(
-        "blamtags_package_rollback_{}.utoc",
-        std::process::id()
-    ));
+    let utoc = TempContainer::new("package_rollback", ".utoc");
     let mut writer = OverrideContainerWriter::new();
     writer.add_package(
         make_chunk_id(package_id.0, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
@@ -582,7 +560,4 @@ fn a_package_overwrite_rolls_back_the_utoc_after_each_injected_failure_point() {
         assert_eq!(reopened.read_chunk(0).unwrap(), original, "{failure:?}");
     }
     drop(archive);
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
 }

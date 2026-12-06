@@ -160,7 +160,6 @@ fn duplicate_tag_indexed_existing_header_preserves_package_and_directory() {
     .expect("parse the new package");
     let entry = container_header.store_entry(new_package_id).expect("the new package's store entry");
     assert_eq!(entry.imported_packages, new_header.imported_packages);
-    remove_duplicate_fixture(&utoc);
 }
 
 /// Upper-case the first letter of every path segment under `Content/`, the
@@ -247,8 +246,6 @@ fn duplicate_into_indexless_overlay_whose_paths_came_from_a_base() {
             .unwrap(),
         vec![0x77; 83]
     );
-    remove_duplicate_fixture(&overlay_utoc);
-    remove_duplicate_fixture(&base_utoc);
 }
 
 #[test]
@@ -286,7 +283,6 @@ fn duplicate_tag_indexless_headerless_overlay_recovers_new_paths() {
     assert!(toc_overflow_contains(saved.overflow_bytes(), 2));
     assert!(toc_overflow_contains(saved.overflow_bytes(), 3));
     assert!(toc_overflow_contains(saved.overflow_bytes(), 4));
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -301,17 +297,43 @@ fn duplicate_tag_rejects_bad_paths_stale_handles_and_repeats() {
     let original_ucas_len = std::fs::metadata(utoc.with_extension("ucas"))
         .expect("metadata unchanged UCAS")
         .len();
-    for (package, uasset, ubulk) in [
+    for (package, uasset, ubulk, refusal) in [
         (
             "/Game/Tags/Fixture/../clone-reject",
             valid_uasset,
             valid_ubulk,
+            "invalid destination package path",
         ),
-        ("/Game//Tags/Fixture/clone-reject", valid_uasset, valid_ubulk),
-        ("/Game/Tags/Fixture/clone-reject", "/Meteorite/Content/Tags/Fixture/clone-reject.uasset", valid_ubulk),
-        ("/Game/Tags/Fixture/clone-reject", "Meteorite\\Content\\Tags\\Fixture\\clone-reject.uasset", valid_ubulk),
-        (valid_package, "Meteorite/Content/Tags/Fixture/other.uasset", "Meteorite/Content/Tags/Fixture/other.ubulk"),
-        (valid_package, "Other/clone-reject.uasset", "Other/clone-reject.ubulk"),
+        (
+            "/Game//Tags/Fixture/clone-reject",
+            valid_uasset,
+            valid_ubulk,
+            "invalid destination package path",
+        ),
+        (
+            "/Game/Tags/Fixture/clone-reject",
+            "/Meteorite/Content/Tags/Fixture/clone-reject.uasset",
+            valid_ubulk,
+            "invalid destination asset path",
+        ),
+        (
+            "/Game/Tags/Fixture/clone-reject",
+            "Meteorite\\Content\\Tags\\Fixture\\clone-reject.uasset",
+            valid_ubulk,
+            "invalid destination asset path",
+        ),
+        (
+            valid_package,
+            "Meteorite/Content/Tags/Fixture/other.uasset",
+            "Meteorite/Content/Tags/Fixture/other.ubulk",
+            "destination package and asset leaves do not match",
+        ),
+        (
+            valid_package,
+            "Other/clone-reject.uasset",
+            "Other/clone-reject.ubulk",
+            "destination asset path does not match package path",
+        ),
     ] {
         let invalid = InPlaceTagDuplicate {
             source_uasset: &source_uasset,
@@ -320,7 +342,11 @@ fn duplicate_tag_rejects_bad_paths_stale_handles_and_repeats() {
             destination_uasset_path: uasset,
             destination_ubulk_path: ubulk,
         };
-        assert!(duplicate_tag_in_place_with(&archive, &utoc, &invalid).is_err());
+        assert_eq!(
+            refusal_message(duplicate_tag_in_place_with(&archive, &utoc, &invalid)),
+            refusal,
+            "{package} / {uasset}"
+        );
         assert_eq!(std::fs::read(&utoc).unwrap(), original_toc);
         assert_eq!(
             std::fs::metadata(utoc.with_extension("ucas"))
@@ -340,7 +366,10 @@ fn duplicate_tag_rejects_bad_paths_stale_handles_and_repeats() {
         destination_uasset_path: valid_uasset,
         destination_ubulk_path: valid_ubulk,
     };
-    assert!(duplicate_tag_in_place_with(&archive, &utoc, &stale_request).is_err());
+    assert_eq!(
+        refusal_message(duplicate_tag_in_place_with(&archive, &utoc, &stale_request)),
+        STALE_HANDLE
+    );
     assert_eq!(std::fs::read(&utoc).unwrap(), stale);
     assert_eq!(
         std::fs::metadata(utoc.with_extension("ucas"))
@@ -357,7 +386,10 @@ fn duplicate_tag_rejects_bad_paths_stale_handles_and_repeats() {
         .expect("metadata first duplicate")
         .len();
     let repeated = IoStoreArchive::open(&utoc).expect("open repeated target");
-    assert!(duplicate_tag_in_place_with(&repeated, &utoc, &stale_request).is_err());
+    assert_eq!(
+        refusal_message(duplicate_tag_in_place_with(&repeated, &utoc, &stale_request)),
+        "destination chunk id already exists"
+    );
     assert_eq!(std::fs::read(&utoc).unwrap(), after_first);
     assert_eq!(
         std::fs::metadata(utoc.with_extension("ucas"))
@@ -365,7 +397,6 @@ fn duplicate_tag_rejects_bad_paths_stale_handles_and_repeats() {
             .len(),
         after_first_ucas
     );
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -405,7 +436,6 @@ fn duplicate_tag_rejects_raw_id_collision_without_directory_collision() {
             .len(),
         original_ucas_len
     );
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -430,7 +460,16 @@ fn duplicate_tag_rejects_malformed_sources_and_unsupported_toc_flags() {
             destination_uasset_path: "Meteorite/Content/Tags/Fixture/clone-malformed.uasset",
             destination_ubulk_path: "Meteorite/Content/Tags/Fixture/clone-malformed.ubulk",
         };
-        assert!(duplicate_tag_in_place_with(&archive, &utoc, &request).is_err());
+        // Each refusal is the source's own, not the target's.
+        match duplicate_tag_in_place_with(&archive, &utoc, &request) {
+            Err(IoStoreError::Package(message)) => {
+                assert!(message.contains("source"), "{message}")
+            }
+            Err(IoStoreError::PackageCause { what, .. }) => {
+                assert_eq!(what, "failed to parse source .uasset")
+            }
+            other => panic!("expected a malformed-source refusal, got {other:?}"),
+        }
         assert_eq!(std::fs::read(&utoc).unwrap(), original);
         assert_eq!(
             std::fs::metadata(utoc.with_extension("ucas"))
@@ -454,7 +493,14 @@ fn duplicate_tag_rejects_malformed_sources_and_unsupported_toc_flags() {
         Err(IoStoreError::Encrypted)
     ));
     std::fs::write(&utoc, &encrypted).expect("write encrypted test TOC");
-    assert!(duplicate_tag_in_place_with(&archive, &utoc, &valid_request).is_err());
+    // No handle can be opened on it, so the editors never see one; a handle
+    // opened before the flag was set is refused as stale. The flag itself is
+    // what the parse above tests.
+    assert!(matches!(IoStoreArchive::open(&utoc), Err(IoStoreError::Encrypted)));
+    assert_eq!(
+        refusal_message(duplicate_tag_in_place_with(&archive, &utoc, &valid_request)),
+        STALE_HANDLE
+    );
     assert_eq!(std::fs::read(&utoc).unwrap(), encrypted);
     assert_eq!(
         std::fs::metadata(utoc.with_extension("ucas"))
@@ -473,7 +519,12 @@ fn duplicate_tag_rejects_malformed_sources_and_unsupported_toc_flags() {
         ))
     ));
     std::fs::write(&utoc, &signed).expect("write signed test TOC");
-    assert!(duplicate_tag_in_place_with(&archive, &utoc, &valid_request).is_err());
+    // The old handle no longer describes the file; the signed flag is what
+    // the editable parse above refuses.
+    assert_eq!(
+        refusal_message(duplicate_tag_in_place_with(&archive, &utoc, &valid_request)),
+        STALE_HANDLE
+    );
     assert_eq!(std::fs::read(&utoc).unwrap(), signed);
     assert_eq!(
         std::fs::metadata(utoc.with_extension("ucas"))
@@ -490,7 +541,14 @@ fn duplicate_tag_rejects_malformed_sources_and_unsupported_toc_flags() {
         Err(IoStoreError::MultiPartition(2))
     ));
     std::fs::write(&utoc, &multipart).expect("write multipart test TOC");
-    assert!(duplicate_tag_in_place_with(&archive, &utoc, &valid_request).is_err());
+    assert!(matches!(
+        IoStoreArchive::open(&utoc),
+        Err(IoStoreError::MultiPartition(2))
+    ));
+    assert_eq!(
+        refusal_message(duplicate_tag_in_place_with(&archive, &utoc, &valid_request)),
+        STALE_HANDLE
+    );
     assert_eq!(std::fs::read(&utoc).unwrap(), multipart);
     assert_eq!(
         std::fs::metadata(utoc.with_extension("ucas"))
@@ -498,7 +556,6 @@ fn duplicate_tag_rejects_malformed_sources_and_unsupported_toc_flags() {
             .len(),
         original_ucas_len
     );
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -524,7 +581,6 @@ fn duplicate_tag_preserves_finite_partition_size_and_rejects_boundary_crossing()
         .expect("parse saved finite-partition TOC");
     assert_eq!(saved.partition_size(), finite_partition_size);
     assert_eq!(&saved.bytes()[88..96], &original_toc[88..96]);
-    remove_duplicate_fixture(&utoc);
 
     let (utoc, source_uasset, _source_header, _old_uasset_path, _old_ubulk_path, _old_bulk) =
         duplicate_fixture("partition-boundary", true, true);
@@ -541,7 +597,10 @@ fn duplicate_tag_preserves_finite_partition_size_and_rejects_boundary_crossing()
         destination_uasset_path: "Meteorite/Content/Tags/Fixture/clone-partition-boundary.uasset",
         destination_ubulk_path: "Meteorite/Content/Tags/Fixture/clone-partition-boundary.ubulk",
     };
-    assert!(duplicate_tag_in_place_with(&archive, &utoc, &request).is_err());
+    assert_eq!(
+        refusal_message(duplicate_tag_in_place_with(&archive, &utoc, &request)),
+        "appended UCAS data exceeds the partition size"
+    );
     assert_eq!(std::fs::read(&utoc).unwrap(), original_toc);
     assert_eq!(
         std::fs::metadata(utoc.with_extension("ucas"))
@@ -549,7 +608,6 @@ fn duplicate_tag_preserves_finite_partition_size_and_rejects_boundary_crossing()
             .len(),
         old_ucas_len
     );
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -593,7 +651,6 @@ fn duplicate_tag_rolls_back_utoc_after_each_injected_failure_point() {
             .len()
             > original_ucas_len
     );
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -647,7 +704,6 @@ fn duplicating_does_not_require_decoding_chunks_it_never_touches() {
         },
     )
     .expect("an undecodable neighbour must not block a delete");
-    remove_duplicate_fixture(&utoc);
 }
 
 /// A name a package was renamed away from keeps a redirect to where it went.
@@ -695,5 +751,4 @@ fn duplicating_into_a_name_a_redirect_still_claims_is_refused() {
         "{refused:?}"
     );
     assert_eq!(std::fs::read(&utoc).unwrap(), toc_before, "a refused duplicate changed the TOC");
-    remove_duplicate_fixture(&utoc);
 }

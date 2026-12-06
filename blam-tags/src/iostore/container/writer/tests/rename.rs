@@ -220,7 +220,6 @@ fn rename_moves_every_chunk_and_retires_the_old_slots() {
     assert_eq!(container.lookup_package_redirect(old_id), Some(new_id));
 
     drop(reopened);
-    remove_duplicate_fixture(&utoc);
 }
 
 /// Folders come free: `serialize_directory_index` creates intermediate
@@ -252,7 +251,6 @@ fn rename_into_a_new_folder_creates_the_intermediate_directories() {
             .collect::<Vec<_>>()
     );
     drop(reopened);
-    remove_duplicate_fixture(&utoc);
 }
 
 /// Renaming A to B installs a redirect targeting B. Without retargeting,
@@ -288,7 +286,6 @@ fn renaming_twice_retargets_the_first_redirect() {
         Some(third_id)
     );
     drop(reopened);
-    remove_duplicate_fixture(&utoc);
 }
 
 /// `FPackageId::from_name` lowercases, so a case-only rename produces the
@@ -309,7 +306,6 @@ fn rename_refuses_a_case_only_change() {
             .expect_err("a case-only rename is refused");
     assert!(format!("{error}").contains("same id"), "{error}");
     drop(archive);
-    remove_duplicate_fixture(&utoc);
 }
 
 /// Every step of the ladder restores the original `.utoc`. The appended
@@ -348,7 +344,6 @@ fn rename_rolls_back_after_each_injected_failure_point() {
                 .is_some()
         );
         drop(reopened);
-        remove_duplicate_fixture(&utoc);
     }
 }
 
@@ -373,7 +368,6 @@ fn rename_works_on_an_indexless_container() {
             .is_some()
     );
     drop(reopened);
-    remove_duplicate_fixture(&utoc);
 }
 
 /// The operation is reversible, which is a good part of what makes it safe
@@ -412,7 +406,6 @@ fn a_renamed_package_can_be_renamed_back() {
         "and so did its path"
     );
     drop(reopened);
-    remove_duplicate_fixture(&utoc);
 }
 
 /// A package that has been renamed before must still be renamable.
@@ -459,7 +452,6 @@ fn a_package_can_be_moved_again_after_a_round_trip_left_redirects_behind() {
     rename_package_in_place_with(&archive, &utoc, &rename_request(onward, away))
         .expect("identical tombstones do not lock the container");
     drop(archive);
-    remove_duplicate_fixture(&utoc);
 }
 
 /// The group half of the leaf names the wrapper's native class, which no
@@ -513,7 +505,6 @@ fn a_tag_cannot_be_renamed_into_a_different_group() {
     )
     .expect("a rename within the group is a plain move");
     drop(archive);
-    remove_duplicate_fixture(&utoc);
 }
 
 /// A package outside the tag layout has no group to preserve, so the
@@ -547,7 +538,6 @@ fn a_package_outside_the_tag_layout_is_not_a_tag_rename() {
         assert!(format!("{error}").contains("/Game/Tags/"), "{error}");
     }
     drop(archive);
-    remove_duplicate_fixture(&utoc);
 }
 
 /// Renaming a tag whose body was edited is one transaction, not a save
@@ -624,7 +614,6 @@ fn renaming_a_tag_installs_an_edited_body_in_the_same_transaction() {
             .any(|entry| entry.path.ends_with(&moved_leaf))
     );
     drop(reopened);
-    remove_duplicate_fixture(&utoc);
 }
 
 #[test]
@@ -678,18 +667,12 @@ fn a_tag_body_is_only_described_by_a_single_bulk_entry_at_offset_zero() {
 
 #[test]
 fn a_container_holding_one_chunk_id_twice_is_refused() {
-    let utoc = std::env::temp_dir().join(format!(
-        "blamtags_duplicate_id_test-{}_P.utoc",
-        std::process::id()
-    ));
+    let utoc = TempContainer::new("duplicate_id_test", "_P.utoc");
     let id = make_chunk_id(9, 0, CHUNK_TYPE_BULK_DATA);
     let mut writer = OverrideContainerWriter::new();
     writer.add_chunk(id, vec![1; 16]);
     writer.add_chunk(id, vec![2; 16]);
     let result = writer.write(&utoc);
-    for extension in ["utoc", "ucas"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
     assert!(matches!(result, Err(IoStoreError::Package(_))));
 }
 
@@ -812,7 +795,4 @@ fn renaming_with_a_rebuilt_bundle_declares_its_imports() {
     assert_eq!(saved.imported_packages, rebuilt_header.imported_packages);
     assert!(saved.imported_packages.contains(&added_import), "the added import was not declared");
     assert_eq!(saved.shader_map_hashes, before.shader_map_hashes);
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
 }

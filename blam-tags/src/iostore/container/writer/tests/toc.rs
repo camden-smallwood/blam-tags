@@ -13,12 +13,6 @@ fn assert_round_trips(what: &str, bytes: &[u8]) {
     assert!(again == bytes, "{what}: the TOC did not serialize back to its own bytes");
 }
 
-fn remove_container(utoc: &std::path::Path) {
-    for extension in ["utoc", "ucas", "pak"] {
-        let _ = std::fs::remove_file(utoc.with_extension(extension));
-    }
-}
-
 /// Every shape the writers produce: an override with no package store, one
 /// with a store and a redirect and a chunk spanning blocks, then the same
 /// container indexed with a perfect hash, duplicated into, overwritten,
@@ -29,7 +23,6 @@ fn every_toc_this_crate_writes_round_trips() {
 
     let plain = two_chunk_container_for_round_trip("plain");
     assert_round_trips("override without a store", &std::fs::read(&plain).unwrap());
-    remove_container(&plain);
     checked += 1;
 
     let (utoc, before_duplicate, _, _, _) = fixture_with_one_duplicate("toc-round-trip", true, true);
@@ -48,7 +41,6 @@ fn every_toc_this_crate_writes_round_trips() {
     delete_tag_in_place_with(&archive, &utoc, &delete_request(None)).unwrap();
     drop(archive);
     assert_round_trips("after a delete (tombstones)", &std::fs::read(&utoc).unwrap());
-    remove_container(&utoc);
     checked += 1;
 
     let (utoc, _source, source_header, _, _, _) = duplicate_fixture("toc-round-trip-rename", true, true);
@@ -69,17 +61,13 @@ fn every_toc_this_crate_writes_round_trips() {
     .unwrap();
     drop(archive);
     assert_round_trips("after a rename", &std::fs::read(&utoc).unwrap());
-    remove_container(&utoc);
     checked += 1;
 
     assert_eq!(checked, 6);
 }
 
-fn two_chunk_container_for_round_trip(label: &str) -> std::path::PathBuf {
-    let utoc = std::env::temp_dir().join(format!(
-        "blamtags_toc_round_trip_{label}-{}.utoc",
-        std::process::id()
-    ));
+fn two_chunk_container_for_round_trip(label: &str) -> TempContainer {
+    let utoc = TempContainer::new(&format!("toc_round_trip_{label}"), ".utoc");
     let mut writer = OverrideContainerWriter::new();
     writer.add_chunk(make_chunk_id(0x3333, 0, CHUNK_TYPE_EXPORT_BUNDLE_DATA), vec![0xAA; 100]);
     writer.add_chunk(make_chunk_id(0x3333, 0, CHUNK_TYPE_BULK_DATA), vec![0xBB; 200]);
