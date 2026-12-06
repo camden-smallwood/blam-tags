@@ -263,11 +263,12 @@ fn what_differs_about_instanced_geometry() {
 
 /// The face-normal correlation the strip/list probe used, over every
 /// instanced-geometry definition whose compression bounds have an odd
-/// number of inverted spans (`max < min`), the case `compute_axis_flip`
-/// swaps the winding of (E04-a-S9-02).
+/// number of inverted spans (`max < min`), the case the exporter's
+/// `compute_axis_flip` used to swap the winding of (E04-a-S9-02; deleted
+/// after this probe found no such definition in any kit).
 ///
-/// For each such definition the exported object's triangles (as exported,
-/// so with the swap applied) are compared with the stored vertex normals:
+/// For each such definition the exported object's triangles (as exported)
+/// are compared with the stored vertex normals:
 /// the mean over triangles of the sign of `face normal · mean vertex
 /// normal`. About +1 means the exported winding agrees with the normals, so
 /// the swap is right; about -1 means the swap turned the definition inside

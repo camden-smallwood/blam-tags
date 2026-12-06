@@ -632,6 +632,40 @@ pub(crate) fn write_floats<W: std::io::Write>(w: &mut W, values: &[f32]) -> std:
 #[cfg(test)]
 mod tests {
 
+    /// E04-a-S9-02: an inverted span (`max < min`) decompresses to the
+    /// authored point, as a forward span does: the compressor stored
+    /// `(p − min)/(max − min)` and the two reflections cancel. So a triangle
+    /// keeps its authored winding and the exporter must not swap it.
+    #[test]
+    fn an_inverted_span_decompresses_to_the_authored_point() {
+        use super::CompressionBounds;
+        use crate::math::RealPoint3d;
+        let authored = [
+            RealPoint3d { x: 1.0, y: 2.0, z: 3.0 },
+            RealPoint3d { x: 4.0, y: 2.5, z: 3.0 },
+            RealPoint3d { x: 1.5, y: 6.0, z: 3.5 },
+        ];
+        let bounds = CompressionBounds {
+            pos_compressed: true,
+            // x inverted, y and z forward: an odd count.
+            px_min: 5.0, px_max: 0.0,
+            py_min: 0.0, py_max: 8.0,
+            pz_min: 2.0, pz_max: 4.0,
+            ..CompressionBounds::identity()
+        };
+        let compress = |p: RealPoint3d| RealPoint3d {
+            x: (p.x - bounds.px_min) / (bounds.px_max - bounds.px_min),
+            y: (p.y - bounds.py_min) / (bounds.py_max - bounds.py_min),
+            z: (p.z - bounds.pz_min) / (bounds.pz_max - bounds.pz_min),
+        };
+        let back = authored.map(|p| bounds.decompress_position(compress(p)));
+        for (b, a) in back.iter().zip(&authored) {
+            assert!(b.distance_to(*a) < 1e-5, "{b:?} vs {a:?}");
+        }
+        let normal = |t: &[RealPoint3d; 3]| (t[1] - t[0]).cross(t[2] - t[0]);
+        assert!(normal(&back).dot(normal(&authored)) > 0.0, "the winding must survive decompression");
+    }
+
     /// E04a-14: a placement's cell comes from the permutation whose instance
     /// mask singles it out (Reach marine), is empty for a region-less model
     /// (a Halo 3 decorator), and is the stand-in where every mask is set

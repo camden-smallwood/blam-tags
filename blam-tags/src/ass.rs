@@ -452,9 +452,7 @@ impl AssFile {
             if (mesh_idx as usize) >= pmt.len() { continue; }
             let mesh_pmt = pmt.element(mesh_idx as usize).unwrap();
 
-            let object = build_cluster_object(
-                &mesh, &mesh_pmt, &cluster_bounds, false, &mut materials, sbsp_materials,
-            )?;
+            let object = build_cluster_object(&mesh, &mesh_pmt, &cluster_bounds, &mut materials, sbsp_materials)?;
             if object.vertices_len() == 0 { continue; }
             let object_index = objects.len() as i32;
             objects.push(object);
@@ -541,18 +539,14 @@ impl AssFile {
                         read_compression_bounds_at(&root, comp_idx)
                     }
                     .for_mesh(&mesh);
-                    // Compression-bounds chirality: when an ODD number of
-                    // axes have negative span (mx < mn), the unpacker's
-                    // Jacobian flips sign and triangle winding inverts vs
-                    // the stored vertex normals. Detect + swap b/c per
-                    // triangle inside build_cluster_object. Rare in
-                    // shipped Guardian content but a documented
-                    // safety-net per the H3 Blender Toolset's decoder.
-                    let flip_winding = compute_axis_flip(&bounds);
+                    // No winding swap for an inverted span: decompression
+                    // is `min + q·(max − min)`, which returns the authored
+                    // point whatever the span's sign, so the stored winding
+                    // is already the authored one. (None of 157,593 shipped
+                    // H3/ODST/Reach/H4 instanced definitions has an
+                    // inverted span anyway.)
                     let mesh_pmt = pmt.element(mesh_idx as usize).unwrap();
-                    build_cluster_object(
-                        &mesh, &mesh_pmt, &bounds, flip_winding, &mut materials, sbsp_materials,
-                    )?
+                    build_cluster_object(&mesh, &mesh_pmt, &bounds, &mut materials, sbsp_materials)?
                 };
                 if object.vertices_len() == 0 { continue; }
                 def_object_index[di] = Some(dedupe_insert(&mut content_to_object_index, &mut objects, object));
@@ -1493,7 +1487,6 @@ fn build_cluster_object(
     mesh: &TagStruct<'_>,
     mesh_pmt: &TagStruct<'_>,
     bounds: &CompressionBounds,
-    flip_winding: bool,
     materials: &mut Vec<AssMaterial>,
     sbsp_materials: usize,
 ) -> Result<AssObject, AssError> {
@@ -1563,12 +1556,6 @@ fn build_cluster_object(
             }
         // No subparts → fall back to the part's own range.
         emit_range(part_start_i, part_count_i);
-    }
-
-    if flip_winding {
-        for (_, _a, b, c) in tri_pool.iter_mut() {
-            std::mem::swap(b, c);
-        }
     }
 
     // ASS triangles reference vertices by index, so we share them
@@ -2264,19 +2251,6 @@ fn object_content_key(obj: &AssObject) -> Vec<u8> {
         }
         _ => Vec::new(),
     }
-}
-
-/// Detect odd-count axis flips on a CompressionBounds. When an odd
-/// number of `(min, max)` axis pairs has `max < min`, the
-/// position-unpacker's Jacobian has negative determinant and stored
-/// triangle winding inverts vs the vertex normals. Caller swaps b/c
-/// per triangle to compensate.
-fn compute_axis_flip(b: &CompressionBounds) -> bool {
-    if !b.pos_compressed { return false; }
-    let flips = (b.px_max < b.px_min) as u32
-        + (b.py_max < b.py_min) as u32
-        + (b.pz_max < b.pz_min) as u32;
-    flips % 2 == 1
 }
 
 /// One render_model node in the parent-relative form the tag stores.
