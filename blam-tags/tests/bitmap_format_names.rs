@@ -68,11 +68,19 @@ fn allowed_unresolved(game: &str, name: &str) -> bool {
         return true;
     }
     // Known gap: the three Halo 5 formats with no `{alias}` (its other DXGI-
-    // style names resolve through theirs). None names a format another game
-    // has, and with no Halo 5 bitmap at hand nothing says which layout they
-    // are; a guess would decode wrong rather than refuse.
+    // style names resolve through theirs), and the one whose alias names
+    // channel swizzles and no legacy format (`RRRG` read as `GGGR`: which
+    // channel is the luminance is the very question). None names a format
+    // another game has, and with no Halo 5 bitmap at hand nothing says which
+    // layout they are; a guess would decode wrong rather than refuse.
     game == "halo5_guardians"
-        && matches!(lower.as_str(), "bc4_snorm_rrrr" | "bc5_snorm_rrrg (dxn_mono_alpha signed)" | "r11g11b10_float")
+        && matches!(
+            lower.as_str(),
+            "bc4_snorm_rrrr"
+                | "bc5_snorm_rrrg (dxn_mono_alpha signed)"
+                | "r11g11b10_float"
+                | "r8g8_unorm_rrrg (rrrg){r8g8_unorm_gggr (gggr)}"
+        )
 }
 
 /// Every definitions folder that ships a bitmap schema. Listed, so a renamed
@@ -131,6 +139,14 @@ fn every_schema_bitmap_format_resolves() {
     eprintln!("checked {checked_names} format names across {checked_games} games");
     assert_eq!(checked, BITMAP_GAMES, "the games with a bitmap schema changed");
     assert!(unresolved.is_empty(), "unresolved bitmap formats:\n{}", unresolved.join("\n"));
+}
+
+/// An alias that is itself `dxgi (legacy)` resolves by its legacy name; a
+/// name whose parentheses hold a swizzle, not a format, does not.
+#[test]
+fn a_halo5_alias_resolves_by_its_parenthesised_legacy_name() {
+    assert_eq!(BitmapFormat::from_schema_name("bc4_unorm_rrrr (dxt5a){bc4_unorm (dxt5a)}"), Some(BitmapFormat::Dxt5a));
+    assert_eq!(BitmapFormat::from_schema_name("r8g8_unorm_rrrg (RRRG){r8g8_unorm_gggr (GGGR)}"), None);
 }
 
 #[test]

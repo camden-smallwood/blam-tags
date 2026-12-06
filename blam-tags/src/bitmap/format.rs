@@ -177,6 +177,14 @@ pub enum BitmapFormat {
     Bc7,
 }
 
+/// The name inside a Halo 5 format name's trailing parentheses, the legacy
+/// format it is: `dxt5a` for `bc4_unorm (dxt5a)`.
+fn legacy_name(name: &str) -> Option<&str> {
+    let inner = name.trim_end().strip_suffix(')')?;
+    let open = inner.rfind('(')?;
+    inner.get(open + 1..)
+}
+
 impl BitmapFormat {
     /// Ares `bitmap_format_is_default_srgb` (dllcache 0x1804E9100) — whether a
     /// texture of this format is sRGB-decoded by the hardware when the bitmap's
@@ -215,11 +223,16 @@ impl BitmapFormat {
     /// match those in `definitions/<game>/bitmap.json` and are stable
     /// across halo3_mcc and haloreach_mcc. A marked-up name is read through
     /// [`crate::field_name::option_display_name`], then its `{alias}`: Halo
-    /// 5's `bc1_unorm (dxt1){dxt1}` is the format its alias names.
+    /// 5's `bc1_unorm (dxt1){dxt1}` is the format its alias names. Halo 5
+    /// writes a DXGI name with the legacy format's name in parentheses, the
+    /// alias too, so an alias that is itself `bc4_unorm (dxt5a)` is the
+    /// format its parenthesised name names (`dxt5a`).
     pub fn from_schema_name(name: &str) -> Option<Self> {
+        let alias = || crate::field_name::parse_field_name(name).alias;
         Self::from_bare_name(name)
             .or_else(|| Self::from_bare_name(&crate::field_name::option_display_name(name)))
-            .or_else(|| crate::field_name::parse_field_name(name).alias.and_then(Self::from_bare_name))
+            .or_else(|| alias().and_then(Self::from_bare_name))
+            .or_else(|| alias().and_then(legacy_name).and_then(Self::from_bare_name))
     }
 
     /// [`from_schema_name`](Self::from_schema_name) for a name with its
