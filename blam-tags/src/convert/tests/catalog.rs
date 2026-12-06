@@ -552,11 +552,16 @@ fn a_declared_flattened_struct_lifts_its_children_one_level_up() {
     let (duration, scale, issues) = convert(&declared);
     assert_eq!((duration, scale), (Some(2.5), Some(3.0)), "the child lands one level up");
     assert!(issues.iter().any(|path| path == "screen flash/lost"), "the homeless child is reported: {issues:?}");
-    assert!(!issues.iter().any(|path| path == "screen flash"), "an opened struct is not also reported whole: {issues:?}");
+    assert!(!issues.iter().any(|path| path == "screen flash/duration"), "the lifted child is not reported: {issues:?}");
 
+    // An unmatched struct's dropped values are reported leaf by leaf, at
+    // each child's own path (`record_unmatched_field_values`), so without
+    // the rule both children are reported dropped and nothing is placed.
     let (duration, scale, issues) = convert(ConversionMappingCatalog::load().unwrap());
     assert_eq!((duration, scale), (Some(0.0), Some(3.0)), "without the rule nothing is lifted");
-    assert!(!issues.iter().any(|path| path == "screen flash/lost"), "an unopened struct reports no child: {issues:?}");
+    for child in ["screen flash/duration", "screen flash/lost"] {
+        assert!(issues.iter().any(|path| path == child), "an unopened struct's child {child} is reported dropped: {issues:?}");
+    }
 }
 
 /// A declared flattening must name a struct the source has and the target
