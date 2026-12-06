@@ -3,7 +3,7 @@ use crate::iostore::container::header::EIoContainerHeaderVersion;
 use crate::iostore::package::ue_types::EIoStoreTocVersion;
 use crate::iostore::IoStoreArchive;
 use std::io::Cursor;
-use std::path::PathBuf;
+use crate::iostore::test_support::shipped_utocs;
 
 const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
@@ -23,16 +23,7 @@ const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageRefe
 #[test]
 #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn rederiving_the_import_arrays_reproduces_every_shipped_tag() {
-    let Ok(root) = std::env::var("BLAM_TEST_CE_PAKS") else {
-        panic!("set BLAM_TEST_CE_PAKS to the game's Content/Paks");
-    };
-    let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
-        .expect("read paks dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
-        .filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("global.utoc")))
-        .collect();
-    utocs.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
+    let utocs = shipped_utocs();
 
     let (mut total, mut with_imports, mut identical) = (0usize, 0usize, 0usize);
     let mut mismatches: Vec<String> = Vec::new();

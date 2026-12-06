@@ -8,7 +8,7 @@ use crate::iostore::package::ue_types::EIoStoreTocVersion;
 use crate::iostore::object::usmap::Usmap;
 use crate::iostore::IoStoreArchive;
 use std::io::Cursor;
-use std::path::PathBuf;
+use crate::iostore::test_support::{TempDir, shipped_utocs};
 
 const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
@@ -36,14 +36,7 @@ fn class_for(group: &str) -> String {
 #[test]
 #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn repointing_an_asset_reference_survives_a_rebuild() {
-    let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS to the game's Content/Paks");
-    let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
-        .expect("read paks dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
-        .filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("global.utoc")))
-        .collect();
-    utocs.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
+    let utocs = shipped_utocs();
     let usmap = Usmap::meteorite().expect("bundled usmap");
     const NEW_TARGET: &str = "/Game/_Prototypes/Blueprints/BP_EmptyActor";
 
@@ -265,14 +258,7 @@ fn repointing_an_asset_reference_survives_a_rebuild() {
 fn a_repointed_reference_survives_a_mod_container() {
     use crate::iostore::container::writer::{write_mod_container_full, TagOverride};
 
-    let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS to the game's Content/Paks");
-    let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
-        .expect("read paks dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
-        .filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("global.utoc")))
-        .collect();
-    utocs.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
+    let utocs = shipped_utocs();
     let usmap = Usmap::meteorite().expect("bundled usmap");
     const NEW_TARGET: &str = "/Game/_Prototypes/Blueprints/BP_EmptyActor";
 
@@ -341,9 +327,8 @@ fn a_repointed_reference_survives_a_mod_container() {
 
     let archive = IoStoreArchive::open(&utoc).expect("reopen base");
     let tag_bytes = archive.read(&ubulk_path).expect("read tag body");
-    let dir = std::env::temp_dir().join(format!("blam-wrapper-mod-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let out = dir.join("wrappertest-WinGDK_P.utoc");
+    let dir = TempDir::new("wrapper-mod");
+    let out = dir.path().join("wrappertest-WinGDK_P.utoc");
     write_mod_container_full(
         &[TagOverride {
             archive: &archive,
@@ -389,7 +374,6 @@ fn a_repointed_reference_survives_a_mod_container() {
     println!("{ubulk_path}\n  AssetReference -> {resolved:?}");
     assert_eq!(resolved.as_deref(), Some(NEW_TARGET));
 
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Apply one `AssetReference` change and put the package back together.

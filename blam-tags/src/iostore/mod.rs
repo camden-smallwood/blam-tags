@@ -39,6 +39,8 @@ pub mod container;
 pub mod object;
 pub mod package;
 pub mod world;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 use std::collections::HashMap;
 use std::error::Error;

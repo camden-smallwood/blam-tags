@@ -8,7 +8,7 @@ use crate::iostore::object::usmap::Usmap;
 use crate::iostore::container::writer::{write_new_tag_container, NewPackage, WrapperOrigin};
 use crate::iostore::IoStoreArchive;
 use std::io::Cursor;
-use std::path::PathBuf;
+use crate::iostore::test_support::{TempDir, shipped_archives, shipped_utocs};
 
 const CV: EIoStoreTocVersion = EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash;
 const HV: EIoContainerHeaderVersion = EIoContainerHeaderVersion::SoftPackageReferences;
@@ -55,14 +55,7 @@ fn has_non_empty_dependency_list(block: &crate::iostore::object::value::Property
 #[test]
 #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn a_new_tag_does_not_inherit_its_donors_bindings() {
-    let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS");
-    let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
-        .expect("read paks dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
-        .filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("global.utoc")))
-        .collect();
-    utocs.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
+    let utocs = shipped_utocs();
     let usmap = Usmap::meteorite().expect("bundled usmap");
 
     // A donor that actually has something to inherit.
@@ -109,10 +102,8 @@ fn a_new_tag_does_not_inherit_its_donors_bindings() {
     const WANTED: &str = "/Game/_Prototypes/Blueprints/BP_EmptyActor";
 
     for (label, wanted) in [("unset", None), ("chosen", Some(WANTED))] {
-        let dir = std::env::temp_dir()
-            .join(format!("blam-newtag-{}-{label}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let out = dir.join("probe-WinGDK_P.utoc");
+        let dir = TempDir::new(&format!("newtag-{label}"));
+        let out = dir.path().join("probe-WinGDK_P.utoc");
         // Through `NewPackage` rather than `write_new_tag_container`, so the
         // "chosen" case actually sets a binding instead of asserting nothing.
         crate::iostore::container::writer::write_mod_container_ex(
@@ -202,7 +193,6 @@ fn a_new_tag_does_not_inherit_its_donors_bindings() {
             block.get("CookedAssetsReferencedByTag").is_none(),
             "{label}: the new tag inherited the donor's dependency list"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -225,7 +215,7 @@ fn a_new_tag_does_not_inherit_its_donors_bindings() {
 #[test]
 #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn a_copied_tag_keeps_its_own_bindings() {
-    let archives = open_shipped_archives();
+    let archives = shipped_archives();
     let usmap = Usmap::meteorite().expect("bundled usmap");
 
     // A model that carries a region table: the shape that could not be copied.
@@ -295,9 +285,8 @@ fn a_copied_tag_keeps_its_own_bindings() {
     println!("donor region table -> {donor_target}");
 
     const NEW_PKG: &str = "/Game/Tags/objects/characters/test/probe_copy-model";
-    let dir = std::env::temp_dir().join(format!("blam-copytag-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let out = dir.join("probe-WinGDK_P.utoc");
+    let dir = TempDir::new("copytag");
+    let out = dir.path().join("probe-WinGDK_P.utoc");
 
     let package = |origin| NewPackage {
         template_uasset: &template,
@@ -314,7 +303,7 @@ fn a_copied_tag_keeps_its_own_bindings() {
     let stripped = crate::iostore::container::writer::write_mod_container_ex(
         &[],
         &[package(WrapperOrigin::Template)],
-        &dir.join("as-template.utoc"),
+        &dir.path().join("as-template.utoc"),
     );
     assert!(
         stripped.is_err(),
@@ -392,21 +381,6 @@ fn a_copied_tag_keeps_its_own_bindings() {
         "the copy must not keep the original's package identity"
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Open every top-level `.utoc` under `BLAM_TEST_CE_PAKS`, in the order the game
-/// mounts them (patch version, then chunk number), not by file name.
-fn open_shipped_archives() -> Vec<IoStoreArchive> {
-    let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS");
-    let mut utocs: Vec<PathBuf> = std::fs::read_dir(&root)
-        .expect("read paks dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("utoc")))
-        .filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("global.utoc")))
-        .collect();
-    utocs.sort_by(|a, b| crate::iostore::world::compare_mount_paths(a, b));
-    utocs.iter().filter_map(|p| IoStoreArchive::open(p).ok()).collect()
 }
 
 /// The first shipped wrapper of a group whose tags carry no properties at
@@ -469,14 +443,13 @@ fn bare_donor(archives: &[IoStoreArchive], usmap: &Usmap) -> (Vec<u8>, Vec<u8>) 
 #[test]
 #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn a_group_with_no_shipped_tag_can_still_be_created() {
-    let archives = open_shipped_archives();
+    let archives = shipped_archives();
     let usmap = Usmap::meteorite().expect("bundled usmap");
     let (template, tag_bytes) = bare_donor(&archives, &usmap);
 
     const NEW_PKG: &str = "/Game/Tags/objects/test/probe_new-cinematic_scene";
-    let dir = std::env::temp_dir().join(format!("blam-newgroup-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let out = dir.join("probe-WinGDK_P.utoc");
+    let dir = TempDir::new("newgroup");
+    let out = dir.path().join("probe-WinGDK_P.utoc");
     write_new_tag_container(
         &template,
         &tag_bytes,
@@ -545,7 +518,6 @@ fn a_group_with_no_shipped_tag_can_still_be_created() {
         export.properties().expect("a block").entries.is_empty(),
         "a fresh tag's wrapper carries no properties"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Retargeting the bare donor onto one of the cook-generated groups takes
@@ -557,7 +529,7 @@ fn a_group_with_no_shipped_tag_can_still_be_created() {
 #[test]
 #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn a_retarget_onto_a_generated_group_takes_that_groups_flags() {
-    let archives = open_shipped_archives();
+    let archives = shipped_archives();
     let usmap = Usmap::meteorite().expect("bundled usmap");
     let (template, tag_bytes) = bare_donor(&archives, &usmap);
     let donor = FZenPackageHeader::deserialize(&mut Cursor::new(&template[..]), None, CV, HV, None)
@@ -571,9 +543,8 @@ fn a_retarget_onto_a_generated_group_takes_that_groups_flags() {
     );
 
     const NEW_PKG: &str = "/Game/Tags/objects/test/probe_new-structure_seams";
-    let dir = std::env::temp_dir().join(format!("blam-newgenerated-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let out = dir.join("probe-WinGDK_P.utoc");
+    let dir = TempDir::new("newgenerated");
+    let out = dir.path().join("probe-WinGDK_P.utoc");
     write_new_tag_container(&template, &tag_bytes, NEW_PKG, None, WrapperOrigin::Template, &out)
         .expect("a retarget onto a generated group builds");
 
@@ -597,7 +568,6 @@ fn a_retarget_onto_a_generated_group_takes_that_groups_flags() {
         FPackageObjectIndex::create_script_import(&tag_wrapper_class_path("structure_seams")),
         "class is still the donor's"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What generation the game's own tag blobs claim.
@@ -616,7 +586,7 @@ fn a_retarget_onto_a_generated_group_takes_that_groups_flags() {
 #[test]
 #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn the_shipped_tag_header_generation() {
-    let archives = open_shipped_archives();
+    let archives = shipped_archives();
     let mut census: std::collections::BTreeMap<(i32, i32, u32), usize> = Default::default();
     let mut by_group: std::collections::BTreeMap<(i32, i32, u32), Vec<String>> =
         Default::default();
@@ -688,7 +658,7 @@ fn the_shipped_tag_header_generation() {
 #[test]
 #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
 fn the_group_derivations_match_every_shipped_group() {
-    let archives = open_shipped_archives();
+    let archives = shipped_archives();
     let mut checked = 0usize;
     let mut seen: std::collections::BTreeSet<String> = Default::default();
     for archive in &archives {
