@@ -37,12 +37,24 @@ fn resolve_rmop_path(tags_root: &Path, tag_relative: &str) -> PathBuf {
     tags_root.join(format!("{normalized}.render_method_option"))
 }
 
+/// The render method options these tests' shaders name that the H3EK kit
+/// does not ship, as `shaders\...` tag paths. Measured empty: an H3EK run of
+/// all eight bake tests found every option on disk. An option missing from
+/// the kit bakes from the hardcoded fallbacks, as tool would, and several
+/// assertions here (Wrap, the zero address mode, above all) pass on those
+/// fallbacks, so an option that goes missing has to fail rather than pass
+/// quietly.
+const EXPECTED_ABSENT: &[&str] = &[];
+
 fn load_rmop(tags_root: &Path, tag_relative: &str) -> Option<RenderMethodOption> {
     let p = resolve_rmop_path(tags_root, tag_relative);
     if !p.exists() {
-        // An option the kit does not ship bakes from the fallbacks, which
-        // is what tool does; said aloud so a moved kit shows.
-        eprintln!("no render method option at {}", p.display());
+        assert!(
+            EXPECTED_ABSENT.contains(&tag_relative),
+            "no render method option at {} ({tag_relative} is not one of the expected absent options {EXPECTED_ABSENT:?}); \
+             baking on would compare against the fallbacks",
+            p.display(),
+        );
         return None;
     }
     // A parse failure is a regression, not a missing option: baking past
