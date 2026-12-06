@@ -186,6 +186,38 @@ fn a_reach_contrail_system_becomes_a_halo_4_tracer_system() {
         "{}: a tracer with no material has nothing to draw with",
         path.display()
     );
+    // `profile secondary alpha` is Halo 4's `profile alpha2` (a catalog
+    // rename), so its authored curve lands there rather than being lost; and
+    // emission rate, a drop the catalog reviewed, is reported per field
+    // instead of refusing the tag as an unhomed data blob would.
+    let curve = |tag: &TagFile, block: &str, field: &str| -> Option<Vec<u8>> {
+        let element = tag
+            .root()
+            .fields()
+            .find(|f| clean_field_key(f.name()) == block)?
+            .as_block()?
+            .element(0)?;
+        let property = element.fields().find(|f| clean_field_key(f.name()) == field)?.as_struct()?;
+        let mapping = property.fields().find(|f| clean_field_key(f.name()) == "mapping")?.as_struct()?;
+        let data = mapping.fields().find(|f| clean_field_key(f.name()) == "data")?;
+        match data.value() {
+            Some(TagFieldData::Data(bytes)) => Some(bytes),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        curve(&draft.tag, "tracers", "profile alpha2"),
+        curve(&source, "contrails", "profile secondary alpha"),
+        "{}: the secondary alpha curve carries into profile alpha2",
+        path.display()
+    );
+    let reported = |name: &str| draft.report.issues.iter().any(|issue| issue.path.contains(name));
+    // (Its input variable may still report a state Halo 4 lacks; the curve
+    // itself is not lost.)
+    assert!(!reported("profile secondary alpha/mapping"), "{}: a renamed field is not a loss", path.display());
+    if curve(&source, "contrails", "emission rate").is_some_and(|bytes| !bytes.is_empty()) {
+        assert!(reported("emission rate/mapping/data"), "{}: the reviewed drop is still reported", path.display());
+    }
     // The result writes and reopens as a Halo 4 tag.
     let bytes = draft.tag.write_to_bytes().unwrap();
     let reopened = TagFile::read_from_bytes(&bytes).unwrap();

@@ -233,3 +233,23 @@ fn runtime_sensitive_groups_fail_instead_of_dropping_authored_fields() {
     assert!(error.contains("light conversion would lose 1 meaningful"));
     assert!(error.contains("percent spherical"));
 }
+
+/// An unhomed data blob refuses the tag unless the catalog reviewed its loss.
+///
+/// The contrail_system -> tracer_system rename reviewed Halo 4's dropped
+/// emission rate, so its curve is reported rather than refused; a blob under
+/// a field no rule names still refuses.
+#[test]
+fn a_reviewed_drop_exempts_its_data_blob_from_the_payload_refusal() {
+    let verdict = |path: &str| {
+        let mut verdict = None;
+        with_bare_context("contrail_system", "haloreach_mcc", "halo4_mcc", |context| {
+            context.payloads_left_behind.push(path.to_owned());
+            verdict = Some(validate_critical_runtime_safety(context, LossPolicy::FailClosed));
+        });
+        verdict.expect("the body ran")
+    };
+    assert!(verdict("contrails[0]/emission rate/mapping/data").is_ok(), "a reviewed drop is not refused");
+    let error = verdict("contrails[0]/profile intensity/mapping/data").expect_err("an unreviewed blob refuses");
+    assert!(error.contains("profile intensity"), "{error}");
+}

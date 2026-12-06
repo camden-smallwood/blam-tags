@@ -611,6 +611,76 @@
       ],
       "source_path": "definitions/NEW blend screens/secondary weight source object function",
       "reason": "The object function paired with the secondary weight source above, and dropped for the same reason."
+    },
+    {
+      "group": "contrail_system",
+      "source_games": [
+        "halo3_mcc",
+        "halo3odst_mcc",
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source_path": "contrails/emission rate",
+      "reason": "Reviewed with the contrail_system -> tracer_system rename (see group_aliases), whose reason names emission rate among Halo 4's drops. Halo 4's tracerDefinitionBlock declares no emission rate; it declares `profile density` (profiles per world unit) instead, and a per-second rate does not translate into a per-length density without the projectile's speed. The loss is reported per field rather than refusing the tag; the rest of the effect carries."
+    },
+    {
+      "group": "contrail_system",
+      "source_games": [
+        "halo3_mcc",
+        "halo3odst_mcc",
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source_path": "contrails/lod in distance",
+      "reason": "Reviewed with the contrail_system -> tracer_system rename (see group_aliases), whose reason names the per-entry lod distances among Halo 4's drops: tracerDefinitionBlock declares none of the four lod in/out and feather distances. Reported per field, not refused."
+    },
+    {
+      "group": "contrail_system",
+      "source_games": [
+        "halo3_mcc",
+        "halo3odst_mcc",
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source_path": "contrails/lod feather in distance",
+      "reason": "Reviewed with the contrail_system -> tracer_system rename (see group_aliases), whose reason names the per-entry lod distances among Halo 4's drops: tracerDefinitionBlock declares none of the four lod in/out and feather distances. Reported per field, not refused."
+    },
+    {
+      "group": "contrail_system",
+      "source_games": [
+        "halo3_mcc",
+        "halo3odst_mcc",
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source_path": "contrails/lod out distance",
+      "reason": "Reviewed with the contrail_system -> tracer_system rename (see group_aliases), whose reason names the per-entry lod distances among Halo 4's drops: tracerDefinitionBlock declares none of the four lod in/out and feather distances. Reported per field, not refused."
+    },
+    {
+      "group": "contrail_system",
+      "source_games": [
+        "halo3_mcc",
+        "halo3odst_mcc",
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source_path": "contrails/lod feather out distance",
+      "reason": "Reviewed with the contrail_system -> tracer_system rename (see group_aliases), whose reason names the per-entry lod distances among Halo 4's drops: tracerDefinitionBlock declares none of the four lod in/out and feather distances. Reported per field, not refused."
     }
   ],
   "field_aliases": [
@@ -1319,6 +1389,21 @@
       "target_struct_guid": null,
       "source": "contrail name",
       "target": "tracer name"
+    },
+    {
+      "group": "contrail_system",
+      "source_games": [
+        "halo3_mcc",
+        "halo3odst_mcc",
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "profile secondary alpha",
+      "target": "profile alpha2",
+      "reason": "Renamed, not removed. Compared in the dumped definitions: Reach's contrail_definition_block and Halo 4's tracerDefinitionBlock (and H2A's) list the five per-profile appearance properties in the same order -- profile alpha, then this field, then profile black point, palette and intensity -- and both are the same scalar property shape (input, range and output-modifier variables over one mapping function; only the runtime flags width differs). Halo 3 and ODST call it `profile secondary alpha` too; no profile declares both names. Before this rule the authored curve was a data blob with no home and refused the tag."
     }
   ],
   "option_aliases": [
