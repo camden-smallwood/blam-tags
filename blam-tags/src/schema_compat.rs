@@ -1696,13 +1696,38 @@ mod tests {
             .unwrap_or_else(|| panic!("no field row for {clean_name}"))
     }
 
-    /// The four size-changed structs, and only those four, are what the soft
+    /// Exactly these ten struct pairs, at these grades, are what the soft
     /// comparison flags as costing something. This is the regression fence: a
-    /// definitions bump that widens the blast radius has to be noticed here
-    /// rather than in a converted tag.
+    /// definitions bump that widens the blast radius (a same-size struct that
+    /// starts losing a field or an option included) has to be noticed here
+    /// rather than in a converted tag. The four size-changed structs are a
+    /// second, input-side assertion.
     #[test]
     fn the_animation_graph_reports_exactly_the_known_differences() {
         let comparison = compare("haloreach_mcc", "haloce_evolved", "model_animation_graph");
+
+        let costed: Vec<(&str, CompatSeverity)> = comparison
+            .structs
+            .iter()
+            .filter(|s| s.severity > CompatSeverity::Identical)
+            .map(|s| (s.source_name.as_str(), s.severity))
+            .collect();
+        assert_eq!(
+            costed,
+            vec![
+                ("animation_graph_definitions_struct", CompatSeverity::Lossless),
+                ("animation_graph_node_block", CompatSeverity::Lossy),
+                ("shared_model_animation_block", CompatSeverity::Lossy),
+                ("animation_ik_chain_events_struct", CompatSeverity::Lossless),
+                ("animation_ik_chain_proxies_struct", CompatSeverity::Lossless),
+                ("new_animation_blend_screen_block_struct", CompatSeverity::Lossless),
+                ("overlay_group_definition_block", CompatSeverity::Lossless),
+                ("animation_ik_set_item", CompatSeverity::Lossless),
+                ("triangulation_triangle_block", CompatSeverity::Lossless),
+                ("model_animation_tag_resource_member", CompatSeverity::Lossless),
+            ],
+            "the struct pairs the comparison grades above Identical",
+        );
 
         let sized: Vec<&str> = comparison
             .structs
