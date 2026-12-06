@@ -376,9 +376,13 @@ pub fn collision_model_from_jms(
 
     // ---- group triangles into BSPs ----------------------------------
     let materials = CollisionMaterials::from_jms(jms);
-    let TriangleGroups { sections, groups, order, dropped, not_collidable } = group_triangles(jms, &materials);
-    if dropped > 0 {
-        report.skipped.push(format!("{dropped} triangle(s) with an invalid material index"));
+    let TriangleGroups { sections, groups, order, no_material, not_collidable } = group_triangles(jms, &materials);
+    // Tool's JMS loader is shared by every importer: a triangle with an
+    // out-of-range material is repaired to material 0, not dropped
+    // ([`JmsFile::triangle_material`]).
+    report.skipped.extend(jms.invalid_material_note());
+    if no_material > 0 {
+        report.skipped.push(format!("{no_material} triangle(s) discarded: the file has no materials"));
     }
     if not_collidable > 0 {
         report.skipped.push(format!(
@@ -554,8 +558,8 @@ fn build_geometry(
         // Surfaces name the collision material, not the JMS one: Tool
         // writes only the materials that collide, one per distinct name
         // and flags.
-        let material = usize::try_from(tri.material)
-            .ok()
+        let material = jms
+            .triangle_material(tri)
             .and_then(|m| materials.of_jms.get(m).copied().flatten())
             .unwrap_or(-1);
         prepared.push((r, material));
@@ -2385,8 +2389,9 @@ struct TriangleGroups {
     groups: BTreeMap<(usize, i16), Vec<usize>>,
     /// The group keys in first-use order: the order the BSPs are built in.
     order: Vec<(usize, i16)>,
-    /// Triangles with a material index past the list.
-    dropped: usize,
+    /// Triangles left out because the file has no materials at all (an
+    /// out-of-range material index is repaired to material 0 instead).
+    no_material: usize,
     /// Triangles on render-only materials.
     not_collidable: usize,
 }
@@ -2411,13 +2416,15 @@ fn group_triangles(jms: &JmsFile, materials: &CollisionMaterials) -> TriangleGro
         })
         .collect();
     let mut grouped =
-        TriangleGroups { sections, groups: BTreeMap::new(), order: Vec::new(), dropped: 0, not_collidable: 0 };
+        TriangleGroups { sections, groups: BTreeMap::new(), order: Vec::new(), no_material: 0, not_collidable: 0 };
     for (i, tri) in jms.triangles.iter().enumerate() {
-        let material = usize::try_from(tri.material).unwrap_or(usize::MAX);
-        let Some(&section) = section_of.get(material) else {
-            grouped.dropped += 1;
+        // An out-of-range material is read as material 0, as tool's JMS
+        // loader repairs it; only a file with no materials has none.
+        let Some(material) = jms.triangle_material(tri) else {
+            grouped.no_material += 1;
             continue;
         };
+        let section = section_of[material];
         // A render-only material (`!`, `;` or `'` among its symbols)
         // builds no collision surface at all, the way Tool's builder skips
         // a material without its collision flag.
@@ -3543,6 +3550,33 @@ mod node_space_tests {
             triangles,
             ..Default::default()
         }
+    }
+
+    /// A triangle with an out-of-range material index collides with material
+    /// 0, as H3 MCC tool's shared JMS loader repairs it (`sub_1400E3F40`,
+    /// "JMS '%s' had %d triangles with invalid material indices"), so the
+    /// model builds the same surfaces as one with every index valid. The
+    /// importer used to drop such triangles, leaving holes in the collision.
+    #[test]
+    fn a_triangle_with_an_invalid_material_collides_with_material_zero() {
+        let schema = Path::new("../definitions/halo3_mcc/collision_model.json");
+        let valid = two_bone_jms();
+        let (_, want) = collision_model_from_jms(&valid, schema, &CollisionOptions::default())
+            .expect("the two-cube JMS imports");
+        let mut jms = two_bone_jms();
+        jms.triangles[0].material = -1;
+        jms.triangles[13].material = 5;
+        let (_, report) = collision_model_from_jms(&jms, schema, &CollisionOptions::default())
+            .expect("the repaired JMS imports");
+        assert_eq!(report.surfaces, want.surfaces, "{report:?}");
+        assert_eq!(report.edges, want.edges);
+        assert_eq!(report.vertices, want.vertices);
+        assert!(
+            report.skipped.iter().any(|s| s.starts_with("2 triangle(s) with an invalid material index repaired")),
+            "{:?}",
+            report.skipped
+        );
+        assert!(!report.skipped.iter().any(|s| s.contains("discarded")), "{:?}", report.skipped);
     }
 
     /// A BSP naming a moved bone stores its vertices in that bone's space.

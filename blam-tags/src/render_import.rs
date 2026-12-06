@@ -397,12 +397,7 @@ pub fn render_model_from_jms(
         }
         buckets[section].push(i);
     }
-    let repaired = if jms.materials.is_empty() { 0 } else { jms.invalid_material_triangles() };
-    if repaired > 0 {
-        report.skipped.push(format!(
-            "{repaired} triangle(s) with an invalid material index imported with material 0, as tool repairs them"
-        ));
-    }
+    report.skipped.extend(jms.invalid_material_note());
     if discarded > 0 {
         report.skipped.push(format!("{discarded} triangle(s) discarded: the file has no materials"));
     }

@@ -392,6 +392,20 @@ impl JmsFile {
             .filter(|t| usize::try_from(t.material).map_or(true, |m| m >= count))
             .count()
     }
+
+    /// The import-report line for the triangles [`Self::triangle_material`]
+    /// repairs, as tool warns about them when it loads the JMS ("JMS '%s' had
+    /// %d triangles with invalid material indices"); `None` when there are
+    /// none, or when the file has no materials to repair them to. Every JMS
+    /// importer reports this one line, since tool's loader is shared.
+    pub fn invalid_material_note(&self) -> Option<String> {
+        let repaired = if self.materials.is_empty() { 0 } else { self.invalid_material_triangles() };
+        (repaired > 0).then(|| {
+            format!(
+                "{repaired} triangle(s) with an invalid material index repaired to material 0, as tool repairs them"
+            )
+        })
+    }
 }
 
 /// Read a 3-component field that may be declared as either
