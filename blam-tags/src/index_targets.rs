@@ -198,7 +198,26 @@ impl IndexTargets {
         if self.annotation(holder, field).is_some() {
             return self.resolve(root, &join(holder_path, &segment(field)));
         }
-        declared_target(root, holder_path, field)
+        declared_target(root, holder_path, field, &mut InlineBlockSearches::default())
+    }
+
+    /// [`resolve_field`](Self::resolve_field) for a walk over a whole tag that
+    /// does not change it while it walks: each element's inline search for a
+    /// definition is made once in `searches` and reused for every field that
+    /// climbs to it. Every element of a large block otherwise searched the
+    /// root's inline fields again for each index it holds.
+    pub(crate) fn resolve_field_in_walk(
+        &self,
+        root: TagStruct<'_>,
+        holder: TagStruct<'_>,
+        holder_path: &str,
+        field: TagField<'_>,
+        searches: &mut InlineBlockSearches,
+    ) -> Option<IndexTarget> {
+        if self.annotation(holder, field).is_some() {
+            return self.resolve(root, &join(holder_path, &segment(field)));
+        }
+        declared_target(root, holder_path, field, searches)
     }
 
     /// Whether `holder`'s `field` has an `index_target` rule. Without one, its
@@ -278,7 +297,7 @@ impl IndexTargets {
                 }
             };
         }
-        let target = declared_target(root, holder_path, field)?;
+        let target = declared_target(root, holder_path, field, &mut InlineBlockSearches::default())?;
         block_at(root, &target.path)
     }
 }
@@ -294,6 +313,7 @@ fn declared_target(
     root: TagStruct<'_>,
     holder_path: &str,
     field: TagField<'_>,
+    searches: &mut InlineBlockSearches,
 ) -> Option<IndexTarget> {
     let definition = field.definition();
     let target = definition
@@ -308,17 +328,44 @@ fn declared_target(
     let elements: Vec<&str> = std::iter::once("")
         .chain(
             ends.map(|end| &holder_path[..end])
-                .filter(|path| is_block_element(root, path)),
+                .filter(|path| searches.is_block_element(root, path)),
         )
         .collect();
-    elements.into_iter().rev().find_map(|path| {
-        let element = if path.is_empty() {
-            root
-        } else {
-            root.descend(path)?
-        };
-        last_inline_block(element, path, name)
-    })
+    elements.into_iter().rev().find_map(|path| searches.last_inline_block(root, path, name))
+}
+
+/// The inline searches one walk has made, by element path and block
+/// definition, and which paths name a block element. Only valid while the
+/// tag is unchanged; a single resolve starts with an empty one.
+#[derive(Default)]
+pub(crate) struct InlineBlockSearches {
+    found: HashMap<(String, String), Option<IndexTarget>>,
+    block_elements: HashMap<String, bool>,
+}
+
+impl InlineBlockSearches {
+    /// [`last_inline_block`] of the element at `path` (the root when empty),
+    /// searched once per element and definition.
+    fn last_inline_block(&mut self, root: TagStruct<'_>, path: &str, definition: &str) -> Option<IndexTarget> {
+        let key = (path.to_owned(), definition.to_owned());
+        if let Some(found) = self.found.get(&key) {
+            return found.clone();
+        }
+        let element = if path.is_empty() { Some(root) } else { root.descend(path) };
+        let found = element.and_then(|element| last_inline_block(element, path, definition));
+        self.found.insert(key, found.clone());
+        found
+    }
+
+    /// [`is_block_element`], asked once per path.
+    fn is_block_element(&mut self, root: TagStruct<'_>, path: &str) -> bool {
+        if let Some(&known) = self.block_elements.get(path) {
+            return known;
+        }
+        let known = is_block_element(root, path);
+        self.block_elements.insert(path.to_owned(), known);
+        known
+    }
 }
 
 /// Whether `path` names an entry of a block, not of an inline array.
@@ -897,6 +944,42 @@ mod tests {
             assert_eq!(target.path, "content#1/modes#0[0]/local#2/ik sets#0", "{path}");
             assert_eq!(target.len, 4, "{path}");
         }
+    }
+
+    /// One walk's shared searches answer as a fresh resolve does for every
+    /// field: each mode, and the entries beneath it, find that mode's own
+    /// `local` block (an empty one included, as the engine's search does),
+    /// never the sibling's that the searches met first.
+    #[test]
+    fn a_walks_shared_searches_resolve_each_element_as_a_fresh_resolve_does() {
+        let fixture = Fixture::new();
+        let mut value = graph_schema();
+        value["structs"]["mode"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"struct", "name":"local", "definition":"later"}));
+        fixture.write(&value);
+        let targets = IndexTargets::load(&fixture.0).unwrap();
+        let mut tag = graph_tag(&fixture);
+        add(&mut tag, "content/modes", 1);
+        add(&mut tag, "content/modes[1]/entries", 1);
+        add(&mut tag, "content/modes[0]/local/ik sets", 4);
+        let root = tag.root();
+        let mut searches = InlineBlockSearches::default();
+        let mut paths = Vec::new();
+        for holder_path in ["content/modes[0]", "content/modes[0]/entries[0]", "content/modes[1]", "content/modes[1]/entries[0]"] {
+            let holder = root.descend(holder_path).unwrap();
+            let field = holder.field_path("ik set").unwrap();
+            let shared = targets.resolve_field_in_walk(root, holder, holder_path, field, &mut searches);
+            assert_eq!(shared, targets.resolve_field(root, holder, holder_path, field), "{holder_path}");
+            paths.push(shared.unwrap().path);
+        }
+        assert_eq!(paths, [
+            "content#1/modes#0[0]/local#2/ik sets#0",
+            "content#1/modes#0[0]/local#2/ik sets#0",
+            "content#1/modes#0[1]/local#2/ik sets#0",
+            "content#1/modes#0[1]/local#2/ik sets#0",
+        ]);
     }
 
     #[test]
