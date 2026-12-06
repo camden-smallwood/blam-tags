@@ -20,6 +20,7 @@ pub use submit::{
 
 use crate::api::TagStruct;
 use crate::file::TagFile;
+use crate::render_method::GlobalSortLayer;
 use crate::tag_function::TagFunction;
 
 /// `material_shader_parameter_type_enum`.
@@ -107,6 +108,45 @@ impl RegisterSet {
     pub fn is_vertex(self) -> bool {
         matches!(self, Self::VertexBool | Self::VertexInt | Self::VertexFloat | Self::VertexSampler)
     }
+}
+
+/// Halo 4's and Halo 2 Anniversary's `alpha_blend_mode_enum`
+/// (`rasterizer_states.cpp`): the blend a material draws under. Its first 13
+/// options are Gen3's runtime [`AlphaBlendMode`](crate::render_method::AlphaBlendMode)
+/// in the same order; the 12 after them are these games' own.
+///
+/// Read by option name, not position, as every typed enum is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default,
+         num_derive::FromPrimitive, num_derive::ToPrimitive,
+         strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(ascii_case_insensitive)]
+pub enum MaterialAlphaBlendMode {
+    #[default]
+    #[strum(serialize = "opaque")] Opaque = 0,
+    #[strum(serialize = "additive")] Additive = 1,
+    #[strum(serialize = "multiply")] Multiply = 2,
+    #[strum(serialize = "alpha_blend")] AlphaBlend = 3,
+    #[strum(serialize = "double_multiply")] DoubleMultiply = 4,
+    #[strum(serialize = "pre_multiplied_alpha")] PreMultipliedAlpha = 5,
+    #[strum(serialize = "maximum")] Maximum = 6,
+    #[strum(serialize = "multiply_add")] MultiplyAdd = 7,
+    #[strum(serialize = "add_src_times_dstalpha")] AddSrcTimesDstAlpha = 8,
+    #[strum(serialize = "add_src_times_srcalpha")] AddSrcTimesSrcAlpha = 9,
+    #[strum(serialize = "inv_alpha_blend")] InvAlphaBlend = 10,
+    #[strum(serialize = "motion_blur_static")] MotionBlurStatic = 11,
+    #[strum(serialize = "motion_blur_inhibit")] MotionBlurInhibit = 12,
+    #[strum(serialize = "apply_shadow_into_shadow_mask")] ApplyShadowIntoShadowMask = 13,
+    #[strum(serialize = "alpha_blend_constant")] AlphaBlendConstant = 14,
+    #[strum(serialize = "overdraw_apply")] OverdrawApply = 15,
+    #[strum(serialize = "wet_screen_effect")] WetScreenEffect = 16,
+    #[strum(serialize = "minimum")] Minimum = 17,
+    #[strum(serialize = "revsubtract")] RevSubtract = 18,
+    #[strum(serialize = "forge_lightmap")] ForgeLightmap = 19,
+    #[strum(serialize = "forge_lightmap_inv")] ForgeLightmapInv = 20,
+    #[strum(serialize = "replace_all_channels")] ReplaceAllChannels = 21,
+    #[strum(serialize = "alpha_blend_max")] AlphaBlendMax = 22,
+    #[strum(serialize = "opaque_alpha_blend")] OpaqueAlphaBlend = 23,
+    #[strum(serialize = "alpha_blend_additive_transparent")] AlphaBlendAdditiveTransparent = 24,
 }
 
 /// One `function parameters` element of a parameter.
@@ -340,10 +380,13 @@ pub struct Material {
     pub shader: String,
     pub parameters: Vec<MaterialParameter>,
     pub sort_offset: f32,
-    /// `alpha_blend_mode_enum`, 25 values.
-    pub alpha_blend_mode: u8,
-    /// `global_sort_layer_enum_defintion`: invalid, pre-pass, normal, post-pass.
-    pub sort_layer: u8,
+    /// An absent field or an option this build has no variant for reads as
+    /// [`MaterialAlphaBlendMode::Opaque`].
+    pub alpha_blend_mode: MaterialAlphaBlendMode,
+    /// An absent field or an option this build has no variant for reads as
+    /// [`GlobalSortLayer::Invalid`], which the bake moves to normal outside
+    /// screen materials.
+    pub sort_layer: GlobalSortLayer,
     pub flags: u8,
     pub render_flags: u8,
     pub transparent_shadow_policy: u8,
@@ -361,8 +404,8 @@ impl Material {
             shader: root.read_tag_ref_path("material shader").unwrap_or_default(),
             parameters: read_parameters(root),
             sort_offset: root.read_real("sort offset").unwrap_or(0.0),
-            alpha_blend_mode: byte("alpha blend mode"),
-            sort_layer: byte("sort layer"),
+            alpha_blend_mode: root.enum_or_default::<MaterialAlphaBlendMode, i8>("alpha blend mode").get(),
+            sort_layer: root.enum_or_default::<GlobalSortLayer, i8>("sort layer").get(),
             flags: byte("flags"),
             render_flags: byte("render flags"),
             transparent_shadow_policy: byte("Transparent Shadow Policy"),

@@ -4,10 +4,10 @@
 
 use super::submit::{color_degamma, degamma_lanes, scalar_lanes};
 use super::{
-    Material, MaterialFunctionParameter, MaterialFunctionType, MaterialParameter, MaterialParameterType, MaterialShader,
+    Material, MaterialAlphaBlendMode, MaterialFunctionParameter, MaterialFunctionType, MaterialParameter, MaterialParameterType, MaterialShader,
     bitmap_flags, shader_flags,
 };
-use crate::render_method::DEFAULT_BITMAP;
+use crate::render_method::{GlobalSortLayer, DEFAULT_BITMAP};
 
 /// What the bake needs to know of the kit's bitmaps.
 pub trait BitmapLookup {
@@ -99,11 +99,13 @@ pub struct BakedMaterial {
     pub functions: Vec<BakedFunction>,
     /// `extern parameters`: index, register, offset, phase mask.
     pub externs: Vec<[u8; 4]>,
-    pub alpha_blend_mode: u8,
+    pub alpha_blend_mode: MaterialAlphaBlendMode,
     pub layer_blend_mode: LayerBlendMode,
     /// `materialPostprocessFlags`.
     pub flags: u16,
-    pub sort_layer: u8,
+    /// Pre-pass, normal or post-pass, except a screen material's, which
+    /// keeps its own and may be [`GlobalSortLayer::Invalid`].
+    pub sort_layer: GlobalSortLayer,
 }
 
 /// `materialPostprocessFlags` bits.
@@ -393,18 +395,17 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
     baked.alpha_blend_mode = material.alpha_blend_mode;
     baked.sort_layer = material.sort_layer;
     let screen = material.shader.to_ascii_lowercase().contains("material_shaders\\screen\\");
+    // The game moves a screen material's layer past post-pass to invalid;
+    // read by name, such a layer already is.
     if screen {
-        if baked.sort_layer > 3 {
-            baked.sort_layer = 0;
-        }
         if material.render_flags & 1 != 0 {
             baked.flags |= postprocess_flags::RESOLVE_SCREEN;
         } else {
             baked.flags &= !postprocess_flags::RESOLVE_SCREEN;
         }
     } else {
-        if !(1..=3).contains(&baked.sort_layer) {
-            baked.sort_layer = 2;
+        if baked.sort_layer == GlobalSortLayer::Invalid {
+            baked.sort_layer = GlobalSortLayer::Normal;
         }
         if material.transparent_shadow_policy == 0 && material.render_flags & 1 != 0 {
             baked.flags |= postprocess_flags::DISABLE_ATMOSPHERE_FOG;
@@ -413,7 +414,7 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
         }
     }
     if shader.flags & shader_flags::IS_VOLUME_FOG != 0 {
-        baked.alpha_blend_mode = 1;
+        baked.alpha_blend_mode = MaterialAlphaBlendMode::Additive;
     }
     baked
 }
