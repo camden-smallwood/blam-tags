@@ -223,3 +223,58 @@ fn reference_fidelity_rejects_missing_non_empty_reference() {
     .unwrap_err();
     assert!(error.contains("objects\\test\\icon"));
 }
+
+/// The check counts references per tag, not just whether the tag turns up
+/// somewhere: a source naming one tag at two fields, converted to a target
+/// that names it at only one, has lost one, and with no issue to explain it
+/// that is refused. As a set the second field's loss passed, hidden by the
+/// first; with both arriving it passes.
+#[test]
+fn reference_fidelity_counts_a_tag_named_at_two_fields() {
+    let definitions = locate_definitions_root();
+    let source_groups = GameTagIndex::load(&definitions, "halo3_mcc").unwrap();
+    let target_groups = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
+    let shared = || {
+        TagFieldData::TagReference(TagReferenceData {
+            group_tag_and_name: Some((u32::from_be_bytes(*b"effe"), "objects\\test\\shared".to_owned())),
+        })
+    };
+    // Set the first `count` root-level tag references of `tag` to the shared tag.
+    let seed = |tag: &mut TagFile, count: usize| {
+        let ordinals: Vec<usize> = tag
+            .root()
+            .fields()
+            .enumerate()
+            .filter(|(_, field)| field.field_type() == TagFieldType::TagReference)
+            .map(|(ordinal, _)| ordinal)
+            .take(count)
+            .collect();
+        assert_eq!(ordinals.len(), count, "the weapon has {count} root-level references");
+        for ordinal in ordinals {
+            tag.root_mut().field_at_mut(ordinal).unwrap().set(shared()).unwrap();
+        }
+    };
+    let mut source = TagFile::new(definitions.join("halo3_mcc/weapon.json")).unwrap();
+    seed(&mut source, 2);
+    let catalog = ConversionMappingCatalog::load().unwrap();
+    let check = |target: &TagFile| {
+        let mut report = TagConversionReport::default();
+        validate_reference_fidelity(
+            ReferenceSide { tag: &source, game: "halo3_mcc", groups: &source_groups },
+            ReferenceSide { tag: target, game: "haloreach_mcc", groups: &target_groups },
+            "weapon",
+            catalog,
+            &mut report,
+        )
+    };
+
+    let mut one = TagFile::new(definitions.join("haloreach_mcc/weapon.json")).unwrap();
+    seed(&mut one, 1);
+    let error = check(&one).expect_err("one of two references was lost");
+    assert!(error.contains("objects\\test\\shared"), "{error}");
+    assert!(error.contains("1 of these 2 did not arrive"), "{error}");
+
+    let mut both = TagFile::new(definitions.join("haloreach_mcc/weapon.json")).unwrap();
+    seed(&mut both, 2);
+    check(&both).expect("both references arrived");
+}
