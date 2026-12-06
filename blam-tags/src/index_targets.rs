@@ -974,11 +974,12 @@ mod tests {
             assert_eq!(shared, targets.resolve_field(root, holder, holder_path, field), "{holder_path}");
             paths.push(shared.unwrap().path);
         }
+        // In the holders' own spelling, as `resolve_field` keeps it.
         assert_eq!(paths, [
-            "content#1/modes#0[0]/local#2/ik sets#0",
-            "content#1/modes#0[0]/local#2/ik sets#0",
-            "content#1/modes#0[1]/local#2/ik sets#0",
-            "content#1/modes#0[1]/local#2/ik sets#0",
+            "content/modes[0]/local#2/ik sets#0",
+            "content/modes[0]/local#2/ik sets#0",
+            "content/modes[1]/local#2/ik sets#0",
+            "content/modes[1]/local#2/ik sets#0",
         ]);
     }
 
