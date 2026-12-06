@@ -50,6 +50,32 @@ impl BlockElementRemap {
         }
     }
 
+    /// The elements at `removed` (old indices, in any order) taken out of a
+    /// block of `old_len` at once, the ones left closing up in order: what
+    /// deleting them one at a time does, as one remap. An index past the end
+    /// removes nothing.
+    pub fn deleted_many(old_len: usize, removed: &[usize]) -> Self {
+        let mut gone = vec![false; old_len];
+        for &index in removed {
+            if let Some(slot) = gone.get_mut(index) {
+                *slot = true;
+            }
+        }
+        let mut next = 0;
+        Self {
+            old_to_new: gone
+                .into_iter()
+                .map(|gone| {
+                    (!gone).then(|| {
+                        next += 1;
+                        next - 1
+                    })
+                })
+                .collect(),
+            excluded_new_elements: None,
+        }
+    }
+
     /// The element at `at` replaced by `replacement_count` new ones.
     pub fn replaced(old_len: usize, at: usize, replacement_count: usize) -> Self {
         Self {
@@ -258,6 +284,9 @@ fn collect_block_index_edits(
     edits: &mut Vec<BlockIndexEdit>,
     targets: &IndexTargets,
 ) {
+    // The tag is only read while the walk runs, so each element's inline
+    // search for a target is made once, not once per element beneath it.
+    let mut searches = crate::index_targets::InlineBlockSearches::default();
     for_each_struct(root, "", &mut |tag_struct, struct_path| {
         // New elements keep what they were given; existing references are
         // resolved against the same table the editor's picker uses.
@@ -280,9 +309,9 @@ fn collect_block_index_edits(
             let declared_target = definition
                 .block_index_target()
                 .or_else(|| definition.block_flags_target());
-            let is_target = || {
+            let mut is_target = || {
                 targets
-                    .resolve_field(root, tag_struct, struct_path, field)
+                    .resolve_field_in_walk(root, tag_struct, struct_path, field, &mut searches)
                     .map(|target| path_without_field_ordinals(&target.path) == target_path)
             };
             let declared_state = match declared_target {
@@ -314,6 +343,7 @@ fn collect_block_index_edits(
 pub fn clear_block_indices_past_the_end(tag: &mut TagFile, targets: &IndexTargets) -> Result<Vec<(String, String)>, String> {
     let root = tag.root();
     let mut cleared = Vec::new();
+    let mut searches = crate::index_targets::InlineBlockSearches::default();
     for_each_struct(root, "", &mut |tag_struct, struct_path| {
         for field in tag_struct.fields_all() {
             if !is_index_field(&field) {
@@ -321,7 +351,7 @@ pub fn clear_block_indices_past_the_end(tag: &mut TagFile, targets: &IndexTarget
             }
             let Some(value) = field.value() else { continue };
             let Some(index) = value.block_index().and_then(|index| usize::try_from(index).ok()) else { continue };
-            let Some(target) = targets.resolve_field(root, tag_struct, struct_path, field) else { continue };
+            let Some(target) = targets.resolve_field_in_walk(root, tag_struct, struct_path, field, &mut searches) else { continue };
             if index >= target.len
                 && let Some(none) = remapped_value(&value, &BlockElementRemap::removed_all(index + 1))
             {
@@ -455,6 +485,21 @@ mod tests {
         ));
         assert!(remapped_value(&TagFieldData::ShortBlockIndex(-1), &remap).is_none());
         assert_eq!(remap_block_flags(0b110, 8, &remap), 0b011);
+    }
+
+    #[test]
+    fn deleting_several_at_once_is_deleting_them_one_at_a_time() {
+        // Old 1, 3 and 4 of 6 go: deleting 4, then 3, then 1 one at a time.
+        let at_once = BlockElementRemap::deleted_many(6, &[3, 1, 4]);
+        let one_by_one = [4, 3, 1].iter().fold((0..6).map(Some).collect::<Vec<Option<usize>>>(), |positions, &at| {
+            let step = BlockElementRemap::deleted(6 - positions.iter().filter(|p| p.is_none()).count(), at);
+            positions.into_iter().map(|p| p.and_then(|p| step.map(p as i64).to_index())).collect()
+        });
+        assert_eq!(at_once.old_to_new, one_by_one);
+        assert_eq!(at_once.old_to_new, vec![Some(0), None, Some(1), None, None, Some(2)]);
+        // The disagreeing case: a single delete is not the same remap.
+        assert_ne!(at_once, BlockElementRemap::deleted(6, 1));
+        assert_eq!(BlockElementRemap::deleted_many(3, &[]), BlockElementRemap::deleted_many(3, &[7]));
     }
 
     #[test]
