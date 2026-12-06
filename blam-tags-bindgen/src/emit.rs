@@ -1168,8 +1168,15 @@ impl<'a> Emitter<'a> {
             // A fieldless enum mirrors as a PyO3 "simple enum": the variants
             // are redeclared rather than wrapped, so `From` in both
             // directions is what carries values across the boundary.
-            let _ = writeln!(rs, "#[pyclass({}, eq_int, frozen)]", class_opts.join(", "));
-            let _ = writeln!(rs, "#[derive(Clone, Copy, PartialEq, Eq)]");
+            // The mirror derives its own `PartialEq`, so it always compares;
+            // and a class that defines `__eq__` without `__hash__` is
+            // unhashable in Python, which would keep its members out of
+            // dicts and sets as an `enum.Enum` (the stub's claim) is not.
+            if !class_opts.iter().any(|opt| opt == "eq") {
+                class_opts.push("eq".into());
+            }
+            let _ = writeln!(rs, "#[pyclass({}, eq_int, hash, frozen)]", class_opts.join(", "));
+            let _ = writeln!(rs, "#[derive(Clone, Copy, PartialEq, Eq, Hash)]");
             let _ = writeln!(rs, "pub enum {wrapper} {{");
             for (v, docs) in &variants {
                 for line in self.rust_doc(docs).lines() {

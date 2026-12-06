@@ -105,8 +105,8 @@ impl PyArgbColor {
 /// the entire read tree. The value is also stored on the parsed
 /// `blam_tags::TagFile`: the classic writers keep it, while the MCC writer
 /// emits little-endian only and refuses a big-endian tag.
-#[pyclass(name = "Endian", module = "blam_tags", from_py_object, eq, eq_int, frozen)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[pyclass(name = "Endian", module = "blam_tags", from_py_object, eq, eq_int, hash, frozen)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PyEndian {
     /// Little-endian (PC / MCC). The common case.
     Le,
@@ -138,8 +138,8 @@ impl PyEndian {
 }
 
 /// The Halo game (engine generation) a tag belongs to.
-#[pyclass(name = "Game", module = "blam_tags", from_py_object, eq, eq_int, frozen)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[pyclass(name = "Game", module = "blam_tags", from_py_object, eq, eq_int, hash, frozen)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PyGame {
     /// Halo 1 / Combat Evolved (Anniversary). `gbxmodel` render geometry,
     /// JMS version 8200, no ASS (its BSP source is also JMS).
@@ -216,8 +216,8 @@ impl PyGame {
 /// filmic). It comes from the loading context (the editing kit or the
 /// installed game), not the tag, so it's parsed from the game-id string
 /// rather than `of(tag)`.
-#[pyclass(name = "GameId", module = "blam_tags", from_py_object, eq, eq_int, frozen)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[pyclass(name = "GameId", module = "blam_tags", from_py_object, eq, eq_int, hash, frozen)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PyGameId {
     /// Halo: Combat Evolved in MCC (`haloce_mcc`): classic big-endian tags.
     HaloCe,
@@ -1208,8 +1208,8 @@ impl PyStringIdData {
 /// Variant names mirror the Halo type-name strings (e.g. `"real point 3d"
 /// → RealPoint3d`). `Unknown` is the fallback for any unrecognized name
 /// and also the initial value before resolution.
-#[pyclass(name = "TagFieldType", module = "blam_tags", from_py_object, eq, eq_int, frozen)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[pyclass(name = "TagFieldType", module = "blam_tags", from_py_object, eq, eq_int, hash, frozen)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PyTagFieldType {
     Unknown,
     String,
