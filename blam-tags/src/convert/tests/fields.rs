@@ -241,3 +241,33 @@ fn an_unmatched_data_blob_is_a_payload_left_behind() {
         assert_eq!(context.report.unsupported_source(), 1);
     });
 }
+
+/// The identity curve a new tag's function starts as is not a payload left
+/// behind when its function has no target field: a fresh Halo 3 `light` has
+/// three, and Halo 4's light has nowhere for `color`. The same field holding an
+/// authored curve still is.
+#[test]
+fn a_seeded_function_curve_with_no_target_field_is_not_a_payload_left_behind() {
+    let schema = locate_definitions_root().join("halo3_mcc").join("light.json");
+    let mut tag = TagFile::new(&schema).expect("Halo 3 light schema");
+    let path = "color/Mapping/data";
+    with_bare_context("light", "halo3_mcc", "halo4_mcc", |context| {
+        let seeded = tag.root().field_path(path).expect("color curve");
+        assert!(is_seeded_function_curve(seeded));
+        record_unmatched_field_values(seeded, path, context);
+        assert!(context.payloads_left_behind.is_empty(), "a seeded curve holds nothing authored");
+    });
+    let mut authored = crate::default_function_definition_bytes(crate::io::Endian::Le);
+    authored[0] = 1; // a constant curve, not the identity seed
+    tag.root_mut()
+        .field_path_mut(path)
+        .expect("color curve")
+        .set(TagFieldData::Data(authored))
+        .expect("a curve");
+    with_bare_context("light", "halo3_mcc", "halo4_mcc", |context| {
+        let filled = tag.root().field_path(path).expect("color curve");
+        assert!(!is_seeded_function_curve(filled));
+        record_unmatched_field_values(filled, path, context);
+        assert_eq!(context.payloads_left_behind, [path]);
+    });
+}

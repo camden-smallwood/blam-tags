@@ -102,8 +102,10 @@ pub(super) fn record_unmatched_field_values(
             }
             // The same for a non-empty `data` blob, which the payload check
             // reads, unless the source marks it editor-owned (`*`), as the
-            // matched-field path forgives it.
+            // matched-field path forgives it, or it is the curve the engine
+            // seeds every new function with, which no author wrote.
             if field.field_type() == TagFieldType::Data
+                && !is_seeded_function_curve(field)
                 && !context
                     .source_field_aliases
                     .is_editor_owned(&struct_definition_key(field.parent_definition()), &key)
@@ -117,6 +119,22 @@ pub(super) fn record_unmatched_field_values(
             );
         }
     }
+}
+
+/// Whether `field` is a function curve still holding what a new tag is created
+/// with: [`crate::default_function_definition_bytes`], the identity curve the
+/// engine's own `ensure_valid` sequence leaves. A fresh Halo 3 `light` carries
+/// three of them. Nothing authored is in one, so the target losing it loses
+/// nothing; the target's own field, where it has one, starts from the same seed.
+/// Either byte order, since a big-endian source is swapped only after the walk.
+pub(super) fn is_seeded_function_curve(field: TagField<'_>) -> bool {
+    use crate::io::Endian;
+    field.is_function_data()
+        && field.as_data().is_some_and(|bytes| {
+            [Endian::Le, Endian::Be]
+                .into_iter()
+                .any(|endian| bytes == crate::default_function_definition_bytes(endian))
+        })
 }
 
 pub(super) fn field_names_match(left: &str, right: &str) -> bool {
