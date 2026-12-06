@@ -2448,7 +2448,7 @@ mod tests {
         let function = serde_json::json!({ "name": "f", "inner": { "function": {
             "header": { "is_const": false, "is_unsafe": true, "is_async": false, "abi": "Rust" },
             "sig": { "inputs": [], "output": null }, "generics": { "params": [], "where_predicates": [] } } } });
-        let why = emitter.emit_function(&function, "f", "blam_tags::math::f").err().expect("skipped");
+        let why = emitter.emit_function(&function, "f", "blam_tags::math::f").expect_err("skipped");
         assert!(why.contains("unsafe"), "{why}");
     }
 
@@ -2467,8 +2467,7 @@ mod tests {
         let enumeration = Target { is_enum: true, wrapper: "PyGame".into(), py_name: "Game".into(), ..Target::default() };
         let why = emitter
             .emit_method(&method, &enumeration, "blam_tags::game::Game", false, &BTreeSet::new())
-            .err()
-            .expect("skipped");
+            .expect_err("skipped");
         assert!(why.contains("mirror enum"), "{why}");
         let newtype = Target { wrapper: "PyPoint".into(), py_name: "Point".into(), ..Target::default() };
         let (code, _, _) = emitter
