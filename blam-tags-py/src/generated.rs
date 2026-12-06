@@ -692,9 +692,9 @@ impl PyRealPlane3d {
     /// the planes don't meet at a single point (parallel planes,
     /// near-zero determinant).
     /// 
-    /// Honors Halo's `n·p + d = 0` plane convention (as found in
-    /// `real_plane_3d` tag fields). The solver solves
-    /// `n_i · p = -d_i` for each plane.
+    /// Honors the engine's `n·p = d` plane convention, the one
+    /// `plane3d_distance_to_point` reads (`n·p − d`): the solver solves
+    /// `n_i · p = d_i` for each plane.
     #[staticmethod]
     fn triple_intersection(a: PyRealPlane3d, b: PyRealPlane3d, c: PyRealPlane3d) -> Option<PyRealPoint3d> { blam_tags::math::RealPlane3d::triple_intersection(a.0, b.0, c.0).map(|v| PyRealPoint3d(v)) }
     fn __repr__(&self) -> String { format!("{:?}", self.0) }

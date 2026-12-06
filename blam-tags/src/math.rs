@@ -737,9 +737,9 @@ impl RealPlane3d {
     /// the planes don't meet at a single point (parallel planes,
     /// near-zero determinant).
     ///
-    /// Honors Halo's `n·p + d = 0` plane convention (as found in
-    /// `real_plane_3d` tag fields). The solver solves
-    /// `n_i · p = -d_i` for each plane.
+    /// Honors the engine's `n·p = d` plane convention, the one
+    /// `plane3d_distance_to_point` reads (`n·p − d`): the solver solves
+    /// `n_i · p = d_i` for each plane.
     pub fn triple_intersection(a: Self, b: Self, c: Self) -> Option<RealPoint3d> {
         let n1 = a.normal();
         let n2 = b.normal();
@@ -748,7 +748,7 @@ impl RealPlane3d {
         if det.abs() < 1e-9 {
             return None;
         }
-        let p = (n2.cross(n3) * -a.d + n3.cross(n1) * -b.d + n1.cross(n2) * -c.d)
+        let p = (n2.cross(n3) * a.d + n3.cross(n1) * b.d + n1.cross(n2) * c.d)
             * (1.0 / det);
         Some(RealPoint3d { x: p.i, y: p.j, z: p.k })
     }
@@ -1198,11 +1198,11 @@ mod tests {
 
     #[test]
     fn plane_triple_intersection_axis_planes() {
-        // Honors `n·p + d = 0`: with `d = -2` the plane is `x = 2`.
+        // Honors `n·p = d`: with `d = 2` the plane is `x = 2`.
         // x=2, y=3, z=4 should intersect at (2, 3, 4).
-        let xp = RealPlane3d { i: 1.0, j: 0.0, k: 0.0, d: -2.0 };
-        let yp = RealPlane3d { i: 0.0, j: 1.0, k: 0.0, d: -3.0 };
-        let zp = RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d: -4.0 };
+        let xp = RealPlane3d { i: 1.0, j: 0.0, k: 0.0, d: 2.0 };
+        let yp = RealPlane3d { i: 0.0, j: 1.0, k: 0.0, d: 3.0 };
+        let zp = RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d: 4.0 };
         let p = RealPlane3d::triple_intersection(xp, yp, zp).unwrap();
         assert!(approx_eq(p.x, 2.0));
         assert!(approx_eq(p.y, 3.0));
