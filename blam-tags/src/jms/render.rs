@@ -468,6 +468,20 @@ pub(crate) fn read_h2_vertex(v: &TagStruct<'_>) -> JmsVertex {
     }
 }
 
+/// A render model's `sky lights`, as JMS SKYLIGHT entries (none when the
+/// game's render model has no such block).
+fn read_skylights(root: &TagStruct<'_>) -> Vec<crate::jms::JmsSkylight> {
+    let Some(block) = root.field("sky lights").and_then(|f| f.as_block()) else { return Vec::new() };
+    (0..block.len())
+        .filter_map(|i| block.element(i))
+        .map(|light| crate::jms::JmsSkylight {
+            direction: light.read_vec3("direction"),
+            intensity: light.read_vec3("intensity"),
+            solid_angle: light.read_real("solid angle").unwrap_or(0.0),
+        })
+        .collect()
+}
+
 /// Read one Halo CE `uncompressed vertices[]` element into a JMS vertex.
 /// Node binding is the fixed two-influence `node0/node1` index+weight pair,
 /// through the part's local node table when the model has one.
@@ -524,7 +538,10 @@ impl JmsFile {
         // run it for every render_model that has placements.
         append_instance_geometry(&root, &mut materials, &mut vertices, &mut triangles, &bounds)?;
         let materials = materials.into_vec();
-        Ok(Self { nodes: world_nodes, materials, markers, vertices, triangles, ..Default::default() })
+        // A sky's lights go back out as its SKYLIGHT section, which tool
+        // imports into the same block (see `render_import`).
+        let skylights = read_skylights(&root);
+        Ok(Self { nodes: world_nodes, materials, markers, vertices, triangles, skylights, ..Default::default() })
     }
 
     /// Walk a Halo 2 `render_model` and reconstruct the JMS scene.

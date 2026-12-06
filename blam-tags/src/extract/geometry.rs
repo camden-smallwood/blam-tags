@@ -152,7 +152,7 @@ pub fn scenario_geometry(
         let built = if is_h2 {
             AssFile::from_scenario_structure_bsp_h2(&bsp_tag).map_err(|e| format!("build H2 ASS from `{bsp_rel}`: {e}"))
         } else {
-            AssFile::from_scenario_structure_bsp(&bsp_tag).map_err(|e| format!("build ASS from `{bsp_rel}`: {e}"))
+            AssFile::from_scenario_structure_bsp_naming(&bsp_tag, resolver.shaders()).map_err(|e| format!("build ASS from `{bsp_rel}`: {e}"))
         };
         let mut ass = match built {
             Ok(ass) => ass,

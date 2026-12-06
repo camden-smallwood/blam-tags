@@ -168,9 +168,14 @@ impl<'a> Lexer<'a> {
         n.min((self.toks.len() - self.at) / min_tokens_each.max(1))
     }
 
+    /// A real as tool reads it. H3 MCC tool.exe's scene reader
+    /// (`sub_1400F0050`, "parsing scene") reads each real through
+    /// `sub_1400F37F0`, which is the JMS reader's `sub_1400BF6A0`: `atof` of
+    /// the token. So MSVC's printed NaN, `-1.#IND000000`, reads as its
+    /// numeric prefix, as [`crate::jms::parse::exporter_real`] reads it.
     fn f32(&mut self, what: &'static str) -> R<f32> {
         let t = self.next(what)?;
-        t.parse::<f32>().map_err(|_| AssParseError::Bad { what, got: t.to_owned() })
+        crate::jms::parse::exporter_real(t).ok_or_else(|| AssParseError::Bad { what, got: t.to_owned() })
     }
 
     fn point3(&mut self, what: &'static str) -> R<RealPoint3d> {
@@ -543,6 +548,19 @@ mod tests {
         let mut lexer = Lexer::new("3.0 -2");
         assert_eq!(lexer.i32("count").unwrap(), 3);
         assert_eq!(lexer.i32("index").unwrap(), -2);
+    }
+
+    /// A real reads as tool's `atof` reads it: MSVC's printed NaN
+    /// (`-1.#IND000000`, as `ghosttown.ass` carries in a texture
+    /// coordinate) is its numeric prefix, and a token that is no number at
+    /// all is still refused.
+    #[test]
+    fn a_real_reads_as_tools_atof_reads_it() {
+        let mut lexer = Lexer::new("-1.#IND000000 0.25 1.#QNAN0 bogus");
+        assert_eq!(lexer.f32("a uv v").unwrap(), -1.0);
+        assert_eq!(lexer.f32("a uv u").unwrap(), 0.25);
+        assert_eq!(lexer.f32("a uv u").unwrap(), 1.0);
+        assert!(matches!(lexer.f32("a uv u"), Err(AssParseError::Bad { .. })));
     }
 
     /// Bone groups carry no count, so a reader that skipped them left the

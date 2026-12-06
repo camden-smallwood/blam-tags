@@ -95,6 +95,15 @@ pub trait TagResolver {
         group_ext: &str,
         group_tag: u32,
     ) -> Result<TagFile, ExtractError>;
+
+    /// How the kit finds the shader an exported material names, so a
+    /// structure BSP's materials are written with names that re-import to
+    /// the same shaders (a kit's
+    /// [`ShaderCollections`](crate::shader_collections::ShaderCollections)).
+    /// By default none: each material carries its shader's own name.
+    fn shaders(&self) -> &dyn crate::shader_collections::ShaderResolver {
+        &crate::shader_collections::NoShaders
+    }
 }
 
 #[cfg(test)]

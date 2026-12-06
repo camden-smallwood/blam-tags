@@ -64,7 +64,7 @@
 
 use crate::jms::{
     JmsBox, JmsCapsule, JmsConvex, JmsFile, JmsHinge, JmsLayout, JmsMarker, JmsMaterial, JmsNode,
-    JmsRagdoll, JmsSphere, JmsTriangle, JmsVertex,
+    JmsRagdoll, JmsSkylight, JmsSphere, JmsTriangle, JmsVertex,
 };
 use crate::math::{RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
 
@@ -650,7 +650,19 @@ impl JmsFile {
         }
 
         if layout.skylight {
-            r.skip_unrepresentable("SKYLIGHT")?;
+            // H3 MCC tool.exe `sub_1400E78B0`: a direction, a radiant
+            // intensity and a solid angle each. Tool normalizes the
+            // direction as it reads it; this reader hands back the file's
+            // numbers and the render importer normalizes.
+            let n = r.count("SKYLIGHT")?;
+            out.skylights.reserve(r.hint(n, 7));
+            for _ in 0..n {
+                out.skylights.push(JmsSkylight {
+                    direction: r.vector3("SKYLIGHT", "direction")?,
+                    intensity: r.vector3("SKYLIGHT", "radiant intensity")?,
+                    solid_angle: r.f32("SKYLIGHT", "solid angle")?,
+                });
+            }
         }
 
         if r.remaining() != 0 {
@@ -823,6 +835,40 @@ mod tests {
         ));
     }
 
+    /// SKYLIGHT entries read as tool's writer lays them out (`sub_1400E8910`):
+    /// direction, radiant intensity, solid angle, with the direction as
+    /// written (the importer normalizes it, as tool's reader does).
+    #[test]
+    fn skylight_entries_are_read_as_tool_writes_them() {
+        let src = empty_8213().replace(
+            ";### SKYLIGHT ###\n0\n",
+            ";### SKYLIGHT ###\n2\n;SKYLIGHT 0\n0.0000000000\t0.0000000000\t2.0000000000\n\
+             0.5000000000\t0.2500000000\t0.1250000000\n0.0300000000\n\n;SKYLIGHT 1\n\
+             1.0\t0.0\t0.0\n1.0\t1.0\t1.0\n0.5\n",
+        );
+        let (jms, _) = JmsFile::parse(&src).expect("parses");
+        assert_eq!(
+            jms.skylights,
+            vec![
+                JmsSkylight {
+                    direction: RealVector3d { i: 0.0, j: 0.0, k: 2.0 },
+                    intensity: RealVector3d { i: 0.5, j: 0.25, k: 0.125 },
+                    solid_angle: 0.03,
+                },
+                JmsSkylight {
+                    direction: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
+                    intensity: RealVector3d { i: 1.0, j: 1.0, k: 1.0 },
+                    solid_angle: 0.5,
+                },
+            ]
+        );
+        let truncated = empty_8213().replace(";### SKYLIGHT ###\n0\n", ";### SKYLIGHT ###\n1\n0\t0\t1\n");
+        assert!(matches!(
+            JmsFile::parse(&truncated).unwrap_err(),
+            JmsParseError::UnexpectedEof { section: "SKYLIGHT", .. }
+        ));
+    }
+
     #[test]
     fn truncation_reports_the_section_that_ran_out() {
         let src = ";### VERSION ###\n8213\n;### NODES ###\n2\nb_pelvis\n-1\n";
@@ -948,6 +994,11 @@ mod tests {
             min_angle: -1.5,
             max_angle: 1.5,
         });
+        jms.skylights.push(JmsSkylight {
+            direction: RealVector3d { i: 0.0, j: 0.6, k: 0.8 },
+            intensity: RealVector3d { i: 0.25, j: 0.5, k: 0.75 },
+            solid_angle: 0.0625,
+        });
         jms
     }
 
@@ -977,6 +1028,8 @@ mod tests {
             let colour = if layout.vertex_color { jms.vertices[0].color } else { None };
             assert_eq!(back.vertices[0].color, colour, "{version}");
             assert_eq!(back.triangles.len(), 1, "{version}");
+            let skylights = if layout.skylight { jms.skylights.clone() } else { Vec::new() };
+            assert_eq!(back.skylights, skylights, "{version}");
 
             if !layout.physics {
                 assert!(back.spheres.is_empty() && back.boxes.is_empty(), "{version}");

@@ -136,7 +136,10 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
                 continue;
             }
         };
-        let source = match AssFile::from_scenario_structure_bsp(&tag) {
+        // Exported as a kit-aware exporter writes it: a shader only a named
+        // collection reaches is written `<collection> <name>`, so the import
+        // below resolves every material to the shader it came from.
+        let source = match AssFile::from_scenario_structure_bsp_naming(&tag, &shaders) {
             Ok(source) => source,
             Err(e) => {
                 bad.push(format!("{name}: the shipped tag does not export: {e}"));
@@ -199,7 +202,7 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
             bad.push(format!("{name}: the built tag would not parse back"));
             continue;
         };
-        let back = match AssFile::from_scenario_structure_bsp(&reread) {
+        let back = match AssFile::from_scenario_structure_bsp_naming(&reread, &shaders) {
             Ok(v) => v,
             Err(e) => {
                 bad.push(format!("{name}: the built tag would not export: {e}"));

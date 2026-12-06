@@ -67,7 +67,10 @@
 //! a shape the engine already handles — but a model imported this way
 //! will not have PRT self-shadowing until that is built.
 //!
-//! Also not written: instance placements, sky lights, volume samples,
+//! The JMS's SKYLIGHT entries become the model's `sky lights`, as tool
+//! imports them.
+//!
+//! Also not written: instance placements, volume samples,
 //! the `errors` block, and each material's `render method`: a JMS names a
 //! shader, not a tag path, so the references are left null and the slot
 //! names go in [`RenderReport::material_names`] and a `skipped` line.
@@ -178,6 +181,9 @@ pub enum RenderError {
     /// The node graph has more than one root, which H3 tool refuses
     /// ([`crate::jms::single_root`]).
     TwoRoots(crate::jms::TwoRoots),
+    /// More SKYLIGHT entries than the `sky lights` block holds; H3 tool's
+    /// append fails on the full array and asserts.
+    TooManySkyLights { count: usize, max: usize },
 }
 
 impl From<WeldError> for RenderError {
@@ -225,6 +231,9 @@ impl std::fmt::Display for RenderError {
                 "triangle {triangle} names vertex {index}, but there are only {vertices} vertices"
             ),
             Self::Weld(error) => write!(f, "{error}"),
+            Self::TooManySkyLights { count, max } => {
+                write!(f, "{count} sky lights, but a render model holds {max}")
+            }
         }
     }
 }
@@ -270,6 +279,8 @@ pub struct RenderReport {
     /// only record of which material is which.
     pub material_names: Vec<String>,
     pub skipped: Vec<String>,
+    /// `sky lights` written, one per JMS SKYLIGHT entry.
+    pub sky_lights: usize,
 }
 
 /// One mesh's geometry, after welding and splitting.
@@ -650,6 +661,7 @@ pub fn render_model_from_jms(
     }
     write_regions(&mut tag, &regions, &mut report)?;
     write_compression(&mut tag, &bounds)?;
+    report.sky_lights = write_sky_lights(&mut tag, jms, &mut report.skipped)?;
 
     // Ambient transfer, solved once over the whole model rather than
     // per mesh: a vertex is shadowed by everything around it, not only by
@@ -1044,6 +1056,53 @@ fn write_markers(
 /// every marker's scale to `max(scale, 0)`, asserting it is never negative.
 fn marker_scale(radius: f32, scale: f32) -> f32 {
     (radius * scale).max(0.0)
+}
+
+/// The JMS's SKYLIGHT entries as the render model's `sky lights`, as H3
+/// MCC tool.exe imports them: the reader (`sub_1400E78B0`) normalizes each
+/// direction whose length is at least 0.0001 and keeps the intensity and
+/// solid angle as written, and the render import (`sub_14010B880`) appends
+/// every entry to the model's sky lights in file order. A schema with no
+/// `sky lights` block (Halo 4) gets none, and says so.
+fn write_sky_lights(tag: &mut TagFile, jms: &JmsFile, skipped: &mut Vec<String>) -> R<usize> {
+    if jms.skylights.is_empty() {
+        return Ok(0);
+    }
+    let mut root = tag.root_mut();
+    let Some(max) = root
+        .field_mut("sky lights")
+        .and_then(|mut f| f.as_block_mut().map(|b| b.definition().max_count() as usize))
+    else {
+        skipped.push(format!(
+            "{} sky lights: this game's render model has no `sky lights` block",
+            jms.skylights.len()
+        ));
+        return Ok(0);
+    };
+    if jms.skylights.len() > max {
+        return Err(RenderError::TooManySkyLights { count: jms.skylights.len(), max });
+    }
+    with_block(&mut root, "sky lights", |block| {
+        for light in &jms.skylights {
+            let idx = block.add_element();
+            let mut el = block.element_mut(idx).expect("just added");
+            try_set(&mut el, "direction", TagFieldData::RealVector3d(normalized_sky_direction(light.direction)));
+            try_set(&mut el, "intensity", TagFieldData::RealVector3d(light.intensity));
+            try_set(&mut el, "solid angle", TagFieldData::Real(light.solid_angle));
+        }
+        Ok(jms.skylights.len())
+    })
+}
+
+/// A SKYLIGHT direction as tool's reader leaves it: divided by its length
+/// when that is at least 0.0001, otherwise as written.
+fn normalized_sky_direction(d: RealVector3d) -> RealVector3d {
+    let length = ((d.i * d.i + d.j * d.j) + d.k * d.k).sqrt();
+    if (length - 0.0).abs() < 0.0001 {
+        return d;
+    }
+    let inverse = 1.0 / length;
+    RealVector3d { i: d.i * inverse, j: d.j * inverse, k: d.k * inverse }
 }
 
 fn write_materials(tag: &mut TagFile, count: usize) -> R<usize> {
@@ -1496,6 +1555,53 @@ mod written_tests {
         assert!(set(&compression, "compression flags", "compressed texcoord"));
         let temporary = first("render geometry/per mesh temporary").expect("raw geometry");
         assert!(set(&temporary, "flags", "indices are triangle strips"));
+    }
+
+    /// SKYLIGHT entries become the model's `sky lights` in file order, each
+    /// direction normalized as tool's reader normalizes it (one shorter than
+    /// 0.0001 kept as written), intensity and solid angle unchanged; and the
+    /// extractor writes them back out.
+    #[test]
+    fn skylights_import_as_sky_lights_and_extract_back() {
+        let opts = RenderOptions { prt_samples: None, ..Default::default() };
+        let schema = crate::test_kits::definition("halo3_mcc/render_model.json");
+        let mut jms = one_triangle();
+        let v = |i: f32, j: f32, k: f32| RealVector3d { i, j, k };
+        jms.skylights = vec![
+            crate::jms::JmsSkylight { direction: v(0.0, 0.0, 2.0), intensity: v(0.5, 0.25, 2.0), solid_angle: 0.03 },
+            crate::jms::JmsSkylight { direction: v(0.00001, 0.0, 0.0), intensity: v(1.0, 1.0, 1.0), solid_angle: 0.5 },
+        ];
+        let (tag, report) = render_model_from_jms(&jms, &schema, &opts).expect("imports");
+        assert_eq!(report.sky_lights, 2);
+        let block = tag.root().field("sky lights").and_then(|f| f.as_block()).expect("sky lights");
+        assert_eq!(block.len(), 2);
+        let first = block.element(0).unwrap();
+        assert_eq!(first.read_vec3("direction"), v(0.0, 0.0, 1.0));
+        assert_eq!(first.read_vec3("intensity"), v(0.5, 0.25, 2.0));
+        assert_eq!(first.read_real("solid angle"), Some(0.03));
+        assert_eq!(block.element(1).unwrap().read_vec3("direction"), v(0.00001, 0.0, 0.0));
+
+        let back = JmsFile::from_render_model(&tag).expect("extracts");
+        assert_eq!(back.skylights.len(), 2);
+        assert_eq!(back.skylights[0].direction, v(0.0, 0.0, 1.0));
+        assert_eq!(back.skylights[1].solid_angle, 0.5);
+    }
+
+    /// A game whose render model has no `sky lights` block (Halo 4) imports
+    /// the model without them and says so.
+    #[test]
+    fn skylights_on_a_game_without_sky_lights_are_reported() {
+        let opts = RenderOptions { prt_samples: None, ..Default::default() };
+        let schema = crate::test_kits::definition("halo4_mcc/render_model.json");
+        let mut jms = one_triangle();
+        jms.skylights = vec![crate::jms::JmsSkylight {
+            direction: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            intensity: RealVector3d { i: 1.0, j: 1.0, k: 1.0 },
+            solid_angle: 0.5,
+        }];
+        let (_, report) = render_model_from_jms(&jms, &schema, &opts).expect("imports");
+        assert_eq!(report.sky_lights, 0);
+        assert!(report.skipped.iter().any(|line| line.contains("sky lights")), "{:?}", report.skipped);
     }
 
     /// E04c-S2-08: two LOD sections of one permutation are one permutation in

@@ -36,6 +36,13 @@ impl ShaderTag {
 pub trait ShaderResolver {
     /// The shader `name` resolves to, or `None` when tool would find none.
     fn resolve(&self, name: &str) -> Option<ShaderTag>;
+
+    /// The name an ASS material should carry so that it resolves back to
+    /// `shader` (its group and path): by default the tag's own name, which
+    /// is what a resolver that knows no collections can offer.
+    fn ass_name(&self, shader: &ShaderTag) -> String {
+        crate::geometry::shader_basename(&shader.path)
+    }
 }
 
 /// A resolver that finds nothing, so every material falls back to
@@ -160,6 +167,29 @@ impl ShaderCollections {
 }
 
 impl ShaderResolver for ShaderCollections {
+    /// The tag's own name when that resolves to `shader`; otherwise
+    /// `<collection> <name>` for the first collection, in file order, under
+    /// which tool's lookup finds exactly `shader` (as H3 tool reads such a
+    /// name, see the module docs). A shader no name reaches keeps its own
+    /// name, which tool then reports and replaces with `shaders\invalid`.
+    fn ass_name(&self, shader: &ShaderTag) -> String {
+        let name = crate::geometry::shader_basename(&shader.path);
+        let reaches = |candidate: &str| {
+            self.resolve(candidate).is_some_and(|found| {
+                found.group_tag == shader.group_tag && found.path.eq_ignore_ascii_case(&shader.path)
+            })
+        };
+        if reaches(&name) {
+            return name;
+        }
+        self.collections
+            .iter()
+            .filter(|collection| !collection.is_default())
+            .map(|collection| format!("{} {name}", collection.name))
+            .find(|candidate| reaches(candidate))
+            .unwrap_or(name)
+    }
+
     fn resolve(&self, name: &str) -> Option<ShaderTag> {
         if name.is_empty() || name == "none" {
             return None;
@@ -237,6 +267,44 @@ mod tests {
         assert_eq!(found("anything rock").as_deref(), Some(r"levels\shared\shaders\rock"));
         assert_eq!(found("lonely"), None);
         assert_eq!(found("none"), None);
+        let _ = std::fs::remove_dir_all(&tags);
+    }
+
+    /// An exported material name resolves back to the shader it came from:
+    /// bare when the default collection finds it, collection-qualified when
+    /// only a prefixed collection does, and the first such collection whose
+    /// lookup lands on that very tag (an earlier collection of the same name
+    /// that holds a different tag would steal it).
+    #[test]
+    fn an_exported_name_resolves_back_to_its_shader() {
+        let tags = std::env::temp_dir().join(format!("blam-tags-shader-ass-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tags);
+        for file in [
+            "levels/shared/shaders/rock.shader",
+            "levels/solo/jungle/shaders/moss.shader",
+            "levels/solo/jungle/shaders/rock.shader",
+            "scenarios/shaders/shared/shaders/moss.shader",
+            "levels/elsewhere/lonely.shader",
+        ] {
+            let path = tags.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        let rmsh = u32::from_be_bytes(*b"rmsh");
+        let collections = parse_shader_collections(
+            "*\tlevels\\shared\\shaders\nshared\tscenarios\\shaders\\shared\\shaders\njun\tlevels\\solo\\jungle\n",
+        );
+        let kit = ShaderCollections::from_collections(&tags, collections, &[("shader", rmsh)]);
+        let name = |path: &str| kit.ass_name(&ShaderTag { group_tag: rmsh, path: path.to_owned() });
+        assert_eq!(name(r"levels\shared\shaders\rock"), "rock");
+        assert_eq!(name(r"levels\solo\jungle\shaders\rock"), "jun rock");
+        assert_eq!(name(r"levels\solo\jungle\shaders\moss"), "jun moss");
+        assert_eq!(name(r"scenarios\shaders\shared\shaders\moss"), "shared moss");
+        assert_eq!(name(r"levels\elsewhere\lonely"), "lonely", "no collection reaches it");
+        for path in [r"levels\solo\jungle\shaders\rock", r"scenarios\shaders\shared\shaders\moss"] {
+            assert_eq!(kit.resolve(&name(path)).map(|tag| tag.path).as_deref(), Some(path));
+        }
+        assert_eq!(NoShaders.ass_name(&ShaderTag { group_tag: rmsh, path: r"a\b\c".into() }), "c");
         let _ = std::fs::remove_dir_all(&tags);
     }
 }

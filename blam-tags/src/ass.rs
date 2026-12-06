@@ -371,7 +371,26 @@ impl AssFile {
     /// also exposes is *not* used here — H3 sbsp meshes are always
     /// triangle lists despite some carrying a misleading `index buffer
     /// type = triangle strip` enum value.
+    ///
+    /// Each material carries its shader's own name; use
+    /// [`Self::from_scenario_structure_bsp_naming`] with the kit's shader
+    /// collections for names that re-import to the same shaders.
     pub fn from_scenario_structure_bsp(tag: &TagFile) -> Result<Self, AssError> {
+        Self::from_scenario_structure_bsp_naming(tag, &crate::shader_collections::NoShaders)
+    }
+
+    /// [`Self::from_scenario_structure_bsp`], naming each material as
+    /// [`ShaderResolver::ass_name`](crate::shader_collections::ShaderResolver::ass_name)
+    /// does: with a kit's
+    /// [`ShaderCollections`](crate::shader_collections::ShaderCollections),
+    /// a shader only a named collection reaches is written
+    /// `<collection> <name>`, so tool (and
+    /// [`crate::sbsp_import::structure_bsp_from_ass_resolving`]) resolves
+    /// the exported scene to the shaders it came from.
+    pub fn from_scenario_structure_bsp_naming(
+        tag: &TagFile,
+        shaders: &dyn crate::shader_collections::ShaderResolver,
+    ) -> Result<Self, AssError> {
         let root = tag.root();
         // Materials grow as parts naming no sbsp material get the
         // `default` fallback and as recompile-only categories (portals,
@@ -379,7 +398,7 @@ impl AssFile {
         // `@collision` marker materials so Tool.exe re-extracts them into
         // the right tag blocks. A part's index is checked against the
         // sbsp's own count, taken before any of those are appended.
-        let mut materials = read_materials(&root)?;
+        let mut materials = read_materials(&root, shaders)?;
         let sbsp_materials = materials.len();
 
         let clusters = root.field_path("clusters").and_then(|f| f.as_block())
@@ -1409,14 +1428,24 @@ impl AssFile {
 // Walkers
 //================================================================================
 
-fn read_materials(root: &TagStruct<'_>) -> Result<Vec<AssMaterial>, AssError> {
+/// The sbsp's `materials`, each named as `shaders` would write its
+/// `render method` (a material with none, or a reference without a group,
+/// keeps its own name or `default`).
+fn read_materials(
+    root: &TagStruct<'_>,
+    shaders: &dyn crate::shader_collections::ShaderResolver,
+) -> Result<Vec<AssMaterial>, AssError> {
     let block = root.field_path("materials").and_then(|f| f.as_block())
         .ok_or(AssError::MissingField("materials"))?;
     let mut out = Vec::with_capacity(block.len());
     for i in 0..block.len() {
         let m = block.element(i).unwrap();
-        let path = m.read_tag_ref_path("render method").unwrap_or_default();
-        let shader_name = crate::geometry::shader_basename(&path);
+        let shader_name = match m.read_tag_ref_with_group("render method") {
+            Some((group_tag, path)) if !path.is_empty() => {
+                shaders.ass_name(&crate::shader_collections::ShaderTag { group_tag, path })
+            }
+            other => crate::geometry::shader_basename(&other.map(|(_, path)| path).unwrap_or_default()),
+        };
         // Walk per-material properties[] — the `lightmap resolution` type carries the
         // lightmap resolution (the only one we map for now;
         // photon_fidelity etc don't have explicit tag fields and
@@ -1546,8 +1575,28 @@ fn build_cluster_object(
     // across the whole cluster mesh (unlike JMS where every triangle
     // owns its own three vertex copies). Walk the unique vertex
     // indices, build a remap table, then translate triangles.
+    //
+    // The vertices a triangle uses go out in the mesh's own order, not in
+    // the order the parts first use them: the importer keeps an object's
+    // vertex order, and regroups triangles into one part per material, so
+    // first-use order would move vertices whenever the trip changes the
+    // parts (two sbsp materials on one shader merge into one), and the
+    // same mesh would come back numbered differently.
     let mut vertex_remap: HashMap<u32, u32> = HashMap::new();
     let mut vertices: Vec<AssVertex> = Vec::new();
+    let mut used: Vec<u32> = tri_pool
+        .iter()
+        .map(|&(_, a, b, c)| [a, b, c])
+        .filter(|corners| corners.iter().all(|&i| (i as usize) < raw_v.len()))
+        .flatten()
+        .collect();
+    used.sort_unstable();
+    used.dedup();
+    for i in used {
+        let Some(element) = raw_v.element(i as usize) else { continue };
+        vertex_remap.insert(i, vertices.len() as u32);
+        vertices.push(read_vertex(&element, bounds));
+    }
     let mut triangles: Vec<AssTriangle> = Vec::with_capacity(tri_pool.len());
     for (mat, a, b, c) in tri_pool {
         if let Some(v) = remap_triangle(&mut vertex_remap, &mut vertices, &raw_v, [a, b, c], bounds) {
