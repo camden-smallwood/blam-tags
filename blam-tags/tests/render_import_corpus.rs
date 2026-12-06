@@ -199,6 +199,16 @@ fn we_rebuild_shipped_render_models_from_their_own_source() {
         meshes_ok * 10 >= compared * 9,
         "mesh counts should match on almost every model: {meshes_ok}/{compared}"
     );
+    // An H3EK run matched regions and nodes on 39 of 39; the same bar as
+    // the meshes, so a writer that drops a region or a node fails here.
+    assert!(
+        regions_ok * 10 >= compared * 9,
+        "region counts should match on almost every model: {regions_ok}/{compared}"
+    );
+    assert!(
+        nodes_ok * 10 >= compared * 9,
+        "node counts should match on almost every model: {nodes_ok}/{compared}"
+    );
     assert!(
         bounds_ok * 10 >= compared * 9,
         "compression bounds should match on almost every model: {bounds_ok}/{compared}; missing:\n{}",
