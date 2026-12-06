@@ -823,10 +823,6 @@ impl<'a> Emitter<'a> {
     /// so a member skipped later (its return type has no mapping, say) does
     /// not leave a class in the coverage report that no generated code uses.
     fn exception_for(err: &Value) -> (String, Option<String>) {
-        // `std::io::Result<T>` names no error type at all.
-        if err.is_null() {
-            return ("pyo3::exceptions::PyOSError".into(), None);
-        }
         if let Some(path) = err
             .get("resolved_path")
             .and_then(|r| r.get("path"))
@@ -1023,7 +1019,7 @@ impl<'a> Emitter<'a> {
         // A `Result` return raises in Python: the error half selects an
         // exception type and never reaches the caller as a value.
         let mut exception_class = None;
-        let (out_owned, exception) = match split_result(raw_out) {
+        let (out_owned, exception) = match split_result(self.krate, raw_out) {
             Some((ok, err)) => {
                 let (path, class) = Self::exception_for(&err);
                 exception_class = class;
@@ -2238,9 +2234,14 @@ fn enum_variants(krate: &Crate, item: &Value) -> Vec<(String, String)> {
 
 /// Split a `Result<T, E>` type into its ok half and its error half.
 ///
-/// `std::io::Result<T>` supplies only one argument; the missing error half is
-/// reported as null and resolved to `OSError` downstream.
-fn split_result(ty: &Value) -> Option<(Value, Value)> {
+/// A one-argument alias (`io::Result<T>`, `anyhow::Result<T>`, a crate's own
+/// `Result<T>`) names no error type, so the alias itself says what it is: a
+/// crate-local alias by the error its definition names, an external one by
+/// where it lives — `std::io`'s gives `std::io::Error`, any other gives the
+/// `Error` beside it (`anyhow::Error`), which [`Emitter::exception_for`] maps
+/// to the catch-all. Treating every such alias as `io::Result` raised
+/// `OSError` for an `anyhow` parse failure.
+fn split_result(krate: &Crate, ty: &Value) -> Option<(Value, Value)> {
     let rp = ty.get("resolved_path")?;
     let path = rp.get("path")?.as_str()?;
     if path.rsplit("::").next()? != "Result" {
@@ -2248,8 +2249,43 @@ fn split_result(ty: &Value) -> Option<(Value, Value)> {
     }
     let args = rp.get("args")?.get("angle_bracketed")?.get("args")?.as_array()?;
     let ok = args.first()?.get("type")?.clone();
-    let err = args.get(1).and_then(|a| a.get("type")).cloned().unwrap_or(Value::Null);
+    let err = match args.get(1).and_then(|a| a.get("type")) {
+        Some(err) => err.clone(),
+        None => alias_error(krate, rp, path),
+    };
     Some((ok, err))
+}
+
+/// The error type a one-argument `Result` alias stands for, as a type value
+/// [`Emitter::exception_for`] reads. See [`split_result`].
+fn alias_error(krate: &Crate, rp: &Value, written: &str) -> Value {
+    let id = rp.get("id").and_then(rdoc::id_key);
+    // A crate-local alias is documented: read the error its definition names.
+    if let Some(definition) = id.as_deref().and_then(|id| krate.item(id))
+        && let Some(aliased) = definition.get("inner").and_then(|inner| inner.get("type_alias")).and_then(|alias| alias.get("type"))
+        && let Some((_, err)) = split_result(krate, aliased)
+    {
+        return err;
+    }
+    // An external alias is only named: its full path says whose it is. The
+    // standard library's sits under `std::io` (or `core::io` in rustdoc's
+    // paths), whatever the use site wrote.
+    let segments: Vec<String> = id
+        .as_deref()
+        .and_then(|id| krate.paths.get(id))
+        .and_then(|entry| entry.get("path"))
+        .and_then(Value::as_array)
+        .map(|segments| segments.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_else(|| written.split("::").map(str::to_owned).collect());
+    let in_io = matches!(segments.first().map(String::as_str), Some("std" | "core" | "alloc" | "io"))
+        && segments.iter().any(|segment| segment == "io");
+    let error = if in_io {
+        "std::io::Error".to_owned()
+    } else {
+        let owner = &segments[..segments.len().saturating_sub(1)];
+        if owner.is_empty() { "Error".to_owned() } else { format!("{}::Error", owner.join("::")) }
+    };
+    serde_json::json!({ "resolved_path": { "path": error } })
 }
 
 /// `true` if a generic parameter's only bound is `AsRef<Path>`.
@@ -2334,6 +2370,39 @@ mod tests {
         ));
         let error = Emitter::new(&krate, &rules).err().expect("an ambiguous rule");
         assert!(error.contains("[types.Region]"), "{error}");
+    }
+
+    /// A `Result<T>` alias type as rustdoc writes it at a use site.
+    fn one_arg_result(written: &str, id: &str) -> Value {
+        serde_json::json!({ "resolved_path": { "path": written, "id": id, "args": { "angle_bracketed": {
+            "args": [{ "type": { "primitive": "u32" } }], "constraints": [] } } } })
+    }
+
+    /// Every one-argument `Result` alias was taken for `io::Result` and raised
+    /// `OSError`; `anyhow::Result` (written bare after a `use`, too) raises
+    /// the catch-all, and a crate-local alias raises the error it names.
+    #[test]
+    fn a_one_argument_result_raises_the_error_its_alias_names() {
+        let mut krate = synthetic_crate(&[("9", "file", "ReadError")]);
+        krate.paths.insert("1".into(), serde_json::json!({ "path": ["core", "io", "error", "Result"], "kind": "type_alias", "crate_id": 2 }));
+        krate.paths.insert("2".into(), serde_json::json!({ "path": ["anyhow", "Result"], "kind": "type_alias", "crate_id": 54 }));
+        krate.index.insert("3".into(), serde_json::json!({ "name": "Result", "inner": { "type_alias": { "type": {
+            "resolved_path": { "path": "std::result::Result", "id": "4", "args": { "angle_bracketed": { "args": [
+                { "type": { "generic": "T" } },
+                { "type": { "resolved_path": { "path": "ReadError", "id": "9" } } },
+            ], "constraints": [] } } } } } } }));
+        let exception = |ty: &Value| {
+            let (_, err) = split_result(&krate, ty).expect("a Result");
+            Emitter::exception_for(&err).0
+        };
+        assert_eq!(exception(&one_arg_result("io::Result", "1")), "pyo3::exceptions::PyOSError");
+        assert_eq!(exception(&one_arg_result("std::io::Result", "1")), "pyo3::exceptions::PyOSError");
+        assert_eq!(exception(&one_arg_result("Result", "2")), "crate::errors::BlamTagsError");
+        assert_eq!(exception(&one_arg_result("anyhow::Result", "2")), "crate::errors::BlamTagsError");
+        assert_eq!(exception(&one_arg_result("Result", "3")), "crate::errors::ReadError");
+        // An alias rustdoc has no path for falls back to what was written.
+        assert_eq!(exception(&one_arg_result("io::Result", "77")), "pyo3::exceptions::PyOSError");
+        assert_eq!(exception(&one_arg_result("Result", "77")), "crate::errors::BlamTagsError");
     }
 
     /// The same name in two skipped modules with no rule is no collision:
