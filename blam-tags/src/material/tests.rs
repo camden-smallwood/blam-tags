@@ -296,7 +296,7 @@ fn sort_layer_and_single_pass_follow_the_shader() {
     let mut single = shader(vec![real("a", 160, 0, 1, [0.0; 4])]);
     single.vertex_shader_hashes = vec![vec![], vec![12345], vec![], vec![], vec![], vec![], vec![], vec![-1]];
     let baked = bake(&material(Vec::new()), &single, &any_bitmap);
-    assert_eq!(baked.sort_layer, 2, "an invalid layer is normal outside screen materials");
+    assert_eq!(baked.sort_layer, GlobalSortLayer::Normal, "an invalid layer is normal outside screen materials");
     assert_ne!(baked.flags & postprocess_flags::FORCE_SINGLE_PASS, 0);
 
     let mut lit = single;
@@ -304,8 +304,52 @@ fn sort_layer_and_single_pass_follow_the_shader() {
     let mut screen = material(Vec::new());
     screen.shader = "shaders\\material_shaders\\screen\\tint_alpha".to_owned();
     let baked = bake(&screen, &lit, &any_bitmap);
-    assert_eq!(baked.sort_layer, 0, "a screen material keeps layer 0");
+    assert_eq!(baked.sort_layer, GlobalSortLayer::Invalid, "a screen material keeps layer 0");
     assert_eq!(baked.flags & postprocess_flags::FORCE_SINGLE_PASS, 0, "it has a per-vertex lit entry");
+}
+
+/// A set layer passes through the bake, and a volume-fog shader draws
+/// added whatever blend its material names.
+#[test]
+fn a_set_layer_is_kept_and_volume_fog_adds() {
+    let shader_with = |flags: u32| MaterialShader { flags, ..shader(vec![real("a", 160, 0, 1, [0.0; 4])]) };
+    let post = Material {
+        sort_layer: GlobalSortLayer::PostPass,
+        alpha_blend_mode: MaterialAlphaBlendMode::AlphaBlend,
+        ..material(Vec::new())
+    };
+    let baked = bake(&post, &shader_with(0), &any_bitmap);
+    assert_eq!(baked.sort_layer, GlobalSortLayer::PostPass);
+    assert_eq!(baked.alpha_blend_mode, MaterialAlphaBlendMode::AlphaBlend);
+    let baked = bake(&post, &shader_with(shader_flags::IS_VOLUME_FOG), &any_bitmap);
+    assert_eq!(baked.alpha_blend_mode, MaterialAlphaBlendMode::Additive);
+}
+
+/// The blend enum is the definitions' `alpha_blend_mode_enum`, every option
+/// by name in order, so a value read by name keeps the index the game and the
+/// effect shaders' `BLEND_MODE_*` defines use; its first 13 are Gen3's
+/// runtime modes.
+#[test]
+fn the_blend_enum_names_every_definition_option() {
+    use strum::VariantArray;
+    let options = [
+        "opaque", "additive", "multiply", "alpha_blend", "double_multiply", "pre_multiplied_alpha", "maximum",
+        "multiply_add", "add_src_times_dstalpha", "add_src_times_srcalpha", "inv_alpha_blend", "motion_blur_static",
+        "motion_blur_inhibit", "apply_shadow_into_shadow_mask", "alpha_blend_constant", "overdraw_apply",
+        "wet_screen_effect", "minimum", "revsubtract", "forge_lightmap", "forge_lightmap_inv", "replace_all_channels",
+        "alpha_blend_max", "opaque_alpha_blend", "alpha_blend_additive_transparent",
+    ];
+    assert_eq!(MaterialAlphaBlendMode::VARIANTS.len(), options.len());
+    for (index, name) in options.iter().enumerate() {
+        let mode = <MaterialAlphaBlendMode as std::str::FromStr>::from_str(name).unwrap_or_else(|_| panic!("{name}"));
+        assert_eq!(mode as usize, index, "{name}");
+        assert_eq!(<&str>::from(mode), *name);
+        if index < crate::render_method::AlphaBlendMode::COUNT {
+            let runtime = crate::render_method::AlphaBlendMode::from_index(index as i128);
+            assert_eq!(runtime, name.parse().ok(), "Gen3's runtime mode {index}");
+        }
+    }
+    assert!(<MaterialAlphaBlendMode as std::str::FromStr>::from_str("no_such_mode").is_err());
 }
 
 #[test]
@@ -338,7 +382,7 @@ fn kit_materials_read_and_bake() {
     assert!(!baked.textures.is_empty());
     let white = crate::render_method::DEFAULT_BITMAP;
     assert!(baked.textures.iter().any(|texture| texture.bitmap != white), "{:?}", baked.textures);
-    eprintln!("NOTE shader {} flags {:#x} blend {} layer {}", material.shader, baked.flags, baked.alpha_blend_mode, baked.sort_layer);
+    eprintln!("NOTE shader {} flags {:#x} blend {:?} layer {:?}", material.shader, baked.flags, baked.alpha_blend_mode, baked.sort_layer);
     for texture in &baked.textures {
         eprintln!("NOTE tex s{} {} {} addr {}/{} filter {} bias {}", texture.sampler, texture.parameter, texture.bitmap, texture.address_u, texture.address_v, texture.filter, texture.mip_bias_mode);
     }
