@@ -136,7 +136,9 @@ mod tests {
         let constant = choosing("alpha_blend_constant");
         assert_eq!(constant.blend_mode(BlendDialect::Reach), Some(AlphaBlendMode::AlphaBlend));
         assert_eq!(choosing("minimum").blend_mode(BlendDialect::Reach), None);
-        assert_eq!(choosing("ADDITIVE").blend_mode(BlendDialect::Halo3), Some(AlphaBlendMode::Additive));
+        // Both games compare case and all (H3 tool `blend_mode_from_string`
+        // is a `strncmp` loop), so a capitalised name matches nothing.
+        assert_eq!(choosing("ADDITIVE").blend_mode(BlendDialect::Halo3), Some(AlphaBlendMode::Opaque));
         assert_eq!(choosing("ADDITIVE").blend_mode(BlendDialect::Reach), Some(AlphaBlendMode::Opaque));
         assert_eq!(RenderMethodChoices { choices: Vec::new() }.blend_mode(BlendDialect::Halo3), None);
     }
