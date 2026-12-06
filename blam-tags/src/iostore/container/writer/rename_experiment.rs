@@ -45,7 +45,7 @@ fn header_of(bytes: &[u8]) -> Option<FZenPackageHeader> {
 /// because it only reads. It exists so the experiment does not have to take
 /// whatever candidate happens to sort first: that is in the largest pak, and
 /// restoring a 37 GB pak to undo a one-package edit is a bad trade. Pick a
-/// candidate in a small pak and pass it as `CE_RENAME_PACKAGE`.
+/// candidate in a small pak and pass it as `BLAM_TEST_CE_RENAME_PACKAGE`.
 ///
 /// The count is also the answer to a real design question — how much of the
 /// corpus a zero-referrer restriction would leave usable.
@@ -212,7 +212,7 @@ fn report_packages_nothing_imports() {
     // imports only -- a tag is also reached through Halo's own reference
     // path, which no count in this report can see, so a zero here does not
     // mean nothing points at it.
-    if let Ok(filter) = std::env::var("CE_RENAME_FILTER") {
+    if let Ok(filter) = std::env::var("BLAM_TEST_CE_RENAME_FILTER") {
         let filter = filter.to_ascii_lowercase();
         let mut matched: Vec<(&str, &str, usize)> = tags
             .iter()
@@ -238,7 +238,7 @@ fn report_packages_nothing_imports() {
 ///
 /// Which experiment this is depends on what you point it at.
 ///
-/// **A — control.** No `CE_RENAME_PACKAGE`; a tag nothing imports is chosen
+/// **A — control.** No `BLAM_TEST_CE_RENAME_PACKAGE`; a tag nothing imports is chosen
 /// for you. This isolates the container surgery from the redirect question
 /// entirely: if the level still loads, the TOC rewrite, the tombstones and
 /// the store re-registration are all sound. If A fails, the redirect was
@@ -254,19 +254,19 @@ fn report_packages_nothing_imports() {
 /// import fails to resolve, so the old id printed below is what to search
 /// `Meteorite/Saved/Logs/*.log` for after loading a level.
 ///
-///   CE_RENAME_EXPERIMENT=/path/to/a/COPY/of/Content/Paks \
+///   BLAM_TEST_CE_RENAME_EXPERIMENT=/path/to/a/COPY/of/Content/Paks \
 ///     cargo test --release --features iostore rename_experiment \
 ///       -- --ignored --nocapture
 #[test]
-#[ignore = "writes to a copied Campaign Evolved install; set CE_RENAME_EXPERIMENT"]
+#[ignore = "writes to a copied Campaign Evolved install; set BLAM_TEST_CE_RENAME_EXPERIMENT"]
 fn move_one_package_in_a_copied_install() {
-    let root = std::env::var("CE_RENAME_EXPERIMENT")
-        .expect("set CE_RENAME_EXPERIMENT to a COPY of the game's Content/Paks");
+    let root = std::env::var("BLAM_TEST_CE_RENAME_EXPERIMENT")
+        .expect("set BLAM_TEST_CE_RENAME_EXPERIMENT to a COPY of the game's Content/Paks");
     // The negative control, and the only thing that makes a positive result
     // mean anything. If the referrer still resolves with no redirect
     // installed, then whatever kept it working was never the redirect, and
     // a passing run with one proves nothing about it.
-    let redirect = std::env::var("CE_RENAME_REDIRECT").as_deref() != Ok("0");
+    let redirect = std::env::var("BLAM_TEST_CE_RENAME_REDIRECT").as_deref() != Ok("0");
     // The other gated tests read; this one writes. Pointing it at the
     // install every other test measures would corrupt the baseline every
     // later answer is compared against.
@@ -277,7 +277,7 @@ fn move_one_package_in_a_copied_install() {
             .is_some_and(|(a, b)| a == b);
         assert!(
             !same,
-            "CE_RENAME_EXPERIMENT points at the same directory as BLAM_TEST_CE_PAKS.\n\
+            "BLAM_TEST_CE_RENAME_EXPERIMENT points at the same directory as BLAM_TEST_CE_PAKS.\n\
              Copy the Paks folder first — this test rewrites a .utoc in place."
         );
     }
@@ -292,7 +292,7 @@ fn move_one_package_in_a_copied_install() {
     let mut referrers_of_target: Vec<(String, String)> = Vec::new();
     let mut tags: Vec<(usize, String)> = Vec::new();
     let mut found: Option<(usize, String)> = None;
-    let wanted = std::env::var("CE_RENAME_PACKAGE").ok();
+    let wanted = std::env::var("BLAM_TEST_CE_RENAME_PACKAGE").ok();
     let wanted_lower = wanted.as_ref().map(|name| name.to_ascii_lowercase());
 
     for (index, utoc) in utocs.iter().enumerate() {
@@ -353,7 +353,7 @@ fn move_one_package_in_a_copied_install() {
             );
             let chosen = free
                 .first()
-                .expect("no tag package is free of importers; name one with CE_RENAME_PACKAGE");
+                .expect("no tag package is free of importers; name one with BLAM_TEST_CE_RENAME_PACKAGE");
             (chosen.0, chosen.1.clone())
         }
     };
