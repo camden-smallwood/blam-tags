@@ -24,9 +24,9 @@
 //! hold a handle to element 5, delete element 2, and the path now addresses a
 //! *different* element rather than failing.
 //!
-//! [`TagFile`] therefore records the anchor and path of every structural edit,
-//! and attaching or dropping a whole anchor stream counts as an edit at that
-//! anchor's root. A handle
+//! [`TagFile`] therefore records the anchor and path of the latest structural
+//! edit at each place, and attaching or dropping a whole anchor stream counts
+//! as an edit at that anchor's root. A handle
 //! captures how many edits had happened when it was made, and refuses to
 //! resolve if any later edit landed on a block that *contains* it. The
 //! containment test is what keeps this usable: adding an element to
@@ -39,7 +39,7 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use blam_tags::api::{TagArray, TagBlock, TagBlockElement, TagResource, TagStruct, TagStructMut};
-use blam_tags::{TagFieldPath, TagFile};
+use blam_tags::{TagFieldPath, TagFieldPathSegment, TagFile};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -48,7 +48,7 @@ use crate::errors::{BlamTagsError, StaleHandleError, TagReadError};
 use super::value;
 
 /// Which top-level struct a handle resolves from.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Anchor {
     Root,
     DependencyList,
@@ -94,14 +94,6 @@ fn base_struct_mut(file: &mut PyTagFile, anchor: Anchor) -> PyResult<TagStructMu
     })
 }
 
-/// One structural edit: where it landed, as an anchor and a path from it.
-/// Paths from different anchors name different structs even when they read
-/// the same, so the anchor is part of the edit's identity.
-pub struct Edit {
-    anchor: Anchor,
-    path: TagFieldPath,
-}
-
 /// A parsed Halo tag file.
 ///
 /// Hand-written rather than generated because it carries the generation
@@ -109,26 +101,88 @@ pub struct Edit {
 #[pyclass(name = "TagFile", module = "blam_tags")]
 pub struct PyTagFile(pub TagFile, EditLog);
 
-/// The structural edits made through a [`PyTagFile`], in order. A handle
-/// captures the log's generation when it is made and is checked against the
-/// edits recorded since.
+/// The structural edits made through a [`PyTagFile`]. A handle captures the
+/// log's generation when it is made and is checked against the edits recorded
+/// since.
+///
+/// Only the latest edit at each place is kept, keyed so that a handle finds
+/// every edit that could contain it by looking up its own path's prefixes:
+/// one lookup per segment, however many edits came before. Scanning a list of
+/// every edit since the handle was made cost O(N) an access, so re-using one
+/// handle across N block edits was O(N²).
 #[derive(Default)]
-pub struct EditLog(Vec<Edit>);
+pub struct EditLog {
+    /// How many edits have been recorded: what a new handle captures.
+    count: usize,
+    /// The latest edit at each [`EditLog::key`]: its generation and its path
+    /// as recorded, for the error message.
+    latest: std::collections::HashMap<(Anchor, Vec<TagFieldPathSegment>), (usize, TagFieldPath)>,
+}
+
+/// Why a handle no longer resolves to what it named.
+#[derive(Debug, PartialEq, Eq)]
+enum Stale {
+    /// The handle's whole anchor stream was attached or dropped.
+    StreamReplaced,
+    /// A structural edit at this path, a block containing the handle.
+    Edited(TagFieldPath),
+}
 
 impl EditLog {
+    /// The identity of the first `depth` segments of `segments` as a place an
+    /// edit can land. An edit at a block contains a handle when its segments
+    /// (name, ordinal and type filter) are a prefix of the handle's and every
+    /// element index above the block's own matches, a missing index reading
+    /// as element 0 as the resolver reads it. The block's own index is left
+    /// out: an edit inside `seats[0]` shifts every element of `seats`.
+    fn key(anchor: Anchor, segments: &[TagFieldPathSegment], depth: usize) -> (Anchor, Vec<TagFieldPathSegment>) {
+        let mut prefix = segments[..depth].to_vec();
+        let last = prefix.len().saturating_sub(1);
+        for (i, segment) in prefix.iter_mut().enumerate() {
+            segment.index = if i == last { None } else { Some(segment.index.unwrap_or(0)) };
+        }
+        (anchor, prefix)
+    }
+
     /// Append an edit at `path` under `anchor`.
     fn record(&mut self, anchor: Anchor, path: TagFieldPath) {
-        self.0.push(Edit { anchor, path });
+        let key = Self::key(anchor, &path.segments, path.segments.len());
+        self.latest.insert(key, (self.count, path));
+        self.count += 1;
     }
 
     /// The number of edits recorded so far: what a new handle captures.
     fn generation(&self) -> usize {
-        self.0.len()
+        self.count
     }
 
-    /// The edits recorded after generation `captured`.
-    fn since(&self, captured: usize) -> impl Iterator<Item = &Edit> {
-        self.0.iter().skip(captured)
+    /// The edit, made after generation `captured`, that moved a handle at
+    /// `path` under `anchor` out from under it, if any.
+    ///
+    /// Only edits landing on a *containing* block matter. The block handle
+    /// itself stays valid — its contents shifted, not its identity — but
+    /// anything addressing a particular element of it does not.
+    fn stale(&self, captured: usize, anchor: Anchor, path: &TagFieldPath) -> Option<Stale> {
+        for depth in 0..=path.segments.len() {
+            let Some((generation, edit)) = self.latest.get(&Self::key(anchor, &path.segments, depth)) else {
+                continue;
+            };
+            if *generation < captured {
+                continue;
+            }
+            // An edit at the anchor's root replaced the whole stream.
+            if depth == 0 {
+                return Some(Stale::StreamReplaced);
+            }
+            // `with_index` marks an element by subscripting the block's own
+            // last segment rather than adding one, so `seats` and `seats[0]`
+            // have the same segment count. Depth alone cannot separate the
+            // block from its elements — the subscript is what says "inside".
+            if path.segments.len() > depth || path.segments[depth - 1].index.is_some() {
+                return Some(Stale::Edited(edit.clone()));
+            }
+        }
+        None
     }
 }
 
@@ -324,60 +378,27 @@ impl PyTagFile {
 }
 
 /// Refuse a handle that a later structural edit moved out from under.
-///
-/// Only edits landing on a *containing* block matter. The block handle itself
-/// stays valid — its contents shifted, not its identity — but anything
-/// addressing a particular element of it does not.
 fn check_generation(
     file: &PyTagFile,
     captured: usize,
     anchor: Anchor,
     path: &TagFieldPath,
 ) -> PyResult<()> {
-    for Edit { anchor: edited, path: edit } in file.1.since(captured) {
-        if *edited != anchor || !edit.is_ancestor_of(path) {
-            continue;
-        }
-        // `is_ancestor_of` ignores element indices on every segment. Only the
-        // edited block's own index may differ: an edit inside `seats[0]` says
-        // nothing about a handle inside `seats[1]`. A missing index reads as
-        // element 0, as the resolver does.
-        let depth = edit.segments.len();
-        let same_elements = edit.segments[..depth.saturating_sub(1)]
-            .iter()
-            .zip(&path.segments)
-            .all(|(a, b)| a.index.unwrap_or(0) == b.index.unwrap_or(0));
-        if !same_elements {
-            continue;
-        }
-        // An edit at the anchor's root replaced the whole stream.
-        if edit.segments.is_empty() {
-            return Err(StaleHandleError::new_err(format!(
-                "handle {:?} was created before the {} stream was attached or \
-                 dropped; re-resolve it from the tag",
-                path.to_string(),
-                anchor.label()
-            )));
-        }
-        // `with_index` marks an element by subscripting the block's own last
-        // segment rather than adding one, so `seats` and `seats[0]` have the
-        // same segment count. Depth alone cannot separate the block from its
-        // elements — the subscript is what says "inside".
-        let selects_element = path
-            .segments
-            .get(depth - 1)
-            .map(|seg| seg.index.is_some())
-            .unwrap_or(false);
-        if path.segments.len() > depth || selects_element {
-            return Err(StaleHandleError::new_err(format!(
-                "handle {:?} was created before a structural edit to {:?} and no \
-                 longer refers to the same element; re-resolve it from the tag root",
-                path.to_string(),
-                edit.to_string()
-            )));
-        }
+    match file.1.stale(captured, anchor, path) {
+        None => Ok(()),
+        Some(Stale::StreamReplaced) => Err(StaleHandleError::new_err(format!(
+            "handle {:?} was created before the {} stream was attached or \
+             dropped; re-resolve it from the tag",
+            path.to_string(),
+            anchor.label()
+        ))),
+        Some(Stale::Edited(edit)) => Err(StaleHandleError::new_err(format!(
+            "handle {:?} was created before a structural edit to {:?} and no \
+             longer refers to the same element; re-resolve it from the tag root",
+            path.to_string(),
+            edit.to_string()
+        ))),
     }
-    Ok(())
 }
 
 /// Rebuild a typed path, relative to `start`, in the form every other handle
@@ -1449,4 +1470,79 @@ fn normalize_index(index: isize, len: usize, allow_end: bool) -> PyResult<usize>
         .ok()
         .filter(|&at| at < limit)
         .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("index {index} out of range for {len} elements")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scan the keyed log replaced: every edit since `captured`, in order.
+    fn scanned(edits: &[(Anchor, TagFieldPath)], captured: usize, anchor: Anchor, path: &TagFieldPath) -> bool {
+        edits.iter().skip(captured).any(|(edited, edit)| {
+            if *edited != anchor || !edit.is_ancestor_of(path) {
+                return false;
+            }
+            let depth = edit.segments.len();
+            let same_elements = edit.segments[..depth.saturating_sub(1)]
+                .iter()
+                .zip(&path.segments)
+                .all(|(a, b)| a.index.unwrap_or(0) == b.index.unwrap_or(0));
+            if !same_elements {
+                return false;
+            }
+            depth == 0
+                || path.segments.len() > depth
+                || path.segments.get(depth - 1).is_some_and(|seg| seg.index.is_some())
+        })
+    }
+
+    /// Looking an edit up by its handle's prefixes refuses exactly the handles
+    /// the scan of every later edit refused, and lets the rest through.
+    #[test]
+    fn the_keyed_log_refuses_what_the_scan_refused() {
+        let paths: Vec<TagFieldPath> = [
+            "", "seats", "seats[0]", "seats[1]", "seats[0]/name", "seats[1]/name", "seats/name",
+            "seats[0]/doors", "seats[0]/doors[2]", "seats[1]/doors[2]", "seats#1[0]", "flags",
+        ]
+        .iter()
+        .map(|text| TagFieldPath::parse(text))
+        .collect();
+        let anchors = [Anchor::Root, Anchor::ImportInfo];
+        let mut edits = Vec::new();
+        let mut log = EditLog::default();
+        let mut disagreements = Vec::new();
+        let mut refused = 0;
+        for (step, edit) in paths.iter().enumerate() {
+            let anchor = anchors[step % 2];
+            edits.push((anchor, edit.clone()));
+            log.record(anchor, edit.clone());
+            for captured in 0..=edits.len() {
+                for handle_anchor in anchors {
+                    for path in &paths {
+                        let expected = scanned(&edits, captured, handle_anchor, path);
+                        refused += usize::from(expected);
+                        if log.stale(captured, handle_anchor, path).is_some() != expected {
+                            disagreements.push((captured, handle_anchor, path.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(disagreements.is_empty(), "{disagreements:?}");
+        assert!(refused > 0, "no case was refused, so the comparison proved nothing");
+    }
+
+    /// A handle made after the edit is not refused by it; one made before is.
+    #[test]
+    fn only_edits_after_the_handle_was_made_refuse_it() {
+        let mut log = EditLog::default();
+        let inside = TagFieldPath::parse("seats[0]/name");
+        log.record(Anchor::Root, TagFieldPath::parse("seats"));
+        let made_after = log.generation();
+        assert_eq!(log.stale(made_after, Anchor::Root, &inside), None);
+        assert_eq!(log.stale(0, Anchor::Root, &inside), Some(Stale::Edited(TagFieldPath::parse("seats"))));
+        assert_eq!(log.stale(0, Anchor::Root, &TagFieldPath::parse("seats")), None);
+        log.record(Anchor::ImportInfo, TagFieldPath::new());
+        assert_eq!(log.stale(made_after, Anchor::ImportInfo, &TagFieldPath::new()), Some(Stale::StreamReplaced));
+    }
 }
