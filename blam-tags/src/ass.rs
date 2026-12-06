@@ -775,8 +775,17 @@ impl AssFile {
     /// suitable for re-import via Tool. Counterpart to
     /// [`crate::JmsFile::from_render_model`] for the same input —
     /// ASS is the format Bungie's pipeline used for any render_model
-    /// that needs **instance geometry** (modular characters like the
-    /// brute, decorators, level objects).
+    /// that needs **instance geometry** (decorators, level objects).
+    ///
+    /// Skin weights are not exported, and tool would not read them:
+    /// every vertex is written with no influences. H3 MCC tool.exe binds
+    /// each ASS mesh vertex rigidly to the node it creates for the
+    /// mesh's instance, with weight 1.0, and copies only position,
+    /// normal and UVs from the ASS vertex (`sub_1400F5700`, reached
+    /// with `a5 = 1` for every ASS instance through `sub_1400F4F00`).
+    /// A skinned model therefore re-imports through ASS as rigid
+    /// geometry at bind pose; use [`crate::JmsFile::from_render_model`]
+    /// to keep its weights.
     ///
     /// Empirically across halo3_mcc: every render_model with
     /// `instance mesh index >= 0` was sourced from a `.ass` file (141

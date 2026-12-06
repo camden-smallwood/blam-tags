@@ -35,13 +35,10 @@ use crate::io::slice::{f32_at, i16_at, u16_at, u32_at};
 use crate::math::{RealPoint3d, RealQuaternion};
 
 use super::{
-    AnimatedStreamStatus, AnimationClip, AnimationTracks, AnimationType, BitArray, Codec, MovementData,
+    dequantize_i16, AnimatedStreamStatus, AnimationClip, AnimationTracks, AnimationType, BitArray, Codec, MovementData,
     MovementFrame, MovementKind, NodeFlags, OptionName,
 };
 
-/// Engine dequantization factor for the 16-bit rotation components, taken
-/// verbatim from the CE engine (`× 0.000030518509`, ≈ 1/32767).
-const ROT_SCALE: f32 = 0.000_030_518_51;
 
 /// One Halo CE animation: per-animation header metadata plus borrowed
 /// references to its `default data` / `frame data` / `frame info` blobs.
@@ -644,10 +641,10 @@ fn detect_endian(tag: Endian, compressed: bool, frame_data: &[u8], compressed_of
 
 fn read_quat(b: &[u8], off: &mut usize, endian: Endian) -> RealQuaternion {
     let q = RealQuaternion {
-        i: i16e(b, *off, endian) as f32 * ROT_SCALE,
-        j: i16e(b, *off + 2, endian) as f32 * ROT_SCALE,
-        k: i16e(b, *off + 4, endian) as f32 * ROT_SCALE,
-        w: i16e(b, *off + 6, endian) as f32 * ROT_SCALE,
+        i: dequantize_i16(i16e(b, *off, endian)),
+        j: dequantize_i16(i16e(b, *off + 2, endian)),
+        k: dequantize_i16(i16e(b, *off + 4, endian)),
+        w: dequantize_i16(i16e(b, *off + 6, endian)),
     };
     *off += 8;
     if q.length() <= 1e-6 { RealQuaternion::IDENTITY } else { q.normalized() }
@@ -668,7 +665,8 @@ fn read_f32(b: &[u8], off: &mut usize, endian: Endian) -> f32 {
 }
 
 /// 6-byte compressed quaternion (`quaternion_decompress_6byte`): 4×12-bit
-/// signed components packed into three 16-bit words, scaled by `ROT_SCALE`.
+/// signed components packed into three 16-bit words, each scaled as
+/// [`dequantize_i16`] scales a 16-bit one.
 /// `o` is a byte offset (not advanced).
 fn read_quat6(b: &[u8], o: usize, endian: Endian) -> RealQuaternion {
     let iiij = u16e(b, o, endian) as u32;
@@ -679,7 +677,8 @@ fn read_quat6(b: &[u8], o: usize, endian: Endian) -> RealQuaternion {
     // of jjkk; k = low 8 of jjkk + top 4 of kwww; w = low 12 of kwww.
     let sx = |v: u32| {
         let v = v & 0xFFF;
-        (if v & 0x800 != 0 { (v | 0xFFFFF000) as i32 } else { v as i32 }) as f32
+        // A sign-extended 12-bit value always fits an i16.
+        (if v & 0x800 != 0 { (v | 0xFFFFF000) as i32 } else { v as i32 }) as i16
     };
     let i = sx(iiij >> 4);
     let j = sx(((iiij & 0xF) << 8) | (jjkk >> 8));
@@ -687,7 +686,7 @@ fn read_quat6(b: &[u8], o: usize, endian: Endian) -> RealQuaternion {
     let w = sx(kwww & 0xFFF);
     // 12-bit components are scaled relative to a 15-bit range in the engine;
     // normalize defensively for export.
-    let q = RealQuaternion { i: i * ROT_SCALE, j: j * ROT_SCALE, k: k * ROT_SCALE, w: w * ROT_SCALE };
+    let q = RealQuaternion { i: dequantize_i16(i), j: dequantize_i16(j), k: dequantize_i16(k), w: dequantize_i16(w) };
     if q.length() <= 1e-6 { RealQuaternion::IDENTITY } else { q.normalized() }
 }
 

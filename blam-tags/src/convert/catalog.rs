@@ -618,21 +618,12 @@ impl ConversionMappingCatalog {
         target_game: &str,
         source_path: &str,
     ) -> Option<&'a str> {
-        // A rule covers its own path *and* everything beneath it. When the
-        // target has no `facial wrinkle events` block at all, it has none of
-        // the fields inside one either, and the converter reports those
-        // children individually — 85 of HREK's cinematic head graphs refused on
-        // `.../facial wrinkle events[0]/wrinkle name` while the rule named the
-        // block. Matching by ancestry is what a dropped container means.
-        //
-        // `is_ancestor_of` compares segment by segment and ignores element
-        // indices, so this cannot match a differently-named sibling and one
-        // rule covers every element of a repeated block.
-        let reported = crate::TagFieldPath::parse(&clean_field_key(source_path));
-        covering_drop_reason(&self.accepted_field_drops, group, source_game, target_game, &reported)
-            .or_else(|| {
-                covering_drop_reason(&self.reference_drops, group, source_game, target_game, &reported)
-            })
+        accepted_drop_reason_in(
+            &self.accepted_field_drops,
+            &self.reference_drops,
+            (group, source_game, target_game),
+            source_path,
+        )
     }
 
     /// Why an inline `data` blob is reviewed as safe to lose.
@@ -649,6 +640,88 @@ impl ConversionMappingCatalog {
     ) -> Option<&'a str> {
         let reported = crate::TagFieldPath::parse(&clean_field_key(source_path));
         covering_drop_reason(&self.accepted_payload_drops, group, source_game, target_game, &reported)
+    }
+}
+
+/// [`ConversionMappingCatalog::accepted_drop_reason`] over the two sections
+/// it reads, shared with [`AcceptedDrops`] so a draft catalog is judged by
+/// the same matcher as the embedded one.
+fn accepted_drop_reason_in<'a>(
+    accepted_field_drops: &'a [ReferenceDropRule],
+    reference_drops: &'a [ReferenceDropRule],
+    (group, source_game, target_game): (&str, &str, &str),
+    source_path: &str,
+) -> Option<&'a str> {
+    // A rule covers its own path *and* everything beneath it. When the
+    // target has no `facial wrinkle events` block at all, it has none of
+    // the fields inside one either, and the converter reports those
+    // children individually — 85 of HREK's cinematic head graphs refused on
+    // `.../facial wrinkle events[0]/wrinkle name` while the rule named the
+    // block. Matching by ancestry is what a dropped container means.
+    //
+    // `is_ancestor_of` compares segment by segment and ignores element
+    // indices, so this cannot match a differently-named sibling and one
+    // rule covers every element of a repeated block.
+    let reported = crate::TagFieldPath::parse(&clean_field_key(source_path));
+    covering_drop_reason(accepted_field_drops, group, source_game, target_game, &reported)
+        .or_else(|| covering_drop_reason(reference_drops, group, source_game, target_game, &reported))
+}
+
+/// The reviewed drops of a conversion-mapping catalog (its
+/// `accepted_field_drops` and `reference_drops`), for a tool that reports on
+/// the same judgement the converter applies: whether a source field the
+/// target lacks is a loss someone signed off.
+///
+/// Parsed from catalog JSON text, so a draft given to a tool is judged as the
+/// embedded catalog ([`conversion_mapping_catalog`]) is; the two sections are
+/// validated as the converter validates them, and the rest of the catalog is
+/// not read.
+pub struct AcceptedDrops {
+    accepted_field_drops: Vec<ReferenceDropRule>,
+    reference_drops: Vec<ReferenceDropRule>,
+}
+
+impl AcceptedDrops {
+    /// The two sections of `catalog_json`. A rule the converter would refuse
+    /// (a game that is not a conversion profile, an empty path or reason) is
+    /// an error here too.
+    pub fn parse(catalog_json: &str) -> Result<Self, String> {
+        #[derive(serde::Deserialize)]
+        struct Sections {
+            #[serde(default)]
+            reference_drops: Vec<ReferenceDropRule>,
+            #[serde(default)]
+            accepted_field_drops: Vec<ReferenceDropRule>,
+        }
+        let sections: Sections = serde_json::from_str(catalog_json)
+            .map_err(|error| format!("Could not parse the conversion mapping catalog: {error}"))?;
+        for (section, rules) in [
+            ("reference_drops", &sections.reference_drops),
+            ("accepted_field_drops", &sections.accepted_field_drops),
+        ] {
+            for (index, rule) in rules.iter().enumerate() {
+                let scope = (rule.group.as_str(), &rule.source_games[..], &rule.target_games[..]);
+                validate_path_rule(section, index, scope, &rule.source_path, &rule.reason)?;
+            }
+        }
+        Ok(Self {
+            accepted_field_drops: sections.accepted_field_drops,
+            reference_drops: sections.reference_drops,
+        })
+    }
+
+    /// Why dropping `source_path` (a field path from the tag root) of a
+    /// `group` tag converted from `source_game` to `target_game` was
+    /// accepted, matched as the converter matches it: a rule covers its own
+    /// path and everything beneath it, element indices ignored. `None` when
+    /// no rule covers it.
+    pub fn reason(&self, group: &str, source_game: &str, target_game: &str, source_path: &str) -> Option<&str> {
+        accepted_drop_reason_in(
+            &self.accepted_field_drops,
+            &self.reference_drops,
+            (group, source_game, target_game),
+            source_path,
+        )
     }
 }
 

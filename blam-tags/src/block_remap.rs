@@ -136,12 +136,35 @@ impl BlockElementRemap {
         self
     }
 
-    /// Where old element `old` went: `Some(None)` when it was removed, `None`
-    /// when `old` named no element of the old block.
-    pub fn map(&self, old: i64) -> Option<Option<usize>> {
-        usize::try_from(old)
-            .ok()
-            .and_then(|old| self.old_to_new.get(old).copied())
+    /// Where old element `old` went.
+    pub fn map(&self, old: i64) -> Remapped {
+        match usize::try_from(old).ok().and_then(|old| self.old_to_new.get(old)) {
+            None => Remapped::NotAnOldIndex,
+            Some(None) => Remapped::Removed,
+            Some(&Some(new)) => Remapped::To(new),
+        }
+    }
+}
+
+/// Where [`BlockElementRemap::map`] says an old element number went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remapped {
+    /// The number named no element of the old block (negative, or past its
+    /// end), so the operation did not move anything it stands for.
+    NotAnOldIndex,
+    /// The old element was removed.
+    Removed,
+    /// The old element is now at this index.
+    To(usize),
+}
+
+impl Remapped {
+    /// The new index, when the old element still exists.
+    pub fn to_index(self) -> Option<usize> {
+        match self {
+            Self::To(new) => Some(new),
+            Self::NotAnOldIndex | Self::Removed => None,
+        }
     }
 }
 
@@ -325,7 +348,11 @@ pub fn clear_block_indices_past_the_end(tag: &mut TagFile, targets: &IndexTarget
 fn remapped_value(value: &TagFieldData, remap: &BlockElementRemap) -> Option<TagFieldData> {
     use TagFieldData as D;
     let index = |old: i64| -> Option<i64> {
-        let new = remap.map(old)?.map_or(-1, |index| index as i64);
+        let new = match remap.map(old) {
+            Remapped::NotAnOldIndex => return None,
+            Remapped::Removed => -1,
+            Remapped::To(index) => index as i64,
+        };
         (new != old).then_some(new)
     };
     let flags = |old: u32, bits: u32| -> Option<u32> {
@@ -355,9 +382,9 @@ pub fn remap_block_flags(mask: u32, bits: u32, remap: &BlockElementRemap) -> u32
     (0..bits)
         .filter(|bit| mask & (1 << bit) != 0)
         .filter_map(|bit| match remap.map(i64::from(bit)) {
-            Some(Some(new)) => u32::try_from(new).ok().filter(|new| *new < bits),
-            Some(None) => None,
-            None => Some(bit),
+            Remapped::To(new) => u32::try_from(new).ok().filter(|new| *new < bits),
+            Remapped::Removed => None,
+            Remapped::NotAnOldIndex => Some(bit),
         })
         .fold(0, |mask, bit| mask | (1 << bit))
 }
@@ -404,19 +431,20 @@ mod tests {
     #[test]
     fn a_moved_element_takes_its_number_and_the_ones_between_close_up() {
         let remap = BlockElementRemap::moved(5, 1, 3);
-        let moved: Vec<_> = (0..5).map(|old| remap.map(old).flatten()).collect();
+        let moved: Vec<_> = (0..5).map(|old| remap.map(old).to_index()).collect();
         assert_eq!(moved, [Some(0), Some(3), Some(1), Some(2), Some(4)]);
         let remap = BlockElementRemap::moved(5, 3, 1);
-        let moved: Vec<_> = (0..5).map(|old| remap.map(old).flatten()).collect();
+        let moved: Vec<_> = (0..5).map(|old| remap.map(old).to_index()).collect();
         assert_eq!(moved, [Some(0), Some(2), Some(3), Some(1), Some(4)]);
     }
 
     #[test]
     fn deleting_an_element_moves_the_ones_after_it_down_and_unsets_its_own() {
         let remap = BlockElementRemap::deleted(3, 0);
-        assert_eq!(remap.map(0), Some(None));
-        assert_eq!(remap.map(1), Some(Some(0)));
-        assert_eq!(remap.map(3), None, "past the old end: no element");
+        assert_eq!(remap.map(0), Remapped::Removed);
+        assert_eq!(remap.map(1), Remapped::To(0));
+        assert_eq!(remap.map(3), Remapped::NotAnOldIndex, "past the old end: no element");
+        assert_eq!(remap.map(-1), Remapped::NotAnOldIndex, "an unset index names no element");
         assert!(matches!(
             remapped_value(&TagFieldData::ShortBlockIndex(1), &remap),
             Some(TagFieldData::ShortBlockIndex(0))

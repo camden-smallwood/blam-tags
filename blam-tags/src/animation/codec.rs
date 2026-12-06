@@ -22,7 +22,7 @@ use crate::io::Endian::Le;
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 use super::{
-    AnimatedStreamStatus, AnimationClip, AnimationError, AnimationGroup, AnimationTracks,
+    dequantize_i16, AnimatedStreamStatus, AnimationClip, AnimationError, AnimationGroup, AnimationTracks,
     BitArray, MovementData, MovementFrame, MovementKind, NodeFlags, PackedDataSizes, SizeLayout,
 };
 
@@ -625,7 +625,7 @@ fn animated_codec_stream_size(blob: &[u8], codec: Codec, frame_count: u16) -> Op
 ///
 /// - `rotations[i]`: `total_rotated_nodes` × 4× i16 (i,j,k,w),
 ///   contiguous starting at byte 32 (right after the fullframe header).
-///   Each component decoded as `s / 32767.0`, then quaternion
+///   Each component decoded with [`dequantize_i16`], then quaternion
 ///   normalized.
 /// - `translations[i]`: `total_translated_nodes` × 3× f32, contiguous
 ///   starting at `translation_offset` from the codec base.
@@ -1575,16 +1575,16 @@ fn h3_recorded_animated_size(sizes: &PackedDataSizes) -> Option<usize> {
         .map(|size| size as usize)
 }
 
-/// Decode an int16 component as `s / 32767.0`. Matches the H3 binary's
-/// `c_quantized_quaternion_8byte::decompress` (constant 0x38000100,
-/// approximately 1/32767).
+/// Decode a little-endian int16 quaternion component with
+/// [`dequantize_i16`], as the H3 binary's
+/// `c_quantized_quaternion_8byte::decompress` does.
 ///
 /// The element readers below run inside per-frame loops whose callers have
 /// already checked the whole region against the blob, so a read past the end
 /// cannot happen there; should one, it reads zero rather than panicking.
 #[inline]
 fn i16_to_unit(blob: &[u8], off: usize) -> f32 {
-    i16_at(blob, off, Le).map_or(0.0, |raw| raw as f32 / i16::MAX as f32)
+    i16_at(blob, off, Le).map_or(0.0, dequantize_i16)
 }
 
 /// A little-endian `f32` element; see [`i16_to_unit`] for why it reads zero

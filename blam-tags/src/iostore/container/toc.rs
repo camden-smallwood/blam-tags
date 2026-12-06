@@ -529,6 +529,43 @@ pub(crate) fn encode_block(offset: u64, comp_size: u32, raw_size: u32, method: u
     b
 }
 
+/// The fixed header of an open `.utoc`, read from the file's start alone; [`IoStoreError::BadMagic`] when it is not a TOC.
+fn read_toc_header(file: &mut std::fs::File) -> Result<[u8; TOC_HEADER_SIZE]> {
+    let mut header = [0u8; TOC_HEADER_SIZE];
+    std::io::Read::read_exact(file, &mut header).map_err(IoStoreError::Io)?;
+    if header.first_chunk::<16>() != Some(TOC_MAGIC) {
+        return Err(IoStoreError::BadMagic);
+    }
+    Ok(header)
+}
+
+/// How many chunks the `.utoc` at `path` holds, reading only its header.
+///
+/// For a caller that has to look at many TOCs (an app's scan of the backups
+/// beside a container) without parsing each one whole; nothing past the
+/// magic is checked.
+pub fn toc_entry_count(path: &std::path::Path) -> Result<u32> {
+    let mut file = std::fs::File::open(path).map_err(IoStoreError::Io)?;
+    let header = read_toc_header(&mut file)?;
+    slice::u32_at(&header, field::ENTRY_COUNT, Endian::Le).map_err(|_| IoStoreError::Truncated("TOC header"))
+}
+
+/// Every chunk id in the `.utoc` at `path`, as its raw 12 bytes and in TOC
+/// order, reading only the header and the chunk-id array that follows it.
+/// A retired id is returned as stored: type
+/// [`EIoChunkType::Invalid`](crate::iostore::EIoChunkType::Invalid) in byte
+/// 11, the original type in byte 10.
+pub fn toc_chunk_ids(path: &std::path::Path) -> Result<Vec<[u8; 12]>> {
+    let mut file = std::fs::File::open(path).map_err(IoStoreError::Io)?;
+    let header = read_toc_header(&mut file)?;
+    let count = slice::u32_at(&header, field::ENTRY_COUNT, Endian::Le)
+        .map_err(|_| IoStoreError::Truncated("TOC header"))? as usize;
+    let length = count.checked_mul(12).ok_or(IoStoreError::Truncated("chunk ids"))?;
+    let mut bytes = vec![0u8; length];
+    std::io::Read::read_exact(&mut file, &mut bytes).map_err(|_| IoStoreError::Truncated("chunk ids"))?;
+    Ok(bytes.as_chunks::<12>().0.to_vec())
+}
+
 /// Read a 40-bit big-endian integer from a 5-byte slice.
 fn be40(b: &[u8]) -> u64 {
     b.iter().fold(0u64, |value, &byte| value << 8 | byte as u64)
@@ -563,6 +600,31 @@ mod tests {
         toc.metas = vec![[3; TOC_META_SIZE], [4; TOC_META_SIZE]];
         toc.trailing = vec![0xEE; 5];
         toc
+    }
+
+    /// The header-only readers give what a whole parse gives, and refuse a
+    /// file that is not a TOC.
+    #[test]
+    fn the_header_only_readers_agree_with_a_whole_parse() {
+        let dir = std::env::temp_dir().join(format!("blam-tags-toc-header-readers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("a.utoc");
+        std::fs::write(&path, every_section().to_bytes().expect("serialize")).expect("write");
+        assert_eq!(toc_entry_count(&path).expect("count"), 2);
+        assert_eq!(toc_chunk_ids(&path).expect("ids"), [[1u8; 12], [2u8; 12]]);
+
+        let not_a_toc = dir.join("b.utoc");
+        std::fs::write(&not_a_toc, [0u8; TOC_HEADER_SIZE + 24]).expect("write");
+        assert!(matches!(toc_entry_count(&not_a_toc), Err(IoStoreError::BadMagic)));
+        assert!(matches!(toc_chunk_ids(&not_a_toc), Err(IoStoreError::BadMagic)));
+
+        // A header that promises more ids than the file holds.
+        let mut short = every_section().to_bytes().expect("serialize");
+        short.truncate(TOC_HEADER_SIZE + 12);
+        std::fs::write(&path, short).expect("write");
+        assert_eq!(toc_entry_count(&path).expect("the header alone is enough"), 2);
+        assert!(toc_chunk_ids(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

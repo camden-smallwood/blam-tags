@@ -47,6 +47,22 @@ use crate::fields::TagFieldData;
 use crate::file::TagFile;
 use crate::math::{RealPoint3d, RealQuaternion};
 
+/// The games' reciprocal of `i16::MAX` (`0x38000100`, about 1/32767): Halo
+/// CE's keyframe readers multiply by it (`x 0.000030518509`) and so does
+/// Halo 3's `c_quantized_quaternion_8byte::decompress` (0x1804C8600).
+const DEQUANTIZE_I16_SCALE: f32 = 0.000_030_518_51;
+
+/// Decode one quantized quaternion component as the games do: the stored
+/// `i16` times [`DEQUANTIZE_I16_SCALE`]. A multiply, not `v / 32767.0`,
+/// which differs from it by an ulp for some inputs.
+///
+/// The result is not normalized here. What a reader does with an all-zero
+/// quaternion is its own rule, and the games have no zero-to-identity rule.
+#[inline]
+pub(crate) fn dequantize_i16(v: i16) -> f32 {
+    v as f32 * DEQUANTIZE_I16_SCALE
+}
+
 /// Errors returned by [`Animation::new`] / [`AnimationGroup::decode`].
 #[derive(Debug)]
 pub enum AnimationError {
@@ -334,7 +350,7 @@ pub struct SharedStaticPool {
 
 /// One `object-space parent nodes` entry: a node whose object-space
 /// orientation is pinned to `(translation, rotation, scale)` for a pose
-/// overlay. Rotation is dequantized from four int16s (`value / 0x7FFF`).
+/// overlay. Rotation is dequantized from four int16s ([`dequantize_i16`]).
 /// Translation is in world units (metres) — the JMA `×100` happens at
 /// write time. Mirrors Foundry's
 /// `_object_space_parent_orientation_transform`.
@@ -791,7 +807,7 @@ fn read_object_space_parents(metadata: &TagStruct<'_>) -> Vec<ObjectSpaceParentN
         else {
             continue;
         };
-        let q = |name: &str| orient.read_int_any(name).unwrap_or(0) as f32 / 32767.0;
+        let q = |name: &str| dequantize_i16(orient.read_int_any(name).unwrap_or(0) as i16);
         let mut rotation = RealQuaternion {
             i: q("rotation x"),
             j: q("rotation y"),
@@ -866,7 +882,7 @@ fn read_shared_static_pool(root: &TagStruct<'_>) -> Option<SharedStaticPool> {
     let mut pool = SharedStaticPool::default();
     for i in 0..rotations.len() {
         let Some(e) = rotations.element(i) else { continue };
-        let g = |n: &str| e.read_int_any(n).unwrap_or(0) as f32 / 32767.0;
+        let g = |n: &str| dequantize_i16(e.read_int_any(n).unwrap_or(0) as i16);
         let q = RealQuaternion { i: g("i"), j: g("j"), k: g("k"), w: g("w") };
         pool.rotations.push(if q.length() <= 1e-6 { RealQuaternion::IDENTITY } else { q.normalized() });
     }
@@ -1386,6 +1402,27 @@ mod never_panics_on_data {
     #[test]
     fn nothing_in_this_module_panics_on_data() {
         crate::panic_scan::assert_module_never_panics("animation", 9);
+    }
+}
+
+#[cfg(test)]
+mod dequantize_tests {
+    use super::{dequantize_i16, DEQUANTIZE_I16_SCALE};
+
+    /// The scale is the games' constant bit for bit, and a component is the
+    /// stored value times it, not divided by 32767: the two disagree by an
+    /// ulp for some inputs, and the multiply is what the games do.
+    #[test]
+    fn a_component_is_the_stored_value_times_the_games_constant() {
+        assert_eq!(DEQUANTIZE_I16_SCALE.to_bits(), 0x3800_0100);
+        assert_eq!(dequantize_i16(0), 0.0);
+        assert_eq!(dequantize_i16(i16::MAX), i16::MAX as f32 * f32::from_bits(0x3800_0100));
+        let mut differs_from_division = false;
+        for v in i16::MIN..=i16::MAX {
+            assert_eq!(dequantize_i16(v).to_bits(), (v as f32 * f32::from_bits(0x3800_0100)).to_bits(), "{v}");
+            differs_from_division |= dequantize_i16(v) != v as f32 / 32767.0;
+        }
+        assert!(differs_from_division, "the check must be able to tell a multiply from a division");
     }
 }
 
