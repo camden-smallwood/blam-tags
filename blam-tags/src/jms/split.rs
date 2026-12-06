@@ -446,12 +446,12 @@ pub fn split_oversized_sections(
     // Group triangle indices by section. BTreeMap so the walk is
     // deterministic: the same input must always produce the same regions.
     let mut sections: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
-    // A triangle naming no material (-1, or one past the list) is in no
-    // section and stays as it is: tool's render import drops it as a repair
-    // ("had N triangles with invalid material indices"), so it never counts
-    // toward a section's size.
+    // A triangle naming no material (-1, or one past the list) counts in
+    // material 0's section: tool repairs it to material 0 when it loads the
+    // JMS ("had N triangles with invalid material indices",
+    // [`JmsFile::triangle_material`]), so that is the section it builds in.
     for (i, tri) in jms.triangles.iter().enumerate() {
-        let Some(label) = usize::try_from(tri.material).ok().and_then(|m| labels.get(m)) else {
+        let Some(label) = jms.triangle_material(tri).and_then(|m| labels.get(m)) else {
             continue;
         };
         sections.entry(label.section_key()).or_default().push(i);
@@ -503,6 +503,16 @@ pub fn split_oversized_sections(
             needed: projected.len(),
             limit: budget.max_regions,
         });
+    }
+
+    // A split appends materials, which would turn a triangle's out-of-range
+    // index into a real one; make tool's repair explicit first, so every
+    // triangle keeps the material tool would give it.
+    if !jms.materials.is_empty() {
+        for t in 0..jms.triangles.len() {
+            let material = jms.triangle_material(&jms.triangles[t]).unwrap_or(0) as i32;
+            jms.triangles[t].material = material;
+        }
     }
 
     // Apply. For each over-budget section, order its triangles for
@@ -563,7 +573,7 @@ pub fn split_oversized_sections(
     let mut after: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     let mut regions_after: std::collections::BTreeSet<String> = Default::default();
     for tri in &jms.triangles {
-        if let Some(label) = labels.get(tri.material as usize) {
+        if let Some(label) = jms.triangle_material(tri).and_then(|m| labels.get(m)) {
             *after.entry(label.section_key()).or_default() += 1;
             regions_after.insert(label.region.to_ascii_lowercase());
         }
@@ -743,16 +753,43 @@ mod tests {
         assert_eq!(report.sections_after, 1);
     }
 
-    /// A triangle naming no material is in no section, as tool's render
-    /// import drops it: it is neither refused nor counted, and keeps its -1.
+    /// A triangle naming no material counts in material 0's section, as
+    /// tool repairs it to material 0: it is not refused, and a file the
+    /// split leaves alone keeps its -1 and 7.
     #[test]
-    fn a_triangle_with_no_material_is_in_no_section() {
+    fn a_triangle_with_no_material_counts_in_material_zeros_section() {
         let mut jms = model(3, "(0) default hull");
         jms.triangles[1].material = -1;
         jms.triangles[2].material = 7;
         let report = split_oversized_sections(&mut jms, &SplitBudget::default()).unwrap();
-        assert_eq!((report.sections_before, report.largest_section_triangles), (1, 1));
+        assert_eq!((report.sections_before, report.largest_section_triangles), (1, 3));
         assert_eq!(jms.triangles.iter().map(|t| t.material).collect::<Vec<_>>(), [0, -1, 7]);
+    }
+
+    /// When the split does run, a triangle with an out-of-range material is
+    /// repaired to material 0 first, so the materials the split appends do
+    /// not give it one of theirs.
+    #[test]
+    fn a_split_repairs_an_out_of_range_material_before_appending() {
+        let budget = SplitBudget {
+            vertices_per_triangle: 1.0,
+            indices_per_triangle: 1.0,
+            ..Default::default()
+        };
+        let mut jms = model(40_000, "(0) default hull");
+        jms.triangles[0].material = 1;
+        jms.triangles[1].material = -1;
+        let report = split_oversized_sections(&mut jms, &budget).unwrap();
+        assert!(report.changed());
+        assert_eq!(report.sections_after, 2);
+        // The two lie at the low end, in the chunk that keeps material 0;
+        // unrepaired, the 1 would name the first material the split made.
+        assert_eq!((jms.triangles[0].material, jms.triangles[1].material), (0, 0));
+        // Every triangle is in one of the two hull sections.
+        for t in &jms.triangles {
+            let label = MaterialLabel::parse(&jms.materials[t.material as usize].material_name);
+            assert!(label.region == "hull" || label.region == "hull02", "{}", label.region);
+        }
     }
 
     #[test]

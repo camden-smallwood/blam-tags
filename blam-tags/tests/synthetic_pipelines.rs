@@ -674,6 +674,43 @@ fn a_jms_box_render_model_exports_to_ass() {
     }
 }
 
+/// A triangle whose material index is out of range is imported with
+/// material 0, as H3 MCC tool.exe repairs it when it loads the JMS
+/// (`sub_1400E3F40`), not dropped: its vertices stay in the mesh and in the
+/// compression bounds. The armory sky's source has 18 such triangles
+/// reaching 1,816 units past the rest, and its shipped bounds include them.
+#[test]
+fn a_triangle_with_an_out_of_range_material_is_imported_with_material_zero() {
+    use blam_tags::render_import::{render_model_from_jms, RenderOptions};
+    let mut jms = box_jms();
+    // A face far out along +X on material -1, and one on material 7 (one
+    // material in the list).
+    for (material, x) in [(-1, 900.0f32), (7, 950.0)] {
+        let base = jms.vertices.len() as u32;
+        for (y, z) in [(0.0f32, 0.0f32), (10.0, 0.0), (0.0, 10.0)] {
+            jms.vertices.push(JmsVertex {
+                position: RealPoint3d { x, y, z },
+                normal: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
+                tangent: None,
+                binormal: None,
+                node_sets: vec![(0, 1.0)],
+                uvs: vec![RealPoint2d { x: 0.0, y: 0.0 }],
+                color: None,
+            });
+        }
+        jms.triangles.push(JmsTriangle { material, v: [base, base + 1, base + 2], region: 0 });
+    }
+    let opts = RenderOptions { prt_samples: None, ..Default::default() };
+    let (tag, report) =
+        render_model_from_jms(&jms, &schema("halo3_mcc", "render_model"), &opts).expect("import");
+    assert_eq!(report.welded_triangles, 14, "both repaired triangles are kept");
+    assert_eq!((report.meshes, report.materials), (1, 1), "on the box's mesh and material");
+    let ci = tag.root().field_path("render geometry/compression info").and_then(|f| f.as_block()).unwrap();
+    // (min x, max x) are the first pair; the far face sets max x.
+    let max_x = ci.element(0).unwrap().read_point3d("position bounds 0").y;
+    assert!((max_x - 950.0 * 0.01).abs() < 1e-4, "max x {max_x}");
+}
+
 /// The JMS a render model exports is the JMS it was built from: same
 /// triangles, same corners, same node.
 #[test]

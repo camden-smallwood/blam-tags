@@ -368,6 +368,30 @@ impl JmsFile {
             t.v.iter().find(|&&v| v as usize >= self.vertices.len()).map(|&v| (i, v))
         })
     }
+
+    /// The material `tri` is imported with, as Halo 3 MCC tool.exe repairs
+    /// it when it loads the JMS (`sub_1400E3F40`, intermediate_geometry.cpp:
+    /// "JMS '%s' had %d triangles with invalid material indices"): a material
+    /// index below 0 or past the list is set to material 0, not dropped. The
+    /// triangle keeps its vertices, so they stay in the mesh and in its
+    /// compression bounds. `None` only when the file has no materials, which
+    /// tool asserts on.
+    pub fn triangle_material(&self, tri: &JmsTriangle) -> Option<usize> {
+        if self.materials.is_empty() {
+            return None;
+        }
+        Some(usize::try_from(tri.material).ok().filter(|&m| m < self.materials.len()).unwrap_or(0))
+    }
+
+    /// How many triangles name a material that is not in the list, which
+    /// [`Self::triangle_material`] repairs to material 0.
+    pub fn invalid_material_triangles(&self) -> usize {
+        let count = self.materials.len();
+        self.triangles
+            .iter()
+            .filter(|t| usize::try_from(t.material).map_or(true, |m| m >= count))
+            .count()
+    }
 }
 
 /// Read a 3-component field that may be declared as either

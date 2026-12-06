@@ -632,3 +632,21 @@ fn instance_placements_are_not_labelled_as_permutations() {
         Err(error) => eprintln!("re-import refused, regions not compared: {error}"),
     }
 }
+
+/// Tool repairs a triangle's out-of-range material index to 0 when it loads
+/// the JMS; with no materials at all there is nothing to repair it to.
+#[test]
+fn an_out_of_range_triangle_material_is_read_as_material_zero() {
+    use super::{JmsMaterial, JmsTriangle};
+    let mut jms = JmsFile::default();
+    let tri = |material| JmsTriangle { material, v: [0, 0, 0], region: 0 };
+    assert_eq!(jms.triangle_material(&tri(0)), None);
+    for name in ["a", "b"] {
+        jms.materials.push(JmsMaterial { name: name.into(), material_name: name.into() });
+    }
+    assert_eq!(jms.triangle_material(&tri(1)), Some(1));
+    assert_eq!(jms.triangle_material(&tri(-1)), Some(0));
+    assert_eq!(jms.triangle_material(&tri(2)), Some(0));
+    jms.triangles = vec![tri(1), tri(-1), tri(2), tri(0)];
+    assert_eq!(jms.invalid_material_triangles(), 2);
+}

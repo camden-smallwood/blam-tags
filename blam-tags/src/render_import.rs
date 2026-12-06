@@ -256,8 +256,8 @@ pub struct RenderReport {
     pub welded_vertices: usize,
     /// Source triangles.
     pub triangles: usize,
-    /// Triangles left once welding has collapsed the degenerate ones, and
-    /// those with an invalid material are gone.
+    /// Triangles left once welding has collapsed the degenerate ones (one
+    /// with an invalid material is kept, with material 0, as tool does).
     pub welded_triangles: usize,
     pub indices: usize,
     pub largest_mesh_vertices: usize,
@@ -375,7 +375,7 @@ pub fn render_model_from_jms(
     // is worked out once here rather than a key built per triangle.
     let (section_keys, section_of_material) = material_sections(jms, &mut report.skipped);
     let section_of_triangle = |tri: &crate::jms::JmsTriangle| -> Option<usize> {
-        section_of_material.get(usize::try_from(tri.material).ok()?).copied()
+        section_of_material.get(jms.triangle_material(tri)?).copied()
     };
     // Section -> its triangles, in JMS order.
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); section_keys.len()];
@@ -385,8 +385,9 @@ pub fn render_model_from_jms(
     for (i, tri) in jms.triangles.iter().enumerate() {
         // Tool treats an out-of-range material as a *repair*, not a
         // failure: it reports "had N triangles with invalid material
-        // indices" and drops them. Match that rather than refusing a
-        // model Tool would import.
+        // indices" and imports them with material 0
+        // ([`JmsFile::triangle_material`]). Only a file with no materials
+        // at all leaves a triangle in no section.
         let Some(section) = section_of_triangle(tri) else {
             discarded += 1;
             continue;
@@ -396,10 +397,14 @@ pub fn render_model_from_jms(
         }
         buckets[section].push(i);
     }
-    if discarded > 0 {
+    let repaired = if jms.materials.is_empty() { 0 } else { jms.invalid_material_triangles() };
+    if repaired > 0 {
         report.skipped.push(format!(
-            "{discarded} triangle(s) discarded for an invalid material index"
+            "{repaired} triangle(s) with an invalid material index imported with material 0, as tool repairs them"
         ));
+    }
+    if discarded > 0 {
+        report.skipped.push(format!("{discarded} triangle(s) discarded: the file has no materials"));
     }
     one_section_per_permutation(&section_keys, &mut buckets, &mut order, &mut report.skipped);
 
@@ -456,7 +461,7 @@ pub fn render_model_from_jms(
             jms.materials.iter().map(|m| material_is_precise(&m.name)).collect();
         let mut of = vec![false; copy_source.len()];
         for (corners, &t) in weld_triangles.iter().zip(&weld_triangle_source) {
-            let material = usize::try_from(jms.triangles[t].material).unwrap_or(usize::MAX);
+            let material = jms.triangle_material(&jms.triangles[t]).unwrap_or(usize::MAX);
             if precise_material.get(material).copied().unwrap_or(false) {
                 for &v in corners {
                     of[v as usize] = true;
@@ -498,7 +503,7 @@ pub fn render_model_from_jms(
         .map(|v| v.texcoords.first().copied().unwrap_or(RealPoint2d { x: 0.0, y: 0.0 }))
         .collect();
     // The triangles that will be written: every one the weld kept (one
-    // with an out-of-range material never reached it).
+    // with no material reaches it only when the file has none at all).
     let kept_tris: Vec<[u32; 3]> = welded.kept_triangles().map(|(_, g)| g).collect();
     let basis = tangent::build(&positions, &normals, &uv0, &kept_tris);
 
@@ -524,7 +529,9 @@ pub fn render_model_from_jms(
                 });
                 l[k] = idx;
             }
-            let m = jms.triangles[weld_triangle_source[w]].material as i16;
+            // Every triangle here has a material: one with none never
+            // reached a section.
+            let m = jms.triangle_material(&jms.triangles[weld_triangle_source[w]]).unwrap_or(0) as i16;
             if !by_material.contains_key(&m) {
                 material_order.push(m);
             }
