@@ -205,11 +205,21 @@ fn through_text(ass: &AssFile) -> AssFile {
 }
 
 fn sbsp_from(ass: &AssFile) -> (TagFile, blam_tags::sbsp_import::SbspReport) {
-    use blam_tags::sbsp_import::{structure_bsp_from_ass_with, SbspOptions};
-    structure_bsp_from_ass_with(
+    use blam_tags::sbsp_import::{structure_bsp_from_ass_resolving, SbspOptions};
+    use blam_tags::shader_collections::{ShaderResolver, ShaderTag};
+    /// Every material names a shader of its own name, as a kit with that
+    /// shader resolves it; unresolved, it would be `shaders\invalid`.
+    struct EveryName;
+    impl ShaderResolver for EveryName {
+        fn resolve(&self, name: &str) -> Option<ShaderTag> {
+            Some(ShaderTag { group_tag: u32::from_be_bytes(*b"rmsh"), path: format!(r"levels\synthetic\shaders\{name}") })
+        }
+    }
+    structure_bsp_from_ass_resolving(
         &through_text(ass),
         &schema("halo3_mcc", "scenario_structure_bsp"),
         SbspOptions::default(),
+        &EveryName,
     )
     .expect("a closed box is a valid structure")
 }
