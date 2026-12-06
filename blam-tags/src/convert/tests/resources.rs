@@ -655,8 +655,13 @@ fn real_h3_animation_payload_is_rejected_instead_of_written_incomplete() {
     )
     .err()
     .expect("unsafe animation graph must not produce a draft");
+    // Either refusal is the right one. The animation data blob Reach cannot
+    // take is now caught by the payload check (E02-b-S8-06), which runs before
+    // the fail-closed loss check and names the blob; the loss check still
+    // answers when no blob is at stake.
     assert!(
-        error.contains("model_animation_graph conversion would lose"),
+        (error.contains("model_animation_graph carries") && error.contains("animation data"))
+            || error.contains("model_animation_graph conversion would lose"),
         "unexpected animation safety error: {error}"
     );
 }
