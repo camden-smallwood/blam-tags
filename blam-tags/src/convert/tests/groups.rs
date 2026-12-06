@@ -108,6 +108,12 @@ fn a_reach_contrail_system_becomes_a_halo_4_tracer_system() {
             .unwrap_or(0)
     };
 
+    let groups = GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
+    let templates = NativeTemplateIndex::build(&h4, &groups);
+    // The first contrail with entries whose conversion is not refused for a
+    // parameter `tracer_base` does not declare (an `alpha_map` or `palette`
+    // has no home in a Halo 4 tracer, and that refusal is the converter's
+    // verdict, not the rename under test failing).
     let picked = tags_with_extension(&reach, "contrail_system")
         .into_iter()
         .take(40)
@@ -119,25 +125,22 @@ fn a_reach_contrail_system_becomes_a_halo_4_tracer_system() {
                 group_tag,
             )
             .ok()?;
-            (entries(&tag, "contrails") > 0).then_some((path, tag))
+            if entries(&tag, "contrails") == 0 {
+                return None;
+            }
+            let result =
+                analyze(&tag, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates), &ConversionOptions::default());
+            match result {
+                Err(error) if refused_for_an_undeclared_material_parameter(&error) => None,
+                result => Some((path, tag, result)),
+            }
         });
-    let Some((path, source)) = picked else {
+    let Some((path, source, result)) = picked else {
         eprintln!("skipping: no HREK contrail_system with entries");
         return;
     };
     let source_entries = entries(&source, "contrails");
-
-    let groups = GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
-    let templates = NativeTemplateIndex::build(&h4, &groups);
-    let draft = analyze(
-        &source,
-        "haloreach_mcc",
-        "halo4_mcc",
-        &definitions,
-        Some(&templates),
-        &ConversionOptions::default(),
-    )
-    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let draft = result.unwrap_or_else(|error| panic!("{}: {error}", path.display()));
 
     assert_eq!(draft.target_group_name, "tracer_system");
     assert_eq!(draft.target_extension, "tracer_system");

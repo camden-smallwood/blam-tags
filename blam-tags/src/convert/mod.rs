@@ -480,6 +480,16 @@ struct ConversionContext<'a> {
     /// pageable resource is a whole payload chunk, a `data` field is an inline
     /// blob. Both are the substance of the tag rather than a property of it.
     payloads_left_behind: Vec<String>,
+    /// Render-method parameters seeding could not give the material, as
+    /// `(source element path, parameter name)`, when the target had nowhere
+    /// else to keep them either.
+    ///
+    /// A parameter the material shader does not declare has no home in a
+    /// target that keeps only the material (Halo 4's `decal_system`). Its
+    /// animated functions already refuse through `payloads_left_behind`; its
+    /// static values are the same loss and refuse the same way, unless a
+    /// reviewed drop covers the path.
+    parameters_left_behind: Vec<(String, String)>,
     /// Paths of non-null pageable resources the conversion could not carry.
     ///
     /// A resource holds the bulk of what some tags are — an animation graph's

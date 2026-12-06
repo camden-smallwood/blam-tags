@@ -214,6 +214,7 @@ pub(super) fn analyze_conversion_inner(
         wire_identical: HashMap::new(),
         match_plans: HashMap::new(),
         payloads_left_behind: Vec::new(),
+        parameters_left_behind: Vec::new(),
         resources_left_behind: Vec::new(),
         references_merged: Vec::new(),
         trace_field: options.trace_field.as_deref(),

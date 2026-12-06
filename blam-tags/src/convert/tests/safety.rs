@@ -253,3 +253,39 @@ fn a_reviewed_drop_exempts_its_data_blob_from_the_payload_refusal() {
     let error = verdict("contrails[0]/profile intensity/mapping/data").expect_err("an unreviewed blob refuses");
     assert!(error.contains("profile intensity"), "{error}");
 }
+
+/// A render-method parameter left with no home refuses the tag unless the
+/// catalog reviewed its loss.
+///
+/// Seeding records a parameter Halo 4's decal material does not declare at
+/// its source element path; a reviewed drop covering that path (here the
+/// whole render-method parameter block) lets the tag through, and the same
+/// parameter with no rule refuses it, naming the parameter.
+#[test]
+fn a_reviewed_drop_exempts_an_undeclared_material_parameter() {
+    const PARAMETER: &str = "decals[0]/actual shader?/parameters[1]";
+    let verdict = |catalog: &ConversionMappingCatalog| {
+        let mut verdict = None;
+        with_bare_context_and_catalog("decal_system", "haloreach_mcc", "halo4_mcc", catalog, |context| {
+            context.parameters_left_behind.push((PARAMETER.to_owned(), "palette".to_owned()));
+            verdict = Some(validate_critical_runtime_safety(context, LossPolicy::FailClosed));
+        });
+        verdict.expect("the body ran")
+    };
+    let shipped = ConversionMappingCatalog::parse().expect("the shipped catalog");
+    let error = verdict(&shipped).expect_err("an unreviewed parameter refuses");
+    assert!(error.contains("palette at decals[0]/actual shader?/parameters[1]"), "{error}");
+
+    let mut reviewed = ConversionMappingCatalog::parse().expect("the shipped catalog");
+    reviewed.accepted_field_drops.push(
+        serde_json::from_value(serde_json::json!({
+            "group": "decal_system",
+            "source_games": ["haloreach_mcc"],
+            "target_games": ["halo4_mcc"],
+            "source_path": "decals/actual shader?/parameters",
+            "reason": "test",
+        }))
+        .expect("a drop rule"),
+    );
+    assert!(verdict(&reviewed).is_ok(), "a reviewed drop is not refused");
+}

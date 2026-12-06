@@ -62,6 +62,20 @@ fn analyze_with_kit(
     )
 }
 
+/// Whether a conversion refused because a render-method parameter the target
+/// material does not declare had nowhere to go: the converter's own decision
+/// about that tag, not a failure of whatever a test samples it for.
+///
+/// A static value refuses by name; an animated function, earlier, as the
+/// curve it could not carry (only an undeclared parameter's curve is left).
+fn refused_for_an_undeclared_material_parameter(error: &str) -> bool {
+    error.contains(STATIC_PARAMETER_REFUSAL)
+        || (error.contains("data blob(s)") && error.contains("/animated parameters["))
+}
+
+/// The words the safety check refuses a static undeclared parameter with.
+const STATIC_PARAMETER_REFUSAL: &str = "render-method parameter(s) that";
+
 /// A scratch kit for a test: a new, empty folder named for the test,
 /// removed when dropped, even when the test fails partway.
 fn scratch(label: &str) -> crate::test_kits::TempDir {
@@ -110,6 +124,7 @@ fn with_bare_context_and_catalog(
         wire_identical: HashMap::new(),
         match_plans: HashMap::new(),
         payloads_left_behind: Vec::new(),
+        parameters_left_behind: Vec::new(),
         resources_left_behind: Vec::new(),
         references_merged: Vec::new(),
         trace_field: None,

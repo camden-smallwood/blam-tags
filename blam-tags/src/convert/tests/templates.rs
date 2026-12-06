@@ -635,28 +635,24 @@ fn with_no_kit_a_buildable_target_still_converts() {
         let Some(group_tag) = crate::parse_group_tag(fourcc) else {
             continue;
         };
-        let Some(path) = tags_with_extension(&reach, group).into_iter().find(|path| {
-            read_tag_for_conversion(path, Some("haloreach_mcc"), Some(&definitions), group_tag)
-                .is_ok()
+        // The first readable tag whose conversion is not refused for a
+        // parameter its Halo 4 material does not declare: that refusal is the
+        // converter's verdict on the tag (most Reach decals), not the build
+        // under test failing.
+        let Some((path, result)) = tags_with_extension(&reach, group).into_iter().find_map(|path| {
+            let source =
+                read_tag_for_conversion(&path, Some("haloreach_mcc"), Some(&definitions), group_tag).ok()?;
+            let result =
+                analyze(&source, "haloreach_mcc", "halo4_mcc", &definitions, None, &ConversionOptions::default());
+            match &result {
+                Err(error) if refused_for_an_undeclared_material_parameter(error) => None,
+                _ => Some((path, result)),
+            }
         }) else {
-            eprintln!("skipping {group}: HREK ships none");
+            eprintln!("skipping {group}: HREK ships none that converts");
             continue;
         };
-        let source = read_tag_for_conversion(
-            &path,
-            Some("haloreach_mcc"),
-            Some(&definitions),
-            group_tag,
-        )
-        .unwrap();
-        let draft = match analyze(
-            &source,
-            "haloreach_mcc",
-            "halo4_mcc",
-            &definitions,
-            None,
-            &ConversionOptions::default(),
-        ) {
+        let draft = match result {
             Ok(draft) => draft,
             // The kit ships one, so the group is buildable: a refusal is the
             // conversion under test failing.

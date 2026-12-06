@@ -699,7 +699,10 @@ fn a_converted_fx_tag_never_arrives_with_a_material_and_no_shader() {
         // converter that refuses the whole group fails here rather than
         // printing a skip.
         let mut refused = Vec::new();
-        for path in tags_with_extension(&reach, group).into_iter().take(40) {
+        // Not a fixed sample: most Reach decals refuse on a parameter Halo 4's
+        // decal material does not declare, so the first that converts is
+        // searched for.
+        for path in tags_with_extension(&reach, group) {
             let Ok(source) = read_tag_for_conversion(
                 &path,
                 Some("haloreach_mcc"),
@@ -717,6 +720,7 @@ fn a_converted_fx_tag_never_arrives_with_a_material_and_no_shader() {
                 &ConversionOptions::default(),
             ) {
                 Ok(draft) => draft,
+                Err(error) if refused_for_an_undeclared_material_parameter(&error) => continue,
                 Err(error) => {
                     refused.push(format!("{}: {error}", path.display()));
                     continue;
@@ -1186,6 +1190,12 @@ fn every_reach_shader_family_group_converts_into_a_halo4_material() {
 /// parameters`, curve for curve. One it does not declare has no home in Halo
 /// 4 at all, and its curve still refuses rather than vanishing.
 ///
+/// Most light volumes now refuse for a different reason: `base_map`, which
+/// `light_volume_smooth` does not declare, is a static value with no home,
+/// and that refuses too. Reaching that refusal means the payload check
+/// passed, so no curve was left behind; the curves are compared on the ones
+/// that convert.
+///
 /// Self-skips without the kits.
 #[test]
 fn a_seeded_material_parameter_carries_its_animated_functions() {
@@ -1226,6 +1236,7 @@ fn a_seeded_material_parameter_carries_its_animated_functions() {
     };
 
     let mut carried = 0usize;
+    let mut parameter_refusals = 0usize;
     for path in tags_with_extension(&reach, "light_volume_system").iter().take(150) {
         let Some((source, result)) = convert("light_volume_system", path) else { continue };
         let mut before = Vec::new();
@@ -1233,7 +1244,17 @@ fn a_seeded_material_parameter_carries_its_animated_functions() {
         if before.is_empty() {
             continue;
         }
-        let draft = result.unwrap_or_else(|error| panic!("{} refused: {error}", path.display()));
+        // A light volume whose `base_map` (which `light_volume_smooth` does
+        // not declare) has nowhere to go refuses for that; what must not
+        // refuse it is a carried function's curve.
+        let draft = match result {
+            Ok(draft) => draft,
+            Err(error) if error.contains(STATIC_PARAMETER_REFUSAL) => {
+                parameter_refusals += 1;
+                continue;
+            }
+            Err(error) => panic!("{} refused: {error}", path.display()),
+        };
         let mut after = Vec::new();
         curves(draft.tag.root(), "function parameters", &mut after);
         for curve in &after {
@@ -1256,5 +1277,94 @@ fn a_seeded_material_parameter_carries_its_animated_functions() {
         result.err().filter(|error| error.contains("animated parameters"))
     });
     assert!(refused.is_some(), "an animated function with no home in the material still refuses");
-    eprintln!("{carried} animated function(s) carried into light-volume materials");
+    eprintln!("{carried} animated function(s) carried into light-volume materials; {parameter_refusals} refused on an undeclared parameter");
+}
+
+/// A static value on a parameter the target material does not declare refuses
+/// the tag, as an animated function on one does.
+///
+/// Halo 4's `decal_system` keeps only a material, and `decals\base` declares
+/// only `color_map`, so a Reach decal's `palette` or `alpha_map` has nowhere
+/// to go. The animated case already refused through its curve; a plain value
+/// was dropped with only an unsupported line. Sampled from decals with no
+/// animated function at all, so the refusal can only be the static one: each
+/// either has every parameter seeded or refuses naming the parameter.
+///
+/// Self-skips without the kits.
+#[test]
+fn a_static_value_on_an_undeclared_material_parameter_refuses() {
+    let (Some(reach), Some(h4)) = (kit_tags("BLAM_TEST_HREK"), kit_tags("BLAM_TEST_H4EK")) else {
+        eprintln!("skipping: needs HREK and H4EK");
+        return;
+    };
+    let definitions = locate_definitions_root();
+    let index = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
+    let by_ext = chain_sweep::extension_to_group_tag(&index);
+    let groups = GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
+    let templates = NativeTemplateIndex::build(&h4, &groups);
+    // How many render-method parameters, and how many animated functions, a
+    // decal's entries carry.
+    let counts = |root: TagStruct<'_>| -> (usize, usize) {
+        let Some(decals) = field_by_key(root, "decals").and_then(|field| field.as_block()) else {
+            return (0, 0);
+        };
+        let mut counts = (0, 0);
+        for decal in decals.iter() {
+            let Some(parameters) = struct_at_path(decal, "actual shader?")
+                .and_then(|shader| field_by_key(shader, "parameters"))
+                .and_then(|field| field.as_block())
+            else {
+                continue;
+            };
+            counts.0 += parameters.len();
+            for parameter in parameters.iter() {
+                counts.1 += field_by_key(parameter, "animated parameters")
+                    .and_then(|field| field.as_block())
+                    .map_or(0, |block| block.len());
+            }
+        }
+        counts
+    };
+    let (mut refused, mut converted) = (0usize, 0usize);
+    for path in tags_with_extension(&reach, "decal_system").iter().take(150) {
+        let Ok(source) =
+            read_tag_for_conversion(path, Some("haloreach_mcc"), Some(&definitions), by_ext["decal_system"])
+        else {
+            continue;
+        };
+        let (parameters, animated) = counts(source.root());
+        if parameters == 0 || animated > 0 {
+            continue;
+        }
+        match analyze(&source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates), &ConversionOptions::default()) {
+            Err(error) => {
+                assert!(
+                    error.contains(STATIC_PARAMETER_REFUSAL) && error.contains(" at decals["),
+                    "{}: refused for something else: {error}",
+                    path.display()
+                );
+                refused += 1;
+            }
+            Ok(draft) => {
+                // Converted only because nothing was left behind: every
+                // parameter landed in the material.
+                let seeded = field_by_key(draft.tag.root(), "decals")
+                    .and_then(|field| field.as_block())
+                    .map_or(0, |decals| {
+                        decals
+                            .iter()
+                            .filter_map(|decal| {
+                                decal.fields().find_map(|field| field.as_struct().filter(|value| is_material_struct(*value)))
+                            })
+                            .filter_map(|material| field_by_key(material, "material parameters").and_then(|field| field.as_block()))
+                            .map(|block| block.len())
+                            .sum()
+                    });
+                assert_eq!(seeded, parameters, "{}: converted with a parameter left behind", path.display());
+                converted += 1;
+            }
+        }
+    }
+    assert!(refused > 0, "no sampled decal refused on a static undeclared parameter");
+    eprintln!("{refused} static-only decal(s) refused, {converted} converted with every parameter seeded");
 }

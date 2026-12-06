@@ -251,6 +251,42 @@ pub(super) fn validate_critical_runtime_safety(
                 .join(", "),
         ));
     }
+    // A render-method parameter the target's material does not declare, in a
+    // target with nowhere else to keep it. Its animated functions refuse above
+    // as data blobs; a static value is the same loss and refuses the same way,
+    // so nothing is dropped with only an unsupported line to show for it. A
+    // reviewed drop covering the parameter's path still exempts it.
+    let unreviewed_parameters: Vec<&(String, String)> = context
+        .parameters_left_behind
+        .iter()
+        .filter(|(path, _)| {
+            context
+                .mapping_catalog
+                .accepted_drop_reason(
+                    context.group_name,
+                    context.source_game.as_str(),
+                    context.target_game.as_str(),
+                    path,
+                )
+                .is_none()
+        })
+        .collect();
+    if !unreviewed_parameters.is_empty() {
+        return Err(format!(
+            "{} carries {} render-method parameter(s) that {}'s material does not declare and \
+             that have nowhere else to go ({}); their values would be lost, so it was not \
+             written rather than written without them",
+            context.group_name,
+            unreviewed_parameters.len(),
+            context.target_game.as_str(),
+            unreviewed_parameters
+                .iter()
+                .take(3)
+                .map(|(path, name)| format!("{name} at {path}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
     const FAIL_CLOSED_GROUPS: &[&str] = &[
         "model_animation_graph",
         "damage_effect",

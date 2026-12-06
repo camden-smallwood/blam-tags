@@ -10,6 +10,10 @@ pub(super) type ParameterFields = (String, Vec<(String, TagFieldData)>);
 pub(super) struct RenderParameter {
     fields: ParameterFields,
     functions: Vec<AnimatedFunction>,
+    /// Where the element sat in the source, spelled as the field walk spells
+    /// paths, so a parameter seeding could not place can be matched with what
+    /// the walk reported lost.
+    source_path: String,
 }
 
 /// One element of a render-method parameter's `animated parameters`, read from
@@ -251,8 +255,9 @@ fn render_parameters(value: TagStruct<'_>, source_path: &str) -> Vec<RenderParam
         .filter_map(|index| block.element(index).map(|element| (index, element)))
         .filter_map(|(index, element)| {
             let fields = parameter_fields(element)?;
-            let functions = animated_functions(element, &format!("{block_path}[{index}]"));
-            Some(RenderParameter { fields, functions })
+            let source_path = format!("{block_path}[{index}]");
+            let functions = animated_functions(element, &source_path);
+            Some(RenderParameter { fields, functions, source_path })
         })
         .collect()
 }
@@ -355,6 +360,17 @@ fn seed_animated_functions(
     carried
 }
 
+/// What a seeding walk did: the inputs it filled, the animated functions it
+/// carried (by source path), and the parameters it could not place.
+#[derive(Default)]
+struct SeedingOutcome {
+    seeded: Vec<String>,
+    carried_functions: Vec<String>,
+    /// `(source element path, parameter name)` of every render-method
+    /// parameter no material took.
+    unseeded: Vec<(String, String)>,
+}
+
 /// What every material in a seeding walk is seeded against.
 #[derive(Clone, Copy)]
 struct Seeding<'a> {
@@ -455,6 +471,11 @@ pub(super) fn material_shader_parameters(
 /// particle on `particle_base` that is `base_map` -> `basemap`, the particle's
 /// texture, and `depth_fade_range` -> `depthfaderange`.
 ///
+/// A parameter the material shader does not declare is not seeded. When the
+/// target has nowhere else to keep it (a Halo 4 decal holds only its
+/// material), it goes on `parameters_left_behind` and the safety check refuses
+/// the tag, static value or animated, unless a reviewed drop covers it.
+///
 /// Seeding, not translating, and the report says so. Halo 4's artists re-authored
 /// these when they ported content: of the shipped pairs that share a squashed
 /// name and carry a bitmap, 2,491 agree and 796 deliberately do not. An automatic
@@ -496,8 +517,7 @@ pub(super) fn seed_material_parameters(
         path: &str,
         by_path: &mut HashMap<String, Vec<RenderParameter>>,
         seeding: Seeding<'_>,
-        seeded: &mut Vec<String>,
-        carried_functions: &mut Vec<String>,
+        outcome: &mut SeedingOutcome,
     ) {
         let Seeding { templates, target_game, definitions_root, group, .. } = seeding;
         // Found by shape rather than by field name, because the slot is at the
@@ -508,7 +528,7 @@ pub(super) fn seed_material_parameters(
             .fields()
             .position(|field| field.as_struct().is_some_and(is_material_struct));
         if let Some(material_ordinal) = material_ordinal {
-            let carried: Vec<RenderParameter> = by_path.remove(path).unwrap_or_default();
+            let mut carried: Vec<RenderParameter> = by_path.remove(path).unwrap_or_default();
             let existing = value
                 .as_ref()
                 .fields()
@@ -535,7 +555,6 @@ pub(super) fn seed_material_parameters(
             if !carried.is_empty() && existing.is_empty() && !shader_path.is_empty() {
                 let declared =
                     material_shader_parameters(templates, &shader_path, target_game, definitions_root);
-                let mut carried = carried;
                 let wanted: Vec<(DeclaredParameter, RenderParameter)> = declared
                     .into_iter()
                     .filter_map(|declaration| {
@@ -563,7 +582,7 @@ pub(super) fn seed_material_parameters(
                         && let Some(mut block_field) = material.field_at_mut(block_ordinal)
                         && let Some(mut block) = block_field.as_block_mut()
                     {
-                        for (declaration, RenderParameter { fields: (_, fields), functions }) in wanted {
+                        for (declaration, RenderParameter { fields: (_, fields), functions, .. }) in wanted {
                             let index = block.add_element();
                             let Some(mut element) = block.element_mut(index) else {
                                 continue;
@@ -602,15 +621,18 @@ pub(super) fn seed_material_parameters(
                                 set_named_enum_option(&mut element, "parameter type", option);
                             }
                             let animated = seed_animated_functions(&mut element, functions, &seeding);
-                            seeded.push(match animated.len() {
+                            outcome.seeded.push(match animated.len() {
                                 0 => format!("{} <- {source_name}", declaration.name),
                                 count => format!("{} <- {source_name}, with {count} animated function(s)", declaration.name),
                             });
-                            carried_functions.extend(animated);
+                            outcome.carried_functions.extend(animated);
                         }
                     }
                 }
             }
+            // Whatever the material shader did not declare (or every
+            // parameter, when there was no material to fill).
+            outcome.unseeded.extend(carried.into_iter().map(unseeded_parameter));
         }
 
         value.for_each_field_mut(|mut field| {
@@ -622,7 +644,7 @@ pub(super) fn seed_material_parameters(
                 TagFieldType::Struct => {
                     if let Some(nested) = field.as_struct_mut() {
                         // A struct does not move the path; only a block does.
-                        walk(nested, path, by_path, seeding, seeded, carried_functions);
+                        walk(nested, path, by_path, seeding, outcome);
                     }
                 }
                 TagFieldType::Block => {
@@ -630,7 +652,7 @@ pub(super) fn seed_material_parameters(
                         for index in 0..block.len() {
                             if let Some(element) = block.element_mut(index) {
                                 let child = format!("{path}/{name}[{index}]");
-                                walk(element, &child, by_path, seeding, seeded, carried_functions);
+                                walk(element, &child, by_path, seeding, outcome);
                             }
                         }
                     }
@@ -640,8 +662,7 @@ pub(super) fn seed_material_parameters(
         });
     }
 
-    let mut seeded = Vec::new();
-    let mut carried_functions = Vec::new();
+    let mut outcome = SeedingOutcome::default();
     let seeding = Seeding {
         templates,
         catalog,
@@ -650,7 +671,30 @@ pub(super) fn seed_material_parameters(
         definitions_root: context.definitions_root,
         group,
     };
-    walk(target.root_mut(), "", &mut by_path, seeding, &mut seeded, &mut carried_functions);
+    walk(target.root_mut(), "", &mut by_path, seeding, &mut outcome);
+    // Parameters at a path the target has no material for were never taken.
+    outcome.unseeded.extend(by_path.into_values().flatten().map(unseeded_parameter));
+    // A parameter no material took is lost only when the target had nowhere
+    // else to keep it: the field walk reported its name (or a block holding
+    // it) unsupported. A Halo 4 particle keeps its render method beside the
+    // material, so its undeclared parameters still arrive there; a decal
+    // keeps only the material, so they would vanish. The safety check
+    // refuses those, unless a reviewed drop covers them.
+    let homeless = |parameter: &str| {
+        let name = format!("{parameter}/parameter name");
+        context.report.issues.iter().any(|issue| {
+            issue.kind == ConversionIssueKind::Unsupported
+                && (issue.path == name
+                    || issue.path == parameter
+                    || parameter
+                        .strip_prefix(issue.path.as_str())
+                        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('[')))
+        })
+    };
+    let left_behind: Vec<(String, String)> =
+        outcome.unseeded.into_iter().filter(|(path, _)| homeless(path)).collect();
+    context.parameters_left_behind.extend(left_behind);
+    let SeedingOutcome { mut seeded, carried_functions, .. } = outcome;
     if seeded.is_empty() {
         return;
     }
@@ -681,6 +725,11 @@ pub(super) fn seed_material_parameters(
             seeded.join(", ")
         ),
     });
+}
+
+/// A parameter seeding did not place, as `(source element path, name)`.
+fn unseeded_parameter(parameter: RenderParameter) -> (String, String) {
+    (parameter.source_path, parameter.fields.0)
 }
 
 /// Every render-method `parameters` block in a tag, keyed by block path.
