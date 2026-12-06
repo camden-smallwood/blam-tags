@@ -54,7 +54,6 @@ mod write;
 
 use markers::read_markers;
 #[cfg(feature = "iostore")]
-pub(crate) use nodes::{xform_dir, xform_point};
 #[cfg(feature = "iostore")]
 use nodes::ce_reorient_rest;
 use nodes::{

@@ -4,8 +4,6 @@ use crate::api::TagStruct;
 use crate::file::TagFile;
 use crate::geometry::SCALE;
 use crate::math::{RealPoint3d, RealQuaternion};
-#[cfg(feature = "iostore")]
-use crate::math::Matrix4;
 
 use super::{read_point_or_vec, JmsError, JmsFile, JmsNode};
 
@@ -99,27 +97,6 @@ pub(super) fn ce_reorient_rest(
             .collect(),
         _ => world_nodes.to_vec(),
     }
-}
-
-/// Transform a point by a 4×4 affine matrix (`m · [p, 1]`).
-#[cfg(feature = "iostore")]
-pub(crate) fn xform_point(m: &Matrix4, p: [f32; 3]) -> [f32; 3] {
-    [
-        m.m[0][0] * p[0] + m.m[0][1] * p[1] + m.m[0][2] * p[2] + m.m[0][3],
-        m.m[1][0] * p[0] + m.m[1][1] * p[1] + m.m[1][2] * p[2] + m.m[1][3],
-        m.m[2][0] * p[0] + m.m[2][1] * p[1] + m.m[2][2] * p[2] + m.m[2][3],
-    ]
-}
-
-/// Transform a direction by a 4×4 matrix's upper-left 3×3 (`m · [d, 0]`); the
-/// caller renormalizes, so the uniform scale in `X` washes out.
-#[cfg(feature = "iostore")]
-pub(crate) fn xform_dir(m: &Matrix4, d: [f32; 3]) -> [f32; 3] {
-    [
-        m.m[0][0] * d[0] + m.m[0][1] * d[1] + m.m[0][2] * d[2],
-        m.m[1][0] * d[0] + m.m[1][1] * d[1] + m.m[1][2] * d[2],
-        m.m[2][0] * d[0] + m.m[2][1] * d[1] + m.m[2][2] * d[2],
-    ]
 }
 
 /// Node `index` of a world-space node list, in its parent's space:

@@ -550,24 +550,6 @@ fn from_column_major(a: &[f32; 16]) -> Mat4 {
     m
 }
 
-fn mat_point(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
-    let m = &m.m;
-    [
-        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
-        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
-        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
-    ]
-}
-
-fn mat_dir(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
-    let m = &m.m;
-    [
-        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2],
-        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
-        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
-    ]
-}
-
 /// Determinant of the upper 3x3: negative for a transform that mirrors.
 fn mat_det3(m: &Mat4) -> f32 {
     let [[a, b, c, _], [d, e, f, _], [g, h, i, _], _] = m.m;
@@ -794,11 +776,11 @@ impl Document {
             }
         };
         let convert_point = |p: [f32; 3]| -> [f32; 3] {
-            let p = if opts.y_up_to_z_up { mat_point(&Y_UP_TO_Z_UP, p) } else { p };
+            let p = if opts.y_up_to_z_up { Y_UP_TO_Z_UP.transform_point(p) } else { p };
             [p[0] * opts.scale, p[1] * opts.scale, p[2] * opts.scale]
         };
         let convert_dir = |d: [f32; 3]| -> [f32; 3] {
-            if opts.y_up_to_z_up { mat_dir(&Y_UP_TO_Z_UP, d) } else { d }
+            if opts.y_up_to_z_up { Y_UP_TO_Z_UP.transform_dir(d) } else { d }
         };
 
         let mut jms = JmsFile::default();
@@ -1019,7 +1001,7 @@ impl Document {
                 let face_normals = if normals.is_none() {
                     let placed: Vec<[f32; 3]> = positions
                         .iter()
-                        .map(|p| convert_point(mat_point(&place, [p[0], p[1], p[2]])))
+                        .map(|p| convert_point(place.transform_point([p[0], p[1], p[2]])))
                         .collect();
                     let mut sums = vec![[0.0f32; 3]; vertex_count];
                     for tri in indices.as_chunks::<3>().0.iter() {
@@ -1042,14 +1024,14 @@ impl Document {
                     None
                 };
                 for i in 0..positions.len() {
-                    let p = convert_point(mat_point(&place, [
+                    let p = convert_point(place.transform_point([
                         positions[i][0],
                         positions[i][1],
                         positions[i][2],
                     ]));
                     let n = normals
                         .as_ref()
-                        .map(|n| convert_dir(mat_dir(&normal_place, [n[i][0], n[i][1], n[i][2]])))
+                        .map(|n| convert_dir(normal_place.transform_dir([n[i][0], n[i][1], n[i][2]])))
                         .or_else(|| face_normals.as_ref().map(|f| f[i]))
                         .unwrap_or([0.0, 0.0, 1.0]);
                     let n = {
@@ -1514,7 +1496,7 @@ mod tests {
         let m = from_column_major(&columns);
         assert_eq!(m.translation(), [5.0, 0.0, 0.0]);
         assert_eq!(m.m[0][1], 2.0);
-        assert_eq!(mat_point(&Y_UP_TO_Z_UP, [1.0, 2.0, 3.0]), [1.0, -3.0, 2.0]);
+        assert_eq!(Y_UP_TO_Z_UP.transform_point([1.0, 2.0, 3.0]), [1.0, -3.0, 2.0]);
     }
 
     #[test]
