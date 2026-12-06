@@ -611,6 +611,54 @@ pub struct PyTagField {
 }
 
 /// Resolve a field handle, or report why it no longer resolves.
+/// A flag, as Python names it: by option name or by bit index.
+#[derive(FromPyObject)]
+pub enum FlagRef {
+    Bit(u32),
+    Name(String),
+}
+
+/// How many bits a flags value holds, block flags included; `None` for a
+/// value that is not flags.
+fn flags_width(value: &blam_tags::fields::TagFieldData) -> Option<u32> {
+    use blam_tags::fields::TagFieldData as D;
+    Some(match value {
+        D::ByteFlags { .. } | D::ByteBlockFlags(_) => 8,
+        D::WordFlags { .. } | D::WordBlockFlags(_) => 16,
+        D::LongFlags { .. } | D::LongBlockFlags(_) => 32,
+        _ => return None,
+    })
+}
+
+/// Refuse a bit index for a field that is not flags (`TypeError`) or past its
+/// width (`IndexError`).
+fn checked_flag_bit(value: Option<&blam_tags::fields::TagFieldData>, bit: u32) -> PyResult<()> {
+    let width = value
+        .and_then(flags_width)
+        .ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("not a flags field"))?;
+    if bit >= width {
+        return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+            "bit {bit} is past this {width}-bit flags field"
+        )));
+    }
+    Ok(())
+}
+
+/// The stored integer of an enum or flags value: an enum's signed, a flags
+/// mask's unsigned. `None` for anything else.
+fn raw_option_value(value: &blam_tags::fields::TagFieldData) -> Option<i64> {
+    use blam_tags::fields::TagFieldData as D;
+    Some(match *value {
+        D::CharEnum { value, .. } => i64::from(value),
+        D::ShortEnum { value, .. } => i64::from(value),
+        D::LongEnum { value, .. } => i64::from(value),
+        D::ByteFlags { value, .. } | D::ByteBlockFlags(value) => i64::from(value),
+        D::WordFlags { value, .. } | D::WordBlockFlags(value) => i64::from(value),
+        D::LongFlags { value, .. } | D::LongBlockFlags(value) => i64::from(value),
+        _ => return None,
+    })
+}
+
 macro_rules! field_of {
     ($file:expr, $slf:expr) => {{
         let base = base_struct(&$file, $slf.anchor)?;
@@ -803,19 +851,38 @@ impl PyTagField {
         }))
     }
 
-    /// Read one named flag bit.
-    fn get_flag(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+    /// The stored integer of an enum or flags field (block flags included):
+    /// an enum's value as stored, signed; a flags mask unsigned, every bit of
+    /// it — those the schema names no option for too, which `value`,
+    /// `flag_names` and `options` leave out. `None` for any other field.
+    #[getter]
+    fn raw_value(&self, py: Python<'_>) -> PyResult<Option<i64>> {
+        let file = self.tag.borrow(py);
+        check_generation(&file, self.generation, self.anchor, &self.path)?;
+        Ok(field_of!(file, self).value().as_ref().and_then(raw_option_value))
+    }
+
+    /// Read one flag bit, by option name or by bit index.
+    fn get_flag(&self, py: Python<'_>, flag: FlagRef) -> PyResult<bool> {
         let file = self.tag.borrow(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
-        field
-            .flag(name)
-            .map(|f| f.is_set())
-            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(format!("no such flag: {name}")))
+        match flag {
+            FlagRef::Name(name) => field
+                .flag(&name)
+                .map(|f| f.is_set())
+                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(format!("no such flag: {name}"))),
+            FlagRef::Bit(bit) => {
+                let value = field.value();
+                checked_flag_bit(value.as_ref(), bit)?;
+                Ok(value.and_then(|v| v.flag_bit(bit)).unwrap_or(false))
+            }
+        }
     }
 
-    /// Set or clear one named flag bit.
-    fn set_flag(&self, py: Python<'_>, name: &str, on: bool) -> PyResult<()> {
+    /// Set or clear one flag bit, by option name or by bit index. A bit index
+    /// reaches a bit the schema names no option for, which a name cannot.
+    fn set_flag(&self, py: Python<'_>, flag: FlagRef, on: bool) -> PyResult<()> {
         let mut file = self.tag.borrow_mut(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;
         let anchor = self.anchor;
@@ -824,10 +891,23 @@ impl PyTagField {
         let mut field = base.field_path_at_mut(&path).ok_or_else(|| {
             pyo3::exceptions::PyLookupError::new_err(format!("field path no longer resolves: {path}"))
         })?;
-        let mut flag = field
-            .flag_mut(name)
-            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(format!("no such flag: {name}")))?;
-        flag.set(on).map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+        match flag {
+            FlagRef::Name(name) => {
+                let mut flag = field
+                    .flag_mut(&name)
+                    .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(format!("no such flag: {name}")))?;
+                flag.set(on).map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+            }
+            FlagRef::Bit(bit) => {
+                let mut value = field.as_ref().value();
+                checked_flag_bit(value.as_ref(), bit)?;
+                let mut value = value.take().ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!("field has no stored value: {path}"))
+                })?;
+                value.set_flag_bit(bit, on);
+                field.set(value).map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+            }
+        }
     }
 
     /// This field as a nested struct, or `None` if it is not one.

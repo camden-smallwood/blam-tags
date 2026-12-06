@@ -303,6 +303,21 @@ o.names           # just the names, in bit order
 
 An unknown flag name raises `KeyError` (from `get_flag`/`set_flag`).
 
+The names leave out any set bit the schema defines no option for. `raw_value`
+is the whole stored mask, those bits included, and `get_flag`/`set_flag` also
+take a bit index, which reaches them:
+
+```python
+f.raw_value                  # e.g. 0x80000001: bit 31 is set but unnamed
+f.get_flag(31)               # True
+f.set_flag(31, False)        # clear it
+f.raw_value                  # 0x00000001
+```
+
+A bit index past the field's width raises `IndexError`; one on a field that is
+not flags raises `TypeError`. `raw_value` is also an enum's stored value, which
+`value` gives as the option name when there is one.
+
 ---
 
 ## Blocks (repeating structs)

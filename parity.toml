@@ -253,7 +253,7 @@ python = ["TagField.set"]
 [engine.flags-and-enums]
 symbols = ["blam_tags::TagField::flag", "blam_tags::TagField::options", "blam_tags::TagFieldMut::flag_mut", "blam_tags::TagFlagMut::toggle", "blam_tags::TagOptions"]
 shell = ["flag", "options"]
-python = ["TagField.flag_names", "TagField.get_flag", "TagField.set_flag", "TagField.options"]
+python = ["TagField.flag_names", "TagField.get_flag", "TagField.set_flag", "TagField.options", "TagField.raw_value"]
 
 [engine.blocks]
 symbols = ["blam_tags::TagBlockMut::add_element", "blam_tags::TagBlockMut::insert_element", "blam_tags::TagBlockMut::duplicate_element", "blam_tags::TagBlockMut::delete_element", "blam_tags::TagBlockMut::swap_elements", "blam_tags::TagBlockMut::move_element", "blam_tags::TagBlockMut::clear", "blam_tags::TagBlockMut::paste_element", "blam_tags::TagBlock::element_snapshot"]

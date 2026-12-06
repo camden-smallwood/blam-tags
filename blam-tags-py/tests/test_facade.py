@@ -105,6 +105,48 @@ def test_unknown_flag_raises():
         raise AssertionError("expected KeyError for an unknown flag")
 
 
+def test_flags_expose_the_raw_mask_and_take_a_bit_index():
+    """An unnamed set bit read exactly like a clear one: `value`, `flag_names`
+    and `options` list names only, and `set_flag` took only a name."""
+    field = _tag().root().field("flags")
+    assert field.type_name == "long flags"
+    named = {bit for bit, _, _ in field.options().flags}
+    unnamed = max(set(range(32)) - named)
+    assert field.raw_value == 0
+    field.set_flag(unnamed, True)
+    assert field.get_flag(unnamed) is True
+    assert field.raw_value == 1 << unnamed
+    assert field.value == []  # the names cannot show it
+    first = min(named)
+    field.set_flag(first, True)
+    assert field.raw_value == (1 << unnamed) | (1 << first)
+    assert len(field.value) == 1
+    field.set_flag(unnamed, False)
+    assert field.raw_value == 1 << first
+    try:
+        field.set_flag(32, True)
+    except IndexError:
+        pass
+    else:
+        raise AssertionError("expected IndexError for bit 32 of a long flags field")
+
+
+def test_a_bit_index_on_a_field_that_is_not_flags_is_refused():
+    root = _tag().root()
+    for name in root.field_names():
+        field = root.field(name)
+        if field.raw_value is None and field.as_struct() is None and field.as_block() is None:
+            break
+    else:
+        raise AssertionError("the biped root has no plain value field")
+    try:
+        field.get_flag(0)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError(f"expected TypeError for a bit index on {name!r}")
+
+
 def test_block_growth_and_indexing():
     tag = _tag()
     block = _seats(tag)
