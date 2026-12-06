@@ -383,6 +383,78 @@ fn a_structure_bsp_exports_its_box_back() {
     }
 }
 
+/// The structure collision exports each surface on its collision
+/// material's own `@` material, `@` and the shader's name, as tool reads
+/// a collision-only material back into that collision material; a surface
+/// whose material names no entry keeps the `@collision_only` marker. One
+/// marker for every face lost which surface was rock and which metal.
+#[test]
+fn structure_collision_exports_each_collision_material_on_its_own_material() {
+    use blam_tags::{TagFieldData, TagReferenceData};
+    let (mut tag, _) = sbsp_from(&box_ass());
+    {
+        let mut root = tag.root_mut();
+        let mut f = root.field_mut("collision materials").expect("collision materials");
+        let mut block = f.as_block_mut().unwrap();
+        for name in ["rock", "metal"] {
+            let i = block.add_element();
+            block
+                .element_mut(i)
+                .unwrap()
+                .field_mut("render method")
+                .expect("render method")
+                .set(TagFieldData::TagReference(TagReferenceData {
+                    group_tag_and_name: Some((u32::from_be_bytes(*b"rmsh"), format!(r"levels\synthetic\shaders\{name}"))),
+                }))
+                .unwrap();
+        }
+    }
+    {
+        let mut root = tag.root_mut();
+        let mut f = root
+            .field_path_mut("resource interface/raw_resources[0]/raw_items/collision bsp[0]/surfaces")
+            .expect("surfaces");
+        let mut surfaces = f.as_block_mut().unwrap();
+        assert_eq!(surfaces.len(), 6, "the box's six faces");
+        // Three rock, two metal, one naming no entry.
+        for (i, material) in [0, 0, 0, 1, 1, -1].into_iter().enumerate() {
+            surfaces
+                .element_mut(i)
+                .unwrap()
+                .field_mut("material")
+                .expect("material")
+                .set(TagFieldData::ShortBlockIndex(material))
+                .unwrap();
+        }
+    }
+    let back = AssFile::from_scenario_structure_bsp(&tag).expect("export");
+    let hull = back
+        .instances
+        .iter()
+        .find(|instance| instance.name == "@CollideOnly")
+        .and_then(|instance| back.objects.get(instance.object_index as usize))
+        .expect("the structure collision is exported");
+    let AssObjectPayload::Mesh { triangles, .. } = &hull.payload else { panic!("the hull is a mesh") };
+    let mut by_material: Vec<(String, usize)> = Vec::new();
+    for t in triangles {
+        let name = back.materials[t.material as usize].name.clone();
+        match by_material.iter_mut().find(|(seen, _)| *seen == name) {
+            Some((_, count)) => *count += 1,
+            None => by_material.push((name, 1)),
+        }
+    }
+    by_material.sort();
+    assert_eq!(
+        by_material,
+        [("@collision_only".to_owned(), 2), ("@metal".to_owned(), 4), ("@rock".to_owned(), 6)],
+        "two triangles a face, each face on its collision material"
+    );
+    // And tool reads each back as collision only.
+    for name in ["@rock", "@metal", "@collision_only"] {
+        assert_eq!(blam_tags::sbsp_import::role_of_material(name), blam_tags::sbsp_import::MeshRole::Collision);
+    }
+}
+
 /// A single placement that moves its object is baked into the cluster:
 /// the tag has nowhere else to carry a cluster's transform, so if it is
 /// dropped the structure lands at the origin.
