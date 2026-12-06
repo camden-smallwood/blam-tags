@@ -250,8 +250,9 @@ pub fn convex_hull_with(points: &[RealPoint3d], opts: &HullOptions) -> Result<Hu
 /// Returns the live faces, the deduplicated points they index, the hull
 /// vertex indices in input order, and the point set's extent.
 fn build_faces(points: &[RealPoint3d], opts: &HullOptions) -> Result<Triangulated, HullError> {
-    // Deduplicate exactly first. Near-duplicates are handled later by
-    // the epsilon; exact ones would make the seed search degenerate.
+    // Finite points only. Exact duplicates stay for now: the grid merge
+    // below folds them into their first occurrence (distance 0 is within
+    // any tolerance), in linear time where an exact pass was quadratic.
     let mut pts: Vec<V3> = Vec::with_capacity(points.len());
     let mut origin: Vec<usize> = Vec::with_capacity(points.len());
     for (i, p) in points.iter().enumerate() {
@@ -259,10 +260,8 @@ fn build_faces(points: &[RealPoint3d], opts: &HullOptions) -> Result<Triangulate
         if !v.iter().all(|c| c.is_finite()) {
             continue;
         }
-        if !pts.contains(&v) {
-            pts.push(v);
-            origin.push(i);
-        }
+        pts.push(v);
+        origin.push(i);
     }
     if pts.len() < 4 {
         return Err(HullError::TooFewPoints(pts.len()));
@@ -283,8 +282,8 @@ fn build_faces(points: &[RealPoint3d], opts: &HullOptions) -> Result<Triangulate
     }
     let eps = extent * opts.point_epsilon;
 
-    // Merge points closer together than the tolerance. Exact dedup above
-    // is not enough: points a fraction apart seed sliver faces, the
+    // Merge points closer together than the tolerance, exact duplicates
+    // included. Points a fraction apart would seed sliver faces, the
     // surface stops being a closed manifold, and the incremental step
     // then has no single horizon to work with.
     //
@@ -591,6 +590,20 @@ mod tests {
         let h = convex_hull(&v).unwrap();
         assert_eq!(h.vertices.len(), 8);
         assert_eq!(h.planes.len(), 6);
+    }
+
+    /// Exact duplicates are folded by the tolerance merge alone (there is
+    /// no exact pass any more): the doubled, interleaved input gives the
+    /// very hull the plain input does, and a set of three distinct points
+    /// repeated still counts as three.
+    #[test]
+    fn exact_duplicates_fold_into_their_first_occurrence() {
+        let once = convex_hull(&cube()).unwrap();
+        let twice: Vec<RealPoint3d> = cube().into_iter().flat_map(|q| [q, q]).collect();
+        assert_eq!(convex_hull(&twice).unwrap(), once);
+        let three = [p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(0.0, 1.0, 0.0)];
+        let repeated: Vec<RealPoint3d> = three.iter().cycle().take(9).copied().collect();
+        assert_eq!(convex_hull(&repeated), Err(HullError::TooFewPoints(3)));
     }
 
     #[test]

@@ -1843,7 +1843,7 @@ fn read_gbxmodel_nodes(root: &TagStruct<'_>) -> Vec<Node> {
             first_child_node: n.read_block_index("first child node index"),
             next_sibling_node: n.read_block_index("next sibling node index"),
             default_translation: t,
-            default_rotation: RealQuaternion { i: -r.i, j: -r.j, k: -r.k, w: r.w },
+            default_rotation: r.conjugate(),
             inverse_forward: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
             inverse_left: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
             inverse_up: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
@@ -3709,15 +3709,25 @@ mod tests {
         assert!(triangles > 0, "the banshee imposter draws nothing");
         // Every mesh lies inside the banshee's bounds (about 2.4 by 2.6 by
         // 1.2 units) on both sides; that alone a mesh left in the unit cube
-        // would pass, so the check below that the whole model reaches past
-        // -1 is what catches positions left compressed.
+        // would pass. A per-mesh extent check against the bounds' width
+        // would not hold either: an HREK run measured the 17 meshes at 0.010
+        // to 0.997 of it. What every one of them does have is a vertex below
+        // 0, outside the unit cube, which no mesh left compressed can have;
+        // so each mesh is checked for a vertex outside [0, 1]^3, and a
+        // regression that decompresses mesh 0 but not the rest fails here.
         let bounds = crate::geometry::read_compression_bounds_at_path(&root, "geometry", 0);
         assert!(bounds.pos_compressed);
+        assert_eq!(meshes.len(), 17, "the banshee imposter's mesh count");
         for (mi, mesh) in meshes.iter().enumerate() {
             let min_x = mesh.vertices.iter().map(|v| v.position.x).fold(f32::MAX, f32::min);
             let max_x = mesh.vertices.iter().map(|v| v.position.x).fold(f32::MIN, f32::max);
             assert!(min_x >= bounds.px_min - 0.01, "mesh {mi} outside the bounds: {min_x}");
             assert!(max_x <= bounds.px_max + 0.01, "mesh {mi} outside the bounds: {max_x}");
+            let outside_unit_cube = mesh.vertices.iter().any(|v| {
+                let p = v.position;
+                [p.x, p.y, p.z].iter().any(|&c| !(0.0..=1.0).contains(&c))
+            });
+            assert!(outside_unit_cube, "mesh {mi} still lies in the unit cube: left compressed");
         }
         let min_x = meshes
             .iter()

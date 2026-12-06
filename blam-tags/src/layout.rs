@@ -351,6 +351,37 @@ impl TagLayout {
         str::from_utf8(&self.string_data[start_offset..end_offset]).ok()
     }
 
+    /// Whether a block of this struct is stored in the simple shape (`tgbl`
+    /// flags bit 0: element bytes only, no `tgst` per element), as Halo 3
+    /// MCC's tools store it: no field that writes a sub-chunk
+    /// ([`Self::get_struct_expected_children`] is 0) and no `array` field.
+    ///
+    /// The array half is what [`Self::get_struct_expected_children`] alone
+    /// misses: an array writes no chunk of its own, yet the tools store every
+    /// block of a struct holding one complex. An H3EK census of 15,956,869
+    /// blocks over 57,418 tags found this rule and the stored bit agree on
+    /// every block, both ways; the expected-children count alone disagreed on
+    /// 1,128,910 blocks of 15 definitions (`error_report_lines_block`,
+    /// `gpu_color_block`, `volume_samples_block` and the rest, each holding
+    /// an array of plain values).
+    ///
+    /// Measured on Halo 3 MCC only. New blocks are still created complex
+    /// (`flags` 0), the shape every reader accepts; switching them to this
+    /// rule waits on the other games' kits (Campaign Evolved's above all).
+    pub fn struct_is_stored_simple(&self, struct_index: usize) -> bool {
+        if self.get_struct_expected_children(struct_index) != 0 {
+            return false;
+        }
+        let mut field_index = self.struct_layouts[struct_index].first_field_index as usize;
+        loop {
+            match self.fields[field_index].field_type {
+                TagFieldType::Terminator => return true,
+                TagFieldType::Array => return false,
+                _ => field_index += 1,
+            }
+        }
+    }
+
     /// Number of direct child chunks a struct produces when serialized — i.e. how many
     /// of its fields have `needs_sub_chunk` (struct/block/tag_reference/string_id/data/
     /// pageable/api_interop). Matches `_calculate_structure_expected_children_by_entry`
@@ -1207,6 +1238,62 @@ fn write_records<W: Write, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E01-a-S6-01: the Halo 3 block definitions the census found always
+    /// stored complex although none of their fields writes a sub-chunk. Each
+    /// holds an array, so [`TagLayout::struct_is_stored_simple`] calls them
+    /// complex where the expected-children count alone would call them
+    /// simple; and a plain struct of values with no array is simple. (The
+    /// census's fifteenth, `render_model_compound_node_block`, is in old
+    /// render_model tags' own layouts only, not in today's definitions.)
+    #[test]
+    fn structs_holding_an_array_are_stored_complex() {
+        let cases: [(&str, &[&str]); 5] = [
+            ("structure_seams", &["error_report_lines_block", "error_report_quads_block", "error_report_triangles_block"]),
+            (
+                "scenario_lightmap_bsp_data",
+                &[
+                    "scenario_lightmap_mini_lightprobe_value",
+                    "scenario_lightmap_device_machine_probe_value",
+                    "scenario_lightmap_lightprobe_value",
+                    "sorting_position_block",
+                ],
+            ),
+            ("scenario_structure_bsp", &["breakable_surface_set_block"]),
+            ("fluid_dynamics", &["gpu_color_block", "gpu_function_block", "gpu_property_block"]),
+            ("particle", &["gpu_variants_block", "gpu_sprite_block"]),
+        ];
+        let mut checked = 0;
+        for (group, blocks) in cases {
+            let layout = TagLayout::from_json(crate::test_kits::definition(&format!("halo3_mcc/{group}.json")))
+                .unwrap_or_else(|e| panic!("{group}: {e}"));
+            for &name in blocks {
+                let block = layout
+                    .block_layouts
+                    .iter()
+                    .find(|b| layout.get_string(b.name_offset) == Some(name))
+                    .unwrap_or_else(|| panic!("{group} has no {name}"));
+                let struct_index = block.struct_index as usize;
+                assert_eq!(layout.get_struct_expected_children(struct_index), 0, "{name} writes no sub-chunk");
+                assert!(!layout.struct_is_stored_simple(struct_index), "{name} holds an array, so it is stored complex");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 13);
+        // `volume_samples_block` holds an array too; render_model's `default
+        // node orientations` is plain values.
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
+        let struct_of = |name: &str| {
+            layout
+                .block_layouts
+                .iter()
+                .find(|b| layout.get_string(b.name_offset) == Some(name))
+                .unwrap_or_else(|| panic!("render_model has no {name}"))
+                .struct_index as usize
+        };
+        assert!(!layout.struct_is_stored_simple(struct_of("volume_samples_block")));
+        assert!(layout.struct_is_stored_simple(struct_of("default_node_orientations_block")));
+    }
 
     /// A table edited without its header count still writes a layout the
     /// reader accepts: the counts written come from the tables.

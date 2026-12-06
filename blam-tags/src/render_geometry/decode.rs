@@ -74,7 +74,7 @@
 
 use super::MeshVertexType;
 use crate::typed_enums::SchemaEnum;
-use crate::math::half_to_f32;
+use crate::math::{half_to_f32, RealVector3d};
 
 /// Decoded author-format vertex. Layout matches the fields the JMS
 /// exporter reads from `raw_vertex_block` (`crate::jms::read_vertex`).
@@ -437,11 +437,8 @@ fn read_float(bytes: &[u8]) -> f32 {
 
 /// Right-hand cross product, for binormal reconstruction.
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    let v = |c: [f32; 3]| RealVector3d { i: c[0], j: c[1], k: c[2] };
+    v(a).cross(v(b)).to_array()
 }
 
 #[cfg(test)]

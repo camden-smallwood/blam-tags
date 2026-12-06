@@ -129,7 +129,7 @@
 //! limit a mesh lands.
 
 use crate::math::{RealPoint2d, RealPoint3d, RealVector3d};
-use crate::sort::qsort_elements;
+use crate::sort::{qsort_elements, qsort_elements_by_key};
 
 /// `1/32768`, the tightest position tolerance `import_render_model` uses.
 pub const PRECISE_POSITION_TOLERANCE: f32 = 3.0517578e-05;
@@ -435,7 +435,7 @@ fn same_vertex(a: &WeldVertex, b: &WeldVertex, tol: &WeldTolerances, cos_limit: 
     if cos_limit <= -1.0 {
         return true;
     }
-    let d = a.normal.i * b.normal.i + a.normal.j * b.normal.j + a.normal.k * b.normal.k;
+    let d = a.normal.dot(b.normal);
     d.clamp(-1.0, 1.0) > cos_limit
 }
 
@@ -565,9 +565,17 @@ struct Triangle {
 }
 
 /// One admitted point in a pass (`sub_14012D2A0`'s 24-byte reference).
+///
+/// `position` is a copy of the point's position as admitted. Nothing moves
+/// a point between admission and the neighbourhood search, so the slab
+/// sorts, the groups and the distance test read it here, beside the
+/// reference, instead of chasing `point` into the point list on every
+/// comparison (a quarter of a large render import's time went on those
+/// lookups).
 #[derive(Clone, Copy)]
 struct Ref {
     point: usize,
+    position: [f32; 3],
     slab: [i32; 3],
     group: usize,
     hood: usize,
@@ -578,7 +586,8 @@ struct Group {
     slab: [i32; 3],
     min: [f32; 3],
     max: [f32; 3],
-    members: Vec<usize>,
+    /// Its references: a run of the sorted list, so a range of it.
+    members: std::ops::Range<usize>,
     neighbours: Vec<usize>,
 }
 
@@ -682,11 +691,9 @@ impl Geometry {
                 let start_count = self.points.len();
                 let mut refs = self.admit(section, precise_stage);
                 if !refs.is_empty() {
-                    let slabs = Self::slabs(&self.points, &mut refs, eps);
+                    let slabs = Self::slabs(&mut refs, eps);
                     // `sub_14012DC00`: (z, y, x) slab, no further tie-break.
-                    qsort_elements(&mut refs, |a, b| {
-                        (a.slab[2], a.slab[1], a.slab[0]) > (b.slab[2], b.slab[1], b.slab[0])
-                    });
+                    qsort_elements_by_key(&mut refs, |r| (r.slab[2], r.slab[1], r.slab[0]), |a, b| a > b);
                     let mut groups = self.groups(&mut refs);
                     Self::neighbours(&mut groups, &slabs, eps);
                     let hoods = self.neighbourhoods(&mut refs, &groups, eps2, node_tolerance);
@@ -742,7 +749,13 @@ impl Geometry {
                 precise_seen += 1;
             }
             if !point.precise || precise_stage {
-                refs.push(Ref { point: p, slab: [-1; 3], group: usize::MAX, hood: NO_HOOD });
+                refs.push(Ref {
+                    point: p,
+                    position: point.position,
+                    slab: [-1; 3],
+                    group: usize::MAX,
+                    hood: NO_HOOD,
+                });
             }
         }
         if precise_stage && precise_seen == 0 {
@@ -755,13 +768,13 @@ impl Geometry {
     /// references in place for each (comparator `sub_14012DB70`). A slab
     /// starts at its smallest coordinate and takes points while
     /// `c - start < eps`. Returns each axis's `(start, end)` list.
-    fn slabs(points: &[Point], refs: &mut [Ref], eps: f32) -> [Vec<(f32, f32)>; 3] {
+    fn slabs(refs: &mut [Ref], eps: f32) -> [Vec<(f32, f32)>; 3] {
         let mut slabs: [Vec<(f32, f32)>; 3] = Default::default();
         for axis in 0..3 {
-            qsort_elements(refs, |a, b| points[a.point].position[axis] > points[b.point].position[axis]);
+            qsort_elements_by_key(refs, |r| r.position[axis], |a, b| a > b);
             let list = &mut slabs[axis];
             for (i, r) in refs.iter_mut().enumerate() {
-                let c = points[r.point].position[axis];
+                let c = r.position[axis];
                 if i == 0 || c - list.last().map_or(0.0, |s| s.0) >= eps {
                     list.push((c, c));
                 }
@@ -779,20 +792,20 @@ impl Geometry {
     fn groups(&self, refs: &mut [Ref]) -> Vec<Group> {
         let mut groups: Vec<Group> = Vec::new();
         for i in 0..refs.len() {
-            let p = self.points[refs[i].point].position;
+            let p = refs[i].position;
             match groups.last_mut() {
                 Some(g) if g.slab == refs[i].slab => {
                     for a in 0..3 {
                         g.min[a] = g.min[a].min(p[a]);
                         g.max[a] = p[a].max(g.max[a]);
                     }
-                    g.members.push(i);
+                    g.members.end = i + 1;
                 }
                 _ => groups.push(Group {
                     slab: refs[i].slab,
                     min: p,
                     max: p,
-                    members: vec![i],
+                    members: i..i + 1,
                     neighbours: Vec::new(),
                 }),
             }
@@ -805,7 +818,7 @@ impl Geometry {
     /// it (and itself), z outermost, x innermost, pruned on slab bounds
     /// and bounding boxes with strict `eps > d`.
     fn neighbours(groups: &mut [Group], slabs: &[Vec<(f32, f32)>; 3], eps: f32) {
-        let by_cell: std::collections::HashMap<[i32; 3], usize> =
+        let by_cell: crate::fast_hash::IntMap<[i32; 3], usize> =
             groups.iter().enumerate().map(|(i, g)| (g.slab, i)).collect();
         let near_slab = |axis: usize, s: i32, g: &Group| -> bool {
             usize::try_from(s).ok().and_then(|s| slabs[axis].get(s)).is_some_and(|&(start, end)| {
@@ -860,9 +873,9 @@ impl Geometry {
                 let m = hood[k];
                 k += 1;
                 for &g in &groups[refs[m].group].neighbours {
-                    for &r in &groups[g].members {
+                    for r in groups[g].members.clone() {
                         if refs[r].hood == NO_HOOD
-                            && self.near(refs[m].point, refs[r].point, eps2, node_tolerance)
+                            && self.near(&refs[m], &refs[r], eps2, node_tolerance)
                         {
                             refs[r].hood = h;
                             hood.push(r);
@@ -877,15 +890,15 @@ impl Geometry {
 
     /// `sub_14012DC60`: closer than the tolerance, in f32 and in the
     /// binary's order, and skin bindings that agree.
-    fn near(&self, a: usize, b: usize, eps2: f32, node_tolerance: f32) -> bool {
-        let (pa, pb) = (&self.points[a], &self.points[b]);
-        let dx = pb.position[0] - pa.position[0];
-        let dy = pb.position[1] - pa.position[1];
-        let dz = pb.position[2] - pa.position[2];
+    fn near(&self, a: &Ref, b: &Ref, eps2: f32, node_tolerance: f32) -> bool {
+        let dx = b.position[0] - a.position[0];
+        let dy = b.position[1] - a.position[1];
+        let dz = b.position[2] - a.position[2];
         let d2 = (dy * dy + dx * dx) + dz * dz;
         if eps2 <= d2 {
             return false;
         }
+        let (pa, pb) = (&self.points[a.point], &self.points[b.point]);
         skinning_compatible((&pa.node, &pa.weight), (&pb.node, &pb.weight), self.node_count, node_tolerance)
     }
 
@@ -1182,10 +1195,9 @@ impl Geometry {
         // gets the angle it meant.
         let normalised = |v: &WeldVertex| -> WeldVertex {
             let mut v = v.clone();
-            let n = v.normal;
-            let l = (n.i * n.i + n.j * n.j + n.k * n.k).sqrt();
+            let l = v.normal.length();
             if l > 0.0 && (l - 1.0).abs() > 1e-6 {
-                v.normal = RealVector3d { i: n.i / l, j: n.j / l, k: n.k / l };
+                v.normal = v.normal.normalized();
             }
             v
         };

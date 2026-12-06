@@ -938,17 +938,14 @@ impl Placement {
         if !o.moves(1e-6) {
             return None;
         }
-        let q = &o.rotation;
         let t = &o.translation;
-        let (x, y, z, w) = (q.i, q.j, q.k, q.w);
-        let (xx, yy, zz) = (x * x, y * y, z * z);
-        let (xy, xz, yz) = (x * y, x * z, y * z);
-        let (wx, wy, wz) = (w * x, w * y, w * z);
+        // Row-major, from the quaternion's columns.
+        let c = o.rotation.to_basis_columns();
         Some(Self {
             rotation: [
-                [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
-                [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
-                [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
+                [c[0][0], c[1][0], c[2][0]],
+                [c[0][1], c[1][1], c[2][1]],
+                [c[0][2], c[1][2], c[2][2]],
             ],
             translation: [t.x, t.y, t.z],
             scale: o.scale,
@@ -1306,15 +1303,9 @@ fn bounding_sphere(verts: &[crate::ass::AssVertex]) -> (RealPoint3d, f32) {
 
 /// A rotation as the three basis vectors the tag stores.
 fn basis_of(q: &crate::math::RealQuaternion) -> (RealVector3d, RealVector3d, RealVector3d) {
-    let (x, y, z, w) = (q.i, q.j, q.k, q.w);
-    let (xx, yy, zz) = (x * x, y * y, z * z);
-    let (xy, xz, yz) = (x * y, x * z, y * z);
-    let (wx, wy, wz) = (w * x, w * y, w * z);
-    (
-        RealVector3d { i: 1.0 - 2.0 * (yy + zz), j: 2.0 * (xy + wz), k: 2.0 * (xz - wy) },
-        RealVector3d { i: 2.0 * (xy - wz), j: 1.0 - 2.0 * (xx + zz), k: 2.0 * (yz + wx) },
-        RealVector3d { i: 2.0 * (xz + wy), j: 2.0 * (yz - wx), k: 1.0 - 2.0 * (xx + yy) },
-    )
+    let column = |c: [f32; 3]| RealVector3d { i: c[0], j: c[1], k: c[2] };
+    let [c0, c1, c2] = q.to_basis_columns();
+    (column(c0), column(c1), column(c2))
 }
 
 /// The most clusters a structure may hold, per the schema. A leaf names

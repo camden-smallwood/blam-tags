@@ -737,9 +737,9 @@ impl RealPlane3d {
     /// the planes don't meet at a single point (parallel planes,
     /// near-zero determinant).
     ///
-    /// Honors Halo's `n·p + d = 0` plane convention (as found in
-    /// `real_plane_3d` tag fields). The solver solves
-    /// `n_i · p = -d_i` for each plane.
+    /// Honors the engine's `n·p = d` plane convention, the one
+    /// `plane3d_distance_to_point` reads (`n·p − d`): the solver solves
+    /// `n_i · p = d_i` for each plane.
     pub fn triple_intersection(a: Self, b: Self, c: Self) -> Option<RealPoint3d> {
         let n1 = a.normal();
         let n2 = b.normal();
@@ -748,7 +748,7 @@ impl RealPlane3d {
         if det.abs() < 1e-9 {
             return None;
         }
-        let p = (n2.cross(n3) * -a.d + n3.cross(n1) * -b.d + n1.cross(n2) * -c.d)
+        let p = (n2.cross(n3) * a.d + n3.cross(n1) * b.d + n1.cross(n2) * c.d)
             * (1.0 / det);
         Some(RealPoint3d { x: p.i, y: p.j, z: p.k })
     }
@@ -791,29 +791,38 @@ impl Matrix4 {
     /// **uniform** scale — Blender's `Matrix.LocRotScale(loc, rot,
     /// Vector.Fill(3, scale))`.
     pub fn from_loc_rot_scale(t: RealPoint3d, q: RealQuaternion, s: f32) -> Self {
-        let r = q.normalized();
-        // 3×3 rotation from the quaternion.
-        let (x, y, z, w) = (r.i, r.j, r.k, r.w);
-        let (xx, yy, zz) = (x * x, y * y, z * z);
-        let (xy, xz, yz) = (x * y, x * z, y * z);
-        let (wx, wy, wz) = (w * x, w * y, w * z);
-        let r00 = 1.0 - 2.0 * (yy + zz);
-        let r01 = 2.0 * (xy - wz);
-        let r02 = 2.0 * (xz + wy);
-        let r10 = 2.0 * (xy + wz);
-        let r11 = 1.0 - 2.0 * (xx + zz);
-        let r12 = 2.0 * (yz - wx);
-        let r20 = 2.0 * (xz - wy);
-        let r21 = 2.0 * (yz + wx);
-        let r22 = 1.0 - 2.0 * (xx + yy);
+        // The rotation's columns, `c[col][row]`.
+        let c = q.normalized().to_basis_columns();
         Self {
             m: [
-                [r00 * s, r01 * s, r02 * s, t.x],
-                [r10 * s, r11 * s, r12 * s, t.y],
-                [r20 * s, r21 * s, r22 * s, t.z],
+                [c[0][0] * s, c[1][0] * s, c[2][0] * s, t.x],
+                [c[0][1] * s, c[1][1] * s, c[2][1] * s, t.y],
+                [c[0][2] * s, c[1][2] * s, c[2][2] * s, t.z],
                 [0.0, 0.0, 0.0, 1.0],
             ],
         }
+    }
+
+    /// Transform a point (`M · [p, 1]`).
+    pub(crate) fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
+        let m = &self.m;
+        [
+            m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+            m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+            m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+        ]
+    }
+
+    /// Transform a direction by the upper-left 3×3 (`M · [d, 0]`): no
+    /// translation, and any scale is kept, so a caller that wants a unit
+    /// vector renormalizes.
+    pub(crate) fn transform_dir(&self, d: [f32; 3]) -> [f32; 3] {
+        let m = &self.m;
+        [
+            m[0][0] * d[0] + m[0][1] * d[1] + m[0][2] * d[2],
+            m[1][0] * d[0] + m[1][1] * d[1] + m[1][2] * d[2],
+            m[2][0] * d[0] + m[2][1] * d[1] + m[2][2] * d[2],
+        ]
     }
 
     /// Affine inverse. Assumes the bottom row is `[0,0,0,1]` (always true
@@ -871,53 +880,19 @@ impl Matrix4 {
         let r00 = a[0][0] * ix; let r01 = a[0][1] * iy; let r02 = a[0][2] * iz;
         let r10 = a[1][0] * ix; let r11 = a[1][1] * iy; let r12 = a[1][2] * iz;
         let r20 = a[2][0] * ix; let r21 = a[2][1] * iy; let r22 = a[2][2] * iz;
-        let q = quat_from_mat3([[r00, r01, r02], [r10, r11, r12], [r20, r21, r22]]);
+        let column = |i, j, k| RealVector3d { i, j, k };
+        let q = RealQuaternion::from_basis_columns(
+            column(r00, r10, r20),
+            column(r01, r11, r21),
+            column(r02, r12, r22),
+        )
+        .normalized();
         (t, q, scale)
     }
 }
 
 fn safe_div(s: f32) -> f32 {
     if s.abs() < 1e-12 { 0.0 } else { 1.0 / s }
-}
-
-/// Quaternion from a 3×3 rotation matrix (row-major). Standard
-/// Shepperd's method.
-fn quat_from_mat3(r: [[f32; 3]; 3]) -> RealQuaternion {
-    let trace = r[0][0] + r[1][1] + r[2][2];
-    let q = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
-        RealQuaternion {
-            w: 0.25 * s,
-            i: (r[2][1] - r[1][2]) / s,
-            j: (r[0][2] - r[2][0]) / s,
-            k: (r[1][0] - r[0][1]) / s,
-        }
-    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
-        let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
-        RealQuaternion {
-            w: (r[2][1] - r[1][2]) / s,
-            i: 0.25 * s,
-            j: (r[0][1] + r[1][0]) / s,
-            k: (r[0][2] + r[2][0]) / s,
-        }
-    } else if r[1][1] > r[2][2] {
-        let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
-        RealQuaternion {
-            w: (r[0][2] - r[2][0]) / s,
-            i: (r[0][1] + r[1][0]) / s,
-            j: 0.25 * s,
-            k: (r[1][2] + r[2][1]) / s,
-        }
-    } else {
-        let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
-        RealQuaternion {
-            w: (r[1][0] - r[0][1]) / s,
-            i: (r[0][2] + r[2][0]) / s,
-            j: (r[1][2] + r[2][1]) / s,
-            k: 0.25 * s,
-        }
-    };
-    q.normalized()
 }
 
 impl Mul for Matrix4 {
@@ -1006,6 +981,44 @@ mod tests {
                 assert!((id.m[r][c] - want).abs() < 1e-4, "[{r}][{c}]={}", id.m[r][c]);
             }
         }
+    }
+
+    /// The matrix's rotation is the quaternion's own 3×3, bit for bit, and
+    /// `transform_point`/`transform_dir` apply it the way `rotate_point` does
+    /// (plus the translation for a point). One quaternion-to-matrix, used
+    /// everywhere.
+    #[test]
+    fn matrix4_rotation_is_the_quaternions_basis() {
+        let t = RealPoint3d { x: 3.0, y: 1.0, z: -4.0 };
+        let q = (RealQuaternion { i: 0.2, j: -0.4, k: 0.1, w: 0.8 }).normalized();
+        let m = Matrix4::from_loc_rot_scale(t, q, 1.0);
+        // `from_loc_rot_scale` normalizes its quaternion, which can move an
+        // already-unit one by an ulp; compare against that one.
+        let q = q.normalized();
+        let c = q.to_basis_columns();
+        for (col, column) in c.iter().enumerate() {
+            for (row, value) in column.iter().enumerate() {
+                assert_eq!(m.m[row][col].to_bits(), value.to_bits(), "[{row}][{col}]");
+            }
+        }
+        let p = RealPoint3d { x: 0.5, y: -1.25, z: 2.0 };
+        let r = q.rotate_point(p);
+        assert_eq!(m.transform_dir(p.to_array()), r.to_array());
+        assert_eq!(m.transform_point(p.to_array()), [r.x + t.x, r.y + t.y, r.z + t.z]);
+    }
+
+    /// `decompose` extracts the rotation with `from_basis_columns` and
+    /// normalizes it: the same quaternion, up to sign.
+    #[test]
+    fn matrix4_decompose_uses_the_basis_extraction() {
+        let q = (RealQuaternion { i: -0.6, j: 0.1, k: 0.3, w: 0.2 }).normalized();
+        let m = Matrix4::from_loc_rot_scale(RealPoint3d::default(), q, 1.0);
+        let (_, dq, _) = m.decompose();
+        let c = q.to_basis_columns();
+        let col = |c: [f32; 3]| RealVector3d { i: c[0], j: c[1], k: c[2] };
+        let direct = RealQuaternion::from_basis_columns(col(c[0]), col(c[1]), col(c[2])).normalized();
+        assert!(quat_approx_eq(dq, direct), "{dq:?} vs {direct:?}");
+        assert!((dq.dot(q).abs() - 1.0).abs() < 1e-5, "{dq:?} vs {q:?}");
     }
 
     fn approx_eq(a: f32, b: f32) -> bool { (a - b).abs() < 1e-5 }
@@ -1188,11 +1201,11 @@ mod tests {
 
     #[test]
     fn plane_triple_intersection_axis_planes() {
-        // Honors `n·p + d = 0`: with `d = -2` the plane is `x = 2`.
+        // Honors `n·p = d`: with `d = 2` the plane is `x = 2`.
         // x=2, y=3, z=4 should intersect at (2, 3, 4).
-        let xp = RealPlane3d { i: 1.0, j: 0.0, k: 0.0, d: -2.0 };
-        let yp = RealPlane3d { i: 0.0, j: 1.0, k: 0.0, d: -3.0 };
-        let zp = RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d: -4.0 };
+        let xp = RealPlane3d { i: 1.0, j: 0.0, k: 0.0, d: 2.0 };
+        let yp = RealPlane3d { i: 0.0, j: 1.0, k: 0.0, d: 3.0 };
+        let zp = RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d: 4.0 };
         let p = RealPlane3d::triple_intersection(xp, yp, zp).unwrap();
         assert!(approx_eq(p.x, 2.0));
         assert!(approx_eq(p.y, 3.0));

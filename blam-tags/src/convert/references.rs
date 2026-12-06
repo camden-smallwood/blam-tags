@@ -154,10 +154,28 @@ pub(super) fn validate_reference_fidelity(
 
     let mut actual_values = Vec::new();
     collect_reference_values(target.root(), "", &mut actual_values);
-    let actual = actual_values
-        .into_iter()
-        .map(|value| (value.group_tag, value.tag_path))
-        .collect::<HashSet<_>>();
+    // How many times the target names each tag: a multiset, not a set. As a
+    // set, a reference lost at `foo/sound` counted as arrived whenever
+    // `bar/sound` named the same tag, which shared sounds, effects and damage
+    // responses do all the time.
+    let mut actual = HashMap::<(u32, String), usize>::new();
+    for value in actual_values {
+        *actual.entry((value.group_tag, value.tag_path)).or_default() += 1;
+    }
+    // The expected references grouped by the tag they name, in the order the
+    // source walk first named each.
+    let mut keys = Vec::<(u32, String)>::new();
+    let mut by_key = HashMap::<(u32, String), Vec<String>>::new();
+    for (group, tag_path, field_path) in expected {
+        let key = (group, tag_path);
+        by_key
+            .entry(key.clone())
+            .or_insert_with(|| {
+                keys.push(key);
+                Vec::new()
+            })
+            .push(field_path);
+    }
 
     // A reference that did not arrive is one of two very different things, and
     // this check is only worth having if it can tell them apart.
@@ -183,14 +201,32 @@ pub(super) fn validate_reference_fidelity(
         .iter()
         .map(|issue| reference_issue_path(&issue.path))
         .collect();
+    //
+    // A tag the source names at n fields and the target at fewer is short by
+    // the difference. Which of the n fields lost it the target cannot say, so
+    // the shortfall is laid first on the fields an issue explains (each gets
+    // its dropped-reference line), and whatever is left over is the
+    // unexplained loss.
     let mut unexplained = Vec::new();
-    for (group, tag_path, field_path) in expected {
-        if actual.contains(&(group, tag_path.clone())) {
+    for (group, tag_path) in keys {
+        let field_paths = by_key.remove(&(group, tag_path.clone())).unwrap_or_default();
+        let arrived = actual.get(&(group, tag_path.clone())).copied().unwrap_or(0);
+        let mut shortfall = field_paths.len().saturating_sub(arrived);
+        if shortfall == 0 {
             continue;
         }
-        let reference_path = reference_issue_path(&field_path);
-        let explained = issue_paths.iter().any(|issue_path| issue_explains(issue_path, &reference_path));
-        if explained {
+        let mut not_explained = Vec::new();
+        for field_path in field_paths {
+            let reference_path = reference_issue_path(&field_path);
+            let explained = issue_paths.iter().any(|issue_path| issue_explains(issue_path, &reference_path));
+            if !explained {
+                not_explained.push(field_path);
+                continue;
+            }
+            if shortfall == 0 {
+                continue;
+            }
+            shortfall -= 1;
             issue_paths.push(reference_path);
             report.issues.push(ConversionIssue {
                 kind: ConversionIssueKind::DroppedReference,
@@ -200,9 +236,21 @@ pub(super) fn validate_reference_fidelity(
                     format_group_tag(group),
                 ),
             });
-            continue;
         }
-        unexplained.push(format!("{}:{tag_path} (at {field_path})", format_group_tag(group)));
+        if shortfall > 0 {
+            // Short by more than the issues explain: the unexplained fields are
+            // where the loss is, though not which of them when only some are.
+            unexplained.push(format!(
+                "{}:{tag_path} (at {}{})",
+                format_group_tag(group),
+                not_explained.join(", "),
+                if shortfall < not_explained.len() {
+                    format!("; {shortfall} of these {} did not arrive", not_explained.len())
+                } else {
+                    String::new()
+                },
+            ));
+        }
     }
 
     if unexplained.is_empty() {

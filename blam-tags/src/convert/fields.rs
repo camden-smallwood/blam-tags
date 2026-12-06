@@ -100,6 +100,16 @@ pub(super) fn record_unmatched_field_values(
             if field.field_type() == TagFieldType::PageableResource {
                 context.resources_left_behind.push(path.to_owned());
             }
+            // The same for a non-empty `data` blob, which the payload check
+            // reads, unless the source marks it editor-owned (`*`), as the
+            // matched-field path forgives it.
+            if field.field_type() == TagFieldType::Data
+                && !context
+                    .source_field_aliases
+                    .is_editor_owned(&struct_definition_key(field.parent_definition()), &key)
+            {
+                context.payloads_left_behind.push(path.to_owned());
+            }
             record_unsupported(
                 context,
                 path.to_owned(),

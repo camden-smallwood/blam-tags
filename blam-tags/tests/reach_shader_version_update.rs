@@ -124,7 +124,17 @@ fn area_specular_loses_pi() {
     assert_eq!(value(&shader, "analytical_roughness"), roughness_before, "a later step touched analytical roughness");
 }
 
-/// Every step from version 0 runs on the kit's oldest shader.
+/// Every step from version 0 runs on the kit's oldest shader, pinned to what
+/// an HREK run measured: the version alone is set at the end whatever ran, so
+/// the test checks what the steps leave behind.
+///
+/// `engineer_eyes` is version 0 with `cook_torrance`, `misc` `default`, a
+/// roughness of 0 and no `env_roughness_scale`. The update keeps every option
+/// and every authored value, and adds exactly three parameters:
+/// `specular_color_by_angle`, `environment_map_specular_contribution` (0) and
+/// `analytical_roughness` (version 3, from the roughness: 0, with the
+/// function version 8 gives it). With no `env_roughness_scale` there is no
+/// `env_roughness_offset` to derive.
 #[test]
 fn the_oldest_shader_comes_up_to_date() {
     let Some(kit) = Kit::open() else {
@@ -132,28 +142,47 @@ fn the_oldest_shader_comes_up_to_date() {
     };
     let mut shader = kit.shader("objects/characters/engineer/shaders/engineer_eyes.shader");
     assert_eq!(shader.version, 0);
+    let options_before = shader.options.clone();
+    let names = |shader: &RenderMethod| -> Vec<String> {
+        shader.parameters.iter().map(|p| p.parameter_name.clone()).collect()
+    };
+    let mut expected_names = names(&shader);
+    assert_eq!(value(&shader, "roughness"), Some(0.0));
+    assert!(value(&shader, "env_roughness_scale").is_none());
+
     shader.version_update(&kit.definition);
     assert_eq!(shader.version, SHADER_VERSION);
-    // The version alone is set at the end whatever ran, so check what the
-    // steps leave behind. Version 3: roughness implies analytical roughness.
-    if let Some(roughness) = value(&shader, "roughness") {
-        let added = value(&shader, "analytical_roughness").expect("version 3 adds analytical roughness");
-        eprintln!("roughness {roughness}, analytical roughness {added}");
-    }
-    // Version 3 also derives the environment roughness offset.
-    if value(&shader, "roughness").is_some() && value(&shader, "env_roughness_scale").is_some() {
-        assert!(value(&shader, "env_roughness_offset").is_some(), "version 3 adds env_roughness_offset");
-    }
-    // Version 8: both of those carry a function.
-    for name in ["analytical_roughness", "env_roughness_offset"] {
-        if let Some(parameter) = shader.parameters.iter().find(|p| p.parameter_name == name) {
-            assert!(!parameter.animated_parameters.is_empty(), "version 8 gives {name} a function");
-        }
-    }
-    // Versions 6-7: `misc` ends unset, off or the old option 3's new 1.
-    assert!(
-        matches!(kit.misc(&shader), None | Some("default" | "rotating_bitmaps_super_slow")),
-        "misc {:?}",
-        kit.misc(&shader)
+
+    // Versions 0 and 6-7 rewrite options only for other choices than these.
+    assert_eq!(shader.options, options_before, "the options are unchanged");
+    let category = |name: &str| -> Option<&str> {
+        let index = kit.definition.categories.iter().position(|c| c.category_name == name).unwrap();
+        let option = usize::try_from(shader.options[index]).ok()?;
+        Some(kit.definition.categories[index].options[option].option_name.as_str())
+    };
+    assert_eq!(category("material_model"), Some("cook_torrance"));
+    assert_eq!(kit.misc(&shader), Some("default"));
+
+    // The added parameters, in the order the steps append them.
+    expected_names.extend(
+        ["specular_color_by_angle", "environment_map_specular_contribution", "analytical_roughness"].map(String::from),
     );
+    assert_eq!(names(&shader), expected_names);
+
+    // Authored values the steps must leave as they were.
+    for (name, authored) in [
+        ("specular_coefficient", 1.0),
+        ("analytical_specular_contribution", 2.0),
+        ("area_specular_contribution", 0.0),
+        ("self_illum_intensity", 0.4),
+    ] {
+        let after = value(&shader, name).unwrap_or_else(|| panic!("{name} is gone"));
+        assert!((after - authored).abs() < 1e-5, "{name}: {after}, authored {authored}");
+    }
+    // What the steps add.
+    assert_eq!(value(&shader, "environment_map_specular_contribution"), Some(0.0));
+    assert_eq!(value(&shader, "analytical_roughness"), Some(0.0), "version 3 copies the roughness");
+    let analytical = shader.parameters.iter().find(|p| p.parameter_name == "analytical_roughness").unwrap();
+    assert!(!analytical.animated_parameters.is_empty(), "version 8 gives analytical_roughness a function");
+    assert!(value(&shader, "env_roughness_offset").is_none(), "no env_roughness_scale, so no offset");
 }

@@ -452,9 +452,7 @@ impl AssFile {
             if (mesh_idx as usize) >= pmt.len() { continue; }
             let mesh_pmt = pmt.element(mesh_idx as usize).unwrap();
 
-            let object = build_cluster_object(
-                &mesh, &mesh_pmt, &cluster_bounds, false, &mut materials, sbsp_materials,
-            )?;
+            let object = build_cluster_object(&mesh, &mesh_pmt, &cluster_bounds, &mut materials, sbsp_materials)?;
             if object.vertices_len() == 0 { continue; }
             let object_index = objects.len() as i32;
             objects.push(object);
@@ -541,18 +539,14 @@ impl AssFile {
                         read_compression_bounds_at(&root, comp_idx)
                     }
                     .for_mesh(&mesh);
-                    // Compression-bounds chirality: when an ODD number of
-                    // axes have negative span (mx < mn), the unpacker's
-                    // Jacobian flips sign and triangle winding inverts vs
-                    // the stored vertex normals. Detect + swap b/c per
-                    // triangle inside build_cluster_object. Rare in
-                    // shipped Guardian content but a documented
-                    // safety-net per the H3 Blender Toolset's decoder.
-                    let flip_winding = compute_axis_flip(&bounds);
+                    // No winding swap for an inverted span: decompression
+                    // is `min + q·(max − min)`, which returns the authored
+                    // point whatever the span's sign, so the stored winding
+                    // is already the authored one. (None of 157,593 shipped
+                    // H3/ODST/Reach/H4 instanced definitions has an
+                    // inverted span anyway.)
                     let mesh_pmt = pmt.element(mesh_idx as usize).unwrap();
-                    build_cluster_object(
-                        &mesh, &mesh_pmt, &bounds, flip_winding, &mut materials, sbsp_materials,
-                    )?
+                    build_cluster_object(&mesh, &mesh_pmt, &bounds, &mut materials, sbsp_materials)?
                 };
                 if object.vertices_len() == 0 { continue; }
                 def_object_index[di] = Some(dedupe_insert(&mut content_to_object_index, &mut objects, object));
@@ -1493,7 +1487,6 @@ fn build_cluster_object(
     mesh: &TagStruct<'_>,
     mesh_pmt: &TagStruct<'_>,
     bounds: &CompressionBounds,
-    flip_winding: bool,
     materials: &mut Vec<AssMaterial>,
     sbsp_materials: usize,
 ) -> Result<AssObject, AssError> {
@@ -1563,12 +1556,6 @@ fn build_cluster_object(
             }
         // No subparts → fall back to the part's own range.
         emit_range(part_start_i, part_count_i);
-    }
-
-    if flip_winding {
-        for (_, _a, b, c) in tri_pool.iter_mut() {
-            std::mem::swap(b, c);
-        }
     }
 
     // ASS triangles reference vertices by index, so we share them
@@ -1913,8 +1900,10 @@ fn placed_instance(
 }
 
 /// Reconstruct a convex polyhedron's mesh from its bounding planes
-/// (each plane: `[i, j, k, d]` with `n·p + d = 0` and inside region
-/// is `n·p + d <= 0`). Computes triple-plane intersections, filters
+/// (each plane: `[i, j, k, d]` with `n·p = d`, the inside at
+/// `n·p − d <= 0`: the engine's `plane3d_distance_to_point`, which every
+/// one of s3d_lockout's 60 weather planes satisfies at its polyhedron's
+/// centre, where `n·p + d <= 0` holds on only 26). Computes triple-plane intersections, filters
 /// to those inside ALL planes (within an epsilon), then per face
 /// gathers on-plane vertices, sorts radially around the face centroid,
 /// and fan-triangulates. Vertices come out in centimeters.
@@ -1923,7 +1912,7 @@ fn polyhedron_from_planes(planes: &[RealPlane3d], material_index: i32) -> (Vec<A
     if n < 4 { return (Vec::new(), Vec::new()); }
 
     // 1. Triple-plane intersections. `RealPlane3d::triple_intersection`
-    // already honors Halo's `n·p + d = 0` convention.
+    // already honors the engine's `n·p = d` convention.
     let mut candidates: Vec<RealPoint3d> = Vec::new();
     let eps = 1e-3_f32;
     for i in 0..n {
@@ -1931,10 +1920,10 @@ fn polyhedron_from_planes(planes: &[RealPlane3d], material_index: i32) -> (Vec<A
             for k in (j + 1)..n {
                 if let Some(p) = RealPlane3d::triple_intersection(planes[i], planes[j], planes[k]) {
                     // Filter: inside the region within epsilon
-                    // (`n·p + d <= 0` for every plane).
+                    // (`n·p − d <= 0` for every plane).
                     let mut inside = true;
                     for plane in planes {
-                        let d = plane.normal().dot(p.as_vector()) + plane.d;
+                        let d = plane.normal().dot(p.as_vector()) - plane.d;
                         if d > eps { inside = false; break; }
                     }
                     if inside { candidates.push(p); }
@@ -1975,7 +1964,7 @@ fn polyhedron_from_planes(planes: &[RealPlane3d], material_index: i32) -> (Vec<A
         let normal = plane.normal();
         let mut on_plane: Vec<u32> = Vec::new();
         for (vi, p) in unique.iter().enumerate() {
-            let d = (normal.dot(p.as_vector()) + plane.d).abs();
+            let d = (normal.dot(p.as_vector()) - plane.d).abs();
             if d < face_eps { on_plane.push(vi as u32); }
         }
         if on_plane.len() < 3 { continue; }
@@ -2264,19 +2253,6 @@ fn object_content_key(obj: &AssObject) -> Vec<u8> {
     }
 }
 
-/// Detect odd-count axis flips on a CompressionBounds. When an odd
-/// number of `(min, max)` axis pairs has `max < min`, the
-/// position-unpacker's Jacobian has negative determinant and stored
-/// triangle winding inverts vs the vertex normals. Caller swaps b/c
-/// per triangle to compensate.
-fn compute_axis_flip(b: &CompressionBounds) -> bool {
-    if !b.pos_compressed { return false; }
-    let flips = (b.px_max < b.px_min) as u32
-        + (b.py_max < b.py_min) as u32
-        + (b.pz_max < b.pz_min) as u32;
-    flips % 2 == 1
-}
-
 /// One render_model node in the parent-relative form the tag stores.
 /// Used by [`AssFile::from_render_model`] to emit one bone INSTANCE
 /// per node, parented through the node hierarchy. Same shape as
@@ -2485,6 +2461,41 @@ mod tests {
                 vertices: vec![vertex(0.0), vertex(1.0), vertex(2.0)],
                 triangles: vec![AssTriangle { material: 0, v: [0, 1, 2] }],
             },
+        }
+    }
+
+    /// A unit cube from (1, 2, 3) to (2, 3, 4) written as the engine writes a
+    /// weather polyhedron: outward normals, `n·p = d`, inside `n·p − d <= 0`.
+    /// It rebuilds as the cube itself, eight corners and twelve outward-wound
+    /// triangles. Under the old `n·p + d` reading every corner landed at its
+    /// mirror through the origin and failed the inside test, so the
+    /// polyhedron came out empty.
+    #[test]
+    fn a_weather_polyhedron_in_the_engines_plane_convention_rebuilds() {
+        let plane = |i: f32, j: f32, k: f32, d: f32| RealPlane3d { i, j, k, d };
+        let planes = [
+            plane(1.0, 0.0, 0.0, 2.0),
+            plane(-1.0, 0.0, 0.0, -1.0),
+            plane(0.0, 1.0, 0.0, 3.0),
+            plane(0.0, -1.0, 0.0, -2.0),
+            plane(0.0, 0.0, 1.0, 4.0),
+            plane(0.0, 0.0, -1.0, -3.0),
+        ];
+        let (vertices, triangles) = polyhedron_from_planes(&planes, 7);
+        assert_eq!(vertices.len(), 8);
+        assert_eq!(triangles.len(), 12);
+        for v in &vertices {
+            let w = v.position * (1.0 / SCALE);
+            for (c, (lo, hi)) in [w.x, w.y, w.z].into_iter().zip([(1.0, 2.0), (2.0, 3.0), (3.0, 4.0)]) {
+                assert!((c - lo).abs() < 1e-4 || (c - hi).abs() < 1e-4, "corner {w:?} is not the cube's");
+            }
+        }
+        let centre = RealPoint3d { x: 1.5, y: 2.5, z: 3.5 } * SCALE;
+        for t in &triangles {
+            assert_eq!(t.material, 7);
+            let [a, b, c] = t.v.map(|i| vertices[i as usize].position);
+            let outward = (b - a).cross(c - a).dot(a - centre);
+            assert!(outward > 0.0, "triangle {t:?} winds inward");
         }
     }
 

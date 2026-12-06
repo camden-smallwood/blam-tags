@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 use crate::iostore::asset::skeletal_mesh::SkelBone;
 use crate::iostore::object::unversioned::MeshTransform;
-use crate::jms::{UeMeshPart, UeStaticPart, UeWorldPart, ue_bind_world, xform_dir, xform_point};
+use crate::jms::{UeMeshPart, UeStaticPart, UeWorldPart, ue_bind_world};
 use crate::math::{Matrix4, RealPoint3d, RealQuaternion, RealVector3d};
 
 /// Unreal centimetres to JMS units: a JMS unit is 1/100 of a world unit, and a
@@ -105,7 +105,7 @@ pub(crate) fn metahuman_face_transform(
     let (fl, fr) = (w[cl].translation(), w[cr].translation());
     // Face shoulder line (UE) → tag space via `x`; classic shoulder line is
     // already tag space. Compare only their horizontal (XY) components.
-    let rf = xform_dir(x, [fr[0] - fl[0], fr[1] - fl[1], fr[2] - fl[2]]);
+    let rf = x.transform_dir([fr[0] - fl[0], fr[1] - fl[1], fr[2] - fl[2]]);
     let rc = [sr[0] - sl[0], sr[1] - sl[1], sr[2] - sl[2]];
     let n2 = |a: f32, b: f32| {
         let l = (a * a + b * b).sqrt().max(1e-8);
@@ -291,16 +291,16 @@ pub(crate) fn bake_ue_parts<'a>(
                     let m = skin.get(inf.bone as usize).copied().unwrap_or(x);
                     let w = inf.weight;
                     wsum += w;
-                    let pp = xform_point(&m, v.position);
-                    let nn = xform_dir(&m, v.normal);
+                    let pp = m.transform_point(v.position);
+                    let nn = m.transform_dir(v.normal);
                     for k in 0..3 {
                         p[k] += w * pp[k];
                         n[k] += w * nn[k];
                     }
                 }
                 if wsum < 1e-6 {
-                    p = xform_point(&x, v.position);
-                    n = xform_dir(&x, v.normal);
+                    p = x.transform_point(v.position);
+                    n = x.transform_dir(v.normal);
                 }
                 let nl = length(n);
                 BakedVertex { position: p, normal: [n[0] / nl, n[1] / nl, n[2] / nl], uv: v.uv, influences }
@@ -337,8 +337,8 @@ pub(crate) fn bake_ue_parts<'a>(
             .iter()
             .map(|v| {
                 let (obj, n) = if part.world_anchor.is_some() {
-                    let fv = xform_point(&face, v.position);
-                    let n = xform_dir(&face, v.normal);
+                    let fv = face.transform_point(v.position);
+                    let n = face.transform_dir(v.normal);
                     (RealVector3d { i: bpos.i + fv[0], j: bpos.j + fv[1], k: bpos.k + fv[2] }, n)
                 } else {
                     // The component transform in Unreal space, then classic
@@ -367,15 +367,15 @@ pub(crate) fn bake_ue_parts<'a>(
     for part in world_parts {
         let node = skeleton.node(&part.node_name);
         let node_pos = skeleton_world.get(node).map(Matrix4::translation).unwrap_or([0.0; 3]);
-        let anchor = xform_point(&face, part.head_anchor);
+        let anchor = face.transform_point(part.head_anchor);
         let vertices = part
             .mesh
             .vertices
             .iter()
             .map(|v| {
-                let fv = xform_point(&face, v.position);
+                let fv = face.transform_point(v.position);
                 let p = [node_pos[0] + fv[0] - anchor[0], node_pos[1] + fv[1] - anchor[1], node_pos[2] + fv[2] - anchor[2]];
-                let n = xform_dir(&face, v.normal);
+                let n = face.transform_dir(v.normal);
                 let nl = length(n);
                 BakedVertex { position: p, normal: [n[0] / nl, n[1] / nl, n[2] / nl], uv: v.uv, influences: vec![(node, 1.0)] }
             })

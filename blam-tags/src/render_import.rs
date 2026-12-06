@@ -915,9 +915,8 @@ fn local_transform(jms: &JmsFile, i: usize, scale: f32) -> (RealPoint3d, crate::
     };
     // inverse(parent) * child, for a rotation-plus-translation.
     let pq = parent.rotation;
-    let inv = crate::math::RealQuaternion { i: -pq.i, j: -pq.j, k: -pq.k, w: pq.w };
-    let d = RealPoint3d { x: world_t.x - pt.x, y: world_t.y - pt.y, z: world_t.z - pt.z };
-    (inv.rotate_point(d), inv * node.rotation)
+    let inv = pq.conjugate();
+    (inv.rotate_point((world_t - pt).as_point()), inv * node.rotation)
 }
 
 /// Each region and its permutations, with the mesh each permutation draws, in
@@ -1097,7 +1096,7 @@ fn write_sky_lights(tag: &mut TagFile, jms: &JmsFile, skipped: &mut Vec<String>)
 /// A SKYLIGHT direction as tool's reader leaves it: divided by its length
 /// when that is at least 0.0001, otherwise as written.
 fn normalized_sky_direction(d: RealVector3d) -> RealVector3d {
-    let length = ((d.i * d.i + d.j * d.j) + d.k * d.k).sqrt();
+    let length = d.length();
     if (length - 0.0).abs() < 0.0001 {
         return d;
     }
