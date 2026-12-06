@@ -1,6 +1,8 @@
 //! What happens to instanced geometry across the trip.
 //!
-//! Diagnostic. Run with `cargo run --release --example instanced_geometry_probe`.
+//! Diagnostic. Run with `cargo run --release --example instanced_geometry_probe [probe…]`.
+//! `axis_flip_face_normal_correlation` measures the inverted-span winding
+//! swap (E04-a-S9-02) over every kit whose `BLAM_TEST_*` root is set.
 //!
 //! The round-trip test keeps `instanced_geometry` off because the
 //! geometry does not come back unchanged with it on. This one turns it
@@ -259,8 +261,158 @@ fn what_differs_about_instanced_geometry() {
     }
 }
 
+/// The face-normal correlation the strip/list probe used, over every
+/// instanced-geometry definition whose compression bounds have an odd
+/// number of inverted spans (`max < min`), the case `compute_axis_flip`
+/// swaps the winding of (E04-a-S9-02).
+///
+/// For each such definition the exported object's triangles (as exported,
+/// so with the swap applied) are compared with the stored vertex normals:
+/// the mean over triangles of the sign of `face normal · mean vertex
+/// normal`. About +1 means the exported winding agrees with the normals, so
+/// the swap is right; about -1 means the swap turned the definition inside
+/// out. Definitions with no inverted span are the control. Walks every kit
+/// whose `BLAM_TEST_*` variable is set (H3EK, ODSTEK, HREK, H4EK); prints
+/// `skipped:` and exits nonzero when none is.
+fn axis_flip_face_normal_correlation() {
+    use blam_tags::geometry::read_compression_bounds_at;
+    let kits = ["BLAM_TEST_H3EK", "BLAM_TEST_ODSTEK", "BLAM_TEST_HREK", "BLAM_TEST_H4EK"];
+    let mut any_kit = false;
+    for env in kits {
+        let Some(root) = std::env::var_os(env).map(PathBuf::from) else {
+            eprintln!("  {env}: not set");
+            continue;
+        };
+        any_kit = true;
+        let tags = root.join("tags");
+        let (mut bsps, mut exported, mut defs_total, mut defs_compressed) = (0usize, 0usize, 0usize, 0usize);
+        let (mut inverted_any, mut inverted_odd) = (0usize, 0usize);
+        let (mut odd_sum, mut odd_tris) = (0.0f64, 0usize);
+        let (mut ctl_sum, mut ctl_tris) = (0.0f64, 0usize);
+        let mut no_defs_path = 0usize;
+        let mut rows: Vec<String> = Vec::new();
+        for path in common::walk(&tags, "scenario_structure_bsp") {
+            let Ok(tag) = TagFile::read(&path) else { continue };
+            bsps += 1;
+            let tag_root = tag.root();
+            let Some(defs) = tag_root
+                .field_path("resource interface/raw_resources[0]/raw_items/instanced geometries definitions")
+                .and_then(|f| f.as_block())
+            else {
+                no_defs_path += 1;
+                continue;
+            };
+            let Some(meshes) = tag_root.field_path("render geometry/meshes").and_then(|f| f.as_block()) else { continue };
+            let comp_count =
+                tag_root.field_path("render geometry/compression info").and_then(|f| f.as_block()).map_or(0, |b| b.len());
+            // Per definition: whether its bounds have an odd number of inverted spans.
+            let mut odd: Vec<Option<bool>> = vec![None; defs.len()];
+            for (di, slot) in odd.iter_mut().enumerate() {
+                let def = defs.element(di).expect("in range");
+                defs_total += 1;
+                let mesh_idx = def.read_int_any("mesh index").unwrap_or(-1);
+                let comp_idx = def.read_int_any("compression index").unwrap_or(0).max(0) as usize;
+                if mesh_idx < 0 || mesh_idx as usize >= meshes.len() || mesh_idx as usize >= comp_count {
+                    continue;
+                }
+                let mesh = meshes.element(mesh_idx as usize).expect("in range");
+                let b = read_compression_bounds_at(&tag_root, comp_idx).for_mesh(&mesh);
+                if !b.pos_compressed {
+                    continue;
+                }
+                defs_compressed += 1;
+                let flips = (b.px_max < b.px_min) as u32 + (b.py_max < b.py_min) as u32 + (b.pz_max < b.pz_min) as u32;
+                if flips > 0 {
+                    inverted_any += 1;
+                }
+                if flips % 2 == 1 {
+                    inverted_odd += 1;
+                }
+                *slot = Some(flips % 2 == 1);
+            }
+            let Ok(ass) = AssFile::from_scenario_structure_bsp(&tag) else { continue };
+            exported += 1;
+            // Each placement's ASS instance, matched by name in order, gives
+            // the definition's exported object.
+            let Some(placements) = tag_root.field_path("instanced geometry instances").and_then(|f| f.as_block()) else {
+                continue;
+            };
+            let mut object_of_def: Vec<Option<usize>> = vec![None; defs.len()];
+            let mut cursor = 0usize;
+            for ii in 0..placements.len() {
+                let inst = placements.element(ii).expect("in range");
+                let def_idx = inst.read_int_any("instance definition").unwrap_or(-1);
+                if def_idx < 0 || def_idx as usize >= defs.len() {
+                    continue;
+                }
+                let name = inst.read_string_id("name").unwrap_or_else(|| format!("instance_{ii}"));
+                if let Some(offset) = ass.instances[cursor..].iter().position(|i| i.name == name) {
+                    cursor += offset;
+                    let object = ass.instances[cursor].object_index;
+                    cursor += 1;
+                    if object >= 0 {
+                        object_of_def[def_idx as usize] = Some(object as usize);
+                    }
+                }
+            }
+            let name = path.strip_prefix(&tags).unwrap_or(&path).display().to_string();
+            for (di, object) in object_of_def.iter().enumerate() {
+                let (Some(object), Some(is_odd)) = (object, odd[di]) else { continue };
+                let Some(o) = ass.objects.get(*object) else { continue };
+                let AssObjectPayload::Mesh { vertices, triangles } = &o.payload else { continue };
+                let (mut sum, mut n) = (0.0f64, 0usize);
+                for t in triangles {
+                    let [Some(a), Some(b), Some(c)] = t.v.map(|i| vertices.get(i as usize)) else { continue };
+                    let e1 = [b.position.x - a.position.x, b.position.y - a.position.y, b.position.z - a.position.z];
+                    let e2 = [c.position.x - a.position.x, c.position.y - a.position.y, c.position.z - a.position.z];
+                    let face = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+                    let normal = [
+                        a.normal.i + b.normal.i + c.normal.i,
+                        a.normal.j + b.normal.j + c.normal.j,
+                        a.normal.k + b.normal.k + c.normal.k,
+                    ];
+                    let dot = face[0] * normal[0] + face[1] * normal[1] + face[2] * normal[2];
+                    if dot == 0.0 || !dot.is_finite() {
+                        continue;
+                    }
+                    sum += dot.signum() as f64;
+                    n += 1;
+                }
+                if is_odd {
+                    odd_sum += sum;
+                    odd_tris += n;
+                    if n > 0 {
+                        rows.push(format!("    {name} def {di}: {n} triangles, correlation {:+.3} as exported", sum / n as f64));
+                    }
+                } else {
+                    ctl_sum += sum;
+                    ctl_tris += n;
+                }
+            }
+        }
+        println!(
+            "{env}: {bsps} sbsp read, {exported} exported, {no_defs_path} without the H3 definitions path; {defs_total} definitions, {defs_compressed} position-compressed, {inverted_any} with an inverted span, {inverted_odd} with an odd number (the flipped case)"
+        );
+        let mean = |s: f64, n: usize| if n == 0 { f64::NAN } else { s / n as f64 };
+        println!(
+            "  flipped definitions: {odd_tris} triangles, correlation {:+.4} as exported (so {:+.4} without the swap)",
+            mean(odd_sum, odd_tris),
+            -mean(odd_sum, odd_tris)
+        );
+        println!("  control (no odd inversion): {ctl_tris} triangles, correlation {:+.4}", mean(ctl_sum, ctl_tris));
+        for row in rows.iter().take(40) {
+            println!("{row}");
+        }
+    }
+    if !any_kit {
+        eprintln!("skipped: no BLAM_TEST_H3EK/ODSTEK/HREK/H4EK");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     common::run_probes(&[
         ("what_differs_about_instanced_geometry", what_differs_about_instanced_geometry),
+        ("axis_flip_face_normal_correlation", axis_flip_face_normal_correlation),
     ]);
 }
