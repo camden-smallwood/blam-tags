@@ -2950,8 +2950,19 @@ mod split_tests {
         assert_eq!((color.x, color.y, color.z), (0.25, 0.5, 0.75));
     }
 
+    /// Every material name resolves to a shader of its own, so no two
+    /// materials merge.
+    struct EveryName;
+    impl ShaderResolver for EveryName {
+        fn resolve(&self, name: &str) -> Option<ShaderTag> {
+            Some(ShaderTag { group_tag: u32::from_be_bytes(*b"rmsh"), path: format!(r"shaders\{name}") })
+        }
+    }
+
     /// A mesh needing more parts than the schema's 255 is refused rather
-    /// than written past what the game reads.
+    /// than written past what the game reads. Each material resolves to a
+    /// shader of its own: unresolved, all 300 would merge as
+    /// `shaders\invalid` into one part, as tool merges them.
     #[test]
     fn a_mesh_with_more_parts_than_the_schema_allows_is_refused() {
         let mut ass = one_oversized_object();
@@ -2965,9 +2976,11 @@ mod split_tests {
         ass.materials = (0..300)
             .map(|k| AssMaterial { name: format!("m{k}"), material_name: String::new(), bm_strings: Vec::new() })
             .collect();
-        let Err(error) = structure_bsp_from_ass(
+        let Err(error) = structure_bsp_from_ass_resolving(
             &ass,
             Path::new("../definitions/halo3_mcc/scenario_structure_bsp.json"),
+            SbspOptions::default(),
+            &EveryName,
         ) else {
             panic!("300 parts in one mesh imported");
         };
