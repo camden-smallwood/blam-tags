@@ -1252,7 +1252,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Campaign Evolved install; set BLAM_TEST_CE_PAKS"]
     fn campaign_evolved_textures_decode() {
-        let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS");
+        let root = crate::iostore::test_support::ce_paks_root();
         let target = std::env::var("CE_TEXTURE_PACKAGE").ok();
         let world = World::open(root, Usmap::meteorite().expect("bundled usmap"))
             .expect("open Campaign Evolved");
@@ -1362,7 +1362,7 @@ mod tests {
     fn campaign_evolved_texture_survey() {
         // Ignored and run by hand, so a missing install is a mistake to say
         // loudly, as the sibling corpus test does.
-        let root = std::env::var("BLAM_TEST_CE_PAKS").expect("set BLAM_TEST_CE_PAKS");
+        let root = crate::iostore::test_support::ce_paks_root();
         let target = std::env::var("CE_TEXTURE_PACKAGE").ok();
         let limit = std::env::var("CE_TEXTURE_LIMIT")
             .ok()
