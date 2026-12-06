@@ -358,6 +358,11 @@ pub struct JmsFile {
     pub skylights: Vec<JmsSkylight>,
 }
 
+/// The name H3 MCC tool's JMS loader gives the material it adds to a file
+/// with triangles but no materials (`sub_1400E39B0` writes it into both of
+/// the material's lines); see [`JmsFile::as_loaded`].
+pub const NO_MATERIAL_NAME: &str = "none";
+
 impl JmsFile {
     /// How many triangles have a corner naming a vertex this file does not
     /// have, which H3 MCC tool's JMS loader discards (`sub_1400E3F40`,
@@ -375,26 +380,42 @@ impl JmsFile {
     }
 
     /// This file as H3 MCC tool's shared JMS loader hands it to every
-    /// importer (`sub_1400E3F40`), with the import-report lines for what the
-    /// loader repaired: a triangle with an out-of-range material is kept and
-    /// read as material 0 ([`Self::triangle_material`]; counted over every
-    /// triangle, as tool counts it before discarding any), and a triangle
-    /// with an invalid corner ([`Self::invalid_vertex_triangles`]) is
-    /// discarded, the rest keeping their order. Borrowed when nothing is
-    /// discarded. Every JMS importer starts here, so none of them indexes a
-    /// vertex list by a corner it does not have.
+    /// importer (`sub_1400E39B0`, then `sub_1400E3F40`), with the
+    /// import-report lines for what the loader repaired, in tool's order:
+    ///
+    /// 1. A file with triangles but no materials is given one material, with
+    ///    both lines `none` ([`NO_MATERIAL_NAME`]).
+    /// 2. A triangle with an out-of-range material is kept and read as
+    ///    material 0 ([`Self::triangle_material`]), counted over every
+    ///    triangle, as tool counts it before discarding any.
+    /// 3. A triangle with an invalid corner
+    ///    ([`Self::invalid_vertex_triangles`]) is discarded, the rest keeping
+    ///    their order.
+    ///
+    /// Borrowed when nothing is added or discarded. Every JMS importer starts
+    /// here, so none of them indexes a vertex list by a corner it does not
+    /// have, and every triangle it sees has a material.
     pub fn as_loaded(&self) -> (std::borrow::Cow<'_, JmsFile>, Vec<String>) {
-        let mut notes: Vec<String> = self.invalid_material_note().into_iter().collect();
-        let discarded = self.invalid_vertex_triangles();
-        if discarded == 0 {
-            return (std::borrow::Cow::Borrowed(self), notes);
+        let mut loaded = std::borrow::Cow::Borrowed(self);
+        let mut notes = Vec::new();
+        if self.materials.is_empty() && !self.triangles.is_empty() {
+            loaded.to_mut().materials.push(JmsMaterial {
+                name: NO_MATERIAL_NAME.to_owned(),
+                material_name: NO_MATERIAL_NAME.to_owned(),
+            });
+            notes.push(format!(
+                "the file has no materials: its triangles use one named \"{NO_MATERIAL_NAME}\", as tool adds it"
+            ));
         }
-        notes.push(format!(
-            "{discarded} triangle(s) discarded because a corner names a vertex the file does not have, as tool discards them"
-        ));
-        let mut loaded = self.clone();
-        loaded.triangles.retain(|t| self.triangle_has_valid_vertices(t));
-        (std::borrow::Cow::Owned(loaded), notes)
+        notes.extend(loaded.invalid_material_note());
+        let discarded = loaded.invalid_vertex_triangles();
+        if discarded > 0 {
+            notes.push(format!(
+                "{discarded} triangle(s) discarded because a corner names a vertex the file does not have, as tool discards them"
+            ));
+            loaded.to_mut().triangles.retain(|t| self.triangle_has_valid_vertices(t));
+        }
+        (loaded, notes)
     }
 
     /// The material `tri` is imported with, as Halo 3 MCC tool.exe repairs
@@ -402,8 +423,13 @@ impl JmsFile {
     /// "JMS '%s' had %d triangles with invalid material indices"): a material
     /// index below 0 or past the list is set to material 0, not dropped. The
     /// triangle keeps its vertices, so they stay in the mesh and in its
-    /// compression bounds. `None` only when the file has no materials, which
-    /// tool asserts on.
+    /// compression bounds. `None` only when the file has no materials: tool's
+    /// check asserts on that, but its loader never reaches it with triangles
+    /// and no materials, because `sub_1400E39B0` first adds a `none` material
+    /// ([`Self::as_loaded`]). The one way past that is the JMS reader's flag
+    /// bit 0 (`+1120`, the constructor `sub_1400E1250`'s last argument),
+    /// which skips everything after the nodes, repairs included; every
+    /// caller in H3 MCC tool.exe passes 0, so it is never set.
     pub fn triangle_material(&self, tri: &JmsTriangle) -> Option<usize> {
         if self.materials.is_empty() {
             return None;

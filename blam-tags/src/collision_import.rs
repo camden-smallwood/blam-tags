@@ -379,10 +379,7 @@ pub fn collision_model_from_jms(
 
     // ---- group triangles into BSPs ----------------------------------
     let materials = CollisionMaterials::from_jms(jms);
-    let TriangleGroups { sections, groups, order, no_material, not_collidable } = group_triangles(jms, &materials);
-    if no_material > 0 {
-        report.skipped.push(format!("{no_material} triangle(s) discarded: the file has no materials"));
-    }
+    let TriangleGroups { sections, groups, order, not_collidable } = group_triangles(jms, &materials);
     if not_collidable > 0 {
         report.skipped.push(format!(
             "{not_collidable} triangle(s) on render-only materials, which do not collide"
@@ -2388,9 +2385,6 @@ struct TriangleGroups {
     groups: BTreeMap<(usize, i16), Vec<usize>>,
     /// The group keys in first-use order: the order the BSPs are built in.
     order: Vec<(usize, i16)>,
-    /// Triangles left out because the file has no materials at all (an
-    /// out-of-range material index is repaired to material 0 instead).
-    no_material: usize,
     /// Triangles on render-only materials.
     not_collidable: usize,
 }
@@ -2415,14 +2409,12 @@ fn group_triangles(jms: &JmsFile, materials: &CollisionMaterials) -> TriangleGro
         })
         .collect();
     let mut grouped =
-        TriangleGroups { sections, groups: BTreeMap::new(), order: Vec::new(), no_material: 0, not_collidable: 0 };
+        TriangleGroups { sections, groups: BTreeMap::new(), order: Vec::new(), not_collidable: 0 };
     for (i, tri) in jms.triangles.iter().enumerate() {
         // An out-of-range material is read as material 0, as tool's JMS
-        // loader repairs it; only a file with no materials has none.
-        let Some(material) = jms.triangle_material(tri) else {
-            grouped.no_material += 1;
-            continue;
-        };
+        // loader repairs it; a file with no materials was given a `none`
+        // one by `as_loaded`, so every triangle has one.
+        let Some(material) = jms.triangle_material(tri) else { continue };
         let section = section_of[material];
         // A render-only material (`!`, `;` or `'` among its symbols)
         // builds no collision surface at all, the way Tool's builder skips
@@ -3604,6 +3596,24 @@ mod node_space_tests {
             "{:?}",
             report.skipped
         );
+    }
+
+    /// A JMS with triangles but no materials collides with one material
+    /// named `none`, as H3 MCC tool's shared JMS loader adds it
+    /// (`sub_1400E39B0`), building the same surfaces as with a material. The
+    /// importer used to discard every triangle and refuse the model as empty.
+    #[test]
+    fn a_file_with_no_materials_collides_with_a_none_material() {
+        let schema = Path::new("../definitions/halo3_mcc/collision_model.json");
+        let (_, want) = collision_model_from_jms(&two_bone_jms(), schema, &CollisionOptions::default())
+            .expect("the two-cube JMS imports");
+        let mut jms = two_bone_jms();
+        jms.materials.clear();
+        let (_, report) = collision_model_from_jms(&jms, schema, &CollisionOptions::default())
+            .expect("a file with no materials imports");
+        assert_eq!(report.surfaces, want.surfaces, "{report:?}");
+        assert_eq!(report.materials, 1);
+        assert!(report.skipped.iter().any(|s| s.contains("no materials")), "{:?}", report.skipped);
     }
 
     /// A BSP naming a moved bone stores its vertices in that bone's space.

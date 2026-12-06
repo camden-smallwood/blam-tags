@@ -376,26 +376,19 @@ pub fn render_model_from_jms(
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); section_keys.len()];
     // Mesh order: sections in first-use order, so output is stable.
     let mut order: Vec<usize> = Vec::new();
-    let mut discarded = 0usize;
     for (i, tri) in jms.triangles.iter().enumerate() {
         // Tool treats an out-of-range material as a *repair*, not a
         // failure: it reports "had N triangles with invalid material
         // indices" and imports them with material 0
-        // ([`JmsFile::triangle_material`]). Only a file with no materials
-        // at all leaves a triangle in no section.
-        let Some(section) = section_of_triangle(tri) else {
-            discarded += 1;
-            continue;
-        };
+        // ([`JmsFile::triangle_material`]). A file with no materials was
+        // given a `none` one by `as_loaded`, so every triangle has a section.
+        let Some(section) = section_of_triangle(tri) else { continue };
         if buckets[section].is_empty() {
             order.push(section);
         }
         buckets[section].push(i);
     }
     report.skipped.extend(load_notes);
-    if discarded > 0 {
-        report.skipped.push(format!("{discarded} triangle(s) discarded: the file has no materials"));
-    }
     one_section_per_permutation(&section_keys, &mut buckets, &mut order, &mut report.skipped);
 
     // ---- per-section vertex copies ----------------------------------
@@ -1575,6 +1568,21 @@ mod written_tests {
         );
         jms.triangles.remove(0);
         assert!(matches!(render_model_from_jms(&jms, &schema, &opts), Err(super::RenderError::Empty)));
+    }
+
+    /// A JMS with triangles but no materials imports them with one material
+    /// named `none`, as H3 MCC tool's shared JMS loader adds it
+    /// (`sub_1400E39B0`). The importer used to discard every triangle.
+    #[test]
+    fn a_file_with_no_materials_imports_with_a_none_material() {
+        let opts = RenderOptions { prt_samples: None, ..Default::default() };
+        let schema = crate::test_kits::definition("halo3_mcc/render_model.json");
+        let mut jms = one_triangle();
+        jms.materials.clear();
+        let (_, report) = render_model_from_jms(&jms, &schema, &opts).expect("the triangle imports");
+        assert_eq!(report.welded_triangles, 1, "{report:?}");
+        assert_eq!(report.material_names, vec!["none".to_owned()]);
+        assert!(report.skipped.iter().any(|line| line.contains("no materials")), "{:?}", report.skipped);
     }
 
     /// SKYLIGHT entries become the model's `sky lights` in file order, each
