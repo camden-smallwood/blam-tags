@@ -179,7 +179,7 @@ impl JmsFile {
         for t in &self.triangles {
             writeln!(w, "{}", t.region)?;
             writeln!(w, "{}", t.material)?;
-            writeln!(w, "{}\t{}\t{}", t.v[0], t.v[1], t.v[2])?;
+            writeln!(w, "{}\t{}\t{}", corner(t.v[0]), corner(t.v[1]), corner(t.v[2]))?;
         }
         Ok(())
     }
@@ -291,7 +291,7 @@ impl JmsFile {
         for (i, t) in self.triangles.iter().enumerate() {
             writeln!(w, ";TRIANGLE {i}")?;
             writeln!(w, "{}", t.material)?;
-            writeln!(w, "{}\t{}\t{}", t.v[0], t.v[1], t.v[2])?;
+            writeln!(w, "{}\t{}\t{}", corner(t.v[0]), corner(t.v[1]), corner(t.v[2]))?;
             writeln!(w)?;
         }
 
@@ -487,4 +487,12 @@ impl JmsFile {
 
         Ok(())
     }
+}
+
+/// A triangle corner as the file spells it: the signed index the parser read,
+/// so a negative corner it kept as its bit pattern (past any vertex list)
+/// is written back as the same negative number, and a re-read gives the
+/// same triangle for the loader to discard ([`JmsFile::as_loaded`]).
+fn corner(v: u32) -> i32 {
+    v as i32
 }

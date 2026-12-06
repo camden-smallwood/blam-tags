@@ -359,14 +359,42 @@ pub struct JmsFile {
 }
 
 impl JmsFile {
-    /// The first triangle corner that names a vertex this file does not have,
-    /// as `(triangle, vertex index)`. The text parser refuses such a file, but
-    /// a `JmsFile` can also be built in code; every importer checks this before
-    /// indexing its vertices by triangle.
-    pub fn first_bad_triangle(&self) -> Option<(usize, u32)> {
-        self.triangles.iter().enumerate().find_map(|(i, t)| {
-            t.v.iter().find(|&&v| v as usize >= self.vertices.len()).map(|&v| (i, v))
-        })
+    /// How many triangles have a corner naming a vertex this file does not
+    /// have, which H3 MCC tool's JMS loader discards (`sub_1400E3F40`,
+    /// intermediate_geometry.cpp:951, "JMS '%s' discarded %d triangles
+    /// because of invalid vertex indices"). A corner is invalid when it is
+    /// below 0 or not below the vertex count; the parser keeps a negative
+    /// index as its bit pattern, past any vertex list, so `>=` the count
+    /// covers both.
+    pub fn invalid_vertex_triangles(&self) -> usize {
+        self.triangles.iter().filter(|t| !self.triangle_has_valid_vertices(t)).count()
+    }
+
+    fn triangle_has_valid_vertices(&self, tri: &JmsTriangle) -> bool {
+        tri.v.iter().all(|&v| (v as usize) < self.vertices.len())
+    }
+
+    /// This file as H3 MCC tool's shared JMS loader hands it to every
+    /// importer (`sub_1400E3F40`), with the import-report lines for what the
+    /// loader repaired: a triangle with an out-of-range material is kept and
+    /// read as material 0 ([`Self::triangle_material`]; counted over every
+    /// triangle, as tool counts it before discarding any), and a triangle
+    /// with an invalid corner ([`Self::invalid_vertex_triangles`]) is
+    /// discarded, the rest keeping their order. Borrowed when nothing is
+    /// discarded. Every JMS importer starts here, so none of them indexes a
+    /// vertex list by a corner it does not have.
+    pub fn as_loaded(&self) -> (std::borrow::Cow<'_, JmsFile>, Vec<String>) {
+        let mut notes: Vec<String> = self.invalid_material_note().into_iter().collect();
+        let discarded = self.invalid_vertex_triangles();
+        if discarded == 0 {
+            return (std::borrow::Cow::Borrowed(self), notes);
+        }
+        notes.push(format!(
+            "{discarded} triangle(s) discarded because a corner names a vertex the file does not have, as tool discards them"
+        ));
+        let mut loaded = self.clone();
+        loaded.triangles.retain(|t| self.triangle_has_valid_vertices(t));
+        (std::borrow::Cow::Owned(loaded), notes)
     }
 
     /// The material `tri` is imported with, as Halo 3 MCC tool.exe repairs
@@ -391,6 +419,21 @@ impl JmsFile {
             .iter()
             .filter(|t| usize::try_from(t.material).map_or(true, |m| m >= count))
             .count()
+    }
+
+    /// The import-report line for the triangles [`Self::triangle_material`]
+    /// repairs, as tool warns about them when it loads the JMS ("JMS '%s' had
+    /// %d triangles with invalid material indices"); `None` when there are
+    /// none, or when the file has no materials to repair them to. Every JMS
+    /// importer reports it through [`Self::as_loaded`], since tool's loader
+    /// is shared.
+    pub fn invalid_material_note(&self) -> Option<String> {
+        let repaired = if self.materials.is_empty() { 0 } else { self.invalid_material_triangles() };
+        (repaired > 0).then(|| {
+            format!(
+                "{repaired} triangle(s) with an invalid material index repaired to material 0, as tool repairs them"
+            )
+        })
     }
 }
 

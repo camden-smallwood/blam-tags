@@ -650,3 +650,45 @@ fn an_out_of_range_triangle_material_is_read_as_material_zero() {
     jms.triangles = vec![tri(1), tri(-1), tri(2), tri(0)];
     assert_eq!(jms.invalid_material_triangles(), 2);
 }
+
+/// Tool's JMS loader discards a triangle with a corner below 0 or past the
+/// vertex list, keeping the rest in order, and counts invalid materials over
+/// every triangle before it discards any; a file with nothing to discard is
+/// passed through borrowed.
+#[test]
+fn the_loader_discards_triangles_with_invalid_corners_and_names_the_count() {
+    use super::{JmsMaterial, JmsTriangle, JmsVertex};
+    let vertex = || JmsVertex {
+        position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+        normal: crate::math::RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+        tangent: None,
+        binormal: None,
+        node_sets: vec![(0, 1.0)],
+        uvs: Vec::new(),
+        color: None,
+    };
+    let tri = |material, v| JmsTriangle { material, v, region: 0 };
+    let mut jms = JmsFile {
+        materials: vec![JmsMaterial { name: "a".into(), material_name: "a".into() }],
+        vertices: vec![vertex(), vertex(), vertex()],
+        triangles: vec![tri(0, [0, 1, 2]), tri(-1, [0, 1, 3]), tri(0, [u32::MAX, 1, 2]), tri(4, [2, 1, 0])],
+        ..Default::default()
+    };
+    let (loaded, notes) = jms.as_loaded();
+    assert!(matches!(loaded, std::borrow::Cow::Owned(_)));
+    assert_eq!(loaded.triangles.iter().map(|t| t.v).collect::<Vec<_>>(), vec![[0, 1, 2], [2, 1, 0]]);
+    // Tool repairs the material before it checks the corners, so the
+    // discarded triangle's material still counts.
+    assert_eq!(
+        notes,
+        vec![
+            "2 triangle(s) with an invalid material index repaired to material 0, as tool repairs them".to_owned(),
+            "2 triangle(s) discarded because a corner names a vertex the file does not have, as tool discards them"
+                .to_owned(),
+        ]
+    );
+    jms.triangles.retain(|t| t.v.iter().all(|&v| v < 3));
+    let (loaded, notes) = jms.as_loaded();
+    assert!(matches!(loaded, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(notes.len(), 1, "{notes:?}");
+}

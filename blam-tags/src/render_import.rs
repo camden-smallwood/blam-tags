@@ -173,8 +173,6 @@ pub enum RenderError {
     TooManyNodes(usize),
     BadMaterial(i32),
     Empty,
-    /// A triangle names a vertex past the end of the vertex list.
-    BadVertexIndex { triangle: usize, index: u32, vertices: usize },
     /// The point welder failed, as tool's does when it has not converged
     /// in ten passes. See [`crate::weld`].
     Weld(WeldError),
@@ -226,10 +224,6 @@ impl std::fmt::Display for RenderError {
             Self::TooManyNodes(n) => write!(f, "{n} nodes, but node maps are u8 and allow 255"),
             Self::BadMaterial(i) => write!(f, "material index {i} does not exist"),
             Self::Empty => write!(f, "no triangles to import"),
-            Self::BadVertexIndex { triangle, index, vertices } => write!(
-                f,
-                "triangle {triangle} names vertex {index}, but there are only {vertices} vertices"
-            ),
             Self::Weld(error) => write!(f, "{error}"),
             Self::TooManySkyLights { count, max } => {
                 write!(f, "{count} sky lights, but a render model holds {max}")
@@ -350,14 +344,15 @@ pub fn render_model_from_jms(
     schema: &Path,
     opts: &RenderOptions,
 ) -> R<(TagFile, RenderReport)> {
+    // The JMS as tool's loader leaves it: a triangle with an invalid corner
+    // discarded, one with an invalid material read as material 0.
+    let (loaded, load_notes) = jms.as_loaded();
+    let jms: &JmsFile = &loaded;
     if jms.triangles.is_empty() {
         return Err(RenderError::Empty);
     }
     if jms.nodes.len() > 255 {
         return Err(RenderError::TooManyNodes(jms.nodes.len()));
-    }
-    if let Some((triangle, index)) = jms.first_bad_triangle() {
-        return Err(RenderError::BadVertexIndex { triangle, index, vertices: jms.vertices.len() });
     }
     crate::jms::single_root(&jms.nodes)?;
     // Tool's per-section cap for the schema's game, within the option's.
@@ -397,12 +392,7 @@ pub fn render_model_from_jms(
         }
         buckets[section].push(i);
     }
-    let repaired = if jms.materials.is_empty() { 0 } else { jms.invalid_material_triangles() };
-    if repaired > 0 {
-        report.skipped.push(format!(
-            "{repaired} triangle(s) with an invalid material index imported with material 0, as tool repairs them"
-        ));
-    }
+    report.skipped.extend(load_notes);
     if discarded > 0 {
         report.skipped.push(format!("{discarded} triangle(s) discarded: the file has no materials"));
     }
@@ -1561,6 +1551,30 @@ mod written_tests {
         assert!(set(&compression, "compression flags", "compressed texcoord"));
         let temporary = first("render geometry/per mesh temporary").expect("raw geometry");
         assert!(set(&temporary, "flags", "indices are triangle strips"));
+    }
+
+    /// A triangle with a corner past the vertex list is discarded with a
+    /// report line naming the count, as H3 MCC tool's shared JMS loader
+    /// discards it (`sub_1400E3F40`, "JMS '%s' discarded %d triangles because
+    /// of invalid vertex indices"), and the model builds from the rest. The
+    /// importer used to refuse the whole file; a file whose every triangle is
+    /// discarded has nothing to import.
+    #[test]
+    fn a_triangle_with_an_invalid_corner_is_discarded_not_refused() {
+        let opts = RenderOptions { prt_samples: None, ..Default::default() };
+        let schema = crate::test_kits::definition("halo3_mcc/render_model.json");
+        let mut jms = one_triangle();
+        jms.triangles.push(JmsTriangle { material: 0, v: [0, 1, 3], region: 0 });
+        let (_, report) = render_model_from_jms(&jms, &schema, &opts).expect("the good triangle imports");
+        assert_eq!(report.triangles, 1, "{report:?}");
+        assert_eq!(report.welded_triangles, 1);
+        assert!(
+            report.skipped.iter().any(|line| line.starts_with("1 triangle(s) discarded because a corner names a vertex")),
+            "{:?}",
+            report.skipped
+        );
+        jms.triangles.remove(0);
+        assert!(matches!(render_model_from_jms(&jms, &schema, &opts), Err(super::RenderError::Empty)));
     }
 
     /// SKYLIGHT entries become the model's `sky lights` in file order, each
