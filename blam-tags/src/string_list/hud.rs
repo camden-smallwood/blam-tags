@@ -183,7 +183,11 @@ struct EncodedMessage {
 }
 
 /// Push `literal` as text elements of at most [`MAX_RUN_UNITS`], never in
-/// the middle of a surrogate pair.
+/// the middle of a surrogate pair. An empty `literal` is still one element,
+/// a lone NUL: tool.exe's hud-messages import (haloce_mcc_tool.exe
+/// `sub_42A7A0`) writes the text before every `%` element and the text
+/// after the last, empty or not, so a message ending in an element ends in
+/// an empty text element.
 fn push_runs(literal: &str, blob: &mut Vec<u16>, elements: &mut Vec<(u8, u8)>) {
     let mut units = Vec::new();
     let mut flush = |units: &mut Vec<u16>| {
@@ -198,9 +202,7 @@ fn push_runs(literal: &str, blob: &mut Vec<u16>, elements: &mut Vec<(u8, u8)>) {
         let mut buffer = [0; 2];
         units.extend_from_slice(c.encode_utf16(&mut buffer));
     }
-    if !units.is_empty() {
-        flush(&mut units);
-    }
+    flush(&mut units);
 }
 
 pub(super) fn write(tag: &mut TagFile, list: &StringList) -> Result<(), String> {

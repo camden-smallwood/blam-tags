@@ -1080,7 +1080,8 @@ fn hud_elements_without_a_name_keep_their_code() {
         let mut root = tag.root_mut();
         let mut elements = root.field_path_mut("message elements").unwrap();
         let mut block = elements.as_block_mut().unwrap();
-        set(&mut block.element_mut(0).unwrap(), "data", TagFieldData::CharInteger(99)).unwrap();
+        // Element 0 is the empty text run tool writes before the element.
+        set(&mut block.element_mut(1).unwrap(), "data", TagFieldData::CharInteger(99)).unwrap();
     }
     let list = read_string_list(&tag).unwrap();
     assert_eq!(list.entries[0].texts[0].as_deref(), Some("%{99}"));
@@ -1180,12 +1181,19 @@ fn hud_hceek_corpus_rebuild_edit_and_source_comparison() {
             assert_eq!(edited.entries[1..], list.entries[1..]);
         }
     }
-    let source = std::fs::read(kit.join("data/ui/hud/hud messages.hmt")).unwrap();
+    eprintln!("Checked {} HUD tags / {count} messages", paths.len());
+    // The shipped HEK has no `data/ui/hud/hud messages.hmt` (nor does its
+    // archive); a kit that has one holds the tag to its source.
+    let source_path = kit.join("data/ui/hud/hud messages.hmt");
+    let Ok(source) = std::fs::read(&source_path) else {
+        eprintln!("no {}: the source comparison did not run", source_path.display());
+        return;
+    };
     let parsed = parse_hud_messages_file(&decode_utf16_text(&source[2..]), &syntax).unwrap();
     let list = read_string_list(&read_kit_tag(&kit.join("tags/ui/hud/hud messages.hud_message_text"), "haloce_mcc")).unwrap();
     let expected: Vec<_> = list.entries.iter().map(|entry| (entry.id.clone().unwrap(), entry.texts[0].clone().unwrap_or_default())).collect();
     assert_eq!(parsed, expected);
-    eprintln!("Checked {} HUD tags / {count} messages; source text matches exactly", paths.len());
+    eprintln!("source text matches exactly");
 }
 
 /// Every value under `path` in a HUD tag: the data field's bytes, or each
@@ -1208,7 +1216,9 @@ fn hud_runtime_boundaries_are_not_reinterpreted_as_different_tokens() {
     assert_eq!(list.entries[0].texts[0].as_deref(), Some("%{29}-button %{13}"));
     assert_eq!(shown_hud(&tag).as_deref(), Some(shown));
     let elements = tag.root().field_path("message elements").unwrap().as_block().unwrap();
-    assert_eq!(elements.element(0).unwrap().read_int_any("data"), Some(29));
+    // An empty text run, as tool writes before a leading element, then the element.
+    assert_eq!(elements.element(0).unwrap().read_int_any("data"), Some(1));
+    assert_eq!(elements.element(1).unwrap().read_int_any("data"), Some(29));
     let mut rewritten = reopen_hud(&tag);
     write_string_list(&mut rewritten, &list).unwrap();
     assert_eq!(read_string_list(&reopen_hud(&rewritten)).unwrap(), list);
