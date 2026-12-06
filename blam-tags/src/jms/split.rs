@@ -285,8 +285,6 @@ pub enum SplitError {
     /// A generated region name collided with one already in the file.
     /// Refused rather than silently merging two unrelated sections.
     NameCollision { name: String },
-    /// A triangle referenced a material index outside `materials`.
-    BadMaterialIndex { triangle: usize, material: i32 },
 }
 
 impl std::fmt::Display for SplitError {
@@ -302,9 +300,6 @@ impl std::fmt::Display for SplitError {
                 "generated region name {name:?} already exists in this file; refusing to merge \
                  two unrelated sections"
             ),
-            Self::BadMaterialIndex { triangle, material } => {
-                write!(f, "triangle {triangle} references material {material}, which does not exist")
-            }
         }
     }
 }
@@ -451,12 +446,13 @@ pub fn split_oversized_sections(
     // Group triangle indices by section. BTreeMap so the walk is
     // deterministic: the same input must always produce the same regions.
     let mut sections: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
+    // A triangle naming no material (-1, or one past the list) is in no
+    // section and stays as it is: tool's render import drops it as a repair
+    // ("had N triangles with invalid material indices"), so it never counts
+    // toward a section's size.
     for (i, tri) in jms.triangles.iter().enumerate() {
-        let label = labels.get(usize::try_from(tri.material).map_err(|_| {
-            SplitError::BadMaterialIndex { triangle: i, material: tri.material }
-        })?);
-        let Some(label) = label else {
-            return Err(SplitError::BadMaterialIndex { triangle: i, material: tri.material });
+        let Some(label) = usize::try_from(tri.material).ok().and_then(|m| labels.get(m)) else {
+            continue;
         };
         sections.entry(label.section_key()).or_default().push(i);
     }
@@ -745,6 +741,18 @@ mod tests {
         assert_eq!(jms.materials.len(), before);
         assert_eq!(report.sections_before, 1);
         assert_eq!(report.sections_after, 1);
+    }
+
+    /// A triangle naming no material is in no section, as tool's render
+    /// import drops it: it is neither refused nor counted, and keeps its -1.
+    #[test]
+    fn a_triangle_with_no_material_is_in_no_section() {
+        let mut jms = model(3, "(0) default hull");
+        jms.triangles[1].material = -1;
+        jms.triangles[2].material = 7;
+        let report = split_oversized_sections(&mut jms, &SplitBudget::default()).unwrap();
+        assert_eq!((report.sections_before, report.largest_section_triangles), (1, 1));
+        assert_eq!(jms.triangles.iter().map(|t| t.material).collect::<Vec<_>>(), [0, -1, 7]);
     }
 
     #[test]

@@ -186,8 +186,10 @@ fn splitting_the_corpus_preserves_everything() {
     let mut largest_section = 0usize;
     let mut problems: Vec<String> = Vec::new();
 
+    let mut parsed = 0usize;
     for (name, text) in &files {
         let Ok((mut jms, _)) = JmsFile::parse(text) else { continue };
+        parsed += 1;
 
         let before = section_sizes(&jms);
         largest_section = largest_section.max(before.values().copied().max().unwrap_or(0));
@@ -244,8 +246,11 @@ fn splitting_the_corpus_preserves_everything() {
         if jms.vertices.len() != verts_before {
             problems.push(format!("{name}: vertex count changed"));
         }
+        // A triangle that named no material keeps naming none (tool drops
+        // it); any other must name a material that exists.
         for (i, t) in jms.triangles.iter().enumerate() {
-            if t.material < 0 || t.material as usize >= jms.materials.len() {
+            let dangling = t.material < 0 || t.material as usize >= jms.materials.len();
+            if dangling && t.material != triangle_materials_before[i] {
                 problems.push(format!("{name}: triangle {i} material {} dangling", t.material));
                 break;
             }
@@ -259,7 +264,12 @@ fn splitting_the_corpus_preserves_everything() {
 
     eprintln!("budget: {limit} source triangles per section (ratio {})", budget.vertices_per_triangle);
     eprintln!("largest section in the shipped corpus: {largest_section} triangles");
-    eprintln!("{untouched} files untouched, {} split, {} refused", changed.len(), refused.len());
+    eprintln!(
+        "{untouched} files untouched, {} split, {} refused, of {parsed} that parse ({} files)",
+        changed.len(),
+        refused.len(),
+        files.len()
+    );
     for c in changed.iter().take(10) {
         eprintln!("  split  {c}");
     }
@@ -275,12 +285,13 @@ fn splitting_the_corpus_preserves_everything() {
     );
     // Shipped content imports today, so almost none of it should need
     // splitting. If this ever drops sharply the default ratio has drifted
-    // into over-splitting.
+    // into over-splitting. Counted over the files that parse: one that does
+    // not (a `-1.#IND` vertex, SKYLIGHT entries) was never offered a split.
+    assert!(parsed > 0, "no shipped JMS parsed");
     assert!(
-        untouched * 100 >= files.len() * 95,
-        "only {untouched} of {} shipped files were left alone — the default ratio is \
-         over-splitting content that already imports",
-        files.len()
+        untouched * 100 >= parsed * 95,
+        "only {untouched} of {parsed} shipped files were left alone — the default ratio is \
+         over-splitting content that already imports"
     );
 }
 
