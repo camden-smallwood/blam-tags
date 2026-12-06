@@ -15,6 +15,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use blam_tags::TagIndexError::OutOfRange;
+use blam_tags::block_remap::{BlockElementRemap, Remapped};
 use clap::ValueEnum;
 
 use crate::context::CliContext;
@@ -232,7 +233,7 @@ pub fn run(ctx: &mut CliContext, request: BlockRequest<'_>) -> Result<()> {
 /// Keep a nav path that runs through an element of the block at
 /// `block_path` on that element after it moved, or cut it back to the block
 /// when the element is gone. Returns a note when the nav changed.
-fn follow_nav(nav: &mut Vec<String>, block_path: &str, remap: &blam_tags::block_remap::BlockElementRemap) -> Option<String> {
+fn follow_nav(nav: &mut Vec<String>, block_path: &str, remap: &BlockElementRemap) -> Option<String> {
     for at in 0..nav.len() {
         let Some((name, index)) = nav[at]
             .strip_suffix(']')
@@ -247,8 +248,8 @@ fn follow_nav(nav: &mut Vec<String>, block_path: &str, remap: &blam_tags::block_
             continue;
         }
         return match remap.map(index) {
-            Some(Some(new)) if new as i64 == index => None,
-            Some(Some(new)) => {
+            Remapped::To(new) if new as i64 == index => None,
+            Remapped::To(new) => {
                 nav[at] = format!("{name}[{new}]");
                 Some(format!("nav follows the element to /{}", nav.join("/")))
             }
@@ -292,7 +293,7 @@ fn can_grow(len: usize, max_count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockAction, can_grow, element_remap, refuse_unused_indices};
+    use super::{BlockAction, Remapped, can_grow, element_remap, refuse_unused_indices};
 
     #[test]
     fn nav_follows_an_element_that_moved_and_stops_at_one_that_went() {
@@ -321,10 +322,10 @@ mod tests {
     #[test]
     fn the_shell_remaps_indices_the_way_its_action_moved_the_elements() {
         let remap = element_remap(BlockAction::Delete, Some(0), None, 2).unwrap();
-        assert_eq!(remap.map(1), Some(Some(0)));
-        assert_eq!(remap.map(0), Some(None));
+        assert_eq!(remap.map(1), Remapped::To(0));
+        assert_eq!(remap.map(0), Remapped::Removed);
         let remap = element_remap(BlockAction::Move, Some(0), Some(2), 3).unwrap();
-        assert_eq!(remap.map(0), Some(Some(2)));
+        assert_eq!(remap.map(0), Remapped::To(2));
         assert!(element_remap(BlockAction::Add, None, None, 3).is_none());
     }
 
