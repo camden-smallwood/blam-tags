@@ -692,3 +692,38 @@ fn the_loader_discards_triangles_with_invalid_corners_and_names_the_count() {
     assert!(matches!(loaded, std::borrow::Cow::Borrowed(_)));
     assert_eq!(notes.len(), 1, "{notes:?}");
 }
+
+/// Tool's loader gives a file with triangles but no materials one material,
+/// both lines `none` (`sub_1400E39B0`), before it repairs material indices
+/// against it, so a triangle naming material 3 is repaired to 0 and counted.
+/// A file with no triangles is left without one.
+#[test]
+fn a_file_with_triangles_and_no_materials_is_given_a_none_material() {
+    use super::{JmsTriangle, NO_MATERIAL_NAME};
+    let mut jms = JmsFile {
+        triangles: vec![JmsTriangle { material: 0, v: [0, 0, 0], region: 0 }],
+        ..Default::default()
+    };
+    jms.vertices.push(super::JmsVertex {
+        position: RealPoint3d::default(),
+        normal: crate::math::RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+        tangent: None,
+        binormal: None,
+        node_sets: vec![(0, 1.0)],
+        uvs: Vec::new(),
+        color: None,
+    });
+    jms.triangles.push(JmsTriangle { material: 3, v: [0, 0, 0], region: 0 });
+    let (loaded, notes) = jms.as_loaded();
+    assert_eq!(loaded.materials.len(), 1);
+    assert_eq!(loaded.materials[0].name, NO_MATERIAL_NAME);
+    assert_eq!(loaded.materials[0].material_name, NO_MATERIAL_NAME);
+    assert_eq!(loaded.triangles.len(), 2);
+    assert_eq!(loaded.triangle_material(&loaded.triangles[1]), Some(0));
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[0].contains("no materials"), "{notes:?}");
+    assert!(notes[1].starts_with("1 triangle(s) with an invalid material index"), "{notes:?}");
+    let empty = JmsFile::default();
+    let (loaded, notes) = empty.as_loaded();
+    assert!(loaded.materials.is_empty() && notes.is_empty());
+}
