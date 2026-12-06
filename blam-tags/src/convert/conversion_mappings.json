@@ -1404,6 +1404,175 @@
       "source": "profile secondary alpha",
       "target": "profile alpha2",
       "reason": "Renamed, not removed. Compared in the dumped definitions: Reach's contrail_definition_block and Halo 4's tracerDefinitionBlock (and H2A's) list the five per-profile appearance properties in the same order -- profile alpha, then this field, then profile black point, palette and intensity -- and both are the same scalar property shape (input, range and output-modifier variables over one mapping function; only the runtime flags width differs). Halo 3 and ODST call it `profile secondary alpha` too; no profile declares both names. Before this rule the authored curve was a data blob with no home and refused the tag."
+    },
+    {
+      "group": "shader",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "A render-method parameter's animated functions are Halo 4's material parameter `function parameters`. Compared in the dumped definitions: render_method_animated_parameter_block and material_shader_function_parameter_block both hold `type`, `input name`, `range name`, `time period` and a `function` mapping_function with the same GUID; Halo 4 adds only engine-managed (`!`) output-modifier fields. Before this rule the block had no home and every animated parameter's curve was a data blob left behind, refusing the shader."
+    },
+    {
+      "group": "shader_terrain",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_custom",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_water",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_halogram",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_foliage",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_decal",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_cortana",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_glass",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_screen",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_fur",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_fur_stencil",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
+    },
+    {
+      "group": "shader_mux",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "animated parameters",
+      "target": "function parameters",
+      "reason": "Same rename as for `shader`: a render-method parameter's `animated parameters` is the material parameter's `function parameters`."
     }
   ],
   "option_aliases": [
@@ -1496,6 +1665,892 @@
       ],
       "source": "magnitizes only when zoomed",
       "target": "magnetizes only when zoomed"
+    },
+    {
+      "group": "shader",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u",
+      "reason": "Reach's render_method_animated_parameter_type_enum and Halo 4's material_animated_parameter_type_enum list the same nine kinds in the same order (value, color, scale uniform, scale, scale, translation/offset, translation/offset, frame index, alpha); Halo 4 renamed the texture-transform axes from x/y to u/v and translation to offset."
+    },
+    {
+      "group": "shader",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_terrain",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_terrain",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_terrain",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_terrain",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_custom",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_custom",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_custom",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_custom",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_water",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_water",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_water",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_water",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_halogram",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_halogram",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_halogram",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_halogram",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_foliage",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_foliage",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_foliage",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_foliage",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_decal",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_decal",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_decal",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_decal",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_cortana",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_cortana",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_cortana",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_cortana",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_glass",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_glass",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_glass",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_glass",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_screen",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_screen",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_screen",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_screen",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_fur",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_fur",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_fur",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_fur",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_fur_stencil",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_fur_stencil",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_fur_stencil",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_fur_stencil",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "shader_mux",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "shader_mux",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "shader_mux",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "shader_mux",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "particle",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u",
+      "reason": "Same rename as for `shader`, met when a converted effect's material is seeded from its render method: the render-method parameter's animated functions become the material parameter's function parameters, whose type enum names the axes u/v and translation offset."
+    },
+    {
+      "group": "particle",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "particle",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "particle",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "decal_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "decal_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "decal_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "decal_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "light_volume_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "light_volume_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "light_volume_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "light_volume_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
+    },
+    {
+      "group": "contrail_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale x",
+      "target": "scale u"
+    },
+    {
+      "group": "contrail_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "scale y",
+      "target": "scale v"
+    },
+    {
+      "group": "contrail_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation x",
+      "target": "offset u"
+    },
+    {
+      "group": "contrail_system",
+      "field": "type",
+      "source_games": [
+        "haloreach_mcc"
+      ],
+      "target_games": [
+        "halo4_mcc",
+        "halo2amp_mcc"
+      ],
+      "source": "translation y",
+      "target": "offset v"
     }
   ],
   "group_aliases": [

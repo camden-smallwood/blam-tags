@@ -5,6 +5,31 @@ use super::*;
 /// A parameter, as the name it answers to plus every value it carries.
 pub(super) type ParameterFields = (String, Vec<(String, TagFieldData)>);
 
+/// A source render-method parameter: its values, and the animated functions
+/// that drive it.
+pub(super) struct RenderParameter {
+    fields: ParameterFields,
+    functions: Vec<AnimatedFunction>,
+}
+
+/// One element of a render-method parameter's `animated parameters`, read from
+/// the source.
+///
+/// A Halo 4 material parameter keeps the same thing in its `function
+/// parameters` block: `type`, `input name`, `range name`, `time period` and a
+/// `function` mapping (the same `mapping_function` struct, same GUID, in both
+/// definitions). Halo 4 adds only engine-managed output-modifier fields.
+pub(super) struct AnimatedFunction {
+    /// Every value field of the element (the enum keeps its option name, so
+    /// it is resolved against the target's own list).
+    values: Vec<(String, TagFieldData)>,
+    /// The bytes of the element's `function/data` curve.
+    curve: Option<Vec<u8>>,
+    /// Where the element sat in the source, spelled as the field walk spells
+    /// paths, so a carried function can be taken back off the loss lists.
+    source_path: String,
+}
+
 /// What a material shader calls one of its inputs, and what kind it is.
 ///
 /// Only the identity, not the values: a `TagFieldData` cannot be cloned, and the
@@ -111,6 +136,17 @@ pub(super) fn inferred_parameter_type(fields: &[(String, TagFieldData)]) -> Opti
 /// field's own option list, never by a remembered index. Leaves the field as
 /// it is when it has no such option.
 pub(super) fn set_named_enum_option(element: &mut TagStructMut<'_>, key: &str, option: &str) {
+    set_enum_option_matching(element, key, option, |_| false);
+}
+
+/// [`set_named_enum_option`], also taking a target option `catalog_matches`
+/// accepts for `option` when no name matches as written (a reviewed rename).
+pub(super) fn set_enum_option_matching(
+    element: &mut TagStructMut<'_>,
+    key: &str,
+    option: &str,
+    catalog_matches: impl Fn(&str) -> bool,
+) {
     let Some(ordinal) = field_ordinal_by_key(element.as_ref(), key) else {
         return;
     };
@@ -121,7 +157,7 @@ pub(super) fn set_named_enum_option(element: &mut TagStructMut<'_>, key: &str, o
     let Some(TagOptions::Enum { names, .. }) = view.options() else {
         return;
     };
-    let Some((index, _)) = enum_option_index(&names, option, |_| false) else {
+    let Some((index, _)) = enum_option_index(&names, option, catalog_matches) else {
         return;
     };
     let name = Some(names[index].to_owned());
@@ -180,22 +216,154 @@ pub(super) fn parameter_elements(value: TagStruct<'_>, block_name: &str) -> Vec<
     };
     (0..block.len())
         .filter_map(|index| block.element(index))
-        .filter_map(|element| {
-            let mut fields = Vec::new();
-            let mut name = None;
-            for field in element.fields() {
-                let Some(data) = field.value() else { continue };
-                let key = clean_field_key(field.name());
-                if key == "parameter name"
-                    && let TagFieldData::StringId(value) | TagFieldData::OldStringId(value) = &data
-                {
-                    name = Some(value.string.clone());
-                }
-                fields.push((key, data));
-            }
-            name.map(|name| (name, fields))
+        .filter_map(parameter_fields)
+        .collect()
+}
+
+/// One parameter element's name and value fields; `None` when it has no name.
+fn parameter_fields(element: TagStruct<'_>) -> Option<ParameterFields> {
+    let mut fields = Vec::new();
+    let mut name = None;
+    for field in element.fields() {
+        let Some(data) = field.value() else { continue };
+        let key = clean_field_key(field.name());
+        if key == "parameter name"
+            && let TagFieldData::StringId(value) | TagFieldData::OldStringId(value) = &data
+        {
+            name = Some(value.string.clone());
+        }
+        fields.push((key, data));
+    }
+    name.map(|name| (name, fields))
+}
+
+/// A render method's `parameters`, each with its animated functions.
+/// `source_path` is the path of `value` in the source tag, empty at the root.
+fn render_parameters(value: TagStruct<'_>, source_path: &str) -> Vec<RenderParameter> {
+    let Some(field) = field_by_key(value, "parameters") else {
+        return Vec::new();
+    };
+    let block_path = join_field_path(source_path, &clean_field_key(field.name()));
+    let Some(block) = field.as_block() else {
+        return Vec::new();
+    };
+    (0..block.len())
+        .filter_map(|index| block.element(index).map(|element| (index, element)))
+        .filter_map(|(index, element)| {
+            let fields = parameter_fields(element)?;
+            let functions = animated_functions(element, &format!("{block_path}[{index}]"));
+            Some(RenderParameter { fields, functions })
         })
         .collect()
+}
+
+/// The `animated parameters` of one render-method parameter element at
+/// `element_path`.
+fn animated_functions(element: TagStruct<'_>, element_path: &str) -> Vec<AnimatedFunction> {
+    let Some(field) = field_by_key(element, "animated parameters") else {
+        return Vec::new();
+    };
+    let block_path = join_field_path(element_path, &clean_field_key(field.name()));
+    let Some(block) = field.as_block() else {
+        return Vec::new();
+    };
+    (0..block.len())
+        .filter_map(|index| block.element(index).map(|function| (index, function)))
+        .map(|(index, function)| {
+            let values = function
+                .fields()
+                .filter_map(|field| field.value().map(|data| (clean_field_key(field.name()), data)))
+                .collect();
+            let curve = field_by_key(function, "function")
+                .and_then(|field| field.as_struct())
+                .and_then(|mapping| field_by_key(mapping, "data"))
+                .and_then(|field| match field.value() {
+                    Some(TagFieldData::Data(bytes)) => Some(bytes),
+                    _ => None,
+                });
+            AnimatedFunction { values, curve, source_path: format!("{block_path}[{index}]") }
+        })
+        .collect()
+}
+
+/// `name` beneath `path`, as the field walk joins them.
+fn join_field_path(path: &str, name: &str) -> String {
+    if path.is_empty() { name.to_owned() } else { format!("{path}/{name}") }
+}
+
+/// Give a new material parameter element its source parameter's animated
+/// functions, as elements of its `function parameters` block.
+///
+/// The `type` enum is resolved by option name against the target's own list,
+/// through the catalog's reviewed renames (Halo 4 calls the texture-transform
+/// axes `scale u` and `offset u` where Reach says `scale x` and `translation
+/// x`). Returns the source paths of the functions it wrote.
+fn seed_animated_functions(
+    element: &mut TagStructMut<'_>,
+    functions: Vec<AnimatedFunction>,
+    seeding: &Seeding<'_>,
+) -> Vec<String> {
+    let mut carried = Vec::new();
+    if functions.is_empty() {
+        return carried;
+    }
+    let Some(ordinal) = field_ordinal_by_key(element.as_ref(), "function parameters") else {
+        return carried;
+    };
+    let Some(mut field) = element.field_at_mut(ordinal) else {
+        return carried;
+    };
+    let Some(mut block) = field.as_block_mut() else {
+        return carried;
+    };
+    for function in functions {
+        let index = block.add_element();
+        let Some(mut target) = block.element_mut(index) else {
+            continue;
+        };
+        for (key, data) in function.values {
+            if key == "type" {
+                let (TagFieldData::CharEnum { name: Some(name), .. }
+                | TagFieldData::ShortEnum { name: Some(name), .. }
+                | TagFieldData::LongEnum { name: Some(name), .. }) = &data
+                else {
+                    continue;
+                };
+                set_enum_option_matching(&mut target, "type", name, |candidate| {
+                    seeding.catalog.option_names_match(
+                        seeding.group,
+                        "type",
+                        seeding.source_game,
+                        seeding.target_game,
+                        name,
+                        candidate,
+                    )
+                });
+                continue;
+            }
+            set_named_field(&mut target, &key, data);
+        }
+        if let Some(curve) = function.curve
+            && let Some(ordinal) = field_ordinal_by_key(target.as_ref(), "function")
+            && let Some(mut mapping_field) = target.field_at_mut(ordinal)
+            && let Some(mut mapping) = mapping_field.as_struct_mut()
+        {
+            set_named_field(&mut mapping, "data", TagFieldData::Data(curve));
+        }
+        carried.push(function.source_path);
+    }
+    carried
+}
+
+/// What every material in a seeding walk is seeded against.
+#[derive(Clone, Copy)]
+struct Seeding<'a> {
+    templates: Option<&'a NativeTemplateIndex>,
+    catalog: &'a ConversionMappingCatalog,
+    source_game: &'a str,
+    target_game: &'a str,
+    definitions_root: &'a Path,
+    group: &'a str,
 }
 
 /// What the kit's own `.material_shader` says its inputs are called.
@@ -313,7 +481,7 @@ pub(super) fn seed_material_parameters(
     // many struct layers there are, while a block and its index mean the same
     // thing on both sides once a reviewed rename (a Reach `contrails` block is
     // Halo 4's `tracers`) is applied to the source's block names.
-    let mut by_path: HashMap<String, Vec<ParameterFields>> = HashMap::new();
+    let mut by_path: HashMap<String, Vec<RenderParameter>> = HashMap::new();
     let catalog = context.mapping_catalog;
     let (group, source_game, target_game) = (context.group_name, context.source_game.as_str(), context.target_game.as_str());
     let target_block_name = |name: &str| {
@@ -321,25 +489,17 @@ pub(super) fn seed_material_parameters(
             .renamed_field(group, source_game, target_game, name)
             .map_or_else(|| name.to_owned(), clean_field_key)
     };
-    collect_render_parameters(source.root(), "", &target_block_name, &mut by_path);
-
-    /// What every material in the walk is seeded against.
-    #[derive(Clone, Copy)]
-    struct Seeding<'a> {
-        templates: Option<&'a NativeTemplateIndex>,
-        target_game: &'a str,
-        definitions_root: &'a Path,
-        group: &'a str,
-    }
+    collect_render_parameters(source.root(), "", "", &target_block_name, &mut by_path);
 
     fn walk(
         mut value: TagStructMut<'_>,
         path: &str,
-        by_path: &mut HashMap<String, Vec<ParameterFields>>,
+        by_path: &mut HashMap<String, Vec<RenderParameter>>,
         seeding: Seeding<'_>,
         seeded: &mut Vec<String>,
+        carried_functions: &mut Vec<String>,
     ) {
-        let Seeding { templates, target_game, definitions_root, group } = seeding;
+        let Seeding { templates, target_game, definitions_root, group, .. } = seeding;
         // Found by shape rather than by field name, because the slot is at the
         // root of a particle and inside a block element of a tracer, and named
         // for its own group either way.
@@ -348,7 +508,7 @@ pub(super) fn seed_material_parameters(
             .fields()
             .position(|field| field.as_struct().is_some_and(is_material_struct));
         if let Some(material_ordinal) = material_ordinal {
-            let carried: Vec<ParameterFields> = by_path.remove(path).unwrap_or_default();
+            let carried: Vec<RenderParameter> = by_path.remove(path).unwrap_or_default();
             let existing = value
                 .as_ref()
                 .fields()
@@ -376,11 +536,11 @@ pub(super) fn seed_material_parameters(
                 let declared =
                     material_shader_parameters(templates, &shader_path, target_game, definitions_root);
                 let mut carried = carried;
-                let wanted: Vec<(DeclaredParameter, Vec<(String, TagFieldData)>)> = declared
+                let wanted: Vec<(DeclaredParameter, RenderParameter)> = declared
                     .into_iter()
                     .filter_map(|declaration| {
                         let squashed = squashed_parameter_name(&declaration.name);
-                        let position = carried.iter().position(|(name, _)| {
+                        let position = carried.iter().position(|RenderParameter { fields: (name, _), .. }| {
                             squashed_parameter_name(name) == squashed
                                 || MATERIAL_PARAMETER_ALIASES.iter().any(|(scope, from, to)| {
                                     scope.eq_ignore_ascii_case(group)
@@ -391,8 +551,7 @@ pub(super) fn seed_material_parameters(
                         })?;
                         // Taken, not borrowed: the values move into the new
                         // element, and no parameter should be seeded twice.
-                        let (_, fields) = carried.remove(position);
-                        Some((declaration, fields))
+                        Some((declaration, carried.remove(position)))
                     })
                     .collect();
                 if !wanted.is_empty()
@@ -404,7 +563,7 @@ pub(super) fn seed_material_parameters(
                         && let Some(mut block_field) = material.field_at_mut(block_ordinal)
                         && let Some(mut block) = block_field.as_block_mut()
                     {
-                        for (declaration, fields) in wanted {
+                        for (declaration, RenderParameter { fields: (_, fields), functions }) in wanted {
                             let index = block.add_element();
                             let Some(mut element) = block.element_mut(index) else {
                                 continue;
@@ -442,7 +601,12 @@ pub(super) fn seed_material_parameters(
                             if let Some(option) = declaration.parameter_type.as_deref().or(inferred.as_deref()) {
                                 set_named_enum_option(&mut element, "parameter type", option);
                             }
-                            seeded.push(format!("{} <- {source_name}", declaration.name));
+                            let animated = seed_animated_functions(&mut element, functions, &seeding);
+                            seeded.push(match animated.len() {
+                                0 => format!("{} <- {source_name}", declaration.name),
+                                count => format!("{} <- {source_name}, with {count} animated function(s)", declaration.name),
+                            });
+                            carried_functions.extend(animated);
                         }
                     }
                 }
@@ -458,7 +622,7 @@ pub(super) fn seed_material_parameters(
                 TagFieldType::Struct => {
                     if let Some(nested) = field.as_struct_mut() {
                         // A struct does not move the path; only a block does.
-                        walk(nested, path, by_path, seeding, seeded);
+                        walk(nested, path, by_path, seeding, seeded, carried_functions);
                     }
                 }
                 TagFieldType::Block => {
@@ -466,7 +630,7 @@ pub(super) fn seed_material_parameters(
                         for index in 0..block.len() {
                             if let Some(element) = block.element_mut(index) {
                                 let child = format!("{path}/{name}[{index}]");
-                                walk(element, &child, by_path, seeding, seeded);
+                                walk(element, &child, by_path, seeding, seeded, carried_functions);
                             }
                         }
                     }
@@ -477,16 +641,32 @@ pub(super) fn seed_material_parameters(
     }
 
     let mut seeded = Vec::new();
+    let mut carried_functions = Vec::new();
     let seeding = Seeding {
         templates,
-        target_game: context.target_game.as_str(),
+        catalog,
+        source_game,
+        target_game,
         definitions_root: context.definitions_root,
-        group: context.group_name,
+        group,
     };
-    walk(target.root_mut(), "", &mut by_path, seeding, &mut seeded);
+    walk(target.root_mut(), "", &mut by_path, seeding, &mut seeded, &mut carried_functions);
     if seeded.is_empty() {
         return;
     }
+    // A function carried into the material is not lost: its curve comes off
+    // the payload check's list, and its fields off the unsupported report,
+    // which the field walk filled in before the material existed.
+    let carried = |path: &str| {
+        carried_functions
+            .iter()
+            .any(|function| path == function || path.strip_prefix(function.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    };
+    context.payloads_left_behind.retain(|path| !carried(path));
+    context
+        .report
+        .issues
+        .retain(|issue| !(issue.kind == ConversionIssueKind::Unsupported && carried(&issue.path)));
     seeded.sort();
     seeded.dedup();
     context.report.issues.push(ConversionIssue {
@@ -512,20 +692,24 @@ pub(super) fn seed_material_parameters(
 /// the converted tag finds nothing. The source always has it.
 ///
 /// `block_name` turns a source block's cleaned name into the target's, so the
-/// keys match the paths the target walk builds.
+/// keys match the paths the target walk builds. `source_path` is the same
+/// place spelled as the source's field walk spells it (struct names included,
+/// blocks not renamed), which is what the loss lists record.
 pub(super) fn collect_render_parameters(
     value: TagStruct<'_>,
     path: &str,
+    source_path: &str,
     block_name: &dyn Fn(&str) -> String,
-    out: &mut HashMap<String, Vec<ParameterFields>>,
+    out: &mut HashMap<String, Vec<RenderParameter>>,
 ) {
     for field in value.fields() {
         if let Some(child) = field.as_struct() {
-            let parameters = parameter_elements(child, "parameters");
+            let child_source_path = join_field_path(source_path, &clean_field_key(field.name()));
+            let parameters = render_parameters(child, &child_source_path);
             if !parameters.is_empty() {
                 out.entry(path.to_owned()).or_insert(parameters);
             }
-            collect_render_parameters(child, path, block_name, out);
+            collect_render_parameters(child, path, &child_source_path, block_name, out);
         }
     }
     for field in value.fields() {
@@ -535,10 +719,18 @@ pub(super) fn collect_render_parameters(
         let Some(block) = field.as_block() else {
             continue;
         };
-        let name = block_name(&clean_field_key(field.name()));
+        let source_name = clean_field_key(field.name());
+        let name = block_name(&source_name);
+        let source_block = join_field_path(source_path, &source_name);
         for index in 0..block.len() {
             if let Some(element) = block.element(index) {
-                collect_render_parameters(element, &format!("{path}/{name}[{index}]"), block_name, out);
+                collect_render_parameters(
+                    element,
+                    &format!("{path}/{name}[{index}]"),
+                    &format!("{source_block}[{index}]"),
+                    block_name,
+                    out,
+                );
             }
         }
     }

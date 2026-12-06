@@ -1070,6 +1070,7 @@ fn every_reach_shader_family_group_converts_into_a_halo4_material() {
         "shader_mux",
     ];
     let mut checked = 0usize;
+    let mut animated = 0usize;
     for group in FAMILY {
     let Some(&group_tag) = by_ext.get(*group) else {
         continue;
@@ -1117,6 +1118,50 @@ fn every_reach_shader_family_group_converts_into_a_halo4_material() {
             "{} had {parameters} render-method parameters but {landed} arrived",
             path.display()
         );
+        // Each parameter's animated functions arrive as the material
+        // parameter's function parameters, curve for curve and kind for kind
+        // (Halo 4 calls the texture-transform axes u/v, not x/y).
+        let functions = |parameters: Option<TagStruct<'_>>, outer: &str, inner: &str| -> Vec<(Option<String>, Option<Vec<u8>>)> {
+            let Some(block) = parameters.and_then(|value| field_by_key(value, outer)).and_then(|field| field.as_block()) else {
+                return Vec::new();
+            };
+            (0..block.len())
+                .filter_map(|index| block.element(index))
+                .filter_map(|element| field_by_key(element, inner).and_then(|field| field.as_block()))
+                .flat_map(|functions| {
+                    (0..functions.len()).filter_map(move |index| functions.element(index)).map(|function| {
+                        let kind = field_by_key(function, "type").and_then(|field| match field.value() {
+                            Some(TagFieldData::LongEnum { name, .. }) => name,
+                            _ => None,
+                        });
+                        let curve = struct_at_path(function, "function")
+                            .and_then(|mapping| field_by_key(mapping, "data"))
+                            .and_then(|field| match field.value() {
+                                Some(TagFieldData::Data(bytes)) => Some(bytes),
+                                _ => None,
+                            });
+                        (kind, curve)
+                    })
+                })
+                .collect()
+        };
+        let carried = functions(struct_at_path(source.root(), "render_method"), "parameters", "animated parameters");
+        let arrived = functions(Some(draft.tag.root()), "material parameters", "function parameters");
+        let axes = |kind: &Option<String>| {
+            kind.as_deref().map(|name| {
+                name.replace("scale x", "scale u")
+                    .replace("scale y", "scale v")
+                    .replace("translation x", "offset u")
+                    .replace("translation y", "offset v")
+            })
+        };
+        assert_eq!(
+            arrived.iter().map(|(kind, curve)| (kind.clone(), curve.clone())).collect::<Vec<_>>(),
+            carried.iter().map(|(kind, curve)| (axes(kind), curve.clone())).collect::<Vec<_>>(),
+            "{}: the animated parameter functions carry into the material",
+            path.display()
+        );
+        animated += carried.len();
         checked += 1;
         break;
     }
@@ -1125,4 +1170,91 @@ fn every_reach_shader_family_group_converts_into_a_halo4_material() {
         checked >= 6,
         "only {checked} of the shader family converted with parameters intact"
     );
+    // A sample with no animated parameter at all would make the check above
+    // agree vacuously.
+    assert!(animated > 0, "no sampled shader carried an animated parameter");
+    eprintln!("{checked} shader-family group(s) converted, {animated} animated parameter function(s) carried");
+}
+
+/// A converted effect's seeded material carries its render method's animated
+/// functions, and a function with nowhere to go still refuses the tag.
+///
+/// Halo 4's `light_volume_system` and `decal_system` hold only a material, so a
+/// Reach render-method parameter's `animated parameters` used to be a data blob
+/// left behind (81 of the first 150 HREK light volumes refused over one). A
+/// parameter the material shader declares now gets them as its `function
+/// parameters`, curve for curve. One it does not declare has no home in Halo
+/// 4 at all, and its curve still refuses rather than vanishing.
+///
+/// Self-skips without the kits.
+#[test]
+fn a_seeded_material_parameter_carries_its_animated_functions() {
+    let (Some(reach), Some(h4)) = (kit_tags("BLAM_TEST_HREK"), kit_tags("BLAM_TEST_H4EK")) else {
+        eprintln!("skipping: needs HREK and H4EK");
+        return;
+    };
+    let definitions = locate_definitions_root();
+    let index = GameTagIndex::load(&definitions, "haloreach_mcc").unwrap();
+    let by_ext = chain_sweep::extension_to_group_tag(&index);
+    let groups = GameTagIndex::load(&definitions, "halo4_mcc").unwrap();
+    let templates = NativeTemplateIndex::build(&h4, &groups);
+    // Every animated function's curve in a tag, under whichever block names it.
+    fn curves(value: TagStruct<'_>, block: &str, out: &mut Vec<Vec<u8>>) {
+        for field in value.fields() {
+            if let Some(child) = field.as_struct() {
+                curves(child, block, out);
+            }
+            let Some(elements) = field.as_block() else { continue };
+            let here = clean_field_key(field.name()) == block;
+            for element in elements.iter() {
+                if here
+                    && let Some(Some(TagFieldData::Data(bytes))) =
+                        struct_at_path(element, "function").and_then(|m| field_by_key(m, "data")).map(|f| f.value())
+                {
+                    out.push(bytes);
+                }
+                curves(element, block, out);
+            }
+        }
+    }
+    let convert = |extension: &str, path: &Path| {
+        let source =
+            read_tag_for_conversion(path, Some("haloreach_mcc"), Some(&definitions), by_ext[extension]).ok()?;
+        let result =
+            analyze(&source, "haloreach_mcc", "halo4_mcc", &definitions, Some(&templates), &ConversionOptions::default());
+        Some((source, result))
+    };
+
+    let mut carried = 0usize;
+    for path in tags_with_extension(&reach, "light_volume_system").iter().take(150) {
+        let Some((source, result)) = convert("light_volume_system", path) else { continue };
+        let mut before = Vec::new();
+        curves(source.root(), "animated parameters", &mut before);
+        if before.is_empty() {
+            continue;
+        }
+        let draft = result.unwrap_or_else(|error| panic!("{} refused: {error}", path.display()));
+        let mut after = Vec::new();
+        curves(draft.tag.root(), "function parameters", &mut after);
+        for curve in &after {
+            assert!(before.contains(curve), "{}: a carried curve is the source's own", path.display());
+        }
+        assert!(
+            draft.report.issues.iter().all(|issue| !issue.path.contains("animated parameters")
+                || issue.kind != ConversionIssueKind::Unsupported),
+            "{}: a carried function is not reported lost",
+            path.display()
+        );
+        carried += after.len();
+    }
+    assert!(carried > 0, "no sampled light volume carried an animated function");
+
+    // The disagreeing case: an animated function on a parameter Halo 4's decal
+    // material does not declare.
+    let refused = tags_with_extension(&reach, "decal_system").iter().take(150).find_map(|path| {
+        let (_, result) = convert("decal_system", path)?;
+        result.err().filter(|error| error.contains("animated parameters"))
+    });
+    assert!(refused.is_some(), "an animated function with no home in the material still refuses");
+    eprintln!("{carried} animated function(s) carried into light-volume materials");
 }
