@@ -1063,6 +1063,9 @@ impl<'a> Emitter<'a> {
         rust_path: &str,
     ) -> Result<(String, String, Option<String>), String> {
         let func = &item["inner"]["function"];
+        if let Some(why) = unbindable_header(func) {
+            return Err(why.into());
+        }
         let locals = generic_locals(func)?;
         let py_name = sanitize_py_ident(name);
 
@@ -1554,6 +1557,9 @@ impl<'a> Emitter<'a> {
     ) -> Result<(String, String, Option<String>), String> {
         let name = Crate::name(f).ok_or("unnamed")?;
         let func = &f["inner"]["function"];
+        if let Some(why) = unbindable_header(func) {
+            return Err(why.into());
+        }
 
         let locals = generic_locals(func)?;
         // A Rust method may be named for a Python keyword (`from`); the
@@ -1586,6 +1592,24 @@ impl<'a> Emitter<'a> {
             return Err("assoc fn `new` collides with the field-derived constructor".into());
         }
 
+        // `&mut self` in Rust must stay `&mut self` here, or the generated
+        // call fails to borrow.
+        let mutates_self = takes_self
+            && inputs
+                .first()
+                .and_then(|i| i[1].get("borrowed_ref"))
+                .and_then(|r| r.get("is_mutable"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        // A mirror enum is a `frozen` pyclass, which PyO3 will not borrow
+        // mutably; and the call would mutate a temporary converted from
+        // `*self`, so the change would be lost even if it built.
+        if mutates_self && target.is_enum {
+            return Err("`&mut self` on a mirror enum: the class is frozen, and the \
+                        change would land on a temporary copy"
+                .into());
+        }
+
         let Lowered { args, call, stub_args, args_fallible, exception, exception_class, mapped_out, clone_out, ret_sig, ret_py } =
             self.lower_signature(inputs.iter().skip(if takes_self { 1 } else { 0 }), &sig["output"], target, &locals)?;
         let inner_call = if !takes_self {
@@ -1605,19 +1629,7 @@ impl<'a> Emitter<'a> {
         for line in self.rust_doc(docs).lines() {
             let _ = writeln!(rs, "    /// {line}");
         }
-        // `&mut self` in Rust must stay `&mut self` here, or the generated
-        // call fails to borrow.
-        let receiver = if inputs
-            .first()
-            .and_then(|i| i[1].get("borrowed_ref"))
-            .and_then(|r| r.get("is_mutable"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            "&mut self"
-        } else {
-            "&self"
-        };
+        let receiver = if mutates_self { "&mut self" } else { "&self" };
         let arglist = match (takes_self, args.is_empty()) {
             (true, true) => receiver.to_string(),
             (true, false) => format!("{receiver}, {}", args.join(", ")),
@@ -2288,6 +2300,21 @@ fn alias_error(krate: &Crate, rp: &Value, written: &str) -> Value {
     serde_json::json!({ "resolved_path": { "path": error } })
 }
 
+/// Why a function's header keeps it out of the bindings, if it does. An
+/// `unsafe fn` would be called outside any `unsafe` block, and an `async fn`
+/// would hand Python the future as if it were the value; both fail to build,
+/// so each is skipped with its reason in COVERAGE.md instead.
+fn unbindable_header(func: &Value) -> Option<&'static str> {
+    let header = &func["header"];
+    if header["is_unsafe"].as_bool().unwrap_or(false) {
+        return Some("`unsafe fn`: its safety contract cannot be upheld from Python");
+    }
+    if header["is_async"].as_bool().unwrap_or(false) {
+        return Some("`async fn`: Python would receive the future, not its value");
+    }
+    None
+}
+
 /// `true` if a generic parameter's only bound is `AsRef<Path>`.
 fn bound_is_as_ref_path(param: &Value) -> bool {
     let Some(bounds) = param["kind"]["type"]["bounds"].as_array() else {
@@ -2403,6 +2430,51 @@ mod tests {
         // An alias rustdoc has no path for falls back to what was written.
         assert_eq!(exception(&one_arg_result("io::Result", "77")), "pyo3::exceptions::PyOSError");
         assert_eq!(exception(&one_arg_result("Result", "77")), "crate::errors::BlamTagsError");
+    }
+
+    /// An `unsafe fn` was emitted as a plain call and an `async fn` as if its
+    /// future were the value; both now skip with a reason.
+    #[test]
+    fn unsafe_and_async_functions_are_skipped_with_a_reason() {
+        let header = |is_unsafe: bool, is_async: bool| {
+            serde_json::json!({ "header": { "is_const": false, "is_unsafe": is_unsafe, "is_async": is_async, "abi": "Rust" } })
+        };
+        assert!(unbindable_header(&header(true, false)).is_some_and(|why| why.contains("unsafe")));
+        assert!(unbindable_header(&header(false, true)).is_some_and(|why| why.contains("async")));
+        assert_eq!(unbindable_header(&header(false, false)), None);
+        let krate = synthetic_crate(&[]);
+        let rules = policy(OPTIONS);
+        let emitter = Emitter::new(&krate, &rules).expect("an empty crate");
+        let function = serde_json::json!({ "name": "f", "inner": { "function": {
+            "header": { "is_const": false, "is_unsafe": true, "is_async": false, "abi": "Rust" },
+            "sig": { "inputs": [], "output": null }, "generics": { "params": [], "where_predicates": [] } } } });
+        let why = emitter.emit_function(&function, "f", "blam_tags::math::f").err().expect("skipped");
+        assert!(why.contains("unsafe"), "{why}");
+    }
+
+    /// A `&mut self` method on a mirror enum emitted `fn name(&mut self)` on a
+    /// frozen class and mutated a temporary; it is skipped with a reason, and
+    /// the same method on a newtype wrapper still binds.
+    #[test]
+    fn a_mutating_method_on_a_mirror_enum_is_skipped() {
+        let krate = synthetic_crate(&[]);
+        let rules = policy(OPTIONS);
+        let emitter = Emitter::new(&krate, &rules).expect("an empty crate");
+        let method = serde_json::json!({ "name": "bump", "inner": { "function": {
+            "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
+            "sig": { "inputs": [["self", { "borrowed_ref": { "is_mutable": true, "type": { "generic": "Self" } } }]], "output": null },
+            "generics": { "params": [], "where_predicates": [] } } } });
+        let enumeration = Target { is_enum: true, wrapper: "PyGame".into(), py_name: "Game".into(), ..Target::default() };
+        let why = emitter
+            .emit_method(&method, &enumeration, "blam_tags::game::Game", false, &BTreeSet::new())
+            .err()
+            .expect("skipped");
+        assert!(why.contains("mirror enum"), "{why}");
+        let newtype = Target { wrapper: "PyPoint".into(), py_name: "Point".into(), ..Target::default() };
+        let (code, _, _) = emitter
+            .emit_method(&method, &newtype, "blam_tags::math::Point", false, &BTreeSet::new())
+            .expect("a newtype's mutating method binds");
+        assert!(code.contains("fn bump(&mut self)"), "{code}");
     }
 
     /// The same name in two skipped modules with no rule is no collision:
