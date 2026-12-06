@@ -395,6 +395,24 @@ pub fn report_saved_to(commit: Option<Commit>) {
 pub struct CtxResolver<'a> {
     /// The context whose loader resolves references.
     pub ctx: &'a CliContext,
+    /// The kit's shader collections, when an export writes structure BSPs
+    /// ([`CtxResolver::with_kit_shaders`]).
+    pub shaders: Option<blam_tags::shader_collections::ShaderCollections>,
+}
+
+impl<'a> CtxResolver<'a> {
+    /// Resolve references through `ctx`; materials keep their shaders' own
+    /// names.
+    pub fn new(ctx: &'a CliContext) -> Self {
+        Self { ctx, shaders: None }
+    }
+
+    /// Resolve references through `ctx`, and name each exported structure
+    /// material as the kit's shader collections reach it
+    /// ([`CliContext::kit_shader_collections`]), as Baboon's export does.
+    pub fn with_kit_shaders(ctx: &'a CliContext) -> Self {
+        Self { ctx, shaders: ctx.kit_shader_collections() }
+    }
 }
 
 impl blam_tags::extract::TagResolver for CtxResolver<'_> {
@@ -408,11 +426,81 @@ impl blam_tags::extract::TagResolver for CtxResolver<'_> {
             .load_referenced_tag(reference, group_ext)
             .map_err(|e| blam_tags::extract::ExtractError::resolve(e.to_string()))
     }
+
+    fn shaders(&self) -> &dyn blam_tags::shader_collections::ShaderResolver {
+        match &self.shaders {
+            Some(shaders) => shaders,
+            None => &blam_tags::shader_collections::NoShaders,
+        }
+    }
+}
+
+impl CliContext {
+    /// The loaded tag's kit's shader collections
+    /// (`tags\levels\shader_collections.txt` and the shader tags under each),
+    /// so an exported structure BSP names each material as tool will resolve
+    /// it on re-import: `<collection> <name>` for a shader only a named
+    /// collection reaches. `None` with no `--game` (no definitions to find the
+    /// shader groups in), with `--cache`, or for a tag outside a `tags`
+    /// folder.
+    pub fn kit_shader_collections(&self) -> Option<blam_tags::shader_collections::ShaderCollections> {
+        self.kit_shader_collections_from(Path::new(DEFINITIONS_DIR))
+    }
+
+    /// [`Self::kit_shader_collections`], finding the shader groups in the
+    /// definitions folder `definitions` rather than [`DEFINITIONS_DIR`].
+    fn kit_shader_collections_from(
+        &self,
+        definitions: &Path,
+    ) -> Option<blam_tags::shader_collections::ShaderCollections> {
+        if self.cache.is_some() {
+            return None;
+        }
+        let game = self.game.as_deref()?;
+        let tags = derive_tags_root(&self.loaded.as_ref()?.path)?;
+        let groups = blam_tags::shader_collections::render_method_groups(&definitions.join(game));
+        let groups: Vec<(&str, u32)> = groups.iter().map(|(name, group)| (name.as_str(), *group)).collect();
+        Some(blam_tags::shader_collections::ShaderCollections::read(&tags, &groups))
+    }
 }
 
 #[cfg(test)]
 mod persist_tests {
     use super::*;
+
+    /// A tag under a kit's `tags` folder exports its structure materials
+    /// named through the kit's shader collections — `<collection> <name>`
+    /// for a shader only a named collection reaches — as Baboon's export
+    /// names them; with no `--game` there are no shader groups to find, so
+    /// each keeps its own name.
+    #[test]
+    fn a_kit_tags_bsp_export_names_shaders_through_its_collections() {
+        use blam_tags::extract::TagResolver as _;
+        use blam_tags::shader_collections::ShaderTag;
+        let root = std::env::temp_dir().join(format!("blam-tag-shell-collections-{}", std::process::id()));
+        let tags = root.join("tags");
+        let _ = std::fs::remove_dir_all(&root);
+        for file in ["levels/shared/shaders/rock.shader", "levels/solo/jungle/shaders/moss.shader", "levels/solo/jungle/jungle.scenario_structure_bsp"] {
+            let path = tags.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        std::fs::write(tags.join("levels/shader_collections.txt"), "*\tlevels\\shared\\shaders\njun\tlevels\\solo\\jungle\n").unwrap();
+        let mut ctx = CliContext::new(None, None).expect("a context without a game");
+        ctx.loaded = Some(LoadedTag {
+            path: tags.join("levels/solo/jungle/jungle.scenario_structure_bsp"),
+            tag: TagFile::new("../definitions/halo3_mcc/scenario_structure_bsp.json").expect("a new tag"),
+            dirty: false,
+            defer: false,
+        });
+        let moss = ShaderTag { group_tag: u32::from_be_bytes(*b"rmsh"), path: r"levels\solo\jungle\shaders\moss".into() };
+        assert!(ctx.kit_shader_collections_from(Path::new("../definitions")).is_none(), "no --game, no shader groups");
+        ctx.game = Some("halo3_mcc".into());
+        let resolver = CtxResolver { ctx: &ctx, shaders: ctx.kit_shader_collections_from(Path::new("../definitions")) };
+        assert_eq!(resolver.shaders().ass_name(&moss), "jun moss");
+        assert_eq!(CtxResolver::new(&ctx).shaders().ass_name(&moss), "moss");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// The REPL defers: a mutation leaves the tag dirty and the file as it was,
     /// until `save` (or an explicit `--output`). One-shot mode saves at once.

@@ -378,7 +378,7 @@ fn run_scenario(ctx: &CliContext, output: Option<&str>, flat: bool) -> Result<()
     let loaded = ctx.loaded("extract-geometry")?;
     let scenario_stem = tag_stem(&loaded.path, "scenario");
     let out_root = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let resolver = CtxResolver { ctx };
+    let resolver = CtxResolver::with_kit_shaders(ctx);
     let summary = blam_tags::extract::geometry::scenario_geometry(
         &loaded.tag,
         &resolver,
@@ -537,7 +537,14 @@ fn run_sbsp(ctx: &CliContext, output: Option<&str>) -> Result<()> {
         AssFile::from_scenario_structure_bsp_h2(&loaded.tag)
             .with_context(|| format!("build H2 ASS from {}", loaded.path.display()))?
     } else {
-        AssFile::from_scenario_structure_bsp(&loaded.tag)
+        // Each material named as the kit's shader collections reach its
+        // shader, so tool re-imports the export to the same shaders.
+        let shaders = ctx.kit_shader_collections();
+        let shaders: &dyn blam_tags::shader_collections::ShaderResolver = match &shaders {
+            Some(shaders) => shaders,
+            None => &blam_tags::shader_collections::NoShaders,
+        };
+        AssFile::from_scenario_structure_bsp_naming(&loaded.tag, shaders)
             .with_context(|| format!("build ASS from {}", loaded.path.display()))?
     };
 

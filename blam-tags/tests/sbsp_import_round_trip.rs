@@ -30,23 +30,6 @@ fn schema() -> PathBuf {
     common::definitions("halo3_mcc").join("scenario_structure_bsp.json")
 }
 
-/// Every Halo 3 group whose parent is `rm  ` (`shader`, `shader_terrain`,
-/// ...), as its extension and tag, read from the definitions.
-fn render_method_groups() -> Vec<(String, u32)> {
-    let mut groups = Vec::new();
-    for entry in std::fs::read_dir(common::definitions("halo3_mcc")).expect("halo3_mcc definitions").flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-        let Ok(schema) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-        if schema.get("parent_tag").and_then(|p| p.as_str()) != Some("rm  ") {
-            continue;
-        }
-        let (Some(name), Some(tag)) = (schema["name"].as_str(), schema["tag"].as_str()) else { continue };
-        let Ok(bytes) = <[u8; 4]>::try_from(tag.as_bytes()) else { continue };
-        groups.push((name.to_owned(), u32::from_be_bytes(bytes)));
-    }
-    groups
-}
-
 /// The `+portal` meshes, in order.
 ///
 /// The exporter fan-triangulates each portal from one vertex, so the
@@ -90,7 +73,7 @@ fn a_scene_survives_being_written_into_a_tag_and_read_back() {
     // Materials resolve through the kit's shader collections, as tool
     // resolves them: unresolved, every material would merge into
     // `shaders\invalid` and no triangle would keep its material's name.
-    let groups = render_method_groups();
+    let groups = blam_tags::shader_collections::render_method_groups(&common::definitions("halo3_mcc"));
     assert!(!groups.is_empty(), "no rm   child group in the Halo 3 definitions");
     let groups: Vec<(&str, u32)> = groups.iter().map(|(name, tag)| (name.as_str(), *tag)).collect();
     let shaders = blam_tags::shader_collections::ShaderCollections::read(&kit.tags(), &groups);

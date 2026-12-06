@@ -89,6 +89,56 @@ pub fn parse_shader_collections(text: &str) -> Vec<ShaderCollection> {
         .collect()
 }
 
+/// Every group descended from `rm  ` (`shader`, `shader_terrain`, ...) in
+/// one game's definitions folder (`definitions/halo3_mcc`), as its name —
+/// the extension its tags carry — and its tag, sorted by name. `rm  `
+/// itself is not one: tool searches a collection for shaders, and no tag is
+/// a bare render method. A folder that cannot be read gives none.
+pub fn render_method_groups(game_definitions: &Path) -> Vec<(String, u32)> {
+    #[derive(serde::Deserialize)]
+    struct Group {
+        name: String,
+        tag: String,
+        #[serde(default)]
+        parent_tag: Option<String>,
+    }
+    let mut parent_of: std::collections::HashMap<u32, (String, Option<u32>)> = Default::default();
+    let Ok(entries) = std::fs::read_dir(game_definitions) else { return Vec::new() };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_group = path.extension().is_some_and(|ext| ext == "json")
+            && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('_'));
+        if !is_group {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(group) = serde_json::from_slice::<Group>(&bytes) else { continue };
+        let Some(tag) = crate::parse_group_tag(&group.tag) else { continue };
+        parent_of.insert(tag, (group.name, group.parent_tag.as_deref().and_then(crate::parse_group_tag)));
+    }
+    let render_method = u32::from_be_bytes(*b"rm  ");
+    let mut out: Vec<(String, u32)> = parent_of
+        .iter()
+        .filter(|(tag, _)| **tag != render_method)
+        .filter(|(tag, _)| {
+            // A parent chain is a few groups deep; the bound keeps a cycle in
+            // hand-edited definitions from hanging.
+            let mut at = parent_of.get(tag).and_then(|(_, parent)| *parent);
+            for _ in 0..16 {
+                match at {
+                    Some(parent) if parent == render_method => return true,
+                    Some(parent) => at = parent_of.get(&parent).and_then(|(_, p)| *p),
+                    None => return false,
+                }
+            }
+            false
+        })
+        .map(|(tag, (name, _))| (name.clone(), *tag))
+        .collect();
+    out.sort();
+    out
+}
+
 /// A kit's shader collections and the `rm  `-family tags under them.
 #[derive(Debug, Clone)]
 pub struct ShaderCollections {
@@ -220,6 +270,19 @@ impl ShaderResolver for ShaderCollections {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shader types are found by their parent, `rm  ` itself is not one,
+    /// and a group outside the family is not either.
+    #[test]
+    fn render_method_groups_are_the_shader_types_not_render_method_itself() {
+        let groups = render_method_groups(&crate::test_kits::definitions_root().join("halo3_mcc"));
+        let tag = |t: &[u8; 4]| u32::from_be_bytes(*t);
+        assert!(groups.contains(&("shader".to_owned(), tag(b"rmsh"))), "{groups:?}");
+        assert!(groups.contains(&("shader_terrain".to_owned(), tag(b"rmtr"))), "{groups:?}");
+        assert!(!groups.iter().any(|(_, group)| *group == tag(b"rm  ")));
+        assert!(!groups.iter().any(|(_, group)| *group == tag(b"bitm")));
+        assert!(render_method_groups(Path::new("no such definitions folder")).is_empty());
+    }
 
     #[test]
     fn collections_parse_with_comments_and_skip_bad_lines() {

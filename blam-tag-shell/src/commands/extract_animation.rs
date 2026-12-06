@@ -102,7 +102,7 @@ pub fn run(
 
     // A Halo CE object (.biped, .weapon, …) names its antr directly through
     // `animation graph`; extract that, filed under the input's own name.
-    let resolver = CtxResolver { ctx };
+    let resolver = CtxResolver::new(ctx);
     if let Some(ce) = resolve_ce_animation_graph(&loaded.tag, &resolver)? {
         return run_ce(&ce.antr, ce.model.as_ref(), &loaded.path, anim, output, flat, format);
     }
