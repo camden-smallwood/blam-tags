@@ -10,8 +10,10 @@ use crate::tag_function::TagFunction;
 use crate::typed_enums::{Enum, Flags};
 
 mod enums;
+mod halo2_shader;
 mod parse;
 pub use enums::*;
+pub use halo2_shader::Halo2ShaderParameterType;
 
 // =============================================================================
 // Errors
