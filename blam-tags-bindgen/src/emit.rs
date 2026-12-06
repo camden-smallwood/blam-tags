@@ -169,6 +169,41 @@ impl Mapped {
         }
     }
 
+    /// The byte sequence this parameter type is, through at most one borrow:
+    /// `Some(len)` for `Vec<u8>`, `&[u8]` or `[u8; len]`.
+    fn byte_param(&self) -> Option<Option<usize>> {
+        match self {
+            Mapped::Seq(inner, len) if matches!(&**inner, Mapped::Prim(p) if p == "u8") => Some(*len),
+            Mapped::Ref(inner) => match &**inner {
+                Mapped::Ref(_) => None,
+                other => other.byte_param(),
+            },
+            _ => None,
+        }
+    }
+
+    /// The type as written for a *parameter* in the generated signature. A
+    /// byte sequence is taken as a `Cow<[u8]>`, which borrows a `bytes`
+    /// object's buffer instead of extracting it one Python int at a time as a
+    /// `Vec<u8>` would; a list of ints is still accepted, by the slow path.
+    pub fn param_sig(&self) -> String {
+        match self.byte_param() {
+            Some(_) => "std::borrow::Cow<'_, [u8]>".into(),
+            None => self.rust_sig(),
+        }
+    }
+
+    /// [`Self::to_native`] for a value taken through [`Self::param_sig`].
+    pub fn param_to_native(&self, expr: &str) -> String {
+        match (self, self.byte_param()) {
+            (_, None) => self.to_native(expr),
+            (Mapped::Ref(_), Some(None)) => format!("&*{expr}"),
+            (Mapped::Ref(_), Some(Some(n))) => format!("&__seq_to_array::<_, {n}>({expr}.into_owned())?"),
+            (_, Some(None)) => format!("{expr}.into_owned()"),
+            (_, Some(Some(n))) => format!("__seq_to_array::<_, {n}>({expr}.into_owned())?"),
+        }
+    }
+
     /// Wrap a native Rust value so it can be returned to Python.
     pub fn wrap_native(&self, expr: &str) -> String {
         match self {
@@ -949,8 +984,8 @@ impl<'a> Emitter<'a> {
                 return Err(format!("parameter `{raw_name}` holds a type that cannot be cloned, so Python cannot pass it"));
             }
             args_fallible |= mapped.needs_try();
-            args.push(format!("{aname}: {}", mapped.rust_sig()));
-            call.push(mapped.to_native(&aname));
+            args.push(format!("{aname}: {}", mapped.param_sig()));
+            call.push(mapped.param_to_native(&aname));
             stub_args.push(format!("{aname}: {}", mapped.py_param_type()));
         }
 
@@ -1211,6 +1246,7 @@ impl<'a> Emitter<'a> {
                 sanitize_py_ident(fname)
             };
             let sig = mapped.rust_sig();
+            let param_sig = mapped.param_sig();
             field_names.insert(py_field.clone());
 
             for line in self.rust_doc(fdocs).lines() {
@@ -1236,19 +1272,19 @@ impl<'a> Emitter<'a> {
                 if mapped.needs_try() {
                     let _ = writeln!(
                         rs,
-                        "    fn set_{py_field}(&mut self, value: {sig}) -> PyResult<()> \
+                        "    fn set_{py_field}(&mut self, value: {param_sig}) -> PyResult<()> \
                          {{ self.0.{fname} = {}; Ok(()) }}",
-                        mapped.to_native("value")
+                        mapped.param_to_native("value")
                     );
                 } else {
                     let _ = writeln!(
                         rs,
-                        "    fn set_{py_field}(&mut self, value: {sig}) {{ self.0.{fname} = {}; }}",
-                        mapped.to_native("value")
+                        "    fn set_{py_field}(&mut self, value: {param_sig}) {{ self.0.{fname} = {}; }}",
+                        mapped.param_to_native("value")
                     );
                 }
-                ctor_args.push(format!("{py_field}: {sig}"));
-                ctor_init.push((fname.clone(), mapped.to_native(&py_field)));
+                ctor_args.push(format!("{py_field}: {param_sig}"));
+                ctor_init.push((fname.clone(), mapped.param_to_native(&py_field)));
                 newargs.push((sig.clone(), mapped.wrap_native(&access)));
             } else {
                 all_fields_exposed = false;
@@ -2218,6 +2254,27 @@ mod tests {
         let words = Mapped::Seq(Box::new(Mapped::Prim("u16".to_owned())), None);
         assert_eq!(words.py_type(), "list[int]");
         assert_eq!(words.py_param_type(), "list[int]");
+    }
+
+    /// A byte parameter came in as a `Vec<u8>`, which PyO3 fills one Python
+    /// int at a time; a `Cow<[u8]>` borrows a `bytes` buffer instead. Only
+    /// `u8` sequences change, and only going in.
+    #[test]
+    fn byte_parameters_borrow_the_bytes_buffer() {
+        let cow = "std::borrow::Cow<'_, [u8]>";
+        assert_eq!(bytes(None).param_sig(), cow);
+        assert_eq!(bytes(None).param_to_native("p"), "p.into_owned()");
+        assert_eq!(bytes(Some(36)).param_sig(), cow);
+        assert_eq!(bytes(Some(36)).param_to_native("p"), "__seq_to_array::<_, 36>(p.into_owned())?");
+        let slice = Mapped::Ref(Box::new(bytes(None)));
+        assert_eq!(slice.param_sig(), cow);
+        assert_eq!(slice.param_to_native("p"), "&*p");
+        assert_eq!(bytes(None).rust_sig(), "Vec<u8>");
+        let words = Mapped::Seq(Box::new(Mapped::Prim("u16".to_owned())), None);
+        assert_eq!(words.param_sig(), "Vec<u16>");
+        assert_eq!(words.param_to_native("p"), "p");
+        let maybe = Mapped::Opt(Box::new(bytes(None)));
+        assert_eq!(maybe.param_sig(), "Option<Vec<u8>>");
     }
 
     /// The Clone guards looked only at a bare wrapper; one nested in an

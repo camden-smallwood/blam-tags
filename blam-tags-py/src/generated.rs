@@ -40,17 +40,17 @@ impl PyApiInteropData {
     #[getter(raw)]
     fn get_raw(&self) -> Vec<u8> { self.0.raw.clone() }
     #[setter(raw)]
-    fn set_raw(&mut self, value: Vec<u8>) { self.0.raw = value; }
+    fn set_raw(&mut self, value: std::borrow::Cow<'_, [u8]>) { self.0.raw = value.into_owned(); }
     #[getter(endian)]
     fn get_endian(&self) -> PyEndian { PyEndian::from(self.0.endian) }
     #[setter(endian)]
     fn set_endian(&mut self, value: PyEndian) { self.0.endian = blam_tags::io::Endian::from(value); }
     #[new]
-    fn new(raw: Vec<u8>, endian: PyEndian) -> Self { Self(blam_tags::fields::ApiInteropData { raw: raw, endian: blam_tags::io::Endian::from(endian) }) }
+    fn new(raw: std::borrow::Cow<'_, [u8]>, endian: PyEndian) -> Self { Self(blam_tags::fields::ApiInteropData { raw: raw.into_owned(), endian: blam_tags::io::Endian::from(endian) }) }
     /// Parse a `ti][` payload (header already consumed). `endian` is
     /// the file's wire endian; the raw bytes are preserved verbatim.
     #[staticmethod]
-    fn from_bytes(payload: Vec<u8>, endian: PyEndian) -> PyApiInteropData { PyApiInteropData(blam_tags::fields::ApiInteropData::from_bytes(&payload, blam_tags::io::Endian::from(endian))) }
+    fn from_bytes(payload: std::borrow::Cow<'_, [u8]>, endian: PyEndian) -> PyApiInteropData { PyApiInteropData(blam_tags::fields::ApiInteropData::from_bytes(&*payload, blam_tags::io::Endian::from(endian))) }
     /// Serialize back to a `ti][` payload (caller writes the header).
     fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
     /// Reset pattern BCS writes on save: `{ descriptor=0,
@@ -1191,7 +1191,7 @@ impl PyStringIdData {
     fn new(string: String) -> Self { Self(blam_tags::fields::StringIdData { string: string }) }
     /// Parse a `tgsi` payload (header already consumed).
     #[staticmethod]
-    fn from_bytes(payload: Vec<u8>) -> PyStringIdData { PyStringIdData(blam_tags::fields::StringIdData::from_bytes(&payload)) }
+    fn from_bytes(payload: std::borrow::Cow<'_, [u8]>) -> PyStringIdData { PyStringIdData(blam_tags::fields::StringIdData::from_bytes(&*payload)) }
     /// Serialize back to a `tgsi` payload (caller writes the header).
     fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
     fn __repr__(&self) -> String { "<StringIdData object>".to_string() }
@@ -1488,7 +1488,7 @@ impl PyTagFileHeader {
     #[getter(pad)]
     fn get_pad(&self) -> Vec<u8> { self.0.pad.to_vec() }
     #[setter(pad)]
-    fn set_pad(&mut self, value: Vec<u8>) -> PyResult<()> { self.0.pad = __seq_to_array::<_, 36>(value)?; Ok(()) }
+    fn set_pad(&mut self, value: std::borrow::Cow<'_, [u8]>) -> PyResult<()> { self.0.pad = __seq_to_array::<_, 36>(value.into_owned())?; Ok(()) }
     /// Authoring-toolset build version.
     #[getter(build_version)]
     fn get_build_version(&self) -> i32 { self.0.build_version }
@@ -1526,7 +1526,7 @@ impl PyTagFileHeader {
     #[setter(signature)]
     fn set_signature(&mut self, value: u32) { self.0.signature = value; }
     #[new]
-    fn new(pad: Vec<u8>, build_version: i32, build_number: i32, version: u32, group_tag: u32, group_version: u32, checksum: u32, signature: u32) -> PyResult<Self> { Ok(Self(blam_tags::file::TagFileHeader { pad: __seq_to_array::<_, 36>(pad)?, build_version: build_version, build_number: build_number, version: version, group_tag: group_tag, group_version: group_version, checksum: checksum, signature: signature })) }
+    fn new(pad: std::borrow::Cow<'_, [u8]>, build_version: i32, build_number: i32, version: u32, group_tag: u32, group_version: u32, checksum: u32, signature: u32) -> PyResult<Self> { Ok(Self(blam_tags::file::TagFileHeader { pad: __seq_to_array::<_, 36>(pad.into_owned())?, build_version: build_version, build_number: build_number, version: version, group_tag: group_tag, group_version: group_version, checksum: checksum, signature: signature })) }
     /// Read only the 64-byte header of a tag file on disk, and the byte order
     /// it is written in.
     /// 
@@ -1571,7 +1571,7 @@ impl PyTagReferenceData {
     /// (U+FFFD replacement) — preserves well-formed-input roundtrip
     /// while making the parser safe to feed corrupt bytes.
     #[staticmethod]
-    fn from_bytes(payload: Vec<u8>, endian: PyEndian) -> PyTagReferenceData { PyTagReferenceData(blam_tags::fields::TagReferenceData::from_bytes(&payload, blam_tags::io::Endian::from(endian))) }
+    fn from_bytes(payload: std::borrow::Cow<'_, [u8]>, endian: PyEndian) -> PyTagReferenceData { PyTagReferenceData(blam_tags::fields::TagReferenceData::from_bytes(&*payload, blam_tags::io::Endian::from(endian))) }
     /// Serialize back to a `tgrf` payload (caller writes the header). The
     /// group FOURCC is emitted in the file's wire `endian`, mirroring
     /// `Self::from_bytes`, so a re-serialized reference round-trips instead
