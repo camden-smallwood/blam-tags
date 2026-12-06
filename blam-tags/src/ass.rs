@@ -340,8 +340,11 @@ impl AssFile {
     ///   recovered via triple-plane intersection of the polyhedron's
     ///   bounding planes)
     /// - one MESH for the structure collision BSP (`@CollideOnly`
-    ///   instance over an `@collision_only` material — surfaces walked
-    ///   via the shared edge-ring algorithm in [`crate::geometry`])
+    ///   instance; each surface on `@` and its collision material's
+    ///   shader name, or the `@collision_only` marker where it names
+    ///   none, and every surface on the marker on a Campaign Evolved BSP
+    ///   — surfaces walked via the shared edge-ring algorithm in
+    ///   [`crate::geometry`])
     /// - one SPHERE per sbsp marker (matching the H3 source-tree
     ///   `frame construct` convention; marker name is carried on the
     ///   per-instance INSTANCE record, not the OBJECT)
@@ -361,8 +364,9 @@ impl AssFile {
     ///   palette OBJECT, transform from the placement)
     ///
     /// Materials gain `+portal` / `+weather` / `@collision_only` marker
-    /// entries on demand so Tool.exe re-extracts each recompile-only
-    /// category back into its proper tag block.
+    /// entries, and an `@<shader>` entry per collision material, on demand
+    /// so Tool.exe re-extracts each recompile-only category back into its
+    /// proper tag block.
     ///
     /// sbsp `render geometry` is structurally identical to render_model's,
     /// so the per-mesh data path reuses the shared [`crate::geometry`]
@@ -512,7 +516,7 @@ impl AssFile {
                     let mut verts: Vec<AssVertex> = Vec::new();
                     let mut tris: Vec<AssTriangle> = Vec::new();
                     if let Some(coll) = def.field("collision info").and_then(|f| f.as_struct()) {
-                        append_collision_surfaces(&coll, def_coll_mat_idx, &mut verts, &mut tris);
+                        append_collision_surfaces(&coll, &mut |_| def_coll_mat_idx, &mut verts, &mut tris);
                     }
                     AssObject {
                         xref_filepath: String::new(),
@@ -625,13 +629,33 @@ impl AssFile {
             })
             .collect();
         if !coll_blocks.is_empty() {
-            let coll_mat_idx = ensure_special_material(&mut materials, "@collision_only") as i32;
+            // Each surface on its collision material's own `@` material
+            // ([`collision_surface_material`]), except on a Campaign
+            // Evolved BSP, whose export keeps every collision face on the
+            // one `@collision_only` marker as it always has.
+            let names = if collision_only {
+                Vec::new()
+            } else {
+                collision_material_names(&root, |entry| match entry.read_tag_ref_with_group("render method") {
+                    Some((group_tag, path)) if !path.is_empty() => {
+                        Some(shaders.ass_name(&crate::shader_collections::ShaderTag { group_tag, path }))
+                    }
+                    _ => None,
+                })
+            };
+            let marker = collision_only.then(|| ensure_special_material(&mut materials, "@collision_only") as i32);
+            let mut assigned = HashMap::new();
+            let mut material_of = |surface_material: i32| {
+                marker.unwrap_or_else(|| {
+                    collision_surface_material(&names, surface_material, &mut assigned, &mut materials)
+                })
+            };
             let mut coll_verts: Vec<AssVertex> = Vec::new();
             let mut coll_tris: Vec<AssTriangle> = Vec::new();
             for coll_block in &coll_blocks {
                 for ci in 0..coll_block.len() {
                     let bsp = coll_block.element(ci).unwrap();
-                    append_collision_surfaces(&bsp, coll_mat_idx, &mut coll_verts, &mut coll_tris);
+                    append_collision_surfaces(&bsp, &mut material_of, &mut coll_verts, &mut coll_tris);
                 }
             }
             if !coll_verts.is_empty() {
@@ -754,14 +778,28 @@ impl AssFile {
         // Structure collision BSP → single `@CollideOnly` MESH. H2 keeps
         // it in the top-level `collision bsp` block.
         if let Some(coll_block) = root.field_path("collision bsp").and_then(|f| f.as_block()) {
-            let coll_mat_idx = ensure_special_material(&mut materials, "@collision_only") as i32;
+            // Each surface on its collision material's own `@` material
+            // ([`collision_surface_material`]), named as `materials` are
+            // above: the shader in use, else the one it replaced.
+            let names = collision_material_names(&root, |entry| {
+                let path = entry
+                    .read_tag_ref_path("new shader")
+                    .filter(|path| !path.is_empty())
+                    .or_else(|| entry.read_tag_ref_path("old shader"))
+                    .filter(|path| !path.is_empty())?;
+                Some(crate::geometry::shader_basename(&path))
+            });
+            let mut assigned = HashMap::new();
+            let mut material_of = |surface_material: i32| {
+                collision_surface_material(&names, surface_material, &mut assigned, &mut materials)
+            };
             // The same edge-ring walk as H3's, so the faces get the same
             // ring-derived normals rather than all pointing up.
             let mut verts = Vec::new();
             let mut tris = Vec::new();
             for ci in 0..coll_block.len() {
                 if let Some(bsp) = coll_block.element(ci) {
-                    append_collision_surfaces(&bsp, coll_mat_idx, &mut verts, &mut tris);
+                    append_collision_surfaces(&bsp, &mut material_of, &mut verts, &mut tris);
                 }
             }
             if !verts.is_empty() {
@@ -2025,7 +2063,7 @@ fn polyhedron_from_planes(planes: &[RealPlane3d], material_index: i32) -> (Vec<A
 /// per surface.
 fn append_collision_surfaces(
     bsp: &TagStruct<'_>,
-    material: i32,
+    material_of: &mut dyn FnMut(i32) -> i32,
     verts: &mut Vec<AssVertex>,
     tris: &mut Vec<AssTriangle>,
 ) {
@@ -2052,6 +2090,11 @@ fn append_collision_surfaces(
         if polygon.len() < 3 {
             continue;
         }
+        // A block index (`short_block_index`), which `index_field` does not
+        // read; collision materials are few, so the signed value is the index.
+        let material = material_of(
+            surface.read_int_any("material").and_then(|index| i32::try_from(index).ok()).unwrap_or(-1),
+        );
         let ring: Vec<RealPoint3d> = polygon
             .iter()
             .map(|&vi| bsp_points.get(vi as usize).copied().unwrap_or(RealPoint3d::ZERO))
@@ -2099,6 +2142,44 @@ fn append_collision_surfaces(
             });
         }
     }
+}
+
+/// Each `collision materials` entry's shader name as `name` reads it off
+/// the entry, `None` where it names none: what a collision surface's
+/// `material` index is looked up in.
+fn collision_material_names(
+    root: &TagStruct<'_>,
+    name: impl Fn(&TagStruct<'_>) -> Option<String>,
+) -> Vec<Option<String>> {
+    let Some(block) = root.field_path("collision materials").and_then(|f| f.as_block()) else {
+        return Vec::new();
+    };
+    (0..block.len()).map(|i| block.element(i).and_then(|entry| name(&entry))).collect()
+}
+
+/// The ASS material a structure collision surface goes on: `@` and its
+/// collision material's shader name (`names`, by the surface's `material`
+/// index), added to `materials` the first time a surface asks for it, and
+/// the `@collision_only` marker for a surface whose index names no entry
+/// or an entry naming no shader. `@` makes a material collision only and
+/// leaves its shader name as it is (H3 tool's flag characters, see
+/// `sbsp_import::MATERIAL_FLAG_CHARACTERS`), so tool builds each surface's
+/// collision material from the shader it had, as it merges the material
+/// with the render faces' of the same shader, rather than every surface on
+/// one material whose shader it cannot find. Two entries naming the same
+/// shader share one material, as tool merges them. `assigned` remembers
+/// each index's answer.
+fn collision_surface_material(
+    names: &[Option<String>],
+    surface_material: i32,
+    assigned: &mut HashMap<i32, i32>,
+    materials: &mut Vec<AssMaterial>,
+) -> i32 {
+    *assigned.entry(surface_material).or_insert_with(|| {
+        let name = usize::try_from(surface_material).ok().and_then(|i| names.get(i)).and_then(Option::as_deref);
+        let marker = name.map_or_else(|| "@collision_only".to_owned(), |name| format!("@{name}"));
+        ensure_special_material(materials, &marker) as i32
+    })
 }
 
 /// Add `object` to `objects` unless an object with the same content
