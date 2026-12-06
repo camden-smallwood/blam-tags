@@ -215,3 +215,29 @@ fn a_constant_curve_demoted_to_halo_2_passes_the_parse_gate() {
     assert!(function_curve_parses(&demoted, &modern, true));
     assert!(!function_curve_parses(&modern, &[0u8; 8], true));
 }
+
+/// A non-empty `data` blob with no target field to land in is a payload left
+/// behind, as an unmatched resource is a resource left behind, so the payload
+/// check refuses it rather than the conversion dropping it with only an
+/// Unsupported line; an empty one has nothing to lose.
+#[test]
+fn an_unmatched_data_blob_is_a_payload_left_behind() {
+    let schema = locate_definitions_root().join("halo3_mcc").join("hlsl_include.json");
+    let mut tag = TagFile::new(&schema).expect("Halo 3 hlsl_include schema");
+    with_bare_context("hlsl_include", "halo3_mcc", "haloreach_mcc", |context| {
+        let empty = tag.root().field("include file").expect("include file");
+        record_unmatched_field_values(empty, "include file", context);
+        assert!(context.payloads_left_behind.is_empty(), "an empty blob is not lost");
+    });
+    tag.root_mut()
+        .field_mut("include file")
+        .expect("include file")
+        .set(TagFieldData::Data(b"float4 x;".to_vec()))
+        .expect("a blob");
+    with_bare_context("hlsl_include", "halo3_mcc", "haloreach_mcc", |context| {
+        let filled = tag.root().field("include file").expect("include file");
+        record_unmatched_field_values(filled, "include file", context);
+        assert_eq!(context.payloads_left_behind, ["include file"]);
+        assert_eq!(context.report.unsupported_source(), 1);
+    });
+}
