@@ -240,11 +240,11 @@ pub fn write_value(out: &mut impl Write, index: &TagNameIndex, value: &TagFieldD
 
         TagFieldData::ByteFlags { value, names } => write_flags(out, u64::from(*value), names, 2),
         TagFieldData::WordFlags { value, names } => write_flags(out, u64::from(*value), names, 4),
-        TagFieldData::LongFlags { value, names } => write_flags(out, u64::from(*value as u32), names, 8),
+        TagFieldData::LongFlags { value, names } => write_flags(out, u64::from(*value), names, 8),
 
         TagFieldData::ByteBlockFlags(v) => write!(out, "0x{v:02X}"),
         TagFieldData::WordBlockFlags(v) => write!(out, "0x{v:04X}"),
-        TagFieldData::LongBlockFlags(v) => write!(out, "0x{:08X}", *v as u32),
+        TagFieldData::LongBlockFlags(v) => write!(out, "0x{v:08X}"),
 
         TagFieldData::CharBlockIndex(v) | TagFieldData::CustomCharBlockIndex(v) => write_block_index(out, i64::from(*v)),
         TagFieldData::ShortBlockIndex(v) | TagFieldData::CustomShortBlockIndex(v) => write_block_index(out, i64::from(*v)),

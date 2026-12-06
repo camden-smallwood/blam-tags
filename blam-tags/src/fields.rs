@@ -581,13 +581,13 @@ pub enum TagFieldData {
     // preserved in `value` but have no corresponding name entry.
     ByteFlags { value: u8, names: Vec<(u32, String)> },
     WordFlags { value: u16, names: Vec<(u32, String)> },
-    LongFlags { value: i32, names: Vec<(u32, String)> },
+    LongFlags { value: u32, names: Vec<(u32, String)> },
 
     // Block flags: value only. TODO: resolve per-bit names against the
     // referenced block's current element count at parse time.
     ByteBlockFlags(u8),
     WordBlockFlags(u16),
-    LongBlockFlags(i32),
+    LongBlockFlags(u32),
 
     // Block indices.
     CharBlockIndex(i8),
@@ -706,10 +706,10 @@ impl TagFieldData {
         let raw = match self {
             TagFieldData::ByteFlags { value, .. } => *value as u64,
             TagFieldData::WordFlags { value, .. } => *value as u64,
-            TagFieldData::LongFlags { value, .. } => *value as u32 as u64,
+            TagFieldData::LongFlags { value, .. } => *value as u64,
             TagFieldData::ByteBlockFlags(v) => *v as u64,
             TagFieldData::WordBlockFlags(v) => *v as u64,
-            TagFieldData::LongBlockFlags(v) => *v as u32 as u64,
+            TagFieldData::LongBlockFlags(v) => *v as u64,
             _ => return None,
         };
         Some((raw & (1u64 << bit)) != 0)
@@ -788,10 +788,10 @@ impl TagFieldData {
             D::LongEnum { .. } => D::LongEnum { value: value as i32, name: None },
             D::ByteFlags { names, .. } => D::ByteFlags { value: value as u8, names: names.clone() },
             D::WordFlags { names, .. } => D::WordFlags { value: value as u16, names: names.clone() },
-            D::LongFlags { names, .. } => D::LongFlags { value: value as i32, names: names.clone() },
+            D::LongFlags { names, .. } => D::LongFlags { value: value as u32, names: names.clone() },
             D::ByteBlockFlags(_) => D::ByteBlockFlags(value as u8),
             D::WordBlockFlags(_) => D::WordBlockFlags(value as u16),
-            D::LongBlockFlags(_) => D::LongBlockFlags(value as i32),
+            D::LongBlockFlags(_) => D::LongBlockFlags(value as u32),
             _ => return None,
         })
     }
@@ -815,7 +815,7 @@ impl TagFieldData {
                 true
             }
             TagFieldData::LongFlags { value, .. } => {
-                *value = apply(*value as u32 as u64) as u32 as i32;
+                *value = apply(*value as u64) as u32;
                 true
             }
             TagFieldData::ByteBlockFlags(v) => {
@@ -827,7 +827,7 @@ impl TagFieldData {
                 true
             }
             TagFieldData::LongBlockFlags(v) => {
-                *v = apply(*v as u32 as u64) as u32 as i32;
+                *v = apply(*v as u64) as u32;
                 true
             }
             _ => false,
@@ -1026,11 +1026,11 @@ impl TagFieldData {
 
             TagFieldData::ByteFlags { value, names } => flags(json!(value), names),
             TagFieldData::WordFlags { value, names } => flags(json!(value), names),
-            TagFieldData::LongFlags { value, names } => flags(json!(*value as u32), names),
+            TagFieldData::LongFlags { value, names } => flags(json!(*value), names),
 
             TagFieldData::ByteBlockFlags(v) => json!(v),
             TagFieldData::WordBlockFlags(v) => json!(v),
-            TagFieldData::LongBlockFlags(v) => json!(*v as u32),
+            TagFieldData::LongBlockFlags(v) => json!(*v),
 
             TagFieldData::CharBlockIndex(v) | TagFieldData::CustomCharBlockIndex(v) => json!(v),
             TagFieldData::ShortBlockIndex(v) | TagFieldData::CustomShortBlockIndex(v) => json!(v),
@@ -1220,7 +1220,7 @@ pub(crate) fn read_option_value(
         TagFieldType::LongEnum => i64::from(read_i32(raw_struct, offset, endian)?),
         TagFieldType::ByteFlags => i64::from(read_u8(raw_struct, offset)?),
         TagFieldType::WordFlags => i64::from(read_u16(raw_struct, offset, endian)?),
-        TagFieldType::LongFlags => i64::from(read_i32(raw_struct, offset, endian)? as u32),
+        TagFieldType::LongFlags => i64::from(read_u32(raw_struct, offset, endian)?),
         _ => return None,
     })
 }
@@ -1377,14 +1377,14 @@ pub(crate) fn deserialize_field(
             Some(TagFieldData::WordFlags { value, names: resolve_flag_names(layout, field, value as u64, 16) })
         }
         TagFieldType::LongFlags => {
-            let value = read_i32(raw_struct, offset, endian)?;
-            Some(TagFieldData::LongFlags { value, names: resolve_flag_names(layout, field, value as u32 as u64, 32) })
+            let value = read_u32(raw_struct, offset, endian)?;
+            Some(TagFieldData::LongFlags { value, names: resolve_flag_names(layout, field, value as u64, 32) })
         }
 
         // Block flags — value only for now.
         TagFieldType::ByteBlockFlags => Some(TagFieldData::ByteBlockFlags(read_u8(raw_struct, offset)?)),
         TagFieldType::WordBlockFlags => Some(TagFieldData::WordBlockFlags(read_u16(raw_struct, offset, endian)?)),
-        TagFieldType::LongBlockFlags => Some(TagFieldData::LongBlockFlags(read_i32(raw_struct, offset, endian)?)),
+        TagFieldType::LongBlockFlags => Some(TagFieldData::LongBlockFlags(read_u32(raw_struct, offset, endian)?)),
 
         // Block indices.
         TagFieldType::CharBlockIndex => Some(TagFieldData::CharBlockIndex(read_i8(raw_struct, offset)?)),
@@ -1535,11 +1535,11 @@ pub(crate) fn serialize_field(
 
         TagFieldData::ByteFlags { value, .. } => { write_u8(raw_struct, offset, *value); None }
         TagFieldData::WordFlags { value, .. } => { write_u16(raw_struct, offset, *value, endian); None }
-        TagFieldData::LongFlags { value, .. } => { write_i32(raw_struct, offset, *value, endian); None }
+        TagFieldData::LongFlags { value, .. } => { write_u32(raw_struct, offset, *value, endian); None }
 
         TagFieldData::ByteBlockFlags(v) => { write_u8(raw_struct, offset, *v); None }
         TagFieldData::WordBlockFlags(v) => { write_u16(raw_struct, offset, *v, endian); None }
-        TagFieldData::LongBlockFlags(v) => { write_i32(raw_struct, offset, *v, endian); None }
+        TagFieldData::LongBlockFlags(v) => { write_u32(raw_struct, offset, *v, endian); None }
 
         TagFieldData::CharBlockIndex(v) => { write_i8(raw_struct, offset, *v); None }
         TagFieldData::CustomCharBlockIndex(v) => { write_i8(raw_struct, offset, *v); None }
@@ -1640,9 +1640,9 @@ mod tests {
     /// byte and word masks and the text output are unsigned.
     #[test]
     fn long_flags_with_the_top_bit_set_are_unsigned_in_json() {
-        let flags = TagFieldData::LongFlags { value: i32::MIN, names: Vec::new() };
+        let flags = TagFieldData::LongFlags { value: 1 << 31, names: Vec::new() };
         assert_eq!(flags.to_json()["value"], serde_json::json!(2_147_483_648u32));
-        assert_eq!(TagFieldData::LongBlockFlags(-1).to_json(), serde_json::json!(u32::MAX));
+        assert_eq!(TagFieldData::LongBlockFlags(u32::MAX).to_json(), serde_json::json!(u32::MAX));
     }
 
     /// serde_json writes a non-finite real as `null`, the same as an unset
@@ -1883,10 +1883,10 @@ mod tests {
             (D::LongEnum { value: 0, name: None }, -1, false),
             (D::ByteFlags { value: 0, names: names.clone() }, 255, false),
             (D::WordFlags { value: 0, names: names.clone() }, 65535, false),
-            (D::LongFlags { value: 0, names: names.clone() }, -1, false),
+            (D::LongFlags { value: 0, names: names.clone() }, i128::from(u32::MAX), false),
             (D::ByteBlockFlags(0), 255, false),
             (D::WordBlockFlags(0), 65535, false),
-            (D::LongBlockFlags(0), -1, false),
+            (D::LongBlockFlags(0), i128::from(u32::MAX), false),
         ];
         for (original, expected, is_integer) in cases {
             let written = original.with_int(-1).expect("integer-shaped");

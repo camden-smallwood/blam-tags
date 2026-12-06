@@ -160,10 +160,9 @@ fn narrow<T: TryFrom<N>, N: Copy + fmt::Display>(value: N, what: &str) -> Result
 
 /// A 32-bit mask, typed either as its bit pattern (`0xFFFFFFFF`) or as the
 /// signed value it is stored as (`-1`).
-fn long_mask(value: i64) -> Result<i32, ParseError> {
+fn long_mask(value: i64) -> Result<u32, ParseError> {
     u32::try_from(value)
-        .map(|bits| bits as i32)
-        .or_else(|_| i32::try_from(value))
+        .or_else(|_| i32::try_from(value).map(|signed| signed as u32))
         .map_err(|_| bad(format!("{value} does not fit 32-bit flags")))
 }
 
@@ -367,13 +366,13 @@ mod tests {
         }
         assert_eq!(parse("short_block_index", "none").unwrap(), TagFieldData::ShortBlockIndex(-1));
         assert_eq!(parse("word_flags", "0xFFFF").unwrap(), TagFieldData::WordFlags { value: u16::MAX, names: Vec::new() });
-        assert_eq!(parse("long_flags", "0xFFFFFFFF").unwrap(), TagFieldData::LongFlags { value: -1, names: Vec::new() });
+        assert_eq!(parse("long_flags", "0xFFFFFFFF").unwrap(), TagFieldData::LongFlags { value: u32::MAX, names: Vec::new() });
     }
 
     #[test]
     fn a_long_mask_takes_its_bit_pattern_or_its_signed_value() {
-        assert_eq!(long_mask(0xFFFF_FFFF).unwrap(), -1);
-        assert_eq!(long_mask(-1).unwrap(), -1);
+        assert_eq!(long_mask(0xFFFF_FFFF).unwrap(), u32::MAX);
+        assert_eq!(long_mask(-1).unwrap(), u32::MAX);
         assert!(long_mask(0x1_0000_0000).is_err());
     }
 

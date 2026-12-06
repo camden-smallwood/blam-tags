@@ -110,7 +110,7 @@ fn borrowed(field: &TagField<'_>) -> Option<TagFieldData> {
         TagFieldData::LongEnum { .. } => TagFieldData::LongEnum { value: index? as i32, name },
         TagFieldData::ByteFlags { .. } => TagFieldData::ByteFlags { value: field.flag_bits()? as u8, names: names() },
         TagFieldData::WordFlags { .. } => TagFieldData::WordFlags { value: field.flag_bits()? as u16, names: names() },
-        TagFieldData::LongFlags { .. } => TagFieldData::LongFlags { value: field.flag_bits()? as u32 as i32, names: names() },
+        TagFieldData::LongFlags { .. } => TagFieldData::LongFlags { value: field.flag_bits()? as u32, names: names() },
         other => {
             assert_eq!((index, field.flag_bits()), (None, None), "{other:?} is not an enum or flags");
             return None;

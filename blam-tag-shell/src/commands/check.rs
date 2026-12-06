@@ -198,7 +198,7 @@ impl<'a> FieldVisitor for CheckVisitor<'a> {
             TagFieldData::LongFlags { value: v, names }
                 if self.enabled.contains(&CheckKind::Flag) =>
             {
-                if let Some(extra) = extra_bits(*v as u32 as u64, names) {
+                if let Some(extra) = extra_bits(u64::from(*v), names) {
                     self.findings.push(Finding {
                         path: path.to_string(),
                         kind: CheckKind::Flag,

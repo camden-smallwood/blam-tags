@@ -214,7 +214,7 @@ pub fn apply_with_enum_names(
         }
         D::ByteBlockFlags(v) => *v = get!(u8, "an int"),
         D::WordBlockFlags(v) => *v = get!(u16, "an int"),
-        D::LongBlockFlags(v) => *v = get!(i32, "an int"),
+        D::LongBlockFlags(v) => *v = get!(u32, "an int"),
 
         D::CharBlockIndex(v) | D::CustomCharBlockIndex(v) => *v = get!(i8, "an int"),
         D::ShortBlockIndex(v) | D::CustomShortBlockIndex(v) => *v = get!(i16, "an int"),

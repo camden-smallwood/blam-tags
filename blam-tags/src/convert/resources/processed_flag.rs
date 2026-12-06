@@ -26,7 +26,7 @@ fn option_names_are_clean_so_the_processed_bit_is_cleared_by_name() {
         let mut geom = field.as_struct_mut().expect("a struct");
         let mut flags = geom.field_mut("runtime flags").expect("runtime flags");
         flags
-            .set(TagFieldData::LongFlags { value: -1, names: Vec::new() })
+            .set(TagFieldData::LongFlags { value: u32::MAX, names: Vec::new() })
             .expect("set every bit");
     }
 
@@ -62,7 +62,7 @@ fn option_names_are_clean_so_the_processed_bit_is_cleared_by_name() {
         assert_eq!(value & 1, 0, "the processed bit survived the clear");
         assert_eq!(
             value,
-            -2,
+            !1,
             "only the processed bit should have gone, and the names with it"
         );
         assert!(

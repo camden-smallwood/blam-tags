@@ -484,7 +484,7 @@ fn write_index_kind(pmt_elem: &mut TagStructMut<'_>, index_kind: Option<&str>) {
     };
     let replacement = match field.as_ref().value() {
         Some(TagFieldData::LongFlags { value, names }) => {
-            TagFieldData::LongFlags { value: value | (1i32 << bit), names }
+            TagFieldData::LongFlags { value: value | (1u32 << bit), names }
         }
         Some(TagFieldData::WordFlags { value, names }) => {
             TagFieldData::WordFlags { value: value | (1u16 << bit), names }

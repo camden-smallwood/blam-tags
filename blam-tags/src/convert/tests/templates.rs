@@ -233,7 +233,7 @@ fn particle_template_is_cleared_before_conversion() {
         .field_at_mut(main_flags.0)
         .unwrap()
         .set(TagFieldData::LongFlags {
-            value: (1u32 << main_flags.1) as i32,
+            value: 1u32 << main_flags.1,
             names: vec![(main_flags.1, main_flags.2)],
         })
         .unwrap();

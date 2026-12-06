@@ -45,7 +45,7 @@ fn shared_spellings_are_the_same_under_both_options() {
         (TagFieldData::LongEnum { value: 9, name: None }, "9"),
         (TagFieldData::WordFlags { value: 5, names: vec![(0, "a".into()), (2, "c".into())] }, "0x0005 [a, c]"),
         (TagFieldData::ByteFlags { value: 0, names: vec![] }, "0x00 (none set)"),
-        (TagFieldData::LongBlockFlags(-1), "0xFFFFFFFF"),
+        (TagFieldData::LongBlockFlags(u32::MAX), "0xFFFFFFFF"),
         (TagFieldData::ShortBlockIndex(-1), "NONE"),
         (TagFieldData::CustomCharBlockIndex(3), "3"),
         (TagFieldData::Real(0.5), "0.5"),

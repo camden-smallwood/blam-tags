@@ -116,7 +116,7 @@ pub(super) fn convert_flags(
     let names = match source.value() {
         Some(TagFieldData::ByteFlags { value, names }) => (value as u64, names),
         Some(TagFieldData::WordFlags { value, names }) => (value as u64, names),
-        Some(TagFieldData::LongFlags { value, names }) => (value as u32 as u64, names),
+        Some(TagFieldData::LongFlags { value, names }) => (u64::from(value), names),
         _ => return,
     };
     record_unnamed_flag_bits(names.0, &names.1, path, context);
@@ -249,7 +249,7 @@ pub(super) fn flags_value(
             names: Vec::new(),
         },
         TagFieldType::LongFlags => TagFieldData::LongFlags {
-            value: raw as u32 as i32,
+            value: raw as u32,
             names: Vec::new(),
         },
         _ => return None,
@@ -395,7 +395,7 @@ pub(super) fn convert_flag_family(
         let (value, names) = match field.value() {
             Some(TagFieldData::ByteFlags { value, names }) => (value as u64, names),
             Some(TagFieldData::WordFlags { value, names }) => (value as u64, names),
-            Some(TagFieldData::LongFlags { value, names }) => (value as u32 as u64, names),
+            Some(TagFieldData::LongFlags { value, names }) => (u64::from(value), names),
             _ => continue,
         };
         record_unnamed_flag_bits(value, &names, &field_path, context);

@@ -1137,7 +1137,7 @@ pub(super) fn integer_value(value: &TagFieldData) -> Option<i64> {
         D::DwordInteger(v) => (v as i32).into(),
         D::ByteFlags { value, .. } | D::ByteBlockFlags(value) => value.into(),
         D::WordFlags { value, .. } | D::WordBlockFlags(value) => (value as i16).into(),
-        D::LongFlags { value, .. } | D::LongBlockFlags(value) => value.into(),
+        D::LongFlags { value, .. } | D::LongBlockFlags(value) => (value as i32).into(),
         _ => return None,
     })
 }
@@ -1156,7 +1156,7 @@ mod tests {
         assert_eq!(integer_value(&D::DwordInteger(u32::MAX)), Some(-1));
         assert_eq!(integer_value(&D::ByteFlags { value: 200, names: Vec::new() }), Some(200));
         assert_eq!(integer_value(&D::WordBlockFlags(0x8000)), Some(-32768));
-        assert_eq!(integer_value(&D::LongBlockFlags(-2)), Some(-2));
+        assert_eq!(integer_value(&D::LongBlockFlags(0xFFFF_FFFE)), Some(-2));
         assert_eq!(integer_value(&D::Real(1.0)), None);
     }
 

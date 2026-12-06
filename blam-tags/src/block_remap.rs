@@ -398,7 +398,7 @@ fn remapped_value(value: &TagFieldData, remap: &BlockElementRemap) -> Option<Tag
         D::CustomLongBlockIndex(v) => D::CustomLongBlockIndex(index(i64::from(v))? as i32),
         D::ByteBlockFlags(v) => D::ByteBlockFlags(flags(u32::from(v), 8)? as u8),
         D::WordBlockFlags(v) => D::WordBlockFlags(flags(u32::from(v), 16)? as u16),
-        D::LongBlockFlags(v) => D::LongBlockFlags(flags(v as u32, 32)? as _),
+        D::LongBlockFlags(v) => D::LongBlockFlags(flags(v, 32)?),
         _ => return None,
     })
 }

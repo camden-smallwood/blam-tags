@@ -164,11 +164,11 @@ fn export_value(ctx: &CliContext, v: &TagFieldData) -> Option<String> {
 
         TagFieldData::ByteFlags { value, .. } => Some(format!("0x{:02X}", value)),
         TagFieldData::WordFlags { value, .. } => Some(format!("0x{:04X}", value)),
-        TagFieldData::LongFlags { value, .. } => Some(format!("0x{:08X}", *value as u32)),
+        TagFieldData::LongFlags { value, .. } => Some(format!("0x{:08X}", value)),
 
         TagFieldData::ByteBlockFlags(x) => Some(format!("0x{:02X}", x)),
         TagFieldData::WordBlockFlags(x) => Some(format!("0x{:04X}", x)),
-        TagFieldData::LongBlockFlags(x) => Some(format!("0x{:08X}", *x as u32)),
+        TagFieldData::LongBlockFlags(x) => Some(format!("0x{:08X}", x)),
 
         TagFieldData::CharBlockIndex(x) | TagFieldData::CustomCharBlockIndex(x) => {
             Some(block_index(*x as i64))

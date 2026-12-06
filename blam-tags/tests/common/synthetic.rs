@@ -223,10 +223,10 @@ impl Filler {
             D::LongEnum { .. } => D::LongEnum { value: enumerated as i32, name: None },
             D::ByteFlags { .. } => D::ByteFlags { value: flags(8) as u8, names: Vec::new() },
             D::WordFlags { .. } => D::WordFlags { value: flags(16) as u16, names: Vec::new() },
-            D::LongFlags { .. } => D::LongFlags { value: flags(32) as i32, names: Vec::new() },
+            D::LongFlags { .. } => D::LongFlags { value: flags(32) as u32, names: Vec::new() },
             D::ByteBlockFlags(_) => D::ByteBlockFlags(flags(8) as u8),
             D::WordBlockFlags(_) => D::WordBlockFlags(flags(16) as u16),
-            D::LongBlockFlags(_) => D::LongBlockFlags(flags(32) as i32),
+            D::LongBlockFlags(_) => D::LongBlockFlags(flags(32) as u32),
             // NONE: valid whatever the target block holds (element 0 is not
             // there once the budget leaves a block empty), and not the zero
             // fill.

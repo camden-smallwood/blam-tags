@@ -78,7 +78,7 @@ fn set_style_behaviors(tag: &mut TagFile, wanted: &[&str]) {
         tag.root_mut()
             .field_mut(&name)
             .unwrap()
-            .set(TagFieldData::LongFlags { value: bits as i32, names: Vec::new() })
+            .set(TagFieldData::LongFlags { value: bits, names: Vec::new() })
             .unwrap();
     }
 }
