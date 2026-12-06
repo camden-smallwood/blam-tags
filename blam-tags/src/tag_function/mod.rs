@@ -1338,24 +1338,31 @@ impl BlobFunction {
     /// grid's "add function" and Override Default): the 32-byte header alone,
     /// GPU flag set, output range `value..value`.
     pub fn new_constant(value: f32) -> Self {
-        let mut data = [0u8; 32];
-        data[0] = FunctionType::Constant as u8;
-        data[1] = FunctionFlags::GPU;
-        data[4..8].copy_from_slice(&value.to_le_bytes());
-        data[8..12].copy_from_slice(&value.to_le_bytes());
-        Self::parse(&data).expect("a constant header parses")
+        Self::constant_with(ColorGraphType::Scalar, [value.to_bits(), value.to_bits(), 0, 0])
     }
 
     /// A new constant one-color function of `argb`, as the shader editors
     /// create one: GPU flag set, color graph `OneColor`, the color in the
     /// first slot.
     pub fn new_constant_color(argb: u32) -> Self {
-        let mut data = [0u8; 32];
-        data[0] = FunctionType::Constant as u8;
-        data[1] = FunctionFlags::GPU;
-        data[2] = ColorGraphType::OneColor as u8;
-        data[4..8].copy_from_slice(&argb.to_le_bytes());
-        Self::parse(&data).expect("a constant header parses")
+        Self::constant_with(ColorGraphType::OneColor, [argb, 0, 0, 0])
+    }
+
+    /// A GPU-flagged constant: the 32-byte header alone, with
+    /// `color_graph_type` and the header's four union words (bytes 4..20)
+    /// as given, everything else zero.
+    fn constant_with(color_graph_type: ColorGraphType, union_words: [u32; 4]) -> Self {
+        let header = TagFunctionHeader {
+            function_type: FunctionType::Constant,
+            flags: FunctionFlags(FunctionFlags::GPU),
+            color_graph_type,
+            unused: 0,
+            union_words,
+            exclusion_min: 0.0,
+            exclusion_max: 0.0,
+            compact_size: 0,
+        };
+        Self::from_header(header, FunctionCurve::Constant)
     }
 
     /// A new function of `function_type`: a zeroed header (scalar, no flags,
@@ -1374,6 +1381,13 @@ impl BlobFunction {
             exclusion_max: 0.0,
             compact_size: curve.compact_to_bytes().len() as i32,
         };
+        Self::from_header(header, curve)
+    }
+
+    /// A clean (undirtied) function of `header` and its single `curve`,
+    /// with no second graph or editor trailer; its raw bytes are what it
+    /// writes.
+    fn from_header(header: TagFunctionHeader, curve: FunctionCurve) -> Self {
         let mut function = Self { header, curve, ranged_second: None, editor_data: Vec::new(), raw: Vec::new(), dirty: true };
         function.raw = function.to_bytes();
         function.dirty = false;
