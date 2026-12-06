@@ -350,7 +350,8 @@ pub struct SharedStaticPool {
 
 /// One `object-space parent nodes` entry: a node whose object-space
 /// orientation is pinned to `(translation, rotation, scale)` for a pose
-/// overlay. Rotation is dequantized from four int16s ([`dequantize_i16`]).
+/// overlay. Rotation is dequantized from four int16s, each times the games'
+/// reciprocal of `i16::MAX`.
 /// Translation is in world units (metres) — the JMA `×100` happens at
 /// write time. Mirrors Foundry's
 /// `_object_space_parent_orientation_transform`.
