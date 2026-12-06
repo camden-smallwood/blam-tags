@@ -57,7 +57,7 @@ fn kit_files(kit: &Path, extensions: &[&str]) -> Vec<PathBuf> {
     walk_files(&kit.join("tags"), &WalkOptions { extensions })
 }
 
-fn skipped(reason: String) -> ! {
+fn skipped(reason: &str) -> ! {
     println!("skipped: {reason}");
     std::process::exit(1);
 }
@@ -71,7 +71,7 @@ fn main() {
     }
     for kit in &kits {
         if !kit.join("tags").is_dir() {
-            skipped(format!("{} has no tags folder (a kit root is wanted)", kit.display()));
+            skipped(&format!("{} has no tags folder (a kit root is wanted)", kit.display()));
         }
     }
     match mode.as_str() {
@@ -315,7 +315,7 @@ fn simple_bit(kit: &Path) {
         }
     }
     if tags == 0 {
-        skipped(format!("no MCC tags under {}", kit.join("tags").display()));
+        skipped(&format!("no MCC tags under {}", kit.join("tags").display()));
     }
     let mut totals = BlockBits::default();
     let mut split_definitions = Vec::new();
@@ -462,7 +462,7 @@ fn conversion_counts(source_kit: &Path, target_kit: &Path) {
     let target_group = target_index.by_name["particle"];
     let files = kit_files(source_kit, &["particle"]);
     if files.is_empty() {
-        skipped(format!("no .particle under {}", source_kit.join("tags").display()));
+        skipped(&format!("no .particle under {}", source_kit.join("tags").display()));
     }
     let templates = NativeTemplateIndex::build(&target_kit.join("tags"), &target_index);
     let options = ConversionOptions { loss: LossPolicy::Accept, ..ConversionOptions::default() };
@@ -666,7 +666,7 @@ fn mirror_instances(kits: &[PathBuf]) {
     for kit in kits {
         let files = kit_files(kit, &["scenario_structure_bsp"]);
         if files.is_empty() {
-            skipped(format!("no .scenario_structure_bsp under {}", kit.join("tags").display()));
+            skipped(&format!("no .scenario_structure_bsp under {}", kit.join("tags").display()));
         }
         any = true;
         let (mut tags, mut failed, mut placements) = (0u64, 0u64, 0u64);
@@ -718,7 +718,7 @@ fn mirror_instances(kits: &[PathBuf]) {
         }
     }
     if !any {
-        skipped("no kit".to_owned());
+        skipped("no kit");
     }
 }
 
@@ -729,7 +729,7 @@ fn mirror_instances(kits: &[PathBuf]) {
 fn material_shader_registers(kit: &Path) {
     let files = kit_files(kit, &["material_shader"]);
     if files.is_empty() {
-        skipped(format!("no .material_shader under {}", kit.join("tags").display()));
+        skipped(&format!("no .material_shader under {}", kit.join("tags").display()));
     }
     let (mut tags, mut failed, mut elements, mut parsed) = (0u64, 0u64, 0u64, 0u64);
     let (mut reals, mut multi_register_reals, mut shaders_with_one, mut nonzero_lanes) = (0u64, 0u64, 0u64, 0u64);

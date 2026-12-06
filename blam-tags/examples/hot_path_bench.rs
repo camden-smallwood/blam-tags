@@ -66,7 +66,7 @@ fn largest_files(root: &Path, ext: &str, limit: usize) -> Vec<PathBuf> {
         .into_iter()
         .map(|path| (std::fs::metadata(&path).map_or(0, |m| m.len()), path))
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
     files.into_iter().take(limit).map(|(_, path)| path).collect()
 }
 

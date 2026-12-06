@@ -152,7 +152,7 @@ mod tests {
                 .collect();
             let mut plain = v.clone();
             qsort_elements(&mut plain, |a, b| a.0 > b.0);
-            let mut keyed = v.clone();
+            let mut keyed = v;
             qsort_elements_by_key(&mut keyed, |e| e.0, |a, b| a > b);
             assert_eq!(keyed, plain, "n = {n}");
         }

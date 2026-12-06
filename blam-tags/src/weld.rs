@@ -791,10 +791,10 @@ impl Geometry {
     /// bounding box of its members.
     fn groups(&self, refs: &mut [Ref]) -> Vec<Group> {
         let mut groups: Vec<Group> = Vec::new();
-        for i in 0..refs.len() {
-            let p = refs[i].position;
+        for (i, r) in refs.iter_mut().enumerate() {
+            let p = r.position;
             match groups.last_mut() {
-                Some(g) if g.slab == refs[i].slab => {
+                Some(g) if g.slab == r.slab => {
                     for a in 0..3 {
                         g.min[a] = g.min[a].min(p[a]);
                         g.max[a] = p[a].max(g.max[a]);
@@ -802,14 +802,14 @@ impl Geometry {
                     g.members.end = i + 1;
                 }
                 _ => groups.push(Group {
-                    slab: refs[i].slab,
+                    slab: r.slab,
                     min: p,
                     max: p,
                     members: i..i + 1,
                     neighbours: Vec::new(),
                 }),
             }
-            refs[i].group = groups.len() - 1;
+            r.group = groups.len() - 1;
         }
         groups
     }
