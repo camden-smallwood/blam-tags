@@ -316,6 +316,19 @@ pub struct JmsHinge {
     pub max_angle: f32,
 }
 
+/// A JMS `SKYLIGHT` entry: one directional light sampled from a sky,
+/// which tool imports into the render_model's `sky lights` (H3 MCC
+/// tool.exe reads each in `sub_1400E78B0` and the render import appends
+/// them in `sub_14010B880`). Values are as the file holds them: tool
+/// normalizes `direction` while reading, and the importer does the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JmsSkylight {
+    pub direction: RealVector3d,
+    /// The radiant intensity, per colour channel.
+    pub intensity: RealVector3d,
+    pub solid_angle: f32,
+}
+
 /// A reconstructed JMS file in memory — the full set of sections
 /// JMS export emits, ready for [`Self::write`] or for inspection by
 /// validators. Render-model fields (`nodes`/`materials`/`markers`/
@@ -340,6 +353,10 @@ pub struct JmsFile {
     pub convex_shapes: Vec<JmsConvex>,
     pub ragdolls: Vec<JmsRagdoll>,
     pub hinges: Vec<JmsHinge>,
+    /// The SKYLIGHT section (8212 and later): a sky's lights, which only a
+    /// sky's render model carries. Older versions have no such section,
+    /// so writing one leaves them out.
+    pub skylights: Vec<JmsSkylight>,
 }
 
 impl JmsFile {

@@ -19,7 +19,6 @@ const EMPTY_SECTIONS_TRAILING: &[(&str, &[&str])] = &[
     ("POINT_TO_POINT", &["<name>", "<body A index>", "<body B index>", "<body A transform>", "<body B transform>", "<constraint type>", "<x min>", "<x max>", "<y min>", "<y max>", "<z min>", "<z max>", "<spring length>"]),
     ("PRISMATIC", &["<name>", "<body A index>", "<body B index>", "<body A transform>", "<body B transform>", "<is limited>", "<friction limit>", "<min limit>", "<max limit>"]),
     ("BOUNDING SPHERE", &["<translation <x,y,z>>", "<radius>"]),
-    ("SKYLIGHT", &["<direction <x,y,z>>", "<radiant intensity <x,y,z>>", "<solid angle>"]),
 ];
 
 /// Which optional parts a modern (8205–8213) JMS carries.
@@ -300,8 +299,9 @@ impl JmsFile {
         // comment lines mirror the embedded source JMS layout
         // exactly so byte diffs stay focused on data. Sections that
         // we don't currently populate (CAR_WHEEL, POINT_TO_POINT,
-        // PRISMATIC, BOUNDING SPHERE, SKYLIGHT) emit empty, and only in
-        // the versions whose reader expects them.
+        // PRISMATIC, BOUNDING SPHERE) emit empty, and only in the versions
+        // whose reader expects them; SKYLIGHT follows, likewise only where
+        // the version has it.
         if layout.physics {
             self.write_physics_sections(w, layout)?;
         }
@@ -310,7 +310,6 @@ impl JmsFile {
             let present = match *name {
                 "CAR_WHEEL" | "POINT_TO_POINT" | "PRISMATIC" => layout.extra_constraints,
                 "BOUNDING SPHERE" => layout.bounding_sphere,
-                "SKYLIGHT" => layout.skylight,
                 _ => true,
             };
             if !present {
@@ -321,7 +320,29 @@ impl JmsFile {
             for h in *helps { writeln!(w, ";\t{h}")?; }
             writeln!(w)?;
         }
+        if layout.skylight {
+            self.write_skylights(w)?;
+        }
         writeln!(w)?;
+        Ok(())
+    }
+
+    /// The SKYLIGHT section, as H3 MCC tool.exe writes it (`sub_1400E8910`):
+    /// a direction, a radiant intensity and a solid angle per light.
+    fn write_skylights<W: Write>(&self, w: &mut W) -> Result<(), JmsError> {
+        writeln!(w, ";### SKYLIGHT ###")?;
+        writeln!(w, "{}", self.skylights.len())?;
+        for h in ["<direction <x,y,z>>", "<radiant intensity <x,y,z>>", "<solid angle>"] {
+            writeln!(w, ";\t{h}")?;
+        }
+        writeln!(w)?;
+        for (i, light) in self.skylights.iter().enumerate() {
+            writeln!(w, ";SKYLIGHT {i}")?;
+            write_floats(w, &[light.direction.i, light.direction.j, light.direction.k])?;
+            write_floats(w, &[light.intensity.i, light.intensity.j, light.intensity.k])?;
+            write_floats(w, &[light.solid_angle])?;
+            writeln!(w)?;
+        }
         Ok(())
     }
 
