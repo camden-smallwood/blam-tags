@@ -229,9 +229,9 @@ fn append_instance_geometry(
         .ok_or(JmsError::MissingField("meshes[i]/subparts"))?;
 
     let cells = crate::geometry::instance_placement_cells(root, placements.len());
-    for ii in 0..placements.len() {
+    for (ii, cell) in cells.iter().enumerate() {
         let placement = placements.element(ii).unwrap();
-        let cell = cells[ii].as_str();
+        let cell = cell.as_str();
         let node_index = placement.read_int_any("node_index").map(|v| v as i16).unwrap_or(-1);
         let scale = placement.read_real("scale").unwrap_or(1.0);
         let forward = placement.read_vec3("forward");

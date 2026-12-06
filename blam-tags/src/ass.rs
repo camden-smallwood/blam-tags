@@ -819,7 +819,7 @@ impl AssFile {
     /// A material is one `(shader, cell)` pair: its `name` is the shader's
     /// tag basename and its `material_name` the cell, `"<perm> <region>"`,
     /// the two tokens tool's material-name parser reads. A placement's cell
-    /// is the one [`crate::geometry::instance_placement_cells`] recovers:
+    /// is the one the instance masks recover:
     /// empty for a region-less model, the permutation its instance mask
     /// singles out (Reach, Halo 4), else `default default` (tool's legacy
     /// single-region cell) standing in. No `(slot)` prefix is written: tool
@@ -982,10 +982,10 @@ impl AssFile {
                     let mesh_pmt = pmt.element(imi).unwrap();
                     let mut by_content: HashMap<Vec<u8>, i32> = HashMap::new();
                     let cells = crate::geometry::instance_placement_cells(&root, placements.len());
-                    for ii in 0..placements.len() {
+                    for (ii, cell) in cells.iter().enumerate() {
                         let object = build_render_model_object(
                             &mesh, &mesh_pmt, &mats_block, &bounds.for_mesh(&mesh), &mut materials,
-                            &cells[ii], Some(ii),
+                            cell, Some(ii),
                         )?;
                         // A placement whose subpart holds nothing draws
                         // nothing, so it has nothing to place.

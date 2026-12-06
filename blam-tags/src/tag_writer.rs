@@ -108,13 +108,17 @@ pub(crate) fn string_id(value: &str) -> TagFieldData {
     TagFieldData::StringId(StringIdData { string: value.to_owned() })
 }
 
+/// One region's name and its permutations, each permutation's name with
+/// its items, as [`group_by_region_permutation`] returns them.
+pub(crate) type RegionGroup<T> = (String, Vec<(String, Vec<T>)>);
+
 /// Items grouped by region and then permutation, each list in first-use
 /// order: the order the importers write `regions` and their `permutations`
 /// in, so a position here is the index the tag gives it.
 pub(crate) fn group_by_region_permutation<T>(
     items: impl IntoIterator<Item = (String, String, T)>,
-) -> Vec<(String, Vec<(String, Vec<T>)>)> {
-    let mut regions: Vec<(String, Vec<(String, Vec<T>)>)> = Vec::new();
+) -> Vec<RegionGroup<T>> {
+    let mut regions: Vec<RegionGroup<T>> = Vec::new();
     for (region, permutation, item) in items {
         let at = match regions.iter().position(|(name, _)| *name == region) {
             Some(at) => at,

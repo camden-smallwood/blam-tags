@@ -105,7 +105,7 @@ fn spiritdropship_nanite_decodes_complete_and_repairs_clean() {
     let mut long_uv_edge_triangles = 0usize;
     let mut negative_wrap_span_triangles = 0usize;
     let mut maximum_uv_edge = 0.0f32;
-    for triangle in converted.indices.chunks_exact(3) {
+    for triangle in converted.indices.as_chunks::<3>().0 {
         let normal = face([0, 1, 2].map(|corner| vertex(triangle[corner]).position));
         let vertex_normals = sum(triangle.iter().map(|index| vertex(*index).normal));
         if dot(normal, vertex_normals) > 0.0 {
@@ -162,7 +162,7 @@ fn spiritdropship_nanite_decodes_complete_and_repairs_clean() {
         ]
     };
     let mut edges = Vec::with_capacity(converted.indices.len());
-    for triangle in converted.indices.chunks_exact(3) {
+    for triangle in converted.indices.as_chunks::<3>().0 {
         let ids = ids_of(triangle);
         if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
             continue;
@@ -226,7 +226,7 @@ fn spiritdropship_nanite_decodes_complete_and_repairs_clean() {
     // Degenerate and zero-area triangles that sit on a triangular hole.
     let mut paired_degenerate_triangles = 0usize;
     let mut paired_zero_area_holes = HashSet::<[u32; 3]>::new();
-    for triangle in converted.indices.chunks_exact(3) {
+    for triangle in converted.indices.as_chunks::<3>().0 {
         let ids = ids_of(triangle);
         let mut distinct = ids;
         distinct.sort_unstable();
@@ -281,7 +281,7 @@ fn spiritdropship_nanite_decodes_complete_and_repairs_clean() {
     // The JMS writer keeps every non-degenerate face.
     let expected_faces = converted
         .indices
-        .chunks_exact(3)
+        .as_chunks::<3>().0.iter()
         .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
         .count();
     let jms = static_mesh_to_jms(&converted, &[]);

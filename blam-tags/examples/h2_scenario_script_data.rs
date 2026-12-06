@@ -841,7 +841,7 @@ fn report_what_halo_4_particles_put_in_their_material_and_shader() {
                 if inner.name() == "definition"
                     && let Some(TagFieldData::TagReference(r)) = inner.value()
                         && let Some((_, n)) = &r.group_tag_and_name {
-                            rmdf = n.clone();
+                            rmdf.clone_from(n);
                         }
                 if inner.name() == "options" {
                     options = inner.as_block().map(|b| b.len()).unwrap_or(0);

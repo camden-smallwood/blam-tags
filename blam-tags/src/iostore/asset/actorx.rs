@@ -286,6 +286,15 @@ struct VertexStreams<'a, V> {
     indices: &'a [u32],
 }
 
+// By hand: a derive would ask `V: Copy`, and the streams only borrow `V`.
+impl<V> Clone for VertexStreams<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V> Copy for VertexStreams<'_, V> {}
+
 /// Write an ActorX file. A skeletal mesh brings its bones and influences;
 /// without one the skeleton and weights chunks are empty.
 fn write_common<W: Write, V: Wedge>(

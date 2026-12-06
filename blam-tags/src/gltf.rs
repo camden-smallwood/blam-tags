@@ -542,7 +542,7 @@ const IDENTITY: Mat4 = Matrix4::IDENTITY;
 /// A matrix from glTF's 16 column-major floats.
 fn from_column_major(a: &[f32; 16]) -> Mat4 {
     let mut m = IDENTITY;
-    for (c, column) in a.chunks_exact(4).enumerate() {
+    for (c, column) in a.as_chunks::<4>().0.iter().enumerate() {
         for (r, value) in column.iter().enumerate() {
             m.m[r][c] = *value;
         }
