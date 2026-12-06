@@ -19,6 +19,10 @@
 //!   structure BSP with materials resolved through the kit's shader
 //!   collections, as tool resolves them.
 //!
+//! Built tags are hashed with their `blay` layout guids zeroed: every build
+//! gets a fresh one, as tool's do, so it is the one part that differs from run
+//! to run by design.
+//!
 //! A stage that refuses records `-` as its digest and the error as its counts,
 //! so a refusal that changes is a difference too. `BLAM_DIGEST_LIMIT` caps the
 //! tags per group (unset: all).
@@ -104,8 +108,27 @@ fn jms_bytes(jms: &JmsFile) -> Result<(Vec<u8>, String), String> {
     ))
 }
 
+/// A built tag's bytes, with every `blay` layout guid zeroed.
+///
+/// Each layout a tag is built with gets a fresh guid (`new_layout_guid` in
+/// schema.rs: clock, process id and a counter), as tool's do, so two builds of
+/// the same source differ in those 16 bytes and nowhere else. The guid sits
+/// right after the `blay` chunk header (signature, version 2, size) and the
+/// 4-byte root data size.
 fn tag_bytes(tag: &TagFile) -> Result<Vec<u8>, String> {
-    tag.write_to_bytes().map_err(|e| format!("tag write: {e}"))
+    let mut bytes = tag.write_to_bytes().map_err(|e| format!("tag write: {e}"))?;
+    let signatures = [*b"blay", *b"yalb"];
+    let mut at = 0usize;
+    while at + 32 <= bytes.len() {
+        let is_blay = signatures.iter().any(|s| bytes[at..at + 4] == s[..]) && bytes[at + 4..at + 8] == 2u32.to_le_bytes();
+        if is_blay {
+            bytes[at + 16..at + 32].fill(0);
+            at += 32;
+        } else {
+            at += 1;
+        }
+    }
+    Ok(bytes)
 }
 
 /// The tag's path under `tags`, with `\` as tags name themselves.
@@ -291,7 +314,7 @@ fn diff(before: &Path, after: &Path) {
         match b.get(key) {
             Some(new) if new == old => same += 1,
             Some(new) => {
-                *differ.entry(key.1.clone()).or_default() += 1;
+                *differ.entry(key.1.split(':').next().unwrap_or_default().to_owned()).or_default() += 1;
                 println!("DIFF\t{}\t{}\n  before {} {}\n  after  {} {}", key.0, key.1, old.0, old.1, new.0, new.1);
             }
             None => {
