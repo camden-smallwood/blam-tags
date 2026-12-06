@@ -489,6 +489,11 @@ struct ConversionContext<'a> {
     /// all, which is what it used to do and what made every animation graph
     /// unconvertible.
     resources_left_behind: Vec<String>,
+    /// Source reference field paths a reshape folded into another field naming
+    /// the same tag, so the target names that tag once for both: a Halo 3
+    /// weapon's 2nd melee hit repeating the 1st, which Reach's melee block
+    /// keeps once. The reference check leaves them out of its count.
+    references_merged: Vec<String>,
     /// Memo of `(shape key, source struct index, target struct index) ->
     /// wire-identical`.
     ///

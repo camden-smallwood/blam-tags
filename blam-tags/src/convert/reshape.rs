@@ -52,10 +52,17 @@ pub(super) fn reference_by_key(structure: TagStruct<'_>, key: &str) -> Option<(u
         .filter(|(_, path)| !path.is_empty() && !path.eq_ignore_ascii_case("none"))
 }
 
-pub(super) fn push_unique_reference_pair(pairs: &mut Vec<ReferencePair>, pair: ReferencePair) {
-    if (pair.0.is_some() || pair.1.is_some()) && !pairs.contains(&pair) {
-        pairs.push(pair);
+/// Push `pair` unless it is empty or already there. Returns whether it was
+/// already there: a repeat the block keeps once, in the earlier entry.
+pub(super) fn push_unique_reference_pair(pairs: &mut Vec<ReferencePair>, pair: ReferencePair) -> bool {
+    if pair.0.is_none() && pair.1.is_none() {
+        return false;
     }
+    if pairs.contains(&pair) {
+        return true;
+    }
+    pairs.push(pair);
+    false
 }
 
 pub(super) fn set_mapped_reference(
@@ -128,20 +135,37 @@ pub(super) fn convert_legacy_melee_to_block(
         return HashSet::new();
     };
     let mut pairs = Vec::new();
-    push_unique_reference_pair(
-        &mut pairs,
+    // The block holds each damage/response pair once, so a hit repeating an
+    // earlier pair lands in that pair's entry, and the target names its tags
+    // once for both fields. The reference check is told which source fields
+    // those are, at the paths its own walk builds, so it does not count the
+    // fold as a loss.
+    let mut merge = |pair: ReferencePair, damage_path: String, response_path: String| {
+        let (damage, response) = (pair.0.is_some(), pair.1.is_some());
+        if push_unique_reference_pair(&mut pairs, pair) {
+            context.references_merged.extend(
+                [(damage, damage_path), (response, response_path)]
+                    .into_iter()
+                    .filter_map(|(named, path)| named.then_some(path)),
+            );
+        }
+    };
+    merge(
         (
             reference_by_key(source, "player melee damage"),
             reference_by_key(source, "player melee response"),
         ),
+        "player melee damage".to_owned(),
+        "player melee response".to_owned(),
     );
     for prefix in ["1st hit", "2nd hit", "3rd hit"] {
-        push_unique_reference_pair(
-            &mut pairs,
+        merge(
             (
                 reference_by_key(source_melee, &format!("{prefix} melee damage")),
                 reference_by_key(source_melee, &format!("{prefix} melee response")),
             ),
+            format!("melee damage parameters/{prefix} melee damage"),
+            format!("melee damage parameters/{prefix} melee response"),
         );
     }
     let unique_pair_count = pairs.len();

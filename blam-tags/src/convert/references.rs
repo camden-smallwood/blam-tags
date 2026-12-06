@@ -73,6 +73,7 @@ pub(super) fn validate_reference_fidelity(
     target: ReferenceSide<'_>,
     group_name: &str,
     mapping_catalog: &ConversionMappingCatalog,
+    merged: &[String],
     report: &mut TagConversionReport,
 ) -> Result<(), String> {
     let ReferenceSide { tag: source, game: source_game, groups: source_groups } = source;
@@ -84,6 +85,11 @@ pub(super) fn validate_reference_fidelity(
     let mut expected = Vec::<(u32, String, String)>::new();
     let mut seen = HashSet::<(u32, String, String)>::new();
     for reference in source_values {
+        // Folded by a reshape into another field naming the same tag, which
+        // is counted in its place; see `ConversionContext::references_merged`.
+        if merged.contains(&reference.field_path) {
+            continue;
+        }
         if let Some(reason) = mapping_catalog.reference_drop_reason(
             group_name,
             source_game,

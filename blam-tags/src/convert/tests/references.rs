@@ -218,6 +218,7 @@ fn reference_fidelity_rejects_missing_non_empty_reference() {
         ReferenceSide { tag: &target, game: "haloreach_mcc", groups: &target_groups },
         "weapon",
         catalog,
+        &[],
         &mut report,
     )
     .unwrap_err();
@@ -257,22 +258,32 @@ fn reference_fidelity_counts_a_tag_named_at_two_fields() {
     let mut source = TagFile::new(definitions.join("halo3_mcc/weapon.json")).unwrap();
     seed(&mut source, 2);
     let catalog = ConversionMappingCatalog::load().unwrap();
-    let check = |target: &TagFile| {
+    let check_merged = |target: &TagFile, merged: &[String]| {
         let mut report = TagConversionReport::default();
         validate_reference_fidelity(
             ReferenceSide { tag: &source, game: "halo3_mcc", groups: &source_groups },
             ReferenceSide { tag: target, game: "haloreach_mcc", groups: &target_groups },
             "weapon",
             catalog,
+            merged,
             &mut report,
         )
     };
+    let check = |target: &TagFile| check_merged(target, &[]);
 
     let mut one = TagFile::new(definitions.join("haloreach_mcc/weapon.json")).unwrap();
     seed(&mut one, 1);
     let error = check(&one).expect_err("one of two references was lost");
     assert!(error.contains("objects\\test\\shared"), "{error}");
     assert!(error.contains("1 of these 2 did not arrive"), "{error}");
+    // A reshape that folded the second field into the first says so, and the
+    // one arrival then covers both; naming some other field covers nothing.
+    let mut paths = Vec::new();
+    collect_reference_values(source.root(), "", &mut paths);
+    let second = paths[1].field_path.clone();
+    check_merged(&one, &[second]).expect("the second field was folded into the first");
+    check_merged(&one, &["melee damage parameters/2nd hit melee damage".to_owned()])
+        .expect_err("a fold elsewhere does not explain this loss");
 
     let mut both = TagFile::new(definitions.join("haloreach_mcc/weapon.json")).unwrap();
     seed(&mut both, 2);

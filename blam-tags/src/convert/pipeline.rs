@@ -93,6 +93,7 @@ pub(super) const PASSES: &[Pass] = &[
                 ReferenceSide { tag: cx.target, game: context.target_game.as_str(), groups: context.target_groups },
                 context.group_name,
                 context.mapping_catalog,
+                &context.references_merged,
                 &mut context.report,
             )
         },

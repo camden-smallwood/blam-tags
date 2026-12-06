@@ -111,6 +111,7 @@ fn with_bare_context_and_catalog(
         match_plans: HashMap::new(),
         payloads_left_behind: Vec::new(),
         resources_left_behind: Vec::new(),
+        references_merged: Vec::new(),
         trace_field: None,
     };
     body(&mut context);
