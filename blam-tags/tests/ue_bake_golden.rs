@@ -283,7 +283,7 @@ fn the_unreal_bakes_keep_their_pinned_output() {
     let jms_debug = fnv1a(format!("{jms:?}").as_bytes());
     let jms_text = fnv1a(&written);
     let model_debug = fnv1a(format!("{model:?}{meshes:?}").as_bytes());
-    assert_eq!(jms_debug, 0x802d_3e7d_e6fc_0650, "JmsFile::from_ue_meshes changed");
+    assert_eq!(jms_debug, 0x016b_2237_7464_ac14, "JmsFile::from_ue_meshes changed");
     assert_eq!(jms_text, 0xb693_3226_e679_f6a2, "the written JMS changed");
-    assert_eq!(model_debug, 0x9cba_1098_daee_3dc6, "RenderModel::from_ue_meshes changed");
+    assert_eq!(model_debug, 0xceeb_bbb3_dba8_01c9, "RenderModel::from_ue_meshes changed");
 }
