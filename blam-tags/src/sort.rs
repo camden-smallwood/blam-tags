@@ -93,6 +93,25 @@ pub(crate) fn qsort_elements<T>(elements: &mut [T], mut greater: impl FnMut(&T, 
     }
 }
 
+/// [`qsort_elements`] on a key: the same order, ties included, as
+/// `qsort_elements(elements, |a, b| greater(&key(a), &key(b)))`.
+///
+/// The sort runs over small `(key, index)` pairs and each element is moved
+/// once at the end. Every comparison and swap the algorithm makes depends
+/// only on the keys, so the pairs go through exactly the permutation the
+/// elements would have; but a large element is no longer swapped at each
+/// step, nor its key fetched through it on each comparison.
+pub(crate) fn qsort_elements_by_key<T: Copy, K: Copy>(
+    elements: &mut [T],
+    key: impl Fn(&T) -> K,
+    mut greater: impl FnMut(&K, &K) -> bool,
+) {
+    let mut keyed: Vec<(K, usize)> = elements.iter().enumerate().map(|(i, e)| (key(e), i)).collect();
+    qsort_elements(&mut keyed, |a, b| greater(&a.0, &b.0));
+    let sorted: Vec<T> = keyed.iter().map(|&(_, i)| elements[i]).collect();
+    elements.copy_from_slice(&sorted);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +132,29 @@ mod tests {
             want.sort_unstable();
             qsort_elements(&mut v, |a, b| a > b);
             assert_eq!(v, want, "n = {n}");
+        }
+    }
+
+    /// The keyed sort puts every element, ties included, where the plain
+    /// sort on the same comparison does, at every size either side of the
+    /// short-sort cut-off.
+    #[test]
+    fn the_keyed_sort_leaves_ties_where_the_plain_sort_does() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for n in [0usize, 1, 2, 8, 9, 31, 500] {
+            let v: Vec<(u32, usize)> = (0..n)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    ((seed % 5) as u32, i)
+                })
+                .collect();
+            let mut plain = v.clone();
+            qsort_elements(&mut plain, |a, b| a.0 > b.0);
+            let mut keyed = v.clone();
+            qsort_elements_by_key(&mut keyed, |e| e.0, |a, b| a > b);
+            assert_eq!(keyed, plain, "n = {n}");
         }
     }
 
