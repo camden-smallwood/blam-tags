@@ -2921,6 +2921,13 @@ fn write_bsp(el: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
     write_bsp_fields(&mut st, bsp)
 }
 
+/// The name a collision surface's plane field has in this schema: `plane`
+/// in Halo 2 and Halo 3, `plane index` from Halo 2 Anniversary, Reach and
+/// Halo 4 on. The same signed word, its top bit the flip.
+pub(crate) fn surface_plane_field(surface: &crate::TagStruct<'_>) -> &'static str {
+    if surface.field("plane").is_some() { "plane" } else { "plane index" }
+}
+
 /// Every structural field is written with [`set_required`]: a field the
 /// schema lacks (Halo 2's bsp3d node is an opaque `skip` with no `node data
 /// designator`) or will not take used to leave the element zero, which reads
@@ -2984,7 +2991,8 @@ fn write_bsp_fields(st: &mut crate::TagStructMut<'_>, bsp: &Bsp) -> R<()> {
             let mut e = b.element_mut(i).expect("just added");
             let plane =
                 if s.flipped { flag_ref(s.plane as usize) } else { s.plane as i32 };
-            set_required(&mut e, "plane", TagFieldData::ShortInteger(pack_s15(plane)))?;
+            let plane_field = surface_plane_field(&e.as_ref());
+            set_required(&mut e, plane_field, TagFieldData::ShortInteger(pack_s15(plane)))?;
             set_required(&mut e, "first edge", TagFieldData::ShortInteger(s.first_edge as i16))?;
             set_required(&mut e, "material", TagFieldData::ShortInteger(s.material))?;
             let flags = bsp.surface_flags.get(si).copied().unwrap_or(0);

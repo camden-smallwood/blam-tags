@@ -728,7 +728,8 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
         // nearly collinear it is not: it reported 54 of `anchor_point`'s
         // rings sitting up to 4.4 mm off their own plane, when the
         // builder had them within 6 microns.
-        let plane = unpack_s15(sf.read_int_any("plane").unwrap_or(0) as i16);
+        let plane_field = crate::collision_import::surface_plane_field(&sf);
+        let plane = unpack_s15(sf.read_int_any(plane_field).unwrap_or(0) as i16);
         facing.push(if plane == NONE { (u32::MAX, false) } else { (ref_index(plane) as u32, plane < 0) });
         // At the field's own width, as the edge links are: a structure
         // BSP has more than 32,767 edges (read signed, this walk stopped
