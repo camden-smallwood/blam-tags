@@ -425,9 +425,8 @@ pub fn interleaved_level_offset(
     level: u32,
     has_high_res: bool,
 ) -> Option<u32> {
-    let this = pair[current & 1];
-    let other = pair[(current & 1) ^ 1];
     let [first, second] = pair;
+    let (this, other) = if current & 1 == 0 { (first, second) } else { (second, first) };
     let high_res_in_secondary = this.high_res_in_secondary;
     let tile = u64::from(this.block_width * this.block_width * 32 * 32 * this.bits_per_pixel) >> 3;
     let array_stride = u64::from(this.array_stride());
@@ -571,7 +570,8 @@ pub fn interleaved_level_data(
     level: u32,
     array_index: u32,
 ) -> Result<Vec<u8>, super::BitmapError> {
-    let def = pair[current & 1];
+    let [first, second] = pair;
+    let def = if current & 1 == 0 { first } else { second };
     level_data_from(def, primary, secondary, level, array_index, &|use_secondary| {
         // As TagTool's `GetXboxBitmapLevelData`: the base level read from
         // the secondary buffer takes no high-res skip.
