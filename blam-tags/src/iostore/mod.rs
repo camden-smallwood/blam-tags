@@ -53,6 +53,7 @@ use crate::io::slice;
 
 use container::oodle::{OodleCodec, OodleError};
 use container::toc::{Toc, TocBlock};
+pub use container::toc::{toc_chunk_ids, toc_entry_count};
 
 /// Lowest IoStore version we parse (`ReplaceIoChunkHashWithIoHash`).
 const MIN_VERSION: u8 = container::toc::MIN_TOC_VERSION;
