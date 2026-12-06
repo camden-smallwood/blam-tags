@@ -87,7 +87,7 @@ class GameId:
     CampaignEvolved: ClassVar[GameId]
     """Halo: Campaign Evolved (`haloce_evolved`): Reach-format tags, little endian, stored in Unreal IoStore containers. Not Halo CE in MCC."""
     Halo5: ClassVar[GameId]
-    """Halo 5: Guardians (`halo5_guardians`, its definitions folder and `_meta.json` game): extracted native `ucsh` tags, read and patched in place (see `blam_tags::halo5`), never created. It has no editing kit, no MCC tools and no installed game to mount, so it is not in `GameId::ALL`."""
+    """Halo 5: Guardians (`halo5_guardians`, its definitions folder and `_meta.json` game): extracted native `ucsh` tags, read and patched in place (see the `halo5` module, built with the `halo5` feature), never created. It has no editing kit, no MCC tools and no installed game to mount, so it is not in `GameId::ALL`."""
     def __int__(self) -> int: ...
     @staticmethod
     def from_id(id: str) -> GameId | None:

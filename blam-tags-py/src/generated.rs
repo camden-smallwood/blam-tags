@@ -238,9 +238,9 @@ pub enum PyGameId {
     CampaignEvolved,
     /// Halo 5: Guardians (`halo5_guardians`, its definitions folder and
     /// `_meta.json` game): extracted native `ucsh` tags, read and patched in
-    /// place (see `blam_tags::halo5`), never created. It has no editing kit, no
-    /// MCC tools and no installed game to mount, so it is not in
-    /// `GameId::ALL`.
+    /// place (see the `halo5` module, built with the `halo5` feature), never
+    /// created. It has no editing kit, no MCC tools and no installed game
+    /// to mount, so it is not in `GameId::ALL`.
     Halo5,
 }
 
