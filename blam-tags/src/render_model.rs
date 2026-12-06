@@ -1843,7 +1843,7 @@ fn read_gbxmodel_nodes(root: &TagStruct<'_>) -> Vec<Node> {
             first_child_node: n.read_block_index("first child node index"),
             next_sibling_node: n.read_block_index("next sibling node index"),
             default_translation: t,
-            default_rotation: RealQuaternion { i: -r.i, j: -r.j, k: -r.k, w: r.w },
+            default_rotation: r.conjugate(),
             inverse_forward: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
             inverse_left: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
             inverse_up: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },

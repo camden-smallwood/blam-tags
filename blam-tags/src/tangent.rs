@@ -57,19 +57,6 @@ pub struct TangentBasis {
     pub bitangent: RealVector3d,
 }
 
-fn sub(a: RealPoint3d, b: RealPoint3d) -> [f32; 3] {
-    [a.x - b.x, a.y - b.y, a.z - b.z]
-}
-
-fn norm(v: [f32; 3]) -> RealVector3d {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if l > 1e-20 {
-        RealVector3d { i: v[0] / l, j: v[1] / l, k: v[2] / l }
-    } else {
-        RealVector3d { i: 0.0, j: 0.0, k: 0.0 }
-    }
-}
-
 /// Accumulate a tangent basis per vertex over a triangle list.
 ///
 /// `positions`, `normals` and `texcoords` are parallel per-vertex arrays;
@@ -81,16 +68,16 @@ pub fn build(
     triangles: &[[u32; 3]],
 ) -> Vec<TangentBasis> {
     let n = positions.len();
-    let mut acc_t = vec![[0.0f32; 3]; n];
-    let mut acc_b = vec![[0.0f32; 3]; n];
+    let mut acc_t = vec![RealVector3d::ZERO; n];
+    let mut acc_b = vec![RealVector3d::ZERO; n];
 
     for tri in triangles {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         if i0 >= n || i1 >= n || i2 >= n {
             continue;
         }
-        let e1 = sub(positions[i1], positions[i0]);
-        let e2 = sub(positions[i2], positions[i0]);
+        let e1 = positions[i1] - positions[i0];
+        let e2 = positions[i2] - positions[i0];
         let (u0, u1, u2) = (texcoords[i0], texcoords[i1], texcoords[i2]);
         let duv1 = [u1.x - u0.x, u1.y - u0.y];
         let duv2 = [u2.x - u0.x, u2.y - u0.y];
@@ -110,24 +97,14 @@ pub fn build(
         let r = 1.0 / det;
 
         // dP/du and dP/dv.
-        let t = [
-            (duv2[1] * e1[0] - duv1[1] * e2[0]) * r,
-            (duv2[1] * e1[1] - duv1[1] * e2[1]) * r,
-            (duv2[1] * e1[2] - duv1[1] * e2[2]) * r,
-        ];
-        let b = [
-            (duv1[0] * e2[0] - duv2[0] * e1[0]) * r,
-            (duv1[0] * e2[1] - duv2[0] * e1[1]) * r,
-            (duv1[0] * e2[2] - duv2[0] * e1[2]) * r,
-        ];
+        let t = (e1 * duv2[1] - e2 * duv1[1]) * r;
+        let b = (e2 * duv1[0] - e1 * duv2[0]) * r;
 
         // No area or angle term, but `t` and `b` are not normalised either:
         // each triangle contributes its own `dP/du`, `dP/dv` lengths.
         for &i in &[i0, i1, i2] {
-            for k in 0..3 {
-                acc_t[i][k] += t[k];
-                acc_b[i][k] += b[k];
-            }
+            acc_t[i] = acc_t[i] + t;
+            acc_b[i] = acc_b[i] + b;
         }
     }
 
@@ -139,7 +116,7 @@ pub fn build(
             let nrm = normals
                 .get(i)
                 .copied()
-                .filter(|n| n.i * n.i + n.j * n.j + n.k * n.k > 1e-24)
+                .filter(|n| n.length_squared() > 1e-24)
                 .unwrap_or(RealVector3d { i: 0.0, j: 0.0, k: 1.0 });
             orthonormalise(nrm, acc_t[i], acc_b[i])
         })
@@ -149,11 +126,9 @@ pub fn build(
 /// Gram-Schmidt the accumulated tangent against the normal, then rebuild
 /// the bitangent as `cross(n, t)`, negated when the accumulated bitangent
 /// disagrees with it (a mirrored UV mapping).
-fn orthonormalise(n: RealVector3d, t: [f32; 3], b: [f32; 3]) -> TangentBasis {
-    let dot = n.i * t[0] + n.j * t[1] + n.k * t[2];
-    let proj = [t[0] - n.i * dot, t[1] - n.j * dot, t[2] - n.k * dot];
-    let tangent = norm(proj);
-    if tangent.i == 0.0 && tangent.j == 0.0 && tangent.k == 0.0 {
+fn orthonormalise(n: RealVector3d, t: RealVector3d, b: RealVector3d) -> TangentBasis {
+    let tangent = (t - n * n.dot(t)).normalized();
+    if tangent == RealVector3d::ZERO {
         // A vertex no triangle contributed to, or a fully degenerate
         // one. Fall back to any basis perpendicular to the normal rather
         // than emitting zeros, which would make the shader divide by it.
@@ -162,33 +137,16 @@ fn orthonormalise(n: RealVector3d, t: [f32; 3], b: [f32; 3]) -> TangentBasis {
         } else {
             RealVector3d { i: 0.0, j: 1.0, k: 0.0 }
         };
-        let t = norm([
-            axis.j * n.k - axis.k * n.j,
-            axis.k * n.i - axis.i * n.k,
-            axis.i * n.j - axis.j * n.i,
-        ]);
-        let bt = norm([
-            n.j * t.k - n.k * t.j,
-            n.k * t.i - n.i * t.k,
-            n.i * t.j - n.j * t.i,
-        ]);
+        let t = axis.cross(n).normalized();
+        let bt = n.cross(t).normalized();
         return TangentBasis { tangent: t, bitangent: bt };
     }
 
     // The bitangent that is consistent with the surface, then handedness:
     // if the accumulated dP/dv disagrees with cross(n, t), the basis is
     // mirrored and the bitangent is negated.
-    let cross_nt = RealVector3d {
-        i: n.j * tangent.k - n.k * tangent.j,
-        j: n.k * tangent.i - n.i * tangent.k,
-        k: n.i * tangent.j - n.j * tangent.i,
-    };
-    let handed = cross_nt.i * b[0] + cross_nt.j * b[1] + cross_nt.k * b[2];
-    let bitangent = if handed < 0.0 {
-        RealVector3d { i: -cross_nt.i, j: -cross_nt.j, k: -cross_nt.k }
-    } else {
-        cross_nt
-    };
+    let cross_nt = n.cross(tangent);
+    let bitangent = if cross_nt.dot(b) < 0.0 { -cross_nt } else { cross_nt };
     TangentBasis { tangent, bitangent }
 }
 

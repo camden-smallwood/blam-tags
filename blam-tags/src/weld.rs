@@ -435,7 +435,7 @@ fn same_vertex(a: &WeldVertex, b: &WeldVertex, tol: &WeldTolerances, cos_limit: 
     if cos_limit <= -1.0 {
         return true;
     }
-    let d = a.normal.i * b.normal.i + a.normal.j * b.normal.j + a.normal.k * b.normal.k;
+    let d = a.normal.dot(b.normal);
     d.clamp(-1.0, 1.0) > cos_limit
 }
 
@@ -1182,10 +1182,9 @@ impl Geometry {
         // gets the angle it meant.
         let normalised = |v: &WeldVertex| -> WeldVertex {
             let mut v = v.clone();
-            let n = v.normal;
-            let l = (n.i * n.i + n.j * n.j + n.k * n.k).sqrt();
+            let l = v.normal.length();
             if l > 0.0 && (l - 1.0).abs() > 1e-6 {
-                v.normal = RealVector3d { i: n.i / l, j: n.j / l, k: n.k / l };
+                v.normal = v.normal.normalized();
             }
             v
         };
