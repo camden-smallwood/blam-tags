@@ -992,6 +992,9 @@ mod tests {
         let t = RealPoint3d { x: 3.0, y: 1.0, z: -4.0 };
         let q = (RealQuaternion { i: 0.2, j: -0.4, k: 0.1, w: 0.8 }).normalized();
         let m = Matrix4::from_loc_rot_scale(t, q, 1.0);
+        // `from_loc_rot_scale` normalizes its quaternion, which can move an
+        // already-unit one by an ulp; compare against that one.
+        let q = q.normalized();
         let c = q.to_basis_columns();
         for (col, column) in c.iter().enumerate() {
             for (row, value) in column.iter().enumerate() {
