@@ -258,7 +258,7 @@ impl<'a> Reader<'a> {
 
     fn f32(&mut self, section: &'static str, wanted: &'static str) -> Result<f32, JmsParseError> {
         let t = self.next(section, wanted)?;
-        t.text.trim().parse::<f32>().map_err(|_| JmsParseError::NotANumber {
+        exporter_real(t.text.trim()).ok_or_else(|| JmsParseError::NotANumber {
             section,
             wanted,
             token: t.text.to_owned(),
@@ -370,6 +370,22 @@ impl<'a> Reader<'a> {
         }
         Ok(())
     }
+}
+
+/// A real as tool reads it from an exporter's text. Tool reads each token
+/// with `atof` (H3 MCC tool.exe `sub_1400BF6A0`, the JMS reader's real), so
+/// MSVC's own spelling of a NaN or infinity, `-1.#IND000000` or
+/// `-1.#QNAN00000` as a 3ds Max exporter printed it, reads as its numeric
+/// prefix (`-1.0`). Any other token that is not a number is still refused:
+/// `atof` would read it as 0, which no exporter means.
+pub(crate) fn exporter_real(token: &str) -> Option<f32> {
+    if let Ok(value) = token.parse::<f32>() {
+        return Some(value);
+    }
+    let (number, special) = token.split_once('#')?;
+    let special = special.to_ascii_uppercase();
+    ["IND", "QNAN", "SNAN", "INF"].iter().any(|s| special.starts_with(s)).then_some(())?;
+    number.parse::<f32>().ok()
 }
 
 impl JmsFile {
@@ -673,6 +689,19 @@ mod tests {
             let _ = write!(s, ";### {section} ###\n0\n;\t<comment is ignored>\n\n");
         }
         s
+    }
+
+    /// MSVC's NaN and infinity spellings read as tool's `atof` reads them,
+    /// their numeric prefix; any other non-number is refused.
+    #[test]
+    fn msvc_special_reals_read_as_their_numeric_prefix() {
+        assert_eq!(exporter_real("-1.#IND000000"), Some(-1.0));
+        assert_eq!(exporter_real("-1.#QNAN00000"), Some(-1.0));
+        assert_eq!(exporter_real("1.#INF00"), Some(1.0));
+        assert_eq!(exporter_real("0.5"), Some(0.5));
+        assert_eq!(exporter_real("abc"), None);
+        assert_eq!(exporter_real("1.#XYZ"), None);
+        assert_eq!(exporter_real("#IND"), None);
     }
 
     #[test]
