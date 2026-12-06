@@ -420,10 +420,18 @@ pub struct Emitter<'a> {
 
 impl<'a> Emitter<'a> {
     /// Build a registry of every type the policy selects for generation.
-    pub fn new(krate: &'a Crate, policy: &'a Policy) -> Self {
-        let mut registry = HashMap::new();
+    ///
+    /// The registry and the policy's `[types.X]` rules are keyed by the bare
+    /// type name, so two types of one name would collide: the later one would
+    /// replace the earlier in the registry, and one rule would apply to both.
+    /// Either is refused here, naming both types, rather than resolved by
+    /// iteration order.
+    pub fn new(krate: &'a Crate, policy: &'a Policy) -> Result<Self, String> {
+        let mut registry: HashMap<String, Target> = HashMap::new();
         let mut aliases = HashMap::new();
         let mut skipped = Vec::new();
+        // Each `[types.X]` rule's name → the first public type it matched.
+        let mut ruled: HashMap<&str, String> = HashMap::new();
 
         for id in krate.ids_of_kind("struct").chain(krate.ids_of_kind("enum")) {
             let Some(item) = krate.item(id) else { continue };
@@ -432,6 +440,14 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let module = krate.top_module(id).unwrap_or("?").to_string();
+            if policy.rule(name).is_some() {
+                let here = qualified_path(krate, &policy.options.krate, id);
+                if let Some(first) = ruled.insert(name, here.clone())
+                    && first != here
+                {
+                    return Err(bare_name_collision(&format!("the `[types.{name}]` rule"), &first, &here));
+                }
+            }
 
             match policy.strategy_for(&module, name) {
                 Strategy::Skip => {
@@ -483,6 +499,9 @@ impl<'a> Emitter<'a> {
                 let py_name = rule
                     .and_then(|r| r.python_name.clone())
                     .unwrap_or_else(|| name.to_string());
+                if let Some(other) = registry.get(name) {
+                    return Err(bare_name_collision("the generated-type registry", &other.rust_path, &rust_path));
+                }
                 registry.insert(
                     name.to_string(),
                     Target {
@@ -507,7 +526,19 @@ impl<'a> Emitter<'a> {
                         .zip(mono.args.iter().cloned())
                         .collect();
                     for alias in &mono.aliases {
-                        aliases.insert(alias.clone(), mono.name.clone());
+                        if let Some(other) = aliases.insert(alias.clone(), mono.name.clone()) {
+                            return Err(format!(
+                                "the alias `{alias}` is declared for both `{other}` and `{}`",
+                                mono.name
+                            ));
+                        }
+                    }
+                    if let Some(other) = registry.get(&mono.name) {
+                        return Err(bare_name_collision(
+                            "the generated-type registry",
+                            &other.rust_path,
+                            &format!("{rust_path} as {}", mono.name),
+                        ));
                     }
                     registry.insert(
                         // Keyed by Python name so each instantiation is
@@ -557,14 +588,14 @@ impl<'a> Emitter<'a> {
             })
             .collect();
 
-        Self {
+        Ok(Self {
             krate,
             policy,
             registry,
             aliases,
             skipped,
             wrapper_flags,
-        }
+        })
     }
 
     /// How a field of this type must be read out of `&self`.
@@ -2088,6 +2119,15 @@ fn call_body(inner_call: String, exception: Option<&str>, clone_out: bool, mappe
 
 /// The crate-qualified Rust path of the item `id`, with the rustdoc crate
 /// name replaced by `krate_name` (the name the bindings import it as).
+/// The error for two types that share the bare name `where_` is keyed by.
+fn bare_name_collision(where_: &str, first: &str, second: &str) -> String {
+    format!(
+        "`{first}` and `{second}` share a bare name, and {where_} is keyed by bare name, \
+         so one would silently stand for the other; rename one, or key the \
+         registry and the rules by module path"
+    )
+}
+
 fn qualified_path(krate: &Crate, krate_name: &str, id: &str) -> String {
     krate
         .paths
@@ -2236,6 +2276,67 @@ fn struct_has_stripped_fields(item: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A crate holding one public fieldless struct per `(id, module, name)`.
+    fn synthetic_crate(types: &[(&str, &str, &str)]) -> Crate {
+        let mut index = HashMap::new();
+        let mut paths = HashMap::new();
+        for &(id, module, name) in types {
+            index.insert(
+                id.to_owned(),
+                serde_json::json!({
+                    "name": name,
+                    "visibility": "public",
+                    "docs": "",
+                    "inner": { "struct": { "kind": "unit", "generics": { "params": [] }, "impls": [] } },
+                }),
+            );
+            paths.insert(
+                id.to_owned(),
+                serde_json::json!({ "path": ["blam_tags", module, name], "kind": "struct", "crate_id": 0 }),
+            );
+        }
+        Crate { index, paths, root: "0".to_owned() }
+    }
+
+    fn policy(text: &str) -> Policy {
+        toml::from_str(text).expect("a valid policy")
+    }
+
+    const OPTIONS: &str = "[options]\nkrate = \"blam_tags\"\npython_module = \"blam_tags\"\n";
+
+    /// Two auto modules each holding a `Material` both reached the registry
+    /// under the one key, and whichever came last in hash-map order won.
+    #[test]
+    fn two_generated_types_of_one_name_are_refused() {
+        let krate = synthetic_crate(&[("1", "render", "Material"), ("2", "shader", "Material")]);
+        let rules = policy(&format!(
+            "{OPTIONS}[module.render]\nstrategy = \"auto\"\n[module.shader]\nstrategy = \"auto\"\n"
+        ));
+        let error = Emitter::new(&krate, &rules).err().expect("a collision");
+        assert!(error.contains("blam_tags::render::Material") && error.contains("blam_tags::shader::Material"), "{error}");
+    }
+
+    /// A `[types.X]` rule applied to every module's `X`; one that would
+    /// match two types is refused even when neither is generated.
+    #[test]
+    fn a_type_rule_matching_two_types_is_refused() {
+        let krate = synthetic_crate(&[("1", "render", "Region"), ("2", "model", "Region")]);
+        let rules = policy(&format!(
+            "{OPTIONS}[types.Region]\nstrategy = \"skip\"\nreason = \"r\"\n"
+        ));
+        let error = Emitter::new(&krate, &rules).err().expect("an ambiguous rule");
+        assert!(error.contains("[types.Region]"), "{error}");
+    }
+
+    /// The same name in two skipped modules with no rule is no collision:
+    /// neither reaches the registry and no rule names them.
+    #[test]
+    fn one_name_in_skipped_modules_is_allowed() {
+        let krate = synthetic_crate(&[("1", "render", "Region"), ("2", "model", "Region"), ("3", "math", "Point")]);
+        let rules = policy(&format!("{OPTIONS}[module.math]\nstrategy = \"auto\"\n"));
+        assert!(Emitter::new(&krate, &rules).is_ok());
+    }
 
     fn bytes(len: Option<usize>) -> Mapped {
         Mapped::Seq(Box::new(Mapped::Prim("u8".to_owned())), len)

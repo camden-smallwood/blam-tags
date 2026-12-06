@@ -104,7 +104,7 @@ fn run() -> Result<(), String> {
         ));
     }
 
-    let mut emitter = emit::Emitter::new(&krate, &policy);
+    let mut emitter = emit::Emitter::new(&krate, &policy)?;
     let (rs, mut pyi, coverage) = emitter.run();
 
     let out = root.join("blam-tags-py");
