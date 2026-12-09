@@ -1,0 +1,14 @@
+[package]
+name = "blam-tags-defgen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Offline: names the merged definitions after Bungie's own declarations (Ares
+# for Halo 3, reach-tool_faux for Reach) and writes
+# blam-tags-definitions/names.json. Needs those sources on disk, which a build
+# of blam-tags-definitions doesn't.
+
+[dependencies]
+blam-tags-model = { path = "../blam-tags-model" }
+serde_json = { version = "1", features = ["preserve_order"] }

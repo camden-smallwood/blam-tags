@@ -1,0 +1,10 @@
+[package]
+name = "blam-sim"
+version = "0.1.0"
+edition = "2024"
+description = "Deterministic simulation of Halo objects for every MCC game, organized after the games' own source (Ares)."
+
+[dependencies]
+blam-tags = { path = "../blam-tags" }
+blam-tags-definitions = { path = "../blam-tags-definitions" }
+serde_json = "1"

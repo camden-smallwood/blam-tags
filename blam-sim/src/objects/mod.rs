@@ -1,0 +1,1 @@
+//! Object type definitions and their part chains, the object datum, functions, attachments and widgets (Ares `objects/`).
