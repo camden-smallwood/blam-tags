@@ -236,7 +236,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         for (field, g, names) in overrides.iter().filter(|(field, _, _)| field == label) {
             let _ = field;
             match bindings.iter_mut().find(|b| b.0 == *g) {
-                Some(b) => b.1 = names.clone(),
+                Some(b) => b.1.clone_from(names),
                 None => {
                     let (types, member) = bindings.first().map(|b| (b.2.clone(), b.3)).unwrap_or_default();
                     bindings.push((*g, names.clone(), types, member));

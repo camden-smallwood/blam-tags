@@ -49,7 +49,15 @@ pub struct SuperList {
     pub flags: bool,
 }
 
-fn find(parent: &mut Vec<usize>, x: usize) -> usize {
+/// How a candidate base ranks: games renumbered, then the longest list, then
+/// the newest game (lower is better).
+type BaseScore = (usize, std::cmp::Reverse<usize>, std::cmp::Reverse<Game>);
+
+/// A candidate base for a class of lists: its score, the member order it
+/// gives, and the merged options and members that order produces.
+type BaseCandidate = (BaseScore, Vec<usize>, Vec<SuperOption>, Vec<ListMember>);
+
+fn find(parent: &mut [usize], x: usize) -> usize {
     let mut r = x;
     while parent[r] != r {
         r = parent[r];
@@ -118,7 +126,7 @@ pub(super) fn build(merged: &mut Merged, schemas: &[GameSchema]) {
         // The base decides the variant order: try each member and keep the one
         // that leaves the fewest games renumbered (then the longest, then the
         // newest game).
-        let mut best: Option<((usize, std::cmp::Reverse<usize>, std::cmp::Reverse<Game>), Vec<usize>, Vec<SuperOption>, Vec<ListMember>)> = None;
+        let mut best: Option<BaseCandidate> = None;
         for &first in class_members {
             let mut members: Vec<usize> = std::iter::once(first).chain(class_members.iter().copied().filter(|&n| n != first)).collect();
             members[1..].sort_by_key(|&n| {
@@ -177,7 +185,7 @@ fn merge_members<'a>(
                 let v = match by_name.or(positional) {
                     Some(v) => v,
                     None => {
-                        options.push(SuperOption { key: key.clone(), name: o.base.clone(), games: GameMask::default() });
+                        options.push(SuperOption { key, name: o.base.clone(), games: GameMask::default() });
                         used.push(false);
                         options.len() - 1
                     }

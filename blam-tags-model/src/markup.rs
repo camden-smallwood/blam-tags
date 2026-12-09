@@ -68,14 +68,13 @@ pub fn parse(raw: &str) -> DisplayName {
     };
     out.help = help;
     let end = body.find(BASE_END).unwrap_or(body.len());
-    out.base = body[..end].trim().to_owned();
+    body[..end].trim().clone_into(&mut out.base);
     let mut rest = &body[end..];
-    if let Some(inner) = rest.strip_prefix('{') {
-        if let Some(close) = inner.find('}') {
+    if let Some(inner) = rest.strip_prefix('{')
+        && let Some(close) = inner.find('}') {
             out.old_names = inner[..close].split('|').map(old_name).collect();
             rest = &inner[close + 1..];
         }
-    }
     // Flags, alias, suffix and units, in any order.
     let mut units = String::new();
     let mut in_units = false;

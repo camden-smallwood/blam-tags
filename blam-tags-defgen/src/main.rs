@@ -75,13 +75,12 @@ fn names() -> Result<(), String> {
     for (s, key) in merged.structs.iter().zip(&keys) {
         let mut entry = serde_json::Map::new();
         for game in [Game::Halo3, Game::HaloReach] {
-            if let Some((_, id)) = s.members.iter().find(|(g, _)| *g == game) {
-                if let Some(c) = c_names.get(&(game, *id)) {
+            if let Some((_, id)) = s.members.iter().find(|(g, _)| *g == game)
+                && let Some(c) = c_names.get(&(game, *id)) {
                     entry.insert("c_name".into(), json!(c));
                     named_structs += 1;
                     break;
                 }
-            }
         }
         let mut fields = serde_json::Map::new();
         for f in &s.fields {

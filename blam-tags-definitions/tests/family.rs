@@ -49,7 +49,7 @@ fn object_family(dir: &str) -> BTreeSet<String> {
         for _ in 0..8 {
             match at {
                 Some(ref g) if g == "object" => {
-                    out.insert(name.clone());
+                    out.insert(name);
                     break;
                 }
                 Some(ref g) => at = parent(g),

@@ -159,24 +159,33 @@ impl std::hash::Hasher for FxHasher {
 
 type Fast<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
 
+/// A layout struct: (layout index, struct index).
+type LayoutStruct = (usize, u32);
+
+/// A field of a layout struct: field index and slot.
+type FieldSlot = (usize, u16);
+
+/// A report site's key: kind, site, detail.
+type SiteKey = (Kind, (usize, usize), String);
+
 /// A layout struct's fields by key (`name`, `name#n` for the n-th repeat):
 /// field index and slot.
 struct LayoutFields {
-    keys: HashMap<String, (usize, u16)>,
+    keys: HashMap<String, FieldSlot>,
     slots: Vec<String>,
 }
 
 /// The binding cache and the report sites: what is worked out once per layout.
 #[derive(Default)]
 struct Caches {
-    layouts: Fast<(usize, u32), Rc<LayoutFields>>,
+    layouts: Fast<LayoutStruct, Rc<LayoutFields>>,
     /// (layout struct, name list) → field index and slot.
-    resolved: Fast<((usize, u32), usize), Option<(usize, u16)>>,
+    resolved: Fast<(LayoutStruct, usize), Option<FieldSlot>>,
     /// (layout struct, type) → the keys nothing read, found on its first
     /// instance; counted on every instance.
-    unbound: Fast<((usize, u32), TypeId), (Vec<String>, usize)>,
+    unbound: Fast<(LayoutStruct, TypeId), (Vec<String>, usize)>,
     /// (kind, site, detail) → rendered entry, count.
-    sites: HashMap<(Kind, (usize, usize), String), (String, usize)>,
+    sites: HashMap<SiteKey, (String, usize)>,
 }
 
 /// What decoding needs to know, and what it found wrong.
@@ -425,11 +434,10 @@ pub fn decode_field<T: TagDecode>(
 ) -> T {
     let path = path.child(label);
     // `.`: the field's struct is the enclosing one (tool's `{.}`).
-    if names == ["."] {
-        if let Some(value) = T::decode_enclosing(map, &path, cx) {
+    if names == ["."]
+        && let Some(value) = T::decode_enclosing(map, &path, cx) {
             return value;
         }
-    }
     match map.find(names, cx) {
         Some(field) => {
             let outer = std::mem::replace(&mut cx.expected, types);

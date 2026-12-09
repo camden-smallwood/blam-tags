@@ -12,3 +12,6 @@ publish = false
 [dependencies]
 blam-tags-model = { path = "../blam-tags-model" }
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints]
+workspace = true

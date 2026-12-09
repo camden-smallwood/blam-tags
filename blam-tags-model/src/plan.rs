@@ -17,6 +17,7 @@
 //!   repeat) and its `{old}` names.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -360,7 +361,9 @@ pub fn build(schemas: &[GameSchema], merged: &Merged, names: &BungieNames, porte
             for f in &merged.structs[s].fields {
                 if let Some(e) = f.element {
                     if module[e].is_none() {
-                        module[e] = module[s].clone();
+                        // `clone_from` cannot borrow two slots of `module` at once.
+                        let parent = module[s].clone();
+                        module[e] = parent;
                     }
                     stack.push(e);
                 }
@@ -547,13 +550,12 @@ fn plan_field(
                 .iter()
                 .filter(|x| !x.ty.is_editor_only() && !x.ty.is_padding() && fold(&x.name.base) == base)
                 .count();
-            let mut names = vec![if repeat == 0 { base.clone() } else { format!("{base}#{repeat}") }];
+            let mut names = vec![if repeat == 0 { base } else { format!("{base}#{repeat}") }];
             for o in &field.name.old_names {
-                if o.scope.is_empty() {
-                    if let Some(n) = &o.name {
+                if o.scope.is_empty()
+                    && let Some(n) = &o.name {
                         names.push(fold(n));
                     }
-                }
             }
             let list_member = match (&field.def, f.list) {
                 (FieldDef::List(id), Some(l)) => merged.lists[l].members.iter().position(|m| m.game == r.game && m.list == *id).map(|p| p as u32),
@@ -573,12 +575,12 @@ fn plan_field(
         }
         let mut doc = display.base.clone();
         if let Some(u) = &display.units {
-            doc.push_str(&format!(" ({u})"));
+            let _ = write!(doc, " ({u})");
         }
         let kinds = refs.iter().map(|r| format!("{} {}", r.game.short(), game_field(r).ty.name())).collect::<Vec<_>>().join(", ");
-        doc.push_str(&format!(". {kinds}."));
+        let _ = write!(doc, ". {kinds}.");
         if let Some(h) = &display.help {
-            doc.push_str(&format!("\n\n{h}"));
+            let _ = write!(doc, "\n\n{h}");
         }
         out.push(PlanField { ident, ty, games: (mask != all).then_some(mask), doc, bindings });
     }
@@ -807,7 +809,7 @@ fn one_game_fields(
         }
         let base = fold(&f.name.base);
         let n = repeats.entry(base.clone()).or_insert(0);
-        let key = if *n == 0 { base.clone() } else { format!("{base}#{n}") };
+        let key = if *n == 0 { base } else { format!("{base}#{n}") };
         *n += 1;
         let element = h2.element_struct(f).and_then(|e| super_of.get(&(Game::Halo2, e)).or_else(|| old_index.get(&e))).map(|e| *e as usize);
         let list = match f.def {

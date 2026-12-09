@@ -63,8 +63,8 @@ impl HeaderIndex {
                 let path = entry.path();
                 if path.is_dir() {
                     stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "h") {
-                    if let Ok(text) = std::fs::read(&path) {
+                } else if path.extension().is_some_and(|e| e == "h")
+                    && let Ok(text) = std::fs::read(&path) {
                         let text = String::from_utf8_lossy(&text);
                         let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
                         let structs = parse(&text);
@@ -72,7 +72,6 @@ impl HeaderIndex {
                             by_header.insert(relative, structs);
                         }
                     }
-                }
             }
         }
         HeaderIndex { by_header }
@@ -125,11 +124,10 @@ fn parse(text: &str) -> Vec<CStruct> {
             }
             continue;
         }
-        if let (Some(s), Some(member)) = (open.last_mut(), member_line(t)) {
-            if s.members.last().is_none_or(|m| m.offset < member.offset) {
+        if let (Some(s), Some(member)) = (open.last_mut(), member_line(t))
+            && s.members.last().is_none_or(|m| m.offset < member.offset) {
                 s.members.push(member);
             }
-        }
     }
     done
 }

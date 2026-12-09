@@ -27,10 +27,10 @@ pub(crate) fn integer(data: &TagFieldData) -> Option<i64> {
         D::LongEnum { value, .. } => value as i64,
         D::ByteFlags { value, .. } => value as i64,
         D::WordFlags { value, .. } => value as i64,
-        D::LongFlags { value, .. } => value as u32 as i64,
+        D::LongFlags { value, .. } => value as i64,
         D::ByteBlockFlags(v) => v as i64,
         D::WordBlockFlags(v) => v as i64,
-        D::LongBlockFlags(v) => v as u32 as i64,
+        D::LongBlockFlags(v) => v as i64,
         // Tool converts between integers and reals (`tag_field_fixup.cpp`,
         // numeric), losing precision.
         D::Real(v) | D::Angle(v) | D::RealFraction(v) | D::RealSlider(v) => v as i64,

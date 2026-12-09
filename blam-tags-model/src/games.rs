@@ -80,6 +80,10 @@ impl GameMask {
         self.0.count_ones()
     }
 
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
     /// The games in the set, oldest first.
     pub fn games(self) -> impl Iterator<Item = Game> {
         Game::ALL.into_iter().filter(move |g| self.contains(*g))

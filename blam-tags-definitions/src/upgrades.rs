@@ -34,6 +34,8 @@ const CONSTANT_COUNT_BY_FUNCTION_TYPE: [u8; 11] = [0, 1, 2, 4, 6, 20, 32, 12, 4,
 ///
 /// Tool asserts the old values fill the blob; a shorter list is zero-padded
 /// here and reported.
+// Generated decode code hands every upgrade its old value by value.
+#[allow(clippy::needless_pass_by_value)]
 pub fn mapping_function_v0(old: MappingFunctionV0, path: &str, cx: &mut DecodeContext) -> MappingFunction {
     let function_type = old.function_type as u8;
     let Some(&constants) = CONSTANT_COUNT_BY_FUNCTION_TYPE.get(function_type as usize) else {
@@ -69,7 +71,7 @@ fn decoded_size(compression: Option<&str>, size: usize, path: &str, cx: &mut Dec
     match compression {
         Some("none (big endian)" | "none (little endian)" | "wma") => size as i32,
         Some("xbox adpcm") => {
-            if size % 36 != 0 {
+            if !size.is_multiple_of(36) {
                 cx.report_upgrade(false, format!("{path}: xbox adpcm samples of {size} bytes aren't whole 36-byte blocks"));
             }
             ((size / 36) << 7) as i32

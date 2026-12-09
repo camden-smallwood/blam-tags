@@ -68,7 +68,7 @@ fn mapping_function_v0_matches_the_kits_current_blobs() {
         visit(tag.root(), &mut |s| match s.name() {
             "mapping_function_2" => {
                 let Some(data) = s.field("data").and_then(|f| f.as_block()) else { return };
-                if data.len() == 0 {
+                if data.is_empty() {
                     return;
                 }
                 current += 1;

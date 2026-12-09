@@ -332,7 +332,7 @@ impl<E: TagOptionList, S: FlagStorage> TagDecode for TagFlags<E, S> {
         let (value, names): (u64, Vec<(u32, String)>) = match field.value() {
             Some(D::ByteFlags { value, names }) => (value as u64, names),
             Some(D::WordFlags { value, names }) => (value as u64, names),
-            Some(D::LongFlags { value, names }) => (value as u32 as u64, names),
+            Some(D::LongFlags { value, names }) => (value as u64, names),
             Some(other) => match integer(&other) {
                 Some(v) => (v as u64, Vec::new()),
                 None => return mismatched(&field, path, cx),

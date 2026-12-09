@@ -8,3 +8,6 @@ description = "Deterministic simulation of Halo objects for every MCC game, orga
 blam-tags = { path = "../blam-tags" }
 blam-tags-definitions = { path = "../blam-tags-definitions" }
 serde_json = "1"
+
+[lints]
+workspace = true

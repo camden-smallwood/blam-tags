@@ -46,12 +46,11 @@ fn expand<'a>(schema: &'a GameSchema, id: StructId, flatten: bool, out: &mut Vec
         if depth == 0 && index == 0 && inherits_parent(s) {
             continue;
         }
-        if flatten && depth < 4 {
-            if let FieldDef::Struct(inner) = field.def {
+        if flatten && depth < 4
+            && let FieldDef::Struct(inner) = field.def {
                 expand(schema, inner, true, out, depth + 1);
                 continue;
             }
-        }
         out.push(Slot { owner: id, index, size: field.size, ty: field.ty, base: &field.name.base });
     }
 }
@@ -80,6 +79,10 @@ fn field_similarity(display: &str, member: &str) -> f32 {
 }
 
 /// The best alignment of fields to members, `(slot, member, similarity)`.
+/// A candidate C struct for a schema struct: score, the struct, the slots it
+/// was aligned against, and the aligned (slot, member, similarity) pairs.
+type Alignment<'s, 'c> = (f32, &'c CStruct, Vec<Slot<'s>>, Vec<(usize, usize, f32)>);
+
 fn align(slots: &[Slot], c: &CStruct) -> Vec<(usize, usize, f32)> {
     let sizes = c.member_sizes();
     let (n, m) = (slots.len(), c.members.len());
@@ -98,14 +101,13 @@ fn align(slots: &[Slot], c: &CStruct) -> Vec<(usize, usize, f32)> {
     }
     let (mut i, mut j, mut pairs) = (0, 0, Vec::new());
     while i < n && j < m {
-        if let Some(sim) = pair(i, j) {
-            if (dp[i][j] - (dp[i + 1][j + 1] + 1.0 + 2.0 * sim)).abs() < 1e-4 {
+        if let Some(sim) = pair(i, j)
+            && (dp[i][j] - (dp[i + 1][j + 1] + 1.0 + 2.0 * sim)).abs() < 1e-4 {
                 pairs.push((i, j, sim));
                 i += 1;
                 j += 1;
                 continue;
             }
-        }
         if dp[i + 1][j] >= dp[i][j + 1] {
             i += 1;
         } else {
@@ -179,7 +181,7 @@ pub fn name_struct(schema: &GameSchema, index: &HeaderIndex, id: StructId) -> Na
     if let Some(name) = size_string_name(s) {
         candidates.extend(index.all().filter(|c| c.name == name));
     }
-    let mut best: Option<(f32, &CStruct, Vec<Slot>, Vec<(usize, usize, f32)>)> = None;
+    let mut best: Option<Alignment<'_, '_>> = None;
     for flatten in [false, true] {
         let mut slots = Vec::new();
         expand(schema, id, flatten, &mut slots, 0);

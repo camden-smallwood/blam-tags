@@ -25,12 +25,8 @@ pub struct PostprocessReport {
 /// Run tool's postprocess for a decoded tag of `group`.
 pub fn postprocess_group(group: &str, game: GameId, value: &mut dyn TagGroupValue, report: &mut PostprocessReport) {
     let any = value.as_any_mut();
-    match group {
-        "weapon" => {
-            if let Some(w) = any.downcast_mut::<WeaponDefinition>() {
-                w.postprocess(game, report);
-            }
+    if group == "weapon"
+        && let Some(w) = any.downcast_mut::<WeaponDefinition>() {
+            w.postprocess(game, report);
         }
-        _ => {}
-    }
 }

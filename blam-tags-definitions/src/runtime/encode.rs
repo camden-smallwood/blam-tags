@@ -95,6 +95,7 @@ pub trait TagStructEncode {
 }
 
 /// Write one field the source has into the target struct.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_field<T: TagEncode>(
     s: &mut TagStructMut<'_>,
     slots: &FieldSlots,
@@ -231,7 +232,7 @@ fn integer_data(ty: TagFieldType, v: i64) -> Option<TagFieldData> {
         T::CustomLongBlockIndex => D::CustomLongBlockIndex(v as i32),
         T::ByteBlockFlags => D::ByteBlockFlags(v as u8),
         T::WordBlockFlags => D::WordBlockFlags(v as u16),
-        T::LongBlockFlags => D::LongBlockFlags(v as i32),
+        T::LongBlockFlags => D::LongBlockFlags(v as u32),
         T::Real => D::Real(v as f32),
         T::Angle => D::Angle(v as f32),
         T::RealFraction => D::RealFraction(v as f32),
@@ -367,7 +368,7 @@ impl<E: TagOptionList, S: FlagStorage> TagEncode for TagFlags<E, S> {
         let data = match field.as_ref().field_type() {
             T::ByteFlags => Some(D::ByteFlags { value: bits as u8, names: Vec::new() }),
             T::WordFlags => Some(D::WordFlags { value: bits as u16, names: Vec::new() }),
-            T::LongFlags => Some(D::LongFlags { value: bits as u32 as i32, names: Vec::new() }),
+            T::LongFlags => Some(D::LongFlags { value: bits as u32, names: Vec::new() }),
             other => integer_data(other, bits as i64),
         };
         set(&mut field, data, path, cx);

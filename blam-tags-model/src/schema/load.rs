@@ -256,11 +256,10 @@ pub(super) fn load(definitions: &Path, game: Game) -> Result<GameSchema, String>
     // the first.
     let mut root_guid_owner: HashMap<String, usize> = HashMap::new();
     for root in roots.iter().flatten() {
-        if let Some(Some(s)) = loader.items[*root].refs.first() {
-            if let Some(g) = &loader.items[*s].guid {
+        if let Some(Some(s)) = loader.items[*root].refs.first()
+            && let Some(g) = &loader.items[*s].guid {
                 root_guid_owner.entry(g.clone()).or_insert(loader.items[*root].file);
             }
-        }
     }
     let mut representative: BTreeMap<usize, usize> = BTreeMap::new();
     for (i, item) in loader.items.iter().enumerate() {
@@ -270,11 +269,10 @@ pub(super) fn load(definitions: &Path, game: Game) -> Result<GameSchema, String>
                 representative.insert(c, i);
             }
             Some(&r) => {
-                if let Some(g) = &item.guid {
-                    if root_guid_owner.get(g) == Some(&item.file) && loader.items[r].file != item.file {
+                if let Some(g) = &item.guid
+                    && root_guid_owner.get(g) == Some(&item.file) && loader.items[r].file != item.file {
                         representative.insert(c, i);
                     }
-                }
             }
         }
     }
