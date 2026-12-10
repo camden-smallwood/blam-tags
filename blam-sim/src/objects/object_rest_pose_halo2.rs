@@ -37,6 +37,47 @@
 //!
 //! Everything else (weapons, equipment, crates, creatures, sound scenery)
 //! keeps its default pose.
+//!
+//! **When the graph has no clip for the unit** (G-H2d, read in MCC Sapien):
+//! the per-tick update (S `0xA2E070`) asks `unit_animation_set_mode_state`
+//! (S `0xA2C8D0`) for the resting seat with class, type and state
+//! `default`; the channel's `set_mode_state` (S `0x748A10`) fills each
+//! `default` from the channel (S `0x747DC0`: an unset seat reads `combat`,
+//! an unset class `unarmed`, an unset type `any`, an unset state `idle`;
+//! a type the graph maps to a class takes that class) and searches the
+//! graph (S `0x6889D0`) along `animation_search_path_iterator` (S
+//! `0x7CB820`): eight steps over (mode, class, type), each `any` in turn in
+//! the order type, class, mode ([`halo2_animation_search_path`]), a step
+//! asking for `any` again skipped, the first step whose type entry holds
+//! the state winning. Nothing found: `set_mode_state` returns false and
+//! leaves the channel as it was; a placed unit's channel was emptied by
+//! `reset_graph` (S `0x7487A0`, whose own `combat:unarmed:any:idle` search
+//! fails the same way), so the unit keeps **no animation: its default
+//! pose**. There is no further fallback (the `idle` retry, flag 2, and the
+//! existence test, flag 4, are not asked by the tick's call, flags `0x401`).
+//! The kit's live elites and grunts do not take this path: both graphs
+//! have `combat:unarmed:any` with an `idle` action. No clip in either graph
+//! is called `combat:unarmed:idle` (`[inferred]` from the elite tag's
+//! import log, the slot names `combat:sword:idle`), but the search goes by
+//! the slot, not by the clip's name, so
+//! an unarmed one holds that clip's first frame ([`halo2_rest_search`];
+//! `tests/halo2_rest_search.rs`). An earlier reading (G-H2c, G-H2d) that
+//! said they keep the default pose was never run against the kit, and it
+//! was wrong.
+//!
+//! **Vehicles** are units: the same search, and no kit vehicle graph has an
+//! idle on that path (turrets' `combat:fixed:idle` needs a weapon of class
+//! `fixed`), so the base channel stays empty: default pose. Over it the
+//! vehicle's overlays run (`vehicles.cpp` S `0xA3AB30`), each at a ratio
+//! from the vehicle's state, which `vehicle_new` (S `0xA3B520`) zeroes:
+//! `steering` at the vehicle's steering (+932, zeroed), the angular-velocity
+//! and velocity overlays at `0.5 + v/2·max` (0.5 at rest), the two others at
+//! their value over the definition's maximum (0 at rest), and each
+//! `suspension` at its byte (+992), which the physics tick (S `0xA369A0`)
+//! sets from a ray from the suspension marker down the definition's length
+//! against the level (a still vehicle settled on the ground reads its
+//! contact). Not applied here `[not ported: overlays need the settled
+//! placement and the ground rays]`.
 
 use blam_tags::TagStruct;
 
@@ -202,9 +243,97 @@ pub fn halo2_initial_weapon(p: &mut dyn TagProvider, definition: &TagRef, warnin
     Some(Halo2UnitWeapon { class, kind })
 }
 
+/// The (mode, class, type) steps `animation_search_path_iterator` walks (S
+/// `0x7CB820`): a three-bit counter whose bit 0 asks `any` for the type, bit
+/// 1 for the class and bit 2 for the mode, from 0 to 7; a step asking `any`
+/// for a value that already is `any` is skipped.
+pub fn halo2_animation_search_path(mode: &str, class: &str, kind: &str) -> Vec<(String, String, String)> {
+    (0..8u8)
+        .filter(|step| !((step & 4 != 0 && mode == ANY) || (step & 2 != 0 && class == ANY) || (step & 1 != 0 && kind == ANY)))
+        .map(|step| {
+            let pick = |bit: u8, value: &str| if step & bit != 0 { ANY.to_owned() } else { value.to_owned() };
+            (pick(4, mode), pick(2, class), pick(1, kind))
+        })
+        .collect()
+}
+
+/// One `mode:class:type` entry of a Halo 2 animation graph and its actions'
+/// labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Halo2GraphEntry {
+    pub mode: String,
+    pub class: String,
+    pub kind: String,
+    pub actions: Vec<String>,
+}
+
+/// A graph root's `modes` (under `content`, wherever it sits): every
+/// mode, class and type with its actions' labels.
+pub fn halo2_graph_entries(root: TagStruct<'_>) -> Vec<Halo2GraphEntry> {
+    fn label(s: &TagStruct<'_>) -> String {
+        s.read_string_id("label").unwrap_or_default()
+    }
+    let mut out = Vec::new();
+    let Some(holder) = holder(root, "modes", 0) else { return out };
+    let Some(modes) = holder.field("modes").and_then(|f| f.as_block()) else { return out };
+    for mode in modes.iter() {
+        let Some(classes) = mode.field("weapon class").and_then(|f| f.as_block()) else { continue };
+        for class in classes.iter() {
+            let Some(kinds) = class.field("weapon type").and_then(|f| f.as_block()) else { continue };
+            for kind in kinds.iter() {
+                let actions = kind.field("actions").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| label(&e)).collect()).unwrap_or_default();
+                out.push(Halo2GraphEntry { mode: label(&mode), class: label(&class), kind: label(&kind), actions });
+            }
+        }
+    }
+    out
+}
+
+/// The graph's search (S `0x6889D0` over [`halo2_animation_search_path`]):
+/// the first step whose entry has an action labelled `action`. `None`
+/// leaves the unit's channel empty (module doc): its default pose.
+pub fn halo2_rest_search(entries: &[Halo2GraphEntry], mode: &str, class: &str, kind: &str, action: &str) -> Option<(String, String, String)> {
+    halo2_animation_search_path(mode, class, kind)
+        .into_iter()
+        .find(|(m, c, k)| entries.iter().any(|e| e.mode == *m && e.class == *c && e.kind == *k && e.actions.iter().any(|a| a == action)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The iterator's order: type, class, both, then the same under `any`
+    /// mode; `any` already asked is skipped (the control: a full path has
+    /// all eight).
+    #[test]
+    fn the_search_path_relaxes_type_class_then_mode() {
+        let path = halo2_animation_search_path("combat", "rifle", "ar");
+        let names: Vec<String> = path.iter().map(|(m, c, k)| format!("{m}:{c}:{k}")).collect();
+        assert_eq!(
+            names,
+            ["combat:rifle:ar", "combat:rifle:any", "combat:any:ar", "combat:any:any", "any:rifle:ar", "any:rifle:any", "any:any:ar", "any:any:any"]
+        );
+        let unarmed = halo2_animation_search_path("combat", "unarmed", "any");
+        assert_eq!(unarmed.len(), 4, "{unarmed:?}");
+        assert_eq!(unarmed[1], ("combat".to_owned(), "any".to_owned(), "any".to_owned()));
+    }
+
+    /// A graph with an idle only for rifles finds nothing for an unarmed
+    /// unit (default pose); the control: a rifle finds `combat:rifle:any`.
+    #[test]
+    fn a_class_without_idle_finds_nothing() {
+        let entry = |mode: &str, class: &str, actions: &[&str]| Halo2GraphEntry {
+            mode: mode.to_owned(),
+            class: class.to_owned(),
+            kind: "any".to_owned(),
+            actions: actions.iter().map(|a| (*a).to_owned()).collect(),
+        };
+        let graph = [entry("combat", "rifle", &["idle"]), entry("combat", "unarmed", &["mortal_wound"])];
+        assert_eq!(halo2_rest_search(&graph, "combat", "unarmed", "any", "idle"), None);
+        assert_eq!(halo2_rest_search(&graph, "combat", "rifle", "ar", "idle"), Some(("combat".to_owned(), "rifle".to_owned(), "any".to_owned())));
+        let with_any = [entry("any", "any", &["idle"])];
+        assert!(halo2_rest_search(&with_any, "combat", "unarmed", "any", "idle").is_some(), "the last step reaches any:any:any");
+    }
 
     #[test]
     fn frames_fall_inside_the_clip() {

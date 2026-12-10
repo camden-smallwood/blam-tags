@@ -61,6 +61,19 @@ pub struct Halo4LightDefinition {
     /// `Outer Cone End` at 0, degrees.
     pub outer_cone: f32,
     pub shadows: bool,
+    /// `Cone Projection Shape` other than `Cone` (def +160, copied to the
+    /// light datum +84 by `MidnightLightFromDefinition` M `0x1408DD5A0`):
+    /// the shadow projection's scale takes √2 (`sub_1408E0490` M, the
+    /// shadow matrices of `RenderSpotlight`).
+    pub frustum_projection: bool,
+    /// `Shadow Near Clip Plane`, `Shadow Far Clip Plane` and `Shadow Bias
+    /// Offset` (def +164 / +168 / +172 → datum +152 / +156 / +160, the same
+    /// function): a near or far that is not 0 replaces the shadow
+    /// projection's own; the bias adds to the casters' depth bias
+    /// (`MidnightLightParfait::RenderShadow` M `0x1408DED10`).
+    pub shadow_near: f32,
+    pub shadow_far: f32,
+    pub shadow_bias: f32,
     pub screenspace: bool,
     pub ignore_dynamic_objects: bool,
     pub cinema_only: bool,
@@ -232,6 +245,10 @@ fn read_definition(e: &TagStruct<'_>) -> Halo4LightDefinition {
         inner_cone: real("Inner Cone Angle"),
         outer_cone: scalar_function_at_zero(&l, "Outer Cone End").unwrap_or(0.0),
         shadows: on(&l, "Shadows"),
+        frustum_projection: l.read_int_any("Cone Projection Shape").is_some_and(|shape| shape != 0),
+        shadow_near: real("Shadow Near Clip Plane"),
+        shadow_far: real("Shadow Far Clip Plane"),
+        shadow_bias: real("Shadow Bias Offset"),
         screenspace: on(&l, "Screenspace Light"),
         ignore_dynamic_objects: on(&l, "Ignore Dynamic Objects"),
         cinema_only: on(&l, "Cinema Only"),
