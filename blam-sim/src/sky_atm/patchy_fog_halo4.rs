@@ -1,0 +1,787 @@
+//! Halo 4's patchy fog, and the atmosphere's other per-view extras (volume
+//! fog, light shafts): what H4-A's atmosphere blend
+//! (`atmosphere_fog_halo4`) leaves out. Package W1c; 1-h4 §5.4–5.6.
+//!
+//! Addresses: M = MCC `halo4_tag_test.exe`, X = the symbolled 360
+//! `midnight_tag_debug.xex` (2013-01-14), both read for this package.
+//!
+//! # Tag load (`atmosphere_fog` fix-ups, M `0x140886870`, decompiled)
+//!
+//! On the runtime struct (float indices of the tag): the patchy `Sheet
+//! density` [45] is zeroed unless the flag `Patchy Fog Enabled` (0x10) is
+//! set; both patchy tints [46..51] are multiplied by the patchy
+//! `Intensity` [52], which becomes 1; the fog light's intensity [41] is
+//! zeroed unless `Fog Light Enabled` (0x8), its tint [38..40] multiplied by
+//! it; the light shaft tint [63..65] is multiplied by its `light shaft
+//! intensity` [66], which becomes 1; the shaft `decay rate` [67] becomes
+//! `1 − decay`. The volume fog [59..62] is kept as authored.
+//!
+//! # Blend (`s_atmosphere_parameters::AccumFog` M `0x14090ABD0`,
+//! `s_atmosphere_parameters::normalize` X `0x82B36940`)
+//!
+//! For the view's weighted settings (H4-A's `halo4_atmosphere_weights`):
+//!
+//! - patchy (runtime +280, `sub_1408871F0`): `density += w·d`; every other
+//!   field but the intensity `+= w·d·value`; then density `/= Σw`, the rest
+//!   `/= max(Σ w·d, 1e−4)` (`s_patchy_fog_parameters::normalize` X
+//!   `0x82964170`): a density-weighted average;
+//! - volume fog (+336, `sub_140886EC0`) and light shaft (+352,
+//!   `sub_140886DD0`): `+= w·value` for settings whose intensity [62] / [66]
+//!   is above 0, then `/= max(Σ w, 1e−4)` over those
+//!   (`VolumeFogParameters::normalize` X `0x829642B8`,
+//!   `LightShaftParameters::normalize` X `0x829640A0`);
+//! - the fog light (+240, `sub_140886F70`) for the shafts: weighted by `w`
+//!   where its intensity is above 0; direction `Σ w·L·u` (`L = 1 −
+//!   0.9·cos(π·radius/180)`), `u` from pitch and yaw, or `−sun` with `Use
+//!   Floating Shadow for Fog Light` (then the colour `Σ w·I·sun` and +264
+//!   `Σ w·I`).
+//!
+//! # The patchy fog's constants (`c_patchy_fog::evaluate_shader_constants`
+//! X `0x82B335C8`; M `0x14090C310` does not decompile)
+//!
+//! [`Halo4PatchyFogState`] is `c_patchy_fog` (Ares `render_patchy_fog.h`:
+//! last eye and basis, roll, closest fog z, distance to the first sheet, the
+//! starting sheet attribute, 100 lateral and 100 vertical offsets), and
+//! [`Halo4PatchyFogState::evaluate`] the 360 body line by line: the camera's
+//! motion and the wind (`−dt · wind`) scroll the sheets (forward 1.0, up
+//! 0.85, right 0.7 — X `0x86E99CE4/E0/DC`; turns 0.87 and 0.94 — X
+//! `0x86E99CEC/E8`), the wind's sideways share scaled per sheet by `atgf`'s
+//! `wind strength across distance` at `sheet distance / (8 · spacing)`; the
+//! sheets advance or retreat whole to keep the first past the near plane;
+//! the result is the shader's `PatchyFogPS` buffer in order
+//! ([`Halo4PatchyFogConstants`]). Its parameters
+//! (`c_patchy_fog::render_patchy_fog` X `0x82A408D8`, the same in M
+//! `0x14090D980`): 8 sheets, `1 / texture repeat rate`, the spacing, the
+//! depth fade, the blended density and tints, `half + reference plane` and
+//! `full + reference plane`, the wind, the wind function; the near plane is
+//! the camera's `z_near` (X `0x83AF44B0`).
+//!
+//! `[inferred]` points: the turn deltas come from Ares's `find_euler_angles`
+//! (a basis to a quaternion to Halo's yaw / pitch / roll, the 360 reading
+//! fields 0, 1, 2); the first evaluation after a clear (no last basis) takes
+//! no turn, the engine's own motion from the origin kept; `dt` is the
+//! caller's (a still preview passes 0: the wind does not scroll).
+
+// Terms are indexed as the engine's loops index them.
+#![allow(clippy::needless_range_loop)]
+
+use blam_tags::{TagFunction, TagStruct};
+use blam_tags::math::RealPoint3d;
+
+use crate::objects::object_lights_halo2::mapping_function_bytes;
+use crate::sky_atm::atmosphere_fog_halo4::{Halo4Atmosphere, halo4_atmosphere_weights};
+use crate::structures::structures::tag_ref_field;
+use crate::tag_files::{TagProvider, TagRef};
+
+/// `c_patchy_fog::k_fog_sheet_types` (X `0x8202BFD4`).
+pub const FOG_SHEET_TYPES: u32 = 100;
+/// `c_patchy_fog::k_fog_sheet_offset_steps` (X `0x8202BFD0`).
+pub const FOG_SHEET_OFFSET_STEPS: u32 = 10;
+/// Sheets drawn (`render_patchy_fog`: `num_of_sheets_to_draw` 8).
+pub const SHEETS: usize = 8;
+
+/// The motion scales of `evaluate_shader_constants` (X `0x86E99CD8…`).
+const FORWARD_SCALE: f32 = 1.0;
+const UP_SCALE: f32 = 0.85;
+const RIGHT_SCALE: f32 = 0.7;
+const YAW_SCALE: f32 = 0.87;
+const PITCH_SCALE: f32 = 0.94;
+
+/// `atmosphere_globals` (`atgf`): the patchy fog's global parameters.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Halo4AtmosphereGlobals {
+    pub fog_bitmap: Option<TagRef>,
+    pub texture_repeat_rate: f32,
+    pub distance_between_sheets: f32,
+    pub depth_fade_factor: f32,
+    /// Where the effect sorts among the transparents (+28).
+    pub transparent_sort_distance: f32,
+    /// `Transparent sort layer` (+32; 0 reads as 2, `queue_patchy_fog` X
+    /// `0x82B98498`).
+    pub transparent_sort_layer: i32,
+    /// `wind strength across distance` (+36): a scalar function's bytes.
+    pub wind_strength: Option<Vec<u8>>,
+}
+
+/// Read an `atmosphere_globals` root.
+pub fn halo4_atmosphere_globals_read(root: TagStruct<'_>) -> Halo4AtmosphereGlobals {
+    let real = |n: &str| root.read_real(n).unwrap_or(0.0);
+    let wind_strength = root.field("wind strength across distance").and_then(|f| f.as_struct()).and_then(|s| {
+        let mapping = s.fields().filter_map(|f| f.as_struct()).find(|m| m.field("data").is_some())?;
+        mapping_function_bytes(&mapping)
+    });
+    Halo4AtmosphereGlobals {
+        fog_bitmap: tag_ref_field(&root, "Fog Bitmap"),
+        texture_repeat_rate: real("Texture repeat rate"),
+        distance_between_sheets: real("Distance between sheets"),
+        depth_fade_factor: real("Depth fade factor"),
+        transparent_sort_distance: real("Transparent sort distance"),
+        transparent_sort_layer: root.read_int_any("Transparent sort layer").map_or(0, |v| v as i32),
+        wind_strength,
+    }
+}
+
+/// The patchy fog block of one `fogg` (runtime +280 once blended).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Halo4PatchyFog {
+    pub sheet_density: f32,
+    pub tint: [f32; 3],
+    pub tint_inner: [f32; 3],
+    /// 1 after the tag load (the tints carry it).
+    pub intensity: f32,
+    pub full_intensity_height: f32,
+    pub half_intensity_height: f32,
+    pub wind: [f32; 3],
+    pub reference_plane_height: f32,
+}
+
+/// The volume fog block (+336).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Halo4VolumeFog {
+    pub color: [f32; 3],
+    pub intensity: f32,
+}
+
+/// The light shaft block (+352).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Halo4LightShaft {
+    /// × the authored intensity after the tag load.
+    pub tint: [f32; 3],
+    /// 1 after the tag load.
+    pub intensity: f32,
+    /// `1 − decay rate` after the tag load.
+    pub decay: f32,
+    pub maximum_screen_distance: f32,
+    pub sample_density: f32,
+    pub minimum_caster_distance: f32,
+}
+
+/// One `fogg`'s extras, as the tag load leaves them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Halo4FogExtras {
+    pub patchy: Halo4PatchyFog,
+    pub volume: Halo4VolumeFog,
+    pub shaft: Halo4LightShaft,
+    /// Fog light pitch, yaw, angular radius (degrees), tint × intensity,
+    /// intensity (0 without `Fog Light Enabled`), floating-shadow flag.
+    pub fog_light_angles: [f32; 3],
+    pub fog_light_tint: [f32; 3],
+    pub fog_light_intensity: f32,
+    pub fog_light_from_floating_shadow: bool,
+}
+
+fn rgb(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
+    let c = s.read_rgb(name);
+    [c.red, c.green, c.blue]
+}
+
+/// Read a `fogg` root's extras and apply the tag load's fix-ups (module
+/// doc).
+pub fn halo4_fog_extras_read(root: TagStruct<'_>) -> Halo4FogExtras {
+    let flags: Vec<String> = root.read_flag_names("Flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
+    let has = |n: &str| flags.iter().any(|f| f.starts_with(n));
+    let sub = |n: &str| root.field(n).and_then(|f| f.as_struct());
+    let real = |s: &TagStruct<'_>, n: &str| s.read_real(n).unwrap_or(0.0);
+    let wind = root.read_vec3("Wind direction");
+    let mut out = Halo4FogExtras {
+        patchy: Halo4PatchyFog {
+            sheet_density: real(&root, "Sheet density"),
+            tint: rgb(&root, "Color tint"),
+            tint_inner: rgb(&root, "Color tint inner"),
+            intensity: real(&root, "Intensity"),
+            full_intensity_height: real(&root, "Full intensity height"),
+            half_intensity_height: real(&root, "Half intensity height"),
+            wind: [wind.i, wind.j, wind.k],
+            reference_plane_height: real(&root, "Reference plane height"),
+        },
+        ..Halo4FogExtras::default()
+    };
+    if let Some(v) = sub("volume fog") {
+        out.volume = Halo4VolumeFog { color: rgb(&v, "volume fog color"), intensity: real(&v, "volume fog color intensity") };
+    }
+    if let Some(s) = sub("light shaft") {
+        out.shaft = Halo4LightShaft {
+            tint: rgb(&s, "light shaft tint color"),
+            intensity: real(&s, "light shaft intensity"),
+            decay: real(&s, "light shaft decay rate"),
+            maximum_screen_distance: real(&s, "maximum screen distance"),
+            sample_density: real(&s, "sample density"),
+            minimum_caster_distance: real(&s, "minimum caster distance"),
+        };
+    }
+    if let Some(l) = sub("fog light") {
+        out.fog_light_angles = [real(&l, "pitch angle"), real(&l, "yaw angle"), real(&l, "angular radius")];
+        out.fog_light_tint = rgb(&l, "tint color");
+        out.fog_light_intensity = real(&l, "tint color intensity");
+    }
+    out.fog_light_from_floating_shadow = has("use floating shadow for fog light");
+    halo4_fog_extras_postprocess(&mut out, has("patchy fog enabled"), has("fog light enabled"));
+    out
+}
+
+/// The tag load's fix-ups of the extras (M `0x140886870`, module doc).
+pub fn halo4_fog_extras_postprocess(d: &mut Halo4FogExtras, patchy_enabled: bool, fog_light_enabled: bool) {
+    if !patchy_enabled {
+        d.patchy.sheet_density = 0.0;
+    }
+    if !fog_light_enabled {
+        d.fog_light_intensity = 0.0;
+    }
+    let i = d.fog_light_intensity;
+    d.fog_light_tint = d.fog_light_tint.map(|c| c * i);
+    let k = d.patchy.intensity;
+    d.patchy.tint = d.patchy.tint.map(|c| c * k);
+    d.patchy.tint_inner = d.patchy.tint_inner.map(|c| c * k);
+    d.patchy.intensity = 1.0;
+    let s = d.shaft.intensity;
+    d.shaft.tint = d.shaft.tint.map(|c| c * s);
+    d.shaft.intensity = 1.0;
+    d.shaft.decay = 1.0 - d.shaft.decay;
+}
+
+/// One view's blended extras.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Halo4FogExtrasBlend {
+    pub patchy: Halo4PatchyFog,
+    pub volume: Halo4VolumeFog,
+    pub shaft: Halo4LightShaft,
+    /// `Σ w` of the settings whose fog light has intensity (+80); the shafts
+    /// take the sun when it is 0.
+    pub fog_light_weight: f32,
+    /// The blended fog light direction (+240) and colour (+252), and +264
+    /// (`Σ w·I`, floating-shadow fog lights only).
+    pub fog_light_direction: [f32; 3],
+    pub fog_light_colour: [f32; 3],
+    pub fog_light_sun_weight: f32,
+}
+
+/// `AccumFog` then `normalize` over `settings` (module doc); `sun` is the
+/// camera BSP's baked sun (direction, intensity).
+pub fn halo4_fog_extras_blend(settings: &[(&Halo4FogExtras, f32)], sun: Option<([f32; 3], [f32; 3])>) -> Halo4FogExtrasBlend {
+    let mut out = Halo4FogExtrasBlend::default();
+    let total: f32 = settings.iter().map(|(_, w)| *w).sum();
+    let (mut patchy_w, mut volume_w, mut shaft_w) = (0.0f32, 0.0f32, 0.0f32);
+    for (d, w) in settings {
+        let w = *w;
+        let pw = w * d.patchy.sheet_density;
+        patchy_w += pw;
+        let p = &mut out.patchy;
+        p.sheet_density += pw;
+        for k in 0..3 {
+            p.tint[k] += pw * d.patchy.tint[k];
+            p.tint_inner[k] += pw * d.patchy.tint_inner[k];
+            p.wind[k] += pw * d.patchy.wind[k];
+        }
+        p.full_intensity_height += pw * d.patchy.full_intensity_height;
+        p.half_intensity_height += pw * d.patchy.half_intensity_height;
+        p.reference_plane_height += pw * d.patchy.reference_plane_height;
+        if d.volume.intensity > 0.0 {
+            volume_w += w;
+            for k in 0..3 {
+                out.volume.color[k] += w * d.volume.color[k];
+            }
+            out.volume.intensity += w * d.volume.intensity;
+        }
+        if d.shaft.intensity > 0.0 {
+            shaft_w += w;
+            let s = &mut out.shaft;
+            for k in 0..3 {
+                s.tint[k] += w * d.shaft.tint[k];
+            }
+            s.intensity += w * d.shaft.intensity;
+            s.decay += w * d.shaft.decay;
+            s.maximum_screen_distance += w * d.shaft.maximum_screen_distance;
+            s.sample_density += w * d.shaft.sample_density;
+            s.minimum_caster_distance += w * d.shaft.minimum_caster_distance;
+        }
+        if d.fog_light_intensity > 0.0 {
+            out.fog_light_weight += w;
+            let r = (d.fog_light_angles[2] / 180.0).clamp(0.0, 1.0);
+            let length = 1.0 - 0.9 * (r * std::f32::consts::PI).cos();
+            match (d.fog_light_from_floating_shadow, sun) {
+                (true, Some((dir, intensity))) => {
+                    for k in 0..3 {
+                        out.fog_light_direction[k] -= w * length * dir[k];
+                        out.fog_light_colour[k] += w * d.fog_light_intensity * intensity[k];
+                    }
+                    out.fog_light_sun_weight += w * d.fog_light_intensity;
+                }
+                _ => {
+                    let (p, y) = (d.fog_light_angles[0].to_radians(), d.fog_light_angles[1].to_radians());
+                    let u = [p.cos() * y.cos(), p.cos() * y.sin(), p.sin()];
+                    for k in 0..3 {
+                        out.fog_light_direction[k] += w * length * u[k];
+                        out.fog_light_colour[k] += w * d.fog_light_tint[k];
+                    }
+                }
+            }
+        }
+    }
+    let inv_total = 1.0 / total.max(1e-4);
+    let inv_patchy = 1.0 / patchy_w.max(1e-4);
+    let p = &mut out.patchy;
+    p.sheet_density *= inv_total;
+    p.tint = p.tint.map(|c| c * inv_patchy);
+    p.tint_inner = p.tint_inner.map(|c| c * inv_patchy);
+    p.wind = p.wind.map(|c| c * inv_patchy);
+    p.full_intensity_height *= inv_patchy;
+    p.half_intensity_height *= inv_patchy;
+    p.reference_plane_height *= inv_patchy;
+    p.intensity = 1.0;
+    let inv_volume = 1.0 / volume_w.max(1e-4);
+    out.volume.color = out.volume.color.map(|c| c * inv_volume);
+    out.volume.intensity *= inv_volume;
+    let inv_shaft = 1.0 / shaft_w.max(1e-4);
+    let s = &mut out.shaft;
+    s.tint = s.tint.map(|c| c * inv_shaft);
+    s.intensity *= inv_shaft;
+    s.decay *= inv_shaft;
+    s.maximum_screen_distance *= inv_shaft;
+    s.sample_density *= inv_shaft;
+    s.minimum_caster_distance *= inv_shaft;
+    out
+}
+
+/// A level's patchy fog inputs: the globals and each H4-A setting's extras,
+/// by H4-A's settings index.
+#[derive(Debug, Clone, Default)]
+pub struct Halo4PatchyFogLevel {
+    pub globals: Option<Halo4AtmosphereGlobals>,
+    pub extras: Vec<Halo4FogExtras>,
+    pub warnings: Vec<String>,
+}
+
+impl Halo4PatchyFogLevel {
+    /// One view's blended extras: H4-A's weights for the camera `cluster`'s
+    /// atmosphere index at `camera`, the camera BSP's `sun`.
+    pub fn sample(&self, atmosphere: &Halo4Atmosphere, cluster: Option<u16>, camera: RealPoint3d, sun: Option<([f32; 3], [f32; 3])>) -> Halo4FogExtrasBlend {
+        let weights = halo4_atmosphere_weights(atmosphere.globals.is_some(), atmosphere.palette.len(), &atmosphere.dumplings, cluster, camera);
+        let settings: Vec<(&Halo4FogExtras, f32)> = weights
+            .iter()
+            .filter_map(|(i, w)| atmosphere.palette.get(usize::from(*i)).and_then(|(_, s)| *s).and_then(|s| self.extras.get(s)).map(|e| (e, *w)))
+            .collect();
+        halo4_fog_extras_blend(&settings, sun)
+    }
+
+    /// The patchy fog's parameters for `blend` (`render_patchy_fog`), `None`
+    /// when it does not draw: no globals, no fog bitmap, or a blended density
+    /// at most 0.001.
+    pub fn parameters(&self, blend: &Halo4FogExtrasBlend) -> Option<Halo4PatchyParameters> {
+        let g = self.globals.as_ref()?;
+        g.fog_bitmap.as_ref()?;
+        if blend.patchy.sheet_density <= 0.001 || g.distance_between_sheets <= 0.0 {
+            return None;
+        }
+        let p = &blend.patchy;
+        Some(Halo4PatchyParameters {
+            sheets: SHEETS,
+            inverse_repeat: 1.0 / g.texture_repeat_rate,
+            distance_between_sheets: g.distance_between_sheets,
+            depth_fade_factor: g.depth_fade_factor,
+            density: p.sheet_density,
+            tint: p.tint,
+            tint_inner: p.tint_inner,
+            half_height: p.half_intensity_height + p.reference_plane_height,
+            full_height: p.full_intensity_height + p.reference_plane_height,
+            wind: p.wind,
+            wind_strength: g.wind_strength.as_deref().and_then(|b| TagFunction::parse(b).ok()),
+        })
+    }
+}
+
+/// The scenario's `atmosphere globals` and every setting's extras, each
+/// `fogg` read again (H4-A keeps neither).
+pub fn halo4_patchy_fog_load(p: &mut dyn TagProvider, atmosphere: &Halo4Atmosphere) -> Halo4PatchyFogLevel {
+    let mut out = Halo4PatchyFogLevel::default();
+    if let Some(r) = &atmosphere.globals {
+        match p.read_tag(&r.group, &r.path) {
+            Ok(t) => out.globals = Some(halo4_atmosphere_globals_read(t.root())),
+            Err(e) => out.warnings.push(format!("atmosphere globals {}: {e}", r.path)),
+        }
+    }
+    for (r, _) in &atmosphere.settings {
+        match p.read_tag(&r.group, &r.path) {
+            Ok(t) => out.extras.push(halo4_fog_extras_read(t.root())),
+            Err(e) => {
+                out.warnings.push(format!("atmosphere {}: {e}", r.path));
+                out.extras.push(Halo4FogExtras::default());
+            }
+        }
+    }
+    out
+}
+
+/// `s_patchy_fog_parameters` as `render_patchy_fog` fills it.
+#[derive(Debug, Clone)]
+pub struct Halo4PatchyParameters {
+    pub sheets: usize,
+    /// `1 / atgf.texture repeat rate`.
+    pub inverse_repeat: f32,
+    pub distance_between_sheets: f32,
+    pub depth_fade_factor: f32,
+    pub density: f32,
+    pub tint: [f32; 3],
+    pub tint_inner: [f32; 3],
+    /// `half intensity height + reference plane` ([13]).
+    pub half_height: f32,
+    /// `full intensity height + reference plane` ([14]).
+    pub full_height: f32,
+    pub wind: [f32; 3],
+    pub wind_strength: Option<TagFunction>,
+}
+
+/// What `evaluate_shader_constants` reads of the camera and projection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Halo4PatchyView {
+    pub eye: [f32; 3],
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
+    /// The camera's `z_near`.
+    pub near: f32,
+    /// The projection's x and y scales (`P00`, `P11`) and off-centre terms
+    /// (`P20`, `P21`).
+    pub scale: [f32; 2],
+    pub off_centre: [f32; 2],
+    /// `k_ps_inverse_z_transform`: stored depth `d` to `(_, 1/distance)` as
+    /// `(x·d + z, y·d + w)` (the shader takes `1 / (y·d + w)`).
+    pub inverse_z: [f32; 4],
+    /// Window and screen pixels (x0, y0, x1, y1).
+    pub window: [i32; 4],
+}
+
+/// The shader's `PatchyFogPS` buffer, in order (X `0x82A408D8` sets
+/// registers 32–51, 80–101).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Halo4PatchyFogConstants {
+    pub inverse_z_transform: [f32; 4],
+    pub texcoord_basis: [f32; 4],
+    pub attenuation_data: [f32; 4],
+    pub eye_position: [f32; 4],
+    pub window_pixel_bounds: [f32; 4],
+    pub tint_color: [f32; 4],
+    pub tint_color2: [f32; 4],
+    pub optical_depth_scale: [f32; 4],
+    pub sheet_fade_factors: [[f32; 4]; 2],
+    pub sheet_depths: [[f32; 4]; 2],
+    pub tex_coord_transform: [[f32; 4]; 8],
+    pub texcoord_offsets: [[f32; 4]; 4],
+    pub texcoord_x_scale: [[f32; 4]; 4],
+    pub texcoord_y_scale: [[f32; 4]; 4],
+    pub height_fade_scales: [[f32; 4]; 2],
+    pub height_fade_offset: [[f32; 4]; 2],
+    pub depth_fade_scales: [[f32; 4]; 2],
+    pub depth_fade_offset: [[f32; 4]; 2],
+    pub sheet_fade: [[f32; 4]; 2],
+}
+
+/// `c_patchy_fog::get_patchy_fog_sheet_offset` (X `0x83B53FB8`).
+pub fn sheet_offset(attribute: u32) -> [f32; 2] {
+    let index = attribute.wrapping_mul(77) % FOG_SHEET_TYPES;
+    [(index % FOG_SHEET_OFFSET_STEPS) as f32 * 0.1, (index / FOG_SHEET_OFFSET_STEPS) as f32 * 0.1]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Halo's yaw, pitch and roll of the basis `forward`, `up` (Ares
+/// `find_euler_angles` → `quaternion_to_euler_angles`, the basis' columns
+/// forward, left, up): yaw `atan2(f.y, f.x)`, pitch `atan2(l.z, u.z)`, roll
+/// `asin(−f.z)` `[inferred: the column convention]`; all 0 for a zero basis.
+pub fn find_euler_angles(forward: [f32; 3], up: [f32; 3]) -> [f32; 3] {
+    if dot(forward, forward) < 1e-12 || dot(up, up) < 1e-12 {
+        return [0.0; 3];
+    }
+    let left = cross(up, forward);
+    [forward[1].atan2(forward[0]), left[2].atan2(up[2]), (-forward[2]).clamp(-1.0, 1.0).asin()]
+}
+
+/// `c_patchy_fog` (Ares `render_patchy_fog.h`, 852 bytes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Halo4PatchyFogState {
+    pub last_eye: [f32; 3],
+    pub last_forward: [f32; 3],
+    pub last_up: [f32; 3],
+    pub roll: f32,
+    pub closest_fog_z: f32,
+    pub distance_to_first_sheet: f32,
+    pub starting_sheet_attribute: i32,
+    pub lateral: [f32; 100],
+    pub vertical: [f32; 100],
+}
+
+impl Default for Halo4PatchyFogState {
+    /// `c_patchy_fog::clear` (X `0x83B53EC0`).
+    fn default() -> Self {
+        Self {
+            last_eye: [0.0; 3],
+            last_forward: [0.0; 3],
+            last_up: [0.0; 3],
+            roll: 0.0,
+            closest_fog_z: 0.0,
+            distance_to_first_sheet: 0.0,
+            starting_sheet_attribute: 0,
+            lateral: [0.0; 100],
+            vertical: [0.0; 100],
+        }
+    }
+}
+
+impl Halo4PatchyFogState {
+    /// `get_relative_movement` (Ares; X `0x82978E80`): the turn since the
+    /// last view in its basis, and the eye's motion.
+    pub fn relative_movement(&self, eye: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let last_left = cross(self.last_up, self.last_forward);
+        let rf = [dot(self.last_forward, forward), dot(last_left, forward), dot(self.last_up, forward)];
+        let ru = [dot(self.last_forward, up), dot(last_left, up), dot(self.last_up, up)];
+        let movement = [eye[0] - self.last_eye[0], eye[1] - self.last_eye[1], eye[2] - self.last_eye[2]];
+        (movement, find_euler_angles(rf, ru))
+    }
+
+    /// `evaluate_shader_constants` (X `0x82B335C8`, module doc): advances
+    /// the state by this view and `dt` seconds of wind; `None` where the
+    /// fog is attenuated away below the camera (`exp(−a·max(eye.z − 8·spacing
+    /// − full, 0)) < 1e−4`), the state then unchanged but its scroll.
+    pub fn evaluate(&mut self, p: &Halo4PatchyParameters, view: &Halo4PatchyView, dt: f32) -> Option<Halo4PatchyFogConstants> {
+        let dist = p.distance_between_sheets;
+        let n = p.sheets.min(SHEETS);
+        let (movement, delta) = self.relative_movement(view.eye, view.forward, view.up);
+        let d_theta = -delta[0] * YAW_SCALE;
+        let d_phi = -delta[1] * PITCH_SCALE;
+        self.roll -= delta[2];
+        let half_fov_x = (1.0 / view.scale[0]).atan();
+        let half_fov_y = (1.0 / view.scale[1]).atan();
+        let wind_movement = p.wind.map(|c| c * -dt);
+        let net = [wind_movement[0] + movement[0], wind_movement[1] + movement[1], wind_movement[2] + movement[2]];
+        let right = cross(view.forward, view.up);
+        let forward_motion = dot(net, view.forward) * FORWARD_SCALE;
+        let camera_up = dot(movement, view.up) * UP_SCALE;
+        let wind_up = dot(wind_movement, view.up) * UP_SCALE;
+        let camera_right = dot(movement, right) * RIGHT_SCALE;
+        let wind_right = dot(wind_movement, right) * RIGHT_SCALE;
+        self.distance_to_first_sheet -= forward_motion;
+        let total_depth = dist * n as f32;
+        let near = view.near;
+        if self.distance_to_first_sheet >= near {
+            if self.distance_to_first_sheet > dist + near {
+                let retreat = ((self.distance_to_first_sheet - near) / dist).floor();
+                self.distance_to_first_sheet -= retreat * dist;
+                self.starting_sheet_attribute = (self.starting_sheet_attribute - (retreat + 1e-6) as i32) % FOG_SHEET_TYPES as i32;
+            }
+        } else {
+            let advance = ((near - self.distance_to_first_sheet) / dist).ceil();
+            self.distance_to_first_sheet += advance * dist;
+            self.starting_sheet_attribute = (self.starting_sheet_attribute + (advance + 1e-6) as i32) % FOG_SHEET_TYPES as i32;
+        }
+        let first = if self.closest_fog_z > self.distance_to_first_sheet { ((self.closest_fog_z - self.distance_to_first_sheet) / dist).ceil() as i32 } else { 0 };
+        let fade_z = near.max(self.closest_fog_z);
+        let nearest = ((self.distance_to_first_sheet + first as f32 * dist - fade_z) / dist).min(1.0);
+        let farthest = 1.0 - nearest;
+        let mut c = Halo4PatchyFogConstants { inverse_z_transform: view.inverse_z, ..Halo4PatchyFogConstants::default() };
+        let basis = [self.roll.cos(), self.roll.sin(), -self.roll.sin(), self.roll.cos()];
+        c.texcoord_basis = basis;
+        let attenuation = if p.half_height == p.full_height { 10000.0 } else { std::f32::consts::LN_2 / (p.half_height - p.full_height) };
+        let lowest = view.eye[2] - dist * n as f32;
+        if (-attenuation * (lowest - p.full_height).max(0.0)).exp() < 1e-4 {
+            return None;
+        }
+        c.attenuation_data = [p.full_height, attenuation, p.depth_fade_factor, dist];
+        c.eye_position = [view.eye[0], view.eye[1], view.eye[2], 1.0];
+        let [x0, y0, x1, y1] = view.window.map(|v| v as f32);
+        let (sx, sy) = (x1.max(1.0), y1.max(1.0));
+        c.window_pixel_bounds = [(x0 + x1 + 1.0) * 0.5 / sx, (y0 + y1 + 1.0) * 0.5 / sy, (x1 - x0) * 0.5 / sx, (y1 - y0) * -0.5 / sy];
+        c.tint_color = [p.tint[0], p.tint[1], p.tint[2], 0.0];
+        c.tint_color2 = [p.tint_inner[0], p.tint_inner[1], p.tint_inner[2], 1.0];
+        c.sheet_fade_factors = if n == 8 {
+            [[nearest, 1.0, 1.0, 1.0].map(|v| v * p.density), [1.0, 1.0, 1.0, farthest].map(|v| v * p.density)]
+        } else {
+            [[nearest, 1.0, 1.0, farthest].map(|v| v * p.density), [0.0; 4]]
+        };
+        for k in 0..8 {
+            c.sheet_depths[k / 4][k % 4] = self.distance_to_first_sheet + k as f32 * dist;
+        }
+        let k_repeat = (1.0 / p.inverse_repeat) / std::f32::consts::TAU;
+        for j in 0..n {
+            let sheet = first + j as i32;
+            let attribute = (self.starting_sheet_attribute.wrapping_add(sheet) as u32) % FOG_SHEET_TYPES;
+            let offset = sheet_offset(attribute);
+            let sheet_distance = self.distance_to_first_sheet + sheet as f32 * dist;
+            let scale = sheet_distance / dist;
+            let strength = p.wind_strength.as_ref().map_or(0.0, |f| f.evaluate(sheet_distance / total_depth, 0.0));
+            let rightward = camera_right + wind_right * strength;
+            let upward = camera_up + wind_up * strength;
+            let a = attribute as usize;
+            self.lateral[a] += rightward / dist * basis[0] + upward / dist * basis[2];
+            self.vertical[a] += rightward / dist * basis[1] + upward / dist * basis[3];
+            self.lateral[a] += d_theta * scale * basis[0] + d_phi * scale * basis[2];
+            self.vertical[a] += d_theta * scale * basis[1] + d_phi * scale * basis[3];
+            let centre = [k_repeat * self.lateral[a], k_repeat * self.vertical[a]];
+            let half = [k_repeat * half_fov_x * scale, k_repeat * half_fov_y * scale];
+            let off = [
+                view.off_centre[0] * basis[0] * half[0] + view.off_centre[1] * basis[2] * half[1],
+                view.off_centre[0] * basis[1] * half[0] + view.off_centre[1] * basis[3] * half[1],
+            ];
+            c.tex_coord_transform[j] = [off[0] + centre[0] + offset[0], off[1] + centre[1] + offset[1], half[0], half[1]];
+        }
+        for k in 0..8 {
+            let t = c.tex_coord_transform[k];
+            let (row, at) = (k / 2, (k & 1) * 2);
+            c.texcoord_offsets[row][at] = t[0];
+            c.texcoord_offsets[row][at + 1] = t[1];
+            c.texcoord_x_scale[row][at] = t[2] * basis[0];
+            c.texcoord_x_scale[row][at + 1] = t[2] * basis[1];
+            c.texcoord_y_scale[row][at] = t[3] * basis[2];
+            c.texcoord_y_scale[row][at + 1] = t[3] * basis[3];
+        }
+        let span = p.half_height - p.full_height;
+        let s = if span.abs() <= 1e-4 { 0.0 } else { -(0.5f32.sqrt().sqrt()) / span };
+        let o = 1.0 - s * p.full_height;
+        for m in 0..8 {
+            let depth = self.distance_to_first_sheet + m as f32 * dist;
+            c.height_fade_scales[m / 4][m % 4] = s * depth;
+            c.height_fade_offset[m / 4][m % 4] = s * view.eye[2] + o;
+            c.depth_fade_scales[m / 4][m % 4] = p.depth_fade_factor;
+            c.depth_fade_offset[m / 4][m % 4] = -depth * p.depth_fade_factor;
+            c.sheet_fade[m / 4][m % 4] = match m {
+                0 => nearest,
+                7 => farthest,
+                _ => 1.0,
+            };
+        }
+        c.optical_depth_scale = [-p.density, 1.0, 1.0 / view.scale[0], 1.0 / view.scale[1]];
+        self.last_eye = view.eye;
+        self.last_forward = view.forward;
+        self.last_up = view.up;
+        Some(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> Halo4PatchyParameters {
+        Halo4PatchyParameters {
+            sheets: 8,
+            inverse_repeat: 1.0 / 3.0,
+            distance_between_sheets: 50.0,
+            depth_fade_factor: 0.001,
+            density: 8.0,
+            tint: [0.9, 0.5, 0.1],
+            tint_inner: [0.3, 0.0, 0.0],
+            half_height: -25.0,
+            full_height: -125.0,
+            wind: [-15.0, 15.0, 0.0],
+            wind_strength: None,
+        }
+    }
+
+    fn view(eye: [f32; 3]) -> Halo4PatchyView {
+        Halo4PatchyView {
+            eye,
+            forward: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            near: 0.05,
+            scale: [0.75, 1.33],
+            off_centre: [0.0; 2],
+            inverse_z: [0.0, 20.0, -1.0, 0.0],
+            window: [0, 0, 1280, 720],
+        }
+    }
+
+    /// The sheet offsets walk the 10×10 grid by 77 (the control: index 1 is
+    /// not index 0's place).
+    #[test]
+    fn sheet_offsets_follow_the_engine_grid() {
+        assert_eq!(sheet_offset(0), [0.0, 0.0]);
+        assert_eq!(sheet_offset(1), [0.7, 0.7]);
+        assert_ne!(sheet_offset(1), sheet_offset(0));
+        let wrapped = sheet_offset(u32::MAX - 2);
+        assert!(wrapped.iter().all(|v| (0.0..1.0).contains(v)), "an unsigned wrap still lands on the grid");
+    }
+
+    /// The tag load: a cleared patchy flag zeroes the density, the tints
+    /// carry the intensity, the shaft's decay is `1 − rate`. The control:
+    /// with the flag the density stays.
+    #[test]
+    fn the_tag_load_fixes_the_extras() {
+        let raw = Halo4FogExtras {
+            patchy: Halo4PatchyFog { sheet_density: 8.0, tint: [0.5, 0.5, 0.5], intensity: 4.0, ..Halo4PatchyFog::default() },
+            shaft: Halo4LightShaft { tint: [1.0, 1.0, 1.0], intensity: 2.0, decay: 0.25, ..Halo4LightShaft::default() },
+            fog_light_tint: [1.0, 0.5, 0.0],
+            fog_light_intensity: 3.0,
+            ..Halo4FogExtras::default()
+        };
+        let mut off = raw;
+        halo4_fog_extras_postprocess(&mut off, false, false);
+        assert_eq!(off.patchy.sheet_density, 0.0);
+        assert_eq!(off.patchy.tint, [2.0; 3]);
+        assert_eq!(off.patchy.intensity, 1.0);
+        assert_eq!((off.shaft.tint, off.shaft.intensity, off.shaft.decay), ([2.0; 3], 1.0, 0.75));
+        assert_eq!((off.fog_light_intensity, off.fog_light_tint), (0.0, [0.0; 3]));
+        let mut on = raw;
+        halo4_fog_extras_postprocess(&mut on, true, true);
+        assert_eq!(on.patchy.sheet_density, 8.0);
+        assert_eq!(on.fog_light_tint, [3.0, 1.5, 0.0]);
+    }
+
+    /// Density is the weight average, the tints the density-weighted
+    /// average; a setting with no shaft does not dilute the shaft (the
+    /// control: weighting it in would halve the tint).
+    #[test]
+    fn the_blend_weighs_by_density() {
+        let a = Halo4FogExtras {
+            patchy: Halo4PatchyFog { sheet_density: 6.0, tint: [1.0, 0.0, 0.0], ..Halo4PatchyFog::default() },
+            shaft: Halo4LightShaft { tint: [1.0; 3], intensity: 1.0, decay: 0.5, ..Halo4LightShaft::default() },
+            ..Halo4FogExtras::default()
+        };
+        let b = Halo4FogExtras { patchy: Halo4PatchyFog { sheet_density: 2.0, tint: [0.0, 1.0, 0.0], ..Halo4PatchyFog::default() }, ..Halo4FogExtras::default() };
+        let blend = halo4_fog_extras_blend(&[(&a, 0.5), (&b, 0.5)], None);
+        assert!((blend.patchy.sheet_density - 4.0).abs() < 1e-5);
+        assert!((blend.patchy.tint[0] - 0.75).abs() < 1e-5 && (blend.patchy.tint[1] - 0.25).abs() < 1e-5);
+        assert_eq!(blend.shaft.tint, [1.0; 3]);
+        assert_eq!(blend.fog_light_weight, 0.0);
+    }
+
+    /// A first view puts the first sheet past the near plane within one
+    /// spacing; a still second view changes no constant (no motion, no
+    /// wind at dt 0), while wind over a second scrolls the sheets (the
+    /// control).
+    #[test]
+    fn a_still_view_holds_its_sheets_and_wind_scrolls_them() {
+        let p = params();
+        let mut state = Halo4PatchyFogState::default();
+        let v = view([10.0, 20.0, 5.0]);
+        let first = state.evaluate(&p, &v, 0.0).expect("the fog draws");
+        assert!(state.distance_to_first_sheet >= v.near && state.distance_to_first_sheet <= v.near + p.distance_between_sheets);
+        assert_eq!(first.sheet_depths[0][0], state.distance_to_first_sheet);
+        assert_eq!(first.optical_depth_scale[0], -8.0);
+        let again = state.evaluate(&p, &v, 0.0).expect("the fog draws");
+        assert_eq!(again, first, "a still view keeps its constants");
+        let mut windy = state.clone();
+        let scrolled = windy.evaluate(&p, &v, 1.0).expect("the fog draws");
+        assert_ne!(scrolled.tex_coord_transform, first.tex_coord_transform, "the wind scrolls the sheets");
+    }
+
+    /// The fog is attenuated away well above its full-intensity height
+    /// (the control: at that height it draws).
+    #[test]
+    fn far_above_the_fog_nothing_draws() {
+        let p = params();
+        assert!(Halo4PatchyFogState::default().evaluate(&p, &view([0.0, 0.0, 10_000.0]), 0.0).is_none());
+        assert!(Halo4PatchyFogState::default().evaluate(&p, &view([0.0, 0.0, -125.0]), 0.0).is_some());
+    }
+
+    /// A pure turn about z reads as yaw alone.
+    #[test]
+    fn a_turn_about_z_is_yaw() {
+        let a = 0.3f32;
+        let [yaw, pitch, roll] = find_euler_angles([a.cos(), a.sin(), 0.0], [0.0, 0.0, 1.0]);
+        assert!((yaw - a).abs() < 1e-6 && pitch.abs() < 1e-6 && roll.abs() < 1e-6);
+        assert_eq!(find_euler_angles([0.0; 3], [0.0; 3]), [0.0; 3]);
+    }
+}

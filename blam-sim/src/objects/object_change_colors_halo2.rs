@@ -1,0 +1,307 @@
+//! Halo 2 objects' change colours: the four colours an object's shaders read
+//! as `OBJECT change color primary … quaternary`, chosen when the object is
+//! created and then worked by its change colour functions (MCC
+//! `halo2_tag_test.exe`, `objects\objects.cpp`; read for package W9b). No
+//! Ares counterpart.
+//!
+//! [`choose_change_colors`] is `object_choose_change_colors` (M `0x8758A0`,
+//! called from `object_new` with the placement's override mask and colours):
+//! per change colour `i` of the definition's `change colors`,
+//!
+//! 1. an override bit set: the placement's colour;
+//! 2. else white (`M 0xBAA154` = (1, 1, 1)) and, when the colour has
+//!    initial permutations, a pick: the permutations that fit the object's
+//!    variant (`variant name` empty, or the name of the variant the object
+//!    chose; an object with no variant takes only the unnamed ones); their
+//!    weights summed; `r₁ = frac(|x·315.89313 + y·587.12946 + z·744.12415 +
+//!    i·431.12894|)` of the object's origin, and the first fitting
+//!    permutation whose running weight reaches `r₁·sum` (or the last fitting
+//!    one); the colour between its bounds at `r₂ = frac(|i·0.71211 (0.71210998) +
+//!    y|)`, interpolated in HSV the short way round (`rgb_colors_interpolate`
+//!    M `0x4B80C0` with flag 1);
+//! 3. clamped to 0..1, and copied as the object's current colour too.
+//!
+//! [`compute_change_colors`] is `object_compute_change_colors` (M
+//! `0x86A0A0`, at creation and every update): the current colour starts
+//! from the chosen one; each change colour function with a `scale by`
+//! moves it to the colour between the function's bounds at that function
+//! value (0 when the object has no such function), with the function's
+//! `scale flags` (`blend in hsv`, `more colors`); then each with a `darken
+//! by` multiplies it by that value; then it is clamped. The game runs this
+//! only when the definition's runtime flag (object +28 bit 0) is set; the
+//! tool's postprocess that sets it was not read, so here it runs whenever a
+//! colour has functions (`[inferred]`; with no functions it is a copy).
+//!
+//! The kit's tags store `weight` 0 for every permutation of a colour (the
+//! elite's 19); `object_postprocess` shares such a block out evenly (the
+//! object preview's reading, `functions/change_colors.rs`), so all-zero
+//! weights count as 1 each here.
+
+use blam_tags::TagStruct;
+
+use crate::geometry::geometry_sampling::{object_struct, read_tag};
+use crate::tag_files::{TagProvider, TagRef};
+
+/// One initial permutation (32 bytes in the tag).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChangeColorPermutation {
+    pub weight: f32,
+    pub lower: [f32; 3],
+    pub upper: [f32; 3],
+    /// `variant name`; empty fits any variant.
+    pub variant: String,
+}
+
+/// One change colour function (40 bytes in the tag).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChangeColorFunction {
+    /// `scale flags` bit 0: interpolate in HSV.
+    pub blend_in_hsv: bool,
+    /// `scale flags` bit 1: in HSV, the long way round the hue circle.
+    pub more_colors: bool,
+    pub lower: [f32; 3],
+    pub upper: [f32; 3],
+    /// The object function that darkens the colour, if any.
+    pub darken_by: Option<String>,
+    /// The object function that picks the colour between the bounds.
+    pub scale_by: Option<String>,
+}
+
+/// One element of the definition's `change colors`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChangeColorDefinition {
+    pub permutations: Vec<ChangeColorPermutation>,
+    pub functions: Vec<ChangeColorFunction>,
+}
+
+/// What an object definition gives its change colours: the definition's
+/// `change colors` (at most four are used), its `default model variant` and
+/// the variant names its model declares.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Halo2ChangeColors {
+    pub colors: Vec<ChangeColorDefinition>,
+    pub default_variant: Option<String>,
+    pub model_variants: Vec<String>,
+}
+
+fn rgb(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
+    let c = s.read_rgb(name);
+    [c.red, c.green, c.blue]
+}
+
+fn block<'a>(s: &TagStruct<'a>, name: &str) -> Vec<TagStruct<'a>> {
+    s.field(name).and_then(|f| f.as_block()).map(|b| b.iter().collect()).unwrap_or_default()
+}
+
+/// The field whose clean name is `name` (the tag spells `variant name` with
+/// its explanation after `#`).
+fn string_id_ci(s: &TagStruct<'_>, name: &str) -> Option<String> {
+    match s.field_ci(name)?.value()? {
+        blam_tags::fields::TagFieldData::StringId(sid) | blam_tags::fields::TagFieldData::OldStringId(sid) => Some(sid.string).filter(|v| !v.is_empty()),
+        _ => None,
+    }
+}
+
+impl Halo2ChangeColors {
+    /// The `change colors` of an object definition's root struct (the
+    /// object struct is found through `unit`, `item` and so on).
+    pub fn from_definition(root: TagStruct<'_>) -> Halo2ChangeColors {
+        let Some(object) = object_struct(root, 0) else { return Halo2ChangeColors::default() };
+        let colors = block(&object, "change colors")
+            .iter()
+            .map(|color| ChangeColorDefinition {
+                permutations: block(color, "initial permutations")
+                    .iter()
+                    .map(|p| ChangeColorPermutation {
+                        weight: p.read_real("weight").unwrap_or(0.0),
+                        lower: rgb(p, "color lower bound"),
+                        upper: rgb(p, "color upper bound"),
+                        variant: string_id_ci(p, "variant name").unwrap_or_default(),
+                    })
+                    .collect(),
+                functions: block(color, "functions")
+                    .iter()
+                    .map(|f| {
+                        let flags = f.read_flag_names("scale flags").unwrap_or_default();
+                        ChangeColorFunction {
+                            blend_in_hsv: flags.iter().any(|(bit, _)| *bit == 0),
+                            more_colors: flags.iter().any(|(bit, _)| *bit == 1),
+                            lower: rgb(f, "color lower bound"),
+                            upper: rgb(f, "color upper bound"),
+                            darken_by: string_id_ci(f, "darken by"),
+                            scale_by: string_id_ci(f, "scale by"),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        Halo2ChangeColors { colors, default_variant: object.read_string_id("default model variant"), model_variants: Vec::new() }
+    }
+
+    /// The variant `object_choose_variant` settles on: the placement's name
+    /// when the model declares it, else the definition's default when it
+    /// does, else none (variant index `0xFF`).
+    pub fn variant<'a>(&'a self, placement: Option<&'a str>) -> Option<&'a str> {
+        let known = |name: &str| self.model_variants.iter().any(|v| v.eq_ignore_ascii_case(name));
+        placement.filter(|name| known(name)).or_else(|| self.default_variant.as_deref().filter(|name| known(name)))
+    }
+
+    /// Whether any colour has functions (the compute step does anything).
+    pub fn has_functions(&self) -> bool {
+        self.colors.iter().any(|c| !c.functions.is_empty())
+    }
+}
+
+/// The definition `r`'s change colours, with its model's variant names.
+pub fn halo2_change_colors_load(p: &mut dyn TagProvider, r: &TagRef, warnings: &mut Vec<String>) -> Option<Halo2ChangeColors> {
+    let tag = read_tag(p, r, warnings)?;
+    let mut out = Halo2ChangeColors::from_definition(tag.root());
+    let model = object_struct(tag.root(), 0).and_then(|o| crate::structures::structures::tag_ref_field(&o, "model"));
+    if let Some(model) = model.and_then(|m| read_tag(p, &m, warnings)) {
+        out.model_variants = block(&model.root(), "variants").iter().filter_map(|v| v.read_string_id("name")).collect();
+    }
+    Some(out)
+}
+
+/// `rgb_to_hsv` (M `0x4B7F40`): hue in 0..1.
+pub fn rgb_to_hsv(c: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = c;
+    let max = r.max(g.max(b));
+    let min = r.min(g.min(b));
+    let delta = max - min;
+    let s = if max == 0.0 { 0.0 } else { delta / max };
+    if s == 0.0 {
+        return [0.0, 0.0, max];
+    }
+    let h = if r == max {
+        (g - b) / delta
+    } else if g == max {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    } / 6.0;
+    [if h < 0.0 { h + 1.0 } else { h }, s, max]
+}
+
+/// `hsv_to_rgb` (M `0x4B7BE0`).
+pub fn hsv_to_rgb(c: [f32; 3]) -> [f32; 3] {
+    let [h, s, v] = c;
+    if s == 0.0 {
+        return [v; 3];
+    }
+    let h6 = h * 6.0;
+    let mut sector = h6 as i32 - 1;
+    if (h6 as i32) as f32 <= h6 {
+        sector = h6 as i32;
+    }
+    let f = h6 - sector as f32;
+    let p = (1.0 - s) * v;
+    let q = (1.0 - s * f) * v;
+    let t = (1.0 - (1.0 - f) * s) * v;
+    match sector {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
+    }
+}
+
+/// `rgb_colors_interpolate` (M `0x4B80C0`): `lower` to `upper` by `t`; in
+/// HSV when `hsv`, the hue the short way round unless `more_colors`.
+pub fn rgb_colors_interpolate(lower: [f32; 3], upper: [f32; 3], t: f32, hsv: bool, more_colors: bool) -> [f32; 3] {
+    let u = 1.0 - t;
+    if !hsv {
+        return std::array::from_fn(|k| lower[k] * u + upper[k] * t);
+    }
+    let a = rgb_to_hsv(lower);
+    let b = rgb_to_hsv(upper);
+    let (mut ha, mut hb) = (a[0], b[0]);
+    if ((ha - hb).abs() > 0.5) != more_colors {
+        if hb <= ha {
+            hb += 1.0;
+        } else {
+            ha += 1.0;
+        }
+    }
+    let mut h = ha * u + hb * t;
+    if h > 1.0 {
+        h -= 1.0;
+    }
+    hsv_to_rgb([h, a[1] * u + b[1] * t, a[2] * u + b[2] * t])
+}
+
+fn clamp01(c: [f32; 3]) -> [f32; 3] {
+    c.map(|v| if v >= 0.0 { v.min(1.0) } else { 0.0 })
+}
+
+fn frac_abs(v: f32) -> f32 {
+    v.abs() % 1.0
+}
+
+/// `object_choose_change_colors` (module doc) for an object at `origin`
+/// whose variant is `variant`, with the placement's `override_mask` bits and
+/// `overrides` colours.
+pub fn choose_change_colors(definition: &Halo2ChangeColors, origin: [f32; 3], variant: Option<&str>, override_mask: u8, overrides: &[[f32; 3]; 4]) -> [[f32; 3]; 4] {
+    let mut out = [[1.0; 3]; 4];
+    let [x, y, z] = origin;
+    for (i, color) in definition.colors.iter().take(4).enumerate() {
+        if override_mask & (1 << i) != 0 {
+            out[i] = clamp01(overrides[i]);
+            continue;
+        }
+        let mut chosen = [1.0; 3];
+        if !color.permutations.is_empty() {
+            let index = i as f32;
+            let r1 = frac_abs(x * 315.89313 + y * 587.12946 + z * 744.12415 + index * 431.12894);
+            let r2 = frac_abs(index * 0.71211 + y);
+            let unweighted = color.permutations.iter().all(|p| p.weight <= 0.0);
+            let weight = |p: &ChangeColorPermutation| if unweighted { 1.0 } else { p.weight };
+            let fits = |p: &ChangeColorPermutation| p.variant.is_empty() || variant.is_some_and(|v| p.variant.eq_ignore_ascii_case(v));
+            let fitting: Vec<&ChangeColorPermutation> = color.permutations.iter().filter(|p| fits(p)).collect();
+            let sum: f32 = fitting.iter().map(|p| weight(p)).sum();
+            if !fitting.is_empty() && sum > 0.0 {
+                let target = r1 * sum;
+                let mut running = 0.0;
+                let last = fitting.len() - 1;
+                for (k, p) in fitting.iter().enumerate() {
+                    running += weight(p);
+                    if k == last || running >= target {
+                        chosen = rgb_colors_interpolate(p.lower, p.upper, r2, true, false);
+                        break;
+                    }
+                }
+            }
+        }
+        out[i] = clamp01(chosen);
+    }
+    out
+}
+
+/// `object_compute_change_colors` (module doc): `chosen` worked by the
+/// colours' functions, `value` the object's function values (`None`: the
+/// object has no such function, read as 0).
+pub fn compute_change_colors(definition: &Halo2ChangeColors, chosen: &[[f32; 3]; 4], value: &dyn Fn(&str) -> Option<f32>) -> [[f32; 3]; 4] {
+    let mut out = *chosen;
+    if !definition.has_functions() {
+        return out;
+    }
+    for (i, color) in definition.colors.iter().take(4).enumerate() {
+        let mut c = chosen[i];
+        for f in &color.functions {
+            if let Some(name) = &f.scale_by {
+                let t = value(name).unwrap_or(0.0);
+                c = rgb_colors_interpolate(f.lower, f.upper, t, f.blend_in_hsv, f.more_colors);
+            }
+        }
+        for f in &color.functions {
+            if let Some(name) = &f.darken_by {
+                let k = value(name).unwrap_or(0.0);
+                c = c.map(|v| v * k);
+            }
+        }
+        out[i] = clamp01(c);
+    }
+    out
+}
