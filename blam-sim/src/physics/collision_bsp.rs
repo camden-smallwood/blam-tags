@@ -55,6 +55,10 @@ pub struct CollisionBspModel {
     pub surfaces: Vec<CollisionSurface>,
     pub edges: Vec<CollisionEdge>,
     pub vertices: Vec<RealPoint3d>,
+    /// Reach onward: where the walk checks a surface between two leaves with
+    /// two-sided surfaces, it also needs the vector to face the surface
+    /// (see [`CollisionBspModel::test_vector`]). Halo CE, 2 and 3 do not.
+    pub facing_checked: bool,
 }
 
 /// A collision leaf: open space, its surfaces named through a run of bsp2d
@@ -227,7 +231,9 @@ impl CollisionBspModel {
     /// (5-h3 §A2, 5-odst §A.2).
     pub fn from_structure_bsp(root: TagStruct<'_>, game: GameId) -> Result<Self, CollisionError> {
         let (bsp, large) = structure_collision_bsp(root, game)?;
-        read_collision_bsp(bsp, large)
+        let mut model = read_collision_bsp(bsp, large)?;
+        model.facing_checked = checks_facing(game);
+        Ok(model)
     }
 
     /// An instance definition's collision: its inline `collision info`
@@ -245,7 +251,9 @@ impl CollisionBspModel {
             .field("collision info")
             .and_then(|f| f.as_struct())
             .ok_or_else(|| CollisionError::Missing("collision info".into()))?;
-        read_collision_bsp(info, false)
+        let mut model = read_collision_bsp(info, false)?;
+        model.facing_checked = checks_facing(game);
+        Ok(model)
     }
 
     /// The layout the nodes were stored in.
@@ -443,6 +451,12 @@ impl CollisionBspModel {
             if !check {
                 return surface.map_or(NONE, |s| s as i32);
             }
+            // Reach onward: the vector must also travel against the faces'
+            // normal (`(n·v > 0) == faces_back`) before the point test
+            // (`[read reach_tag_test 0x1404B8410]`).
+            if self.facing_checked && (n[0] * v[0] + n[1] * v[1] + n[2] * v[2] > 0.0) != reference.faces_back() {
+                continue;
+            }
             if let Some(s) = surface
                 && self.surface_test_point(s, axis, sign, q)
             {
@@ -451,6 +465,14 @@ impl CollisionBspModel {
         }
         NONE
     }
+}
+
+/// Whether a game's leaf test also checks the vector's facing on its
+/// two-sided path: Reach's does (`[read reach_tag_test 0x1404B8410]`), Halo
+/// 3's does not (`[read halo3_cache_debug 0x82A92AD0]`); Halo 4 and Halo 2
+/// Anniversary are taken to follow Reach.
+fn checks_facing(game: GameId) -> bool {
+    matches!(game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
 }
 
 /// Reach and Halo 4's surface flag `plane negated` (bit 7).
@@ -956,7 +978,7 @@ pub fn read_collision_bsp(bsp: TagStruct<'_>, large: bool) -> Result<CollisionBs
         vertices.push(e.read_point3d("point"));
     }
 
-    Ok(CollisionBspModel { planes, nodes, supernodes, leaves, bsp2d_refs, bsp2d_nodes, surfaces, edges, vertices })
+    Ok(CollisionBspModel { planes, nodes, supernodes, leaves, bsp2d_refs, bsp2d_nodes, surfaces, edges, vertices, facing_checked: false })
 }
 
 /// The bsp3d nodes in whichever of the four stored forms the block holds.
@@ -1058,6 +1080,7 @@ mod tests {
             surfaces: vec![CollisionSurface { plane: 0, first_edge: 0, flags: 0, breakable_surface: -1, material: 0 }],
             edges,
             vertices,
+            facing_checked: false,
         }
     }
 
@@ -1081,6 +1104,32 @@ mod tests {
         assert!(bsp.test_vector(pt(0.5, 0.5, -2.0), v(0.0, 0.0, 4.0), 1.0, CollisionTestFlags::new(CollisionTestFlags::BACK_FACING)).is_some());
         assert!(bsp.test_vector(pt(0.5, 0.5, 2.0), v(0.0, 0.0, -1.0), 1.0, CollisionTestFlags::front_facing()).is_none());
         assert!(bsp.test_vector(pt(0.5, 0.5, 2.0), v(0.0, 0.0, -4.0), 0.4, CollisionTestFlags::front_facing()).is_none());
+    }
+
+    /// The floor with two-sided leaves on both sides of it, each naming the
+    /// floor: a crossing goes through the walk's checked path.
+    fn two_sided_floor() -> CollisionBspModel {
+        let mut bsp = floor();
+        bsp.nodes = Bsp3dNodes::Classic(vec![[0, leaf_ref(1), leaf_ref(0)]]);
+        let leaf = CollisionLeaf { flags: CollisionLeaf::CONTAINS_TWO_SIDED, bsp2d_reference_count: 1, first_bsp2d_reference: 0 };
+        bsp.leaves = vec![leaf, leaf];
+        bsp
+    }
+
+    #[test]
+    fn from_reach_on_the_checked_path_needs_the_vector_to_face_the_surface() {
+        let mut bsp = two_sided_floor();
+        let f = CollisionTestFlags::front_facing();
+        let down = |b: &CollisionBspModel| b.test_vector(pt(0.5, 0.5, 2.0), v(0.0, 0.0, -4.0), 1.0, f);
+        let up = |b: &CollisionBspModel| b.test_vector(pt(0.5, 0.5, -2.0), v(0.0, 0.0, 4.0), 1.0, f);
+        // Halo 3's walk takes the floor from either side between two-sided
+        // leaves.
+        assert!(down(&bsp).is_some());
+        assert!(up(&bsp).is_some());
+        // Reach's takes it only from the side it faces.
+        bsp.facing_checked = true;
+        assert!(down(&bsp).is_some());
+        assert!(up(&bsp).is_none());
     }
 
     #[test]
