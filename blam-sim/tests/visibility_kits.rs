@@ -569,7 +569,7 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
     let zone_sets = zone_set_count(&scenario);
     drop(scenario);
     let rules = VisibilityRules::for_family(LevelFamily::Halo3);
-    let (mut checked, mut outside, mut caught, mut across_seams) = (0usize, Vec::new(), 0usize, 0usize);
+    let (mut checked, mut outside, mut caught, mut through_seams) = (0usize, Vec::new(), 0usize, 0usize);
     for zs in 0..zone_sets {
         let Some((level, Some(pvs))) = load_level(&mut kit, path, zs) else { continue };
         let mut g = graph_of(&level, Some(&pvs));
@@ -578,6 +578,8 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
             continue;
         }
         let act = PortalActivity::all_open(&g);
+        let mut seamless = g.clone();
+        seamless.seams = blam_sim::structures::structure_seams::SeamMap::default();
         let mut cameras = Vec::new();
         for b in &g.bsps {
             for c in &b.clusters {
@@ -598,16 +600,22 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
             // Across a seam the walk copies the working portal into the
             // matched cluster unclipped (Ares `structure_seams_connected_cluster_references_get`
             // callers in `visibility_portal_traversal.cpp`; H3 MCC
-            // `0x180169D8C`): no seam opening narrows it, so it can see into
-            // the far BSP past what the row (a clipped portal flow) holds.
-            // 040_voi zone sets 1–4 do so through single-cluster seams (round
-            // 3: 10 of 1,556 walks). The row binds the start's own BSP.
-            for v in &r.clusters {
-                if g.pvs_test(*start, v.cluster, false) == Some(false) {
-                    if v.cluster.bsp != start.bsp {
-                        across_seams += 1;
-                    } else if outside.len() < 10 {
-                        outside.push(format!("zone set {zs} from {start:?}: {:?}", v.cluster));
+            // `0x180169D8C`): no seam opening narrows it, so a walk can see
+            // past what the row (a clipped portal flow) holds, in the far BSP
+            // or back in its own after a round trip through seams (040_voi
+            // `all`, zone set 10). Each excess must therefore vanish when the
+            // same walk runs with no seams; any that remains is a failure.
+            let excess: Vec<ClusterReference> =
+                r.clusters.iter().map(|v| v.cluster).filter(|&c| g.pvs_test(*start, c, false) == Some(false)).collect();
+            if !excess.is_empty() {
+                let without = visibility_build_region(&seamless, &rules, proj, *start, &act);
+                for c in excess {
+                    if without.contains(c) {
+                        if outside.len() < 10 {
+                            outside.push(format!("zone set {zs} from {start:?}: {c:?} (reached without seams)"));
+                        }
+                    } else {
+                        through_seams += 1;
                     }
                 }
             }
@@ -630,7 +638,7 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
         }
     }
     println!(
-        "040_voi: {checked} walks from cluster centres checked against the stored PVS rows, {} outside in the start's BSP, {across_seams} clusters past a seam outside the row, cleared-bit cases caught {caught}",
+        "040_voi: {checked} walks from cluster centres checked against the stored PVS rows, {} outside the row without seams, {through_seams} outside it only through seams, cleared-bit cases caught {caught}",
         outside.len()
     );
     assert!(checked > 0);
