@@ -2666,6 +2666,25 @@ pub fn extract_render_geometry_meshes_at(
     read_meshes_at_path(root, geometry_path, |_| bounds, IndexFormatPolicy::PerMeshSchema)
 }
 
+/// Decode every mesh of the render geometry at `geometry_path` (a
+/// `scenario_lightmap_bsp_data`'s `imported geometry`), mesh `i` decompressed
+/// with `bounds_for(i)` and its indices read as `index_format` says. The
+/// lightmap tag's copy of a structure's geometry shares its mesh indices, so
+/// each instance definition's mesh takes the definition's own `compression
+/// index` here as it does in the structure (Ares `render_structure.cpp:1224`,
+/// `render_mesh_submit_compression(geometry.compression info[definition.compression index])`).
+pub fn extract_render_geometry_meshes_at_with<F>(
+    root: &TagStruct<'_>,
+    geometry_path: &str,
+    bounds_for: F,
+    index_format: IndexFormatPolicy,
+) -> Result<Vec<RenderMesh>, RenderModelError>
+where
+    F: Fn(usize) -> CompressionBounds,
+{
+    read_meshes_at_path(root, geometry_path, bounds_for, index_format)
+}
+
 /// sbsp-specific extractor: forces triangle-list interpretation on every
 /// mesh (the schema enum lies about strip-vs-list for sbsp).
 pub fn extract_sbsp_render_geometry_meshes<F>(
