@@ -17,7 +17,7 @@ use blam_tags::{TagFile, TagStruct};
 use blam_tags::math::RealPoint3d;
 
 use crate::sky_atm::atmosphere_fog_reach::{AtmosphereDumpling, atmosphere_dumpling_read, scenario_dumpling_test_point};
-use crate::objects::object_lights_halo2::mapping_function_bytes;
+use crate::structures::structure_lighting_info_halo4::halo4_function_bytes;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
 
@@ -107,7 +107,7 @@ fn read_solo(s: Option<TagStruct<'_>>) -> Halo4SoloFog {
 fn layer_function(layer: &TagStruct<'_>) -> Option<Vec<u8>> {
     let e = layer.field("Function")?.as_block()?.element(0)?;
     let mapping = e.field("mapping")?.as_struct()?;
-    mapping_function_bytes(&mapping)
+    halo4_function_bytes(&mapping)
 }
 
 /// Read an `atmosphere_fog` root by field name.

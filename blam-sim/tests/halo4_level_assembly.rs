@@ -311,3 +311,44 @@ fn m60_peak_takes_the_nearest_centroid() {
         }
     }
 }
+
+/// `ca_rattler`'s one forward spot (stli instance 783, `halolightnode790`):
+/// its `Intensity`, `Distance Attenuation End` and `Outer Cone End` mappings
+/// hold their blobs in a data field, and the read takes them (constants
+/// 10, 3.5..30 and 40..160 in the kit). The control: Halo 2's block reader
+/// on the same mapping finds nothing, which is what left every Halo 4
+/// light with no reach and no cone.
+#[test]
+fn rattler_spot_reads_its_functions() {
+    use blam_sim::objects::object_lights_halo2::mapping_function_bytes;
+    use blam_sim::structures::structure_lighting_info_halo4::{halo4_function_bytes, halo4_lighting_info_read};
+    use blam_sim::tag_files::TagProvider;
+    let Some(mut kit) = kit() else {
+        eprintln!("rattler_spot_reads_its_functions: kit skipped (BLAM_TEST_H4EK unset)");
+        return;
+    };
+    let tag = kit.read_tag("scenario_structure_lighting_info", "levels\\dlc\\ca_rattler\\ca_rattler").expect("ca_rattler's stli reads");
+    let info = halo4_lighting_info_read(tag.root());
+    let instance = &info.instances[783];
+    let definition = &info.definitions[instance.definition.expect("instance 783 names a definition") as usize];
+    eprintln!(
+        "ca_rattler stli 783: {:?} {:?}, intensity {}, end {}, outer {}, inner {}",
+        instance.mode, definition.light_type, definition.intensity, definition.attenuation_end, definition.outer_cone, definition.inner_cone
+    );
+    assert_eq!((instance.mode, definition.light_type), (Halo4LightMode::Dynamic, Halo4LightType::Spot));
+    assert!((definition.intensity - 10.0).abs() < 1e-4, "intensity {}", definition.intensity);
+    assert!((3.5..=30.0).contains(&definition.attenuation_end), "end {}", definition.attenuation_end);
+    assert!((40.0..=160.0).contains(&definition.outer_cone), "outer {}", definition.outer_cone);
+    let root = tag.root();
+    let defs = root.field("generic light definitions").and_then(|f| f.as_block()).expect("definitions");
+    let element = defs.element(instance.definition.unwrap() as usize).expect("the definition");
+    let parameters = element.field("Midnight_Light_Parameters").and_then(|f| f.as_struct()).expect("parameters");
+    let intensity = parameters.field("Intensity").and_then(|f| f.as_struct()).expect("Intensity");
+    let mapping = intensity
+        .fields()
+        .filter_map(|f| f.as_struct())
+        .find(|m| m.field("data").is_some())
+        .expect("a mapping with data");
+    assert_eq!(halo4_function_bytes(&mapping).map(|b| b.len()), Some(32));
+    assert!(mapping_function_bytes(&mapping).is_none(), "the control: Halo 2's block reader finds no blob in a data field");
+}

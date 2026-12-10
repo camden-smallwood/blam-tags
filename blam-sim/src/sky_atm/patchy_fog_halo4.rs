@@ -68,7 +68,7 @@
 use blam_tags::{TagFunction, TagStruct};
 use blam_tags::math::RealPoint3d;
 
-use crate::objects::object_lights_halo2::mapping_function_bytes;
+use crate::structures::structure_lighting_info_halo4::halo4_function_bytes;
 use crate::sky_atm::atmosphere_fog_halo4::{Halo4Atmosphere, halo4_atmosphere_weights};
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
@@ -108,7 +108,7 @@ pub fn halo4_atmosphere_globals_read(root: TagStruct<'_>) -> Halo4AtmosphereGlob
     let real = |n: &str| root.read_real(n).unwrap_or(0.0);
     let wind_strength = root.field("wind strength across distance").and_then(|f| f.as_struct()).and_then(|s| {
         let mapping = s.fields().filter_map(|f| f.as_struct()).find(|m| m.field("data").is_some())?;
-        mapping_function_bytes(&mapping)
+        halo4_function_bytes(&mapping)
     });
     Halo4AtmosphereGlobals {
         fog_bitmap: tag_ref_field(&root, "Fog Bitmap"),

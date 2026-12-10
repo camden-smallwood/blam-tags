@@ -9,6 +9,7 @@
 
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_constants::LevelFamily;
+use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::level_load;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::tag_files::KitFolder;
@@ -133,30 +134,36 @@ fn halo_ce_portals_stay_open() {
 /// Per game, one level's machines and door portals. Each kit checks the
 /// control pair: every machine forced open closes nothing, every machine
 /// forced shut closes exactly the owned portals. Halo 3's 040_voi must own
-/// door portals (its `portal=>device mapping` is populated), so its pair
-/// disagrees.
+/// door portals, so its pair disagrees. It loads zone set 1 (`intro_faa`,
+/// BSPs 0 and 1): its PVS (`zone set pvs[2]`) maps BSP 0's portal 2 to
+/// unique id 9880809, `machines[42]` (`voi_door_arms_new`, origin BSP 1).
+/// Sapien's first zone set (`intro`, BSP 0 alone) lists the same
+/// association, but the door stands outside BSP 0, so it is not created
+/// there (`halo3_bsps`: its sphere touches no active BSP) and nothing owns
+/// the portal: that zone set cannot tell open from shut.
 #[test]
 fn every_game_reads_its_doors() {
-    let cases: [(&str, GameId, &str); 5] = [
-        ("BLAM_TEST_H2EK", GameId::Halo2, "scenarios\\solo\\07a_highcharity\\07a_highcharity"),
-        ("BLAM_TEST_H3EK", GameId::Halo3, "levels\\solo\\040_voi\\040_voi"),
-        ("BLAM_TEST_ODSTEK", GameId::Halo3Odst, "levels\\atlas\\h100\\h100"),
-        ("BLAM_TEST_HREK", GameId::HaloReach, "levels\\solo\\m50\\m50"),
-        ("BLAM_TEST_H4EK", GameId::Halo4, "environments\\solo\\m60_rescue\\m60_rescue"),
+    let cases: [(&str, GameId, &str, Option<BspSelection>); 5] = [
+        ("BLAM_TEST_H2EK", GameId::Halo2, "scenarios\\solo\\07a_highcharity\\07a_highcharity", None),
+        ("BLAM_TEST_H3EK", GameId::Halo3, "levels\\solo\\040_voi\\040_voi", Some(BspSelection::ZoneSet(1))),
+        ("BLAM_TEST_ODSTEK", GameId::Halo3Odst, "levels\\atlas\\h100\\h100", None),
+        ("BLAM_TEST_HREK", GameId::HaloReach, "levels\\solo\\m50\\m50", None),
+        ("BLAM_TEST_H4EK", GameId::Halo4, "environments\\solo\\m60_rescue\\m60_rescue", None),
     ];
-    for (var, game, path) in cases {
+    for (var, game, path, selection) in cases {
         let Some(tags) = kit_tags(var) else {
             eprintln!("{var} not set: {path} skipped");
             continue;
         };
         let mut k = KitFolder::new(game, tags, definitions_root());
-        let level = level_load(&mut k, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let level = level_load(&mut k, path, selection, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         let doors = level_doors(&level, &mut k);
         let door_machines = doors.machines.iter().filter(|m| m.door).count();
         let located = doors.machines.iter().filter(|m| m.cluster.is_some()).count();
         let at_zero = doors.machines.iter().filter(|m| m.position == 0.0).count();
         eprintln!(
-            "{path}: {} machines ({door_machines} doors or blockers, {located} in a cluster, {at_zero} at rest at 0); {} door portals, {} owned, {} closed; {} warnings {:?}",
+            "{path} ({:?}): {} machines ({door_machines} doors or blockers, {located} in a cluster, {at_zero} at rest at 0); {} door portals, {} owned, {} closed; {} warnings {:?}",
+            level.selection,
             doors.machines.len(),
             doors.door_portals,
             doors.owned,

@@ -141,6 +141,21 @@ fn vec3(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
     [v.i, v.j, v.k]
 }
 
+/// A Halo 4 mapping struct's function blob. Halo 4's `data` is a data
+/// field holding the bytes (the kit's `stli` `Intensity`, `Distance
+/// Attenuation End` and `Outer Cone End` mappings, read with the Python
+/// `blam_tags`); Halo 2's is a block of byte elements
+/// ([`mapping_function_bytes`]), kept as the fallback. Reading only the
+/// block left every Halo 4 function unread: no light had an attenuation end
+/// or an outer cone.
+pub fn halo4_function_bytes(mapping: &TagStruct<'_>) -> Option<Vec<u8>> {
+    let field = mapping.field("data")?;
+    match field.as_data() {
+        Some(bytes) => Some(bytes.to_vec()),
+        None => mapping_function_bytes(mapping),
+    }
+}
+
 /// A `light_scalar_function_struct` field's `Mapping` evaluated at 0.
 fn scalar_function_at_zero(s: &TagStruct<'_>, name: &str) -> Option<f32> {
     let f = s.field(name)?.as_struct()?;
@@ -149,7 +164,7 @@ fn scalar_function_at_zero(s: &TagStruct<'_>, name: &str) -> Option<f32> {
         .filter(|x| x.field_type() == TagFieldType::Struct)
         .find(|x| blam_tags::field_name::clean_field_name(x.name()).eq_ignore_ascii_case("Mapping"))?
         .as_struct()?;
-    let bytes = mapping_function_bytes(&mapping)?;
+    let bytes = halo4_function_bytes(&mapping)?;
     TagFunction::parse(&bytes).ok().map(|t| t.evaluate(0.0, 0.0))
 }
 
