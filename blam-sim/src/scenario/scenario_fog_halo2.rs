@@ -856,9 +856,6 @@ impl Halo2FogLevel {
         // Sky, clear colour, far clip (1-h2 §4.2, §5.3).
         out.sky = self.visible_sky(camera_cluster);
         let sky = out.sky.and_then(|s| self.skies.get(usize::from(s))).and_then(Option::as_ref);
-        if let Some(s) = sky.filter(|s| s.use_clear_color) {
-            out.clear_color = s.clear_color;
-        }
         if sky.is_some() {
             if out.sky_fog_alpha >= 1.0 {
                 out.clear_color = out.sky_fog_color;
@@ -867,6 +864,12 @@ impl Halo2FogLevel {
                 out.draw_sky = true;
                 out.draw_sky_fog = out.sky_fog_alpha > 0.0;
             }
+        }
+        // `render_player_window` (0x69EAD0) overwrites the clear colour with
+        // the sky's own (`structure_get_sky` 0x529DB0, flags 0x20) after
+        // `scenario_fog_compute_render_fog` (0x586F70) set it: the sky's wins.
+        if let Some(s) = sky.filter(|s| s.use_clear_color) {
+            out.clear_color = s.clear_color;
         } else if out.mode != FogMode::Planar {
             let (d1, d2) = (out.atmospheric.max_density, out.secondary.max_density);
             if d1 >= 1.0 && d2 >= 1.0 {
