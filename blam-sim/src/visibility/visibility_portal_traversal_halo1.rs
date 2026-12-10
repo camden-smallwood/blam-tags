@@ -73,7 +73,7 @@ pub(crate) fn visibility_build_region_halo1(
         max_points: rules.limits.points_per_hull,
         overflowed: false,
     };
-    walk.traverse_cluster(start.cluster, basis.hull());
+    walk.traverse_cluster(start.cluster, &basis.hull());
     region.overflowed = walk.overflowed;
     for (cluster, rect) in walk.rendered {
         // An empty or degenerate rectangle becomes the whole frustum.
@@ -104,7 +104,7 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn traverse_cluster(&mut self, c: u16, region: Vec<RealPoint2d>) {
+    fn traverse_cluster(&mut self, c: u16, region: &[RealPoint2d]) {
         let ci = c as usize;
         self.visited[ci] = true;
         let index = match self.rendered_index[ci] {
@@ -120,7 +120,7 @@ impl Walk<'_> {
             }
         };
         if let Some(i) = index {
-            rectangle_enclose_rectangle(&mut self.rendered[i].1, &bounds_of(&region));
+            rectangle_enclose_rectangle(&mut self.rendered[i].1, &bounds_of(region));
         }
         let b = self.b;
         for &p in &b.clusters[ci].portals {
@@ -136,7 +136,7 @@ impl Walk<'_> {
             let s = if portal.front != c { 1.0 } else { -1.0 };
             let distance = plane_distance(&portal.plane, self.basis.origin) * s;
             if distance.abs() < PORTAL_NEAR_SIDE_DISTANCE {
-                self.traverse_cluster(other, region.clone());
+                self.traverse_cluster(other, region);
                 continue;
             }
             if distance <= 0.0 {
@@ -149,11 +149,11 @@ impl Walk<'_> {
                     continue;
                 }
             }
-            match convex_hull2d_intersect(&region, &hull, INTERSECTION_BUFFER, PORTAL_INTERSECTION_TOLERANCE, true) {
-                Some(q) if !q.is_empty() => self.traverse_cluster(other, q),
+            match convex_hull2d_intersect(region, &hull, INTERSECTION_BUFFER, PORTAL_INTERSECTION_TOLERANCE, true) {
+                Some(q) if !q.is_empty() => self.traverse_cluster(other, &q),
                 Some(_) => {}
                 // "portal intersection failed.": the region passes unclipped.
-                None => self.traverse_cluster(other, region.clone()),
+                None => self.traverse_cluster(other, region),
             }
         }
         self.visited[ci] = false;

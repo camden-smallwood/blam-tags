@@ -91,7 +91,7 @@ pub fn read_section(section: &TagStruct<'_>, info: Option<&TagStruct<'_>>, owner
             // a vertex the section lacks is dropped whole.
             let mut map_start = None;
             if start < end {
-                for tri in strip[start..end].chunks_exact(3) {
+                for tri in strip[start..end].as_chunks::<3>().0 {
                     if tri.iter().any(|&v| v as usize >= vertices.len()) {
                         stats.dropped_triangles += 1;
                         continue;

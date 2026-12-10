@@ -287,6 +287,9 @@ pub struct PvsRepairInputs {
 }
 
 /// A zone set's PVS arrays as stored, or rebuilt where stale.
+/// One BSP's attached and visible sky per cluster.
+pub type BspSkies = (BspIndex, Vec<Option<i16>>, Vec<Option<i16>>);
+
 #[derive(Debug, Clone, Default)]
 pub struct RepairedPvs {
     pub validity: Option<PvsValidity>,
@@ -294,7 +297,7 @@ pub struct RepairedPvs {
     pub rebuilt: bool,
     pub audio: AudioClusters,
     /// Per BSP of the graph: attached and visible sky per cluster.
-    pub skies: Vec<(BspIndex, Vec<Option<i16>>, Vec<Option<i16>>)>,
+    pub skies: Vec<BspSkies>,
 }
 
 impl RepairedPvs {

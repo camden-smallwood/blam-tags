@@ -57,13 +57,13 @@ impl ProjectionBasis {
     }
 
     /// A world point in camera space.
-    pub fn to_basis(&self, p: RealPoint3d) -> RealPoint3d {
+    pub fn to_basis(self, p: RealPoint3d) -> RealPoint3d {
         let v = p - self.origin;
         RealPoint3d { x: v.dot(self.right), y: v.dot(self.up), z: v.dot(self.back) }
     }
 
     /// A camera-space point in the world.
-    pub fn to_world(&self, p: RealPoint3d) -> RealPoint3d {
+    pub fn to_world(self, p: RealPoint3d) -> RealPoint3d {
         self.origin + self.right * p.x + self.up * p.y + self.back * p.z
     }
 
@@ -125,7 +125,8 @@ pub fn visibility_volume_test_sphere(v: &VisibilityVolume, c: RealPoint3d, r: f3
         if distance > r {
             return SphereTest::Outside;
         }
-        if !(distance < -r) {
+        // Not fully inside this plane (a NaN distance counts as not inside).
+        if distance >= -r || distance.is_nan() {
             result = SphereTest::Partial;
         }
     }

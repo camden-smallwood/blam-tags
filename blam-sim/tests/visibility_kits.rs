@@ -182,11 +182,10 @@ fn a_camera_in_front_of_every_portal_reaches_the_far_cluster() {
         // Reach and Halo 4 locate through kd supernodes; on Reach about half
         // the portal sides land in a third cluster or outside (last run: 1,211
         // own, 44 far, 401 outside of 2,376). Open: see notes-e-d-visibility.md.
-        if !matches!(game, GameId::HaloReach | GameId::Halo4) {
-            if (located as f64) < 0.80 * tested as f64 {
+        if !matches!(game, GameId::HaloReach | GameId::Halo4)
+            && (located as f64) < 0.80 * tested as f64 {
                 failures.push(format!("{game:?}: the locator agrees with the portal sides only {located} of {tested}"));
             }
-        }
     }
     if !any {
         eprintln!("skipping: no kit set");
@@ -422,7 +421,7 @@ fn pvs_repair_reproduces_voi_audio_and_rebuilds_stale_levels() {
     for zs in 0..zone_sets {
         let Some((level, Some(pvs))) = load_level(&mut kit, voi, zs) else { continue };
         let g = graph_of(&level, Some(&pvs));
-        let inputs = repair_inputs(&mut kit, voi, Some(pvs.clone()));
+        let inputs = repair_inputs(&mut kit, voi, Some(pvs));
         let repaired = scenario_zone_set_pvs_repair_with(&inputs, &g, Some(&level.locator));
         if repaired.validity != Some(PvsValidity::Valid) {
             continue;

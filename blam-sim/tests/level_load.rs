@@ -194,7 +194,7 @@ fn every_game_loads_its_first_selection() {
         let cluster_skies: Vec<_> = level.bsps.iter().map(|b| (b.index, b.structure.clusters.iter().map(|c| c.sky).collect::<Vec<_>>())).collect();
         blam_sim::objects::object_placement::object_placement_attach(&mut cleared, level.active, &cluster_skies, &level.collision);
         for (k, s) in cleared.skies.iter().enumerate() {
-            let named = cluster_skies.iter().any(|(_, c)| c.iter().any(|x| *x == Some(k as i16)));
+            let named = cluster_skies.iter().any(|(_, c)| c.contains(&Some(k as i16)));
             eprintln!("040_voi sky {k}: named by an intro cluster {named}, recomputed {:#x}", s.active_on_bsps.0);
             assert_eq!(s.active_on_bsps.contains(0), named);
         }

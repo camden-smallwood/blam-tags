@@ -197,7 +197,7 @@ impl ClusterPvs {
         if set == 0 || (data.len() != set && data.len() != 2 * set) {
             return None;
         }
-        let read = |bytes: &[u8]| bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect::<Vec<_>>();
+        let read = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect::<Vec<_>>();
         Some(ClusterPvs {
             cluster_count,
             rows: read(&data[..set]),

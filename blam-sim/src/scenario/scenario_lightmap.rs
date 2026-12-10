@@ -527,7 +527,7 @@ pub fn scenario_lightmap_read(sldt: &TagFile, game: GameId) -> ScenarioLightmapI
 /// MCC tags are little-endian). An element can be longer than its fields:
 /// Halo 3's `lightprobe data` element is 32 bytes for its 15 halves.
 fn element_words(element: &TagStruct<'_>, words: usize, out: &mut Vec<u16>) {
-    out.extend(element.raw().chunks_exact(2).take(words).map(|w| u16::from_le_bytes([w[0], w[1]])));
+    out.extend(element.raw().as_chunks::<2>().0.iter().take(words).map(|w| u16::from_le_bytes([w[0], w[1]])));
 }
 
 /// Every element of a block, `words` words each (every word of the element

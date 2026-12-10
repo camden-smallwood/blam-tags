@@ -1182,9 +1182,7 @@ pub fn level_airprobes(level: &Level) -> impl Iterator<Item = &AirProbe> {
 /// zone set's BSPs, weighted `1 / max(d, 0.01)³` (`sample_air_probes`, Ares
 /// `:1312`, G `0x18022B8D4` ✓); contrast 10.
 pub fn sample_air_probes(level: &Level, zone_set_bsps: BspMask, point: RealPoint3d) -> Option<Sh9Light> {
-    if level.scenario.lightmap.is_none() {
-        return None;
-    }
+    level.scenario.lightmap.as_ref()?;
     let mut near: Vec<(f32, Sh9Light)> = Vec::with_capacity(6);
     let farthest = |near: &[(f32, Sh9Light)]| near.iter().enumerate().max_by(|x, y| x.1.0.total_cmp(&y.1.0)).map(|(i, _)| i);
     for a in level_airprobes(level) {
