@@ -933,7 +933,7 @@ mod tests {
         assert_eq!(built.imposters[0].vertices[1].position, [0.0, 1.0, 2.0], "(1, 0, 0) turned onto +y and lifted");
         let still = build_instance_imposters(ImposterRules::Reach, &[input("a", 7, [0.0; 3])], &[group(&[0])], &d);
         assert_eq!((still.counts.moved, still.imposters[0].vertices[1].position), (0, [1.0, 0.0, 0.0]));
-        let mut old = d.clone();
+        let mut old = d;
         old.checksums[0].version = 0;
         old.checksums[0].matrix.scale = 2.0;
         let built = build_instance_imposters(ImposterRules::Reach, &[input("a", 7, [0.0; 3])], &[group(&[0])], &old);

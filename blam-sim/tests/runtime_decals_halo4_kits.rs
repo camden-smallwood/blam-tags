@@ -95,6 +95,41 @@ fn warhouse_decals_project_onto_the_level() {
     gate(WARHOUSE, "ca_warhouse", 100);
 }
 
+/// Every `ca_warhouse` decal mesh carries the cluster it is seen from
+/// (`decal_hit_cluster`: 5 cm off its hit along the normal), which the
+/// renderer's cluster walk draws it with; a mesh with none is never drawn.
+/// Printed beside it: how many hits answer a cluster on the surface itself,
+/// and how many of those differ from the facing side's (the cluster behind
+/// the wall). The control: the point 5 cm behind the surface answers a
+/// different cluster or none for at least one mesh.
+#[test]
+fn warhouse_decals_take_the_cluster_they_face() {
+    use blam_sim::physics::collisions::LeafLocator;
+    use blam_sim::structures::structure_runtime_decals_halo4::{HIT_CLUSTER_OFFSET, decal_hit_cluster};
+    use blam_tags::math::RealPoint3d;
+    let Some((mut kit, level)) = load(WARHOUSE) else { return };
+    let inputs = halo4_decal_inputs_load(&mut kit, &level);
+    let decals = halo4_decals(&level, &inputs);
+    let at = |p: [f32; 3]| level.collision.cluster_at(level.active, RealPoint3d { x: p[0], y: p[1], z: p[2] }).map(|c| (c.bsp, c.cluster));
+    let off = |m: &blam_sim::structures::structure_runtime_decals_halo4::Halo4DecalMesh, k: f32| std::array::from_fn::<f32, 3, _>(|i| m.hit_point[i] + m.hit_normal[i] * k);
+    let (mut missing, mut on_surface, mut surface_differs, mut behind_differs) = (0, 0, 0, 0);
+    for mesh in &decals.meshes {
+        assert_eq!(mesh.hit_cluster, decal_hit_cluster(&level, mesh.hit_point, mesh.hit_normal), "decal {}: the mesh keeps the lookup's cluster", mesh.scenario_decal);
+        missing += usize::from(mesh.hit_cluster.is_none());
+        let surface = at(mesh.hit_point);
+        on_surface += usize::from(surface.is_some());
+        surface_differs += usize::from(surface != at(off(mesh, HIT_CLUSTER_OFFSET)));
+        behind_differs += usize::from(at(off(mesh, -HIT_CLUSTER_OFFSET)) != at(off(mesh, HIT_CLUSTER_OFFSET)));
+    }
+    eprintln!(
+        "ca_warhouse: {} meshes, {missing} with no cluster; on the surface {on_surface} answer one, {surface_differs} differ from the facing side; behind it {behind_differs} differ",
+        decals.meshes.len()
+    );
+    assert!(!decals.meshes.is_empty());
+    assert_eq!(missing, 0, "decal meshes with no cluster are never drawn by a cluster walk");
+    assert!(behind_differs > 0, "the control: no decal's two sides differ, so the side would not matter");
+}
+
 #[test]
 fn valhalla_decals_project_onto_the_level() {
     gate(VALHALLA, "z11_valhalla", 100);

@@ -26,9 +26,10 @@
 //! (`PhysicsRayCast`); with no hit the same ray reversed, which marks the
 //! decal *reversed* (runtime flag 2). The scale is (1, 1) when either axis
 //! is under 1e−4. Each decal of the system (`decals[i]`, a decal system of
-//! its own in the manager) takes the radius `min + (max − min)·(rand() %
-//! 100)·0.01` and the half-extents `radius · scale`, then
-//! `BuildDecalGeometry`.
+//! its own in the manager) takes the radius `min_i + (max_0 − min_0)·(rand()
+//! % 100)·0.01` (the range's span is decal 0's: `get_radius_max` and the
+//! second `get_radius_min` read the definition fetched before the loop) and
+//! the half-extents `radius · scale`, then `BuildDecalGeometry`.
 //!
 //! # The geometry (`DecalManager::BuildDecalGeometry` X `0x830BA518`)
 //!
@@ -67,6 +68,28 @@
 //! decal of the `render in transparents pass` flag (bit 0,
 //! `getRenderTransparents` X `0x830B58F0`) draws in `RenderDecals(true)`,
 //! after the lighting (M `0x14025EC50`); the rest in the albedo stage.
+//!
+//! # What the decals project onto
+//!
+//! `CollectHavokTriangles` (X `0x830B86F8`) walks the five static
+//! environment bodies of the hit's BSP (`getHavokWorldStaticEnvironment
+//! RigidBody(bsp, 0..4)`, X `0x82DDF580`: one per collision type), those of
+//! collision types 0, 3 and 4 (`ShouldCheckBodyForDecalHit` X `0x830B8CF8`,
+//! the body's property 0xFF00), each a `HaloStaticCompoundMeshShape` the
+//! prefab builder made from the BSP's serialized Havok data: the level and
+//! its instances through `AddHavokInstanceToBSP` (X `0x82DE5C90`), whose
+//! warning says instances marked `render only` are kept out of the Havok
+//! world. So render-only instances take no decal (kept out here too).
+//!
+//! # Visibility (`DecalManager::RenderDecals` X `0x82A46458`)
+//!
+//! The game draws every decal system of its two tables, with no cluster or
+//! frustum test (`DecalSystem::Render` X `0x82ACCE48`). The renderer here
+//! culls by cluster, so a mesh carries the cluster it is seen from: the one
+//! holding a point 5 cm off the hit along its normal ([`decal_hit_cluster`]).
+//! The hit itself lies on the surface, where the point test may answer the
+//! cluster behind the wall or none (a mesh with no cluster is never drawn
+//! by a cluster walk).
 //!
 //! **Deviations** (named):
 //! - The triangles are the level's render geometry (clusters and every
@@ -107,6 +130,9 @@ pub const RAY_LENGTH: f32 = 1.0;
 pub const CHEAP_QUAD_AREA: f32 = 0.000_6;
 /// `CollectHavokTriangles`' point stack (`c_static_stack<real_point3d, 3333>`).
 pub const MAXIMUM_POINTS: usize = 3333;
+/// How far off its surface, along the hit normal, a decal's cluster is
+/// looked up (module doc, *Visibility*).
+pub const HIT_CLUSTER_OFFSET: f32 = 0.05;
 /// `SetupTriangle`'s smallest triangle area.
 pub const MINIMUM_TRIANGLE_AREA: f32 = 0.000_1;
 /// `x_cull_angle_min` (X `0x86DCA688`) and `x_clamp_angle_max` (X `0x86DCA68C`), degrees.
@@ -480,7 +506,7 @@ impl<'a> Halo4DecalGeometry<'a> {
                 let start = part.index_start as usize;
                 let end = (start + part.index_count as usize).min(mesh.indices.len());
                 let Some(indices) = mesh.indices.get(start..end) else { continue };
-                for t in indices.chunks_exact(3) {
+                for t in indices.as_chunks::<3>().0 {
                     let (Some(a), Some(b), Some(c)) = (point(t[0]), point(t[1]), point(t[2])) else { continue };
                     let Some(triangle) = source_triangle([a.0, b.0, c.0], [a.1, b.1, c.1], chunk.bsp) else { continue };
                     if closest_distance(&triangle.points, centre) <= radius {
@@ -641,7 +667,7 @@ pub struct Halo4DecalMesh {
 pub struct DecalRand(pub u32);
 
 impl DecalRand {
-    pub fn next(&mut self) -> u32 {
+    pub fn next_u32(&mut self) -> u32 {
         self.0 = self.0.wrapping_mul(214_013).wrapping_add(2_531_011);
         (self.0 >> 16) & 0x7FFF
     }
@@ -753,6 +779,24 @@ pub enum Halo4DecalMiss {
     NoHit,
 }
 
+/// A decal's radius (`ProcessProtoDecal` X `0x830BAF88`): decal `i`'s lower
+/// bound plus decal 0's span times `(rand() % 100) · 0.01`.
+pub fn decal_radius(lower: f32, span: f32, rand: u32) -> f32 {
+    lower + span * (rand % 100) as f32 * 0.01
+}
+
+/// The cluster a decal is drawn with (module doc, *Visibility*): the one
+/// holding a point [`HIT_CLUSTER_OFFSET`] off the hit along its normal, on
+/// the side the decal faces; the hit's own, then the far side's, when that
+/// point is in none.
+pub fn decal_hit_cluster(level: &Level, point: [f32; 3], normal: [f32; 3]) -> Option<(BspIndex, u16)> {
+    let at = |k: f32| {
+        let p = add_scaled(point, normal, k);
+        level.collision.cluster_at(level.active, RealPoint3d { x: p[0], y: p[1], z: p[2] }).map(|c| (c.bsp, c.cluster))
+    };
+    at(HIT_CLUSTER_OFFSET).or_else(|| at(0.0)).or_else(|| at(-HIT_CLUSTER_OFFSET))
+}
+
 /// The meshes of one creation message (`ProcessProtoDecal` and
 /// `BuildDecalGeometry`, module doc).
 pub fn halo4_decal_meshes(geometry: &Halo4DecalGeometry<'_>, inputs: &Halo4DecalInputs, input: &Halo4DecalInput) -> Result<Vec<Halo4DecalMesh>, Halo4DecalMiss> {
@@ -766,7 +810,7 @@ pub fn halo4_decal_meshes(geometry: &Halo4DecalGeometry<'_>, inputs: &Halo4Decal
     let scale = if input.scale[0].abs() < 0.000_1 || input.scale[1].abs() < 0.000_1 { [1.0, 1.0] } else { input.scale };
     let left = if magnitude(input.left) > 0.000_1 { input.left } else { safe_generate_orthogonal_vector_up(hit.normal, [0.0, 1.0, 0.0]) };
     let up = safe_generate_orthogonal_vector_up(hit.normal, left);
-    let hit_cluster = geometry.level.collision.cluster_at(geometry.level.active, RealPoint3d { x: hit.point[0], y: hit.point[1], z: hit.point[2] }).map(|c| (c.bsp, c.cluster));
+    let hit_cluster = decal_hit_cluster(geometry.level, hit.point, hit.normal);
     let fan_bias = {
         let base = system.decals.first().map_or(DEPTH_BIAS_MIN, |d| d.depth_bias);
         let base = if inputs.depth_bias_override > 0.0 { inputs.depth_bias_override } else { base };
@@ -775,8 +819,11 @@ pub fn halo4_decal_meshes(geometry: &Halo4DecalGeometry<'_>, inputs: &Halo4Decal
     let budget = inputs.triangle_budget(system);
     let mut rand = DecalRand(input.scenario_decal);
     let mut out = Vec::new();
+    // `ProcessProtoDecal` reads the radius range of decal 0 (the system's
+    // first, fetched before the loop) and the lower bound of decal `i`.
+    let span = system.decals.first().map_or(0.0, |d| d.radius.1 - d.radius.0);
     for (i, decal) in system.decals.iter().enumerate() {
-        let radius = decal.radius.0 + (decal.radius.1 - decal.radius.0) * (rand.next() % 100) as f32 * 0.01;
+        let radius = decal_radius(decal.radius.0, span, rand.next_u32());
         let extents = [radius * scale[0], radius * scale[1]];
         let bx = DecalBox { centre: hit.point, left, up, normal: hit.normal, extents };
         let cull = if input.cull_angle.abs() > 0.000_1 { input.cull_angle } else { decal.cull_angle };
@@ -1013,8 +1060,16 @@ mod tests {
     /// MSVC's sequence from seed 1 (41, 18467, 6334): the radius draw is
     /// `rand() % 100`.
     #[test]
-    fn rand_is_msvcs() {
+    fn the_radius_span_is_decal_zeros() {
+        // rand() % 100 = 50: half of decal 0's span over decal i's lower bound.
+        assert_eq!(decal_radius(0.1, 0.2, 150), 0.1 + 0.2 * 0.5);
+        assert_eq!(decal_radius(0.3, 0.0, 77), 0.3, "no span: the lower bound alone");
+        assert_ne!(decal_radius(0.1, 0.2, 150), decal_radius(0.1, 0.4, 150), "the span decides");
+    }
+
+    #[test]
+        fn rand_is_msvcs() {
         let mut r = DecalRand(1);
-        assert_eq!([r.next(), r.next(), r.next()], [41, 18467, 6334]);
+        assert_eq!([r.next_u32(), r.next_u32(), r.next_u32()], [41, 18467, 6334]);
     }
 }
