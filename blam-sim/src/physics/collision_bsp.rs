@@ -1,14 +1,36 @@
-//! A collision BSP and its point and vector tests over its three layouts
-//! (Ares `physics/collision_bsp.cpp`). Planes, leaves, surfaces, edges and
-//! vertices come through generated types; packed nodes through
-//! `blam_tags::collision_codec`. Owned by package E-C.
+//! A collision BSP and its point, vector and sphere tests over its three
+//! layouts (Ares `physics/collision_bsp.cpp`). Owned by package E-C.
+//!
+//! # Layouts
+//!
+//! | Layout | Where | Nodes | Other blocks |
+//! |---|---|---|---|
+//! | classic | Halo CE `collision bsp[0]`; Halo 2 version-0 tags | 12-byte longs | longs, flags in bit 31 |
+//! | small | Halo 2 `collision bsp[0]` (version 2); Halo 3 onward `resource interface/raw_resources[0]/raw_items/collision bsp[0]`, instance `collision info` | packed 8 bytes | words, flags in bit 15 |
+//! | large | MCC Halo 3, ODST and Reach `…/large collision bsp[0]` | 12-byte longs | longs, flags in bit 31 |
+//!
+//! Every layout is read into one in-memory form (indices widened, flags in
+//! bit 31; see [`crate::physics::bsp2d`]), so one walk serves them all, as one
+//! walk serves them in the game.
+//!
+//! # How the blocks are read
+//!
+//! Through blam-tags' field reader (`TagStruct::read_int_any` and friends,
+//! by field name), not through the generated definitions: a collision BSP is
+//! bulk data (a large BSP holds hundreds of thousands of elements), and its
+//! elements are split across many generated types by game and width
+//! (`CollisionSurface`, `CollisionSurface2`, `CollisionSurface3`, Halo 2's
+//! `CollisionBspV0`/`V1`, …) where the field reader serves every width with
+//! one name. Packed nodes go through `blam_tags::collision_codec`.
 
 use blam_tags::TagStruct;
+use blam_tags::collision_codec::unpack_s15;
+use blam_tags::fields::{TagFieldData, TagFieldType};
 use blam_tags::game::GameId;
-use blam_tags::math::{RealPlane3d, RealPoint3d, RealVector3d};
+use blam_tags::math::{RealPlane2d, RealPlane3d, RealPoint3d, RealVector3d};
 
-use crate::physics::bsp2d::{Bsp2dNode, Bsp2dRef};
-use crate::physics::bsp3d::KdSupernode;
+use crate::physics::bsp2d::{self, Bsp2dNode, Bsp2dRef, NONE};
+use crate::physics::bsp3d::{self, KdSupernode, plane3d_distance, xyz};
 
 /// A 3D BSP's nodes in the encoding the tag stores.
 #[derive(Debug, Clone)]
@@ -35,63 +57,941 @@ pub struct CollisionBspModel {
     pub vertices: Vec<RealPoint3d>,
 }
 
-/// Fields: E-C.
-#[derive(Debug, Clone, Default)]
-pub struct CollisionLeaf {}
-
-/// Fields: E-C.
-#[derive(Debug, Clone, Default)]
-pub struct CollisionSurface {}
-
-/// Fields: E-C.
-#[derive(Debug, Clone, Default)]
-pub struct CollisionEdge {}
-
-/// What a vector test hits and skips. Fields: E-C.
+/// A collision leaf: open space, its surfaces named through a run of bsp2d
+/// references.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CollisionTestFlags {}
+pub struct CollisionLeaf {
+    /// Bit 0: the leaf holds two-sided surfaces
+    /// (`_collision_leaf_contains_two_sided_bit`).
+    pub flags: u16,
+    pub bsp2d_reference_count: u32,
+    pub first_bsp2d_reference: u32,
+}
+
+impl CollisionLeaf {
+    pub const CONTAINS_TWO_SIDED: u16 = 1;
+}
+
+/// A collision surface: a convex polygon on a plane, walked as an edge ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollisionSurface {
+    /// The plane's index, flagged (bit 31) when the surface faces its back.
+    pub plane: i32,
+    pub first_edge: u32,
+    /// `_collision_surface_*` bits: two-sided 0x1, invisible 0x2, climbable
+    /// 0x4, breakable 0x8, invalid 0x10, conveyor 0x20, slip 0x40.
+    pub flags: u8,
+    pub breakable_surface: i16,
+    pub material: i16,
+}
+
+impl Default for CollisionSurface {
+    fn default() -> Self {
+        CollisionSurface { plane: NONE, first_edge: 0, flags: 0, breakable_surface: -1, material: -1 }
+    }
+}
+
+impl CollisionSurface {
+    pub const TWO_SIDED: u8 = 0x1;
+    pub const INVISIBLE: u8 = 0x2;
+    pub const CLIMBABLE: u8 = 0x4;
+    pub const BREAKABLE: u8 = 0x8;
+
+    /// The plane's index, without the facing flag.
+    pub fn plane_index(&self) -> u32 {
+        self.plane as u32 & 0x7FFF_FFFF
+    }
+
+    /// Whether the surface faces its plane's back.
+    pub fn faces_back(&self) -> bool {
+        self.plane < 0 && self.plane != NONE
+    }
+}
+
+/// A winged edge: its two vertices, the next edge around the surface on its
+/// left and on its right, and those two surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollisionEdge {
+    pub start_vertex: u32,
+    pub end_vertex: u32,
+    pub forward_edge: u32,
+    pub reverse_edge: u32,
+    pub left_surface: i32,
+    pub right_surface: i32,
+}
+
+impl Default for CollisionEdge {
+    fn default() -> Self {
+        CollisionEdge { start_vertex: 0, end_vertex: 0, forward_edge: 0, reverse_edge: 0, left_surface: NONE, right_surface: NONE }
+    }
+}
+
+/// What a vector test hits and skips: the BSP test flags of
+/// `collision_bsp_test_vector` (Ares `collision_bsp.h`; CE `[read
+/// M:0x8156C0]`, 5-ce §C.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CollisionTestFlags {
+    pub bits: u32,
+}
+
+impl CollisionTestFlags {
+    /// Report surfaces entered from open space (front faces).
+    pub const FRONT_FACING: u32 = 0x1;
+    /// Report surfaces left into open space (back faces).
+    pub const BACK_FACING: u32 = 0x2;
+    /// Ignore the crossing between two leaves that both hold two-sided
+    /// surfaces.
+    pub const IGNORE_TWO_SIDED: u32 = 0x4;
+    /// Skip `invisible` surfaces.
+    pub const IGNORE_INVISIBLE: u32 = 0x8;
+    /// Skip `breakable` surfaces.
+    pub const IGNORE_BREAKABLE: u32 = 0x10;
+
+    pub const fn new(bits: u32) -> Self {
+        CollisionTestFlags { bits }
+    }
+
+    /// Front faces only: what a ray at the world sees.
+    pub const fn front_facing() -> Self {
+        CollisionTestFlags::new(Self::FRONT_FACING)
+    }
+
+    /// The structure flags Halo 2's object light sample casts with
+    /// (`object_lights_cast_ray` `0x0480090D`, 5-h2 §C3): front faces,
+    /// ignoring two-sided crossings and invisible surfaces.
+    pub const fn halo2_light_sample() -> Self {
+        CollisionTestFlags::new(0x0480_090D & 0x1F)
+    }
+
+    fn has(self, bit: u32) -> bool {
+        self.bits & bit != 0
+    }
+}
 
 /// Where a vector hit a BSP.
 #[derive(Debug, Clone, Copy)]
 pub struct BspHit {
+    /// Along the vector, `point = p + t·v`.
     pub t: f32,
     pub point: RealPoint3d,
+    /// The splitting plane the surface was found on (an index into
+    /// `planes`). The surface faces the ray; see
+    /// [`CollisionBspModel::hit_normal`].
     pub plane: u32,
     pub surface: u32,
+    /// The last leaf the vector was in before the hit, the hit's location
+    /// (CE result +12; 5-ce §C.1); `u32::MAX` when it started outside.
     pub leaf: u32,
 }
 
-/// Why a collision BSP couldn't be read. Variants beyond these: E-C.
+/// Why a collision BSP couldn't be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollisionError {
     /// A block or field the reader needs is missing.
     Missing(String),
+    /// A block is there but its elements are not in a form this reader
+    /// knows.
+    Unreadable(String),
+    /// The game has no collision BSP of this kind.
+    Unsupported(GameId),
+}
+
+impl std::fmt::Display for CollisionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CollisionError::Missing(m) => write!(f, "collision bsp: missing {m}"),
+            CollisionError::Unreadable(m) => write!(f, "collision bsp: cannot read {m}"),
+            CollisionError::Unsupported(g) => write!(f, "collision bsp: not read for {g:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CollisionError {}
+
+/// Which layout a collision BSP is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CollisionLayout {
+    Classic,
+    Small,
+    Large,
 }
 
 impl CollisionBspModel {
     /// A structure BSP's collision: Halo CE and Halo 2 inline; Halo 3 onward
     /// the resource interface's `collision bsp[0]`, else `large collision
     /// bsp[0]`.
+    ///
+    /// The choice is the game's: `structure_bsp_get_collision_bsp_or_large_mcc`
+    /// takes `collision bsp` when that block holds exactly one element, and
+    /// `large collision bsp` otherwise `[read halo3.dll 0x18016A3DC]`
+    /// (5-h3 §A2, 5-odst §A.2).
     pub fn from_structure_bsp(root: TagStruct<'_>, game: GameId) -> Result<Self, CollisionError> {
-        let _ = (root, game);
-        todo!("E-C")
+        let (bsp, large) = structure_collision_bsp(root, game)?;
+        read_collision_bsp(bsp, large)
     }
 
-    /// An instance definition's collision.
+    /// An instance definition's collision: its inline `collision info`
+    /// (Halo 2, Halo 3 onward). The game tests instances against this, not
+    /// the `render bsp` beside it (H3 `0x18016A46C` takes `collision info`
+    /// unless asked for the render copy).
     pub fn from_instance_definition(def: TagStruct<'_>, game: GameId) -> Result<Self, CollisionError> {
-        let _ = (def, game);
-        todo!("E-C")
+        if game == GameId::HaloCe {
+            return Err(CollisionError::Unsupported(game));
+        }
+        let info = def
+            .field("collision info")
+            .and_then(|f| f.as_struct())
+            .ok_or_else(|| CollisionError::Missing("collision info".into()))?;
+        read_collision_bsp(info, false)
+    }
+
+    /// The layout the nodes were stored in.
+    pub fn layout(&self) -> CollisionLayout {
+        match self.nodes {
+            Bsp3dNodes::Classic(_) => CollisionLayout::Classic,
+            Bsp3dNodes::Small(_) => CollisionLayout::Small,
+            Bsp3dNodes::Large(_) => CollisionLayout::Large,
+        }
     }
 
     /// The leaf holding `p`, or `None` outside the BSP.
     pub fn bsp3d_test_point(&self, p: RealPoint3d) -> Option<u32> {
-        let _ = p;
-        todo!("E-C")
+        bsp3d::bsp3d_test_point(&self.nodes, &self.planes, 0, xyz(p))
     }
 
     /// The first hit along `v` from `p`, within `max_t` of it.
+    ///
+    /// `collision_bsp_test_vector`: the vector is `p + t·v` for `t` in `[0,
+    /// min(1, max_t)]`; a hit nearer than `max(0, max_t)` wins. CE `[read
+    /// M:0x8155D0, 0x8156C0, 0x815AA0, 0x813D20, 0x816BA0]` (transcribed in
+    /// 5-ce §C.1), Halo 2 `[read H2 tag_test 0x600920, 0x600CE0]`, Halo 3
+    /// `[read halo3_cache_debug 0x82A92200, 0x82A92418, 0x82A92AD0,
+    /// 0x82A92D40]`: the same walk in all three. Breakable surfaces are all
+    /// taken as intact, and no collision material is disabled.
     pub fn test_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Option<BspHit> {
-        let _ = (p, v, max_t, f);
-        todo!("E-C")
+        let mut walk = VectorWalk {
+            bsp: self,
+            flags: f,
+            p: xyz(p),
+            v: [v.i, v.j, v.k],
+            last_leaf: NONE,
+            last_type: 0,
+            plane: NONE,
+            best_t: max_t.max(0.0),
+            hit: None,
+            leaves: Vec::new(),
+        };
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let t1 = max_t.clamp(0.0, 1.0);
+        walk.walk(0, 0.0, t1, 0);
+        walk.hit
+    }
+
+    /// The leaves a vector passes through before its hit (or to its end), in
+    /// order, as the game collects them (256 at most, the last slot
+    /// overwritten when full).
+    pub fn vector_leaves(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Vec<u32> {
+        let mut walk = VectorWalk {
+            bsp: self,
+            flags: f,
+            p: xyz(p),
+            v: [v.i, v.j, v.k],
+            last_leaf: NONE,
+            last_type: 0,
+            plane: NONE,
+            best_t: max_t.max(0.0),
+            hit: None,
+            leaves: Vec::new(),
+        };
+        if !self.nodes.is_empty() {
+            walk.walk(0, 0.0, max_t.clamp(0.0, 1.0), 0);
+        }
+        walk.leaves
+    }
+
+    /// The hit's surface normal, facing the ray for a front-face hit: the
+    /// split plane, negated when the surface faces its back (CE
+    /// `collision_test_vector` `[read M:0x81EE60]`, 5-ce §C.1).
+    pub fn hit_normal(&self, hit: &BspHit) -> RealVector3d {
+        let Some(plane) = self.planes.get(hit.plane as usize) else {
+            return RealVector3d::default();
+        };
+        let s = if self.surfaces.get(hit.surface as usize).is_some_and(CollisionSurface::faces_back) { -1.0 } else { 1.0 };
+        RealVector3d { i: plane.i * s, j: plane.j * s, k: plane.k * s }
+    }
+
+    /// Whether a sphere touches any of the BSP's surfaces, edges or vertices.
+    ///
+    /// `collision_bsp_test_sphere` with the "early out" and "test geometry"
+    /// flags, as object placement calls it (MCC flags 5; 3-reach §2.2) `[read
+    /// halo3_cache_debug 0x82A910B0, 0x82A91328, 0x82A91B08, 0x82A91C48]`:
+    /// descend every child the sphere reaches, keeping the planes it
+    /// straddles; in a leaf, a bsp2d reference on a straddled plane walks its
+    /// 2D tree within the radius, and a surface counts when a vertex lies in
+    /// the sphere, an edge passes through it, or the centre projects inside
+    /// the polygon.
+    pub fn sphere_touches_geometry(&self, c: RealPoint3d, r: f32) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let mut walk = SphereWalk { bsp: self, c: xyz(c), r, stack: Vec::new(), found: false };
+        walk.walk(0, 0);
+        walk.found
+    }
+
+    /// Surface `s`'s vertices, walked around its edge ring (the order the
+    /// game's surface tests walk it); empty for a ring that does not close.
+    pub fn surface_polygon(&self, s: u32) -> Vec<RealPoint3d> {
+        let mut out = Vec::new();
+        let Some(surface) = self.surfaces.get(s as usize) else {
+            return out;
+        };
+        let first = surface.first_edge;
+        let mut e = first;
+        for _ in 0..MAXIMUM_RING_EDGES {
+            let Some(edge) = self.edges.get(e as usize) else {
+                return Vec::new();
+            };
+            let right = edge.right_surface == s as i32;
+            let v = if right { edge.end_vertex } else { edge.start_vertex };
+            match self.vertices.get(v as usize) {
+                Some(&p) => out.push(p),
+                None => return Vec::new(),
+            }
+            e = if right { edge.reverse_edge } else { edge.forward_edge };
+            if e == first {
+                return out;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Whether the projected point `q` is inside surface `s`
+    /// (`collision_surface_test_point`): for every edge from `v0` to `v1`
+    /// around the ring, `cross(q − v0, v1 − v0) <= 0`. CE `[read
+    /// M:0x816BA0]`, Halo 3 `[read halo3_cache_debug 0x82A92D40]`.
+    fn surface_test_point(&self, s: u32, axis: usize, sign: bool, q: [f32; 2]) -> bool {
+        let Some(surface) = self.surfaces.get(s as usize) else {
+            return false;
+        };
+        let first = surface.first_edge;
+        let mut e = first;
+        for _ in 0..MAXIMUM_RING_EDGES {
+            let Some(edge) = self.edges.get(e as usize) else {
+                return false;
+            };
+            let right = edge.right_surface == s as i32;
+            let (a, b) = if right { (edge.end_vertex, edge.start_vertex) } else { (edge.start_vertex, edge.end_vertex) };
+            let (Some(&v0), Some(&v1)) = (self.vertices.get(a as usize), self.vertices.get(b as usize)) else {
+                return false;
+            };
+            let v0 = bsp2d::project_point(xyz(v0), axis, sign);
+            let v1 = bsp2d::project_point(xyz(v1), axis, sign);
+            let qa = [q[0] - v0[0], q[1] - v0[1]];
+            let ab = [v1[0] - v0[0], v1[1] - v0[1]];
+            if qa[0] * ab[1] - qa[1] * ab[0] > 0.0 {
+                return false;
+            }
+            e = if right { edge.reverse_edge } else { edge.forward_edge };
+            if e == first {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The surface the point `p + t·v` lies on, searched through `leaf`'s
+    /// references on `plane` (`collision_leaf_test_vector`: CE `[read
+    /// M:0x815AA0]`, H2 `[read 0x600CE0]`, H3 `[read halo3_cache_debug
+    /// 0x82A92AD0]`). Without `check` the first matching reference answers,
+    /// even with no surface; with it, a surface must also contain the point.
+    fn leaf_surface(&self, leaf: i32, plane: i32, p: [f32; 3], v: [f32; 3], t: f32, check: bool) -> i32 {
+        let Some(l) = usize::try_from(leaf).ok().and_then(|l| self.leaves.get(l)) else {
+            return NONE;
+        };
+        let Some(pl) = usize::try_from(plane).ok().and_then(|i| self.planes.get(i)) else {
+            return NONE;
+        };
+        let n = [pl.i, pl.j, pl.k];
+        let first = l.first_bsp2d_reference as usize;
+        for r in first..first.saturating_add(l.bsp2d_reference_count as usize) {
+            let Some(reference) = self.bsp2d_refs.get(r) else {
+                break;
+            };
+            if reference.plane_index() != plane as u32 {
+                continue;
+            }
+            let axis = bsp2d::projection_axis(n);
+            let sign = bsp2d::projection_sign(n, axis, reference.faces_back());
+            let q3 = [p[0] + v[0] * t, p[1] + v[1] * t, p[2] + v[2] * t];
+            let q = bsp2d::project_point(q3, axis, sign);
+            let surface = bsp2d::bsp2d_test_point(&self.bsp2d_nodes, q, reference.node);
+            if !check {
+                return surface.map_or(NONE, |s| s as i32);
+            }
+            if let Some(s) = surface
+                && self.surface_test_point(s, axis, sign, q)
+            {
+                return s as i32;
+            }
+        }
+        NONE
+    }
+}
+
+/// A surface ring longer than this is taken to be malformed (the game allows
+/// eight edges a surface, `MAXIMUM_EDGES_PER_COLLISION_SURFACE`).
+const MAXIMUM_RING_EDGES: usize = 256;
+
+/// The deepest the vector and sphere walks recurse before giving up on the
+/// branch (`MAXIMUM_BSP3D_DEPTH` is 128).
+const MAXIMUM_WALK_DEPTH: usize = 512;
+
+/// The leaves a vector result holds (`MAXIMUM_COLLISION_LEAVES_PER_TEST`).
+const MAXIMUM_LEAVES_PER_TEST: usize = 256;
+
+/// `collision_bsp_test_vector_recursive`'s state.
+struct VectorWalk<'a> {
+    bsp: &'a CollisionBspModel,
+    flags: CollisionTestFlags,
+    p: [f32; 3],
+    v: [f32; 3],
+    last_leaf: i32,
+    /// 0 none yet, 1 open, 2 open with two-sided surfaces, 3 solid.
+    last_type: u8,
+    plane: i32,
+    best_t: f32,
+    hit: Option<BspHit>,
+    leaves: Vec<u32>,
+}
+
+impl VectorWalk<'_> {
+    fn walk(&mut self, mut node: i32, mut t0: f32, t1: f32, depth: usize) -> bool {
+        if depth > MAXIMUM_WALK_DEPTH {
+            return false;
+        }
+        while node >= 0 {
+            let Some((plane_index, back, front)) = self.bsp.nodes.node(node as usize) else {
+                return false;
+            };
+            let Some(plane) = self.bsp.planes.get(plane_index as usize) else {
+                return false;
+            };
+            let d = plane3d_distance(plane, self.p);
+            let dn = plane.i * self.v[0] + plane.j * self.v[1] + plane.k * self.v[2];
+            let front0 = d + dn * t0 >= 0.0;
+            if front0 == (d + dn * t1 >= 0.0) {
+                node = if front0 { front } else { back };
+                continue;
+            }
+            let ts = -d / dn;
+            if self.walk(if dn <= 0.0 { front } else { back }, t0, ts, depth + 1) {
+                return true;
+            }
+            if self.best_t <= ts {
+                return false;
+            }
+            self.plane = plane_index as i32;
+            node = if dn > 0.0 { front } else { back };
+            t0 = ts;
+        }
+        self.leaf(node, t0)
+    }
+
+    fn leaf(&mut self, node: i32, t: f32) -> bool {
+        let (leaf, kind) = if node == NONE {
+            (NONE, 3)
+        } else {
+            let leaf = (node as u32 & 0x7FFF_FFFF) as i32;
+            let flags = self.bsp.leaves.get(leaf as usize).map_or(0, |l| l.flags);
+            (leaf, 1 + u8::from(flags & CollisionLeaf::CONTAINS_TWO_SIDED != 0))
+        };
+        let f = self.flags;
+        let (search, check) = if f.has(CollisionTestFlags::FRONT_FACING) && matches!(self.last_type, 1 | 2) && kind == 3 {
+            (self.last_leaf, false)
+        } else if f.has(CollisionTestFlags::BACK_FACING) && self.last_type == 3 && matches!(kind, 1 | 2) {
+            (leaf, false)
+        } else if !f.has(CollisionTestFlags::IGNORE_TWO_SIDED) && self.last_type == 2 && kind == 2 {
+            (if f.has(CollisionTestFlags::FRONT_FACING) { self.last_leaf } else { leaf }, true)
+        } else {
+            (NONE, false)
+        };
+        if search != NONE {
+            let s = self.bsp.leaf_surface(search, self.plane, self.p, self.v, t, check);
+            if let Some(surface) = usize::try_from(s).ok().and_then(|i| self.bsp.surfaces.get(i)) {
+                let invisible = surface.flags & CollisionSurface::INVISIBLE != 0 && f.has(CollisionTestFlags::IGNORE_INVISIBLE);
+                let breakable = surface.flags & CollisionSurface::BREAKABLE != 0 && f.has(CollisionTestFlags::IGNORE_BREAKABLE);
+                if !invisible && !breakable {
+                    self.best_t = t;
+                    self.hit = Some(BspHit {
+                        t,
+                        point: RealPoint3d { x: self.p[0] + self.v[0] * t, y: self.p[1] + self.v[1] * t, z: self.p[2] + self.v[2] * t },
+                        plane: self.plane as u32,
+                        surface: s as u32,
+                        leaf: self.last_leaf as u32,
+                    });
+                    return true;
+                }
+            }
+        }
+        if leaf != NONE {
+            if self.leaves.len() < MAXIMUM_LEAVES_PER_TEST {
+                self.leaves.push(leaf as u32);
+            } else if let Some(last) = self.leaves.last_mut() {
+                *last = leaf as u32;
+            }
+        }
+        self.last_leaf = leaf;
+        self.last_type = kind;
+        false
+    }
+}
+
+/// `collision_bsp_test_sphere`'s state, for the geometry test.
+struct SphereWalk<'a> {
+    bsp: &'a CollisionBspModel,
+    c: [f32; 3],
+    r: f32,
+    /// The straddled planes on the way down, flagged (bit 31) on the back
+    /// side.
+    stack: Vec<i32>,
+    found: bool,
+}
+
+impl SphereWalk<'_> {
+    fn walk(&mut self, node: i32, depth: usize) {
+        if self.found || depth > MAXIMUM_WALK_DEPTH {
+            return;
+        }
+        if node < 0 {
+            if node != NONE {
+                self.leaf((node as u32 & 0x7FFF_FFFF) as usize);
+            }
+            return;
+        }
+        let Some((plane_index, back, front)) = self.bsp.nodes.node(node as usize) else {
+            return;
+        };
+        let Some(plane) = self.bsp.planes.get(plane_index as usize) else {
+            return;
+        };
+        let d = plane3d_distance(plane, self.c);
+        let below = d < self.r;
+        let above = d > -self.r;
+        if below && above {
+            self.stack.push((plane_index | 0x8000_0000) as i32);
+            self.walk(back, depth + 1);
+            self.stack.pop();
+            if self.found {
+                return;
+            }
+            self.stack.push(plane_index as i32);
+            self.walk(front, depth + 1);
+            self.stack.pop();
+        } else {
+            self.walk(if above { front } else { back }, depth + 1);
+        }
+    }
+
+    fn leaf(&mut self, leaf: usize) {
+        let Some(l) = self.bsp.leaves.get(leaf) else {
+            return;
+        };
+        let first = l.first_bsp2d_reference as usize;
+        for r in first..first.saturating_add(l.bsp2d_reference_count as usize) {
+            let Some(&reference) = self.bsp.bsp2d_refs.get(r) else {
+                break;
+            };
+            if !self.stack.contains(&reference.plane) {
+                continue;
+            }
+            let Some(plane) = self.bsp.planes.get(reference.plane_index() as usize) else {
+                continue;
+            };
+            let n = [plane.i, plane.j, plane.k];
+            let d = plane3d_distance(plane, self.c);
+            let on = [self.c[0] - n[0] * d, self.c[1] - n[1] * d, self.c[2] - n[2] * d];
+            let axis = bsp2d::projection_axis(n);
+            let sign = bsp2d::projection_sign(n, axis, reference.faces_back());
+            let q = bsp2d::project_point(on, axis, sign);
+            self.walk2d(reference.node, axis, sign, q, 0);
+            if self.found {
+                return;
+            }
+        }
+    }
+
+    fn walk2d(&mut self, child: i32, axis: usize, sign: bool, q: [f32; 2], depth: usize) {
+        if self.found || depth > bsp2d::MAXIMUM_BSP2D_WALK {
+            return;
+        }
+        if child < 0 {
+            if child != NONE {
+                self.surface(child as u32 & 0x7FFF_FFFF, axis, sign, q);
+            }
+            return;
+        }
+        let Some(&node) = self.bsp.bsp2d_nodes.get(child as usize) else {
+            return;
+        };
+        let d = bsp2d::plane2d_distance(&node.plane, q);
+        if d <= self.r {
+            self.walk2d(node.left, axis, sign, q, depth + 1);
+        }
+        if d >= -self.r {
+            self.walk2d(node.right, axis, sign, q, depth + 1);
+        }
+    }
+
+    fn surface(&mut self, s: u32, axis: usize, sign: bool, q: [f32; 2]) {
+        let ring = self.bsp.surface_polygon(s);
+        if ring.is_empty() {
+            return;
+        }
+        let r2 = self.r * self.r;
+        let c = self.c;
+        let near_vertex = ring.iter().any(|p| {
+            let d = [p.x - c[0], p.y - c[1], p.z - c[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= r2
+        });
+        let near_edge = (0..ring.len()).any(|i| segment_touches_sphere(xyz(ring[i]), xyz(ring[(i + 1) % ring.len()]), c, r2));
+        let inside = || {
+            (0..ring.len()).all(|i| {
+                let a = bsp2d::project_point(xyz(ring[i]), axis, sign);
+                let b = bsp2d::project_point(xyz(ring[(i + 1) % ring.len()]), axis, sign);
+                let qa = [a[0] - q[0], a[1] - q[1]];
+                let qb = [b[0] - q[0], b[1] - q[1]];
+                qa[0] * qb[1] - qa[1] * qb[0] >= 0.0
+            })
+        };
+        if near_vertex || near_edge || inside() {
+            self.found = true;
+        }
+    }
+}
+
+/// Whether the segment `a`–`b` passes within the sphere (`fast_vector_intersects_sphere`,
+/// read here as the segment's nearest point to the centre).
+fn segment_touches_sphere(a: [f32; 3], b: [f32; 3], c: [f32; 3], r2: f32) -> bool {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    let t = if len2 > 0.0 { ((ac[0] * ab[0] + ac[1] * ab[1] + ac[2] * ab[2]) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    let d = [ac[0] - ab[0] * t, ac[1] - ab[1] * t, ac[2] - ab[2] * t];
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= r2
+}
+
+/// The structure BSP's collision struct and whether it is the large layout.
+fn structure_collision_bsp(root: TagStruct<'_>, game: GameId) -> Result<(TagStruct<'_>, bool), CollisionError> {
+    let first = |path: &str| root.field_path(path).and_then(|f| f.as_block()).filter(|b| !b.is_empty()).and_then(|b| b.element(0));
+    match game {
+        GameId::HaloCe | GameId::Halo2 => first("collision bsp").map(|b| (b, false)).ok_or_else(|| CollisionError::Missing("collision bsp[0]".into())),
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => {
+            const RAW: &str = "resource interface/raw_resources[0]/raw_items";
+            let small = root.field_path(&format!("{RAW}/collision bsp")).and_then(|f| f.as_block());
+            if let Some(small) = small.filter(|b| b.len() == 1) {
+                return small.element(0).map(|b| (b, false)).ok_or_else(|| CollisionError::Missing("collision bsp[0]".into()));
+            }
+            first(&format!("{RAW}/large collision bsp"))
+                .map(|b| (b, true))
+                .ok_or_else(|| CollisionError::Missing("collision bsp[0] and large collision bsp[0]".into()))
+        }
+        other => Err(CollisionError::Unsupported(other)),
+    }
+}
+
+/// An integer field's value at its own width, read unsigned (`0xFFFF` is
+/// 65,535, not −1): the game reads edge, vertex and reference indices as
+/// unsigned words.
+fn unsigned(elem: &TagStruct<'_>, name: &str) -> Option<u32> {
+    let field = elem.field(name)?;
+    let raw = elem.read_int_any(name)?;
+    Some(match field.field_type() {
+        TagFieldType::CharInteger | TagFieldType::ByteInteger | TagFieldType::ByteFlags => (raw as i64 & 0xFF) as u32,
+        TagFieldType::ShortInteger | TagFieldType::WordInteger | TagFieldType::WordFlags => (raw as i64 & 0xFFFF) as u32,
+        _ => raw as i64 as u32,
+    })
+}
+
+/// A signed index at its own width, widened (`-1` stays none).
+fn signed(elem: &TagStruct<'_>, name: &str) -> Option<i32> {
+    elem.read_int_any(name).map(|v| v as i64 as i32)
+}
+
+/// A flagged reference at its own width, in the bit-31 convention: words
+/// through the codec's s15 transport, longs as they are.
+fn flagged(elem: &TagStruct<'_>, name: &str) -> Option<i32> {
+    let field = elem.field(name)?;
+    let raw = elem.read_int_any(name)?;
+    Some(match field.field_type() {
+        TagFieldType::ShortInteger | TagFieldType::WordInteger => unpack_s15(raw as i16),
+        _ => raw as i64 as i32,
+    })
+}
+
+fn block<'a>(bsp: &TagStruct<'a>, name: &str) -> Result<blam_tags::TagBlock<'a>, CollisionError> {
+    bsp.field(name).and_then(|f| f.as_block()).ok_or_else(|| CollisionError::Missing(name.into()))
+}
+
+fn need<T>(v: Option<T>, what: &str) -> Result<T, CollisionError> {
+    v.ok_or_else(|| CollisionError::Unreadable(what.into()))
+}
+
+/// Read a collision BSP struct in any layout. `large` picks the in-memory
+/// enum for 12-byte nodes (the large block rather than a classic one).
+pub fn read_collision_bsp(bsp: TagStruct<'_>, large: bool) -> Result<CollisionBspModel, CollisionError> {
+    let nodes = read_nodes(&bsp, large)?;
+
+    let mut planes = Vec::new();
+    for e in block(&bsp, "planes")?.iter() {
+        planes.push(e.read_plane3d("plane"));
+    }
+
+    let supernodes = bsp.field("bsp3d supernodes").and_then(|f| f.as_block()).map(|b| {
+        b.iter()
+            .map(|e| {
+                let mut s = KdSupernode::default();
+                for (i, plane) in s.planes.iter_mut().enumerate() {
+                    let name = if i < 10 { format!("plane {i}") } else { format!("plane{i}") };
+                    *plane = e.read_real(&name).unwrap_or(0.0);
+                }
+                s.plane_dimensions = unsigned(&e, "plane dimensions").unwrap_or(0);
+                for (i, child) in s.children.iter_mut().enumerate() {
+                    let name = if i < 10 { format!("child index {i}") } else { format!("child index{i}") };
+                    *child = signed(&e, &name).unwrap_or(NONE);
+                }
+                s
+            })
+            .collect()
+    });
+
+    let mut leaves = Vec::new();
+    for e in block(&bsp, "leaves")?.iter() {
+        leaves.push(CollisionLeaf {
+            flags: unsigned(&e, "flags").unwrap_or(0) as u16,
+            bsp2d_reference_count: need(unsigned(&e, "bsp2d reference count"), "leaf bsp2d reference count")?,
+            first_bsp2d_reference: need(unsigned(&e, "first bsp2d reference"), "leaf first bsp2d reference")?,
+        });
+    }
+
+    let mut bsp2d_refs = Vec::new();
+    for e in block(&bsp, "bsp2d references")?.iter() {
+        bsp2d_refs.push(Bsp2dRef {
+            plane: need(flagged(&e, "plane"), "bsp2d reference plane")?,
+            node: need(flagged(&e, "bsp2d node"), "bsp2d reference node")?,
+        });
+    }
+
+    let mut bsp2d_nodes = Vec::new();
+    for e in block(&bsp, "bsp2d nodes")?.iter() {
+        let plane = match e.field("plane").and_then(|f| f.value()) {
+            Some(TagFieldData::RealPlane2d(p)) => p,
+            _ => RealPlane2d::default(),
+        };
+        bsp2d_nodes.push(Bsp2dNode {
+            plane,
+            left: need(flagged(&e, "left child"), "bsp2d node left child")?,
+            right: need(flagged(&e, "right child"), "bsp2d node right child")?,
+        });
+    }
+
+    let mut surfaces = Vec::new();
+    for e in block(&bsp, "surfaces")?.iter() {
+        let plane = flagged(&e, "plane").or_else(|| flagged(&e, "plane index"));
+        surfaces.push(CollisionSurface {
+            plane: need(plane, "surface plane")?,
+            first_edge: need(unsigned(&e, "first edge"), "surface first edge")?,
+            flags: unsigned(&e, "flags").unwrap_or(0) as u8,
+            breakable_surface: signed(&e, "breakable surface").unwrap_or(-1) as i16,
+            material: signed(&e, "material").unwrap_or(-1) as i16,
+        });
+    }
+
+    let mut edges = Vec::new();
+    for e in block(&bsp, "edges")?.iter() {
+        edges.push(CollisionEdge {
+            start_vertex: need(unsigned(&e, "start vertex"), "edge start vertex")?,
+            end_vertex: need(unsigned(&e, "end vertex"), "edge end vertex")?,
+            forward_edge: need(unsigned(&e, "forward edge"), "edge forward edge")?,
+            reverse_edge: need(unsigned(&e, "reverse edge"), "edge reverse edge")?,
+            left_surface: need(signed(&e, "left surface"), "edge left surface")?,
+            right_surface: need(signed(&e, "right surface"), "edge right surface")?,
+        });
+    }
+
+    let mut vertices = Vec::new();
+    for e in block(&bsp, "vertices")?.iter() {
+        vertices.push(e.read_point3d("point"));
+    }
+
+    Ok(CollisionBspModel { planes, nodes, supernodes, leaves, bsp2d_refs, bsp2d_nodes, surfaces, edges, vertices })
+}
+
+/// The bsp3d nodes in whichever of the four stored forms the block holds.
+fn read_nodes(bsp: &TagStruct<'_>, large: bool) -> Result<Bsp3dNodes, CollisionError> {
+    let nodes = block(bsp, "bsp3d nodes")?;
+    let Some(first) = nodes.element(0) else {
+        return Ok(if large { Bsp3dNodes::Large(Vec::new()) } else { Bsp3dNodes::Small(Vec::new()) });
+    };
+    // Halo 3 onward: the packed `node data designator`.
+    if first.field("node data designator").is_some() {
+        let mut out = Vec::with_capacity(nodes.len());
+        for e in nodes.iter() {
+            out.push(need(e.read_int_any("node data designator"), "node data designator")? as i64);
+        }
+        return Ok(Bsp3dNodes::Small(out));
+    }
+    // Halo CE, Halo 2 version 0 and the large block: three longs. Halo 2
+    // version 1: three words.
+    if let Some(back) = first.field("back child") {
+        let words = matches!(back.field_type(), TagFieldType::ShortInteger | TagFieldType::WordInteger);
+        let mut out = Vec::with_capacity(nodes.len());
+        for e in nodes.iter() {
+            let read = |name: &str| -> Result<i32, CollisionError> {
+                let v = need(e.read_int_any(name), name)? as i64;
+                Ok(if words { halo2_v1_child(v as i16) } else { v as i32 })
+            };
+            let plane = need(e.read_int_any("plane"), "node plane")? as i64;
+            let plane = if words { (plane as i16 as i32) & 0xFFFF } else { plane as i32 };
+            out.push([plane, read("back child")?, read("front child")?]);
+        }
+        return Ok(if large { Bsp3dNodes::Large(out) } else { Bsp3dNodes::Classic(out) });
+    }
+    // Halo 2 (version 2): the node is an opaque eight bytes in the
+    // definitions, the same packing as Halo 3's designator, little-endian:
+    // `plane` the word at +0, `back` the signed 24 bits at +2, `front` at +5
+    // (`collision_bsp_leaf_from_point` reads `*(int*)(node + 1) >> 8` and
+    // `*(int*)(node + 4) >> 8`, H2 tag_test `0x4BFE90`).
+    let mut out = Vec::with_capacity(nodes.len());
+    for e in nodes.iter() {
+        let raw = e.raw();
+        let bytes: [u8; 8] = need(raw.get(..8).and_then(|b| b.try_into().ok()), "bsp3d node bytes")?;
+        out.push(i64::from_le_bytes(bytes));
+    }
+    Ok(Bsp3dNodes::Small(out))
+}
+
+/// A Halo 2 version-1 node child (a word) in the codec's convention: `-1`
+/// none, another negative word a leaf in its low fifteen bits.
+fn halo2_v1_child(word: i16) -> i32 {
+    if word == -1 {
+        NONE
+    } else if word < 0 {
+        ((word as u16 as u32 & 0x7FFF) | 0x8000_0000) as i32
+    } else {
+        word as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plane(i: f32, j: f32, k: f32, d: f32) -> RealPlane3d {
+        RealPlane3d { i, j, k, d }
+    }
+
+    fn pt(x: f32, y: f32, z: f32) -> RealPoint3d {
+        RealPoint3d { x, y, z }
+    }
+
+    fn leaf_ref(i: u32) -> i32 {
+        (i | 0x8000_0000) as i32
+    }
+
+    /// A unit floor square at z = 0 over [0,1]², facing up: solid below,
+    /// open above. One node (plane 0: z = 0), back = solid (none), front =
+    /// leaf 0, whose one reference on plane 0 resolves straight to surface 0.
+    fn floor() -> CollisionBspModel {
+        let vertices = vec![pt(0.0, 0.0, 0.0), pt(1.0, 0.0, 0.0), pt(1.0, 1.0, 0.0), pt(0.0, 1.0, 0.0)];
+        // Counter-clockwise seen from above; the surface is on each edge's
+        // left, so the ring walks forward edges.
+        let edges = (0..4u32)
+            .map(|i| CollisionEdge {
+                start_vertex: i,
+                end_vertex: (i + 1) % 4,
+                forward_edge: (i + 1) % 4,
+                reverse_edge: 0,
+                left_surface: 0,
+                right_surface: NONE,
+            })
+            .collect();
+        CollisionBspModel {
+            planes: vec![plane(0.0, 0.0, 1.0, 0.0)],
+            nodes: Bsp3dNodes::Classic(vec![[0, NONE, leaf_ref(0)]]),
+            supernodes: None,
+            leaves: vec![CollisionLeaf { flags: 0, bsp2d_reference_count: 1, first_bsp2d_reference: 0 }],
+            bsp2d_refs: vec![Bsp2dRef { plane: 0, node: leaf_ref(0) }],
+            bsp2d_nodes: Vec::new(),
+            surfaces: vec![CollisionSurface { plane: 0, first_edge: 0, flags: 0, breakable_surface: -1, material: 0 }],
+            edges,
+            vertices,
+        }
+    }
+
+    fn v(i: f32, j: f32, k: f32) -> RealVector3d {
+        RealVector3d { i, j, k }
+    }
+
+    #[test]
+    fn a_ray_down_onto_the_floor_hits_it_and_a_ray_up_does_not() {
+        let bsp = floor();
+        let hit = bsp.test_vector(pt(0.5, 0.5, 2.0), v(0.0, 0.0, -4.0), 1.0, CollisionTestFlags::front_facing()).expect("hit");
+        assert!((hit.t - 0.5).abs() < 1e-6);
+        assert_eq!(hit.surface, 0);
+        assert_eq!(hit.leaf, 0);
+        assert!((hit.point.z).abs() < 1e-6);
+        let n = bsp.hit_normal(&hit);
+        assert!(n.k > 0.99);
+        // The disagreeing cases: upwards from below is a back face, so only
+        // the back-facing flag reports it; a segment stopping short misses.
+        assert!(bsp.test_vector(pt(0.5, 0.5, -2.0), v(0.0, 0.0, 4.0), 1.0, CollisionTestFlags::front_facing()).is_none());
+        assert!(bsp.test_vector(pt(0.5, 0.5, -2.0), v(0.0, 0.0, 4.0), 1.0, CollisionTestFlags::new(CollisionTestFlags::BACK_FACING)).is_some());
+        assert!(bsp.test_vector(pt(0.5, 0.5, 2.0), v(0.0, 0.0, -1.0), 1.0, CollisionTestFlags::front_facing()).is_none());
+        assert!(bsp.test_vector(pt(0.5, 0.5, 2.0), v(0.0, 0.0, -4.0), 0.4, CollisionTestFlags::front_facing()).is_none());
+    }
+
+    #[test]
+    fn invisible_surfaces_are_skipped_only_when_asked() {
+        let mut bsp = floor();
+        bsp.surfaces[0].flags = CollisionSurface::INVISIBLE;
+        let down = |f| bsp.test_vector(pt(0.5, 0.5, 2.0), v(0.0, 0.0, -4.0), 1.0, f);
+        assert!(down(CollisionTestFlags::front_facing()).is_some());
+        assert!(down(CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE)).is_none());
+    }
+
+    #[test]
+    fn a_point_locates_to_its_leaf() {
+        let bsp = floor();
+        assert_eq!(bsp.bsp3d_test_point(pt(3.0, 3.0, 1.0)), Some(0));
+        assert_eq!(bsp.bsp3d_test_point(pt(0.5, 0.5, -1.0)), None);
+    }
+
+    #[test]
+    fn the_ring_closes_and_the_projected_point_is_inside_only_within_it() {
+        let bsp = floor();
+        assert_eq!(bsp.surface_polygon(0).len(), 4);
+        // Projection for +z with front facing: (x, y).
+        assert!(bsp.surface_test_point(0, 2, true, [0.5, 0.5]));
+        assert!(!bsp.surface_test_point(0, 2, true, [1.5, 0.5]));
+    }
+
+    #[test]
+    fn a_sphere_touches_the_floor_only_within_its_radius() {
+        let bsp = floor();
+        assert!(bsp.sphere_touches_geometry(pt(0.5, 0.5, 0.2), 0.3));
+        assert!(!bsp.sphere_touches_geometry(pt(0.5, 0.5, 0.5), 0.3));
+        // Near an edge but off the polygon: the edge test catches it.
+        assert!(bsp.sphere_touches_geometry(pt(1.1, 0.5, 0.0), 0.2));
+        assert!(!bsp.sphere_touches_geometry(pt(1.5, 0.5, 0.0), 0.2));
+    }
+
+    #[test]
+    fn halo2_version_1_children_widen_to_the_codec_convention() {
+        assert_eq!(halo2_v1_child(-1), NONE);
+        assert_eq!(halo2_v1_child(5), 5);
+        assert_eq!(halo2_v1_child(0x8003u16 as i16), leaf_ref(3));
     }
 }
