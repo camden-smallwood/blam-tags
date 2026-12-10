@@ -14,14 +14,13 @@
 //!   mode from the rasterizer globals with its overlay post-processed, no
 //!   SSAO.
 //! - `l200` vision mode: the scenario's override wins.
-//! - `h100` hub: the scripts name `sc_bsp_050`; the placements they create
-//!   for the default zone set are added, all `not automatically` and in a
-//!   script folder or name; with no script facts nothing is added.
+//! - `h100` hub: no scripts run, so only automatic placements are created
+//!   (the hub holds `not automatically` ones that must stay out).
 //!
 //! Kit root from `BLAM_TEST_ODSTEK` through `blam_tags::test_kits`. Release
 //! only.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use blam_sim::decorators::decorator_bake::decode_scale;
 use blam_sim::decorators::decorator_build_odst::{
@@ -31,9 +30,7 @@ use blam_sim::geometry::geometry_sampling::{SamplingOptions, level_sampling_load
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render::render_objects_static_lighting::{object_light_rays, object_lighting_inputs_load, object_lighting_traced, placement_bounding_sphere};
 use blam_sim::render::render_objects_static_lighting_odst::{odst_object_light_rays, odst_object_lighting_traced};
-use blam_sim::scenario::scenario_level_assembly_odst::{
-    ScriptFacts, odst_add_script_placed_objects, odst_level_assembly, odst_script_facts_load, odst_vision_mode_load,
-};
+use blam_sim::scenario::scenario_level_assembly_odst::{odst_level_assembly, odst_vision_mode_load};
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::tag_files::KitFolder;
 use blam_tags::game::GameId;
@@ -246,49 +243,14 @@ fn l200_vision_mode_is_the_scenario_override() {
 }
 
 #[test]
-fn h100_hub_gets_its_script_placed_objects() {
-    let Some((mut kit, mut level)) = load(H100) else { return };
-    let mut warnings = Vec::new();
-    let facts = odst_script_facts_load(&mut kit, H100, &mut warnings);
-    eprintln!(
-        "  {} sources: {} folders, {} names, allegiances {:?}; {warnings:?}",
-        facts.sources,
-        facts.created_folders.len(),
-        facts.created_names.len(),
-        facts.allegiances
-    );
-    assert!(facts.created_folders.iter().any(|f| f.eq_ignore_ascii_case("sc_bsp_050")), "the hub scripts create sc_bsp_050");
-    let automatic = level.objects.len();
-
-    // The disagreeing case: no script facts, nothing added.
-    let none = odst_add_script_placed_objects(&mut level, &ScriptFacts::default());
-    assert_eq!((none.candidates, none.added, level.objects.len()), (0, 0, automatic));
-
-    let r = odst_add_script_placed_objects(&mut level, &facts);
-    eprintln!(
-        "  automatic {automatic}; script folders {} (missing {:?}), names {}; {} candidates, {} added → {} objects",
-        r.folders.len(),
-        r.missing_folders,
-        r.names.len(),
-        r.candidates,
-        r.added,
-        level.objects.len()
-    );
-    assert!(r.added > 0, "the default zone set gets script-placed objects");
-    assert_eq!(level.objects.len(), automatic + r.added);
-    let folders: HashSet<u16> = r.folders.iter().copied().collect();
-    let names: HashSet<u16> = r.names.iter().copied().collect();
-    let mut seen = HashSet::new();
-    for o in &level.objects {
-        assert!(seen.insert(o.placement), "placement {} created twice", o.placement);
-    }
-    let added = level.objects.iter().filter(|o| level.scenario.placements[o.placement as usize].flags.not_automatically).count();
-    assert_eq!(added, r.added, "only not-automatically placements were added");
-    for o in &level.objects {
-        let p = &level.scenario.placements[o.placement as usize];
-        if p.flags.not_automatically {
-            assert!(p.editor_folder.is_some_and(|f| folders.contains(&f)) || p.name.is_some_and(|n| names.contains(&n)));
-        }
-    }
-    assert!(level.objects.windows(2).all(|w| w[0].placement < w[1].placement), "objects stay in placement order");
+fn h100_hub_opens_with_its_automatic_placements_alone() {
+    // No scripts run (the owner's decision): the hub holds what its
+    // scenario places automatically, nothing a script would create.
+    let Some((_kit, level)) = load(H100) else { return };
+    let scripted = level.objects.iter().filter(|o| level.scenario.placements[o.placement as usize].flags.not_automatically).count();
+    let held = level.scenario.placements.iter().filter(|p| p.flags.not_automatically).count();
+    eprintln!("  h100: {} objects created, {scripted} of them `not automatically`; {held} such placements left out", level.objects.len());
+    assert!(!level.objects.is_empty(), "the hub has automatic placements");
+    assert!(held > 0, "the hub holds placements only a script would create (the case that must stay out)");
+    assert_eq!(scripted, 0, "no `not automatically` placement is created");
 }

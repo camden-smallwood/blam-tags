@@ -26,19 +26,12 @@
 //! Halo 3's chain. ODST never applies the palette's bloom overrides (E-H's
 //! [`CameraFxPaletteEntry::bloom_override_applies`]).
 //!
-//! The hub: ODST's hub (`h100`) creates almost everything by script (266 of
-//! 3,934 placements are automatic; 5-odst B.3). [`odst_script_facts_load`]
-//! reads the scenario's HaloScript sources for the folders and names its
-//! scripts create (`object_create_folder(_anew)`, `object_create(_anew)`)
-//! and the allegiances they set (`ai_allegiance`);
-//! [`odst_add_script_placed_objects`] adds to the level the `not
-//! automatically` placements those scripts would create that pass the walk's
-//! BSP test for the active BSPs. That approximates the steady state after
-//! `h100_object_management` (`h100_<bsp>_create` per active district) without
-//! running scripts: every folder any script creates is taken, whatever
-//! branch would create it.
+//! No scripts run: a level is what its scenario places automatically, and
+//! teams keep their map-load allegiances (the owner's decision, 2026-12-10).
+//! ODST's hub (`h100`) creates almost everything by script (266 of 3,934
+//! placements are automatic; 5-odst B.3), so it opens nearly empty, as the
+//! game would with its scripts stopped.
 
-use std::collections::HashSet;
 use std::time::Instant;
 
 use blam_tags::TagStruct;
@@ -47,7 +40,7 @@ use blam_tags_definitions::runtime::TagStructDecode;
 
 use crate::decorators::decorator_build_odst::{odst_decorator_build, odst_decorator_inputs_load};
 use crate::geometry::geometry_sampling::{level_sampling_load, read_tag};
-use crate::objects::object_placement::{CreatedObject, CreationOptions, ObjectType, objects_create_from_scenario};
+use crate::objects::object_placement::ObjectType;
 use crate::render::camera_fx_settings::{CameraFxSettings, camera_fx_settings_postprocess};
 use crate::render::render_objects_static_lighting::object_lighting_inputs_load;
 use crate::render::render_objects_static_lighting_odst::odst_object_lighting_traced;
@@ -329,195 +322,6 @@ pub fn odst_vision_mode_load(p: &mut dyn TagProvider, scenario_path: &str, game:
     Some(VisionModeInUse { tag, from_scenario, settings, camera_fx_overlay })
 }
 
-// ---------------------------------------------------------------- scripts
-
-/// What the scenario's scripts create and set, read from their source.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScriptFacts {
-    /// Folder names passed to `object_create_folder` / `_anew`.
-    pub created_folders: Vec<String>,
-    /// Object names passed to `object_create` / `_anew`.
-    pub created_names: Vec<String>,
-    /// Team pairs passed to `ai_allegiance`, as campaign team indices.
-    pub allegiances: Vec<(u8, u8)>,
-    /// Source files read.
-    pub sources: usize,
-}
-
-/// HaloScript tokens: parentheses, quoted strings and symbols, with `;`
-/// line comments and `;* … *;` block comments removed.
-fn hs_tokens(text: &str) -> Vec<&str> {
-    let b = text.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b';' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b';') {
-                    i += 1;
-                }
-                i += 2;
-            }
-            b';' => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'(' | b')' => {
-                out.push(&text[i..i + 1]);
-                i += 1;
-            }
-            b'"' => {
-                let start = i;
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += 1;
-                }
-                i = (i + 1).min(b.len());
-                out.push(&text[start..i]);
-            }
-            c if c.is_ascii_whitespace() => i += 1,
-            _ => {
-                let start = i;
-                while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'(' | b')' | b';' | b'"') {
-                    i += 1;
-                }
-                out.push(&text[start..i]);
-            }
-        }
-    }
-    out
-}
-
-fn push_unique(v: &mut Vec<String>, s: &str) {
-    let s = s.trim_matches('"');
-    if !v.iter().any(|x| x.eq_ignore_ascii_case(s)) {
-        v.push(s.to_owned());
-    }
-}
-
-/// One source's calls into `facts`.
-pub fn scan_haloscript(text: &str, facts: &mut ScriptFacts) {
-    let t = hs_tokens(text);
-    let arg = |i: usize| t.get(i).copied().filter(|a| *a != "(" && *a != ")");
-    for i in 0..t.len() {
-        if t[i] != "(" {
-            continue;
-        }
-        let Some(f) = t.get(i + 1) else { continue };
-        match f.to_ascii_lowercase().as_str() {
-            "object_create_folder" | "object_create_folder_anew" => {
-                if let Some(a) = arg(i + 2) {
-                    push_unique(&mut facts.created_folders, a);
-                }
-            }
-            "object_create" | "object_create_anew" => {
-                if let Some(a) = arg(i + 2) {
-                    push_unique(&mut facts.created_names, a);
-                }
-            }
-            "ai_allegiance" => {
-                let team = |a: Option<&str>| a.and_then(|a| CAMPAIGN_TEAMS.iter().position(|t| t.eq_ignore_ascii_case(a))).map(|x| x as u8);
-                if let (Some(a), Some(b)) = (team(arg(i + 2)), team(arg(i + 3)))
-                    && !facts.allegiances.contains(&(a, b))
-                {
-                    facts.allegiances.push((a, b));
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn scan_source_files(root: &TagStruct<'_>, facts: &mut ScriptFacts) {
-    let Some(b) = root.field("source files").and_then(|f| f.as_block()) else { return };
-    for e in b.iter() {
-        if let Some(bytes) = e.field("source").and_then(|f| f.as_data()) {
-            scan_haloscript(&String::from_utf8_lossy(bytes), facts);
-            facts.sources += 1;
-        }
-    }
-}
-
-/// The scenario's script facts: its inline `source files`, and the
-/// `scenario_hs_source_file` tags its `scenario resources[0]/script source`
-/// names.
-pub fn odst_script_facts_load(p: &mut dyn TagProvider, scenario_path: &str, warnings: &mut Vec<String>) -> ScriptFacts {
-    let mut facts = ScriptFacts::default();
-    let Some(t) = read_tag(p, &TagRef { group: "scenario".into(), path: scenario_path.to_owned() }, warnings) else { return facts };
-    scan_source_files(&t.root(), &mut facts);
-    let refs: Vec<TagRef> = t
-        .root()
-        .field("scenario resources")
-        .and_then(|f| f.as_block())
-        .and_then(|b| b.element(0))
-        .and_then(|r| r.field("script source").and_then(|f| f.as_block()).map(|b| b.iter().filter_map(|e| tag_ref_field(&e, "reference")).collect()))
-        .unwrap_or_default();
-    drop(t);
-    for r in &refs {
-        if let Some(s) = read_tag(p, r, warnings) {
-            scan_source_files(&s.root(), &mut facts);
-        }
-    }
-    facts
-}
-
-/// What [`odst_add_script_placed_objects`] did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScriptPlaced {
-    /// `editor folders` indices the scripts create.
-    pub folders: Vec<u16>,
-    /// Folder names the scripts create that the scenario does not hold.
-    pub missing_folders: Vec<String>,
-    /// `object names` indices the scripts create.
-    pub names: Vec<u16>,
-    /// `not automatically` placements in those folders or with those names.
-    pub candidates: usize,
-    /// Of them, created for the active BSPs and added to [`Level::objects`].
-    pub added: usize,
-}
-
-/// Add to `level` the `not automatically` placements the scripts create
-/// (by folder or name) that the walk creates for the active BSPs (the
-/// placement walk with `not automatically` allowed, filtered to them).
-/// [`Level::objects`] stays in placement order.
-pub fn odst_add_script_placed_objects(level: &mut Level, facts: &ScriptFacts) -> ScriptPlaced {
-    let m = &level.scenario;
-    let mut out = ScriptPlaced::default();
-    for f in &facts.created_folders {
-        match m.editor_folders.iter().position(|e| e.name.eq_ignore_ascii_case(f)) {
-            Some(i) => out.folders.push(i as u16),
-            None => out.missing_folders.push(f.clone()),
-        }
-    }
-    for n in &facts.created_names {
-        if let Some(i) = m.object_names.iter().position(|e| e.name.eq_ignore_ascii_case(n)) {
-            out.names.push(i as u16);
-        }
-    }
-    let folders: HashSet<u16> = out.folders.iter().copied().collect();
-    let names: HashSet<u16> = out.names.iter().copied().collect();
-    let candidate = |i: usize| {
-        let p = &m.placements[i];
-        p.flags.not_automatically && (p.editor_folder.is_some_and(|f| folders.contains(&f)) || p.name.is_some_and(|n| names.contains(&n)))
-    };
-    out.candidates = (0..m.placements.len()).filter(|&i| candidate(i)).count();
-    if out.candidates == 0 {
-        return out;
-    }
-    let existing: HashSet<u32> = level.objects.iter().map(|o| o.placement).collect();
-    let options = CreationOptions { not_automatically: true, ..CreationOptions::default() };
-    let added: Vec<CreatedObject> = objects_create_from_scenario(m, level.active, &options, &level.collision)
-        .into_iter()
-        .filter(|o| candidate(o.placement as usize) && !existing.contains(&o.placement))
-        .collect();
-    out.added = added.len();
-    level.objects.extend(added);
-    level.objects.sort_by_key(|o| o.placement);
-    out
-}
-
 // ---------------------------------------------------------------- assembly
 
 /// [`odst_level_assembly_with`] with every builder on.
@@ -584,8 +388,8 @@ pub fn odst_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options:
 
     let mut warnings = Vec::new();
     let vision_mode = odst_vision_mode_load(p, &level.scenario.path, level.scenario.game, &mut warnings);
-    let facts = odst_script_facts_load(p, &level.scenario.path, &mut warnings);
-    let visr_classes = odst_visr_classes(p, level, &facts.allegiances, &mut warnings);
+    // No script sets an allegiance: each team is only its own friend.
+    let visr_classes = odst_visr_classes(p, level, &[], &mut warnings);
     a.warnings.extend(warnings);
     step(&mut a, "vision mode");
     OdstLevelAssembly { assembly: a, vision_mode, visr_classes }
@@ -612,15 +416,5 @@ mod tests {
         // Dead or flagged objects keep the world's class.
         assert_eq!(odst_visr_class(ObjectType::Biped, true, false, Some(1), none), None);
         assert_eq!(odst_visr_class(ObjectType::Machine, false, true, None, none), None);
-    }
-
-    #[test]
-    fn scripts_name_their_folders_and_allegiances() {
-        let src = "; a comment (object_create_folder_anew not_this)\r\n(script static void h100_050_create\r\n\t(object_create_folder_anew sc_bsp_050)\r\n\t(object_create_anew \"door_a\")\r\n;* (object_create_folder hidden) *;\r\n\t(ai_allegiance human player))";
-        let mut f = ScriptFacts::default();
-        scan_haloscript(src, &mut f);
-        assert_eq!(f.created_folders, vec!["sc_bsp_050".to_owned()]);
-        assert_eq!(f.created_names, vec!["door_a".to_owned()]);
-        assert_eq!(f.allegiances, vec![(2, 1)]);
     }
 }
