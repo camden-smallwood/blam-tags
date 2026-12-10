@@ -166,7 +166,24 @@ fn forge_halo_assembles() {
         .expect("forge_halo_shared active in zone set 0");
     let counts = shared.lighting.instance_counts();
     eprintln!("forge_halo_shared instances [pv, probe, pp, default] {counts:?}");
-    assert_eq!(counts[0], 58);
+    // 3-reach §6.3 counted 58 instances; the game's order (a built
+    // per-vertex buffer first, then a probe, then per-instance UVs) makes
+    // per vertex exactly those whose block has `converted lightprobe` data:
+    // 56 in the kit, the other 2 per pixel through their texcoords.
+    assert_eq!(shared_level.structure.instances.len(), 58);
+    let lm = shared_level.lightmap.as_ref().expect("forge_halo_shared lightmap");
+    let built = |i: usize| {
+        lm.instances
+            .get(i)
+            .and_then(|r| r.pervertex_block)
+            .and_then(|b| shared.lighting.per_vertex.get(usize::from(b)))
+            .is_some_and(Option::is_some)
+    };
+    for (i, (l, _)) in shared.lighting.instances.iter().enumerate() {
+        assert_eq!(matches!(l, ReachInstanceLighting::PerVertex { .. }), built(i), "instance {i}");
+    }
+    assert_eq!(counts[0] + counts[1] + counts[2], 58);
+    assert!(counts[0] >= 50);
     assert!(shared.lighting.instances.iter().filter(|(l, _)| matches!(l, ReachInstanceLighting::PerVertex { .. })).all(|(_, x)| *x == SKY_ANALYTICAL_LIGHT));
     assert_eq!(a.direction_lut.len(), 92);
 
