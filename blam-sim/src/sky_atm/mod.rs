@@ -5,3 +5,4 @@ pub mod atmosphere;
 pub mod atmosphere_fog_reach;
 mod atmosphere_tables;
 pub mod sky_math;
+pub mod atmosphere_fog_halo4;

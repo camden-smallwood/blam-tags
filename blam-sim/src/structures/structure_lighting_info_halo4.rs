@@ -1,0 +1,355 @@
+//! Halo 4's `scenario_structure_lighting_info` (`stli`): the generic light
+//! definitions and instances a BSP names, the Dynamic instances the game
+//! turns into lights (`lights_initialize_for_new_structure_bsp` M
+//! `0x140E62590` → `lighting_info_light_place_instance` M `0x140E61790` →
+//! `light_new_unattached` M `0x140E5F960`; 2-h4 §8.2), and the analytic
+//! light an `analytical light index` names
+//! (`s_geometry_sample::SetAnalyticLightInfo` M `0x1404F1B40`, decompiled
+//! this round; `GetAnalyticLightData` M `0x1408C2550`). Package H4-A.
+
+// Terms are indexed as the engine's loops index them.
+#![allow(clippy::needless_range_loop)]
+
+use blam_tags::TagStruct;
+use blam_tags::TagFunction;
+use blam_tags::fields::TagFieldType;
+
+use crate::objects::object_lights_halo2::mapping_function_bytes;
+use crate::scenario::scenario_constants::BspIndex;
+use crate::scenario::scenario_lightmap_halo4::SUN_ANALYTICAL_LIGHT;
+use crate::scenario::scenario_zone_state::Level;
+use crate::structures::structures::tag_ref_field;
+use crate::tag_files::{TagProvider, TagRef};
+
+/// `midnight_light_type_enum_definition`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Halo4LightType {
+    #[default]
+    Point,
+    Spot,
+    Directional,
+    Area,
+    Sun,
+}
+
+/// `structure_lighting_light_mode_enum`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Halo4LightMode {
+    #[default]
+    Dynamic,
+    Static,
+    Analytic,
+}
+
+/// One `generic light definitions` element: its `Midnight_Light_Parameters`
+/// (a whole `light` tag) and the bake flags. Functions are evaluated at 0.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Halo4LightDefinition {
+    pub light_type: Halo4LightType,
+    pub color: [f32; 3],
+    /// `Intensity` at input 0.
+    pub intensity: f32,
+    pub target_color: [f32; 3],
+    /// `Lighting Mode` Artistic (else Physically Correct).
+    pub artistic: bool,
+    pub attenuation_start: f32,
+    /// `Distance Attenuation End` at 0: the radius.
+    pub attenuation_end: f32,
+    pub camera_fade: (f32, f32),
+    /// Degrees.
+    pub inner_cone: f32,
+    /// `Outer Cone End` at 0, degrees.
+    pub outer_cone: f32,
+    pub shadows: bool,
+    pub screenspace: bool,
+    pub ignore_dynamic_objects: bool,
+    pub cinema_only: bool,
+    pub cinema_exclude: bool,
+    pub gobo: Option<TagRef>,
+    pub light_channels: u32,
+    pub shadow_channels: u32,
+    pub lens_flare: Option<TagRef>,
+    /// The definition's `sun`.
+    pub sun: bool,
+}
+
+/// One `generic light instances` element.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Halo4LightInstance {
+    pub definition: Option<u32>,
+    pub mode: Halo4LightMode,
+    pub origin: [f32; 3],
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
+    pub fade: (f32, f32),
+}
+
+/// A BSP's `stli`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Halo4LightingInfo {
+    pub tag: Option<TagRef>,
+    pub definitions: Vec<Halo4LightDefinition>,
+    pub instances: Vec<Halo4LightInstance>,
+}
+
+/// The analytic light of a sample or an instance (sample +84…+112).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Halo4AnalyticLight {
+    /// Direction the light comes from (the sun: −`Lbsp +36`) or position.
+    pub vector: [f32; 3],
+    /// Colour × intensity.
+    pub colour: [f32; 3],
+    pub is_sun: bool,
+    /// +112: 0xFFFF the sun, else the `stli` instance index.
+    pub index: i32,
+}
+
+/// A Dynamic instance as `light_new_unattached` creates it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Halo4DynamicLight {
+    pub bsp: BspIndex,
+    pub instance: u32,
+    pub position: [f32; 3],
+    /// −`up` of the instance.
+    pub forward: [f32; 3],
+    /// The instance's `forward`, or a perpendicular when it is not one
+    /// `[inferred: the fallback's exact form]`.
+    pub up: [f32; 3],
+    /// `Area` and `Sun` become `Point` (`MidnightLightFromDefinition`, M
+    /// `0x1408DD5A0`).
+    pub light_type: Halo4LightType,
+    pub definition: Halo4LightDefinition,
+    /// Colour × intensity at age 0.
+    pub colour: [f32; 3],
+    /// Screen-space (Point always, else `Screenspace Light`), else forward.
+    pub screen_space: bool,
+}
+
+fn rgb(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
+    let c = s.read_rgb(name);
+    [c.red, c.green, c.blue]
+}
+
+fn vec3(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
+    let v = s.read_vec3(name);
+    [v.i, v.j, v.k]
+}
+
+/// A `light_scalar_function_struct` field's `Mapping` evaluated at 0.
+fn scalar_function_at_zero(s: &TagStruct<'_>, name: &str) -> Option<f32> {
+    let f = s.field(name)?.as_struct()?;
+    let mapping = f
+        .fields()
+        .filter(|x| x.field_type() == TagFieldType::Struct)
+        .find(|x| blam_tags::field_name::clean_field_name(x.name()).eq_ignore_ascii_case("Mapping"))?
+        .as_struct()?;
+    let bytes = mapping_function_bytes(&mapping)?;
+    TagFunction::parse(&bytes).ok().map(|t| t.evaluate(0.0, 0.0))
+}
+
+fn on(s: &TagStruct<'_>, name: &str) -> bool {
+    s.read_int_any(name) == Some(1)
+}
+
+fn read_definition(e: &TagStruct<'_>) -> Halo4LightDefinition {
+    let sun = on(e, "sun");
+    let Some(l) = e.field("Midnight_Light_Parameters").and_then(|f| f.as_struct()) else {
+        return Halo4LightDefinition { sun, ..Halo4LightDefinition::default() };
+    };
+    let real = |n: &str| l.read_real(n).unwrap_or(0.0);
+    let light_type = match l.read_int_any("Light Type") {
+        Some(1) => Halo4LightType::Spot,
+        Some(2) => Halo4LightType::Directional,
+        Some(3) => Halo4LightType::Area,
+        Some(4) => Halo4LightType::Sun,
+        _ => Halo4LightType::Point,
+    };
+    let mut d = Halo4LightDefinition {
+        light_type,
+        color: rgb(&l, "Light Color"),
+        intensity: scalar_function_at_zero(&l, "Intensity").unwrap_or(1.0),
+        target_color: rgb(&l, "Target Color"),
+        artistic: l.read_int_any("Lighting Mode") == Some(1),
+        attenuation_start: real("Distance Attenuation Start"),
+        attenuation_end: scalar_function_at_zero(&l, "Distance Attenuation End").unwrap_or(0.0),
+        camera_fade: (real("Camera Distance Fade Start"), real("Camera Distance Fade End")),
+        inner_cone: real("Inner Cone Angle"),
+        outer_cone: scalar_function_at_zero(&l, "Outer Cone End").unwrap_or(0.0),
+        shadows: on(&l, "Shadows"),
+        screenspace: on(&l, "Screenspace Light"),
+        ignore_dynamic_objects: on(&l, "Ignore Dynamic Objects"),
+        cinema_only: on(&l, "Cinema Only"),
+        cinema_exclude: on(&l, "Cinema Exclude"),
+        gobo: tag_ref_field(&l, "Gobo Tag Path"),
+        light_channels: l.read_int_any("Light Channels").unwrap_or(0) as u32,
+        shadow_channels: l.read_int_any("Shadow Channels").unwrap_or(0) as u32,
+        lens_flare: tag_ref_field(&l, "Lens Flare"),
+        sun,
+    };
+    // The definition postprocess (X `0x831DDDF0`): a Point light casts no
+    // shadow.
+    if d.light_type == Halo4LightType::Point {
+        d.shadows = false;
+    }
+    d
+}
+
+/// Read an `stli` root.
+pub fn halo4_lighting_info_read(root: TagStruct<'_>) -> Halo4LightingInfo {
+    let definitions = root.field("generic light definitions").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| read_definition(&e)).collect()).unwrap_or_default();
+    let instances = root
+        .field("generic light instances")
+        .and_then(|f| f.as_block())
+        .map(|b| {
+            b.iter()
+                .map(|e| Halo4LightInstance {
+                    definition: e.read_int_any("Light Definition Index").and_then(|i| u32::try_from(i).ok()),
+                    mode: match e.read_int_any("light mode") {
+                        Some(1) => Halo4LightMode::Static,
+                        Some(2) => Halo4LightMode::Analytic,
+                        _ => Halo4LightMode::Dynamic,
+                    },
+                    origin: {
+                        let p = e.read_point3d("origin");
+                        [p.x, p.y, p.z]
+                    },
+                    forward: vec3(&e, "forward"),
+                    up: vec3(&e, "up"),
+                    fade: (e.read_real("fade out distance").unwrap_or(0.0), e.read_real("fade start distance").unwrap_or(0.0)),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Halo4LightingInfo { tag: None, definitions, instances }
+}
+
+/// Every active BSP's `structure lighting_info`, each read once.
+pub fn halo4_lighting_info_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<(BspIndex, Halo4LightingInfo)> {
+    let mut out = Vec::new();
+    for b in &level.bsps {
+        let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.lighting_info.clone()) else { continue };
+        match p.read_tag(&r.group, &r.path) {
+            Ok(t) => {
+                let mut info = halo4_lighting_info_read(t.root());
+                info.tag = Some(r);
+                out.push((b.index, info));
+            }
+            Err(e) => warnings.push(format!("bsp {} lighting info {}: {e}", b.index, r.path)),
+        }
+    }
+    out
+}
+
+/// Gamma 2.2 to linear (`sub_14041A4E0`, not read: `[inferred]` the
+/// exponent).
+pub fn degamma(c: [f32; 3]) -> [f32; 3] {
+    c.map(|v| v.max(0.0).powf(2.2))
+}
+
+/// `SetAnalyticLightInfo` (M `0x1404F1B40`): 0xFFFF with a sun (the BSP's
+/// `Lbsp` flag 0x200) → direction `−Lbsp +36`, colour `Lbsp +48`, the sun;
+/// another index below the instance count whose definition index is valid
+/// → its `origin`, colour = `Light Color` × the intensity, de-gammaed when
+/// the instance's mode is Analytic; else none.
+pub fn analytic_light_info(index: i32, info: Option<&Halo4LightingInfo>, sun: Option<([f32; 3], [f32; 3])>) -> Option<Halo4AnalyticLight> {
+    if index == SUN_ANALYTICAL_LIGHT {
+        let (d, c) = sun?;
+        return Some(Halo4AnalyticLight { vector: [-d[0], -d[1], -d[2]], colour: c, is_sun: true, index });
+    }
+    if index < 0 {
+        return None;
+    }
+    let info = info?;
+    let instance = info.instances.get(index as usize)?;
+    let def = info.definitions.get(instance.definition? as usize)?;
+    let base = if instance.mode == Halo4LightMode::Analytic { degamma(def.color) } else { def.color };
+    Some(Halo4AnalyticLight { vector: instance.origin, colour: base.map(|c| c * def.intensity), is_sun: false, index })
+}
+
+fn normalize(v: [f32; 3]) -> Option<[f32; 3]> {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (l > 1e-6).then(|| [v[0] / l, v[1] / l, v[2] / l])
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// The lights a BSP's `stli` creates (2-h4 §8.2): Dynamic instances with a
+/// valid definition; forward = −`up`, up = `forward` (a perpendicular when
+/// it is not one); Area and Sun as Point; colour × intensity; lights with
+/// no colour, radius or cone are kept (the draw list's rejection is per
+/// view).
+pub fn halo4_dynamic_lights(bsp: BspIndex, info: &Halo4LightingInfo) -> Vec<Halo4DynamicLight> {
+    let mut out = Vec::new();
+    for (k, i) in info.instances.iter().enumerate() {
+        if i.mode != Halo4LightMode::Dynamic {
+            continue;
+        }
+        let Some(def) = i.definition.and_then(|d| info.definitions.get(d as usize)) else { continue };
+        let forward = normalize([-i.up[0], -i.up[1], -i.up[2]]).unwrap_or([0.0, 0.0, -1.0]);
+        let mut up = normalize(i.forward).unwrap_or([0.0, 0.0, 1.0]);
+        let d = forward[0] * up[0] + forward[1] * up[1] + forward[2] * up[2];
+        if d.abs() > 1e-3 {
+            up = normalize(cross(cross(forward, up), forward)).unwrap_or([0.0, 0.0, 1.0]);
+        }
+        let light_type = match def.light_type {
+            Halo4LightType::Area | Halo4LightType::Sun => Halo4LightType::Point,
+            t => t,
+        };
+        out.push(Halo4DynamicLight {
+            bsp,
+            instance: k as u32,
+            position: i.origin,
+            forward,
+            up,
+            light_type,
+            colour: def.color.map(|c| c * def.intensity),
+            screen_space: light_type == Halo4LightType::Point || def.screenspace,
+            definition: def.clone(),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info() -> Halo4LightingInfo {
+        let def = Halo4LightDefinition { color: [0.5, 0.5, 0.5], intensity: 2.0, light_type: Halo4LightType::Spot, ..Halo4LightDefinition::default() };
+        let instance = |mode| Halo4LightInstance { definition: Some(0), mode, origin: [1.0, 2.0, 3.0], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], fade: (0.0, 0.0) };
+        Halo4LightingInfo {
+            tag: None,
+            definitions: vec![def],
+            instances: vec![instance(Halo4LightMode::Dynamic), instance(Halo4LightMode::Static), instance(Halo4LightMode::Analytic)],
+        }
+    }
+
+    #[test]
+    fn only_dynamic_instances_become_lights_facing_down_their_up() {
+        let lights = halo4_dynamic_lights(0, &info());
+        assert_eq!(lights.len(), 1, "Static and Analytic instances make no light");
+        assert_eq!(lights[0].forward, [0.0, 0.0, -1.0]);
+        assert_eq!(lights[0].up, [1.0, 0.0, 0.0]);
+        assert_eq!(lights[0].colour, [1.0, 1.0, 1.0]);
+        assert!(!lights[0].screen_space, "a spot without Screenspace Light is forward");
+    }
+
+    #[test]
+    fn analytic_info_names_the_sun_or_an_instance() {
+        let sun = Some(([0.6, 0.8, 0.0], [10.0, 5.0, 2.0]));
+        let s = analytic_light_info(SUN_ANALYTICAL_LIGHT, None, sun).unwrap();
+        assert!(s.is_sun && s.vector == [-0.6, -0.8, -0.0]);
+        // No sun flag, no sun.
+        assert!(analytic_light_info(SUN_ANALYTICAL_LIGHT, None, None).is_none());
+        let i = info();
+        let a = analytic_light_info(2, Some(&i), sun).unwrap();
+        // The Analytic instance's colour is de-gammaed; the Dynamic one's is not.
+        let d = analytic_light_info(0, Some(&i), sun).unwrap();
+        assert_eq!(d.colour, [1.0, 1.0, 1.0]);
+        assert!(a.colour[0] < d.colour[0]);
+        assert!(analytic_light_info(-1, Some(&i), sun).is_none());
+        assert!(analytic_light_info(9, Some(&i), sun).is_none());
+    }
+}

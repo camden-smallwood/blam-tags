@@ -10,3 +10,4 @@ pub mod geometry_sampling;
 pub mod geometry_sampling_reach;
 pub mod water_reach;
 pub mod lightprobe_definitions;
+pub mod geometry_sampling_halo4;

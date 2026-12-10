@@ -51,7 +51,7 @@ use crate::effects::weather_halo1::{
 };
 use crate::geometry::geometry_sampling::{object_struct, read_tag};
 use crate::physics::collisions::LeafLocator;
-use crate::render::render_fog_halo1::{AtmosphericFog, FogDefinition, FogScreen, Halo1FogInputs, Halo1ViewFog, PlanarFogSource, fog_definition_read, halo1_view_fog};
+use crate::render::render_fog_halo1::{halo1_tag_ref_field, AtmosphericFog, FogDefinition, FogScreen, Halo1FogInputs, Halo1ViewFog, PlanarFogSource, fog_definition_read, halo1_view_fog};
 use crate::render::render_objects_static_lighting_halo1::{
     Halo1LightingBsp, Halo1ObjectLight, RenderLighting, halo1_definition_flags_load, halo1_object_lighting,
 };
@@ -60,7 +60,6 @@ use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_detail_objects_halo1::{DetailObjects, structure_detail_objects_read};
 use crate::structures::structure_runtime_decals_halo1::{Halo1Decals, halo1_decal_inputs_load, halo1_decals};
-use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
 
 /// A shader's type (the word the game sets at shader +36; 1-ce §2.4).
@@ -695,14 +694,14 @@ impl Reader<'_> {
 }
 
 fn materials_read(reader: &mut Reader<'_>, root: &TagStruct<'_>) -> Vec<Halo1Material> {
-    let lit = tag_ref_field(root, "lightmap bitmaps").is_some();
+    let lit = halo1_tag_ref_field(root, "lightmap bitmaps").is_some();
     let mut out = Vec::new();
     let Some(lightmaps) = root.field("lightmaps").and_then(|f| f.as_block()) else { return out };
     for (li, lm) in lightmaps.iter().enumerate() {
         let bitmap = index16(lm.read_int_any("bitmap")).filter(|_| lit);
         let Some(block) = lm.field("materials").and_then(|f| f.as_block()) else { continue };
         for m in block.iter() {
-            let shader = tag_ref_field(&m, "shader");
+            let shader = halo1_tag_ref_field(&m, "shader");
             let shader_facts = shader.as_ref().map(|s| reader.shader(s)).unwrap_or_default();
             let flags = flag_names(&m, "flags");
             let c = m.read_point3d("centroid");
@@ -746,7 +745,7 @@ fn clusters_read(root: &TagStruct<'_>) -> Vec<Halo1Cluster> {
                             let p = m.read_plane3d("plane");
                             Halo1Mirror {
                                 plane: [p.i, p.j, p.k, p.d],
-                                shader: tag_ref_field(&m, "shader"),
+                                shader: halo1_tag_ref_field(&m, "shader"),
                                 vertices: m
                                     .field("vertices")
                                     .and_then(|f| f.as_block())
@@ -790,13 +789,13 @@ fn fog_tables_read(reader: &mut Reader<'_>, root: &TagStruct<'_>) -> (Vec<Halo1F
                 .collect()
         })
         .unwrap_or_default();
-    let refs: Vec<Option<TagRef>> = root.field("fog palette").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| tag_ref_field(&e, "fog")).collect()).unwrap_or_default();
+    let refs: Vec<Option<TagRef>> = root.field("fog palette").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| halo1_tag_ref_field(&e, "fog")).collect()).unwrap_or_default();
     let palette = refs.iter().map(|r| r.as_ref().and_then(|r| reader.fog(r))).collect();
     (planes, regions, palette)
 }
 
 fn lens_flares_read(root: &TagStruct<'_>) -> (Vec<Option<TagRef>>, Vec<Halo1LensFlareMarker>) {
-    let flares = root.field("lens flares").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| tag_ref_field(&e, "lens flare")).collect()).unwrap_or_default();
+    let flares = root.field("lens flares").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| halo1_tag_ref_field(&e, "lens flare")).collect()).unwrap_or_default();
     let markers = root
         .field("lens flare markers")
         .and_then(|f| f.as_block())
@@ -822,7 +821,7 @@ fn lens_flares_read(root: &TagStruct<'_>) -> (Vec<Option<TagRef>>, Vec<Halo1Lens
 fn sky_read(reader: &mut Reader<'_>, r: &TagRef) -> Option<Halo1Sky> {
     let t = reader.read(r)?;
     let root = t.root();
-    let indoor_fog_screen = tag_ref_field(&root, "indoor fog screen").and_then(|f| reader.fog(&f));
+    let indoor_fog_screen = halo1_tag_ref_field(&root, "indoor fog screen").and_then(|f| reader.fog(&f));
     let animations = root
         .field("animations")
         .and_then(|f| f.as_block())
@@ -838,7 +837,7 @@ fn sky_read(reader: &mut Reader<'_>, r: &TagRef) -> Option<Halo1Sky> {
                     let (yaw, pitch) = (f64::from(a.yaw), f64::from(a.pitch));
                     let c = l.read_rgb("color");
                     Halo1SkyLight {
-                        lens_flare: tag_ref_field(&l, "lens flare"),
+                        lens_flare: halo1_tag_ref_field(&l, "lens flare"),
                         lens_flare_marker_name: l.read_string("lens flare marker name").unwrap_or_default(),
                         direction: [(yaw.cos() * pitch.cos()) as f32, (yaw.sin() * pitch.cos()) as f32, pitch.sin() as f32],
                         color: [c.red, c.green, c.blue],
@@ -850,8 +849,8 @@ fn sky_read(reader: &mut Reader<'_>, r: &TagRef) -> Option<Halo1Sky> {
         .unwrap_or_default();
     Some(Halo1Sky {
         tag: r.clone(),
-        model: tag_ref_field(&root, "model"),
-        animation_graph: tag_ref_field(&root, "animation_graph"),
+        model: halo1_tag_ref_field(&root, "model"),
+        animation_graph: halo1_tag_ref_field(&root, "animation_graph"),
         outdoor_fog: AtmosphericFog::read(&root, "outdoor fog "),
         indoor_fog: AtmosphericFog::read(&root, "indoor fog "),
         indoor_fog_screen,
@@ -909,9 +908,9 @@ pub fn halo1_light_definition_read(tag: TagRef, root: &TagStruct<'_>) -> Halo1Li
         cos_cutoff,
         color_lower: lower,
         color_upper: upper,
-        primary_cube_map: tag_ref_field(root, "primary cube map"),
-        secondary_cube_map: tag_ref_field(root, "secondary cube map"),
-        lens_flare: tag_ref_field(root, "lens flare"),
+        primary_cube_map: halo1_tag_ref_field(root, "primary cube map"),
+        secondary_cube_map: halo1_tag_ref_field(root, "secondary cube map"),
+        lens_flare: halo1_tag_ref_field(root, "lens flare"),
         intensity: real("intensity"),
         color: [c.red, c.green, c.blue],
         duration_ticks: real("duration") * 30.0,
@@ -922,7 +921,7 @@ pub fn halo1_light_definition_read(tag: TagRef, root: &TagStruct<'_>) -> Halo1Li
 fn detail_collection_read(reader: &mut Reader<'_>, r: &TagRef) -> Option<Halo1DetailCollection> {
     let t = reader.read(r)?;
     let root = t.root();
-    let sprite_plate = tag_ref_field(&root, "sprite plate");
+    let sprite_plate = halo1_tag_ref_field(&root, "sprite plate");
     let sprite_counts: Vec<usize> = sprite_plate
         .as_ref()
         .and_then(|b| reader.read(b))
@@ -971,7 +970,7 @@ fn scenario_side(reader: &mut Reader<'_>, level: &Level) -> (bool, bool, Vec<Opt
     let root = t.root();
     let flags = flag_names(&root, "flags");
     let palette =
-        root.field("detail object collection palette").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| tag_ref_field(&e, "name")).collect()).unwrap_or_default();
+        root.field("detail object collection palette").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| halo1_tag_ref_field(&e, "name")).collect()).unwrap_or_default();
     (flags.contains(&fold("color correction (ntsc->srgb)")), flags.contains(&fold("cortana hack")), palette)
 }
 
@@ -996,7 +995,7 @@ fn attached_lights(reader: &mut Reader<'_>, level: &Level, lights: &mut Vec<Halo
                         .and_then(|o| o.field("attachments").and_then(|f| f.as_block()))
                         .map(|b| {
                             b.iter()
-                                .filter_map(|a| tag_ref_field(&a, "type").filter(|r| r.group == "light").map(|r| (r, a.read_string("marker").unwrap_or_default())))
+                                .filter_map(|a| halo1_tag_ref_field(&a, "type").filter(|r| r.group == "light").map(|r| (r, a.read_string("marker").unwrap_or_default())))
                                 .collect()
                         })
                         .unwrap_or_default()

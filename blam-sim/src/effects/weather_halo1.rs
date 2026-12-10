@@ -23,7 +23,7 @@ use blam_tags::TagStruct;
 use blam_tags::fields::TagFieldData;
 use blam_tags_definitions::runtime::fold;
 
-use crate::structures::structures::tag_ref_field;
+use crate::render::render_fog_halo1::halo1_tag_ref_field;
 use crate::tag_files::TagRef;
 
 /// The weather pool's size (`data_new("weather particles", 512, …)`, MCC
@@ -70,8 +70,8 @@ pub fn weather_palette_read(root: &TagStruct<'_>) -> (Vec<WeatherPaletteEntry>, 
                     let d = e.read_vec3("wind direction");
                     WeatherPaletteEntry {
                         name: e.read_string("name").unwrap_or_default(),
-                        particle_system: tag_ref_field(&e, "particle system"),
-                        wind: tag_ref_field(&e, "wind"),
+                        particle_system: halo1_tag_ref_field(&e, "particle system"),
+                        wind: halo1_tag_ref_field(&e, "wind"),
                         wind_direction: [d.i, d.j, d.k],
                         wind_magnitude: e.read_real("wind magnitude").unwrap_or(0.0),
                     }
@@ -232,14 +232,14 @@ pub fn weather_system_read(tag: TagRef, root: &TagStruct<'_>) -> WeatherSystemDe
                         fade_distance: [real("fade-in start distance"), real("fade-in end distance"), real("fade-out start distance"), real("fade-out end distance")],
                         fade_height: [real("fade-in start height"), real("fade-in end height"), real("fade-out start height"), real("fade-out end height")],
                         particle_count: bounds("particle count"),
-                        physics: tag_ref_field(&t, "physics"),
+                        physics: halo1_tag_ref_field(&t, "physics"),
                         acceleration_magnitude: bounds("acceleration magnitude"),
                         particle_radius: bounds("particle radius"),
                         animation_rate: bounds("animation rate"),
                         rotation_rate: (angles.lower, angles.upper),
                         color_lower: argb(&t, "color lower bound"),
                         color_upper: argb(&t, "color upper bound"),
-                        sprite_bitmap: tag_ref_field(&t, "sprite bitmap"),
+                        sprite_bitmap: halo1_tag_ref_field(&t, "sprite bitmap"),
                         render_mode: option_index(t.read_enum_name("render mode"), &["screen facing", "parallel to direction", "perpendicular to direction"]),
                         render_direction_source: option_index(t.read_enum_name("render direction source"), &["from velocity", "from acceleration"]),
                         sort_bias: shader.contains(&fold("sort bias")),

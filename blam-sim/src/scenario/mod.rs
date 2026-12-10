@@ -28,3 +28,5 @@ pub mod scenario_fog_halo2;
 pub mod scenario_level_assembly_halo2;
 pub mod scenario_structure_objects_halo2;
 pub mod scenario_level_assembly_halo1;
+pub mod scenario_level_assembly_halo4;
+pub mod scenario_lightmap_halo4;

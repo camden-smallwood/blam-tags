@@ -20,10 +20,21 @@ fn kit(var: &str, game: GameId) -> Option<KitFolder> {
     kit_tags(var).map(|tags| KitFolder::new(game, tags, definitions_root()))
 }
 
-/// Placement counts per type, light volumes under their own key.
+/// Whether a placement came from a Halo 4 `structure_meta` tag (merged
+/// after the children; not in the kit census).
+fn from_structure_meta(m: &ScenarioModel, p: &blam_sim::scenario::scenario::Placement) -> bool {
+    match p.source {
+        blam_sim::scenario::scenario::PlacementSource::Merged(i) => m.merges.sources.get(i as usize).is_some_and(|s| s.group == "structure_meta"),
+        blam_sim::scenario::scenario::PlacementSource::Scenario => false,
+    }
+}
+
+/// Placement counts per type as the resource or child merge leaves them
+/// (Halo 4's `structure_meta` placements left out), light volumes under
+/// their own key.
 fn counts(m: &ScenarioModel) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();
-    for p in &m.placements {
+    for p in m.placements.iter().filter(|p| !from_structure_meta(m, p)) {
         *out.entry(type_key(p.kind).to_owned()).or_default() += 1;
     }
     if !m.light_volumes.is_empty() {
@@ -364,9 +375,27 @@ fn halo4_children_merge_to_the_census_counts() {
     assert_counts(&m, &m60);
     // Children's palettes are child-local: the root's atmosphere palette is
     // empty and `m60_art` holds 32 entries (1-h4 §10.5).
-    eprintln!("m60: atmosphere palette {}, {} children merged", m.atmosphere_palette.len(), m.merges.sources.len());
+    let children = m.merges.sources.iter().filter(|s| s.group == "scenario").count();
+    eprintln!("m60: atmosphere palette {}, {children} children merged", m.atmosphere_palette.len());
     assert_eq!(m.atmosphere_palette.len(), 32);
-    assert_eq!(m.merges.sources.len(), 11);
+    assert_eq!(children, 11);
+
+    // Then the `structure_meta` merge (2-h4 §1.5): m60's smet tags hold 9
+    // machines (doors, the elevator, the rock fall, the tank lift) and 4
+    // effect scenery (dust), read from the tags.
+    let mut added: BTreeMap<String, usize> = BTreeMap::new();
+    for p in m.placements.iter().filter(|p| from_structure_meta(&m, p)) {
+        *added.entry(type_key(p.kind).to_owned()).or_default() += 1;
+        assert_eq!(p.id_source, Some(blam_sim::scenario::scenario::ObjectIdSource::Structure));
+    }
+    let want: BTreeMap<String, usize> = [("machines", 9), ("effect scenery", 4)].iter().map(|(k, v)| ((*k).to_owned(), *v)).collect();
+    eprintln!("m60 structure_meta placements: {added:?}");
+    assert_eq!(added, want);
+    assert_eq!(m.structure_meta.as_ref().map(|s| s.placements_added), Some(13));
+    // The disagreeing case: counting every placement, structure ones
+    // included, no longer gives the census (machines 14, effect scenery 4).
+    let all = m.placements.iter().filter(|p| p.kind == ObjectType::Machine).count();
+    assert_eq!(all, 5 + 9);
 
     let ff84 = [
         ("scenery", 240),

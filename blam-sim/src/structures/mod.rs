@@ -20,3 +20,4 @@ pub mod structures_halo2;
 pub mod structure_runtime_decals_halo2;
 pub mod structure_detail_objects_halo1;
 pub mod structure_runtime_decals_halo1;
+pub mod structure_lighting_info_halo4;

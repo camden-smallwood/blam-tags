@@ -28,6 +28,24 @@ use blam_tags_definitions::runtime::fold;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::TagRef;
 
+/// A Halo CE tag reference. The shared FOURCC table resolves five CE groups
+/// to the later game that reuses the FOURCC (`fog ` → `planar_fog`, `rain` →
+/// `rain_definition`, `mode`, `coll`, `smet`); CE's own extensions are
+/// restored here (`definitions/haloce_mcc/_meta.json` `tag_index`).
+pub fn halo1_tag_ref_field(s: &TagStruct<'_>, name: &str) -> Option<TagRef> {
+    let mut r = tag_ref_field(s, name)?;
+    let ce = match r.group.as_str() {
+        "planar_fog" => "fog",
+        "rain_definition" => "weather_particle_system",
+        "render_model" => "model",
+        "collision_model" => "model_collision_geometry",
+        "structure_meta" => "shader_transparent_meter",
+        _ => return Some(r),
+    };
+    r.group = ce.to_owned();
+    Some(r)
+}
+
 /// An atmospheric fog parameter block of a `sky` (`outdoor fog *` or
 /// `indoor fog *`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

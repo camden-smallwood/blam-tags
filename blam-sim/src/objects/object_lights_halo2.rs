@@ -1007,11 +1007,14 @@ mod tests {
 
     #[test]
     fn fallback_exclusion_is_fifteen_radians() {
-        // cos(15) = −0.7597: every z is forced to ±0.7597 (3-h2 §5.2). A
-        // degree reading (cos 15° = 0.966) would leave z = 0.5 alone.
+        // cos(15) = −0.7597 < |z| always: z = 0.5 becomes cos(15) (sign of
+        // z kept as the game's `z < 0 ? −c : c`), and the primary direction
+        // negates it to +0.7597 (3-h2 §5.2). A degree reading (cos 15° =
+        // 0.966) would leave z = 0.5, negated to −0.5.
         let r = Halo2Radiosity { incident: [0.0, 0.866, 0.5], diffuse: [0.5; 3], lightmap: [0.5; 3] };
         let l = object_lighting_from_radiosity(&r, None, 0);
-        assert!((l.primary_direction[2] + 0.7597).abs() < 1e-3, "{:?}", l.primary_direction);
+        assert!((l.primary_direction[2] - 0.7597).abs() < 1e-3, "{:?}", l.primary_direction);
+        assert!((l.primary_direction[1] + 0.6503).abs() < 1e-3 && l.primary_direction[0].abs() < 1e-6, "{:?}", l.primary_direction);
         assert_eq!(l.shadow_opacity, 1.0);
     }
 
@@ -1051,6 +1054,8 @@ mod tests {
         assert_eq!(pick(0.1, 4), 0);
         assert_eq!(pick(1.2, 4), 0);
         assert_eq!(pick(0.9, 4), 3);
-        assert_eq!(pick(-0.3, 4), 2);
+        // trunc(4 × −0.3 − 0.5) = trunc(−1.7) = −1; the game masks with
+        // `& (size − 1)` (power of two) or `(size + a % size) % size`: 3.
+        assert_eq!(pick(-0.3, 4), 3);
     }
 }

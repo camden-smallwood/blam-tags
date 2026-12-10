@@ -1,0 +1,422 @@
+//! Halo 4 object lighting at rest: each created object's sample and the
+//! constants a draw sets from it (`lights_prepare_for_object_static_new` M
+//! `0x140FA4090`, decompiled this round; `setup_object_lighting_for_pass` X
+//! `0x83B03810`; 2-h4 §2). Package H4-A.
+//!
+//! A still object is sampled once, at first visibility, with no temporal
+//! blend (`object_refresh_lighting` M `0x1408A7D10`, 2-h4 §2.2): the rule
+//! below runs once per object.
+
+// Terms are indexed as the engine's loops index them.
+#![allow(clippy::needless_range_loop)]
+
+use std::collections::HashMap;
+
+use blam_tags::TagStruct;
+use blam_tags::fields::TagFieldType;
+use blam_tags::math::{RealPoint3d, RealVector3d};
+
+use crate::geometry::geometry_sampling::{LevelSampling, object_struct, read_tag};
+use crate::geometry::geometry_sampling_halo4::{
+    Halo4AirProbe, Halo4Sample, Halo4Sampling, halo4_air_probes, halo4_blend_air_probes, halo4_sample, halo4_sample_one_air_probe, remove_hemisphere_from_sh,
+};
+use crate::objects::object_placement::{CreatedObject, ObjectType};
+use crate::render::render_objects_static_lighting::{euler_basis, object_lighting_inputs_load};
+use crate::render::render_objects_static_lighting_reach::{ReachDefinitionLighting, reach_object_rays};
+use crate::scenario::scenario::Placement;
+use crate::scenario::scenario_lightmap_halo4::{DEFAULT_LIGHTING, Halo4Vmf, MINIMUM_DIRECT_UNDER_SHADOW, SUN_ANALYTICAL_LIGHT, Sh27};
+use crate::scenario::scenario_zone_state::Level;
+use crate::structures::structure_lighting_info_halo4::Halo4AnalyticLight;
+use crate::structures::structures::tag_ref_field;
+use crate::tag_files::{TagProvider, TagRef};
+
+/// The air-probe radius of step 5 (`sample_air_probes(P, 30.0)` in M
+/// `0x140FA4090`; 2-h4 §2.3 says FLT_MAX: the decompile reads 30).
+pub const BLEND_AIR_PROBE_RADIUS: f32 = 30.0;
+
+/// What a definition says about its lighting (MCC bits, 2-h4 §2.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Halo4DefinitionLighting {
+    /// `model.flags` bit 3 `model use airprobe lighting first`.
+    pub model_airprobe_first: bool,
+    /// `model.flags` bit 4 `locked precomputed probes`.
+    pub locked_precomputed_probes: bool,
+    /// The definition names a model.
+    pub has_model: bool,
+    /// `object.flags` bit 3 `object samples lightprobes only`.
+    pub samples_lightprobes_only: bool,
+    /// bit 4 `object uses only own static lightmap`.
+    pub uses_only_own_static_lightmap: bool,
+    /// bit 5 `search cardinal direction lightmaps on failure`.
+    pub search_cardinal: bool,
+    /// bit 15 `object is always on the ceiling`.
+    pub always_on_ceiling: bool,
+    /// bit 16 `sample enviroment lighting only ignore object lighting`.
+    pub environment_only: bool,
+    /// A vehicle of a flying type (mask 0x2924) `[inferred: the type is
+    /// the first non-empty physics types block, as Reach's port]`.
+    pub flying: bool,
+}
+
+/// What object lighting reads beyond the level and the sampler.
+#[derive(Debug, Clone, Default)]
+pub struct Halo4ObjectLightingInputs {
+    /// Per placement.
+    pub definitions: Vec<Option<Halo4DefinitionLighting>>,
+    /// Per placement: `light airprobe name`.
+    pub airprobe_names: Vec<Option<String>>,
+    pub warnings: Vec<String>,
+}
+
+/// Which rule lit an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Halo4LightingSource {
+    /// No active BSP has a lightmap: the frame's default lighting.
+    DefaultLighting,
+    /// Its lighting parent's.
+    Parent,
+    /// A sky object: never sampled, the cleared sample.
+    Sky,
+    NamedAirProbe,
+    /// `model use airprobe lighting first`, `samples lightprobes only` or a
+    /// machine: the air-probe blend.
+    ProbeFirst,
+    /// A ray's surface sample with the air probes' SH.
+    SurfaceWithProbeSh,
+    /// A ray hit, replaced whole by nearer air probes.
+    SurfaceReplacedByProbes,
+    /// Every ray failed: the air-probe blend at any distance.
+    AirProbesAfterRays,
+    /// Nothing: the sample stays cleared (black).
+    None,
+}
+
+/// One object's lighting as `setup_object_lighting_for_pass` binds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Halo4ObjectLight {
+    pub source: Halo4LightingSource,
+    /// The sample (`None` with default lighting).
+    pub sample: Option<Halo4Sample>,
+    /// `ps_model_vmf_lighting`: the sample's lobes, lobe colours × the
+    /// authored-probe factor `A`.
+    pub vmf: Halo4Vmf,
+    /// `ps_model_sh_lighting` before packing: the SH × confidence (blended
+    /// with the authored probe for bipeds and vehicles).
+    pub sh: Sh27,
+    /// `[7].xyz` = −normal, `[7].w` = confidence ≠ 1.
+    pub sh_normal: [f32; 3],
+    pub sh_gate: bool,
+    pub confidence: f32,
+    /// The sample BSP's baked sun (direction, intensity × A) and
+    /// `ps_boolean_using_floating_sun`.
+    pub sun: Option<([f32; 3], [f32; 3])>,
+    /// The analytic light when the sample names one other than the sun.
+    pub analytic: Option<Halo4AnalyticLight>,
+    /// `ps_bsp_lightmap_scale_constants.y` for objects: always 0.3.
+    pub minimum_direct: f32,
+}
+
+impl Halo4ObjectLight {
+    fn default_lighting(source: Halo4LightingSource) -> Self {
+        Halo4ObjectLight {
+            source,
+            sample: None,
+            vmf: DEFAULT_LIGHTING,
+            sh: [[0.0; 9]; 3],
+            sh_normal: [0.0, 0.0, -1.0],
+            sh_gate: false,
+            confidence: 1.0,
+            sun: None,
+            analytic: None,
+            minimum_direct: MINIMUM_DIRECT_UNDER_SHADOW,
+        }
+    }
+}
+
+/// A BSP entry's `authored light probe` (`aulp`): `GetBlendedProbe` (M
+/// `0x1408C28F0`) blends `Authored Light Probe Intensity Scale × raw sh data
+/// + SH × Generated Air Probe Intensity Scale` for bipeds and vehicles.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Halo4AuthoredProbe {
+    pub authored_scale: f32,
+    pub generated_scale: f32,
+    pub sh: Sh27,
+    /// `Is Camera-space`: the raw SH is rotated into camera space (not
+    /// applied in a still view without a camera; flagged).
+    pub camera_space: bool,
+    /// +132 `IO Direct Lighting Minimum Percentage`.
+    pub minimum_direct: f32,
+}
+
+/// Read an `aulp` root.
+pub fn halo4_authored_probe_read(root: TagStruct<'_>) -> Halo4AuthoredProbe {
+    let mut sh = [[0.0; 9]; 3];
+    if let Some(a) = root.field("raw sh data").and_then(|f| f.as_array()) {
+        for (k, e) in a.iter().enumerate().take(27) {
+            sh[k / 9][k % 9] = e.read_real("sh data").unwrap_or(0.0);
+        }
+    }
+    Halo4AuthoredProbe {
+        authored_scale: root.read_real("Authored Light Probe Intensity Scale").unwrap_or(0.0),
+        generated_scale: root.read_real("Generated Air Probe Intensity Scale").unwrap_or(1.0),
+        sh,
+        camera_space: root.read_int_any("Is Camera-space") == Some(1),
+        minimum_direct: root.read_real("IO Direct Lighting Minimum Percentage").unwrap_or(MINIMUM_DIRECT_UNDER_SHADOW),
+    }
+}
+
+fn flag_names(s: &TagStruct<'_>, field: &str) -> Vec<String> {
+    s.read_flag_names(field).unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect()
+}
+
+fn definition_lighting(p: &mut dyn TagProvider, definition: &TagRef, warnings: &mut Vec<String>) -> Option<Halo4DefinitionLighting> {
+    let tag = read_tag(p, definition, warnings)?;
+    let root = tag.root();
+    let object = object_struct(root, 0)?;
+    let flags = flag_names(&object, "flags");
+    let has = |n: &str| flags.iter().any(|f| f.starts_with(n));
+    let mut out = Halo4DefinitionLighting {
+        samples_lightprobes_only: has("object samples lightprobes only"),
+        uses_only_own_static_lightmap: has("object uses only own static lightmap"),
+        search_cardinal: has("search cardinal direction lightmaps on failure"),
+        always_on_ceiling: has("object is always on the ceiling"),
+        environment_only: has("sample enviroment lighting only"),
+        ..Halo4DefinitionLighting::default()
+    };
+    if definition.group == "vehicle" {
+        let types = root.field("physics types").and_then(|f| f.as_struct());
+        let t = types.and_then(|s| s.fields().filter(|f| f.field_type() == TagFieldType::Block).position(|f| f.as_block().is_some_and(|b| !b.is_empty())));
+        out.flying = t.is_some_and(|t| t < 32 && (1u32 << t) & 0x2924 != 0);
+    }
+    let model = tag_ref_field(&object, "model");
+    drop(tag);
+    out.has_model = model.is_some();
+    if let Some(model) = model.and_then(|m| read_tag(p, &m, warnings)) {
+        let flags = flag_names(&model.root(), "flags");
+        let has = |n: &str| flags.iter().any(|f| f.starts_with(n));
+        out.model_airprobe_first = has("model use airprobe lighting");
+        out.locked_precomputed_probes = has("locked precomputed probes");
+    }
+    Some(out)
+}
+
+/// The inputs, each definition read once.
+pub fn halo4_object_lighting_inputs_load(p: &mut dyn TagProvider, level: &Level) -> Halo4ObjectLightingInputs {
+    let shared = object_lighting_inputs_load(p, level);
+    let mut warnings = shared.warnings;
+    let m = &level.scenario;
+    let mut cache: HashMap<(String, String), Option<Halo4DefinitionLighting>> = HashMap::new();
+    let mut definitions = vec![None; m.placements.len()];
+    for o in &level.objects {
+        let Some(def) = m.placements.get(o.placement as usize).and_then(|pl| pl.definition.as_ref()) else { continue };
+        let key = (def.group.clone(), def.path.to_ascii_lowercase());
+        definitions[o.placement as usize] = *cache.entry(key).or_insert_with(|| definition_lighting(p, def, &mut warnings));
+    }
+    Halo4ObjectLightingInputs { definitions, airprobe_names: shared.airprobe_names, warnings }
+}
+
+/// The created object of the placement a parent reference names.
+fn parent_object<'l>(level: &'l Level, p: &Placement) -> Option<&'l CreatedObject> {
+    let name = p.parent.as_ref()?.name;
+    let placement = level.scenario.object_names.get(usize::from(name))?.placement?;
+    level.objects.iter().find(|o| o.placement == placement)
+}
+
+/// The probe a placement's `light airprobe name` resolves to (`object_new`
+/// → M `0x140E5B4A0`): the nearest `Lbsp.airprobes` element of that name
+/// over every BSP. (The reserved id 506 "nearest", and the scenario
+/// `airprobes` fallback resolved by name, are not ported: no kit placement
+/// sets a name, 2-h4 §2.4.)
+fn named_probe<'a>(probes: &'a [Halo4AirProbe], name: &str, at: RealPoint3d) -> Option<&'a Halo4AirProbe> {
+    probes.iter().filter(|a| a.name == name).min_by(|x, y| x.position.distance_to(at).total_cmp(&y.position.distance_to(at)))
+}
+
+/// Everything the per-object rule shares.
+pub struct Halo4ObjectLightingContext<'a> {
+    pub level: &'a Level,
+    pub mappings: &'a LevelSampling,
+    pub sampling: &'a Halo4Sampling,
+    pub inputs: &'a Halo4ObjectLightingInputs,
+    pub probes: Vec<Halo4AirProbe>,
+    /// Per scenario BSP: its `authored light probe` and `vehicle authored
+    /// light probe`.
+    pub authored: Vec<(Option<Halo4AuthoredProbe>, Option<Halo4AuthoredProbe>)>,
+}
+
+impl<'a> Halo4ObjectLightingContext<'a> {
+    pub fn new(
+        level: &'a Level,
+        mappings: &'a LevelSampling,
+        sampling: &'a Halo4Sampling,
+        inputs: &'a Halo4ObjectLightingInputs,
+        authored: Vec<(Option<Halo4AuthoredProbe>, Option<Halo4AuthoredProbe>)>,
+    ) -> Self {
+        Halo4ObjectLightingContext { level, mappings, sampling, inputs, probes: halo4_air_probes(level), authored }
+    }
+}
+
+/// The sample rule of `lights_prepare_for_object_static_new` (M
+/// `0x140FA4090`) for one placement at rest; `None` when nothing lit it.
+///
+/// 1. a named air probe (success ends the rule);
+/// 2. probe-first objects (`model use airprobe lighting first`, `object
+///    samples lightprobes only` or a machine, with a model): the blend at
+///    any distance (success ends the rule);
+/// 3. the rays of `lights_distant_lighting_at_point_new` (the 360 table,
+///    shared with Reach's port); every ray failing → the blend at any
+///    distance (the cardinal retry of M `0x140FA4090` re-runs the same rays
+///    in a still view and is folded in);
+/// 4. on a hit, `sample_air_probes(P, 30)`: a surface nearer than `max(2,
+///    2r)` or than the closest probe keeps its lobes and takes the probes'
+///    SH and peak; else the probes' sample replaces it;
+/// 5. a pure air-probe sample lit by the sun on a vehicle: sun visibility 1
+///    (`DoesUseAccurateSunBehavior`, M `0x1404EFB30`; bipeds' unit field
+///    +1180 is not decoded);
+/// 6. a surface sample: `RemoveHemisphereFromSHTerms(SH, normal)`.
+///
+/// The surface distance is taken from the object origin to the hit
+/// `[inferred: lights_distant's out-parameter not read]`.
+pub fn halo4_object_sample(ctx: &Halo4ObjectLightingContext<'_>, object: &CreatedObject) -> (Halo4LightingSource, Option<Halo4Sample>) {
+    let level = ctx.level;
+    let Some(p) = level.scenario.placements.get(object.placement as usize) else { return (Halo4LightingSource::None, None) };
+    let at = p.position;
+    let d = ctx.inputs.definitions.get(object.placement as usize).copied().flatten().unwrap_or_default();
+    let finish = |source: Halo4LightingSource, mut s: Halo4Sample| -> (Halo4LightingSource, Option<Halo4Sample>) {
+        if !s.pure_air_probe {
+            s.sh = remove_hemisphere_from_sh(&s.sh, s.normal);
+        }
+        (source, Some(s))
+    };
+    // 1.
+    if level.scenario.lightmap.is_some()
+        && let Some(name) = ctx.inputs.airprobe_names.get(object.placement as usize).cloned().flatten()
+        && let Some(probe) = named_probe(&ctx.probes, &name, at)
+        && let Some(s) = halo4_sample_one_air_probe(probe, at, ctx.sampling)
+    {
+        return finish(Halo4LightingSource::NamedAirProbe, s);
+    }
+    // 2.
+    let probe_first = d.has_model && (d.model_airprobe_first || d.samples_lightprobes_only || p.kind == ObjectType::Machine);
+    if probe_first && let (Some(s), _) = halo4_blend_air_probes(&ctx.probes, at, f32::MAX, ctx.sampling) {
+        return finish(Halo4LightingSource::ProbeFirst, s);
+    }
+    // 3.
+    let up = euler_basis(p.rotation)[2];
+    let radius = p.bounds.map_or(0.0, |(_, r)| r * p.scale_or_one());
+    let rays = reach_object_rays(
+        p.kind,
+        &ReachDefinitionLighting {
+            search_cardinal_on_failure: d.search_cardinal,
+            always_on_ceiling: d.always_on_ceiling,
+            flying: d.flying,
+            ..ReachDefinitionLighting::default()
+        },
+        up,
+        radius,
+        true,
+    );
+    let mut surface = None;
+    for (offset, v) in rays {
+        let start = RealPoint3d { x: at.x + offset[0], y: at.y + offset[1], z: at.z + offset[2] };
+        let (outcome, s) = halo4_sample(level, ctx.mappings, ctx.sampling, start, RealVector3d { i: v[0], j: v[1], k: v[2] });
+        if !outcome.failed()
+            && let Some(s) = s
+        {
+            surface = Some(s);
+            break;
+        }
+    }
+    let Some(mut s) = surface else {
+        return match halo4_blend_air_probes(&ctx.probes, at, f32::MAX, ctx.sampling) {
+            (Some(s), _) => finish(Halo4LightingSource::AirProbesAfterRays, s),
+            _ => (Halo4LightingSource::None, None),
+        };
+    };
+    // 4.
+    let mut source = Halo4LightingSource::SurfaceWithProbeSh;
+    if let (Some(probe), closest) = halo4_blend_air_probes(&ctx.probes, at, BLEND_AIR_PROBE_RADIUS, ctx.sampling) {
+        let hit_distance = s.position.distance_to(at);
+        if hit_distance <= (2.0 * radius).max(2.0) || hit_distance <= closest {
+            s.sh = probe.sh;
+            s.probe_peak = probe.probe_peak;
+            s.pure_air_probe = false;
+        } else {
+            s = probe;
+            source = Halo4LightingSource::SurfaceReplacedByProbes;
+        }
+    }
+    // 5.
+    if s.pure_air_probe && p.kind == ObjectType::Vehicle && s.analytical_light_index() == SUN_ANALYTICAL_LIGHT {
+        s.sun_visibility = Some(1.0);
+    }
+    finish(source, s)
+}
+
+/// The object's lighting: a lighting parent's when it has one, the cleared
+/// sample for a sky, the frame defaults when no active BSP has a lightmap,
+/// else [`halo4_object_sample`] turned into the constants of
+/// `setup_object_lighting_for_pass` (2-h4 §2.6). `sky` says the placement
+/// is a scenario sky object.
+pub fn halo4_object_lighting(ctx: &Halo4ObjectLightingContext<'_>, object: &CreatedObject, sky: bool) -> Halo4ObjectLight {
+    halo4_object_lighting_at_depth(ctx, object, sky, 0)
+}
+
+fn halo4_object_lighting_at_depth(ctx: &Halo4ObjectLightingContext<'_>, object: &CreatedObject, sky: bool, depth: u32) -> Halo4ObjectLight {
+    if !ctx.sampling.any_lightmap() {
+        return Halo4ObjectLight::default_lighting(Halo4LightingSource::DefaultLighting);
+    }
+    let Some(p) = ctx.level.scenario.placements.get(object.placement as usize) else { return Halo4ObjectLight::default_lighting(Halo4LightingSource::None) };
+    if depth < 8
+        && let Some(parent) = parent_object(ctx.level, p)
+    {
+        let l = halo4_object_lighting_at_depth(ctx, parent, false, depth + 1);
+        return Halo4ObjectLight { source: Halo4LightingSource::Parent, ..l };
+    }
+    let (source, sample) = if sky { (Halo4LightingSource::Sky, Some(Halo4Sample::cleared(p.position))) } else { halo4_object_sample(ctx, object) };
+    let Some(s) = sample else {
+        let cleared = Halo4Sample::cleared(p.position);
+        return Halo4ObjectLight {
+            vmf: cleared.vmf,
+            sample: Some(cleared),
+            ..Halo4ObjectLight::default_lighting(source)
+        };
+    };
+    let c = s.confidence();
+    let mut sh = s.sh.map(|ch| ch.map(|v| v * c));
+    let mut a = 1.0;
+    let unit_like = matches!(p.kind, ObjectType::Biped | ObjectType::Vehicle);
+    if unit_like && let Some(bsp) = s.bsp {
+        let pair = ctx.authored.get(usize::from(bsp));
+        let probe = pair.and_then(|(plain, vehicle)| if p.kind == ObjectType::Vehicle { (*vehicle).or(*plain) } else { *plain });
+        if let Some(probe) = probe {
+            a = probe.generated_scale;
+            for ch in 0..3 {
+                for k in 0..9 {
+                    sh[ch][k] = probe.authored_scale * probe.sh[ch][k] + sh[ch][k] * probe.generated_scale;
+                }
+            }
+        }
+    }
+    let mut vmf = s.vmf;
+    for k in 0..3 {
+        vmf[1][k] *= a;
+        vmf[3][k] *= a;
+    }
+    let sun = s.bsp.and_then(|b| ctx.sampling.bsp(b)?.lighting.sun).map(|(dir, i)| (dir, i.map(|v| v * a)));
+    let analytic = s.analytic.filter(|l| !l.is_sun).map(|mut l| {
+        l.colour = l.colour.map(|v| v * a);
+        l
+    });
+    Halo4ObjectLight {
+        source,
+        vmf,
+        sh,
+        sh_normal: [-s.normal[0], -s.normal[1], -s.normal[2]],
+        sh_gate: c != 1.0,
+        confidence: c,
+        sun,
+        analytic,
+        minimum_direct: MINIMUM_DIRECT_UNDER_SHADOW,
+        sample: Some(s),
+    }
+}
