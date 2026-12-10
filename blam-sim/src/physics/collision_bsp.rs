@@ -235,7 +235,10 @@ impl CollisionBspModel {
     /// the `render bsp` beside it (H3 `0x18016A46C` takes `collision info`
     /// unless asked for the render copy).
     pub fn from_instance_definition(def: TagStruct<'_>, game: GameId) -> Result<Self, CollisionError> {
-        if game == GameId::HaloCe {
+        // Halo CE has no instances; Halo 4 and Halo 2 Anniversary instance
+        // definitions carry no collision BSP (their instances collide
+        // through the BSP's Havok data, not ported).
+        if matches!(game, GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp) {
             return Err(CollisionError::Unsupported(game));
         }
         let info = def
@@ -254,9 +257,16 @@ impl CollisionBspModel {
         }
     }
 
-    /// The leaf holding `p`, or `None` outside the BSP.
+    /// The leaf holding `p`, or `None` outside the BSP: through the kd
+    /// supernodes first when the BSP has any (Reach, Halo 4), then the bsp3d
+    /// nodes ([`bsp3d::bsp3d_test_point_with_super_nodes`]).
     pub fn bsp3d_test_point(&self, p: RealPoint3d) -> Option<u32> {
-        bsp3d::bsp3d_test_point(&self.nodes, &self.planes, 0, xyz(p))
+        bsp3d::bsp3d_test_point_with_super_nodes(&self.nodes, &self.planes, self.super_nodes(), xyz(p))
+    }
+
+    /// The kd supernodes, when there are any.
+    pub fn super_nodes(&self) -> Option<&[KdSupernode]> {
+        self.supernodes.as_deref().filter(|s| !s.is_empty())
     }
 
     /// The first hit along `v` from `p`, within `max_t` of it.
@@ -266,9 +276,23 @@ impl CollisionBspModel {
     /// M:0x8155D0, 0x8156C0, 0x815AA0, 0x813D20, 0x816BA0]` (transcribed in
     /// 5-ce §C.1), Halo 2 `[read H2 tag_test 0x600920, 0x600CE0]`, Halo 3
     /// `[read halo3_cache_debug 0x82A92200, 0x82A92418, 0x82A92AD0,
-    /// 0x82A92D40]`: the same walk in all three. Breakable surfaces are all
-    /// taken as intact, and no collision material is disabled.
+    /// 0x82A92D40]`: the same walk in all three. Where the BSP has kd
+    /// supernodes the walk starts in them (Reach MCC `[read reach_tag_test
+    /// 0x1404B4D00, 0x1404B2590]`; see `VectorWalk::super_walk`). Breakable
+    /// surfaces are all taken as intact, and no collision material is
+    /// disabled.
     pub fn test_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Option<BspHit> {
+        self.run_vector(p, v, max_t, f).hit
+    }
+
+    /// The leaves a vector passes through before its hit (or to its end), in
+    /// order, as the game collects them (256 at most, the last slot
+    /// overwritten when full).
+    pub fn vector_leaves(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Vec<u32> {
+        self.run_vector(p, v, max_t, f).leaves
+    }
+
+    fn run_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> VectorWalk<'_> {
         let mut walk = VectorWalk {
             bsp: self,
             flags: f,
@@ -282,33 +306,18 @@ impl CollisionBspModel {
             leaves: Vec::new(),
         };
         if self.nodes.is_empty() {
-            return None;
+            return walk;
         }
         let t1 = max_t.clamp(0.0, 1.0);
-        walk.walk(0, 0.0, t1, 0);
-        walk.hit
-    }
-
-    /// The leaves a vector passes through before its hit (or to its end), in
-    /// order, as the game collects them (256 at most, the last slot
-    /// overwritten when full).
-    pub fn vector_leaves(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Vec<u32> {
-        let mut walk = VectorWalk {
-            bsp: self,
-            flags: f,
-            p: xyz(p),
-            v: [v.i, v.j, v.k],
-            last_leaf: NONE,
-            last_type: 0,
-            plane: NONE,
-            best_t: max_t.max(0.0),
-            hit: None,
-            leaves: Vec::new(),
-        };
-        if !self.nodes.is_empty() {
-            walk.walk(0, 0.0, max_t.clamp(0.0, 1.0), 0);
+        match self.super_nodes() {
+            Some(_) => {
+                walk.super_walk(0, 0, 0, 0.0, t1, 0);
+            }
+            None => {
+                walk.walk(0, 0.0, t1, 0);
+            }
         }
-        walk.leaves
+        walk
     }
 
     /// The hit's surface normal, facing the ray for a front-face hit: the
@@ -337,7 +346,10 @@ impl CollisionBspModel {
             return false;
         }
         let mut walk = SphereWalk { bsp: self, c: xyz(c), r, stack: Vec::new(), found: false };
-        walk.walk(0, 0);
+        match self.super_nodes() {
+            Some(_) => walk.super_walk(0, 0),
+            None => walk.walk(0, 0),
+        }
         walk.found
     }
 
@@ -441,6 +453,9 @@ impl CollisionBspModel {
     }
 }
 
+/// Reach and Halo 4's surface flag `plane negated` (bit 7).
+const PLANE_NEGATED: u32 = 0x80;
+
 /// A surface ring longer than this is taken to be malformed (the game allows
 /// eight edges a surface, `MAXIMUM_EDGES_PER_COLLISION_SURFACE`).
 const MAXIMUM_RING_EDGES: usize = 256;
@@ -498,6 +513,66 @@ impl VectorWalk<'_> {
             t0 = ts;
         }
         self.leaf(node, t0)
+    }
+
+    /// The kd supernode walk in front of the node walk: each split is an
+    /// axis-aligned plane crossed as the node walk crosses a plane (both ends
+    /// on one side: that child; else the near child up to the crossing, then
+    /// the far child from it unless a hit is already nearer). A child that is
+    /// another supernode continues there; a bsp3d node continues in the node
+    /// walk with the clipped range; a leaf (or none) is a miss and leaves the
+    /// leaf state as it was. Reach MCC `[read reach_tag_test 0x1404B4D00,
+    /// 0x1404B2590]`: `n = 2n + 1 + side`, near child left when `v[axis] > 0`,
+    /// `t_s = −(p[axis] − split) / v[axis]`, return when `best <= t_s`.
+    fn super_walk(&mut self, index: usize, mut n: usize, mut level: usize, mut t0: f32, t1: f32, depth: usize) -> bool {
+        let bsp = self.bsp;
+        let Some(supernodes) = bsp.super_nodes() else {
+            return false;
+        };
+        let large = matches!(self.bsp.nodes, Bsp3dNodes::Large(_));
+        let mut index = index;
+        let mut hops = 0;
+        loop {
+            if depth > MAXIMUM_WALK_DEPTH || hops > supernodes.len() {
+                return false;
+            }
+            let Some(s) = supernodes.get(index) else {
+                return false;
+            };
+            while level < 4 {
+                let axis = s.axis(n);
+                let d = self.p[axis] - s.planes[n];
+                let dv = self.v[axis];
+                let right0 = d + dv * t0 >= 0.0;
+                if right0 == (d + dv * t1 >= 0.0) {
+                    n = 2 * n + 1 + usize::from(right0);
+                    level += 1;
+                    continue;
+                }
+                let ts = -d / dv;
+                let near = usize::from(dv <= 0.0);
+                if self.super_walk(index, 2 * n + 1 + near, level + 1, t0, ts, depth + 1) {
+                    return true;
+                }
+                if self.best_t <= ts {
+                    return false;
+                }
+                n = 2 * n + 1 + (near ^ 1);
+                level += 1;
+                t0 = ts;
+            }
+            match bsp3d::super_node_child(s.child(n - 15), large) {
+                bsp3d::SuperNodeChild::SuperNode(0) => return false,
+                bsp3d::SuperNodeChild::SuperNode(next) => {
+                    index = next;
+                    n = 0;
+                    level = 0;
+                    hops += 1;
+                }
+                bsp3d::SuperNodeChild::Leaf(_) | bsp3d::SuperNodeChild::Outside => return false,
+                bsp3d::SuperNodeChild::Node(node) => return self.walk(node, t0, t1, depth + 1),
+            }
+        }
     }
 
     fn leaf(&mut self, node: i32, t: f32) -> bool {
@@ -567,7 +642,7 @@ impl SphereWalk<'_> {
         }
         if node < 0 {
             if node != NONE {
-                self.leaf((node as u32 & 0x7FFF_FFFF) as usize);
+                self.leaf((node as u32 & 0x7FFF_FFFF) as usize, false);
             }
             return;
         }
@@ -595,7 +670,54 @@ impl SphereWalk<'_> {
         }
     }
 
-    fn leaf(&mut self, leaf: usize) {
+    /// The supernode walk in front of the node walk: every child whose side
+    /// of an axis split the sphere reaches (`|c[axis] − split| < r` takes
+    /// both), as the node walk below does with planes. Reach reads its
+    /// supernodes so for its swept tests (`[read reach_tag_test 0x1404AF670]`,
+    /// within `r` + 1/4096); its plain sphere test was not read `[inferred]`.
+    fn super_walk(&mut self, index: usize, depth: usize) {
+        let bsp = self.bsp;
+        let Some(supernodes) = bsp.super_nodes() else {
+            return;
+        };
+        let Some(s) = supernodes.get(index) else {
+            return;
+        };
+        if self.found || depth > MAXIMUM_WALK_DEPTH {
+            return;
+        }
+        let large = matches!(self.bsp.nodes, Bsp3dNodes::Large(_));
+        let mut pending = vec![0usize];
+        while let Some(n) = pending.pop() {
+            if n >= 15 {
+                match bsp3d::super_node_child(s.child(n - 15), large) {
+                    bsp3d::SuperNodeChild::SuperNode(0) => {}
+                    bsp3d::SuperNodeChild::SuperNode(next) => self.super_walk(next, depth + 1),
+                    bsp3d::SuperNodeChild::Leaf(leaf) => self.leaf(leaf as usize, true),
+                    bsp3d::SuperNodeChild::Outside => {}
+                    bsp3d::SuperNodeChild::Node(node) => self.walk(node, depth + 1),
+                }
+                if self.found {
+                    return;
+                }
+                continue;
+            }
+            let d = self.c[s.axis(n)] - s.planes[n];
+            if d > -self.r {
+                pending.push(2 * n + 2);
+            }
+            if d < self.r {
+                pending.push(2 * n + 1);
+            }
+        }
+    }
+
+    /// A leaf's surfaces near the sphere. Reached through the node walk, a
+    /// reference counts only on a plane the walk straddled (`[read
+    /// halo3_cache_debug 0x82A91328]`); reached straight from a supernode,
+    /// which straddles no plane, on any of the leaf's planes within the
+    /// radius `[inferred]`.
+    fn leaf(&mut self, leaf: usize, from_super_node: bool) {
         let Some(l) = self.bsp.leaves.get(leaf) else {
             return;
         };
@@ -604,14 +726,14 @@ impl SphereWalk<'_> {
             let Some(&reference) = self.bsp.bsp2d_refs.get(r) else {
                 break;
             };
-            if !self.stack.contains(&reference.plane) {
-                continue;
-            }
             let Some(plane) = self.bsp.planes.get(reference.plane_index() as usize) else {
                 continue;
             };
-            let n = [plane.i, plane.j, plane.k];
             let d = plane3d_distance(plane, self.c);
+            if !(self.stack.contains(&reference.plane) || (from_super_node && d.abs() < self.r)) {
+                continue;
+            }
+            let n = [plane.i, plane.j, plane.k];
             let on = [self.c[0] - n[0] * d, self.c[1] - n[1] * d, self.c[2] - n[2] * d];
             let axis = bsp2d::projection_axis(n);
             let sign = bsp2d::projection_sign(n, axis, reference.faces_back());
@@ -799,11 +921,19 @@ pub fn read_collision_bsp(bsp: TagStruct<'_>, large: bool) -> Result<CollisionBs
 
     let mut surfaces = Vec::new();
     for e in block(&bsp, "surfaces")?.iter() {
-        let plane = flagged(&e, "plane").or_else(|| flagged(&e, "plane index"));
+        let flags = unsigned(&e, "flags").unwrap_or(0);
+        // Halo 2 and Halo 3 keep the facing in the plane designator's top
+        // bit. Reach and Halo 4 store a plain `plane index` and say the
+        // surface faces the plane's back with the surface flag `plane
+        // negated` (bit 7, the definitions' `surface_flags` options).
+        let plane = match unsigned(&e, "plane index") {
+            Some(index) => Some(((index & 0x7FFF_FFFF) | if flags & PLANE_NEGATED != 0 { 0x8000_0000 } else { 0 }) as i32),
+            None => flagged(&e, "plane"),
+        };
         surfaces.push(CollisionSurface {
             plane: need(plane, "surface plane")?,
             first_edge: need(unsigned(&e, "first edge"), "surface first edge")?,
-            flags: unsigned(&e, "flags").unwrap_or(0) as u8,
+            flags: flags as u8,
             breakable_surface: signed(&e, "breakable surface").unwrap_or(-1) as i16,
             material: signed(&e, "material").unwrap_or(-1) as i16,
         });

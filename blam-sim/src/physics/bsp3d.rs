@@ -26,16 +26,123 @@ pub const NONE: i32 = -1;
 /// `bsp3d.h`); a node naming an ancestor would otherwise loop forever.
 pub const MAXIMUM_BSP3D_WALK: usize = 1024;
 
-/// A Halo Reach / Halo 4 kd supernode: fifteen axis-aligned split values
-/// over sixteen children, an acceleration structure built beside the bsp3d
-/// nodes (`bsp3d_kd_supdernodes_block`). The point walk here runs over the
-/// nodes, which every layout keeps; supernodes are decoded for completeness
-/// and not walked.
+/// A Halo Reach / Halo 4 kd supernode (`bsp3d_kd_supdernodes_block`, 128
+/// bytes): a four-level heap of fifteen axis-aligned splits over sixteen
+/// children, walked before the bsp3d nodes whenever a BSP has any.
+///
+/// The fields hold the tag's values under the tag's field names, but the
+/// game does not read them by those names: it reads the struct as dwords,
+/// the splits from dwords 0–14, the sixteen children from dwords 15–30 and
+/// the 2-bit axes from dword 31 (Reach MCC `bsp3d_test_point` `[read
+/// reach_tag_test 0x140123650]`: `axis = (dword[31] >> 2n) & 3`, child =
+/// `dword[n]` for `n` in 15..30; Halo 4 360 `0x82A2C220`, read by package
+/// E-D). So the tag's `plane dimensions` is child 0, its `child index 0..14`
+/// are children 1..15, and its `child index15` is the axis word. Read them
+/// through [`KdSupernode::child`] and [`KdSupernode::axis_word`].
 #[derive(Debug, Clone, Default)]
 pub struct KdSupernode {
+    /// The fifteen splits, heap order.
     pub planes: [f32; 15],
+    /// Tag field `plane dimensions`: the game's child 0.
     pub plane_dimensions: u32,
+    /// Tag fields `child index 0..15`: the game's children 1..15, then the
+    /// axis word.
     pub children: [i32; 16],
+}
+
+impl KdSupernode {
+    /// Child `k` (0..16) as the game reads it (dword `15 + k`).
+    pub fn child(&self, k: usize) -> i32 {
+        match k {
+            0 => self.plane_dimensions as i32,
+            1..=15 => self.children[k - 1],
+            _ => 0,
+        }
+    }
+
+    /// The 2-bit split axes, split `n` in bits `2n..2n+1` (dword 31).
+    pub fn axis_word(&self) -> u32 {
+        self.children[15] as u32
+    }
+
+    /// Split `n`'s axis (0 x, 1 y, 2 z). The field has room for 3, which no
+    /// game writes; it is read as z.
+    pub fn axis(&self, n: usize) -> usize {
+        (((self.axis_word() >> (2 * n)) & 3) as usize).min(2)
+    }
+}
+
+/// `k_super_node_unused_super_node_child_index`: asserted never reached.
+pub const SUPER_NODE_UNUSED_CHILD: i32 = 0;
+
+/// Whether a supernode child is another supernode (neither top bit), a leaf
+/// or none (bit 31), or a bsp3d node (bit 30,
+/// `BSP3D_KD_SUPER_NODE_CHILD_INDEX_IS_BSP_NODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuperNodeChild {
+    SuperNode(usize),
+    Leaf(u32),
+    Outside,
+    Node(i32),
+}
+
+/// A supernode child, with the leaf index masked as the layout masks it:
+/// the low 23 bits for the small layout, 31 for the large (Reach MCC
+/// `0x140123650` takes `& 0x7FFFFF` on the small branch, `& 0x7FFFFFFF` on
+/// the large).
+pub fn super_node_child(child: i32, large: bool) -> SuperNodeChild {
+    if (child as u32) & 0xC000_0000 == 0 {
+        SuperNodeChild::SuperNode(child as usize)
+    } else if child < 0 {
+        if child == NONE {
+            SuperNodeChild::Outside
+        } else {
+            SuperNodeChild::Leaf(child as u32 & if large { 0x7FFF_FFFF } else { 0x7F_FFFF })
+        }
+    } else {
+        SuperNodeChild::Node((child as u32 & 0xBFFF_FFFF) as i32)
+    }
+}
+
+/// Where a point leaves the supernode tree: the walk from supernode 0, four
+/// splits a supernode (`p[axis] − split >= 0` goes right, child `2n + 2`),
+/// until a child is not a supernode. `None` for a malformed tree (an unused
+/// child, a supernode past the block, or a loop).
+///
+/// Reach MCC `bsp3d_test_point` `[read reach_tag_test 0x140123650]`.
+pub fn bsp3d_super_nodes_test_point(supernodes: &[KdSupernode], p: [f32; 3], large: bool) -> Option<SuperNodeChild> {
+    let mut index = 0usize;
+    for _ in 0..=supernodes.len() {
+        let s = supernodes.get(index)?;
+        let mut n = 0usize;
+        for _ in 0..4 {
+            n = 2 * n + 1 + usize::from(p[s.axis(n)] - s.planes[n] >= 0.0);
+        }
+        let child = s.child(n - 15);
+        if child == SUPER_NODE_UNUSED_CHILD {
+            return None;
+        }
+        match super_node_child(child, large) {
+            SuperNodeChild::SuperNode(next) => index = next,
+            exit => return Some(exit),
+        }
+    }
+    None
+}
+
+/// The leaf holding `p`: through the supernodes when there are any, then
+/// the bsp3d nodes from where they leave off (from node 0 when there are
+/// none). Reach MCC `[read reach_tag_test 0x140123650]`; without
+/// supernodes, [`bsp3d_test_point`].
+pub fn bsp3d_test_point_with_super_nodes(nodes: &Bsp3dNodes, planes: &[RealPlane3d], supernodes: Option<&[KdSupernode]>, p: [f32; 3]) -> Option<u32> {
+    match supernodes {
+        Some(s) if !s.is_empty() => match bsp3d_super_nodes_test_point(s, p, matches!(nodes, Bsp3dNodes::Large(_)))? {
+            SuperNodeChild::Leaf(leaf) => Some(leaf),
+            SuperNodeChild::Outside | SuperNodeChild::SuperNode(_) => None,
+            SuperNodeChild::Node(root) => bsp3d_test_point(nodes, planes, root, p),
+        },
+        _ => bsp3d_test_point(nodes, planes, 0, p),
+    }
 }
 
 impl Bsp3dNodes {
@@ -136,6 +243,51 @@ mod tests {
             // outside the BSP.
             assert_eq!(bsp3d_test_point(&nodes, &planes, 0, [5.0, 5.0, 1.0]), None, "{name}");
         }
+    }
+
+    /// A supernode whose fifteen splits are all `x = 0` (axis word 0): x < 0
+    /// ends in child 0, x >= 0 in child 15, stored as the tag stores them
+    /// (child 0 in `plane dimensions`, child 15 in `child index 14`, the axis
+    /// word in `child index15`).
+    fn super_node(child0: i32, child15: i32) -> KdSupernode {
+        let mut s = KdSupernode { planes: [0.0; 15], plane_dimensions: child0 as u32, children: [0; 16] };
+        s.children[14] = child15;
+        s.children[15] = 0;
+        s
+    }
+
+    #[test]
+    fn the_supernodes_lead_to_a_leaf_or_into_the_nodes() {
+        let (_, nodes, planes) = every_encoding().remove(2);
+        // x < 0 → leaf 5 directly; x >= 0 → bsp3d node 0.
+        let s = [super_node((0x8000_0005u32) as i32, 0x4000_0000)];
+        let at = |p: [f32; 3]| bsp3d_test_point_with_super_nodes(&nodes, &planes, Some(&s), p);
+        assert_eq!(at([-5.0, 5.0, -1.0]), Some(5));
+        assert_eq!(at([5.0, 5.0, -1.0]), Some(0));
+        assert_eq!(at([5.0, 5.0, 1.0]), None);
+        // The disagreeing case: the same point without the supernodes walks
+        // from node 0 and lands elsewhere.
+        assert_eq!(bsp3d_test_point_with_super_nodes(&nodes, &planes, None, [-5.0, 5.0, -1.0]), Some(0));
+        // A child that is another supernode is followed; an unused child or
+        // a supernode past the block is no answer.
+        let chained = [super_node(1, 0x4000_0000), super_node((0x8000_0007u32) as i32, 0)];
+        assert_eq!(bsp3d_test_point_with_super_nodes(&nodes, &planes, Some(&chained), [-5.0, 0.0, 0.0]), Some(7));
+        // x >= 0 leaves supernode 0 into bsp3d node 0: below the floor, leaf 0.
+        assert_eq!(bsp3d_test_point_with_super_nodes(&nodes, &planes, Some(&chained), [5.0, 0.0, -1.0]), Some(0));
+        let unused = [super_node(0, 0)];
+        assert_eq!(bsp3d_test_point_with_super_nodes(&nodes, &planes, Some(&unused), [-5.0, 0.0, 0.0]), None);
+        let dangling = [super_node(9, 0)];
+        assert_eq!(bsp3d_test_point_with_super_nodes(&nodes, &planes, Some(&dangling), [-5.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn a_super_node_leaf_is_masked_by_the_layout() {
+        let c = 0x8080_0005u32 as i32;
+        assert_eq!(super_node_child(c, false), SuperNodeChild::Leaf(5));
+        assert_eq!(super_node_child(c, true), SuperNodeChild::Leaf(0x80_0005));
+        assert_eq!(super_node_child(NONE, false), SuperNodeChild::Outside);
+        assert_eq!(super_node_child(0x4000_0003, false), SuperNodeChild::Node(3));
+        assert_eq!(super_node_child(12, false), SuperNodeChild::SuperNode(12));
     }
 
     #[test]

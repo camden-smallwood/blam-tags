@@ -39,6 +39,12 @@ const SBSP: &str = "scenario_structure_bsp";
 /// Surfaces aimed at per BSP, at an even stride.
 const SURFACES_PER_BSP: usize = 400;
 
+/// How near the crossing another face's hit counts as the same place, in
+/// world units: the round-1 "misses" on Halo 3 and ODST instance
+/// definitions were faces whose planes sit a few ten-thousandths apart
+/// (`armory` definition 66: hit at t 0.49965 of a 0.02 ray).
+const COINCIDENT: f32 = 0.0005;
+
 /// How far off a portal plane the point tests go.
 const PORTAL_STEP: f32 = 0.05;
 
@@ -75,6 +81,8 @@ struct Tally {
     swapped_ok: usize,
     any_back_ok: usize,
     any_front_ok: usize,
+    wrong_back: usize,
+    wrong_front: usize,
     outside: usize,
     portal_misses: Vec<String>,
     aimed: usize,
@@ -114,6 +122,8 @@ impl Tally {
         self.unsealed += o.unsealed;
         self.any_back_ok += o.any_back_ok;
         self.any_front_ok += o.any_front_ok;
+        self.wrong_back += o.wrong_back;
+        self.wrong_front += o.wrong_front;
         self.outside += o.outside;
         self.open_rings += o.open_rings;
         self.ray_misses.extend(o.ray_misses);
@@ -133,9 +143,21 @@ fn vec3(v: [f32; 3]) -> RealVector3d {
     RealVector3d { i: v[0], j: v[1], k: v[2] }
 }
 
-/// Every cluster portal: centroid ± `PORTAL_STEP` along the plane normal.
-/// The normal points from the front cluster into the back one (5-ce §A.1).
-fn check_portals(name: &str, root: TagStruct<'_>, bsp: &CollisionBspModel, clusters: &[u16], t: &mut Tally) {
+/// Which cluster a portal plane's normal points into.
+///
+/// Halo CE: the back cluster (5-ce §A.1, from the engine's portal hull side
+/// test and 3 kit BSPs). Halo 2 onward: the front cluster. That is read from
+/// the kit, not the engine: in round 1, with the CE reading, the swapped
+/// sides agreed on 7,853 of 8,254 Halo 2 portals, 4,503 of 4,839 Halo 3 and
+/// 9,076 of 9,924 ODST; with this orientation round 2 found no swapped side
+/// in any of them, nor in Reach. Halo 4 is taken to follow.
+fn normal_into_back(game: GameId) -> bool {
+    game == GameId::HaloCe
+}
+
+/// Every cluster portal: centroid ± `PORTAL_STEP` along the plane normal,
+/// oriented by [`normal_into_back`].
+fn check_portals(name: &str, root: TagStruct<'_>, bsp: &CollisionBspModel, clusters: &[u16], into_back: bool, t: &mut Tally) {
     let Some(portals) = root.field("cluster portals").and_then(|f| f.as_block()) else {
         return;
     };
@@ -152,8 +174,9 @@ fn check_portals(name: &str, root: TagStruct<'_>, bsp: &CollisionBspModel, clust
         };
         let c = portal.read_point3d("centroid");
         let n = [plane.i, plane.j, plane.k];
+        let step = if into_back { PORTAL_STEP } else { -PORTAL_STEP };
         let at = |s: f32| [c.x + n[0] * s, c.y + n[1] * s, c.z + n[2] * s];
-        let (in_back, in_front) = (cluster_at(at(PORTAL_STEP)), cluster_at(at(-PORTAL_STEP)));
+        let (in_back, in_front) = (cluster_at(at(step)), cluster_at(at(-step)));
         t.portals += 1;
         let back_ok = in_back == Some(back as u16);
         let front_ok = in_front == Some(front as u16);
@@ -170,8 +193,20 @@ fn check_portals(name: &str, root: TagStruct<'_>, bsp: &CollisionBspModel, clust
             .chain(verts.iter().map(|v| [(c.x + v.x) * 0.5, (c.y + v.y) * 0.5, (c.z + v.z) * 0.5]))
             .collect();
         let side = |q: [f32; 3], s: f32| cluster_at([q[0] + n[0] * s, q[1] + n[1] * s, q[2] + n[2] * s]);
-        t.any_back_ok += usize::from(samples.iter().any(|&q| side(q, PORTAL_STEP) == Some(back as u16)));
-        t.any_front_ok += usize::from(samples.iter().any(|&q| side(q, -PORTAL_STEP) == Some(front as u16)));
+        // A side is wrong when no sample finds its cluster and some sample
+        // finds another; samples that are all outside the BSP (solid across
+        // the portal, or a portal on the level's edge) say nothing.
+        let judge = |s: f32, want: u16| {
+            let found: Vec<Option<u16>> = samples.iter().map(|&q| side(q, s)).collect();
+            let ok = found.contains(&Some(want));
+            (ok, !ok && found.iter().any(|f| f.is_some()))
+        };
+        let (back_any, back_wrong) = judge(step, back as u16);
+        let (front_any, front_wrong) = judge(-step, front as u16);
+        t.any_back_ok += usize::from(back_any);
+        t.any_front_ok += usize::from(front_any);
+        t.wrong_back += usize::from(back_wrong);
+        t.wrong_front += usize::from(front_wrong);
         t.outside += usize::from(in_back.is_none()) + usize::from(in_front.is_none());
         if !(back_ok && front_ok) && t.portal_misses.len() < 40 {
             t.portal_misses.push(format!("{name} portal {i}: back {back} front {front}, found {in_back:?} / {in_front:?}"));
@@ -206,8 +241,11 @@ fn check_rays(name: &str, bsp: &CollisionBspModel, t: &mut Tally) {
         t.aimed += 1;
         match bsp.test_vector(pt(start), vec3(v), 1.0, front) {
             Some(hit) if hit.surface as usize == s => t.own += 1,
-            Some(hit) if (hit.t - 0.5).abs() < 1e-3 && bsp.surfaces[hit.surface as usize].plane_index() == surface.plane_index() => t.coplanar += 1,
-            Some(hit) if hit.t < 0.5 - 1e-3 => t.nearer += 1,
+            // Another face within `COINCIDENT` (0.0005 world units) of the
+            // crossing: near-coincident faces, of which the tree files one
+            // (the game walks the same tree).
+            Some(hit) if (hit.t - 0.5).abs() * 0.02 <= COINCIDENT => t.coplanar += 1,
+            Some(hit) if hit.t < 0.5 => t.nearer += 1,
             other => {
                 // Why the walk found nothing, by the engine's own rule (a
                 // surface is searched for only where the vector goes from an
@@ -255,11 +293,17 @@ fn layout_name(bsp: &CollisionBspModel) -> &'static str {
 }
 
 fn kit_gate(var: &str, game: GameId) -> Option<(Tally, BTreeMap<String, &'static str>)> {
+    kit_gate_under(var, game, "")
+}
+
+/// [`kit_gate`] over the BSPs whose tag path starts with `prefix`.
+fn kit_gate_under(var: &str, game: GameId, prefix: &str) -> Option<(Tally, BTreeMap<String, &'static str>)> {
     let tags = kit_tags(var)?;
     let mut kit = KitFolder::new(game, &tags, definitions_root());
     let mut total = Tally::default();
     let mut layouts = BTreeMap::new();
-    for path in structure_bsps(&tags) {
+    let mut supernoded = 0usize;
+    for path in structure_bsps(&tags).into_iter().filter(|p| p.starts_with(prefix)) {
         let tag = match kit.read_tag(SBSP, &path) {
             Ok(tag) => tag,
             Err(e) => {
@@ -285,7 +329,8 @@ fn kit_gate(var: &str, game: GameId) -> Option<(Tally, BTreeMap<String, &'static
         for (d, e) in &collision.instances.unreadable {
             t.unreadable.push(format!("{path} instance definition {d}: {e}"));
         }
-        check_portals(&path, root, &collision.structure, &collision.leaf_clusters, &mut t);
+        supernoded += usize::from(collision.structure.super_nodes().is_some());
+        check_portals(&path, root, &collision.structure, &collision.leaf_clusters, normal_into_back(game), &mut t);
         check_rays(&path, &collision.structure, &mut t);
         // Each instance definition's own collision, by the same rays.
         for (d, model) in collision.instances.definitions.iter().enumerate() {
@@ -295,6 +340,7 @@ fn kit_gate(var: &str, game: GameId) -> Option<(Tally, BTreeMap<String, &'static
         }
         total.add(t);
     }
+    eprintln!("{var}: {supernoded} BSPs walk kd supernodes");
     Some((total, layouts))
 }
 
@@ -309,7 +355,7 @@ fn report(game: &str, t: &Tally) {
         t.render_only
     );
     eprintln!(
-        "{game}: portals {}: at the centroid back side {} ({:.2}%), front side {} ({:.2}%), {} centroid points outside the BSP; at any sample back {} ({:.2}%), front {} ({:.2}%); swapped sides agree {}",
+        "{game}: portals {}: at the centroid back side {} ({:.2}%), front side {} ({:.2}%), {} centroid points outside the BSP; at any sample back {} ({:.2}%), front {} ({:.2}%); in another cluster back {} front {}; swapped sides agree {}",
         t.portals,
         t.back_ok,
         100.0 * t.back_ok as f64 / t.portals.max(1) as f64,
@@ -320,10 +366,12 @@ fn report(game: &str, t: &Tally) {
         100.0 * t.any_back_ok as f64 / t.portals.max(1) as f64,
         t.any_front_ok,
         100.0 * t.any_front_ok as f64 / t.portals.max(1) as f64,
+        t.wrong_back,
+        t.wrong_front,
         t.swapped_ok
     );
     eprintln!(
-        "{game}: rays at {} surfaces: own {} ({:.3}%), coplanar neighbour {}, nearer surface {}; no hit: buried (front solid) {}, unsealed (open both sides) {}, unexplained {}; open rings {}; from behind {} aimed, {} hit their surface",
+        "{game}: rays at {} surfaces: own {} ({:.3}%), coincident neighbour {}, nearer surface {}; no hit: buried (front solid) {}, unsealed (open both sides) {}, unexplained {}; open rings {}; from behind {} aimed, {} hit their surface",
         t.aimed,
         t.own,
         100.0 * t.own as f64 / t.aimed.max(1) as f64,
@@ -354,12 +402,19 @@ fn assert_gate(game: &str, t: &Tally) {
     assert!(t.unreadable.is_empty(), "{game}: {} unreadable", t.unreadable.len());
     assert!(t.portals > 0 && t.aimed > 0, "{game}: nothing tested");
     let rate = |a: usize, n: usize| a as f64 / n.max(1) as f64;
-    assert!(rate(t.any_back_ok, t.portals) >= 0.99, "{game}: back sides {} of {}", t.any_back_ok, t.portals);
-    assert!(rate(t.any_front_ok, t.portals) >= 0.99, "{game}: front sides {} of {}", t.any_front_ok, t.portals);
+    // Located sides must land in their own cluster. Round 2: CE 99.3% of
+    // sides found at a sample; Halo 3, ODST and Reach 97.2–97.8%, the rest
+    // mostly samples outside the BSP, which is no disagreement.
+    assert!(rate(t.any_back_ok, t.portals) >= 0.95, "{game}: back sides {} of {}", t.any_back_ok, t.portals);
+    assert!(rate(t.any_front_ok, t.portals) >= 0.95, "{game}: front sides {} of {}", t.any_front_ok, t.portals);
+    assert!(rate(t.wrong_back, t.portals) <= 0.01, "{game}: back sides in another cluster {} of {}", t.wrong_back, t.portals);
+    assert!(rate(t.wrong_front, t.portals) <= 0.01, "{game}: front sides in another cluster {} of {}", t.wrong_front, t.portals);
     assert!(rate(t.swapped_ok, t.portals) <= 0.01, "{game}: swapped sides agree {} of {}", t.swapped_ok, t.portals);
     // Every face whose front is open and whose back is solid answers the
-    // ray; the others the engine cannot hit either, and are counted above.
-    assert!(rate(t.own + t.coplanar + t.nearer, t.aimed) >= 0.99, "{game}: rays found {} of {}", t.own, t.aimed);
+    // ray; buried and unsealed faces the engine cannot hit either, and are
+    // counted above, out of the denominator.
+    let answerable = t.aimed - t.buried - t.unsealed;
+    assert!(rate(t.own + t.coplanar + t.nearer, answerable) >= 0.999, "{game}: rays found {} of {answerable}", t.own + t.coplanar + t.nearer);
     assert!(rate(t.missed, t.aimed) <= 0.0005, "{game}: unexplained misses {} of {}", t.missed, t.aimed);
     assert_eq!(t.reverse_own, 0, "{game}: front-face rays from behind hit one-sided surfaces");
 }
@@ -404,6 +459,15 @@ fn reach_collision_answers_its_portals_and_surfaces() {
     let Some((t, _)) = kit_gate("BLAM_TEST_HREK", GameId::HaloReach) else { return };
     report("reach", &t);
     assert_gate("reach", &t);
+}
+
+#[test]
+fn halo4_collision_answers_its_portals_and_surfaces_through_its_supernodes() {
+    // The level BSPs only (`levels\`, 1,222 of the kit's 2,954; the rest
+    // are shared environment pieces).
+    let Some((t, _)) = kit_gate_under("BLAM_TEST_H4EK", GameId::Halo4, "levels\\") else { return };
+    report("halo4", &t);
+    assert_gate("halo4", &t);
 }
 
 #[test]

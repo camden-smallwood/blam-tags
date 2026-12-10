@@ -1,6 +1,7 @@
 //! Rays against instanced geometry: each instance's definition collision
 //! through its transform (Ares `physics/collision_instanced_geometry.cpp`).
-//! Halo 2 and Halo 3 onward. Owned by package E-C.
+//! Halo 2, Halo 3, ODST and Reach (Halo 4's instances collide through Havok
+//! data, not ported). Owned by package E-C.
 //!
 //! The game finds the instances a ray may hit through each cluster's Havok
 //! MOPP and then tests each one in its own space
@@ -61,7 +62,10 @@ impl InstancedGeometry {
         let mut out = InstancedGeometry::default();
         let definitions = match game {
             GameId::Halo2 => root.field_path("instanced geometries definitions"),
-            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => {
+            // Halo 4 and Halo 2 Anniversary instance definitions hold no
+            // collision BSP (their instances collide through the BSP's Havok
+            // data, not ported): no instance collision for them.
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => {
                 root.field_path("resource interface/raw_resources[0]/raw_items/instanced geometries definitions")
             }
             _ => None,
