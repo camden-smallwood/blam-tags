@@ -97,6 +97,7 @@ struct Tally {
     reverse_examples: Vec<String>,
     reverse_aimed: usize,
     reverse_own: usize,
+    reverse_stale: usize,
     instances: usize,
     instance_definitions: usize,
     render_only: usize,
@@ -131,6 +132,7 @@ impl Tally {
         self.reverse_examples.extend(o.reverse_examples);
         self.reverse_aimed += o.reverse_aimed;
         self.reverse_own += o.reverse_own;
+        self.reverse_stale += o.reverse_stale;
         self.instances += o.instances;
         self.instance_definitions += o.instance_definitions;
         self.render_only += o.render_only;
@@ -281,6 +283,18 @@ fn check_rays(name: &str, bsp: &CollisionBspModel, t: &mut Tally) {
             t.reverse_aimed += 1;
             let back_v = vec3([-v[0], -v[1], -v[2]]);
             if let Some(h) = bsp.test_vector(pt(behind), back_v, 1.0, front).filter(|h| h.surface as usize == s) {
+                // Reach onward the solid behind the face can begin at a kd
+                // supernode split, and the supernode walk does not set the
+                // split plane the leaf search reads (only the node walk
+                // stores it: `reach_tag_test 0x1404B62C0` +280; the supernode
+                // walks `0x1404B4D00`, `0x1404B2590` never do). The search
+                // then reads the face's plane, crossed earlier, and the game
+                // reports the face at the later split's t. Those hits are the
+                // game's; a hit at the face's own crossing (t = 0.5) is not.
+                if (h.t - 0.5).abs() > 1e-3 && bsp.super_nodes().is_some() {
+                    t.reverse_stale += 1;
+                    continue;
+                }
                 t.reverse_own += 1;
                 if t.reverse_examples.len() < 40 {
                     // What the walk passed through, and what the leaf it
@@ -403,7 +417,7 @@ fn report(game: &str, t: &Tally) {
         t.swapped_ok
     );
     eprintln!(
-        "{game}: rays at {} surfaces: own {} ({:.3}%), coincident neighbour {}, nearer surface {}; no hit: buried (front solid) {}, unsealed (open both sides) {}, unexplained {}; open rings {}; from behind {} aimed, {} hit their surface",
+        "{game}: rays at {} surfaces: own {} ({:.3}%), coincident neighbour {}, nearer surface {}; no hit: buried (front solid) {}, unsealed (open both sides) {}, unexplained {}; open rings {}; from behind {} aimed, {} hit their surface ({} more at a later supernode split, as the game does)",
         t.aimed,
         t.own,
         100.0 * t.own as f64 / t.aimed.max(1) as f64,
@@ -414,7 +428,8 @@ fn report(game: &str, t: &Tally) {
         t.missed,
         t.open_rings,
         t.reverse_aimed,
-        t.reverse_own
+        t.reverse_own,
+        t.reverse_stale
     );
     for u in t.unreadable.iter().take(20) {
         eprintln!("  unreadable: {u}");
