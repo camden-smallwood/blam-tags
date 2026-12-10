@@ -3034,7 +3034,15 @@ pub fn extract_per_instance_lightmap_uvs(root: &TagStruct<'_>) -> Vec<PerInstanc
     let mut out = Vec::with_capacity(block.len());
     for i in 0..block.len() {
         let Some(elem) = block.element(i) else { continue };
-        let Some(tc) = elem.field("texture coordinates").and_then(|f| f.as_block()) else {
+        // Halo 3 and Reach fill `texture coordinates` (`lightmap texcoord`);
+        // Halo 4 leaves it empty and fills `texture coordinates (concise)`
+        // (`texcoord`) instead.
+        let full = elem.field("texture coordinates").and_then(|f| f.as_block()).filter(|b| b.len() > 0);
+        let (tc, field) = match full {
+            Some(tc) => (Some(tc), "lightmap texcoord"),
+            None => (elem.field("texture coordinates (concise)").and_then(|f| f.as_block()), "texcoord"),
+        };
+        let Some(tc) = tc else {
             out.push(PerInstanceLightmapUvs { block_index: i, uvs: Vec::new() });
             continue;
         };
@@ -3044,7 +3052,7 @@ pub fn extract_per_instance_lightmap_uvs(root: &TagStruct<'_>) -> Vec<PerInstanc
                 uvs.push(RealPoint2d::default());
                 continue;
             };
-            uvs.push(v.read_point2d("lightmap texcoord"));
+            uvs.push(v.read_point2d(field));
         }
         out.push(PerInstanceLightmapUvs { block_index: i, uvs });
     }

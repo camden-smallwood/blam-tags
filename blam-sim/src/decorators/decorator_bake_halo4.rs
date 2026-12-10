@@ -5,7 +5,7 @@
 //! `0x140155830`) and lit through the geometry sampler
 //! (`structure_bsp_light_decorators_from_scenario` M `0x140885A70` →
 //! `light_placement` M `0x140884890`). Package H4-A; 2-h4 §6.1–6.2. The
-//! inputs are read by Reach's loader (the same field names in both games).
+//! inputs are read over the scenario tree (children hold the placements).
 
 // Terms are indexed as the engine's loops index them.
 #![allow(clippy::needless_range_loop)]
@@ -13,7 +13,15 @@
 use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 use crate::decorators::decorator_bake::{GROUND_RAYS, HANGING_RAYS};
-use crate::decorators::decorator_bake_reach::{ReachDecoratorInputs, ReachDecoratorPlacement, ReachDecoratorSetDefinition, pack_uhend3n};
+use blam_tags::TagFile;
+use blam_tags::geometry::read_compression_bounds_at_path;
+
+use crate::decorators::decorator_bake_reach::{
+    DecoratorLod, ReachDecoratorInputs, ReachDecoratorPlacement, ReachDecoratorSetDefinition, ReachDecoratorSetInput, pack_uhend3n,
+};
+use crate::geometry::geometry_sampling::read_tag;
+use crate::structures::structures::tag_ref_field;
+use crate::tag_files::{TagProvider, TagRef};
 use crate::geometry::geometry_sampling::LevelSampling;
 use crate::geometry::geometry_sampling_halo4::{Halo4Sampling, halo4_sample, sh_evaluate};
 use crate::physics::collision_bsp::CollisionTestFlags;
@@ -241,6 +249,115 @@ fn block_bounds(members: &[usize], built: &[Built], inputs: &[ReachDecoratorPlac
     (lo, size, centre, radius)
 }
 
+fn read_set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
+    let tag = read_tag(p, set, warnings)?;
+    let root = tag.root();
+    let real = |n: &str| root.read_real(n).unwrap_or(0.0);
+    let mut def = ReachDecoratorSetDefinition {
+        render_model: tag_ref_field(&root, "Base"),
+        lod_models: [tag_ref_field(&root, "Lod2"), tag_ref_field(&root, "Lod3"), tag_ref_field(&root, "Lod4")],
+        texture: tag_ref_field(&root, "texture"),
+        render_flags: root.field("render flags").and_then(|f| f.flag_bits()).unwrap_or(0) as u8,
+        render_shader: root.field("render shader").and_then(|f| f.enum_index()).unwrap_or(0) as u8,
+        hanging: root.field("light sampling pattern").and_then(|f| f.enum_index()) == Some(1),
+        cull_block_size: real("cull block size"),
+        max_valid_lod: root.read_int_any("max valid lod").unwrap_or(-1) as i32,
+        lods: std::array::from_fn(|k| DecoratorLod {
+            start: real(&format!("start point{k}")),
+            end: real(&format!("end point{k}")),
+            scale: real(&format!("scale{k}")),
+            offset: real(&format!("offset{k}")),
+        }),
+        type_meshes: root.field("decorator types").and_then(|f| f.as_block()).map(|b| b.iter().map(|t| t.read_int_any("mesh").unwrap_or(-1) as i32).collect()).unwrap_or_default(),
+        ..ReachDecoratorSetDefinition::default()
+    };
+    drop(tag);
+    let rm = def.render_model.as_ref().and_then(|r| read_tag(p, r, warnings))?;
+    let root = rm.root();
+    def.instance_placements = root
+        .field("instance placements")
+        .and_then(|f| f.as_block())
+        .map(|b| {
+            b.iter()
+                .map(|e| {
+                    let q = e.read_point3d("position");
+                    (e.read_real("scale").unwrap_or(1.0), [q.x, q.y, q.z])
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let c = read_compression_bounds_at_path(&root, "render geometry", 0);
+    def.bounds = [[c.px_min, c.px_max], [c.py_min, c.py_max], [c.pz_min, c.pz_max]];
+    Some(def)
+}
+
+/// Halo 4's decorator inputs over the scenario tree: Halo 4 keeps its
+/// decorators in child scenarios (the kit's largest set is in a child,
+/// 2-h4 §6.1), so every layer's `decorators[0].sets` is appended in merge
+/// order `[inferred: the child merge appends the sets block of the one
+/// element]`; the global transform is the first layer's that has a
+/// `decorators` element. `layers` = the root then each merged child.
+pub fn halo4_decorator_inputs_load(p: &mut dyn TagProvider, layers: &[TagFile]) -> ReachDecoratorInputs {
+    let mut inputs = ReachDecoratorInputs { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], ..ReachDecoratorInputs::default() };
+    let mut warnings = Vec::new();
+    let mut first = true;
+    for t in layers {
+        let Some(d) = t.root().field("decorators").and_then(|f| f.as_block()).and_then(|b| b.element(0)) else { continue };
+        if first {
+            let v = |n: &str| {
+                let x = d.read_vec3(n);
+                [x.i, x.j, x.k]
+            };
+            inputs.offset = v("global offset");
+            inputs.axes = [v("global x"), v("global y"), v("global z")];
+            first = false;
+        }
+        let Some(sets) = d.field("sets").and_then(|f| f.as_block()) else { continue };
+        for s in sets.iter() {
+            let placements = s
+                .field("placements")
+                .and_then(|f| f.as_block())
+                .map(|b| {
+                    b.iter()
+                        .map(|e| {
+                            let byte = |name: &str| e.read_int_any(name).unwrap_or(0) as u8;
+                            let tint = e.read_point3d("tint color");
+                            ReachDecoratorPlacement {
+                                position: e.read_point3d("position"),
+                                type_index: byte("type index"),
+                                motion_scale: byte("motion scale"),
+                                ground_tint: byte("ground tint"),
+                                flags: byte("flags"),
+                                rotation: e.read_quat("rotation"),
+                                scale: e.read_real("scale").unwrap_or(1.0),
+                                tint: [tint.x, tint.y, tint.z],
+                                original_point: e.read_point3d("original point"),
+                                original_scale: e.read_point3d("original normal").x,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            inputs.sets.push(ReachDecoratorSetInput { set: tag_ref_field(&s, "decorator set"), placements, definition: None });
+        }
+    }
+    let mut cache: Vec<(String, Option<ReachDecoratorSetDefinition>)> = Vec::new();
+    for s in &mut inputs.sets {
+        let Some(r) = s.set.clone() else { continue };
+        let key = r.path.to_ascii_lowercase();
+        s.definition = match cache.iter().find(|(k, _)| *k == key) {
+            Some((_, d)) => d.clone(),
+            None => {
+                let d = read_set_definition(p, &r, &mut warnings);
+                cache.push((key, d.clone()));
+                d
+            }
+        };
+    }
+    inputs.warnings = warnings;
+    inputs
+}
+
 /// What lighting reads.
 pub struct Halo4DecoratorLighting<'a> {
     pub mappings: &'a LevelSampling,
@@ -341,8 +458,7 @@ fn light_placement(
     (colour, (sun_min.max(sun) * 255.0).clamp(0.0, 255.0) as u8, Some(sampled))
 }
 
-/// Rebuild and light every active BSP's decorators. `inputs` from
-/// [`crate::decorators::decorator_bake_reach::reach_decorator_inputs_load`];
+/// Rebuild and light every active BSP's decorators. `inputs` from [`halo4_decorator_inputs_load`];
 /// `lighting` `None` leaves every placement on the no-lightmap rule.
 pub fn halo4_decorator_bake(level: &Level, inputs: &ReachDecoratorInputs, lighting: Option<&Halo4DecoratorLighting<'_>>) -> Halo4Decorators {
     let mut out = Halo4Decorators::default();

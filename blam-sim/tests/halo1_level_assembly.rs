@@ -398,8 +398,24 @@ fn b40_a_snows_where_the_clusters_say() {
     eprintln!("b40_a: snow types {:?}", population.iter().map(|p| (p.density, p.box_width, p.particles.len())).collect::<Vec<_>>());
     assert_eq!(population[0].particles.len(), 364);
     // The palette choice from a snowy cluster.
-    let ci = b.clusters.iter().position(|c| c.weather == Some(0) && c.fog == Halo1ClusterFog::None).expect("b40_a: a snowy cluster without fog");
-    assert_eq!(a.weather_palette_for_view(ClusterReference { bsp: b.index, cluster: ci as u16 }, [0.0; 3]), (Some(0), false));
+    // b40_a's snowy clusters all carry fog (`b40_snowyfog`), so the choice
+    // depends on it (3-ce §D.1.2): over a fog plane, or with no fog, the
+    // cluster's weather; inside a region, the region's palette entry if any.
+    let mut checked = 0;
+    for (ci, c) in b.clusters.iter().enumerate().filter(|(_, c)| c.weather == Some(0)) {
+        let cr = ClusterReference { bsp: b.index, cluster: ci as u16 };
+        let (camera, want) = match c.fog {
+            Halo1ClusterFog::None => ([0.0; 3], Some(0)),
+            Halo1ClusterFog::Plane(p) => {
+                let q = b.fog_planes[usize::from(p)].plane;
+                ([q[0] * (q[3] + 10.0), q[1] * (q[3] + 10.0), q[2] * (q[3] + 10.0)], Some(0))
+            }
+            Halo1ClusterFog::Region(r) => ([0.0; 3], b.fog_regions[usize::from(r)].weather_palette.or(Some(0))),
+        };
+        assert_eq!(a.weather_palette_for_view(cr, camera).0, want, "b40_a cluster {ci} fog {:?}", c.fog);
+        checked += 1;
+    }
+    assert_eq!(checked, 30);
     // Polyhedra (3-ce §D.1.7): each centre inside its own planes.
     assert_eq!(b.weather_polyhedra.len(), 11);
     assert!(b.weather_polyhedra.iter().all(|p| p.contains(p.center)));

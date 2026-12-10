@@ -34,8 +34,7 @@ use blam_tags::game::GameId;
 use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::runtime::{TagStructDecode, fold};
 
-use crate::decorators::decorator_bake_halo4::{Halo4DecoratorBspEntry, Halo4DecoratorLighting, Halo4Decorators, halo4_decorator_bake};
-use crate::decorators::decorator_bake_reach::reach_decorator_inputs_load;
+use crate::decorators::decorator_bake_halo4::{Halo4DecoratorBspEntry, Halo4DecoratorLighting, Halo4Decorators, halo4_decorator_bake, halo4_decorator_inputs_load};
 use crate::geometry::geometry_sampling::{SamplingOptions, level_sampling_load};
 use crate::geometry::geometry_sampling_halo4::{Halo4Sampling, halo4_sampling_load};
 use crate::render::camera_fx_settings::{CameraFxSettings, camera_fx_settings_postprocess};
@@ -317,7 +316,6 @@ pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
         out.warnings.push(format!("camera fx palette: {} entries read over the scenario tree, the scenario model holds {}", out.camera_fx.palette.len(), level.scenario.camera_fx_palette.len()));
     }
     out.warnings.push("camera fx: the shared postprocess is tool's (Halo 3); Halo 4's brightness-to-stops fix-up (1-h4 §7.1) is assumed equal".into());
-    drop(layers);
     step(&mut out, "atmosphere and camera fx");
 
     // 4. structure_meta cones, flares, effects at their flags.
@@ -378,7 +376,7 @@ pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     }
 
     if options.decorators {
-        let inputs = reach_decorator_inputs_load(p, level);
+        let inputs = halo4_decorator_inputs_load(p, &layers);
         out.warnings.extend_from_slice(&inputs.warnings);
         let decorator_entries: Vec<Halo4DecoratorBspEntry> =
             entries.iter().map(|e| Halo4DecoratorBspEntry { sunlight_minimum: e.decorator_sunlight_minimum, do_not_desaturate: e.do_not_desaturate_decorators }).collect();

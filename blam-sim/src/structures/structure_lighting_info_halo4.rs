@@ -227,7 +227,22 @@ pub fn halo4_lighting_info_read(root: TagStruct<'_>) -> Halo4LightingInfo {
 pub fn halo4_lighting_info_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<(BspIndex, Halo4LightingInfo)> {
     let mut out = Vec::new();
     for b in &level.bsps {
-        let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.lighting_info.clone()) else { continue };
+        // Halo 4 names the stli from the sbsp (`structure lighting_info`,
+        // sbsp +52; 1-h4 §3.1), not the scenario entry: the scenario's when
+        // set, else the sbsp re-read for that one reference (`LoadedBsp`
+        // does not keep it).
+        let from_entry = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.lighting_info.clone());
+        let r = from_entry.or_else(|| {
+            let s = level.scenario.bsps.get(usize::from(b.index))?.structure.clone()?;
+            match p.read_tag(&s.group, &s.path) {
+                Ok(t) => tag_ref_field(&t.root(), "structure lighting_info"),
+                Err(e) => {
+                    warnings.push(format!("bsp {} {}: {e}", b.index, s.path));
+                    None
+                }
+            }
+        });
+        let Some(r) = r else { continue };
         match p.read_tag(&r.group, &r.path) {
             Ok(t) => {
                 let mut info = halo4_lighting_info_read(t.root());
