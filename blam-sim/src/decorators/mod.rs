@@ -3,3 +3,5 @@
 //! MCC `tool.exe`).
 
 pub mod decorator_bake;
+pub mod decorator_build_odst;
+pub mod decorator_bake_reach;
