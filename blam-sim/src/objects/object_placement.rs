@@ -6,13 +6,55 @@
 //! bypassed for `startup` placements and those whose parent exists; palette
 //! NONE skipped; no multiplayer filter in the editor path; Halo CE creates
 //! every placement with a valid palette entry.
+//!
+//! # Per family
+//!
+//! - **Halo CE** (5-ce §B.2): Sapien's sync (S `0x4DC800`, from
+//!   `editor_renderer.cpp` `0x432E70`) creates one object per placement with
+//!   a valid palette entry and a tag, testing no flag and no BSP.
+//! - **Halo 2** (5-h2 §B2): `editor_scenario_object_refresh` (S `0x9DBA70`)
+//!   creates a placement when `scenario_object_belongs_on_current_bsp`
+//!   (S `0x9DCD10`) holds: `not automatically` clear or the option set; then
+//!   manual policy → the BSP's bit of `manual bsp flags`; else `origin bsp
+//!   index` NONE or the BSP, or named, or created at map load (`S 0x9DD010`:
+//!   `not automatically` clear and (always created, named, or runtime policy
+//!   other than origin BSP)). `never placed` is not tested there.
+//! - **Halo 3 and ODST** (5-h3 §B2): `object_new_from_scenario_editor_mcc`
+//!   (S `0x14095F890`): `not automatically` only under the option; the BSP
+//!   test — `can attach to bsp flags` meets the active BSPs, and the
+//!   placement's position (else its bounding centre) lies in an active BSP
+//!   (S `0x1409618B0`) — bypassed for (`startup` and not `not
+//!   automatically`) or a parent that exists; palette NONE skipped; no
+//!   `never placed` test and no multiplayer filter. `can attach to bsp
+//!   flags` is the tools' value: Sapien's `object_placement_attach`
+//!   (S `0x14095D6F0` → T `0x140D27C30`) ORs in, per BSP loaded, the BSPs
+//!   holding the bounding sphere and the policy's BSPs (origin or manual); a
+//!   child takes its parent's. ODST's Sapien is not in any database: the
+//!   Halo 3 rule is used (the shared walkers match, 2-odst §2.2).
+//! - **Reach and Halo 4** (5-reach §B2, 5-h4 §B.2): the shared code's editor
+//!   branches. Global pass (`startup`, not `not automatically`) and zone-set
+//!   pass (`can attach to bsp flags` meets the active BSPs), `pvs bound`
+//!   placements ordinary, `never placed` and palette NONE skipped (X
+//!   `0x82BD5388`, H4 X `0x84A5F0E8`), no game variant so no multiplayer
+//!   filter. `can attach` recomputed (Reach `scenario_object_update_can_
+//!   place_flags*` X `0x82BD7F70`; H4 M `0x140E2CA30`): manual policy → the
+//!   manual flags; otherwise the BSPs holding the starting bounding sphere,
+//!   OR the stored value (Reach) or the origin BSP (H4 origin policy); a
+//!   child takes its ultimate parent's OR its own manual flags.
+//!
+//! Every family: a name already held by a created object skips the
+//! placement (`object_new_from_scenario_internal`, H3 G `0x18034B294`).
+
+use std::collections::HashMap;
+
+use blam_tags::math::RealPoint3d;
 
 use crate::physics::collisions::BspPointQuery;
-use crate::scenario::scenario::ScenarioModel;
-use crate::scenario::scenario_constants::BspMask;
+use crate::scenario::scenario::{BspPolicy, ObjectIdSource, Placement, ScenarioModel, Symmetry};
+use crate::scenario::scenario_constants::{BspMask, LevelFamily};
 
-/// A placement's object type. Variants beyond these: E-A.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A placement's object type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ObjectType {
     Biped,
     Vehicle,
@@ -27,11 +69,104 @@ pub enum ObjectType {
     Creature,
     Giant,
     EffectScenery,
+    /// Halo CE and Halo 2.
+    LightFixture,
+    /// ODST.
+    ArgDevice,
+    /// Halo 4.
+    Dispenser,
+    /// Halo 4.
+    Spawner,
 }
 
-/// Which game mode's placements to create. Fields: E-A.
+impl ObjectType {
+    /// The family's object types in its engine's enum order: the order both
+    /// creation passes walk them, each block in element order.
+    ///
+    /// - CE MCC table `0xC50FDC` (garbage, projectile and placeholder have no
+    ///   block).
+    /// - H2 M `0xEAB48C` (13 entries).
+    /// - H3 G `off_180815160`; ODST `0x1419A3D60` (arg device at 4); Reach X
+    ///   `0x82BD76A0`; H4 M `0x1425DB420` (16 entries).
+    pub fn creation_order(family: LevelFamily) -> &'static [ObjectType] {
+        use ObjectType::*;
+        match family {
+            LevelFamily::Halo1 => &[Biped, Vehicle, Weapon, Equipment, Scenery, Machine, Control, LightFixture, SoundScenery],
+            LevelFamily::Halo2 => &[Biped, Vehicle, Weapon, Equipment, Scenery, Machine, Control, LightFixture, SoundScenery, Crate, Creature],
+            LevelFamily::Halo3 => {
+                &[Biped, Vehicle, Weapon, Equipment, ArgDevice, Terminal, Scenery, Machine, Control, SoundScenery, Crate, Creature, Giant, EffectScenery]
+            }
+            LevelFamily::Reach => &[Biped, Vehicle, Weapon, Equipment, Terminal, Scenery, Machine, Control, SoundScenery, Crate, Creature, Giant, EffectScenery],
+            LevelFamily::Halo4 => &[
+                Biped, Vehicle, Weapon, Equipment, Terminal, Scenery, Machine, Control, Dispenser, SoundScenery, Crate, Creature, Giant, EffectScenery,
+                Spawner,
+            ],
+        }
+    }
+
+    /// A device: its position comes from a device group.
+    pub fn is_device(self) -> bool {
+        matches!(self, ObjectType::Machine | ObjectType::Control | ObjectType::Terminal | ObjectType::LightFixture | ObjectType::ArgDevice | ObjectType::Dispenser)
+    }
+
+    /// Halo 2's types that are always created (`object_type_is_always_
+    /// created` M `0x8E4C20`, mask `0x199F`: biped, vehicle, weapon,
+    /// equipment, garbage, machine, control, crate, creature).
+    fn halo2_always_created(self) -> bool {
+        matches!(
+            self,
+            ObjectType::Biped | ObjectType::Vehicle | ObjectType::Weapon | ObjectType::Equipment | ObjectType::Machine | ObjectType::Control | ObjectType::Crate | ObjectType::Creature
+        )
+    }
+
+    /// The types whose `default` BSP policy follows the object rather than
+    /// its origin BSP: H2 M `0x8E4B20` mask `0x181F` (biped, vehicle, weapon,
+    /// equipment, garbage, crate, creature); H3 G `0x18037867C` and Reach X
+    /// `0x82BD99B0` mask `0x1C0F`, H4 `0x380F` (the same types plus giant).
+    fn follows_object(self) -> bool {
+        matches!(
+            self,
+            ObjectType::Biped | ObjectType::Vehicle | ObjectType::Weapon | ObjectType::Equipment | ObjectType::Crate | ObjectType::Creature | ObjectType::Giant
+        )
+    }
+}
+
+/// A multiplayer game engine, for filtering placements by game mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum GameEngine {
+    Ctf,
+    #[default]
+    Slayer,
+    Oddball,
+    King,
+    Juggernaut,
+    Territories,
+    Assault,
+    Vip,
+    Infection,
+    Medic,
+    Headhunter,
+    Race,
+    /// Sandbox / Forge.
+    Forge,
+    /// A Reach or Halo 4 custom (megalo) game.
+    Megalo,
+    Campaign,
+    Firefight,
+}
+
+/// Which game mode's placements to create (off in the editor path; an
+/// option for a preview of one mode).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GameModeFilter {}
+pub struct GameModeFilter {
+    pub engine: GameEngine,
+    /// The game is symmetric (Halo 3 on: `symmetric` placements need it,
+    /// `asymmetric` ones need it off; skipped in Forge).
+    pub symmetric: bool,
+    /// Show Reach and Halo 4 placements flagged `hide unless megalo
+    /// required` (the mode props a variant asks for).
+    pub show_megalo_props: bool,
+}
 
 /// Sapien's creation options.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,13 +182,387 @@ pub struct CreationOptions {
 pub struct CreatedObject {
     /// The placement's index in [`ScenarioModel::placements`].
     pub placement: u32,
+    /// The active BSPs it belongs to.
     pub bsps: BspMask,
-    /// A device's position at rest.
+    /// A device's position at rest: its position group's `initial value`,
+    /// else 1 when `initially open`, else 0 (CE MCC `0x51C6E0`, H2 M
+    /// `0x8A9160`, ODST M `0x140B3AC10`). `position reversed` is applied by
+    /// the pose (`1 − position`), not here.
     pub device_position: Option<f32>,
 }
 
-/// The objects Sapien creates for the active BSPs.
+/// The objects Sapien creates for the active BSPs, in placement order.
 pub fn objects_create_from_scenario(m: &ScenarioModel, active: BspMask, o: &CreationOptions, q: &dyn BspPointQuery) -> Vec<CreatedObject> {
-    let _ = (m, active, o, q);
-    todo!("E-A")
+    let mut created: Vec<CreatedObject> = Vec::new();
+    // Name → the created object's BSPs.
+    let mut names: HashMap<u16, BspMask> = HashMap::new();
+    let mut deferred = Vec::new();
+
+    for (i, p) in m.placements.iter().enumerate() {
+        if p.parent.is_some() && matches!(m.family, LevelFamily::Halo3 | LevelFamily::Reach | LevelFamily::Halo4) {
+            deferred.push(i);
+            continue;
+        }
+        try_create(m, i, p, active, o, q, None, &mut names, &mut created);
+    }
+    // Children after every pass, as `scenario_objects_synchronize_parent_
+    // placement` attaches them (H3 G `0x180379874`, H4 X `0x84A65218`): a
+    // live parent bypasses the BSP test and lends its BSPs.
+    for i in deferred {
+        let p = &m.placements[i];
+        let parent = p.parent.as_ref().and_then(|r| parent_bsps(m, r.name, active, &names));
+        try_create(m, i, p, active, o, q, parent, &mut names, &mut created);
+    }
+    created.sort_by_key(|c| c.placement);
+    created
+}
+
+/// A parent that exists: a created object of that name, or a sky object of
+/// that name whose `active on bsps` meets the active BSPs.
+fn parent_bsps(m: &ScenarioModel, name: u16, active: BspMask, names: &HashMap<u16, BspMask>) -> Option<BspMask> {
+    if let Some(b) = names.get(&name) {
+        return Some(*b);
+    }
+    m.skies.iter().find(|s| s.name == Some(name) && s.active_on_bsps.0 & active.0 != 0).map(|s| BspMask(s.active_on_bsps.0 & active.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_create(
+    m: &ScenarioModel,
+    i: usize,
+    p: &Placement,
+    active: BspMask,
+    o: &CreationOptions,
+    q: &dyn BspPointQuery,
+    parent: Option<BspMask>,
+    names: &mut HashMap<u16, BspMask>,
+    created: &mut Vec<CreatedObject>,
+) {
+    // Palette NONE, or a palette entry with no tag: nothing (every family).
+    if p.definition.is_none() {
+        return;
+    }
+    if let Some(n) = p.name
+        && names.contains_key(&n)
+    {
+        return;
+    }
+    if let Some(filter) = &o.game_mode
+        && !allowed_by_game_mode(m.family, p, filter)
+    {
+        return;
+    }
+    let bsps = match m.family {
+        LevelFamily::Halo1 => Some(halo1_bsps(p, active, q)),
+        LevelFamily::Halo2 => halo2_bsps(p, active, o),
+        LevelFamily::Halo3 => halo3_bsps(p, active, o, q, parent),
+        LevelFamily::Reach | LevelFamily::Halo4 => reach_bsps(m.family, p, active, o, q, parent),
+    };
+    let Some(bsps) = bsps else { return };
+    if let Some(n) = p.name {
+        names.insert(n, bsps);
+    }
+    created.push(CreatedObject { placement: i as u32, bsps, device_position: device_position(m, p) });
+}
+
+/// Halo CE: created whatever its flags and BSP; it belongs to the active BSP
+/// holding its position, if any.
+fn halo1_bsps(p: &Placement, active: BspMask, q: &dyn BspPointQuery) -> BspMask {
+    q.bsp_containing(active, p.position).map_or(BspMask::EMPTY, BspMask::single)
+}
+
+/// Halo 2's runtime BSP policy (`scenario_object_get_runtime_bsp_policy`
+/// M `0x8E4B20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Halo2Policy {
+    FollowsObject,
+    OriginBsp,
+    Manual,
+}
+
+fn halo2_policy(p: &Placement) -> Halo2Policy {
+    match p.bsp_policy {
+        BspPolicy::AlwaysPlaced => Halo2Policy::FollowsObject,
+        BspPolicy::ManualBspPlacement => Halo2Policy::Manual,
+        BspPolicy::Default => match p.id_source {
+            Some(ObjectIdSource::Structure) => Halo2Policy::OriginBsp,
+            _ if p.origin_bsp.is_none() || p.kind.follows_object() => Halo2Policy::FollowsObject,
+            _ => Halo2Policy::OriginBsp,
+        },
+    }
+}
+
+/// Halo 2, per active BSP (`scenario_object_belongs_on_current_bsp`
+/// S `0x9DCD10`). Scenery whose model has `new damage info` is also always
+/// created; that needs the definition and is not read here.
+fn halo2_bsps(p: &Placement, active: BspMask, o: &CreationOptions) -> Option<BspMask> {
+    if p.flags.not_automatically && !o.not_automatically {
+        return None;
+    }
+    let named = p.name.is_some();
+    let policy = halo2_policy(p);
+    let at_map_load = !p.flags.not_automatically && (p.kind.halo2_always_created() || named || policy != Halo2Policy::OriginBsp);
+    let mut bsps = BspMask::EMPTY;
+    for b in active.iter() {
+        let belongs = if policy == Halo2Policy::Manual {
+            p.manual_bsps.contains(b)
+        } else {
+            p.origin_bsp.is_none_or(|o| o == b) || named || at_map_load
+        };
+        if belongs {
+            bsps = bsps.with(b);
+        }
+    }
+    (!bsps.is_empty()).then_some(bsps)
+}
+
+/// The BSPs whose volume holds the placement's bounding-sphere centre, or
+/// whose collision the sphere touches (`position_bits`, H3 T
+/// `0x140D23F40`; Reach `calculate_object_creation_bsp_attachment`). Without
+/// the definition's bounds, the position itself.
+fn position_bits(p: &Placement, active: BspMask, q: &dyn BspPointQuery) -> BspMask {
+    let (centre, radius) = match p.bounds {
+        Some((offset, r)) => (bounding_centre(p, offset), r * p.scale_or_one()),
+        None => (p.position, 0.0),
+    };
+    let mut bits = q.bsps_touching_sphere(active, centre, radius);
+    if let Some(b) = q.bsp_containing(active, centre) {
+        bits = bits.with(b);
+    }
+    BspMask(bits.0 & active.0)
+}
+
+/// The bounding offset carried through the placement's rotation and scale
+/// (forward/left/up from yaw, pitch, roll: H3 G `0x1800A1540`).
+fn bounding_centre(p: &Placement, offset: RealPoint3d) -> RealPoint3d {
+    let (sy, cy) = p.rotation.yaw.sin_cos();
+    let (sp, cp) = p.rotation.pitch.sin_cos();
+    let (sr, cr) = p.rotation.roll.sin_cos();
+    let forward = [cy * cp, sy * cr - sp * sr * cy, sp * cr * cy + sy * sr];
+    let left = [-sy * cp, sp * sr * sy + cy * cr, cy * sr - sp * cr * sy];
+    let up = [-sp, -cp * sr, cp * cr];
+    let s = p.scale_or_one();
+    let at = |k: usize| p.position_component(k) + s * (offset.x * forward[k] + offset.y * left[k] + offset.z * up[k]);
+    RealPoint3d { x: at(0), y: at(1), z: at(2) }
+}
+
+impl Placement {
+    fn position_component(&self, k: usize) -> f32 {
+        match k {
+            0 => self.position.x,
+            1 => self.position.y,
+            _ => self.position.z,
+        }
+    }
+}
+
+/// The policy's own BSPs: origin BSP (origin policy) or manual flags
+/// (manual policy); nothing for a type that follows the object.
+fn policy_bits(p: &Placement) -> BspMask {
+    match p.bsp_policy {
+        BspPolicy::ManualBspPlacement => p.manual_bsps,
+        BspPolicy::AlwaysPlaced => BspMask::EMPTY,
+        BspPolicy::Default if p.kind.follows_object() => BspMask::EMPTY,
+        BspPolicy::Default => p.origin_bsp.map_or(BspMask::EMPTY, BspMask::single),
+    }
+}
+
+/// Halo 3 and ODST (S `0x14095F890`).
+fn halo3_bsps(p: &Placement, active: BspMask, o: &CreationOptions, q: &dyn BspPointQuery, parent: Option<BspMask>) -> Option<BspMask> {
+    if p.flags.not_automatically && !o.not_automatically {
+        return None;
+    }
+    if let Some(parent) = parent {
+        // A child belongs where its parent does (T `0x140D27C30` step 3).
+        return Some(BspMask((parent.0 | policy_bits(p).0) & active.0));
+    }
+    let inside = position_bits(p, active, q);
+    let attach = BspMask(p.stored_can_attach.0 | inside.0 | policy_bits(p).0);
+    if p.flags.startup && !p.flags.not_automatically {
+        return Some(BspMask(attach.0 & active.0));
+    }
+    (attach.0 & active.0 != 0 && !inside.is_empty()).then_some(BspMask(attach.0 & active.0))
+}
+
+/// Reach and Halo 4: the shared code's global and zone-set passes in editor
+/// mode.
+fn reach_bsps(family: LevelFamily, p: &Placement, active: BspMask, o: &CreationOptions, q: &dyn BspPointQuery, parent: Option<BspMask>) -> Option<BspMask> {
+    if p.flags.never_placed {
+        return None;
+    }
+    if p.flags.not_automatically && !o.not_automatically {
+        return None;
+    }
+    let attach = match parent {
+        Some(parent) => BspMask(parent.0 | p.manual_bsps.0),
+        None => match p.bsp_policy {
+            BspPolicy::ManualBspPlacement => p.manual_bsps,
+            _ => {
+                let geometric = position_bits(p, active, q);
+                let extra = if family == LevelFamily::Reach {
+                    // Reach keeps the stored value (X `0x82BD7F70`).
+                    BspMask(p.stored_can_attach.0 | p.manual_bsps.0)
+                } else {
+                    // Halo 4: the origin BSP for an origin-policy type.
+                    policy_bits(p)
+                };
+                BspMask(geometric.0 | extra.0)
+            }
+        },
+    };
+    if (p.flags.startup && !p.flags.not_automatically) || parent.is_some() {
+        return Some(BspMask(attach.0 & active.0));
+    }
+    (attach.0 & active.0 != 0).then_some(BspMask(attach.0 & active.0))
+}
+
+/// A game mode's filter (only when asked; never in the editor path).
+///
+/// - Halo CE vehicles (CE MCC `0x7FF250`): the engine's `allowed` bit; in a
+///   default vehicle set, its `default` bit too.
+/// - Halo 2 scenery (M `0x8E5620`): `valid multiplayer games` names the
+///   engine, or none or all.
+/// - Halo 3 on (H3 G `0x18037867C` steps 2–3; Reach X `0x82BD5B98`; H4 X
+///   `0x84A5FA08`): symmetry outside Forge; `game engine flags`, when any,
+///   name the engine; Reach and Halo 4 `hide unless megalo required` hidden
+///   unless asked. Definition-level rules (`only visible in editor`, the
+///   definition's own engine flags) need the definitions and are not read.
+pub fn allowed_by_game_mode(family: LevelFamily, p: &Placement, f: &GameModeFilter) -> bool {
+    let Some(mp) = &p.multiplayer else { return true };
+    if family == LevelFamily::Halo1 {
+        return mp.engines.contains(&f.engine) && (mp.default_engines.is_empty() || mp.default_engines.contains(&f.engine));
+    }
+    if f.engine != GameEngine::Forge {
+        match mp.symmetry {
+            Symmetry::Symmetric if !f.symmetric => return false,
+            Symmetry::Asymmetric if f.symmetric => return false,
+            _ => {}
+        }
+    }
+    if !mp.engines.is_empty() && f.engine != GameEngine::Forge && !mp.engines.contains(&f.engine) {
+        return false;
+    }
+    if mp.hide_unless_megalo_required && !f.show_megalo_props {
+        return false;
+    }
+    true
+}
+
+fn device_position(m: &ScenarioModel, p: &Placement) -> Option<f32> {
+    if !p.kind.is_device() {
+        return None;
+    }
+    let d = p.device.as_ref()?;
+    Some(match d.position_group.and_then(|g| m.device_groups.get(g as usize)) {
+        Some(g) => g.initial_value,
+        None if d.initially_open => 1.0,
+        None => 0.0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::scenario::{PlacementFlags, PlacementSource};
+    use crate::tag_files::TagRef;
+    use blam_tags::math::RealEulerAngles3d;
+
+    fn placement(kind: ObjectType) -> Placement {
+        Placement {
+            kind,
+            definition: Some(TagRef { group: "scenery".into(), path: "x".into() }),
+            name: None,
+            position: RealPoint3d::default(),
+            rotation: RealEulerAngles3d::default(),
+            scale: 0.0,
+            flags: PlacementFlags::default(),
+            stored_can_attach: BspMask::EMPTY,
+            manual_bsps: BspMask::EMPTY,
+            origin_bsp: None,
+            unique_id: 0,
+            source: PlacementSource::Scenario,
+            editor_folder: None,
+            parent: None,
+            variant: None,
+            change_colors: None,
+            device: None,
+            multiplayer: None,
+            id_source: Some(ObjectIdSource::Editor),
+            bsp_policy: BspPolicy::Default,
+            block_index: 0,
+            bounds: None,
+        }
+    }
+
+    /// A query that puts every point in one BSP.
+    struct InBsp(u8);
+    impl BspPointQuery for InBsp {
+        fn bsps_touching_sphere(&self, active: BspMask, _c: RealPoint3d, _r: f32) -> BspMask {
+            BspMask(BspMask::single(self.0).0 & active.0)
+        }
+        fn bsp_containing(&self, active: BspMask, _p: RealPoint3d) -> Option<u8> {
+            active.contains(self.0).then_some(self.0)
+        }
+    }
+
+    #[test]
+    fn halo2_origin_bsp_scenery_follows_its_bsp() {
+        let mut p = placement(ObjectType::Scenery);
+        p.origin_bsp = Some(1);
+        let o = CreationOptions::default();
+        assert_eq!(halo2_bsps(&p, BspMask::single(1), &o), Some(BspMask::single(1)));
+        // The disagreeing case: another BSP.
+        assert_eq!(halo2_bsps(&p, BspMask::single(0), &o), None);
+        // Named: always created.
+        p.name = Some(0);
+        assert_eq!(halo2_bsps(&p, BspMask::single(0), &o), Some(BspMask::single(0)));
+        // A biped with an origin BSP still follows the object.
+        let mut b = placement(ObjectType::Biped);
+        b.origin_bsp = Some(1);
+        assert_eq!(halo2_bsps(&b, BspMask::single(0), &o), Some(BspMask::single(0)));
+    }
+
+    #[test]
+    fn halo2_not_automatically_waits_for_the_option() {
+        let mut p = placement(ObjectType::Biped);
+        p.flags.not_automatically = true;
+        assert_eq!(halo2_bsps(&p, BspMask::single(0), &CreationOptions::default()), None);
+        let o = CreationOptions { not_automatically: true, game_mode: None };
+        assert_eq!(halo2_bsps(&p, BspMask::single(0), &o), Some(BspMask::single(0)));
+    }
+
+    #[test]
+    fn halo3_needs_an_active_bsp_unless_startup() {
+        let p = placement(ObjectType::Crate);
+        let o = CreationOptions::default();
+        assert_eq!(halo3_bsps(&p, BspMask::single(2), &o, &InBsp(2), None), Some(BspMask::single(2)));
+        // The disagreeing case: its BSP is not active.
+        assert_eq!(halo3_bsps(&p, BspMask::single(0), &o, &InBsp(2), None), None);
+        let mut s = placement(ObjectType::Crate);
+        s.flags.startup = true;
+        assert!(halo3_bsps(&s, BspMask::single(0), &o, &InBsp(2), None).is_some());
+        // A live parent bypasses the test.
+        assert!(halo3_bsps(&p, BspMask::single(0), &o, &InBsp(2), Some(BspMask::single(0))).is_some());
+    }
+
+    #[test]
+    fn reach_never_placed_is_skipped_and_halo3_is_not() {
+        let mut p = placement(ObjectType::Crate);
+        p.flags.never_placed = true;
+        let o = CreationOptions::default();
+        assert_eq!(reach_bsps(LevelFamily::Reach, &p, BspMask::single(0), &o, &InBsp(0), None), None);
+        assert!(halo3_bsps(&p, BspMask::single(0), &o, &InBsp(0), None).is_some());
+    }
+
+    #[test]
+    fn halo4_manual_policy_uses_only_its_flags() {
+        let mut p = placement(ObjectType::Scenery);
+        p.bsp_policy = BspPolicy::ManualBspPlacement;
+        p.manual_bsps = BspMask::single(3);
+        let o = CreationOptions::default();
+        assert_eq!(reach_bsps(LevelFamily::Halo4, &p, BspMask::single(3), &o, &InBsp(0), None), Some(BspMask::single(3)));
+        // The disagreeing case: its position is in BSP 0, but manual policy
+        // ignores the geometry.
+        assert_eq!(reach_bsps(LevelFamily::Halo4, &p, BspMask::single(0), &o, &InBsp(0), None), None);
+    }
 }
