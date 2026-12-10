@@ -461,7 +461,7 @@ mod tests {
         assert_eq!(halo2_shadow_fade(&casting, 1.0, 1.5), 1.0);
         assert!(near(halo2_shadow_fade(&casting, 1.0, 2.0 + 3.5), 0.5, 1.0 / 255.0));
         assert_eq!(halo2_shadow_fade(&casting, 1.0, 2.0 + 6.5), 0.0, "0.07 is under the cut");
-        let never = Halo2ShadowCasting { shadow_fade_distance: 5, ..casting.clone() };
+        let never = Halo2ShadowCasting { shadow_fade_distance: 5, ..casting };
         assert_eq!(halo2_shadow_fade(&never, 1.0, 500.0), 1.0);
         let low = Halo2ShadowCasting { shadow_fade_distance: 3, ..casting };
         assert_eq!(halo2_shadow_fade(&low, 1.0, 7.9), 1.0, "low fades from L2 = 8");

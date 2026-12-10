@@ -29,7 +29,7 @@
 //! `+4`, screen up `+16` and back `+28`, read from its use on the frustum
 //! corners in `sub_587B20`).
 //!
-//! - [`lens_flare_occlusion_patches`]: `lens_flare_occlusion_callback`
+//! - [`lens_flare_occlusion_patches`], from `lens_flare_occlusion_callback`
 //!   (M `0x92DCD0`, package G-FL): the camera-facing squares the occlusion
 //!   queries draw, and [`lens_flare_occlusion_results`] the two results the
 //!   draw reads (`rasterizer_occlusion_get_result` M `0x9432B0`: a record's
