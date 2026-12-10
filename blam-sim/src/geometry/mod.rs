@@ -7,4 +7,6 @@ pub mod geometry_definitions;
 pub mod geometry_definitions_halo1;
 pub mod geometry_definitions_halo2;
 pub mod geometry_sampling;
+pub mod geometry_sampling_reach;
+pub mod water_reach;
 pub mod lightprobe_definitions;

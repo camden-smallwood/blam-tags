@@ -2,5 +2,6 @@
 //! postprocess and the spectral maths behind its scattering coefficients.
 
 pub mod atmosphere;
+pub mod atmosphere_fog_reach;
 mod atmosphere_tables;
 pub mod sky_math;
