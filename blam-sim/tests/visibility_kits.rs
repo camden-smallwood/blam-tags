@@ -569,7 +569,7 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
     let zone_sets = zone_set_count(&scenario);
     drop(scenario);
     let rules = VisibilityRules::for_family(LevelFamily::Halo3);
-    let (mut checked, mut outside, mut caught) = (0usize, Vec::new(), 0usize);
+    let (mut checked, mut outside, mut caught, mut across_seams) = (0usize, Vec::new(), 0usize, 0usize);
     for zs in 0..zone_sets {
         let Some((level, Some(pvs))) = load_level(&mut kit, path, zs) else { continue };
         let mut g = graph_of(&level, Some(&pvs));
@@ -595,9 +595,20 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
         for (start, proj) in &cameras {
             let r = visibility_build_region(&g, &rules, proj, *start, &act);
             checked += 1;
+            // Across a seam the walk copies the working portal into the
+            // matched cluster unclipped (Ares `structure_seams_connected_cluster_references_get`
+            // callers in `visibility_portal_traversal.cpp`; H3 MCC
+            // `0x180169D8C`): no seam opening narrows it, so it can see into
+            // the far BSP past what the row (a clipped portal flow) holds.
+            // 040_voi zone sets 1–4 do so through single-cluster seams (round
+            // 3: 10 of 1,556 walks). The row binds the start's own BSP.
             for v in &r.clusters {
-                if g.pvs_test(*start, v.cluster, false) == Some(false) && outside.len() < 10 {
-                    outside.push(format!("zone set {zs} from {start:?}: {:?}", v.cluster));
+                if g.pvs_test(*start, v.cluster, false) == Some(false) {
+                    if v.cluster.bsp != start.bsp {
+                        across_seams += 1;
+                    } else if outside.len() < 10 {
+                        outside.push(format!("zone set {zs} from {start:?}: {:?}", v.cluster));
+                    }
                 }
             }
         }
@@ -607,7 +618,7 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
             && let Some((start, proj)) = cameras.first()
         {
             let r = visibility_build_region(&g, &rules, proj, *start, &act);
-            if let Some(v) = r.clusters.iter().find(|v| v.cluster != *start)
+            if let Some(v) = r.clusters.iter().find(|v| v.cluster != *start && v.cluster.bsp == start.bsp)
                 && let Some(rows) = g.zone_set_pvs.as_mut()
                 && let (Some(fi), Some(ti)) = (rows.bsps.iter().position(|&b| b == start.bsp), rows.bsps.iter().position(|&b| b == v.cluster.bsp))
             {
@@ -618,7 +629,10 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
             }
         }
     }
-    println!("040_voi: {checked} walks from cluster centres checked against the stored PVS rows, {} outside, cleared-bit cases caught {caught}", outside.len());
+    println!(
+        "040_voi: {checked} walks from cluster centres checked against the stored PVS rows, {} outside in the start's BSP, {across_seams} clusters past a seam outside the row, cleared-bit cases caught {caught}",
+        outside.len()
+    );
     assert!(checked > 0);
     assert!(outside.is_empty(), "{outside:#?}");
     assert!(caught > 0, "the check never saw a cleared bit");
