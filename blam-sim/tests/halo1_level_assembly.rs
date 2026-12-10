@@ -200,7 +200,7 @@ fn decal_mesh_gate(kit: &mut KitFolder, name: &str, level: &Level, a: &Halo1Leve
     eprintln!("{name}: {} of {runtime} runtime decals built ({} meshes), misses {:?}", built.len(), a.decals.meshes.len(), a.decals.misses);
     assert!(built.len() * 10 >= runtime * 8, "{name}: only {} of {runtime} decals built", built.len());
     let mut wrapped = 0;
-    let (mut faced, mut opposed) = (0usize, 0usize);
+    let (mut faced, mut opposed, mut failed_convexity) = (0usize, 0usize, 0usize);
     for m in &a.decals.meshes {
         let rd = &a.decals.runtime[m.runtime_decal as usize];
         assert!(!m.vertices.is_empty() && m.indices.len() % 3 == 0, "{name}: decal {} has a mesh", m.runtime_decal);
@@ -212,6 +212,16 @@ fn decal_mesh_gate(kit: &mut KitFolder, name: &str, level: &Level, a: &Halo1Leve
             assert!(dist <= 3.0 * m.radius + 1.1, "{name}: decal {} vertex {dist} from its point (radius {})", m.runtime_decal, m.radius);
         }
         wrapped += usize::from(m.wrapped_polygons > 0);
+        if m.against_polygon > 0 {
+            failed_convexity += 1;
+            eprintln!(
+                "{name}: decal {} has {} triangles wound against their polygon ({} wrapped polygons, {} triangles)",
+                m.runtime_decal,
+                m.against_polygon,
+                m.wrapped_polygons,
+                m.indices.len() / 3
+            );
+        }
         // Every triangle faces as its surface (counter-clockwise front, the
         // structure's). The game's own fan order fails this on every polygon
         // (LV-C measured −0.702 on bloodgulch before the engine reversed it).
@@ -246,12 +256,20 @@ fn decal_mesh_gate(kit: &mut KitFolder, name: &str, level: &Level, a: &Halo1Leve
                 m.runtime_decal,
                 [height(a), height(b), height(c)]
             );
-            assert!(sliver, "{name}: decal {} triangle faces {facing} against its surface and is no sliver (area {area})", m.runtime_decal);
+            assert!(
+                sliver,
+                "{name}: decal {} triangle faces {facing} against its surface and is no sliver: area {area}, shortest {shortest}, longest {longest}, heights {:?}",
+                m.runtime_decal,
+                [height(a), height(b), height(c)]
+            );
             opposed += 1;
         }
     }
     eprintln!("{name}: {wrapped} meshes used the wrap pass; {faced} triangles face their surfaces, {opposed} oppose them");
     assert!(faced > 0, "{name}: no decal triangle checked");
+    // A convex clip of a convex quad against convex surfaces fans with every
+    // triangle wound as its polygon.
+    assert_eq!(failed_convexity, 0, "{name}: {failed_convexity} decals hold a polygon that is not convex");
     // Before the engine flipped the game's clockwise fans every triangle
     // opposed its surface (LV-C, bloodgulch −0.702).
     assert!(opposed * 50 <= faced, "{name}: {opposed} decal triangles oppose their surfaces against {faced}");

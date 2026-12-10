@@ -663,6 +663,46 @@ fn rotate(axis: V3, s: f32, c: f32, v: V3) -> V3 {
     add(add(scale(forward, v[0]), scale(left, v[1])), scale(up, v[2]))
 }
 
+/// The game's fan over one clipped polygon (E.4.7): `(b, b+k, b+k+1)` and
+/// `(b, b+k+1, b+k+2 or b)` for `k = 1, 3, …`, indices local to the polygon.
+/// The whole polygon is reversed when its right-handed (Newell) normal
+/// opposes `normal`, so it faces counter-clockwise like the level's meshes
+/// (the game's clockwise fan is D3D's front face under its CCW cull).
+/// Also returns how many non-degenerate triangles are wound against the
+/// polygon: 0 for any convex polygon.
+pub fn halo1_decal_polygon_fan(corners: &[[f32; 3]], normal: [f32; 3]) -> (Vec<u32>, usize) {
+    let count = corners.len();
+    // Relative to the first corner: summed over world coordinates (hundreds
+    // of units) the cross products of a polygon a few hundredths across
+    // cancel in float32 and the sign is noise.
+    let origin = corners.first().copied().unwrap_or_default();
+    let mut newell = [0.0f32; 3];
+    for (i, &p) in corners.iter().enumerate() {
+        newell = add(newell, cross(sub(p, origin), sub(corners[(i + 1) % count], origin)));
+    }
+    let polygon = dot(newell, normal);
+    let reverse = polygon < 0.0;
+    let n = count as u32;
+    let mut out = Vec::new();
+    let mut against = 0;
+    let mut k = 1;
+    while k + 1 < n {
+        let fan = [0, k, k + 1, 0, k + 1, if k + 2 < n { k + 2 } else { 0 }];
+        for tri in fan.chunks_exact(3) {
+            let [p0, p1, p2] = [tri[0], tri[1], tri[2]].map(|i| corners[i as usize]);
+            let facing = dot(cross(sub(p1, p0), sub(p2, p0)), normal);
+            against += usize::from(facing != 0.0 && (facing < 0.0) != (polygon < 0.0));
+            if reverse {
+                out.extend_from_slice(&[tri[0], tri[2], tri[1]]);
+            } else {
+                out.extend_from_slice(tri);
+            }
+        }
+        k += 2;
+    }
+    (out, against)
+}
+
 /// One placed decal's geometry and colour.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Halo1DecalMesh {
@@ -689,6 +729,9 @@ pub struct Halo1DecalMesh {
     /// Per triangle of [`Self::indices`], the front-facing plane `(n, d)` of
     /// the collision surface it lies on (before the mesh's uniform offset).
     pub triangle_planes: Vec<[f32; 4]>,
+    /// Triangles wound against their polygon: a clipped polygon that is not
+    /// convex, which a correct clip cannot produce.
+    pub against_polygon: usize,
     /// Polygons the wrap pass added.
     pub wrapped_polygons: usize,
     pub radius: f32,
@@ -856,28 +899,13 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
         // structure under them.
         let mut indices = Vec::new();
         let mut triangle_planes = Vec::new();
+        let mut against_polygon = 0;
         for &(b, count, surface_normal, surface_d) in &geometry.polygons {
-            let corner = |i: usize| geometry.vertices[b + i].0;
-            let mut newell = [0.0f32; 3];
-            for i in 0..count {
-                newell = add(newell, cross(corner(i), corner((i + 1) % count)));
-            }
-            let reverse = dot(newell, surface_normal) < 0.0;
-            let b = b as u32;
-            let n = count as u32;
-            let mut k = 1;
-            while k + 1 < n {
-                let fan = [b, b + k, b + k + 1, b, b + k + 1, if k + 2 < n { b + k + 2 } else { b }];
-                for tri in fan.chunks_exact(3) {
-                    if reverse {
-                        indices.extend_from_slice(&[tri[0], tri[2], tri[1]]);
-                    } else {
-                        indices.extend_from_slice(tri);
-                    }
-                    triangle_planes.push([surface_normal[0], surface_normal[1], surface_normal[2], surface_d]);
-                }
-                k += 2;
-            }
+            let corners: Vec<V3> = geometry.vertices[b..b + count].iter().map(|v| v.0).collect();
+            let (fan, against) = halo1_decal_polygon_fan(&corners, surface_normal);
+            against_polygon += against;
+            indices.extend(fan.iter().map(|&i| i + b as u32));
+            triangle_planes.extend(std::iter::repeat_n([surface_normal[0], surface_normal[1], surface_normal[2], surface_d], fan.len() / 3));
         }
         // E.4.8: calls 4–7.
         rng.step();
@@ -903,6 +931,7 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
             vertices,
             indices,
             triangle_planes,
+            against_polygon,
             wrapped_polygons: geometry.polygons.len() - primary_polygons,
             radius,
         });
@@ -1107,6 +1136,24 @@ mod tests {
         assert!(!clipped && same.len() == 4);
         // Wholly outside: empty.
         assert!(clip_polygon(&quad, 0, [-1.0, 0.0], 5.0).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_convex_polygon_fans_without_disagreement_and_a_crossed_one_does_not() {
+        let up = [0.0, 0.0, 1.0];
+        // Clockwise seen from +z, as the game's clip leaves it: reversed.
+        let square = [[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let (fan, against) = halo1_decal_polygon_fan(&square, up);
+        assert_eq!(against, 0);
+        assert_eq!(&fan[..3], &[0, 2, 1]);
+        // The disagreeing case: a self-intersecting quad (its second fan
+        // triangle turns the other way).
+        let crossed = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [1.0, 3.0, 0.0], [3.0, 1.0, 0.0]];
+        assert_eq!(halo1_decal_polygon_fan(&crossed, up).1, 1);
+        // A small square far from the origin keeps its orientation.
+        let far = square.map(|p| [p[0] * 0.02 + 900.0, p[1] * 0.02 - 700.0, 350.0]);
+        let (fan, against) = halo1_decal_polygon_fan(&far, up);
+        assert_eq!((against, &fan[..3]), (0, &[0, 2, 1][..]));
     }
 
     #[test]
