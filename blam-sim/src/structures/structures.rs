@@ -8,7 +8,7 @@
 //! types, one block at a time ([`decode_block`]). Blocks whose elements hold
 //! bulk data are read field by field instead: instance definitions carry
 //! their collision BSP (package E-C reads it through `collision_codec`), and
-//! leaves are one byte each, tens of thousands of them.
+//! leaves are two bytes each (Halo 2 BSPs reach 274 clusters), tens of thousands of them.
 
 use blam_tags::game::GameId;
 use blam_tags::math::{RealBounds, RealMatrix4x3, RealPoint3d, RealQuaternion, RealRgbColor};
@@ -41,7 +41,7 @@ pub struct StructureBspModel {
     pub definitions: Vec<InstanceDefinitionInfo>,
     pub materials: Vec<TagRef>,
     /// Leaf to cluster; [`NO_CLUSTER`] for a leaf in none (or past 254).
-    pub leaves: Vec<u8>,
+    pub leaves: Vec<u16>,
     pub markers: Vec<StructureMarker>,
     pub environment_objects: Vec<EnvironmentObject>,
     pub water: Vec<WaterPartRef>,
@@ -108,7 +108,7 @@ impl WaterDefinition {
 }
 
 /// [`StructureBspModel::leaves`]' value for a leaf with no cluster.
-pub const NO_CLUSTER: u8 = u8::MAX;
+pub const NO_CLUSTER: u16 = u16::MAX;
 
 /// One cluster.
 #[derive(Debug, Clone, Default)]
@@ -381,12 +381,12 @@ pub(crate) fn first_real(e: &TagStruct<'_>) -> Option<f32> {
 }
 
 /// The leaf → cluster table, read field by field (`leaves[i]/cluster`).
-pub(crate) fn read_leaves(root: &TagStruct<'_>) -> Vec<u8> {
+pub(crate) fn read_leaves(root: &TagStruct<'_>) -> Vec<u16> {
     let Some(block) = root.field_path("leaves").and_then(|f| f.as_block()) else { return Vec::new() };
     block
         .iter()
         .map(|leaf| match leaf.read_int_any("cluster") {
-            Some(c) if (0..i128::from(NO_CLUSTER)).contains(&c) => c as u8,
+            Some(c) if (0..i128::from(NO_CLUSTER)).contains(&c) => c as u16,
             _ => NO_CLUSTER,
         })
         .collect()
