@@ -7,9 +7,10 @@
 //! 1. the scenario with its resources or children merged, its zone sets run
 //!    through the editor's postprocess, and Sapien's first selection (zone
 //!    set 0; Halo CE and Halo 2 BSP 0);
-//! 2. each active BSP: its structure, its geometry (the lightmap's copy where
-//!    the lightmap is valid), its lightmap records and its collision, each
-//!    sbsp parsed once;
+//! 2. each active BSP: its collision, its structure (Halo 4: its prefabs
+//!    merged and its instance groups rebuilt), its geometry (the lightmap's
+//!    copy where the lightmap is valid), its lightmap records, each sbsp
+//!    parsed once;
 //! 3. the portal graph of the active BSPs with the zone set's stored PVS, its
 //!    audio clusters and attached skies rebuilt where the PVS is stale, the
 //!    `audio_cluster` flags located through the level's collision;
@@ -30,12 +31,15 @@ use blam_tags::{TagFile, TagStruct};
 
 use crate::geometry::geometry_definitions::{LevelGeometry, level_geometry_read_with};
 use crate::objects::object_placement::{CreatedObject, CreationOptions, object_placement_attach, objects_create_from_scenario};
+use crate::physics::collision_bsp::CollisionBspModel;
 use crate::physics::collisions::{BspCollision, LevelCollision};
 use crate::scenario::scenario::{ScenarioError, ScenarioModel, scenario_load};
 use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
 use crate::scenario::scenario_lightmap::{LightmapBsp, ScenarioLightmapInfo, lightmap_bsp_read, lightmap_bsp_validity, scenario_lightmap_read};
 use crate::scenario::scenario_pvs::{CutsceneFlagInput, PvsRepairInputs, StoredZoneSetPvs, scenario_zone_set_pvs_repair_with, stored_zone_set_pvs};
 use crate::scenario::scenario_zone_sets::{BspSelection, ZoneSetMode, active_bsps, sapien_initial_selection, scenario_postprocess_zone_sets};
+use crate::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4};
+use crate::structures::structure_prefabs_halo4::{StructurePrefabMerge, prefab_geometry_append_halo4, structure_bsp_prefab_merge_halo4};
 use crate::structures::structures::{StructureBspModel, StructureError, structure_bsp_read};
 use crate::structures::structures_halo1::structure_bsp_read_halo1;
 use crate::structures::structures_halo2::structure_bsp_read_halo2;
@@ -68,6 +72,13 @@ pub struct LoadedBsp {
     /// The lightmap records: Halo CE's and Halo 2's from their readers; from
     /// Halo 3 on, the `Lbsp` when it is valid for this structure.
     pub lightmap: Option<LightmapBsp>,
+    /// Halo 4: the prefab merge's record (`structure` already holds the
+    /// merged instances, meshes and materials); `None` for the other games.
+    pub prefabs: Option<StructurePrefabMerge>,
+    /// Halo 4: the instance groups rebuilt over the merged instances (the
+    /// loose tags' are stale), when the merge ran; the stored ones are
+    /// `structure_instance_groups_read_halo4` of the sbsp.
+    pub instance_groups: Option<InstanceGroups>,
 }
 
 /// How long each step took and how much it read.
@@ -177,8 +188,12 @@ pub fn level_load(p: &mut dyn TagProvider, scenario: &str, sel: Option<BspSelect
                 continue;
             }
         };
-        bsps.push(read_bsp(&mut p, &m, b, &tag, &lightmaps, &mut warnings)?);
-        match BspCollision::from_structure_bsp(b, tag.root(), game) {
+        // The collision first: Halo 4's prefab merge places each prefab
+        // instance in clusters through it. Decoded once, then kept.
+        let bsp_collision = BspCollision::from_structure_bsp(b, tag.root(), game);
+        let structure_collision = bsp_collision.as_ref().ok().map(|c| &c.structure);
+        bsps.push(read_bsp(&mut p, &m, b, &tag, structure_collision, &lightmaps, &mut warnings)?);
+        match bsp_collision {
             Ok(c) => collision.insert(c),
             Err(e) => warnings.push(format!("bsp {b} collision: {e}")),
         }
@@ -245,6 +260,7 @@ fn read_bsp(
     m: &ScenarioModel,
     b: BspIndex,
     sbsp: &TagFile,
+    collision: Option<&CollisionBspModel>,
     lightmaps: &ScenarioLightmapInfo,
     warnings: &mut Vec<String>,
 ) -> Result<LoadedBsp, StructureError> {
@@ -253,18 +269,26 @@ fn read_bsp(
         LevelFamily::Halo1 => {
             let (mut structure, geometry, lightmap) = structure_bsp_read_halo1(sbsp)?;
             structure.bsp_index = Some(b);
-            Ok(LoadedBsp { index: b, structure, geometry, lightmap: Some(lightmap) })
+            Ok(LoadedBsp { index: b, structure, geometry, lightmap: Some(lightmap), prefabs: None, instance_groups: None })
         }
         LevelFamily::Halo2 => {
             // The BSP's `structure lightmap` (`scenario_structure_lightmap`).
             let ltmp = read_optional(p, m.bsps.get(b as usize).and_then(|x| x.lightmap.as_ref()), warnings);
             let (mut structure, geometry, lightmap) = structure_bsp_read_halo2(sbsp, ltmp.as_ref())?;
             structure.bsp_index = Some(b);
-            Ok(LoadedBsp { index: b, structure, geometry, lightmap: Some(lightmap) })
+            Ok(LoadedBsp { index: b, structure, geometry, lightmap: Some(lightmap), prefabs: None, instance_groups: None })
         }
         _ => {
             let mut structure = structure_bsp_read(sbsp, game)?;
             structure.bsp_index = Some(b);
+            // Halo 4: the prefab merge, then the instance groups over every
+            // instance, as the sbsp's load runs them (M `0x14015AD40`); the
+            // lightmap's validity below sees the merged counts.
+            let prefabs = (m.family == LevelFamily::Halo4).then(|| structure_bsp_prefab_merge_halo4(p, sbsp, &mut structure, collision));
+            if let Some(merge) = &prefabs {
+                warnings.extend(merge.warnings.iter().map(|w| format!("bsp {b} prefabs: {w}")));
+            }
+            let instance_groups = prefabs.as_ref().filter(|merge| merge.ran).map(|merge| structure_instance_groups_build_halo4(&mut structure, merge));
             // The `Lbsp` of the scenario lightmap's per-pixel set at the BSP's
             // index; Halo 3 and ODST fall back to the per-vertex set.
             let mut lbsp = read_optional(p, lightmaps.per_pixel.get(b as usize).and_then(Option::as_ref), warnings);
@@ -280,7 +304,12 @@ fn read_bsp(
             {
                 warnings.push(format!("bsp {b}: its lightmap names another bsp reference index"));
             }
-            let geometry = level_geometry_read_with(sbsp, &structure, lbsp.as_ref())?;
+            let mut geometry = level_geometry_read_with(sbsp, &structure, lbsp.as_ref())?;
+            // Drawn from the structure's own geometry, the prefab meshes come
+            // from their prefab BSPs.
+            if let Some(merge) = &prefabs {
+                warnings.extend(prefab_geometry_append_halo4(p, merge, &mut geometry).into_iter().map(|w| format!("bsp {b} prefab geometry: {w}")));
+            }
             let lightmap = match &lbsp {
                 Some(l) if valid(l) => match lightmap_bsp_read(l, game) {
                     Ok(x) => Some(x),
@@ -291,7 +320,7 @@ fn read_bsp(
                 },
                 _ => None,
             };
-            Ok(LoadedBsp { index: b, structure, geometry, lightmap })
+            Ok(LoadedBsp { index: b, structure, geometry, lightmap, prefabs, instance_groups })
         }
     }
 }

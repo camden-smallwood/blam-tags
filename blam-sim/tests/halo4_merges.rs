@@ -14,7 +14,7 @@ use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::physics::collision_bsp::CollisionBspModel;
 use blam_sim::scenario::scenario::{ObjectIdSource, scenario_load};
 use blam_sim::scenario::scenario_lightmap::lightmap_bsp_validity;
-use blam_sim::scenario::structure_meta_halo4::{quaternion_to_euler, rotation_to_angles, structure_meta_merge_halo4};
+use blam_sim::scenario::structure_meta_halo4::{quaternion_to_euler, rotation_to_angles};
 use blam_sim::geometry::geometry_sampling::quaternion_basis;
 use blam_sim::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4, structure_instance_groups_read_halo4};
 use blam_sim::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, structure_bsp_prefab_merge_halo4};
@@ -231,17 +231,25 @@ fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
     assert!(shuffled_disagreed, "swapping two instances' spheres left the groups as stored");
 }
 
-/// m80's structure objects, markers and cones reach the scenario.
+/// m80's structure objects, markers and cones reach the scenario
+/// (`scenario_load` runs the merge for Halo 4).
 #[test]
 fn halo4_structure_meta_merges_objects_markers_and_cones() {
     let Some((mut k, _)) = kit() else { return };
     let path = "environments\\solo\\m80_delta\\m80_delta";
     let mut m = scenario_load(&mut k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-    let before = m.placements.len();
-    let flags_before = m.cutscene_flags.len();
+    let merge = m.structure_meta.take().expect("Halo 4 scenario_load runs the structure_meta merge");
     let door = "door_airlock_one_enter_maya";
-    // The disagreeing case: without the merge the door is nowhere.
-    assert!(!m.object_names.iter().any(|n| n.name == door), "{door} named before the merge");
+    // The disagreeing case: the loose tags themselves (every placement the
+    // merge did not add) hold no structure placement and do not place the
+    // door.
+    let loose: Vec<usize> = (0..m.placements.len()).filter(|&i| m.placements[i].id_source != Some(ObjectIdSource::Structure)).collect();
+    assert_eq!(m.placements.len() - loose.len(), merge.placements_added, "structure placements not from the merge");
+    assert!(
+        !loose.iter().any(|&i| m.placements[i].name.is_some_and(|n| m.object_names[n as usize].name == door)),
+        "{door} placed by the loose tags"
+    );
+    let flags_before = m.cutscene_flags.len() - merge.flags_added;
 
     // What the smet tags hold, read directly.
     let (mut objects, mut markers, mut cones) = (0usize, 0usize, 0usize);
@@ -254,7 +262,6 @@ fn halo4_structure_meta_merges_objects_markers_and_cones() {
         cones += len("Light Cones");
     }
 
-    let merge = structure_meta_merge_halo4(&mut k, &mut m);
     eprintln!(
         "m80: {} smet tags; {} placements added ({objects} objects), {} names, {} duplicate; {} flags ({markers} markers, {cones} cones): \
          {} effects, {} lens flares, {} bare; {} light cones; {} airprobes; warnings {:?}",
@@ -272,9 +279,7 @@ fn halo4_structure_meta_merges_objects_markers_and_cones() {
     );
     assert!(objects > 0, "m80's smet tags hold no objects");
     assert_eq!(merge.placements_added, objects);
-    assert_eq!(m.placements.len(), before + objects);
     assert_eq!(merge.flags_added, markers + cones);
-    assert_eq!(m.cutscene_flags.len(), flags_before + markers + cones);
     assert_eq!(merge.attached_effects.len() + merge.attached_lens_flares.len() + merge.bare_markers, markers);
     assert_eq!(merge.light_cones.len(), cones);
 

@@ -184,7 +184,17 @@ fn forge_halo_assembles() {
     }
     assert_eq!(counts[0] + counts[1] + counts[2], 58);
     assert!(counts[0] >= 50);
-    assert!(shared.lighting.instances.iter().filter(|(l, _)| matches!(l, ReachInstanceLighting::PerVertex { .. })).all(|(_, x)| *x == SKY_ANALYTICAL_LIGHT));
+    // Analytical lights: 3-reach §6.3 says all 58 carry 0xFFBEEF00, but the
+    // kit tag stores 0xFFBEEF00 on 51 and 0 (no analytical light, 1-reach
+    // §3.6) on 7 (read with blam-tag-shell). The records must carry what is
+    // stored: sky 0 or none, and both occur.
+    let mut seen: BTreeMap<i32, usize> = BTreeMap::new();
+    for (_, x) in &shared.lighting.instances {
+        *seen.entry(*x).or_default() += 1;
+    }
+    eprintln!("forge_halo_shared analytical light indices {seen:?}");
+    assert!(seen.keys().all(|&x| x == 0 || x == SKY_ANALYTICAL_LIGHT));
+    assert_eq!(seen.get(&SKY_ANALYTICAL_LIGHT).copied(), Some(51));
     assert_eq!(a.direction_lut.len(), 92);
 
     // The packed probes face their vertices' world normals; the LUT read

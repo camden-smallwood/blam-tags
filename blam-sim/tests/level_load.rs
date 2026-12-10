@@ -249,5 +249,60 @@ fn every_game_loads_its_first_selection() {
             p.flags.startup || p.stored_can_attach.0 & level.active.0 != 0
         }));
         assert!(!level.objects.is_empty());
+        halo4_merges_in_the_level(&mut k, &level);
     }
+}
+
+/// Halo 4's merges as `level_load` runs them on m60: every active BSP with
+/// prefabs has them merged and its lightmap valid wherever the lightmap's
+/// checksum matches (never before the merge); m60's `structure_meta` doors
+/// are placements (the loose tags place none of them).
+fn halo4_merges_in_the_level(k: &mut KitFolder, level: &Level) {
+    use blam_sim::scenario::scenario::ObjectIdSource;
+    use blam_sim::scenario::scenario_lightmap::{lightmap_bsp_validity, scenario_lightmap_read};
+    use blam_sim::structures::structures::structure_bsp_read;
+    use blam_sim::tag_files::TagProvider;
+
+    let m = &level.scenario;
+    let lightmaps = m.lightmap.as_ref().and_then(|r| k.read_tag(&r.group, &r.path).ok()).map(|t| scenario_lightmap_read(&t, GameId::Halo4)).unwrap_or_default();
+    let (mut with_prefabs, mut lit, mut stale, mut unmerged_valid) = (0, 0, 0, 0);
+    for b in &level.bsps {
+        let merge = b.prefabs.as_ref().expect("Halo 4 bsps carry their prefab merge");
+        if merge.own.external_references == 0 {
+            continue;
+        }
+        with_prefabs += 1;
+        assert!(merge.ran, "bsp {}: prefab merge did not run", b.index);
+        assert!(b.structure.instances.len() > merge.own.instances, "bsp {}: no prefab instance merged", b.index);
+        assert_eq!(b.structure.instance_geometry_tag_instance_count, Some(b.structure.instances.len() as i32));
+        assert!(b.instance_groups.is_some(), "bsp {}: instance groups not rebuilt", b.index);
+        let Some(lbsp) = lightmaps.per_pixel.get(b.index as usize).and_then(Option::as_ref).and_then(|r| k.read_tag(&r.group, &r.path).ok()) else {
+            continue;
+        };
+        if !lightmap_bsp_validity(&b.structure, &lbsp).checksum {
+            stale += 1;
+            continue;
+        }
+        assert!(b.lightmap.is_some(), "bsp {}: lightmap not valid after the merge", b.index);
+        lit += 1;
+        // The disagreeing case: the same structure read without the merge.
+        let r = m.bsps[b.index as usize].structure.as_ref().expect("bsp reference");
+        let tag = k.read_tag(&r.group, &r.path).expect("sbsp");
+        let raw = structure_bsp_read(&tag, GameId::Halo4).expect("structure");
+        unmerged_valid += usize::from(lightmap_bsp_validity(&raw, &lbsp).per_pixel_valid(GameId::Halo4));
+    }
+    eprintln!("m60 prefabs: {with_prefabs} active bsps with prefabs, {lit} lit after the merge, {stale} with a stale lightmap checksum");
+    assert!(with_prefabs > 0 && lit > 0, "no m60 bsp with prefabs came out lit");
+    assert_eq!(unmerged_valid, 0, "a lightmap was valid for an unmerged structure");
+
+    let smet = m.structure_meta.as_ref().expect("Halo 4 scenarios carry their structure_meta merge");
+    let structure: Vec<usize> = (0..m.placements.len()).filter(|&i| m.placements[i].id_source == Some(ObjectIdSource::Structure)).collect();
+    eprintln!("m60 structure_meta: {} placements, {} names, {} flags, {} light cones", smet.placements_added, smet.names_added, smet.flags_added, smet.light_cones.len());
+    assert_eq!(structure.len(), smet.placements_added);
+    let door = "infinity_airlock_door_entry";
+    let named = |i: usize| m.placements[i].name.is_some_and(|n| m.object_names[n as usize].name == door);
+    let at = structure.iter().copied().find(|&i| named(i)).unwrap_or_else(|| panic!("{door} is not a structure placement"));
+    assert_eq!(m.placements[at].kind, ObjectType::Machine);
+    // The disagreeing case: no placement the loose tags hold is the door.
+    assert!(!(0..m.placements.len()).filter(|i| !structure.contains(i)).any(named), "the loose tags place {door}");
 }

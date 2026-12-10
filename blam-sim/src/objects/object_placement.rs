@@ -678,6 +678,7 @@ mod tests {
             global_lighting: None,
             editor_folders: Vec::new(),
             merges: Default::default(),
+            structure_meta: None,
         };
         // BSP 2 loads; its clusters name sky 0 only.
         object_placement_attach(&mut m, BspMask::single(2), &[(2, vec![Some(0), None])], &InBsp(2));

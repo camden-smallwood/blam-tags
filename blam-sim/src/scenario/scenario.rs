@@ -106,6 +106,10 @@ pub struct ScenarioModel {
     pub editor_folders: Vec<EditorFolder>,
     /// What came from which resource or child scenario.
     pub merges: MergeLog,
+    /// Halo 4: what the `structure_meta` merge added beside placements,
+    /// names and cutscene flags (attached effects, lens flares, light cones,
+    /// airprobes); `None` for the other games.
+    pub structure_meta: Option<crate::scenario::structure_meta_halo4::StructureMetaMerge>,
 }
 
 /// One of the scenario's structure BSPs.
@@ -503,10 +507,12 @@ impl From<TagLoadError> for ScenarioError {
 /// Every tag is read once through `p` and dropped when the load returns.
 /// Zone sets are as stored: run
 /// [`crate::scenario::scenario_zone_sets::scenario_postprocess_zone_sets`]
-/// next. Not merged yet: Halo 4's `structure_meta` objects and prefabs
-/// ([`crate::scenario::structure_meta_halo4`]); the sbsp `environment
-/// objects` synchronization of Halo 2 to Reach (the kit's scenarios already
-/// hold those placements).
+/// next. Halo 4's `structure_meta` tags are merged after its children
+/// ([`crate::scenario::structure_meta_halo4`], `StructureMetadata::
+/// CopyDataToScenario` at scenario postprocess); its prefabs merge per BSP
+/// at level load (`structures::structure_prefabs_halo4`). Not merged: the
+/// sbsp `environment objects` synchronization of Halo 2 to Reach (the kit's
+/// scenarios already hold those placements).
 pub fn scenario_load(p: &mut dyn TagProvider, path: &str) -> Result<ScenarioModel, ScenarioError> {
     let game = p.game();
     let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
@@ -534,7 +540,13 @@ pub fn scenario_load(p: &mut dyn TagProvider, path: &str) -> Result<ScenarioMode
         }
     }
     b.finish();
-    Ok(b.model)
+    let mut model = b.model;
+    if family == LevelFamily::Halo4 {
+        // Placements and names are in place, so the structure objects go
+        // after their type's run and their names after the merged names.
+        model.structure_meta = Some(crate::scenario::structure_meta_halo4::structure_meta_merge_halo4(p, &mut model));
+    }
+    Ok(model)
 }
 
 // ---------------------------------------------------------------------------
@@ -816,6 +828,7 @@ impl Builder {
                 global_lighting: None,
                 editor_folders: Vec::new(),
                 merges: MergeLog::default(),
+                structure_meta: None,
             },
             by_type: HashMap::new(),
             bsp_paths: Vec::new(),
