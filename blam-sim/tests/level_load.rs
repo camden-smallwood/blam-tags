@@ -146,6 +146,8 @@ fn every_game_loads_its_first_selection() {
 
     if let Some(mut k) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) {
         let level = load(&mut k, "levels\\a10\\a10", None);
+        let (hit, tested, lifted) = grounded(&level);
+        eprintln!("a10: {hit} of {tested} objects have structure below; {lifted} hit when lifted (printed only)");
         assert_eq!(level.selection, BspSelection::SingleBsp(0));
         // Halo CE creates every placement with a palette tag.
         let with_tag = level.scenario.placements.iter().filter(|p| p.definition.is_some()).count();
@@ -158,6 +160,8 @@ fn every_game_loads_its_first_selection() {
 
     if let Some(mut k) = kit("BLAM_TEST_H2EK", GameId::Halo2) {
         let level = load(&mut k, "scenarios\\solo\\07a_highcharity\\07a_highcharity", None);
+        let (hit, tested, lifted) = grounded(&level);
+        eprintln!("07a: {hit} of {tested} objects have structure below; {lifted} hit when lifted (printed only)");
         assert_eq!(level.selection, BspSelection::SingleBsp(0));
         // The disagreeing case: BSP 1 makes another object set.
         let other = load(&mut k, "scenarios\\solo\\07a_highcharity\\07a_highcharity", Some(BspSelection::SingleBsp(1)));
@@ -207,6 +211,8 @@ fn every_game_loads_its_first_selection() {
 
     if let Some(mut k) = kit("BLAM_TEST_ODSTEK", GameId::Halo3Odst) {
         let level = load(&mut k, "levels\\atlas\\h100\\h100", None);
+        let (hit, tested, lifted) = grounded(&level);
+        eprintln!("h100: {hit} of {tested} objects have structure below; {lifted} hit when lifted (printed only)");
         assert_eq!(level.selection, BspSelection::ZoneSet(0));
         // `set_l100` = `h100_050` + `h100_shared` (5-odst §B.1); of h100's
         // 266 automatic placements only those of these BSPs are created.
@@ -222,15 +228,18 @@ fn every_game_loads_its_first_selection() {
         // position the collision puts in an active BSP.
         eprintln!("m50: {} of {} placement positions inside an active bsp", positions_inside(&level), level.scenario.placements.len());
         let (hit, tested, lifted) = grounded(&level);
-        eprintln!("m50 {}: {hit} of {tested} objects have structure below", level.scenario.zone_sets[0].name);
-        assert!(tested > 0 && hit * 2 > tested);
-        assert!(lifted * 10 < tested.max(1), "rays from above the level must miss");
+        // Printed, not asserted: "structure below" is a sanity check, not a
+        // game rule, and m50's vista holds sky props (corvettes, an invisible
+        // box) inside active leaves. Only 040_voi's intro asserts it.
+        eprintln!("m50 {}: {hit} of {tested} objects have structure below; {lifted} hit when lifted", level.scenario.zone_sets[0].name);
         // `never placed` is skipped by Reach's shared code.
         assert!(level.objects.iter().all(|c| !level.scenario.placements[c.placement as usize].flags.never_placed));
     }
 
     if let Some(mut k) = kit("BLAM_TEST_H4EK", GameId::Halo4) {
         let level = load(&mut k, "environments\\solo\\m60_rescue\\m60_rescue", None);
+        let (hit, tested, lifted) = grounded(&level);
+        eprintln!("m60: {hit} of {tested} objects have structure below; {lifted} hit when lifted (printed only)");
         assert_eq!(level.selection, BspSelection::ZoneSet(0));
         eprintln!("m60 {}: bsps {:#x}", level.scenario.zone_sets[0].name, level.active.0);
         // Loose Halo 4 tags store `can attach to bsp flags` 0 everywhere
