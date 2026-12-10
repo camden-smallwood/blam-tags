@@ -13,12 +13,18 @@
 //!   whose projected size is clamped to 1..64 px at 480 lines; a streak
 //!   runs back along the velocity with the opacity bytes at head and tail.
 //!
+//! - the background plates (G-H2): 06a's `snow_heavy` plate reads as the
+//!   editor shows it (the control: lockout's positions differ); the first
+//!   frame's pass (`plate_still`): auto positions and scales, the forward
+//!   ring, the depth blend, and what the pixel shader makes of them.
+//!
 //! Kit from `BLAM_TEST_H2EK` (root) through `blam_tags::test_kits`. Release
 //! only.
 
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render::render_weather_halo2::{
-    WeatherCamera, WeatherKind, WeatherParticle, WeatherParticleSystem, WeatherSystem, halo2_cluster_weather, halo2_weather_system_load, opacity_byte,
+    PLATE_AUTO_POSITION, PLATE_AUTO_SCALE, PLATE_FORWARD_MOTION, PlateCamera, WEATHER_INTENSITY_AT_LOAD, WeatherBackgroundPlate, WeatherCamera, WeatherKind,
+    WeatherParticle, WeatherParticleSystem, WeatherSystem, halo2_cluster_weather, halo2_weather_system_load, opacity_byte, plate_pixel, plate_still,
     weather_cluster_weights, weather_corners, weather_fade, weather_field,
 };
 use blam_sim::scenario::scenario_zone_state::level_load;
@@ -187,4 +193,105 @@ fn streaks_run_back_along_the_velocity() {
     // The width: 0.75 px is under 1 px, so 1 px: at 2 wu, 1/120 wu wide.
     let width = (corners[1].position[1] - corners[0].position[1]).abs();
     assert!((width - 2.0 / 240.0).abs() < 1e-5, "{width}");
+}
+
+#[test]
+fn kit_background_plates_read() {
+    let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
+    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let heavy = halo2_weather_system_load(&mut kit, &weather("scenarios\\solo\\06a_sentinelwalls\\snow_heavy")).expect("snow_heavy");
+    eprintln!("snow_heavy plates: {:?}", heavy.background_plates);
+    assert_eq!((heavy.plates, heavy.background_plates.len()), (1, 1));
+    let p = &heavy.background_plates[0];
+    let names: Vec<String> = p.textures.iter().map(|t| t.as_ref().map(|r| r.path.to_ascii_lowercase()).unwrap_or_default()).collect();
+    assert_eq!(names, ["scenarios\\bitmaps\\solo\\sentinelhq\\snow_a_4", "scenarios\\bitmaps\\solo\\sentinelhq\\snow_a_4", "scenarios\\bitmaps\\solo\\sentinelhq\\snow_c_4"]);
+    assert_eq!((p.positions, p.texture_scale, p.plate_z, p.depth_blend_z), ([0.5, 0.6, 0.1], [0.3, 0.2, 0.03], (5.0, 50.0), (10.0, 60.0)));
+    assert_eq!((p.opacity, p.flags, p.mass), ([1.0; 3], PLATE_AUTO_POSITION | PLATE_AUTO_SCALE, [5.0, 30.0, 50.0]));
+    assert!(p.tint[0].iter().zip([0.329_412f32, 0.333_333, 0.403_922]).all(|(a, b)| (a - b).abs() < 1e-5), "{:?}", p.tint);
+    assert_eq!(p.move_speed[0], [0.0, 0.0, -7.0]);
+    // The control: lockout's plate scales differ.
+    let lockout = halo2_weather_system_load(&mut kit, &weather("scenarios\\multi\\lockout\\lockout")).expect("lockout");
+    assert_eq!(lockout.background_plates[0].texture_scale, [0.1, 0.08, 0.01]);
+    // A system with none reads none (swamp_light_rain).
+    let swamp = halo2_weather_system_load(&mut kit, &weather("scenarios\\multi\\backwash\\swamp_light_rain")).expect("swamp_light_rain");
+    assert!(swamp.background_plates.is_empty());
+}
+
+fn plate(flags: u32) -> WeatherBackgroundPlate {
+    WeatherBackgroundPlate {
+        positions: [0.5, 0.6, 0.1],
+        texture_scale: [0.3, 0.2, 0.03],
+        plate_z: (5.0, 50.0),
+        depth_blend_z: (10.0, 60.0),
+        opacity: [1.0, 0.5, 0.25],
+        flags,
+        tint: [[0.5, 2.0, -1.0], [0.0; 3], [0.0; 3]],
+        ..WeatherBackgroundPlate::default()
+    }
+}
+
+fn plate_camera(position: [f32; 3]) -> PlateCamera {
+    PlateCamera { position, forward: [1.0, 0.0, 0.0], frustum_height: 2.0, z_far: 1024.0 }
+}
+
+#[test]
+fn plates_place_and_scale_themselves() {
+    let still = plate_still(&plate(PLATE_AUTO_POSITION | PLATE_AUTO_SCALE), &plate_camera([3.0, 1.0, 2.0]), WEATHER_INTENSITY_AT_LOAD);
+    // 0.25/0.5/0.75 of 5..50; the scale × 2·tan(fovy/2)·d (here 2·d).
+    assert_eq!(still.distance, [16.25, 27.5, 38.75]);
+    assert!((still.uv_scale[0] - 0.3 * 2.0 * 16.25).abs() < 1e-4 && (still.uv_scale[2] - 0.03 * 2.0 * 38.75).abs() < 1e-4, "{:?}", still.uv_scale);
+    assert_eq!(still.uv_offset, [[0.0; 2]; 3], "the first frame scrolls nothing");
+    // Tint colour 0, clamped, in every row; opacity × intensity in `.x`.
+    assert_eq!(still.tint_colors, [[0.5, 1.0, 0.0, 1.0]; 3]);
+    assert_eq!(still.dot_factors.map(|r| r[0]), [1.0, 0.5, 0.25]);
+    assert_eq!(still.depth, [1024.0 / 50.0, 0.0, -0.2]);
+    // The control: no flags: the tag's positions and scales, untouched.
+    let plain = plate_still(&plate(0), &plate_camera([3.0, 1.0, 2.0]), WEATHER_INTENSITY_AT_LOAD);
+    assert!(plain.distance.iter().zip([27.5f32, 32.0, 9.5]).all(|(a, b)| (a - b).abs() < 1e-4), "{:?}", plain.distance);
+    assert_eq!(plain.uv_scale, [0.3, 0.2, 0.03]);
+    // Intensity 0 (a scripted fade-out) draws nothing.
+    assert_eq!(plate_still(&plate(0), &plate_camera([0.0; 3]), 0.0).dot_factors.map(|r| r[0]), [0.0; 3]);
+}
+
+#[test]
+fn the_forward_ring_turns_with_the_camera() {
+    let flags = PLATE_FORWARD_MOTION | PLATE_AUTO_POSITION;
+    // At the origin the ring sits still: 0.25 → (1 − 0.5²)·1, 0.5 → 1, 0.75 → 0.75.
+    let still = plate_still(&plate(flags), &plate_camera([0.0; 3]), 1.0);
+    assert_eq!(still.opacity, [0.75, 0.5, 0.75 * 0.25]);
+    assert_eq!(still.distance, [16.25, 27.5, 38.75]);
+    // 0.3 of the ring ahead (13.5 wu down +x): 0.25 wraps to 0.95, 0.5 → 0.2, 0.75 → 0.45.
+    let turned = plate_still(&plate(flags), &plate_camera([13.5, 0.0, 0.0]), 1.0);
+    let expect = [0.95f32, 0.2, 0.45];
+    for (i, p) in expect.iter().enumerate() {
+        assert!((turned.distance[i] - (p * 45.0 + 5.0)).abs() < 1e-3, "{i}: {:?}", turned.distance);
+    }
+    let s = |p: f32| 1.0 - (2.0 * p - 1.0) * (2.0 * p - 1.0);
+    assert!((turned.opacity[0] - s(0.95)).abs() < 1e-4 && (turned.opacity[1] - 0.5 * s(0.2)).abs() < 1e-4, "{:?}", turned.opacity);
+    // Behind the origin the fraction wraps up from below 0 the same way.
+    let behind = plate_still(&plate(flags), &plate_camera([-31.5, 0.0, 0.0]), 1.0);
+    assert!((behind.distance[1] - turned.distance[1]).abs() < 1e-3, "{:?} vs {:?}", behind.distance, turned.distance);
+    // The control: sideways motion does not turn it.
+    assert_eq!(plate_still(&plate(flags), &plate_camera([0.0, 13.5, 7.0]), 1.0).distance, still.distance);
+}
+
+#[test]
+fn the_plate_pixel_fades_in_with_depth() {
+    let still = plate_still(&plate(0), &plate_camera([0.0; 3]), 1.0);
+    let digits = |world: f32| {
+        let d = world / 1024.0;
+        [(d * 256.0).floor() / 256.0, ((d * 65536.0).floor() / 256.0).fract(), ((d * 16_777_216.0).floor() / 256.0).fract()]
+    };
+    // Past the blend's far bound the plate is whole: 1 − (1 − 1)(…) = 1.
+    let far = plate_pixel(&still, digits(100.0), [1.0, 0.0, 0.0]);
+    assert!((far[3] - 1.0).abs() < 1e-4 && (far[0] - 0.5).abs() < 1e-4 && far[2] == 0.0, "{far:?}");
+    // Half-way through the blend (35 wu) half of it; nearer than 10 wu none.
+    let mid = plate_pixel(&still, digits(35.0), [1.0, 0.0, 0.0]);
+    assert!((mid[3] - 0.5).abs() < 1e-3, "{mid:?}");
+    assert_eq!(plate_pixel(&still, digits(5.0), [1.0, 1.0, 1.0])[3], 0.0);
+    // Masks combine as 1 − Π(1 − m·f): 1 − 0.5·0.75 with masks 0, 1, 1.
+    let both = plate_pixel(&still, digits(100.0), [0.0, 1.0, 1.0]);
+    assert!((both[3] - (1.0 - 0.5 * 0.75)).abs() < 1e-4, "{both:?}");
+    // The control: empty masks draw nothing anywhere.
+    assert_eq!(plate_pixel(&still, digits(100.0), [0.0; 3]), [0.0; 4]);
 }

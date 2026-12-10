@@ -42,11 +42,12 @@
 //!   SRCALPHA / INVSRCALPHA, alpha test > 0, depth test LESSEQUAL, no depth
 //!   write.
 //!
+//! **The background plates** (G-H2; drawn before the particles, one
+//! full-screen pass per plate element): see [`plate_still`].
+//!
 //! Divergences (labelled): the wind model (`sub_6D2900`, the tag's
 //! `heading/pitch/strength` turned into a vector by a postprocess not read)
-//! is left at rest, so the wind term is 0; the background plates (the
-//! full-screen `weather.rain_snow` pass and its runtime state, `M 0x6AC660`,
-//! `0x6ADF40`, `0x6ADDF0`) are not drawn; `weather polyhedra` and
+//! is left at rest, so the wind term is 0; `weather polyhedra` and
 //! `exclusion radius` (which kill particles) are not applied; the field is a
 //! still: particles placed by the game's generator in the box and their
 //! velocities run [`STILL_TICKS`] ticks.
@@ -119,8 +120,10 @@ pub struct WeatherParticleSystem {
 pub struct WeatherSystem {
     pub tag: TagRef,
     pub systems: Vec<WeatherParticleSystem>,
-    /// Background plates in the tag (not drawn, module doc).
+    /// Background plates in the tag.
     pub plates: usize,
+    /// The plates themselves ([`plate_still`]).
+    pub background_plates: Vec<WeatherBackgroundPlate>,
     pub turbulence_scale: [f32; 3],
     pub turbulence_rate: f32,
     pub gravity: f32,
@@ -163,6 +166,11 @@ impl WeatherSystem {
             tag: r.clone(),
             systems,
             plates: root.field("background plates").and_then(|f| f.as_block()).map_or(0, |b| b.len()),
+            background_plates: root
+                .field("background plates")
+                .and_then(|f| f.as_block())
+                .map(|b| b.iter().map(|e| WeatherBackgroundPlate::from_element(&e)).collect())
+                .unwrap_or_default(),
             turbulence_scale: wind.as_ref().map_or([0.0; 3], |w| vec3(w, "turbulence_scale x, y, z")),
             turbulence_rate: wind_real("turbulance rate of change"),
             gravity: wind_real("gravity constant"),
@@ -412,4 +420,179 @@ pub fn weather_corners(system: &WeatherParticleSystem, field: &[WeatherParticle]
         }
     }
     out
+}
+
+/// `background plates/flags` bit 0, `forward motion`: the plates ride a
+/// ring between `plate z near` and `far` that the camera's forward motion
+/// turns.
+pub const PLATE_FORWARD_MOTION: u32 = 1 << 0;
+/// Bit 1, `auto position planes`: the three plates sit at 0.25, 0.5 and 0.75
+/// of the ring whatever their `plate positions` say.
+pub const PLATE_AUTO_POSITION: u32 = 1 << 1;
+/// Bit 2, `auto scale planes` (the definition's option runs two names
+/// together): a plate's texture scale is multiplied by the frustum's height
+/// at the plate's distance.
+pub const PLATE_AUTO_SCALE: u32 = 1 << 2;
+
+/// The positions `auto position planes` writes (`sub_6AC660`: 0.25, 0.5,
+/// 0.75 into +48..+56).
+pub const PLATE_AUTO_POSITIONS: [f32; 3] = [0.25, 0.5, 0.75];
+
+/// The weather's global intensity (`dword_E953E4`) when a BSP loads:
+/// `sub_6AAB70` (the BSP's weather reset) writes 1, and only the scripted
+/// weather fade (`sub_6ADC30`) changes it. No scripts run here.
+pub const WEATHER_INTENSITY_AT_LOAD: f32 = 1.0;
+
+/// One `background plates` element of a `weather_system` (tag fields; the
+/// game keeps its runtime state in the element's 736-byte pad, four
+/// 184-byte windows from +224, reset by `sub_6ABF80` at BSP load).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WeatherBackgroundPlate {
+    /// `texture 0..2`, sampled on stages 1..3.
+    pub textures: [Option<TagRef>; 3],
+    pub positions: [f32; 3],
+    /// `move speed 0..2`: each plate's starting velocity (the game moves it
+    /// in place, `sub_6AC660`).
+    pub move_speed: [[f32; 3]; 3],
+    pub texture_scale: [f32; 3],
+    /// `plate z near`, `plate z far`.
+    pub plate_z: (f32, f32),
+    /// `depth blend z near`, `depth blend z far`.
+    pub depth_blend_z: (f32, f32),
+    pub opacity: [f32; 3],
+    pub flags: u32,
+    /// `tint color0..2` (only colour 0 reaches the pass, [`plate_still`]).
+    pub tint: [[f32; 3]; 3],
+    /// `mass 1..3`.
+    pub mass: [f32; 3],
+}
+
+impl WeatherBackgroundPlate {
+    pub fn from_element(e: &TagStruct<'_>) -> WeatherBackgroundPlate {
+        let real = |name: &str| e.read_real(name).unwrap_or(0.0);
+        let rgb = |name: &str| {
+            let c = e.read_rgb(name);
+            [c.red, c.green, c.blue]
+        };
+        WeatherBackgroundPlate {
+            textures: std::array::from_fn(|i| tag_ref_field(e, &format!("texture {i}"))),
+            positions: std::array::from_fn(|i| real(&format!("plate positions {i}"))),
+            move_speed: std::array::from_fn(|i| vec3(e, &format!("move speed {i}"))),
+            texture_scale: std::array::from_fn(|i| real(&format!("texture scale {i}"))),
+            plate_z: (real("plate z near"), real("plate z far")),
+            depth_blend_z: (real("depth blend z near"), real("depth blend z far")),
+            opacity: std::array::from_fn(|i| real(&format!("opacity {i}"))),
+            flags: e.read_int_any("flags").map_or(0, |v| v as u32),
+            tint: std::array::from_fn(|i| rgb(&format!("tint color{i}"))),
+            mass: std::array::from_fn(|i| real(&format!("mass {}", i + 1))),
+        }
+    }
+}
+
+/// What a plate's pass reads of the camera (`render_camera` at
+/// `0x1B9C898`: position +0, forward +12, vertical field of view +40
+/// `[inferred: Halo 3's render_camera layout, Ares render_cameras.h]`, far
+/// clip +68).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlateCamera {
+    pub position: [f32; 3],
+    pub forward: [f32; 3],
+    /// The frustum's height at unit depth, `2·tan(fovy/2)`.
+    pub frustum_height: f32,
+    /// `dword_1B9C8DC`, the far clip the depth digits are scaled by.
+    pub z_far: f32,
+}
+
+/// One plate element's pass for one view: `cb0` of `weather.rain_snow`
+/// (`tint_colors[3]`, `dot_factors[3]`) and the vertex side's coordinates.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlateFrame {
+    pub tint_colors: [[f32; 4]; 3],
+    pub dot_factors: [[f32; 4]; 3],
+    /// TEXCOORD1, the same at every corner: `(z_far/(f−n), 0, −n/(f−n))`
+    /// of the depth blend's bounds.
+    pub depth: [f32; 3],
+    /// TEXCOORD2..4 = `offset + corner × scale`, per plate.
+    pub uv_offset: [[f32; 2]; 3],
+    pub uv_scale: [f32; 3],
+    /// Each plate's distance from the camera and its opacity this frame.
+    pub distance: [f32; 3],
+    pub opacity: [f32; 3],
+}
+
+/// `x − trunc(x)`, then 1 added below 0: the forward ring's wrap.
+fn ring_fraction(x: f32) -> f32 {
+    let f = x - x.trunc();
+    if f < 0.0 { f + 1.0 } else { f }
+}
+
+/// A plate element's pass on the first frame after its BSP loads, the
+/// still this preview draws (`render_weather` M `0x6ABA80` runs, per plate,
+/// `sub_6AC660` then `rasterizer_fullscreen_pass_draw(0, sub_6ADF40,
+/// sub_6ADDF0, sub_6AE210, plate, 5 stages, 1)`, before the particles):
+///
+/// - **State** (`sub_6AC660`, window 0): the frame's time step is 0 (the
+///   first frame after `sub_6AAB70` zeroes the clock), so each plate's
+///   velocity integration and screen scroll (+308 + 8i, the difference of
+///   two projections of the same point) stay 0. `forward motion`: the ring
+///   offset (+344, zero at load) gains `dot(camera − previous camera,
+///   forward) / (z far − z near)`, the previous camera (+296) being 0 at
+///   load; wrapped to 0..1. Per plate i: position `p` (`auto position`:
+///   0.25/0.5/0.75); with forward motion `p += 1` when the offset exceeds
+///   it, `p −= offset`, opacity `(1 − (2p − 1)²) × opacity i`; distance
+///   `d = p·(far − near) + near`; texture scale `scale i` (`auto scale`:
+///   × `2d·tan(fovy/2)`, +332 + 4i).
+/// - **Constants** (`sub_6ADF40`): three rows of `clamp01(tint color0)`, 1
+///   (as read: the loop reads +176 for every row), and per plate
+///   `clamp01(opacity × intensity (+356 ← dword_E953E4) × +352 (1 at
+///   load))` in `.x`.
+/// - **Coordinates** (`sub_6ADDF0`): case 2 the depth blend; cases 3..5
+///   `scroll i × texture scale i + corner × scale i`.
+pub fn plate_still(plate: &WeatherBackgroundPlate, camera: &PlateCamera, intensity: f32) -> PlateFrame {
+    let (near, far) = plate.plate_z;
+    let range = far - near;
+    let positions = if plate.flags & PLATE_AUTO_POSITION != 0 { PLATE_AUTO_POSITIONS } else { plate.positions };
+    let forward = plate.flags & PLATE_FORWARD_MOTION != 0;
+    let offset = if forward && range != 0.0 { ring_fraction(dot(camera.position, camera.forward) / range) } else { 0.0 };
+    let mut out = PlateFrame::default();
+    let tint = plate.tint[0].map(|c| c.clamp(0.0, 1.0));
+    for (i, &position) in positions.iter().enumerate() {
+        let (p, opacity) = if forward {
+            let mut p = position;
+            if offset > p {
+                p += 1.0;
+            }
+            p -= offset;
+            let s = 2.0 * p - 1.0;
+            (p, (1.0 - s * s) * plate.opacity[i])
+        } else {
+            (position, plate.opacity[i])
+        };
+        let d = p * range + near;
+        let scale = if plate.flags & PLATE_AUTO_SCALE != 0 { plate.texture_scale[i] * camera.frustum_height * d } else { plate.texture_scale[i] };
+        out.distance[i] = d;
+        out.opacity[i] = opacity;
+        out.uv_scale[i] = scale;
+        out.tint_colors[i] = [tint[0], tint[1], tint[2], 1.0];
+        // +352 is 1 from the load on (no code writes it again).
+        out.dot_factors[i] = [(opacity * intensity).clamp(0.0, 1.0), 0.0, 0.0, 0.0];
+    }
+    let (blend_near, blend_far) = plate.depth_blend_z;
+    let blend = (blend_far - blend_near).max(1e-4);
+    out.depth = [camera.z_far / blend, 0.0, -blend_near / blend];
+    out
+}
+
+/// What `weather.rain_snow` computes at one pixel (its DXBC, `0xCBD248`):
+/// `t0` the depth digits (`d = r + g/256 + b/65536`, saturated), the depth
+/// fade `sat(d·depth.x + depth.z)`, `a = 1 − Π(1 − mask_i·factor_i)` over
+/// the three plates' alpha masks, out `(a·fade·tint, a·fade)`. Used by tests
+/// to state the pass's expected result.
+pub fn plate_pixel(frame: &PlateFrame, digits: [f32; 3], masks: [f32; 3]) -> [f32; 4] {
+    let d = (digits[0] + digits[1] / 256.0 + digits[2] / 65536.0).clamp(0.0, 1.0);
+    let fade = (d * frame.depth[0] + frame.depth[1] + frame.depth[2]).clamp(0.0, 1.0);
+    let keep: f32 = (0..3).map(|i| 1.0 - masks[i] * frame.dot_factors[i][0]).product();
+    let a = (1.0 - keep) * fade;
+    let t = frame.tint_colors[0];
+    [a * t[0], a * t[1], a * t[2], a]
 }

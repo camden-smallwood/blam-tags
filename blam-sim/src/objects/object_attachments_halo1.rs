@@ -207,6 +207,32 @@ pub fn halo1_specular_light_constants(position: [f32; 3], radius: f32) -> [[f32;
     [[position[0], position[1], position[2], 0.5 / (2.0 * radius)], z, z, z, z]
 }
 
+/// The specular light's run-time radius scale (light +36, 2): the pass reaches
+/// twice the light's radius (MCC `0x7FC880`, `0x84D320`, `0x84DB20`).
+pub const HALO1_SPECULAR_RADIUS_SCALE: f32 = 2.0;
+
+/// The spot `environment_specular_spot_light.vsh`'s c13–c17 (MCC `0x84DB20`,
+/// a light with a cone and a cube map), `R` the radius times
+/// [`HALO1_SPECULAR_RADIUS_SCALE`]: the position with `0.5 / R`; the gel frame
+/// negated (w 1): forward, `forward × up` normalised (as it is under 0.0001
+/// long), up; then the distance row `(forward × 2/R, −1)`, whose
+/// `saturate(dot(V − p, row.xyz) + row.w)` the stage writes as `D1.w` (0 to
+/// R/2 down the axis, 1 at R). Unlike the diffuse pass (`0x847FA0`) the gel
+/// is not turned by the light's yaw, pitch and roll functions.
+pub fn halo1_specular_spot_light_constants(position: [f32; 3], forward: [f32; 3], up: [f32; 3], radius: f32) -> [[f32; 4]; 5] {
+    let r = HALO1_SPECULAR_RADIUS_SCALE * radius;
+    let half = r - r * 0.5;
+    let side = normalized(cross(forward, up));
+    let neg = |v: [f32; 3]| [-v[0], -v[1], -v[2], 1.0];
+    [
+        [position[0], position[1], position[2], 0.5 / r],
+        neg(forward),
+        neg(side),
+        neg(up),
+        [forward[0] / half, forward[1] / half, forward[2] / half, -(r * 0.5) / half],
+    ]
+}
+
 /// Whether the specular pass takes its non-spot form (MCC `0x84D320`): no
 /// cone (`cos falloff` −1), or neither cube map.
 pub fn halo1_specular_is_point(light: &Halo1LightDefinition) -> bool {
@@ -363,6 +389,23 @@ mod tests {
     fn the_colour_sent_fades_to_white() {
         assert_eq!(halo1_shadow_color_sent([0.2, 0.4, 0.0], 1.0), [0.2, 0.4, 0.0]);
         assert_eq!(halo1_shadow_color_sent([0.2, 0.4, 0.0], 0.0), [1.0; 3]);
+    }
+
+    /// The spot constants (MCC `0x84DB20`): the distance row reads 0 at
+    /// half the doubled radius down the axis and 1 at its end; the gel frame
+    /// is the light's own, negated. The control: the point form's c17 is
+    /// (0, 0, 0, 1), so a point light has no distance row.
+    #[test]
+    fn the_spot_specular_rows_fall_off_over_the_far_half_of_twice_the_radius() {
+        let c = halo1_specular_spot_light_constants([1.0, 2.0, 3.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 5.0);
+        assert_eq!(c[0], [1.0, 2.0, 3.0, 0.05]);
+        assert_eq!(c[1], [-1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(c[2], [0.0, 1.0, 0.0, 1.0], "forward × up is −y, negated +y");
+        assert_eq!(c[3], [0.0, 0.0, -1.0, 1.0]);
+        let d1 = |distance: f32| (c[4][0] * distance + c[4][3]).clamp(0.0, 1.0);
+        assert!(d1(5.0).abs() < 1e-6 && (d1(10.0) - 1.0).abs() < 1e-6 && (d1(7.5) - 0.5).abs() < 1e-6);
+        assert_eq!(d1(1.0), 0.0, "nearer than R/2: no attenuation");
+        assert_eq!(halo1_specular_light_constants([1.0, 2.0, 3.0], 5.0)[4], [0.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]
