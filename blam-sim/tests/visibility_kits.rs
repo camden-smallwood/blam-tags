@@ -209,6 +209,7 @@ struct Sweep {
     outside_pvs: usize,
     outside_samples: Vec<String>,
     collision_errors: Vec<String>,
+    empty_bounds: usize,
 }
 
 #[test]
@@ -233,7 +234,15 @@ fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() 
             for b in &g.bsps {
                 for (ci, c) in b.clusters.iter().enumerate() {
                     let center = match c.bounds {
-                        Some([x, y, z]) => point((x.lower + x.upper) / 2.0, (y.lower + y.upper) / 2.0, (z.lower + z.upper) / 2.0),
+                        Some([x, y, z]) => {
+                            let c = point((x.lower + x.upper) / 2.0, (y.lower + y.upper) / 2.0, (z.lower + z.upper) / 2.0);
+                            // A cluster with empty bounds (±infinity) has no centre.
+                            if !(c.x.is_finite() && c.y.is_finite() && c.z.is_finite()) {
+                                s.empty_bounds += 1;
+                                continue;
+                            }
+                            c
+                        }
                         None => {
                             // Halo CE: the mean of the cluster's portal centroids.
                             if c.portals.is_empty() {
@@ -332,7 +341,7 @@ fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() 
         // when a clip fails, as the game does, so a region can reach past a
         // cluster-to-cluster PVS row. The design's gate (040_voi) is
         // `voi_walks_stay_inside_the_stored_pvs_rows`.
-        println!("{game:?}: collision read errors: {:?}", s.collision_errors);
+        println!("{game:?}: collision read errors: {:?}; {} clusters skipped for empty bounds", s.collision_errors, s.empty_bounds);
         for sample in &s.outside_samples {
             println!("{game:?}: outside the PVS row: {sample}");
         }
@@ -569,7 +578,7 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
     let zone_sets = zone_set_count(&scenario);
     drop(scenario);
     let rules = VisibilityRules::for_family(LevelFamily::Halo3);
-    let (mut checked, mut outside, mut caught, mut through_seams) = (0usize, Vec::new(), 0usize, 0usize);
+    let (mut checked, mut outside, mut caught, mut through_seams, mut empty_bounds) = (0usize, Vec::new(), 0usize, 0usize, 0usize);
     for zs in 0..zone_sets {
         let Some((level, Some(pvs))) = load_level(&mut kit, path, zs) else { continue };
         let mut g = graph_of(&level, Some(&pvs));
@@ -585,6 +594,11 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
             for c in &b.clusters {
                 let Some([x, y, z]) = c.bounds else { continue };
                 let center = point((x.lower + x.upper) / 2.0, (y.lower + y.upper) / 2.0, (z.lower + z.upper) / 2.0);
+                // A cluster with empty bounds (stored as ±infinity) has no centre.
+                if !(center.x.is_finite() && center.y.is_finite() && center.z.is_finite()) {
+                    empty_bounds += 1;
+                    continue;
+                }
                 let Some(start) = level.locator.cluster_at(g.mask(), center) else { continue };
                 if g.audio.is_audio(start) {
                     continue;
@@ -595,6 +609,8 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
             }
         }
         for (start, proj) in &cameras {
+            let e = proj.position;
+            assert!(e.x.is_finite() && e.y.is_finite() && e.z.is_finite(), "a camera at {e:?}");
             let r = visibility_build_region(&g, &rules, proj, *start, &act);
             checked += 1;
             // Across a seam the walk copies the working portal into the
@@ -652,7 +668,7 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
         }
     }
     println!(
-        "040_voi: {checked} walks from cluster centres checked against the stored PVS rows, {} outside the row without seams, {through_seams} outside it only through seams, cleared-bit cases caught {caught}",
+        "040_voi: {checked} walks from cluster centres checked against the stored PVS rows, {} outside the row without seams, {through_seams} outside it only through seams, cleared-bit cases caught {caught}, {empty_bounds} clusters skipped for empty bounds",
         outside.len()
     );
     assert!(checked > 0);
