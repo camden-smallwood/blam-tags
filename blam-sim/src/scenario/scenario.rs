@@ -167,7 +167,9 @@ pub struct ZoneSetPvs {
     pub checksums: Vec<i32>,
     /// Per BSP of the mask, lowest first.
     pub bsp_pvs: Vec<ZoneSetBspPvs>,
-    /// Per BSP of the mask: the doors and the game portals they drive.
+    /// Per BSP, indexed by the BSP's *scenario* index (not its place in the
+    /// mask): the doors and the game portals they drive
+    /// (`structure_portal_device_mapping_block[structure_bsp_index]`).
     pub portal_device_map: Vec<PortalDeviceMap>,
 }
 
@@ -434,6 +436,13 @@ pub struct ScenarioClusterData {
     pub camera_fx: Vec<Option<u16>>,
     /// Per cluster: a [`ScenarioModel::weather_palette`] index.
     pub weather: Vec<Option<u16>>,
+    /// Per cluster: an `acoustics palette` index (Halo 2's `background sound
+    /// palette`), rebased across merged layers.
+    pub acoustics: Vec<Option<u16>>,
+    /// Halo 3 and ODST: per cluster, an `OLD background sound palette` index.
+    pub background_sounds: Vec<Option<u16>>,
+    /// Halo 2, Halo 3, ODST: per cluster, a `sound environment palette` index.
+    pub sound_environments: Vec<Option<u16>>,
 }
 
 /// A cutscene flag.
@@ -772,6 +781,10 @@ struct Builder {
     by_type: HashMap<ObjectType, Vec<Placement>>,
     /// Structure BSP paths, lowercased, for resource BSP maps.
     bsp_paths: Vec<String>,
+    /// The sound palettes merged so far (acoustics, background sounds, sound
+    /// environments): this model keeps only the cluster indices into them,
+    /// rebased by these counts.
+    sound_palette_counts: [u16; 3],
 }
 
 impl Builder {
@@ -806,6 +819,7 @@ impl Builder {
             },
             by_type: HashMap::new(),
             bsp_paths: Vec::new(),
+            sound_palette_counts: [0; 3],
         }
     }
 
@@ -1132,6 +1146,13 @@ impl Builder {
         let (camera_fx, _) = decode_block::<ScenarioCameraFxPaletteEntry>(layer.root, "camera fx palette", game);
         self.model.camera_fx_palette.extend(camera_fx.iter().map(|c| tag_ref(&c.cluster_camera_fx_tag).unwrap_or_default()));
 
+        let block_len = |names: &[&str]| names.iter().find_map(|n| layer.root.field(n).and_then(|f| f.as_block()).map(|b| b.len() as u16)).unwrap_or(0);
+        let [acoustics_base, background_base, environment_base] = self.sound_palette_counts;
+        self.sound_palette_counts = [
+            acoustics_base + block_len(&["acoustics palette", "background sound palette"]),
+            background_base + block_len(&["OLD background sound palette"]),
+            environment_base + block_len(&["sound environment palette"]),
+        ];
         let (data, _) = decode_block::<GenClusterData>(layer.root, n.cluster_data, game);
         let rebase = |i: Option<u32>, base: u16| i.and_then(|i| u16::try_from(i).ok()).and_then(|i| i.checked_add(base));
         for d in &data {
@@ -1142,6 +1163,9 @@ impl Builder {
                 atmosphere: d.atmospheric_block.iter().flatten().map(|a| rebase(a.r#type.index, atmosphere_base)).collect(),
                 camera_fx: d.camera_fx_block.iter().flatten().map(|a| rebase(a.r#type.index, camera_fx_base)).collect(),
                 weather: d.weather_block.iter().map(|a| rebase(a.r#type.index, weather_base)).collect(),
+                acoustics: d.acoustics.iter().map(|a| rebase(a.r#type.index, acoustics_base)).collect(),
+                background_sounds: d.background_sounds.iter().flatten().map(|a| rebase(a.r#type.index, background_base)).collect(),
+                sound_environments: d.sound_environments.iter().flatten().map(|a| rebase(a.r#type.index, environment_base)).collect(),
             });
         }
         data.len()
@@ -1180,6 +1204,7 @@ impl Builder {
     }
 
     fn finish(&mut self) {
+        self.order_cluster_data();
         // Placements in the family's creation order.
         for kind in ObjectType::creation_order(self.model.family) {
             if let Some(list) = self.by_type.remove(kind) {
@@ -1201,6 +1226,30 @@ impl Builder {
                 name.placement = Some(i as u32);
             }
         }
+    }
+}
+
+impl Builder {
+    /// `scenario cluster data[i]` belongs to structure BSP `i`: a resource's
+    /// elements are put in BSP order by their `bsp` reference (the cluster
+    /// palette builder indexes the block by BSP, H3 T `0x140938200`).
+    /// Elements naming no scenario BSP follow, in their order.
+    fn order_cluster_data(&mut self) {
+        if self.model.cluster_data.is_empty() || self.bsp_paths.is_empty() {
+            return;
+        }
+        let mut data = std::mem::take(&mut self.model.cluster_data);
+        let mut ordered: Vec<ScenarioClusterData> = Vec::with_capacity(data.len().max(self.bsp_paths.len()));
+        for path in &self.bsp_paths {
+            let at = data.iter().position(|d| d.bsp.as_ref().is_some_and(|r| r.path.eq_ignore_ascii_case(path)));
+            ordered.push(at.map(|i| data.remove(i)).unwrap_or_default());
+        }
+        // Trailing empty slots for BSPs no element names are dropped.
+        while ordered.last().is_some_and(|d| d.bsp.is_none()) {
+            ordered.pop();
+        }
+        ordered.extend(data);
+        self.model.cluster_data = ordered;
     }
 }
 

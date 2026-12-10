@@ -1,0 +1,231 @@
+//! `level_load` for Sapien's first selection of one level per game: every
+//! active BSP read (structure, geometry, lightmap, collision), the portal
+//! graph with the zone set's PVS, and the objects created with real BSP
+//! membership. Timing and peak memory are printed (Phase 0 item 2).
+//!
+//! Kits from `BLAM_TEST_HCEEK`, `BLAM_TEST_H2EK`, `BLAM_TEST_H3EK`,
+//! `BLAM_TEST_ODSTEK`, `BLAM_TEST_HREK`, `BLAM_TEST_H4EK` (kit roots), through
+//! `blam_tags::test_kits`. Release only.
+
+use blam_sim::objects::object_placement::{CreationOptions, ObjectType};
+use blam_sim::physics::collision_bsp::CollisionTestFlags;
+use blam_sim::scenario::scenario_zone_sets::BspSelection;
+use blam_sim::scenario::scenario_zone_state::{Level, level_load};
+use blam_sim::tag_files::KitFolder;
+use blam_tags::game::GameId;
+use blam_tags::math::{RealPoint3d, RealVector3d};
+use blam_tags::test_kits::{definitions_root, kit_tags};
+
+/// `struct rusage` as the C library lays it out on 64-bit macOS and Linux:
+/// two `timeval`s (16 bytes each), then fourteen `long`s, `ru_maxrss` first.
+#[repr(C)]
+struct RUsage {
+    utime: [i64; 2],
+    stime: [i64; 2],
+    maxrss: i64,
+    rest: [i64; 13],
+}
+
+unsafe extern "C" {
+    fn getrusage(who: i32, usage: *mut RUsage) -> i32;
+}
+
+/// The process's peak resident set so far, in MB (`ru_maxrss`: bytes on
+/// macOS, kilobytes on Linux).
+fn peak_rss_mb() -> f64 {
+    let mut u = RUsage { utime: [0; 2], stime: [0; 2], maxrss: 0, rest: [0; 13] };
+    // SAFETY: `u` is a valid, writable `struct rusage`; RUSAGE_SELF is 0.
+    let ok = unsafe { getrusage(0, &mut u) } == 0;
+    if !ok {
+        return f64::NAN;
+    }
+    let bytes = if cfg!(target_os = "macos") { u.maxrss as f64 } else { u.maxrss as f64 * 1024.0 };
+    bytes / (1024.0 * 1024.0)
+}
+
+fn kit(var: &str, game: GameId) -> Option<KitFolder> {
+    kit_tags(var).map(|tags| KitFolder::new(game, tags, definitions_root()))
+}
+
+/// Load, print, and check what every level must satisfy.
+fn load(k: &mut KitFolder, path: &str, sel: Option<BspSelection>) -> Level {
+    let level = level_load(k, path, sel, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let meshes: usize = level.bsps.iter().map(|b| b.geometry.meshes.len()).sum();
+    let parts: usize = level.bsps.iter().flat_map(|b| &b.geometry.meshes).map(|m| m.parts.len()).sum();
+    let lit = level.bsps.iter().filter(|b| b.lightmap.is_some()).count();
+    eprintln!(
+        "{path}: {:?} = bsps {:#x}; {} bsps read ({lit} lit), {meshes} meshes, {parts} parts, {} collision bsps, {} portals, {} doors, \
+         stored pvs {}, {} objects of {} placements; {} tags read ({} definitions); {:.0} ms {:?}; peak rss {:.0} MB",
+        level.selection,
+        level.active.0,
+        level.bsps.len(),
+        level.collision.bsps.len(),
+        level.portals.portal_count(),
+        level.portals.doors.len(),
+        level.portals.zone_set_pvs.is_some(),
+        level.objects.len(),
+        level.scenario.placements.len(),
+        level.stats.tags_read,
+        level.stats.definitions_read,
+        level.stats.total_ms(),
+        level.stats.steps,
+        peak_rss_mb(),
+    );
+    for w in &level.warnings {
+        eprintln!("    warning: {w}");
+    }
+    // Every active BSP is read and has collision.
+    assert_eq!(level.bsps.len(), level.active.iter().count(), "{path}: every active bsp read");
+    assert_eq!(level.collision.bsps.len(), level.bsps.len(), "{path}: every bsp has collision");
+    assert_eq!(level.portals.bsps.len(), level.bsps.len(), "{path}: every bsp in the portal graph");
+    // Objects belong only to active BSPs.
+    assert!(level.objects.iter().all(|c| c.bsps.0 & !level.active.0 == 0), "{path}: object outside the active bsps");
+    level
+}
+
+/// Of the created objects, how many a ray from 1 wu above straight down 100
+/// wu hits structure under (the design's collision gate: placements stand on
+/// the level). Sound and effect scenery float by design and are left out.
+/// The misses are printed with whether the level's point test puts their
+/// position in an active BSP, so a collision fault (a position in no BSP)
+/// shows apart from an object that is placed in the air.
+fn grounded(level: &Level) -> (usize, usize) {
+    use blam_sim::physics::collisions::BspPointQuery;
+    let mut tested = 0;
+    let mut hit = 0;
+    for c in &level.objects {
+        let p = &level.scenario.placements[c.placement as usize];
+        if matches!(p.kind, ObjectType::SoundScenery | ObjectType::EffectScenery) {
+            continue;
+        }
+        tested += 1;
+        let from = RealPoint3d { x: p.position.x, y: p.position.y, z: p.position.z + 1.0 };
+        let down = RealVector3d { i: 0.0, j: 0.0, k: -100.0 };
+        if level.collision.test_vector(level.active, from, down, CollisionTestFlags::front_facing()).is_some() {
+            hit += 1;
+        } else {
+            eprintln!(
+                "    no structure below {:?} {} at ({:.2}, {:.2}, {:.2}): in bsp {:?}, attach {:#x}, created bsps {:#x}",
+                p.kind,
+                p.definition.as_ref().map_or("", |d| d.path.as_str()),
+                p.position.x,
+                p.position.y,
+                p.position.z,
+                level.collision.bsp_containing(level.active, p.position),
+                p.stored_can_attach.0,
+                c.bsps.0,
+            );
+        }
+    }
+    (hit, tested)
+}
+
+/// How many placements' positions the level's collision puts in an active
+/// BSP: the geometric half of the attach pass.
+fn positions_inside(level: &Level) -> usize {
+    use blam_sim::physics::collisions::BspPointQuery;
+    level.scenario.placements.iter().filter(|p| level.collision.bsp_containing(level.active, p.position).is_some()).count()
+}
+
+#[test]
+fn every_game_loads_its_first_selection() {
+    // Sequential, so the peak memory printed after each level is that level's
+    // (the process peak only grows).
+    eprintln!("before any level: peak rss {:.0} MB", peak_rss_mb());
+
+    if let Some(mut k) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) {
+        let level = load(&mut k, "levels\\a10\\a10", None);
+        assert_eq!(level.selection, BspSelection::SingleBsp(0));
+        // Halo CE creates every placement with a palette tag.
+        let with_tag = level.scenario.placements.iter().filter(|p| p.definition.is_some()).count();
+        assert_eq!(level.objects.len(), with_tag);
+        // Membership is real: objects in BSP 0's leaves, not every object.
+        let in_bsp = level.objects.iter().filter(|c| !c.bsps.is_empty()).count();
+        eprintln!("a10: {in_bsp} of {} objects inside bsp 0", level.objects.len());
+        assert!(in_bsp > 0 && in_bsp < level.objects.len());
+    }
+
+    if let Some(mut k) = kit("BLAM_TEST_H2EK", GameId::Halo2) {
+        let level = load(&mut k, "scenarios\\solo\\07a_highcharity\\07a_highcharity", None);
+        assert_eq!(level.selection, BspSelection::SingleBsp(0));
+        // The disagreeing case: BSP 1 makes another object set.
+        let other = load(&mut k, "scenarios\\solo\\07a_highcharity\\07a_highcharity", Some(BspSelection::SingleBsp(1)));
+        assert_ne!(level.objects.len(), other.objects.len());
+    }
+
+    if let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) {
+        let level = load(&mut k, "levels\\solo\\040_voi\\040_voi", None);
+        assert_eq!(level.selection, BspSelection::ZoneSet(0));
+        eprintln!("040_voi: {} of {} placement positions inside an active bsp", positions_inside(&level), level.scenario.placements.len());
+        assert_eq!(level.active.0, 1, "040_voi intro is BSP 000 only");
+        assert!(level.portals.zone_set_pvs.is_some(), "040_voi intro has a stored PVS");
+        assert!(!level.portals.doors.is_empty(), "040_voi's portal=>device map");
+        let (hit, tested) = grounded(&level);
+        eprintln!("040_voi intro: {hit} of {tested} objects have structure below");
+        assert!(hit * 2 > tested);
+        // Skies: the intro BSP's clusters name the sky, so the attach pass
+        // gives the sky BSP 000.
+        let sky_on = level.scenario.skies.iter().any(|s| s.active_on_bsps.contains(0));
+        eprintln!("040_voi skies: {:?}", level.scenario.skies.iter().map(|s| s.active_on_bsps.0).collect::<Vec<_>>());
+        assert!(sky_on);
+        // The disagreeing case: with every stored sky mask cleared, the attach
+        // pass must set BSP 000 again from the clusters alone, and only on the
+        // skies a cluster names.
+        let mut cleared = level.scenario.clone();
+        for s in &mut cleared.skies {
+            s.active_on_bsps = blam_sim::scenario::scenario_constants::BspMask::EMPTY;
+        }
+        let cluster_skies: Vec<_> = level.bsps.iter().map(|b| (b.index, b.structure.clusters.iter().map(|c| c.sky).collect::<Vec<_>>())).collect();
+        blam_sim::objects::object_placement::object_placement_attach(&mut cleared, level.active, &cluster_skies, &level.collision);
+        for (k, s) in cleared.skies.iter().enumerate() {
+            let named = cluster_skies.iter().any(|(_, c)| c.iter().any(|x| *x == Some(k as i16)));
+            eprintln!("040_voi sky {k}: named by an intro cluster {named}, recomputed {:#x}", s.active_on_bsps.0);
+            assert_eq!(s.active_on_bsps.contains(0), named);
+        }
+        assert!(cleared.skies.iter().any(|s| s.active_on_bsps.contains(0)));
+        // The disagreeing case: real membership. The intro creates far fewer
+        // objects than the `all` set, and with `not automatically` more.
+        let all = level.scenario.zone_sets.iter().position(|z| z.name.eq_ignore_ascii_case("all")).expect("040_voi has an `all` set");
+        let whole = load(&mut k, "levels\\solo\\040_voi\\040_voi", Some(BspSelection::ZoneSet(all as u16)));
+        eprintln!("040_voi all: {} objects against the intro's {}", whole.objects.len(), level.objects.len());
+        assert!(whole.objects.len() > level.objects.len());
+        let more = level_load(&mut k, "levels\\solo\\040_voi\\040_voi", None, &CreationOptions { not_automatically: true, game_mode: None }).unwrap();
+        assert!(more.objects.len() > level.objects.len());
+    }
+
+    if let Some(mut k) = kit("BLAM_TEST_ODSTEK", GameId::Halo3Odst) {
+        let level = load(&mut k, "levels\\atlas\\h100\\h100", None);
+        assert_eq!(level.selection, BspSelection::ZoneSet(0));
+        // `set_l100` = `h100_050` + `h100_shared` (5-odst §B.1); of h100's
+        // 266 automatic placements only those of these BSPs are created.
+        eprintln!("h100: {} objects", level.objects.len());
+        assert!(level.objects.len() <= 266);
+        assert!(level.objects.iter().all(|c| !level.scenario.placements[c.placement as usize].flags.not_automatically));
+    }
+
+    if let Some(mut k) = kit("BLAM_TEST_HREK", GameId::HaloReach) {
+        let level = load(&mut k, "levels\\solo\\m50\\m50", None);
+        assert_eq!(level.selection, BspSelection::ZoneSet(0));
+        // The geometric membership the attach pass relies on: placements whose
+        // position the collision puts in an active BSP.
+        eprintln!("m50: {} of {} placement positions inside an active bsp", positions_inside(&level), level.scenario.placements.len());
+        let (hit, tested) = grounded(&level);
+        eprintln!("m50 {}: {hit} of {tested} objects have structure below", level.scenario.zone_sets[0].name);
+        assert!(hit * 2 > tested);
+        // `never placed` is skipped by Reach's shared code.
+        assert!(level.objects.iter().all(|c| !level.scenario.placements[c.placement as usize].flags.never_placed));
+    }
+
+    if let Some(mut k) = kit("BLAM_TEST_H4EK", GameId::Halo4) {
+        let level = load(&mut k, "environments\\solo\\m60_rescue\\m60_rescue", None);
+        assert_eq!(level.selection, BspSelection::ZoneSet(0));
+        eprintln!("m60 {}: bsps {:#x}", level.scenario.zone_sets[0].name, level.active.0);
+        // Loose Halo 4 tags store `can attach to bsp flags` 0 everywhere
+        // (2-h4 §1.2): every object created had them computed.
+        assert!(level.objects.iter().all(|c| {
+            let p = &level.scenario.placements[c.placement as usize];
+            p.flags.startup || p.stored_can_attach.0 & level.active.0 != 0
+        }));
+        assert!(!level.objects.is_empty());
+    }
+}

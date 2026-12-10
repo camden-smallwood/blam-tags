@@ -51,7 +51,7 @@ use blam_tags::math::RealPoint3d;
 
 use crate::physics::collisions::BspPointQuery;
 use crate::scenario::scenario::{BspPolicy, ObjectIdSource, Placement, ScenarioModel, Symmetry};
-use crate::scenario::scenario_constants::{BspMask, LevelFamily};
+use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
 
 /// A placement's object type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -460,6 +460,87 @@ fn device_position(m: &ScenarioModel, p: &Placement) -> Option<f32> {
     })
 }
 
+/// `object_placement_attach` for the BSPs in `mask` as they load, the tools'
+/// pass that Sapien also runs (the `object_placement` game system's slot-5
+/// proc: H3 T `0x140D24590` → `0x140D27C30`, S `0x14095D6F0`; 2-h3 §1.7):
+///
+/// 1. skies: for each BSP being attached, bit `i` of every sky's `active on
+///    bsps` is set exactly when a cluster of BSP `i` names that sky
+///    (`cluster_skies`: per BSP, each cluster's `scenario sky index`);
+/// 2. every placement without a parent whose `can attach to bsp flags` lacks
+///    some of `mask` gains the BSPs of `mask` holding its bounding-sphere
+///    centre or touched by the sphere (`position_bits`, T `0x140D23F40`),
+///    and its policy's BSPs (origin BSP, or manual flags);
+/// 3. every placement with a parent: its own policy bits OR its parent's
+///    flags (a sky parent's `active on bsps`).
+///
+/// Reach and Halo 4 recompute the same flags at zone activation
+/// (`scenario_object_update_can_place_flags*`, Reach X `0x82BD7F70`, H4 M
+/// `0x140E2CA30`): manual policy → the manual flags; otherwise the stored
+/// value (Reach) or the origin BSP (Halo 4) OR the geometric BSPs; a child
+/// takes its ultimate parent's OR its manual flags. Their skies keep a
+/// stored mask and take step 1 only where none is stored `[inferred: the
+/// tools' fill read in Halo 3 only]`. Halo CE and Halo 2 have no such flags.
+pub fn object_placement_attach(m: &mut ScenarioModel, mask: BspMask, cluster_skies: &[(BspIndex, Vec<Option<i16>>)], q: &dyn BspPointQuery) {
+    let family = m.family;
+    if matches!(family, LevelFamily::Halo1 | LevelFamily::Halo2) {
+        return;
+    }
+    // 1. Skies.
+    for (k, sky) in m.skies.iter_mut().enumerate() {
+        if family != LevelFamily::Halo3 && !sky.active_on_bsps.is_empty() {
+            continue;
+        }
+        for (bsp, clusters) in cluster_skies {
+            let used = clusters.iter().any(|c| c.is_some_and(|c| c as usize == k));
+            sky.active_on_bsps = if used { sky.active_on_bsps.with(*bsp) } else { BspMask(sky.active_on_bsps.0 & !BspMask::single(*bsp).0) };
+        }
+    }
+    // 2. Placements without a parent.
+    for p in m.placements.iter_mut().filter(|p| p.parent.is_none()) {
+        p.stored_can_attach = match family {
+            LevelFamily::Halo3 => {
+                if p.stored_can_attach.0 & mask.0 != mask.0 {
+                    BspMask(p.stored_can_attach.0 | position_bits(p, mask, q).0 | policy_bits(p).0)
+                } else {
+                    p.stored_can_attach
+                }
+            }
+            _ => match p.bsp_policy {
+                BspPolicy::ManualBspPlacement => p.manual_bsps,
+                _ => {
+                    let extra = if family == LevelFamily::Reach { BspMask(p.stored_can_attach.0 | p.manual_bsps.0) } else { policy_bits(p) };
+                    BspMask(position_bits(p, mask, q).0 | extra.0)
+                }
+            },
+        };
+    }
+    // 3. Placements with a parent, through their chain to the ultimate parent.
+    let n = m.placements.len();
+    for i in 0..n {
+        let Some(parent) = m.placements[i].parent.as_ref().map(|r| r.name) else { continue };
+        let inherited = parent_flags(m, parent, 0);
+        let p = &m.placements[i];
+        let own = if family == LevelFamily::Halo3 { policy_bits(p) } else { p.manual_bsps };
+        m.placements[i].stored_can_attach = BspMask(own.0 | inherited.0);
+    }
+}
+
+/// A parent's `can attach to bsp flags`: a sky's `active on bsps`, else the
+/// named placement's, followed up its own parents (bounded against cycles).
+fn parent_flags(m: &ScenarioModel, name: u16, depth: u32) -> BspMask {
+    if let Some(sky) = m.skies.iter().find(|s| s.name == Some(name)) {
+        return sky.active_on_bsps;
+    }
+    let Some(p) = m.object_names.get(name as usize).and_then(|n| n.placement).and_then(|i| m.placements.get(i as usize)) else {
+        return BspMask::EMPTY;
+    };
+    match &p.parent {
+        Some(r) if depth < 16 => BspMask(parent_flags(m, r.name, depth + 1).0 | p.manual_bsps.0),
+        _ => p.stored_can_attach,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +645,52 @@ mod tests {
         // The disagreeing case: its position is in BSP 0, but manual policy
         // ignores the geometry.
         assert_eq!(reach_bsps(LevelFamily::Halo4, &p, BspMask::single(0), &o, &InBsp(0), None), None);
+    }
+
+    #[test]
+    fn attach_gives_halo3_placements_their_bsp_and_skies_their_clusters() {
+        use crate::scenario::scenario::{ObjectName, ParentRef, ScenarioModel};
+        use crate::scenario::scenario_sky::ScenarioSky;
+        let mut child = placement(ObjectType::Scenery);
+        child.parent = Some(ParentRef { name: 0, parent_marker: String::new(), connection_marker: String::new() });
+        let mut m = ScenarioModel {
+            game: blam_tags::game::GameId::Halo3,
+            family: LevelFamily::Halo3,
+            path: String::new(),
+            bsps: Vec::new(),
+            zone_sets: Vec::new(),
+            zone_set_pvs: Vec::new(),
+            skies: vec![ScenarioSky { sky: None, name: Some(0), active_on_bsps: BspMask::single(5) }, ScenarioSky::default()],
+            placements: vec![placement(ObjectType::Crate), child],
+            object_names: vec![ObjectName { name: "main_sky".into(), placement: None }],
+            device_groups: Vec::new(),
+            decals: Vec::new(),
+            decorators: Vec::new(),
+            light_volumes: Vec::new(),
+            cubemaps: Vec::new(),
+            cluster_data: Vec::new(),
+            atmosphere_palette: Vec::new(),
+            camera_fx_palette: Vec::new(),
+            weather_palette: Vec::new(),
+            cutscene_flags: Vec::new(),
+            structure_seams: None,
+            lightmap: None,
+            global_lighting: None,
+            editor_folders: Vec::new(),
+            merges: Default::default(),
+        };
+        // BSP 2 loads; its clusters name sky 0 only.
+        object_placement_attach(&mut m, BspMask::single(2), &[(2, vec![Some(0), None])], &InBsp(2));
+        assert_eq!(m.placements[0].stored_can_attach, BspMask::single(2));
+        // Sky 0 gains BSP 2 and keeps 5; sky 1 is used by no cluster.
+        assert_eq!(m.skies[0].active_on_bsps, BspMask::single(5).with(2));
+        assert!(m.skies[1].active_on_bsps.is_empty());
+        // The child parented to the sky follows the sky.
+        assert_eq!(m.placements[1].stored_can_attach, BspMask::single(5).with(2));
+        // The disagreeing case: a crate outside every loaded BSP gains nothing.
+        let mut m2 = m.clone();
+        m2.placements[0].stored_can_attach = BspMask::EMPTY;
+        object_placement_attach(&mut m2, BspMask::single(2), &[], &InBsp(7));
+        assert!(m2.placements[0].stored_can_attach.is_empty());
     }
 }

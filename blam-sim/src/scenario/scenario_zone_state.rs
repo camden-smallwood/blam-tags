@@ -1,17 +1,46 @@
 //! The loaded level: the active zone set's BSPs read and assembled, with
 //! collision, the portal graph and the objects created (Ares
 //! `scenario/scenario_zone_state.cpp`). Package E-A, stage 2.
+//!
+//! [`level_load`] does what Sapien does on open, in this order:
+//!
+//! 1. the scenario with its resources or children merged, its zone sets run
+//!    through the editor's postprocess, and Sapien's first selection (zone
+//!    set 0; Halo CE and Halo 2 BSP 0);
+//! 2. each active BSP: its structure, its geometry (the lightmap's copy where
+//!    the lightmap is valid), its lightmap records and its collision, each
+//!    sbsp parsed once;
+//! 3. the portal graph of the active BSPs with the zone set's stored PVS, its
+//!    audio clusters and attached skies rebuilt where the PVS is stale, the
+//!    `audio_cluster` flags located through the level's collision;
+//! 4. the placements' bounding spheres from their definitions, the tools'
+//!    attach pass (`can attach to bsp flags`, skies' `active on bsps`), and
+//!    the objects Sapien creates for the active BSPs.
+//!
+//! The parsed sbsp tags are held until the portal graph is built (it reads
+//! every active BSP's portals and seams together), then dropped.
 
-use crate::geometry::geometry_definitions::LevelGeometry;
-use crate::objects::object_placement::{CreatedObject, CreationOptions};
-use crate::physics::collisions::LevelCollision;
-use crate::scenario::scenario::{ScenarioError, ScenarioModel};
-use crate::scenario::scenario_constants::{BspIndex, BspMask};
-use crate::scenario::scenario_lightmap::LightmapBsp;
-use crate::scenario::scenario_zone_sets::BspSelection;
-use crate::structures::structures::{StructureBspModel, StructureError};
-use crate::tag_files::TagProvider;
-use crate::visibility::visibility_collection::PortalGraph;
+use std::collections::HashMap;
+use std::time::Instant;
+
+use blam_tags::fields::TagFieldType;
+use blam_tags::game::GameId;
+use blam_tags::math::{RealPlane3d, RealPoint3d};
+use blam_tags::{TagFile, TagStruct};
+
+use crate::geometry::geometry_definitions::{LevelGeometry, level_geometry_read_with};
+use crate::objects::object_placement::{CreatedObject, CreationOptions, object_placement_attach, objects_create_from_scenario};
+use crate::physics::collisions::{BspCollision, LevelCollision};
+use crate::scenario::scenario::{ScenarioError, ScenarioModel, scenario_load};
+use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
+use crate::scenario::scenario_lightmap::{LightmapBsp, ScenarioLightmapInfo, lightmap_bsp_read, lightmap_bsp_validity, scenario_lightmap_read};
+use crate::scenario::scenario_pvs::{CutsceneFlagInput, PvsRepairInputs, StoredZoneSetPvs, scenario_zone_set_pvs_repair_with, stored_zone_set_pvs};
+use crate::scenario::scenario_zone_sets::{BspSelection, ZoneSetMode, active_bsps, sapien_initial_selection, scenario_postprocess_zone_sets};
+use crate::structures::structures::{StructureBspModel, StructureError, structure_bsp_read};
+use crate::structures::structures_halo1::structure_bsp_read_halo1;
+use crate::structures::structures_halo2::structure_bsp_read_halo2;
+use crate::tag_files::{TagLoadError, TagProvider, TagRef};
+use crate::visibility::visibility_collection::{PortalGraph, portal_graph_build_with};
 
 /// A level ready to draw and query, owned and `Send`.
 #[derive(Debug)]
@@ -22,6 +51,12 @@ pub struct Level {
     pub collision: LevelCollision,
     pub portals: PortalGraph,
     pub objects: Vec<CreatedObject>,
+    /// What the load selected (Sapien's first selection unless given).
+    pub selection: BspSelection,
+    /// What the load could not use (a BSP or lightmap tag that would not
+    /// read, a collision that would not decode).
+    pub warnings: Vec<String>,
+    pub stats: LevelStats,
 }
 
 /// One active BSP.
@@ -30,14 +65,51 @@ pub struct LoadedBsp {
     pub index: BspIndex,
     pub structure: StructureBspModel,
     pub geometry: LevelGeometry,
+    /// The lightmap records: Halo CE's and Halo 2's from their readers; from
+    /// Halo 3 on, the `Lbsp` when it is valid for this structure.
     pub lightmap: Option<LightmapBsp>,
 }
 
-/// Why a level couldn't be loaded. Variants beyond these: E-A.
+/// How long each step took and how much it read.
+#[derive(Debug, Clone, Default)]
+pub struct LevelStats {
+    /// `(step, milliseconds)`, in load order.
+    pub steps: Vec<(&'static str, f64)>,
+    /// Tags read through the provider.
+    pub tags_read: usize,
+    /// Distinct object definitions read for their bounding spheres.
+    pub definitions_read: usize,
+}
+
+impl LevelStats {
+    fn step(&mut self, name: &'static str, since: &mut Instant) {
+        self.steps.push((name, since.elapsed().as_secs_f64() * 1000.0));
+        *since = Instant::now();
+    }
+
+    /// The whole load, in milliseconds.
+    pub fn total_ms(&self) -> f64 {
+        self.steps.iter().map(|(_, ms)| ms).sum()
+    }
+}
+
+/// Why a level couldn't be loaded.
 #[derive(Debug, Clone)]
 pub enum LevelError {
     Scenario(ScenarioError),
     Structure(StructureError),
+}
+
+impl From<ScenarioError> for LevelError {
+    fn from(e: ScenarioError) -> Self {
+        LevelError::Scenario(e)
+    }
+}
+
+impl From<StructureError> for LevelError {
+    fn from(e: StructureError) -> Self {
+        LevelError::Structure(e)
+    }
 }
 
 // A level is built on a worker and handed back.
@@ -46,9 +118,220 @@ const _: fn() = || {
     send::<Level>();
 };
 
+/// A provider that counts its reads.
+struct Counting<'a> {
+    inner: &'a mut dyn TagProvider,
+    reads: usize,
+}
+
+impl TagProvider for Counting<'_> {
+    fn game(&self) -> GameId {
+        self.inner.game()
+    }
+
+    fn read_tag(&mut self, group: &str, path: &str) -> Result<TagFile, TagLoadError> {
+        self.reads += 1;
+        self.inner.read_tag(group, path)
+    }
+}
+
 /// The level of `scenario` for `sel` (Sapien's initial selection when
 /// `None`), each tag read once and dropped.
 pub fn level_load(p: &mut dyn TagProvider, scenario: &str, sel: Option<BspSelection>, o: &CreationOptions) -> Result<Level, LevelError> {
-    let _ = (p, scenario, sel, o);
-    todo!("E-A stage 2")
+    let mut p = Counting { inner: p, reads: 0 };
+    let mut stats = LevelStats::default();
+    let mut warnings = Vec::new();
+    let mut clock = Instant::now();
+
+    // 1. The scenario and the selection.
+    let mut m = scenario_load(&mut p, scenario)?;
+    scenario_postprocess_zone_sets(&mut m, ZoneSetMode::Editor);
+    let selection = sel.unwrap_or_else(|| sapien_initial_selection(&m));
+    let active = active_bsps(&m, selection);
+    let game = m.game;
+    let gen3 = matches!(m.family, LevelFamily::Halo3 | LevelFamily::Reach | LevelFamily::Halo4);
+    stats.step("scenario", &mut clock);
+
+    // 2. Each active BSP.
+    let lightmaps = if gen3 {
+        match m.lightmap.as_ref().map(|r| p.read_tag(&r.group, &r.path)) {
+            Some(Ok(t)) => scenario_lightmap_read(&t, game),
+            Some(Err(e)) => {
+                warnings.push(format!("scenario lightmap: {e}"));
+                ScenarioLightmapInfo::default()
+            }
+            None => ScenarioLightmapInfo::default(),
+        }
+    } else {
+        ScenarioLightmapInfo::default()
+    };
+    let mut collision = LevelCollision::new();
+    let mut bsps = Vec::new();
+    let mut sbsp_tags: Vec<(BspIndex, TagFile)> = Vec::new();
+    for b in active.iter() {
+        let Some(r) = m.bsps.get(b as usize).and_then(|x| x.structure.clone()) else { continue };
+        let tag = match p.read_tag(&r.group, &r.path) {
+            Ok(t) => t,
+            Err(e) => {
+                warnings.push(format!("bsp {b} {}: {e}", r.path));
+                continue;
+            }
+        };
+        bsps.push(read_bsp(&mut p, &m, b, &tag, &lightmaps, &mut warnings)?);
+        match BspCollision::from_structure_bsp(b, tag.root(), game) {
+            Ok(c) => collision.insert(c),
+            Err(e) => warnings.push(format!("bsp {b} collision: {e}")),
+        }
+        sbsp_tags.push((b, tag));
+    }
+    stats.step("bsps", &mut clock);
+
+    // 3. The portal graph, with the zone set's stored PVS repaired where stale.
+    // The zone set's stored PVS (Halo 3 on), in the visibility package's form.
+    let stored: Option<StoredZoneSetPvs> = match selection {
+        BspSelection::ZoneSet(z) => stored_zone_set_pvs(&m, z),
+        BspSelection::SingleBsp(_) => None,
+    };
+    let seams = match m.structure_seams.as_ref().map(|r| p.read_tag(&r.group, &r.path)) {
+        Some(Ok(t)) => Some(t),
+        Some(Err(e)) => {
+            warnings.push(format!("structure seams: {e}"));
+            None
+        }
+        None => None,
+    };
+    let mut portals = {
+        let no_planes: &[RealPlane3d] = &[];
+        let inputs: Vec<(BspIndex, TagStruct<'_>, &[RealPlane3d])> = sbsp_tags
+            .iter()
+            .map(|(b, t)| (*b, t.root(), collision.bsp(*b).map_or(no_planes, |c| c.structure.planes.as_slice())))
+            .collect();
+        portal_graph_build_with(game, &inputs, stored.as_ref(), seams.as_ref())
+    };
+    if let Some(stored) = stored {
+        let inputs = PvsRepairInputs {
+            game: Some(game),
+            stored: Some(stored),
+            cutscene_flags: m.cutscene_flags.iter().map(|f| CutsceneFlagInput { name: f.name.clone(), position: f.position }).collect(),
+            sky_count: m.skies.len(),
+            default_skies: active
+                .iter()
+                .map(|b| (b, m.bsps.get(b as usize).and_then(|x| x.default_sky).and_then(|s| i16::try_from(s).ok())))
+                .collect(),
+        };
+        scenario_zone_set_pvs_repair_with(&inputs, &portals, Some(&collision)).apply(&mut portals);
+    }
+    drop(sbsp_tags);
+    drop(seams);
+    stats.step("portals", &mut clock);
+
+    // 4. Placements: bounds, the attach pass, the objects.
+    if gen3 {
+        stats.definitions_read = read_placement_bounds(&mut p, &mut m);
+    }
+    let cluster_skies: Vec<(BspIndex, Vec<Option<i16>>)> =
+        bsps.iter().map(|b: &LoadedBsp| (b.index, b.structure.clusters.iter().map(|c| c.sky).collect())).collect();
+    object_placement_attach(&mut m, active, &cluster_skies, &collision);
+    let objects = objects_create_from_scenario(&m, active, o, &collision);
+    stats.step("objects", &mut clock);
+    stats.tags_read = p.reads;
+
+    Ok(Level { scenario: m, active, bsps, collision, portals, objects, selection, warnings, stats })
+}
+
+/// One active BSP's structure, geometry and lightmap, by family.
+fn read_bsp(
+    p: &mut dyn TagProvider,
+    m: &ScenarioModel,
+    b: BspIndex,
+    sbsp: &TagFile,
+    lightmaps: &ScenarioLightmapInfo,
+    warnings: &mut Vec<String>,
+) -> Result<LoadedBsp, StructureError> {
+    let game = m.game;
+    match m.family {
+        LevelFamily::Halo1 => {
+            let (mut structure, geometry, lightmap) = structure_bsp_read_halo1(sbsp)?;
+            structure.bsp_index = Some(b);
+            Ok(LoadedBsp { index: b, structure, geometry, lightmap: Some(lightmap) })
+        }
+        LevelFamily::Halo2 => {
+            // The BSP's `structure lightmap` (`scenario_structure_lightmap`).
+            let ltmp = read_optional(p, m.bsps.get(b as usize).and_then(|x| x.lightmap.as_ref()), warnings);
+            let (mut structure, geometry, lightmap) = structure_bsp_read_halo2(sbsp, ltmp.as_ref())?;
+            structure.bsp_index = Some(b);
+            Ok(LoadedBsp { index: b, structure, geometry, lightmap: Some(lightmap) })
+        }
+        _ => {
+            let mut structure = structure_bsp_read(sbsp, game)?;
+            structure.bsp_index = Some(b);
+            // The `Lbsp` of the scenario lightmap's per-pixel set at the BSP's
+            // index; Halo 3 and ODST fall back to the per-vertex set.
+            let mut lbsp = read_optional(p, lightmaps.per_pixel.get(b as usize).and_then(Option::as_ref), warnings);
+            let valid = |l: &TagFile| lightmap_bsp_validity(&structure, l).any_valid(game);
+            if matches!(game, GameId::Halo3 | GameId::Halo3Odst)
+                && !lbsp.as_ref().is_some_and(valid)
+                && let Some(pv) = read_optional(p, lightmaps.per_vertex.get(b as usize).and_then(Option::as_ref), warnings)
+            {
+                lbsp = Some(pv);
+            }
+            if let Some(l) = &lbsp
+                && l.root().read_int_any("bsp reference index").is_some_and(|i| i != i128::from(b))
+            {
+                warnings.push(format!("bsp {b}: its lightmap names another bsp reference index"));
+            }
+            let geometry = level_geometry_read_with(sbsp, &structure, lbsp.as_ref())?;
+            let lightmap = match &lbsp {
+                Some(l) if valid(l) => match lightmap_bsp_read(l, game) {
+                    Ok(x) => Some(x),
+                    Err(e) => {
+                        warnings.push(format!("bsp {b} lightmap: {e}"));
+                        None
+                    }
+                },
+                _ => None,
+            };
+            Ok(LoadedBsp { index: b, structure, geometry, lightmap })
+        }
+    }
+}
+
+fn read_optional(p: &mut dyn TagProvider, r: Option<&TagRef>, warnings: &mut Vec<String>) -> Option<TagFile> {
+    let r = r?;
+    match p.read_tag(&r.group, &r.path) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            warnings.push(format!("{} {}: {e}", r.group, r.path));
+            None
+        }
+    }
+}
+
+/// Every placement's definition's `bounding offset` and `bounding radius`
+/// (the object struct's, reached through the type's parent structs), each
+/// definition read once; returns how many were read. The tools' attach pass
+/// tests this sphere (T `0x140D23F40`; the render model's node-0 default
+/// matrix it also composes is not applied).
+fn read_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> usize {
+    let mut cache: HashMap<(String, String), Option<(RealPoint3d, f32)>> = HashMap::new();
+    for placement in &mut m.placements {
+        let Some(def) = &placement.definition else { continue };
+        let key = (def.group.clone(), def.path.to_ascii_lowercase());
+        let bounds = *cache.entry(key).or_insert_with(|| p.read_tag(&def.group, &def.path).ok().and_then(|t| object_bounds(t.root(), 0)));
+        placement.bounds = bounds;
+    }
+    cache.len()
+}
+
+/// The object struct's bounding sphere: in `s`, or in its first struct field
+/// (`scenery` → `object`, `biped` → `unit` → `object`).
+fn object_bounds(s: TagStruct<'_>, depth: u32) -> Option<(RealPoint3d, f32)> {
+    if let Some(r) = s.read_real("bounding radius") {
+        return Some((s.read_point3d("bounding offset"), r));
+    }
+    if depth >= 4 {
+        return None;
+    }
+    let inner = s.fields().find(|f| f.field_type() == TagFieldType::Struct)?.as_struct()?;
+    object_bounds(inner, depth + 1)
 }
