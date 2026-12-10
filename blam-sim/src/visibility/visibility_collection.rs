@@ -479,7 +479,7 @@ pub fn portal_graph_build(
     let game = scenario.game;
     debug_assert_eq!(LevelFamily::of(game), Some(family));
     let pvs = stored_zone_set_pvs(scenario, zone_set);
-    let mut g = portal_graph_build_with(game, bsps, pvs, seams);
+    let mut g = portal_graph_build_with(game, bsps, pvs.as_ref(), seams);
     if pvs.is_some() {
         crate::scenario::scenario_pvs::scenario_zone_set_pvs_repair(scenario, zone_set, &g).apply(&mut g);
     }

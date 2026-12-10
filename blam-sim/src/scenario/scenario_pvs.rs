@@ -132,16 +132,39 @@ pub fn zone_set_pvs_read(scenario_root: TagStruct<'_>, game: GameId) -> Vec<Stor
         .collect()
 }
 
-/// Zone set `zs`'s stored PVS in the scenario model.
-///
-/// `None` until the scenario model carries its zone sets' stored PVS (its
-/// `ZoneSetPvs` is package E-A's); a graph built without it walks with no
-/// audio clusters, no zone-set skies and every door open. Tests and callers
-/// that read the scenario tag use [`zone_set_pvs_read`] with
-/// [`crate::visibility::visibility_collection::portal_graph_build_with`].
-pub fn stored_zone_set_pvs(m: &ScenarioModel, zs: ZoneSetIndex) -> Option<&StoredZoneSetPvs> {
-    let _ = m.zone_sets.get(zs as usize)?.pvs_index?;
-    None
+/// Zone set `zs`'s stored PVS, from the scenario model's (package E-A's
+/// `ZoneSetPvs`, read from the same blocks as [`zone_set_pvs_read`]); `None`
+/// when the zone set names no PVS.
+pub fn stored_zone_set_pvs(m: &ScenarioModel, zs: ZoneSetIndex) -> Option<StoredZoneSetPvs> {
+    let index = m.zone_sets.get(zs as usize)?.pvs_index?;
+    let z = m.zone_set_pvs.get(index as usize)?;
+    let sky = |v: &[Option<u16>]| v.iter().map(|s| s.and_then(|s| i16::try_from(s).ok())).collect();
+    Some(StoredZoneSetPvs {
+        mask: z.bsps,
+        version: z.version,
+        empty_debug: z.empty_debug_pvs,
+        checksums: z.checksums.clone(),
+        bsps: z
+            .bsp_pvs
+            .iter()
+            .map(|b| StoredBspPvs {
+                cluster_pvs: b.cluster_pvs.clone(),
+                cluster_pvs_doors_closed: b.cluster_pvs_doors_closed.clone(),
+                attached_sky: sky(&b.attached_sky),
+                visible_sky: sky(&b.visible_sky),
+                audio_bits: b.audio_bit_vector.clone(),
+                audio_neighbors: b.audio_neighbors.clone(),
+            })
+            .collect(),
+        device_maps: z
+            .portal_device_map
+            .iter()
+            .map(|d| StoredPortalDeviceMap {
+                associations: d.devices.iter().map(|a| (a.unique_id as i32, a.first_game_portal, a.game_portal_count)).collect(),
+                game_portals: d.game_portal_to_portal.clone(),
+            })
+            .collect(),
+    })
 }
 
 impl StoredZoneSetPvs {
@@ -287,17 +310,29 @@ impl RepairedPvs {
 /// Zone set `zs`'s audio arrays and attached skies, rebuilt from the portal
 /// graph where the stored ones are stale.
 ///
-/// The scenario model does not carry the stored PVS or the cutscene flags yet
-/// (see [`stored_zone_set_pvs`]); with nothing stored there is nothing to
-/// judge, and the result is empty.
+/// The frozen signature has no locator, so the `audio_cluster…` cutscene
+/// flags are placed by cluster bounds; [`scenario_zone_set_pvs_repair_with`]
+/// with a [`LeafLocator`] places them as the game does. With no PVS stored
+/// for the zone set there is nothing to judge, and the result is empty.
 pub fn scenario_zone_set_pvs_repair(m: &ScenarioModel, zs: ZoneSetIndex, g: &PortalGraph) -> RepairedPvs {
-    let inputs = PvsRepairInputs {
+    scenario_zone_set_pvs_repair_with(&pvs_repair_inputs(m, zs), g, None)
+}
+
+/// A repair's inputs from the scenario model: the zone set's stored PVS, the
+/// cutscene flags, the sky count and each BSP's `default sky`.
+pub fn pvs_repair_inputs(m: &ScenarioModel, zs: ZoneSetIndex) -> PvsRepairInputs {
+    PvsRepairInputs {
         game: Some(m.game),
-        stored: stored_zone_set_pvs(m, zs).cloned(),
+        stored: stored_zone_set_pvs(m, zs),
+        cutscene_flags: m.cutscene_flags.iter().map(|f| CutsceneFlagInput { name: f.name.clone(), position: f.position }).collect(),
         sky_count: m.skies.len(),
-        ..PvsRepairInputs::default()
-    };
-    scenario_zone_set_pvs_repair_with(&inputs, g, None)
+        default_skies: m
+            .bsps
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i as BspIndex, b.default_sky.and_then(|s| i16::try_from(s).ok())))
+            .collect(),
+    }
 }
 
 /// The repair with its inputs given. Audio clusters are located with `loc`
