@@ -94,6 +94,7 @@ struct Tally {
     unsealed: usize,
     open_rings: usize,
     ray_misses: Vec<String>,
+    reverse_examples: Vec<String>,
     reverse_aimed: usize,
     reverse_own: usize,
     instances: usize,
@@ -127,6 +128,7 @@ impl Tally {
         self.outside += o.outside;
         self.open_rings += o.open_rings;
         self.ray_misses.extend(o.ray_misses);
+        self.reverse_examples.extend(o.reverse_examples);
         self.reverse_aimed += o.reverse_aimed;
         self.reverse_own += o.reverse_own;
         self.instances += o.instances;
@@ -277,8 +279,38 @@ fn check_rays(name: &str, bsp: &CollisionBspModel, t: &mut Tally) {
         if surface.flags & CollisionSurface::TWO_SIDED == 0 {
             let behind = [c[0] - nf[0] * 0.01, c[1] - nf[1] * 0.01, c[2] - nf[2] * 0.01];
             t.reverse_aimed += 1;
-            if bsp.test_vector(pt(behind), vec3([-v[0], -v[1], -v[2]]), 1.0, front).is_some_and(|h| h.surface as usize == s) {
+            let back_v = vec3([-v[0], -v[1], -v[2]]);
+            if let Some(h) = bsp.test_vector(pt(behind), back_v, 1.0, front).filter(|h| h.surface as usize == s) {
                 t.reverse_own += 1;
+                if t.reverse_examples.len() < 40 {
+                    // What the walk passed through, and what the leaf it
+                    // searched says about the face: enough to tell a facing
+                    // rule from a data quirk.
+                    let leaves = bsp.vector_leaves(pt(behind), back_v, 1.0, front);
+                    let flags: Vec<u16> = leaves.iter().map(|&l| bsp.leaves.get(l as usize).map_or(u16::MAX, |x| x.flags)).collect();
+                    let refs: Vec<i32> = bsp
+                        .leaves
+                        .get(h.leaf as usize)
+                        .map(|l| {
+                            let first = l.first_bsp2d_reference as usize;
+                            bsp.bsp2d_refs
+                                .iter()
+                                .skip(first)
+                                .take(l.bsp2d_reference_count as usize)
+                                .filter(|r| r.plane_index() == surface.plane_index())
+                                .map(|r| r.plane)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    t.reverse_examples.push(format!(
+                        "{name} surface {s} (flags {:#x}, plane {:#x}): from behind hit at t {} in leaf {}; leaves {leaves:?} flags {flags:?}; that leaf's references on the plane {refs:x?}; start leaf {:?}",
+                        surface.flags,
+                        surface.plane,
+                        h.t,
+                        h.leaf,
+                        bsp.bsp3d_test_point(pt(behind))
+                    ));
+                }
             }
         }
     }
@@ -392,6 +424,9 @@ fn report(game: &str, t: &Tally) {
     }
     for m in t.ray_misses.iter().take(20) {
         eprintln!("  ray: {m}");
+    }
+    for m in t.reverse_examples.iter().take(20) {
+        eprintln!("  from behind: {m}");
     }
 }
 
