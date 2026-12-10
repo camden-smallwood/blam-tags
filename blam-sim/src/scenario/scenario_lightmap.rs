@@ -523,25 +523,76 @@ pub fn scenario_lightmap_read(sldt: &TagFile, game: GameId) -> ScenarioLightmapI
     }
 }
 
-/// One block's element bytes as little-endian `u16` words (gen3 MCC tags are
-/// little-endian).
-fn element_words(element: &TagStruct<'_>, out: &mut Vec<u16>) {
-    out.extend(element.raw().chunks_exact(2).map(|w| u16::from_le_bytes([w[0], w[1]])));
+/// The first `words` little-endian `u16` words of an element's bytes (gen3
+/// MCC tags are little-endian). An element can be longer than its fields:
+/// Halo 3's `lightprobe data` element is 32 bytes for its 15 halves.
+fn element_words(element: &TagStruct<'_>, words: usize, out: &mut Vec<u16>) {
+    out.extend(element.raw().chunks_exact(2).take(words).map(|w| u16::from_le_bytes([w[0], w[1]])));
 }
 
-/// Every element of a block, its bytes as words; the stride is the element
-/// size in words.
-fn block_words(element: &TagStruct<'_>, block: &str) -> Option<(Vec<u16>, u16)> {
+/// Every element of a block, `words` words each (every word of the element
+/// when `None`); the stride is the words kept a vertex.
+fn block_words(element: &TagStruct<'_>, block: &str, words: Option<usize>) -> Option<(Vec<u16>, u16)> {
     let b = element.field(block).and_then(|f| f.as_block())?;
     if b.is_empty() {
         return None;
     }
-    let stride = (b.element_size() / 2) as u16;
-    let mut words = Vec::with_capacity(b.len() * stride as usize);
+    let stride = words.unwrap_or(b.element_size() / 2).min(b.element_size() / 2);
+    let mut out = Vec::with_capacity(b.len() * stride);
     for e in b.iter() {
-        element_words(&e, &mut words);
+        element_words(&e, stride, &mut out);
     }
-    Some((words, stride))
+    Some((out, stride as u16))
+}
+
+/// Halves a Halo 3 / ODST per-vertex probe: dominant intensity RGB and four
+/// SH terms × RGB (1-h3 §3.4).
+pub const HALO3_PER_VERTEX_HALVES: usize = 15;
+/// Shorts a Reach converted per-vertex probe (1-reach §3.4).
+pub const REACH_CONVERTED_SHORTS: usize = 9;
+
+/// One Halo 3 / ODST probe's 15 halves read field by field: dominant
+/// intensity r, g, b, then the red, green and blue terms, four each.
+fn halo3_probe_by_fields(probe: &TagStruct<'_>, out: &mut Vec<u16>) {
+    for name in ["dominant light intensity r", "dominant light intensity g", "dominant light intensity b"] {
+        out.push(probe.read_int_any(name).unwrap_or(0) as i16 as u16);
+    }
+    for name in ["red lightprobe terms", "green lightprobe terms", "blue lightprobe terms"] {
+        let terms = probe.field(name).and_then(|f| f.as_array());
+        for k in 0..4 {
+            let v = terms.as_ref().and_then(|a| a.element(k)).and_then(|t| t.read_int_any("coefficient")).unwrap_or(0);
+            out.push(v as i16 as u16);
+        }
+    }
+}
+
+/// A Halo 3 / ODST per-vertex block's `lightprobe data` as 15 halves a
+/// vertex. The 32-byte element is the three intensity halves, two bytes of
+/// padding, then the twelve SH halves, so word 3 is skipped (a 30-byte
+/// element has none). The word map is checked against element 0 read field
+/// by field; if it disagrees, every element is read by its fields.
+fn halo3_per_vertex_halves(block_element: &TagStruct<'_>) -> Vec<u16> {
+    let Some(b) = block_element.field("lightprobe data").and_then(|f| f.as_block()) else { return Vec::new() };
+    let Some(first) = b.element(0) else { return Vec::new() };
+    let map: Vec<usize> = match b.element_size() {
+        32 => [0, 1, 2].into_iter().chain(4..16).collect(),
+        _ => (0..HALO3_PER_VERTEX_HALVES).collect(),
+    };
+    let word = |e: &TagStruct<'_>, i: usize| e.raw().get(2 * i..2 * i + 2).map(|w| u16::from_le_bytes([w[0], w[1]]));
+    let mut expected = Vec::with_capacity(HALO3_PER_VERTEX_HALVES);
+    halo3_probe_by_fields(&first, &mut expected);
+    let mapped: Option<Vec<u16>> = map.iter().map(|&i| word(&first, i)).collect();
+    let mut out = Vec::with_capacity(b.len() * HALO3_PER_VERTEX_HALVES);
+    if mapped.as_ref() == Some(&expected) {
+        for e in b.iter() {
+            out.extend(map.iter().map(|&i| word(&e, i).unwrap_or(0)));
+        }
+    } else {
+        for e in b.iter() {
+            halo3_probe_by_fields(&e, &mut out);
+        }
+    }
+    out
 }
 
 fn read_per_vertex_blocks(root: &TagStruct<'_>, game: GameId) -> Vec<PerVertexBlock> {
@@ -553,13 +604,13 @@ fn read_per_vertex_blocks(root: &TagStruct<'_>, game: GameId) -> Vec<PerVertexBl
             let hdr_scale = e.read_real("vertex buffer hdr scale").unwrap_or(0.0);
             let (words, stride, encoding) = match game {
                 GameId::Halo3 | GameId::Halo3Odst => {
-                    let (w, s) = block_words(&e, "lightprobe data").unwrap_or_default();
-                    (w, s, PerVertexEncoding::Halo3Halves)
+                    let w = halo3_per_vertex_halves(&e);
+                    (w, HALO3_PER_VERTEX_HALVES as u16, PerVertexEncoding::Halo3Halves)
                 }
-                _ => match block_words(&e, "converted lightprobe") {
+                _ => match block_words(&e, "converted lightprobe", Some(REACH_CONVERTED_SHORTS)) {
                     Some((w, s)) => (w, s, PerVertexEncoding::ReachConverted),
                     None => {
-                        let (w, s) = block_words(&e, "full lightprobe data").unwrap_or_default();
+                        let (w, s) = block_words(&e, "full lightprobe data", None).unwrap_or_default();
                         (w, s, PerVertexEncoding::ReachFull)
                     }
                 },
@@ -823,4 +874,26 @@ pub fn instance_lighting(sbsp: &StructureBspModel, lightmap: Option<&LightmapBsp
 /// equals the BSP index (`0x18024EBC8`).
 pub fn lightmap_bsp_for(bsp: i16, candidates: &[&TagFile]) -> Option<usize> {
     candidates.iter().position(|t| t.root().read_int_any("bsp reference index") == Some(i128::from(bsp)))
+}
+
+/// The bitmaps a lightmap draws with, in its kind's order, without empty
+/// references: Halo 3 / ODST the lightprobe array (BC3, depth 8) then the
+/// dominant-intensity array (depth 2); Reach the direction (DXN) then the
+/// intensity array (BC3, 3 layers); Halo 4 the set [`HALO4_TEXTURES`] slots;
+/// Halo 2 the page group; Halo CE the page group. Each reads as stored with
+/// [`crate::bitmaps::bitmap_stored::stored_bitmap`].
+pub fn lightmap_bitmap_refs(lightmap: &LightmapBsp) -> Vec<TagRef> {
+    let mut out = Vec::new();
+    match &lightmap.kind {
+        LightmapKind::Halo1Pages { bitmap } => out.push(bitmap.clone()),
+        LightmapKind::Halo2 { bitmaps, truecolor } => {
+            out.push(bitmaps.clone());
+            out.extend(truecolor.iter().cloned());
+        }
+        LightmapKind::Halo3Sh { lightprobe, intensity, .. } => out.extend([lightprobe.clone(), intensity.clone()]),
+        LightmapKind::ReachDualVmf { a, b, .. } => out.extend([a.clone(), b.clone()]),
+        LightmapKind::Halo4Vmf { textures } => out.extend(textures.iter().cloned()),
+    }
+    out.retain(|r| !r.path.is_empty());
+    out
 }

@@ -50,7 +50,8 @@ pub struct Halo1ReadStats {
     pub surfaces: usize,
     /// Surfaces no cluster's subclusters name: never drawn.
     pub unowned_surfaces: usize,
-    /// Surfaces two clusters name (each draws it).
+    /// Extra cluster memberships: a surface two clusters name counts once
+    /// here and sits in both meshes.
     pub shared_surfaces: usize,
     /// Triangles naming a vertex past their material's.
     pub dropped_triangles: usize,
@@ -136,21 +137,22 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
 
     let (cluster_records, _) = decode_block::<StructureCluster>(root, "clusters", GAME);
     let cluster_block = root.field_path("clusters").and_then(|f| f.as_block());
-    // Surface → cluster, from the subclusters' surface indices.
-    let mut owner = vec![u16::MAX; surfaces.len()];
+    // Surface → the clusters whose subclusters name it. A surface on a
+    // cluster boundary is named by both, and either cluster being visible
+    // puts it in the frame's surface list, so it goes into both meshes.
+    let mut owners: Vec<Vec<u16>> = vec![Vec::new(); surfaces.len()];
     for (ci, c) in cluster_records.iter().enumerate() {
         for sub in c.subclusters.iter().flatten() {
             for s in &sub.surface_indices {
-                let Some(slot) = usize::try_from(s.index).ok().and_then(|i| owner.get_mut(i)) else { continue };
-                if *slot == u16::MAX {
-                    *slot = ci as u16;
-                } else if *slot != ci as u16 {
-                    stats.shared_surfaces += 1;
+                let Some(list) = usize::try_from(s.index).ok().and_then(|i| owners.get_mut(i)) else { continue };
+                if !list.contains(&(ci as u16)) {
+                    list.push(ci as u16);
                 }
             }
         }
     }
-    stats.unowned_surfaces = owner.iter().filter(|&&o| o == u16::MAX).count();
+    stats.unowned_surfaces = owners.iter().filter(|o| o.is_empty()).count();
+    stats.shared_surfaces = owners.iter().map(|o| o.len().saturating_sub(1)).sum();
     let covered: usize = materials.iter().map(|m| m.first_surface + m.surface_count).max().unwrap_or(0);
     stats.surfaces_past_materials = surfaces.len().saturating_sub(covered);
 
@@ -159,15 +161,17 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
     let mut tris: Vec<Vec<Vec<[u16; 3]>>> = vec![vec![Vec::new(); materials.len()]; cluster_count];
     for (mi, m) in materials.iter().enumerate() {
         for si in m.first_surface..m.first_surface + m.surface_count {
-            let (Some(tri), Some(&c)) = (surfaces.get(si), owner.get(si)) else { continue };
-            if c == u16::MAX {
+            let (Some(tri), Some(clusters)) = (surfaces.get(si), owners.get(si)) else { continue };
+            if clusters.is_empty() {
                 continue;
             }
             if tri.iter().any(|&v| v as usize >= m.count) {
                 stats.dropped_triangles += 1;
                 continue;
             }
-            tris[c as usize][mi].push(*tri);
+            for &c in clusters {
+                tris[c as usize][mi].push(*tri);
+            }
         }
     }
 
@@ -249,6 +253,8 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
         compression_info_count: 0,
         instance_geometry_tag_instance_count: None,
         external_reference_count: 0,
+        bsp_index: None,
+        water_definitions: Vec::new(),
     };
     let lit = lightmap_group.is_some();
     let lightmap = LightmapBsp {

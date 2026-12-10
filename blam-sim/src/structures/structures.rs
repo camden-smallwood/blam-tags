@@ -11,7 +11,7 @@
 //! leaves are one byte each, tens of thousands of them.
 
 use blam_tags::game::GameId;
-use blam_tags::math::{RealBounds, RealMatrix4x3, RealPoint3d, RealQuaternion};
+use blam_tags::math::{RealBounds, RealMatrix4x3, RealPoint3d, RealQuaternion, RealRgbColor};
 use blam_tags::render_model::{MeshVertexType, PrtVertexType};
 use blam_tags::typed_enums::SchemaEnum;
 use blam_tags::{TagFile, TagStruct};
@@ -23,6 +23,7 @@ use blam_tags_definitions::structures::structure_bsp_definitions::{
     StructureCluster, StructureEnvironmentObject, StructureEnvironmentObjectPaletteEntry, StructureMarker as MarkerRecord,
 };
 
+use crate::scenario::scenario_constants::BspIndex;
 use crate::tag_files::{TagLoadError, TagRef, decode_block};
 
 /// A structure BSP's metadata, owned and `Send`.
@@ -60,6 +61,50 @@ pub struct StructureBspModel {
     /// (`scenario::structure_meta_halo4`); until it runs, a Halo 4 BSP with
     /// any is read without them.
     pub external_reference_count: u32,
+    /// The scenario BSP index this structure was loaded as. The readers know
+    /// only the tag, so they leave it `None`; the level loader sets it. Tool
+    /// picks a BSP's `scenario cluster data` element by this index
+    /// (`structure_bsp_build_cluster_data_from_scenario` `0x140938200`).
+    pub bsp_index: Option<BspIndex>,
+    /// Halo 2 `water definitions`: only element 0 is drawn, and only when
+    /// its `fov` is non-zero (`render_water` M `0x6B77A0`, 1-h2 §8). Empty
+    /// for the other games, whose water is cluster parts ([`Self::water`]).
+    pub water_definitions: Vec<WaterDefinition>,
+}
+
+/// A Halo 2 water definition. Its surface is a grid the game builds around
+/// the camera at run time (water mesh update M `0x6B84F0`): the `section`
+/// block is empty in every kit tag read, so none of it is geometry here.
+/// When a tag does hold a section, it is read as a mesh after the clusters'
+/// and definitions' ones and its parts are listed in
+/// [`StructureBspModel::water`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WaterDefinition {
+    pub shader: Option<TagRef>,
+    /// The section's mesh, when the tag holds one.
+    pub mesh: Option<u16>,
+    /// `fov`: zero turns the water off.
+    pub fov: f32,
+    /// The plane the sky-only reflection mirrors about (`z = height`).
+    pub height: f32,
+    pub horizon_color: RealRgbColor,
+    pub sun_spot_color: RealRgbColor,
+    pub reflection_tint: RealRgbColor,
+    pub refraction_tint: RealRgbColor,
+    pub sun_specular_power: f32,
+    pub reflection_bump_scale: f32,
+    pub refraction_bump_scale: f32,
+    pub fresnel_scale: f32,
+    pub fog_near: f32,
+    pub fog_far: f32,
+}
+
+impl WaterDefinition {
+    /// Whether the game draws the definition at `index`: element 0, with a
+    /// non-zero `fov`.
+    pub fn drawn(&self, index: usize) -> bool {
+        index == 0 && self.fov != 0.0
+    }
 }
 
 /// [`StructureBspModel::leaves`]' value for a leaf with no cluster.
@@ -496,6 +541,8 @@ pub fn structure_bsp_read(sbsp: &TagFile, game: GameId) -> Result<StructureBspMo
         compression_info_count,
         instance_geometry_tag_instance_count,
         external_reference_count,
+        bsp_index: None,
+        water_definitions: Vec::new(),
     })
 }
 

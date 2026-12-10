@@ -23,6 +23,8 @@ use blam_tags_definitions::runtime::DecodeReport;
 use blam_tags_definitions::scenario::scenario_definitions::ScenarioClusterData;
 use blam_tags_definitions::structures::structure_bsp_definitions::StructureCluster;
 
+use crate::scenario::scenario::ScenarioModel;
+use crate::structures::structures::StructureBspModel;
 use crate::tag_files::decode_block;
 
 /// A cluster's `bounds x/y/z`: `(lower, upper)` per axis.
@@ -237,6 +239,66 @@ pub fn read_cluster_bounds(sbsp: TagStruct<'_>, game: GameId) -> (i32, Vec<Clust
         })
         .collect();
     (checksum, bounds, report)
+}
+
+/// The palette selections of a loaded BSP's clusters: the frozen adapter
+/// over [`cluster_palettes_build`] (design §5, E-F).
+///
+/// The scenario's element is `scenario.cluster_data[sbsp.bsp_index]`, by
+/// index as tool picks it (`0x140938200`). A model whose `bsp_index` the
+/// loader has not set takes the element whose `bsp checksum` equals the
+/// structure's import checksum `[inferred]`; that element is then current
+/// by construction unless its centroid count differs. With no element at
+/// all, tool leaves the structure as it is: the clusters keep their stored
+/// selections, with no source.
+///
+/// [`ScenarioClusterData`](crate::scenario::scenario::ScenarioClusterData)
+/// carries the atmosphere, camera fx and weather blocks, so the acoustics,
+/// background sound and sound environment selections come out NONE here;
+/// the raw readers ([`read_cluster_data`]) have all six.
+pub fn cluster_palettes(scenario: &ScenarioModel, sbsp: &StructureBspModel) -> ClusterPalettes {
+    let bounds: Vec<ClusterBounds> = sbsp
+        .clusters
+        .iter()
+        .map(|c| ClusterBounds {
+            x: (c.bounds[0].lower, c.bounds[0].upper),
+            y: (c.bounds[1].lower, c.bounds[1].upper),
+            z: (c.bounds[2].lower, c.bounds[2].upper),
+        })
+        .collect();
+    let checksum = sbsp.import_checksum as i32;
+    let entry = match sbsp.bsp_index {
+        Some(i) => scenario.cluster_data.get(usize::from(i)),
+        None => scenario.cluster_data.iter().find(|d| d.bsp_checksum == checksum),
+    };
+    let data = entry.map(|d| {
+        let n = d.centroids.len();
+        let widen = |v: &[Option<u16>]| v.iter().map(|i| i.map(u32::from)).collect::<Vec<_>>();
+        ClusterDataSource {
+            bsp_checksum: d.bsp_checksum,
+            centroids: d.centroids.clone(),
+            acoustics: vec![None; n],
+            background_sounds: vec![None; n],
+            sound_environments: vec![None; n],
+            weather: widen(&d.weather),
+            atmospheric: widen(&d.atmosphere),
+            camera_fx: widen(&d.camera_fx),
+        }
+    });
+    cluster_palettes_build(data.as_ref(), checksum, &bounds).unwrap_or_else(|| ClusterPalettes {
+        stale: false,
+        clusters: sbsp
+            .clusters
+            .iter()
+            .map(|c| ClusterPaletteEntry {
+                source: None,
+                weather: c.weather.and_then(|w| u32::try_from(w).ok()),
+                atmosphere: c.atmosphere.and_then(|a| u8::try_from(a).ok()).filter(|&a| a != 0xFF),
+                camera_fx: c.camera_fx.and_then(|a| u8::try_from(a).ok()).filter(|&a| a != 0xFF),
+                ..ClusterPaletteEntry::default()
+            })
+            .collect(),
+    })
 }
 
 #[cfg(test)]

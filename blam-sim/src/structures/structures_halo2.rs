@@ -27,7 +27,7 @@ use blam_tags_definitions::geometry::geometry_definitions_new::GeometryMaterial;
 use blam_tags_definitions::structures::instanced_geometry_definitions::StructureInstancedGeometryInstance;
 use blam_tags_definitions::structures::structure_bsp_definitions::StructureMarker as MarkerRecord;
 
-use crate::geometry::geometry_definitions::{GeometrySource, LevelGeometry, MeshOwner};
+use crate::geometry::geometry_definitions::{GeometrySource, LevelGeometry, MeshOwner, UNOWNED};
 use crate::geometry::geometry_definitions_halo2::{SectionStats, bucket_vertex, read_section};
 use crate::geometry::lightprobe_definitions::Sh9Rgb;
 use crate::scenario::scenario_lightmap::{
@@ -35,7 +35,7 @@ use crate::scenario::scenario_lightmap::{
 };
 use crate::structures::structures::{
     InstanceDefinitionInfo, InstanceFlagsByName, InstanceInfo, LightmappingPolicy, MeshInfo, StructureBspModel, StructureClusterInfo,
-    StructureError, StructureMarker, field_index, first_int, first_real, flag_named, index16, read_environment_objects, read_leaves, tag_ref, tag_ref_field,
+    StructureError, StructureMarker, WaterDefinition, WaterPartRef, field_index, first_int, first_real, flag_named, index16, read_environment_objects, read_leaves, tag_ref, tag_ref_field,
 };
 use crate::tag_files::decode_block;
 
@@ -54,6 +54,8 @@ pub struct Halo2ReadStats {
     pub sections: SectionStats,
     /// Sections whose lighting flags say `has lm colors`.
     pub color_sections: usize,
+    /// Water definitions whose `section` block holds a section.
+    pub water_sections: usize,
 }
 
 /// A Halo 2 structure BSP with its geometry and lightmap (`ltmp`).
@@ -80,7 +82,7 @@ pub fn structure_bsp_read_halo2_with_stats(
     // A tag whose pad is empty keeps the checksum on its clusters alone.
     let import_checksum = if stats.root_checksum != 0 { stats.root_checksum } else { stats.cluster_checksum.unwrap_or(0) };
 
-    let group = ltmp.and_then(|l| l.root().field_path("lightmap groups[0]").and_then(|f| f.as_struct()));
+    let group = ltmp.and_then(|l| l.root().descend("lightmap groups[0]"));
     stats.lightmap_checksum = group.as_ref().and_then(|g| g.read_int_any("structure checksum")).map(|v| v as u32);
     stats.lightmap_merged_mark = group.as_ref().and_then(|g| g.read_int_any("flags")).is_some_and(|f| f & 0x2 != 0);
     let swap = stats.lightmap_checksum == Some(import_checksum) && !stats.lightmap_merged_mark;
@@ -144,6 +146,44 @@ pub fn structure_bsp_read_halo2_with_stats(
             )
         };
         add(section, info, MeshOwner::InstanceDefinition(di as u16), &mut stats);
+    }
+    // Water: the definitions' own sections, after the clusters' and
+    // definitions' meshes. Kit tags leave them empty (the game builds the
+    // surface around the camera), so usually nothing is added.
+    let water_block = root.field_path("water definitions").and_then(|f| f.as_block());
+    let mut water = Vec::new();
+    let mut water_definitions = Vec::new();
+    for w in water_block.iter().flat_map(|b| b.iter()) {
+        let section = w.field("section").and_then(|f| f.as_block()).and_then(|b| b.element(0));
+        let mesh = section.as_ref().map(|_| (cluster_count + def_count + stats.water_sections) as u16);
+        if let Some(section) = section {
+            stats.water_sections += 1;
+            add(Some(section), None, UNOWNED, &mut stats);
+        }
+        let rgb = |name: &str| w.read_rgb(name);
+        let real = |name: &str| w.read_real(name).unwrap_or(0.0);
+        water_definitions.push(WaterDefinition {
+            shader: tag_ref_field(&w, "shader"),
+            mesh,
+            fov: real("fov"),
+            height: real("height"),
+            horizon_color: rgb("horizon color"),
+            sun_spot_color: rgb("sun spot color"),
+            reflection_tint: rgb("reflection tint"),
+            refraction_tint: rgb("refraction tint"),
+            sun_specular_power: real("sun specular power"),
+            reflection_bump_scale: real("reflection bump scale"),
+            refraction_bump_scale: real("refraction bump scale"),
+            fresnel_scale: real("fresnel scale"),
+            fog_near: real("fog near"),
+            fog_far: real("fog far"),
+        });
+    }
+    for d in &water_definitions {
+        if let Some(m) = d.mesh {
+            let parts = meshes.get(m as usize).map_or(0, |mesh| mesh.parts.len());
+            water.extend((0..parts).map(|p| WaterPartRef { mesh: m, part: p as u16 }));
+        }
     }
     let geometry = LevelGeometry { source: if swap { GeometrySource::LightmapCopy } else { GeometrySource::Structure }, meshes };
 
@@ -217,11 +257,13 @@ pub fn structure_bsp_read_halo2_with_stats(
         leaves: read_leaves(&root),
         markers,
         environment_objects: read_environment_objects(&root, GAME),
-        water: Vec::new(),
+        water,
         meshes: mesh_infos,
         compression_info_count: 0,
         instance_geometry_tag_instance_count: None,
         external_reference_count: 0,
+        bsp_index: None,
+        water_definitions,
     };
 
     let lightmap = read_lightmap(group.as_ref(), &model, lightmaps_available, bitmap_group);
