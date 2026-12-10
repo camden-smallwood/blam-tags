@@ -1,0 +1,5 @@
+//! Decorators: the tools' bake of a scenario's decorator placements into
+//! each BSP's groups and instance buffers, lit in place (Ares `decorators/`,
+//! MCC `tool.exe`).
+
+pub mod decorator_bake;

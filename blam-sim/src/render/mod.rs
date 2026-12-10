@@ -2,3 +2,4 @@
 //! `render/`): camera effects.
 
 pub mod camera_fx_settings;
+pub mod render_objects_static_lighting;

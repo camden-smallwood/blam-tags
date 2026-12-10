@@ -58,6 +58,7 @@ pub mod animations;
 pub mod bitmaps;
 pub mod camera;
 pub mod cubemaps;
+pub mod decorators;
 pub mod devices;
 pub mod effects;
 pub mod game;

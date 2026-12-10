@@ -1,0 +1,544 @@
+//! Object lighting in a level: one lighting state per root object, chosen by
+//! a fixed order (Ares `render/render_objects_static_lighting.cpp`
+//! `object_update_cached_render_lighting` `:821`, G `0x18028B678` ✓; the
+//! order is `lights_prepare_for_object_static_new`, Ares
+//! `objects/object_lights.cpp:178`, G `0x1803AE77C` ✓). Package E-G.
+//!
+//! The first hit wins (2-h3 §2.1):
+//!
+//! 1. model flag `model use sky lighting` → the sky probe;
+//! 2. model flag `model use airprobe lighting` → the air probe blend;
+//! 3. the placement's `light airprobe name` → that air probe (`all` → the
+//!    blend);
+//! 4. the object's stored probe: scenery → the `Lbsp`'s `scenery probes`,
+//!    machine → its `device machine probes[i].probes[0]` (MCC reads the
+//!    per-BSP tag, G `0x1803AE77C`, `0x18022B708`);
+//! 5. rays onto the structure and one lightmap texel
+//!    ([`crate::geometry::geometry_sampling::sample`]);
+//! 6. the air probe blend; 7. the sky probe;
+//! 8. otherwise the default sample, with no dominant light.
+//!
+//! A static preview takes the first sample only: an object that does not
+//! move never refreshes, and the first sample snaps (`object_refresh_lighting`
+//! Ares `:1313`).
+//!
+//! Not modelled: object collision (a ray never hits another object),
+//! cinematic lighting, first-person objects, flying bipeds and creatures
+//! (their movement state is run-time), the object header flag that skips the
+//! stored probe (taken as clear).
+
+// SH terms are indexed by channel and term.
+#![allow(clippy::needless_range_loop)]
+
+use std::collections::HashMap;
+
+use blam_tags::TagStruct;
+use blam_tags::fields::TagFieldType;
+use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
+
+use crate::geometry::geometry_sampling::{
+    LevelSampling, SampleOutcome, Sh9Light, default_sky_lightprobe, level_airprobes, object_struct, read_tag, sample, sample_air_probes,
+};
+use crate::objects::object_placement::{CreatedObject, ObjectType};
+use crate::physics::collisions::LeafLocator;
+use crate::scenario::scenario::{Placement, PlacementSource};
+use crate::scenario::scenario_constants::BspMask;
+use crate::scenario::scenario_lightmap::ObjectProbe;
+use crate::scenario::scenario_zone_sets::BspSelection;
+use crate::scenario::scenario_zone_state::Level;
+use crate::structures::structures::tag_ref_field;
+use crate::tag_files::{TagProvider, TagRef};
+
+/// What an object's definition says about its lighting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DefinitionLighting {
+    /// Model flag bit 3, `model use sky lighting`.
+    pub use_sky_lighting: bool,
+    /// Model flag bit 5, `model use airprobe lighting`.
+    pub use_airprobe_lighting: bool,
+    /// Object flag `search cardinal direction lightmaps on failure`
+    /// (`_object_searches_lightmaps_on_failure_bit`).
+    pub search_cardinal_on_failure: bool,
+    /// A vehicle whose physics type is in mask 0x94 (human plane, alien
+    /// fighter, vtol: `vehicle_get_type`, Ares `object_lights.cpp:338`).
+    pub flying: bool,
+}
+
+/// Which rule lit an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightingSource {
+    /// A copy of its ultimate parent's.
+    Parent,
+    Sky,
+    AirProbes,
+    NamedAirProbe,
+    SceneryProbe,
+    MachineProbe,
+    Ray,
+    /// Nothing succeeded: the default sample.
+    Default,
+}
+
+/// Which rules [`object_lighting`] may use: all by default; a gate turns the
+/// stored ones off to see what the rays give.
+#[derive(Debug, Clone, Copy)]
+pub struct ObjectLightingOptions {
+    pub stored_probes: bool,
+    pub air_probes: bool,
+}
+
+impl Default for ObjectLightingOptions {
+    fn default() -> Self {
+        ObjectLightingOptions { stored_probes: true, air_probes: true }
+    }
+}
+
+/// What object lighting reads beyond the [`Level`] and its
+/// [`LevelSampling`]: per placement its definition's flags and its `light
+/// airprobe name`; the scenario's `big vehicle use center point for light
+/// sampling` flag.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectLightingInputs {
+    /// Per [`crate::scenario::scenario::ScenarioModel::placements`] index.
+    pub definitions: Vec<Option<DefinitionLighting>>,
+    /// Per placement index.
+    pub airprobe_names: Vec<Option<String>>,
+    pub big_vehicle_use_center_point: bool,
+    pub options: ObjectLightingOptions,
+    pub warnings: Vec<String>,
+}
+
+/// The scenario block that holds a type's placements, in the scenario and in
+/// its resources (`scenario_*_resource`).
+fn block_names(kind: ObjectType) -> Option<(&'static str, &'static str)> {
+    Some(match kind {
+        ObjectType::Scenery => ("scenery", "scenerys"),
+        ObjectType::Biped => ("bipeds", "bipeds"),
+        ObjectType::Vehicle => ("vehicles", "vehicles"),
+        ObjectType::Equipment => ("equipment", "equipments"),
+        ObjectType::Weapon => ("weapons", "weapons"),
+        ObjectType::Machine => ("machines", "machines"),
+        ObjectType::Terminal => ("terminals", "terminals"),
+        ObjectType::Control => ("controls", "controls"),
+        ObjectType::SoundScenery => ("sound scenery", "sound_scenerys"),
+        ObjectType::Crate => ("crates", "crates"),
+        ObjectType::Creature => ("creatures", "creatures"),
+        ObjectType::Giant => ("giants", "giants"),
+        ObjectType::EffectScenery => ("effect scenery", "effect_scenerys"),
+        ObjectType::ArgDevice => ("arg devices", "arg devices"),
+        _ => return None,
+    })
+}
+
+/// A definition's lighting flags: its object struct's flags, its model's
+/// flags and, for a vehicle, its physics type.
+fn definition_lighting(p: &mut dyn TagProvider, definition: &TagRef, warnings: &mut Vec<String>) -> Option<DefinitionLighting> {
+    let tag = read_tag(p, definition, warnings)?;
+    let root = tag.root();
+    let object = object_struct(root, 0)?;
+    let names = |s: &TagStruct<'_>, field: &str| s.read_flag_names(field).unwrap_or_default().into_iter().map(|(_, n)| n).collect::<Vec<_>>();
+    let search_cardinal_on_failure = names(&object, "flags").iter().any(|n| n == "search cardinal direction lightmaps on failure");
+    let flying = definition.group == "vehicle" && vehicle_physics_type(&root).is_some_and(|t| t < 32 && (1u32 << t) & 0x94 != 0);
+    let model = tag_ref_field(&object, "model");
+    drop(tag);
+    let mut out = DefinitionLighting { search_cardinal_on_failure, flying, ..DefinitionLighting::default() };
+    if let Some(model) = model.and_then(|m| read_tag(p, &m, warnings)) {
+        let flags = names(&model.root(), "flags");
+        out.use_sky_lighting = flags.iter().any(|n| n == "model use sky lighting");
+        out.use_airprobe_lighting = flags.iter().any(|n| n == "model use airprobe lighting");
+    }
+    Some(out)
+}
+
+/// The index of a vehicle's first non-empty `physics types` block, in the
+/// order of `e_vehicle_type` (tank, jeep, plane, alien scout, alien fighter,
+/// turret, mantis, vtol, chopper, guardian).
+fn vehicle_physics_type(root: &TagStruct<'_>) -> Option<u32> {
+    let types = root.field("physics types").and_then(|f| f.as_struct())?;
+    types.fields().filter(|f| f.field_type() == TagFieldType::Block).position(|f| f.as_block().is_some_and(|b| !b.is_empty())).map(|i| i as u32)
+}
+
+/// Each placement's `object data/light airprobe name`, read from the tag its
+/// placement came from.
+fn airprobe_names(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<Option<String>> {
+    let m = &level.scenario;
+    let mut out = vec![None; m.placements.len()];
+    // Placements by the tag they came from.
+    let mut by_source: Vec<(PlacementSource, Vec<usize>)> = Vec::new();
+    for (i, pl) in m.placements.iter().enumerate() {
+        match by_source.iter_mut().find(|(s, _)| *s == pl.source) {
+            Some((_, v)) => v.push(i),
+            None => by_source.push((pl.source, vec![i])),
+        }
+    }
+    for (source, indices) in by_source {
+        let (r, resource) = match source {
+            PlacementSource::Scenario => (TagRef { group: "scenario".into(), path: m.path.clone() }, false),
+            PlacementSource::Merged(k) => match m.merges.sources.get(k as usize) {
+                Some(s) => (TagRef { group: s.group.clone(), path: s.path.clone() }, s.group != "scenario"),
+                None => continue,
+            },
+        };
+        let Some(tag) = read_tag(p, &r, warnings) else { continue };
+        let root = tag.root();
+        for i in indices {
+            let pl = &m.placements[i];
+            let Some((scenario_block, resource_block)) = block_names(pl.kind) else { continue };
+            let block = if resource { resource_block } else { scenario_block };
+            out[i] = root
+                .field(block)
+                .and_then(|f| f.as_block())
+                .and_then(|b| b.element(pl.block_index as usize))
+                .and_then(|e| e.field_path("object data").and_then(|f| f.as_struct()).and_then(|o| o.read_string_id("light airprobe name")));
+        }
+    }
+    out
+}
+
+/// Everything [`object_lighting`] reads beyond the level and its sampling,
+/// each definition read once.
+pub fn object_lighting_inputs_load(p: &mut dyn TagProvider, level: &Level) -> ObjectLightingInputs {
+    let mut warnings = Vec::new();
+    let m = &level.scenario;
+    let mut cache: HashMap<(String, String), Option<DefinitionLighting>> = HashMap::new();
+    let mut definitions = vec![None; m.placements.len()];
+    for o in &level.objects {
+        let Some(def) = m.placements.get(o.placement as usize).and_then(|pl| pl.definition.as_ref()) else { continue };
+        let key = (def.group.clone(), def.path.to_ascii_lowercase());
+        let lighting = *cache.entry(key).or_insert_with(|| definition_lighting(p, def, &mut warnings));
+        definitions[o.placement as usize] = lighting;
+    }
+    let names = airprobe_names(p, level, &mut warnings);
+    let big_vehicle_use_center_point = read_tag(p, &TagRef { group: "scenario".into(), path: m.path.clone() }, &mut warnings)
+        .and_then(|t| t.root().read_flag_names("flags"))
+        .is_some_and(|f| f.iter().any(|(_, n)| n.contains("big vehicle use center point")));
+    ObjectLightingInputs {
+        definitions,
+        airprobe_names: names,
+        big_vehicle_use_center_point,
+        options: ObjectLightingOptions::default(),
+        warnings,
+    }
+}
+
+/// Forward, left and up from yaw, pitch and roll (H3 G `0x1800A1540`).
+pub fn euler_basis(rotation: RealEulerAngles3d) -> [[f32; 3]; 3] {
+    let (sy, cy) = rotation.yaw.sin_cos();
+    let (sp, cp) = rotation.pitch.sin_cos();
+    let (sr, cr) = rotation.roll.sin_cos();
+    [
+        [cy * cp, sy * cr - sp * sr * cy, sp * cr * cy + sy * sr],
+        [-sy * cp, sp * sr * sy + cy * cr, cy * sr - sp * cr * sy],
+        [-sp, -cp * sr, cp * cr],
+    ]
+}
+
+/// An object's bounding sphere in the world (`object_get_bounding_sphere`):
+/// the definition's `bounding offset` through the rotation and scale, its
+/// radius × scale; the position and 0 without bounds.
+pub fn bounding_sphere(position: RealPoint3d, rotation: RealEulerAngles3d, scale: f32, bounds: Option<(RealPoint3d, f32)>) -> (RealPoint3d, f32) {
+    let Some((offset, radius)) = bounds else { return (position, 0.0) };
+    let [forward, left, up] = euler_basis(rotation);
+    let pos = [position.x, position.y, position.z];
+    let at = |k: usize| pos[k] + scale * (offset.x * forward[k] + offset.y * left[k] + offset.z * up[k]);
+    (RealPoint3d { x: at(0), y: at(1), z: at(2) }, radius * scale)
+}
+
+/// A placement's bounding sphere, from the bounds the level load read.
+pub fn placement_bounding_sphere(p: &Placement) -> (RealPoint3d, f32) {
+    bounding_sphere(p.position, p.rotation, p.scale_or_one(), p.bounds)
+}
+
+/// The sideways rays (`lightmap_sample_raycast_sideways`, Ares
+/// `object_lights.cpp:162`, G `0x180F41DD0`).
+pub const RAYCAST_SIDEWAYS: [[f32; 3]; 9] = [
+    [-10.0, 0.0, -5.0],
+    [10.0, 0.0, -5.0],
+    [0.0, -10.0, -5.0],
+    [0.0, 10.0, -5.0],
+    [0.0, 0.0, -40.0],
+    [-10.0, 0.0, 5.0],
+    [10.0, 0.0, 5.0],
+    [0.0, -10.0, 5.0],
+    [0.0, 10.0, 5.0],
+];
+
+/// How the rays went (`_distant_lighting_result_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DistantResult {
+    Success,
+    Failure,
+    HitButFailure,
+}
+
+fn scale(v: [f32; 3], k: f32) -> [f32; 3] {
+    [v[0] * k, v[1] * k, v[2] * k]
+}
+
+/// The rays of `lights_distant_lighting_at_point_new` (Ares `:455`, G
+/// `0x1803AEC3C` ✓), each `(start offset, vector)` from the bounding centre:
+/// sideways from `c − 0.001·v`; flying down and up 2R; a dead biped down 10R,
+/// −up 3R, −up 4R; scenery or biped −up 3R, −up 4R, down 10R; anything else
+/// down 10R from `+Z·r` (`+Z·0.1r` for a big vehicle under the scenario
+/// flag).
+fn ray_set(kind: ObjectType, dead: bool, up: [f32; 3], flying: bool, sideways: bool, radius: f32, big_vehicle_center: bool) -> Vec<([f32; 3], [f32; 3])> {
+    if sideways {
+        return RAYCAST_SIDEWAYS.iter().map(|v| (scale(*v, -0.001), *v)).collect();
+    }
+    let r = radius.max(0.05);
+    let big_r = r.max(0.4);
+    let (down, z) = ([0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
+    let neg_up = scale(up, -1.0);
+    if flying {
+        vec![([0.0; 3], scale(down, big_r * 2.0)), ([0.0; 3], scale(z, big_r * 2.0))]
+    } else if kind == ObjectType::Biped && dead {
+        let v1 = scale(neg_up, big_r * 3.0);
+        vec![(scale(z, r), scale(down, big_r * 10.0)), (scale(v1, -0.01), v1), (scale(up, r), scale(neg_up, big_r * 4.0))]
+    } else if matches!(kind, ObjectType::Scenery | ObjectType::Biped) {
+        let v0 = scale(neg_up, big_r * 3.0);
+        vec![(scale(v0, -0.01), v0), (scale(up, r), scale(neg_up, big_r * 4.0)), (scale(z, r), scale(down, big_r * 10.0))]
+    } else {
+        let lift = if kind == ObjectType::Vehicle && r > 2.0 && big_vehicle_center { r * 0.1 } else { r };
+        vec![(scale(z, lift), scale(down, big_r * 10.0))]
+    }
+}
+
+/// The rays in order until one samples (`lights_distant_lighting_at_point_new`).
+fn distant_lighting(level: &Level, sampling: &LevelSampling, center: RealPoint3d, rays: &[([f32; 3], [f32; 3])]) -> (DistantResult, Sh9Light) {
+    let mut hit_anything = false;
+    for &(offset, v) in rays {
+        let start = RealPoint3d { x: center.x + offset[0], y: center.y + offset[1], z: center.z + offset[2] };
+        let (outcome, s) = sample(level, sampling, start, RealVector3d { i: v[0], j: v[1], k: v[2] }, true, true);
+        match outcome {
+            SampleOutcome::Success => return (DistantResult::Success, s.light),
+            SampleOutcome::HitButFailure => hit_anything = true,
+            _ => {}
+        }
+    }
+    (if hit_anything { DistantResult::HitButFailure } else { DistantResult::Failure }, Sh9Light::default_sample())
+}
+
+/// The sky probe of the sky visible from the object's cluster, its dominant
+/// light derived; else, when the level has a sky, the default sky probe with
+/// contrast 10 (`lights_sky_lighing_at_point_new`, Ares `:688`, G
+/// `0x1803AF450` ✓).
+fn sky_lighting(level: &Level, sampling: &LevelSampling, center: RealPoint3d) -> Option<Sh9Light> {
+    if let Some(cluster) = level.collision.cluster_at(level.active, center)
+        && let Some(sky) = level.portals.visible_sky(cluster).and_then(|s| usize::try_from(s).ok())
+        && let Some(probe) = sampling.skies.get(sky).and_then(|s| s.probe)
+    {
+        return Some(Sh9Light::from_sh(probe));
+    }
+    (!level.scenario.skies.is_empty()).then(|| Sh9Light { contrast: 10.0, ..default_sky_lightprobe(sampling) })
+}
+
+/// The zone set's BSPs, for the air probes.
+fn zone_set_bsps(level: &Level) -> BspMask {
+    match level.selection {
+        BspSelection::ZoneSet(z) => level.scenario.zone_sets.get(z as usize).map_or(level.active, |s| s.bsps),
+        BspSelection::SingleBsp(_) => level.active,
+    }
+}
+
+/// Whether a stored probe is this placement's: unique id, type and, when
+/// both are set, origin BSP (`object_new`, Ares `objects.cpp:2340`; ODST's
+/// match `0x140ACE210` takes the origin BSP when the source is `structure`).
+fn probe_matches(probe: &ObjectProbe, p: &Placement, type_name: &str) -> bool {
+    probe.unique_id as u32 == p.unique_id
+        && probe.object_type.as_deref().is_none_or(|t| t == type_name)
+        && match (probe.origin_bsp, p.origin_bsp) {
+            (Some(a), Some(b)) => a == u16::from(b),
+            _ => true,
+        }
+}
+
+/// The object's lighting and the rule that gave it.
+pub fn object_lighting_traced(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject) -> (Sh9Light, LightingSource) {
+    object_lighting_at_depth(level, sampling, inputs, object, 0)
+}
+
+/// The object's lighting (`object_update_cached_render_lighting`, first
+/// sample): a child copies its ultimate parent's; otherwise the order of
+/// `lights_prepare_for_object_static_new`; a sample that never succeeds is
+/// the default sample.
+pub fn object_lighting(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject) -> Sh9Light {
+    object_lighting_traced(level, sampling, inputs, object).0
+}
+
+fn object_lighting_at_depth(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject, depth: u32) -> (Sh9Light, LightingSource) {
+    let m = &level.scenario;
+    let Some(p) = m.placements.get(object.placement as usize) else { return (Sh9Light::default_sample(), LightingSource::Default) };
+    // A child copies its ultimate parent's lighting (G `0x18028B678`).
+    if let Some(parent) = &p.parent
+        && depth < 8
+        && let Some(po) = level.objects.iter().find(|o| m.placements.get(o.placement as usize).is_some_and(|q| q.name == Some(parent.name)))
+    {
+        return (object_lighting_at_depth(level, sampling, inputs, po, depth + 1).0, LightingSource::Parent);
+    }
+    let def = inputs.definitions.get(object.placement as usize).copied().flatten().unwrap_or_default();
+    let (center, radius) = placement_bounding_sphere(p);
+    let has_lightmap = m.lightmap.is_some();
+    let zone = zone_set_bsps(level);
+
+    // 1. Sky lighting.
+    if def.use_sky_lighting {
+        return match sky_lighting(level, sampling, center) {
+            Some(l) => (l, LightingSource::Sky),
+            None => (Sh9Light::default_sample(), LightingSource::Default),
+        };
+    }
+    // 2. Air probe lighting.
+    if def.use_airprobe_lighting
+        && let Some(l) = sample_air_probes(level, zone, center)
+    {
+        return (l, LightingSource::AirProbes);
+    }
+    // 3. The placement's named air probe.
+    let mut matched_airprobe = false;
+    if inputs.options.air_probes
+        && has_lightmap
+        && let Some(name) = inputs.airprobe_names.get(object.placement as usize).and_then(Option::as_ref)
+    {
+        if name == "all" {
+            matched_airprobe = true;
+            if let Some(l) = sample_air_probes(level, zone, center) {
+                return (l, LightingSource::AirProbes);
+            }
+        } else if let Some(probe) = named_airprobe(level, p, name) {
+            return (probe, LightingSource::NamedAirProbe);
+        }
+    }
+    // 4. The stored probe, when no air probe was matched.
+    if inputs.options.stored_probes
+        && has_lightmap
+        && !matched_airprobe
+        && let Some((l, source)) = stored_probe(level, p, center)
+    {
+        return (l, source);
+    }
+    // 5. Rays.
+    let sideways = def.search_cardinal_on_failure;
+    let up = euler_basis(p.rotation)[2];
+    let rays = ray_set(p.kind, p.flags.dead, up, def.flying, sideways, radius, inputs.big_vehicle_use_center_point);
+    let (mut result, mut light) = distant_lighting(level, sampling, center, &rays);
+    if result != DistantResult::Success && !def.flying && sideways {
+        (result, light) = distant_lighting(level, sampling, center, &rays);
+    }
+    if result == DistantResult::Success {
+        return (light, LightingSource::Ray);
+    }
+    // 6, 7. The air probes, then the sky (no earlier valid lighting: the
+    // first sample).
+    if inputs.options.air_probes
+        && let Some(l) = sample_air_probes(level, zone, center)
+    {
+        return (l, LightingSource::AirProbes);
+    }
+    match sky_lighting(level, sampling, center) {
+        Some(l) => (l, LightingSource::Sky),
+        None => (Sh9Light::default_sample(), LightingSource::Default),
+    }
+}
+
+/// The BSP an object is in, for its `Lbsp`: the one holding its position,
+/// else its first BSP.
+fn object_bsp(level: &Level, p: &Placement, center: RealPoint3d) -> Option<u8> {
+    level.collision.leaf_at(level.active, center).map(|(b, _)| b).or(p.origin_bsp).or_else(|| level.active.iter().next())
+}
+
+/// A named air probe: in the object's BSP's `Lbsp`, else in any BSP's
+/// (`object_new`, 2-h3 §2.1); its own dominant light, contrast 10
+/// (`sample_one_air_probe`, Ares `:1465`).
+fn named_airprobe(level: &Level, p: &Placement, name: &str) -> Option<Sh9Light> {
+    let (center, _) = placement_bounding_sphere(p);
+    let own = object_bsp(level, p, center);
+    let mut in_own = level.bsps.iter().filter(|b| Some(b.index) == own).filter_map(|b| b.lightmap.as_ref()).flat_map(|l| l.airprobes.iter());
+    let found = in_own.find(|a| a.name == name).or_else(|| level_airprobes(level).find(|a| a.name == name))?;
+    found.probe.as_ref().and_then(Sh9Light::from_stored_probe)
+}
+
+/// The object's stored probe in its BSP's `Lbsp` (Ares `:254–330`; MCC the
+/// per-BSP tag): scenery → `scenery probes`, machine → the first probe of its
+/// `device machine probes` entry.
+fn stored_probe(level: &Level, p: &Placement, center: RealPoint3d) -> Option<(Sh9Light, LightingSource)> {
+    let bsp = object_bsp(level, p, center)?;
+    let lightmap = level.bsps.iter().find(|b| b.index == bsp)?.lightmap.as_ref()?;
+    match p.kind {
+        ObjectType::Scenery => {
+            let probe = lightmap.scenery_probes.iter().find(|s| probe_matches(s, p, "scenery"))?;
+            Some((Sh9Light::from_stored_probe(probe.probe.as_ref()?)?, LightingSource::SceneryProbe))
+        }
+        ObjectType::Machine => {
+            let probe = lightmap.machine_probes.iter().find(|s| probe_matches(s, p, "machine"))?;
+            let (_, first) = probe.positioned.first()?;
+            Some((Sh9Light::from_stored_probe(first)?, LightingSource::MachineProbe))
+        }
+        _ => None,
+    }
+}
+
+/// The object's stored probe, for a gate: what rule 4 would give it.
+pub fn stored_object_probe(level: &Level, object: &CreatedObject) -> Option<Sh9Light> {
+    let p = level.scenario.placements.get(object.placement as usize)?;
+    let (center, _) = placement_bounding_sphere(p);
+    stored_probe(level, p, center).map(|(l, _)| l)
+}
+
+/// The ten lighting constants of one draw, `p/v_lighting_constant_0..9`
+/// (`calculate_and_set_ravi_constants_internal`, Ares
+/// `render/lighting_interface.cpp:292`, G `0x180298CC4` ✓): 0 = `(r0, g0, b0,
+/// 0)`; 1–3 = `(c3, c1, −c2, 0)` for c = r, g, b; 4–6 = `(−c4, c5, c7, 0)`;
+/// 7–9 = `(−c8, c8, −√3·c6, √3·c6)`; each × `scale`.
+pub fn ravi_constants(l: &Sh9Light, scale: f32) -> [[f32; 4]; 10] {
+    let [r, g, b] = &l.sh.0;
+    let s3 = 3f32.sqrt();
+    let mut out = [[0.0f32; 4]; 10];
+    out[0] = [r[0], g[0], b[0], 0.0];
+    for (k, c) in [r, g, b].into_iter().enumerate() {
+        out[1 + k] = [c[3], c[1], -c[2], 0.0];
+        out[4 + k] = [-c[4], c[5], c[7], 0.0];
+        out[7 + k] = [-c[8], c[8], -s3 * c[6], s3 * c[6]];
+    }
+    out.map(|v| v.map(|x| x * scale))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_yawed_placement_turns_its_bounding_offset() {
+        let position = RealPoint3d { x: 10.0, y: 0.0, z: 0.0 };
+        let rotation = RealEulerAngles3d { yaw: std::f32::consts::FRAC_PI_2, pitch: 0.0, roll: 0.0 };
+        let (c, r) = bounding_sphere(position, rotation, 2.0, Some((RealPoint3d { x: 1.0, y: 0.0, z: 0.5 }, 3.0)));
+        assert!((c.x - 10.0).abs() < 1e-5 && (c.y - 2.0).abs() < 1e-5 && (c.z - 1.0).abs() < 1e-5, "{c:?}");
+        assert_eq!(r, 6.0);
+        // The disagreeing case: no bounds read is the position, radius 0.
+        assert_eq!(bounding_sphere(position, rotation, 2.0, None), (position, 0.0));
+    }
+
+    #[test]
+    fn scenery_rays_go_down_the_object_first() {
+        let up = [0.0, 0.0, 1.0];
+        let rays = ray_set(ObjectType::Scenery, false, up, false, false, 1.0, false);
+        assert_eq!(rays.len(), 3);
+        assert_eq!(rays[0].1, [0.0, 0.0, -3.0]);
+        assert_eq!(rays[2].1, [0.0, 0.0, -10.0]);
+        // Anything else casts one ray from above.
+        assert_eq!(ray_set(ObjectType::Weapon, false, up, false, false, 1.0, false), vec![([0.0, 0.0, 1.0], [0.0, 0.0, -10.0])]);
+        assert_eq!(ray_set(ObjectType::Weapon, false, up, false, true, 1.0, false).len(), 9);
+    }
+
+    #[test]
+    fn the_constants_follow_the_engine_packing() {
+        let mut l = Sh9Light::default();
+        for t in 0..9 {
+            l.sh.0[0][t] = t as f32;
+        }
+        let c = ravi_constants(&l, 2.0);
+        assert_eq!(c[0], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(c[1], [6.0, 2.0, -4.0, 0.0]);
+        assert_eq!(c[4], [-8.0, 10.0, 14.0, 0.0]);
+        assert_eq!(c[7][0], -16.0);
+    }
+}
