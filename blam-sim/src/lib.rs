@@ -57,6 +57,7 @@
 pub mod animations;
 pub mod bitmaps;
 pub mod camera;
+pub mod cubemaps;
 pub mod devices;
 pub mod effects;
 pub mod game;
@@ -65,7 +66,9 @@ pub mod items;
 pub mod motor;
 pub mod objects;
 pub mod physics;
+pub mod render;
 pub mod scenario;
+pub mod sky_atm;
 pub mod sound;
 pub mod structures;
 pub mod tag_files;

@@ -13,6 +13,7 @@ pub mod scenario_children_halo1;
 pub mod scenario_children_halo4;
 pub mod scenario_constants;
 pub mod scenario_lightmap;
+pub mod scenario_object_names;
 pub mod scenario_pvs;
 pub mod scenario_resources;
 pub mod scenario_sky;
