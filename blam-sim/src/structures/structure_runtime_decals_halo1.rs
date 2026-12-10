@@ -558,8 +558,9 @@ pub struct Halo1DecalVertex {
 /// The geometry a decal is clipping into.
 #[derive(Debug, Default)]
 struct Geometry {
-    /// Per polygon, its first vertex and count.
-    polygons: Vec<(usize, usize)>,
+    /// Per polygon, its first vertex, count, and the front-facing normal of
+    /// the collision surface it lies on.
+    polygons: Vec<(usize, usize, V3)>,
     /// Position and `(u, v)` before the uv rect.
     vertices: Vec<(V3, [f32; 2])>,
 }
@@ -649,7 +650,7 @@ impl Flood<'_> {
             }
             self.geometry.vertices.push((pos, [u, v]));
         }
-        self.geometry.polygons.push((first_vertex, poly.len()));
+        self.geometry.polygons.push((first_vertex, poly.len(), n_s));
     }
 }
 
@@ -682,7 +683,12 @@ pub struct Halo1DecalMesh {
     /// 8)` from the intensity byte `A`.
     pub color: [u8; 4],
     pub vertices: Vec<Halo1DecalVertex>,
+    /// Triangles facing counter-clockwise (right-handed normal along their
+    /// surface's), as the level's meshes do.
     pub indices: Vec<u32>,
+    /// Per triangle of [`Self::indices`], the front-facing normal of the
+    /// collision surface it lies on.
+    pub triangle_normals: Vec<[f32; 3]>,
     /// Polygons the wrap pass added.
     pub wrapped_polygons: usize,
     pub radius: f32,
@@ -841,13 +847,35 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
                 texcoord: [pack((t[0] * (u1 - u0) + u0).clamp(0.0, 1.0)), pack((t[1] * (v1 - v0) + v0).clamp(0.0, 1.0))],
             })
             .collect();
+        // The game's fan (E.4.7) keeps the clipped polygon's winding, which
+        // is the quad's: `forward × left = −up`, clockwise seen from the
+        // surface's front (D3D's front face under its CCW cull). The level's
+        // meshes face counter-clockwise (right-handed normal along the
+        // surface's), so each polygon whose right-handed normal opposes its
+        // surface's is emitted reversed: the same triangles, facing as the
+        // structure under them.
         let mut indices = Vec::new();
-        for &(b, count) in &geometry.polygons {
+        let mut triangle_normals = Vec::new();
+        for &(b, count, surface_normal) in &geometry.polygons {
+            let corner = |i: usize| geometry.vertices[b + i].0;
+            let mut newell = [0.0f32; 3];
+            for i in 0..count {
+                newell = add(newell, cross(corner(i), corner((i + 1) % count)));
+            }
+            let reverse = dot(newell, surface_normal) < 0.0;
             let b = b as u32;
             let n = count as u32;
             let mut k = 1;
             while k + 1 < n {
-                indices.extend_from_slice(&[b, b + k, b + k + 1, b, b + k + 1, if k + 2 < n { b + k + 2 } else { b }]);
+                let fan = [b, b + k, b + k + 1, b, b + k + 1, if k + 2 < n { b + k + 2 } else { b }];
+                for tri in fan.chunks_exact(3) {
+                    if reverse {
+                        indices.extend_from_slice(&[tri[0], tri[2], tri[1]]);
+                    } else {
+                        indices.extend_from_slice(tri);
+                    }
+                    triangle_normals.push(surface_normal);
+                }
                 k += 2;
             }
         }
@@ -874,6 +902,7 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
             color: [alpha, byte(rgb[0]), byte(rgb[1]), byte(rgb[2])],
             vertices,
             indices,
+            triangle_normals,
             wrapped_polygons: geometry.polygons.len() - primary_polygons,
             radius,
         });

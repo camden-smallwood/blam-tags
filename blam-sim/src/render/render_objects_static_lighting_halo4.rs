@@ -18,7 +18,7 @@ use blam_tags::math::{RealPoint3d, RealVector3d};
 
 use crate::geometry::geometry_sampling::{LevelSampling, object_struct, read_tag};
 use crate::geometry::geometry_sampling_halo4::{
-    Halo4AirProbe, Halo4Sample, Halo4Sampling, halo4_air_probes, halo4_blend_air_probes, halo4_sample, halo4_sample_one_air_probe, remove_hemisphere_from_sh,
+    fc0, fc1, fc2, fc3, Halo4AirProbe, Halo4Sample, Halo4Sampling, halo4_air_probes, halo4_blend_air_probes, halo4_sample, halo4_sample_one_air_probe, remove_hemisphere_from_sh,
 };
 use crate::objects::object_placement::{CreatedObject, ObjectType};
 use crate::render::render_objects_static_lighting::{euler_basis, object_lighting_inputs_load};
@@ -418,5 +418,68 @@ fn halo4_object_lighting_at_depth(ctx: &Halo4ObjectLightingContext<'_>, object: 
         analytic,
         minimum_direct: MINIMUM_DIRECT_UNDER_SHADOW,
         sample: Some(s),
+    }
+}
+
+/// `ps_model_sh_lighting[8]` as `c_lighting_interface::SetLightmapSHConstants`
+/// fills it (X `0x82A7EEB0` → `GetLightmapSHConstants` X `0x82AB99C8`; M
+/// `0x1408C38F0` → `0x1408C2EB0`, the same packing, both read): per channel
+/// c = R, G, B rows 0–2 `(−fC1·c3, −fC1·c1, fC1·c2, fC0·c0 − fC3·c6)`, rows
+/// 3–5 `(fC2·c4, −fC2·c5, 3fC3·c6, −fC2·c7)`, row 6 `(fC2/2·R8, fC2/2·G8,
+/// fC2/2·B8, 1)`; row 7 `(−normal, confidence ≠ 1)`, with no normal `(0, 0,
+/// −1, ·)`. `sh` is the sample's SH already scaled by the confidence.
+pub fn halo4_pack_sh_constants(sh: &Sh27, normal: Option<[f32; 3]>, confidence: f32) -> [[f32; 4]; 8] {
+    let (c0, c1, c2, c3) = (fc0(), fc1(), fc2(), fc3());
+    let mut out = [[0.0f32; 4]; 8];
+    for ch in 0..3 {
+        let s = &sh[ch];
+        out[ch] = [-c1 * s[3], -c1 * s[1], c1 * s[2], c0 * s[0] - c3 * s[6]];
+        out[3 + ch] = [c2 * s[4], -c2 * s[5], 3.0 * c3 * s[6], -c2 * s[7]];
+    }
+    out[6] = [0.5 * c2 * sh[0][8], 0.5 * c2 * sh[1][8], 0.5 * c2 * sh[2][8], 1.0];
+    let n = normal.map_or([0.0, 0.0, -1.0], |n| [-n[0], -n[1], -n[2]]);
+    out[7] = [n[0], n[1], n[2], if confidence == 1.0 { 0.0 } else { 1.0 }];
+    out
+}
+
+impl Halo4ObjectLight {
+    /// This light's `ps_model_sh_lighting[8]` ([`halo4_pack_sh_constants`]
+    /// with the sample normal; `sh_normal` holds −normal already).
+    pub fn sh_constants(&self) -> [[f32; 4]; 8] {
+        let normal = self.sample.as_ref().map(|s| s.normal);
+        halo4_pack_sh_constants(&self.sh, normal, self.confidence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::geometry_sampling_halo4::sh_evaluate;
+
+    #[test]
+    fn the_packed_rows_evaluate_as_the_sh() {
+        let sh: Sh27 = std::array::from_fn(|c| std::array::from_fn(|k| 0.1 * (k as f32 + 1.0) * (c as f32 + 1.0) - 0.3));
+        let rows = halo4_pack_sh_constants(&sh, Some([0.0, 0.0, 1.0]), 0.5);
+        // The shader's sum: dot(row_c, (n, 1)) + quadratic terms + row 6.
+        let n = [0.36f32, -0.48, 0.8];
+        let eval = |r: &[[f32; 4]; 8], c: usize| {
+            let (x, y, z) = (n[0], n[1], n[2]);
+            let lin = r[c][0] * x + r[c][1] * y + r[c][2] * z + r[c][3];
+            let q = r[3 + c][0] * x * y + r[3 + c][1] * y * z + r[3 + c][2] * z * z + r[3 + c][3] * z * x;
+            lin + q + r[6][c] * (x * x - y * y)
+        };
+        let want = sh_evaluate(&sh, n);
+        for c in 0..3 {
+            assert!((eval(&rows, c) - want[c]).abs() < 1e-5, "channel {c}");
+        }
+        assert_eq!(rows[7], [0.0, 0.0, -1.0, 1.0]);
+        assert_eq!(rows[6][3], 1.0);
+        assert_eq!(halo4_pack_sh_constants(&sh, None, 1.0)[7], [0.0, 0.0, -1.0, 0.0]);
+        // Control: rows 0–2 with x and y swapped (c1 ↔ c3) must disagree.
+        let mut permuted = rows;
+        for c in 0..3 {
+            permuted[c].swap(0, 1);
+        }
+        assert!((0..3).any(|c| (eval(&permuted, c) - want[c]).abs() > 1e-3));
     }
 }
