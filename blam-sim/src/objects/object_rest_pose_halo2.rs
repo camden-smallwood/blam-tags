@@ -76,8 +76,14 @@
 //! `suspension` at its byte (+992), which the physics tick (S `0xA369A0`)
 //! sets from a ray from the suspension marker down the definition's length
 //! against the level (a still vehicle settled on the ground reads its
-//! contact). Not applied here `[not ported: overlays need the settled
-//! placement and the ground rays]`.
+//! contact). The overlays' names, their ratios at rest (steering 0, roll,
+//! throttle and velocity 0.5, the two ground speeds 0, each suspension its
+//! byte over 255, then the seat acceleration overlays `acc_front_back`,
+//! `acc_left_right`, `acc_up_down` at 0.5) and the suspension ray's rule
+//! are read in G-H2f and applied by the GL preview's level view
+//! (`next::games::halo2::rest_pose::vehicle_rest_skinning`), which casts
+//! the rays against the level's structure; this module only finds the
+//! (absent) base clip.
 
 use blam_tags::TagStruct;
 
