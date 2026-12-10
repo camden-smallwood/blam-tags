@@ -83,41 +83,52 @@ fn load(k: &mut KitFolder, path: &str, sel: Option<BspSelection>) -> Level {
     level
 }
 
-/// Of the created objects, how many a ray from 1 wu above straight down 100
-/// wu hits structure under (the design's collision gate: placements stand on
-/// the level). Sound and effect scenery float by design and are left out.
-/// The misses are printed with whether the level's point test puts their
-/// position in an active BSP, so a collision fault (a position in no BSP)
-/// shows apart from an object that is placed in the air.
-fn grounded(level: &Level) -> (usize, usize) {
+/// The design's collision gate: placements stand on the level. Tested are
+/// the created objects whose position the level's point test puts in an
+/// active BSP's leaves (`object_placement_find_initial_location_bsp_mask`'s
+/// leaf test, Reach X `0x82BDA030`): an object inside the structure has
+/// structure below it. Objects created through stored or manual attach flags
+/// with their position outside every leaf (sky props, objects past the
+/// shell) are excluded and listed; sound and effect scenery have no body.
+///
+/// Returns `(hit, tested, hit_when_lifted)`: rays from 1 wu above straight
+/// down 100 wu, and the same rays lifted 5,000 wu, above the level, which
+/// must hit almost nothing (the disagreeing case).
+fn grounded(level: &Level) -> (usize, usize, usize) {
     use blam_sim::physics::collisions::BspPointQuery;
-    let mut tested = 0;
-    let mut hit = 0;
+    let (mut hit, mut tested, mut lifted) = (0, 0, 0);
+    let (mut bodiless, mut outside) = (0, 0);
+    let down = RealVector3d { i: 0.0, j: 0.0, k: -100.0 };
+    let flags = CollisionTestFlags::front_facing();
     for c in &level.objects {
         let p = &level.scenario.placements[c.placement as usize];
+        let name = p.definition.as_ref().map_or("", |d| d.path.as_str());
         if matches!(p.kind, ObjectType::SoundScenery | ObjectType::EffectScenery) {
+            bodiless += 1;
+            continue;
+        }
+        if level.collision.bsp_containing(level.active, p.position).is_none() {
+            outside += 1;
+            eprintln!(
+                "    excluded (position in no active bsp leaf; created through attach {:#x}): {:?} {name} at ({:.1}, {:.1}, {:.1})",
+                p.stored_can_attach.0, p.kind, p.position.x, p.position.y, p.position.z
+            );
             continue;
         }
         tested += 1;
         let from = RealPoint3d { x: p.position.x, y: p.position.y, z: p.position.z + 1.0 };
-        let down = RealVector3d { i: 0.0, j: 0.0, k: -100.0 };
-        if level.collision.test_vector(level.active, from, down, CollisionTestFlags::front_facing()).is_some() {
+        if level.collision.test_vector(level.active, from, down, flags).is_some() {
             hit += 1;
         } else {
-            eprintln!(
-                "    no structure below {:?} {} at ({:.2}, {:.2}, {:.2}): in bsp {:?}, attach {:#x}, created bsps {:#x}",
-                p.kind,
-                p.definition.as_ref().map_or("", |d| d.path.as_str()),
-                p.position.x,
-                p.position.y,
-                p.position.z,
-                level.collision.bsp_containing(level.active, p.position),
-                p.stored_can_attach.0,
-                c.bsps.0,
-            );
+            eprintln!("    no structure below {:?} {name} at ({:.2}, {:.2}, {:.2})", p.kind, p.position.x, p.position.y, p.position.z);
+        }
+        let high = RealPoint3d { x: from.x, y: from.y, z: from.z + 5000.0 };
+        if level.collision.test_vector(level.active, high, down, flags).is_some() {
+            lifted += 1;
         }
     }
-    (hit, tested)
+    eprintln!("    grounded: {hit} of {tested} tested; excluded {bodiless} sound/effect scenery, {outside} outside every active leaf; {lifted} hit when lifted");
+    (hit, tested, lifted)
 }
 
 /// How many placements' positions the level's collision puts in an active
@@ -160,9 +171,10 @@ fn every_game_loads_its_first_selection() {
         assert_eq!(level.active.0, 1, "040_voi intro is BSP 000 only");
         assert!(level.portals.zone_set_pvs.is_some(), "040_voi intro has a stored PVS");
         assert!(!level.portals.doors.is_empty(), "040_voi's portal=>device map");
-        let (hit, tested) = grounded(&level);
+        let (hit, tested, lifted) = grounded(&level);
         eprintln!("040_voi intro: {hit} of {tested} objects have structure below");
-        assert!(hit * 2 > tested);
+        assert!(tested > 0 && hit * 2 > tested);
+        assert!(lifted * 10 < tested.max(1), "rays from above the level must miss");
         // Skies: the intro BSP's clusters name the sky, so the attach pass
         // gives the sky BSP 000.
         let sky_on = level.scenario.skies.iter().any(|s| s.active_on_bsps.contains(0));
@@ -209,9 +221,10 @@ fn every_game_loads_its_first_selection() {
         // The geometric membership the attach pass relies on: placements whose
         // position the collision puts in an active BSP.
         eprintln!("m50: {} of {} placement positions inside an active bsp", positions_inside(&level), level.scenario.placements.len());
-        let (hit, tested) = grounded(&level);
+        let (hit, tested, lifted) = grounded(&level);
         eprintln!("m50 {}: {hit} of {tested} objects have structure below", level.scenario.zone_sets[0].name);
-        assert!(hit * 2 > tested);
+        assert!(tested > 0 && hit * 2 > tested);
+        assert!(lifted * 10 < tested.max(1), "rays from above the level must miss");
         // `never placed` is skipped by Reach's shared code.
         assert!(level.objects.iter().all(|c| !level.scenario.placements[c.placement as usize].flags.never_placed));
     }
