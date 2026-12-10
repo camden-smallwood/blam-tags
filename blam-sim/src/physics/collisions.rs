@@ -3,9 +3,13 @@
 //! [`BspPointQuery`] (Ares `physics/collisions.cpp`). The traits are frozen
 //! (P0); the body is package E-C's.
 
+use blam_tags::TagStruct;
+use blam_tags::fields::TagFieldType;
+use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
-use crate::physics::collision_bsp::CollisionTestFlags;
+use crate::physics::collision_bsp::{CollisionBspModel, CollisionError, CollisionTestFlags};
+use crate::physics::collision_instanced_geometry::InstancedGeometry;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::structures::structure_bsp_constants::ClusterReference;
 
@@ -24,10 +28,69 @@ pub trait BspPointQuery {
     fn bsp_containing(&self, active: BspMask, p: RealPoint3d) -> Option<BspIndex>;
 }
 
+/// A leaf with no cluster in [`BspCollision::leaf_clusters`].
+pub const NO_CLUSTER: u16 = u16::MAX;
+
+/// One BSP's collision: its structure, leaf to cluster, and its instances.
+#[derive(Debug, Clone)]
+pub struct BspCollision {
+    pub index: BspIndex,
+    pub structure: CollisionBspModel,
+    /// Per collision leaf, the structure BSP `leaves[leaf].cluster`
+    /// ([`NO_CLUSTER`] for none). The structure and collision leaves are one
+    /// block apiece with the same count (5-ce §A.1, 5-h2 §A1).
+    pub leaf_clusters: Vec<u16>,
+    pub instances: InstancedGeometry,
+}
+
+impl BspCollision {
+    /// Everything a level's queries need from one structure BSP tag: its
+    /// collision, its `leaves` block's clusters, and its instances.
+    pub fn from_structure_bsp(index: BspIndex, root: TagStruct<'_>, game: GameId) -> Result<BspCollision, CollisionError> {
+        Ok(BspCollision {
+            index,
+            structure: CollisionBspModel::from_structure_bsp(root, game)?,
+            leaf_clusters: structure_leaf_clusters(root),
+            instances: InstancedGeometry::from_structure_bsp(root, game),
+        })
+    }
+
+    /// The cluster of a collision leaf.
+    pub fn cluster_of_leaf(&self, leaf: u32) -> Option<u16> {
+        self.leaf_clusters.get(leaf as usize).copied().filter(|&c| c != NO_CLUSTER)
+    }
+}
+
+/// A structure BSP's `leaves[].cluster`, read at the field's width and
+/// unsigned (Halo 3 onward store a byte; CE and Halo 2 a word, where `-1`
+/// is none).
+pub fn structure_leaf_clusters(root: TagStruct<'_>) -> Vec<u16> {
+    let Some(leaves) = root.field("leaves").and_then(|f| f.as_block()) else {
+        return Vec::new();
+    };
+    leaves
+        .iter()
+        .map(|leaf| {
+            let Some(field) = leaf.field("cluster") else {
+                return NO_CLUSTER;
+            };
+            match (field.field_type(), leaf.read_int_any("cluster")) {
+                (TagFieldType::CharInteger | TagFieldType::ByteInteger, Some(v)) => (v as i64 & 0xFF) as u16,
+                (_, Some(v)) if v < 0 => NO_CLUSTER,
+                (_, Some(v)) => u16::try_from(v).unwrap_or(NO_CLUSTER),
+                (_, None) => NO_CLUSTER,
+            }
+        })
+        .collect()
+}
+
 /// Per BSP: its collision model, leaf to cluster, and its instances
-/// (transform, definition model). Fields: E-C.
+/// (transform, definition model).
 #[derive(Debug, Clone, Default)]
-pub struct LevelCollision {}
+pub struct LevelCollision {
+    /// In BSP index order.
+    pub bsps: Vec<BspCollision>,
+}
 
 /// Where a vector hit the level.
 #[derive(Debug, Clone, Copy)]
@@ -41,29 +104,106 @@ pub struct LevelHit {
 }
 
 impl LevelCollision {
+    pub fn new() -> Self {
+        LevelCollision::default()
+    }
+
+    /// Add a BSP, keeping them in index order (a BSP added twice replaces the
+    /// first).
+    pub fn insert(&mut self, bsp: BspCollision) {
+        match self.bsps.binary_search_by_key(&bsp.index, |b| b.index) {
+            Ok(i) => self.bsps[i] = bsp,
+            Err(i) => self.bsps.insert(i, bsp),
+        }
+    }
+
+    /// BSP `index`, if loaded.
+    pub fn bsp(&self, index: BspIndex) -> Option<&BspCollision> {
+        self.bsps.binary_search_by_key(&index, |b| b.index).ok().map(|i| &self.bsps[i])
+    }
+
+    fn active(&self, active: BspMask) -> impl Iterator<Item = &BspCollision> {
+        self.bsps.iter().filter(move |b| active.contains(b.index))
+    }
+
     /// The first hit along `v` from `p` in the active BSPs and their
     /// instances.
+    ///
+    /// `v` is the whole segment (`p + t·v`, `t` in `[0, 1]`), as
+    /// `collision_test_vector` takes it (CE `[read M:0x81EE60]`). Each active
+    /// BSP's structure and then its instances are tested with the nearest
+    /// hit so far as the limit, so the nearest of all wins.
     pub fn test_vector(&self, active: BspMask, p: RealPoint3d, v: RealVector3d, f: CollisionTestFlags) -> Option<LevelHit> {
-        let _ = (active, p, v, f);
-        todo!("E-C")
+        let mut best: Option<LevelHit> = None;
+        let mut best_t = 1.0f32;
+        for bsp in self.active(active) {
+            if let Some(hit) = bsp.structure.test_vector(p, v, best_t, f)
+                && best.is_none_or(|b| hit.t < b.t)
+            {
+                best_t = hit.t;
+                best = Some(LevelHit {
+                    bsp: bsp.index,
+                    instance: None,
+                    surface: hit.surface,
+                    t: hit.t,
+                    point: hit.point,
+                    normal: bsp.structure.hit_normal(&hit),
+                });
+            }
+            if let Some(hit) = bsp.instances.test_vector(p, v, best_t, f)
+                && best.is_none_or(|b| hit.local.t < b.t)
+            {
+                best_t = hit.local.t;
+                best = Some(LevelHit {
+                    bsp: bsp.index,
+                    instance: Some(hit.instance),
+                    surface: hit.local.surface,
+                    t: hit.local.t,
+                    point: hit.point,
+                    normal: hit.normal,
+                });
+            }
+        }
+        best
+    }
+
+    /// The first active BSP with a leaf at `p`, and the leaf: BSPs in index
+    /// order, the first that answers wins (`scenario_leaf_index_from_point`
+    /// `[read halo3.dll 0x18009BDB8]`, 5-h3 §A2; Halo 4 the same, 5-h4 §A.2).
+    pub fn leaf_at(&self, active: BspMask, p: RealPoint3d) -> Option<(BspIndex, u32)> {
+        self.active(active).find_map(|b| b.structure.bsp3d_test_point(p).map(|leaf| (b.index, leaf)))
     }
 }
 
 impl LeafLocator for LevelCollision {
+    /// `scenario_cluster_reference_from_point`: the first active BSP with a
+    /// leaf at `p`, and that leaf's cluster (`[read ODST atlas_tag_test 0x1402F5380]`
+    /// in ODST, 5-odst §A.2; CE and Halo 2 read their one BSP the same way,
+    /// 5-ce §A.2, 5-h2 §A2). A leaf with no cluster gives none.
     fn cluster_at(&self, active: BspMask, p: RealPoint3d) -> Option<ClusterReference> {
-        let _ = (active, p);
-        todo!("E-C")
+        let (bsp, leaf) = self.leaf_at(active, p)?;
+        let cluster = self.bsp(bsp)?.cluster_of_leaf(leaf)?;
+        Some(ClusterReference { bsp, cluster })
     }
 }
 
 impl BspPointQuery for LevelCollision {
+    /// `object_placement_find_initial_location_bsp_mask`: a BSP's bit is set
+    /// when the centre is in one of its leaves, or the sphere touches its
+    /// collision geometry (`collision_bsp_test_sphere`, flags 5) `[read
+    /// X:0x82BDA030, M:0x140D32630]` (3-reach §2.2, 2-h3 §1.7). Instances are
+    /// not tested, as the game's call tests the structure BSP only.
     fn bsps_touching_sphere(&self, active: BspMask, c: RealPoint3d, r: f32) -> BspMask {
-        let _ = (active, c, r);
-        todo!("E-C")
+        let mut mask = BspMask::EMPTY;
+        for bsp in self.active(active) {
+            if bsp.structure.bsp3d_test_point(c).is_some() || bsp.structure.sphere_touches_geometry(c, r) {
+                mask = mask.with(bsp.index);
+            }
+        }
+        mask
     }
 
     fn bsp_containing(&self, active: BspMask, p: RealPoint3d) -> Option<BspIndex> {
-        let _ = (active, p);
-        todo!("E-C")
+        self.leaf_at(active, p).map(|(bsp, _)| bsp)
     }
 }
