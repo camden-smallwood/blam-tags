@@ -558,9 +558,9 @@ pub struct Halo1DecalVertex {
 /// The geometry a decal is clipping into.
 #[derive(Debug, Default)]
 struct Geometry {
-    /// Per polygon, its first vertex, count, and the front-facing normal of
-    /// the collision surface it lies on.
-    polygons: Vec<(usize, usize, V3)>,
+    /// Per polygon, its first vertex, count, and the front-facing plane
+    /// `(n, d)` of the collision surface it lies on.
+    polygons: Vec<(usize, usize, V3, f32)>,
     /// Position and `(u, v)` before the uv rect.
     vertices: Vec<(V3, [f32; 2])>,
 }
@@ -650,7 +650,7 @@ impl Flood<'_> {
             }
             self.geometry.vertices.push((pos, [u, v]));
         }
-        self.geometry.polygons.push((first_vertex, poly.len(), n_s));
+        self.geometry.polygons.push((first_vertex, poly.len(), n_s, d_s));
     }
 }
 
@@ -686,9 +686,9 @@ pub struct Halo1DecalMesh {
     /// Triangles facing counter-clockwise (right-handed normal along their
     /// surface's), as the level's meshes do.
     pub indices: Vec<u32>,
-    /// Per triangle of [`Self::indices`], the front-facing normal of the
-    /// collision surface it lies on.
-    pub triangle_normals: Vec<[f32; 3]>,
+    /// Per triangle of [`Self::indices`], the front-facing plane `(n, d)` of
+    /// the collision surface it lies on (before the mesh's uniform offset).
+    pub triangle_planes: Vec<[f32; 4]>,
     /// Polygons the wrap pass added.
     pub wrapped_polygons: usize,
     pub radius: f32,
@@ -855,8 +855,8 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
         // surface's is emitted reversed: the same triangles, facing as the
         // structure under them.
         let mut indices = Vec::new();
-        let mut triangle_normals = Vec::new();
-        for &(b, count, surface_normal) in &geometry.polygons {
+        let mut triangle_planes = Vec::new();
+        for &(b, count, surface_normal, surface_d) in &geometry.polygons {
             let corner = |i: usize| geometry.vertices[b + i].0;
             let mut newell = [0.0f32; 3];
             for i in 0..count {
@@ -874,7 +874,7 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
                     } else {
                         indices.extend_from_slice(tri);
                     }
-                    triangle_normals.push(surface_normal);
+                    triangle_planes.push([surface_normal[0], surface_normal[1], surface_normal[2], surface_d]);
                 }
                 k += 2;
             }
@@ -902,7 +902,7 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
             color: [alpha, byte(rgb[0]), byte(rgb[1]), byte(rgb[2])],
             vertices,
             indices,
-            triangle_normals,
+            triangle_planes,
             wrapped_polygons: geometry.polygons.len() - primary_polygons,
             radius,
         });

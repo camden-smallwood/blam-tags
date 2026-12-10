@@ -17,6 +17,7 @@ use blam_tags::{TagFile, TagStruct};
 use blam_tags::math::RealPoint3d;
 
 use crate::sky_atm::atmosphere_fog_reach::{AtmosphereDumpling, atmosphere_dumpling_read, scenario_dumpling_test_point};
+use crate::objects::object_lights_halo2::mapping_function_bytes;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
 
@@ -77,6 +78,10 @@ pub struct Halo4AtmosphereFog {
     pub light_shaft_intensity: f32,
     pub light_shaft_decay: f32,
     pub weather_effect: Option<TagRef>,
+    /// The sky and ground layers' `Function` (element 0's `mapping`, the
+    /// function blob), when the block holds one; swapped with their layers.
+    pub sky_function: Option<Vec<u8>>,
+    pub ground_function: Option<Vec<u8>>,
 }
 
 fn rgb(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
@@ -96,6 +101,13 @@ fn read_solo(s: Option<TagStruct<'_>>) -> Halo4SoloFog {
         color_intensity: real("fog color intensity"),
         has_function: s.field("Function").and_then(|f| f.as_block()).is_some_and(|b| !b.is_empty()),
     }
+}
+
+/// A layer's `Function` block element 0's `mapping` function blob.
+fn layer_function(layer: &TagStruct<'_>) -> Option<Vec<u8>> {
+    let e = layer.field("Function")?.as_block()?.element(0)?;
+    let mapping = e.field("mapping")?.as_struct()?;
+    mapping_function_bytes(&mapping)
 }
 
 /// Read an `atmosphere_fog` root by field name.
@@ -140,6 +152,8 @@ pub fn halo4_atmosphere_fog_read(root: TagStruct<'_>) -> Halo4AtmosphereFog {
         light_shaft_intensity: shaft.as_ref().map_or(0.0, |v| real(v, "light shaft intensity")),
         light_shaft_decay: shaft.as_ref().map_or(0.0, |v| real(v, "light shaft decay rate")),
         weather_effect: tag_ref_field(&root, "Weather effect"),
+        sky_function: sub("sky fog").and_then(|l| layer_function(&l)),
+        ground_function: sub("ground fog").and_then(|l| layer_function(&l)),
     }
 }
 
@@ -169,6 +183,7 @@ pub fn halo4_atmosphere_fog_postprocess(d: &mut Halo4AtmosphereFog) {
     if d.flags.sky && d.ground.thickness <= 0.0 {
         std::mem::swap(&mut d.sky, &mut d.ground);
         std::mem::swap(&mut d.flags.sky, &mut d.flags.ground);
+        std::mem::swap(&mut d.sky_function, &mut d.ground_function);
     }
     let functions = d.sky.has_function || d.ground.has_function || d.ceiling.has_function;
     if !(d.flags.sky && d.flags.ground && !functions) {
@@ -391,6 +406,102 @@ pub fn halo4_screen_fog_constants(b: &Halo4FogBlend, camera_z: f32) -> Halo4Scre
     out
 }
 
+/// The function-blended fog tables (`s_atmosphere_parameters::
+/// GenerateShaderFunctionTables` M `0x14090AE80`, decompiled), uploaded as
+/// `atmosphereSkyFunction[64]` / `atmosphereGroundFunction[64]` (M ids
+/// 0x720040 / 0x720000, 64 vectors = 256 floats each) when built.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Halo4FogFunctionTables {
+    pub sky: [f32; 256],
+    pub ground: [f32; 256],
+}
+
+/// Built only when a weighted setting's sky or ground `Function` block
+/// holds a function. For each weighted setting (weight `w` as accumulated,
+/// before normalising) and `n` in 0..256, `t = n/255`:
+/// `d = min(t · blended falloff end, the setting's falloff end) · k`, `k` =
+/// the setting's `thickness′` (`1 / its falloff end` when the layer has a
+/// function); the table adds `(1 − f(d))·w` with the function, else
+/// `exp(−d)·w`. Then every entry × `1 / max(Σw, 1e-4)` (the normalise's
+/// scale, M `s_atmosphere_parameters::normalize`). The function is
+/// evaluated at `(d, 0)` `[inferred: sub_1403C9280's range argument]`.
+pub fn halo4_fog_function_tables(settings: &[(&Halo4AtmosphereFog, f32)], blend: &Halo4FogBlend) -> Option<Halo4FogFunctionTables> {
+    if !settings.iter().any(|(d, _)| d.sky_function.is_some() || d.ground_function.is_some()) {
+        return None;
+    }
+    let total: f32 = settings.iter().map(|(_, w)| w).sum();
+    let scale = 1.0 / total.max(0.0001);
+    let mut out = Halo4FogFunctionTables { sky: [0.0; 256], ground: [0.0; 256] };
+    for (d, w) in settings {
+        let sky_f = d.sky_function.as_ref().and_then(|b| blam_tags::TagFunction::parse(b).ok());
+        let ground_f = d.ground_function.as_ref().and_then(|b| blam_tags::TagFunction::parse(b).ok());
+        let k_sky = if d.sky_function.is_some() && d.sky.falloff_end != 0.0 { 1.0 / d.sky.falloff_end } else { actual_thickness(d.sky.thickness) };
+        let k_ground = if d.ground_function.is_some() && d.ground.falloff_end != 0.0 { 1.0 / d.ground.falloff_end } else { actual_thickness(d.ground.thickness) };
+        for n in 0..256 {
+            let t = n as f32 / 255.0;
+            let ds = (t * blend.sky.falloff_end).min(d.sky.falloff_end) * k_sky;
+            let dg = (t * blend.ground.falloff_end).min(d.ground.falloff_end) * k_ground;
+            out.sky[n] += match &sky_f {
+                Some(f) => (1.0 - f.evaluate(ds, 0.0)) * w,
+                None => (-ds).exp() * w,
+            };
+            out.ground[n] += match &ground_f {
+                Some(f) => (1.0 - f.evaluate(dg, 0.0)) * w,
+                None => (-dg).exp() * w,
+            };
+        }
+    }
+    for v in out.sky.iter_mut().chain(out.ground.iter_mut()) {
+        *v *= scale;
+    }
+    Some(out)
+}
+
+/// A D3D11 blend factor as the MCC packs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Halo4BlendState {
+    pub src: u32,
+    pub dst: u32,
+    pub op: u32,
+    pub src_alpha: u32,
+    pub dst_alpha: u32,
+    pub op_alpha: u32,
+}
+
+/// `D3D11_BLEND` values.
+pub const D3D11_BLEND_ONE: u32 = 2;
+pub const D3D11_BLEND_SRC_ALPHA: u32 = 5;
+/// `D3D11_BLEND_OP_ADD`.
+pub const D3D11_BLEND_OP_ADD: u32 = 1;
+
+/// Unpack a word of `c_rasterizer_states::set_alpha_blend_mode`'s table (M
+/// `0x1408576D0`): 5 bits source, 5 destination, 3 op, then the same for
+/// alpha.
+pub fn halo4_decode_blend_word(w: u32) -> Halo4BlendState {
+    Halo4BlendState {
+        src: w & 31,
+        dst: (w >> 5) & 31,
+        op: (w >> 10) & 7,
+        src_alpha: (w >> 13) & 31,
+        dst_alpha: (w >> 18) & 31,
+        op_alpha: (w >> 23) & 7,
+    }
+}
+
+/// The screen fog apply pass (`render_screen_atm_fog` M `0x140890280`,
+/// decompiled): blend mode 15, word `0x3C9444A2` (mode 0, opaque, under a
+/// debug toggle), colour write RGB, explicit 128 entry 4 (5 with the fog
+/// light), target accumulation (surface 12) with depth read-only.
+pub const SCREEN_FOG_APPLY_BLEND_WORD: u32 = 0x3C94_44A2;
+
+/// The table pass (same function): blend mode 0, colour write RGBA, target
+/// surface 54, entry `fog type & 3`, drawn by `sub_1408C62C0`'s quad whose
+/// corners are position (−1, 1) → uv (0, 0), (1, 1) → (1, 0), (−1, −1) →
+/// (0, 1), (1, −1) → (1, 1): v grows downward, the D3D convention, so the
+/// table is not flipped; the apply quad (`sub_1408C60E0`, no offsets) maps
+/// the same way.
+pub const SCREEN_FOG_TABLE_QUAD: [([f32; 2], [f32; 2]); 4] = [([-1.0, 1.0], [0.0, 0.0]), ([1.0, 1.0], [1.0, 0.0]), ([-1.0, -1.0], [0.0, 1.0]), ([1.0, -1.0], [1.0, 1.0])];
+
 /// A level's atmosphere: globals, palette (each tag read once and fixed
 /// up), dumplings.
 #[derive(Debug, Clone, Default)]
@@ -412,6 +523,15 @@ impl Halo4Atmosphere {
         let blend = halo4_atmosphere_blend(&settings, camera.z, sun);
         let constants = halo4_screen_fog_constants(&blend, camera.z);
         (weights, blend, constants)
+    }
+
+    /// The function tables of a view's weights and blend
+    /// ([`halo4_fog_function_tables`]); `None` when no weighted setting has
+    /// a function.
+    pub fn function_tables(&self, weights: &[(u16, f32)], blend: &Halo4FogBlend) -> Option<Halo4FogFunctionTables> {
+        let settings: Vec<(&Halo4AtmosphereFog, f32)> =
+            weights.iter().filter_map(|(i, w)| self.palette.get(usize::from(*i)).and_then(|(_, s)| *s).map(|s| (&self.settings[s].1, *w))).collect();
+        halo4_fog_function_tables(&settings, blend)
     }
 }
 
@@ -495,6 +615,38 @@ mod tests {
         halo4_atmosphere_fog_postprocess(&mut f);
         assert!(!f.flags.ceiling && f.ceiling.thickness == 0.0, "a function drops the ceiling");
         assert!((f.ground.thickness - 996.58 / 200.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_apply_blend_is_one_src_alpha_and_the_table_is_unflipped() {
+        let b = halo4_decode_blend_word(SCREEN_FOG_APPLY_BLEND_WORD);
+        assert_eq!((b.src, b.dst, b.op), (D3D11_BLEND_ONE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_OP_ADD));
+        assert_eq!((b.src_alpha, b.dst_alpha, b.op_alpha), (D3D11_BLEND_ONE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_OP_ADD));
+        // Control: mode 1's word (0x3C884442) is additive ONE, ONE.
+        let additive = halo4_decode_blend_word(0x3C88_4442);
+        assert_eq!((additive.src, additive.dst), (D3D11_BLEND_ONE, D3D11_BLEND_ONE));
+        assert_ne!(additive, b);
+        // The top-left corner samples uv (0, 0); a flipped table would put
+        // v = 1 there.
+        assert_eq!(SCREEN_FOG_TABLE_QUAD[0], ([-1.0, 1.0], [0.0, 0.0]));
+    }
+
+    #[test]
+    fn function_tables_need_a_function_and_fall_with_distance() {
+        let a = fog(0.5, 0.0, 10.0);
+        let blend = halo4_atmosphere_blend(&[(&a, 1.0)], 0.0, None);
+        assert!(halo4_fog_function_tables(&[(&a, 1.0)], &blend).is_none(), "no function, no tables");
+        // A function layer: the exp(-d) form on the other layer still fills.
+        let mut f = a.clone();
+        f.sky_function = Some(vec![0u8; 32]);
+        let t = halo4_fog_function_tables(&[(&f, 2.0)], &blend).expect("tables");
+        // Ground has no function: exp(−min(t·200, 200)·thickness′), × w/Σw.
+        let k = actual_thickness(0.5);
+        assert!((t.ground[0] - 1.0).abs() < 1e-6);
+        assert!((t.ground[255] - (-200.0 * k).exp()).abs() < 1e-5);
+        assert!(t.ground[255] < t.ground[0]);
+        // Control: without the normalise's 1/Σw the first entry would be 2.
+        assert!((t.ground[0] - 2.0).abs() > 0.5);
     }
 
     #[test]

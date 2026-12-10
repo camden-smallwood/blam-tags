@@ -66,6 +66,12 @@ pub struct Halo4LightDefinition {
     pub cinema_only: bool,
     pub cinema_exclude: bool,
     pub gobo: Option<TagRef>,
+    /// `Specular Contribution` (def +198, copied to the light datum +95 by
+    /// `MidnightLightFromDefinition` M `0x1408DD5A0`): the technique's
+    /// specular bit (×8, 2-h4 §8.4).
+    pub specular: bool,
+    /// `Diffuse Contribution` (+199 → datum +96).
+    pub diffuse: bool,
     pub light_channels: u32,
     pub shadow_channels: u32,
     pub lens_flare: Option<TagRef>,
@@ -181,6 +187,8 @@ fn read_definition(e: &TagStruct<'_>) -> Halo4LightDefinition {
         cinema_only: on(&l, "Cinema Only"),
         cinema_exclude: on(&l, "Cinema Exclude"),
         gobo: tag_ref_field(&l, "Gobo Tag Path"),
+        specular: on(&l, "Specular Contribution"),
+        diffuse: on(&l, "Diffuse Contribution"),
         light_channels: l.read_int_any("Light Channels").unwrap_or(0) as u32,
         shadow_channels: l.read_int_any("Shadow Channels").unwrap_or(0) as u32,
         lens_flare: tag_ref_field(&l, "Lens Flare"),
@@ -281,6 +289,18 @@ pub fn analytic_light_info(index: i32, info: Option<&Halo4LightingInfo>, sun: Op
     Some(Halo4AnalyticLight { vector: instance.origin, colour: base.map(|c| c * def.intensity), is_sun: false, index })
 }
 
+impl Halo4DynamicLight {
+    /// The screen-space pass's technique (explicit 187 / 204,
+    /// `RenderSSLightInternal` M `0x1408DE5C0`; 2-h4 §8.4): gobo·1 +
+    /// shadow·2 + spot·4 + specular·8.
+    pub fn screen_space_technique(&self) -> u8 {
+        u8::from(self.definition.gobo.is_some())
+            | (u8::from(self.definition.shadows) << 1)
+            | (u8::from(self.light_type == Halo4LightType::Spot) << 2)
+            | (u8::from(self.definition.specular) << 3)
+    }
+}
+
 fn normalize(v: [f32; 3]) -> Option<[f32; 3]> {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     (l > 1e-6).then(|| [v[0] / l, v[1] / l, v[2] / l])
@@ -349,6 +369,17 @@ mod tests {
         assert_eq!(lights[0].up, [1.0, 0.0, 0.0]);
         assert_eq!(lights[0].colour, [1.0, 1.0, 1.0]);
         assert!(!lights[0].screen_space, "a spot without Screenspace Light is forward");
+    }
+
+    #[test]
+    fn the_technique_carries_the_specular_bit() {
+        let mut i = info();
+        i.definitions[0].specular = true;
+        let with = halo4_dynamic_lights(0, &i)[0].screen_space_technique();
+        i.definitions[0].specular = false;
+        let without = halo4_dynamic_lights(0, &i)[0].screen_space_technique();
+        assert_eq!(with, 4 | 8, "a spot with specular");
+        assert_eq!(without, 4);
     }
 
     #[test]

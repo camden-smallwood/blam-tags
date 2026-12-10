@@ -200,7 +200,7 @@ fn decal_mesh_gate(kit: &mut KitFolder, name: &str, level: &Level, a: &Halo1Leve
     eprintln!("{name}: {} of {runtime} runtime decals built ({} meshes), misses {:?}", built.len(), a.decals.meshes.len(), a.decals.misses);
     assert!(built.len() * 10 >= runtime * 8, "{name}: only {} of {runtime} decals built", built.len());
     let mut wrapped = 0;
-    let mut faced = 0;
+    let (mut faced, mut opposed) = (0usize, 0usize);
     for m in &a.decals.meshes {
         let rd = &a.decals.runtime[m.runtime_decal as usize];
         assert!(!m.vertices.is_empty() && m.indices.len() % 3 == 0, "{name}: decal {} has a mesh", m.runtime_decal);
@@ -215,24 +215,46 @@ fn decal_mesh_gate(kit: &mut KitFolder, name: &str, level: &Level, a: &Halo1Leve
         // Every triangle faces as its surface (counter-clockwise front, the
         // structure's). The game's own fan order fails this on every polygon
         // (LV-C measured −0.702 on bloodgulch before the engine reversed it).
-        assert_eq!(m.triangle_normals.len() * 3, m.indices.len());
-        for (tri, n) in m.indices.chunks_exact(3).zip(&m.triangle_normals) {
+        assert_eq!(m.triangle_planes.len() * 3, m.indices.len());
+        for (tri, plane) in m.indices.chunks_exact(3).zip(&m.triangle_planes) {
             let p = |i: u32| m.vertices[i as usize].position;
             let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
-            let e0 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let e1 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let sub = |u: [f32; 3], v: [f32; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+            let length = |u: [f32; 3]| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+            let (e0, e1) = (sub(b, a), sub(c, a));
             let x = [e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0]];
-            let len = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
-            if len < 1e-7 {
+            let area = length(x) * 0.5;
+            if area < 1e-9 {
                 continue; // the fan's closing degenerate triangle
             }
-            let facing = (x[0] * n[0] + x[1] * n[1] + x[2] * n[2]) / len;
-            assert!(facing > 0.0, "{name}: decal {} triangle faces {facing} against its surface", m.runtime_decal);
-            faced += 1;
+            let facing = (x[0] * plane[0] + x[1] * plane[1] + x[2] * plane[2]) / (2.0 * area);
+            if facing > 0.0 {
+                faced += 1;
+                continue;
+            }
+            let edges = [length(e0), length(e1), length(sub(c, b))];
+            let longest = edges.iter().copied().fold(0.0f32, f32::max);
+            let shortest = edges.iter().copied().fold(f32::INFINITY, f32::min);
+            let height = |v: [f32; 3]| v[0] * plane[0] + v[1] * plane[1] + v[2] * plane[2] - plane[3];
+            // Sliver bound: vertices sit 0 to 2/256 wu off the plane (1/256
+            // lift off-edge, plus the mesh's uniform 1/256 offset), so a
+            // triangle can only turn over when its altitude across the
+            // longest edge is below that spread: 2·area/longest ≤ 2/256.
+            let sliver = 2.0 * area / longest <= 2.0 / 256.0;
+            eprintln!(
+                "{name}: decal {} triangle faces {facing}: area {area}, shortest edge {shortest}, longest {longest}, vertex heights {:?}, sliver {sliver}",
+                m.runtime_decal,
+                [height(a), height(b), height(c)]
+            );
+            assert!(sliver, "{name}: decal {} triangle faces {facing} against its surface and is no sliver (area {area})", m.runtime_decal);
+            opposed += 1;
         }
     }
-    eprintln!("{name}: {wrapped} meshes used the wrap pass; {faced} triangles face their surfaces");
+    eprintln!("{name}: {wrapped} meshes used the wrap pass; {faced} triangles face their surfaces, {opposed} oppose them");
     assert!(faced > 0, "{name}: no decal triangle checked");
+    // Before the engine flipped the game's clockwise fans every triangle
+    // opposed its surface (LV-C, bloodgulch −0.702).
+    assert!(opposed * 50 <= faced, "{name}: {opposed} decal triangles oppose their surfaces against {faced}");
     // The disagreeing case: the rays cast the other way.
     let inputs = halo1_decal_inputs_load(kit, level);
     let collision = level.collision.bsp(level.bsps[0].index).unwrap();
