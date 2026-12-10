@@ -24,3 +24,7 @@ pub mod scenario_sky;
 pub mod scenario_zone_sets;
 pub mod scenario_zone_state;
 pub mod structure_meta_halo4;
+pub mod scenario_fog_halo2;
+pub mod scenario_level_assembly_halo2;
+pub mod scenario_structure_objects_halo2;
+pub mod scenario_level_assembly_halo1;

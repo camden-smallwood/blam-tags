@@ -1,0 +1,473 @@
+//! Halo 2's structure draw list: every cluster and instance part with its
+//! shader's render layers, lightmap mode and image, the per-layer state
+//! sort, and the transparent sort (MCC `halo2_tag_test.exe`,
+//! `render\render_submit.cpp`, `render\render_primitive.cpp`,
+//! `rasterizer\rasterizer_transparent_geometry.cpp`). No Ares counterpart.
+//! Package H2-E.
+//!
+//! - A part draws when its `type` is neither 0 (not drawn) nor 5 (lightmap
+//!   only) (M `0x5DA040`). Its shader is `sbsp.materials[part.material]`.
+//! - `render_submit_visible_section_part` (M `0x6BD5D0`): the shader's
+//!   template, level of detail 0, gives the render layers of its passes
+//!   (the tag's `layer` enum → render layer by `shader_template_layer_to_
+//!   render_layer` M `0x6C4020`, 2-h2 §12); any layer other than 15 puts one
+//!   primitive on list 0 with all its layers; layer 15 makes a sorted
+//!   transparent node instead.
+//! - `render_layer_draw` (M `0x6CF780`, comparator `rendered_geometry_compare`
+//!   M `0x6CFEC0`): one entry per primitive and pass of the layer, sorted by
+//!   pass implementation, shader, geometry kind, vertex classification;
+//!   depth is the z-buffer's.
+//! - Lightmap mode (`render_visible_section_get_lightmap_mode` M `0x6C2830`):
+//!   with lightmaps, every cluster 0 (per-pixel), an instance 0 for its
+//!   per-pixel policies, 1 for per-vertex with a bucket; everything else, and
+//!   everything without lightmaps, 3 (default lighting). Layer 3's
+//!   implementation is the mode.
+//! - Transparent nodes (M `0x934300`, comparator M `0x9336F0`): sort layer
+//!   from the shader's flags (`water` + `sort first` 0, `water` 1, `sort
+//!   first` 2, else 3); `z = −dot(centre − camera, forward)` (part `position`
+//!   for clusters, the instance's world centre for instances); an optional
+//!   plane from `sbsp.transparent planes` by (section, part × 2 + is
+//!   instance); comparator: sort layer, then if either has a plane the node
+//!   on the camera's side of the other's plane later, else z ascending (far
+//!   first), then submission order.
+//!
+//! `[inferred]`: other layers' implementation (`rasterizer_shader_get_
+//! implementation_index` not read) is 0; the transparent `z-sort offset` is 0.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use blam_tags::math::RealPlane3d;
+use blam_tags::render_model::GeometryPartType;
+use blam_tags::{TagFile, TagStruct};
+
+use crate::physics::collision_instanced_geometry::to_world;
+use crate::scenario::scenario_lightmap::LightmapRecordKind;
+use crate::scenario::scenario_zone_state::LoadedBsp;
+use crate::structures::structures::tag_ref_field;
+use crate::tag_files::{TagProvider, TagRef};
+
+/// The number of render layers (`k_number_of_render_layers`).
+pub const RENDER_LAYERS: usize = 25;
+/// Render layer 3, `lightmap (indirect)`.
+pub const LAYER_LIGHTMAP: u8 = 3;
+/// Render layer 15, `transparent`.
+pub const LAYER_TRANSPARENT: u8 = 15;
+
+/// `shader_template_layer_to_render_layer` (M `0x6C4020`, 2-h2 §12), by the
+/// tag enum's option name.
+pub fn render_layer_of(tag_layer: &str) -> Option<u8> {
+    Some(match tag_layer.to_ascii_lowercase().as_str() {
+        "texaccum" => 1,
+        "environment map" => 8,
+        "self-illumination" => 7,
+        "overlay" => 2,
+        "transparent" => 15,
+        "lightmap (indirect)" => 3,
+        "diffuse" => 12,
+        "specular" => 13,
+        "shadow generate" => 10,
+        "shadow apply" => 11,
+        "bloom" => 17,
+        "fog" => 16,
+        "sh prt" => 5,
+        "active camo" => 18,
+        "water edge blend" => 6,
+        "decal" => 20,
+        "active camo stencil modulate" => 19,
+        "hologram" => 21,
+        "light albedo" => 14,
+        _ => return None,
+    })
+}
+
+/// A shader as the draw list reads it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Halo2ShaderInfo {
+    pub tag: TagRef,
+    pub template: Option<TagRef>,
+    /// Flag `water`.
+    pub water: bool,
+    /// Flag `sort first`.
+    pub sort_first: bool,
+    /// Template level of detail 0's passes: `(render layer, pass)`.
+    pub passes: Vec<(u8, Option<TagRef>)>,
+    /// Bit `n` set for each render layer a pass draws in.
+    pub available_layers: u32,
+}
+
+impl Halo2ShaderInfo {
+    /// The transparent sort layer from the shader's flags (M `0x6BD3F0`).
+    pub fn sort_layer(&self) -> u8 {
+        match (self.water, self.sort_first) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
+    }
+
+    /// Whether it goes on list 0 (any layer but transparent).
+    pub fn opaque_layers(&self) -> bool {
+        self.available_layers & !(1 << LAYER_TRANSPARENT) != 0
+    }
+
+    pub fn transparent(&self) -> bool {
+        self.available_layers & (1 << LAYER_TRANSPARENT) != 0
+    }
+}
+
+/// The template's level-of-detail 0 passes.
+pub fn template_passes(root: &TagStruct<'_>) -> Vec<(u8, Option<TagRef>)> {
+    let Some(lod) = root.field("LODs").and_then(|f| f.as_block()).and_then(|b| b.element(0)) else { return Vec::new() };
+    lod.field("pass")
+        .and_then(|f| f.as_block())
+        .map(|b| b.iter().filter_map(|p| Some((render_layer_of(&p.read_enum_name("layer")?)?, tag_ref_field(&p, "pass")))).collect())
+        .unwrap_or_default()
+}
+
+/// Each shader and template read once.
+#[derive(Debug, Default)]
+pub struct Halo2ShaderCache {
+    pub shaders: Vec<Halo2ShaderInfo>,
+    by_path: HashMap<String, Option<u32>>,
+    templates: HashMap<String, Vec<(u8, Option<TagRef>)>>,
+    pub warnings: Vec<String>,
+}
+
+impl Halo2ShaderCache {
+    /// The index of `shader` in [`Self::shaders`], reading it (and its
+    /// template) on first use; `None` when it will not read.
+    pub fn get(&mut self, p: &mut dyn TagProvider, shader: &TagRef) -> Option<u32> {
+        let key = shader.path.to_ascii_lowercase();
+        if let Some(&i) = self.by_path.get(&key) {
+            return i;
+        }
+        let i = match p.read_tag(&shader.group, &shader.path) {
+            Ok(t) => {
+                let info = self.read(p, shader, &t);
+                self.shaders.push(info);
+                Some(self.shaders.len() as u32 - 1)
+            }
+            Err(e) => {
+                self.warnings.push(format!("shader {}: {e}", shader.path));
+                None
+            }
+        };
+        self.by_path.insert(key, i);
+        i
+    }
+
+    fn read(&mut self, p: &mut dyn TagProvider, r: &TagRef, t: &TagFile) -> Halo2ShaderInfo {
+        let root = t.root();
+        let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
+        let template = tag_ref_field(&root, "template");
+        let passes = match &template {
+            Some(tr) => {
+                let key = tr.path.to_ascii_lowercase();
+                if let Some(v) = self.templates.get(&key) {
+                    v.clone()
+                } else {
+                    let v = match p.read_tag(&tr.group, &tr.path) {
+                        Ok(tt) => template_passes(&tt.root()),
+                        Err(e) => {
+                            self.warnings.push(format!("shader template {}: {e}", tr.path));
+                            Vec::new()
+                        }
+                    };
+                    self.templates.insert(key, v.clone());
+                    v
+                }
+            }
+            None => Vec::new(),
+        };
+        let available_layers = passes.iter().fold(0u32, |m, (l, _)| m | (1 << l));
+        Halo2ShaderInfo {
+            tag: r.clone(),
+            template,
+            water: flags.iter().any(|n| n == "water"),
+            sort_first: flags.iter().any(|n| n == "sort first"),
+            passes,
+            available_layers,
+        }
+    }
+}
+
+/// Whose section a part belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SectionKind {
+    Cluster(u16),
+    Instance(u16),
+}
+
+/// One drawable part of the structure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SectionPartDraw {
+    pub kind: SectionKind,
+    /// The mesh in [`LoadedBsp::geometry`] and its part.
+    pub mesh: u16,
+    pub part: u16,
+    pub material: u16,
+    /// An index into [`Halo2ShaderCache::shaders`].
+    pub shader: Option<u32>,
+    /// 0 per-pixel, 1 per-vertex, 3 default lighting.
+    pub lightmap_mode: u8,
+    /// `cluster/instance render info[i].bitmap index`; `None` binds
+    /// `rasterizer\default_2d`.
+    pub lightmap_image: Option<u16>,
+    /// `instance bucket refs[i]`: bucket, first section offset.
+    pub bucket: Option<(u16, u16)>,
+    /// 0 world (clusters), 1 rigid (instances).
+    pub classification: u8,
+    /// The transparent sort centre (world).
+    pub center: [f32; 3],
+    pub transparent_plane: Option<RealPlane3d>,
+}
+
+/// `transparent planes`: `(section, part field) → plane`.
+pub fn read_transparent_planes(root: &TagStruct<'_>) -> HashMap<(i16, i16), RealPlane3d> {
+    root.field("transparent planes")
+        .and_then(|f| f.as_block())
+        .map(|b| {
+            b.iter()
+                .map(|e| ((e.read_int_any("section index").unwrap_or(-1) as i16, e.read_int_any("part index").unwrap_or(-1) as i16), e.read_plane3d("plane")))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every drawable part of one BSP, clusters first then instances, each in
+/// part order.
+pub fn section_part_draws(p: &mut dyn TagProvider, bsp: &LoadedBsp, shaders: &mut Halo2ShaderCache, planes: &HashMap<(i16, i16), RealPlane3d>) -> Vec<SectionPartDraw> {
+    let mut out = Vec::new();
+    let lightmap = bsp.lightmap.as_ref();
+    let image = |v: Option<i16>| v.and_then(|i| u16::try_from(i).ok());
+    let mut add = |p: &mut dyn TagProvider, kind: SectionKind, mesh_index: u16, mode: u8, lightmap_image: Option<u16>, bucket: Option<(u16, u16)>, place: &dyn Fn([f32; 3]) -> [f32; 3], out: &mut Vec<SectionPartDraw>| {
+        let Some(mesh) = bsp.geometry.meshes.get(usize::from(mesh_index)) else { return };
+        let (section, is_instance) = match kind {
+            SectionKind::Cluster(c) => (c as i16, 0i16),
+            SectionKind::Instance(i) => (i as i16, 1i16),
+        };
+        for (pi, part) in mesh.parts.iter().enumerate() {
+            if matches!(part.part_type, GeometryPartType::OpaqueNotDrawn | GeometryPartType::LightmapOnly) {
+                continue;
+            }
+            let shader = bsp.structure.materials.get(usize::from(part.material)).filter(|r| !r.path.is_empty()).and_then(|r| shaders.get(p, r));
+            let c = part.sort.as_ref().map_or([0.0; 3], |s| [s.position.x, s.position.y, s.position.z]);
+            out.push(SectionPartDraw {
+                kind,
+                mesh: mesh_index,
+                part: pi as u16,
+                material: part.material,
+                shader,
+                lightmap_mode: mode,
+                lightmap_image,
+                bucket,
+                classification: u8::from(matches!(kind, SectionKind::Instance(_))),
+                center: place(c),
+                transparent_plane: planes.get(&(section, pi as i16 * 2 + is_instance)).copied(),
+            });
+        }
+    };
+    for (ci, c) in bsp.structure.clusters.iter().enumerate() {
+        let Some(mesh) = c.mesh else { continue };
+        let record = lightmap.and_then(|l| l.clusters.get(ci));
+        let available = record.is_some_and(|r| r.kind == LightmapRecordKind::PerPixel);
+        let mode = if available { 0 } else { 3 };
+        let img = if available { image(record.and_then(|r| r.bitmap_index)) } else { None };
+        add(p, SectionKind::Cluster(ci as u16), mesh, mode, img, None, &|q: [f32; 3]| q, &mut out);
+    }
+    for (ii, inst) in bsp.structure.instances.iter().enumerate() {
+        let Some(mesh) = inst.definition.and_then(|d| bsp.structure.definitions.get(usize::from(d))).and_then(|d| d.mesh) else { continue };
+        let record = lightmap.and_then(|l| l.instances.get(ii));
+        let (mode, img, bucket) = match record.map(|r| r.kind) {
+            Some(LightmapRecordKind::PerPixel) => (0, image(record.and_then(|r| r.bitmap_index)), None),
+            Some(LightmapRecordKind::PerVertex) => (1, None, record.and_then(|r| r.bucket)),
+            _ => (3, None, None),
+        };
+        // The instance's sort centre is its definition's bounding sphere
+        // centre through its transform (instance +60).
+        let centre = inst
+            .definition
+            .and_then(|d| bsp.structure.definitions.get(usize::from(d)))
+            .map(|d| to_world(&inst.transform, [d.bounding_sphere_center.x, d.bounding_sphere_center.y, d.bounding_sphere_center.z]))
+            .unwrap_or([inst.transform.position.x, inst.transform.position.y, inst.transform.position.z]);
+        add(p, SectionKind::Instance(ii as u16), mesh, mode, img, bucket, &|_: [f32; 3]| centre, &mut out);
+    }
+    out
+}
+
+/// The pass implementation a draw uses in `layer`: the lightmap mode in
+/// layer 3, else 0 `[inferred]`.
+pub fn implementation(draw: &SectionPartDraw, layer: u8) -> u8 {
+    if layer == LAYER_LIGHTMAP { draw.lightmap_mode } else { 0 }
+}
+
+/// One entry of a layer's sorted list: a draw and its pass within the
+/// shader's passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerEntry {
+    pub draw: u32,
+    pub pass: u16,
+}
+
+/// `render_layer_draw`'s list for `layer` over the draws `visible` keeps
+/// (opaque primitives only: transparent nodes draw in
+/// [`transparent_order`]), sorted by pass and implementation, shader,
+/// geometry kind (cluster before instance), classification; ties keep
+/// submission order.
+pub fn layer_list(draws: &[SectionPartDraw], shaders: &[Halo2ShaderInfo], layer: u8, visible: &dyn Fn(&SectionPartDraw) -> bool) -> Vec<LayerEntry> {
+    let mut entries: Vec<(LayerEntry, String, u8, u32, u8, u8)> = Vec::new();
+    for (di, d) in draws.iter().enumerate() {
+        if !visible(d) {
+            continue;
+        }
+        let Some(s) = d.shader.and_then(|s| shaders.get(s as usize)) else { continue };
+        if !s.opaque_layers() {
+            continue;
+        }
+        for (pi, (l, pass)) in s.passes.iter().enumerate() {
+            if *l != layer {
+                continue;
+            }
+            let pass_key = pass.as_ref().map(|r| r.path.to_ascii_lowercase()).unwrap_or_default();
+            let kind = u8::from(matches!(d.kind, SectionKind::Instance(_)));
+            entries.push((LayerEntry { draw: di as u32, pass: pi as u16 }, pass_key, implementation(d, layer), d.shader.unwrap_or(u32::MAX), kind, d.classification));
+        }
+    }
+    entries.sort_by(|a, b| (&a.1, a.2, a.3, a.4, a.5).cmp(&(&b.1, b.2, b.3, b.4, b.5)));
+    entries.into_iter().map(|e| e.0).collect()
+}
+
+fn plane_side(p: &RealPlane3d, q: [f32; 3]) -> f32 {
+    p.i * q[0] + p.j * q[1] + p.k * q[2] - p.d
+}
+
+/// The transparent comparator (M `0x9336F0`) for two nodes.
+fn compare_nodes(a: (&SectionPartDraw, u8, f32), b: (&SectionPartDraw, u8, f32), camera: [f32; 3]) -> Ordering {
+    let (da, la, za) = a;
+    let (db, lb, zb) = b;
+    if la != lb {
+        return la.cmp(&lb);
+    }
+    if da.transparent_plane.is_some() || db.transparent_plane.is_some() {
+        // The node on the camera's side of the other's plane draws later.
+        if let Some(pb) = &db.transparent_plane {
+            let cam = plane_side(pb, camera) >= 0.0;
+            let node = plane_side(pb, da.center) >= 0.0;
+            return if cam == node { Ordering::Greater } else { Ordering::Less };
+        }
+        if let Some(pa) = &da.transparent_plane {
+            let cam = plane_side(pa, camera) >= 0.0;
+            let node = plane_side(pa, db.center) >= 0.0;
+            return if cam == node { Ordering::Less } else { Ordering::Greater };
+        }
+    }
+    za.partial_cmp(&zb).unwrap_or(Ordering::Equal)
+}
+
+/// The draw order of the transparent nodes among the draws `visible` keeps.
+/// An insertion sort: the plane rule is not a total order, and ties keep
+/// submission order.
+pub fn transparent_order(draws: &[SectionPartDraw], shaders: &[Halo2ShaderInfo], camera: [f32; 3], forward: [f32; 3], visible: &dyn Fn(&SectionPartDraw) -> bool) -> Vec<u32> {
+    let nodes: Vec<(u32, u8, f32)> = draws
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| visible(d))
+        .filter_map(|(i, d)| {
+            let s = shaders.get(d.shader? as usize)?;
+            if !s.transparent() {
+                return None;
+            }
+            let v = [d.center[0] - camera[0], d.center[1] - camera[1], d.center[2] - camera[2]];
+            let z = -(v[0] * forward[0] + v[1] * forward[1] + v[2] * forward[2]);
+            Some((i as u32, s.sort_layer(), z))
+        })
+        .take(1024)
+        .collect();
+    let mut order: Vec<usize> = Vec::with_capacity(nodes.len());
+    for k in 0..nodes.len() {
+        let mut at = order.len();
+        while at > 0 {
+            let prev = nodes[order[at - 1]];
+            let cur = nodes[k];
+            let c = compare_nodes((&draws[cur.0 as usize], cur.1, cur.2), (&draws[prev.0 as usize], prev.1, prev.2), camera);
+            if c == Ordering::Less {
+                at -= 1;
+            } else {
+                break;
+            }
+        }
+        order.insert(at, k);
+    }
+    order.into_iter().map(|k| nodes[k].0).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw(kind: SectionKind, shader: u32, center: [f32; 3]) -> SectionPartDraw {
+        SectionPartDraw {
+            kind,
+            mesh: 0,
+            part: 0,
+            material: 0,
+            shader: Some(shader),
+            lightmap_mode: 0,
+            lightmap_image: None,
+            bucket: None,
+            classification: u8::from(matches!(kind, SectionKind::Instance(_))),
+            center,
+            transparent_plane: None,
+        }
+    }
+
+    fn shader(layers: &[u8], water: bool, pass: &str) -> Halo2ShaderInfo {
+        Halo2ShaderInfo {
+            passes: layers.iter().map(|&l| (l, Some(TagRef { group: "shader_pass".into(), path: pass.into() }))).collect(),
+            available_layers: layers.iter().fold(0, |m, &l| m | (1 << l)),
+            water,
+            ..Halo2ShaderInfo::default()
+        }
+    }
+
+    #[test]
+    fn layer_table_maps_the_tag_enum() {
+        assert_eq!(render_layer_of("texaccum"), Some(1));
+        assert_eq!(render_layer_of("lightmap (indirect)"), Some(3));
+        assert_eq!(render_layer_of("transparent"), Some(15));
+        assert_eq!(render_layer_of("water edge blend"), Some(6));
+        assert_eq!(render_layer_of("unknown"), None);
+    }
+
+    #[test]
+    fn layer_list_sorts_by_pass_then_shader_then_kind() {
+        let shaders = vec![shader(&[1, 3], false, "b"), shader(&[3], false, "a"), shader(&[15], false, "t")];
+        let draws = vec![
+            draw(SectionKind::Instance(0), 0, [0.0; 3]),
+            draw(SectionKind::Cluster(0), 0, [0.0; 3]),
+            draw(SectionKind::Cluster(1), 1, [0.0; 3]),
+            draw(SectionKind::Cluster(2), 2, [0.0; 3]),
+        ];
+        let l3 = layer_list(&draws, &shaders, 3, &|_| true);
+        // Pass "a" first, then pass "b" with the cluster before the instance;
+        // the transparent-only shader is not on list 0.
+        assert_eq!(l3.iter().map(|e| e.draw).collect::<Vec<_>>(), vec![2, 1, 0]);
+        let l1 = layer_list(&draws, &shaders, 1, &|_| true);
+        assert_eq!(l1.iter().map(|e| e.draw).collect::<Vec<_>>(), vec![1, 0]);
+    }
+
+    #[test]
+    fn transparent_nodes_sort_by_layer_then_far_first() {
+        let shaders = vec![shader(&[15], false, "t"), shader(&[15], true, "w")];
+        let draws = vec![
+            draw(SectionKind::Cluster(0), 0, [5.0, 0.0, 0.0]),
+            draw(SectionKind::Cluster(1), 0, [20.0, 0.0, 0.0]),
+            draw(SectionKind::Cluster(2), 1, [1.0, 0.0, 0.0]),
+        ];
+        let order = transparent_order(&draws, &shaders, [0.0; 3], [1.0, 0.0, 0.0], &|_| true);
+        // Water (sort layer 1) first, then the far node, then the near one.
+        assert_eq!(order, vec![2, 1, 0]);
+    }
+}

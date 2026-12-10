@@ -5,3 +5,7 @@ pub mod camera_fx_settings;
 pub mod render_objects_static_lighting;
 pub mod render_objects_static_lighting_odst;
 pub mod render_objects_static_lighting_reach;
+pub mod render_primitive_halo2;
+pub mod render_water_halo2;
+pub mod render_fog_halo1;
+pub mod render_objects_static_lighting_halo1;

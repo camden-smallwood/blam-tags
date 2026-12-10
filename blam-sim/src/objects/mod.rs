@@ -1,3 +1,4 @@
 //! Object type definitions and their part chains, the object datum, functions, attachments and widgets (Ares `objects/`).
 
 pub mod object_placement;
+pub mod object_lights_halo2;
