@@ -30,11 +30,16 @@
 //!    imposter verts`): the raw positions are world positions.
 //! 2. Per instance group, per member (`initialize_group` X `0x833BD248`):
 //!    the member's imposter is found by
-//!    `find_matching_instance_in_imposter_tag` (X `0x833BDB30`): the first
+//!    `find_matching_instance_in_imposter_tag` (X `0x833BDB30`, inlined in
+//!    MCC's `initialize_group` M `0x14028BC10`): the first
 //!    `instance checksums` element whose `name` is the instance's name and
 //!    whose `transform checksum` is the instance's `checksum`, or whose
 //!    `position` lies within 3 wu of the instance's (only when the tag holds
-//!    as many `instances` as `instance checksums`). Its `instances` element
+//!    as many `instances` as `instance checksums`). Halo 4 also requires the
+//!    instance's `checksum` to be non-zero for the checksum half (W1c: M
+//!    `sub_14039E140`, X midnight `0x8322AFF8`); Reach's matcher has no such
+//!    guard in either build (both read above), so a zero checksum on both
+//!    sides matches there. Its `instances` element
 //!    gives the mesh (`group index`, NONE: no match) and the subpart; the
 //!    checksum element gives the `imposter policy` and `transition
 //!    distance`. The subpart's strip must lie inside the mesh's raw indices
@@ -57,20 +62,34 @@
 //!    unchanged; `HDR scaler` is not read. The colour is ARGB: the shader
 //!    reads `rgb · 2^(a · 63.75 − 31.75)` for a polygon, `(u, v, tile, √(hdr /
 //!    128))` for a card.
-//! 6. `finalize_instances` (X `0x833BEC38`): per sbsp instance, flags `card`
-//!    for policy 2 or 3, `poly` for 0 or 1, `rainbow box` for step 3's box;
-//!    the sbsp instance takes the policy and the transition distance (0 for
-//!    one never matched).
+//! 6. `finalize_instances` (X `0x833BEC38`): per sbsp instance whose
+//!    geometry was built (a subpart or step 3's box), flags `card` for
+//!    policy 2 or 3, `poly` for 0 or 1, `rainbow box` for step 3's box; that
+//!    sbsp instance takes the policy and the transition distance (0 for one
+//!    never matched). A member with no geometry (policy 4 or 5 and no valid
+//!    subpart) is not written: it keeps its stored `imposter policy` and
+//!    `imposter transition complete distance`.
 //!
 //! Then `calculate_instance_imposter_transition_distances` (X `0x83343F48`):
 //! policy 5 → `max(10, 400 r)`; else a distance under 1e−4 →
 //! `1.5 + max(0, 2 r · 788.13 / 70)`. Halo 4's rule is
 //! `structure_instance_groups_halo4`'s (`max(10, 400 r)`; `10 (r + 1)^0.85`).
 //!
-//! Halo 4 `[inferred]`: its policy enum's option 5 is `rainbow box (runtime
-//! only)`, and its visibility keeps the geometry of a policy-5 instance
-//! (5-h4-visibility-sapien §A.4, `visibility_instance_fade_or_imposter_r4`
-//! M `0x14077E0F0`), so a member never matched takes policy 5 and no box.
+//! Halo 4 (W1c, read in MCC `halo4_tag_test.exe` and the 360 `midnight`
+//! build: `finalize_instances` M `sub_14039DFB0`, X `0x8322C248`;
+//! `render_instances` M `sub_1408A2AD0`, X `0x82A980F8`):
+//! - a member never matched takes policy −1, as in Reach. Its rainbow box is
+//!   built but never drawn: the draw bits come from the policy alone (card
+//!   for 2/3, poly for 0/1, an unsigned compare, so −1 is neither) and the
+//!   draw reads only those two. Here no box is built for Halo 4;
+//! - a matched member's imposter draws only at policy 0–3 (poly 0/1, card
+//!   2/3); at any other policy it is built and never drawn;
+//! - the sbsp instance's policy is the build's unless its own stored
+//!   policy is 4 or 5; its transition distance is the checksum's only when
+//!   its own stored one is ≤ 0. Then the distance rule below. In the
+//!   visibility (M `0x14077E0F0`) policy 5 keeps the geometry and any
+//!   other fades it out past the band, so a never-matched member whose
+//!   stored policy is not 4 or 5 fades to nothing.
 //!
 //! # The draw (`c_imposter_renderer::render_instances` X `0x8278B7E8`)
 //!
@@ -350,6 +369,13 @@ pub struct ImposterInstanceInput {
     /// The instance's compression bounds (`compression_index` into the
     /// sbsp's compression info): min and max, for the rainbow box.
     pub bounds: Option<[[f32; 3]; 2]>,
+    /// The instance's own `imposter policy` (+134) as stored (a merged
+    /// Halo 4 prefab instance's, its override applied).
+    pub stored_policy: i8,
+    /// The instance's own `imposter transition complete distance` (+120)
+    /// as stored, before `calculate_instance_imposter_transition_distances`;
+    /// 0 for a merged prefab instance past the sbsp's own.
+    pub stored_transition_distance: f32,
 }
 
 /// `p` through `m` (scale, then the basis, then the position).
@@ -369,8 +395,9 @@ pub fn inverse_transform_point(m: &RealMatrix4x3, p: [f32; 3]) -> [f32; 3] {
 }
 
 /// `find_matching_instance_in_imposter_tag`: the checksum element `input`
-/// matches, if any.
-pub fn find_matching_imposter(input: &ImposterInstanceInput, definition: &ImposterDefinition) -> Option<usize> {
+/// matches under `rules`, if any (Halo 4's checksum half needs a non-zero
+/// instance checksum; module doc, step 2).
+pub fn find_matching_imposter(rules: ImposterRules, input: &ImposterInstanceInput, definition: &ImposterDefinition) -> Option<usize> {
     if definition.instances.len() != definition.checksums.len() {
         return None;
     }
@@ -381,7 +408,8 @@ pub fn find_matching_imposter(input: &ImposterInstanceInput, definition: &Impost
         }
         let p = point(c.matrix.position);
         let distance = ((at[0] - p[0]).powi(2) + (at[1] - p[1]).powi(2) + (at[2] - p[2]).powi(2)).sqrt();
-        input.checksum == c.transform_checksum || distance < MATCH_DISTANCE
+        let checksum_matches = input.checksum == c.transform_checksum && (rules == ImposterRules::Reach || input.checksum != 0);
+        checksum_matches || distance < MATCH_DISTANCE
     })
 }
 
@@ -482,7 +510,7 @@ pub fn build_instance_imposters(rules: ImposterRules, instances: &[ImposterInsta
         for &i in &group.instances {
             let Some(input) = instances.get(usize::from(i)) else { continue };
             out.counts.members += 1;
-            let found = find_matching_imposter(input, definition).and_then(|c| {
+            let found = find_matching_imposter(rules, input, definition).and_then(|c| {
                 let (mesh, subpart, _) = *definition.instances.get(c)?;
                 (mesh >= 0).then_some((c, mesh, subpart))
             });
@@ -515,9 +543,6 @@ pub fn build_instance_imposters(rules: ImposterRules, instances: &[ImposterInsta
                 }
             } else {
                 out.counts.never_matched += 1;
-                if rules == ImposterRules::Halo4 {
-                    policy = POLICY_NEVER_OR_RAINBOW;
-                }
             }
             let kind = match &built {
                 Some(_) if policy == 2 || policy == 3 => InstanceImposterKind::Card,
@@ -526,6 +551,29 @@ pub fn build_instance_imposters(rules: ImposterRules, instances: &[ImposterInsta
             };
             if built.is_none() && rules == ImposterRules::Reach && policy != POLICY_NONE && policy != POLICY_NEVER_OR_RAINBOW {
                 built = input.bounds.map(|b| rainbow_box(&input.matrix, b));
+            }
+            match rules {
+                // Reach's finalize writes only a member whose geometry was
+                // built; one without keeps what it stores.
+                ImposterRules::Reach if built.is_none() => {
+                    policy = input.stored_policy;
+                    distance = input.stored_transition_distance;
+                }
+                ImposterRules::Reach => {}
+                // Halo 4's finalize: the stored policy wins at 4 or 5, the
+                // stored distance when above 0.
+                ImposterRules::Halo4 => {
+                    if input.stored_policy == POLICY_NONE || input.stored_policy == POLICY_NEVER_OR_RAINBOW {
+                        policy = input.stored_policy;
+                    }
+                    if input.stored_transition_distance > 0.0 {
+                        distance = input.stored_transition_distance;
+                    }
+                    // Only policies 0–3 set a draw bit.
+                    if !(0..=3).contains(&policy) {
+                        built = None;
+                    }
+                }
             }
             let d = rules.transition_distance(distance, policy, input.world_radius);
             out.transition_distances[usize::from(i)] = Some(d);
@@ -638,6 +686,13 @@ fn instance_inputs(bsp: &LoadedBsp, root: &TagStruct<'_>) -> Vec<ImposterInstanc
                 let b = read_compression_bounds_at(root, usize::from(c));
                 [[b.px_min, b.py_min, b.pz_min], [b.px_max, b.py_max, b.pz_max]]
             });
+            let stored_policy = bsp
+                .prefabs
+                .as_ref()
+                .and_then(|m| m.instance_extras.get(i))
+                .map(|e| e.imposter_policy)
+                .or_else(|| own.map(|e| int(e, "imposter policy") as i8))
+                .unwrap_or(0);
             ImposterInstanceInput {
                 name: instance.name.clone(),
                 checksum: own.map_or(0, |e| int(e, "checksum") as i32),
@@ -646,6 +701,8 @@ fn instance_inputs(bsp: &LoadedBsp, root: &TagStruct<'_>) -> Vec<ImposterInstanc
                 world_radius: instance.world_sphere_radius,
                 brightness,
                 bounds,
+                stored_policy,
+                stored_transition_distance: own.and_then(|e| e.read_real("imposter transition complete distance")).unwrap_or(0.0),
             }
         })
         .collect()
@@ -746,6 +803,8 @@ mod tests {
             world_radius: 1.0,
             brightness: 0.0,
             bounds: Some([[-1.0; 3], [1.0; 3]]),
+            stored_policy: 0,
+            stored_transition_distance: 0.0,
         }
     }
 
@@ -756,24 +815,33 @@ mod tests {
     /// A name and a transform checksum match; a name with the checksum
     /// changed still matches within 3 wu, not past it; another name never
     /// matches (the control); unequal instance and checksum counts match
-    /// nothing.
+    /// nothing. A zero checksum on both sides matches far away under Reach
+    /// (no guard) and not under Halo 4 (its non-zero guard).
     #[test]
     fn matching_takes_the_name_and_the_checksum_or_the_position() {
         let d = definition();
-        assert_eq!(find_matching_imposter(&input("a", 7, [100.0, 0.0, 0.0]), &d), Some(0));
-        assert_eq!(find_matching_imposter(&input("a", 8, [2.9, 0.0, 0.0]), &d), Some(0));
-        assert_eq!(find_matching_imposter(&input("a", 8, [3.1, 0.0, 0.0]), &d), None);
-        assert_eq!(find_matching_imposter(&input("c", 7, [0.0, 0.0, 0.0]), &d), None);
+        let reach = ImposterRules::Reach;
+        assert_eq!(find_matching_imposter(reach, &input("a", 7, [100.0, 0.0, 0.0]), &d), Some(0));
+        assert_eq!(find_matching_imposter(reach, &input("a", 8, [2.9, 0.0, 0.0]), &d), Some(0));
+        assert_eq!(find_matching_imposter(reach, &input("a", 8, [3.1, 0.0, 0.0]), &d), None);
+        assert_eq!(find_matching_imposter(reach, &input("c", 7, [0.0, 0.0, 0.0]), &d), None);
         let mut uneven = d.clone();
         uneven.instances.pop();
-        assert_eq!(find_matching_imposter(&input("a", 7, [0.0, 0.0, 0.0]), &uneven), None);
+        assert_eq!(find_matching_imposter(reach, &input("a", 7, [0.0, 0.0, 0.0]), &uneven), None);
+        let mut zero = d.clone();
+        zero.checksums[0].transform_checksum = 0;
+        assert_eq!(find_matching_imposter(reach, &input("a", 0, [100.0, 0.0, 0.0]), &zero), Some(0));
+        assert_eq!(find_matching_imposter(ImposterRules::Halo4, &input("a", 0, [100.0, 0.0, 0.0]), &zero), None);
+        assert_eq!(find_matching_imposter(ImposterRules::Halo4, &input("a", 0, [1.0, 0.0, 0.0]), &zero), Some(0), "the position half stands");
+        assert_eq!(find_matching_imposter(ImposterRules::Halo4, &input("a", 7, [100.0, 0.0, 0.0]), &d), Some(0));
     }
 
     /// Instance 0 matches subpart 0 (two triangles, a polygon); instance 1
     /// matches the one-vertex subpart (empty, so Reach builds its rainbow
     /// box); instance 2 never matches (a box too, policy −1); instance 3 is
-    /// in no group (no distance). Halo 4 builds no box and gives the never
-    /// matched policy 5 (the control: the same inputs under Reach's rules).
+    /// in no group (no distance). Halo 4 builds no box and leaves the never
+    /// matched at policy −1 (W1c), its distance by Halo 4's rule (the
+    /// control: the same inputs under Reach's rules).
     #[test]
     fn the_build_matches_boxes_and_sets_distances() {
         let d = definition();
@@ -795,9 +863,42 @@ mod tests {
         assert_eq!(reach.groups[0].maximum_imposter_distance, 120.0);
         let halo4 = build_instance_imposters(ImposterRules::Halo4, &inputs, &groups, &d);
         assert_eq!(halo4.counts.rainbow_boxes, 0);
-        assert_eq!(halo4.policies[2], Some(POLICY_NEVER_OR_RAINBOW));
-        assert_eq!(halo4.transition_distances[2], Some(400.0));
+        assert_eq!(halo4.policies[2], Some(-1));
+        assert!((halo4.transition_distances[2].unwrap() - 2f32.powf(0.85) * 10.0).abs() < 1e-4);
         assert!((halo4.transition_distances[0].unwrap() - 2f32.powf(0.85) * 10.0).abs() < 1e-4);
+    }
+
+    /// Halo 4's finalize: a stored policy of 4 or 5 wins over the build's (5
+    /// keeps the geometry: 400 r), a stored distance above 0 over the
+    /// checksum's; a matched imposter at a policy outside 0–3 is not drawn.
+    /// Reach writes only a member with geometry: one without keeps what it
+    /// stores. The controls: the same inputs with nothing stored.
+    #[test]
+    fn the_stored_policy_and_distance_follow_each_games_finalize() {
+        let d = definition();
+        let groups = [group(&[0, 1])];
+        let mut stored = [input("a", 7, [0.0; 3]), input("b", 9, [50.0, 0.0, 0.0])];
+        stored[0].stored_policy = POLICY_NEVER_OR_RAINBOW;
+        stored[1].stored_transition_distance = 75.0;
+        let halo4 = build_instance_imposters(ImposterRules::Halo4, &stored, &groups, &d);
+        assert_eq!(halo4.policies[0], Some(POLICY_NEVER_OR_RAINBOW));
+        assert_eq!(halo4.transition_distances[0], Some(400.0));
+        assert!(halo4.imposters.iter().all(|i| i.instance != 0), "policy 5 draws no imposter");
+        assert_eq!(halo4.transition_distances[1], Some(75.0));
+        let plain = build_instance_imposters(ImposterRules::Halo4, &[input("a", 7, [0.0; 3]), input("b", 9, [50.0, 0.0, 0.0])], &groups, &d);
+        assert_eq!((plain.policies[0], plain.transition_distances[1]), (Some(0), Some(120.0)), "control");
+        assert!(plain.imposters.iter().any(|i| i.instance == 0));
+        // Reach: instance 1's subpart is empty and a policy of 4 builds no
+        // box, so it keeps its stored policy and distance.
+        let mut none = d.clone();
+        none.checksums[1].policy = POLICY_NONE;
+        let mut reach_in = [input("a", 7, [0.0; 3]), input("b", 9, [50.0, 0.0, 0.0])];
+        reach_in[1].stored_policy = 1;
+        reach_in[1].stored_transition_distance = 33.0;
+        let reach = build_instance_imposters(ImposterRules::Reach, &reach_in, &groups, &none);
+        assert_eq!((reach.policies[1], reach.transition_distances[1]), (Some(1), Some(33.0)));
+        let reach_box = build_instance_imposters(ImposterRules::Reach, &reach_in, &groups, &d);
+        assert_eq!((reach_box.policies[1], reach_box.transition_distances[1]), (Some(2), Some(120.0)), "control: a box is built, the build's values stand");
     }
 
     /// A card policy with geometry is a card; the box sits in 85% of the

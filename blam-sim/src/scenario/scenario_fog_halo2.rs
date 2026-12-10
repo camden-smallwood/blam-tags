@@ -391,6 +391,10 @@ pub struct Halo2FogBsp {
     pub fog_planes: Vec<FogPlane>,
     /// The BSP reference's `default sky` when `default sky enabled`.
     pub default_sky: Option<u16>,
+    /// Per cluster: the centre of its `bounds x/y/z` (sbsp cluster +96..+116),
+    /// which [`Halo2FogBsp::apply_cluster_data`] matches to the scenario's
+    /// stored cluster centroids.
+    pub centres: Vec<[f32; 3]>,
 }
 
 fn char_of(s: &TagStruct<'_>, name: &str) -> i8 {
@@ -412,6 +416,11 @@ impl Halo2FogBsp {
                     visible_fog_plane: char_of(&c, "visible fog plane index"),
                 });
                 out.cluster_portals.push(portal_indices(&c));
+                let mid = |name: &str| {
+                    let (lo, hi) = bounds(&c, name);
+                    (lo + hi) * 0.5
+                };
+                out.centres.push([mid("bounds x"), mid("bounds y"), mid("bounds z")]);
             }
         }
         if let Some(b) = root.field("cluster portals").and_then(|f| f.as_block()) {
@@ -434,6 +443,80 @@ impl Halo2FogBsp {
         }
         out
     }
+
+    /// Sapien's copy of the scenario's `cluster data` into the loaded BSP's
+    /// clusters (`sub_5D2570`, the cluster loop after `invalid detail object
+    /// data in structure %s`): the loose sbsp keeps `scenario atmospheric fog
+    /// index` at −1 (every cluster of 03a's five BSPs), and the live value is
+    /// the scenario's (or its cluster data resource's) `cluster data[bsp]/
+    /// atmospheric fog properties[c]/type`, written as a byte into cluster
+    /// +123 beside weather (+130) and the two sound indices (+126, +128).
+    ///
+    /// The source cluster: when the stored data still fits the BSP
+    /// (`sub_5EB430` false: the stored `bsp checksum` and centroid count equal
+    /// the BSP's) the cluster's own index; else the stored centroid nearest
+    /// the cluster's bounds centre (squared distance, the first minimum).
+    /// A cluster with no source (no centroids, index out of range) takes −1.
+    /// `[inferred]`: the loose sbsp does not carry the runtime checksum (the
+    /// pad after `import info`), so "still fits" is read as the centroid count
+    /// equal and every centroid at its cluster's bounds centre (tool stores
+    /// exactly that centre).
+    pub fn apply_cluster_data(&mut self, data: &ClusterFogData) {
+        let n = data.centroids.len().min(data.atmospheric_fog.len());
+        let fits = data.centroids.len() == self.clusters.len()
+            && self.centres.len() == self.clusters.len()
+            && data.centroids.iter().zip(&self.centres).all(|(a, b)| (0..3).all(|k| (a[k] - b[k]).abs() <= 1e-3));
+        for c in 0..self.clusters.len() {
+            let source = if fits {
+                Some(c)
+            } else {
+                let centre = self.centres.get(c).copied().unwrap_or_default();
+                let mut best: Option<(usize, f32)> = None;
+                for (i, p) in data.centroids.iter().enumerate() {
+                    let d = (0..3).map(|k| (p[k] - centre[k]) * (p[k] - centre[k])).sum::<f32>();
+                    if best.is_none_or(|(_, b)| b > d) {
+                        best = Some((i, d));
+                    }
+                }
+                best.map(|(i, _)| i)
+            };
+            // The stored short's low byte, as the game's byte copy takes it.
+            self.clusters[c].atmospheric_fog = source.filter(|&i| i < n).map_or(-1, |i| data.atmospheric_fog[i] as i8);
+        }
+    }
+}
+
+/// One `cluster data` element as the fog reads it (a scenario's, or its
+/// `scenario_cluster_data_resource`'s).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClusterFogData {
+    /// The `bsp` it was built for.
+    pub bsp: Option<TagRef>,
+    /// `cluster centroids[]/centroid`.
+    pub centroids: Vec<[f32; 3]>,
+    /// `atmospheric fog properties[]/type` (−1 is NONE).
+    pub atmospheric_fog: Vec<i16>,
+}
+
+/// The `cluster data` block of a scenario or its cluster data resource.
+pub fn read_cluster_fog_data(root: &TagStruct<'_>) -> Vec<ClusterFogData> {
+    let Some(b) = root.field("cluster data").and_then(|f| f.as_block()) else { return Vec::new() };
+    fn rows<'a>(e: &TagStruct<'a>, block: &str) -> Vec<TagStruct<'a>> {
+        e.field(block).and_then(|f| f.as_block()).map(|b| b.iter().collect()).unwrap_or_default()
+    }
+    b.iter()
+        .map(|e| ClusterFogData {
+            bsp: tag_ref_field(&e, "bsp"),
+            centroids: rows(&e, "cluster centroids")
+                .iter()
+                .map(|c| {
+                    let p = c.read_point3d("centroid");
+                    [p.x, p.y, p.z]
+                })
+                .collect(),
+            atmospheric_fog: rows(&e, "atmospheric fog properties").iter().map(|a| a.read_int_any("type").map_or(-1, |v| v as i16)).collect(),
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- the gather
@@ -1011,6 +1094,7 @@ mod tests {
             }],
             fog_planes: Vec::new(),
             default_sky: None,
+            centres: vec![[0.0; 3], [distance_portal_x * 2.0, 0.0, 0.0]],
         }
     }
 

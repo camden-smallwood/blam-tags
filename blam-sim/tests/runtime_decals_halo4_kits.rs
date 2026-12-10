@@ -49,12 +49,14 @@ fn print(name: &str, inputs: &Halo4DecalInputs, decals: &Halo4Decals) {
 }
 
 /// Every mesh's vertices inside its box about its hit (the half-extents and
-/// the depth half-size, plus the bias), its UVs in the unit square, its hit
-/// within the ray's reach of its placement.
+/// the depth half-size `min(ex, ey)`: a clipped corner lies at all three,
+/// plus 0.1 for the bias), its UVs in the unit square, its hit within the
+/// ray's reach of its placement.
 fn check_meshes(name: &str, inputs: &Halo4DecalInputs, decals: &Halo4Decals) {
     for mesh in &decals.meshes {
         let [ex, ey] = mesh.extents;
-        let reach = (ex * ex + ey * ey).sqrt() + 0.1;
+        let depth = ex.min(ey);
+        let reach = (ex * ex + ey * ey + depth * depth).sqrt() + 0.1;
         for v in &mesh.vertices {
             let d = (0..3).map(|k| (v.position[k] - mesh.hit_point[k]).powi(2)).sum::<f32>().sqrt();
             assert!(d <= reach, "{name}: decal {} vertex {:?} is {d} from its hit (reach {reach})", mesh.scenario_decal, v.position);

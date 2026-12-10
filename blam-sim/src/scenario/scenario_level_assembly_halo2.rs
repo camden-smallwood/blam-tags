@@ -42,7 +42,7 @@ use crate::objects::object_lights_halo2::{
 use crate::render::render_primitive_halo2::{Halo2ShaderCache, Halo2ShaderInfo, SectionPartDraw, read_transparent_planes, section_part_draws};
 use crate::render::render_water_halo2::Halo2Water;
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_fog_halo2::{Halo2FogBsp, Halo2FogLevel, Halo2Sky, PlanarFog, read_fog_palette};
+use crate::scenario::scenario_fog_halo2::{ClusterFogData, Halo2FogBsp, Halo2FogLevel, Halo2Sky, PlanarFog, read_cluster_fog_data, read_fog_palette};
 use crate::scenario::scenario_structure_objects_halo2::{EnvironmentSync, read_environment_objects_halo2, scenario_structure_objects_sync_halo2};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_runtime_decals_halo2::{Halo2DecalMesh, halo2_decal_definitions_load, halo2_runtime_decals};
@@ -198,12 +198,14 @@ pub fn halo2_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     let cluster_resource = level.scenario.merges.sources.iter().find(|s| s.group == CLUSTER_DATA_RESOURCE).map(|s| s.path.clone());
     let decorator_resource = level.scenario.merges.sources.iter().find(|s| s.group == DECORATORS_RESOURCE).map(|s| s.path.clone());
     let mut planar_refs = Vec::new();
+    let mut cluster_fog: Vec<ClusterFogData> = Vec::new();
     match p.read_tag("scenario", &level.scenario.path) {
         Ok(t) => {
             let root = t.root();
             out.fog.always_draw_sky = root.read_flag_names("flags").unwrap_or_default().iter().any(|(_, n)| n.to_ascii_lowercase().starts_with("always draw sky"));
             if cluster_resource.is_none() {
                 out.fog.palette = read_fog_palette(&root);
+                cluster_fog = read_cluster_fog_data(&root);
             }
             planar_refs = root
                 .field("planar fog palette")
@@ -218,8 +220,20 @@ pub fn halo2_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     }
     if let Some(path) = &cluster_resource {
         match p.read_tag(CLUSTER_DATA_RESOURCE, path) {
-            Ok(t) => out.fog.palette = read_fog_palette(&t.root()),
+            Ok(t) => {
+                out.fog.palette = read_fog_palette(&t.root());
+                cluster_fog = read_cluster_fog_data(&t.root());
+            }
             Err(e) => out.warnings.push(format!("{CLUSTER_DATA_RESOURCE} {path}: {e}")),
+        }
+    }
+    // Sapien copies each BSP's stored cluster data into its clusters on load
+    // (`Halo2FogBsp::apply_cluster_data`): the cluster's palette index lives
+    // there, not in the loose sbsp.
+    for bsp in &mut out.fog.bsps {
+        let path = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|b| b.structure.as_ref()).map(|r| r.path.as_str());
+        if let Some(data) = path.and_then(|path| cluster_fog.iter().find(|d| d.bsp.as_ref().is_some_and(|r| r.path.eq_ignore_ascii_case(path)))) {
+            bsp.apply_cluster_data(data);
         }
     }
     if options.decorators

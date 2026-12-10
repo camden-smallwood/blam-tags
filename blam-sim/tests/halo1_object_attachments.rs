@@ -78,20 +78,25 @@ fn attachments_agree_with_the_assembly_lights() {
         }
         eprintln!("{path}: non-devices {}, devices off {}, on {}", counts[0], counts[1], counts[2]);
 
-        // Shadow casters' boxes.
+        // Shadow casters' boxes, over each object's sphere (the
+        // definition's bounding offset and radius: Halo CE's load reads no
+        // placement bounds, so the placement's own sphere is a point).
         let mut casters = 0;
         for (i, o) in level.objects.iter().enumerate() {
             let Some(light) = assembly.object_lights.get(i).filter(|l| l.casts_shadow) else { continue };
-            let (c, r) = placement_bounding_sphere(&level.scenario.placements[o.placement as usize]);
+            let (c, r) = light.sphere;
             if r <= 0.0 {
                 continue;
             }
-            let m = Halo1ShadowMatrix::new([c.x, c.y, c.z], r, light.lighting.shadow_vector);
+            let (_, placement_r) = placement_bounding_sphere(&level.scenario.placements[o.placement as usize]);
+            assert_eq!(placement_r, 0.0, "{path}: object {i}: no Halo CE placement carries bounds (else the sphere has two sources)");
+            let m = Halo1ShadowMatrix::new(c, r, light.lighting.shadow_vector);
             assert!(m.box_contains(m.position), "{path}: object {i}");
-            let above = [c.x - light.lighting.shadow_vector[0] * 5.0 * r, c.y - light.lighting.shadow_vector[1] * 5.0 * r, c.z - light.lighting.shadow_vector[2] * 5.0 * r];
+            let above = [0, 1, 2].map(|k| c[k] - light.lighting.shadow_vector[k] * 5.0 * r);
             assert!(!m.box_contains(above), "{path}: object {i}: the box must end half a radius behind the centre");
             casters += 1;
         }
         eprintln!("{path}: {casters} shadow casters with a radius");
+        assert!(casters > 0, "{path}: no caster has a radius (the definitions' bounding radius went unread)");
     }
 }

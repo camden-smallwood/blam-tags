@@ -164,32 +164,45 @@ pub fn water_parts_read(root: TagStruct<'_>, geometry: &str, mesh_owner_cluster:
     (out, warnings)
 }
 
-/// The barycentric patch (stream 1) and its 675 indices. MCC's initialiser
-/// (M `0x14080ED20`) does not decompile and its layout is unread (3-reach
-/// §9.3): this is a plain row-major triangular grid of 15 rows `[inferred]`.
-/// Vertex `(r, c)`, `c ≤ r ≤ 15`, has weights `(1 − r/15, (r − c)/15,
-/// c/15)`; corners are the three unit vectors.
+/// The barycentric patch (stream 1) and its 675 indices. MCC Reach's
+/// initialiser (M `0x14080ED20`) does not decompile (3-reach §9.3), but its
+/// bounds read (15 rows, 675 indices, M disasm `0x14080F725`) are Halo 3's,
+/// so this is Halo 3's `c_water_renderer::initialize` (Ares
+/// `render/render_water.cpp`; MCC halo3.dll `0x180281034`, W5's port): rows
+/// `i = 0..=15`, `v = 0..=i`, weights `(1 − i/15, i/15 − v/15, v/15)`; for
+/// row `L`, `hi` its first vertex and `lo = hi + L + 1`: `(hi, lo+1, lo)`,
+/// then `(hi+t, hi+t+1, lo+t+1)` and `(hi+t+1, lo+t+2, lo+t+1)` for `t < L`.
+/// Under the shader's `barycentric_interpolate` (corner 1 takes `w.z`,
+/// corner 2 `w.y`, corner 3 `w.x`) every patch triangle keeps the source
+/// triangle's winding, so the water's cull sees the patch as it sees the
+/// triangle (an earlier `[inferred]` row-major grid here wound every patch
+/// triangle the other way).
 pub fn water_patch_barycentrics() -> (Vec<[f32; 3]>, Vec<u16>) {
-    let n = WATER_PATCH_ROWS;
-    let mut vertices = Vec::with_capacity((n + 1) * (n + 2) / 2);
-    let row_start = |r: usize| r * (r + 1) / 2;
-    for r in 0..=n {
-        for c in 0..=r {
-            let (b, cc) = ((r - c) as f32 / n as f32, c as f32 / n as f32);
-            vertices.push([1.0 - b - cc, b, cc]);
+    let n = WATER_PATCH_ROWS as u16;
+    let mut vertices = Vec::with_capacity(usize::from((n + 1) * (n + 2) / 2));
+    for i in 0..=n {
+        for v in 0..=i {
+            let (x, y) = (f32::from(i) / f32::from(n), f32::from(v) / f32::from(n));
+            vertices.push([1.0 - x, x - y, y]);
         }
     }
     let mut indices = Vec::with_capacity(WATER_PATCH_INDEX_COUNT);
-    for r in 0..n {
-        for c in 0..=r {
-            let (a, b, d) = (row_start(r) + c, row_start(r + 1) + c, row_start(r + 1) + c + 1);
-            indices.extend([a as u16, b as u16, d as u16]);
-            if c < r {
-                indices.extend([a as u16, d as u16, (a + 1) as u16]);
-            }
+    for level in 0..n {
+        let hi = level * (level + 1) / 2;
+        let lo = hi + level + 1;
+        indices.extend_from_slice(&[hi, lo + 1, lo]);
+        for t in 0..level {
+            indices.extend_from_slice(&[hi + t, hi + t + 1, lo + t + 1, hi + t + 1, lo + t + 2, lo + t + 1]);
         }
     }
     (vertices, indices)
+}
+
+/// A patch vertex's position on the triangle `corners` as the water vertex
+/// shader interpolates it (`barycentric_interpolate`: `a·w.z + b·w.y +
+/// c·w.x`).
+pub fn barycentric_interpolate(corners: [[f32; 3]; 3], w: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|k| corners[0][k] * w[2] + corners[1][k] * w[1] + corners[2][k] * w[0])
 }
 
 /// The water entry point a part draws with (M `0x140811200`; names from
@@ -200,6 +213,18 @@ pub enum WaterEntry {
     StaticDefault = 2,
     SinglePassPerPixel = 18,
     SinglePassPerVertex = 19,
+}
+
+impl WaterEntry {
+    /// The entry's name in `shaders/water.render_method_definition`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Albedo => "albedo",
+            Self::StaticDefault => "static_default",
+            Self::SinglePassPerPixel => "single_pass_per_pixel",
+            Self::SinglePassPerVertex => "single_pass_per_vertex",
+        }
+    }
 }
 
 /// The entry and blend mode by the part's lighting and whether a scene copy
@@ -291,6 +316,19 @@ mod tests {
             })
             .sum();
         assert!((area - 0.5).abs() < 1e-4, "{area}");
+        // Every patch triangle, placed on a triangle by the shader's
+        // interpolation, winds as the triangle does (the cull sees one
+        // surface); the control: the triangle's corners swapped turns every
+        // one over.
+        let signed = |corners: [[f32; 3]; 3], t: &[u16]| {
+            let [a, b, c] = [0, 1, 2].map(|k| barycentric_interpolate(corners, v[t[k] as usize]));
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        };
+        let corners = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 3.0, 0.0]];
+        assert!(i.chunks(3).all(|t| signed(corners, t) > 0.0), "a patch triangle winds against its triangle");
+        let swapped = [corners[1], corners[0], corners[2]];
+        assert!(i.chunks(3).all(|t| signed(swapped, t) < 0.0));
+        assert_eq!(barycentric_interpolate(corners, [0.0, 0.0, 1.0]), corners[0], "corner 1 takes w.z");
     }
 
     #[test]
@@ -300,5 +338,7 @@ mod tests {
         assert_eq!(water_entry(false, true), (WaterEntry::SinglePassPerVertex, 0));
         assert_eq!(water_entry(false, false), (WaterEntry::Albedo, 5));
         assert_eq!(WaterEntry::SinglePassPerPixel as u8, 18);
+        assert_eq!(WaterEntry::SinglePassPerVertex.name(), "single_pass_per_vertex");
+        assert_ne!(WaterEntry::StaticDefault.name(), WaterEntry::Albedo.name());
     }
 }

@@ -43,7 +43,8 @@ use crate::objects::object_placement::{CreatedObject, ObjectType};
 use crate::physics::bsp2d::project_point;
 use crate::physics::collision_bsp::{Bsp3dNodes, CollisionSurface, CollisionTestFlags};
 use crate::physics::collisions::BspCollision;
-use crate::render::render_objects_static_lighting::placement_bounding_sphere;
+use crate::render::render_objects_static_lighting::bounding_sphere;
+use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
@@ -685,7 +686,7 @@ pub fn lights_prepare_for_object_static(bsp: &Halo1LightingBsp, collision: &BspC
 // ---------------------------------------------------------------- objects
 
 /// What the lighting and shadow rules read from an object definition.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Halo1DefinitionFlags {
     /// Object tag flag `does not cast shadow`.
     pub does_not_cast_shadow: bool,
@@ -695,6 +696,12 @@ pub struct Halo1DefinitionFlags {
     pub brighter: bool,
     /// Machine flag `elevator`.
     pub elevator: bool,
+    /// The object struct's `bounding offset` (+8) and `bounding radius`
+    /// (+4): Halo CE's level load reads no placement bounds (only Halo 3 on
+    /// does), and every rule over an object's sphere (the lighting samples,
+    /// the shadow matrix, the dynamic lights' reach, 2-ce §2.2, §3.1, §2.7)
+    /// takes this one, carried by the placement's rotation and position.
+    pub bounds: Option<(RealPoint3d, f32)>,
 }
 
 /// The definition flags of every created object's tag, read once each.
@@ -716,6 +723,7 @@ pub fn halo1_definition_flags_load(p: &mut dyn TagProvider, level: &Level, warni
                 cast_shadow_by_default: obj("cast shadow by default"),
                 brighter: obj("brighter than it should be"),
                 elevator: def.group == "device_machine" && has(&root, "flags", "elevator"),
+                bounds: object.as_ref().and_then(|s| Some((s.read_point3d("bounding offset"), s.read_real("bounding radius")?))),
             }
         });
         out.insert(key, flags);
@@ -760,6 +768,9 @@ pub struct Halo1ObjectLight {
     pub source: Halo1LightingSource,
     /// [`halo1_casts_shadow`].
     pub casts_shadow: bool,
+    /// [`halo1_object_sphere`]: the centre and radius every per-object rule
+    /// reads.
+    pub sphere: ([f32; 3], f32),
 }
 
 /// Every created object's lighting, in [`Level::objects`] order, from the
@@ -770,25 +781,36 @@ pub fn halo1_object_lighting(level: &Level, bsps: &[&Halo1LightingBsp], flags: &
 
 fn object_light(level: &Level, bsps: &[&Halo1LightingBsp], flags: &HashMap<String, Halo1DefinitionFlags>, o: &CreatedObject) -> Halo1ObjectLight {
     let Some(placement) = level.scenario.placements.get(o.placement as usize) else {
-        return Halo1ObjectLight { lighting: DEFAULT_OBJECT_LIGHTING, source: Halo1LightingSource::NoBsp, casts_shadow: false };
+        return Halo1ObjectLight { lighting: DEFAULT_OBJECT_LIGHTING, source: Halo1LightingSource::NoBsp, casts_shadow: false, sphere: ([0.0; 3], 0.0) };
     };
     let f = placement.definition.as_ref().and_then(|d| flags.get(&d.path.to_ascii_lowercase())).copied().unwrap_or_default();
     let casts_shadow = halo1_casts_shadow(placement.kind, &f);
+    let sphere = halo1_object_sphere(placement, &f);
     let found = bsps.iter().find(|b| o.bsps.contains(b.bsp)).and_then(|b| level.collision.bsp(b.bsp).map(|c| (b, c)));
     let Some((bsp, collision)) = found else {
-        return Halo1ObjectLight { lighting: DEFAULT_OBJECT_LIGHTING, source: Halo1LightingSource::NoBsp, casts_shadow };
+        return Halo1ObjectLight { lighting: DEFAULT_OBJECT_LIGHTING, source: Halo1LightingSource::NoBsp, casts_shadow, sphere };
     };
-    let (center, radius) = placement_bounding_sphere(placement);
     let subject = Halo1LightingSubject {
-        center: [center.x, center.y, center.z],
-        radius,
+        center: sphere.0,
+        radius: sphere.1,
         centre_only: halo1_centre_only(placement.kind, &f),
         elevator: placement.kind == ObjectType::Machine && f.elevator,
         brighter: f.brighter,
         halo_closeup: placement.definition.as_ref().is_some_and(|d| d.path.eq_ignore_ascii_case(HALO_CLOSEUP)),
     };
     let (lighting, source) = lights_prepare_for_object_static(bsp, collision, &subject);
-    Halo1ObjectLight { lighting, source, casts_shadow }
+    Halo1ObjectLight { lighting, source, casts_shadow, sphere }
+}
+
+/// A placed object's bounding sphere `(centre, radius)`: the definition's
+/// `bounding offset` carried by the placement's rotation and position, its
+/// `bounding radius` (2-ce §1: the BSP membership test transforms object
+/// +8 the same way; a Halo CE placement has no scale, so it reads 1). The
+/// placement's own bounds win when a loader read them. A definition with
+/// no object struct gives the origin and radius 0.
+pub fn halo1_object_sphere(placement: &Placement, f: &Halo1DefinitionFlags) -> ([f32; 3], f32) {
+    let (c, r) = bounding_sphere(placement.position, placement.rotation, placement.scale_or_one(), placement.bounds.or(f.bounds));
+    ([c.x, c.y, c.z], r)
 }
 
 #[cfg(test)]
