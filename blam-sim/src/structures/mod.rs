@@ -6,6 +6,7 @@
 
 pub mod cluster_partitions;
 pub mod structure_bsp_constants;
+pub mod structure_cluster_palettes;
 pub mod structure_seams;
 // Ares names the file after its folder (`structures/structures.cpp`).
 #[allow(clippy::module_inception)]
