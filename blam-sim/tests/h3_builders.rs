@@ -17,19 +17,11 @@ use blam_tags::TagFile;
 use blam_tags::fields::TagFieldData;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
+use blam_tags::test_kits::kit_tags;
 use blam_tags::{TagStruct, collision_codec};
 
-// TEMPORARY (until P0's `test-kits` feature): `blam_tags::test_kits::kit_tags`.
-fn kit_tags(var: &str) -> Option<PathBuf> {
-    let Some(root) = std::env::var_os(var).map(PathBuf::from) else {
-        eprintln!("skipping: set {var}");
-        return None;
-    };
-    Some(if root.join("tags").is_dir() { root.join("tags") } else { root })
-}
-
 fn definitions() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("definitions")
+    blam_tags::test_kits::definitions_root()
 }
 
 fn tag_path(tags: &Path, path: &str, group: &str) -> PathBuf {
