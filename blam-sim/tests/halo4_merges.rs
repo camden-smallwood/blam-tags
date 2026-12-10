@@ -1,0 +1,346 @@
+//! Halo 4's merges against the kit: the prefab merge (each merged instance
+//! against the lightmap tag's record at the same index, the lightmap's
+//! validity before and after), the instance-group rebuild (the prefab-free
+//! level BSPs get their stored groups back), and the `structure_meta`
+//! merge (m80's structure objects become placements, its markers flags).
+//! Each gate has a case that must disagree.
+//!
+//! Kit root from `BLAM_TEST_H4EK`, through `blam_tags::test_kits::kit_tags`.
+//! Release only.
+
+use std::path::{Path, PathBuf};
+
+use blam_sim::objects::object_placement::ObjectType;
+use blam_sim::physics::collision_bsp::CollisionBspModel;
+use blam_sim::scenario::scenario::{ObjectIdSource, scenario_load};
+use blam_sim::scenario::scenario_lightmap::lightmap_bsp_validity;
+use blam_sim::scenario::structure_meta_halo4::{quaternion_to_euler, rotation_to_angles, structure_meta_merge_halo4};
+use blam_sim::geometry::geometry_sampling::quaternion_basis;
+use blam_sim::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4, structure_instance_groups_read_halo4};
+use blam_sim::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, structure_bsp_prefab_merge_halo4};
+use blam_sim::structures::structures::structure_bsp_read;
+use blam_sim::tag_files::{KitFolder, TagProvider};
+use blam_tags::game::GameId;
+use blam_tags::math::RealQuaternion;
+use blam_tags::test_kits::{definitions_root, kit_tags};
+
+fn kit() -> Option<(KitFolder, PathBuf)> {
+    let tags = kit_tags("BLAM_TEST_H4EK")?;
+    Some((KitFolder::new(GameId::Halo4, tags.clone(), definitions_root()), tags))
+}
+
+/// Every level BSP of the kit as a tag path (`\`, no extension): every
+/// `.scenario_structure_bsp` without a `.prefab` of the same stem (a prefab
+/// body), sorted.
+fn level_bsps(tags: &Path) -> Vec<String> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "scenario_structure_bsp") && !p.with_extension("prefab").exists() {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(tags, &mut files);
+    let mut out: Vec<String> = files
+        .iter()
+        .filter_map(|f| f.strip_prefix(tags).ok())
+        .map(|r| r.with_extension("").to_string_lossy().replace('/', "\\"))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The groups of `a` and `b` agree: the same members in the same order, the
+/// same clusters, and spheres within `tol` (relative past 1).
+fn groups_agree(a: &InstanceGroups, b: &InstanceGroups, tol: f32) -> Result<f32, String> {
+    if a.groups.len() != b.groups.len() {
+        return Err(format!("{} groups against {}", a.groups.len(), b.groups.len()));
+    }
+    let mut worst = 0f32;
+    for (g, (x, y)) in a.groups.iter().zip(&b.groups).enumerate() {
+        if x.instances != y.instances {
+            return Err(format!("group {g}: members {:?} against {:?}", x.instances, y.instances));
+        }
+        if x.cluster_count != y.cluster_count || x.decorator_type != y.decorator_type {
+            return Err(format!("group {g}: clusters/decorator {}/{} against {}/{}", x.cluster_count, x.decorator_type, y.cluster_count, y.decorator_type));
+        }
+        for (u, v) in [
+            (x.center.x, y.center.x),
+            (x.center.y, y.center.y),
+            (x.center.z, y.center.z),
+            (x.radius, y.radius),
+            (x.minimum_centrifugal_distance, y.minimum_centrifugal_distance),
+        ] {
+            let d = (u - v).abs() / u.abs().max(1.0);
+            worst = worst.max(d);
+            if d > tol {
+                return Err(format!("group {g}: sphere value {u} against {v}"));
+            }
+        }
+    }
+    // Stored cluster lists exist for every cluster; compare those with groups.
+    for (c, (x, y)) in a.cluster_groups.iter().zip(&b.cluster_groups).enumerate() {
+        if x != y {
+            return Err(format!("cluster {c}: groups {x:?} against {y:?}"));
+        }
+    }
+    Ok(worst)
+}
+
+/// The prefab merge against the lightmap records, and the group rebuild
+/// against the stored groups of prefab-free BSPs, over every level BSP.
+#[test]
+fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
+    let Some((mut k, tags)) = kit() else { return };
+    let bsps = level_bsps(&tags);
+    eprintln!("{} level bsps", bsps.len());
+
+    let (mut merged_bsps, mut merged_match, mut instances, mut instances_match) = (0, 0, 0usize, 0usize);
+    let (mut valid_before, mut valid_after, mut checksum_ok) = (0, 0, 0);
+    let (mut free_bsps, mut free_match) = (0, 0);
+    let mut free_failures = Vec::new();
+    let mut merge_failures = Vec::new();
+    let mut stale_seen = false;
+    let mut shuffled_disagreed = false;
+    let mut worst_sphere = 0f32;
+    let mut dangling = 0usize;
+
+    for path in &bsps {
+        let Ok(tag) = k.read_tag("scenario_structure_bsp", path) else { continue };
+        let Ok(mut model) = structure_bsp_read(&tag, GameId::Halo4) else {
+            merge_failures.push(format!("{path}: structure did not read"));
+            continue;
+        };
+        let unmerged = model.clone();
+        let collision = CollisionBspModel::from_structure_bsp(tag.root(), GameId::Halo4).ok();
+        let merge = structure_bsp_prefab_merge_halo4(&mut k, &tag, &mut model, collision.as_ref());
+        if !merge.ran {
+            continue;
+        }
+        dangling += merge.references.iter().filter(|r| matches!(r.outcome, PrefabReferenceOutcome::NoPrefab | PrefabReferenceOutcome::NoBsp)).count();
+        let lbsp = k.read_tag("scenario_lightmap_bsp_data", path).ok();
+
+        if merge.own.external_references > 0 {
+            // The merged instances against the lightmap's records.
+            let Some(lbsp) = lbsp else { continue };
+            merged_bsps += 1;
+            let root = lbsp.root();
+            let records: Vec<(i128, [f32; 3])> = root
+                .field_path("instances")
+                .and_then(|f| f.as_block())
+                .map(|b| {
+                    b.iter()
+                        .map(|r| {
+                            let p = r.read_point3d("instance world-space position");
+                            (r.read_int_any("mesh index").unwrap_or(-1), [p.x, p.y, p.z])
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut ok = records.len() == model.instances.len();
+            let mut first_bad = None;
+            for (i, (inst, (mesh, at))) in model.instances.iter().zip(&records).enumerate() {
+                instances += 1;
+                let c = inst.world_sphere_center;
+                let near = (c.x - at[0]).abs() <= 1e-3 && (c.y - at[1]).abs() <= 1e-3 && (c.z - at[2]).abs() <= 1e-3;
+                let same_mesh = inst.mesh.map(i128::from) == Some(*mesh);
+                if near && same_mesh {
+                    instances_match += 1;
+                } else {
+                    ok = false;
+                    first_bad.get_or_insert(format!("instance {i}: mesh {:?} at {c:?} against {mesh} at {at:?}", inst.mesh));
+                }
+            }
+            if ok {
+                merged_match += 1;
+            } else {
+                merge_failures.push(format!(
+                    "{path}: {} merged instances against {} records; {}",
+                    model.instances.len(),
+                    records.len(),
+                    first_bad.unwrap_or_default()
+                ));
+            }
+            // Validity: never before the merge, after it wherever the checksum
+            // holds.
+            let before = lightmap_bsp_validity(&unmerged, &lbsp);
+            let after = lightmap_bsp_validity(&model, &lbsp);
+            valid_before += usize::from(before.per_pixel_valid(GameId::Halo4));
+            if after.checksum {
+                checksum_ok += 1;
+                if after.mesh_count && after.instance_count && after.compression_count && after.material_count {
+                    valid_after += 1;
+                } else {
+                    merge_failures.push(format!("{path}: after the merge {after:?}"));
+                }
+            }
+            // The stored groups are stale once prefabs merge: they name none
+            // of the prefab instances.
+            let rebuilt = structure_instance_groups_build_halo4(&mut model, &merge);
+            let stored = structure_instance_groups_read_halo4(&tag);
+            if rebuilt.grouped_instances() > stored.grouped_instances() {
+                stale_seen = true;
+            }
+        } else {
+            // A prefab-free BSP: the rebuild must give the stored groups back.
+            free_bsps += 1;
+            let rebuilt = structure_instance_groups_build_halo4(&mut model, &merge);
+            let stored = structure_instance_groups_read_halo4(&tag);
+            match groups_agree(&rebuilt, &stored, 1e-3) {
+                Ok(w) => {
+                    free_match += 1;
+                    worst_sphere = worst_sphere.max(w);
+                }
+                Err(e) => free_failures.push(format!("{path}: {e}")),
+            }
+            // The disagreeing case: two instances in different groups swap
+            // sphere centres; the rebuild must change.
+            if !shuffled_disagreed && rebuilt.groups.len() >= 2 {
+                let (a, b) = (rebuilt.groups[0].instances[0] as usize, rebuilt.groups[rebuilt.groups.len() - 1].instances[0] as usize);
+                let mut shuffled = unmerged.clone();
+                let ca = shuffled.instances[a].world_sphere_center;
+                shuffled.instances[a].world_sphere_center = shuffled.instances[b].world_sphere_center;
+                shuffled.instances[b].world_sphere_center = ca;
+                let regrouped = structure_instance_groups_build_halo4(&mut shuffled, &merge);
+                if groups_agree(&regrouped, &stored, 1e-3).is_err() {
+                    shuffled_disagreed = true;
+                }
+            }
+        }
+    }
+
+    eprintln!(
+        "prefab merge: {merged_match} of {merged_bsps} bsps, {instances_match} of {instances} instances match the lightmap records \
+         (research: 217 of 217, 186,198 of 186,198); {dangling} references dangle (research: 139)"
+    );
+    eprintln!("lightmap validity: {valid_before} valid before the merge; {valid_after} of {checksum_ok} with a matching checksum valid after");
+    eprintln!("instance groups: {free_match} of {free_bsps} prefab-free bsps rebuild their stored groups; worst sphere difference {worst_sphere:e}");
+    for f in merge_failures.iter().chain(&free_failures).take(20) {
+        eprintln!("  {f}");
+    }
+    assert!(merged_bsps > 0 && free_bsps > 0, "no H4 level bsps read");
+    assert!(merge_failures.is_empty(), "{} merge failures", merge_failures.len());
+    assert!(free_failures.is_empty(), "{} group failures", free_failures.len());
+    assert_eq!(valid_before, 0, "a lightmap valid before its prefabs merged");
+    assert!(stale_seen, "no BSP's stored groups were stale after the merge");
+    assert!(shuffled_disagreed, "swapping two instances' spheres left the groups as stored");
+}
+
+/// m80's structure objects, markers and cones reach the scenario.
+#[test]
+fn halo4_structure_meta_merges_objects_markers_and_cones() {
+    let Some((mut k, _)) = kit() else { return };
+    let path = "environments\\solo\\m80_delta\\m80_delta";
+    let mut m = scenario_load(&mut k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let before = m.placements.len();
+    let flags_before = m.cutscene_flags.len();
+    let door = "door_airlock_one_enter_maya";
+    // The disagreeing case: without the merge the door is nowhere.
+    assert!(!m.object_names.iter().any(|n| n.name == door), "{door} named before the merge");
+
+    // What the smet tags hold, read directly.
+    let (mut objects, mut markers, mut cones) = (0usize, 0usize, 0usize);
+    for b in &m.bsps {
+        let Some(r) = &b.structure_metadata else { continue };
+        let Ok(t) = k.read_tag(&r.group, &r.path) else { continue };
+        let len = |n: &str| t.root().field_path(n).and_then(|f| f.as_block()).map_or(0, |x| x.len());
+        objects += len("Objects");
+        markers += len("Effects markers");
+        cones += len("Light Cones");
+    }
+
+    let merge = structure_meta_merge_halo4(&mut k, &mut m);
+    eprintln!(
+        "m80: {} smet tags; {} placements added ({objects} objects), {} names, {} duplicate; {} flags ({markers} markers, {cones} cones): \
+         {} effects, {} lens flares, {} bare; {} light cones; {} airprobes; warnings {:?}",
+        merge.tags_read,
+        merge.placements_added,
+        merge.names_added,
+        merge.duplicate_names,
+        merge.flags_added,
+        merge.attached_effects.len(),
+        merge.attached_lens_flares.len(),
+        merge.bare_markers,
+        merge.light_cones.len(),
+        merge.airprobes.len(),
+        merge.warnings
+    );
+    assert!(objects > 0, "m80's smet tags hold no objects");
+    assert_eq!(merge.placements_added, objects);
+    assert_eq!(m.placements.len(), before + objects);
+    assert_eq!(merge.flags_added, markers + cones);
+    assert_eq!(m.cutscene_flags.len(), flags_before + markers + cones);
+    assert_eq!(merge.attached_effects.len() + merge.attached_lens_flares.len() + merge.bare_markers, markers);
+    assert_eq!(merge.light_cones.len(), cones);
+
+    // The placements stay in creation order, and every name points back.
+    let order = ObjectType::creation_order(m.family);
+    let ranks: Vec<usize> = m.placements.iter().map(|p| order.iter().position(|&o| o == p.kind).unwrap_or(order.len())).collect();
+    assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "placements out of creation order");
+    for (i, p) in m.placements.iter().enumerate() {
+        if let Some(n) = p.name {
+            assert_eq!(m.object_names[n as usize].placement, Some(i as u32), "name {} of placement {i}", m.object_names[n as usize].name);
+        }
+    }
+    let named = m.object_names.iter().find(|n| n.name == door).unwrap_or_else(|| panic!("{door} not named"));
+    let p = &m.placements[named.placement.expect("the door's placement") as usize];
+    assert_eq!(p.kind, ObjectType::Machine);
+    assert_eq!(p.id_source, Some(ObjectIdSource::Structure));
+    let airlock = m.bsps.iter().position(|b| b.structure.as_ref().is_some_and(|r| r.path.ends_with("12_airlock_one")));
+    assert_eq!(p.origin_bsp.map(usize::from), airlock);
+    assert!(p.flags.lock_transform_to_env_object);
+    // Every flag an attached block names is one the merge added.
+    assert!(merge.attached_effects.iter().chain(&merge.attached_lens_flares).all(|a| (a.flag as usize) >= flags_before && (a.flag as usize) < m.cutscene_flags.len()));
+}
+
+/// The cutscene-flag facing (`quaternion_to_euler_angles`) against the
+/// placement rotation (quaternion → matrix → angles): one rotation about a
+/// single axis gives the same angles, and in general the facing is the
+/// matrix path's angles of the conjugate, negated (both functions read from
+/// the binary; they order the rotations differently). The disagreeing case:
+/// the matrix path of the quaternion itself differs.
+#[test]
+fn halo4_quaternion_angles_agree() {
+    let wrap = |x: f32| {
+        let t = x.rem_euclid(std::f32::consts::TAU);
+        t.min(std::f32::consts::TAU - t)
+    };
+    let diff = |a: blam_tags::math::RealEulerAngles3d, b: blam_tags::math::RealEulerAngles3d| wrap(a.yaw - b.yaw).max(wrap(a.pitch - b.pitch)).max(wrap(a.roll - b.roll));
+    // A yaw of 0.7 about z.
+    let (s, c) = (0.35f32.sin(), 0.35f32.cos());
+    let yaw = quaternion_to_euler(RealQuaternion { i: 0.0, j: 0.0, k: s, w: c });
+    assert!((yaw.yaw - 0.7).abs() < 1e-5 && yaw.pitch.abs() < 1e-6 && yaw.roll.abs() < 1e-6, "{yaw:?}");
+
+    let (mut worst, mut direct_differs) = (0f32, 0);
+    let mut seed = 12345u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+    };
+    for _ in 0..1000 {
+        let (i, j, k, w) = (next(), next(), next(), next());
+        let n = (i * i + j * j + k * k + w * w).sqrt();
+        if n < 0.1 {
+            continue;
+        }
+        let q = RealQuaternion { i: i / n, j: j / n, k: k / n, w: w / n };
+        let a = quaternion_to_euler(q);
+        if a.pitch.abs() > 1.3 {
+            continue;
+        }
+        let b = rotation_to_angles(quaternion_basis(RealQuaternion { i: -q.i, j: -q.j, k: -q.k, w: q.w }));
+        let negated = blam_tags::math::RealEulerAngles3d { yaw: -b.yaw, pitch: -b.pitch, roll: -b.roll };
+        worst = worst.max(diff(a, negated));
+        if diff(a, rotation_to_angles(quaternion_basis(q))) > 1e-2 {
+            direct_differs += 1;
+        }
+    }
+    eprintln!("quaternion angles: worst {worst:e}; the direct matrix path differs {direct_differs} times");
+    assert!(worst < 1e-3, "the two paths disagree by {worst}");
+    assert!(direct_differs > 0);
+}

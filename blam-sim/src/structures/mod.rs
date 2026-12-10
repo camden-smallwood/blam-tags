@@ -7,7 +7,9 @@
 pub mod cluster_partitions;
 pub mod structure_bsp_constants;
 pub mod structure_cluster_palettes;
+pub mod structure_instance_groups_halo4;
 pub mod structure_lighting_info_reach;
+pub mod structure_prefabs_halo4;
 pub mod structure_runtime_decals;
 pub mod structure_seams;
 // Ares names the file after its folder (`structures/structures.cpp`).
