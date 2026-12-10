@@ -23,7 +23,8 @@
 //!    = 2·R, `falloff distance` = m + r, `cutoff distance` = m + 2r (m =
 //!    max(|d.x|, |d.y|), r = R = the bounding radius, at least 0.0002;
 //!    `render_lightmap_shadow_expand_bounds` M `0x6BB2F0` grows both over
-//!    child objects); up = `cross(d, (0,1,0))`, or `cross(d, (−1,0,0))`
+//!    child objects; a definition with no `bounding radius` takes its
+//!    model's `model object data`, the object postprocess M `0x8DDEA0`); up = `cross(d, (0,1,0))`, or `cross(d, (−1,0,0))`
 //!    when |d.y| ≥ 0.9, normalised. The geometry (`sub_8EB3A0`,
 //!    `sub_8E84F0`) moves the apex back by `near width / (2 tan(fov/2))`.
 //! 3. **The constants** ([`Halo2LightmapShadow::constants`]):
@@ -61,7 +62,7 @@ pub const HALO2_SHADOW_COLLECT: usize = 32;
 /// Casters the tracker keeps at full strength.
 pub const HALO2_SHADOW_FULL_STRENGTH: usize = 4;
 /// At or below this alpha a caster casts nothing (`0x6BA7F0`).
-pub const HALO2_SHADOW_ALPHA_CUT: f32 = 0.090_000_004;
+pub const HALO2_SHADOW_ALPHA_CUT: f32 = 0.09;
 /// `GLOBAL lightmap shadow darkening` (`M 0xEB9CAC`).
 pub const HALO2_SHADOW_DARKENING: f32 = 1.0;
 /// The fake light's stored field of view (`M 0xE9C908`).
@@ -142,6 +143,16 @@ pub fn halo2_shadow_casting_read(p: &mut dyn TagProvider, definition: &TagRef, w
         out.shadow_fade_distance = root.read_int_any("shadow fade distance").map_or(5, |v| v.clamp(0, 5) as u16);
         for (k, value) in out.reduce.iter_mut().enumerate() {
             *value = root.read_real(&format!("reduce to L{}", k + 1)).unwrap_or(0.0);
+        }
+        // The object group's postprocess (M `0x8DDEA0`): a definition with
+        // no bounding radius takes its model's `model object data[0]`
+        // radius and offset.
+        if out.bounding_radius <= 0.0
+            && let Some(data) = root.field("model object data").and_then(|f| f.as_block()).and_then(|b| b.element(0))
+        {
+            let o = data.read_point3d("offset");
+            out.bounding_radius = data.read_real("radius").unwrap_or(0.0);
+            out.bounding_offset = [o.x, o.y, o.z];
         }
     }
     Some(out)
@@ -311,7 +322,7 @@ impl Halo2LightmapShadow {
     /// The constants (module doc, step 3), falloff geometry 1: `v128 =
     /// −1/(cutoff − falloff)`.
     pub fn constants(&self) -> Halo2ShadowConstants {
-        let (f, u, l) = (self.forward, self.up, self.left);
+        let (f, l) = (self.forward, self.left);
         let v128 = -1.0 / (self.cutoff - self.falloff);
         let half = v128 * 0.5;
         let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
@@ -319,7 +330,6 @@ impl Halo2LightmapShadow {
         let along_u = plus(scaled(l, -1.0 / self.tan_half), f);
         let fl = cross(f, l);
         let along_v = plus(scaled(fl, -1.0 / self.tan_half), f);
-        let _ = u;
         let c35 = row(scaled(f, v128), (self.apex_back + self.falloff) * v128);
         let inverse_cutoff = 1.0 / self.cutoff;
         let s = if self.cutoff > self.falloff { 1.0 / (self.cutoff - self.falloff) } else { 1000.0 };
@@ -367,7 +377,7 @@ impl Halo2LightmapShadow {
     pub fn volume_corners(&self) -> [[f32; 3]; 8] {
         let (origin, axes, lower, upper) = self.volume();
         std::array::from_fn(|i| {
-            let pick = |k: usize| if i >> k & 1 == 0 { lower[k] } else { upper[k] };
+            let pick = |k: usize| if (i >> k) & 1 == 0 { lower[k] } else { upper[k] };
             let mut p = origin;
             for (k, axis) in axes.iter().enumerate() {
                 p = plus(p, scaled(*axis, pick(k)));

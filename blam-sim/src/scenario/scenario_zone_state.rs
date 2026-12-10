@@ -346,7 +346,18 @@ fn read_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> usiz
     for placement in &mut m.placements {
         let Some(def) = &placement.definition else { continue };
         let key = (def.group.clone(), def.path.to_ascii_lowercase());
-        let bounds = *cache.entry(key).or_insert_with(|| p.read_tag(&def.group, &def.path).ok().and_then(|t| object_bounds(t.root(), 0)));
+        let bounds = *cache.entry(key).or_insert_with(|| {
+            let tag = p.read_tag(&def.group, &def.path).ok()?;
+            let bounds = object_bounds(tag.root(), 0)?;
+            // Reach and Halo 4 fill a radius <= 0 (and the offset) from the
+            // model's runtime sphere at load (`object_postprocess`, Reach X
+            // 0x82CADB08, M 0x140D88C20): kit tags store 0.
+            if bounds.1 <= 0.0 && matches!(p.game(), GameId::HaloReach | GameId::Halo4) {
+                let (offset, radius) = crate::objects::object_definitions_reach::object_postprocess_bounding_sphere(p, &tag.root());
+                return Some((offset, radius));
+            }
+            Some(bounds)
+        });
         placement.bounds = bounds;
     }
     cache.len()
