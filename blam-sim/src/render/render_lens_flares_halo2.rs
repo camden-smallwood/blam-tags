@@ -29,13 +29,21 @@
 //! `+4`, screen up `+16` and back `+28`, read from its use on the frustum
 //! corners in `sub_587B20`).
 //!
+//! - [`lens_flare_occlusion_patches`]: `lens_flare_occlusion_callback`
+//!   (M `0x92DCD0`, package G-FL): the camera-facing squares the occlusion
+//!   queries draw, and [`lens_flare_occlusion_results`] the two results the
+//!   draw reads (`rasterizer_occlusion_get_result` M `0x9432B0`: a record's
+//!   own share, times its chained parent's unless asked for its own).
+//! - [`light_lens_flare_submit`]: `light_submit_lens_flares` (M `0x8EC8C0`,
+//!   G-FL) for a light not on a marker.
+//!
 //! Not ported (labelled): the `brightness`, `color` and `rotation` animation
 //! functions (`sub_5D0010` / `sub_5CF760` by time: taken as 1, white and
-//! 0), the per-flare time phase, the occlusion queries themselves
-//! (`lens_flare_occlusion_callback` M `0x92DCD0`), the `sun` record for the
-//! scene, and flares other than the sky's (`light_submit_lens_flares`
-//! M `0x8EC8C0`). `[as read]`: the angle fade uses the flare-to-camera
-//! vector unnormalised (`v85`, `v71 − camera`), so it is all or nothing.
+//! 0), the per-flare time phase, the queries' history filter (a still takes
+//! the steady state: the share itself), the `sun` record for the scene, and
+//! effect and object attachment flares. `[as read]`: the angle fade uses the
+//! flare-to-camera vector unnormalised (`v85`, `v71 − camera`), so it is
+//! all or nothing.
 
 use blam_tags::TagStruct;
 
@@ -93,6 +101,9 @@ pub struct LensFlareDefinition {
     pub cos_falloff: f32,
     pub cos_cutoff: f32,
     pub occlusion_radius: f32,
+    /// `occlusion offset direction` (+20): 0 toward the viewer, 1 marker
+    /// forward, else none (`lens_flare_occlusion_callback`'s switch).
+    pub occlusion_offset_direction: i16,
     pub occlusion_inner_radius_scale: i16,
     pub near_fade_distance: f32,
     pub far_fade_distance: f32,
@@ -157,6 +168,7 @@ impl LensFlareDefinition {
             falloff_angle: real("falloff angle"),
             cutoff_angle: real("cutoff angle"),
             occlusion_radius: real("occlusion radius"),
+            occlusion_offset_direction: int_of(root, "occlusion offset direction") as i16,
             occlusion_inner_radius_scale: int_of(root, "occlusion inner radius scale") as i16,
             near_fade_distance: real("near fade distance"),
             far_fade_distance: real("far fade distance"),
@@ -504,4 +516,141 @@ pub fn sky_flare_view_sprites(d: &LensFlareDefinition, flare: &SkyLensFlare, rot
         .filter(|s| lens_flare_accepts(d, s, camera, false))
         .flat_map(|s| lens_flare_sprites(d, &s, camera, occlusion))
         .collect()
+}
+
+/// `occlusion inner radius scale`'s factors (`lens_flare_occlusion_callback`:
+/// `xmmword_D76610` then the three it writes after: 1, 1/2 … 1/64).
+pub const OCCLUSION_INNER_RADIUS_SCALES: [f32; 7] = [1.0, 0.5, 0.25, 0.125, 0.0625, 0.031_25, 0.015_625];
+
+/// One square an occlusion query draws: camera facing, `radius` its half
+/// side in world units at `center`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LensFlareOcclusionPatch {
+    pub center: [f32; 3],
+    pub radius: f32,
+    /// A `sun` flare's square is moved onto the far plane along the eye's
+    /// line to it (`v21 = dot(dir, forward)`, the point at `far / v21`):
+    /// it passes only where nothing is drawn nearer than the far plane.
+    pub at_far_plane: bool,
+}
+
+/// `lens_flare_occlusion_callback` (M `0x92DCD0`, read in
+/// `halo2_tag_test.exe`): the outer square and, when the flare has an inner
+/// test, the inner one; none for `no occlusion test` (the callback returns 0
+/// and queries nothing).
+///
+/// - The radius is `occlusion radius` × the submit's radius scale under
+///   `scale by marker` (else 1); the inner query (record type 4) takes it ×
+///   [`OCCLUSION_INNER_RADIUS_SCALES`]`[occlusion inner radius scale]`.
+///   `[inferred: the GL preview's rule]` a flare whose inner scale is 0 has
+///   no inner record (the record's creation was not read).
+/// - Moved by `occlusion offset direction`: 0 toward the viewer along the
+///   camera's forward (`centre − forward·r`), 1 along the flare's packed
+///   forward by `r·√2`, else not.
+/// - `sun`: the offset is dropped, the square put on the far plane along the
+///   eye's line through the flare (a square of radius 0, nothing seen, when
+///   that line is behind the eye). The renderer keeps the square's size at
+///   the flare's own distance (its projection has no far plane:
+///   `[deviation]`) and tests it at the far plane's depth.
+pub fn lens_flare_occlusion_patches(d: &LensFlareDefinition, s: &LensFlareSubmit, camera: &FlareCamera) -> Option<(LensFlareOcclusionPatch, Option<LensFlareOcclusionPatch>)> {
+    if d.flags & flare_flags::NO_OCCLUSION_TEST != 0 {
+        return None;
+    }
+    let outer = d.occlusion_radius * if d.flags & flare_flags::SCALE_BY_MARKER != 0 { s.radius_scale } else { 1.0 };
+    let forward = s.forward.map(pack_forward);
+    let sun = d.flags & flare_flags::SUN != 0;
+    if sun {
+        let to = sub(s.position, camera.position);
+        let len = dot(to, to).sqrt();
+        let dir = if len.abs() >= 1e-4 { to.map(|v| v / len) } else { to };
+        if dot(dir, camera.forward) <= 0.0 {
+            // The callback returns 0 (no query): nothing of it is seen.
+            return Some((LensFlareOcclusionPatch { center: s.position, radius: 0.0, at_far_plane: true }, None));
+        }
+    }
+    let patch = |radius: f32| {
+        let offset = match d.occlusion_offset_direction {
+            _ if sun => [0.0; 3],
+            0 => camera.forward.map(|v| -v * radius),
+            1 => forward.map(|v| v * radius * std::f32::consts::SQRT_2),
+            _ => [0.0; 3],
+        };
+        LensFlareOcclusionPatch { center: [0, 1, 2].map(|k| s.position[k] + offset[k]), radius, at_far_plane: sun }
+    };
+    let inner = usize::try_from(d.occlusion_inner_radius_scale)
+        .ok()
+        .filter(|&k| k > 0)
+        .map(|k| patch(outer * OCCLUSION_INNER_RADIUS_SCALES[k.min(OCCLUSION_INNER_RADIUS_SCALES.len() - 1)]));
+    Some((patch(outer), inner))
+}
+
+/// The two results `lens_flare_draw_callback` reads from the flare's
+/// record (`rasterizer_occlusion_get_result(record, 0)` and `(record, 1)`,
+/// M `0x9432B0`): the record's share times its chained (inner) record's,
+/// and its own alone, each the visible share of its square; `None` for a
+/// flare that takes no test (both 1).
+pub fn lens_flare_occlusion_results(outer: Option<f32>, inner: Option<f32>) -> (f32, f32) {
+    match outer {
+        None => (1.0, 1.0),
+        Some(outer) => {
+            let outer = outer.clamp(0.0, 1.0);
+            (outer * inner.map_or(1.0, |i| i.clamp(0.0, 1.0)), outer)
+        }
+    }
+}
+
+/// `light_submit_lens_flares` (M `0x8EC8C0`) for an active light not on an
+/// object's marker: its definition's `lens flare` (+164) at the light's
+/// position (+132) and forward (+172), its colour (+212), brightness `1 −`
+/// its fade (+200), scale its function value (+208), radius scale 1, third
+/// person. A light on a marker submits at each of up to one marker's frame
+/// instead (warning past one); not handled here.
+pub fn light_lens_flare_submit(flare: &TagRef, position: [f32; 3], forward: [f32; 3], color: [f32; 3], fade: f32, value: f32) -> LensFlareSubmit {
+    LensFlareSubmit { flare: flare.clone(), position, forward, brightness: 1.0 - fade, scale: value, color, radius_scale: 1.0 }
+}
+
+/// The sprites one submission draws this view: [`lens_flare_accepts`]
+/// (third person), then [`lens_flare_sprites`] with `occlusion`.
+pub fn submit_view_sprites(d: &LensFlareDefinition, s: &LensFlareSubmit, camera: &FlareCamera, occlusion: (f32, f32)) -> Vec<LensFlareSprite> {
+    if !lens_flare_accepts(d, s, camera, false) {
+        return Vec::new();
+    }
+    lens_flare_sprites(d, s, camera, occlusion)
+}
+
+/// One scenario light's flare: its `light volumes` index and its submit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightLensFlare {
+    pub light: usize,
+    pub submit: LensFlareSubmit,
+}
+
+/// Every scenario light's flare at rest: each `light volumes` placement
+/// whose light `light_new_from_scenario` creates (M `0x8EB8E0`: a light with
+/// a `lens flare` is created even with `no illumination`; the placement's
+/// own `lightmap type` is not read, as `object_attachments_halo2` says) and
+/// whose light names a `lens flare`, submitted by [`light_lens_flare_submit`]
+/// at the placement's position and forward, its colour the light's diffuse
+/// at the scenario light's value 1 (`sub_8ED2A0` clamps it to 0..1;
+/// `[inferred]` datum +212 is that colour), no fade.
+pub fn scenario_light_lens_flares(level: &crate::scenario::scenario_zone_state::Level, p: &mut dyn TagProvider, warnings: &mut Vec<String>) -> Vec<LightLensFlare> {
+    use crate::objects::object_attachments_halo2::{halo2_light_load, halo2_scenario_lights};
+    let mut out = Vec::new();
+    for light in halo2_scenario_lights(level) {
+        let Some(definition) = halo2_light_load(p, &light.tag, warnings) else { continue };
+        if !definition.has_lens_flare || !definition.scenario_light_created(false) {
+            continue;
+        }
+        let flare = match p.read_tag("light", &light.tag.path) {
+            Ok(file) => tag_ref_field(&file.root(), "lens flare"),
+            Err(error) => {
+                warnings.push(format!("light {}: {error}", light.tag.path));
+                None
+            }
+        };
+        let Some(flare) = flare else { continue };
+        let color = definition.diffuse[1].map(|c| c.clamp(0.0, 1.0));
+        out.push(LightLensFlare { light: light.index, submit: light_lens_flare_submit(&flare, light.position, light.forward, color, 0.0, 1.0) });
+    }
+    out
 }

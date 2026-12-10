@@ -333,8 +333,12 @@ fn direction_w(d: [f32; 3]) -> f32 {
 /// `uv` of each layer, point sampled.
 ///
 /// - With direction (3 layers), colour (2) and analytic (1): lobe-0
-///   direction `(dir2.r, dir0.r, dir0.g)·2 − 1`, lobe-1 `(dir2.g, dir1.r,
-///   dir1.g)·2 − 1`, each `w = √max(0, 1 − |d|²)`; colours `colour[k].rgb ·
+///   direction `(dir2.r, dir0.r, dir0.g)`, lobe-1 `(dir2.g, dir1.r,
+///   dir1.g)`, each `w = √max(0, 1 − |d|²)`. The direction array is `dxn`,
+///   read signed as the GPU reads it (BC5_SNORM, [`StoredTexels::texel_signed`]);
+///   the 360 build's `·2 − 1` belongs to its unsigned upload, and on PC data
+///   a remap after an unsigned decode is wrong where the block interpolates
+///   across zero; colours `colour[k].rgb ·
 ///   S_k · exp(log(1/512)·colour[k].a)` (no `512/511` remap on the CPU);
 ///   `[1].w` = analytic `.r`, `[3].w` = 1.
 /// - Simplified irradiance (colour and analytic of one layer): lobe 0 =
@@ -345,17 +349,22 @@ fn direction_w(d: [f32; 3]) -> f32 {
 /// default 1.
 pub fn halo4_per_pixel_sample(t: &Halo4LightmapTexels, uv: [f32; 2]) -> Halo4Vmf {
     let get = |s: &Option<StoredTexels>, layer: u32| s.as_ref().and_then(|s| s.texel_at(layer, uv, false));
+    let get_signed = |s: &Option<StoredTexels>, layer: u32| s.as_ref().and_then(|s| s.texel_at_signed(layer, uv, false));
     let [sd, si] = t.per_pixel_scalars;
     let layers = |s: &Option<StoredTexels>| s.as_ref().map_or(0, |s| s.layers);
     if layers(&t.direction) == 3 && layers(&t.color) == 2 && layers(&t.analytic) == 1 {
-        let (Some(d0), Some(d1), Some(d2), Some(c0), Some(c1), Some(a)) =
-            (get(&t.direction, 0), get(&t.direction, 1), get(&t.direction, 2), get(&t.color, 0), get(&t.color, 1), get(&t.analytic, 0))
-        else {
+        let (Some(d0), Some(d1), Some(d2), Some(c0), Some(c1), Some(a)) = (
+            get_signed(&t.direction, 0),
+            get_signed(&t.direction, 1),
+            get_signed(&t.direction, 2),
+            get(&t.color, 0),
+            get(&t.color, 1),
+            get(&t.analytic, 0),
+        ) else {
             return DEFAULT_LIGHTING;
         };
-        let s = |v: f32| v * 2.0 - 1.0;
-        let dir0 = [s(d2[0]), s(d0[0]), s(d0[1])];
-        let dir1 = [s(d2[1]), s(d1[0]), s(d1[1])];
+        let dir0 = [d2[0], d0[0], d0[1]];
+        let dir1 = [d2[1], d1[0], d1[1]];
         let k0 = sd * hdr_exponent(c0[3]);
         let k1 = si * hdr_exponent(c1[3]);
         return [
@@ -433,5 +442,41 @@ mod tests {
     fn lightmap_flags_read_by_name() {
         let f = Halo4LightmapFlags::from_names(&["Floating shadows enabled".into(), "Disable Hybrid Refinement".into()]);
         assert!(f.floating_shadows && f.disable_hybrid_refinement && !f.simplified_irradiance);
+    }
+
+    #[test]
+    fn the_per_pixel_direction_reads_dxn_signed() {
+        use blam_tags::bitmap::BitmapFormat;
+        // One 4×4 BC5 block per layer, every texel at endpoint 0.
+        let block = |r: u8, g: u8| {
+            let mut b = vec![0u8; 16];
+            b[0] = r;
+            b[8] = g;
+            b
+        };
+        let direction = [block(0xC0, 0x40), block(0x20, 0xE0), block(0x10, 0xF0)].concat();
+        let rgba = |n: usize| vec![0x40u8; 64 * n];
+        let t = Halo4LightmapTexels {
+            direction: StoredTexels::from_raw(BitmapFormat::Dxn, 4, 4, 3, direction),
+            color: StoredTexels::from_raw(BitmapFormat::A8r8g8b8, 4, 4, 2, rgba(2)),
+            analytic: StoredTexels::from_raw(BitmapFormat::A8r8g8b8, 4, 4, 1, rgba(1)),
+            per_pixel_scalars: [1.0, 1.0],
+            ..Default::default()
+        };
+        let v = halo4_per_pixel_sample(&t, [0.1, 0.1]);
+        let k = 1.0 / 127.0;
+        let want0 = [16.0 * k, -64.0 * k, 64.0 * k];
+        let want1 = [-16.0 * k, 32.0 * k, -32.0 * k];
+        for (got, want) in [(v[0], want0), (v[2], want1)] {
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-6, "{got:?} against {want:?}");
+            }
+            assert!((got[3] - direction_w(want)).abs() < 1e-6);
+        }
+        // The control: the 360 build's 2·unorm − 1 reads 0xC0 as +0.5, the
+        // opposite sign of the signed read.
+        let unsigned = t.direction.as_ref().unwrap().texel(0, 0, 0).unwrap()[0] * 2.0 - 1.0;
+        assert!(unsigned > 0.4 && v[0][1] < -0.4, "{unsigned} {}", v[0][1]);
+        assert_ne!(v, DEFAULT_LIGHTING);
     }
 }

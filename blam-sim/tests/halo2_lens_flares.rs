@@ -202,3 +202,88 @@ fn a_sky_flare_draws_when_the_camera_sees_it() {
     assert!(sky_flare_view_sprites(&first, &sky, 0.0, &c, 0.0, (1.0, 1.0)).is_empty());
     assert!(sky_flare_view_sprites(&d, &sky, 0.0, &c, 0.0, (0.0, 0.0)).is_empty());
 }
+
+/// G-FL: `lens_flare_occlusion_callback`'s squares. The outer radius is the
+/// tag's `occlusion radius`; toward the viewer moves it back along the
+/// camera's forward by that radius, marker forward along the flare's
+/// forward by `r·√2`; the inner square takes the inner scale (1/4 here) and
+/// the same offset rule at its own radius. The controls: `no occlusion
+/// test` has no square, and an inner scale of 0 has no inner square.
+#[test]
+fn occlusion_squares_follow_the_callback() {
+    use blam_sim::render::render_lens_flares_halo2::{OCCLUSION_INNER_RADIUS_SCALES, lens_flare_occlusion_patches};
+    let c = camera();
+    let s = LensFlareSubmit { flare: flare(), position: [11.0, 2.0, 3.0], forward: [0.0, 0.0, 1.0], brightness: 1.0, scale: 1.0, color: [1.0; 3], radius_scale: 1.0 };
+    let mut d = definition(0, vec![reflection(0.0, 0)]);
+    d.occlusion_radius = 2.0;
+    d.occlusion_inner_radius_scale = 2;
+    let (outer, inner) = lens_flare_occlusion_patches(&d, &s, &c).expect("tested");
+    assert_eq!(outer.radius, 2.0);
+    assert!(close(outer.center[0], 9.0) && !outer.at_far_plane, "{outer:?}");
+    let inner = inner.expect("an inner square");
+    assert_eq!(inner.radius, 2.0 * OCCLUSION_INNER_RADIUS_SCALES[2]);
+    assert!(close(inner.center[0], 10.5), "{inner:?}");
+    d.occlusion_offset_direction = 1;
+    let (outer, _) = lens_flare_occlusion_patches(&d, &s, &c).unwrap();
+    // The forward packs through bytes: z (1 + 1)·128 clamps to 255 → 1.0;
+    // x (0 + 1)·128 = 128 → 128/127.5 − 1 ≈ 0.004 (a hair along x).
+    let up = 2.0 * std::f32::consts::SQRT_2 * (255.0 / 127.5 - 1.0);
+    assert!(close(outer.center[2], 3.0 + up) && (outer.center[0] - 11.0).abs() < 0.02, "{outer:?}");
+    d.occlusion_offset_direction = 2;
+    assert_eq!(lens_flare_occlusion_patches(&d, &s, &c).unwrap().0.center, s.position);
+    d.occlusion_inner_radius_scale = 0;
+    assert!(lens_flare_occlusion_patches(&d, &s, &c).unwrap().1.is_none());
+    let untested = definition(flare_flags::NO_OCCLUSION_TEST, vec![reflection(0.0, 0)]);
+    assert!(lens_flare_occlusion_patches(&untested, &s, &c).is_none());
+}
+
+/// A `sun` square drops its offset and sits on the far plane; seen from
+/// behind (the flare behind the eye) it is a square of no size.
+#[test]
+fn a_sun_square_sits_on_the_far_plane() {
+    use blam_sim::render::render_lens_flares_halo2::lens_flare_occlusion_patches;
+    let c = camera();
+    let mut d = definition(0, vec![reflection(0.0, 0)]);
+    d.occlusion_radius = 50.0;
+    lens_flare_postprocess(&mut d);
+    assert!(d.flags & flare_flags::SUN != 0);
+    let ahead = LensFlareSubmit { flare: flare(), position: [1001.0, 2.0, 3.0], forward: [-1.0, 0.0, 0.0], brightness: 1.0, scale: 1.0, color: [1.0; 3], radius_scale: 1.0 };
+    let (outer, _) = lens_flare_occlusion_patches(&d, &ahead, &c).unwrap();
+    assert!(outer.at_far_plane && outer.center == ahead.position && outer.radius == 50.0, "{outer:?}");
+    let behind = LensFlareSubmit { position: [-999.0, 2.0, 3.0], ..ahead };
+    assert_eq!(lens_flare_occlusion_patches(&d, &behind, &c).unwrap().0.radius, 0.0);
+}
+
+/// The draw's two results: the outer share times the inner one, and the
+/// outer alone; no test reads (1, 1). Fed back, a hidden flare draws no
+/// sprite and a half-seen one draws at half alpha (the control: unhidden).
+#[test]
+fn occlusion_results_chain_and_dim_the_sprites() {
+    use blam_sim::render::render_lens_flares_halo2::{lens_flare_occlusion_results, submit_view_sprites};
+    assert_eq!(lens_flare_occlusion_results(None, None), (1.0, 1.0));
+    assert_eq!(lens_flare_occlusion_results(Some(0.5), Some(0.5)), (0.25, 0.5));
+    assert_eq!(lens_flare_occlusion_results(Some(0.5), None), (0.5, 0.5));
+    let c = camera();
+    let d = definition(0, vec![reflection(0.0, 0), reflection(0.0, reflection_flags::NOT_AFFECTED_BY_INNER_OCCLUSION)]);
+    let s = LensFlareSubmit { flare: flare(), position: [11.0, 2.0, 3.0], forward: [-1.0, 0.0, 0.0], brightness: 1.0, scale: 1.0, color: [1.0; 3], radius_scale: 1.0 };
+    let open = submit_view_sprites(&d, &s, &c, lens_flare_occlusion_results(Some(1.0), Some(1.0)));
+    assert_eq!(open.len(), 2);
+    assert!(submit_view_sprites(&d, &s, &c, lens_flare_occlusion_results(Some(0.0), Some(1.0))).is_empty(), "behind a wall: nothing");
+    let half = submit_view_sprites(&d, &s, &c, lens_flare_occlusion_results(Some(1.0), Some(0.5)));
+    assert!(close(half[0].alpha, open[0].alpha * 0.5), "the chained result dims reflection 0");
+    assert!(close(half[1].alpha, open[1].alpha), "`not affected by inner occlusion` reads the outer alone");
+}
+
+/// A light's flare submit: brightness `1 − fade`, scale its value, its
+/// colour, radius scale 1 (the control: a faded-out light submits
+/// brightness 0, which the gate refuses).
+#[test]
+fn a_lights_flare_submits_its_state() {
+    use blam_sim::render::render_lens_flares_halo2::light_lens_flare_submit;
+    let s = light_lens_flare_submit(&flare(), [11.0, 2.0, 3.0], [-1.0, 0.0, 0.0], [1.0, 0.5, 0.25], 0.0, 1.0);
+    assert_eq!((s.brightness, s.scale, s.color, s.radius_scale), (1.0, 1.0, [1.0, 0.5, 0.25], 1.0));
+    let d = definition(0, vec![reflection(0.0, 0)]);
+    assert!(lens_flare_accepts(&d, &s, &camera(), false));
+    let out = light_lens_flare_submit(&flare(), [11.0, 2.0, 3.0], [-1.0, 0.0, 0.0], [1.0; 3], 1.0, 1.0);
+    assert!(!lens_flare_accepts(&d, &out, &camera(), false));
+}

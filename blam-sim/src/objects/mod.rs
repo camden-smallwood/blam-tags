@@ -6,3 +6,4 @@ pub mod object_lights_halo2;
 pub mod object_change_colors_halo2;
 pub mod object_attachments_halo1;
 pub mod object_attachments_halo2;
+pub mod object_rest_pose_halo2;

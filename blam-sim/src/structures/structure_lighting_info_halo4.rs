@@ -66,6 +66,9 @@ pub struct Halo4LightDefinition {
     pub cinema_only: bool,
     pub cinema_exclude: bool,
     pub gobo: Option<TagRef>,
+    /// The gobo's placement (`Dynamic Gobo`, copied into the light datum by
+    /// `MidnightLightFromDefinition` X `0x83AE3488`).
+    pub gobo_placement: Halo4GoboPlacement,
     /// `Specular Contribution` (def +198, copied to the light datum +95 by
     /// `MidnightLightFromDefinition` M `0x1408DD5A0`): the technique's
     /// specular bit (×8, 2-h4 §8.4).
@@ -77,6 +80,38 @@ pub struct Halo4LightDefinition {
     pub lens_flare: Option<TagRef>,
     /// The definition's `sun`.
     pub sun: bool,
+}
+
+/// `Tile Behavior` (`midnight_gobo_tile_behavior_enum_definition`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Halo4GoboTile {
+    #[default]
+    Clamp,
+    Repeat,
+    Mirror,
+}
+
+/// A light definition's gobo fields, functions at input 0, as the light
+/// datum holds them (`MidnightLightFromDefinition` X `0x83AE3488`): datum
+/// +164 rotation (`EvaluateRotationInRadians`: the function × π/180), +168
+/// `Aspect Ratio`, +172 `Tile Behavior`, +176 / +180 `Repeat X` / `Y`,
+/// +184 / +188 `Offset X` / `Y` (`EvaluateOffsetX` / `Y`, unscaled), +192 the
+/// frame (0 at creation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Halo4GoboPlacement {
+    /// Radians.
+    pub rotation: f32,
+    pub aspect: f32,
+    pub tile: Halo4GoboTile,
+    pub repeat: [f32; 2],
+    pub offset: [f32; 2],
+}
+
+impl Default for Halo4GoboPlacement {
+    /// The tag defaults a light without the fields reads as.
+    fn default() -> Self {
+        Halo4GoboPlacement { rotation: 0.0, aspect: 1.0, tile: Halo4GoboTile::Clamp, repeat: [1.0, 1.0], offset: [0.0, 0.0] }
+    }
 }
 
 /// One `generic light instances` element.
@@ -202,6 +237,17 @@ fn read_definition(e: &TagStruct<'_>) -> Halo4LightDefinition {
         cinema_only: on(&l, "Cinema Only"),
         cinema_exclude: on(&l, "Cinema Exclude"),
         gobo: tag_ref_field(&l, "Gobo Tag Path"),
+        gobo_placement: Halo4GoboPlacement {
+            rotation: scalar_function_at_zero(&l, "Rotation").unwrap_or(0.0).to_radians(),
+            aspect: real("Aspect Ratio"),
+            tile: match l.read_int_any("Tile Behavior") {
+                Some(1) => Halo4GoboTile::Repeat,
+                Some(2) => Halo4GoboTile::Mirror,
+                _ => Halo4GoboTile::Clamp,
+            },
+            repeat: [real("Repeat X"), real("Repeat Y")],
+            offset: [scalar_function_at_zero(&l, "Offset X").unwrap_or(0.0), scalar_function_at_zero(&l, "Offset Y").unwrap_or(0.0)],
+        },
         specular: on(&l, "Specular Contribution"),
         diffuse: on(&l, "Diffuse Contribution"),
         light_channels: l.read_int_any("Light Channels").unwrap_or(0) as u32,
@@ -308,11 +354,18 @@ impl Halo4DynamicLight {
     /// The screen-space pass's technique (explicit 187 / 204,
     /// `RenderSSLightInternal` M `0x1408DE5C0`; 2-h4 §8.4): gobo·1 +
     /// shadow·2 + spot·4 + specular·8.
+    ///
+    /// A spot (`RenderSpotlight` X `0x83ADEC20`) takes the gobo bit when it
+    /// names a gobo (datum +160 ≠ −1), the shadow bit when it casts shadows
+    /// (+92), the spot bit and the specular bit (+95). A point
+    /// (`RenderPointLight` X `0x82A6EB60`, the same pass) takes the specular
+    /// bit alone: it binds no gobo and no shadow map.
     pub fn screen_space_technique(&self) -> u8 {
-        u8::from(self.definition.gobo.is_some())
-            | (u8::from(self.definition.shadows) << 1)
-            | (u8::from(self.light_type == Halo4LightType::Spot) << 2)
-            | (u8::from(self.definition.specular) << 3)
+        let specular = u8::from(self.definition.specular) << 3;
+        if self.light_type != Halo4LightType::Spot {
+            return specular;
+        }
+        u8::from(self.definition.gobo.is_some()) | (u8::from(self.definition.shadows) << 1) | (1 << 2) | specular
     }
 }
 
@@ -395,6 +448,18 @@ mod tests {
         let without = halo4_dynamic_lights(0, &i)[0].screen_space_technique();
         assert_eq!(with, 4 | 8, "a spot with specular");
         assert_eq!(without, 4);
+    }
+
+    /// A spot naming a gobo takes the gobo bit; a point naming one does not
+    /// (the control: `RenderPointLight` binds none).
+    #[test]
+    fn only_spots_take_the_gobo_bit() {
+        let mut i = info();
+        i.definitions[0].gobo = Some(TagRef { group: "bitmap".into(), path: "a\\gobo".into() });
+        assert_eq!(halo4_dynamic_lights(0, &i)[0].screen_space_technique(), 1 | 4);
+        i.definitions[0].light_type = Halo4LightType::Point;
+        i.definitions[0].specular = true;
+        assert_eq!(halo4_dynamic_lights(0, &i)[0].screen_space_technique(), 8);
     }
 
     #[test]

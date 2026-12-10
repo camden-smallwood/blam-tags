@@ -291,6 +291,45 @@ impl StoredTexels {
 
     /// Texel `(x, y)` of `layer`, RGBA in `[0, 1]`.
     pub fn texel(&self, layer: u32, x: u32, y: u32) -> Option<[f32; 4]> {
+        Some(self.texel_rgba8(layer, x, y, self.format)?.map(|v| f32::from(v) / 255.0))
+    }
+
+    /// Texel `(x, y)` of `layer` as a shader reads a signed texture, each
+    /// channel in `[-1, 1]`.
+    ///
+    /// - BC5 (`dxn`, either variant) decodes as BC5_SNORM: the endpoints are
+    ///   signed bytes and the block interpolates between them in signed
+    ///   space, as a GPU sampling a `DXGI_FORMAT_BC5_SNORM` view does (Halo
+    ///   4's MCC upload makes `dxn` BC5_SNORM, `halo4_tag_test`
+    ///   `0x1408D93B0`). A remap after an unsigned decode would differ: the
+    ///   unsigned block interpolates across the sign wrap.
+    /// - The other signed formats (`v8u8`, `q8w8v8u8`) read their bytes as
+    ///   two's complement.
+    /// - Signed bytes map as D3D's SNORM: `v / 127`, `-128` clamped to `-1`.
+    ///   Only red and green carry data for the two-channel formats (blue is
+    ///   the decoder's rebuilt normal z, alpha 1).
+    /// - Unsigned formats read `2·v − 1`.
+    pub fn texel_signed(&self, layer: u32, x: u32, y: u32) -> Option<[f32; 4]> {
+        let decode = match self.format {
+            BitmapFormat::Dxn | BitmapFormat::DxnSnorm => BitmapFormat::DxnSnorm,
+            BitmapFormat::V8u8 | BitmapFormat::Q8w8v8u8 => self.format,
+            _ => return Some(self.texel(layer, x, y)?.map(|v| v * 2.0 - 1.0)),
+        };
+        // The decoder stores a signed byte `s` as `s + 128`.
+        let snorm = |b: u8| ((f32::from(b) - 128.0) / 127.0).max(-1.0);
+        Some(self.texel_rgba8(layer, x, y, decode)?.map(snorm))
+    }
+
+    /// The one texel under `uv` as [`Self::texel_signed`] reads it,
+    /// point sampled as [`Self::texel_at`].
+    pub fn texel_at_signed(&self, layer: u32, uv: [f32; 2], wrap: bool) -> Option<[f32; 4]> {
+        let (x, y) = self.texel_coordinates(uv, wrap)?;
+        self.texel_signed(layer, x, y)
+    }
+
+    /// Texel `(x, y)` of `layer` decoded as `format` (the stored format or
+    /// its signed twin, which share the block layout), RGBA8.
+    fn texel_rgba8(&self, layer: u32, x: u32, y: u32, format: BitmapFormat) -> Option<[u8; 4]> {
         if layer >= self.layers || x >= self.width || y >= self.height {
             return None;
         }
@@ -299,16 +338,14 @@ impl StoredTexels {
         let block = (y / bh) as usize * blocks_x + (x / bw) as usize;
         let start = layer as usize * self.layer_bytes + block * bb as usize;
         let raw = self.bytes.get(start..start + bb as usize)?;
-        let rgba = decode_to_rgba8(self.format, bw, bh, raw, self.palette).ok()?;
+        let rgba = decode_to_rgba8(format, bw, bh, raw, self.palette).ok()?;
         let at = (((y % bh) * bw + (x % bw)) * 4) as usize;
         let p = rgba.get(at..at + 4)?;
-        Some([p[0], p[1], p[2], p[3]].map(|v| f32::from(v) / 255.0))
+        Some([p[0], p[1], p[2], p[3]])
     }
 
-    /// The one texel under `uv` (point sampling: the texel whose square holds
-    /// it). `wrap` repeats the image, else coordinates clamp to its edge
-    /// `[inferred: G 0x180246C70 not read]`.
-    pub fn texel_at(&self, layer: u32, uv: [f32; 2], wrap: bool) -> Option<[f32; 4]> {
+    /// The texel whose square holds `uv` (see [`Self::texel_at`]).
+    fn texel_coordinates(&self, uv: [f32; 2], wrap: bool) -> Option<(u32, u32)> {
         if self.width == 0 || self.height == 0 || !uv[0].is_finite() || !uv[1].is_finite() {
             return None;
         }
@@ -316,7 +353,26 @@ impl StoredTexels {
             let i = (c * n as f32).floor() as i64;
             if wrap { i.rem_euclid(i64::from(n)) as u32 } else { i.clamp(0, i64::from(n) - 1) as u32 }
         };
-        self.texel(layer, pick(uv[0], self.width), pick(uv[1], self.height))
+        Some((pick(uv[0], self.width), pick(uv[1], self.height)))
+    }
+
+    /// Stored texels from raw level-0 bytes, `layers` layers one after
+    /// another (tests build blocks by hand with it).
+    pub fn from_raw(format: BitmapFormat, width: u32, height: u32, layers: u32, bytes: Vec<u8>) -> Option<StoredTexels> {
+        format.block_dims_and_size()?;
+        let layer_bytes = format.level_bytes(width, height) as usize;
+        if bytes.len() < layer_bytes * layers as usize {
+            return None;
+        }
+        Some(StoredTexels { format, width, height, layers, bytes, layer_bytes, palette: P8Palette::Halo2 })
+    }
+
+    /// The one texel under `uv` (point sampling: the texel whose square holds
+    /// it). `wrap` repeats the image, else coordinates clamp to its edge
+    /// `[inferred: G 0x180246C70 not read]`.
+    pub fn texel_at(&self, layer: u32, uv: [f32; 2], wrap: bool) -> Option<[f32; 4]> {
+        let (x, y) = self.texel_coordinates(uv, wrap)?;
+        self.texel(layer, x, y)
     }
 }
 
@@ -1290,5 +1346,63 @@ mod tests {
         assert_eq!(half, [1.0, 1.0, 1.0]);
         // The disagreeing case: one layer alone (no pair) is not the decode.
         assert_ne!(decode_bpp16_luvw([0.75, 0.75, 0.75, 1.0], [0.0, 0.0, 0.0, 1.0], 3.0), [3.0, 3.0, 3.0]);
+    }
+
+    /// A BC5 block: red endpoints `r`, green `g`, every red index `ri` and
+    /// green index `gi` 0 but texel 0's (3 bits each, texel 0 at bit 0).
+    fn bc5_block(r: [u8; 2], ri0: u8, g: [u8; 2], gi0: u8) -> Vec<u8> {
+        let mut b = vec![0u8; 16];
+        b[0] = r[0];
+        b[1] = r[1];
+        b[2] = ri0 & 7;
+        b[8] = g[0];
+        b[9] = g[1];
+        b[10] = gi0 & 7;
+        b
+    }
+
+    #[test]
+    fn dxn_reads_signed_as_bc5_snorm() {
+        // Endpoints 0xC0 (−64) and 0x40 (+64), every texel at endpoint 0.
+        let t = StoredTexels::from_raw(BitmapFormat::Dxn, 4, 4, 1, bc5_block([0xC0, 0], 0, [0x40, 0], 0)).unwrap();
+        let s = t.texel_signed(0, 1, 1).unwrap();
+        assert!((s[0] + 64.0 / 127.0).abs() < 1e-6, "{s:?}");
+        assert!((s[1] - 64.0 / 127.0).abs() < 1e-6, "{s:?}");
+        // The control: the unsigned read remapped puts 0xC0 above zero.
+        let u = t.texel(0, 1, 1).unwrap();
+        assert!(u[0] * 2.0 - 1.0 > 0.4, "{u:?}");
+        // −128 clamps to −1 (D3D SNORM).
+        let t = StoredTexels::from_raw(BitmapFormat::Dxn, 4, 4, 1, bc5_block([0x80, 0], 0, [0x7F, 0], 0)).unwrap();
+        let s = t.texel_signed(0, 0, 0).unwrap();
+        assert_eq!((s[0], s[1]), (-1.0, 1.0));
+    }
+
+    #[test]
+    fn dxn_interpolates_in_signed_space() {
+        // Endpoints +127 and −127: signed, r0 > r1 picks the eight-value
+        // ramp and index 2 is (6·127 − 127)/7 ≈ +0.71. Unsigned (127 < 129)
+        // picks the six-value ramp and index 2 is ≈ 127.4/255, which the
+        // remap turns to ≈ 0: a remap after the unsigned decode is wrong.
+        let t = StoredTexels::from_raw(BitmapFormat::Dxn, 4, 4, 1, bc5_block([0x7F, 0x81], 2, [0x7F, 0x81], 1)).unwrap();
+        let s = t.texel_signed(0, 0, 0).unwrap();
+        assert!((s[0] - 635.0 / 7.0 / 127.0).abs() < 0.01, "{s:?}");
+        assert!((s[1] + 1.0).abs() < 1e-6, "{s:?}");
+        let remapped = t.texel(0, 0, 0).unwrap()[0] * 2.0 - 1.0;
+        assert!(remapped.abs() < 0.05, "{remapped}");
+        // Texel 1 is at endpoint 0 in both reads.
+        assert!((t.texel_signed(0, 1, 0).unwrap()[0] - 1.0).abs() < 1e-6);
+        // `texel_at_signed` points at the same texels.
+        assert_eq!(t.texel_at_signed(0, [0.1, 0.1], false), t.texel_signed(0, 0, 0));
+        assert_eq!(t.texel_at_signed(0, [0.3, 0.1], false), t.texel_signed(0, 1, 0));
+    }
+
+    #[test]
+    fn unsigned_formats_read_signed_as_two_v_minus_one() {
+        let t = StoredTexels::from_raw(BitmapFormat::A8r8g8b8, 1, 1, 1, vec![0, 255, 0, 255]).unwrap();
+        let (u, s) = (t.texel(0, 0, 0).unwrap(), t.texel_signed(0, 0, 0).unwrap());
+        for (s, u) in s.iter().zip(u) {
+            assert!((s - (u * 2.0 - 1.0)).abs() < 1e-6);
+        }
+        assert!(s[0] < -0.99 && s[1] > 0.99, "{s:?}");
     }
 }
