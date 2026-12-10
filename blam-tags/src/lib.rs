@@ -129,8 +129,9 @@ mod sort;
 mod definitions_folder;
 mod tag_writer;
 mod fast_hash;
-#[cfg(test)]
-pub(crate) mod test_kits;
+// Public to downstream crates' tests under the `test-kits` feature.
+#[cfg(any(test, feature = "test-kits"))]
+pub mod test_kits;
 #[cfg(test)]
 mod panic_scan;
 

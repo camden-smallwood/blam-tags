@@ -2,12 +2,14 @@
 //! definition through the hierarchy, and follows their references: every
 //! object's model, every weapon's first barrel's projectile.
 //!
-//! Kits from `BLAM_TEST_{HCEEK,H2EK,H3EK,ODSTEK,HREK,H4EK}` (kit roots).
+//! Kits from `BLAM_TEST_{HCEEK,H2EK,H3EK,ODSTEK,HREK,H4EK}` (kit roots),
+//! through `blam_tags::test_kits::kit_tags`.
 
 use std::path::{Path, PathBuf};
 
 use blam_sim::tag_files::TagCache;
 use blam_tags::game::GameId;
+use blam_tags::test_kits::{definitions_root, kit_tags};
 use blam_tags_definitions::hierarchy::object_of;
 use blam_tags_definitions::items::weapon_definitions::WeaponDefinition;
 
@@ -39,14 +41,12 @@ fn tag_path(tags: &Path, file: &Path) -> String {
 
 #[test]
 fn object_tags_load_and_follow_references() {
-    let definitions = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../definitions");
+    let definitions = definitions_root();
     let mut failures = Vec::new();
     for (env, game) in KITS {
-        let Some(root) = std::env::var_os(env).map(PathBuf::from) else {
-            eprintln!("skipped: no {env}");
+        let Some(tags) = kit_tags(env) else {
             continue;
         };
-        let tags = root.join("tags");
         let mut cache = TagCache::new(game, &tags, &definitions).unwrap();
         let (mut loaded, mut models, mut models_missing, mut projectiles, mut projectile_failures) = (0, 0, 0, 0, Vec::new());
         for group in ["biped", "vehicle", "weapon"] {

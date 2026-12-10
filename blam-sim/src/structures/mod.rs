@@ -1,0 +1,14 @@
+//! Structure BSPs: clusters, instances, materials and leaves; seams between
+//! BSPs; clusters near a sphere (Ares `structures/`).
+//!
+//! Halo CE and Halo 2 structure decodes sit beside the generic one with a
+//! game suffix.
+
+pub mod cluster_partitions;
+pub mod structure_bsp_constants;
+pub mod structure_seams;
+// Ares names the file after its folder (`structures/structures.cpp`).
+#[allow(clippy::module_inception)]
+pub mod structures;
+pub mod structures_halo1;
+pub mod structures_halo2;

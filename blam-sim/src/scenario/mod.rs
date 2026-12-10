@@ -1,0 +1,21 @@
+//! The scenario and the level it loads: the scenario tag with its resource
+//! and child merges, zone sets, skies, PVS repair and lightmap records, and
+//! the active zone set's BSPs assembled into a [`scenario_zone_state::Level`]
+//! (Ares `scenario/`).
+//!
+//! Files without an Ares counterpart (Halo CE, Halo 4) sit beside the generic
+//! one with a game suffix.
+
+// Ares names the file after its folder (`scenario/scenario.cpp`).
+#[allow(clippy::module_inception)]
+pub mod scenario;
+pub mod scenario_children_halo1;
+pub mod scenario_children_halo4;
+pub mod scenario_constants;
+pub mod scenario_lightmap;
+pub mod scenario_pvs;
+pub mod scenario_resources;
+pub mod scenario_sky;
+pub mod scenario_zone_sets;
+pub mod scenario_zone_state;
+pub mod structure_meta_halo4;
