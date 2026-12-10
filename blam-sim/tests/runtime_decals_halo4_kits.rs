@@ -81,7 +81,7 @@ fn gate(path: &str, name: &str, at_least: usize) {
     assert!(decals.counts.triangles > 0 && !decals.meshes.is_empty());
     check_meshes(name, &inputs, &decals);
     // The control: lifted far above the level, nothing is in reach.
-    let mut lifted = inputs.clone();
+    let mut lifted = inputs;
     for input in &mut lifted.decals {
         input.origin[2] += 1000.0;
     }

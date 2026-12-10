@@ -142,7 +142,7 @@ fn sprites_follow_the_flare_axis_and_the_occlusion() {
     assert!(close(s[1].position[1], 0.0) && close(s[1].position[0], 11.0), "{:?}", s[1].position);
     // The control: fully occluded, nothing; no occlusion test draws anyway.
     assert!(lens_flare_sprites(&d, &ahead, &c, (0.0, 0.0)).is_empty());
-    let untested = definition(flare_flags::NO_OCCLUSION_TEST, d.reflections.clone());
+    let untested = definition(flare_flags::NO_OCCLUSION_TEST, d.reflections);
     assert_eq!(lens_flare_sprites(&untested, &ahead, &c, (0.0, 0.0)).len(), 2);
 }
 

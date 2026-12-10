@@ -3037,7 +3037,7 @@ pub fn extract_per_instance_lightmap_uvs(root: &TagStruct<'_>) -> Vec<PerInstanc
         // Halo 3 and Reach fill `texture coordinates` (`lightmap texcoord`);
         // Halo 4 leaves it empty and fills `texture coordinates (concise)`
         // (`texcoord`) instead.
-        let full = elem.field("texture coordinates").and_then(|f| f.as_block()).filter(|b| b.len() > 0);
+        let full = elem.field("texture coordinates").and_then(|f| f.as_block()).filter(|b| !b.is_empty());
         let (tc, field) = match full {
             Some(tc) => (Some(tc), "lightmap texcoord"),
             None => (elem.field("texture coordinates (concise)").and_then(|f| f.as_block()), "texcoord"),
