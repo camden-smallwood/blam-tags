@@ -393,8 +393,8 @@ fn block_sphere(members: &[&Built], model_r: f32) -> ([f32; 3], f32) {
     // The game keeps the extreme placements' indices as it goes: the first
     // strictly smaller / larger wins (min_by / max_by keep the first / last;
     // ties are rare and only move the starting sphere).
-    let (sx, cx) = pair(*x0, *x1);
-    let (sy, cy) = pair(*y0, *y1);
+    let (sx, cx) = pair(x0, x1);
+    let (sy, cy) = pair(y0, y1);
     let (mut center, mut radius) = if sx <= sy { (cy, sy * 0.5) } else { (cx, sx * 0.5) };
     for m in members {
         let e = [0, 1, 2].map(|k| m.position[k] - center[k]);
@@ -433,7 +433,8 @@ pub fn reach_decorator_bake(level: &Level, inputs: &ReachDecoratorInputs, lighti
         let cloned = inputs.cloned_bsp_flags.get(usize::from(bsp)).copied().unwrap_or(0);
         for (si, set) in inputs.sets.iter().enumerate() {
             let Some(def) = set.definition.as_ref() else { continue };
-            let s = def.cull_block_size.max(0.5).min(100.0);
+            // `max` first keeps a NaN size reading as 0.5, as `max(..).min(..)` did.
+            let s = def.cull_block_size.max(0.5).clamp(0.5, 100.0);
             let max_cells = if def.render_flags & 8 != 0 { 31 } else { 10 };
             let model_r = def.model_radius();
             // Place: type, adjust, leaf (four nudges along the rotated up),

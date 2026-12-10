@@ -972,7 +972,7 @@ pub fn rain_occluders_of(p: &mut dyn TagProvider, designs: &[TagRef], warnings: 
             let mut triangles = Vec::new();
             for (start, count) in spans {
                 let end = (start + count).min(mesh.indices.len());
-                for tri in mesh.indices.get(start..end).unwrap_or(&[]).chunks_exact(3) {
+                for tri in mesh.indices.get(start..end).unwrap_or(&[]).as_chunks::<3>().0 {
                     let vertex = |i: u32| mesh.vertices.get(i as usize).map(|v| place([v.position.x, v.position.y, v.position.z]));
                     if let (Some(a), Some(b), Some(c)) = (vertex(tri[0]), vertex(tri[1]), vertex(tri[2])) {
                         triangles.push([a, b, c]);

@@ -650,6 +650,10 @@ pub struct ReachAtmospherePaletteEntry {
     pub setting: Option<usize>,
 }
 
+/// What [`ReachAtmosphere::sample`] returns: the weights, the blended
+/// setting and the screen pass constants.
+pub type AtmosphereSample = (Vec<(u16, f32)>, AtmosphereParameters, ScreenFogConstants);
+
 /// A Reach level's atmosphere: what `sample_atmosphere` reads.
 #[derive(Debug, Clone, Default)]
 pub struct ReachAtmosphere {
@@ -671,7 +675,7 @@ impl ReachAtmosphere {
     /// nothing: no `atmosphere globals` or an empty palette (M `0x140803F60`;
     /// the game-state fog flag is on in a preview, 3-reach §4.7). Palette
     /// entries whose tag is missing contribute nothing to the blend.
-    pub fn sample(&self, cluster_atmosphere: Option<i16>, camera: RealPoint3d) -> Option<(Vec<(u16, f32)>, AtmosphereParameters, ScreenFogConstants)> {
+    pub fn sample(&self, cluster_atmosphere: Option<i16>, camera: RealPoint3d) -> Option<AtmosphereSample> {
         self.globals.as_ref()?;
         if self.palette.is_empty() {
             return None;
@@ -889,10 +893,8 @@ mod tests {
 
     #[test]
     fn blend_averages_colour_by_strength_and_thickness_by_weight() {
-        let mut a = AtmosphereFogDefinition::default();
-        a.sky = SoloFog { thickness: 1.0, color: [1.0, 0.0, 0.0], ..SoloFog::default() };
-        let mut b = AtmosphereFogDefinition::default();
-        b.sky = SoloFog { thickness: 0.0, color: [0.0, 1.0, 0.0], ..SoloFog::default() };
+        let a = AtmosphereFogDefinition { sky: SoloFog { thickness: 1.0, color: [1.0, 0.0, 0.0], ..SoloFog::default() }, ..AtmosphereFogDefinition::default() };
+        let b = AtmosphereFogDefinition { sky: SoloFog { thickness: 0.0, color: [0.0, 1.0, 0.0], ..SoloFog::default() }, ..AtmosphereFogDefinition::default() };
         let p = atmosphere_accumulate(&[(&a, 0.5), (&b, 0.5)]);
         assert!((p.sky.thickness - 0.5).abs() < 1e-6);
         // b has no strength: the colour is a's alone.
@@ -901,11 +903,13 @@ mod tests {
 
     #[test]
     fn lut_constants_hand_case() {
-        let mut a = AtmosphereParameters::default();
-        // Ground: top 10, thickness 1 → actual 0.01, range K/0.01.
-        a.ground = SoloFog { base_height: 0.0, fog_height: 10.0, thickness: 1.0, ..SoloFog::default() };
-        // Sky: top 20, below ground top + 30 → raised to 40.
-        a.sky = SoloFog { base_height: 15.0, fog_height: 5.0, thickness: 1.0, ..SoloFog::default() };
+        let a = AtmosphereParameters {
+            // Ground: top 10, thickness 1 → actual 0.01, range K/0.01.
+            ground: SoloFog { base_height: 0.0, fog_height: 10.0, thickness: 1.0, ..SoloFog::default() },
+            // Sky: top 20, below ground top + 30 → raised to 40.
+            sky: SoloFog { base_height: 15.0, fog_height: 5.0, thickness: 1.0, ..SoloFog::default() },
+            ..AtmosphereParameters::default()
+        };
         let range = LUT_K / 0.01;
         let l = screen_fog_lut_constants(&a, 0.0);
         let floor = 0.0f32.min(10.0) - range;

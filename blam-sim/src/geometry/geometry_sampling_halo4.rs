@@ -10,8 +10,8 @@
 //!   interpolated per-vertex probes, or the instance's probe; then
 //!   `s_geometry_sample::SetSampleFromVMF` (X `0x829B2818`, read): each lobe
 //!   rebalanced against the surface normal and their peak energies summed.
-//! - [`halo4_sample_air_probes`]: `c_geometry_sampler::sample_air_probes`
-//!   (M `0x1404F5820`, decompiled this round): the closest probe's name and
+//! - [`halo4_sample_air_probes`]: `c_geometry_sampler::sample_air_probes` (M
+//!   `0x1404F5820`, decompiled this round): the closest probe's name and
 //!   BSP, up to six of that set within the radius, `1/max(0.01, d)³`, the SH
 //!   blended and the two vMF lobes derived from it (M `0x140416BB0`,
 //!   `0x140416E20`, `0x140416600`).

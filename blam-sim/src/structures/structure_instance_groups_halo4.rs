@@ -422,7 +422,7 @@ pub fn group_sphere(members: &[([f32; 3], f32, f32)]) -> ([f32; 3], f32, f32) {
                 last = Some(k);
                 let half = grow * 0.5;
                 c = [d[0] * half + c[0], d[1] * half + c[1], d[2] * half + c[2]];
-                r = (slack + 0.5) * grow + r;
+                r += (slack + 0.5) * grow;
             } else {
                 c = mc;
                 r = (slack + 1.0) * mr;

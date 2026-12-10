@@ -164,7 +164,7 @@ pub fn pack_converted_lightprobe(p: &[u16; 9]) -> (u32, u16) {
     let c5 = q(p[5], 31.0) & 0x1F;
     let c6 = q(p[6], 31.0) & 0x1F;
     let c7 = q(p[7], 3.0) & 3;
-    let packed = (u32::from(p[0]) & 0x7F) | ((c7 | 4 * (c4 | 32 * (c5 | 32 * ((32 * c1) | c6)))) << 7);
+    let packed = (u32::from(p[0]) & 0x7F) | ((c7 | (4 * (c4 | (32 * (c5 | (32 * ((32 * c1) | c6))))))) << 7);
     let c2 = q(p[2], 255.0) & 0xFF;
     let c3 = (q(p[3], 255.0) & 0xFF) << 8;
     (packed, (c2 | c3) as u16)
@@ -211,7 +211,7 @@ pub fn per_vertex_buffer(block: &PerVertexBlock) -> Option<PerVertexBuffer> {
 pub fn fetch_per_vertex_bytes(bytes: &[u8], i: usize) -> Option<[u8; 6]> {
     let p = (i as f32 * 1.5) as usize;
     let load = bytes.get(p * 4..p * 4 + 8)?;
-    let from = if i % 2 == 0 { 0 } else { 2 };
+    let from = if i.is_multiple_of(2) { 0 } else { 2 };
     Some(std::array::from_fn(|k| load[from + k]))
 }
 

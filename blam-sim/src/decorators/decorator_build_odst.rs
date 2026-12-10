@@ -491,6 +491,9 @@ fn group_sphere(g: &GroupBuild, pos: &[[f32; 3]], scale: &[f32], r: f32) -> ([f3
     ([0, 1, 2].map(|k| f * d[k] + pa[k]), diameter * 0.5)
 }
 
+/// One set's transformed positions and scales.
+type TransformedSet = (Vec<[f32; 3]>, Vec<f32>);
+
 /// ODST's decorators for every active BSP in index order, as
 /// [`DecoratorGroups`] (no instance is lit or removed; `lit` and
 /// `unlit_removed` stay 0, `model_start_index` empty).
@@ -500,7 +503,7 @@ pub fn odst_decorator_build(level: &Level, inputs: &OdstDecoratorInputs) -> Deco
     let mut owner: Vec<Vec<i8>> = inputs.sets.iter().map(|s| s.placements.iter().map(|p| p.runtime_bsp).collect()).collect();
     // Each set's transformed positions and scales (idempotent: flag bit 1
     // restores the original before each application).
-    let transformed: Vec<Option<(Vec<[f32; 3]>, Vec<f32>)>> = inputs
+    let transformed: Vec<Option<TransformedSet>> = inputs
         .sets
         .iter()
         .map(|s| {

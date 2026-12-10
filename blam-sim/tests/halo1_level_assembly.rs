@@ -150,7 +150,7 @@ fn bit_matches(loose: &[([f32; 3], i8, i8)], ours: &[([f32; 3], i8, i8)]) -> usi
     loose
         .iter()
         .filter(|l| {
-            let k = key(*l);
+            let k = key(l);
             match pool.iter().position(|x| *x == k) {
                 Some(i) => {
                     pool.swap_remove(i);
@@ -226,7 +226,7 @@ fn decal_mesh_gate(kit: &mut KitFolder, name: &str, level: &Level, a: &Halo1Leve
         // structure's). The game's own fan order fails this on every polygon
         // (LV-C measured −0.702 on bloodgulch before the engine reversed it).
         assert_eq!(m.triangle_planes.len() * 3, m.indices.len());
-        for (tri, plane) in m.indices.chunks_exact(3).zip(&m.triangle_planes) {
+        for (tri, plane) in m.indices.as_chunks::<3>().0.iter().zip(&m.triangle_planes) {
             let p = |i: u32| m.vertices[i as usize].position;
             let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
             let sub = |u: [f32; 3], v: [f32; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];

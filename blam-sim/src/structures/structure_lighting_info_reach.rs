@@ -236,7 +236,7 @@ pub fn generic_light_definition_postprocess(d: &mut GenericLightDefinition, for_
         }
         let scale = match d.light_type {
             GenericLightType::Spot => 0.025,
-            GenericLightType::Directional => 0.004_999_999_9,
+            GenericLightType::Directional => 0.005,
             GenericLightType::Omni => 0.003,
         };
         d.flags.inverse_squared_falloff = true;

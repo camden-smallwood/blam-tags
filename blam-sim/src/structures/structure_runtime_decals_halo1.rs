@@ -688,7 +688,7 @@ pub fn halo1_decal_polygon_fan(corners: &[[f32; 3]], normal: [f32; 3]) -> (Vec<u
     let mut k = 1;
     while k + 1 < n {
         let fan = [0, k, k + 1, 0, k + 1, if k + 2 < n { k + 2 } else { 0 }];
-        for tri in fan.chunks_exact(3) {
+        for tri in fan.as_chunks::<3>().0 {
             let [p0, p1, p2] = [tri[0], tri[1], tri[2]].map(|i| corners[i as usize]);
             let facing = dot(cross(sub(p1, p0), sub(p2, p0)), normal);
             against += usize::from(facing != 0.0 && (facing < 0.0) != (polygon < 0.0));

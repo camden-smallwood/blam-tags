@@ -637,7 +637,7 @@ mod tests {
         let blend = halo4_atmosphere_blend(&[(&a, 1.0)], 0.0, None);
         assert!(halo4_fog_function_tables(&[(&a, 1.0)], &blend).is_none(), "no function, no tables");
         // A function layer: the exp(-d) form on the other layer still fills.
-        let mut f = a.clone();
+        let mut f = a;
         f.sky_function = Some(vec![0u8; 32]);
         let t = halo4_fog_function_tables(&[(&f, 2.0)], &blend).expect("tables");
         // Ground has no function: exp(−min(t·200, 200)·thickness′), × w/Σw.

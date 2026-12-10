@@ -384,7 +384,7 @@ pub fn halo2_runtime_decals(level: &Level, definitions: &HashMap<String, Halo2De
                 }
                 let key = r.path.to_ascii_lowercase();
                 let Some(def) = definitions.get(&key) else { break };
-                tag = def.next.clone();
+                tag.clone_from(&def.next);
                 // Overlap rejection among the last 24.
                 if def.max_overlapping != 0 {
                     let reject = if def.radius_overlap_rejection == 0.0 { 1.0 } else { def.radius_overlap_rejection };
@@ -435,7 +435,7 @@ pub fn halo2_runtime_decals(level: &Level, definitions: &HashMap<String, Halo2De
                 let push = if (0..3).all(|k| hi[k] - lo[k] < 0.5) { 1.0 / 256.0 } else { 0.0 };
                 let mut mesh = Halo2DecalMesh {
                     scenario_decal: rd.scenario_decal,
-                    definition: r.clone(),
+                    definition: r,
                     layer: def.layer,
                     color,
                     bsp: b.index,

@@ -54,6 +54,9 @@ fn load(path: &str) -> Option<(KitFolder, Level)> {
     Some((kit, level))
 }
 
+/// One set's transformed positions, scales and 1-wu grid.
+type TransformedSet = (Vec<[f32; 3]>, Vec<f32>, HashMap<(i32, i32, i32), Vec<usize>>);
+
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
@@ -72,7 +75,7 @@ fn sc100_decorators_decode_back_to_their_placements() {
     assert!(examined > 0, "sc100 has decorator placements");
 
     // Each set's transformed positions on a 1-wu grid.
-    let transformed: Vec<Option<(Vec<[f32; 3]>, Vec<f32>, HashMap<(i32, i32, i32), Vec<usize>>)>> = inputs
+    let transformed: Vec<Option<TransformedSet>> = inputs
         .sets
         .iter()
         .map(|s| {

@@ -826,7 +826,7 @@ impl Halo2FogLevel {
         }
 
         // The planar fog of the camera's cluster.
-        out.planar = self.planar_view(b, camera_cluster, cam, forward, &out);
+        out.planar = self.planar_view(b, *camera_cluster, cam, forward, &out);
         if out.immersion.disable_planar_fog {
             out.planar.max_density = 0.0;
         }
@@ -888,7 +888,7 @@ impl Halo2FogLevel {
 
     /// `scenario_fog_gather_planar` + `scenario_fog_compute_planar` (3-h2
     /// §2.1–2.2).
-    fn planar_view(&self, b: &Halo2FogBsp, c: &ClusterFog, cam: [f32; 3], forward: [f32; 3], fog: &Halo2RenderFog) -> PlanarView {
+    fn planar_view(&self, b: &Halo2FogBsp, c: ClusterFog, cam: [f32; 3], forward: [f32; 3], fog: &Halo2RenderFog) -> PlanarView {
         let mut v = PlanarView {
             plane: RealPlane3d { i: forward[0], j: forward[1], k: forward[2], d: forward[0] * cam[0] + forward[1] * cam[1] + forward[2] * cam[2] },
             atmospheric_planar_blend: 1.0,

@@ -202,7 +202,7 @@ fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
             // sphere centres; the rebuild must change.
             if !shuffled_disagreed && rebuilt.groups.len() >= 2 {
                 let (a, b) = (rebuilt.groups[0].instances[0] as usize, rebuilt.groups[rebuilt.groups.len() - 1].instances[0] as usize);
-                let mut shuffled = unmerged.clone();
+                let mut shuffled = unmerged;
                 let ca = shuffled.instances[a].world_sphere_center;
                 shuffled.instances[a].world_sphere_center = shuffled.instances[b].world_sphere_center;
                 shuffled.instances[b].world_sphere_center = ca;

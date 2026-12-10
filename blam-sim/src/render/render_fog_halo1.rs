@@ -42,7 +42,7 @@ pub fn halo1_tag_ref_field(s: &TagStruct<'_>, name: &str) -> Option<TagRef> {
         "structure_meta" => "shader_transparent_meter",
         _ => return Some(r),
     };
-    r.group = ce.to_owned();
+    ce.clone_into(&mut r.group);
     Some(r)
 }
 
