@@ -31,7 +31,7 @@ use blam_sim::visibility::visibility_collection::{
     CameraClusterState, PortalGraph, VisibilityRegion, VisibilityRules, portal_graph_build_with, starting_cluster,
 };
 use blam_sim::visibility::visibility_portal_activation::PortalActivity;
-use blam_sim::visibility::visibility_portal_traversal::visibility_build_region;
+use blam_sim::visibility::visibility_portal_traversal::{visibility_build_region, visibility_trace_path};
 use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
@@ -612,7 +612,21 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
                 for c in excess {
                     if without.contains(c) {
                         if outside.len() < 10 {
-                            outside.push(format!("zone set {zs} from {start:?}: {c:?} (reached without seams)"));
+                            let trace = visibility_trace_path(&seamless, &rules, proj, *start, &act, c);
+                            let row: Vec<u16> = (0..g.bsp(start.bsp).map_or(0, |b| b.clusters.len()) as u16)
+                                .filter(|&k| g.pvs_test(*start, ClusterReference { bsp: start.bsp, cluster: k }, false) == Some(true))
+                                .collect();
+                            // Where BSPs overlap the first in index order owns the
+                            // point; list every BSP that also holds it.
+                            let also: Vec<(BspIndex, u16)> = g
+                                .bsps
+                                .iter()
+                                .filter_map(|b| level.locator.cluster_in(b.index, proj.position).map(|k| (b.index, k)))
+                                .collect();
+                            outside.push(format!(
+                                "zone set {zs} from {start:?} at {:?} looking {:?}: {c:?} reached without seams; BSPs holding the eye {also:?}; row of the start in its BSP {row:?}; path {trace:#?}",
+                                proj.position, proj.forward
+                            ));
                         }
                     } else {
                         through_seams += 1;

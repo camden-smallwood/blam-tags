@@ -96,6 +96,58 @@ pub fn visibility_build_region(
     walk.build_region()
 }
 
+/// One step of a traced walk: the portal crossed, the cluster it led to,
+/// how the portal faced the camera, and the hull's bounds after the step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TracedStep {
+    pub bsp: BspIndex,
+    pub portal: u16,
+    pub to: ClusterReference,
+    pub facing: &'static str,
+    pub bounds: RealRectangle2d,
+}
+
+/// The portal chain of the first working portal the walk pushed into
+/// `target` (from the start, or from a seam or audio copy), for debugging a
+/// region; `None` when the walk never reaches it. Halo 2 onward.
+pub fn visibility_trace_path(
+    g: &PortalGraph,
+    rules: &VisibilityRules,
+    proj: &VisibilityProjection,
+    start: ClusterReference,
+    act: &PortalActivity,
+    target: ClusterReference,
+) -> Option<Vec<TracedStep>> {
+    let basis = ProjectionBasis::new(proj);
+    let mut walk = Walk::new(g, rules, &basis, act);
+    let start = if rules.audio { find_best_initial_cluster(g, start) } else { start };
+    let start = if rules.seams == SeamMode::RootCluster { g.seams.root(start) } else { start };
+    g.bsp(start.bsp).filter(|b| (start.cluster as usize) < b.clusters.len())?;
+    walk.seed(start);
+    walk.traverse();
+    let mut i = walk.stack.iter().position(|w| w.cluster == target)?;
+    let mut steps = Vec::new();
+    loop {
+        let w = &walk.stack[i];
+        if let Some((bsp, p)) = w.portal {
+            let facing = match walk.cache.get(&(bsp, p)).and_then(|t| t.as_ref()).map(|t| t.facing) {
+                Some(Facing::Above) => "above",
+                Some(Facing::Below) => "below",
+                Some(Facing::Degenerate) => "degenerate",
+                Some(Facing::None) => "none",
+                None => "?",
+            };
+            steps.push(TracedStep { bsp, portal: p, to: w.cluster, facing, bounds: w.bounds });
+        }
+        match w.parent {
+            Some(parent) => i = parent,
+            None => break,
+        }
+    }
+    steps.reverse();
+    Some(steps)
+}
+
 /// A start in an audio cluster moves to the first neighbour across its
 /// portals that is not one (H3 MCC `0x18025464C`, ODST `0x14082DDA0`).
 fn find_best_initial_cluster(g: &PortalGraph, start: ClusterReference) -> ClusterReference {
