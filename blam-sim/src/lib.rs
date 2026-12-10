@@ -2,8 +2,18 @@
 //! Halo 3, ODST, Reach, Halo 4 and Halo 2 Anniversary.
 //!
 //! The crate starts as a single-object simulator for Baboon's model preview and
-//! grows into a world that holds many objects. It reads tags only through the
-//! generated definitions (`blam-tags-definitions`) and never writes a tag.
+//! grows into a world that holds many objects. It also reads a level, GPU-free,
+//! for Baboon's scenario preview: the scenario and its zone sets, structure
+//! and lightmap data, collision queries and the portal walk. It never writes a
+//! tag.
+//!
+//! Tag *metadata* is read only through the generated definitions
+//! (`blam-tags-definitions`), decoded per block where a tag is large
+//! ([`tag_files::decode_block`]). *Bulk data* (raw vertices and indices, packed
+//! BSP nodes, bitmap pixels) is read through blam-tags' own decoders
+//! (`render_model`, `collision_codec`, `bitmap`): decoding a structure BSP's
+//! vertex blocks into generated structs would allocate tens of millions of
+//! them.
 //!
 //! # Organization
 //!
@@ -19,12 +29,18 @@
 //! - [`items`]: items, weapons, projectiles, equipment.
 //! - [`devices`]: devices, machines, controls, terminals.
 //! - [`physics`]: character physics, vehicle physics and collision queries, over
-//!   a backend chosen later.
+//!   a backend chosen later; the level's BSP point and ray queries.
 //! - [`animations`]: the animation manager, graph lookup and mixing.
 //! - [`effects`]: effects and their particle, contrail, beam and light volume
 //!   states.
 //! - [`sound`]: the game side of the sound engine, which hands voices to a mixer.
 //! - [`camera`]: the director and its cameras.
+//! - [`scenario`]: the scenario, its resource and child merges, zone sets,
+//!   skies, PVS and lightmap records, and the loaded level.
+//! - [`structures`]: structure BSPs, seams and cluster partitions.
+//! - [`geometry`]: level meshes and light probes.
+//! - [`visibility`]: projections and volumes, the portal walk and door portals.
+//! - [`bitmaps`]: bitmaps as stored, for a renderer to upload.
 //! - [`tag_files`]: tags read and decoded on demand, kept for the world.
 //!
 //! Where games behave alike, one implementation serves them; where game code
@@ -39,14 +55,19 @@
 //! - Deterministic: a fixed tick, seeded random numbers, no wall clock.
 
 pub mod animations;
+pub mod bitmaps;
 pub mod camera;
 pub mod devices;
 pub mod effects;
 pub mod game;
+pub mod geometry;
 pub mod items;
 pub mod motor;
 pub mod objects;
 pub mod physics;
+pub mod scenario;
 pub mod sound;
+pub mod structures;
 pub mod tag_files;
 pub mod units;
+pub mod visibility;

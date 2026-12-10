@@ -1,0 +1,10 @@
+//! Level geometry and light probes (Ares `geometry/`).
+//!
+//! Halo CE and Halo 2 geometry sits beside the generic reader with a game
+//! suffix.
+
+pub mod geometry_definitions;
+pub mod geometry_definitions_halo1;
+pub mod geometry_definitions_halo2;
+pub mod geometry_sampling;
+pub mod lightprobe_definitions;

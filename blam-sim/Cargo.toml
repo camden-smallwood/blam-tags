@@ -9,5 +9,9 @@ blam-tags = { path = "../blam-tags" }
 blam-tags-definitions = { path = "../blam-tags-definitions" }
 serde_json = "1"
 
+[dev-dependencies]
+# Kit gating (`test_kits::kit_tags`) for the kit tests.
+blam-tags = { path = "../blam-tags", features = ["test-kits"] }
+
 [lints]
 workspace = true
