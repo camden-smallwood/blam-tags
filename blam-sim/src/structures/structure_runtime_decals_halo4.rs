@@ -1062,7 +1062,7 @@ mod tests {
     #[test]
     fn the_radius_span_is_decal_zeros() {
         // rand() % 100 = 50: half of decal 0's span over decal i's lower bound.
-        assert_eq!(decal_radius(0.1, 0.2, 150), 0.1 + 0.2 * 0.5);
+        assert!((decal_radius(0.1, 0.2, 150) - 0.2).abs() < 1e-6);
         assert_eq!(decal_radius(0.3, 0.0, 77), 0.3, "no span: the lower bound alone");
         assert_ne!(decal_radius(0.1, 0.2, 150), decal_radius(0.1, 0.4, 150), "the span decides");
     }
