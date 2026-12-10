@@ -1,14 +1,78 @@
 //! The per-frame portal walk, Halo 2 onward, within each family's limits
 //! (Ares `visibility/visibility_portal_traversal.cpp`): Halo 3 and ODST with
-//! audio clusters, Reach and Halo 4 with root clusters and 4-plane instance
-//! volumes. Owned by package E-D.
+//! audio clusters, Reach and Halo 4 with root clusters. Owned by package
+//! E-D.
+//!
+//! The walk (`visibility_build_region_from_projections`, H3 MCC
+//! `0x18025487C`, ODST `0x14082CEA0`, Reach 360 `0x830493D8`, Halo 4 MCC
+//! `0x140758D70`, Halo 2 MCC `0x679DB0`) is breadth first over *working
+//! portals*, each a convex hull in the camera's tangent space:
+//!
+//! 1. The seed is the camera's cluster with the projection's hull.
+//! 2. For each portal of a dequeued working portal's cluster, the portal is
+//!    transformed into camera space, clipped to `z ≤ −1/128` and projected;
+//!    its *facing* comes from the camera's distance to the portal's plane.
+//!    A portal is crossed when its facing and one-way flags allow it, its
+//!    bounds overlap the working portal's, it is not already on the working
+//!    portal's parent chain, it is active (doors), and the two hulls meet in
+//!    at least three points. The far cluster gets a new working portal with
+//!    the intersection.
+//! 3. Per cluster, working portals whose bounds are nearly one rectangle
+//!    merge (`visibility_merge_fudge_factor` 1.5).
+//! 4. Each cluster reached becomes a region cluster, with one volume per
+//!    surviving working portal, built from its bounds rectangle.
+//!
+//! The families differ in what the step-2 tests read (see
+//! [`visibility_build_region`]).
 
+use std::collections::HashMap;
+
+use blam_tags::math::{RealPoint2d, RealPoint3d, RealRectangle2d};
+
+use crate::scenario::scenario_constants::{BspIndex, LevelFamily};
+use crate::structures::cluster_partitions::{project_point3d, projection_from_vector3d};
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::visibility::visibility_collection::{PortalGraph, VisibilityRegion, VisibilityRules};
+use crate::visibility::visibility_collection::{
+    Portal, PortalGraph, SeamMode, VisibilityRegion, VisibilityRules, VisibleCluster,
+};
 use crate::visibility::visibility_portal_activation::PortalActivity;
-use crate::visibility::visibility_projections_and_volumes::VisibilityProjection;
+use crate::visibility::visibility_projections_and_volumes::{
+    NULL_RECTANGLE2D, ProjectionBasis, VisibilityProjection, bounds_of, plane_distance, polygon2d_from_bounds,
+    rectangle_area, rectangle_enclose_rectangle, rectangle_expand, rectangles_intersect, visibility_volume_build,
+};
+
+/// `visibility_merge_fudge_factor` (H3 MCC `0x180E39000`; Halo 4 MCC
+/// `0x14234CE80`).
+pub const VISIBILITY_MERGE_FUDGE_FACTOR: f32 = 1.5;
+
+/// The camera-space clip of a portal: `z ≤ −1/128` (`s_transformed_portal_cache`).
+const PORTAL_CLIP_EPSILON: f32 = 0.0078125;
+/// Within this of a portal's plane the camera is "in" the portal.
+const PORTAL_FACING_EPSILON: f32 = 0.015625;
+/// A degenerate portal's bounds grow by this.
+const DEGENERATE_PORTAL_EXPANSION: f32 = 0.00390625;
+/// `k_real_epsilon`: the hull intersection's and point tests' tolerance.
+const REAL_EPSILON: f32 = 0.0001;
 
 /// The clusters and volumes visible from `start` through open portals.
+///
+/// Per family:
+/// - Halo 3 and ODST skip `no-way` portals; when audio clusters are on, a
+///   walk starting in an audio cluster starts from its first non-audio
+///   neighbour (`visiblility_find_best_initial_cluster_reference`), no
+///   portal leads from a non-audio cluster into an audio one, and each
+///   cluster reached also seeds non-traversed copies into its audio
+///   neighbours. Working portals are copied across seams.
+/// - Reach skips `no-way` portals; Halo 4 skips those that are not also
+///   `door` portals (`traverse_portal`, Halo 4 360 `0x8385F4E8`). Both walk
+///   root clusters: a root holds the portals of its whole seam-connected
+///   set, a portal leading back into the same root is skipped, and every
+///   member of a reached root joins the region with the root's volumes.
+/// - Halo 2 tests no `no-way` flag (its activation closes those portals),
+///   and crosses a degenerate portal whatever its one-way flags
+///   (`build_working_portal_stack_traverse_portals`, MCC `0x677B70`).
+/// - Halo CE runs its own walk
+///   ([`crate::visibility::visibility_portal_traversal_halo1`]).
 pub fn visibility_build_region(
     g: &PortalGraph,
     rules: &VisibilityRules,
@@ -16,6 +80,722 @@ pub fn visibility_build_region(
     start: ClusterReference,
     act: &PortalActivity,
 ) -> VisibilityRegion {
-    let _ = (g, rules, proj, start, act);
-    todo!("E-D")
+    if rules.family == LevelFamily::Halo1 {
+        return crate::visibility::visibility_portal_traversal_halo1::visibility_build_region_halo1(g, rules, proj, start);
+    }
+    let basis = ProjectionBasis::new(proj);
+    let mut walk = Walk::new(g, rules, &basis, act);
+    let start = if rules.audio { find_best_initial_cluster(g, start) } else { start };
+    let start = if rules.seams == SeamMode::RootCluster { g.seams.root(start) } else { start };
+    if g.bsp(start.bsp).is_none_or(|b| start.cluster as usize >= b.clusters.len()) {
+        return VisibilityRegion::default();
+    }
+    walk.seed(start);
+    walk.traverse();
+    walk.merge();
+    walk.build_region()
+}
+
+/// A start in an audio cluster moves to the first neighbour across its
+/// portals that is not one (H3 MCC `0x18025464C`, ODST `0x14082DDA0`).
+fn find_best_initial_cluster(g: &PortalGraph, start: ClusterReference) -> ClusterReference {
+    if !g.audio.is_audio(start) {
+        return start;
+    }
+    let Some(b) = g.bsp(start.bsp) else { return start };
+    let Some(cluster) = b.clusters.get(start.cluster as usize) else { return start };
+    for &p in &cluster.portals {
+        let portal = &b.portals[p as usize];
+        let other = if portal.front == start.cluster { portal.back } else { portal.front };
+        let other = ClusterReference { bsp: start.bsp, cluster: other };
+        if !g.audio.is_audio(other) {
+            return other;
+        }
+    }
+    start
+}
+
+/// `_portal_facing_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Facing {
+    None,
+    /// The camera is on the plane's negative side.
+    Below,
+    /// The camera is on the plane's positive side.
+    Above,
+    Degenerate,
+}
+
+/// `s_transformed_portal`.
+#[derive(Debug, Clone)]
+struct TransformedPortal {
+    facing: Facing,
+    nearest_z: f32,
+    hull: Vec<RealPoint2d>,
+    bounds: RealRectangle2d,
+}
+
+/// `s_working_portal`.
+#[derive(Debug, Clone)]
+struct WorkingPortal {
+    parent: Option<usize>,
+    portal: Option<(BspIndex, u16)>,
+    cluster: ClusterReference,
+    do_not_traverse: bool,
+    hull: Vec<RealPoint2d>,
+    bounds: RealRectangle2d,
+    nearest_z: f32,
+    killed: bool,
+}
+
+struct Walk<'a> {
+    g: &'a PortalGraph,
+    rules: &'a VisibilityRules,
+    basis: &'a ProjectionBasis,
+    act: &'a PortalActivity,
+    stack: Vec<WorkingPortal>,
+    points_used: usize,
+    /// Each cluster's working portals, in insertion order (the game keeps a
+    /// list with the newest first).
+    by_cluster: HashMap<ClusterReference, Vec<usize>>,
+    queue: std::collections::VecDeque<usize>,
+    cache: HashMap<(BspIndex, u16), Option<TransformedPortal>>,
+    cache_count: usize,
+    cache_points: usize,
+    overflowed: bool,
+}
+
+impl<'a> Walk<'a> {
+    fn new(g: &'a PortalGraph, rules: &'a VisibilityRules, basis: &'a ProjectionBasis, act: &'a PortalActivity) -> Self {
+        Walk {
+            g,
+            rules,
+            basis,
+            act,
+            stack: Vec::new(),
+            points_used: 0,
+            by_cluster: HashMap::new(),
+            queue: Default::default(),
+            cache: HashMap::new(),
+            cache_count: 0,
+            cache_points: 0,
+            overflowed: false,
+        }
+    }
+
+    fn enqueue(&mut self, i: usize) {
+        // A ring of `queue` entries holds one fewer.
+        if self.queue.len() + 1 < self.rules.limits.queue {
+            self.queue.push_back(i);
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    fn insert(&mut self, c: ClusterReference, i: usize) {
+        self.by_cluster.entry(c).or_default().push(i);
+    }
+
+    /// `copy_working_portal`.
+    fn copy(&mut self, i: usize, cluster: ClusterReference, do_not_traverse: bool) -> Option<usize> {
+        if self.stack.len() >= self.rules.limits.working_portals {
+            self.overflowed = true;
+            return None;
+        }
+        let mut copy = self.stack[i].clone();
+        copy.cluster = cluster;
+        copy.do_not_traverse = do_not_traverse;
+        self.stack.push(copy);
+        Some(self.stack.len() - 1)
+    }
+
+    /// The seed and its copies (`build_working_portal_stack_setup_seed_working_portal`
+    /// and the seam and audio copies after it).
+    fn seed(&mut self, start: ClusterReference) {
+        let g = self.g;
+        let hull = self.basis.hull();
+        self.points_used += hull.len();
+        self.stack.push(WorkingPortal {
+            parent: None,
+            portal: None,
+            cluster: start,
+            do_not_traverse: false,
+            hull,
+            bounds: self.basis.bounds,
+            nearest_z: 0.0,
+            killed: false,
+        });
+        self.insert(start, 0);
+        self.enqueue(0);
+        if self.rules.seams == SeamMode::CopyToMatched {
+            for s in g.seams.connected_cluster_references(start, false) {
+                if let Some(i) = self.copy(0, s, false) {
+                    self.insert(s, i);
+                    self.enqueue(i);
+                }
+            }
+        }
+        if self.rules.audio {
+            for &n in g.audio.neighbors(start) {
+                let n = ClusterReference { bsp: start.bsp, cluster: u16::from(n) };
+                if let Some(i) = self.copy(0, n, true) {
+                    self.insert(n, i);
+                    self.enqueue(i);
+                }
+            }
+        }
+    }
+
+    /// The portals a working portal's cluster leads through, as (BSP,
+    /// portal, the side it is on): its own, or for a root cluster every
+    /// member's.
+    fn portals_of(&self, cluster: ClusterReference) -> Vec<(BspIndex, u16, u16)> {
+        let members = match self.rules.seams {
+            SeamMode::RootCluster => self.g.seams.members(cluster),
+            SeamMode::CopyToMatched => vec![cluster],
+        };
+        let mut out = Vec::new();
+        for m in members {
+            let Some(b) = self.g.bsp(m.bsp) else { continue };
+            let Some(k) = b.clusters.get(m.cluster as usize) else { continue };
+            out.extend(k.portals.iter().map(|&p| (m.bsp, p, m.cluster)));
+        }
+        out
+    }
+
+    /// `build_working_portal_stack_traverse_portals`.
+    fn traverse(&mut self) {
+        let g = self.g;
+        let rules = self.rules;
+        while let Some(wi) = self.queue.pop_front() {
+            if self.stack[wi].do_not_traverse {
+                continue;
+            }
+            let current = self.stack[wi].cluster;
+            for (bsp, p, side) in self.portals_of(current) {
+                let b = g.bsp(bsp).expect("a portal of a graph BSP");
+                let portal = &b.portals[p as usize];
+                let this_cluster = side;
+                let other_cluster = if portal.back == this_cluster { portal.front } else { portal.back };
+                let other = ClusterReference { bsp, cluster: other_cluster };
+                match rules.family {
+                    LevelFamily::Halo3 => {
+                        if portal.flags.no_way {
+                            continue;
+                        }
+                        if rules.audio {
+                            let here = g.audio.is_audio(ClusterReference { bsp, cluster: this_cluster });
+                            if g.audio.is_audio(other) && !here {
+                                continue;
+                            }
+                        }
+                    }
+                    LevelFamily::Reach => {
+                        if portal.flags.no_way || g.seams.root(other) == current {
+                            continue;
+                        }
+                    }
+                    LevelFamily::Halo4 => {
+                        if (portal.flags.no_way && !portal.flags.door) || g.seams.root(other) == current {
+                            continue;
+                        }
+                    }
+                    LevelFamily::Halo2 | LevelFamily::Halo1 => {}
+                }
+                let Some(t) = self.transform(bsp, p, portal) else {
+                    self.overflowed = true;
+                    continue;
+                };
+                let above = portal.front == this_cluster;
+                let f = portal.flags;
+                let pass = match t.facing {
+                    Facing::Below => !above && !f.one_way,
+                    Facing::Above => above && !f.one_way_reversed,
+                    Facing::Degenerate => {
+                        rules.family == LevelFamily::Halo2
+                            || (!f.one_way && !f.one_way_reversed)
+                            || (f.one_way && above)
+                            || (f.one_way_reversed && !above)
+                    }
+                    Facing::None => false,
+                };
+                if !pass
+                    || !rectangles_intersect(&self.stack[wi].bounds, &t.bounds)
+                    || self.on_parent_chain(wi, (bsp, p))
+                    || !self.act.portal_is_active(self.g, bsp, p)
+                {
+                    continue;
+                }
+                let limits = rules.limits;
+                if self.stack.len() >= limits.working_portals || limits.points.saturating_sub(self.points_used) < limits.points_per_hull {
+                    self.overflowed = true;
+                    continue;
+                }
+                let hull = portal_hulls_intersect(&self.stack[wi].hull, &t.hull, limits.points_per_hull);
+                if hull.len() < 3 {
+                    continue;
+                }
+                let new_cluster = match rules.seams {
+                    SeamMode::RootCluster => g.seams.root(other),
+                    SeamMode::CopyToMatched => other,
+                };
+                self.points_used += hull.len();
+                let bounds = bounds_of(&hull);
+                self.stack.push(WorkingPortal {
+                    parent: Some(wi),
+                    portal: Some((bsp, p)),
+                    cluster: new_cluster,
+                    do_not_traverse: false,
+                    hull,
+                    bounds,
+                    nearest_z: t.nearest_z,
+                    killed: false,
+                });
+                let ni = self.stack.len() - 1;
+                self.insert(new_cluster, ni);
+                self.enqueue(ni);
+                if rules.seams == SeamMode::CopyToMatched {
+                    for s in g.seams.connected_cluster_references(new_cluster, false) {
+                        if let Some(i) = self.copy(ni, s, false) {
+                            self.insert(s, i);
+                            self.enqueue(i);
+                        }
+                    }
+                }
+                if rules.audio {
+                    for &n in g.audio.neighbors(new_cluster) {
+                        let n = ClusterReference { bsp: new_cluster.bsp, cluster: u16::from(n) };
+                        if !self.cluster_on_parent_chain(ni, n)
+                            && let Some(i) = self.copy(ni, n, true)
+                        {
+                            self.insert(n, i);
+                            self.enqueue(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `search_working_portal_parents`.
+    fn on_parent_chain(&self, mut i: usize, portal: (BspIndex, u16)) -> bool {
+        loop {
+            let w = &self.stack[i];
+            if w.portal == Some(portal) {
+                return true;
+            }
+            match w.parent {
+                Some(p) => i = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// `search_working_portal_parents_0`.
+    fn cluster_on_parent_chain(&self, mut i: usize, cluster: ClusterReference) -> bool {
+        loop {
+            let w = &self.stack[i];
+            if w.cluster == cluster {
+                return true;
+            }
+            match w.parent {
+                Some(p) => i = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// `s_transformed_portal_cache::transform_portal`, cached per portal;
+    /// `None` when the cache is full.
+    fn transform(&mut self, bsp: BspIndex, p: u16, portal: &Portal) -> Option<TransformedPortal> {
+        if let Some(t) = self.cache.get(&(bsp, p)) {
+            return t.clone();
+        }
+        let limits = &self.rules.limits;
+        if self.cache_count >= limits.transformed_portals || limits.points.saturating_sub(self.cache_points) < limits.points_per_hull {
+            return None;
+        }
+        let t = transform_portal(self.basis, portal, limits.points_per_hull);
+        self.cache_count += 1;
+        self.cache_points += t.hull.len();
+        self.cache.insert((bsp, p), Some(t.clone()));
+        Some(t)
+    }
+
+    /// `build_working_portal_stack_merge_working_portals`: each working portal
+    /// merges into the first later one of its cluster (newest first) whose
+    /// combined bounds are under 1.5 times their summed areas.
+    fn merge(&mut self) {
+        let mut clusters: Vec<ClusterReference> = self.by_cluster.keys().copied().collect();
+        clusters.sort_by_key(|c| (c.bsp, c.cluster));
+        for c in clusters {
+            let list: Vec<usize> = self.by_cluster[&c].iter().rev().copied().collect();
+            for (k, &wi) in list.iter().enumerate() {
+                for &oi in &list[k + 1..] {
+                    let mut merged = self.stack[oi].bounds;
+                    rectangle_enclose_rectangle(&mut merged, &self.stack[wi].bounds);
+                    let summed = rectangle_area(&self.stack[wi].bounds) + rectangle_area(&self.stack[oi].bounds);
+                    if rectangle_area(&merged) < summed * VISIBILITY_MERGE_FUDGE_FACTOR {
+                        self.stack[wi].killed = true;
+                        let z = self.stack[wi].nearest_z.min(self.stack[oi].nearest_z);
+                        self.stack[oi].nearest_z = z;
+                        self.stack[oi].bounds = merged;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `build_working_portal_stack_build_region`: working portals in push
+    /// order; a cluster joins the region at its newest working portal, with
+    /// a volume per surviving working portal.
+    fn build_region(self) -> VisibilityRegion {
+        let mut region = VisibilityRegion { overflowed: self.overflowed, ..VisibilityRegion::default() };
+        let limits = &self.rules.limits;
+        let mut volume_slots = 0usize;
+        let mut index_of: HashMap<ClusterReference, usize> = HashMap::new();
+        'walk: for (wi, w) in self.stack.iter().enumerate() {
+            let list = &self.by_cluster[&w.cluster];
+            if list.last() != Some(&wi) {
+                continue;
+            }
+            let members = match self.rules.seams {
+                SeamMode::RootCluster => self.g.seams.members(w.cluster),
+                SeamMode::CopyToMatched => vec![w.cluster],
+            };
+            let ri = match index_of.get(&w.cluster) {
+                Some(&ri) => ri,
+                None => {
+                    if region.clusters.len() >= limits.region_clusters {
+                        region.overflowed = true;
+                        break 'walk;
+                    }
+                    region.clusters.push(VisibleCluster { cluster: w.cluster, first_volume: region.volumes.len() as u16, volume_count: 0 });
+                    index_of.insert(w.cluster, region.clusters.len() - 1);
+                    region.clusters.len() - 1
+                }
+            };
+            for &vi in list.iter().rev() {
+                if volume_slots >= limits.volumes {
+                    region.overflowed = true;
+                    break;
+                }
+                let v = &self.stack[vi];
+                if v.killed {
+                    continue;
+                }
+                volume_slots += 1;
+                if let Some(mut volume) = visibility_volume_build(self.basis, &v.bounds) {
+                    volume.region_cluster = ri as u16;
+                    volume.portal_nearest_z = v.nearest_z;
+                    volume.portal_plane = v.portal.and_then(|(bsp, p)| {
+                        let _ = self.g.bsp(bsp)?.portals.get(p as usize)?;
+                        Some((bsp, u32::from(p)))
+                    });
+                    if region.clusters[ri].volume_count == 0 {
+                        region.clusters[ri].first_volume = region.volumes.len() as u16;
+                    }
+                    region.clusters[ri].volume_count += 1;
+                    region.volumes.push(volume);
+                }
+            }
+            // Reach and Halo 4: every member of the root's set is visible
+            // through the root's volumes.
+            let seen = region.clusters[ri];
+            for m in members.into_iter().filter(|&m| m != w.cluster) {
+                if index_of.contains_key(&m) {
+                    continue;
+                }
+                if region.clusters.len() >= limits.region_clusters {
+                    region.overflowed = true;
+                    break 'walk;
+                }
+                region.clusters.push(VisibleCluster { cluster: m, ..seen });
+                index_of.insert(m, region.clusters.len() - 1);
+            }
+        }
+        region
+    }
+}
+
+/// Transform, clip, project and classify one portal.
+fn transform_portal(basis: &ProjectionBasis, portal: &Portal, max_points: usize) -> TransformedPortal {
+    let vertices = &portal.vertices[..portal.vertices.len().min(max_points)];
+    let basis_points: Vec<RealPoint3d> = vertices.iter().map(|&v| basis.to_basis(v)).collect();
+    let clipped = clip_polygon_to_z(&basis_points, PORTAL_CLIP_EPSILON, max_points);
+    let distance = plane_distance(&portal.plane, basis.origin);
+    let mut origin_in_portal = false;
+    let mut facing = if distance.abs() > PORTAL_FACING_EPSILON {
+        if clipped.is_empty() {
+            Facing::None
+        } else if clipped.len() < 3 {
+            Facing::Degenerate
+        } else if distance >= 0.0 {
+            Facing::Above
+        } else {
+            Facing::Below
+        }
+    } else {
+        origin_in_portal = projection_origin_in_portal(basis.origin, portal, distance);
+        if origin_in_portal || !clipped.is_empty() { Facing::Degenerate } else { Facing::None }
+    };
+    let mut nearest_z = f32::MAX;
+    let mut bounds = NULL_RECTANGLE2D;
+    let mut hull = Vec::new();
+    if facing != Facing::None {
+        hull = clipped
+            .iter()
+            .map(|p| {
+                let scale = -1.0 / p.z;
+                nearest_z = nearest_z.min(-p.z);
+                RealPoint2d { x: p.x * scale, y: p.y * scale }
+            })
+            .collect();
+        if facing == Facing::Below {
+            hull.reverse();
+        }
+        bounds = bounds_of(&hull);
+        if facing == Facing::Degenerate {
+            if origin_in_portal {
+                nearest_z = nearest_z.min(PORTAL_FACING_EPSILON);
+                bounds = basis.bounds;
+                hull = basis.hull();
+            } else {
+                bounds = rectangle_expand(&bounds, DEGENERATE_PORTAL_EXPANSION);
+                hull = polygon2d_from_bounds(&bounds);
+            }
+        }
+        if basis.far_distance.is_some_and(|far| nearest_z > far) {
+            facing = Facing::None;
+        }
+    }
+    TransformedPortal { facing, nearest_z, hull, bounds }
+}
+
+/// `projection_origin_in_portal`: the camera dropped onto the portal's plane
+/// lies inside its polygon (in the plane's dominant projection).
+fn projection_origin_in_portal(origin: RealPoint3d, portal: &Portal, distance: f32) -> bool {
+    let n = [portal.plane.i, portal.plane.j, portal.plane.k];
+    let axis = projection_from_vector3d(n);
+    let sign = n[axis] > 0.0;
+    let on_plane = RealPoint3d { x: origin.x - n[0] * distance, y: origin.y - n[1] * distance, z: origin.z - n[2] * distance };
+    let o = project_point3d(on_plane, axis, sign);
+    let points: Vec<RealPoint2d> = portal.vertices.iter().map(|&v| project_point3d(v, axis, sign)).collect();
+    convex_hull2d_test_point(&points, o, REAL_EPSILON)
+}
+
+/// `plane3d_clip_polygon` with the plane `z = 0` (normal −z) clipping above
+/// by `epsilon`: keeps the part at `z ≤ −epsilon`.
+pub(crate) fn clip_polygon_to_z(points: &[RealPoint3d], epsilon: f32, max: usize) -> Vec<RealPoint3d> {
+    let mut out = Vec::new();
+    let Some(&last) = points.last() else { return out };
+    let distance = |p: &RealPoint3d| -p.z - epsilon;
+    let mut last_point = last;
+    let mut last_distance = distance(&last);
+    let mut last_above = last_distance >= 0.0;
+    for &point in points {
+        let d = distance(&point);
+        let above = d >= 0.0;
+        if above != last_above {
+            if out.len() >= max {
+                break;
+            }
+            let t = last_distance / (last_distance - d);
+            out.push(RealPoint3d {
+                x: last_point.x + (point.x - last_point.x) * t,
+                y: last_point.y + (point.y - last_point.y) * t,
+                z: last_point.z + (point.z - last_point.z) * t,
+            });
+        }
+        if above {
+            if out.len() >= max {
+                break;
+            }
+            out.push(point);
+        }
+        last_point = point;
+        last_distance = d;
+        last_above = above;
+    }
+    out
+}
+
+/// `portal_hulls_intersect`: the intersection of two convex hulls, or the
+/// first hull when the intersection fails.
+fn portal_hulls_intersect(a: &[RealPoint2d], b: &[RealPoint2d], max: usize) -> Vec<RealPoint2d> {
+    convex_hull2d_intersect(a, b, max, REAL_EPSILON, false).unwrap_or_else(|| a.to_vec())
+}
+
+/// `convex_hull2d_intersect_new` (H3 MCC `0x1804E0DC0`): `q` clipped by the
+/// line of every edge of `p` (Sutherland–Hodgman; `p` counter-clockwise).
+/// With `fail_on_overflow` (Halo CE's `convex_hull2d_intersect`, MCC
+/// `0x7ACD60`), an output past `max` points fails (`None`); otherwise the
+/// output is cut at `max`.
+pub(crate) fn convex_hull2d_intersect(
+    p: &[RealPoint2d],
+    q: &[RealPoint2d],
+    max: usize,
+    epsilon: f32,
+    fail_on_overflow: bool,
+) -> Option<Vec<RealPoint2d>> {
+    let mut points = q.to_vec();
+    let n = p.len();
+    for i in 0..n {
+        if points.is_empty() {
+            break;
+        }
+        let i1 = if i != 0 { i - 1 } else { n - 1 };
+        if let Some(plane) = plane2d_from_points(p[i], p[i1]) {
+            points = clip_polygon2d_to_plane(&points, plane, max, epsilon, fail_on_overflow)?;
+        }
+    }
+    Some(points)
+}
+
+/// `plane2d_from_points`: the line through two points, normal
+/// `(y1 − y0, x0 − x1)` normalised; `None` for coincident points.
+fn plane2d_from_points(p0: RealPoint2d, p1: RealPoint2d) -> Option<([f32; 2], f32)> {
+    let n = [p1.y - p0.y, p0.x - p1.x];
+    let length = (n[0] * n[0] + n[1] * n[1]).sqrt();
+    if length == 0.0 {
+        return None;
+    }
+    let n = [n[0] / length, n[1] / length];
+    Some((n, n[0] * p0.x + n[1] * p0.y))
+}
+
+/// `convex_polygon2d_clip_to_plane_cpp` (H3 MCC `0x1804E4820`): keeps the
+/// part on the plane's positive side.
+fn clip_polygon2d_to_plane(
+    points: &[RealPoint2d],
+    (n, d): ([f32; 2], f32),
+    max: usize,
+    epsilon: f32,
+    fail_on_overflow: bool,
+) -> Option<Vec<RealPoint2d>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Side {
+        In,
+        Out,
+        Boundary,
+    }
+    let distance = |p: RealPoint2d| n[0] * p.x + n[1] * p.y - d;
+    let sides: Vec<Side> = points
+        .iter()
+        .map(|&p| {
+            let d = distance(p);
+            if d > epsilon {
+                Side::In
+            } else if d < -epsilon {
+                Side::Out
+            } else {
+                Side::Boundary
+            }
+        })
+        .collect();
+    let positive = sides.iter().filter(|&&s| s == Side::In).count();
+    let negative = sides.iter().filter(|&&s| s == Side::Out).count();
+    if negative == 0 {
+        return Some(points.to_vec());
+    }
+    let mut out = Vec::new();
+    if positive == 0 {
+        return Some(out);
+    }
+    let push = |out: &mut Vec<RealPoint2d>, p: RealPoint2d| -> bool {
+        if out.len() < max {
+            out.push(p);
+            true
+        } else {
+            !fail_on_overflow
+        }
+    };
+    let count = points.len();
+    let mut previous = count - 1;
+    for index in 0..count {
+        let loc = sides[index];
+        if loc == Side::Out {
+            if sides[previous] == Side::In {
+                let (v2, v1) = (points[previous], points[index]);
+                let dv = [v1.x - v2.x, v1.y - v2.y];
+                let dot = n[0] * dv[0] + n[1] * dv[1];
+                if !(-REAL_EPSILON..=REAL_EPSILON).contains(&dot) {
+                    let t = distance(v1) / dot;
+                    if !push(&mut out, RealPoint2d { x: v1.x - dv[0] * t, y: v1.y - dv[1] * t }) {
+                        return None;
+                    }
+                }
+            }
+        } else {
+            let v1 = points[index];
+            if loc == Side::In && sides[previous] == Side::Out {
+                let v2 = points[previous];
+                let dv = [v2.x - v1.x, v2.y - v1.y];
+                let dot = n[0] * dv[0] + n[1] * dv[1];
+                if !(-REAL_EPSILON..=REAL_EPSILON).contains(&dot) {
+                    let t = distance(v2) / dot;
+                    if !push(&mut out, RealPoint2d { x: v2.x - dv[0] * t, y: v2.y - dv[1] * t }) {
+                        return None;
+                    }
+                }
+            }
+            if !push(&mut out, v1) {
+                return None;
+            }
+        }
+        previous = index;
+    }
+    Some(out)
+}
+
+/// `convex_hull2d_test_point`: a point is outside when it lies right of an
+/// edge by more than `epsilon` (counter-clockwise hull).
+pub(crate) fn convex_hull2d_test_point(points: &[RealPoint2d], p: RealPoint2d, epsilon: f32) -> bool {
+    let n = points.len();
+    for i in 0..n {
+        let p0 = points[i];
+        let p1 = points[(i + 1) % n];
+        let e = [p1.x - p0.x, p1.y - p0.y];
+        let t = [p.x - p0.x, p.y - p0.y];
+        if e[0] * t[1] - e[1] * t[0] < -epsilon {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(x: f32, y: f32) -> RealPoint2d {
+        RealPoint2d { x, y }
+    }
+
+    #[test]
+    fn two_overlapping_squares_meet_in_their_shared_square_and_disjoint_ones_in_nothing() {
+        let a = vec![pt(0.0, 0.0), pt(2.0, 0.0), pt(2.0, 2.0), pt(0.0, 2.0)];
+        let b = vec![pt(1.0, 1.0), pt(3.0, 1.0), pt(3.0, 3.0), pt(1.0, 3.0)];
+        let r = convex_hull2d_intersect(&a, &b, 128, REAL_EPSILON, false).unwrap();
+        let bounds = bounds_of(&r);
+        assert_eq!(r.len(), 4);
+        assert!((bounds.x0 - 1.0).abs() < 1e-5 && (bounds.x1 - 2.0).abs() < 1e-5);
+        assert!((bounds.y0 - 1.0).abs() < 1e-5 && (bounds.y1 - 2.0).abs() < 1e-5);
+        let far = vec![pt(5.0, 5.0), pt(6.0, 5.0), pt(6.0, 6.0), pt(5.0, 6.0)];
+        assert!(convex_hull2d_intersect(&a, &far, 128, REAL_EPSILON, false).unwrap().len() < 3);
+    }
+
+    #[test]
+    fn the_clip_keeps_what_lies_in_front_of_the_camera() {
+        let quad = [
+            RealPoint3d { x: -1.0, y: 0.0, z: -2.0 },
+            RealPoint3d { x: 1.0, y: 0.0, z: -2.0 },
+            RealPoint3d { x: 1.0, y: 0.0, z: 2.0 },
+            RealPoint3d { x: -1.0, y: 0.0, z: 2.0 },
+        ];
+        let clipped = clip_polygon_to_z(&quad, PORTAL_CLIP_EPSILON, 128);
+        assert_eq!(clipped.len(), 4);
+        assert!(clipped.iter().all(|p| p.z <= -PORTAL_CLIP_EPSILON + 1e-6));
+    }
 }
