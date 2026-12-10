@@ -23,7 +23,7 @@ use blam_sim::objects::object_placement::{CreationOptions, ObjectType};
 use blam_sim::physics::collision_bsp::CollisionTestFlags;
 use blam_sim::physics::collisions::LeafLocator;
 use blam_sim::render::render_objects_static_lighting::{
-    LightingSource, ObjectLightingOptions, object_lighting_inputs_load, object_lighting_traced, placement_bounding_sphere, stored_object_probe,
+    LightingSource, ObjectLightingOptions, object_light_rays, object_lighting_inputs_load, object_lighting_traced, placement_bounding_sphere, stored_object_probe,
 };
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::structures::structure_runtime_decals::{
@@ -77,11 +77,6 @@ fn median(mut v: Vec<f32>) -> f32 {
     v[v.len() / 2]
 }
 
-/// `|a − b| / max(|b|, 1e-3)` of the term-0 luminance.
-fn l0_error(a: f32, b: f32) -> f32 {
-    (a - b).abs() / b.abs().max(1e-3)
-}
-
 // ---------------------------------------------------------------- object lighting
 
 #[test]
@@ -115,23 +110,77 @@ fn object_lighting_takes_stored_probes_and_the_rays_land_near_them() {
     assert!(probed > 0, "guardian has probed scenery");
     assert_eq!(reproduced, probed, "every plain probed object takes its stored probe");
 
-    // The rays, asked instead of the stored probes.
+    // The rays, asked instead of the stored probes. An object whose rays find
+    // no texel must fail as the game's rule fails (every ray hits nothing, or
+    // an instance with no lighting samples for its policy: Ares `:559`, MCC
+    // `0x180228CD0`); a structure hit that fails would be a sampler bug.
     inputs.options = ObjectLightingOptions { stored_probes: false, air_probes: false };
-    let mut ray_l0 = Vec::new();
-    let mut rays = 0;
-    for &(oi, _) in &pairs {
-        let (light, source) = object_lighting_traced(&level, &sampling, &inputs, &level.objects[oi]);
-        rays += usize::from(source == LightingSource::Ray);
-        ray_l0.push(light.luminance0());
+    let mut sampled: Vec<(f32, f32)> = Vec::new(); // (ray L0, stored L0)
+    let (mut no_hit, mut unlit_instance, mut unexplained) = (0, 0, 0);
+    for &(oi, stored) in &pairs {
+        let o = &level.objects[oi];
+        let (light, source) = object_lighting_traced(&level, &sampling, &inputs, o);
+        if source == LightingSource::Ray {
+            sampled.push((light.luminance0(), stored));
+            continue;
+        }
+        let outcomes: Vec<String> = object_light_rays(&level, &inputs, o)
+            .into_iter()
+            .map(|(p, v)| match geometry_test_vector(&level, &sampling, p, v, false) {
+                TestOutcome::HitNothing => "nothing".to_owned(),
+                TestOutcome::HitInstanceButFailed(h) => {
+                    let b = level.bsps.iter().find(|b| b.index == h.bsp).unwrap();
+                    let i = h.instance.unwrap() as usize;
+                    let record = b.lightmap.as_ref().and_then(|l| l.instances.get(i)).map(|r| (r.lightprobe_texture_array_index, r.pervertex_block, r.probe_block));
+                    format!("instance {i} {:?} {record:?}", b.structure.instances[i].lightmapping_policy)
+                }
+                TestOutcome::HitBspButFailed(h) => format!("STRUCTURE FAILED surface {}", h.surface),
+                TestOutcome::Success(r) => format!("SUCCESS bsp {} instance {:?} cluster {:?}", r.bsp, r.instance, r.cluster),
+            })
+            .collect();
+        if outcomes.iter().any(|o| o.starts_with("STRUCTURE") || o.starts_with("SUCCESS")) {
+            unexplained += 1;
+        } else if outcomes.iter().all(|o| o == "nothing") {
+            no_hit += 1;
+        } else {
+            unlit_instance += 1;
+        }
+        eprintln!("    object {oi} ({source:?}): {outcomes:?}");
     }
     let n = pairs.len();
-    let matched: Vec<f32> = (0..n).map(|i| l0_error(ray_l0[i], pairs[i].1)).collect();
-    // The disagreeing case: each ray sample against another object's probe.
-    let shuffled: Vec<f32> = (0..n).map(|i| l0_error(ray_l0[i], pairs[(i + n / 2) % n].1)).collect();
-    let (m, s) = (median(matched), median(shuffled));
-    eprintln!("rays: {rays} of {n} probed objects sampled a texel; term-0 luminance error, median: matched {m:.3}, shuffled {s:.3}");
-    assert!(rays * 10 >= n * 8, "at least 80% of the probed objects find a lightmap texel below them");
-    assert!(m < s, "the rays land nearer their own stored probes ({m}) than a shuffled pairing ({s})");
+    eprintln!(
+        "rays: {} of {n} probed objects sampled a texel; the rest: {no_hit} hit nothing, {unlit_instance} hit only unlit instances, {unexplained} unexplained",
+        sampled.len()
+    );
+    assert_eq!(unexplained, 0, "an object whose rays hit lit structure samples it");
+    // The ray samples the ground's lightmap plus a bounce while the probe was
+    // baked at the object, so a scale between them is expected; their order
+    // must agree. The disagreeing case pairs each sample with another
+    // object's probe.
+    let k = sampled.len();
+    let ranks = |v: Vec<f32>| {
+        let mut idx: Vec<usize> = (0..v.len()).collect();
+        idx.sort_by(|&a, &b| v[a].total_cmp(&v[b]));
+        let mut r = vec![0.0f32; v.len()];
+        for (rank, &i) in idx.iter().enumerate() {
+            r[i] = rank as f32;
+        }
+        r
+    };
+    let spearman = |a: Vec<f32>, b: Vec<f32>| {
+        let (ra, rb) = (ranks(a), ranks(b));
+        let n = ra.len() as f32;
+        let d2: f32 = ra.iter().zip(&rb).map(|(x, y)| (x - y) * (x - y)).sum();
+        1.0 - 6.0 * d2 / (n * (n * n - 1.0))
+    };
+    let rays: Vec<f32> = sampled.iter().map(|s| s.0).collect();
+    let own: Vec<f32> = sampled.iter().map(|s| s.1).collect();
+    let other: Vec<f32> = (0..k).map(|i| sampled[(i + k / 2) % k.max(1)].1).collect();
+    let (m, sh) = (spearman(rays.clone(), own), spearman(rays, other));
+    let ratio = median(sampled.iter().map(|s| s.0 / s.1.max(1e-3)).collect());
+    eprintln!("term-0 luminance, ray against stored: rank correlation {m:.3} (shuffled {sh:.3}); median ratio {ratio:.3}");
+    assert!(k >= 10, "enough probed objects sample a texel to compare");
+    assert!(m >= 0.5 && m > sh + 0.3, "the rays order the objects as their stored probes do");
 }
 
 #[test]
@@ -322,28 +371,53 @@ fn runtime_decals_take_the_offset_point_and_land_on_surfaces() {
     assert!(baked > 0);
     assert!(decals_with_mesh.len() * 10 >= baked * 8, "80% of baked decals hit a decalable surface");
 
-    // The vertices lie on surfaces: a short ray from just above each, down
-    // its normal, hits; lifted half a unit, it doesn't.
+    // The mesh lies on surfaces. Every walked vertex is a collision-polygon
+    // corner (`build_mesh_fragment_recursive` emits whole polygons, Ares
+    // `decals.cpp:3480`), so a ray aimed at a vertex grazes an edge; the test
+    // takes each strip triangle's centroid, inside its polygon: a short ray
+    // from just above it, down its face normal, hits; lifted half a unit, it
+    // doesn't. The vertex count is printed beside it.
     let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
+    let probe = |p: [f32; 3], n: [f32; 3], lift: f32| {
+        let start = RealPoint3d { x: p[0] + n[0] * (0.05 + lift), y: p[1] + n[1] * (0.05 + lift), z: p[2] + n[2] * (0.05 + lift) };
+        let ray = RealVector3d { i: -n[0] * 0.1, j: -n[1] * 0.1, k: -n[2] * 0.1 };
+        level.collision.test_vector(level.active, start, ray, flags).is_some()
+    };
     let on_surface = |lift: f32| {
         let (mut total, mut hit) = (0, 0);
         for m in &meshes {
-            for v in &m.vertices {
+            for w in m.indices.windows(3) {
+                if w[0] == w[1] || w[1] == w[2] || w[0] == w[2] {
+                    continue;
+                }
+                let v = [w[0], w[1], w[2]].map(|i| m.vertices[i as usize]);
+                let p = v.map(|x| [x.position.x, x.position.y, x.position.z]);
+                let e0 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+                let e1 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+                let mut n = [e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0]];
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if len < 1e-6 {
+                    continue;
+                }
+                // Face the vertex normals (the strip alternates winding).
+                let vn = [0, 1, 2].map(|k| v[0].normal[k] + v[1].normal[k] + v[2].normal[k]);
+                let sign = if n[0] * vn[0] + n[1] * vn[1] + n[2] * vn[2] < 0.0 { -1.0 } else { 1.0 };
+                n = n.map(|c| c * sign / len);
+                let c = [0, 1, 2].map(|k| (p[0][k] + p[1][k] + p[2][k]) / 3.0);
                 total += 1;
-                let n = v.normal;
-                let start = RealPoint3d { x: v.position.x + n[0] * (0.05 + lift), y: v.position.y + n[1] * (0.05 + lift), z: v.position.z + n[2] * (0.05 + lift) };
-                let ray = RealVector3d { i: -n[0] * 0.1, j: -n[1] * 0.1, k: -n[2] * 0.1 };
-                hit += usize::from(level.collision.test_vector(level.active, start, ray, flags).is_some());
+                hit += usize::from(probe(c, n, lift));
             }
         }
         (total, hit)
     };
+    let vertices: usize = meshes.iter().map(|m| m.vertices.len()).sum();
+    let vertices_hit = meshes.iter().flat_map(|m| &m.vertices).filter(|v| probe([v.position.x, v.position.y, v.position.z], v.normal, 0.0)).count();
     let (total, hit) = on_surface(0.0);
     let (_, lifted) = on_surface(0.5);
-    eprintln!("decal vertices: {total}; on a surface {hit}; lifted 0.5, {lifted}");
+    eprintln!("decal triangles: {total}; centroid on a surface {hit}; lifted 0.5, {lifted}; (vertices {vertices}, aimed at directly {vertices_hit})");
     assert!(total > 0);
-    assert!(hit * 10 >= total * 9, "90% of decal vertices lie on a surface");
-    assert!(lifted * 10 < total, "the disagreeing case: lifted vertices are not on a surface");
+    assert!(hit * 100 >= total * 95, "95% of decal triangles lie on a surface");
+    assert!(lifted * 10 < total, "the disagreeing case: lifted triangles are not on a surface");
 
     // Without the 0.1 offset, from the authored point.
     let mut with_offset = 0;

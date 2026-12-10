@@ -484,6 +484,19 @@ pub fn stored_object_probe(level: &Level, object: &CreatedObject) -> Option<Sh9L
     stored_probe(level, p, center).map(|(l, _)| l)
 }
 
+/// The rays rule 5 casts for an object, as `(start, whole vector)` in order,
+/// for a gate to see what each one hits.
+pub fn object_light_rays(level: &Level, inputs: &ObjectLightingInputs, object: &CreatedObject) -> Vec<(RealPoint3d, RealVector3d)> {
+    let Some(p) = level.scenario.placements.get(object.placement as usize) else { return Vec::new() };
+    let def = inputs.definitions.get(object.placement as usize).copied().flatten().unwrap_or_default();
+    let (center, radius) = placement_bounding_sphere(p);
+    let up = euler_basis(p.rotation)[2];
+    ray_set(p.kind, p.flags.dead, up, def.flying, def.search_cardinal_on_failure, radius, inputs.big_vehicle_use_center_point)
+        .into_iter()
+        .map(|(o, v)| (RealPoint3d { x: center.x + o[0], y: center.y + o[1], z: center.z + o[2] }, RealVector3d { i: v[0], j: v[1], k: v[2] }))
+        .collect()
+}
+
 /// The ten lighting constants of one draw, `p/v_lighting_constant_0..9`
 /// (`calculate_and_set_ravi_constants_internal`, Ares
 /// `render/lighting_interface.cpp:292`, G `0x180298CC4` ✓): 0 = `(r0, g0, b0,
