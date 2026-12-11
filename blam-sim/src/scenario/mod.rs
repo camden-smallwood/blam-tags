@@ -22,6 +22,7 @@ pub mod scenario_pvs;
 pub mod scenario_resources;
 pub mod scenario_sky;
 pub mod scenario_zone_sets;
+pub mod scenario_subjects;
 pub mod scenario_zone_state;
 pub mod structure_meta_halo4;
 pub mod scenario_fog_halo2;
