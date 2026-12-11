@@ -23,6 +23,8 @@ pub mod scenario_resources;
 pub mod scenario_sky;
 pub mod scenario_zone_sets;
 pub mod scenario_subjects;
+pub mod scenario_ai_shapes;
+pub mod scenario_pathfinding_view;
 pub mod scenario_zone_state;
 pub mod structure_meta_halo4;
 pub mod scenario_fog_halo2;
