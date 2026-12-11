@@ -367,10 +367,14 @@ pub fn scenario_zone_set_pvs_repair_with(inputs: &PvsRepairInputs, g: &PortalGra
     if matches!(family, Some(LevelFamily::Halo3 | LevelFamily::Reach)) {
         for b in &g.bsps {
             let default_sky = inputs.default_skies.iter().find(|(i, _)| *i == b.index).and_then(|(_, s)| *s);
+            // The BSP's own `scenario sky index`, never the stale stored
+            // array the graph may already hold (`apply_stored` writes it
+            // over `attached_sky`; riverworld's stale 23-cluster PVS
+            // attaches its sky to cluster 1, its 26-cluster BSP to 2).
             let attached: Vec<Option<i16>> = b
                 .clusters
                 .iter()
-                .map(|c| match c.attached_sky {
+                .map(|c| match c.bsp_sky {
                     Some(s) if (s as usize) < inputs.sky_count => Some(s),
                     _ => default_sky,
                 })
@@ -428,4 +432,67 @@ pub fn audio_clusters_agree(g: &PortalGraph, a: &AudioClusters, b: &AudioCluster
             a.is_audio(r) == b.is_audio(r) && a.neighbors(r) == b.neighbors(r)
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::visibility::visibility_collection::{BspPortals, ClusterPortals};
+
+    /// A one-BSP graph whose BSP attaches sky 0 to cluster 2 and whose
+    /// stored PVS (three clusters) attaches it to cluster 1, sees it from
+    /// every cluster, and carries `checksum`; the stored arrays applied
+    /// first, as `portal_graph_build_with` does.
+    fn riverworld_like(checksum: i32) -> (PvsRepairInputs, PortalGraph) {
+        let bsp_sky = [None, None, Some(0)];
+        let mut g = PortalGraph {
+            family: Some(LevelFamily::Halo3),
+            bsps: vec![BspPortals {
+                index: 0,
+                clusters: bsp_sky
+                    .iter()
+                    .map(|&s| ClusterPortals { attached_sky: s, bsp_sky: s, visible_sky: s, ..ClusterPortals::default() })
+                    .collect(),
+                import_checksum: Some(270_403_843),
+                ..BspPortals::default()
+            }],
+            ..PortalGraph::default()
+        };
+        let stored = StoredZoneSetPvs {
+            mask: BspMask::single(0),
+            version: 8,
+            checksums: vec![checksum],
+            bsps: vec![StoredBspPvs { attached_sky: vec![None, Some(0), None], visible_sky: vec![Some(0); 3], ..StoredBspPvs::default() }],
+            ..StoredZoneSetPvs::default()
+        };
+        stored.apply_stored(&mut g);
+        let inputs = PvsRepairInputs { game: Some(GameId::Halo3), stored: Some(stored), sky_count: 1, ..PvsRepairInputs::default() };
+        (inputs, g)
+    }
+
+    fn attached(g: &PortalGraph) -> Vec<Option<i16>> {
+        g.bsps[0].clusters.iter().map(|c| c.attached_sky).collect()
+    }
+
+    /// A stale PVS (riverworld's: its checksum is not the BSP's) is rebuilt
+    /// from the BSP's own cluster skies, not from the stale arrays the graph
+    /// already holds: the sky object lives in cluster 2. The control: the
+    /// same PVS with the BSP's checksum is valid and its stored arrays stay
+    /// (cluster 1).
+    #[test]
+    fn a_stale_pvs_attaches_the_sky_from_the_bsp_not_the_stale_arrays() {
+        let (inputs, mut g) = riverworld_like(503_976_223);
+        assert_eq!(attached(&g), vec![None, Some(0), None], "the stored arrays applied first");
+        let repaired = scenario_zone_set_pvs_repair_with(&inputs, &g, None);
+        assert_eq!(repaired.validity, Some(PvsValidity::Checksum(0)));
+        repaired.apply(&mut g);
+        assert_eq!(attached(&g), vec![None, None, Some(0)]);
+        assert_eq!(g.clusters_attached_to_sky(0), vec![ClusterReference { bsp: 0, cluster: 2 }]);
+
+        let (inputs, mut g) = riverworld_like(270_403_843);
+        let repaired = scenario_zone_set_pvs_repair_with(&inputs, &g, None);
+        assert_eq!(repaired.validity, Some(PvsValidity::Valid));
+        repaired.apply(&mut g);
+        assert_eq!(attached(&g), vec![None, Some(0), None], "a valid PVS keeps its stored arrays");
+    }
 }

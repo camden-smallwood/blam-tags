@@ -169,6 +169,11 @@ pub struct ClusterPortals {
     /// The cluster's stored `scenario sky index` (Halo 2 to Reach) or `sky`
     /// (Halo CE); the zone set's attached sky once set.
     pub attached_sky: Option<i16>,
+    /// The structure BSP's own sky for the cluster, as read (`scenario sky
+    /// index`; Halo CE `sky`). The zone set's stored PVS overwrites
+    /// [`Self::attached_sky`]; this stays, so a stale PVS is rebuilt from
+    /// the BSP and not from the stale arrays (tool `0x14098F620`).
+    pub bsp_sky: Option<i16>,
     /// The sky the camera sees from this cluster (see
     /// [`PortalGraph::visible_sky`]).
     pub visible_sky: Option<i16>,
@@ -600,6 +605,7 @@ fn read_bsp_portals(
             door_portal: c.flags.is_some_and(|f| f.contains(StructureClusterFlags::DoorPortal)),
             mesh: c.mesh_index.and_then(|m| u16::try_from(m).ok()),
             attached_sky,
+            bsp_sky: attached_sky,
             visible_sky,
             bounds: match (c.bounds_x, c.bounds_y, c.bounds_z) {
                 (Some(x), Some(y), Some(z)) => Some([x, y, z]),
